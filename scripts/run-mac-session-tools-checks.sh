@@ -19,6 +19,6 @@ swift_build=(swift build --jobs 2 --scratch-path "$root")
 "${swift_build[@]}" --target QuietDeskCore
 bin="$("${swift_build[@]}" --show-bin-path)"
 swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" -I "$bin/Modules" \
-    "$bin"/QuietDeskCore.build/*.swift.o Sources/QuietDesk/MacHostSessionTools.swift \
+    "$bin"/QuietDeskCore.build/*.swift.o Sources/QuietDesk/MacHostSessionTools.swift Sources/QuietDesk/RemoteFrameSnapshot.swift \
     AppChecks/MacSessionToolsChecks.swift -o "$bundle/MacOS/MacSessionToolsChecks"
 "$bundle/MacOS/MacSessionToolsChecks"

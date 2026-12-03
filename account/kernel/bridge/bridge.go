@@ -257,6 +257,17 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 			return nil, err
 		}
 		return k.BrowserHost(ctx, params.Server, params.Device, params.Request)
+	case "account.sessionNotes":
+		var params struct {
+			Server  string                   `json:"server"`
+			Account string                   `json:"account"`
+			Device  string                   `json:"device"`
+			Request wire.SessionNotesRequest `json:"request"`
+		}
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return k.SessionNotes(ctx, params.Server, params.Account, params.Device, params.Request)
 	case "account.addressBook.scope":
 		if err := read(request.Params, &struct{}{}); err != nil {
 			return nil, err

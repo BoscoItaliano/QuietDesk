@@ -794,7 +794,7 @@ struct SessionControlsView: View {
             case .fullScreen: close(); model.toggleFullScreen()
             case .sendText: model.pushClipboard()
             case .receiveText: model.pullClipboard()
-            case .captureFrame: model.copyRemoteFrame()
+            case .captureFrame: model.saveRemoteScreenshot()
             case .keyboard: model.refreshPermissions(checkScreenCapture: true, retryCapsLock: true)
             case .portMapping: openPortMapping()
             case .fileTransfer: close(); openFileTransfer()
@@ -964,6 +964,18 @@ private struct CapsLockDetails: View {
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .controlSize(.small)
+                }
+                if model.canEditDeviceKeyboardPreset {
+                    Divider()
+                    DeskSettingsRow(title: "此设备的窗口快捷键") {
+                        Picker("此设备的窗口快捷键", selection: Binding<Bool?>(
+                            get: { model.keyboardShortcutOverride }, set: model.setDeviceKeyboardShortcutOverride
+                        )) {
+                            Text("使用全局设置").tag(Bool?.none)
+                            Text("转发给远端").tag(Bool?.some(true))
+                            Text("在本机执行").tag(Bool?.some(false))
+                        }.labelsHidden()
+                    }
                 }
                 Divider()
                 DeskSettingsRow(title: "释放控制 / 退出全屏") {

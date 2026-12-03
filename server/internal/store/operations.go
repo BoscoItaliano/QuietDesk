@@ -47,6 +47,7 @@ const (
 	helpdeskSchemaVersion                    = 28
 	organizationWebhookSchemaVersion         = 29
 	organizationAccessSchemaVersion          = 31
+	sessionNotesSchemaVersion                = 37
 )
 
 // Backup opens the current schema without triggering a migration.
@@ -214,6 +215,11 @@ func revokeRestoredOrganizationCredentials(ctx context.Context, name string, ver
 		}
 		if err := invalidateRestoredArchiveForms(ctx, tx); err != nil {
 			return err
+		}
+		if version >= sessionNotesSchemaVersion {
+			if _, err := tx.ExecContext(ctx, "UPDATE session_notes SET state='closed',body=NULL"); err != nil {
+				return err
+			}
 		}
 		_, err := tx.ExecContext(ctx, `UPDATE organization_management_tokens
 			SET revoked_at=unixepoch() WHERE revoked_at IS NULL`)

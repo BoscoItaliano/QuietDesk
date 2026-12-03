@@ -3,6 +3,7 @@ import Combine
 import CryptoKit
 import Network
 import ScreenCaptureKit
+import UniformTypeIdentifiers
 import IOKit.hid
 @preconcurrency import QuietDeskCore
 
@@ -219,12 +220,55 @@ final class DeskModel: ObservableObject, Identifiable {
         didSet {
             guard oldValue != systemShortcutsInWindow else { return }
             UserDefaults.standard.set(systemShortcutsInWindow, forKey: "systemShortcutsInWindow")
-            canvas.capturesSystemShortcutsInWindow = systemShortcutsInWindow
+            applyKeyboardShortcutOverride()
             for other in services.otherModels(excluding: self) where other.systemShortcutsInWindow != systemShortcutsInWindow {
                 other.systemShortcutsInWindow = systemShortcutsInWindow
             }
         }
     }
+    @Published private(set) var keyboardShortcutOverride: Bool?
+
+    private var keyboardPresetTarget: (record: UUID, scope: String)? {
+        guard let record = viewerSession.mappingRecordID ?? currentRecordID, activeRouteBenchmarkOverride == nil else { return nil }
+        if let attempt = accountAttempt {
+            let destination = attempt.destination
+            guard destination.teamDevice == nil, destination.matches(services.account.snapshot),
+                  let verifiedHost = attempt.cache?.host.uuid else { return nil }
+            return (record, "\(destination.accountID)/\(destination.installationID)/\(verifiedHost)/\(destination.serverURL)")
+        }
+        return (record, "local")
+    }
+
+    var canEditDeviceKeyboardPreset: Bool {
+        connected && keyboardPresetTarget != nil
+    }
+
+    func setDeviceKeyboardShortcutOverride(_ value: Bool?) {
+        guard let target = keyboardPresetTarget, connected else { return }
+        do {
+            try updateConnectionRecord(target.record) { record in
+                var presets = record.keyboardShortcutOverrides ?? [:]
+                presets[target.scope] = value
+                record.keyboardShortcutOverrides = presets.isEmpty ? nil : presets
+            }
+            reloadDeviceKeyboardPreset()
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func reloadDeviceKeyboardPreset() {
+        if let target = keyboardPresetTarget {
+            let record = connections.first { $0.id == target.record }
+            keyboardShortcutOverride = record?.keyboardShortcutOverrides?[target.scope]
+        } else {
+            keyboardShortcutOverride = nil
+        }
+        applyKeyboardShortcutOverride()
+    }
+
+    private func applyKeyboardShortcutOverride() {
+        canvas.capturesSystemShortcutsInWindow = keyboardShortcutOverride ?? systemShortcutsInWindow
+    }
+
     @Published var mediaTCPOnly = UserDefaults.standard.bool(forKey: "mediaTCPOnly") {
         didSet { UserDefaults.standard.set(mediaTCPOnly, forKey: "mediaTCPOnly") }
     }
@@ -888,6 +932,12 @@ final class DeskModel: ObservableObject, Identifiable {
         owner.closeHostSession(owner.hostSession, reason: "已断开控制端", notify: true)
     }
 
+    func inboundSessionNoteID(_ id: UUID) -> String? {
+        guard let model = inboundSessions.first(where: { $0.hostSession.connectionID == id }), model.connected,
+              let account = model.hostSession.accountConnection, !account.organization else { return nil }
+        return account.session
+    }
+
     func inboundTools(_ id: UUID) -> MacHostSessionTools? {
         inboundSessions.first { $0.hostSession.connectionID == id }?.hostSession.tools
     }
@@ -1059,6 +1109,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private var metricsTimer: Timer?
     private var performanceDiagnostics: PerformanceDiagnostics?
     private let performanceQueue = DispatchQueue(label: "quietdesk.performance", qos: .utility)
+    private var screenshotSavePending = false
     private let snapshotQueue = DispatchQueue(label: "quietdesk.remote-snapshot", qos: .userInitiated)
     private let hostInputQueue = DispatchQueue(label: "quietdesk.host-input", qos: .userInteractive)
     private var performanceTimer: DispatchSourceTimer?
@@ -1447,7 +1498,7 @@ final class DeskModel: ObservableObject, Identifiable {
             }
         }
         canvas.onToggleFullScreen = { [weak self] in self?.toggleFullScreen() }
-        canvas.onCaptureFrame = { [weak self] in self?.copyRemoteFrame() }
+        canvas.onCaptureFrame = { [weak self] in self?.saveRemoteScreenshot() }
         canvas.canAcceptFileDrop = { [weak self] urls in self?.canSendDroppedFiles(urls) == true }
         canvas.onDropFiles = { [weak self] urls in self?.sendDroppedFiles(urls) == true }
         canvas.onFullScreen = { [weak self] enabled in
@@ -4261,6 +4312,7 @@ final class DeskModel: ObservableObject, Identifiable {
 
     func reloadSavedConnections() {
         connections = ConnectionStore.load()
+        if connected { reloadDeviceKeyboardPreset() }
         if let selectedConnectionID, !connections.contains(where: { $0.id == selectedConnectionID }) {
             self.selectedConnectionID = nil
         }
@@ -6537,6 +6589,22 @@ final class DeskModel: ObservableObject, Identifiable {
         startLaunchedSession(launch)
     }
 
+    private func updateConnectionRecord(_ id: UUID, _ mutate: (inout ConnectionRecord) -> Void) throws {
+        var records = ConnectionStore.load()
+        guard let index = records.firstIndex(where: { $0.id == id }) else {
+            throw DeskError.invalid("未找到设备记录")
+        }
+        mutate(&records[index])
+        try ConnectionStore.save(records)
+        connections = records
+        services.notifyConnectionsChanged(excluding: self)
+    }
+
+    func setFavorite(_ id: UUID, enabled: Bool) {
+        do { try updateConnectionRecord(id) { $0.favorite = enabled ? true : nil } }
+        catch { self.error = error.localizedDescription }
+    }
+
     func renameConnection(id: UUID, to name: String) throws {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { throw DeskError.invalid("请输入设备名称") }
@@ -6964,7 +7032,7 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         if hostSession.collaboration.annotationConsent { grants.insert(.annotate) }
         grants.formUnion(hostSession.collaboration.hostVoiceGrants)
-        tools.setPermissions(grants)
+        tools.setPermissions(grants, screenshotEligible: hostSession.organizationPolicy?.denyControl != true)
         hostSession.camera.accessChanged()
         hostSession.pdfPrint.accessChanged()
         hostSession.terminal.accessChanged()
@@ -7291,6 +7359,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 pauseTransmission.choose(paused: true)
             }
             if freshFrameRequiredOnReconnect { pauseTransmission.requireFreshFrame() }
+            defer { reloadDeviceKeyboardPreset() }
             saveConnection(name: hello.name, remoteDeviceID: hello.deviceID,
                            remoteRelayDeviceID: hello.relayDeviceID, hostRelayNodeDigests: hello.relayNodeDigests)
             if activeRouteBenchmarkOverride == nil, hello.deviceIdentityExchange == true, let id = trafficHistoryStore.localDeviceID {
@@ -9288,25 +9357,72 @@ final class DeskModel: ObservableObject, Identifiable {
         }
     }
 
-    /// Copies the remote frame shown here as PNG. It comes from the received video, so the host's curtain is not in it.
-    func copyRemoteFrame() {
-        guard mode == .viewer, connected else { return }
-        guard canvas.displayWindowReady, let frame = canvas.displayedFrame else { clipboardStatus = "还没有可截取的远端画面"; return }
+    func saveRemoteScreenshot() {
+        guard !screenshotSavePending, let window = mainWindow, window.attachedSheet == nil else { return }
+        guard #available(macOS 14.4, *) else {
+            reportScreenshotFailure("需要 macOS 14.4 或更新版本来确认播放器实际显示的画面。", in: window)
+            return
+        }
+        let session = viewerSession
+        guard let permission = session.tools.snapshot, permission.permissions.contains([.view, .screenshot]) else {
+            reportScreenshotFailure("请让对方允许本次会话保存截图。", in: window)
+            return
+        }
+        guard screenshotSessionVisible, let frame = canvas.confirmedScreenshotFrame() else {
+            reportScreenshotFailure("当前没有可确认的新鲜远端画面。请返回会话并等待画面更新。", in: window)
+            return
+        }
         let snapshot = RemoteFrameSnapshot(frame: frame)
-        snapshotQueue.async {
-            let png = snapshot.pngData()
-            DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    guard let png else { self.clipboardStatus = "远端画面无法转换为 PNG"; return }
-                    let pasteboard = NSPasteboard.general
-                    pasteboard.clearContents()
-                    let copied = pasteboard.setData(png, forType: .png)
-                    self.clipboardStatus = copied
-                        ? "已复制远端画面 \(snapshot.width) × \(snapshot.height) 到剪贴板" : "远端画面无法写入剪贴板"
-                    if copied { self.clipboardSync?.sendLocalCopy() }
+        let connection = generation
+        let display = remoteSelectedDisplayID
+        releaseControlForLocalUI()
+        let panel = NSSavePanel()
+        panel.title = "保存远端截图"
+        panel.allowedContentTypes = [.png]
+        panel.nameFieldStringValue = "QuietDesk 截图.png"
+        screenshotSavePending = true
+        panel.beginSheetModal(for: window) { [weak self, weak session, weak window] result in
+            guard let self else { return }
+            if self.viewerSession === session, self.generation == connection { self.resumeControlAfterLocalUI() }
+            guard result == .OK, let url = panel.url, let session, let window else {
+                self.screenshotSavePending = false
+                return
+            }
+            self.snapshotQueue.async {
+                let png = snapshot.pngData()
+                DispatchQueue.main.async {
+                    self.screenshotSavePending = false
+                    guard self.mainWindow === window else { return }
+                    guard self.screenshotSessionVisible, self.viewerSession === session, self.generation == connection,
+                          self.remoteSelectedDisplayID == display, session.tools.snapshot == permission else {
+                        self.reportScreenshotFailure("会话或截图授权已变化，请重新截取。", in: window)
+                        return
+                    }
+                    guard let png else {
+                        self.reportScreenshotFailure("远端画面无法转换为 PNG。", in: window)
+                        return
+                    }
+                    do { try png.write(to: url, options: .atomic) }
+                    catch { self.reportScreenshotFailure(error.localizedDescription, in: window) }
                 }
             }
+        }
+    }
+
+    private var screenshotSessionVisible: Bool {
+        mode == .viewer && connected && !sessionInputSuspended && !displaySwitchWorking
+            && !displayOverviewActive && canvas.displayWindowReady
+    }
+
+    private func reportScreenshotFailure(_ message: String, in window: NSWindow) {
+        releaseControlForLocalUI()
+        let connection = generation
+        let alert = NSAlert()
+        alert.messageText = "无法保存远端截图"
+        alert.informativeText = message
+        alert.beginSheetModal(for: window) { [weak self] _ in
+            guard let self, self.generation == connection else { return }
+            self.resumeControlAfterLocalUI()
         }
     }
 
@@ -9913,6 +10029,8 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         dataChannel = nil
         if mode == .viewer, target != nil, sessionInputSuspended { freshFrameRequiredOnReconnect = true }
+        keyboardShortcutOverride = nil
+        applyKeyboardShortcutOverride()
         let oldViewer = viewerSession
         oldViewer.extensions.end()
         oldViewer.terminalPanel?.dismiss()

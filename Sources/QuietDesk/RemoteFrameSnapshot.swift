@@ -1,4 +1,5 @@
 import AppKit
+import IOSurface
 import VideoToolbox
 
 /// A decoded remote frame handed to a background queue for PNG encoding; the buffer is never written again.
@@ -29,5 +30,32 @@ struct RemoteFrameSnapshot: @unchecked Sendable {
     func pngData() -> Data? {
         guard let image = image() else { return nil }
         return NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+    }
+}
+
+
+struct PresentedScreenshotFrames {
+    private var candidates: [(frame: CVPixelBuffer, enqueuedAt: TimeInterval)] = []
+
+    mutating func append(_ frame: CVPixelBuffer, at time: TimeInterval) {
+        candidates.append((frame, time))
+        if candidates.count > 4 { candidates.removeFirst() }
+    }
+
+    mutating func removeAll() { candidates.removeAll() }
+
+    func confirmed(_ presented: CVPixelBuffer?, now: TimeInterval) -> CVPixelBuffer? {
+        guard let presented, candidates.contains(where: {
+            now - $0.enqueuedAt < 3 && Self.matchesSurface($0.frame, presented)
+        }) else { return nil }
+        return presented
+    }
+
+    static func matchesSurface(_ candidate: CVPixelBuffer, _ presented: CVPixelBuffer) -> Bool {
+        if candidate === presented { return true }
+        guard let first = CVPixelBufferGetIOSurface(candidate), let second = CVPixelBufferGetIOSurface(presented) else {
+            return false
+        }
+        return IOSurfaceGetID(first.takeUnretainedValue()) == IOSurfaceGetID(second.takeUnretainedValue())
     }
 }

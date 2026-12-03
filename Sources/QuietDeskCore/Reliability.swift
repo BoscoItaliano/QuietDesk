@@ -34,6 +34,8 @@ public struct ConnectionRecord: Codable, Identifiable, Equatable, Sendable {
     public var videoSettings: StreamSettings?
     public var chromaSubsampling: VideoChromaSubsampling?
     public var videoPresetID: String?
+    public var keyboardShortcutOverrides: [String: Bool]?
+    public var favorite: Bool?
     public var relay: RelayConnectionInfo?
     public var accountRelayID: String?
     public var deviceID: UUID?
@@ -61,6 +63,7 @@ public struct ConnectionRecord: Codable, Identifiable, Equatable, Sendable {
     }
     private enum CodingKeys: String, CodingKey {
         case id, address, port, name, lastConnected, videoSettings, chromaSubsampling, relay, higherFrameRateVideoSettings, deviceID, wakeOnLAN
+        case keyboardShortcutOverrides, favorite
         case videoPresetID, sustainedVideoSize, customName, knownRelayDeviceID, hostRelayNodeDigests, tailnetSource, tailnetControlURL, accountRelayID
     }
     public init(from decoder: Decoder) throws {
@@ -72,6 +75,8 @@ public struct ConnectionRecord: Codable, Identifiable, Equatable, Sendable {
         customName = (try? values.decode(String.self, forKey: .customName))?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if customName?.isEmpty == true { customName = nil }
+        keyboardShortcutOverrides = try? values.decodeIfPresent([String: Bool].self, forKey: .keyboardShortcutOverrides)
+        favorite = try? values.decodeIfPresent(Bool.self, forKey: .favorite)
         lastConnected = try values.decode(Date.self, forKey: .lastConnected)
         videoSettings = try values.decodeIfPresent(StreamSettings.self, forKey: .videoSettings)
         videoPresetID = try? values.decode(String.self, forKey: .videoPresetID)
@@ -105,6 +110,8 @@ public struct ConnectionRecord: Codable, Identifiable, Equatable, Sendable {
         try values.encodeIfPresent(videoSettings?.highRefreshCompatible, forKey: .videoSettings)
         try values.encodeIfPresent(chromaSubsampling, forKey: .chromaSubsampling)
         try values.encodeIfPresent(videoPresetID, forKey: .videoPresetID)
+        try values.encodeIfPresent(keyboardShortcutOverrides, forKey: .keyboardShortcutOverrides)
+        try values.encodeIfPresent(favorite, forKey: .favorite)
         try values.encodeIfPresent(relay, forKey: .relay)
         try values.encodeIfPresent(accountRelayID, forKey: .accountRelayID)
         try values.encodeIfPresent(deviceID, forKey: .deviceID)
