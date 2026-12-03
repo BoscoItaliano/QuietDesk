@@ -19,8 +19,22 @@ final class DeskServices {
     let fileTransfers = FileTransferManager()
     let portMappings: PortMappingManager
     let routeBenchmarkStore = RouteQualityBenchmarkStore()
+    private(set) var relayRouteRevision = UUID()
+    private var relayRouteScope: RelayAccountScope?
+    private var relayRouteConfigs: [AccountRelayConfig] = []
     private var registeredModels: [WeakModel] = []
     private var nativeIDsByAccountPeer: [UUID: UUID] = [:]
+
+    func invalidateRelayRoutes() {
+        relayRouteRevision = UUID()
+    }
+
+    func updateAccountRelayRoutes(scope: RelayAccountScope?, configs: [AccountRelayConfig]) {
+        guard relayRouteScope != scope || relayRouteConfigs != configs else { return }
+        relayRouteScope = scope
+        relayRouteConfigs = configs
+        invalidateRelayRoutes()
+    }
 
     func rememberAccountPeer(_ peer: UUID, nativeID: UUID) {
         guard nativeIDsByAccountPeer[peer] != nativeID else { return }

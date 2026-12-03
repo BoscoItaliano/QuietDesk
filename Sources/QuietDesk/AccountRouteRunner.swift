@@ -72,6 +72,7 @@ struct AccountRouteRunner {
         let cache: Cache
         let reusedCredential: Bool
         var session: String? = nil
+        let selectionReason: DiagnosticRoute.SelectionReason
     }
 
     private struct Open: Encodable { let line: String; let ip: String; let port: UInt16; let session: String? }
@@ -94,6 +95,7 @@ struct AccountRouteRunner {
 
     func connect(_ target: AccountLaunchTarget, cached: Cache?, secret: String? = nil, trusted: TrustedIDHost? = nil,
                  peerAssist: RelayPeerAssistMode = .off, requireProxy: Bool = false,
+                 onMandatoryProxyAttempt: (() -> Void)? = nil,
                  onAwaitingHostResult: (@Sendable () async -> Void)? = nil) async throws -> Resolved {
         if target.teamDevice == nil && target.peer == nil && (secret?.isEmpty ?? true) && trusted == nil {
             throw AccountKernelError(code: "id_code_required", message: "请输入对方的验证码或固定密码。")
@@ -131,6 +133,13 @@ struct AccountRouteRunner {
             else { throw AccountKernelError(code: "id_code_required", message: "请输入对方的验证码或固定密码。") }
         }
         var lastFailure: Error?
+        var proxyFailure: OutboundProxy.Failure?
+        func noteFailure(_ error: Error) {
+            lastFailure = error
+            if let failure = error as? OutboundProxy.Failure, proxyFailure?.retryable != false {
+                proxyFailure = failure
+            }
+        }
         var closedAfterPrefix = 0
         var preferred = plan.routes
         let reusable = cached.flatMap { entry in
@@ -148,7 +157,8 @@ struct AccountRouteRunner {
         while true {
             try Task.checkCancellation()
             guard let route = candidates.next() else {
-                guard let stage = nextStage else { break }
+                guard let pendingStage = nextStage else { break }
+                let stage = requiresProxy && pendingStage == .lines ? .relay : pendingStage
                 guard stage != .preferred, plan.mode == .account, let uuid = plan.target.uuid else { throw invalidRoute }
                 let fallback = try await AccountIDConnection.routes(for: uuid, through: bridge, stage: stage)
                 guard fallback.mode == .account, fallback.session == nil, fallback.target.uuid == uuid,
@@ -166,20 +176,26 @@ struct AccountRouteRunner {
                 lastFailure = invalidRoute
                 continue
             }
+            if proxied { onMandatoryProxyAttempt?() }
             let lease: AccountRouteLease
             do { lease = try await open(route, session: session, peerAssist: peerAssist) }
-            catch { lastFailure = error; continue }
+            catch {
+                noteFailure(error)
+                continue
+            }
             do {
                 if let cached = reusable, cached.route == route, cached.valid {
                     try Task.checkCancellation()
                     succeeded = true
-                    return Resolved(lease: lease, cache: cached, reusedCredential: true)
+                    return Resolved(lease: lease, cache: cached, reusedCredential: true,
+                                    selectionReason: attempted > 1 ? .routeFallback : .accountCachedRoute)
                 }
                 guard let exchangeTarget else {
                     guard let trusted else { throw invalidRoute }
                     succeeded = true
                     return Resolved(lease: lease, cache: Cache(route: route, credential: trusted.credential, host: trusted.peer),
-                                    reusedCredential: true, session: session)
+                                    reusedCredential: true, session: session,
+                                    selectionReason: attempted > 1 ? .routeFallback : .accountPlan)
                 }
                 let socket = try await readyConnection(host: lease.host, port: lease.port,
                     direct: route.kind == .lan, timeout: route.kind == .lan && !proxied ? .milliseconds(1500) : .seconds(5))
@@ -198,7 +214,8 @@ struct AccountRouteRunner {
                     try Task.checkCancellation()
                     succeeded = true
                     return Resolved(lease: lease, cache: Cache(route: route, credential: credential, host: host),
-                                    reusedCredential: false, session: session)
+                                    reusedCredential: false, session: session,
+                                    selectionReason: attempted > 1 ? .routeFallback : .accountPlan)
                 case .rejected(let rejection):
                     throw AccountKernelError(code: rejection.reason,
                         message: plan.mode == .code ? AccountIDConnection.message(for: rejection)
@@ -212,7 +229,7 @@ struct AccountRouteRunner {
                 let relayFailure = lease.relay?.setupFailure
                 lease.close()
                 if !failure.allowsAlternateRoute { throw failure }
-                lastFailure = relayFailure ?? failure
+                noteFailure(relayFailure ?? failure)
                 if relayFailure == nil, failure.closedAfterPrefix { closedAfterPrefix += 1 }
             } catch let refusal as AccountKernelError where refusal.code != "no_route" {
                 lease.close()
@@ -220,10 +237,15 @@ struct AccountRouteRunner {
             } catch {
                 lease.close()
                 try Task.checkCancellation()
-                lastFailure = error
+                noteFailure(error)
             }
         }
         try Task.checkCancellation()
+        if let proxyFailure, !proxyFailure.retryable { throw proxyFailure }
+        if let quota = lastFailure as? AccountKernelError, quota.code == "quota_exceeded" { throw quota }
+        if let proxyFailure {
+            throw AccountKernelError(code: "no_route", message: proxyFailure.localizedDescription)
+        }
         if plan.mode != .organization, closedAfterPrefix > 0, closedAfterPrefix == attempted {
             throw AccountKernelError(code: "unsupported", message: "对端版本不支持账号直连，请升级对端或改用配对码连接。")
         }
@@ -316,6 +338,10 @@ struct AccountRouteRunner {
                         switch state {
                         case .ready: finish(.success(()))
                         case .failed(let error): finish(.failure(error))
+                        case .waiting(let error):
+                            if proxy != nil, !OutboundProxy.Failure(transportError: error).retryable {
+                                finish(.failure(error))
+                            }
                         case .cancelled: finish(.failure(CancellationError()))
                         default: break
                         }

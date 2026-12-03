@@ -4,6 +4,11 @@ import Foundation
 public struct DiagnosticRoute: Codable, Hashable, Sendable {
     public enum Control: String, Codable, Hashable, Sendable { case unavailable, direct, relay, tailnet }
 
+    public enum SelectionReason: String, Codable, Hashable, Sendable {
+        case configuredOrder, relayHostOnline, relayProbeQuality, relaySharedConfiguration, relayAvailabilityUnconfirmed
+        case relayCapacityFallback, routeFallback, accountPlan, accountCachedRoute
+    }
+
     public enum Media: String, Codable, Hashable, Sendable {
         case negotiating, reconnecting, paused, udpTrial
         case directCompatibleTCP, relayCompatibleTCP, directTCP, relayTCP, directUDP, relayUDP, punchedUDP
@@ -24,9 +29,11 @@ public struct DiagnosticRoute: Codable, Hashable, Sendable {
     public let tailnetPath: String?
     public let tailnetSource: TailnetSource?
     public let accountLineName: String?
+    public let selectionReason: SelectionReason?
 
     public init(control: Control, media: Media, node: String? = nil, tailnetPath: String? = nil,
-                tailnetSource: TailnetSource? = nil, accountLineName: String? = nil) {
+                tailnetSource: TailnetSource? = nil, accountLineName: String? = nil, selectionReason: SelectionReason? = nil) {
+        self.selectionReason = selectionReason
         self.control = control
         self.media = media
         self.node = node.map { DiagnosticReportText.clean($0, allowsRelayAddress: true) }
@@ -42,7 +49,8 @@ public struct DiagnosticRoute: Codable, Hashable, Sendable {
                       node: values.decodeIfPresent(String.self, forKey: .node),
                       tailnetPath: values.decodeIfPresent(String.self, forKey: .tailnetPath),
                       tailnetSource: try? values.decodeIfPresent(TailnetSource.self, forKey: .tailnetSource),
-                      accountLineName: values.decodeIfPresent(String.self, forKey: .accountLineName))
+                      accountLineName: values.decodeIfPresent(String.self, forKey: .accountLineName),
+                      selectionReason: try? values.decodeIfPresent(SelectionReason.self, forKey: .selectionReason))
     }
 
     fileprivate var samplesFrames: Bool {

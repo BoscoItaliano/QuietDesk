@@ -18,6 +18,12 @@ build_directory="$("${swift_build[@]}" --show-bin-path)"
 core_objects=("$build_directory"/QuietDeskCore.build/*.swift.o)
 swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
     -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
+    "${core_objects[@]}" Sources/QuietDesk/{AppDataLocation,KeyStore,AccountRouteRunner}.swift \
+    AppChecks/AccountRouteProxyChecks.swift -o "$build_directory/AccountRouteProxyChecks"
+"$build_directory/AccountRouteProxyChecks"
+
+swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
+    -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
     "${core_objects[@]}" Sources/QuietDesk/AppDataLocation.swift Sources/QuietDesk/KeyStore.swift \
     Sources/QuietDesk/{AccountKernelProcess,AccountModel,ManagedHostAccess}.swift \
     AppChecks/AccountKernelChecks.swift -o "$build_directory/AccountKernelChecks"

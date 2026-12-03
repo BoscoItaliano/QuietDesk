@@ -32,7 +32,8 @@ struct AccountRelaySyncAppChecks {
                 defaultServer: "", foreground: true)
         }
         let account = AccountModel(bridge: bridge, remembersConfiguration: false)
-        let model = DeskModel(mode: .viewer, services: DeskServices(account: account))
+        let services = DeskServices(account: account)
+        let model = DeskModel(mode: .viewer, services: services)
         defer { account.stop() }
         let _: Ack = try await bridge.call("account.server.set",
             params: ["url": fixture.manifest.origin, "fingerprint": fixture.manifest.fingerprint])
@@ -41,6 +42,11 @@ struct AccountRelaySyncAppChecks {
         account.activate()
         let config = try await waitForRelaySync("a read-only account node in the macOS model") {
             model.accountRelayNodes.first
+        }
+        let plannedRevision = services.relayRouteRevision
+        let sessionModel = DeskModel(mode: .viewer, services: services)
+        guard sessionModel.accountRelayNodes == [config], services.relayRouteRevision == plannedRevision else {
+            throw RelaySyncCheckFailure("Creating a session window invalidated a route with the same configuration")
         }
         let endpoint = try config.endpoint()
         guard endpoint.address == fixture.manifest.endpoint, model.relayNodes == [endpoint.address],
@@ -63,8 +69,12 @@ struct AccountRelaySyncAppChecks {
 
         try fixture.removeNode()
         _ = try await waitForRelaySync("the removed relay disappearing from the macOS model") {
-            model.accountRelayNodes.isEmpty ? true : nil
+            model.accountRelayNodes.isEmpty && sessionModel.accountRelayNodes.isEmpty ? true : nil
         }
+        guard services.relayRouteRevision != plannedRevision else {
+            throw RelaySyncCheckFailure("Removing an account relay left an existing window's route plan current")
+        }
+        print("PASS relay route revisions survive a new window and expire when its account relay is removed")
         do {
             _ = try model.relayCredentials(for: endpoint, requiring: reference)
             throw RelaySyncCheckFailure("A saved reference still used the deleted account node")

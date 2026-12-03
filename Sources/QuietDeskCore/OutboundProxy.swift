@@ -97,6 +97,10 @@ public enum OutboundProxyRouting {
         return try resolve(scope)
     }
 
+    public static func allowsFallback(from scope: Scope, to alternate: Scope?) -> Bool {
+        !required(scope) || alternate.map { required($0) } == true
+    }
+
     public static func required(_ scope: Scope) -> Bool {
         do { return try proxy(scope) != nil }
         catch { return true }

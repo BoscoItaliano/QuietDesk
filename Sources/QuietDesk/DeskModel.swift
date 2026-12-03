@@ -47,6 +47,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private var targetRelayMeasuredAt: [UUID: TimeInterval] = [:]
     private var relayProbeRequests = Set<UUID?>()
     private var relayConfigurationRevision = UUID()
+    private var relaySelectionTask: Task<Void, Never>?
     var relayAddress: String { relayNodes.first ?? "" }
     /// The viewer's node choice: empty picks the node with the best measured connection.
     @Published var relayNodeChoice = UserDefaults.standard.string(forKey: "relayNodeChoice") ?? "" {
@@ -1181,10 +1182,12 @@ final class DeskModel: ObservableObject, Identifiable {
         /// Every node this connection may use, best first; `relay` is the one in use.
         var relayRoutes: [RelayRoute] = []
         var relayRoutesOrdered = false
+        var relayRouteRevision: UUID?
         /// Explicit switching changes the transport for this session without creating another device card.
         var reuseSavedRecord = false
         var expectedSavedHostID: UUID?
-        var relayNodePriority: [RelayEndpoint: Int] = [:]
+        var knownHostRelayDigests: Set<String> = []
+        var routeSelectionReason: DiagnosticRoute.SelectionReason?
 
         func using(_ route: RelayRoute) -> Target {
             var next = self
@@ -2113,6 +2116,7 @@ final class DeskModel: ObservableObject, Identifiable {
         relayAccountScope = scope
         syncedRelayNodes = next
         let updatedNodes = accountRelayNodes
+        services.updateAccountRelayRoutes(scope: next.isEmpty ? nil : scope, configs: next)
         let changedNodes = scopeChanged ? oldNodes + updatedNodes : oldNodes.filter { !updatedNodes.contains($0) } +
             updatedNodes.filter { !oldNodes.contains($0) }
         let changed = Set(changedNodes.compactMap { try? $0.endpoint() })
@@ -2189,6 +2193,7 @@ final class DeskModel: ObservableObject, Identifiable {
         } else { try KeyStore.save(try PairingKey(code: supplied), account: endpoint.credentialAccount) }
         if let certificate { try certificate.validate(for: endpoint) }
         try RelayCertificateStore(defaults: .standard).save(certificate, for: endpoint)
+        services.invalidateRelayRoutes()
         return endpoint.address
     }
 
@@ -2217,6 +2222,7 @@ final class DeskModel: ObservableObject, Identifiable {
         defaults.set(enabled, forKey: "relayEnabled")
         if !enabled { defaults.set(RelayConnectionStrategy.direct.rawValue, forKey: "relayStrategy") }
         if !endpoints.contains(where: { $0.address == relayNodeChoice }) { defaults.set("", forKey: "relayNodeChoice") }
+        services.invalidateRelayRoutes()
         reloadRelayConfiguration()
         for other in services.otherModels(excluding: self) {
             other.reloadRelayConfiguration()
@@ -2334,7 +2340,7 @@ final class DeskModel: ObservableObject, Identifiable {
         let revision = relayConfigurationRevision
         let appVersion = Self.relayClientVersion
         Task { [weak self] in
-            async let latencies = Self.probe(endpoints, attempts: targetDeviceID == nil ? 3 : 1, timeout: 2)
+            async let latencies = RelayNodeProbe.measure(endpoints, attempts: targetDeviceID == nil ? 3 : 1, timeout: 2)
             let inspections = await withTaskGroup(of: (RelayEndpoint, Result<RelayInspection, Error>).self) { group in
                 for (endpoint, credentials) in inputs {
                     group.addTask {
@@ -2400,17 +2406,6 @@ final class DeskModel: ObservableObject, Identifiable {
     private func record(_ results: [RelayEndpoint: RelayNodeProbe.Measurement]) {
         for (endpoint, measurement) in results { relayNodeMeasurements[endpoint.address] = measurement }
         relayMeasuredAt = SessionClock.now
-    }
-
-    private static func probe(_ endpoints: [RelayEndpoint], attempts: Int, timeout: TimeInterval) async -> [RelayEndpoint: RelayNodeProbe.Measurement] {
-        await withTaskGroup(of: (RelayEndpoint, RelayNodeProbe.Measurement).self) { group in
-            for endpoint in endpoints {
-                group.addTask { (endpoint, await RelayNodeProbe.measure(endpoint, attempts: attempts, timeout: timeout)) }
-            }
-            var results: [RelayEndpoint: RelayNodeProbe.Measurement] = [:]
-            for await (endpoint, measurement) in group { results[endpoint] = measurement }
-            return results
-        }
     }
 
     /// Registers on every configured node, so another Mac can reach this one through whichever node suits it.
@@ -4184,6 +4179,7 @@ final class DeskModel: ObservableObject, Identifiable {
                             relayCertificate: routes.first?.credentials.certificate, relayLeafPin: routes.first?.credentials.leafPin,
                             accountRelayID: routes.first?.credentials.accountRelayID)
         target.relayRoutes = routes
+        if !routes.isEmpty { target.relayRouteRevision = services.relayRouteRevision }
         if tailnetHost != nil, record?.id == selectedConnectionID { target.expectedSavedHostID = record?.deviceID }
         return target
     }
@@ -5020,6 +5016,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 let resolved = try await runner.connect(requested, cached: reuseCredential ? attempt.cache : nil,
                     secret: secret, trusted: trusted, peerAssist: screenWallTile == nil ? effectiveRelayPeerAssist : .off,
                     requireProxy: attempt.requiresProxy,
+                    onMandatoryProxyAttempt: { [weak attempt] in attempt?.requiresProxy = true },
                     onAwaitingHostResult: { [weak self, weak attempt] in
                         await self?.waitingForIDResult(attempt, generation: token)
                     })
@@ -5043,7 +5040,8 @@ final class DeskModel: ObservableObject, Identifiable {
                 attempt.label = AccountRouteRunner.label(resolved.lease.route, lines: services.account.snapshot?.lines ?? [])
                 let endpoint = try TrafficEndpoint(address: resolved.lease.host, port: resolved.lease.port)
                 let target = Target(address: requested.address, port: 5908, key: resolved.cache.credential.pairingKey,
-                                    recordID: requested.recordID, trafficEndpoint: endpoint)
+                                    recordID: requested.recordID, trafficEndpoint: endpoint,
+                                    routeSelectionReason: resolved.selectionReason)
                 self.target = target
                 remoteName = resolved.cache.host.name
                 if let relay = resolved.lease.relay {
@@ -5768,23 +5766,47 @@ final class DeskModel: ObservableObject, Identifiable {
         return routes
     }
 
-    /// Measures the candidate nodes and connects through them best first.
+    /// Refresh reachability on each reconnect without broadening the connection's candidate set.
     private func orderRelayRoutes(_ target: Target) {
+        guard relaySelectionTask == nil else { return }
         connectionDiagnostics?.waiting(.negotiating)
         let token = generation
+        let revision = services.relayRouteRevision
         let endpoints = target.relayRoutes.map(\.info.endpoint)
         active = true; working = true
         controlTransportStatus = "正在选择中继节点"
         status = "正在测量 \(endpoints.count) 个中继节点的连接质量…"
-        Task { [weak self] in
-            let results = await Self.probe(endpoints, attempts: 2, timeout: 1.2)
-            guard let self, self.generation == token, self.active, self.peer == nil, !self.systemSleeping else { return }
+        relaySelectionTask = Task { [weak self] in
+            let results = await RelayNodeProbe.measure(endpoints, attempts: 2, timeout: 1.2)
+            guard let self, !Task.isCancelled, self.generation == token else { return }
+            self.relaySelectionTask = nil
+            guard self.active, self.peer == nil, !self.systemSleeping else { return }
+            guard self.services.relayRouteRevision == revision else {
+                self.stopForRelayConfigurationChange()
+                return
+            }
             self.record(results)
+            let online = target.relay.flatMap { relay in
+                self.hasFreshRelayPresence(for: relay.deviceID) ? self.targetRelayOnlineByNode[relay.deviceID] : nil
+            } ?? [:]
+            let presence = Dictionary(uniqueKeysWithValues: endpoints.map { endpoint in
+                let value: RelayNodeProbe.Presence
+                switch online[endpoint.address].flatMap({ $0 }) {
+                case true?: value = .online
+                case false?: value = .offline
+                case nil:
+                    value = target.knownHostRelayDigests.contains(RelayNodeNaming.endpointDigest(endpoint))
+                        ? .sharedConfiguration : .unknown
+                }
+                return (endpoint, value)
+            })
+            let ranked = RelayNodeProbe.ranked(endpoints, by: results, presence: presence)
             var ordered = target
-            ordered.relayRoutes = RelayNodeProbe.ordered(endpoints, by: results, preferredRanks: target.relayNodePriority).compactMap { endpoint in
-                target.relayRoutes.first { $0.info.endpoint == endpoint }
+            ordered.relayRoutes = ranked.compactMap { candidate in
+                target.relayRoutes.first { $0.info.endpoint == candidate.endpoint }
             }
             ordered.relayRoutesOrdered = true
+            ordered.routeSelectionReason = ranked.first?.reason
             if let best = ordered.relayRoutes.first { ordered = ordered.using(best) }
             self.target = ordered
             self.beginConnection(ordered)
@@ -5792,17 +5814,25 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     /// After a node could not reach the target before the desktop stream, tries the next node.
-    private func failOverRelay(from target: Target, reason: String) -> Bool {
+    private func failOverRelay(from target: Target, reason: String, error: Error?) -> Bool {
         guard relaySelectedForTarget, let current = target.relay?.endpoint,
               let index = target.relayRoutes.firstIndex(where: { $0.info.endpoint == current }),
               index + 1 < target.relayRoutes.count else { return false }
-        let next = target.using(target.relayRoutes[index + 1])
+        var next = target.using(target.relayRoutes[index + 1])
+        next.routeSelectionReason = (error as? RelayServiceError) == .capacity ? .relayCapacityFallback : .routeFallback
         self.target = next
         let name = next.relay.map { relayNodeDisplayName($0.endpoint.address) } ?? "下一个节点"
         status = "\(relayNodeDisplayName(current.address)) 未接通（\(reason)），改用 \(name)…"
         DiagnosticLog.shared.record(.relayRegistration, role: .viewer, state: .rejected)
         beginConnection(next)
         return true
+    }
+
+    private func stopForRelayConfigurationChange() {
+        let message = "中继配置已更新，请从连接列表重新发起"
+        lastSessionLaunch = nil
+        stop(reason: message)
+        connectionError = message
     }
 
     private func relayConnectionFailure(_ error: Error, endpoint: RelayEndpoint) -> String {
@@ -5826,6 +5856,10 @@ final class DeskModel: ObservableObject, Identifiable {
                 reason: "远程桌面连接保活")
         }
         if relaySelectedForTarget, let relay = target.relay, let access = target.relayAccessKey {
+            if let revision = target.relayRouteRevision, revision != services.relayRouteRevision {
+                stopForRelayConfigurationChange()
+                return
+            }
             if target.relayRoutes.count > 1, !target.relayRoutesOrdered { orderRelayRoutes(target); return }
             let viewer = viewerSession
             guard viewer.relayBridge == nil else { return }
@@ -5870,11 +5904,11 @@ final class DeskModel: ObservableObject, Identifiable {
                             }
                             self.recordDisconnect(reason); self.clearSession()
                             if !self.isAwaitingHostUpdateRestart, retryable || !target.reuseSavedRecord,
-                               self.failOverRelay(from: target, reason: reason) { return }
+                               self.failOverRelay(from: target, reason: reason, error: error) { return }
                             if retryable, self.effectiveAutoReconnect, self.target != nil,
                                serviceError != .offline || !target.reuseSavedRecord || self.reconnecting {
                                 if relay.strategy == .automatic, !target.address.isEmpty,
-                                   !OutboundProxyRouting.required(.relay) || OutboundProxyRouting.required(.direct) {
+                                   OutboundProxyRouting.allowsFallback(from: .relay, to: target.tailnetHost == nil ? .direct : nil) {
                                     self.relaySelectedForTarget = false; self.relayFallbackFailed()
                                 }
                                 self.scheduleReconnect(reason)
@@ -6128,6 +6162,9 @@ final class DeskModel: ObservableObject, Identifiable {
                     ? (viewer.tailnetBridge?.source.title ?? "Tailscale") + " 控制"
                     : (viaRelay ? "中继控制" : "直连控制")
                 }
+                let selection = self.accountAttempt != nil ? target.routeSelectionReason
+                    : (viaRelay ? target.routeSelectionReason ?? .configuredOrder : nil)
+                self.connectionDiagnostics?.confirmSelection(selection)
                 let proxy = viaRelay ? (try? OutboundProxyRouting.proxy(.relay)) : directProxy
                 if let proxy { self.controlTransportStatus += " · " + proxy.kind.title }
                 self.status = viewer.awaitingHostUpdate?.status
@@ -6240,7 +6277,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 let mediaFallback = viewer?.relayFallbackRequested == true
                 self.clearSession()
                 if viaRelay, relayError != nil, !wasConnected, retryable || !target.reuseSavedRecord,
-                   self.failOverRelay(from: target, reason: reason) { return }
+                   self.failOverRelay(from: target, reason: reason, error: relayError) { return }
                 if !viaRelay, directProxy == nil || OutboundProxyRouting.required(.relay),
                    mayTryAlternate || mediaFallback, target.relay?.strategy == .automatic,
                    !wasConnected || self.effectiveAutoReconnect || mediaFallback,
@@ -6253,7 +6290,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 } else if retryable, self.effectiveAutoReconnect, self.target != nil,
                           (relayError as? RelayServiceError) != .offline || !target.reuseSavedRecord || wasConnected || self.reconnecting {
                     if viaRelay, target.relay?.strategy == .automatic, !target.address.isEmpty,
-                       !OutboundProxyRouting.required(.relay) || OutboundProxyRouting.required(.direct) {
+                       OutboundProxyRouting.allowsFallback(from: .relay, to: target.tailnetHost == nil ? .direct : nil) {
                         self.relaySelectedForTarget = false; self.relayFallbackFailed()
                     }
                     self.scheduleReconnect(reason)
@@ -6484,22 +6521,11 @@ final class DeskModel: ObservableObject, Identifiable {
         guard let first = candidates.first else {
             throw firstFailure ?? DeskError.invalid("请先添加可用的中继节点")
         }
-        let online = hasFreshRelayPresence(for: identity.deviceID) ? targetRelayOnlineByNode[identity.deviceID] ?? [:] : [:]
-        if nodeAddress.isEmpty, candidates.allSatisfy({ online[$0.info.endpoint.address].flatMap { $0 } == false }) {
-            throw DeskError.invalid("被控端当前未在任何共有的中继节点在线，请确认被控端已添加相同中继节点并开启共享")
-        }
-        let priority = Dictionary(uniqueKeysWithValues: candidates.map { route in
-            let endpoint = route.info.endpoint
-            let present = online[endpoint.address].flatMap { $0 }
-            let shared = identity.hostDigests.contains(RelayNodeNaming.endpointDigest(endpoint))
-            let rank = present == true ? 0 : present == false ? 3 : shared ? 1 : 2
-            return (endpoint, rank)
-        })
         let endpoint = try TrafficEndpoint(address: first.info.endpoint.host, port: first.info.endpoint.port)
         return Target(address: "", port: record.port, key: key, recordID: record.id, trafficEndpoint: endpoint,
                       relay: first.info, relayAccessKey: first.credentials.accessKey, relayCertificate: first.credentials.certificate,
                       relayLeafPin: first.credentials.leafPin, accountRelayID: first.credentials.accountRelayID,
-                      relayRoutes: candidates, reuseSavedRecord: true, expectedSavedHostID: record.deviceID, relayNodePriority: priority)
+                      relayRoutes: candidates, relayRouteRevision: services.relayRouteRevision, reuseSavedRecord: true, expectedSavedHostID: record.deviceID, knownHostRelayDigests: identity.hostDigests)
     }
 
     func connectSavedRecord(_ record: ConnectionRecord, viaRelayNode nodeAddress: String?) {
@@ -9779,6 +9805,8 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func clearSession() {
+        relaySelectionTask?.cancel()
+        relaySelectionTask = nil
         screenWallTile?.invalidateImage()
         let oldHost = hostSession
         let root = hostRoot

@@ -138,6 +138,10 @@ public final class RelayTLSChannel: @unchecked Sendable {
                     self.finish(self.connectionFailure(error))
                 case .waiting(let error):
                     if case .tls = error { self.finish(Self.failure(for: error)) }
+                    else if self.usesProxy {
+                        let failure = OutboundProxy.Failure(transportError: error)
+                        if !failure.retryable { self.finish(failure) }
+                    }
                 case .cancelled: self.finish(RelayTransportError.network)
                 default: break
                 }
