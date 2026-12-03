@@ -20,18 +20,21 @@ func (w *Web) mountOrganizationActivity(mux *http.ServeMux) {
 	w.protect(mux, "GET "+path, "user", w.organizationActivity)
 	w.protect(mux, "POST "+path, "user", w.organizationActivity)
 	w.protect(mux, "GET "+path+"/export", "user", w.organizationActivity)
+	webhooks := organizationHome + "/{organization}/webhooks"
+	w.protect(mux, "GET "+webhooks, "user", w.organizationWebhooks)
+	w.protect(mux, "POST "+webhooks, "user", w.organizationWebhooks)
 	api := wire.APIPrefix + "/organizations/{organization}/audit"
 	mux.Handle("GET "+api, security(http.HandlerFunc(w.organizationAuditAPI)))
 	mux.Handle("GET "+api+"/export", security(http.HandlerFunc(w.organizationAuditAPI)))
 }
 
 type activityView struct {
-	Path, Next, Export string
-	Filter             organizations.AuditFilter
-	Records            []organizations.AuditRecord
-	Tokens             []organizations.ManagementToken
-	Subscribed         bool
-	Secret             string
+	Path, Next, Export, Webhooks string
+	Filter                       organizations.AuditFilter
+	Records                      []organizations.AuditRecord
+	Tokens                       []organizations.ManagementToken
+	Subscribed                   bool
+	Secret                       string
 }
 
 func (w *Web) organizationActivity(response http.ResponseWriter, request *http.Request, session *Session) {
@@ -56,7 +59,7 @@ func (w *Web) organizationActivity(response http.ResponseWriter, request *http.R
 		}, fail)
 		return
 	}
-	view := activityView{Path: path, Filter: f}
+	view := activityView{Path: path, Filter: f, Webhooks: organizationHome + "/" + org + "/webhooks"}
 	if request.Method == http.MethodPost {
 		actor := auth.Actor{AccountID: session.Account.ID}
 		switch collected(request, "action") {

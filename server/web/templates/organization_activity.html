@@ -1,7 +1,7 @@
 {{define "organization-activity"}}
 {{$d := .Data.Activity}}
 <section class="panel">
-  <nav class="action-row"><a href="/me/organizations">我的组织</a><a href="{{$d.Export}}">下载此页 CSV</a></nav>
+  <nav class="action-row"><a href="/me/organizations">我的组织</a><a href="{{$d.Export}}">下载此页 CSV</a><a href="{{$d.Webhooks}}">出站订阅</a></nav>
   <form method="get" action="{{$d.Path}}">
     <label>起始时间（Unix 秒，含）<input type="number" name="from" min="1" value="{{$d.Filter.From}}" required></label>
     <label>截止时间（Unix 秒，不含）<input type="number" name="until" min="1" value="{{$d.Filter.Until}}" required></label>

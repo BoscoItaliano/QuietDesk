@@ -54,6 +54,7 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 	services.mountMetrics(mux)
 	services.startDirectory(options.Lifecycle)
 	services.startOrganizationNotices(options.Lifecycle)
+	services.startOrganizationWebhooks(options.Lifecycle)
 	services.startAbuse(options.Lifecycle)
 	services.startRetention(options.Lifecycle)
 	if options.Mount != nil {

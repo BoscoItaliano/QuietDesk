@@ -1,0 +1,58 @@
+{{define "organization-webhooks"}}
+{{$d := .Data}}
+<section class="panel">
+  <nav class="action-row"><a href="{{$d.Activity}}">组织审计</a></nav>
+  {{if $d.Secret}}
+  <p>复制签名密钥和密钥 ID。签名密钥仅在此页显示一次。</p>
+  <label>签名密钥<input readonly value="{{$d.Secret}}" spellcheck="false" autocomplete="off"></label>
+  {{end}}
+  <ul>
+    {{range $d.Destinations}}
+    <li><a href="{{$d.Path}}?destination={{.ID}}">{{.Endpoint}}</a> · {{.Scope}}</li>
+    {{else}}<li>暂无有效订阅</li>{{end}}
+  </ul>
+  <form method="post" action="{{$d.Path}}">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <input type="hidden" name="id" value="{{organizationMutation}}">
+    <label>HTTPS 接收地址<input name="endpoint" type="url" maxlength="2048" required></label>
+    <label>事件范围<select name="scope"><option value="audit:export">授权审计（SIEM）</option><option value="helpdesk:signal">服务台建单信号</option></select></label>
+    <button name="action" value="create">创建订阅</button>
+  </form>
+</section>
+{{with $d.Selected}}{{if .ID}}
+<section class="panel">
+  <h2>投递记录</h2>
+  <nav class="action-row" aria-label="投递筛选">
+    {{if $d.DeadOnly}}<a href="{{$d.Path}}?destination={{.ID}}">全部投递</a>
+    {{else}}<a href="{{$d.Path}}?destination={{.ID}}&amp;state=dead">查看死信</a>{{end}}
+  </nav>
+  <p>{{.Endpoint}} · {{.Scope}} · {{if .Revoked}}已撤销{{else}}密钥 ID {{.KeyID}}{{end}}</p>
+  {{if not .Revoked}}
+  <form method="post" action="{{$d.Path}}" class="action-row">
+    <input type="hidden" name="csrf" value="{{$.CSRF}}">
+    <input type="hidden" name="id" value="{{.ID}}">
+    <input type="hidden" name="kid" value="{{.KeyID}}">
+    <button class="secondary" name="action" value="rotate">轮换签名密钥</button>
+    <button class="secondary" name="action" value="revoke">撤销订阅</button>
+  </form>
+  {{end}}
+  <div class="table-wrap"><table>
+    <thead><tr><th>审计 ID</th><th>事件</th><th>状态</th><th>尝试次数</th><th>HTTP 状态</th><th>操作</th></tr></thead>
+    <tbody>{{range $d.Deliveries}}
+    <tr><td>{{.AuditID}}</td><td>{{.Action}}</td><td>{{.State}}</td><td>{{.Attempts}}</td><td>{{if .HTTPStatus}}{{.HTTPStatus}}{{else}}—{{end}}</td><td>
+      {{if and (not $d.Selected.Revoked) (or (eq .State "dead") (eq .State "delivered"))}}
+      <form method="post" action="{{$d.Path}}">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="id" value="{{$d.Selected.ID}}">
+        <input type="hidden" name="audit" value="{{.AuditID}}">
+        <input type="hidden" name="replays" value="{{.Replays}}">
+        <button class="secondary" name="action" value="replay">重放</button>
+      </form>
+      {{end}}
+    </td></tr>
+    {{else}}<tr><td colspan="6">暂无投递记录</td></tr>{{end}}</tbody>
+  </table></div>
+  {{if $d.Next}}<a href="{{$d.Next}}">下一页</a>{{end}}
+</section>
+{{end}}{{end}}
+{{end}}

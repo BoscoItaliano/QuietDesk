@@ -26,7 +26,13 @@ func TestHelpdeskRestoreDiscardsLiveAuthorization(t *testing.T) {
 			INSERT INTO helpdesk_attempts(invite,ticket,linked_at,state,session_id)
 				VALUES('desk','ticket',1,'approved','room-desk');
 			INSERT INTO assist_sessions(invite,id,permission,handoff)
-				VALUES('desk','room-desk','view',x'01'),('personal','room-personal','view',x'02');`)
+				VALUES('desk','room-desk','view',x'01'),('personal','room-personal','view',x'02');
+            INSERT INTO organization_management_tokens(id,organization_id,account_id,token_hash,scope,expires_at)
+                VALUES('management','org','owner',x'1234','audit:export',unixepoch()+600);
+            INSERT INTO organization_webhooks(id,organization_id,account_id,scope,endpoint,key_id,signing_key)
+                VALUES('webhook','org','owner','helpdesk:signal','https://example.test/fixture','kid',x'01');
+            INSERT INTO audit(at,actor_kind,actor_id,action,target,ip,detail_json,organization_id,outcome)
+                VALUES(1,'account','owner','helpdesk.create','ticket','','{}','org','ok');`)
 		return err
 	})
 	if err != nil {
@@ -46,16 +52,19 @@ func TestHelpdeskRestoreDiscardsLiveAuthorization(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer restored.Close()
-	var deskRevoked, personalPreserved bool
+	var deskRevoked, personalPreserved, managementRevoked, webhookRevoked bool
 	err = restored.QueryRow(`SELECT
 		EXISTS (SELECT 1 FROM assist_invites i JOIN assist_sessions s ON s.invite=i.id
 			JOIN helpdesk_attempts a ON a.invite=i.id WHERE i.id='desk' AND i.state='revoked'
 			AND i.closed_at IS NOT NULL AND s.handoff IS NULL AND a.state='revoked'
 			AND a.ended_at IS NOT NULL AND a.session_id='room-desk'),
 		EXISTS (SELECT 1 FROM assist_invites i JOIN assist_sessions s ON s.invite=i.id
-			WHERE i.id='personal' AND i.closed_at IS NULL AND s.handoff IS NOT NULL)`).
-		Scan(&deskRevoked, &personalPreserved)
-	if err != nil || !deskRevoked || !personalPreserved {
-		t.Fatalf("restore outcome: desk revoked=%t, personal preserved=%t, error=%v", deskRevoked, personalPreserved, err)
+			WHERE i.id='personal' AND i.closed_at IS NULL AND s.handoff IS NOT NULL),
+        EXISTS (SELECT 1 FROM organization_management_tokens WHERE id='management' AND revoked_at IS NOT NULL),
+        EXISTS (SELECT 1 FROM organization_webhooks w JOIN organization_webhook_deliveries d ON d.destination=w.id
+            WHERE w.id='webhook' AND w.revoked_at IS NOT NULL AND w.signing_key IS NULL AND d.state='cancelled')`).
+		Scan(&deskRevoked, &personalPreserved, &managementRevoked, &webhookRevoked)
+	if err != nil || !deskRevoked || !personalPreserved || !managementRevoked || !webhookRevoked {
+		t.Fatalf("restore outcome: desk revoked=%t, personal preserved=%t, management revoked=%t, webhook revoked=%t, error=%v", deskRevoked, personalPreserved, managementRevoked, webhookRevoked, err)
 	}
 }

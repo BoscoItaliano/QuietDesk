@@ -264,6 +264,14 @@ func TestRewrapRollsBackAllFieldsAndCanBeRetried(t *testing.T) {
 			"SELECT usage_key_ciphertext FROM relay_nodes WHERE id='usage-node'", string(secret.RelayUsageKeyAAD("usage-node")), strings.Repeat("a", 32)},
 		{"INSERT INTO assist_sessions(invite,id,permission,handoff) VALUES ('invite','session','view',?)",
 			"SELECT handoff FROM assist_sessions WHERE invite='invite'", string(secret.AssistHandoffAAD("invite")), "test-handoff"},
+		{`BEGIN;
+			INSERT INTO organizations(id,name,owner_id) VALUES('org','Fixture','owner');
+			INSERT INTO organization_members VALUES('org','owner','member');
+			INSERT INTO organization_webhooks(id,organization_id,account_id,scope,endpoint,key_id,signing_key)
+				VALUES('webhook','org','owner','audit:export','https://fixture.example.test','key',?);
+			COMMIT;`,
+			"SELECT signing_key FROM organization_webhooks WHERE id='webhook'",
+			string(secret.OrganizationWebhookAAD("webhook", "org")), "test-webhook"},
 	}
 	for _, c := range cases {
 		if _, err := db.ExecContext(ctx, c.insert, old.Seal([]byte(c.data), []byte(c.aad))); err != nil {
