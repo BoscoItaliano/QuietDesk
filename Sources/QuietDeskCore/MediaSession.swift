@@ -312,7 +312,10 @@ public final class MediaSession: @unchecked Sendable {
     private var decoding: Set<MediaFrameHeader> = []
     private var reassembledLocally: Set<MediaFrameHeader> = []
     private var reassembledAtPeer: Set<MediaFrameHeader> = []
-    private var sentHeaders: Set<MediaFrameHeader> = []
+    private var pendingReliableDecodeReceipt: MediaFeedback?
+    private var lastReliableDecodeReceipt: MediaFrameHeader?
+    private var nextReliableDecodeReceiptAt: TimeInterval = 0
+    private var reliableDecodeReceiptInFlight = false
     private var originalSubmittedCounts: [MediaFrameHeader: Int] = [:]
     private var sampleStartedAt = SessionClock.now
     private var samplePackets = 0
@@ -723,7 +726,7 @@ public final class MediaSession: @unchecked Sendable {
             case .mediaFeedback:
                 guard auxiliary == nil else { throw DeskError.invalid("辅助通道不接受媒体反馈") }
                 guard side == .host, negotiated else { return }
-                receiveFeedback(try MediaFeedback.decode(message.payload))
+                receiveFeedback(try MediaFeedback.decode(message.payload), viaControl: true)
             default:
                 guard let auxiliary, auxiliary === bulkPeer, bulkBound, Self.isBulk(message.kind) else {
                     throw DeskError.invalid("辅助媒体通道消息无效")
@@ -883,7 +886,6 @@ public final class MediaSession: @unchecked Sendable {
             if pending.stage == .producing {
                 let header = MediaFrameHeader(stream: stream, frameID: 1, isIDR: true)
                 // This reliable, transaction-bound confirmation may precede the UDP ACK.
-                reassembledAtPeer.insert(header)
                 handleSendEvents(cache?.handle(try MediaFeedback(kind: .decoded, header: header), estimatedRoundTrip: roundTrip) ?? [])
                 guard transaction?.id == id else { return }
             }
@@ -970,7 +972,6 @@ public final class MediaSession: @unchecked Sendable {
         guard side == .host, let pending = transaction, pending.fast, pending.frameSubmitted, pending.stage == .producing,
               let decoded = try? MediaFeedback(kind: .decoded, header: MediaFrameHeader(stream: pending.stream, frameID: 1, isIDR: true))
         else { return }
-        reassembledAtPeer.insert(decoded.header)
         handleSendEvents(cache?.handle(decoded, estimatedRoundTrip: roundTrip) ?? [])
         guard transaction?.id == pending.id else { return }
         diagnostics?.record(.mediaSwitch, since: pending.diagnostic, kind: .mediaFrame, identifier: 1)
@@ -1366,7 +1367,6 @@ public final class MediaSession: @unchecked Sendable {
                     self.cache = try MediaRetransmissionCache(stream: stream, limits: self.bufferLimits,
                                                               clock: self.deliveryClock(for: pending.path))
                     self.reassembledAtPeer.removeAll()
-                    self.sentHeaders.removeAll()
                     self.nextFrameID = 1
                     self.transaction?.stage = .ready
                     self.onHostStreamPrepared?(stream)
@@ -1591,6 +1591,7 @@ public final class MediaSession: @unchecked Sendable {
             if !isIDR { noteVideoSendBacklog() }
             if cache?.stream != target.0 {
                 cache = try MediaRetransmissionCache(stream: target.0, limits: bufferLimits, clock: deliveryClock(for: target.1))
+                reassembledAtPeer.removeAll()
                 nextFrameID = 1
             }
             let header = MediaFrameHeader(stream: target.0, frameID: nextFrameID, isIDR: isIDR)
@@ -1609,7 +1610,6 @@ public final class MediaSession: @unchecked Sendable {
             let budget = target.1 != .udp ? 5
                 : isIDR ? max(1, queued + paced + roundTrip * 2 + 0.2) : max(0.25, queued + paced + roundTrip * 3 + 0.08)
             let fragments = try cache!.insert(frame, deadline: deliveryTime(for: target.1) + min(5, budget))
-            sentHeaders.insert(header)
             if deliveryPath != target.1 { deliveryPath = target.1; deliveryEstimator.reset(); deliverySentAt.removeAll() }
             if !isIDR, deliverySentAt.count < 16 {
                 let pacedSpan = target.1 == .udp ? paced : Double(bytes) / VideoSendPacing(megabits: settings.megabits).bytesPerSecond
@@ -1718,7 +1718,6 @@ public final class MediaSession: @unchecked Sendable {
                 }
                 discardQueued(header)
                 originalSubmittedCounts.removeValue(forKey: header)
-                sentHeaders.remove(header)
                 deliverySentAt.removeValue(forKey: header)
                 if reason == .decoded { reassembledAtPeer.remove(header) }
                 onAcknowledged?(sequence)
@@ -1737,14 +1736,16 @@ public final class MediaSession: @unchecked Sendable {
         }
     }
 
-    private func receiveFeedback(_ feedback: MediaFeedback) {
-        guard feedback.header.stream == cache?.stream else { return }
-        if feedback.kind == .decoded, transaction?.fast == true, transaction?.stream == feedback.header.stream {
+    private func receiveFeedback(_ feedback: MediaFeedback, viaControl: Bool = false) {
+        guard feedback.header.stream == cache?.stream,
+              let targetHeader = cache?.frameHeader(for: feedback.header.frameID) else { return }
+        let udp = (transaction?.stream == targetHeader.stream ? transaction?.path : active?.path) == .udp
+        if viaControl, udp, feedback.kind != .decoded { return }
+        if feedback.kind == .decoded, feedback.header == targetHeader, targetHeader.isIDR, targetHeader.frameID == 1,
+           transaction?.fast == true, transaction?.stream == targetHeader.stream {
             commitFastHostTransaction()
+            return
         }
-        let targetHeader = (feedback.kind == .nack || feedback.kind == .expired)
-            ? (cache?.frameHeader(for: feedback.header.frameID) ?? feedback.header)
-            : feedback.header
         var accepted = feedback
         if feedback.kind == .nack {
             let now = SessionClock.now
@@ -1765,12 +1766,12 @@ public final class MediaSession: @unchecked Sendable {
             deliverySentAt.removeValue(forKey: targetHeader)
             accepted = filtered
         }
-        if feedback.kind == .reassembled || feedback.kind == .decoded, let sent = deliverySentAt.removeValue(forKey: feedback.header) {
+        if !(viaControl && udp), feedback.kind == .reassembled || feedback.kind == .decoded,
+           let sent = deliverySentAt.removeValue(forKey: feedback.header) {
             deliveryEstimator.add(max(0, SessionClock.now - sent.at - sent.paced), at: SessionClock.now)
         }
-        if (feedback.kind == .reassembled || feedback.kind == .decoded),
-           sentHeaders.contains(feedback.header), reassembledAtPeer.count < bufferLimits.maximumFrames {
-            reassembledAtPeer.insert(feedback.header)
+        if feedback.kind == .reassembled, feedback.header == targetHeader,
+           reassembledAtPeer.insert(feedback.header).inserted {
             discardQueued(feedback.header)
         }
         handleSendEvents(cache?.handle(accepted, estimatedRoundTrip: roundTrip) ?? [])
@@ -1789,8 +1790,27 @@ public final class MediaSession: @unchecked Sendable {
     private func sendFeedback(_ feedback: MediaFeedback) {
         guard side == .viewer else { return }
         let path = transaction?.path ?? active?.path
-        if path == .udp { var data = Data([4]); data.append(feedback.encode()); sendDatagram(data) }
-        else { control.send(Message(.mediaFeedback, feedback.encode())) }
+        if path == .udp {
+            var data = Data([4]); data.append(feedback.encode()); sendDatagram(data)
+            if feedback.kind == .decoded, feedback.header != lastReliableDecodeReceipt {
+                pendingReliableDecodeReceipt = feedback
+            }
+        } else { control.send(Message(.mediaFeedback, feedback.encode())) }
+    }
+
+    private func sendReliableDecodeReceipt(now: TimeInterval) {
+        guard !reliableDecodeReceiptInFlight, let feedback = pendingReliableDecodeReceipt,
+              now >= nextReliableDecodeReceiptAt else { return }
+        pendingReliableDecodeReceipt = nil
+        guard feedback.header.stream == expectedStream, (transaction?.path ?? active?.path) == .udp else { return }
+        // UDP continues to carry per-frame feedback and repair requests. A delayed
+        // uplink cannot hide already decoded video from the sender's timeout.
+        lastReliableDecodeReceipt = feedback.header
+        nextReliableDecodeReceiptAt = now + 0.05
+        reliableDecodeReceiptInFlight = true
+        control.send(Message(.mediaFeedback, feedback.encode())) { [weak self] _ in
+            self?.queue.async { [weak self] in self?.reliableDecodeReceiptInFlight = false }
+        }
     }
 
     private func requestRecovery(mediaFailure: Bool = false) {
@@ -2128,6 +2148,7 @@ public final class MediaSession: @unchecked Sendable {
                 }
             }
             handleReceiveEvents(receiver?.poll() ?? [])
+            sendReliableDecodeReceipt(now: now)
             if now - sampleStartedAt >= 1 {
                 collectLoss()
                 let duration = min(5, now - sampleStartedAt)

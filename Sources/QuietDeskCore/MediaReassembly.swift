@@ -963,14 +963,14 @@ public final class MediaRetransmissionCache {
     }
 
     public func handle(_ feedback: MediaFeedback, estimatedRoundTrip: TimeInterval) -> [MediaSendEvent] {
-        guard feedback.header.stream == stream, !requiresRecovery else { return [] }
+        guard feedback.header.stream == stream, !requiresRecovery,
+              let frame = frames[feedback.header.frameID] else { return [] }
+        // An unknown missing frame can carry a guessed IDR flag.
+        if feedback.kind != .expired && feedback.kind != .nack && frame.header != feedback.header { return [] }
         let now = currentTime()
-        var events = expire(at: now)
-        guard !requiresRecovery else { return events }
-        guard let inserted = highestInserted, feedback.header.frameID <= inserted else { return events }
-        // A receiver detecting a wholly missing frame cannot know whether it happened to be an IDR.
-        if feedback.kind != .expired && feedback.kind != .nack,
-           let cached = frames[feedback.header.frameID], cached.header != feedback.header { return events }
+        // Apply positive receipts while the generation is live. A callback can reach
+        // this queue just after its deadline but ahead of the expiration timer.
+        var events: [MediaSendEvent] = []
         switch feedback.kind {
         case .decoded:
             // Repeated cumulative decode status recovers a lost earlier ACK without retransmitting video.
@@ -985,7 +985,7 @@ public final class MediaRetransmissionCache {
                 needsFirstIDR = false
             }
         case .expired:
-            if frames[feedback.header.frameID] != nil { events += invalidate(at: feedback.header) }
+            return invalidate(at: frame.header)
         case .reassembled:
             heard(feedback.header.frameID)
             if var cached = frames[feedback.header.frameID] {
