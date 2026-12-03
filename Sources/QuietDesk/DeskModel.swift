@@ -9357,6 +9357,7 @@ final class DeskModel: ObservableObject, Identifiable {
         screenshotSavePending = true
         panel.beginSheetModal(for: window) { [weak self, weak session, weak window] result in
             guard let self else { return }
+            if self.viewerSession === session, self.generation == connection { self.resumeControlAfterLocalUI() }
             guard result == .OK, let url = panel.url, let session, let window else {
                 self.screenshotSavePending = false
                 return
@@ -9388,10 +9389,15 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func reportScreenshotFailure(_ message: String, in window: NSWindow) {
+        releaseControlForLocalUI()
+        let connection = generation
         let alert = NSAlert()
         alert.messageText = "无法保存远端截图"
         alert.informativeText = message
-        alert.beginSheetModal(for: window)
+        alert.beginSheetModal(for: window) { [weak self] _ in
+            guard let self, self.generation == connection else { return }
+            self.resumeControlAfterLocalUI()
+        }
     }
 
     func setClipboardEnabled(_ enabled: Bool) {

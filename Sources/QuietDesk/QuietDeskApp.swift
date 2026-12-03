@@ -847,7 +847,7 @@ struct DeskView: View {
                 Divider()
 
                 Button {
-                    sessionAction { model.saveRemoteScreenshot() }
+                    model.saveRemoteScreenshot()
                 } label: {
                     Label(QuietDeskText.text("保存远端截图…（⌃⌘S）"), systemImage: SessionToolAction.captureFrame.symbol())
                 }
