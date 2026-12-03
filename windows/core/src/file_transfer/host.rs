@@ -1,12 +1,13 @@
-use super::Permission;
 use super::{
     CHUNK, Control, DataFrame, FileEntry, FileKind, MAX_CHUNK, MAX_DIRECTORY, MAX_REQUEST, MAX_RESPONSE, MAX_TREE, TreeEntry, VERSION, WINDOW, protocol_error,
     storage::{self, Directory, Root},
 };
+use super::{FileStream, LocalFolder, Permission, hash_prefix, verify_digest};
 use crate::clipboard::StorageBackend;
 use crate::error::{DeskError, Result};
 use crate::tls::SecureStream;
-use crate::wire::{self, MessageKind};
+use crate::wire::{Message, MessageKind};
+use openssl::sha::Sha256;
 use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, SeekFrom};
 use std::path::Path;
@@ -15,6 +16,7 @@ use std::time::{Duration, SystemTime};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
+use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
 
 const MAX_CHANNELS: usize = 16;
@@ -26,12 +28,27 @@ pub struct FileTransferHost {
     platform: &'static str,
     channels: Semaphore,
     completed: Mutex<Completed>,
+    approve_distribution: Option<Box<dyn Fn(DistributionRequest) -> oneshot::Receiver<Option<DistributionGrant>> + Send + Sync>>,
+}
+
+#[derive(Debug)]
+pub struct DistributionRequest {
+    pub credential: Uuid,
+    pub client_name: String,
+    pub item_count: usize,
+    pub destination: Option<(String, LocalFolder)>,
+}
+
+#[derive(Debug)]
+pub struct DistributionGrant {
+    pub folder: LocalFolder,
+    pub revoked: watch::Receiver<()>,
 }
 
 #[derive(Default)]
 struct Completed {
-    requests: HashMap<Uuid, UploadRequest>,
-    sequence: VecDeque<Uuid>,
+    requests: HashMap<(Uuid, Uuid), UploadRequest>,
+    sequence: VecDeque<(Uuid, Uuid)>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -62,6 +79,7 @@ struct Download {
     sent: u64,
     acknowledged: u64,
     window: u64,
+    digest: Option<Sha256>,
 }
 
 enum Transfer {
@@ -73,9 +91,31 @@ enum Transfer {
 struct Session {
     transfer: Option<Transfer>,
     inactive: Option<Uuid>,
+    checksums: bool,
+    namespace: Uuid,
+    partial: Option<GrantPartial>,
+    distribution_items: Option<(usize, std::collections::HashSet<Uuid>)>,
+}
+
+struct GrantPartial {
+    directory: Directory,
+    name: String,
+}
+
+impl Drop for GrantPartial {
+    fn drop(&mut self) {
+        if let Ok(file) = self.directory.partial(&self.name, false) {
+            let _ = self.directory.remove_partial(&self.name, &file);
+        }
+    }
 }
 
 impl FileTransferHost {
+    pub fn with_distribution(mut self, approve: impl Fn(DistributionRequest) -> oneshot::Receiver<Option<DistributionGrant>> + Send + Sync + 'static) -> Self {
+        self.approve_distribution = Some(Box::new(approve));
+        self
+    }
+
     pub fn new(path: &Path, backend: Arc<dyn StorageBackend>, name: &str, platform: &'static str) -> Result<Self> {
         Ok(Self {
             root: Arc::new(Root::new(path, backend)?),
@@ -83,6 +123,7 @@ impl FileTransferHost {
             platform,
             channels: Semaphore::new(MAX_CHANNELS),
             completed: Mutex::default(),
+            approve_distribution: None,
         })
     }
 
@@ -91,23 +132,86 @@ impl FileTransferHost {
         Self::new(path, Arc::new(crate::clipboard::storage::PortableStorage), name, platform)
     }
 
-    pub(crate) async fn serve(&self, mut stream: SecureStream, permission: Permission) -> Result<()> {
+    pub(crate) async fn serve(&self, stream: SecureStream, credential: Uuid, permission: Permission) -> Result<()> {
+        let mut stream = FileStream::new(stream, MAX_CHUNK + 25);
         let Ok(_permit) = self.channels.try_acquire() else {
             return Control::Rejected { reason: "文件传输连接已满".into() }.send(&mut stream).await;
         };
-        let hello =
-            tokio::time::timeout(Duration::from_secs(10), wire::read_message_limited(&mut stream, MAX_REQUEST + 1)).await.map_err(|_| protocol_error())??;
+        let hello = tokio::time::timeout(Duration::from_secs(10), stream.read()).await.map_err(|_| protocol_error())??;
         let Some(hello) = hello else { return Ok(()) };
-        if !matches!(Control::decode(hello, MAX_REQUEST)?, Control::Hello { client_version: VERSION, ref client_name, .. } if client_name.len() <= 512) {
+        let Control::Hello { client_version: VERSION, client_name, distribution, checksums, .. } = Control::decode(hello, MAX_REQUEST)? else {
             return Control::Rejected { reason: "文件传输协议版本不兼容".into() }.send(&mut stream).await;
+        };
+        if client_name.len() > 512 {
+            return Err(protocol_error());
         }
+        let distribution = distribution == Some(true);
+        let checksums = checksums == Some(true);
         Control::Welcome {
-            server_version: VERSION, host_name: self.name.clone(), platform: self.platform.into(), scope_title: "仅限接收文件目录".into()
+            server_version: VERSION,
+            host_name: self.name.clone(),
+            platform: self.platform.into(),
+            scope_title: "仅限接收文件目录".into(),
+            distribution: (distribution && self.approve_distribution.is_some() && checksums).then_some(true),
+            checksums: checksums.then_some(true),
         }
         .send(&mut stream)
         .await?;
-        let mut session = Session::default();
-        while let Some(message) = wire::read_message_limited(&mut stream, MAX_CHUNK + 25).await? {
+        let mut session = Session { checksums, namespace: credential, ..Session::default() };
+        let mut grant = None;
+        let root = if distribution {
+            let Some(approve) = self.approve_distribution.as_ref().filter(|_| checksums) else { return Ok(()) };
+            let Control::RequestDistribution { id, destination, item_count } = Control::decode(read_control(&mut stream).await?, MAX_REQUEST)? else {
+                return Err(protocol_error());
+            };
+            if !(1..=1000).contains(&item_count) {
+                return operation(Err(DeskError::invalid("分发文件数量无效")), id, &mut stream).await;
+            }
+            let destination = if let Some(path) = destination {
+                let export = self.root.clone();
+                match disk(move || export.directory(&path).map(|directory| (path, LocalFolder { directory }))).await {
+                    Ok(mapped) => Some(mapped),
+                    Err(error) => return operation(Err(error), id, &mut stream).await,
+                }
+            } else {
+                None
+            };
+            let decision = approve(DistributionRequest { credential, client_name, item_count, destination: destination.clone() });
+            let selected = tokio::select! {
+                result = tokio::time::timeout(Duration::from_secs(120), decision) => result.ok().and_then(|result| result.ok()).flatten(),
+                _ = stream.read() => return Ok(()),
+            };
+            let Some(selected) = selected else {
+                return operation(Err(DeskError::invalid("接收端未批准此次分发")), id, &mut stream).await;
+            };
+            require_permission(&permission)?;
+            let (destination, folder) = destination.unwrap_or_else(|| ("/".into(), selected.folder));
+            let root = Arc::new(Root::scoped(folder.directory, destination.clone()));
+            session.namespace = Uuid::new_v4();
+            session.distribution_items = Some((item_count, Default::default()));
+            grant = Some(selected.revoked);
+            Control::DistributionApproved { id, destination }.send(&mut stream).await?;
+            root
+        } else {
+            self.root.clone()
+        };
+        let permission: Permission =
+            if let Some(revoked) = grant.clone() { Arc::new(move || permission() && matches!(revoked.has_changed(), Ok(false))) } else { permission };
+        loop {
+            let read = stream.read();
+            let message = if let Some(revoked) = grant.as_mut() {
+                tokio::select! {
+                    biased;
+                    _ = revoked.changed() => {
+                        return Control::DistributionRevoked { reason: "接收端已撤销分发批准".into() }.send(&mut stream).await;
+                    }
+                    message = read => message?,
+                }
+            } else {
+                read.await?
+            };
+            let Some(message) = message else { return Ok(()) };
+            require_permission(&permission)?;
             if message.kind == MessageKind::FileData {
                 let frame = DataFrame::decode(&message)?;
                 if let Some(Transfer::Upload(upload)) = session.transfer.as_mut()
@@ -123,21 +227,41 @@ impl FileTransferHost {
                 }
                 continue;
             }
-            self.receive(Control::decode(message, MAX_REQUEST)?, &mut session, &mut stream, &permission).await?;
+            let control = Control::decode(message, MAX_REQUEST)?;
+            if distribution
+                && !matches!(
+                    control,
+                    Control::UploadBegin { overwrite: false, .. }
+                        | Control::UploadFinish { .. }
+                        | Control::TransferStop { .. }
+                        | Control::DiscardUpload { .. }
+                        | Control::EnsureDirectory { .. }
+                )
+            {
+                return Err(protocol_error());
+            }
+            self.receive(control, &root, distribution, &mut session, &mut stream, &permission).await?;
         }
-        Ok(())
     }
 
-    async fn receive(&self, control: Control, session: &mut Session, stream: &mut SecureStream, permission: &Permission) -> Result<()> {
+    async fn receive(
+        &self,
+        control: Control,
+        root: &Arc<Root>,
+        distribution: bool,
+        session: &mut Session,
+        stream: &mut FileStream,
+        permission: &Permission,
+    ) -> Result<()> {
         let ensure = matches!(&control, Control::EnsureDirectory { .. });
         match control {
             Control::ListDirectory { id, path } => {
-                let root = self.root.clone();
+                let root = root.clone();
                 let response = disk(move || list(&root, id, path)).await;
                 operation(response, id, stream).await?;
             }
             Control::CreateDirectory { id, parent_path, name } | Control::EnsureDirectory { id, parent_path, name } => {
-                let root = self.root.clone();
+                let root = root.clone();
                 let permission = permission.clone();
                 let response = disk(move || {
                     storage::name(&name)?;
@@ -156,7 +280,7 @@ impl FileTransferHost {
                 operation(response, id, stream).await?;
             }
             Control::StatTree { id, source_path } => {
-                let root = self.root.clone();
+                let root = root.clone();
                 match disk(move || tree(&root, &source_path)).await {
                     Ok((name, entries)) => manifest(stream, id, name, entries).await?,
                     Err(error) => operation(Err(error), id, stream).await?,
@@ -164,11 +288,11 @@ impl FileTransferHost {
             }
             Control::UploadBegin { id, destination_directory, relative_path, total_bytes, modified_at, resume_if_partial, overwrite } => {
                 let request = UploadRequest { directory: destination_directory, path: relative_path, bytes: total_bytes, modified: modified_at, overwrite };
-                if let Err(error) = self.begin_upload(session, stream, id, request, resume_if_partial, permission.clone()).await {
+                if let Err(error) = self.begin_upload(root, distribution, session, stream, id, request, resume_if_partial, permission.clone()).await {
                     session.fail(id, error, stream).await?;
                 }
             }
-            Control::UploadFinish { id } => {
+            Control::UploadFinish { id, sha256 } => {
                 if session.inactive == Some(id) {
                     return Ok(());
                 }
@@ -176,17 +300,19 @@ impl FileTransferHost {
                     return session.fail(id, protocol_error(), stream).await;
                 };
                 let request = upload.request.clone();
-                match upload.publish(permission.clone()).await {
+                match upload.publish(permission.clone(), session.checksums, sha256).await {
                     Ok(path) => {
-                        {
+                        session.partial = None;
+                        if !distribution {
+                            let key = (session.namespace, id);
                             let mut completed = self.completed.lock().unwrap();
                             if completed.sequence.len() == COMPLETED_LIMIT
                                 && let Some(oldest) = completed.sequence.pop_front()
                             {
                                 completed.requests.remove(&oldest);
                             }
-                            completed.sequence.push_back(id);
-                            completed.requests.insert(id, request.clone());
+                            completed.sequence.push_back(key);
+                            completed.requests.insert(key, request.clone());
                         }
                         session.inactive = Some(id);
                         Control::TransferCompleted { id, final_path: path, bytes: request.bytes }.send(stream).await?;
@@ -195,7 +321,7 @@ impl FileTransferHost {
                 }
             }
             Control::DownloadBegin { id, source_path, resume_offset, window_bytes } => {
-                if let Err(error) = self.begin_download(session, stream, id, source_path, resume_offset, window_bytes).await {
+                if let Err(error) = self.begin_download(root, session, stream, id, source_path, resume_offset, window_bytes).await {
                     session.fail(id, error, stream).await?;
                 }
             }
@@ -235,11 +361,12 @@ impl FileTransferHost {
                 Control::TransferStopped { id, failure }.send(stream).await?;
             }
             Control::DiscardUpload { id, destination_directory, relative_path } => {
+                let namespace = session.namespace;
                 let result = match session.require_idle() {
                     Ok(()) => {
-                        let root = self.root.clone();
+                        let root = root.clone();
                         let permission = permission.clone();
-                        disk(move || discard(&root, id, &destination_directory, &relative_path, &permission)).await
+                        disk(move || discard(&root, namespace, id, &destination_directory, &relative_path, &permission)).await
                     }
                     Err(error) => Err(error),
                 };
@@ -255,15 +382,23 @@ impl FileTransferHost {
 
     async fn begin_upload(
         &self,
+        root: &Arc<Root>,
+        distribution: bool,
         session: &mut Session,
-        stream: &mut SecureStream,
+        stream: &mut FileStream,
         id: Uuid,
         request: UploadRequest,
         resume: bool,
         permission: Permission,
     ) -> Result<()> {
         session.require_idle()?;
-        let completed = self.completed.lock().unwrap().requests.get(&id).cloned();
+        if let Some((limit, seen)) = &mut session.distribution_items {
+            if seen.len() >= *limit && !seen.contains(&id) {
+                return Err(DeskError::invalid("分发任务已达到批准的文件数量"));
+            }
+            seen.insert(id);
+        }
+        let completed = self.completed.lock().unwrap().requests.get(&(session.namespace, id)).cloned();
         if let Some(completed) = completed {
             if !resume || completed != request {
                 return Err(protocol_error());
@@ -271,8 +406,14 @@ impl FileTransferHost {
             let final_path = storage::append(&request.directory, &request.path)?;
             return Control::TransferCompleted { id, final_path, bytes: request.bytes }.send(stream).await;
         }
-        let root = self.root.clone();
-        let mut upload = disk(move || Upload::open(&root, id, request, resume, &permission)).await?;
+        let root = root.clone();
+        let namespace = session.namespace;
+        let mut upload = disk(move || Upload::open(&root, namespace, id, request, resume, &permission)).await?;
+        if distribution {
+            if session.partial.as_ref().is_none_or(|old| old.name != upload.staging) {
+                session.partial = Some(GrantPartial { directory: upload.staging_dir.clone(), name: upload.staging.clone() });
+            }
+        }
         upload.file.seek(SeekFrom::Start(upload.offset)).await?;
         let resume_offset = upload.offset;
         session.transfer = Some(Transfer::Upload(upload));
@@ -280,12 +421,21 @@ impl FileTransferHost {
         Control::UploadReady { id, resume_offset, window_bytes: WINDOW }.send(stream).await
     }
 
-    async fn begin_download(&self, session: &mut Session, stream: &mut SecureStream, id: Uuid, path: String, offset: u64, window: u32) -> Result<()> {
+    async fn begin_download(
+        &self,
+        root: &Arc<Root>,
+        session: &mut Session,
+        stream: &mut FileStream,
+        id: Uuid,
+        path: String,
+        offset: u64,
+        window: u32,
+    ) -> Result<()> {
         session.require_idle()?;
         if !(1..=WINDOW).contains(&window) {
             return Err(protocol_error());
         }
-        let root = self.root.clone();
+        let root = root.clone();
         let (file, info) = disk(move || {
             let (directory, leaf) = root.item(&path)?;
             storage::read_file(&directory, leaf)
@@ -295,8 +445,13 @@ impl FileTransferHost {
             return Err(protocol_error());
         }
         let mut file = File::from_std(file);
-        file.seek(SeekFrom::Start(offset)).await?;
-        let mut download = Download { id, file, size: info.size, sent: offset, acknowledged: offset, window: u64::from(window) };
+        let digest = if session.checksums {
+            Some(hash_prefix(&mut file, offset).await?)
+        } else {
+            file.seek(SeekFrom::Start(offset)).await?;
+            None
+        };
+        let mut download = Download { id, file, size: info.size, sent: offset, acknowledged: offset, window: u64::from(window), digest };
         Control::DownloadReady { id, total_bytes: info.size, resume_offset: offset, modified_at: info.modified_at }.send(stream).await?;
         if download.pump(stream).await? {
             session.inactive = Some(id);
@@ -325,7 +480,7 @@ impl Session {
         if matches_id { self.transfer.take() } else { None }
     }
 
-    async fn fail(&mut self, id: Uuid, error: DeskError, stream: &mut SecureStream) -> Result<()> {
+    async fn fail(&mut self, id: Uuid, error: DeskError, stream: &mut FileStream) -> Result<()> {
         self.take(id);
         self.inactive = Some(id);
         Control::TransferFailed { id, message: error.to_string() }.send(stream).await
@@ -333,14 +488,14 @@ impl Session {
 }
 
 impl Upload {
-    fn open(root: &Root, id: Uuid, request: UploadRequest, resume: bool, permission: &Permission) -> Result<Self> {
+    fn open(root: &Root, namespace: Uuid, id: Uuid, request: UploadRequest, resume: bool, permission: &Permission) -> Result<Self> {
         if request.bytes > i64::MAX as u64 || request.modified.is_some_and(|date| !date.is_finite()) {
             return Err(protocol_error());
         }
         require_permission(permission)?;
         let (directory, name, final_path) = root.destination(&request.directory, &request.path, true)?;
         let name = name.to_owned();
-        let staging = partial_name(id, &final_path);
+        let staging = partial_name(namespace, id, &final_path);
         let staging_dir = root.staging.clone();
         let mut previous = existing(&staging_dir, &staging)?;
         if !resume && let Some(file) = previous.take() {
@@ -370,9 +525,16 @@ impl Upload {
         Ok(())
     }
 
-    async fn publish(self, permission: Permission) -> Result<String> {
+    async fn publish(mut self, permission: Permission, checksums: bool, expected: Option<String>) -> Result<String> {
         if self.offset != self.request.bytes {
             return Err(protocol_error());
+        }
+        if checksums {
+            let digest = hash_prefix(&mut self.file, self.offset).await?;
+            if let Err(error) = verify_digest(expected.as_deref(), digest) {
+                self.discard(permission).await?;
+                return Err(error);
+            }
         }
         let file = self.file.into_std().await;
         disk(move || {
@@ -388,8 +550,13 @@ impl Upload {
             }
             file.sync_all().map_err(storage::disk_error)?;
             require_permission(&permission)?;
-            self.staging_dir.publish(&self.staging, &file, &self.directory, &self.name, self.request.overwrite).map_err(storage::disk_error)?;
-            Ok(self.final_path)
+            match self.staging_dir.publish(&self.staging, &file, &self.directory, &self.name, self.request.overwrite) {
+                Ok(()) => Ok(self.final_path),
+                Err(error) => {
+                    let _ = self.staging_dir.remove_partial(&self.staging, &file);
+                    Err(storage::disk_error(error))
+                }
+            }
         })
         .await
     }
@@ -406,7 +573,7 @@ impl Upload {
 }
 
 impl Download {
-    async fn pump(&mut self, stream: &mut SecureStream) -> Result<bool> {
+    async fn pump(&mut self, stream: &mut FileStream) -> Result<bool> {
         let available = (self.window - (self.sent - self.acknowledged)).min(self.size - self.sent);
         let mut buffer = vec![0; CHUNK.min(available as usize)];
         let mut remaining = available;
@@ -414,18 +581,21 @@ impl Download {
             let length = buffer.len().min(remaining as usize);
             self.file.read_exact(&mut buffer[..length]).await?;
             DataFrame { id: self.id, offset: self.sent, bytes: &buffer[..length] }.send(stream).await?;
+            if let Some(digest) = &mut self.digest {
+                digest.update(&buffer[..length]);
+            }
             self.sent += length as u64;
             remaining -= length as u64;
         }
         let complete = self.acknowledged == self.size;
         if complete {
-            Control::DownloadEof { id: self.id }.send(stream).await?;
+            Control::DownloadEof { id: self.id, sha256: self.digest.take().map(|digest| openssl::base64::encode_block(&digest.finish())) }.send(stream).await?;
         }
         Ok(complete)
     }
 }
 
-async fn operation(result: Result<Control>, id: Uuid, stream: &mut SecureStream) -> Result<()> {
+async fn operation(result: Result<Control>, id: Uuid, stream: &mut FileStream) -> Result<()> {
     result.unwrap_or_else(|error| Control::OperationFailed { id, message: error.to_string() }).send(stream).await
 }
 
@@ -433,10 +603,10 @@ async fn disk<T: Send + 'static>(work: impl FnOnce() -> Result<T> + Send + 'stat
     tokio::task::spawn_blocking(work).await.map_err(|_| DeskError::platform("文件操作任务已停止"))?
 }
 
-fn partial_name(id: Uuid, path: &str) -> String {
+fn partial_name(namespace: Uuid, id: Uuid, path: &str) -> String {
     let digest = openssl::sha::sha256(path.as_bytes());
     let path_id = Uuid::from_bytes(digest[..16].try_into().expect("half of SHA-256 has sixteen bytes"));
-    format!("{id}.{path_id}.qdpart")
+    format!("{namespace}.{id}.{path_id}.qdpart")
 }
 
 fn existing(directory: &Directory, staging: &str) -> Result<Option<std::fs::File>> {
@@ -447,9 +617,9 @@ fn existing(directory: &Directory, staging: &str) -> Result<Option<std::fs::File
     }
 }
 
-fn discard(root: &Root, id: Uuid, directory: &str, relative: &str, permission: &Permission) -> Result<()> {
+fn discard(root: &Root, namespace: Uuid, id: Uuid, directory: &str, relative: &str, permission: &Permission) -> Result<()> {
     let (_, _, path) = root.destination(directory, relative, false)?;
-    let staging = partial_name(id, &path);
+    let staging = partial_name(namespace, id, &path);
     if let Some(file) = existing(&root.staging, &staging)? {
         require_permission(permission)?;
         root.staging.remove_partial(&staging, &file).map_err(storage::disk_error)?;
@@ -536,7 +706,7 @@ fn tree(root: &Root, path: &str) -> Result<(String, Vec<TreeEntry>)> {
     Ok((display.into(), entries))
 }
 
-async fn manifest(stream: &mut SecureStream, id: Uuid, root_name: String, entries: Vec<TreeEntry>) -> Result<()> {
+async fn manifest(stream: &mut FileStream, id: Uuid, root_name: String, entries: Vec<TreeEntry>) -> Result<()> {
     let mut page = Vec::new();
     let mut remaining = MAX_RESPONSE - 2048;
     for entry in entries {
@@ -557,6 +727,184 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[tokio::test]
+    async fn scoped_distribution_and_resumable_files_on_loopback() {
+        use super::super::{DownloadTask, FileTransferViewer, TransferAction, TransferOutcome};
+        use crate::clipboard::storage::PortableStorage;
+        use crate::{pairing::PairingKey, pairing_approval, tls};
+        use tokio::net::TcpListener;
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let base = std::env::temp_dir().join(format!("quietdesk-files-{}", Uuid::new_v4()));
+            struct Fixture(std::path::PathBuf);
+            impl Drop for Fixture {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let _fixture = Fixture(base.clone());
+            let export = base.join("default");
+            let incoming = base.join("approved");
+            let destination = base.join("download");
+            std::fs::create_dir_all(&incoming).unwrap();
+            std::fs::create_dir(&destination).unwrap();
+            std::os::unix::fs::symlink(&export, incoming.join("escape")).unwrap();
+            let folder = LocalFolder::open(&incoming, Arc::new(PortableStorage)).unwrap();
+            let local = LocalFolder::open(&destination, Arc::new(PortableStorage)).unwrap();
+            let (approvals, mut requests) = tokio::sync::mpsc::unbounded_channel();
+            let host = Arc::new(FileTransferHost::local(&export, "Fixture", "Windows").unwrap().with_distribution(move |request| {
+                let (reply, decision) = oneshot::channel();
+                let _ = approvals.send((request, reply));
+                decision
+            }));
+            let credential = Uuid::new_v4();
+            let other_credential = Uuid::new_v4();
+            let key = PairingKey::generate().unwrap();
+            let acceptor = tls::Acceptor::new_trusted_scoped(credential, &key, tls::CredentialScope::Full).unwrap();
+            let other_acceptor = tls::Acceptor::new_trusted_scoped(other_credential, &key, tls::CredentialScope::Full).unwrap();
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let mut connections = tokio::task::JoinSet::new();
+                for _ in 0..6 {
+                    let (mut tcp, _) = listener.accept().await.unwrap();
+                    let pairing_approval::Incoming::Trusted(id) = pairing_approval::classify(&mut tcp).await.unwrap() else {
+                        panic!("expected an authenticated file credential");
+                    };
+                    let acceptor = match id {
+                        id if id == credential => &acceptor,
+                        id if id == other_credential => &other_acceptor,
+                        _ => panic!("unexpected fixture peer"),
+                    };
+                    let (role, stream) = acceptor.accept_channel(tcp).await.unwrap();
+                    assert_eq!(role, tls::ChannelRole::Files);
+                    let host = host.clone();
+                    connections.spawn(async move { host.serve(stream, id, Arc::new(|| true)).await });
+                }
+                while connections.join_next().await.is_some() {}
+            });
+            let connect = || tls::connect_trusted_files("127.0.0.1", port, credential, &key);
+
+            let mut legacy = FileStream::new(connect().await.unwrap(), MAX_RESPONSE + 1);
+            Control::Hello { client_version: VERSION, client_name: "Old".into(), device_id: None, distribution: None, checksums: None }
+                .send(&mut legacy)
+                .await
+                .unwrap();
+            assert!(matches!(
+                Control::decode(legacy.read().await.unwrap().unwrap(), MAX_RESPONSE).unwrap(),
+                Control::Welcome { checksums: None, distribution: None, .. }
+            ));
+            let legacy_id = Uuid::new_v4();
+            Control::UploadBegin {
+                id: legacy_id,
+                destination_directory: "/".into(),
+                relative_path: "legacy.bin".into(),
+                total_bytes: 3,
+                modified_at: None,
+                resume_if_partial: false,
+                overwrite: false,
+            }
+            .send(&mut legacy)
+            .await
+            .unwrap();
+            legacy.read().await.unwrap().unwrap();
+            DataFrame { id: legacy_id, offset: 0, bytes: b"old" }.send(&mut legacy).await.unwrap();
+            legacy.read().await.unwrap().unwrap();
+            Control::UploadFinish { id: legacy_id, sha256: None }.send(&mut legacy).await.unwrap();
+            assert!(matches!(Control::decode(legacy.read().await.unwrap().unwrap(), MAX_RESPONSE).unwrap(), Control::TransferCompleted { .. }));
+            assert_eq!(std::fs::read(export.join("legacy.bin")).unwrap(), b"old");
+            drop(legacy);
+
+            let contents = vec![0x6a; CHUNK + 37];
+            let source = base.join("source.bin");
+            std::fs::write(&source, &contents).unwrap();
+            let go = |_, _| TransferAction::Continue;
+            let pause = |done, _| if done > 0 { TransferAction::Pause } else { TransferAction::Continue };
+            let mut viewer = FileTransferViewer::connect(connect().await.unwrap(), "New").await.unwrap();
+            let id = Uuid::new_v4();
+            assert_eq!(
+                viewer.upload_task(File::open(&source).await.unwrap(), "sent.bin".into(), "/".into(), id, false, pause).await.unwrap(),
+                TransferOutcome::Paused
+            );
+            assert!(!export.join("sent.bin").exists());
+            drop(viewer);
+            let mut viewer = FileTransferViewer::connect(connect().await.unwrap(), "New").await.unwrap();
+            assert_eq!(
+                viewer.upload_task(File::open(&source).await.unwrap(), "sent.bin".into(), "/".into(), id, true, go).await.unwrap(),
+                TransferOutcome::Completed(contents.len() as u64)
+            );
+            assert_eq!(std::fs::read(export.join("sent.bin")).unwrap(), contents);
+
+            let mut task = DownloadTask::new(local, "received.bin".into()).unwrap();
+            assert_eq!(viewer.download_task("/sent.bin".into(), &mut task, pause).await.unwrap(), TransferOutcome::Paused);
+            assert!(!destination.join("received.bin").exists());
+            assert_eq!(viewer.download_task("/sent.bin".into(), &mut task, go).await.unwrap(), TransferOutcome::Completed(contents.len() as u64));
+            assert_eq!(std::fs::read(destination.join("received.bin")).unwrap(), contents);
+            drop(viewer);
+
+            let mut raw = FileStream::new(connect().await.unwrap(), MAX_RESPONSE + 1);
+            Control::Hello { client_version: VERSION, client_name: "Checksum".into(), device_id: None, distribution: None, checksums: Some(true) }
+                .send(&mut raw)
+                .await
+                .unwrap();
+            raw.read().await.unwrap().unwrap();
+            let id = Uuid::new_v4();
+            Control::UploadBegin {
+                id,
+                destination_directory: "/".into(),
+                relative_path: "corrupt.bin".into(),
+                total_bytes: 3,
+                modified_at: None,
+                resume_if_partial: false,
+                overwrite: false,
+            }
+            .send(&mut raw)
+            .await
+            .unwrap();
+            raw.read().await.unwrap().unwrap();
+            DataFrame { id, offset: 0, bytes: b"abc" }.send(&mut raw).await.unwrap();
+            raw.read().await.unwrap().unwrap();
+            Control::UploadFinish { id, sha256: Some(openssl::base64::encode_block(&[0; 32])) }.send(&mut raw).await.unwrap();
+            assert!(matches!(Control::decode(raw.read().await.unwrap().unwrap(), MAX_RESPONSE).unwrap(), Control::TransferFailed { .. }));
+            assert!(!export.join("corrupt.bin").exists());
+            assert_eq!(std::fs::read_dir(base.join(".quietdesk-upload-staging")).unwrap().count(), 0);
+            drop(raw);
+
+            let mut first = FileTransferViewer::connect_distribution(connect().await.unwrap(), "First").await.unwrap();
+            let second = tls::connect_trusted_files("127.0.0.1", port, other_credential, &key).await.unwrap();
+            let mut second = FileTransferViewer::connect_distribution(second, "Second").await.unwrap();
+            let (revoker, revoked) = watch::channel(());
+            let decisions = async {
+                for _ in 0..2 {
+                    let (request, reply) = requests.recv().await.unwrap();
+                    let approved = request.credential == credential;
+                    assert_eq!(request.client_name, if approved { "First" } else { "Second" });
+                    reply.send(approved.then(|| DistributionGrant { folder: folder.clone(), revoked: revoked.clone() })).ok().unwrap();
+                }
+            };
+            let (first_result, second_result, ()) = tokio::join!(first.request_distribution(3), second.request_distribution(3), decisions);
+            assert_eq!(first_result.unwrap(), "/");
+            assert!(second_result.is_err());
+            std::fs::write(incoming.join("conflict.bin"), b"existing").unwrap();
+            assert!(first.upload_task(File::open(&source).await.unwrap(), "conflict.bin".into(), "/".into(), Uuid::new_v4(), false, go).await.is_err());
+            assert_eq!(std::fs::read(incoming.join("conflict.bin")).unwrap(), b"existing");
+            assert!(first.upload_task(File::open(&source).await.unwrap(), "escape.bin".into(), "/escape".into(), Uuid::new_v4(), false, go).await.is_err());
+            assert_eq!(
+                first.upload_task(File::open(&source).await.unwrap(), "revoked.bin".into(), "/".into(), Uuid::new_v4(), false, pause).await.unwrap(),
+                TransferOutcome::Paused
+            );
+            drop(revoker);
+            assert!(first.list("/".into()).await.is_err());
+            assert!(!incoming.join("revoked.bin").exists());
+            drop(first);
+            drop(second);
+            server.await.unwrap();
+            assert_eq!(std::fs::read_dir(&incoming).unwrap().count(), 2);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn revoking_permission_prevents_publication_of_a_staged_upload() {
         let base = std::env::temp_dir().join(format!("quietdesk-staging-{}", Uuid::new_v4()));
         struct Fixture(std::path::PathBuf);
@@ -572,11 +920,15 @@ mod tests {
         let flag = active.clone();
         let permission: Permission = Arc::new(move || flag.load(Ordering::Acquire));
         let request = UploadRequest { directory: "/".into(), path: "test.bin".into(), bytes: 3, modified: None, overwrite: false };
-        let mut upload = Upload::open(&host.root, Uuid::new_v4(), request, false, &permission).unwrap();
+        let mut upload = Upload::open(&host.root, Uuid::new_v4(), Uuid::new_v4(), request, false, &permission).unwrap();
         upload.write(0, b"abc").await.unwrap();
         assert_eq!(std::fs::read_dir(&export).unwrap().count(), 0);
         active.store(false, Ordering::Release);
-        assert!(upload.publish(permission).await.is_err());
+        assert!(upload.publish(permission, false, None).await.is_err());
         assert!(!export.join("test.bin").exists());
     }
+}
+
+async fn read_control(stream: &mut FileStream) -> Result<Message> {
+    tokio::time::timeout(Duration::from_secs(10), stream.read()).await.map_err(|_| protocol_error())??.ok_or_else(protocol_error)
 }

@@ -7,7 +7,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use windows_sys::Win32::Foundation::GENERIC_WRITE;
+use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FileDispositionInfo,
@@ -26,7 +26,8 @@ struct DirectoryInner {
 
 impl Directory {
     pub fn open(path: &Path, backend: Arc<dyn StorageBackend>) -> io::Result<Self> {
-        Self::hold(path.to_owned(), backend, None)
+        let parent = path.parent().filter(|parent| parent.has_root()).map(|parent| Self::open(parent, backend.clone())).transpose()?;
+        Self::hold(path.to_owned(), backend, parent)
     }
 
     fn hold(path: PathBuf, backend: Arc<dyn StorageBackend>, parent: Option<Self>) -> io::Result<Self> {
@@ -90,7 +91,7 @@ impl Directory {
     pub fn partial(&self, name: &str, create: bool) -> io::Result<File> {
         let path = self.0.path.join(name);
         let file = OpenOptions::new()
-            .access_mode(GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES)
+            .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES)
             .write(true)
             .create_new(create)
             .share_mode(0)

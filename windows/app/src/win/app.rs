@@ -54,6 +54,12 @@ pub enum HostNotice {
         consent: MappingConsent,
         reply: oneshot::Sender<bool>,
     },
+    DistributionApproval {
+        request: quietdesk_core::file_transfer::DistributionRequest,
+        peer: Uuid,
+        consent: MappingConsent,
+        reply: oneshot::Sender<Option<quietdesk_core::file_transfer::DistributionGrant>>,
+    },
     EffectsApproval {
         add: SessionEffectsState,
         consent: MappingConsent,
@@ -432,6 +438,10 @@ pub(super) async fn serve_host_with_account(
     let account = super::account_host::Host::new(account);
     let managed = crate::managed::is_managed_app();
     let host_name = options.lock().unwrap().name.clone();
+    let file_notices = notify.clone();
+    let input_suspended = Arc::new(Mutex::new(false));
+    let file_consent = input_suspended.clone();
+    let file_account = account.clone();
     let file_host = super::clipboard_session::storage_root()
         .and_then(|path| {
             quietdesk_core::file_transfer::FileTransferHost::new(
@@ -441,9 +451,19 @@ pub(super) async fn serve_host_with_account(
                 "Windows",
             )
         })
-        .ok();
+        .ok()
+        .map(|host| {
+            host.with_distribution(move |request| {
+                let (reply, decision) = oneshot::channel();
+                if let Some(peer) = file_account.file_peer(request.credential)
+                    && let Some(consent) = acquire_local_consent(&file_consent)
+                {
+                    file_notices(HostNotice::DistributionApproval { request, peer, consent, reply });
+                }
+                decision
+            })
+        });
     let mut standalone = quietdesk_core::standalone_host::StandaloneHost::new(file_host);
-    let input_suspended = Arc::new(Mutex::new(false));
     let mut next_approval = Instant::now();
     let mut account_exchanges = JoinSet::new();
     let shared_capture = super::pipeline::SharedCaptures::default();

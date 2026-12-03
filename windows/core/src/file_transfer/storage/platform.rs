@@ -89,7 +89,7 @@ impl Directory {
     }
 
     pub fn partial(&self, name: &str, create: bool) -> io::Result<File> {
-        let flags = libc::O_WRONLY | FILE | if create { libc::O_CREAT | libc::O_EXCL } else { 0 };
+        let flags = libc::O_RDWR | FILE | if create { libc::O_CREAT | libc::O_EXCL } else { 0 };
         let file = self.open_at(name, flags)?;
         partial_stat(&file)?;
         status(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) })?;

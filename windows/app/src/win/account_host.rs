@@ -119,6 +119,15 @@ impl Host {
             .map(|grant| (grant.credential.key.clone(), grant.origin.clone(), grant.credential.persistent, grant.credential.scope))
     }
 
+    pub(super) fn file_peer(&self, id: Uuid) -> Option<Uuid> {
+        self.grants
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|grant| grant.credential.id == id && grant.credential.scope == CredentialScope::Full && valid(grant))
+            .map(|grant| grant.peer)
+    }
+
     pub async fn id_session(&self, origin: GrantOrigin, route: &'static str) -> Result<Option<IdSession>> {
         match origin {
             GrantOrigin::Manual | GrantOrigin::Account | GrantOrigin::Organization(_) => Ok(None),

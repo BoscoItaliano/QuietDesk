@@ -21,10 +21,15 @@ const UPLOAD_STAGING: &str = ".quietdesk-upload-staging";
 
 pub(super) struct Root {
     directory: Directory,
+    prefix: String,
     pub staging: Directory,
 }
 
 impl Root {
+    pub fn scoped(directory: Directory, prefix: String) -> Self {
+        Self { staging: directory.clone(), directory, prefix }
+    }
+
     pub fn new(path: &Path, backend: Arc<dyn StorageBackend>) -> Result<Self> {
         let parent_path = path.parent().filter(|parent| !parent.as_os_str().is_empty()).ok_or_else(path_error)?;
         let export = path.file_name().and_then(|name| name.to_str()).ok_or_else(path_error)?;
@@ -36,15 +41,15 @@ impl Root {
         let parent = Directory::open(parent_path, backend).map_err(disk_error)?;
         let directory = parent.child(export, true).map_err(disk_error)?;
         let staging = parent.child(UPLOAD_STAGING, true).map_err(disk_error)?;
-        Ok(Self { directory, staging })
+        Ok(Self { directory, staging, prefix: "/".into() })
     }
 
     pub fn directory(&self, path: &str) -> Result<Directory> {
         let mut directory = self.directory.clone();
-        if path == "/" {
+        if path == self.prefix {
             return Ok(directory);
         }
-        let path = path.strip_prefix('/').ok_or_else(path_error)?;
+        let path = path.strip_prefix(self.prefix.trim_end_matches('/')).and_then(|path| path.strip_prefix('/')).ok_or_else(path_error)?;
         for component in components(path)? {
             directory = directory.child(component, false).map_err(disk_error)?;
         }
