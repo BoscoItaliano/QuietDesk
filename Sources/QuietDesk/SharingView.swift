@@ -252,7 +252,7 @@ struct SharingView: View {
                                 if session.selected {
                                     Button("撤销控制") { model.selectInboundController(nil) }
                                 } else if session.canSelect {
-                                    Button("授予控制") { model.selectInboundController(session.id) }
+                                    Button(session.controlRequested ? "批准控制交接" : "授予控制") { model.selectInboundController(session.id) }
                                 }
                                 if model.ownsSessionDisplayMode(session.id) {
                                     Button("恢复原显示模式") { model.cancelSessionDisplayMatch(session.id) }
@@ -260,6 +260,9 @@ struct SharingView: View {
                                     Button("匹配本机显示模式…") { model.matchSessionDisplay(session.id) }
                                 }
                                 Button(QuietDeskText.text("断开"), role: .destructive) { model.disconnectInboundSession(session.id) }
+                            }
+                            if let share = model.inboundReverseShare(session.id) {
+                                MacReverseShareControls(share: share)
                             }
                             if let printer = model.inboundPDFPrint(session.id) {
                                 MacSessionPDFPrintControls(printer: printer, host: true) { model.chooseInboundPDF(session.id) }

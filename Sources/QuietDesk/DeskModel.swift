@@ -458,7 +458,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private var viewerViewOnlyLockedForLaunch = false
     private var displayOverviewActive = false
     var effectiveViewerCanControl: Bool {
-        !displayOverviewActive && canControl && !viewerViewOnlyLock && viewerPermits(.input) && !displaySwitchWorking && canvas.displayWindowReady
+        !displayOverviewActive && canControl && !viewerViewOnlyLock && !viewerSession.controlHandoff.locallyWithdrawn && viewerSession.reverseShare.phase != .active && viewerPermits(.input) && !displaySwitchWorking && canvas.displayWindowReady
     }
     var desktopActionUnavailableReason: String? {
         if !connected { return "连接后可选择远端桌面" }
@@ -646,6 +646,21 @@ final class DeskModel: ObservableObject, Identifiable {
     private var inboundPanel: InboundSessionsPanel?
     private var inboundFileApproval = false
     private let sharedHostCapture = HostCapturePool()
+    private var reversePlaybackOwner: UUID?
+    private let presenterPointerID = UUID()
+    private var presenterPointerOwner: UUID?
+
+    private func publishParticipantPointer(_ point: ParticipantPointer?, source: HostSession,
+                                           participant: UUID, label: String) {
+        let display = source.capturedDisplay?.id
+        guard point == nil || (reversePlaybackOwner == nil && display != nil && !source.paused) else { return }
+        for owner in inboundSessions {
+            let destination = owner.hostSession
+            if point == nil || (destination.capturedDisplay?.id == display && !destination.paused) {
+                destination.collaboration.publishPointer(point, participant: participant, label: label)
+            }
+        }
+    }
 
     private var holdsInboundControl: Bool {
         hostSession.connectionID.map { hostRoot.inboundControl.holder == $0 } ?? false
@@ -687,15 +702,53 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func canAdmitDesktop() -> Bool {
-        inboundControl.count < InboundControlPolicy.maximumSessions
+        reversePlaybackOwner == nil
+            && inboundControl.count < InboundControlPolicy.maximumSessions
             && effectsCleanupsRunning == 0
             && inboundSessions.allSatisfy { $0.hostSession.effectsTask == nil && $0.sessionEffects == .init() }
+    }
+
+    private func beginReversePlayback(_ id: UUID) -> Bool {
+        guard reversePlaybackOwner == nil, !inboundApprovalPending, !hostRestartingForUpdate,
+              !inboundSessions.isEmpty, inboundSessions.count == inboundControl.count,
+              inboundSessions.allSatisfy({
+                  $0.connected && $0.hostSession.streamer != nil && $0.hostSession.effectsTask == nil
+                      && !$0.sessionEffects.privacy && !$0.sessionEffects.dimBuiltInDisplay
+              }) else { return false }
+        reversePlaybackOwner = id
+        revokeInboundControl()
+        for owner in inboundSessions {
+            owner.hostSession.streamer?.setLocalPresentationVisible(true)
+            owner.hostSession.media?.setPaused(true)
+        }
+        publishInboundSessions()
+        return true
+    }
+
+    private func endReversePlayback(_ id: UUID, window: CGWindowID) {
+        Task { [weak self] in
+            while window != 0 {
+                guard self?.reversePlaybackOwner == id else { return }
+                if let visibleWindows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]],
+                   !visibleWindows.contains(where: { ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == window }) {
+                    break
+                }
+                do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+            }
+            guard let self, reversePlaybackOwner == id else { return }
+            for owner in inboundSessions {
+                owner.hostSession.streamer?.setLocalPresentationVisible(false)
+                owner.hostSession.media?.setPaused(owner.hostSession.paused)
+            }
+            reversePlaybackOwner = nil
+            publishInboundSessions()
+        }
     }
 
     private func publishInboundSessions() {
         objectWillChange.send()
         let rows = inboundSessionRows
-        guard rows.count > 1 || inboundPanel != nil, !rows.isEmpty else {
+        guard rows.count > 1 || rows.contains(where: \.controlRequested) || inboundPanel != nil, !rows.isEmpty else {
             inboundPanel?.dismiss()
             inboundPanel = nil
             return
@@ -716,7 +769,9 @@ final class DeskModel: ObservableObject, Identifiable {
             let allowed = host.permitsRemoteControl(locallyAllowed: hostAllowsRemoteControl)
             return InboundSessionRow(id: id, name: host.inboundLabel,
                 selected: model.holdsInboundControl && allowed, controlling: host.canControl,
-                canSelect: model.connected && host.controlStatusSubscribed && allowed)
+                canSelect: reversePlaybackOwner == nil && model.connected && host.controlStatusSubscribed && allowed
+                    && (!host.controlHandoff.available || host.controlHandoff.requested),
+                controlRequested: host.controlHandoff.requested && !model.holdsInboundControl)
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
@@ -738,10 +793,12 @@ final class DeskModel: ObservableObject, Identifiable {
             self.handoffTask = nil
             if let id, !self.inboundApprovalPending,
                let next = self.inboundSessions.first(where: { $0.hostSession.connectionID == id }),
+               self.inboundSessionRows.contains(where: { $0.id == id && $0.canSelect }),
                next.hostSession.permitsRemoteControl(locallyAllowed: self.hostAllowsRemoteControl),
                next.hostSession.inputGate.snapshot().closed == false,
                self.inboundControl.grant(id) {
                 next.refreshHostControl(accessibilityGranted: AXIsProcessTrusted(), refreshSharingStatus: true)
+                next.hostSession.controlHandoff.grant()
                 self.refreshInboundClipboard()
             }
             self.publishInboundSessions()
@@ -768,6 +825,7 @@ final class DeskModel: ObservableObject, Identifiable {
         if let previous { trackInboundInputCleanup(for: previous.hostSession) }
         inboundControl.revoke()
         if let previous {
+            previous.hostSession.controlHandoff.reset()
             if !previous.hostSession.canControl { previous.hostSession.suspendInput() }
             previous.refreshHostControl(accessibilityGranted: AXIsProcessTrusted(), refreshSharingStatus: true)
         }
@@ -3328,9 +3386,51 @@ final class DeskModel: ObservableObject, Identifiable {
                         owner.updateHostTerminalPanel(host)
                     }
                 }
+                if identity.permitsStandalone, host.organizationPolicy == nil,
+                   host.accountConnection?.organization != true, !root.managedMac.recoveryEnabled {
+                    host.reverseShare.register(in: host.extensions, remoteLabel: host.inboundLabel,
+                        localApproval: { [weak owner] since in
+                            guard let owner, owner.connected, ScreenLockState.isUnlockedOnConsole else { return false }
+                            return owner.hasLocalDisplayConfirmation(since: since)
+                        }, beginReceiving: { [weak owner, weak host] in
+                            guard let owner, let id = host?.connectionID else { return false }
+                            return owner.hostRoot.beginReversePlayback(id)
+                        }, endReceiving: { [weak root, weak host] window in
+                            guard let id = host?.connectionID else { return }
+                            root?.endReversePlayback(id, window: window)
+                        }, onChange: {}) { [weak candidate] in candidate?.send($0) }
+                }
+                host.controlHandoff.register(in: host.extensions, viewer: false, changed: { [weak owner] in
+                    owner?.hostRoot.publishInboundSessions()
+                }, withdrawn: { [weak owner] in
+                    guard let owner, owner.holdsInboundControl else { return }
+                    owner.hostRoot.revokeInboundControl()
+                }) { [weak candidate] in candidate?.send($0) }
                 host.collaboration.register(in: host.extensions) { [weak candidate] message, completion in
                     guard let candidate else { completion?(false); return }
                     candidate.send(message, completion: completion)
+                }
+                host.collaboration.forwardPointer = { [weak owner, weak host] point in
+                    guard let owner, let host, let id = host.connectionID else { return }
+                    let name = String(host.inboundLabel.unicodeScalars.filter {
+                        !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0)
+                    }.prefix(48))
+                    owner.hostRoot.publishParticipantPointer(point, source: host, participant: id,
+                        label: "\(name) · \(id.uuidString.prefix(6))")
+                }
+                host.collaboration.presenterPointer = { [weak owner, weak host] point in
+                    guard let owner, let host, let id = host.connectionID else { return }
+                    let root = owner.hostRoot
+                    if point == nil {
+                        guard root.presenterPointerOwner == id else { return }
+                        root.presenterPointerOwner = nil
+                    } else if root.presenterPointerOwner != id {
+                        if root.presenterPointerOwner != nil {
+                            root.publishParticipantPointer(nil, source: host, participant: root.presenterPointerID, label: "主持人")
+                        }
+                        root.presenterPointerOwner = id
+                    }
+                    root.publishParticipantPointer(point, source: host, participant: root.presenterPointerID, label: "主持人")
                 }
                 tools.onSnapshot = { [weak host] in host?.collaboration.updateSnapshot($0) }
                 host.collaboration.consentChanged = { [weak self = owner] in self?.refreshHostToolPermissions() }
@@ -5641,6 +5741,32 @@ final class DeskModel: ObservableObject, Identifiable {
                 viewer?.tools.allows(.view) == true
             }) { [weak candidate] message in candidate?.send(message) }
             viewer.extensions.registerOutbound(.powerActionOutcome)
+            if displayWindowTarget == nil, accountAttempt?.destination.teamDevice == nil,
+               accountAttempt?.destination.discoversByID != true {
+                viewer.reverseShare.register(in: viewer.extensions, localApproval: { [weak self] since in
+                    guard let self, self.connected, ScreenLockState.isUnlockedOnConsole else { return false }
+                    return self.hasLocalDisplayConfirmation(since: since)
+                }, shareableContent: { try await Self.loadShareableContent() }, onChange: { [weak self] in
+                    guard let self else { return }
+                    if self.viewerReverseShare.phase == .active {
+                        self.canvas.releaseControl()
+                        self.cancelRemoteTypedText()
+                    }
+                    self.canvas.canControl = self.effectiveViewerCanControl
+                    self.publishSessionPause()
+                    self.objectWillChange.send()
+                }) { [weak candidate] in candidate?.send($0) }
+            }
+            viewer.controlHandoff.register(in: viewer.extensions, viewer: true, changed: { [weak self] in
+                guard let self else { return }
+                self.canvas.canControl = self.effectiveViewerCanControl
+                self.canvas.usesCapsLockActions = self.capsLockRunning && self.capsLockEnabled
+                    && self.supportsInputActions && self.effectiveViewerCanControl && !self.sessionInputSuspended && !self.desktopActionWorking
+                self.objectWillChange.send()
+            }, withdrawn: { [weak self] in
+                self?.canvas.releaseControl()
+                self?.cancelRemoteTypedText()
+            }) { [weak candidate] in candidate?.send($0) }
             viewer.collaboration.register(in: viewer.extensions, viewer: true) { [weak candidate] message, completion in
                 guard let candidate else { completion?(false); return }
                 candidate.send(message, completion: completion)
@@ -6404,6 +6530,19 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     var hostAppliedPresetTitle: String? { hostSession.appliedPreset?.title }
+    var viewerReverseShare: MacReverseShare { viewerSession.reverseShare }
+
+    func inboundReverseShare(_ id: UUID) -> MacReverseShare? {
+        inboundSessions.first { $0.hostSession.connectionID == id }?.hostSession.reverseShare
+    }
+
+    var viewerControlHandoff: MacControlHandoff { viewerSession.controlHandoff }
+
+    func requestViewerControlHandoff() {
+        guard connected, !viewerViewOnlyLock, hasLocalDisplayConfirmation() else { return }
+        viewerControlHandoff.request()
+    }
+
     var viewerCollaboration: MacCollaboration { viewerSession.collaboration }
 
     func inboundCollaboration(_ id: UUID) -> MacCollaboration? {
@@ -6511,6 +6650,8 @@ final class DeskModel: ObservableObject, Identifiable {
     private func handleHost(_ message: Message, peer: Peer) throws {
         if try hostSession.extensions.receive(message, reply: { peer.send($0) }) {
             if message.kind == .capabilityOffer {
+                hostSession.reverseShare.negotiated()
+                hostSession.controlHandoff.negotiated()
                 hostSession.collaboration.negotiated()
                 try hostSession.tools?.negotiated()
                 hostSession.pdfPrint.accessChanged()
@@ -6647,6 +6788,8 @@ final class DeskModel: ObservableObject, Identifiable {
     private func handleViewer(_ message: Message, peer: Peer) throws {
         if try viewerSession.extensions.receive(message, reply: { peer.send($0) }) {
             if message.kind == .capabilityOffer {
+                viewerSession.reverseShare.negotiated()
+                viewerSession.controlHandoff.negotiated()
                 viewerSession.collaboration.negotiated()
                 viewerTerminal.accessChanged()
             }
@@ -6802,6 +6945,7 @@ final class DeskModel: ObservableObject, Identifiable {
             metrics.sessionTraffic = peer.trafficMeter.snapshot().totals.runningTotalLabel
             working = false
             remoteName = hello.name
+            viewerSession.reverseShare.setRemoteLabel(hello.name)
             reconnecting = false
             supportsSessionPause = hello.sessionPause == true
             if !supportsSessionPause {
@@ -8371,7 +8515,7 @@ final class DeskModel: ObservableObject, Identifiable {
             }
             host.camera.accessChanged()
             host.pdfPrint.accessChanged()
-            host.media?.setPaused(host.paused)
+            host.media?.setPaused(host.paused || self.hostRoot.reversePlaybackOwner != nil)
             host.audioSender?.setPaused(host.paused)
             if host.paused { host.cursorSampler?.stop() }
             else { self.startHostCursorSampler(host, peer: peer) }

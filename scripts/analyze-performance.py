@@ -95,6 +95,10 @@ MESSAGE_KINDS = {
     68: "terminalSession",
     69: "gamepadState",
     70: "gamepadFeedback",
+    71: "participantPointer",
+    72: "controlHandoff",
+    73: "reverseShareControl",
+    74: "reverseShareVideo",
 }
 # END WIRE REGISTRY
 OTHER_EVENTS = set((

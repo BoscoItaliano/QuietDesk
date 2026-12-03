@@ -519,6 +519,7 @@ final class RemoteCanvas: NSView {
     private var provedAnnotationGeometry: (stream: MediaStreamID, width: Int, height: Int)?
     private let localAnnotations = CAShapeLayer()
     private let remoteAnnotations = CAShapeLayer()
+    private var participantLabels: [UUID: CATextLayer] = [:]
 
     func declareAnnotationCanvas(_ state: VideoStreamState?) {
         guard annotationDeclaration != state else { return }
@@ -595,6 +596,35 @@ final class RemoteCanvas: NSView {
         let isFlipped = layer?.isGeometryFlipped == true
         localAnnotations.path = annotationPath(collaboration?.localLayer ?? [], in: pictureRect, flipped: isFlipped)
         remoteAnnotations.path = annotationPath(collaboration?.remoteLayer ?? [], in: pictureRect, flipped: isFlipped)
+        let pointers = collaboration?.participantPointers ?? [:]
+        for id in participantLabels.keys.filter({ pointers[$0] == nil }) {
+            participantLabels.removeValue(forKey: id)?.removeFromSuperlayer()
+        }
+        for (id, pointer) in pointers {
+            let label = participantLabels[id] ?? CATextLayer()
+            if participantLabels[id] == nil {
+                label.fontSize = 13
+                label.cornerRadius = 4
+                label.foregroundColor = participantColor(id).cgColor
+                label.backgroundColor = NSColor.black.withAlphaComponent(0.85).cgColor
+                label.isWrapped = false
+                label.truncationMode = .end
+                label.contentsScale = window?.backingScaleFactor ?? 1
+                label.zPosition = 5
+                layer?.addSublayer(label)
+                participantLabels[id] = label
+            }
+            let text = " ◆  " + pointer.displayText + " "
+            let width = min(pictureRect.width, ceil((text as NSString).size(withAttributes: [
+                .font: NSFont.systemFont(ofSize: 13)
+            ]).width) + 6)
+            let x = pictureRect.minX + pictureRect.width * CGFloat(pointer.point.x) / 10000
+            let normalizedY = isFlipped ? pointer.point.y : 10000 - pointer.point.y
+            let y = pictureRect.minY + pictureRect.height * CGFloat(normalizedY) / 10000
+            label.string = text
+            label.frame = CGRect(x: min(x, pictureRect.maxX - width),
+                                 y: max(pictureRect.minY, min(y, pictureRect.maxY - 19)), width: width, height: 19)
+        }
         CATransaction.commit()
     }
 
@@ -605,6 +635,7 @@ final class RemoteCanvas: NSView {
             annotationPrevious = nil
             return
         }
+        if collaboration.pointerMode { collaboration.point(point); return }
         if collaboration.draw(annotationPrevious.map { [$0, point] } ?? [point]) {
             annotationPrevious = point
         }

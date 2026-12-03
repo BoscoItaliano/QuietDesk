@@ -116,6 +116,8 @@ messages! {
     disconnecting: "正在断开", "Disconnecting";
     disconnect: "断开远程连接", "Disconnect remote session";
     release_shortcut: "释放控制\tCtrl+Alt+Esc", "Release control\tCtrl+Alt+Esc";
+    request_control: "申请对方键鼠控制", "Request keyboard and mouse control";
+    withdraw_control: "撤回申请或交还控制", "Withdraw request or return control";
     control_allowed: "被控端允许控制", "Host allowed remote control";
     control_disabled: "被控端已关闭控制", "Host disabled remote control";
     host_ended: "被控端已结束本次连接", "The host ended the session.";

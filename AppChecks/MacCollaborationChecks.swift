@@ -11,9 +11,12 @@ struct MacCollaborationChecks {
             try await MacCollaborationTLS.run(portFile: portFile)
             return
         }
+        try await SessionRoleExchangeChecks.run()
+        try checkControlHandoff()
         let first = try Participants()
         let second = try Participants()
         let point = CollaborationPoint(id: 0, x: 1234, y: 5678)
+        try checkPointers(first, second, point: point)
 
         first.viewer.draw([point])
         second.viewer.draw([.init(id: 0, x: 9876, y: 5432)])
@@ -103,6 +106,73 @@ struct MacCollaborationChecks {
         first.viewerExtensions.end()
         precondition(!first.host.drawable && !first.viewer.drawable)
         print("Mac collaboration passed: independent viewers and directions, view-only drawing, clear, rebind, revoke, teardown, synthetic pen snapshots, and bidirectional decoded push-to-talk with release and focus loss")
+    }
+
+    @MainActor
+    private static func checkControlHandoff() throws {
+        let hostExtensions = AppleSessionExtensions(), viewerExtensions = AppleSessionExtensions()
+        let host = MacControlHandoff(), viewer = MacControlHandoff()
+        var fromHost: [Message] = [], fromViewer: [Message] = []
+        var released = 0
+        host.register(in: hostExtensions, viewer: false, changed: {}, withdrawn: { released += 1 }) { fromHost.append($0) }
+        viewer.register(in: viewerExtensions, viewer: true, changed: {}, withdrawn: {}) { fromViewer.append($0) }
+        hostExtensions.registerOutbound(.sessionPermissions)
+        viewerExtensions.registerOutbound(.sessionPermissions)
+        hostExtensions.beginHost(advertised: true)
+        guard let offer = viewerExtensions.beginViewer(hostAdvertised: true) else { preconditionFailure() }
+        _ = try hostExtensions.receive(offer) { fromHost.append($0) }
+        _ = try viewerExtensions.receive(fromHost.removeFirst()) { _ in }
+        host.negotiated()
+        viewer.negotiated()
+
+        let current = UUID(), candidate = UUID(), other = UUID()
+        var policy = InboundControlPolicy()
+        precondition(policy.join(current) && policy.join(candidate) && policy.join(other))
+        viewer.request()
+        _ = try hostExtensions.receive(fromViewer.removeFirst()) { _ in }
+        precondition(host.requested && policy.holder == current && !policy.grant(other))
+        policy.revoke()
+        precondition(policy.grant(candidate) && !policy.grant(other))
+        host.grant()
+        _ = try viewerExtensions.receive(fromHost.removeFirst()) { _ in }
+        precondition(!viewer.requested && !viewer.locallyWithdrawn)
+        viewer.withdraw()
+        _ = try hostExtensions.receive(fromViewer.removeFirst()) { _ in }
+        precondition(released == 1 && viewer.locallyWithdrawn && !host.requested)
+        viewer.request()
+        precondition(viewer.locallyWithdrawn)
+    }
+
+    @MainActor
+    private static func checkPointers(_ first: Participants, _ second: Participants,
+                                      point: CollaborationPoint) throws {
+        let firstID = UUID(), secondID = UUID()
+        func connect(_ sender: Participants, id: UUID, label: String) {
+            sender.host.forwardPointer = { [weak first, weak second] point in
+                first?.host.publishPointer(point, participant: id, label: label)
+                second?.host.publishPointer(point, participant: id, label: label)
+            }
+        }
+        connect(first, id: firstID, label: "First viewer")
+        connect(second, id: secondID, label: "Second viewer")
+        first.viewer.pointerCaption = "First synthetic caption"
+        first.viewer.point(point)
+        second.viewer.point(.init(id: 0, x: 8000, y: 2000))
+        try first.toHost()
+        try second.toHost()
+        try first.toViewer()
+        try second.toViewer()
+        precondition(first.viewer.participantPointers.count == 2)
+        precondition(second.viewer.participantPointers[firstID]?.point.caption == "First synthetic caption")
+        precondition(second.viewer.participantPointers[secondID]?.point.x == 8000)
+        precondition(!first.tools.gate.snapshot.permissions.contains(.input))
+        first.host.updateSnapshot(nil)
+        try second.toViewer()
+        precondition(second.viewer.participantPointers[firstID] == nil)
+        precondition(second.viewer.participantPointers[secondID] != nil)
+        first.host.forwardPointer = nil
+        second.host.forwardPointer = nil
+        first.host.updateSnapshot(first.tools.gate.snapshot)
     }
 
     @MainActor

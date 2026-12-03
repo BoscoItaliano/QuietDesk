@@ -763,6 +763,11 @@ struct SessionControlsView: View {
                 MacSessionPDFPrintControls(printer: model.viewerPDFPrint, host: false)
                 MacCameraAvailability(camera: model.viewerCamera)
                 MacViewerSessionToolsControls(tools: model.viewerSessionTools)
+                MacReverseShareControls(share: model.viewerReverseShare)
+                MacControlHandoffControls(handoff: model.viewerControlHandoff,
+                    controlling: model.canControl && model.viewerPermits(.input),
+                    canRequest: model.connected && !model.viewerViewOnlyLock,
+                    request: model.requestViewerControlHandoff)
                 MacAnnotationControls(collaboration: model.viewerCollaboration,
                                       drawingChanged: model.setViewerAnnotationDrawing)
                 MacPenControls(collaboration: model.viewerCollaboration)

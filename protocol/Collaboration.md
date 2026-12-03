@@ -47,3 +47,53 @@ On physical release, microphone authorization withdrawal, OS interruption, or se
 Run `bash scripts/run-collaboration-protocol-checks.sh` on macOS with the Rust toolchain specified in `windows/Cargo.toml`. The harness consumes committed samples and independently emits fresh frames in both languages. The checks exercise protocol effects with synthetic actors, normalized coordinates and a fixed Opus silence packet. They require no microphone, system input, app session or user data. Platform-specific hardware and transport acceptance belong to the downstream cards.
 
 Rollback is a revert of the RWP-33 contract commit before any platform advertises the IDs. Once an endpoint ships a handler, disable that endpoint's capability offer first and keep these wire ID reservations.
+
+## Participant pointers
+
+Offer `participantPointers` only when the endpoint can handle the negotiated
+lane. Annotation consent and the current `view + annotate` grant also apply.
+Kind 71 carries JSON with the current permission `revision` and presented
+`canvas` generation. An update has a `point` containing normalized integer
+`x` and `y` in 0 through 10000 and a `caption` (the empty string for no caption). Omit `point` to clear it. Captions and labels are plain
+single-line text of at most 240 UTF-8 bytes.
+
+Only the host publishes `participant` and `label`, assigned from its own
+authenticated connection records. Host forwarding scopes updates to
+participants viewing the same display and restamps each delivery with that
+recipient's binding. Revocation, departure and a canvas change clear the
+pointer. Renderers also expire idle pointers after five seconds.
+
+## Control handoff
+
+Capability 17 and kind 72 are independent of presentation. The payload is one
+JSON string: the viewer sends `request` or `withdraw`, and the host sends
+`grant` or `reset`. A request records the viewer's willingness to operate;
+effective permission still comes from the current host permission snapshot
+and control status. An explicit local host decision revokes the old holder
+and releases input before assigning the new holder. Withdrawing disables
+local input immediately, and a new request after withdrawal waits for a
+fresh grant. The existing local handoff remains available for compatible
+older viewers that do not negotiate this lane.
+
+## Reverse screen sharing
+
+Capability 18 creates a separate viewing grant on an existing authenticated
+desktop control connection. Only the original viewer may share a screen. The
+original host can send an `invite`; this grants nothing. An `offer` follows
+the presenter's local confirmation of their main display. The original host
+must independently accept the proposed screen before the presenter starts
+capture. Either side can send `stop`.
+
+Kind 73 carries JSON with `action` and a UUID `id` for the request. After
+`accept`, the presenter sends `ready` with integer `width` and `height` up
+to 1280. Kind 74 carries the 16-byte UUID followed by a standard H.264
+`VideoPacket`, up to 512 KiB total. One frame may be outstanding. The original
+host sends `acknowledge` with the decoded frame's UInt32 `sequence`.
+Retired IDs cannot deliver video. There is no reverse input, remote audio,
+clipboard or file lane.
+
+On macOS the original host revokes local input control before opening
+playback. Forward desktop video pauses across that Mac's inbound viewers to
+keep the private reverse view out of their streams. Video resumes after the
+reverse window is off-screen and the capture pipeline observes a newer
+compositor timestamp. The host must approve a fresh handoff to restore input.

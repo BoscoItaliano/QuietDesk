@@ -14,13 +14,19 @@ public final class VideoDecoder {
     private let samples = VideoSamples()
     private var stopped = false
     private let diagnostics: PerformanceDiagnostics?
+    private let maximumWidth: Int32
+    private let maximumHeight: Int32
     private let timingLock = NSLock()
     private var timings: [UUID: PerformanceDiagnostics.Token] = [:]
     private var timingStopped = false
     private var hardwareChecked = false
     private var hardware: Bool?
 
-    public init(diagnostics: PerformanceDiagnostics? = nil) { self.diagnostics = diagnostics }
+    public init(diagnostics: PerformanceDiagnostics? = nil, maximumWidth: Int32 = 8192, maximumHeight: Int32 = 8192) {
+        self.diagnostics = diagnostics
+        self.maximumWidth = maximumWidth
+        self.maximumHeight = maximumHeight
+    }
 
     /// A viewer asks for HEVC only when it decodes it in hardware; software decoding would cost the frame rate HEVC buys.
     public static var hardwareHEVCAvailable: Bool { VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) }
@@ -116,6 +122,10 @@ public final class VideoDecoder {
                 let isHDR = packet.codec == .hevc && VideoColorProfile.hasPQTransfer(description)
                 main10PQ = isHDR
                 if format == nil || !CMFormatDescriptionEqual(format!, otherFormatDescription: description) {
+                    let size = CMVideoFormatDescriptionGetDimensions(description)
+                    guard size.width <= maximumWidth, size.height <= maximumHeight else {
+                        throw DeskError.invalid("视频超过会话允许的分辨率")
+                    }
                     if let session { VTDecompressionSessionWaitForAsynchronousFrames(session); VTDecompressionSessionInvalidate(session) }
                     session = nil
                     format = nil

@@ -91,6 +91,9 @@ pub enum ViewerCommand {
     FlushPointer(Box<RemoteInput>),
     /// The window lost the keyboard: the host lets go of every key and button.
     ReleaseInput,
+    ControlHandoff {
+        request: bool,
+    },
     Quality(StreamSettings),
     QualityPreset(StreamSettings, String),
     SelectDisplay(u32),
@@ -118,6 +121,15 @@ pub enum ViewerCommand {
     ListenToVoice(bool),
     Surface(crate::collaboration::Surface, crate::collaboration::SurfaceUpdate, MediaStreamId),
     Disconnect,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ControlHandoffSignal {
+    Request,
+    Withdraw,
+    Grant,
+    Reset,
 }
 
 #[derive(Debug)]
@@ -169,6 +181,11 @@ pub enum ViewerEvent {
     MediaCommitted(MediaStreamId),
     Cursor(Arc<CursorPresentationState>),
     Control(bool),
+    ControlHandoff {
+        available: bool,
+        requested: bool,
+        withdrawn: bool,
+    },
     GamepadAccess(Option<u64>),
     GamepadFeedback(crate::gamepad::Feedback),
     InputStatus(InputFeedback),
@@ -318,6 +335,8 @@ struct SettingsRequest {
 struct ViewerSession<'a, P: ViewerPlatform> {
     capabilities: SessionCapabilities,
     gamepad_access: Option<u64>,
+    control_requested: bool,
+    control_withdrawn: bool,
     tools: ViewerTools,
     mobile_collaboration: Option<CollaborationReceiver>,
     mobile_collaboration_started: Instant,
@@ -404,6 +423,8 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
     let mut session = ViewerSession {
         capabilities: SessionCapabilities::viewer(false, &[]),
         gamepad_access: None,
+        control_requested: false,
+        control_withdrawn: false,
         tools: ViewerTools::default(),
         mobile_collaboration: None,
         mobile_collaboration_started: Instant::now(),
@@ -724,6 +745,9 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         match message.kind {
             MessageKind::CapabilityOffer => {
                 self.capabilities.receive(&message.payload)?;
+                if self.supports_handoff() {
+                    self.report_handoff();
+                }
                 self.platform.collaboration_negotiated(&self.capabilities);
                 if crate::collaboration::negotiated(&self.capabilities) {
                     let receiver = CollaborationReceiver::new(Access::new(&self.capabilities));
@@ -733,6 +757,19 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                         self.collaboration = Some(receiver);
                     }
                 }
+            }
+            MessageKind::ControlHandoff if self.supports_handoff() => {
+                match message.read_json::<ControlHandoffSignal>()? {
+                    ControlHandoffSignal::Reset => self.control_requested = false,
+                    ControlHandoffSignal::Grant => {
+                        if self.control_requested {
+                            self.control_requested = false;
+                            self.control_withdrawn = false;
+                        }
+                    }
+                    _ => return Err(DeskError::invalid("交接控制消息方向无效")),
+                }
+                self.report_handoff();
             }
             MessageKind::AnnotationUpdate | MessageKind::PenUpdate | MessageKind::TouchUpdate | MessageKind::TalkControl | MessageKind::TalkFrame
                 if self.mobile_collaboration.is_some() =>
@@ -1580,14 +1617,27 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         Ok(())
     }
 
+    fn supports_handoff(&self) -> bool {
+        self.capabilities.supports(SessionCapability::ControlHandoff) && self.capabilities.supports(SessionCapability::SessionPermissions)
+    }
+
+    fn report_handoff(&mut self) {
+        self.platform.event(ViewerEvent::ControlHandoff {
+            available: self.supports_handoff(),
+            requested: self.control_requested,
+            withdrawn: self.control_withdrawn,
+        });
+    }
+
     fn permits(&self, required: SessionPermission) -> bool {
-        !self.capabilities.supports(SessionCapability::SessionPermissions) || self.tools.allowed(required)
+        !(self.control_withdrawn && (required.contains(SessionPermission::INPUT) || required.contains(SessionPermission::POWER)))
+            && (!self.capabilities.supports(SessionCapability::SessionPermissions) || self.tools.allowed(required))
     }
 
     fn sync_gamepad_access(&mut self) {
         let allowed = self.capabilities.supports(SessionCapability::Gamepad)
             && self.capabilities.supports(SessionCapability::SessionPermissions)
-            && self.tools.allowed(SessionPermission::INPUT | SessionPermission::VIEW)
+            && self.permits(SessionPermission::INPUT | SessionPermission::VIEW)
             && self.hello.as_ref().is_some_and(|hello| hello.can_control)
             && !self.paused
             && self.pending_pause.is_none()
@@ -1638,6 +1688,22 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 }
             },
             ViewerCommand::ReleaseInput => self.cancel_input_replies(true),
+            ViewerCommand::ControlHandoff { request } => {
+                if !self.supports_handoff() || (request && self.control_requested) {
+                    return Ok(());
+                }
+                self.control_requested = request;
+                let signal = if request {
+                    ControlHandoffSignal::Request
+                } else {
+                    self.control_withdrawn = true;
+                    self.cancel_input_replies(true)?;
+                    self.sync_gamepad_access();
+                    ControlHandoffSignal::Withdraw
+                };
+                self.report_handoff();
+                self.peer.send(&Message::json(MessageKind::ControlHandoff, &signal)?)
+            }
             ViewerCommand::SelectDisplay(id) if self.display_window.is_none() => self.select_display(id, false),
             ViewerCommand::SelectDisplay(_) => Ok(()),
             ViewerCommand::RemoteAudio(enabled) => {
@@ -1723,7 +1789,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             }
             ViewerCommand::UnlockSession(password) => {
                 let Some(hello) = &self.hello else { return Ok(()) };
-                if hello.session_unlock_v1 != Some(true) || !hello.can_control {
+                if hello.session_unlock_v1 != Some(true) || !hello.can_control || self.control_withdrawn {
                     return Ok(());
                 }
                 let req = SessionUnlockRequest::new(&password)?;
@@ -1767,7 +1833,8 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 use crate::collaboration::{Access, Packet};
                 if self.collaboration_canvas() == Some((update.canvas, stream))
                     && let Some(required) = Access::new(&self.capabilities).required_permission(surface.kind(), true)
-                    && self.tools.snapshot().is_some_and(|snapshot| snapshot.revision == update.revision && snapshot.permissions().contains(required))
+                    && self.permits(required)
+                    && self.tools.snapshot().is_some_and(|snapshot| snapshot.revision == update.revision)
                 {
                     self.peer.send(&Packet::Surface(surface, update).message()?)?;
                 }
@@ -2049,6 +2116,75 @@ mod tests {
                 PeerEvent::Closed(error) => panic!("session ended before expected message: {error}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn withdrawn_viewer_input_waits_for_a_new_handoff_grant() {
+        use crate::messages::InputKind;
+        use crate::session_permissions::{SessionPermissionBinding, SessionPermissionGate};
+
+        struct HandoffViewer(mpsc::UnboundedSender<ViewerEvent>);
+        impl ViewerPlatform for HandoffViewer {
+            fn session_capabilities(&self) -> &[SessionCapability] {
+                &[SessionCapability::SessionPermissions, SessionCapability::ControlHandoff]
+            }
+            fn video(&mut self, _: VideoPacket) -> Result<()> {
+                unreachable!()
+            }
+            fn media_video(&mut self, _: VideoPacket, _: MediaStreamId, _: bool) -> Result<()> {
+                unreachable!()
+            }
+            fn event(&mut self, event: ViewerEvent) {
+                self.0.send(event).unwrap();
+            }
+        }
+
+        let (left, right) = tokio::io::duplex(8192);
+        let (host, mut requests) = peer::spawn(left, PeerConfig::default());
+        let (viewer, incoming) = peer::spawn(right, PeerConfig::default());
+        let (input, commands) = mpsc::unbounded_channel();
+        let (_decoder, acks) = mpsc::unbounded_channel();
+        let (notices, mut events) = mpsc::unbounded_channel();
+        let mut platform = HandoffViewer(notices);
+        let quality = StreamSettings::new(1920, 30, 8);
+
+        let exchange = async {
+            let hello = serde_json::json!({
+                "version": 1, "name": "synthetic", "width": 1280, "height": 720,
+                "settings": quality, "canControl": true, "capabilityNegotiationV1": true
+            });
+            host.send(&Message::json(MessageKind::Hello, &hello).unwrap()).unwrap();
+            let offer = next(&mut requests).await;
+            let mut capabilities = SessionCapabilities::host(true, &[SessionCapability::SessionPermissions, SessionCapability::ControlHandoff]);
+            host.send(&capabilities.receive(&offer.payload).unwrap().unwrap()).unwrap();
+            let gate = SessionPermissionGate::new(
+                SessionPermissionBinding { session_id: Uuid::new_v4(), actor_id: "viewer".into(), target_id: "host".into() },
+                SessionPermission::VIEW | SessionPermission::INPUT,
+                None,
+            );
+            host.send(&gate.snapshot().message(&capabilities).unwrap().unwrap()).unwrap();
+            while !matches!(events.recv().await, Some(ViewerEvent::Tool(SessionToolEvent::Permissions { .. }))) {}
+
+            input.send(ViewerCommand::ControlHandoff { request: false }).unwrap();
+            assert_eq!(next(&mut requests).await.kind, MessageKind::ReleaseInput);
+            assert!(matches!(next(&mut requests).await.read_json().unwrap(), ControlHandoffSignal::Withdraw));
+
+            input.send(ViewerCommand::ControlHandoff { request: true }).unwrap();
+            input.send(ViewerCommand::Input(RemoteInput::new(InputKind::Down))).unwrap();
+            assert!(matches!(next(&mut requests).await.read_json().unwrap(), ControlHandoffSignal::Request));
+            assert!(tokio::time::timeout(Duration::from_millis(40), next(&mut requests)).await.is_err());
+
+            host.send(&Message::json(MessageKind::ControlHandoff, &ControlHandoffSignal::Grant).unwrap()).unwrap();
+            while !matches!(events.recv().await, Some(ViewerEvent::ControlHandoff { requested: false, withdrawn: false, .. })) {}
+            input.send(ViewerCommand::Input(RemoteInput::new(InputKind::Down))).unwrap();
+            assert_eq!(next(&mut requests).await.kind, MessageKind::Input);
+            input.send(ViewerCommand::Disconnect).unwrap();
+        };
+        let (end, ()) =
+            tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(run(viewer, incoming, &mut platform, quality, commands, acks), exchange) })
+                .await
+                .unwrap();
+        assert!(end.local_stop);
     }
 
     #[tokio::test]
