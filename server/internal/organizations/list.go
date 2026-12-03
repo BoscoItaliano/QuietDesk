@@ -65,6 +65,10 @@ func (s *Service) List(ctx context.Context, actor auth.Actor, req wire.Organizat
 			return err
 		}
 		if req.View == "team-devices" {
+			required, err := hostAccessRequired(ctx, tx, req.OrganizationID)
+			if err != nil {
+				return err
+			}
 			for i := range page.Entries {
 				entry := &page.Entries[i]
 				if entry.DesktopAccess == "self" {
@@ -80,6 +84,8 @@ func (s *Service) List(ctx context.Context, actor auth.Actor, req wire.Organizat
 					if err != nil {
 						return err
 					}
+				} else if required {
+					entry.DesktopAccess = "approval-required"
 				} else if !page.Organization.Role.Manages() {
 					entry.DesktopAccess = "denied"
 				}

@@ -49,7 +49,7 @@ struct AccountKernelStart: Encodable, Sendable {
         return Self(storageKey: key, device: Device(
             name: name, platform: "macos", model: hardwareModel(), appVersion: version,
             osVersion: "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)",
-            caps: ["host", "viewer", "qdax1", "scope-full1", "org-grant1", "org-policy1", "public-nodes1"], nativeDeviceID: nativeDeviceID?.uuidString.lowercased()
+            caps: ["host", "viewer", "qdax1", "scope-full1", "org-grant1", "org-policy1", "managed-host-access1", "public-nodes1"], nativeDeviceID: nativeDeviceID?.uuidString.lowercased()
         ), defaultServer: defaultServer, foreground: true, outboundProxy: try OutboundProxyRouting.proxy(.account))
     }
 

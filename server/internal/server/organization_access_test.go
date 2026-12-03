@@ -109,7 +109,7 @@ func TestOrganizationDelegatedAccess(t *testing.T) {
 	ref := wire.OrganizationDeviceReference{OrganizationID: org, MachineID: machine}
 	fail(t, viewer, http.MethodPost, wire.OrganizationRoutePath, ref, wire.CodeOrganizationPolicyUnsupported)
 	report := hostReport()
-	report.Caps = append(report.Caps, wire.OrganizationHostCapability, wire.OrganizationPolicyCapability)
+	report.Caps = append(report.Caps, wire.OrganizationHostCapability, wire.OrganizationPolicyCapability, wire.ManagedHostAccessCapability)
 	report.Sharing, report.AccountDirect = false, false
 	publishPresence(t, host, report)
 	fail(t, viewer, http.MethodPost, wire.OrganizationRoutePath, ref, wire.CodeNoRoute)
@@ -137,6 +137,7 @@ func TestOrganizationDelegatedAccess(t *testing.T) {
 	admin.post(path, organizationForm(t, admin.get(path, http.StatusOK).body, "revoked"), http.StatusSeeOther)
 	fail(t, host, http.MethodPost, wire.OrganizationGrantCheckPath, check, wire.CodeDenied)
 
+	admin.post(path, organizationForm(t, admin.get(path, http.StatusOK).body, "require-host-access"), http.StatusSeeOther)
 	requestAccess()
 	for _, p := range read().Requests {
 		if p.State == "pending" {
@@ -170,5 +171,54 @@ func TestOrganizationDelegatedAccess(t *testing.T) {
 		(action LIKE 'organization.access.%' OR action IN ('organization.grant.issued','organization.grant.claimed'))
 		AND (ip<>'' OR detail_json LIKE '%127.0.0.0%' OR detail_json LIKE '%'||?||'%')`, org, grant.Token).Scan(&leaks); err != nil || leaks != 0 {
 		t.Fatalf("access audit included source or token: count=%d err=%v", leaks, err)
+	}
+}
+
+func TestOrganizationManagedHostAccess(t *testing.T) {
+	f := newFixture(t, false)
+	_, host := organizationFixtureAccount(t, f, "managed-host", "user")
+	member, viewer := organizationFixtureAccount(t, f, "managed-admin", "user")
+	personal := f.device()
+	f.logIn(personal, "managed-host")
+	org := organizationCreate(t, host, "Synthetic strict customer")
+	machine := organizationBind(t, f, host)
+	organizationWrite(t, host, organizationCommand(t, "assign-machine", org, machine))
+	code, _ := organizationInvite(t, host, org)
+	organizationWrite(t, viewer, organizationAccept(t, code))
+	role := organizationCommand(t, "set-role", org, member.ID)
+	role.Role = wire.OrganizationAdmin
+	organizationWrite(t, host, role)
+	admin := newBrowser(f)
+	admin.login("managed-host", syntheticPass, "")
+	path := "/me/organizations/" + org + "?view=access"
+	enable := func(want int) {
+		t.Helper()
+		admin.post(path, organizationForm(t, admin.get(path, http.StatusOK).body, "require-host-access"), want)
+	}
+	enable(http.StatusForbidden)
+	report := hostReport()
+	report.Caps = append(report.Caps, wire.ManagedHostAccessCapability, wire.OrganizationHostCapability, wire.OrganizationPolicyCapability)
+	publishPresence(t, host, report)
+	issue := wire.OrganizationGrantIssue{OrganizationID: org, MachineID: machine, Action: wire.OrganizationDesktopAction}
+	old := signed[wire.OrganizationGrant](t, viewer, http.MethodPost, wire.OrganizationGrantIssuePath, issue, http.StatusOK)
+	signed[wire.OrganizationGrantLease](t, host, http.MethodPost, wire.OrganizationGrantCheckPath,
+		wire.OrganizationGrantCheck{Token: old.Token, SubjectAccount: member.ID, SubjectDevice: viewer.Device.UUID,
+			Action: issue.Action}, http.StatusOK)
+	enable(http.StatusSeeOther)
+	fail(t, host, http.MethodPost, wire.OrganizationGrantCheckPath,
+		wire.OrganizationGrantCheck{ID: old.ID, Action: issue.Action}, wire.CodeDenied)
+	fail(t, viewer, http.MethodPost, wire.OrganizationGrantIssuePath, issue, wire.CodeDenied)
+	policy := signed[wire.ManagedHostAccess](t, host, http.MethodPost, wire.ManagedHostAccessPath, wire.EmptyRequest{}, http.StatusOK)
+	if !policy.Required || policy.Detached || policy.OrganizationID != org || policy.Revision < 1 {
+		t.Fatalf("signed host policy: %+v", policy)
+	}
+	policy = signed[wire.ManagedHostAccess](t, personal, http.MethodPost, wire.ManagedHostAccessPath, wire.EmptyRequest{}, http.StatusOK)
+	if policy != (wire.ManagedHostAccess{}) {
+		t.Fatalf("another device of the same account was affected: %+v", policy)
+	}
+	organizationWrite(t, host, organizationCommand(t, "release-machine", org, machine))
+	policy = signed[wire.ManagedHostAccess](t, host, http.MethodPost, wire.ManagedHostAccessPath, wire.EmptyRequest{}, http.StatusOK)
+	if !policy.Detached || policy.OrganizationID != "" {
+		t.Fatalf("released installation fell back to personal access: %+v", policy)
 	}
 }

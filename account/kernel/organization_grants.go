@@ -231,3 +231,14 @@ func (k *Kernel) ReportOrganizationEnd(ctx context.Context, req wire.Organizatio
 	defer cancel()
 	return k.deviceRequest(ctx, active, http.MethodPost, wire.OrganizationGrantEndPath, req, &wire.EmptyRequest{})
 }
+
+// ManagedHostAccess reads the policy for the local signing installation.
+func (k *Kernel) ManagedHostAccess(ctx context.Context) (wire.ManagedHostAccess, error) {
+	var reply wire.ManagedHostAccess
+	active, err := k.activeTeamSession(nil)
+	if err != nil {
+		return reply, err
+	}
+	err = k.deviceRequest(ctx, active, http.MethodPost, wire.ManagedHostAccessPath, wire.EmptyRequest{}, &reply)
+	return reply, err
+}

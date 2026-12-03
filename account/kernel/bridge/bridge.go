@@ -514,6 +514,8 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 			return nil, err
 		}
 		return k.OrganizationRoutes(ctx, params)
+	case "account.organization.hostAccess":
+		return k.ManagedHostAccess(ctx)
 	case "account.organization.policy.read":
 		var params wire.OrganizationPolicyRead
 		if err := read(request.Params, &params); err != nil {

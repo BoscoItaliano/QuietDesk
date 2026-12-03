@@ -37,6 +37,20 @@ final class AccountModel: ObservableObject {
     private struct Settings: Encodable { let accountDirect: Bool?; let confirmAccountDirect: Bool? }
     private struct NoticeKey: Encodable { let id: String }
 
+    private struct HostPolicy: Decodable {
+        let organizationId: UUID?
+        let required: Bool
+        let detached: Bool?
+    }
+    private static let managedHostBindingKey = "managedHostAccess.bound"
+    let managedHostAccess = ManagedHostAccess()
+    @Published private(set) var managedHostMode: ManagedHostMode = .personal
+    @Published private(set) var managedHostBound = false
+    private var managedHostIdentity: AccountInstallationBinding?
+    private var managedHostBinding: AccountInstallationBinding?
+    private var managedHostTask: Task<Void, Never>?
+    private var managedHostExpiry: Task<Void, Never>?
+
     let bridge: any AccountKernelBridge
     let addressBook: AccountAddressBook
     let wake = AccountWake()
@@ -91,6 +105,12 @@ final class AccountModel: ObservableObject {
         self.snapshot = snapshot
         self.transportError = transportError
         revision = snapshot?.rev
+        if let stored = preferences.data(forKey: Self.managedHostBindingKey),
+           let binding = try? JSONDecoder().decode(AccountInstallationBinding.self, from: stored) {
+            managedHostBinding = binding
+            managedHostBound = true
+            setManagedHostMode(.blocked)
+        }
     }
 
     var isLoggedIn: Bool { snapshot?.phase == .loggedIn || snapshot?.phase == .suspended }
@@ -138,6 +158,12 @@ final class AccountModel: ObservableObject {
         guard !active else { return }
         active = true
         schedulePolling()
+        managedHostTask = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.checkManagedHost()
+                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            }
+        }
         updateHostIfNeeded()
     }
 
@@ -152,6 +178,10 @@ final class AccountModel: ObservableObject {
         lineLogin = nil
         pollTask?.cancel()
         pollTask = nil
+        managedHostTask?.cancel()
+        managedHostTask = nil
+        managedHostExpiry?.cancel()
+        if managedHostBound { setManagedHostMode(.blocked) }
         hostUpdateTask?.cancel()
         hostUpdateTask = nil
         if let process = bridge as? AccountKernelProcess { Task { await process.stop() } }
@@ -186,6 +216,7 @@ final class AccountModel: ObservableObject {
             switch result {
             case .changed(let state):
                 snapshot = state
+                reconcileManagedHostIdentity()
                 revision = state.rev
                 if remembersConfiguration {
                     preferences.set(!state.server.url.isEmpty, forKey: Self.configuredKey)
@@ -209,6 +240,59 @@ final class AccountModel: ObservableObject {
             revision = nil
             transportError = message(for: error)
         }
+    }
+
+    private func reconcileManagedHostIdentity() {
+        let identity = AccountInstallationBinding(snapshot: snapshot)
+        guard identity != managedHostIdentity else { return }
+        managedHostIdentity = identity
+        managedHostExpiry?.cancel()
+        setManagedHostMode(managedHostBound ? .blocked : .personal)
+    }
+
+    private func checkManagedHost() async {
+        guard let identity = managedHostIdentity else { return }
+        let started = ContinuousClock.now
+        do {
+            let policy: HostPolicy = try await bridge.call("account.organization.hostAccess", params: Empty())
+            guard !Task.isCancelled, identity == managedHostIdentity else { return }
+            managedHostExpiry?.cancel()
+            guard managedHostBinding == nil || managedHostBinding == identity else { return }
+            if policy.organizationId != nil || policy.detached == true {
+                managedHostBinding = identity
+                managedHostBound = true
+                if remembersConfiguration, let data = try? JSONEncoder().encode(identity) {
+                    preferences.set(data, forKey: Self.managedHostBindingKey)
+                }
+            }
+            guard policy.organizationId != nil else {
+                setManagedHostMode(managedHostBound ? .blocked : .personal)
+                return
+            }
+            let deadline = started.advanced(by: .seconds(12))
+            guard deadline > ContinuousClock.now else { setManagedHostMode(.blocked); return }
+            setManagedHostMode(policy.required ? .organization : .personal, until: deadline)
+            managedHostExpiry = Task { [weak self] in
+                do { try await ContinuousClock().sleep(until: deadline) } catch { return }
+                self?.setManagedHostMode(.blocked)
+            }
+        } catch {
+            guard !Task.isCancelled, identity == managedHostIdentity else { return }
+            if !managedHostBound { setManagedHostMode(.personal) }
+        }
+    }
+
+    func clearManagedHostBinding() {
+        guard managedHostIdentity == nil, managedHostBound else { return }
+        managedHostBound = false
+        managedHostBinding = nil
+        preferences.removeObject(forKey: Self.managedHostBindingKey)
+        setManagedHostMode(.personal)
+    }
+
+    private func setManagedHostMode(_ mode: ManagedHostMode, until deadline: ContinuousClock.Instant? = nil) {
+        managedHostAccess.update(mode, until: deadline)
+        if managedHostMode != mode { managedHostMode = mode }
     }
 
     func setServer(_ url: String) { configure(url, fingerprint: nil) }

@@ -104,6 +104,12 @@ func (s *Service) EnrollMachine(ctx context.Context, machine string, key ed25519
 		if err != nil {
 			return err
 		}
+		if err := checkAssignedManagedHost(ctx, tx, req.OrganizationID, assigned); err != nil {
+			return err
+		}
+		if err := rememberManagedHosts(ctx, tx, req.OrganizationID); err != nil {
+			return err
+		}
 		policy, err := sessionPolicy(ctx, tx, Resource{OrganizationID: req.OrganizationID, GroupID: req.GroupID, MachineID: machine})
 		if err != nil {
 			return err

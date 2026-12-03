@@ -25,6 +25,7 @@ type AccessRequest struct {
 }
 
 type AccessPage struct {
+	HostAccessRequired          bool
 	Organization                wire.Organization
 	Delegations                 []Delegation
 	Requests                    []AccessRequest
@@ -171,7 +172,10 @@ func (s *Service) accessAudit(ctx context.Context, tx *sql.Tx, actor auth.Actor,
 func (s *Service) desktopAccess(ctx context.Context, tx *sql.Tx, actor auth.Actor, org, machine string) (request string, expires int64, err error) {
 	principal, err := Principal(ctx, tx, org, actor.AccountID)
 	if err == nil && principal.Role.Manages() {
-		return "", 0, nil
+		required, policyErr := hostAccessRequired(ctx, tx, org)
+		if policyErr != nil || !required {
+			return "", 0, policyErr
+		}
 	}
 	var failure auth.Failure
 	if err != nil && !errors.As(err, &failure) {
@@ -257,6 +261,12 @@ func (s *Service) ReadAccess(ctx context.Context, actor auth.Actor, org, afterDe
 			return denied()
 		}
 		manager := page.Organization.Role.Manages()
+		if manager {
+			page.HostAccessRequired, err = hostAccessRequired(ctx, tx, org)
+			if err != nil {
+				return err
+			}
+		}
 		rows, err := tx.QueryContext(ctx, `SELECT id,group_id,account_id,device_uuid,source_prefix,starts_at,ends_at,revoked_at IS NOT NULL,ends_at<=?
 			FROM organization_delegations WHERE organization_id=? AND id>? AND (? OR account_id=?)
 			ORDER BY id LIMIT ?`, s.Clock.Now().Unix(), org, afterDelegation, manager, actor.AccountID, PageSize+1)

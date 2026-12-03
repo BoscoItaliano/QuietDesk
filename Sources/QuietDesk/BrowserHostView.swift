@@ -95,7 +95,7 @@ struct BrowserHostView: View {
                                 TextField("TURN 用户名", text: $configuration.user)
                                 SecureField("TURN 密码", text: $configuration.pass)
                             }
-                            Button("创建邀请", action: start).disabled(blocked || configuration.origin.isEmpty ||
+                            Button("创建邀请", action: start).disabled(blocked || account.managedHostMode != .personal || configuration.origin.isEmpty ||
                                 (accountSignaling && (account.snapshot?.phase != .loggedIn ||
                                     account.snapshot?.server.features.browserHost != true)))
                         }
@@ -104,6 +104,9 @@ struct BrowserHostView: View {
                 }
                 if !session.status.isEmpty { Text(session.status).foregroundStyle(.secondary) }
             }
+        }
+        .onChange(of: account.managedHostMode) { _, mode in
+            if mode != .personal && session.running { session.stop(ManagedHostMode.reason) }
         }
         .onChange(of: blocked) { _, blocked in
             if blocked && session.running { session.stop() }
@@ -195,6 +198,7 @@ struct BrowserHostView: View {
     }
 
     private func start() {
+        guard account.managedHostAccess.mode == .personal else { return }
         session.onStop = {
             audioError = ""
             drafts.removeAll()

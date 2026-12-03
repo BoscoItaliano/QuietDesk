@@ -612,8 +612,9 @@ final class DeskModel: ObservableObject, Identifiable {
     private var hostListenerReady = false {
         didSet { if hostListenerReady != oldValue { publishAccountHost() } }
     }
-    private let accountHost = AccountHostAccess()
+    private lazy var accountHost = AccountHostAccess(managed: services.account.managedHostAccess)
     private var accountHostObservation: AnyCancellable?
+    private var managedHostObservation: AnyCancellable?
     private var accountRelayObservation: AnyCancellable?
     private var hostNetworkMonitor: NWPathMonitor?
     private var hostAccountAddresses: [String] = []
@@ -1267,6 +1268,15 @@ final class DeskModel: ObservableObject, Identifiable {
             hostPowerMonitor = powerMonitor
             hostActivity = activityController
             portMappings.onApprovalVisibilityChanged = { [weak self] _ in self?.refreshHostApprovalInputGate() }
+            managedHostObservation = services.account.$managedHostMode.dropFirst().sink { [weak self] mode in
+                guard let self, mode == .organization || mode == .blocked && self.services.account.managedHostBound else { return }
+                let reason = mode == .organization ? ManagedHostMode.reason : ManagedHostMode.unavailable
+                let sharing = self.active || self.working
+                self.setMappingHosting(false)
+                self.setFileTransferHosting(false)
+                if sharing { self.stop(reason: reason) }
+                self.status = reason
+            }
             accountHostObservation = services.account.$snapshot.sink { [weak self] snapshot in
                 self?.accountHostStateChanged(snapshot)
             }
@@ -2662,6 +2672,10 @@ final class DeskModel: ObservableObject, Identifiable {
 
     func startHosting(interactive: Bool = true) {
         guard !active, !working, !systemSleeping else { return }
+        guard services.account.managedHostAccess.mode != .blocked else {
+            status = ManagedHostMode.unavailable
+            return
+        }
         if managedMac.recoveryEnabled, managedMac.currentSession != .foreground {
             managedMacRecovery.suspend(resume: !interactive)
             status = "等待现场解锁"
@@ -2744,6 +2758,10 @@ final class DeskModel: ObservableObject, Identifiable {
             }
             return
         }
+        guard services.account.managedHostAccess.mode == .personal else {
+            mappingHostingStatus = ManagedHostMode.reason
+            return
+        }
         mappingHosting = true
         mappingHostingStatus = "正在开启监听…"
         services.tailnet.afterSharingChanges { [weak self] in
@@ -2774,6 +2792,10 @@ final class DeskModel: ObservableObject, Identifiable {
             return
         }
         guard hostFileTransferEnabled else { return }
+        guard services.account.managedHostAccess.mode == .personal else {
+            fileTransferHostingStatus = ManagedHostMode.reason
+            return
+        }
         fileTransferHosting = true
         fileTransferHostingStatus = "正在开启监听…"
         services.tailnet.afterSharingChanges { [weak self] in
@@ -2996,7 +3018,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private var mayRequestConnectionApproval: Bool {
-        mayRequestAccountApproval && canAdmitDesktop() && pendingAccountApproval == nil
+        services.account.managedHostAccess.mode == .personal && mayRequestAccountApproval && canAdmitDesktop() && pendingAccountApproval == nil
     }
 
     private var mayAcceptAccountHandshake: Bool {
@@ -3208,6 +3230,7 @@ final class DeskModel: ObservableObject, Identifiable {
         let candidate = Peer(connection: connection)
         let mapping = mappingHosting ? mappingServer : nil
         let files = fileTransferIngress
+        let access = services.account.managedHostAccess
         let credentials = accountHost.credentials
         candidate.onUnsecuredReady = { connection in connection.cancel() }
         candidate.onReady = { [weak self, weak candidate] in
@@ -3215,8 +3238,9 @@ final class DeskModel: ObservableObject, Identifiable {
             guard let candidate else { return }
             candidate.onReady = nil
             defer { DispatchQueue.main.async { self?.pending.removeValue(forKey: id) } }
-            guard let identity = AccountHostChannelIdentity.authenticate(connection, peer: candidate, connectionID: id,
-                                                                         credentials: credentials), identity.permitsStandalone else {
+            guard access.mode == .personal,
+                  let identity = AccountHostChannelIdentity.authenticate(connection, peer: candidate, connectionID: id,
+                                                                         credentials: credentials, managed: access), identity.permitsStandalone else {
                 candidate.close("独立服务凭据未获授权", retryable: false)
                 return
             }
@@ -3251,6 +3275,7 @@ final class DeskModel: ObservableObject, Identifiable {
         let platformRegistration = platformRelay
         let relayRegistrations = relayHostRegistrations + (platformRegistration.map { [$0] } ?? [])
         let credentialStore = approvedConnectionStore
+        let access = services.account.managedHostAccess
         let credentials = accountHost.credentials
         let reservation = AccountHostHandshakeReservation(gate: admission, id: id)
         let immediateInputs = HostImmediateInputQueue()
@@ -3308,7 +3333,7 @@ final class DeskModel: ObservableObject, Identifiable {
             let role = MediaSecureTransport.negotiatedRole(on: connection)
             guard let candidate,
                   let identity = AccountHostChannelIdentity.authenticate(connection, peer: candidate, connectionID: id,
-                                                                         credentials: credentials, approved: credentialStore) else {
+                                                                         credentials: credentials, managed: access, approved: credentialStore) else {
                 candidate?.close("账号会话凭据已失效", retryable: false)
                 return
             }
@@ -3374,7 +3399,8 @@ final class DeskModel: ObservableObject, Identifiable {
             }
             Task { @MainActor in
                 guard let root = self, root.pending[id] === candidate, !activeInputGate.snapshot().closed,
-                      root.generation == token, root.active, root.hostingRequested else { candidate.close("桌面共享尚未开启"); return }
+                      root.generation == token, root.active, root.hostingRequested,
+                      access.permitsOrganization(identity.account?.mode == .organization) else { candidate.close("桌面共享尚未开启"); return }
                 guard !root.hostRestartingForUpdate, root.canAdmitDesktop() else {
                     candidate.close("当前无法加入共享，或已达到三路连接上限", retryable: true)
                     return

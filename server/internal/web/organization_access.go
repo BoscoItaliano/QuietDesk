@@ -16,6 +16,8 @@ func (w *Web) organizationAccess(response http.ResponseWriter, request *http.Req
 	if request.Method == http.MethodPost {
 		var err error
 		switch action := collected(request, "action"); action {
+		case "require-host-access", "relax-host-access":
+			err = w.Organizations.SetHostAccess(ctx, actor, org, action == "require-host-access")
 		case "delegate":
 			now := w.Clock.Now()
 			start := now

@@ -11,7 +11,8 @@ import (
 
 func (k *Kernel) RegisterOrganizationDevice(ctx context.Context, organization string, epoch uint64) (wire.OrganizationWriteReply, error) {
 	var reply wire.OrganizationWriteReply
-	if !wire.ValidUUID(organization) || !slices.Contains(k.metadata.Caps, wire.OrganizationViewOnlyCapability) {
+	if !wire.ValidUUID(organization) || !(slices.Contains(k.metadata.Caps, wire.OrganizationViewOnlyCapability) ||
+		slices.Contains(k.metadata.Caps, wire.ManagedHostAccessCapability)) {
 		return reply, ErrInvalid
 	}
 	active, err := k.activeTeamSession(&epoch)
@@ -23,6 +24,9 @@ func (k *Kernel) RegisterOrganizationDevice(ctx context.Context, organization st
 	if err := k.deviceRequest(ctx, active, http.MethodPost, wire.OrganizationListPath,
 		wire.OrganizationListRequest{OrganizationID: organization, View: "team-devices"}, &page); err != nil {
 		return reply, err
+	}
+	if page.Organization == nil || page.Organization.Role == wire.OrganizationTechnician {
+		return reply, Error{Code: string(wire.CodeDenied), Message: "仅组织成员可以将本机加入团队"}
 	}
 	var directory wire.DirectoryResponse
 	if err := k.deviceRequest(ctx, active, http.MethodGet, "/devices", nil, &directory); err != nil {
