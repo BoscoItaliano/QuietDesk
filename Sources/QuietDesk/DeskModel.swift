@@ -1149,21 +1149,24 @@ final class DeskModel: ObservableObject, Identifiable {
             self?.applyAccountRelayConfiguration(snapshot)
         }
         refreshDisplays()
-        screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
-            object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    if self.mode == .host, self.hostParent == nil { self.observeSessionDisplayMode() }
-                    self.displayRefreshTask?.cancel()
-                    self.displayRefreshTask = Task { [weak self] in
-                        do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
-                        self?.refreshDisplays()
-                        if let self { for owner in self.inboundModels.values { owner.refreshDisplays() } }
-                        self?.refreshHostActivity()
-                        self?.displayRefreshTask = nil
+        if hostParent == nil {
+            screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        if self.mode == .host { self.observeSessionDisplayMode() }
+                        self.displayRefreshTask?.cancel()
+                        self.displayRefreshTask = Task { [weak self] in
+                            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+                            guard let self, !Task.isCancelled else { return }
+                            self.displayRefreshTask = nil
+                            self.refreshDisplays()
+                            for owner in self.inboundModels.values { owner.refreshDisplays() }
+                            self.refreshHostActivity()
+                        }
                     }
                 }
-            }
+        }
 
         let workspacePowerNotifications: [Notification.Name] = mode == .host
             ? [NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification,
@@ -2338,9 +2341,9 @@ final class DeskModel: ObservableObject, Identifiable {
         relayHostStatus = parts.joined(separator: "；")
     }
 
-    private static func loadShareableContent() async throws -> SCShareableContent {
+    private static func loadShareableContent(onScreenWindowsOnly: Bool = true) async throws -> SCShareableContent {
         try await CallbackOperation.run { finish in
-            SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { content, error in
+            SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: onScreenWindowsOnly) { content, error in
                 if let error { finish(.failure(error)) }
                 else if let content { finish(.success(content)) }
                 else { finish(.failure(DeskError.invalid("系统未返回可共享的屏幕信息"))) }
@@ -8498,7 +8501,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     content = try await Self.loadShareableContent()
                 } else {
                     for attempt in 0..<20 {
-                        let loaded = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+                        let loaded = try await Self.loadShareableContent(onScreenWindowsOnly: false)
                         let matched = loaded.windows.filter { excludedIDs.contains($0.windowID) }
                         if matched.count == excludedIDs.count {
                             content = loaded
@@ -8511,6 +8514,8 @@ final class DeskModel: ObservableObject, Identifiable {
                         try await Task.sleep(for: .milliseconds(50))
                     }
                 }
+                guard self.generation == token, self.peer === peer, self.hostSession === host,
+                      host.streamer === streamer, !Task.isCancelled else { return }
                 guard let content else { throw DeskError.invalid("系统未返回可共享的屏幕信息") }
                 let resolved: (display: SCDisplay, snapshot: DisplaySnapshot)
                 if requestID != nil || host.keepsDisplay, let targetDisplayID {
