@@ -27,6 +27,7 @@ type organizationView struct {
 	Activity                    *activityView
 	Access                      *organizations.AccessPage
 	DelegationNext, RequestNext string
+	Health                      *healthView
 }
 
 func organizationURL(id, view, after, machine string) string {
@@ -65,6 +66,10 @@ func (w *Web) organizationPage(response http.ResponseWriter, request *http.Reque
 		view = "machines"
 	}
 	actor := auth.Actor{AccountID: session.Account.ID, IP: w.ClientIP(request)}
+	if view == "health" {
+		w.organizationHealth(response, request, session, org, query.Get("machine"), actor)
+		return
+	}
 	data := organizationView{View: view, Actor: actor.AccountID, Back: organizationURL(org, view, "", "")}
 	if view == "access" && org != "" {
 		w.organizationAccess(response, request, session, actor, org, data)

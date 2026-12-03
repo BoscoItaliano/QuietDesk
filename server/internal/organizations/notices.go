@@ -75,8 +75,17 @@ func (s *Service) DeliverNotice(ctx context.Context, sender mail.Sender) error {
 		return err
 	}
 	purpose := mail.OrganizationVisit
-	if action == "organization.device.offline" {
+	switch action {
+	case "organization.device.offline":
 		purpose = mail.OrganizationOffline
+	case "organization.health.agent-online":
+		purpose = mail.OrganizationAgentOnline
+	case "organization.health.agent-offline":
+		purpose = mail.OrganizationAgentOffline
+	case "organization.health.disk-pressure":
+		purpose = mail.OrganizationDiskPressure
+	case "organization.health.disk-recovered":
+		purpose = mail.OrganizationDiskRecovered
 	}
 	payload := fmt.Sprintf("组织 ID：%s\r\n设备 ID：%s\r\n关联 ID：%s\r\n时间：%s",
 		org, machine, correlation, time.Unix(at, 0).UTC().Format(time.RFC3339))

@@ -76,7 +76,7 @@ for arch in "${arches[@]}"; do
     (cd windows && cargo build --locked --release --target "$rust_target" -p quietdesk-app "${bins[@]}")
     built="$CARGO_TARGET_DIR/$rust_target/release"
     if [[ "$managed_service" == true ]]; then
-        (cd account && CGO_ENABLED=0 GOOS=windows GOARCH="$go_arch" go build -mod=readonly -trimpath -buildvcs=false -ldflags="-s -w" \
+        (cd account && CGO_ENABLED=0 GOOS=windows GOARCH="$go_arch" go build -mod=readonly -trimpath -buildvcs=false -ldflags="-s -w -X quietdesk/account/managed.AgentVersion=$version" \
             -o "$built/QuietDeskMachine.exe" ./cmd/quietdesk-managed-windows)
     fi
     if [[ "$build_only" == true ]]; then

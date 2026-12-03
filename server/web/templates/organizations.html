@@ -11,6 +11,8 @@
 {{template "organization-activity" .}}
 {{else if $d.Access}}
 {{template "organization-access" .}}
+{{else if $d.Health}}
+{{template "organization-health" .}}
 {{else if $d.InviteCode}}
 <section class="panel">
   {{if $d.DeploymentInviteID}}
@@ -52,6 +54,7 @@
       <td>{{if .GroupName}}{{.GroupName}}{{else}}未分组{{end}}</td>
       <td><div class="action-row">
         {{if $org.Role.Manages}}<a href="{{organizationURL $org.ID "groups" "" .ID}}" aria-label="更改 {{.Name}} 的设备组">更改组</a>{{end}}
+        {{if and $org.Role.Manages .Active}}<a href="{{organizationURL $org.ID "health" "" .ID}}" aria-label="查看 {{.Name}} 的资产与健康">资产与健康</a>{{end}}
         {{if or $org.Role.Manages (eq .Custodian $d.Actor)}}
         <form method="post" class="inline">{{template "organization-fields" $.CSRF}}
           <input type="hidden" name="target" value="{{.ID}}">

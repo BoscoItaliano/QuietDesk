@@ -104,7 +104,8 @@ func TestMetricsRejectsForwardedLoopbackAndUsesPatternLabels(t *testing.T) {
 func TestRetentionPreservesRecentCredentialsAndTheEventWatermark(t *testing.T) {
 	f := newFixture(t, false)
 	a := f.create("retention-owner")
-	device := f.logIn(f.device(), a.Username)
+	client := f.device()
+	device := f.logIn(client, a.Username)
 	now := f.clock()
 	f.update(func(s *config.Settings) {
 		s.AuditDays, s.EventHours, s.TokenHours = 2, 2, 3
@@ -128,12 +129,26 @@ func TestRetentionPreservesRecentCredentialsAndTheEventWatermark(t *testing.T) {
 		liveDigest[:], now.Add(time.Nanosecond).UnixNano())
 	opsWrite(t, f, "INSERT INTO audit(at,actor_kind,actor_id,action,target,ip,detail_json) VALUES(?,'service','','test','','','{}')",
 		now.Add(-72*time.Hour).Unix())
+	org := organizationCreate(t, client, "Retention fixture")
+	machine := organizationBind(t, f, client)
+	organizationWrite(t, client, organizationCommand(t, "assign-machine", org, machine))
+	oldSample := now.Add(-30 * 24 * time.Hour).Unix()
+	opsWrite(t, f, `INSERT INTO organization_machine_health
+		(machine_id,organization_id,epoch,enabled_after_audit_id,received_at,collected_at,inventory,inventory_hash,disk_free)
+		VALUES(?,?,'synthetic',0,?,?,'{"platform":"darwin"}','snapshot',40)`, machine, org, oldSample, oldSample)
 	if err := retention.Sweep(t.Context(), f.db, now); err != nil {
 		t.Fatal(err)
 	}
 	status, err := retention.Last(t.Context(), f.db)
-	if err != nil || len(status) != 4 || status[0].Removed != 2 || status[2].Removed != 1 || status[3].Removed != 3 {
+	if err != nil || len(status) != 5 || status[0].Removed != 2 || status[2].Removed != 1 ||
+		status[3].Kind != "machine-health" || status[3].Removed != 1 || status[4].Removed != 3 {
 		t.Fatalf("unexpected retention counts %v: %v", status, err)
+	}
+	var healthCleared bool
+	if err := f.db.QueryRow(`SELECT epoch='synthetic' AND collected_at=0 AND received_at=0
+		AND inventory='' AND inventory_hash='' AND disk_free IS NULL FROM organization_machine_health
+		WHERE machine_id=?`, machine).Scan(&healthCleared); err != nil || !healthCleared {
+		t.Fatalf("retention must clear old snapshots while preserving consent: %v", err)
 	}
 	cursor := staleSeq - 1
 	reply, err := f.service.EventStream.Poll(t.Context(), a.ID, device.Device.UUID, &cursor, 0)

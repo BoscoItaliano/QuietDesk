@@ -149,7 +149,13 @@ func (s *Service) ChangeWebhook(ctx context.Context, actor auth.Actor, org strin
 			result, err = tx.ExecContext(ctx, `UPDATE organization_webhook_deliveries
 				SET state='pending',attempts=0,replays=replays+1,due_at=?,http_status=0
 				WHERE audit_id=? AND state IN ('dead','delivered') AND replays=? AND destination=(
-					SELECT id FROM organization_webhooks WHERE id=? AND organization_id=? AND revoked_at IS NULL)`,
+					SELECT id FROM organization_webhooks WHERE id=? AND organization_id=? AND revoked_at IS NULL)
+				AND NOT EXISTS(SELECT 1 FROM audit a WHERE a.id=audit_id AND a.action IN (
+					'organization.health.disk-pressure','organization.health.disk-recovered',
+					'organization.health.agent-online','organization.health.agent-offline')
+					AND NOT EXISTS(SELECT 1 FROM organization_machine_health h
+						WHERE h.machine_id=a.organization_resource AND h.organization_id=a.organization_id
+						AND a.id>h.enabled_after_audit_id))`,
 				s.Clock.Now().Unix(), req.AuditID, req.Replays, req.ID, org)
 		default:
 			return invalid()

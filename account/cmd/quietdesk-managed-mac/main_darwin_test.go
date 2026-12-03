@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,7 +29,8 @@ func TestEnrollmentProofAndHeartbeatUseOnlyMachineIdentity(t *testing.T) {
 	}
 	const personalDevice = "f3ad9393-b66b-49d9-8146-db541474e6e8"
 	var reservation wire.ManagedMachineOwnerRequest
-	requests := make(chan wire.ManagedMachineRuntimeRequest, 3)
+	requests := make(chan wire.ManagedMachineRuntimeRequest, 5)
+	var grantHealth atomic.Bool
 	deployments := make(chan wire.MachineEnrollmentRequest, 1)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -81,10 +83,14 @@ func TestEnrollmentProofAndHeartbeatUseOnlyMachineIdentity(t *testing.T) {
 			if request.Role == wire.MachineAgent {
 				state = wire.MachineBound
 			}
-			json.NewEncoder(w).Encode(wire.ManagedMachineStatus{
+			reply := wire.ManagedMachineStatus{
 				ManagedMachinePresence: wire.ManagedMachinePresence{ID: reservation.ID, Version: request.Version},
 				State:                  state,
-			})
+			}
+			if grantHealth.Load() && request.HealthCapable && request.Health == nil {
+				reply.HealthGrant = &wire.ManagedHealthGrant{Epoch: "synthetic-epoch"}
+			}
+			json.NewEncoder(w).Encode(reply)
 		default:
 			t.Errorf("unexpected request to %s", r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -143,8 +149,19 @@ func TestEnrollmentProofAndHeartbeatUseOnlyMachineIdentity(t *testing.T) {
 	}
 	proof, beat := <-requests, <-requests
 	if proof != (wire.ManagedMachineRuntimeRequest{Version: 1}) ||
-		beat != (wire.ManagedMachineRuntimeRequest{Version: 1, Role: wire.MachineAgent}) {
+		beat != (wire.ManagedMachineRuntimeRequest{Version: 1, Role: wire.MachineAgent, HealthCapable: true}) {
 		t.Fatal("unexpected managed runtime roles")
+	}
+	grantHealth.Store(true)
+	run("heartbeat")
+	if len(requests) != 2 {
+		t.Fatalf("expected an authorization heartbeat and signed sample, got %d requests", len(requests))
+	}
+	poll, report := <-requests, <-requests
+	if poll.Health != nil || report.Health == nil || report.Health.Epoch != "synthetic-epoch" ||
+		report.Health.Inventory == nil || report.Health.Inventory.Platform != "darwin" ||
+		report.Health.DiskFree == nil || report.Health.CollectedAt <= 0 {
+		t.Fatalf("unexpected health upload to isolated endpoint: %+v", report.Health)
 	}
 	run("remove")
 	run("remove")
