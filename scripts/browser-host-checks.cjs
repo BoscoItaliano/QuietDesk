@@ -260,11 +260,15 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
         }
     });
 
+    const viewer = mode.startsWith("viewer");
     const localized = mode === "localized" || mode === "declined-zh";
-    const context = await browser.newContext({locale: localized ? "zh-CN" : "en-US"});
+    const context = await browser.newContext({
+        locale: localized ? "zh-CN" : "en-US",
+        ...(viewer && {viewport: {width: 1920, height: 1080}, hasTouch: mode === "viewer-touch"})
+    });
     const page = await context.newPage();
     try {
-        await page.addInitScript(useClipboard => {
+        await page.addInitScript(({useClipboard, viewer}) => {
             Object.defineProperty(navigator, "clipboard", {
                 value: useClipboard ? {readText: () => Promise.reject(new DOMException("Fixture denial", "NotAllowedError"))} : undefined
             });
@@ -293,6 +297,14 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
                 createDataChannel(...args) {
                     const channel = super.createDataChannel(...args);
                     window.fixtureChannel = channel;
+                    if (viewer) {
+                        window.fixtureSentTypes = [];
+                        const sendMessage = channel.send.bind(channel);
+                        channel.send = data => {
+                            window.fixtureSentTypes.push(JSON.parse(data).type);
+                            return sendMessage(data);
+                        };
+                    }
                     window.fixtureFileChunks = 0;
                     channel.addEventListener("message", ({data}) => {
                         if (typeof data !== "string" || !data.startsWith("collaboration:")) return;
@@ -304,7 +316,7 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
                     return channel;
                 }
             };
-        }, browser.browserType().name() === "chromium");
+        }, {useClipboard: browser.browserType().name() === "chromium", viewer});
         const signal = url(proxy.address().port);
         fs.rmSync(path.join(scratch, "identity", "fixture-received.bin"), {force: true});
         const helper = mode === "legacy-host" ? env.RWP62_LEGACY_HELPER : path.join(root, "QuietDeskTailnet");
@@ -317,7 +329,12 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
         if (mode === "wrong-pin") assert.notEqual(pair.fingerprint, expectedPin);
         else if (expectedPin) assert.equal(pair.fingerprint, expectedPin);
         const code = mode === "wrong-pin" ? encode({...pair, fingerprint: expectedPin}) : invite;
-        await page.goto(hostOrigin + "/#pair=" + code);
+        if (mode === "viewer-codec") {
+            await page.addInitScript(() => {
+                RTCRtpReceiver.getCapabilities = () => ({codecs: [{mimeType: "video/VP8"}]});
+            });
+        }
+        await page.goto(hostOrigin + (viewer ? "/?view=1" : "/") + "#pair=" + code);
         assert.equal(new URL(page.url()).hash, "");
         if (localized) {
             assert.equal(await page.locator("html").getAttribute("lang"), "zh-CN");
@@ -326,14 +343,45 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
             await page.selectOption("#language", "system");
             assert.equal(await page.getByRole("button", {name: "连接", exact: true}).count(), 1);
         }
-        await page.locator("#turn").evaluate(element => { element.closest("details").open = true; });
+        const turnSummary = page.locator('summary[data-text="turn"]');
+        const focused = () => page.evaluate(() => document.activeElement.id);
+        if (viewer) {
+            assert.equal(new URL(page.url()).search, "?view=1");
+            assert.equal(await focused(), "verified");
+            assert(await page.locator("#connect").isDisabled());
+            await page.keyboard.press("Enter");
+            assert(await page.locator("#verified").isChecked());
+            await page.keyboard.press("ArrowDown");
+            assert(await turnSummary.evaluate(node => node === document.activeElement));
+            await page.keyboard.press("ArrowDown");
+            assert.equal(await focused(), "connect");
+            await page.keyboard.press("ArrowUp");
+            await page.keyboard.press("Enter");
+            await page.keyboard.press("ArrowRight");
+            assert.equal(await focused(), "turn");
+        } else {
+            await page.locator("#turn").evaluate(element => { element.closest("details").open = true; });
+        }
         await page.fill("#turn", turn);
         await page.fill("#user", "fixture");
         await page.fill("#pass", env.RWP59_TURN_PASSWORD);
-        await page.check("#verified");
-        await page.click("#connect");
+        if (viewer) {
+            await page.keyboard.press("ArrowDown");
+            assert.equal(await focused(), "connect");
+            await page.keyboard.press("Enter");
+        } else {
+            await page.check("#verified");
+            await page.click("#connect");
+        }
         const status = (en, zh) => page.waitForFunction(
             expected => document.querySelector("#status").textContent === expected, localized ? zh : en);
+        if (mode === "viewer-codec") {
+            await status("This browser does not offer H.264 for WebRTC. Use a browser with H.264 support.");
+            assert.equal(await page.evaluate(() => window.checkPeer), undefined);
+            assert.equal(body, undefined);
+            console.log(mode, "H.264 capability rejection before signaling passed");
+            return;
+        }
         if (mode === "tamper" || mode === "wrong-pin") {
             await status(mode === "tamper" ? "Host identity signature is invalid." : "Host identity or session binding did not match.");
             assert.equal(await page.evaluate(() => document.querySelector("#video").srcObject), null);
@@ -381,6 +429,34 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
         assert.equal(decoded.remote, "relay");
         assert.match(decoded.srtp, /AEAD_AES_128_GCM/);
 
+        if (mode === "viewer-reload") {
+            await page.reload();
+            await waitFor(() => events.includes("stopped"));
+            assert.equal(await page.locator("#end").isVisible(), false);
+            assert.equal(new URL(page.url()).search, "?view=1");
+            assert.equal(await focused(), "invite");
+            console.log(mode, "reload cleared the invitation and ended the host session");
+            return;
+        }
+        if (viewer) {
+            assert.equal(await focused(), "end");
+            assert.equal(await page.locator("#end").evaluate(button => getComputedStyle(button).outlineWidth), "4px");
+            assert.equal(await page.locator("#request-control, #chat, #clipboard, #files, #listen, #fullscreen").filter({visible: true}).count(), 0);
+            host.stdin.write("control\n");
+            await page.locator("#video").click({position: {x: 100, y: 100}});
+            await page.keyboard.press("ArrowDown");
+            assert.equal(await page.evaluate(() => document.activeElement.id), "end");
+            if (mode === "viewer-touch") await page.locator("#end").tap();
+            else await page.keyboard.press(mode === "viewer-back" ? "Escape" : "Enter");
+            await status("Session ended.");
+            await waitFor(() => events.includes("stopped"));
+            assert.equal(await page.evaluate(() => document.activeElement.id), "invite");
+            assert.equal(await page.evaluate(() => window.checkPeer.connectionState), "closed");
+            assert(!events.some(line => line.startsWith("click ")));
+            assert.deepEqual(await page.evaluate(() => window.fixtureSentTypes), ["end"]);
+            console.log(mode, "viewing and cleanup passed", decoded);
+            return;
+        }
         if (mode === "refresh") {
             await page.reload();
             await waitFor(() => events.includes("stopped"), 16000);
@@ -493,6 +569,11 @@ if (require.main === module) (async () => {
             if (process.env.RWP62_TEST_ENGINE && process.env.RWP62_TEST_ENGINE !== name) continue;
             const browser = await engine.launch(options);
             try {
+                if (name === "Chrome" && env.RWP92_VIEWER_CHECKS) {
+                    for (const mode of ["viewer", "viewer-back", "viewer-touch", "viewer-reload", "viewer-codec"]) {
+                        await check(browser, origin, env, turn, mode);
+                    }
+                }
                 const first = await check(browser, origin, env, turn, "session");
                 const second = await check(browser, origin, env, turn, "refresh", first.pin);
                 assert(first.dtls && second.dtls && first.dtls !== second.dtls);

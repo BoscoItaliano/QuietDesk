@@ -5,6 +5,16 @@
 <title>QuietDesk browser control</title>
 <style>
   body { max-width: 48rem; margin: 3rem auto; padding: 0 1rem; font: 1rem system-ui; color-scheme: light dark }
+  html:not([data-viewer]) .viewer-only, [data-viewer] .controller-only,
+  [data-viewer][data-viewing] #pairing-fields, [data-viewer][data-viewing] #connect,
+  [data-viewer]:not([data-viewing]) #end { display: none }
+  [data-viewer] body { max-width: 80rem; margin: 1.5rem auto; font-size: clamp(1rem, 2vw, 1.5rem) }
+  [data-viewer] input, [data-viewer] textarea { font: inherit }
+  [data-viewer] input[type=checkbox] { width: 1em; height: 1em }
+  [data-viewer] :focus { outline: 4px solid Highlight; outline-offset: 4px }
+  [data-viewer] :focus { scroll-margin-block: 1rem }
+  [data-viewer] #video { max-height: 70vh; object-fit: contain }
+  [data-viewer] #viewport { overflow: hidden }
   [hidden] { display: none !important }
   label { display: block; margin: 1rem 0 }
   textarea, input:not([type=checkbox]) { display: block; width: 100%; box-sizing: border-box; margin-top: .25rem }
@@ -22,42 +32,48 @@
   #video[data-zoom="150"] { width: 150% }
   #video[data-zoom="200"] { width: 200% }
 </style>
-<label><span data-text="language">Language</span>
+<label class="controller-only"><span data-text="language">Language</span>
   <select id="language">
     <option value="system" data-text="system_language">Browser language</option>
     <option value="en" lang="en">English</option>
     <option value="zh-CN" lang="zh-CN">简体中文</option>
   </select>
 </label>
-<h1 data-text="title">QuietDesk browser control</h1>
-<p data-text="invite_help">Scan the QR displayed on the Mac with your device’s camera and open it on this trusted controller, or paste the host’s private invitation below and compare the fingerprint.</p>
-<label><span data-text="invite">Invitation from the host</span> <textarea id="invite" rows="3" autocomplete="off" spellcheck="false"></textarea></label>
+<h1 class="controller-only" data-text="title">QuietDesk browser control</h1>
+<p class="controller-only"><a href="?view=1" data-text="open_viewer">Open the view-only page</a></p>
+<h1 class="viewer-only" data-text="viewer_title">QuietDesk viewing</h1>
+<div id="pairing-fields">
+<p class="viewer-only" data-text="viewer_help">Use the remote arrows to move and OK to select. Open the private invitation link or paste it below. Compare the entire fingerprint with the Mac.</p>
+<p class="controller-only" data-text="invite_help">Scan the QR displayed on the Mac with your device’s camera and open it on this trusted controller, or paste the host’s private invitation below and compare the fingerprint.</p>
+<label><span data-text="invite">Invitation from the host</span> <textarea id="invite" data-viewer-focus rows="3" autocomplete="off" spellcheck="false"></textarea></label>
 <label id="account-ticket" hidden><span data-text="account_ticket">Account ticket from the browser directory</span>
-  <input id="account-token" type="password" autocomplete="off" spellcheck="false">
+  <input id="account-token" data-viewer-focus type="password" autocomplete="off" spellcheck="false">
 </label>
 <p id="target-line" hidden><span data-text="target">Target device</span> <code id="target"></code></p>
 <p><span data-text="fingerprint">Host fingerprint</span> <code id="fingerprint"></code></p>
-<label><input id="verified" type="checkbox"> <span data-text="verified">I scanned the QR on the Mac or compared this fingerprint with the Mac’s display.</span></label>
-<label id="save-trust"><input id="remember" type="checkbox"> <span data-text="remember">Save this verified host on this controller.</span></label>
-<details>
+<label><input id="verified" data-viewer-focus type="checkbox"> <span data-text="verified">I scanned the QR on the Mac or compared this fingerprint with the Mac’s display.</span></label>
+<label id="save-trust" class="controller-only"><input id="remember" type="checkbox"> <span data-text="remember">Save this verified host on this controller.</span></label>
+<details class="controller-only">
   <summary data-text="saved_hosts">Saved hosts</summary>
   <label><span data-text="host_identity">Host identity</span> <select id="saved-hosts"></select></label>
   <button id="forget" disabled data-text="forget_host">Forget selected host</button>
   <p id="trust-status" role="status"></p>
 </details>
 <details>
-  <summary data-text="turn">TURN allocation</summary>
-  <label><span data-text="turn_url">TURN URL</span> <input id="turn" autocomplete="off"></label>
-  <label><span data-text="username">Username</span> <input id="user" autocomplete="off"></label>
-  <label><span data-text="password">Password</span> <input id="pass" type="password" autocomplete="off"></label>
+  <summary data-viewer-focus data-text="turn">TURN allocation</summary>
+  <label><span data-text="turn_url">TURN URL</span> <input id="turn" data-viewer-focus autocomplete="off"></label>
+  <label><span data-text="username">Username</span> <input id="user" data-viewer-focus autocomplete="off"></label>
+  <label><span data-text="password">Password</span> <input id="pass" data-viewer-focus type="password" autocomplete="off"></label>
 </details>
+</div>
 <p class="actions">
-  <button id="connect" disabled data-text="connect">Connect</button>
-  <button id="end" disabled data-text="end_session">End session</button>
+  <button id="connect" data-viewer-focus disabled data-text="connect">Connect</button>
+  <button id="end" data-viewer-focus disabled data-text="end_session">End session</button>
 </p>
 <p id="status" role="status" tabindex="-1" data-text="waiting_invite">Waiting for a host invitation.</p>
 <section id="session" hidden aria-label="Remote session" data-label="session">
   <p id="media" role="status"></p>
+  <p class="viewer-only"><span data-text="target">Target device</span> <code id="viewer-target"></code></p>
   <button id="listen" hidden data-text="play_sound">Play shared sound</button>
   <audio id="audio" muted></audio>
   <div class="actions">
@@ -68,7 +84,7 @@
     <label><span data-text="shared_display">Shared display</span> <select id="displays"></select></label>
     <button id="switch-display" disabled data-text="switch_display">Switch display</button>
   </div>
-  <label><span data-text="zoom">Screen zoom</span>
+  <label class="controller-only"><span data-text="zoom">Screen zoom</span>
     <select id="zoom">
       <option value="fit" data-text="fit_width">Fit width</option>
       <option value="150">150%</option>

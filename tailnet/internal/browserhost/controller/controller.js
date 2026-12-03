@@ -9,6 +9,13 @@ const digest = async bytes => Array.from(new Uint8Array(await crypto.subtle.dige
 const trustPrefix = "quietdesk.host.";
 const video = $("video");
 const audio = $("audio");
+const viewer = new URLSearchParams(location.search).get("view") === "1";
+if (viewer) {
+    document.documentElement.dataset.viewer = "";
+    document.title = t("viewer_title");
+    $("verified").nextElementSibling.textContent = t("viewer_verified");
+    $("end").textContent = t("viewer_end");
+}
 const accountPath = "/api/v1/browser/signal";
 let active;
 let pairing = false;
@@ -76,11 +83,11 @@ function updateInvite() {
     }
     try {
         const invite = inviteFromField();
-        const saved = savedFingerprint(invite);
+        const saved = viewer ? null : savedFingerprint(invite);
         $("account-ticket").hidden = !invite.target;
         $("fingerprint").textContent = invite.fingerprint;
         $("target").textContent = invite.target || invite.fingerprint;
-        $("target-line").hidden = false;
+        $("target-line").hidden = viewer && !invite.target;
         const trusted = saved === invite.fingerprint;
         $("verified").checked = trusted;
         $("save-trust").hidden = trusted;
@@ -98,6 +105,7 @@ function finish(session, message, sendEnd = false) {
     const focused = document.activeElement;
     const restoreFocus = focused === $("end") || focused === $("status") || $("session").contains(focused);
     active = undefined;
+    delete document.documentElement.dataset.viewing;
     session.abort.abort();
     for (const feature of textFeatures) clearTextFeature(feature);
     resetFile(session);
@@ -182,6 +190,9 @@ async function pair() {
     let session;
     try {
         const invite = inviteFromField();
+        if (viewer && (!window.crypto?.subtle || !window.RTCPeerConnection?.generateCertificate)) {
+            throw new ControllerError(t("viewer_web_unavailable"));
+        }
         const codecs = window.RTCRtpReceiver?.getCapabilities?.("video")?.codecs;
         if (codecs && !codecs.some(codec => codec.mimeType.toLowerCase() === "video/h264")) {
             throw new ControllerError(t("unsupported_video"));
@@ -189,7 +200,7 @@ async function pair() {
         const account = invite.target ? {
             endpoint: invite.signal, route: invite.route, token: $("account-token").value.trim()
         } : undefined;
-        const remember = $("remember").checked;
+        const remember = !viewer && $("remember").checked;
         const turn = $("turn").value.trim();
         const iceServers = turn ? [{urls: turn, username: $("user").value, credential: $("pass").value}] : [];
         const certificate = await RTCPeerConnection.generateCertificate({
@@ -204,6 +215,11 @@ async function pair() {
         $("account-token").value = "";
         $("pass").value = "";
         $("end").disabled = false;
+        if (viewer) {
+            document.documentElement.dataset.viewing = "";
+            $("viewer-target").textContent = invite.target || invite.fingerprint;
+            $("end").focus();
+        }
         $("language").disabled = true;
         $("status").textContent = t("pairing");
         $("session").hidden = false;
@@ -217,6 +233,7 @@ async function pair() {
                 return;
             }
             if (session.ending) return;
+            if (viewer && !["waiting", "viewing"].includes(data)) return;
             if (data.startsWith("collaboration:")) {
                 receiveCollaboration(session, data);
                 return;
@@ -269,7 +286,7 @@ async function pair() {
             }
         };
         peer.addTransceiver("video", {direction: "recvonly"});
-        if (invite.audio === true && window.RTCRtpReceiver?.getCapabilities?.("audio")?.codecs?.some(codec => codec.mimeType.toLowerCase() === "audio/opus")) {
+        if (!viewer && invite.audio === true && window.RTCRtpReceiver?.getCapabilities?.("audio")?.codecs?.some(codec => codec.mimeType.toLowerCase() === "audio/opus")) {
             peer.addTransceiver("audio", {direction: "recvonly"});
         }
         peer.ontrack = ({track}) => {
@@ -342,6 +359,7 @@ async function pair() {
     } finally {
         pairing = false;
         updateConnect();
+        if (viewer && !session) $("connect").focus();
     }
 }
 
@@ -363,11 +381,12 @@ $("forget").onclick = () => {
     $("trust-status").textContent = t("trust_removed");
     if (!active && !pairing) updateInvite();
 };
-refreshSavedHosts();
+if (!viewer) refreshSavedHosts();
 $("connect").onclick = pair;
-$("end").onclick = () => {
+$("end").onclick = endSession;
+function endSession() {
     const session = active;
-    if (!session) return;
+    if (!session || session.ending) return;
     if (!send(session, {type: "end"})) {
         finish(session, t("session_ended"));
         return;
@@ -379,7 +398,37 @@ $("end").onclick = () => {
     $("end").disabled = true;
     $("session").hidden = true;
     setTimeout(() => finish(session, t("session_ended")), 1500);
-};
+}
+if (viewer) {
+    document.addEventListener("keydown", event => {
+        if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+        if (active && (event.key === "Escape" || event.key === "BrowserBack" || event.key === "GoBack")) {
+            event.preventDefault();
+            endSession();
+            return;
+        }
+
+        const focused = document.activeElement;
+        if (event.key === "Enter" && focused === $("verified")) {
+            event.preventDefault();
+            if (!event.repeat) focused.click();
+            return;
+        }
+        const editing = focused.matches("textarea, input:not([type=checkbox])");
+        const step = event.key === "ArrowUp" || (!editing && event.key === "ArrowLeft") ? -1
+            : event.key === "ArrowDown" || (!editing && event.key === "ArrowRight") ? 1 : 0;
+        if (!step) return;
+        const controls = Array.from(document.querySelectorAll("[data-viewer-focus]"))
+            .filter(node => !node.disabled && node.getClientRects().length &&
+                (node.matches("summary") || !node.closest("details:not([open])")));
+        if (!controls.length) return;
+        const index = controls.indexOf(focused);
+        const next = index < 0 ? (step > 0 ? 0 : controls.length - 1) : index + step;
+        event.preventDefault();
+        controls[next]?.focus();
+    });
+}
+
 window.addEventListener("pagehide", () => { if (active) finish(active, t("session_ended"), true); });
 
 function frameReady() {
@@ -394,7 +443,7 @@ function updateSession(session) {
     $("listen").hidden = !canListen;
     const audioStatus = canListen ? (audio.paused ? t("audio_ready") : t("audio_playing"))
         : session.collaborationGrants.has("audio") ? t("audio_waiting") : t("audio_unavailable");
-    const media = t("media_status", mediaStatus, audioStatus);
+    const media = viewer ? mediaStatus : t("media_status", mediaStatus, audioStatus);
     if ($("media").textContent !== media) $("media").textContent = media;
     $("request-control").hidden = !session.supportsControl || !!session.request;
     $("request-control").disabled = !session.viewing || !frameReady();
@@ -402,7 +451,7 @@ function updateSession(session) {
     $("view-only").disabled = !!session.releasing;
     $("input-help").hidden = !session.grant;
     video.tabIndex = session.grant ? 0 : -1;
-    $("fullscreen").hidden = !(document.fullscreenEnabled || video.webkitSupportsFullscreen);
+    $("fullscreen").hidden = viewer || !(document.fullscreenEnabled || video.webkitSupportsFullscreen);
     $("fullscreen").disabled = !session.viewing || !frameReady();
 }
 
@@ -737,7 +786,9 @@ $("listen").onclick = async event => {
     if (active === session) updateSession(session);
 };
 document.addEventListener("visibilitychange", () => {
-    if (document.hidden && active) {
+    if (!document.hidden || !active) return;
+    if (viewer) finish(active, t("session_ended"), true);
+    else {
         stopAudio();
         updateSession(active);
     }
@@ -936,7 +987,7 @@ video.addEventListener("wheel", event => {
 function readInvitationFragment() {
     if (!location.hash.startsWith("#pair=")) return;
     const code = location.hash.slice(6);
-    history.replaceState(null, "", location.pathname);
+    history.replaceState(null, "", location.pathname + location.search);
     if (active || pairing) return;
     $("invite").value = code;
     $("account-token").value = "";
@@ -945,3 +996,8 @@ function readInvitationFragment() {
 
 window.addEventListener("hashchange", readInvitationFragment);
 readInvitationFragment();
+if (viewer) {
+    const firstControl = !$("fingerprint").textContent ? "invite"
+        : $("account-ticket").hidden ? "verified" : "account-token";
+    $(firstControl).focus();
+}

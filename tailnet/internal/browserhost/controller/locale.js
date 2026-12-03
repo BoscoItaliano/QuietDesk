@@ -1,5 +1,11 @@
 const controllerMessages = {
     title: ["QuietDesk browser control", "QuietDesk 网页控制"],
+    open_viewer: ["Open the view-only page", "打开仅观看页面"],
+    viewer_title: ["QuietDesk viewing", "QuietDesk 仅观看"],
+    viewer_help: ["Use the remote arrows to move and OK to select. Open the private invitation link or paste it below. Compare the entire fingerprint with the Mac.", "用遥控器方向键移动焦点，按确认键选择。打开私密邀请链接，或在下面粘贴邀请。请与 Mac 核对完整指纹。"],
+    viewer_verified: ["I compared the entire fingerprint with the Mac.", "我已与 Mac 核对完整指纹。"],
+    viewer_end: ["Stop viewing", "停止观看"],
+    viewer_web_unavailable: ["Open this page in a browser with secure WebRTC support to watch the Mac.", "请使用支持安全 WebRTC 的浏览器打开此页面观看 Mac。"],
     invite_help: ["Scan the QR displayed on the Mac with your device’s camera and open it on this trusted controller, or paste the host’s private invitation below and compare the fingerprint.", "用设备相机扫描 Mac 上的二维码，并在此受信任的网页控制器打开。也可以在下方粘贴主机的私密邀请并核对指纹。"],
     invite: ["Invitation from the host", "主机邀请"],
     account_ticket: ["Account ticket from the browser directory", "浏览器接入目录签发的账号票据"],
