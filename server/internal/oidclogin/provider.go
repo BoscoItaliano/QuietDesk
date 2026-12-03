@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
+	"github.com/crewjam/saml"
 	"golang.org/x/oauth2"
 )
 
@@ -40,11 +41,27 @@ type Registry struct {
 }
 
 type Provider struct {
+	ldap                                     *directory
+	SAML                                     *saml.ServiceProvider
 	ID, Name, Organization, Issuer, ClientID string
 	mfaContexts                              []string
 	oauth                                    oauth2.Config
 	client                                   *http.Client
 	now                                      func() time.Time
+}
+
+func (p *Provider) Protocol() string {
+	return ProtocolForIssuer(p.Issuer)
+}
+
+func ProtocolForIssuer(issuer string) string {
+	if strings.HasPrefix(issuer, "urn:quietdesk:ldap:") {
+		return "ldap"
+	}
+	if strings.HasPrefix(issuer, "urn:quietdesk:saml:") {
+		return "saml"
+	}
+	return "oidc"
 }
 
 type Identity struct {

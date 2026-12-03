@@ -22,13 +22,14 @@ type LoginAttempt struct {
 }
 
 type LoginGrant struct {
-	enterpriseOrg string
-	enterpriseMFA bool
-	account       Account
-	totp          string
-	ip            string
-	key           ratelimit.Key
-	limit         config.Bucket
+	enterpriseOrg      string
+	enterpriseProtocol string
+	enterpriseMFA      bool
+	account            Account
+	totp               string
+	ip                 string
+	key                ratelimit.Key
+	limit              config.Bucket
 }
 
 func (g LoginGrant) Account() wire.AccountSummary { return g.account.AccountSummary }
@@ -130,7 +131,7 @@ func (s *Service) LimitOIDCStart(ctx context.Context, ip string) error {
 }
 
 // BeginEnterpriseLogin applies the local login limits after a verified identity is resolved.
-func (s *Service) BeginEnterpriseLogin(ctx context.Context, id, org string, mfa bool, attempt LoginAttempt) (LoginGrant, error) {
+func (s *Service) BeginEnterpriseLogin(ctx context.Context, id, org, protocol string, mfa bool, attempt LoginAttempt) (LoginGrant, error) {
 	settings, err := config.Read(ctx, s.DB)
 	if err != nil {
 		return LoginGrant{}, err
@@ -146,7 +147,7 @@ func (s *Service) BeginEnterpriseLogin(ctx context.Context, id, org string, mfa 
 	if err := s.checkLoginBackoff(key, attempt.POW, settings); err != nil {
 		return LoginGrant{}, err
 	}
-	return LoginGrant{account: account, totp: attempt.TOTP, ip: attempt.IP, key: key, limit: settings.Limits.LoginFailures, enterpriseOrg: org, enterpriseMFA: mfa}, nil
+	return LoginGrant{account: account, totp: attempt.TOTP, ip: attempt.IP, key: key, limit: settings.Limits.LoginFailures, enterpriseOrg: org, enterpriseProtocol: protocol, enterpriseMFA: mfa}, nil
 }
 
 // CompleteLogin consumes a second factor and records success in the caller's transaction.
@@ -182,7 +183,7 @@ func (s *Service) CompleteLogin(ctx context.Context, tx *sql.Tx, grant LoginGran
 	entry := audit.Entry{ActorKind: "account", ActorID: account.ID, Action: "auth.login",
 		Target: account.ID, IP: grant.ip}
 	if grant.enterpriseOrg != "" {
-		entry.Action = "auth.oidc.login"
+		entry.Action = "auth." + grant.enterpriseProtocol + ".login"
 		entry.OrganizationID, entry.Outcome = grant.enterpriseOrg, "ok"
 	}
 	err = s.Audit.Write(ctx, tx, entry)

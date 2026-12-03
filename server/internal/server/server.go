@@ -14,11 +14,13 @@ import (
 	"quietdesk/server/internal/keys"
 	"quietdesk/server/internal/mail"
 	"quietdesk/server/internal/oidclogin"
+	"quietdesk/server/internal/scim"
 	"quietdesk/server/internal/updater"
 )
 
 type Options struct {
 	OIDC               *oidclogin.Registry
+	SCIM               *scim.Config
 	ServerID           string
 	Name               string
 	Version            string
@@ -45,6 +47,7 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 	services.mountWake(mux)
 	services.mountAddressBook(mux)
 	services.mountOrganizations(mux)
+	scim.Mount(mux, options.SCIM, db, services.Organizations.Audit, options.Proxy)
 	services.mountReports(mux)
 	services.mountLines(mux)
 	services.mountSessions(mux)

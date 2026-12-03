@@ -13,6 +13,7 @@ import (
 	"quietdesk/server/internal/audit"
 	"quietdesk/server/internal/auth"
 	"quietdesk/server/internal/oidclogin"
+	"quietdesk/server/internal/scim"
 	"quietdesk/server/internal/store"
 )
 
@@ -67,6 +68,10 @@ func (w *Web) oidcStart(response http.ResponseWriter, request *http.Request, ses
 		}
 		sessionHash = session.digest
 	}
+	if provider.Protocol() == "ldap" {
+		w.ldapStart(response, request, session, sessionHash, provider)
+		return
+	}
 	verifier, err := auth.RandomToken()
 	if err != nil {
 		w.fail(response, request, session, err)
@@ -82,7 +87,12 @@ func (w *Web) oidcStart(response http.ResponseWriter, request *http.Request, ses
 		w.fail(response, request, session, err)
 		return
 	}
-	location, err := provider.Authorization(ctx, state, nonce, verifier)
+	var location string
+	if provider.SAML != nil {
+		nonce, location, err = provider.SAMLStart(state)
+	} else {
+		location, err = provider.Authorization(ctx, state, nonce, verifier)
+	}
 	if err != nil {
 		w.errorPage(response, request, session, http.StatusServiceUnavailable, "身份提供方暂时不可用，请使用本地账号登录")
 		return
@@ -129,7 +139,7 @@ func (w *Web) oidcCallback(response http.ResponseWriter, request *http.Request, 
 	setCookie(response, oidcCookie, "", -1)
 	provider := w.oidcProvider(flow)
 	code := params.Get("code")
-	if provider == nil || len(params["code"]) != 1 || code == "" || len(code) > 4096 || params.Has("error") ||
+	if provider == nil || provider.Protocol() != "oidc" || len(params["code"]) != 1 || code == "" || len(code) > 4096 || params.Has("error") ||
 		(params.Has("iss") && (len(params["iss"]) != 1 || params.Get("iss") != flow.issuer)) {
 		w.fail(response, request, nil, invalidOIDC)
 		return
@@ -148,34 +158,37 @@ func (w *Web) oidcCallback(response http.ResponseWriter, request *http.Request, 
 		w.fail(response, request, nil, invalidOIDC)
 		return
 	}
-	var linkID sql.NullInt64
-	if len(flow.sessionHash) == 0 {
-		err = w.DB.QueryRowContext(ctx, `SELECT l.id FROM oidc_links l JOIN oidc_eligible_accounts a
-			USING(organization_id,account_id) WHERE l.organization_id=? AND l.issuer=? AND l.client_id=? AND l.subject=?`,
-			flow.org, flow.issuer, flow.clientID, identity.Subject).Scan(&linkID)
-		if errors.Is(err, sql.ErrNoRows) {
-			err = unavailableOIDC
-		}
-		if err != nil {
-			w.fail(response, request, nil, err)
-			return
-		}
-	}
 	pending, err := auth.RandomToken()
 	if err != nil {
 		w.fail(response, request, nil, err)
 		return
 	}
 	digest, _ := auth.TokenDigest(pending)
-	_, err = w.DB.ExecContext(ctx, `INSERT INTO oidc_pending(browser_hash,provider_id,organization_id,issuer,client_id,
-		subject,acr,link_id,session_hash,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
-		digest, flow.provider, flow.org, flow.issuer, flow.clientID, identity.Subject, identity.ACR, linkID, flow.sessionHash, expires)
-	if err != nil {
+	if err := w.stageEnterpriseIdentity(ctx, w.DB, digest, flow, identity, expires); err != nil {
 		w.fail(response, request, nil, err)
 		return
 	}
 	setCookie(response, oidcCookie, pending, int(oidclogin.Lifetime.Seconds()))
 	http.Redirect(response, request, location, http.StatusSeeOther)
+}
+
+func (w *Web) stageEnterpriseIdentity(ctx context.Context, db store.DBTX, digest []byte, flow oidcFlow, identity oidclogin.Identity, expires int64) error {
+	var linkID sql.NullInt64
+	if len(flow.sessionHash) == 0 {
+		err := db.QueryRowContext(ctx, `SELECT l.id FROM oidc_links l JOIN oidc_eligible_accounts a
+			USING(organization_id,account_id) WHERE l.organization_id=? AND l.issuer=? AND l.client_id=? AND l.subject=?`,
+			flow.org, flow.issuer, flow.clientID, identity.Subject).Scan(&linkID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return unavailableOIDC
+		}
+		if err != nil {
+			return err
+		}
+	}
+	_, err := db.ExecContext(ctx, `INSERT INTO oidc_pending(browser_hash,provider_id,organization_id,issuer,client_id,
+		subject,acr,link_id,session_hash,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+		digest, flow.provider, flow.org, flow.issuer, flow.clientID, identity.Subject, identity.ACR, linkID, flow.sessionHash, expires)
+	return err
 }
 
 type oidcConfirmation struct {
@@ -226,7 +239,7 @@ func (w *Web) oidcConfirm(response http.ResponseWriter, request *http.Request, s
 		w.render(response, request, http.StatusOK, page)
 		return
 	}
-	token, err := w.completeOIDC(request, session, data.MFA, digest, pending)
+	token, err := w.completeOIDC(request, session, provider.Protocol(), data.MFA, digest, pending)
 	if err != nil {
 		var failure auth.Failure
 		if errors.As(err, &failure) {
@@ -245,7 +258,7 @@ func (w *Web) oidcConfirm(response http.ResponseWriter, request *http.Request, s
 	}
 }
 
-func (w *Web) completeOIDC(request *http.Request, session *Session, mfa bool, digest []byte, pending oidcPending) (string, error) {
+func (w *Web) completeOIDC(request *http.Request, session *Session, protocol string, mfa bool, digest []byte, pending oidcPending) (string, error) {
 	ctx := request.Context()
 	attempt := accounts.LoginAttempt{IP: w.ClientIP(request), TOTP: collected(request, "totp"), POW: formProof(request)}
 	var grant accounts.LoginGrant
@@ -264,7 +277,7 @@ func (w *Web) completeOIDC(request *http.Request, session *Session, mfa bool, di
 			err = unavailableOIDC
 		}
 		if err == nil {
-			grant, err = w.Accounts.BeginEnterpriseLogin(ctx, account, pending.org, mfa, attempt)
+			grant, err = w.Accounts.BeginEnterpriseLogin(ctx, account, pending.org, protocol, mfa, attempt)
 		}
 	}
 	if err != nil {
@@ -293,7 +306,7 @@ func (w *Web) completeOIDC(request *http.Request, session *Session, mfa bool, di
 			return err
 		}
 		if session != nil {
-			return w.linkOIDC(ctx, tx, account.ID, attempt.IP, pending)
+			return w.linkOIDC(ctx, tx, account.ID, attempt.IP, protocol, pending)
 		}
 		token, err = w.issueSession(ctx, tx, request, account)
 		if err != nil {
@@ -310,7 +323,7 @@ func (w *Web) completeOIDC(request *http.Request, session *Session, mfa bool, di
 	return token, nil
 }
 
-func (w *Web) linkOIDC(ctx context.Context, tx *sql.Tx, account, ip string, pending oidcPending) error {
+func (w *Web) linkOIDC(ctx context.Context, tx *sql.Tx, account, ip, protocol string, pending oidcPending) error {
 	result, err := tx.ExecContext(ctx, `INSERT INTO oidc_links(organization_id,account_id,issuer,client_id,subject)
 		VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING`, pending.org, account, pending.issuer, pending.clientID, pending.subject)
 	if err != nil {
@@ -323,7 +336,15 @@ func (w *Web) linkOIDC(ctx context.Context, tx *sql.Tx, account, ip string, pend
 	if count == 0 {
 		return auth.Reject(wire.CodeNotAllowed, "此提供方已有账号关联，请检查企业账号关联")
 	}
-	return w.oidcAudit(ctx, tx, account, ip, pending.org, "auth.oidc.link")
+	if protocol == "oidc" {
+		if err := scim.BindOIDC(ctx, tx, pending.org, account, pending.issuer, pending.clientID, pending.subject); err != nil {
+			if errors.Is(err, scim.ErrBinding) {
+				return unavailableOIDC
+			}
+			return err
+		}
+	}
+	return w.oidcAudit(ctx, tx, account, ip, pending.org, "auth."+protocol+".link")
 }
 
 type oidcLink struct {
@@ -379,13 +400,14 @@ func (w *Web) oidcUnlink(response http.ResponseWriter, request *http.Request, se
 		return
 	}
 	err = store.Transaction(ctx, w.DB, func(tx *sql.Tx) error {
-		var organization string
-		err := tx.QueryRowContext(ctx, `DELETE FROM oidc_links WHERE id=? AND account_id=? RETURNING organization_id`,
-			id, session.Account.ID).Scan(&organization)
+		var organization, issuer string
+		err := tx.QueryRowContext(ctx, `DELETE FROM oidc_links WHERE id=? AND account_id=? RETURNING organization_id,issuer`,
+			id, session.Account.ID).Scan(&organization, &issuer)
 		if err != nil {
 			return err
 		}
-		return w.oidcAudit(ctx, tx, session.Account.ID, w.ClientIP(request), organization, "auth.oidc.unlink")
+		protocol := oidclogin.ProtocolForIssuer(issuer)
+		return w.oidcAudit(ctx, tx, session.Account.ID, w.ClientIP(request), organization, "auth."+protocol+".unlink")
 	})
 	if err != nil {
 		w.fail(response, request, session, err)

@@ -50,7 +50,7 @@
       </div>
       {{if .Message}}<p class="notice" role="status">{{.Message}}</p>{{end}}
       {{if .Problem}}<p class="problem" role="alert"{{with .ContentLanguage}} lang="{{.}}"{{end}}>{{.Problem}}</p>{{end}}
-      {{if eq .View "oidc-forward"}}{{template "oidc-forward" .}}{{else if eq .View "oidc-confirm"}}{{template "oidc-confirm" .}}{{else if eq .View "oidc-settings"}}{{template "oidc-settings" .}}{{else if eq .View "auth"}}{{template "auth" .}}{{else if eq .View "link"}}
+      {{if eq .View "ldap-credentials"}}{{template "ldap-credentials" .}}{{else if eq .View "oidc-forward"}}{{template "oidc-forward" .}}{{else if eq .View "oidc-confirm"}}{{template "oidc-confirm" .}}{{else if eq .View "oidc-settings"}}{{template "oidc-settings" .}}{{else if eq .View "auth"}}{{template "auth" .}}{{else if eq .View "link"}}
       <form method="post" action="{{.Data}}" class="panel fields auth-card" data-auto-submit>
         <input type="hidden" name="csrf" value="{{.CSRF}}">
         <button>进入个人中心</button>
@@ -160,7 +160,7 @@
       </div>
       {{if .Message}}<p class="notice" role="status">{{.Message}}</p>{{end}}
       {{if .Problem}}<p class="problem" role="alert"{{with .ContentLanguage}} lang="{{.}}"{{end}}>{{.Problem}}</p>{{end}}
-      {{if eq .View "oidc-forward"}}{{template "oidc-forward" .}}{{else if eq .View "oidc-confirm"}}{{template "oidc-confirm" .}}{{else if eq .View "oidc-settings"}}{{template "oidc-settings" .}}{{else if eq .View "auth"}}{{template "auth" .}}{{else if eq .View "link"}}
+      {{if eq .View "ldap-credentials"}}{{template "ldap-credentials" .}}{{else if eq .View "oidc-forward"}}{{template "oidc-forward" .}}{{else if eq .View "oidc-confirm"}}{{template "oidc-confirm" .}}{{else if eq .View "oidc-settings"}}{{template "oidc-settings" .}}{{else if eq .View "auth"}}{{template "auth" .}}{{else if eq .View "link"}}
       <form method="post" action="{{.Data}}" class="panel fields" data-auto-submit>
         <input type="hidden" name="csrf" value="{{.CSRF}}">
         <button>进入个人中心</button>

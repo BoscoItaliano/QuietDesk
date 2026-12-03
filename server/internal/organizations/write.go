@@ -15,6 +15,7 @@ import (
 	"quietdesk/account/wire"
 	"quietdesk/server/internal/audit"
 	"quietdesk/server/internal/auth"
+	"quietdesk/server/internal/scim"
 	"quietdesk/server/internal/store"
 )
 
@@ -216,6 +217,15 @@ func (s *Service) applyScoped(ctx context.Context, tx *sql.Tx, actor string, p w
 		if target == actor {
 			return "", conflict("当前所有者已拥有最高组织权限")
 		}
+		if req.Action == "transfer" || req.Role == wire.OrganizationAdmin {
+			managed, err := scim.ManagedMembership(ctx, tx, org, target, false)
+			if err != nil {
+				return "", err
+			}
+			if managed {
+				return "", conflict("目录管理的账号无法成为组织管理员")
+			}
+		}
 		if req.Action == "set-role" {
 			return target, changed(ctx, tx, `UPDATE organization_members SET role=? WHERE organization_id=? AND account_id=?`, req.Role, org, target)
 		}
@@ -238,6 +248,13 @@ func accept(ctx context.Context, tx *sql.Tx, account string, digest []byte, now 
 	}
 	if err != nil {
 		return "", err
+	}
+	disabled, err := scim.ManagedMembership(ctx, tx, org, account, true)
+	if err != nil {
+		return "", err
+	}
+	if disabled {
+		return "", denied()
 	}
 	result, err := tx.ExecContext(ctx, `INSERT INTO organization_members(organization_id,account_id,role)
 		VALUES(?,?,'member') ON CONFLICT DO NOTHING`, org, account)

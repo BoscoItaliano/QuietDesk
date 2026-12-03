@@ -16,6 +16,17 @@ The service uses the following Go modules. The versioned module sources contain 
 | [modernc.org/libc](https://pkg.go.dev/modernc.org/libc@v1.75.7?tab=licenses) | v1.75.7 | BSD-3-Clause |
 | [modernc.org/mathutil](https://pkg.go.dev/modernc.org/mathutil@v1.7.1?tab=licenses) | v1.7.1 | BSD-3-Clause |
 | [modernc.org/memory](https://pkg.go.dev/modernc.org/memory@v1.12.1?tab=licenses) | v1.12.1 | BSD-3-Clause |
+| [github.com/beevik/etree](https://github.com/beevik/etree/blob/v1.8.1/LICENSE) | v1.8.1 | BSD-2-Clause |
+| [github.com/crewjam/saml](https://github.com/crewjam/saml/blob/v0.6.3/LICENSE) | v0.6.3 | BSD-2-Clause |
+| [github.com/jonboulle/clockwork](https://github.com/jonboulle/clockwork/blob/v0.5.0/LICENSE) | v0.5.0 | Apache-2.0 |
+| [github.com/russellhaering/goxmldsig](https://github.com/russellhaering/goxmldsig/blob/v1.6.1/LICENSE) | v1.6.1 | Apache-2.0 |
+| [github.com/golang-jwt/jwt/v5](https://github.com/golang-jwt/jwt/blob/v5.3.1/LICENSE) | v5.3.1 | MIT |
+| [github.com/go-ldap/ldap/v3](https://github.com/go-ldap/ldap/blob/v3.4.14/LICENSE) | v3.4.14 | MIT |
+| [github.com/go-asn1-ber/asn1-ber](https://github.com/go-asn1-ber/asn1-ber/blob/v1.5.8/LICENSE) | v1.5.8 | MIT |
+| [github.com/Azure/go-ntlmssp](https://github.com/Azure/go-ntlmssp/blob/v0.1.1/LICENSE) | v0.1.1 | MIT |
+| [github.com/glauth/ldap](https://github.com/glauth/ldap/blob/34c5f9b3cbf1/LICENSE) (test fixture) | 34c5f9b3cbf1 | BSD-3-Clause |
+| [github.com/scim2/filter-parser/v2](https://github.com/scim2/filter-parser/blob/v2.3.1/LICENSE) | v2.3.1 | MIT |
+| [github.com/q-uint/parser](https://github.com/q-uint/parser/blob/v0.3.1/LICENSE) | v0.3.1 | Apache-2.0 |
 | [rsc.io/qr](https://pkg.go.dev/rsc.io/qr@v0.2.0?tab=licenses) | v0.2.0 | BSD-3-Clause |
 
 The account service also uses the Go standard library. Its license and compiled-in third-party notices ship with the corresponding [Go source](https://go.dev/src/go/).
