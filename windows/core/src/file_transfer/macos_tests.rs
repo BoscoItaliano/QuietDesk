@@ -33,7 +33,11 @@ impl Drop for RunningHost {
 #[tokio::test]
 #[ignore = "requires QUIETDESK_MAC_FILE_FIXTURE compiled from AppChecks/WindowsFileCenterInterop.swift"]
 async fn swift_and_rust_exchange_files_and_approve_distribution_in_both_directions() {
-    let fixture = Fixture(std::env::temp_dir().canonicalize().unwrap().join(format!("quietdesk-file-interop-{}", Uuid::new_v4())));
+    // macOS aliases its temporary directory through /var. Use an ordinary workspace
+    // directory so the fixture exercises the same no-symlink policy as a shared folder.
+    let work = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../work");
+    std::fs::create_dir_all(&work).unwrap();
+    let fixture = Fixture(work.canonicalize().unwrap().join(format!("quietdesk-file-interop-{}", Uuid::new_v4())));
     let mac = fixture.0.join("mac");
     let rust = fixture.0.join("rust");
     let approved = fixture.0.join("approved");
@@ -62,9 +66,13 @@ async fn swift_and_rust_exchange_files_and_approve_distribution_in_both_directio
     let mut viewer = FileTransferViewer::connect(stream, "Rust fixture").await.unwrap();
     // Exercise the macOS peer heartbeat while the Windows side has no active operation.
     tokio::time::sleep(Duration::from_millis(1200)).await;
-    viewer.upload(&source, mac.to_str().unwrap().into(), |_, _| {}).await.unwrap();
+    let roots = viewer.list(String::new()).await.unwrap().entries;
+    assert_eq!(roots.len(), 1);
+    let remote_folder = &roots[0].path;
+    viewer.upload(&source, remote_folder.clone(), |_, _| {}).await.unwrap();
     let received = rust.join("rust-download.bin");
-    viewer.download(mac.join("rust-source.bin").to_str().unwrap().into(), &received, |_, _| {}).await.unwrap();
+    let remote_file = viewer.list(remote_folder.clone()).await.unwrap().entries.into_iter().find(|item| item.name == "rust-source.bin").unwrap();
+    viewer.download(remote_file.path, &received, |_, _| {}).await.unwrap();
     assert_eq!(std::fs::read(received).unwrap(), contents);
     drop(viewer);
 

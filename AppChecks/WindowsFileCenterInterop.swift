@@ -10,7 +10,7 @@ struct WindowsFileCenterInterop {
         let credentialID = UUID(uuidString: args[2])!
         let key = try PairingKey(code: args[3])
         let credential = ApprovedConnectionCredential(id: credentialID, key: key, scope: .full)
-        let folder = URL(fileURLWithPath: args[4], isDirectory: true)
+        let folder = URL(fileURLWithPath: args[4], isDirectory: true).standardizedFileURL
         let data = Data((0..<140_000).map { UInt8($0 % 251) })
         if args[1] == "host" {
             try await host(folder: folder, key: key, credential: credential)
