@@ -29,3 +29,5 @@ cargo run --locked -p quietdesk-assist-sdk --example assist-host -- C:\isolated\
 2. With a disposable account service and synthetic technician, use the panel to create or claim an invitation. Enter `S` to observe `Waiting` or `Confirmation`. A branded package displays both the organization and technician for local verification. Refuse in the panel and observe `Denied` before the panel closes.
 3. Repeat with a new panel. As soon as it reaches confirmation, enter `E` and check that it closes. Repeat by terminating the example from its own console. Verify closure at the service or expiry under the existing lease.
 4. Point the example at a pre-v1 executable and expect `IncompatibleApplication` before a window opens. Launch a valid `QuietDeskAssist.exe` directly to check standalone operation.
+
+For local acceptance builds, [download the host examples and portable packages](../../outputs/agent-roadmap/base-15ad6e35/README.md). The x64 report covers timeout recovery on the same panel, instance isolation and host process exit. Both architectures were compiled and checked from an independent Rust consumer.
