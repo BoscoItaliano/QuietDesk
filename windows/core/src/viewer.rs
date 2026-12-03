@@ -212,6 +212,7 @@ pub enum ViewerEvent {
 #[derive(Debug)]
 pub struct ViewerEnd {
     pub reason: String,
+    pub access_problem: Option<crate::error::AccessProblem>,
     /// The host's user ended the session on purpose; reconnecting would be unwelcome.
     pub host_ended: bool,
     pub retryable: bool,
@@ -221,7 +222,7 @@ pub struct ViewerEnd {
 
 impl ViewerEnd {
     pub(crate) fn stopped(reason: &str) -> Self {
-        Self { reason: reason.into(), host_ended: false, retryable: false, local_stop: true }
+        Self { reason: reason.into(), access_problem: None, host_ended: false, retryable: false, local_stop: true }
     }
 
     pub fn should_retry(&self, auto_reconnect: bool) -> bool {
@@ -231,7 +232,7 @@ impl ViewerEnd {
 
 impl From<DeskError> for ViewerEnd {
     fn from(error: DeskError) -> Self {
-        Self { retryable: error.is_retryable(), reason: error.to_string(), host_ended: false, local_stop: false }
+        Self { retryable: error.is_retryable(), reason: error.to_string(), access_problem: error.access_problem(), host_ended: false, local_stop: false }
     }
 }
 

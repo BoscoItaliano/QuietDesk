@@ -12,12 +12,45 @@ pub enum DeskError {
     /// The TLS handshake failed; with a pre-shared key this usually means the pairing codes differ.
     #[error("{0}")]
     Pairing(String),
+    #[error("{message}")]
+    Access { problem: AccessProblem, message: String },
     /// A local component (capture, codec, clipboard) could not do what the session needed.
     #[error("{0}")]
     Platform(String),
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum AccessProblem {
+    Denied,
+    BadSecret,
+}
+
+impl AccessProblem {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Denied => "denied",
+            Self::BadSecret => "bad_secret",
+        }
+    }
+}
+
 impl DeskError {
+    pub fn with_access_problem(self, reason: &str) -> Self {
+        let problem = match reason {
+            "denied" => AccessProblem::Denied,
+            "bad_secret" => AccessProblem::BadSecret,
+            _ => return self,
+        };
+        Self::Access { problem, message: self.to_string() }
+    }
+
+    pub fn access_problem(&self) -> Option<AccessProblem> {
+        match self {
+            Self::Access { problem, .. } => Some(*problem),
+            _ => None,
+        }
+    }
+
     pub fn invalid(message: impl Into<String>) -> Self {
         Self::Invalid(message.into())
     }

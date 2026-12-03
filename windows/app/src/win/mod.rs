@@ -34,6 +34,7 @@ mod host_cursor;
 mod id_session;
 pub mod local_mute;
 mod local_privacy;
+mod localization;
 mod video_stats;
 mod viewer_cursor;
 mod viewer_gestures;

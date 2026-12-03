@@ -49,7 +49,7 @@
         <p class="page-lead">{{pageLead .View false .Title}}</p>
       </div>
       {{if .Message}}<p class="notice" role="status">{{.Message}}</p>{{end}}
-      {{if .Problem}}<p class="problem" role="alert">{{.Problem}}</p>{{end}}
+      {{if .Problem}}<p class="problem" role="alert"{{with .ContentLanguage}} lang="{{.}}"{{end}}>{{.Problem}}</p>{{end}}
       {{if eq .View "oidc-forward"}}{{template "oidc-forward" .}}{{else if eq .View "oidc-confirm"}}{{template "oidc-confirm" .}}{{else if eq .View "oidc-settings"}}{{template "oidc-settings" .}}{{else if eq .View "auth"}}{{template "auth" .}}{{else if eq .View "link"}}
       <form method="post" action="{{.Data}}" class="panel fields auth-card" data-auto-submit>
         <input type="hidden" name="csrf" value="{{.CSRF}}">
@@ -140,7 +140,7 @@
         <span class="crumb-sep" aria-hidden="true">/</span>
         <span class="crumb-section">{{if $adminShell}}管理控制台{{else}}个人中心{{end}}</span>
         <span class="crumb-sep" aria-hidden="true">/</span>
-        <strong class="crumb-current">{{.Title}}</strong>
+        <strong class="crumb-current"{{with .ContentLanguage}} lang="{{.}}"{{end}}>{{.Title}}</strong>
       </div>
       {{if not .Session.SetupOnly}}
       <nav class="topbar-links" aria-label="账号导航">
@@ -153,13 +153,13 @@
 
     <main class="workspace-main">
       <div class="page-hero">
-        <div class="page-hero-copy">
+        <div class="page-hero-copy"{{with .ContentLanguage}} lang="{{.}}"{{end}}>
           <h1>{{.Title}}</h1>
           {{with pageLead .View $adminShell .Title}}<p class="page-lead">{{.}}</p>{{end}}
         </div>
       </div>
       {{if .Message}}<p class="notice" role="status">{{.Message}}</p>{{end}}
-      {{if .Problem}}<p class="problem" role="alert">{{.Problem}}</p>{{end}}
+      {{if .Problem}}<p class="problem" role="alert"{{with .ContentLanguage}} lang="{{.}}"{{end}}>{{.Problem}}</p>{{end}}
       {{if eq .View "oidc-forward"}}{{template "oidc-forward" .}}{{else if eq .View "oidc-confirm"}}{{template "oidc-confirm" .}}{{else if eq .View "oidc-settings"}}{{template "oidc-settings" .}}{{else if eq .View "auth"}}{{template "auth" .}}{{else if eq .View "link"}}
       <form method="post" action="{{.Data}}" class="panel fields" data-auto-submit>
         <input type="hidden" name="csrf" value="{{.CSRF}}">

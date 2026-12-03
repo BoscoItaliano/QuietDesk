@@ -260,7 +260,8 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
         }
     });
 
-    const context = await browser.newContext();
+    const localized = mode === "localized" || mode === "declined-zh";
+    const context = await browser.newContext({locale: localized ? "zh-CN" : "en-US"});
     const page = await context.newPage();
     try {
         await page.addInitScript(useClipboard => {
@@ -318,20 +319,36 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
         const code = mode === "wrong-pin" ? encode({...pair, fingerprint: expectedPin}) : invite;
         await page.goto(hostOrigin + "/#pair=" + code);
         assert.equal(new URL(page.url()).hash, "");
+        if (localized) {
+            assert.equal(await page.locator("html").getAttribute("lang"), "zh-CN");
+            await page.selectOption("#language", "en");
+            assert.equal(await page.getByRole("button", {name: "Connect", exact: true}).count(), 1);
+            await page.selectOption("#language", "system");
+            assert.equal(await page.getByRole("button", {name: "连接", exact: true}).count(), 1);
+        }
         await page.locator("#turn").evaluate(element => { element.closest("details").open = true; });
         await page.fill("#turn", turn);
         await page.fill("#user", "fixture");
         await page.fill("#pass", env.RWP59_TURN_PASSWORD);
         await page.check("#verified");
         await page.click("#connect");
-        const status = text => page.waitForFunction(expected => document.querySelector("#status").textContent === expected, text);
+        const status = (en, zh) => page.waitForFunction(
+            expected => document.querySelector("#status").textContent === expected, localized ? zh : en);
         if (mode === "tamper" || mode === "wrong-pin") {
             await status(mode === "tamper" ? "Host identity signature is invalid." : "Host identity or session binding did not match.");
             assert.equal(await page.evaluate(() => document.querySelector("#video").srcObject), null);
             return;
         }
 
-        await status("Paired. Waiting for host viewing approval.");
+        await status("Paired. Waiting for host viewing approval.", "已配对。正在等待主机批准查看。");
+        if (mode.startsWith("declined-")) {
+            host.stdin.write("stop\n");
+            await status("The connection ended before the host approved viewing.", "主机批准查看前，连接已结束。");
+            assert.equal(await page.locator("#video").evaluate(video => video.srcObject), null);
+            assert(await page.locator("#end").isDisabled());
+            console.log(mode, "viewing refusal passed");
+            return;
+        }
         assert.equal(await page.locator("#video").evaluate(video => video.videoWidth), 0);
         const replay = await fetch(url(upstream) + requestPath, {
             method: "POST", headers: {Origin: hostOrigin, "Content-Type": "application/json"}, body
@@ -339,7 +356,7 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
         assert.equal(replay.status, 410);
 
         host.stdin.write("view\n");
-        await status("Viewing.");
+        await status("Viewing.", "正在仅查看。");
         const presented = await page.waitForFunction(() => {
             const video = document.querySelector("#video");
             if (video.videoWidth !== 320 || video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return false;
@@ -368,7 +385,7 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
             await page.reload();
             await waitFor(() => events.includes("stopped"), 16000);
         } else {
-            if (!mode.startsWith("legacy-")) {
+            if (!localized && !mode.startsWith("legacy-")) {
                 await checkCollaboration(page, host, events);
                 await checkFiles(page, host, events);
                 if (browser.browserType().name() === "chromium") {
@@ -398,19 +415,44 @@ async function check(browser, hostOrigin, env, turn, mode, expectedPin) {
             const click = () => page.locator("#video").click({position: {x: 100, y: 100}});
             await click();
             host.stdin.write("control\n");
-            await status("One click approved on the shared screen.");
+            await status("One click approved on the shared screen.", "已获准在共享屏幕上点击一次。");
             host.stdin.write("revoke\n");
-            await status("Viewing.");
+            await status("Viewing.", "正在仅查看。");
             await click();
             assert.equal(events.filter(line => line.startsWith("click ")).length, 0);
             host.stdin.write("control\n");
-            await status("One click approved on the shared screen.");
+            await status("One click approved on the shared screen.", "已获准在共享屏幕上点击一次。");
             await click();
-            await status("Viewing.");
+            await status("Viewing.", "正在仅查看。");
             await waitFor(() => events.find(line => line.startsWith("click ")));
             await click();
-            await page.click("#end");
-            await status("Session ended.");
+            if (localized) {
+                await page.setViewportSize({width: 320, height: 480});
+                await page.emulateMedia({forcedColors: "active"});
+                await page.locator("#input-help").evaluate(node => {
+                    node.hidden = false;
+                    node.textContent = "［" + node.textContent.repeat(3) + "］";
+                });
+                await page.locator("#end").evaluate(button => {
+                    button.textContent = "［" + button.textContent.repeat(12) + "］";
+                    document.documentElement.style.fontSize = "200%";
+                });
+                const end = page.getByRole("button", {name: /结束会话/});
+                await end.focus();
+                await page.keyboard.press("Shift+Tab");
+                await page.keyboard.press("Tab");
+                assert.deepEqual(await end.evaluate(button => ({
+                    focused: document.activeElement === button,
+                    fitsHeight: button.scrollHeight <= button.clientHeight,
+                    fitsWidth: button.getBoundingClientRect().right <= window.innerWidth,
+                    focusOutline: getComputedStyle(button).outlineStyle !== "none"
+                })), {focused: true, fitsHeight: true, fitsWidth: true, focusOutline: true});
+                await page.keyboard.press("Enter");
+            } else {
+                await page.click("#end");
+            }
+            await status("Session ended.", "会话已结束。");
+            if (localized) assert.equal(await page.locator("#invite").evaluate(node => node === document.activeElement), true);
             await waitFor(() => events.includes("stopped"));
             assert.equal(events.filter(line => line.startsWith("click ")).length, 1);
         }
@@ -455,6 +497,11 @@ if (require.main === module) (async () => {
                 const second = await check(browser, origin, env, turn, "refresh", first.pin);
                 assert(first.dtls && second.dtls && first.dtls !== second.dtls);
                 await check(browser, origin, env, turn, "tamper", first.pin);
+                if (name === "Chrome" && env.RWP68_LOCALE_CHECKS) {
+                    await check(browser, origin, env, turn, "localized", first.pin);
+                    await check(browser, origin, env, turn, "declined-en", first.pin);
+                    await check(browser, origin, env, turn, "declined-zh", first.pin);
+                }
                 fs.unlinkSync(path.join(scratch, "identity", "host-identity"));
                 await check(browser, origin, env, turn, "wrong-pin", first.pin);
                 if (name === "Chrome" && env.RWP62_LEGACY_HELPER) {

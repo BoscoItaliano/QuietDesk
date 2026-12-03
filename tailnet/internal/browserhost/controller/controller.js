@@ -32,7 +32,7 @@ function refreshSavedHosts() {
             hosts.add(new Option(localStorage.getItem(key) + " · " + key.slice(trustPrefix.length), key));
         }
     } catch {
-        $("trust-status").textContent = "This browser does not allow persistent host trust.";
+        $("trust-status").textContent = t("trust_unavailable");
     }
     $("forget").disabled = !hosts.length;
 }
@@ -44,7 +44,7 @@ function updateConnect() {
 
 function inviteFromField() {
     const raw = $("invite").value.trim();
-    if (raw.length > 4096) throw new Error("Invitation is too large.");
+    if (raw.length > 4096) throw new ControllerError(t("invite_large"));
     const code = raw.startsWith(location.origin + "/#pair=") ? raw.slice(location.origin.length + 7) : raw;
     const invite = JSON.parse(new TextDecoder().decode(decode(code)));
     const signal = new URL(invite.signal);
@@ -57,7 +57,7 @@ function inviteFromField() {
         !Number.isSafeInteger(invite.expires) || invite.expires <= Date.now() / 1000 ||
         signal.username || signal.password || signal.hash || signal.search ||
         !(signal.protocol === "https:" || signal.protocol === "http:" && signal.hostname === "127.0.0.1")) {
-        throw new Error("Invitation is invalid, expired, or belongs to another controller origin.");
+        throw new ControllerError(t("invite_invalid"));
     }
     return invite;
 }
@@ -70,7 +70,10 @@ function updateInvite() {
     $("connect").disabled = true;
     $("fingerprint").textContent = "";
     $("target-line").hidden = true;
-    if (!$("invite").value.trim()) return;
+    if (!$("invite").value.trim()) {
+        $("status").textContent = t("waiting_invite");
+        return;
+    }
     try {
         const invite = inviteFromField();
         const saved = savedFingerprint(invite);
@@ -81,17 +84,19 @@ function updateInvite() {
         const trusted = saved === invite.fingerprint;
         $("verified").checked = trusted;
         $("save-trust").hidden = trusted;
-        $("status").textContent = trusted ? "Saved host. Pair with a fresh invitation." : saved
-            ? "Host identity changed. Compare the new fingerprint with the Mac before pairing."
-            : "Verify the Mac’s fingerprint before pairing.";
+        $("status").textContent = trusted ? t("host_saved") : saved
+            ? t("host_changed")
+            : t("verify_host");
         updateConnect();
     } catch {
-        $("status").textContent = "Invitation is invalid, expired, or belongs to another controller origin.";
+        $("status").textContent = t("invite_invalid");
     }
 }
 
 function finish(session, message, sendEnd = false) {
     if (active !== session) return;
+    const focused = document.activeElement;
+    const restoreFocus = focused === $("end") || focused === $("status") || $("session").contains(focused);
     active = undefined;
     session.abort.abort();
     for (const feature of textFeatures) clearTextFeature(feature);
@@ -123,7 +128,9 @@ function finish(session, message, sendEnd = false) {
     $("pass").value = "";
     $("account-token").value = "";
     $("end").disabled = true;
+    $("language").disabled = false;
     updateInvite();
+    if (restoreFocus) $("invite").focus();
     $("status").textContent = message;
 }
 
@@ -140,7 +147,7 @@ function gather(peer, abort) {
             cleanup();
             resolve();
         };
-        const stopped = () => { cleanup(); reject(new Error("ICE gathering ended.")); };
+        const stopped = () => { cleanup(); reject(new ControllerError(t("ice_ended"))); };
         const timer = setTimeout(stopped, 12000);
         peer.addEventListener("icegatheringstatechange", changed);
         abort.addEventListener("abort", stopped, {once: true});
@@ -158,13 +165,13 @@ function accountRequest(account, input, signal, keepalive = false) {
 async function exchangeAccountOffer(session, offer) {
     const signal = session.abort.signal;
     const accepted = await accountRequest(session.account, {offer}, signal);
-    if (!accepted.ok) throw new Error("Account signal rejected (" + accepted.status + ").");
+    if (!accepted.ok) throw new ControllerError(t("signal_rejected", accepted.status));
     while (!signal.aborted) {
         const response = await accountRequest(session.account, {}, signal);
         if (response.status !== 204) return response;
         await new Promise(resolve => setTimeout(resolve, 1250));
     }
-    throw new Error("Session ended.");
+    throw new ControllerError(t("session_ended"));
 }
 
 async function pair() {
@@ -177,7 +184,7 @@ async function pair() {
         const invite = inviteFromField();
         const codecs = window.RTCRtpReceiver?.getCapabilities?.("video")?.codecs;
         if (codecs && !codecs.some(codec => codec.mimeType.toLowerCase() === "video/h264")) {
-            throw new Error("This browser does not offer H.264 for WebRTC. Use a browser with H.264 support.");
+            throw new ControllerError(t("unsupported_video"));
         }
         const account = invite.target ? {
             endpoint: invite.signal, route: invite.route, token: $("account-token").value.trim()
@@ -197,15 +204,16 @@ async function pair() {
         $("account-token").value = "";
         $("pass").value = "";
         $("end").disabled = false;
-        $("status").textContent = "Pairing…";
+        $("language").disabled = true;
+        $("status").textContent = t("pairing");
         $("session").hidden = false;
         updateSession(session);
-        session.expiry = setTimeout(() => finish(session, "Session expired."), invite.expires * 1000 - Date.now());
-        session.channel.onclose = () => finish(session, "Host ended the session.");
+        session.expiry = setTimeout(() => finish(session, t("session_expired")), invite.expires * 1000 - Date.now());
+        session.channel.onclose = () => finish(session, t(session.awaitingView ? "view_not_approved" : "host_ended"));
         session.channel.onmessage = ({data}) => {
             if (active !== session || typeof data !== "string") return;
             if (data === "ended") {
-                finish(session, "Session ended.");
+                finish(session, t("session_ended"));
                 return;
             }
             if (session.ending) return;
@@ -220,11 +228,11 @@ async function pair() {
             } else if (data.startsWith("continuous:")) {
                 if (!session.request || session.releasing) return;
                 session.grant = data.slice("continuous:".length);
-                $("status").textContent = "Keyboard and mouse approved.";
+                $("status").textContent = t("control_approved");
             } else if (data.startsWith("control:")) {
                 if (session.request) return;
                 session.control = data.slice("control:".length);
-                $("status").textContent = "One click approved on the shared screen.";
+                $("status").textContent = t("click_approved");
             } else if (data === "viewing" || data === "control-used") {
                 if (!session.viewing && !frameReady()) {
                     session.decodeDeadline = setTimeout(() => {
@@ -235,6 +243,7 @@ async function pair() {
                     }, 12000);
                 }
                 session.viewing = true;
+                session.awaitingView = false;
                 if (session.supportsCollaboration && !session.collaborationStarted) {
                     session.collaborationStarted = true;
                     if (!sendCollaboration(session, {action: "hello", features: collaborationFeatures, receiveFiles: canSaveFiles})) return;
@@ -245,16 +254,19 @@ async function pair() {
                     session.grant = session.request = undefined;
                     session.releasing = false;
                 }
-                if (!session.request) $("status").textContent = "Viewing.";
+                if (!session.request) $("status").textContent = t("viewing");
             } else if (data === "waiting") {
-                $("status").textContent = "Paired. Waiting for host viewing approval.";
+                session.awaitingView = !session.viewing;
+                $("status").textContent = t("waiting_view_approval");
             }
             const returnFocus = document.activeElement === $("view-only") && !session.request;
             updateSession(session);
             if (returnFocus) $("request-control").focus();
         };
         peer.onconnectionstatechange = () => {
-            if (["failed", "disconnected"].includes(peer.connectionState)) finish(session, "WebRTC connection ended.");
+            if (["failed", "disconnected"].includes(peer.connectionState)) {
+                finish(session, t(session.awaitingView ? "view_not_approved" : "webrtc_ended"));
+            }
         };
         peer.addTransceiver("video", {direction: "recvonly"});
         if (invite.audio === true && window.RTCRtpReceiver?.getCapabilities?.("audio")?.codecs?.some(codec => codec.mimeType.toLowerCase() === "audio/opus")) {
@@ -285,7 +297,7 @@ async function pair() {
             method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({sdp, mac}),
             credentials: "omit", redirect: "error", signal: session.abort.signal
         });
-        if (!response.ok) throw new Error("Host rejected the offer (" + response.status + ").");
+        if (!response.ok) throw new ControllerError(t("offer_rejected", response.status));
         const reader = response.body.getReader();
         const chunks = [];
         let bytes = 0;
@@ -293,7 +305,7 @@ async function pair() {
             const {done, value} = await reader.read();
             if (done) break;
             bytes += value.length;
-            if (bytes > 128 * 1024) throw new Error("Signaling response too large.");
+            if (bytes > 128 * 1024) throw new ControllerError(t("signal_large"));
             chunks.push(value);
         }
         const {statement, signature} = JSON.parse(await new Blob(chunks).text());
@@ -302,29 +314,30 @@ async function pair() {
         const spki = decode(proof.key);
         if (await digest(spki) !== invite.fingerprint ||
             !Object.entries(binding).every(([field, value]) => proof[field] === value)) {
-            throw new Error("Host identity or session binding did not match.");
+            throw new ControllerError(t("identity_mismatch"));
         }
         const key = await crypto.subtle.importKey("spki", spki, {name: "ECDSA", namedCurve: "P-256"}, false, ["verify"]);
         if (!(await crypto.subtle.verify({name: "ECDSA", hash: "SHA-256"}, key, decode(signature), signed))) {
-            throw new Error("Host identity signature is invalid.");
+            throw new ControllerError(t("signature_invalid"));
         }
         await peer.setRemoteDescription({type: "answer", sdp: proof.answer});
         if (remember && active === session) {
             try {
                 localStorage.setItem(trustKey(invite), invite.fingerprint);
                 refreshSavedHosts();
-                $("trust-status").textContent = "Verified host saved.";
+                $("trust-status").textContent = t("verified_saved");
             } catch {
-                $("trust-status").textContent = "The host was verified for this session. Saving was unavailable.";
+                $("trust-status").textContent = t("verified_unsaved");
             }
         }
     } catch (error) {
+        const message = error instanceof ControllerError ? error.message : t("connection_failed");
         if (session) finish(session, session.account && error instanceof TypeError
-            ? "Account signal unavailable or revoked." : error.message);
+            ? t("account_unavailable") : message);
         else {
             $("invite").disabled = false;
             updateInvite();
-            $("status").textContent = error.message;
+            $("status").textContent = message;
         }
     } finally {
         pairing = false;
@@ -332,6 +345,10 @@ async function pair() {
     }
 }
 
+$("language").addEventListener("change", () => {
+    refreshSavedHosts();
+    updateInvite();
+});
 $("invite").addEventListener("input", () => {
     $("account-token").value = "";
     updateInvite();
@@ -343,7 +360,7 @@ $("forget").onclick = () => {
     if (!key) return;
     localStorage.removeItem(key);
     refreshSavedHosts();
-    $("trust-status").textContent = "Host trust removed.";
+    $("trust-status").textContent = t("trust_removed");
     if (!active && !pairing) updateInvite();
 };
 refreshSavedHosts();
@@ -352,31 +369,32 @@ $("end").onclick = () => {
     const session = active;
     if (!session) return;
     if (!send(session, {type: "end"})) {
-        finish(session, "Session ended.");
+        finish(session, t("session_ended"));
         return;
     }
     session.ending = true;
+    if (document.activeElement === $("end")) $("status").focus();
     resetInput(session);
     video.srcObject = null;
     $("end").disabled = true;
     $("session").hidden = true;
-    setTimeout(() => finish(session, "Session ended."), 1500);
+    setTimeout(() => finish(session, t("session_ended")), 1500);
 };
-window.addEventListener("pagehide", () => { if (active) finish(active, "Session ended.", true); });
+window.addEventListener("pagehide", () => { if (active) finish(active, t("session_ended"), true); });
 
 function frameReady() {
     return video.videoWidth > 0 && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA;
 }
 
 function updateSession(session) {
-    const mediaStatus = frameReady() ? "H.264 ready" : session.decodeDelayed
-        ? "No decoded frame. Check browser H.264 support and the host connection."
-        : session.viewing ? "Waiting for a decoded H.264 frame" : "Waiting for host approval";
+    const mediaStatus = frameReady() ? t("video_ready") : session.decodeDelayed
+        ? t("video_failed")
+        : session.viewing ? t("video_waiting") : t("approval_waiting");
     const canListen = !!session.collaborationGrants.get("audio") && !!audio.srcObject;
     $("listen").hidden = !canListen;
-    const audioStatus = canListen ? (audio.paused ? "ready to play" : "playing")
-        : session.collaborationGrants.has("audio") ? "waiting for host approval" : "unavailable";
-    const media = "Video · " + mediaStatus + " | Audio · " + audioStatus;
+    const audioStatus = canListen ? (audio.paused ? t("audio_ready") : t("audio_playing"))
+        : session.collaborationGrants.has("audio") ? t("audio_waiting") : t("audio_unavailable");
+    const media = t("media_status", mediaStatus, audioStatus);
     if ($("media").textContent !== media) $("media").textContent = media;
     $("request-control").hidden = !session.supportsControl || !!session.request;
     $("request-control").disabled = !session.viewing || !frameReady();
@@ -396,7 +414,7 @@ function send(session, message) {
             return true;
         }
     } catch {}
-    finish(session, "The input connection ended.");
+    finish(session, t("input_ended"));
     return false;
 }
 
@@ -424,7 +442,7 @@ function clearTextFeature(feature) {
     if (feature === "chat") $("chat-received").textContent = "";
     else {
         $("clipboard-received").value = "";
-        $("clipboard-status").textContent = "You can also paste or copy text manually in these fields.";
+        $("clipboard-status").textContent = t("clipboard_manual");
     }
 }
 
@@ -469,7 +487,7 @@ function receiveCollaboration(session, data) {
         } catch {}
     } else if (action === "text" && grant && session.collaborationGrants.get(feature) === grant &&
         typeof text === "string" && utf8.encode(text).length <= textLimit(feature)) {
-        if (feature === "chat") appendChat("Mac: ", text);
+        if (feature === "chat") appendChat(t("chat_mac"), text);
         else $("clipboard-received").value = text;
     }
 }
@@ -481,7 +499,7 @@ for (const feature of textFeatures) {
         const draft = $(feature + "-draft");
         if (!event.isTrusted || document.hidden || !grant || !draft.value || utf8.encode(draft.value).length > textLimit(feature)) return;
         if (sendCollaboration(session, {feature, action: "text", grant, text: draft.value})) {
-            if (feature === "chat") appendChat("You: ", draft.value);
+            if (feature === "chat") appendChat(t("chat_you"), draft.value);
             draft.value = "";
         }
     };
@@ -497,13 +515,13 @@ $("clipboard-read").onclick = async event => {
         const text = await navigator.clipboard.readText();
         if (!current()) return;
         if (utf8.encode(text).length > 4096) {
-            $("clipboard-status").textContent = "Clipboard text exceeds 4 KB. Paste a shorter selection manually.";
+            $("clipboard-status").textContent = t("clipboard_large");
             return;
         }
         $("clipboard-draft").value = text;
-        $("clipboard-status").textContent = "Review the draft and select Send text to share it.";
+        $("clipboard-status").textContent = t("clipboard_review");
     } catch {
-        if (current()) $("clipboard-status").textContent = "Clipboard access was denied. Paste text into the draft manually.";
+        if (current()) $("clipboard-status").textContent = t("clipboard_read_denied");
     }
 };
 $("clipboard-copy").onclick = async event => {
@@ -514,7 +532,7 @@ $("clipboard-copy").onclick = async event => {
     try { await navigator.clipboard.writeText(text); }
     catch {
         if (active === session && session.collaborationGrants.get("clipboard") === grant) {
-            $("clipboard-status").textContent = "Clipboard access was denied. Select and copy the received text manually.";
+            $("clipboard-status").textContent = t("clipboard_copy_denied");
         }
     }
 };
@@ -558,13 +576,13 @@ $("file-send").onclick = event => {
     if (!event.isTrusted || document.hidden || !grant || session.fileTransfer) return;
     const source = fileInput.files[0];
     if (!source || source.size > fileSizeLimit || utf8.encode(source.name).length > 255 || /[\u0000-\u001f\u007f-\u009f/\\:]/u.test(source.name)) {
-        setFileStatus(session, "Choose a file with a valid name, up to 1 GiB.");
+        setFileStatus(session, t("file_invalid"));
         return;
     }
     const transfer = {id: crypto.randomUUID(), grant, source, size: source.size, offset: 0};
     session.fileTransfer = transfer;
     fileInput.value = "";
-    setFileStatus(session, "Waiting for the Mac to accept " + source.name);
+    setFileStatus(session, t("file_wait", source.name));
     fileMessage(session, transfer, "offer", {text: source.name, size: source.size});
 };
 
@@ -573,7 +591,7 @@ $("file-save").onclick = async event => {
     const transfer = session?.fileTransfer;
     if (!event.isTrusted || !transfer || !currentFile(session, transfer) || transfer.pending || transfer.sink) return;
     transfer.pending = true;
-    setFileStatus(session, "Choose where to save " + transfer.name);
+    setFileStatus(session, t("file_choose_save", transfer.name));
     try {
         const handle = await window.showSaveFilePicker({suggestedName: transfer.name});
         if (!currentFile(session, transfer)) return;
@@ -584,15 +602,15 @@ $("file-save").onclick = async event => {
         }
         transfer.sink = sink;
         transfer.pending = false;
-        setFileStatus(session, "Receiving " + transfer.name);
+        setFileStatus(session, t("file_receive", transfer.name));
         fileMessage(session, transfer, "accept");
     } catch {
-        if (currentFile(session, transfer)) resetFile(session, "File save canceled or denied.", true);
+        if (currentFile(session, transfer)) resetFile(session, t("file_save_denied"), true);
     }
 };
 
 $("file-cancel").onclick = event => {
-    if (event.isTrusted && active?.fileTransfer && !active.fileTransfer.committing) resetFile(active, "Transfer canceled.", true);
+    if (event.isTrusted && active?.fileTransfer && !active.fileTransfer.committing) resetFile(active, t("file_canceled"), true);
 };
 
 async function receiveFile(session, message) {
@@ -605,16 +623,16 @@ async function receiveFile(session, message) {
             return;
         }
         session.fileTransfer = {id, grant, name: text, size, offset: 0};
-        setFileStatus(session, `The Mac offers ${text} (${size.toLocaleString()} bytes).`);
+        setFileStatus(session, t("file_offer", text, size.toLocaleString(controllerLanguage())));
         return;
     }
     if (!transfer || id !== transfer.id) return;
     if (action === "cancel") {
-        resetFile(session, "The Mac canceled the transfer.");
+        resetFile(session, t("file_remote_canceled"));
         return;
     }
     if (!currentFile(session, transfer) || transfer.pending) {
-        resetFile(session, "Transfer interrupted.", true);
+        resetFile(session, t("file_interrupted"), true);
         return;
     }
     transfer.pending = true;
@@ -630,7 +648,7 @@ async function receiveFile(session, message) {
                 const data = await transfer.source.slice(start, start + fileChunkBytes).arrayBuffer();
                 if (!currentFile(session, transfer)) return;
                 transfer.offset += data.byteLength;
-                setFileStatus(session, `Sending ${transfer.source.name} · ${transfer.offset.toLocaleString()} bytes`);
+                setFileStatus(session, t("file_sending", transfer.source.name, transfer.offset.toLocaleString(controllerLanguage())));
                 fileMessage(session, transfer, "chunk", {offset: start, bytes: btoa(String.fromCharCode(...new Uint8Array(data)))});
             }
         } else if (action === "chunk" && transfer.sink && offset === transfer.offset) {
@@ -641,30 +659,30 @@ async function receiveFile(session, message) {
             await transfer.sink.write(data);
             if (!currentFile(session, transfer)) return;
             transfer.offset += data.length;
-            setFileStatus(session, `Receiving ${transfer.name} · ${transfer.offset.toLocaleString()} bytes`);
+            setFileStatus(session, t("file_receiving", transfer.name, transfer.offset.toLocaleString(controllerLanguage())));
             fileMessage(session, transfer, "ack", {offset: transfer.offset});
         } else if (action === "finish" && transfer.sink && transfer.offset === transfer.size) {
             transfer.committing = true;
-            setFileStatus(session, "Saving " + transfer.name);
+            setFileStatus(session, t("file_saving", transfer.name));
             await transfer.sink.close();
             transfer.sink = undefined;
             if (active !== session || session.fileTransfer !== transfer) return;
             fileMessage(session, transfer, "complete");
-            resetFile(session, "Saved " + transfer.name);
+            resetFile(session, t("file_saved", transfer.name));
         } else if (action === "complete" && transfer.finishing) {
-            resetFile(session, "The Mac saved " + transfer.source.name);
+            resetFile(session, t("file_remote_saved", transfer.source.name));
         } else {
             throw new Error("Invalid transfer state");
         }
     } catch {
-        if (currentFile(session, transfer)) resetFile(session, "Could not complete the file transfer.", true);
+        if (currentFile(session, transfer)) resetFile(session, t("file_failed"), true);
     } finally {
         transfer.pending = false;
     }
 }
 
 function interruptFiles() {
-    if (active?.fileTransfer && !active.fileTransfer.committing) resetFile(active, "Transfer interrupted.", true);
+    if (active?.fileTransfer && !active.fileTransfer.committing) resetFile(active, t("file_interrupted"), true);
     fileInput.value = "";
 }
 if (screen.orientation) screen.orientation.addEventListener("change", interruptFiles);
@@ -678,7 +696,7 @@ $("request-control").onclick = () => {
     if (!send(session, {type: "request-control", request})) return;
     session.request = request;
     session.control = "";
-    $("status").textContent = "Waiting for host keyboard and mouse approval.";
+    $("status").textContent = t("control_pending");
     updateSession(session);
     $("view-only").focus();
 };
@@ -689,13 +707,13 @@ $("view-only").onclick = () => {
     resetInput(session);
     session.grant = undefined;
     session.releasing = true;
-    $("status").textContent = "Switching to viewing only…";
+    $("status").textContent = t("control_releasing");
     updateSession(session);
 };
 function stopAudio() {
     audio.muted = true;
     audio.pause();
-    $("listen").textContent = "Play shared sound";
+    $("listen").textContent = t("play_sound");
 }
 $("listen").onclick = async event => {
     const session = active;
@@ -707,12 +725,12 @@ $("listen").onclick = async event => {
         try {
             await audio.play();
             if (active === session && session.collaborationGrants.get("audio") === grant && !document.hidden && !audio.paused) {
-                $("listen").textContent = "Mute shared sound";
+                $("listen").textContent = t("mute_sound");
             }
         } catch {
             if (active === session && session.collaborationGrants.get("audio") === grant) {
                 stopAudio();
-                $("status").textContent = "The browser did not allow sound playback.";
+                $("status").textContent = t("sound_denied");
             }
         }
     }
@@ -733,12 +751,12 @@ $("fullscreen").onclick = async event => {
         else if (document.fullscreenEnabled) await $("viewport").requestFullscreen();
         else video.webkitEnterFullscreen();
     } catch {
-        $("status").textContent = "The browser did not allow full screen.";
+        $("status").textContent = t("fullscreen_denied");
     }
 };
 function syncFullscreen() {
     leaveScreen();
-    $("fullscreen").textContent = document.fullscreenElement === $("viewport") ? "Exit full screen" : "Enter full screen";
+    $("fullscreen").textContent = document.fullscreenElement === $("viewport") ? t("exit_fullscreen") : t("enter_fullscreen");
 }
 document.addEventListener("fullscreenchange", syncFullscreen);
 video.addEventListener("webkitbeginfullscreen", syncFullscreen);

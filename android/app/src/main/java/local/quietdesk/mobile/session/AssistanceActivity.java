@@ -1,5 +1,8 @@
 package local.quietdesk.mobile.session;
 
+import local.quietdesk.mobile.AppLanguage;
+import local.quietdesk.mobile.R;
+
 import android.app.Activity;
 import android.content.Context;
 import android.os.Bundle;
@@ -49,6 +52,11 @@ public final class AssistanceActivity extends Activity implements TouchInputCont
     private TextView invitation;
 
     @Override
+    protected void attachBaseContext(android.content.Context base) {
+        super.attachBaseContext(AppLanguage.wrap(base));
+    }
+
+    @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
@@ -69,7 +77,7 @@ public final class AssistanceActivity extends Activity implements TouchInputCont
         end = ui.button("关闭", false);
         end.setOnClickListener(v -> {
             if (handle == 0) finish();
-            else endSession("已结束协助");
+            else endSession(getString(R.string.assist_ended));
         });
         header.addView(end, new LinearLayout.LayoutParams(-2, -2));
         root.addView(header);
@@ -168,7 +176,7 @@ public final class AssistanceActivity extends Activity implements TouchInputCont
         hideKeyboard(code);
         code.setText("");
         form.setVisibility(View.GONE);
-        end.setText("结束协助");
+        end.setText(getString(R.string.assist_end));
         main.post(this::poll);
     }
 
@@ -312,7 +320,7 @@ public final class AssistanceActivity extends Activity implements TouchInputCont
     }
 
     @Override protected void onStop() {
-        endSession("应用进入后台，协助已结束");
+        endSession(getString(R.string.assist_background));
         super.onStop();
     }
 

@@ -197,7 +197,7 @@ impl Secret {
         let plain = decrypt_aead(Cipher::aes_256_gcm(), &self.aead, Some(nonce), &self.transcript, ciphertext, tag)
             .map_err(|_| DeskError::Pairing("连接授权校验失败".into()))?;
         match plain.as_slice() {
-            [0] => Err(DeskError::Pairing("被控端拒绝了连接请求".into())),
+            [0] => Err(DeskError::Pairing("被控端拒绝了连接请求".into()).with_access_problem("denied")),
             [1, remainder @ ..] if remainder.len() == 48 => {
                 let id = Uuid::from_slice(&remainder[..16]).map_err(|_| invalid())?;
                 if id.is_nil() {
@@ -373,7 +373,9 @@ mod tests {
         assert_eq!(from_client.open_grant(&wire).unwrap(), grant);
         wire[12] ^= 1;
         assert!(from_client.open_grant(&wire).is_err());
-        assert!(matches!(from_client.open_grant(&from_host.seal_grant(None).unwrap()), Err(DeskError::Pairing(_))));
+        let denial = from_client.open_grant(&from_host.seal_grant(None).unwrap()).unwrap_err();
+        assert_eq!(denial.access_problem().map(|problem| problem.code()), Some("denied"));
+        assert!(!denial.is_retryable());
     }
 
     #[tokio::test]

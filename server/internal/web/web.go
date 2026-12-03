@@ -80,15 +80,16 @@ type Session struct {
 }
 
 type Page struct {
-	Path    string
-	IsAdmin bool
-	Title   string
-	View    string
-	Session *Session
-	CSRF    string
-	Message string
-	Problem string
-	Data    any
+	ContentLanguage string
+	Path            string
+	IsAdmin         bool
+	Title           string
+	View            string
+	Session         *Session
+	CSRF            string
+	Message         string
+	Problem         string
+	Data            any
 }
 
 var templates = template.Must(template.New("pages").Funcs(template.FuncMap{

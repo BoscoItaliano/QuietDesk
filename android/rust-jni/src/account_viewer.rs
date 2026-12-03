@@ -517,7 +517,8 @@ pub async fn viewer_team(
                     return Err(DeskError::invalid("团队会话凭据无效"));
                 }
                 Ok(ExchangeResult::Rejected(rejection)) => {
-                    return Err(DeskError::invalid(rejection.message));
+                    return Err(DeskError::invalid(rejection.message)
+                        .with_access_problem(&rejection.reason));
                 }
                 Err(error) if error.retry_next_route() => {
                     failure = DeskError::Network(error.to_string());
@@ -799,9 +800,10 @@ async fn exchange(
             if let Some(lease) = id_session {
                 lease.finish(rejection_result(&rejection));
             }
-            Err(AttemptError::Rejected(DeskError::Pairing(
-                rejection_message(&rejection),
-            )))
+            Err(AttemptError::Rejected(
+                DeskError::Pairing(rejection_message(&rejection))
+                    .with_access_problem(&rejection.reason),
+            ))
         }
         Err(error) if error.retry_next_route() => Err(AttemptError::Network(
             DeskError::Network(error.to_string()),

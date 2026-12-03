@@ -1,5 +1,6 @@
 use super::account::Membership;
 use super::account_host::{Approval, ApprovalChoice};
+use super::localization::Message as L;
 use super::util::wide;
 use quietdesk_core::account::{DeviceId, SessionId};
 use serde::{Deserialize, Serialize};
@@ -7,8 +8,8 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use windows::Win32::Foundation::{HWND, LPARAM, S_OK, WPARAM};
 use windows::Win32::UI::Controls::{
-    TASKDIALOG_BUTTON, TASKDIALOG_NOTIFICATIONS, TASKDIALOGCONFIG, TDCBF_CANCEL_BUTTON, TDCBF_NO_BUTTON, TDCBF_YES_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION,
-    TDF_CALLBACK_TIMER, TDF_NO_DEFAULT_RADIO_BUTTON, TDM_CLICK_BUTTON, TDN_TIMER, TaskDialogIndirect,
+    TASKDIALOG_BUTTON, TASKDIALOG_NOTIFICATIONS, TASKDIALOGCONFIG, TDCBF_CANCEL_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION, TDF_CALLBACK_TIMER,
+    TDF_NO_DEFAULT_RADIO_BUTTON, TDM_CLICK_BUTTON, TDN_TIMER, TaskDialogIndirect,
 };
 use windows::Win32::UI::WindowsAndMessaging::{IDCANCEL, IDNO, IDYES, PostMessageW};
 use windows::core::{HRESULT, PCWSTR, w};
@@ -214,35 +215,48 @@ pub(super) fn approval_dialog(parent: HWND, request: &Approval, can_manage: bool
             |account| format!("「{}」（账号 {}，设备 ID {}）请求远程此设备。验证码已核对正确。", request.name, account, request.nid),
         )
     });
+    let body = if super::localization::english() {
+        let name = &request.name;
+        let id = &request.nid;
+        wide(&match request.organization_view_only {
+            Some(true) => format!("Team device “{name}” ({id}) requests view-only access. Approval applies to this session only."),
+            Some(false) => format!("Team device “{name}” ({id}) requests remote desktop access. Approval applies to this session only."),
+            None => request.account.as_ref().map_or_else(
+                || format!("“{name}” ({id}) requests access to this computer. Both devices are signed in to the same account."),
+                |account| format!("“{name}” (account {account}, device ID {id}) requests remote access. The verification code matches."),
+            ),
+        })
+    } else {
+        body
+    };
     let mut buttons = vec![
-        TASKDIALOG_BUTTON { nButtonID: IDYES.0, pszButtonText: w!("同意") },
-        TASKDIALOG_BUTTON { nButtonID: APPROVE_AND_TRUST, pszButtonText: w!("同意并信任") },
-        TASKDIALOG_BUTTON { nButtonID: IDNO.0, pszButtonText: w!("拒绝") },
+        TASKDIALOG_BUTTON { nButtonID: IDYES.0, pszButtonText: L::approve.wide() },
+        TASKDIALOG_BUTTON { nButtonID: APPROVE_AND_TRUST, pszButtonText: L::approve_trust.wide() },
+        TASKDIALOG_BUTTON { nButtonID: IDNO.0, pszButtonText: L::deny.wide() },
     ];
-    if can_manage {
-        buttons.push(TASKDIALOG_BUTTON { nButtonID: BLOCK_VISITOR, pszButtonText: w!("加入黑名单") });
+    if request.account.is_none() {
+        buttons.remove(1);
     }
-    if can_report {
-        buttons.push(TASKDIALOG_BUTTON { nButtonID: REPORT_VISITOR, pszButtonText: w!("举报…") });
+    if can_manage && request.account.is_some() {
+        buttons.push(TASKDIALOG_BUTTON { nButtonID: BLOCK_VISITOR, pszButtonText: L::block.wide() });
     }
-    let mut config = TASKDIALOGCONFIG {
+    if can_report && request.account.is_some() {
+        buttons.push(TASKDIALOG_BUTTON { nButtonID: REPORT_VISITOR, pszButtonText: L::report.wide() });
+    }
+    let config = TASKDIALOGCONFIG {
         cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
         hwndParent: parent,
         dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_CALLBACK_TIMER,
-        dwCommonButtons: TDCBF_YES_BUTTON | TDCBF_NO_BUTTON,
-        pszWindowTitle: w!("QuietDesk · 账号连接"),
-        pszMainInstruction: w!("允许这台设备连接吗？"),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        pszWindowTitle: L::account_connection.wide(),
+        pszMainInstruction: L::approve_prompt.wide(),
         pszContent: PCWSTR(body.as_ptr()),
         nDefaultButton: IDNO.0,
         pfCallback: Some(approval_event),
         lpCallbackData: std::ptr::from_ref(&request.reply) as isize,
         ..Default::default()
     };
-    if request.account.is_some() {
-        config.dwCommonButtons = Default::default();
-        config.cButtons = buttons.len() as u32;
-        config.pButtons = buttons.as_ptr();
-    }
     let mut button = 0;
     let result = unsafe { TaskDialogIndirect(&config, Some(&mut button), None, None) };
     if result.is_err() {

@@ -244,7 +244,7 @@ struct StartViewerConfig {
 enum ApprovalOutcome {
     Pending,
     Approved(pairing_approval::Grant),
-    Failed(String),
+    Failed(quietdesk_core::DeskError),
 }
 
 struct ApprovalState {
@@ -1630,7 +1630,7 @@ fn start_approval_internal(config_json: &str) -> u64 {
         .await;
         task_state.lock().unwrap().outcome = match result {
             Ok(grant) => ApprovalOutcome::Approved(grant),
-            Err(error) => ApprovalOutcome::Failed(error.to_string()),
+            Err(error) => ApprovalOutcome::Failed(error),
         };
     });
     APPROVALS
@@ -1657,7 +1657,11 @@ fn approval_status_internal(handle: u64) -> String {
             "id": grant.id,
             "code": grant.key.code(),
         }),
-        ApprovalOutcome::Failed(reason) => json!({ "state": "failed", "reason": reason }),
+        ApprovalOutcome::Failed(error) => json!({
+            "state": "failed",
+            "reason": error.to_string(),
+            "reasonCode": error.access_problem().map(|problem| problem.code()),
+        }),
     }
     .to_string()
 }
@@ -2032,6 +2036,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
         session_ref.shared.lock().unwrap().events.push_back(json!({
             "event": "ended",
             "reason": end.reason,
+            "reasonCode": end.access_problem.map(|problem| problem.code()),
             "hostEnded": end.host_ended,
             "retryable": end.retryable,
             "localStop": end.local_stop,

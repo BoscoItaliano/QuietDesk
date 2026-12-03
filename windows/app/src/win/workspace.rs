@@ -2,6 +2,7 @@
 
 use super::account_lines::{self, Field, LINE_NEXT, LINE_PAGE_STATUS, LINE_PREV, LINE_PUBLIC_MODE, LINE_ROWS, LINE_WEB, TAB_ACCOUNT_LINES, Visibility};
 use super::account_ui::*;
+use super::localization::Message as L;
 
 use super::device_table;
 use super::util::{from_wide, wide};
@@ -88,6 +89,7 @@ const INSPECTOR_WIDTH: i32 = 244;
 const FORM_RAIL_WIDTH: i32 = 158;
 const COLUMN_GAP: i32 = 13;
 
+pub(super) const APP_LANGUAGE: usize = 1370;
 pub(super) const OUTBOUND_PROXY: usize = 1369;
 pub(super) const NAV_NETWORK: usize = 1315;
 pub(super) const TAB_BACKGROUND: usize = 1316;
@@ -206,7 +208,7 @@ impl Page {
             Self::Detail => "设备记录  /  设备详情",
             Self::Connection => "设备记录  /  连接设置",
             Self::DraftDisplay | Self::DraftTransport => "设备记录  /  连接选项",
-            Self::Sharing => "本机共享",
+            Self::Sharing => L::sharing.text(),
             Self::HostQuality => "本机共享  /  默认画质",
             Self::Background => "本机共享  /  后台与传输",
             Self::Keyboard => "设置  /  键盘与快捷键",
@@ -306,7 +308,7 @@ impl Kind {
                 (w!("EDIT"), style, edge)
             }
             Self::Button => (w!("BUTTON"), tab | BS_OWNERDRAW as u32, WINDOW_EX_STYLE(0)),
-            Self::Check => (w!("BUTTON"), tab | BS_AUTOCHECKBOX as u32, WINDOW_EX_STYLE(0)),
+            Self::Check => (w!("BUTTON"), tab | (BS_AUTOCHECKBOX | BS_MULTILINE) as u32, WINDOW_EX_STYLE(0)),
             Self::List => (
                 w!("LISTBOX"),
                 tab | WS_VSCROLL.0 | LBS_NOTIFY as u32 | LBS_OWNERDRAWFIXED as u32 | LBS_HASSTRINGS as u32 | LBS_NOINTEGRALHEIGHT as u32,
@@ -408,16 +410,16 @@ impl Workspace {
             Area::Sidebar,
             &[
                 (sidebar_title, 0, "QuietDesk", 46, 17, -12, 27),
-                (Button, NEW_CONNECTION, "新建连接", 12, 56, -12, 34),
-                (Button, NAV_DEVICES, "全部设备", 8, 109, -8, 33),
-                (Button, NAV_SHARING, "本机共享", 8, 145, -8, 33),
+                (Button, NEW_CONNECTION, L::new_connection.text(), 12, 56, -12, 34),
+                (Button, NAV_DEVICES, L::all_devices.text(), 8, 109, -8, 33),
+                (Button, NAV_SHARING, L::sharing.text(), 8, 145, -8, 33),
                 (Button, NAV_NETWORK, "网络与线路", 8, 181, -8, 33),
-                (Button, NAV_SETTINGS, "设置", 8, 217, -8, 33),
+                (Button, NAV_SETTINGS, L::settings.text(), 8, 217, -8, 33),
                 (Button, NAV_ACCOUNT, "账号", 8, 253, -8, 33),
-                (sidebar_hint, 0, "最近设备", 16, 311, -12, 20),
+                (sidebar_hint, 0, L::recent_devices.text(), 16, 311, -12, 20),
                 (sidebar_hint, EMPTY_RECENT, "暂无已保存的设备", 16, 347, -12, 22),
                 (List, RECENT, "", 8, 337, -8, 104),
-                (sidebar_hint, SHARING_SUMMARY, "共享未开启", 28, -28, -12, 20),
+                (sidebar_hint, SHARING_SUMMARY, L::share_inactive.text(), 28, -28, -12, 20),
             ],
         )?;
         add(
@@ -427,16 +429,16 @@ impl Workspace {
         add(
             Area::Page(Devices),
             &[
-                (title, 0, "全部设备", 0, 54, -225, 36),
+                (title, 0, L::all_devices.text(), 0, 54, -225, 36),
                 (subtitle, DEVICES_COUNT, "暂无本机连接记录", 0, 95, 0, 22),
                 (Button, CONTINUE_CONNECTION, "继续编辑", -218, 59, 101, 32),
-                (Button, NEW_CONNECTION_PAGE, "新建连接", -109, 59, 109, 32),
+                (Button, NEW_CONNECTION_PAGE, L::new_connection.text(), -109, 59, 109, 32),
                 (entry, SEARCH_DEVICES, "", 0, 128, -169, 32),
-                (Button, RECENT_SCOPE, "最近设备", -161, 128, 78, 32),
+                (Button, RECENT_SCOPE, L::recent_devices.text(), -161, 128, 78, 32),
                 (Button, ALL_SCOPE, "全部记录", -79, 128, 79, 32),
                 (Button, MANAGE_RECORDS, "管理记录", 0, -56, 91, 31),
                 (small, ID_OPEN_REASON, "需登录账号", 100, -50, -304, 22),
-                (Button, ID_OPEN, "通过设备 ID 连接", -302, -56, 162, 31),
+                (Button, ID_OPEN, L::connect_id.text(), -302, -56, 162, 31),
             ],
         )?;
         add(
@@ -524,24 +526,24 @@ impl Workspace {
             &[
                 (title, DETAIL_HEADING, "设备详情", 0, 55, -159, 35),
                 (subtitle, DETAIL_ENDPOINT, "", 0, 94, 0, 21),
-                (Button, DETAIL_CONNECT, "连接设备", -143, 61, 101, 34),
+                (Button, DETAIL_CONNECT, L::connect_device.text(), -143, 61, 101, 34),
                 (Button, DETAIL_MENU, "…", -35, 61, 35, 34),
             ],
         )?;
         add(
             Area::Left(Detail),
             &[
-                (section, 0, "远程桌面", 14, 148, -14, 24),
+                (section, 0, L::remote_desktop.text(), 14, 148, -14, 24),
                 (CenterLabel(FontRole::Body, Surface::Preview, TextTone::Secondary), PREVIEW_CAPTION, "连接后在会话窗口显示远程桌面", 18, 0, -18, 24),
-                (Button, DETAIL_EDIT, "编辑连接", 13, -67, 104, 30),
-                (Button, DETAIL_OPTIONS, "连接选项", -117, -67, 103, 30),
+                (Button, DETAIL_EDIT, L::edit_connection.text(), 13, -67, 104, 30),
+                (Button, DETAIL_OPTIONS, L::connection_options.text(), -117, -67, 103, 30),
             ],
         )?;
         add(
             Area::Overview,
             &[
                 (section, 0, "连接概况", 14, 148, -14, 25),
-                (small, 0, "连接方式", 14, 188, -14, 19),
+                (small, 0, L::connection_mode.text(), 14, 188, -14, 19),
                 (value, DETAIL_ROUTE, "", 14, 209, -14, 22),
                 (small, 0, "连接端点", 14, 246, -14, 19),
                 (code_label, DETAIL_INSPECTOR_ENDPOINT, "", 14, 267, -14, 22),
@@ -555,7 +557,7 @@ impl Workspace {
         add(
             Area::Options,
             &[
-                (section, 0, "连接选项", 14, 148, -14, 25),
+                (section, 0, L::connection_options.text(), 14, 148, -14, 25),
                 (small, 0, "在相关设置中更改连接默认项", 14, 179, -14, 21),
                 (Button, DETAIL_DISPLAY, "显示与输入", 10, 210, 103, 31),
                 (Button, DETAIL_TRANSPORT, "传输", 117, 210, -10, 31),
@@ -566,20 +568,20 @@ impl Workspace {
         add(
             Area::Page(Connection),
             &[
-                (title, DEVICE_HEADING, "新建连接", 0, 54, 0, 36),
-                (subtitle, DEVICE_DETAIL, "先选连接方式，再填写被控端的连接信息。", 0, 94, 0, 22),
-                (Button, NEW_OPTIONS, "连接选项", 14, -67, 104, 31),
-                (Button, CANCEL_CONNECTION, "取消", -170, -67, 57, 31),
-                (Button, CONNECT, "连接", -104, -67, 89, 31),
+                (title, DEVICE_HEADING, L::new_connection.text(), 0, 54, 0, 36),
+                (subtitle, DEVICE_DETAIL, L::connection_hint.text(), 0, 94, 0, 22),
+                (Button, NEW_OPTIONS, L::connection_options.text(), 14, -67, 104, 31),
+                (Button, CANCEL_CONNECTION, L::cancel.text(), -170, -67, 57, 31),
+                (Button, CONNECT, L::connect.text(), -104, -67, 89, 31),
             ],
         )?;
         add(
             Area::Left(Connection),
             &[
-                (section, 0, "连接方式", 14, 145, -14, 24),
-                (Button, DIRECT_MODE, "地址直连", 10, 182, -10, 37),
+                (section, 0, L::connection_mode.text(), 14, 145, -14, 24),
+                (Button, DIRECT_MODE, L::direct.text(), 10, 182, -10, 37),
                 (Button, TAILNET_MODE, "Tailscale", 10, 227, -10, 37),
-                (Button, SYNCED_RELAY_MODE, "账号中继", 10, 272, -10, 37),
+                (Button, SYNCED_RELAY_MODE, L::account_relay.text(), 10, 272, -10, 37),
                 (Button, MANUAL_RELAY, "手动中继…", 10, 314, -10, 32),
                 (Button, LAN_DISCOVER, "发现局域网设备…", 10, 350, -10, 32),
                 (Button, LAN_WAKE, "局域网唤醒…", 10, 386, -10, 32),
@@ -588,12 +590,12 @@ impl Workspace {
         add(
             Area::Right(Connection),
             &[
-                (section, 0, "连接信息", 14, 145, -14, 25),
-                (label, ENDPOINT_LABEL, "地址", 14, 192, -112, 20),
+                (section, 0, L::connection_information.text(), 14, 145, -14, 25),
+                (label, ENDPOINT_LABEL, L::address.text(), 14, 192, -112, 20),
                 (entry, ADDRESS, "", 14, 217, -112, 31),
-                (label, ACCOUNT_PORT_LABEL, "端口", -96, 192, 80, 20),
+                (label, ACCOUNT_PORT_LABEL, L::port.text(), -96, 192, 80, 20),
                 (port_entry, PORT, &port, -96, 217, 80, 31),
-                (label, ACCOUNT_PAIRING_LABEL, "配对码", 14, 272, -14, 20),
+                (label, ACCOUNT_PAIRING_LABEL, L::pairing_code.text(), 14, 272, -14, 20),
                 (code_entry, CODE, "", 14, 296, -14, 31),
                 (small, CONNECTION_ROUTE_HINT, "两种内置网络均可自动识别。", 14, 345, -14, 22),
             ],
@@ -601,19 +603,19 @@ impl Workspace {
         add(
             Area::Page(IdConnect),
             &[
-                (title, 0, "通过设备 ID 连接", 0, 54, 0, 36),
+                (title, 0, L::connect_id.text(), 0, 54, 0, 36),
                 (label, 0, "设备 ID", 14, 151, -14, 22),
                 (entry, ID_TARGET, "", 14, 180, -14, 30),
-                (label, 0, "对方的验证码或固定密码", 14, 231, -14, 22),
+                (label, 0, L::secret_label.text(), 14, 231, -14, 22),
                 (code_entry, ID_SECRET, "", 14, 259, -14, 30),
-                (Button, ID_CANCEL, "取消", -186, 316, 76, 32),
-                (Button, ID_CONNECT, "连接", -101, 316, 87, 32),
+                (Button, ID_CANCEL, L::cancel.text(), -186, 316, 76, 32),
+                (Button, ID_CONNECT, L::connect.text(), -101, 316, 87, 32),
             ],
         )?;
         add(
             Area::DraftOptions,
             &[
-                (title, 0, "连接选项", 0, 54, 0, 36),
+                (title, 0, L::connection_options.text(), 0, 54, 0, 36),
                 (subtitle, 0, "连接默认项适用于此电脑发起的连接。", 0, 96, 0, 22),
                 (Button, DRAFT_DISPLAY, "显示与输入", 0, 129, 103, 31),
                 (Button, DRAFT_TRANSPORT, "传输", 112, 129, 88, 31),
@@ -633,7 +635,7 @@ impl Workspace {
         add(
             Area::SharingTabs,
             &[
-                (Button, TAB_SHARING, "本机共享", 0, 40, 102, 33),
+                (Button, TAB_SHARING, L::sharing.text(), 0, 40, 102, 33),
                 (Button, TAB_HOST_QUALITY, "默认画质", 105, 40, 102, 33),
                 (Button, TAB_BACKGROUND, "后台与传输", 210, 40, 110, 33),
                 (Button, TAB_ID_SHARING, "设备 ID 与验证码", 324, 40, 139, 33),
@@ -642,36 +644,36 @@ impl Workspace {
         add(
             Area::Page(Sharing),
             &[
-                (title, 0, "本机共享", 0, 88, 0, 36),
-                (subtitle, 0, "管理这台电脑的共享端口、配对码和访问能力。", 0, 129, 0, 23),
-                (label, HOST_STATUS, "未共享", 14, 164, -134, 24),
-                (Check, HOST_LOCK_NEXT, "下一次会话结束后锁定此电脑", 14, 188, -134, 27),
-                (Button, SHARE, "开始共享", -116, 170, 101, 31),
+                (title, 0, L::sharing.text(), 0, 88, 0, 36),
+                (subtitle, 0, L::sharing_hint.text(), 0, 129, 0, 23),
+                (label, HOST_STATUS, L::not_sharing.text(), 14, 164, -134, 24),
+                (Check, HOST_LOCK_NEXT, L::lock_after.text(), 14, 188, -134, 39),
+                (Button, SHARE, L::start_share.text(), -116, 170, 101, 31),
             ],
         )?;
         add(
             Area::Left(Sharing),
             &[
-                (section, 0, "连接信息", 14, 238, -14, 24),
-                (label, 0, "监听端口", 14, 274, -14, 21),
+                (section, 0, L::connection_information.text(), 14, 238, -14, 24),
+                (label, 0, L::listen_port.text(), 14, 274, -14, 21),
                 (port_entry, HOST_PORT, &port, 14, 298, 86, 29),
-                (label, 0, "本机配对码", 14, 343, -14, 21),
+                (label, 0, L::local_code.text(), 14, 343, -14, 21),
                 (host_code, HOST_CODE, "", 14, 367, -70, 29),
-                (Button, HOST_SHOW_CODE, "显示", -62, 367, 48, 29),
-                (Button, HOST_CODE_INFO, "安全说明", 14, 408, 72, 29),
-                (Button, HOST_QR_CODE, "连接二维码", 93, 408, 95, 29),
+                (Button, HOST_SHOW_CODE, L::show.text(), -62, 367, 48, 29),
+                (Button, HOST_CODE_INFO, L::security_info.text(), 14, 408, 72, 29),
+                (Button, HOST_QR_CODE, L::qr.text(), 93, 408, 95, 29),
             ],
         )?;
         add(
             Area::Right(Sharing),
             &[
-                (section, 0, "访问与权限", 14, 238, -14, 24),
-                (Check, ALLOW_CONTROL, "允许控制端操作键盘和鼠标", 14, 276, -14, 27),
-                (small, 0, "关闭后，已连接的控制端仍可查看画面。", 15, 311, -14, 23),
-                (Button, HOST_SESSION_TOOLS, "会话工具", 117, 338, 83, 26),
-                (Button, AUTHORIZED_DEVICES, "已授权设备", 14, 338, 95, 26),
-                (Button, COPY_CODE, "复制配对码", 14, 367, 95, 29),
-                (Button, NEW_CODE, "重新生成", 116, 367, 83, 29),
+                (section, 0, L::permissions.text(), 14, 238, -14, 24),
+                (Check, ALLOW_CONTROL, L::allow_control.text(), 14, 265, -14, 36),
+                (multiline, 0, L::allow_control_help.text(), 15, 301, -14, 35),
+                (Button, HOST_SESSION_TOOLS, L::session_tools.text(), 117, 338, 83, 26),
+                (Button, AUTHORIZED_DEVICES, L::authorized.text(), 14, 338, 95, 26),
+                (Button, COPY_CODE, L::copy_code.text(), 14, 367, 95, 29),
+                (Button, NEW_CODE, L::regenerate.text(), 116, 367, 83, 29),
                 (multiline, SHARING_TAILNET, "", 14, 402, -14, 40),
             ],
         )?;
@@ -686,7 +688,7 @@ impl Workspace {
                 (Button, ID_POLICY_INFO, "查看策略", 386, 166, 85, 30),
                 (section, 0, "临时验证码", 14, 204, 128, 22),
                 (code_label, ID_HOST_CODE, "", 14, 230, 128, 22),
-                (Button, ID_TOGGLE_CODE, "显示", 151, 226, 60, 30),
+                (Button, ID_TOGGLE_CODE, L::show.text(), 151, 226, 60, 30),
                 (Button, ID_COPY_CODE, "复制", 217, 226, 60, 30),
                 (Button, ID_REFRESH, "刷新", 283, 226, 60, 30),
                 (small, ID_HOST_STATUS, "", 14, 260, -14, 21),
@@ -701,7 +703,7 @@ impl Workspace {
                 (Kind::PolicyCombo, ID_VERIFY, "", 14, 374, -14, 122),
                 (small, ID_FIXED_STATUS, "固定密码未设置", 14, 407, -14, 20),
                 (code_entry, ID_FIXED, "", 14, 429, -142, 28),
-                (Button, ID_SET_FIXED, "设置", -134, 429, 57, 28),
+                (Button, ID_SET_FIXED, L::settings.text(), -134, 429, 57, 28),
                 (Button, ID_CLEAR_FIXED, "清除", -71, 429, 57, 28),
             ],
         )?;
@@ -758,7 +760,7 @@ impl Workspace {
             &[
                 (Button, TAB_TAILSCALE, "Tailscale", 0, 40, 101, 33),
                 (Button, TAB_ACCOUNT_LINES, "账号线路", 105, 40, 105, 33),
-                (Button, OPEN_SYNCED_RELAY, "账号中继", 214, 40, 105, 33),
+                (Button, OPEN_SYNCED_RELAY, L::account_relay.text(), 214, 40, 105, 33),
             ],
         )?;
         add(
@@ -793,7 +795,7 @@ impl Workspace {
             &[
                 (Button, TAB_KEYBOARD, "键盘与快捷键", 0, 40, 119, 33),
                 (Button, TAB_DEFAULTS, "连接默认项", 121, 40, 111, 33),
-                (Button, TAB_PRIVACY, "隐私偏好", 234, 40, 100, 33),
+                (Button, TAB_PRIVACY, L::privacy.text(), 234, 40, 100, 33),
                 (Button, TAB_UPDATES, "软件更新", 336, 40, 99, 33),
             ],
         )?;
@@ -860,17 +862,18 @@ impl Workspace {
         add(Area::Page(Defaults), &[(title, 0, "连接默认项", 0, 88, 0, 36), (subtitle, 0, "管理发起连接时的画质请求和重连方式。", 0, 129, 0, 23)])?;
         add(
             Area::Left(Defaults),
-            &[(section, 0, "显示", 14, 177, -14, 24), (label, 0, "默认画质", 14, 215, -14, 22), (Combo, VIEWER_QUALITY, "", 14, 241, -14, 240)],
+            &[(section, 0, L::show.text(), 14, 177, -14, 24), (label, 0, "默认画质", 14, 215, -14, 22), (Combo, VIEWER_QUALITY, "", 14, 241, -14, 240)],
         )?;
         add(Area::Right(Defaults), &[(section, 0, "传输", 14, 177, -14, 24), (Check, AUTO_RECONNECT, "断线后自动重连", 14, 222, -14, 27)])?;
         add(
             Area::Page(Privacy),
             &[
-                (title, 0, "隐私偏好", 0, 88, 0, 36),
+                (title, 0, L::privacy.text(), 0, 88, 0, 36),
                 (subtitle, 0, "了解配对码存储方式和本机共享的访问设置。", 0, 129, 0, 23),
                 (section, 0, "本机凭据", 14, 177, -14, 24),
                 (value, 0, "配对码由当前 Windows 账户加密保护。", 14, 216, -14, 23),
                 (Button, PRIVACY_SHARING, "打开本机共享", 14, 263, 123, 31),
+                (Button, APP_LANGUAGE, L::language.text(), 178, 312, -14, 31),
                 (Button, DIAGNOSTIC_EXPORT, "匿名诊断报告…", 14, 312, 153, 31),
             ],
         )?;
@@ -1023,7 +1026,7 @@ impl Workspace {
             return;
         }
         let label = match mode {
-            ConnectionMode::Direct => "地址",
+            ConnectionMode::Direct => L::address.text(),
             ConnectionMode::Tailnet => "Tailscale 地址",
             ConnectionMode::SyncedRelay => "中继设备标识（UUID）",
         };
@@ -1494,5 +1497,53 @@ impl Workspace {
         };
         self.theme.borrow().draw_button(item, button);
         true
+    }
+}
+
+#[cfg(test)]
+mod localization_checks {
+    use super::*;
+
+    #[test]
+    fn explicit_language_reaches_native_core_controls() {
+        let Ok(locale) = std::env::var("QUIETDESK_LOCALE_FIXTURE") else { return };
+        let (connect, share, control) = match locale.as_str() {
+            "en" => ("Connect", "Start sharing", "Allow keyboard and mouse control"),
+            "zh-CN" => ("连接", "开始共享", "允许控制端操作键盘和鼠标"),
+            _ => panic!("unknown fixture language"),
+        };
+        super::super::localization::initialize(&locale);
+        let frame = window_frame(192, 980, 630);
+        let parent = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("QuietDesk locale fixture"),
+                FRAME_STYLE,
+                0,
+                0,
+                frame.right - frame.left,
+                frame.bottom - frame.top,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let workspace = Workspace::new(parent, 192, 5908, "", false).unwrap();
+        for (page, id, expected) in [(Page::Connection, CONNECT, connect), (Page::Sharing, SHARE, share), (Page::Sharing, ALLOW_CONTROL, control)] {
+            workspace.select(page);
+            let child = unsafe { GetDlgItem(Some(parent), id as i32) }.unwrap();
+            let mut text = [0; 128];
+            let length = unsafe { GetWindowTextW(child, &mut text) } as usize;
+            assert_eq!(String::from_utf16_lossy(&text[..length]), expected);
+            let style = unsafe { GetWindowLongPtrW(child, GWL_STYLE) } as u32;
+            assert_ne!(style & WS_TABSTOP.0, 0, "{expected}");
+            if id == ALLOW_CONTROL {
+                assert_ne!(style & BS_MULTILINE as u32, 0);
+            }
+        }
+        unsafe { DestroyWindow(parent) }.unwrap();
     }
 }

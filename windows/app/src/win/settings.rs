@@ -142,6 +142,8 @@ fn default_true() -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub language: String,
     pub port: u16,
     /// This PC's pairing code, protected for this account.
     pub host_code: Option<String>,
@@ -183,6 +185,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            language: String::new(),
             port: 5908,
             host_code: None,
             allow_control: true,
