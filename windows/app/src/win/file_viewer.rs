@@ -105,7 +105,7 @@ pub(super) fn open(owner: HWND, runtime: &Handle, route: ViewerToolsRoute) {
                 }
                 let index = journal.tasks.len() - 1;
                 if let Some((client, _)) = connect(owner, runtime, route.clone(), false, 0, None) {
-                    let result = run_upload(owner, runtime, &route, client, &mut journal, index, false, false);
+                    let result = run_upload(owner, runtime, &route, client, &mut journal, index, false);
                     report(owner, result.map(|(_, result)| result), "上传完成");
                 }
             }
@@ -159,19 +159,16 @@ fn run_upload(
     client: FileTransferViewer,
     journal: &mut Journal,
     index: usize,
-    distribution: bool,
     recovering: bool,
 ) -> Option<(FileTransferViewer, Result<TransferOutcome>)> {
     let entry = journal.tasks[index].clone();
-    let id = entry.id;
-    let destination = entry.destination.clone()?;
     let source = show_result(
         owner,
         wait(owner, runtime, w!("正在复核本机文件"), ProgressMode::Abort, move |_| async move {
             tokio::task::spawn_blocking(move || entry.source()).await.map_err(|_| DeskError::invalid("无法校验本机文件"))?
         })?,
     )?;
-    let result = upload(owner, runtime, route, client, source, destination, distribution, id, recovering)?;
+    let result = upload(owner, runtime, route, client, source, &journal.tasks[index], recovering)?;
     save_outcome(owner, journal, index, &result.1)?;
     Some(result)
 }
@@ -246,11 +243,12 @@ fn upload(
     route: &ViewerToolsRoute,
     mut client: FileTransferViewer,
     source: Source,
-    path: String,
-    distribution: bool,
-    id: Uuid,
+    entry: &Entry,
     recovering: bool,
 ) -> Option<(FileTransferViewer, Result<TransferOutcome>)> {
+    let path = entry.destination.clone()?;
+    let id = entry.id;
+    let distribution = entry.batch.is_some();
     if recovering && !distribution && !client.supports_resume() {
         return Some((client, Err(DeskError::invalid("对端不支持带校验的恢复"))));
     }
@@ -835,7 +833,7 @@ fn run_batch(owner: HWND, runtime: &Handle, journal: &mut Journal, indexes: &[us
         return;
     }
     for &index in indexes {
-        let Some((next, result)) = run_upload(owner, runtime, &route, client, journal, index, true, recovering) else { return };
+        let Some((next, result)) = run_upload(owner, runtime, &route, client, journal, index, recovering) else { return };
         client = next;
         match result {
             Ok(TransferOutcome::Completed(_)) => {}
@@ -893,12 +891,12 @@ fn review(owner: HWND, runtime: &Handle, account: &Account, member: &Membership,
         let index = rows[row];
         let entry = &journal.tasks[index];
         if choice == REMOVE {
-            if let Payload::Download { size, modified, .. } = &entry.payload {
-                if entry.state == State::Interrupted {
-                    let cleanup = entry.folder().and_then(|folder| DownloadTask::persistent(folder, entry.name.clone(), entry.id, *size, *modified)?.discard());
-                    if show_result(owner, cleanup).is_none() {
-                        continue;
-                    }
+            if let Payload::Download { size, modified, .. } = &entry.payload
+                && entry.state == State::Interrupted
+            {
+                let cleanup = entry.folder().and_then(|folder| DownloadTask::persistent(folder, entry.name.clone(), entry.id, *size, *modified)?.discard());
+                if show_result(owner, cleanup).is_none() {
+                    continue;
                 }
             }
             journal.tasks.remove(index);
@@ -928,7 +926,7 @@ fn review(owner: HWND, runtime: &Handle, account: &Account, member: &Membership,
                 let Some(route) = prepare(owner, runtime, target) else { continue };
                 let Some((client, _)) = connect(owner, runtime, route.clone(), false, 0, None) else { continue };
                 if matches!(journal.tasks[index].payload, Payload::Upload { .. }) {
-                    let result = run_upload(owner, runtime, &route, client, journal, index, false, true);
+                    let result = run_upload(owner, runtime, &route, client, journal, index, true);
                     report(owner, result.map(|(_, result)| result), "上传完成");
                 } else {
                     run_download(owner, runtime, &route, client, journal, index, true);
