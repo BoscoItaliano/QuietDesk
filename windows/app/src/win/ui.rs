@@ -7,6 +7,7 @@ use super::account_lines::{
 };
 use super::account_synced_relay::{self, Reference as RelayReference};
 use super::account_ui::*;
+use super::localization::Message as L;
 use quietdesk_core::account::{DeviceId, SessionId, account_address, parse_account_address};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -502,6 +503,56 @@ impl Main {
         } else {
             self.refresh_update_controls();
         }
+    }
+
+    fn choose_language(&mut self) {
+        let options = [
+            TASKDIALOG_BUTTON { nButtonID: 1, pszButtonText: L::system_language.wide() },
+            TASKDIALOG_BUTTON { nButtonID: 2, pszButtonText: w!("简体中文") },
+            TASKDIALOG_BUTTON { nButtonID: 3, pszButtonText: w!("English") },
+        ];
+        let apply = [TASKDIALOG_BUTTON { nButtonID: IDOK.0, pszButtonText: L::apply.wide() }];
+        let config = TASKDIALOGCONFIG {
+            cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+            hwndParent: self.window,
+            dwFlags: TDF_ALLOW_DIALOG_CANCELLATION,
+            dwCommonButtons: TDCBF_CANCEL_BUTTON,
+            pszWindowTitle: L::language_title.wide(),
+            pszMainInstruction: L::language_prompt.wide(),
+            cButtons: apply.len() as u32,
+            pButtons: apply.as_ptr(),
+            cRadioButtons: options.len() as u32,
+            pRadioButtons: options.as_ptr(),
+            nDefaultRadioButton: match self.settings.language.as_str() {
+                "zh-CN" => 2,
+                "en" => 3,
+                _ => 1,
+            },
+            ..Default::default()
+        };
+        let mut button = 0;
+        let mut option = 0;
+        self.modal_prompt_open.store(true, Ordering::Release);
+        let result = unsafe { TaskDialogIndirect(&config, Some(&mut button), Some(&mut option), None) };
+        self.modal_prompt_open.store(false, Ordering::Release);
+        if result.is_err() || button != IDOK.0 {
+            return;
+        }
+        let language = match option {
+            2 => "zh-CN",
+            3 => "en",
+            _ => "",
+        };
+        if self.settings.language == language {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.settings.language, language.to_owned());
+        if let Err(error) = self.settings.save() {
+            self.settings.language = previous;
+            self.alert(&error.to_string());
+            return;
+        }
+        unsafe { MessageBoxW(Some(self.window), L::language_restart.wide(), L::language_title.wide(), MB_OK | MB_ICONINFORMATION) };
     }
 
     fn save(&self) {
@@ -1923,7 +1974,7 @@ impl Main {
     }
 
     fn edit_record(&self, connection: &Connection) {
-        self.set_text(DEVICE_HEADING, "编辑连接");
+        self.set_text(DEVICE_HEADING, L::edit_connection.text());
         self.set_text(DEVICE_DETAIL, &device_display_name(&connection.name));
         if let Some(relay) = &connection.synced_relay {
             self.set_text(ADDRESS, &relay.device.hyphenated().to_string());
@@ -1955,8 +2006,8 @@ impl Main {
     }
 
     fn reset_draft(&self) {
-        self.set_text(DEVICE_HEADING, "新建连接");
-        self.set_text(DEVICE_DETAIL, "先选连接方式，再填写被控端的连接信息。");
+        self.set_text(DEVICE_HEADING, L::new_connection.text());
+        self.set_text(DEVICE_DETAIL, L::connection_hint.text());
         self.set_text(ADDRESS, "");
         self.set_text(PORT, &self.settings.port.to_string());
         self.set_text(CODE, "");
@@ -2077,7 +2128,7 @@ impl Main {
         let Ok(menu) = (unsafe { CreatePopupMenu() }) else { return };
         let action = unsafe {
             let mut anchor = RECT::default();
-            let result = AppendMenuW(menu, MF_STRING, DETAIL_EDIT, w!("编辑连接"))
+            let result = AppendMenuW(menu, MF_STRING, DETAIL_EDIT, L::edit_connection.wide())
                 .and_then(|_| AppendMenuW(menu, MF_SEPARATOR, 0, None))
                 .and_then(|_| AppendMenuW(menu, MF_STRING, FORGET, w!("移除此记录…")))
                 .and_then(|_| GetWindowRect(self.item(DETAIL_MENU), &mut anchor));
@@ -2099,13 +2150,13 @@ impl Main {
     fn refresh_sharing_summary(&self) {
         let active = self.sharing.is_some();
         let text = if !active {
-            "共享未开启"
+            L::share_inactive.text()
         } else if self.host_effects.privacy {
-            "正在共享 · 本机隐私屏已开启"
+            L::privacy_on.text()
         } else if self.host_effects.muted {
-            "正在共享 · 默认播放设备已静音"
+            L::audio_muted.text()
         } else if self.host_activity.connected() {
-            "正在被控制"
+            L::controlled.text()
         } else {
             "本机共享已开启"
         };
@@ -2250,10 +2301,10 @@ impl Main {
         let relay = self.draft_synced_relay.borrow().clone();
         if let Some(relay) = relay {
             let Ok(device) = Uuid::parse_str(address.trim()) else {
-                return self.alert("请输入被控端的中继设备标识（UUID）。");
+                return self.alert(L::uuid_required.text());
             };
             if device.is_nil() {
-                return self.alert("请输入被控端的中继设备标识（UUID）。");
+                return self.alert(L::uuid_required.text());
             }
             let previous = self.selected().map(|index| self.settings.connections[index].clone());
             return self.connect_synced_relay(relay.for_device(device), &self.text(CODE), previous);
@@ -2266,7 +2317,7 @@ impl Main {
         if !address.is_empty() && self.workspace.tailscale_mode() && ViewerTarget::embedded_host(&address).is_none() {
             address = format!("tailscale:{address}");
         }
-        let Ok(port) = self.text(PORT).parse::<u16>() else { return self.alert("端口应为 1 到 65535 的数字") };
+        let Ok(port) = self.text(PORT).parse::<u16>() else { return self.alert(L::port_invalid.text()) };
         let draft = self.draft_tailnet.borrow();
         let (source, control) = draft.as_ref().map_or((None, None), |route| route.preference(&address));
         let control = control.map(str::to_owned);
@@ -2284,7 +2335,7 @@ impl Main {
         previous: Option<Connection>,
     ) {
         if address.is_empty() || port == 0 {
-            return self.alert("请填写被控端的地址和端口");
+            return self.alert(L::address_required.text());
         }
         let target = ViewerTarget::parse(&address, port, source, control_url, Some(self.tailnet.router()));
         self.open_manual_viewer(target, port, code, None, previous);
@@ -2344,7 +2395,7 @@ impl Main {
             Ok(None) => {}
         }
         let Some(code) = unprotect(&connection.code) else {
-            self.alert("无法读取保存的配对码。请重新编辑连接并填写配对码。");
+            self.alert(L::stored_code_unreadable.text());
             return;
         };
         if let Some(relay) = connection.synced_relay.clone() {
@@ -2368,13 +2419,13 @@ impl Main {
             self.account.share(self.account_share.clone());
             self.active_display = None;
             self.refresh_displays();
-            self.set_text(SHARE, "开始共享");
+            self.set_text(SHARE, L::start_share.text());
             self.end_lock = None;
             self.message(HOST_LOCK_NEXT, BM_SETCHECK, 0, 0);
             let _ = unsafe { EnableWindow(self.item(HOST_LOCK_NEXT), true) };
             self.extension_tools = Default::default();
             self.update_host_tool_indicator();
-            self.set_text(HOST_STATUS, "未共享");
+            self.set_text(HOST_STATUS, L::not_sharing.text());
             self.refresh_sharing_summary();
             self.updater.observe_remote_sessions(self.host_activity.connected(), self.viewers.len());
             self.refresh_update_controls();
@@ -2384,7 +2435,7 @@ impl Main {
         if lock_next_session && self.host_activity.connected() {
             return self.alert("请在当前会话结束后，再为下一次会话选择结束锁屏。");
         }
-        let Ok(port) = self.text(HOST_PORT).parse::<u16>() else { return self.alert("端口应为 1 到 65535 的数字") };
+        let Ok(port) = self.text(HOST_PORT).parse::<u16>() else { return self.alert(L::port_invalid.text()) };
         let account_only =
             self.settings.host_code.is_none() && self.account.get().and_then(|account| account.snapshot()).is_some_and(|state| state.phase == Phase::LoggedIn);
         let key = if account_only {
@@ -2425,10 +2476,10 @@ impl Main {
         ));
         let _ = unsafe { EnableWindow(self.item(HOST_LOCK_NEXT), lock_next_session) };
         self.sharing = Some(commands);
-        self.set_text(SHARE, "停止共享");
-        self.set_text(HOST_STATUS, "正在开启共享…");
+        self.set_text(SHARE, L::stop_share.text());
+        self.set_text(HOST_STATUS, L::starting_share.text());
         self.refresh_sharing_summary();
-        self.set_text(SHARING_SUMMARY, "正在准备共享");
+        self.set_text(SHARING_SUMMARY, L::preparing_share.text());
     }
 
     fn talk_key(&mut self, down: bool, repeated: bool) -> bool {
@@ -2512,7 +2563,7 @@ impl Main {
                 self.account.share(self.account_share.clone());
                 self.sharing = None;
                 self.end_lock = None;
-                self.set_text(SHARE, "开始共享");
+                self.set_text(SHARE, L::start_share.text());
                 let _ = unsafe { EnableWindow(self.item(HOST_LOCK_NEXT), true) };
                 self.set_text(HOST_STATUS, &format!("共享未开启：{reason}"));
                 self.updater.observe_remote_sessions(self.host_activity.connected(), self.viewers.len());
@@ -2522,7 +2573,7 @@ impl Main {
                 self.viewer_name = None;
                 self.extension_tools = Default::default();
                 self.update_host_tool_indicator();
-                self.update_session_status("控制端已连接，正在准备画面…".into());
+                self.update_session_status(L::viewers_ready.text().into());
                 self.updater.observe_remote_sessions(self.host_activity.connected(), self.viewers.len());
                 self.refresh_update_controls();
             }
@@ -2658,18 +2709,30 @@ impl Main {
         if request.reply.is_closed() {
             return;
         }
-        let address = request.address.map_or_else(|| "未知来源".into(), |address| address.ip().to_string());
-        let body = wide(&format!(
-            "控制端：{}（{}）\n核对数字：{}\n\n请和控制端核对屏幕上显示的数字。同意后，此设备下次可直接连接。",
-            request.name, address, request.comparison_code,
-        ));
+        let address = request.address.map_or_else(|| L::unknown_source.text().into(), |address| address.ip().to_string());
+        let body = wide(&if super::localization::english() {
+            format!(
+                "Controller: {} ({address})\nComparison code: {}\n\nCompare the code with the controller’s screen. Approval lets this device connect directly next time.",
+                request.name, request.comparison_code
+            )
+        } else {
+            format!(
+                "控制端：{}（{address}）\n核对数字：{}\n\n请和控制端核对屏幕上显示的数字。同意后，此设备下次可直接连接。",
+                request.name, request.comparison_code
+            )
+        });
+        let buttons = [
+            TASKDIALOG_BUTTON { nButtonID: IDYES.0, pszButtonText: L::approve.wide() },
+            TASKDIALOG_BUTTON { nButtonID: IDNO.0, pszButtonText: L::deny.wide() },
+        ];
         let config = TASKDIALOGCONFIG {
             cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
             hwndParent: self.window,
             dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_CALLBACK_TIMER,
-            dwCommonButtons: TDCBF_YES_BUTTON | TDCBF_NO_BUTTON,
-            pszWindowTitle: w!("QuietDesk · 连接请求"),
-            pszMainInstruction: w!("允许这台设备连接吗？"),
+            cButtons: buttons.len() as u32,
+            pButtons: buttons.as_ptr(),
+            pszWindowTitle: L::connection_request.wide(),
+            pszMainInstruction: L::approve_prompt.wide(),
             pszContent: PCWSTR(body.as_ptr()),
             nDefaultButton: IDNO.0,
             pfCallback: Some(connection_approval_event),
@@ -2984,6 +3047,7 @@ impl Main {
             }
             (DIAGNOSTIC_EXPORT, BN_CLICKED) => super::diagnostic_export::preview(self.window),
             (PRIVACY_SHARING, BN_CLICKED) => self.workspace.select(Page::Sharing),
+            (APP_LANGUAGE, BN_CLICKED) => self.choose_language(),
             (ABOUT, BN_CLICKED) => {
                 let description = format!(
                     "QuietDesk
@@ -3743,6 +3807,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             None,
         )?;
         let settings = Settings::load();
+        super::localization::initialize(&settings.language);
         super::outbound_proxy::install(&settings);
         let managed_install = crate::managed::is_managed_app();
         let mut updater = super::update::WindowUpdater::new();
@@ -3870,10 +3935,11 @@ fn workspace_enter(window: HWND, message: &MSG) -> bool {
             | RECENT_SCOPE | ALL_SCOPE | OPEN_DEVICE | DETAIL_CONNECT | DETAIL_OPTIONS | DETAIL_DISPLAY | DETAIL_TRANSPORT | DETAIL_SETTINGS | DETAIL_EDIT
             | DETAIL_MENU | DIRECT_MODE | TAILNET_MODE | SYNCED_RELAY_MODE | OPEN_SYNCED_RELAY | CANCEL_CONNECTION | ACCOUNT_LOGIN | ACCOUNT_PROBE
             | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN | ACCOUNT_CODE_LOGIN | ACCOUNT_CONNECT | ACCOUNT_BOOK_EDIT | ACCOUNT_BOOK_GROUPS | ACCOUNT_TEAM
-            | NEW_OPTIONS | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | PRIVACY_SHARING | DIAGNOSTIC_EXPORT | ABOUT | DETAIL_READY | MANAGE_RECORDS
-            | FINISH_MANAGING | AUTHORIZED_DEVICES | DRAFT_DISPLAY | DRAFT_TRANSPORT | RETURN_CONNECTION | FORGET | TAB_ACCOUNT_LINES | LINE_WEB
-            | LINE_PREV | LINE_NEXT | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_LIST_ADD | ID_LIST_REMOVE | ID_VISIT_BLOCK
-            | ID_VISIT_REPORT | HOST_SESSION_TOOLS | MACHINE_DISABLE | MACHINE_RESERVE | MACHINE_DEVICE | MACHINE_LOOKUP | MACHINE_CONFIRM | MACHINE_REVOKE => {
+            | APP_LANGUAGE | NEW_OPTIONS | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | PRIVACY_SHARING | DIAGNOSTIC_EXPORT | ABOUT | DETAIL_READY
+            | MANAGE_RECORDS | FINISH_MANAGING | AUTHORIZED_DEVICES | DRAFT_DISPLAY | DRAFT_TRANSPORT | RETURN_CONNECTION | FORGET | TAB_ACCOUNT_LINES
+            | LINE_WEB | LINE_PREV | LINE_NEXT | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_LIST_ADD | ID_LIST_REMOVE
+            | ID_VISIT_BLOCK | ID_VISIT_REPORT | HOST_SESSION_TOOLS | MACHINE_DISABLE | MACHINE_RESERVE | MACHINE_DEVICE | MACHINE_LOOKUP | MACHINE_CONFIRM
+            | MACHINE_REVOKE => {
                 SendMessageW(message.hwnd, BM_CLICK, None, None);
             }
             id if account_lines::command(id).is_some() => {

@@ -1,3 +1,4 @@
+use super::super::localization::Message as L;
 use super::super::settings::{SESSION_QUALITY_PRESETS, VIEWER_QUALITIES};
 use super::super::util::wide;
 use super::super::workspace_style::{ButtonKind, FontRole, Surface, TextTone, Theme};
@@ -117,13 +118,13 @@ pub(super) enum Mode {
 impl Mode {
     fn label(self) -> &'static str {
         match self {
-            Self::Connecting => "正在连接",
-            Self::Reconnecting => "正在重连",
-            Self::ViewOnly => "仅观看",
-            Self::Ready => "已释放控制",
-            Self::Controlling => "控制中",
-            Self::RelativeMouse => "相对鼠标锁定",
-            Self::Closing => "正在断开",
+            Self::Connecting => L::connecting.text(),
+            Self::Reconnecting => L::reconnecting.text(),
+            Self::ViewOnly => L::view_only.text(),
+            Self::Ready => L::released.text(),
+            Self::Controlling => L::controlling.text(),
+            Self::RelativeMouse => L::relative_lock.text(),
+            Self::Closing => L::disconnecting.text(),
         }
     }
 
@@ -170,7 +171,7 @@ impl Chrome {
             }
             let clipboard = Popup::items(&[(MENU_SEND_CLIPBOARD, w!("发送本机剪贴板文字")), (MENU_REQUEST_CLIPBOARD, w!("获取远端剪贴板文字"))])?;
             let more = Popup::items(&[
-                (MENU_RELEASE, w!("释放控制\tCtrl+Alt+Esc")),
+                (MENU_RELEASE, L::release_shortcut.wide()),
                 (MENU_RELATIVE_MOUSE, w!("相对鼠标")),
                 (MENU_PORT_MAPPING, w!("TCP 端口映射…")),
                 (MENU_EXTENSIONS, w!("会话工具…")),
@@ -182,7 +183,7 @@ impl Chrome {
                 (super::tools::TYPE_TEXT, w!("模拟键入…")),
                 (super::tools::CANCEL_TYPING, w!("取消模拟键入")),
                 (0, PCWSTR::null()),
-                (MENU_DISCONNECT, w!("断开远程连接")),
+                (MENU_DISCONNECT, L::disconnect.wide()),
             ])?;
             for (id, _, label) in super::tools::DESKTOP {
                 let title = wide(label);

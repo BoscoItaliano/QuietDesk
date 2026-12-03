@@ -1463,7 +1463,7 @@ pub(super) async fn run_prepared_viewer<S: ViewerSink>(
                         tokio::select! {
                             end = session => end,
                             () = route.withdrawn() => ViewerEnd {
-                                reason: "账号中继配置已撤销或更改".into(),
+                                reason: "账号中继配置已撤销或更改".into(), access_problem: None,
                                 host_ended: false, retryable: false, local_stop: false,
                             },
                         }
@@ -1525,7 +1525,9 @@ async fn viewer_session<S: ViewerSink>(
         let _ = finished.send(result);
     });
     if let Err(error) = decoding {
-        return ViewerEnd { reason: format!("无法启动解码线程：{error}"), host_ended: false, retryable: false, local_stop: false };
+        return ViewerEnd {
+            reason: format!("无法启动解码线程：{error}"), access_problem: None, host_ended: false, retryable: false, local_stop: false
+        };
     }
     let Ok((hevc_decodable, av1_decodable)) = decode_ready.await else {
         return match decode_result.await {

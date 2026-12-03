@@ -3,6 +3,7 @@
 use super::account_routes::ViewerToolsRoute;
 use super::app::{DisplayGeometry, Frame, ViewerSink, ViewerTarget};
 use super::clipboard;
+use super::localization::Message as L;
 use super::relative_mouse::RelativeMouse;
 use super::settings::{SESSION_QUALITY_PRESETS, Settings, TailnetSource, VIEWER_QUALITIES};
 use super::tailnet::TailnetRoute;
@@ -1693,7 +1694,7 @@ impl Canvas {
                 if !can_control {
                     unsafe { self.release() };
                 }
-                self.set_status(if can_control { "被控端允许控制" } else { "被控端已关闭控制" });
+                self.set_status(if can_control { L::control_allowed.text() } else { L::control_disabled.text() });
                 unsafe { self.draw() };
             }
             ViewerEvent::Paused { paused, error } => {
@@ -2067,14 +2068,20 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                     canvas.closing = true;
                     let _ = KillTimer(Some(window), RETRY_TIMER);
                     canvas.retry_panel.visible(false);
-                    canvas.set_status(&format!("已结束：{}", end.reason));
+                    let reason = match end.access_problem {
+                        Some(quietdesk_core::error::AccessProblem::Denied) => L::connection_denied.text(),
+                        Some(quietdesk_core::error::AccessProblem::BadSecret) => L::bad_secret.text(),
+                        None if end.host_ended && end.reason == quietdesk_core::messages::HOST_ENDED_REASON => L::host_ended.text(),
+                        None => super::localization::connection_error(&end.reason),
+                    };
+                    canvas.set_status(reason);
                     *canvas.mailbox.frame.lock().unwrap() = Frame::default();
                     canvas.bitmap = None;
                     canvas.draw();
                     let detail = canvas
                         .session_tools
                         .unconfirmed_on_disconnect()
-                        .map_or_else(|| end.reason.clone(), |tool| format!("{}\n\n{tool}：连接断开前未收到被控端回执，执行结果未知。", end.reason));
+                        .map_or_else(|| reason.to_owned(), |tool| format!("{reason}\n\n{tool}：连接断开前未收到被控端回执，执行结果未知。"));
                     let text = wide(&detail);
                     MessageBoxW(Some(window), PCWSTR(text.as_ptr()), w!("QuietDesk"), MB_OK | MB_ICONINFORMATION);
                 }

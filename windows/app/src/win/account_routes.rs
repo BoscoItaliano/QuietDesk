@@ -201,7 +201,7 @@ impl ViewerTarget {
                     credential
                 }
                 Ok(ExchangeResult::Approved { .. }) => return Err(DeskError::invalid("团队会话凭据无效")),
-                Ok(ExchangeResult::Rejected(rejection)) => return Err(DeskError::invalid(rejection.message)),
+                Ok(ExchangeResult::Rejected(rejection)) => return Err(DeskError::invalid(rejection.message).with_access_problem(&rejection.reason)),
                 Err(error) if error.retry_next_route() => {
                     failure = DeskError::Network(error.to_string());
                     continue;
@@ -318,7 +318,7 @@ impl ViewerTarget {
                     credential
                 }
                 ExchangeResult::Approved { .. } => return Err(DeskError::invalid("账号会话凭据无效")),
-                ExchangeResult::Rejected(rejection) => return Err(DeskError::invalid(rejection.message)),
+                ExchangeResult::Rejected(rejection) => return Err(DeskError::invalid(rejection.message).with_access_problem(&rejection.reason)),
             };
             return Ok((route, credential, dial));
         }
@@ -382,7 +382,7 @@ impl ViewerTarget {
                         } else {
                             rejection.message
                         };
-                        return Err(DeskError::invalid(message));
+                        return Err(DeskError::invalid(message).with_access_problem(&rejection.reason));
                     }
                 }
             } else {
