@@ -432,9 +432,26 @@ public struct Hello: Codable, Sendable {
     }
 }
 
+public struct ManagedDesktopRecovery: Codable, Equatable, Sendable {
+    public let organizationId: UUID
+    public let machineId: UUID
+    public let viewerDevice: UUID
+    public let grantId: UUID
+    public let challenge: UUID
+}
+
 public struct ControlStatus: Codable, Sendable {
     public let canControl: Bool
-    public init(canControl: Bool) { self.canControl = canControl }
+    public let managedIdleLocked: Bool?
+    public let managedInputEpoch: UUID?
+    public let managedRecovery: ManagedDesktopRecovery?
+
+    public init(canControl: Bool, managedIdleLocked: Bool? = nil, managedInputEpoch: UUID? = nil, managedRecovery: ManagedDesktopRecovery? = nil) {
+        self.canControl = canControl
+        self.managedIdleLocked = managedIdleLocked
+        self.managedInputEpoch = managedInputEpoch
+        self.managedRecovery = managedRecovery
+    }
 }
 
 public struct RemoteInput: Codable, Sendable {
@@ -464,6 +481,7 @@ public struct RemoteInput: Codable, Sendable {
     public var deltaY: Double = 0
     public var clicks: Int = 1
     public var isRepeat: Bool = false
+    public var managedInputEpoch: UUID?
     public var independentCapsLock: Bool?
     // Scroll detail for hosts that apply it; older hosts ignore it and inject deltaX/deltaY as pixels.
     // A wheel without precise deltas sends its line deltas; a trackpad or similar device sends its phases.

@@ -2,6 +2,27 @@ import Foundation
 import QuietDeskCore
 
 func runSessionIdleChecks() {
+    run("Managed desktops lock even with continuous viewing and ignore activity from other sessions") {
+        let start = ContinuousClock.now
+        var viewing = ManagedDesktopIdleLock(seconds: 15, now: start)
+        var controlling = ManagedDesktopIdleLock(seconds: 15, now: start)
+        for second in 1..<15 {
+            try check(viewing.evaluate(at: start + .seconds(second)), "Viewing timed out early")
+            try check(controlling.recordInput(at: start + .seconds(second)), "Authorized input failed to refresh deadline")
+        }
+        let deadline = start + .seconds(15)
+        try check(!viewing.recordInput(at: deadline), "Input at the deadline prevented locking")
+        try check(controlling.evaluate(at: deadline), "Another window inherited the lock state")
+        guard let challenge = viewing.challenge else { throw DeskError.invalid("Expected a lock challenge") }
+        try check(!viewing.resume(challenge: UUID(), at: deadline), "Unrelated challenge opened the lock")
+        try check(!controlling.resume(challenge: challenge, at: deadline), "A challenge opened another window")
+        try check(!viewing.recordInput(at: deadline + .seconds(1)), "Late input resumed the locked session")
+        try check(viewing.resume(challenge: challenge, at: deadline + .seconds(2)), "Matching verification failed")
+        try check(!viewing.resume(challenge: challenge, at: deadline + .seconds(3)), "One-time verification could be replayed")
+        try check(!viewing.recordInput(at: deadline + .seconds(3)), "An input from before the lock entered the resumed control stream")
+        try check(viewing.recordInput(at: deadline + .seconds(3), epoch: challenge), "Current input was refused after verification")
+        try check(!viewing.evaluate(at: deadline + .seconds(18)) && viewing.challenge != challenge, "Next idle interval did not require a fresh challenge")
+    }
     run("Idle pause occurs once after ten minutes away and only attended activity resumes") {
         var policy = SessionIdlePolicy(now: 10)
         try check(!policy.tick(now: 609.99, attended: false), "Paused before ten minutes")

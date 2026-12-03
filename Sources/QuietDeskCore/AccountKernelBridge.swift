@@ -211,6 +211,7 @@ public struct OrganizationSessionPolicy: Codable, Equatable, Sendable {
     public let dataRules: DataRules?
 
     public struct DataRules: Codable, Equatable, Sendable {
+        public let idleLockSeconds: Int?
         public let denyFilesToHost: Bool?
         public let denyFilesToViewer: Bool?
         public let denyClipboardToHost: Bool?

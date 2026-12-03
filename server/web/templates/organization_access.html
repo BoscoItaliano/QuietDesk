@@ -10,14 +10,18 @@
   </nav>
   <p>当前客户 <strong>{{$org.Name}}</strong> · {{organizationRole $org.Role}}</p>
 </section>
-{{if and $page.DataRules $page.DataRules.VerifyViewer}}
+{{if and $page.DataRules (or $page.DataRules.VerifyViewer $page.DataRules.IdleLockSeconds)}}
 <section class="panel">
-  <h2>验证下一次桌面连接</h2>
-  <p>核对目标组织设备和本人的观看设备后选择可用的验证方式。验证五分钟内有效，只能签发一次授权。请保持此网页会话登录。</p>
+  <h2>验证桌面连接</h2>
+  <p>核对目标组织设备和本人的观看设备后选择可用的验证方式。验证五分钟内有效，只能签发一次授权。请保持此网页会话登录。{{if $page.DataRules.IdleLockSeconds}}恢复空闲锁定时，请同时填写 QuietDesk 显示的会话 ID 和挑战 ID。{{end}}</p>
   <form method="post" action="{{$d.Back}}" class="fields" {{if and $page.DesktopPasskeyEnabled $d.PasskeysAvailable}}data-passkey="get"{{end}}>
     <input type="hidden" name="csrf" value="{{.CSRF}}">
-    <label>组织设备 ID<input name="targetMachine" required maxlength="36"></label>
-    <label>本人的观看设备 UUID<input name="viewerDevice" required maxlength="36"></label>
+    <label>组织设备 ID<input name="targetMachine" value="{{$d.IdleTarget}}" required maxlength="36"></label>
+    <label>本人的观看设备 UUID<input name="viewerDevice" value="{{$d.IdleViewer}}" required maxlength="36"></label>
+    {{if $page.DataRules.IdleLockSeconds}}
+    <label>空闲锁定会话 ID<input name="idleGrant" value="{{$d.IdleGrant}}" maxlength="36"></label>
+    <label>空闲锁定挑战 ID<input name="idleChallenge" value="{{$d.IdleChallenge}}" maxlength="36"></label>
+    {{end}}
     <label>动态验证码<input name="totp" required inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}"></label>
     <div class="form-actions">
       <button name="action" value="verify-desktop">使用动态验证码</button>
@@ -36,8 +40,9 @@
     <input type="hidden" name="policyRevision" value="{{$page.PolicyRevision}}">
     {{$r := $page.DataRules}}
     <label><input type="checkbox" name="verifyViewer" {{if and $r $r.VerifyViewer}}checked{{end}}>观看者每次连接前再次验证</label>
+    <label>受管桌面空闲锁定（0 为关闭，15–60 秒）<input type="number" name="idleLockSeconds" min="0" max="60" value="{{if $r}}{{$r.IdleLockSeconds}}{{else}}0{{end}}"></label>
     {{if or $d.PasskeysAvailable $page.DesktopPasskeyEnabled}}
-    <label><input type="checkbox" name="allowPasskey" {{if $page.DesktopPasskeyEnabled}}checked{{end}}>允许使用已登记的通行密钥验证桌面连接</label>
+    <label><input type="checkbox" name="allowPasskey" {{if $page.DesktopPasskeyEnabled}}checked{{end}}>允许使用已登记的通行密钥验证桌面连接和恢复锁定</label>
     {{end}}
     <label><input type="checkbox" name="filesToHost" {{if and $r $r.FilesToHost}}checked{{end}}>禁止观看端发送文件到主机</label>
     <label><input type="checkbox" name="filesToViewer" {{if and $r $r.FilesToViewer}}checked{{end}}>禁止主机发送文件到观看端</label>

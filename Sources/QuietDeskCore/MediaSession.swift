@@ -342,9 +342,11 @@ public final class MediaSession: @unchecked Sendable {
     private var lastDecodedAt: TimeInterval?
 
     public static func host(control: Peer, key: PairingKey, port: UInt16, settings: StreamSettings,
-                            relayRouting: Bool = false, udpEnabled: Bool = true) throws -> MediaSession {
+                            relayRouting: Bool = false, udpEnabled: Bool = true,
+                            hostAllowsSensitiveTraffic: (@Sendable () -> Bool)? = nil) throws -> MediaSession {
         try MediaSession(control: control, key: key, side: .host, host: nil, port: port, settings: settings,
-                         udpEnabled: udpEnabled, relayRouting: relayRouting, relayedDatagram: false)
+                         udpEnabled: udpEnabled, relayRouting: relayRouting, relayedDatagram: false,
+                         hostAllowsSensitiveTraffic: hostAllowsSensitiveTraffic)
     }
 
     public static func viewer(control: Peer, key: PairingKey, host: String, port: UInt16,
@@ -358,11 +360,12 @@ public final class MediaSession: @unchecked Sendable {
 
     private init(control: Peer, key: PairingKey, side: Side, host: String?, port: UInt16,
                  settings: StreamSettings, udpEnabled: Bool, relayRouting: Bool, relayedDatagram: Bool,
-                 outboundProxy: OutboundProxy? = nil) throws {
+                 outboundProxy: OutboundProxy? = nil, hostAllowsSensitiveTraffic: (@Sendable () -> Bool)? = nil) throws {
         try settings.validateControlValues()
         guard port > 0 else { throw DeskError.invalid("媒体端口无效") }
         self.control = control; self.key = key; self.side = side; self.host = host
         self.outboundProxy = outboundProxy
+        self.hostAllowsSensitiveTraffic = hostAllowsSensitiveTraffic
         self.port = port; self.settings = settings; self.udpEnabled = udpEnabled
         relayRoutingEnabled = relayRouting
         initialDatagramRelayed = relayedDatagram
@@ -419,6 +422,8 @@ public final class MediaSession: @unchecked Sendable {
         return true
     }
 
+    private let hostAllowsSensitiveTraffic: (@Sendable () -> Bool)?
+
     public func sendVideo(_ packet: VideoPacket) {
         queue.async { [weak self] in self?.sendFrame(packet) }
     }
@@ -435,6 +440,7 @@ public final class MediaSession: @unchecked Sendable {
     public func sendReliableData(_ message: Message) {
         queue.async { [weak self] in
             guard let self, !self.stopped else { return }
+            guard self.hostAllowsSensitiveTraffic?() ?? true else { return }
             if Self.isBulk(message.kind), self.bulkBound, let peer = self.bulkPeer { peer.send(message) }
             else { self.control.send(message) }
         }
@@ -448,7 +454,7 @@ public final class MediaSession: @unchecked Sendable {
         packet.append(Self.cursorPositionDatagramKind)
         packet.append(encoded)
         queue.async { [weak self, packet] in
-            guard let self, !self.stopped else { return }
+            guard let self, !self.stopped, self.hostAllowsSensitiveTraffic?() ?? true else { return }
             if !self.paused, !self.configurationSuspended, self.datagramInteractiveNegotiated,
                self.udpVerified, let peer = self.udpPeer, self.sendDatagram(packet, using: peer) {
                 return
@@ -492,7 +498,8 @@ public final class MediaSession: @unchecked Sendable {
         datagram.append(Self.audioPacketDatagramKind)
         datagram.append(encoded)
         queue.async { [weak self, datagram] in
-            guard let self, !self.stopped, !self.paused, !self.configurationSuspended else { return }
+            guard let self, !self.stopped, !self.paused, !self.configurationSuspended,
+                  self.hostAllowsSensitiveTraffic?() ?? true else { return }
             if self.datagramAudioNegotiated, self.udpVerified, let peer = self.udpPeer {
                 _ = self.sendDatagram(datagram, using: peer)
                 return
@@ -1576,7 +1583,7 @@ public final class MediaSession: @unchecked Sendable {
     private func sendFrame(_ packet: VideoPacket) {
         guard side == .host, !stopped else { return }
         observeLocalScheduling()
-        guard !paused, !configurationSuspended else { onAcknowledged?(packet.sequence); return }
+        guard !paused, !configurationSuspended, hostAllowsSensitiveTraffic?() ?? true else { onAcknowledged?(packet.sequence); return }
         if recoveryHold, transaction == nil { onAcknowledged?(packet.sequence); requestRecovery(); return }
         guard negotiated, let target = transaction.map({ ($0.stream, $0.path) }) ?? active.map({ ($0.stream, $0.path) }) else {
             if !negotiated, packet.sps.isEmpty { noteVideoSendBacklog() }
@@ -1989,6 +1996,10 @@ public final class MediaSession: @unchecked Sendable {
         pacingCredit = min(burst, pacingCredit + max(0, now - pacingUpdatedAt) * bytesPerSecond)
         pacingUpdatedAt = now
         while datagramOffset < pendingDatagrams.count {
+            guard hostAllowsSensitiveTraffic?() ?? true else {
+                clearDatagrams()
+                return
+            }
             let item = pendingDatagrams[datagramOffset]
             if item.header.stream != transaction?.stream && item.header.stream != active?.stream {
                 pendingDatagramBytes -= item.data.count; datagramOffset += 1; continue

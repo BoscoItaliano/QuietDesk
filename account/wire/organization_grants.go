@@ -12,6 +12,7 @@ const (
 )
 
 type OrganizationGrantIssue struct {
+	IdleLockCapability  string  `json:"idleLockCapability,omitempty"`
 	DirectoryEpoch      *uint64 `json:"directoryEpoch,omitempty"`
 	OrganizationID      string  `json:"organizationId"`
 	MachineID           string  `json:"machineId"`
@@ -28,6 +29,8 @@ type OrganizationGrant struct {
 }
 
 type OrganizationGrantCheck struct {
+	IdleLockCapability  string `json:"idleLockCapability,omitempty"`
+	IdleChallenge       string `json:"idleChallenge,omitempty"`
 	PolicyCapability    string `json:"policyCapability,omitempty"`
 	DataRulesCapability string `json:"dataRulesCapability,omitempty"`
 	ID                  string `json:"id,omitempty"`
@@ -38,10 +41,20 @@ type OrganizationGrantCheck struct {
 }
 
 type OrganizationGrantLease struct {
+	IdleRecovery    *OrganizationIdleRecovery  `json:"idleRecovery,omitempty"`
+	IdleVerified    bool                       `json:"idleVerified,omitempty"`
 	Policy          *OrganizationSessionPolicy `json:"policy,omitempty"`
 	ID              string                     `json:"id"`
 	ExpiresAt       int64                      `json:"expiresAt"`
 	RemainingMillis int64                      `json:"remainingMillis"`
+}
+
+type OrganizationIdleRecovery struct {
+	OrganizationID string `json:"organizationId"`
+	MachineID      string `json:"machineId"`
+	ViewerDevice   string `json:"viewerDevice"`
+	GrantID        string `json:"grantId"`
+	Challenge      string `json:"challenge"`
 }
 
 type OrganizationGrantRevoke struct {

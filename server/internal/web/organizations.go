@@ -14,7 +14,8 @@ import (
 const organizationHome = "/me/organizations"
 
 type organizationView struct {
-	PasskeysAvailable bool
+	PasskeysAvailable                                bool
+	IdleTarget, IdleViewer, IdleGrant, IdleChallenge string
 	wire.OrganizationPage
 	View                        string
 	Actor                       string

@@ -22,10 +22,11 @@ for (const form of document.querySelectorAll("form[data-passkey]")) {
   const endpoint = new URL(form.getAttribute("action") || window.location.href, document.baseURI);
   (create ? form : button).addEventListener(create ? "submit" : "click", async (event) => {
     event.preventDefault();
-    const fields = create ? ["passkeyLabel", "totp"] : ["targetMachine", "viewerDevice"];
+    const fields = create ? ["passkeyLabel", "totp"] : ["targetMachine", "viewerDevice", "idleGrant", "idleChallenge"];
     const data = new URLSearchParams({ csrf: form.elements.csrf.value });
     for (const name of fields) {
       const input = form.elements.namedItem(name);
+      if (!input) continue;
       if (!input.reportValidity()) return;
       data.set(name, input.value);
     }
@@ -59,7 +60,7 @@ for (const form of document.querySelectorAll("form[data-passkey]")) {
       data.set("credential", JSON.stringify(credential.toJSON()));
       await post("passkey-finish");
       const next = new URL(endpoint);
-      if (!create) next.searchParams.set("saved", "1");
+      if (!create) next.searchParams.set("saved", data.get("idleGrant") ? "idle-verified" : "1");
       window.location.assign(next);
     } catch (error) {
       status.textContent = error instanceof TypeError || error instanceof SyntaxError

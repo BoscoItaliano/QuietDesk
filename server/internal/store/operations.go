@@ -260,7 +260,7 @@ func revokeRestoredOrganizationCredentials(ctx context.Context, name string, ver
 			UPDATE organization_grants SET revoked_at=unixepoch()
 				WHERE revoked_at IS NULL AND (access_request_id IS NOT NULL OR EXISTS(
 					SELECT 1 FROM settings WHERE key='organization.data-rules:' || organization_grants.organization_id));
-			DELETE FROM settings WHERE key GLOB 'organization.desktop-proof:*';`)
+			DELETE FROM settings WHERE key GLOB 'organization.desktop-proof:*' OR key GLOB 'organization.idle-lock:*';`)
 		return err
 	})
 }

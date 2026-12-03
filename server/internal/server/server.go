@@ -107,6 +107,7 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 			return
 		}
 		features.ScopedAssist = true
+		features.OrganizationIdleLock = features.Organizations
 		features.TemporaryAssist = settings.TemporaryAssist && settings.IDConnect && features.PlatformRelay
 		features.MailConfigured = nil
 		if configured, mailErr := services.Mail.AvailableIn(ctx, db); mailErr == nil {
