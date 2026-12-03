@@ -89,6 +89,7 @@ public enum MessageKind: UInt8, Sendable {
     case controlHandoff = 72
     case reverseShareControl = 73
     case reverseShareVideo = 74
+    case serialBridge = 75
 }
 // END WIRE REGISTRY
 

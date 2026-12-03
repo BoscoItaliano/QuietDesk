@@ -874,6 +874,38 @@ final class DeskModel: ObservableObject, Identifiable {
         inboundSessions.first { $0.hostSession.connectionID == id }?.hostSession.pdfPrint
     }
 
+    func inboundSerialBridge(_ id: UUID) -> MacSerialBridge? {
+        inboundSessions.first { $0.hostSession.connectionID == id }?.hostSession.serialBridge
+    }
+
+    func openInboundSerialBridge(_ id: UUID) {
+        guard let owner = inboundSessions.first(where: { $0.hostSession.connectionID == id }),
+              hasLocalDisplayConfirmation() else { return }
+        let host = owner.hostSession
+        let panel = host.serialPanel ?? MacSerialBridgePanel(bridge: host.serialBridge, peerName: host.inboundLabel) {
+            [weak owner, weak host] device, since in
+            guard let owner, let host, owner.hostSession === host, owner.hasLocalDisplayConfirmation(since: since),
+                  !owner.hostApprovalBlocksInput else { return }
+            host.serialBridge.approve(device)
+        }
+        host.serialPanel = panel
+        panel.present()
+    }
+
+    var viewerSerialBridge: MacSerialBridge { viewerSession.serialBridge }
+
+    func openViewerSerialBridge() {
+        canvas.releaseControl()
+        let viewer = viewerSession
+        let panel = viewer.serialPanel ?? MacSerialBridgePanel(bridge: viewer.serialBridge, peerName: remoteName) {
+            [weak self, weak viewer] device, since in
+            guard let self, let viewer, self.viewerSession === viewer, self.hasLocalDisplayConfirmation(since: since) else { return }
+            viewer.serialBridge.approve(device)
+        }
+        viewer.serialPanel = panel
+        panel.present()
+    }
+
     func chooseInboundPDF(_ id: UUID) {
         guard ScreenLockState.isUnlockedOnConsole, hasLocalDisplayConfirmation(), !hostApprovalBlocksInput else { return }
         inboundPDFPrint(id)?.choosePDF()
@@ -1719,6 +1751,7 @@ final class DeskModel: ObservableObject, Identifiable {
         guard viewerViewOnlyLock != locked else { return }
         viewerViewOnlyLock = locked
         viewerTerminal.accessChanged()
+        viewerSerialBridge.accessChanged()
         if persist { UserDefaults.standard.set(locked, forKey: "viewerViewOnlyLock") }
         guard mode == .viewer else { return }
         if locked {
@@ -3494,6 +3527,17 @@ final class DeskModel: ObservableObject, Identifiable {
                 }
                 if identity.permitsStandalone, host.organizationPolicy == nil,
                    host.accountConnection?.organization != true, !root.managedMac.recoveryEnabled {
+                    host.serialBridge.register(in: host.extensions, allowed: { [weak owner, weak host, weak root] in
+                        guard let owner, let host, let root else { return false }
+                        return owner.connected && !root.managedMac.recoveryEnabled && !host.paused
+                            && !owner.sessionEffects.privacy && !owner.sessionEffects.dimBuiltInDisplay
+                            && ScreenLockState.isUnlockedOnConsole
+                            && host.tools?.gate.snapshot.permissions.contains(.input) == true
+                    }) { [weak candidate] in candidate?.send($0) }
+                    host.serialBridge.sessionEnded = { [weak host] in
+                        host?.serialPanel?.dismiss()
+                        host?.serialPanel = nil
+                    }
                     host.reverseShare.register(in: host.extensions, remoteLabel: host.inboundLabel,
                         localApproval: { [weak owner] since in
                             guard let owner, owner.connected, ScreenLockState.isUnlockedOnConsole else { return false }
@@ -5908,6 +5952,15 @@ final class DeskModel: ObservableObject, Identifiable {
             viewer.extensions.registerOutbound(.powerActionOutcome)
             if displayWindowTarget == nil, accountAttempt?.destination.teamDevice == nil,
                accountAttempt?.destination.discoversByID != true {
+                viewer.serialBridge.register(in: viewer.extensions, allowed: { [weak self, weak viewer] in
+                    guard let self, let viewer else { return false }
+                    return self.connected && !self.viewerViewOnlyLock && !self.sessionPaused
+                        && ScreenLockState.isUnlockedOnConsole && viewer.tools.allows(.input)
+                }) { [weak candidate] in candidate?.send($0) }
+                viewer.serialBridge.sessionEnded = { [weak viewer] in
+                    viewer?.serialPanel?.dismiss()
+                    viewer?.serialPanel = nil
+                }
                 viewer.reverseShare.register(in: viewer.extensions, localApproval: { [weak self] since in
                     guard let self, self.connected, ScreenLockState.isUnlockedOnConsole else { return false }
                     return self.hasLocalDisplayConfirmation(since: since)
@@ -5942,6 +5995,7 @@ final class DeskModel: ObservableObject, Identifiable {
                                   permissionsChanged: { [weak self] removed in
                 guard let self else { return }
                 self.viewerSession.pdfPrint.accessChanged()
+                self.viewerSession.serialBridge.accessChanged()
                 if removed.contains(.view) { self.viewerSession.camera.stop() }
                 self.viewerSession.collaboration.updateSnapshot(self.viewerSession.tools.snapshot)
                 if removed.contains(.input) || !self.effectiveViewerCanControl { self.canvas.releaseControl() }
@@ -6829,6 +6883,7 @@ final class DeskModel: ObservableObject, Identifiable {
         hostSession.camera.accessChanged()
         hostSession.pdfPrint.accessChanged()
         hostSession.terminal.accessChanged()
+        hostSession.serialBridge.accessChanged()
     }
 
     private func receiveControlStatusSubscription(_ message: Message, peer: Peer) throws {
@@ -6848,6 +6903,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 hostSession.collaboration.negotiated()
                 try hostSession.tools?.negotiated()
                 hostSession.pdfPrint.accessChanged()
+                hostSession.serialBridge.accessChanged()
                 sendHostCollaborationCanvas(hostSession, to: peer)
                 hostRoot.publishInboundSessions()
             }
@@ -6985,6 +7041,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 viewerSession.controlHandoff.negotiated()
                 viewerSession.collaboration.negotiated()
                 viewerTerminal.accessChanged()
+                viewerSession.serialBridge.accessChanged()
             }
             return
         }
@@ -8611,7 +8668,12 @@ final class DeskModel: ObservableObject, Identifiable {
             connectionDiagnostics?.setPaused(pauseTransmission.appliedPaused)
             sessionPaused = idlePolicy.isPaused || pauseTransmission.desiredPaused || pauseTransmission.appliedPaused
             sessionPauseWorking = pauseTransmission.pending != nil || pauseTransmission.freshFrameToken != nil
-        } else { sessionPaused = hostSession.paused; sessionPauseWorking = hostSession.pauseTask != nil }
+            viewerSerialBridge.accessChanged()
+        } else {
+            sessionPaused = hostSession.paused
+            sessionPauseWorking = hostSession.pauseTask != nil
+            hostSession.serialBridge.accessChanged()
+        }
         canvas.updateSystemShortcutCapture(sessionActive: mode == .viewer && connected && effectiveViewerCanControl && !sessionInputSuspended && !desktopActionWorking,
             accessibility: localAccessibility, inputMonitoring: localInputMonitoring)
         canvas.usesCapsLockActions = capsLockRunning && capsLockEnabled && supportsInputActions && effectiveViewerCanControl && !sessionInputSuspended && !desktopActionWorking

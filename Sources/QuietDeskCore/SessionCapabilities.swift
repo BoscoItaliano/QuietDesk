@@ -21,6 +21,7 @@ public enum SessionCapability: UInt16, CaseIterable, Sendable {
     case controlHandoff = 17
     case reverseShare = 18
     case sessionPrintQueue = 19
+    case serialBridge = 20
 }
 
 private let maximumCapabilityOfferBytes = 128

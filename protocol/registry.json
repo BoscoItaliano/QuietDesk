@@ -910,6 +910,18 @@
       "requires": "reverseShare + current bilateral view-only consent",
       "max_payload_bytes": 524288,
       "example": "Collaboration.md"
+    },
+    {
+      "id": 75,
+      "swift": "serialBridge",
+      "rust": null,
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "serialBridge + sessionPermissions + bilateral device consent for stream traffic",
+      "max_payload_bytes": 1041,
+      "example": "SessionSerialBridge.md"
     }
   ],
   "capabilities": [
@@ -1064,6 +1076,14 @@
       "direction": "both",
       "requires": "sessionPDFPrint + sessionPermissions + filesToViewer",
       "example": "SessionPeripherals.md"
+    },
+    {
+      "id": 20,
+      "swift": "serialBridge",
+      "rust": null,
+      "direction": "both",
+      "requires": "sessionPermissions + native serial approval UI",
+      "example": "SessionSerialBridge.md"
     }
   ],
   "fixtures": "fixtures/rwp-01",

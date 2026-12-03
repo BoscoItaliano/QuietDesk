@@ -64,6 +64,8 @@ final class HostSession {
     let reverseShare = MacReverseShare(role: .originalHost)
     let camera = MacSessionCamera(source: AVSessionCameraSource())
     let pdfPrint = MacSessionPDFPrint(host: true)
+    let serialBridge = MacSerialBridge(host: true)
+    var serialPanel: MacSerialBridgePanel?
     let terminal = MacInteractiveTerminal(host: true)
     var terminalPanel: MacInteractiveTerminalPanel?
     var tools: MacHostSessionTools?
@@ -284,6 +286,8 @@ final class ViewerSession {
     let tools = ViewerSessionTools()
     let camera = MacSessionCamera()
     let pdfPrint = MacSessionPDFPrint(host: false)
+    let serialBridge = MacSerialBridge(host: false)
+    var serialPanel: MacSerialBridgePanel?
     let terminal = MacInteractiveTerminal(host: false)
     var terminalPanel: MacInteractiveTerminalPanel?
     var pendingPreset: (preset: SessionQualityPreset, settings: StreamSettings)?
