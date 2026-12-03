@@ -251,7 +251,8 @@ async fn live_session(
                 choice = decisions.recv(), if reported => {
                     match choice {
                         Some(Decision::SetControl(allowed)) => { let _ = commands.send(HostCommand::AllowControl(allowed)); }
-                        _ => {}
+                        Some(Decision::View | Decision::Deny) => {}
+                        None => return Ok("协助已结束".into()),
                     }
                 }
                 _ = tokio::time::sleep_until(next_poll.into()) => {
@@ -316,7 +317,8 @@ async fn invitation(guest: &Guest, code: String, decisions: &mut mpsc::Unbounded
                 let decision = match choice {
                     Some(Decision::View) => "view",
                     Some(Decision::Deny) => "deny",
-                    _ => continue,
+                    Some(Decision::SetControl(_)) => continue,
+                    None => return Ok("协助已结束".into()),
                 };
                 json!({"action":"decide", "invite":invite,"decision":decision})
             }
