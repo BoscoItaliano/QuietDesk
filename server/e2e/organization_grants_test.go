@@ -114,14 +114,16 @@ func TestOrganizationGrantKernel(t *testing.T) {
 	viewer, viewerActor := login("org-viewer")
 	wrong, wrongActor := login("org-wrong")
 	req := orgGrantSetup(t, f, hostActor, viewerActor)
-	for _, epoch := range []*uint64{nil, &hostState.DirectoryEpoch} {
-		policy, err := host.ManagedHostAccess(t.Context(), epoch)
-		if err != nil || policy.OrganizationID != req.OrganizationID || policy.Required {
-			t.Fatalf("signed host policy: %+v, %v", policy, err)
-		}
+	legacy, err := host.ManagedHostAccess(t.Context())
+	if err != nil || legacy.OrganizationID != req.OrganizationID || legacy.Required {
+		t.Fatalf("signed host policy: %+v, %v", legacy, err)
+	}
+	policy, err := host.ManagedHostAccessAtEpoch(t.Context(), &hostState.DirectoryEpoch)
+	if err != nil || policy.OrganizationID != legacy.OrganizationID || policy.Required != legacy.Required {
+		t.Fatalf("signed host policy for current directory session: %+v, %v", policy, err)
 	}
 	staleEpoch := hostState.DirectoryEpoch + 1
-	if _, err := host.ManagedHostAccess(t.Context(), &staleEpoch); kernel.PublicError(err) != kernel.ErrNotLogged {
+	if _, err := host.ManagedHostAccessAtEpoch(t.Context(), &staleEpoch); kernel.PublicError(err) != kernel.ErrNotLogged {
 		t.Fatalf("host policy accepted a different sign-in generation: %v", err)
 	}
 	if err := host.SetHost(kernel.HostStatus{Sharing: true, Port: 5908}); err != nil {

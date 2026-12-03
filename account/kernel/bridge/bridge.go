@@ -532,7 +532,7 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 		if err := read(request.Params, &params); err != nil {
 			return nil, err
 		}
-		return k.ManagedHostAccess(ctx, params.DirectoryEpoch)
+		return k.ManagedHostAccessAtEpoch(ctx, params.DirectoryEpoch)
 	case "account.organization.policy.read":
 		var params wire.OrganizationPolicyRead
 		if err := read(request.Params, &params); err != nil {
