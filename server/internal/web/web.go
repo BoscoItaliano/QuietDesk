@@ -107,6 +107,8 @@ var templates = template.Must(template.New("pages").Funcs(template.FuncMap{
 			return "组织所有者"
 		case wire.OrganizationAdmin:
 			return "组织管理员"
+		case wire.OrganizationTechnician:
+			return "委派技术员"
 		default:
 			return "组织成员"
 		}

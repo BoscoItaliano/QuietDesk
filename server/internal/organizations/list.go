@@ -3,6 +3,7 @@ package organizations
 import (
 	"context"
 	"database/sql"
+	"errors"
 
 	"quietdesk/account/wire"
 	"quietdesk/server/internal/auth"
@@ -26,6 +27,12 @@ func (s *Service) List(ctx context.Context, actor auth.Actor, req wire.Organizat
 		}
 		if req.OrganizationID != "" {
 			principal, err := Principal(ctx, tx, req.OrganizationID, actor.AccountID)
+			if err != nil && req.View == "team-devices" {
+				var failure auth.Failure
+				if errors.As(err, &failure) {
+					principal, err = delegatedPrincipal(ctx, tx, req.OrganizationID, actor.AccountID, s.Clock.Now().Unix())
+				}
+			}
 			if err != nil {
 				return err
 			}
@@ -34,7 +41,8 @@ func (s *Service) List(ctx context.Context, actor auth.Actor, req wire.Organizat
 			}
 			page.Organization = &principal
 		}
-		rows, scan, err := listRows(ctx, tx, actor.AccountID, actor.DeviceUUID, req, s.Clock.Now().Unix())
+		delegated := page.Organization != nil && page.Organization.Role == wire.OrganizationTechnician
+		rows, scan, err := listRows(ctx, tx, actor.AccountID, actor.DeviceUUID, req, s.Clock.Now().Unix(), delegated)
 		if err != nil {
 			return err
 		}
@@ -62,9 +70,20 @@ func (s *Service) List(ctx context.Context, actor auth.Actor, req wire.Organizat
 				if entry.DesktopAccess == "self" {
 					continue
 				}
-				if !page.Organization.Role.Manages() {
+				if delegated {
+					_, _, err := s.desktopAccess(ctx, tx, actor, req.OrganizationID, entry.ID)
+					var failure auth.Failure
+					if errors.As(err, &failure) {
+						entry.DesktopAccess = "denied"
+						continue
+					}
+					if err != nil {
+						return err
+					}
+				} else if !page.Organization.Role.Manages() {
 					entry.DesktopAccess = "denied"
-				} else if entry.DesktopAccess == "available" || entry.DesktopAccess == "view-only-capable" {
+				}
+				if entry.DesktopAccess == "available" || entry.DesktopAccess == "view-only-capable" {
 					policy, err := sessionPolicy(ctx, tx, Resource{OrganizationID: req.OrganizationID, MachineID: entry.ID, GroupID: entry.GroupID})
 					if err != nil {
 						return err
@@ -86,7 +105,7 @@ func (s *Service) List(ctx context.Context, actor auth.Actor, req wire.Organizat
 
 type scanEntry func(*sql.Rows, *wire.OrganizationListEntry) error
 
-func listRows(ctx context.Context, tx *sql.Tx, account, device string, req wire.OrganizationListRequest, now int64) (*sql.Rows, scanEntry, error) {
+func listRows(ctx context.Context, tx *sql.Tx, account, device string, req wire.OrganizationListRequest, now int64, delegated bool) (*sql.Rows, scanEntry, error) {
 	scope := req.OrganizationID
 	var query string
 	var scan scanEntry
@@ -95,8 +114,13 @@ func listRows(ctx context.Context, tx *sql.Tx, account, device string, req wire.
 	case "organizations":
 		query = `SELECT o.id,o.name,CASE WHEN o.owner_id=m.account_id THEN 'owner' ELSE m.role END
 			FROM organization_members m JOIN organizations o ON o.id=m.organization_id
-			WHERE m.account_id=? AND m.organization_id>? ORDER BY m.organization_id`
-		args = []any{account, req.After}
+			WHERE m.account_id=? AND m.organization_id>?
+			UNION ALL SELECT o.id,o.name,'technician' FROM organizations o WHERE o.id>?
+			AND EXISTS(SELECT 1 FROM organization_delegations d WHERE d.organization_id=o.id
+				AND d.account_id=? AND d.revoked_at IS NULL AND d.ends_at>?)
+			AND NOT EXISTS(SELECT 1 FROM organization_members m WHERE m.organization_id=o.id AND m.account_id=?)
+			ORDER BY 1`
+		args = []any{account, req.After, req.After, account, now, account}
 		scan = func(r *sql.Rows, e *wire.OrganizationListEntry) error { return r.Scan(&e.ID, &e.Name, &e.Role) }
 	case "members":
 		query = `SELECT m.account_id,a.username,CASE WHEN o.owner_id=m.account_id THEN 'owner' ELSE m.role END,
@@ -125,10 +149,22 @@ func listRows(ctx context.Context, tx *sql.Tx, account, device string, req wire.
 			FROM organization_machines r JOIN managed_machines m ON m.id=r.machine_id
 			JOIN devices d ON d.uuid=m.device_uuid JOIN accounts a ON a.id=r.custodian_id
 			LEFT JOIN organization_groups g ON g.organization_id=r.organization_id AND g.id=r.group_id
-			WHERE r.organization_id=? AND r.machine_id>? ORDER BY r.machine_id`
+			WHERE r.organization_id=? AND r.machine_id>?`
 		args = []any{device, wire.OrganizationHostCapability, wire.OrganizationPolicyCapability, wire.OrganizationViewOnlyCapability, scope, req.After}
+		if delegated {
+			query += ` AND EXISTS(SELECT 1 FROM organization_delegations d WHERE d.organization_id=r.organization_id
+				AND d.group_id=r.group_id AND d.account_id=? AND d.revoked_at IS NULL AND d.ends_at>?)`
+			args = append(args, account, now)
+		}
+		query += " ORDER BY r.machine_id"
 		scan = func(r *sql.Rows, e *wire.OrganizationListEntry) error {
-			return r.Scan(&e.ID, &e.Name, &e.Custodian, &e.GroupID, &e.GroupName, &e.OwnerName, &e.DesktopAccess)
+			if err := r.Scan(&e.ID, &e.Name, &e.Custodian, &e.GroupID, &e.GroupName, &e.OwnerName, &e.DesktopAccess); err != nil {
+				return err
+			}
+			if delegated {
+				e.Custodian, e.OwnerName = "", ""
+			}
+			return nil
 		}
 	case "machines":
 		query = `SELECT r.machine_id,d.name,r.custodian_id,COALESCE(g.id,''),COALESCE(g.name,''),a.status='active'

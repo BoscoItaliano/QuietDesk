@@ -91,6 +91,8 @@ func pruneAudit(ctx context.Context, tx *sql.Tx, now time.Time, settings config.
 	for _, query := range []string{
 		"DELETE FROM audit WHERE at<=?",
 		"DELETE FROM organization_webhooks WHERE revoked_at<=?",
+		"DELETE FROM organization_access_requests WHERE expires_at<=?",
+		"DELETE FROM organization_delegations WHERE min(ends_at, COALESCE(revoked_at,ends_at))<=?",
 		"DELETE FROM hs_migration_batches WHERE finished_at<=?",
 		"DELETE FROM reports WHERE created_at<=?",
 	} {

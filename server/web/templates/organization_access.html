@@ -1,0 +1,83 @@
+{{define "organization-access"}}
+{{$d := .Data}}
+{{$page := $d.Access}}
+{{$org := $page.Organization}}
+<section class="panel">
+  <nav class="action-row" aria-label="客户组织">
+    <a href="/me/organizations">切换客户组织</a>
+    {{if $org.Role.Manages}}<a href="{{organizationURL $org.ID "machines" "" ""}}">组织设备</a>
+    <a href="{{organizationURL $org.ID "groups" "" ""}}">设备组</a>{{end}}
+  </nav>
+  <p>当前客户 <strong>{{$org.Name}}</strong> · {{organizationRole $org.Role}}</p>
+</section>
+{{if $org.Role.Manages}}
+<section class="panel">
+  <h2>新建技术员委派</h2>
+  <form method="post" action="{{$d.Back}}" class="fields">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <label>设备组 ID<input name="group" required maxlength="36"></label>
+    <label>技术员账号 ID<input name="account" required maxlength="36"></label>
+    <label>技术员已登记设备 UUID<input name="device" required maxlength="36"></label>
+    <label>允许的来源网段（CIDR）<input name="source" required maxlength="49"></label>
+    <label>开始时间（UTC，留空立即生效）<input type="datetime-local" name="start"></label>
+    <label>结束时间（UTC，最长 30 天）<input type="datetime-local" name="end" required></label>
+    <div class="form-actions"><button name="action" value="delegate">建立委派</button></div>
+  </form>
+</section>
+{{else}}
+<section class="panel">
+  <h2>申请桌面访问</h2>
+  <p>在客户端的团队设备中选择此客户，查看获分配的设备。批准后须从登记设备和允许的网段发起一次连接，被控端仍须现场确认。</p>
+  <form method="post" action="{{$d.Back}}" class="fields">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <label>委派<select name="delegation" required>
+      <option value="">选择委派</option>
+      {{range $page.Delegations}}{{if not (or .Revoked .Expired)}}<option value="{{.ID}}">{{.GroupID}} · {{.DeviceUUID}}</option>{{end}}{{end}}
+    </select></label>
+    <label>目标设备<select name="machine" required>
+      <option value="">选择设备</option>
+      {{range $d.Entries}}<option value="{{.ID}}">{{.Name}} · {{.GroupName}} · {{.ID}}</option>{{end}}
+    </select></label>
+    <label>申请有效分钟数（含等待审批时间）<input type="number" name="minutes" min="1" max="60" value="15" required></label>
+    {{if $d.Entries}}<div class="form-actions"><button name="action" value="request">提交访问申请</button></div>{{else}}<p>当前页没有获分配的设备。</p>{{end}}
+  </form>
+</section>
+{{end}}
+<section class="panel">
+  <h2>技术员委派</h2>
+  <div class="table-wrap"><table><thead><tr><th scope="col">委派及设备组</th><th scope="col">登录账号及登记设备</th><th scope="col">来源及有效时间</th>{{if $org.Role.Manages}}<th scope="col">操作</th>{{end}}</tr></thead><tbody>
+  {{range $page.Delegations}}<tr>
+    <td><code>{{.ID}}</code><br><code>{{.GroupID}}</code></td>
+    <td><code>{{.AccountID}}</code><br><code>{{.DeviceUUID}}</code></td>
+    <td><code>{{.Source}}</code><br>{{formatTime .StartsAt}} 至 {{formatTime .EndsAt}}{{if .Revoked}} · 已撤销{{else if .Expired}} · 已过期{{end}}</td>
+    {{if $org.Role.Manages}}<td>{{if not .Revoked}}<form method="post" action="{{$d.Back}}">
+      <input type="hidden" name="csrf" value="{{$.CSRF}}">
+      <input type="hidden" name="delegation" value="{{.ID}}">
+      <button class="danger btn-sm" name="action" value="revoke-delegation">撤销委派</button>
+    </form>{{end}}</td>{{end}}
+  </tr>{{else}}<tr><td colspan="{{if $org.Role.Manages}}4{{else}}3{{end}}" class="empty-cell">暂无委派</td></tr>{{end}}
+  </tbody></table></div>
+  {{if $d.DelegationNext}}<a href="{{$d.DelegationNext}}">下一页委派</a>{{end}}
+</section>
+<section class="panel">
+  <h2>访问审批</h2>
+  <div class="table-wrap"><table><thead><tr><th scope="col">设备及动作</th><th scope="col">账号、设备及来源</th><th scope="col">结果、截止及策略版本</th>{{if $org.Role.Manages}}<th scope="col">复核</th>{{end}}</tr></thead><tbody>
+  {{range $page.Requests}}<tr>
+    <td>{{.MachineName}}<br><code>{{.MachineID}}</code><br>桌面访问</td>
+    <td><code>{{.AccountID}}</code><br><code>{{.DeviceUUID}}</code><br><code>{{.Source}}</code></td>
+    <td>{{if eq .State "pending"}}待复核{{else if eq .State "approved"}}已批准{{if .Used}} · 已用于发起连接{{end}}{{else if eq .State "rejected"}}已拒绝{{else if eq .State "expired"}}已过期{{else if eq .State "stale"}}策略或设备已变化{{else}}已撤销{{end}}
+      <br>{{formatTime .ExpiresAt}} · 版本 {{.PolicyRevision}}</td>
+    {{if $org.Role.Manages}}<td>
+      {{if or (eq .State "pending") (eq .State "approved")}}<form method="post" action="{{$d.Back}}" class="action-row">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="approval" value="{{.ID}}">
+        {{if eq .State "pending"}}<button name="action" value="approved">批准一次连接</button>
+        <button class="secondary" name="action" value="rejected">拒绝</button>{{else}}
+        <button class="danger" name="action" value="revoked">撤销审批</button>{{end}}
+      </form>{{end}}
+    </td>{{end}}
+  </tr>{{else}}<tr><td colspan="{{if $org.Role.Manages}}4{{else}}3{{end}}" class="empty-cell">暂无申请</td></tr>{{end}}
+  </tbody></table></div>
+  {{if $d.RequestNext}}<a href="{{$d.RequestNext}}">下一页申请</a>{{end}}
+</section>
+{{end}}

@@ -22,12 +22,9 @@ func (s *Service) IssueGrant(ctx context.Context, actor auth.Actor, req wire.Org
 		if err := auth.RequireActive(ctx, tx, actor); err != nil {
 			return err
 		}
-		principal, err := Principal(ctx, tx, req.OrganizationID, actor.AccountID)
+		approval, approvalExpires, err := s.desktopAccess(ctx, tx, actor, req.OrganizationID, req.MachineID)
 		if err != nil {
 			return err
-		}
-		if !principal.Role.Manages() {
-			return denied()
 		}
 		target, err := Machine(ctx, tx, req.OrganizationID, req.MachineID)
 		if err != nil {
@@ -40,7 +37,7 @@ func (s *Service) IssueGrant(ctx context.Context, actor auth.Actor, req wire.Org
 		if err != nil {
 			return err
 		}
-		if req.ExpectedAudience != "" || policy.DenyControl || policy.RequireWatermark {
+		if approval != "" || req.ExpectedAudience != "" || policy.DenyControl || policy.RequireWatermark {
 			var supportsGrant, supportsPolicy, supportsViewOnly bool
 			if err := tx.QueryRowContext(ctx, `SELECT
 				EXISTS(SELECT 1 FROM json_each(caps_json) WHERE value=?),
@@ -50,7 +47,7 @@ func (s *Service) IssueGrant(ctx context.Context, actor auth.Actor, req wire.Org
 				Scan(&supportsGrant, &supportsPolicy, &supportsViewOnly); err != nil {
 				return err
 			}
-			if !policy.SupportedBy(supportsPolicy, supportsViewOnly) || (req.ExpectedAudience != "" && !supportsGrant) {
+			if !policy.SupportedBy(supportsPolicy, supportsViewOnly) || ((approval != "" || req.ExpectedAudience != "") && !supportsGrant) {
 				return policyUnsupported()
 			}
 		}
@@ -64,18 +61,28 @@ func (s *Service) IssueGrant(ctx context.Context, actor auth.Actor, req wire.Org
 		}
 		grant.Audience = target.DeviceUUID
 		grant.ExpiresAt = s.Clock.Now().Unix() + wire.OrganizationGrantSeconds
+		if approval != "" {
+			grant.ExpiresAt = min(grant.ExpiresAt, approvalExpires)
+			if grant.ExpiresAt <= s.Clock.Now().Unix() {
+				return grantDenied()
+			}
+			if _, err := tx.ExecContext(ctx, "UPDATE organization_access_requests SET used_at=? WHERE id=?", s.Clock.Now().Unix(), approval); err != nil {
+				return err
+			}
+			actor.IP = ""
+		}
 		digest, err := auth.TokenDigest(grant.Token)
 		if err != nil {
 			return err
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO organization_grants
-			(id,token_hash,organization_id,machine_id,audience,subject_account,subject_device,action,revision,machine_version,expires_at)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?)`, grant.ID, digest, target.OrganizationID, target.MachineID, target.DeviceUUID,
-			actor.AccountID, actor.DeviceUUID, req.Action, target.Revision, target.MachineVersion, grant.ExpiresAt)
+			(id,token_hash,organization_id,machine_id,audience,subject_account,subject_device,action,revision,machine_version,expires_at,access_request_id)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,NULLIF(?,''))`, grant.ID, digest, target.OrganizationID, target.MachineID, target.DeviceUUID,
+			actor.AccountID, actor.DeviceUUID, req.Action, target.Revision, target.MachineVersion, grant.ExpiresAt, approval)
 		if err != nil {
 			return err
 		}
-		return s.grantAudit(ctx, tx, actor, "issued", grant.ID, target.OrganizationID, target.MachineID)
+		return s.grantAudit(ctx, tx, actor, "issued", grant.ID, target.OrganizationID, target.MachineID, approval)
 	})
 	return grant, err
 }
@@ -90,7 +97,7 @@ func (s *Service) CheckGrant(ctx context.Context, actor auth.Actor, req wire.Org
 		!claim && (!wire.ValidUUID(req.ID) || req.SubjectAccount != "" || req.SubjectDevice != "") {
 		return lease, invalid()
 	}
-	query := `SELECT id,organization_id,machine_id,subject_account,subject_device,revision,machine_version,expires_at
+	query := `SELECT id,organization_id,machine_id,subject_account,subject_device,revision,machine_version,expires_at,COALESCE(access_request_id,'')
 		FROM organization_grants WHERE audience=? AND action=? AND revoked_at IS NULL AND `
 	args := []any{actor.DeviceUUID, req.Action}
 	if claim {
@@ -108,10 +115,10 @@ func (s *Service) CheckGrant(ctx context.Context, actor auth.Actor, req wire.Org
 		if err := auth.RequireActive(ctx, tx, actor); err != nil {
 			return err
 		}
-		var org, machine, account, device string
+		var org, machine, account, device, approval string
 		var revision, version int64
 		err := tx.QueryRowContext(ctx, query, args...).Scan(&lease.ID, &org, &machine, &account, &device,
-			&revision, &version, &lease.ExpiresAt)
+			&revision, &version, &lease.ExpiresAt, &approval)
 		if errors.Is(err, sql.ErrNoRows) {
 			return grantDenied()
 		}
@@ -135,6 +142,18 @@ func (s *Service) CheckGrant(ctx context.Context, actor auth.Actor, req wire.Org
 			return err
 		}
 		now := s.Clock.Now()
+		if approval != "" {
+			var valid bool
+			if err := tx.QueryRowContext(ctx, "SELECT EXISTS("+accessScopeSQL+
+				" AND p.id=? AND d.starts_at<=? AND d.ends_at>? AND p.expires_at>?)",
+				approval, now.Unix(), now.Unix(), now.Unix()).Scan(&valid); err != nil {
+				return err
+			}
+			if !valid {
+				return grantDenied()
+			}
+			actor.IP = ""
+		}
 		lease.RemainingMillis = time.Unix(lease.ExpiresAt, 0).Sub(now).Milliseconds()
 		if lease.RemainingMillis <= 0 || lease.RemainingMillis > wire.OrganizationGrantSeconds*1000 {
 			return grantDenied()
@@ -154,7 +173,7 @@ func (s *Service) CheckGrant(ctx context.Context, actor auth.Actor, req wire.Org
 		if _, err := tx.ExecContext(ctx, "UPDATE organization_grants SET claimed_at=? WHERE id=?", now.Unix(), lease.ID); err != nil {
 			return err
 		}
-		return s.grantAudit(ctx, tx, actor, "claimed", lease.ID, org, machine)
+		return s.grantAudit(ctx, tx, actor, "claimed", lease.ID, org, machine, approval)
 	})
 	return lease, err
 }
@@ -184,15 +203,18 @@ func (s *Service) RevokeGrant(ctx context.Context, actor auth.Actor, req wire.Or
 		if err != nil {
 			return err
 		}
-		return s.grantAudit(ctx, tx, actor, "revoked", req.ID, req.OrganizationID, machine)
+		return s.grantAudit(ctx, tx, actor, "revoked", req.ID, req.OrganizationID, machine, "")
 	})
 	return reply, err
 }
 
 func grantDenied() error { return auth.Reject(wire.CodeDenied, "组织会话授权已失效") }
 
-func (s *Service) grantAudit(ctx context.Context, tx *sql.Tx, actor auth.Actor, operation, id, org, machine string) error {
+func (s *Service) grantAudit(ctx context.Context, tx *sql.Tx, actor auth.Actor, operation, id, org, machine, approval string) error {
 	detail := map[string]any{"organizationId": org}
+	if approval != "" {
+		detail["accessRequestId"] = approval
+	}
 	if machine != "" {
 		detail["machineId"] = machine
 	}

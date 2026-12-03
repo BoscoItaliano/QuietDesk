@@ -37,6 +37,7 @@ const (
 	organizationManagementTokenSchemaVersion = 25
 	helpdeskSchemaVersion                    = 28
 	organizationWebhookSchemaVersion         = 29
+	organizationAccessSchemaVersion          = 31
 )
 
 // Backup opens the current schema without triggering a migration.
@@ -217,6 +218,14 @@ func revokeRestoredOrganizationCredentials(ctx context.Context, name string, ver
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE organization_webhooks SET revoked_at=unixepoch(),signing_key=NULL
             WHERE revoked_at IS NULL`)
+		if err != nil || version < organizationAccessSchemaVersion {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE organization_access_requests SET state='revoked'
+			WHERE state IN ('pending','approved');
+			UPDATE organization_delegations SET revoked_at=unixepoch() WHERE revoked_at IS NULL;
+			UPDATE organization_grants SET revoked_at=unixepoch()
+				WHERE access_request_id IS NOT NULL AND revoked_at IS NULL;`)
 		return err
 	})
 }

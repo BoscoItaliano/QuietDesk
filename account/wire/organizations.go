@@ -9,9 +9,10 @@ const (
 type OrganizationRole string
 
 const (
-	OrganizationOwner  OrganizationRole = "owner"
-	OrganizationAdmin  OrganizationRole = "admin"
-	OrganizationMember OrganizationRole = "member"
+	OrganizationOwner      OrganizationRole = "owner"
+	OrganizationAdmin      OrganizationRole = "admin"
+	OrganizationMember     OrganizationRole = "member"
+	OrganizationTechnician OrganizationRole = "technician"
 )
 
 func (r OrganizationRole) Manages() bool {
