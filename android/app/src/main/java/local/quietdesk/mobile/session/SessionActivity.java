@@ -1960,11 +1960,11 @@ public final class SessionActivity extends Activity implements TouchInputControl
             NativeBridge.viewerStop(sessionHandle);
             sessionHandle = 0;
         }
-        if (activeSessionCount > 0) {
+        if (diagnosticReport != null) {
             activeSessionCount--;
+            lastSessionEndedElapsedMs = android.os.SystemClock.elapsedRealtime();
+            diagnosticReport.end(false);
         }
-        lastSessionEndedElapsedMs = android.os.SystemClock.elapsedRealtime();
-        if (diagnosticReport != null) diagnosticReport.end(false);
         super.onDestroy();
     }
 
