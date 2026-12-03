@@ -59,4 +59,11 @@ iOS/iPadOS 17.4 及以上的普通主控会话可从「连接详情 → 保存�
 
 Android、iOS 和 macOS 的新版请求均携带登录代际。同一账号和设备退出重登后，旧页面排队的写请求会在本机账号桥被拒绝。原有 Go 方法和省略代际的旧桥接调用均保留兼容。复验使用 schema 037。
 
-Android 15 的隔离模拟器用合成的已结束会话和授权验证了打开、投递、双方撤回和切回旧页面。另用真实签名服务和 Android JNI 的设备 ID 握手验证会话资格。实体 Android、共享页现场批准到收件的连续界面流程及到期时刻的界面显示仍待验。[Android 界面记录](../../../outputs/agent-roadmap/rwp-94/android-notes/android-15-ui.md) · [JNI 回环](../../../outputs/agent-roadmap/rwp-94/android-notes/branch-jni.log) · [服务端复验](../../../outputs/agent-roadmap/rwp-94/android-notes/merged-server.log)
+Android 15 的隔离模拟器用合成的已结束会话和授权验证了打开、投递、双方撤回和切回旧页面。另用真实签名服务和 Android JNI 的设备 ID 握手验证会话资格。在 `53019e9f` 的验证包上另走通了共享页批准、正常挂断、签名投递和手动打开；未批准的会话无法投递。缩短合成记录的剩余期限后，应用清除了到期正文和操作。实体 Android 仍待验。[连续流程](../../../outputs/agent-roadmap/rwp-94/android-notes/live-53019e9f/README.md)[Android 界面记录](../../../outputs/agent-roadmap/rwp-94/android-notes/android-15-ui.md) · [JNI 回环](../../../outputs/agent-roadmap/rwp-94/android-notes/branch-jni.log) · [服务端复验](../../../outputs/agent-roadmap/rwp-94/android-notes/merged-server.log)
+
+
+## Windows 会后留言
+
+普通设备 ID 会话进行期间，被控人在「共享 → 会话工具」选中参与者后，单独确认允许接收一条会后留言。会话成功结束后，主控在「账号 → 会后留言」选择对应设备记录进行投递；收件人点「打开留言」才会看到正文。打开前可撤回，打开后双方可删除服务器记录。
+
+Windows 实现为 `f61544dc`，复用 schema 037 与现有签名账号桥。页面绑定服务器、账号、设备、登录代际和本地账号助手实例。x64 与 ARM64 通过严格编译，隔离 Wine 验证了 Win32 对话框控件、身份绑定和显式打开。实体 Windows 的现场确认仍待验。[Win32 复验](../../../outputs/agent-roadmap/rwp-94/windows-notes/wine-native.log) · [双架构检查](../../../outputs/agent-roadmap/rwp-94/windows-notes/merged-cross-check.log)
