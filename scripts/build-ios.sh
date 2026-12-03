@@ -27,10 +27,31 @@ derived="${QUIETDESK_IOS_BUILD_DIR:-$PWD/work/ios-build}"
 output="${QUIETDESK_IOS_DIST_DIR:-$PWD/outputs/ios}"
 mkdir -p "$derived" "$output"
 
+verify_broadcast_extension() {
+    local app="$1" extension="$1/PlugIns/QuietDeskBroadcast.appex"
+    [[ -f "$extension/QuietDeskBroadcast" ]] || { echo "ReplayKit broadcast extension missing" >&2; exit 1; }
+    python3 - "$app/Info.plist" "$extension/Info.plist" <<'PYTHON'
+import plistlib, sys
+
+with open(sys.argv[1], "rb") as stream:
+    app = plistlib.load(stream)
+with open(sys.argv[2], "rb") as stream:
+    extension = plistlib.load(stream)
+if (
+    extension["CFBundleIdentifier"] != app["CFBundleIdentifier"] + ".broadcast"
+    or not extension.get("CFBundleName")
+    or any(app[key] != extension[key] for key in ("CFBundleVersion", "CFBundleShortVersionString", "QuietDeskBroadcastGroup"))
+    or extension["NSExtension"]["NSExtensionPointIdentifier"] != "com.apple.broadcast-services-upload"
+    or extension["NSExtension"]["RPBroadcastProcessMode"] != "RPBroadcastProcessModeSampleBuffer"
+):
+    raise SystemExit("Invalid ReplayKit broadcast extension metadata")
+PYTHON
+}
+
 if [[ "$mode" == "all" || "$mode" == "simulator" ]]; then
     QUIETDESK_IOS_BUILD_DIR="$derived" ./scripts/build-tailnet-mobile.sh ios-sim
     sim_tailnet_lib="$derived/tailnet/sim/libquietdesk_tailnet.a"
-    xcodebuild -project ios/QuietDeskMobile.xcodeproj \
+    xcodebuild -jobs 2 -project ios/QuietDeskMobile.xcodeproj \
         -scheme QuietDeskMobile \
         -configuration Debug \
         -sdk iphonesimulator \
@@ -48,13 +69,14 @@ if [[ "$mode" == "all" || "$mode" == "simulator" ]]; then
     sim_app="$derived/sim/Build/Products/Debug-iphonesimulator/QuietDeskMobile.app"
     [[ -f "$sim_app/QuietDeskMobile" ]] || { echo "Simulator binary missing" >&2; exit 1; }
     plutil -lint "$sim_app/Info.plist" >/dev/null
+    verify_broadcast_extension "$sim_app"
     echo "iOS Simulator build verified: $sim_app"
 fi
 
 if [[ "$mode" == "all" || "$mode" == "ipa" ]]; then
     QUIETDESK_IOS_BUILD_DIR="$derived" ./scripts/build-tailnet-mobile.sh ios-device
     dev_tailnet_lib="$derived/tailnet/device/libquietdesk_tailnet.a"
-    xcodebuild -project ios/QuietDeskMobile.xcodeproj \
+    xcodebuild -jobs 2 -project ios/QuietDeskMobile.xcodeproj \
         -scheme QuietDeskMobile \
         -configuration Release \
         -sdk iphoneos \
@@ -77,8 +99,15 @@ if [[ "$mode" == "all" || "$mode" == "ipa" ]]; then
     [[ -f "$binary" ]] || { echo "iOS device binary missing" >&2; exit 1; }
     [[ "$(xcrun lipo -archs "$binary")" == "arm64" ]] || { echo "Unexpected iOS archs" >&2; exit 1; }
 
+    verify_broadcast_extension "$device_app"
+    extension="$device_app/PlugIns/QuietDeskBroadcast.appex"
+    [[ "$(xcrun lipo -archs "$extension/QuietDeskBroadcast")" == "arm64" ]] || { echo "Unexpected extension archs" >&2; exit 1; }
+
     # Audit zero restricted/paid entitlements so free Apple ID sideloading (AltStore/SideStore/Sideloadly/TrollStore) works.
-    entitlements="$(codesign -d --entitlements :- "$device_app" 2>/dev/null || true)"
+    entitlements="$(
+        codesign -d --entitlements :- "$device_app" 2>/dev/null || true
+        codesign -d --entitlements :- "$extension" 2>/dev/null || true
+    )"
     for forbidden in "com.apple.developer.networking.networkextension" \
                      "com.apple.developer.networking.multicast" \
                      "com.apple.security.application-groups" \

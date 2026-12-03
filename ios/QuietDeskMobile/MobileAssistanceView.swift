@@ -8,6 +8,7 @@ struct MobileAssistanceView: View {
     @StateObject private var mapping = MobileStageMapping()
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @State private var showBroadcastShare = false
     @State private var inputCode = ""
     @State private var keyboard = false
     @State private var zoom = CGFloat(1)
@@ -48,6 +49,7 @@ struct MobileAssistanceView: View {
                                     .autocorrectionDisabled()
                                     .onSubmit(claim)
                                 Button("领取邀请", action: claim).disabled(trimmedCode.isEmpty)
+                                Button("共享此设备屏幕") { showBroadcastShare = true }
                                 Button("生成邀请") {
                                     inputCode = ""
                                     assistance.start(code: nil)
@@ -76,6 +78,7 @@ struct MobileAssistanceView: View {
                 }
             }
         }
+        .sheet(isPresented: $showBroadcastShare) { MobileBroadcastShare(account: account) }
         .onChange(of: assistance.control) { _, allowed in if !allowed { keyboard = false } }
         .onChange(of: scenePhase) { _, phase in if phase == .background { assistance.finish("应用进入后台，协助已结束") } }
         .onDisappear { assistance.finish("已关闭临时协助") }
