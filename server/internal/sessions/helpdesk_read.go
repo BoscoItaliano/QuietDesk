@@ -22,10 +22,11 @@ type DeskRow struct {
 }
 
 type DeskPage struct {
-	Organization wire.Organization
-	Rows         []DeskRow
-	Attempts     []DeskAttempt
-	Next         string
+	Organization   wire.Organization
+	Rows           []DeskRow
+	Attempts       []DeskAttempt
+	ArchiveSources []int64
+	Next           string
 }
 
 const deskDuration = `COALESCE((SELECT SUM(MAX(0,COALESCE(ended_at,MIN(?,i.expires_at),?)-active_at))
@@ -85,6 +86,24 @@ func (s *Service) ReadDesk(ctx context.Context, org, account, id, after string, 
 	}
 	if len(page.Rows) == 0 {
 		return page, notFound
+	}
+	if page.Organization.Role.Manages() {
+		archives, err := tx.QueryContext(ctx, `SELECT source_id FROM organization_event_archive
+			WHERE ticket=? AND organization_id=? AND expires_at>? ORDER BY source_id DESC`, id, org, now)
+		if err != nil {
+			return page, err
+		}
+		for archives.Next() {
+			var source int64
+			if err := archives.Scan(&source); err != nil {
+				archives.Close()
+				return page, err
+			}
+			page.ArchiveSources = append(page.ArchiveSources, source)
+		}
+		if err := errors.Join(archives.Err(), archives.Close()); err != nil {
+			return page, err
+		}
 	}
 	ticket := page.Rows[0]
 	if !page.Organization.Role.Manages() && ticket.Requester != account && ticket.Technician != account {

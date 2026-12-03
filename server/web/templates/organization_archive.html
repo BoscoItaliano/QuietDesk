@@ -1,0 +1,49 @@
+{{define "organization-archive"}}
+{{$d := .Data}}
+<section class="panel">
+  <nav class="action-row"><a href="/me/organizations">我的组织</a>{{if $d.Excerpt}}<a href="{{$d.Path}}">归档列表</a>{{end}}</nav>
+  {{with $d.Excerpt}}
+  <h2>授权已领取</h2>
+  <dl>
+    <dt>原始审计编号</dt><dd><a href="{{$d.AuditSourceURL}}"><code>{{.Source}}</code></a></dd>
+    <dt>时间</dt><dd>{{$d.Time .At}}</dd>
+    <dt>会话授权编号</dt><dd><code>{{.Session}}</code></dd>
+    <dt>审计操作</dt><dd>{{.Action}}</dd>
+    <dt>审计结果</dt><dd>{{.Outcome}}</dd>
+  </dl>
+  <form method="post" action="{{$d.Path}}" class="fields">
+    {{template "organization-fields" $.CSRF}}
+    <input type="hidden" name="source" value="{{.Source}}">
+    <label>同一组织、由这两位参与者处理的开放工单编号<input name="ticket" required maxlength="36"></label>
+    <button name="action" value="confirm">确认摘录并关联工单</button>
+  </form>
+  {{else}}
+  <h2>组织事件归档</h2>
+  <p>控制端和被控端均同意后，本组织才会保存所列的“授权已领取”事件。组织管理员可以查阅，最多保留 30 天。双方可撤回。画面、音频和本地录制文件不会上传。</p>
+  {{range $d.Rows}}
+  <section class="panel">
+    <h3>审计记录 {{.Source}}</h3>
+    {{if eq .State "pending"}}
+    <p>授权已领取 · {{$d.Time .At}} · 会话授权编号 <code>{{.Session}}</code></p>
+    {{if .Approved}}<p role="status">已同意，等待另一端确认。</p>{{end}}
+    {{else}}
+    <p>已归档 · 到期 {{$d.Time .Expires}}</p>
+    {{if $d.Manage}}<a href="{{$d.Path}}/{{.Source}}">查阅事件摘录</a>{{end}}
+    {{end}}
+    <form method="post" action="{{$d.Path}}" class="action-row">
+      {{template "organization-fields" $.CSRF}}
+      <input type="hidden" name="source" value="{{.Source}}">
+      {{if .Participant}}
+        {{if and (eq .State "pending") (not .Approved)}}<button name="action" value="approve">同意归档此事件</button>{{end}}
+        <button class="secondary" name="action" value="revoke"{{if .Approved}} data-confirm="撤回同意并清除归档和工单引用？"{{end}}>{{if .Approved}}撤回同意并清除归档{{else}}拒绝归档{{end}}</button>
+      {{end}}
+      {{if and $d.Manage (eq .State "archived")}}
+      <button class="danger" name="action" value="delete" data-confirm="删除此归档和工单引用？">删除归档</button>
+      {{if .Ticket}}<button class="secondary" name="action" value="unlink">取消工单关联</button>{{end}}
+      {{end}}
+    </form>
+  </section>
+  {{else}}<p>暂无待确认或已归档的事件。</p>{{end}}
+  {{end}}
+</section>
+{{end}}
