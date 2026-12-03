@@ -134,6 +134,9 @@ impl VideoPacket {
     }
 
     pub fn annex_b(&self) -> Result<Vec<u8>> {
+        if !matches!(self.codec, VideoCodec::H264 | VideoCodec::Hevc) {
+            return Err(DeskError::invalid("当前视频编码无法转换为 H.264/HEVC Annex B"));
+        }
         let mut stream = Vec::with_capacity(self.avcc.len() + self.vps.len() + self.sps.len() + self.pps.len() + 16);
         let units = [&self.vps[..], &self.sps[..], &self.pps[..]].into_iter().filter(|set| !set.is_empty()).chain(nal_units(&self.avcc)?);
         for unit in units {

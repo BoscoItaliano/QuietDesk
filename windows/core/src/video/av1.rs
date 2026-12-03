@@ -181,6 +181,7 @@ mod tests {
             let frame = MediaFrame::decode(&wire.payload).unwrap();
             assert!(frame.header.is_idr);
             assert_eq!(frame.packet.decoder_bytes().unwrap(), bytes);
+            assert!(frame.packet.annex_b().is_err());
             let mut missing = frame.packet;
             missing.sps.clear();
             assert!(MediaFrame::new(stream, 1, missing).is_err());
