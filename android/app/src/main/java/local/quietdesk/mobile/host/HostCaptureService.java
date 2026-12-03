@@ -165,6 +165,7 @@ public final class HostCaptureService extends Service {
     private boolean publishedControl;
     private boolean publishedLockScreen;
     private volatile boolean audioEnabled = false;
+    private HostSnapshot previousSharingOptions;
     private int localPort = 5908;
     private boolean udp;
     private String deviceId = "";
@@ -458,7 +459,9 @@ public final class HostCaptureService extends Service {
                 return START_NOT_STICKY;
             }
             this.allowControl = intent.getBooleanExtra(EXTRA_ALLOW_CONTROL, true);
-            this.audioEnabled = intent.getBooleanExtra(EXTRA_AUDIO_ENABLED, false);
+            boolean personalAssistance = intent.getBooleanExtra(HostSharingActivity.EXTRA_PERSONAL_ASSISTANCE, false);
+            previousSharingOptions = personalAssistance ? sLatestSnapshot : null;
+            this.audioEnabled = !personalAssistance && intent.getBooleanExtra(EXTRA_AUDIO_ENABLED, false);
             String codeExtra = intent.getStringExtra(EXTRA_PAIRING_CODE);
             startForegroundWithBanner(getString(R.string.preparing_sharing));
             startHostPipeline(resultCode, resultData, codeExtra,
@@ -539,9 +542,10 @@ public final class HostCaptureService extends Service {
             cfg.put("lockScreenAvailable", publishedLockScreen);
             cfg.put("androidVersion", "Android " + Build.VERSION.RELEASE);
             cfg.put("audioEnabled", audioEnabled);
-            cfg.put("clipboardEnabled", true);
-            File clipRoot = new File(getFilesDir(), "host_clipboard");
-            cfg.put("storageDir", clipRoot.getAbsolutePath());
+            cfg.put("clipboardEnabled", previousSharingOptions == null);
+            if (previousSharingOptions == null) {
+                cfg.put("storageDir", new File(getFilesDir(), "host_clipboard").getAbsolutePath());
+            }
 
             JSONArray relayArr = effectiveCode.isEmpty() ? new JSONArray() : buildRelayConfigs(store);
             relayStore = store;
@@ -1258,10 +1262,12 @@ public final class HostCaptureService extends Service {
             mainHandler.post(this::publishSnapshot);
             return;
         }
+        boolean sharing = hostHandle != 0L;
+        HostSnapshot defaults = sharing ? null : previousSharingOptions;
         HostSnapshot snap = new HostSnapshot(
-                hostHandle != 0L,
-                allowControl,
-                audioEnabled,
+                sharing,
+                defaults == null ? allowControl : defaults.allowControl,
+                defaults == null ? audioEnabled : defaults.audioEnabled,
                 localPort,
                 deviceId,
                 pairingCode,

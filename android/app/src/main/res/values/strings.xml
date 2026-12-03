@@ -338,4 +338,9 @@
     <string name="zh_copy_invitation">复制连接信息</string>
     <item type="string" name="show_offline_qr">@string/zh_show_offline_qr</item>
     <string name="zh_show_offline_qr">显示离线二维码</string>
+    <string name="assist_share_personal">共享此 Android 屏幕</string>
+    <string name="assist_share_personal_detail">每次共享都需在系统面板确认。共享可能在切换应用后继续，可在系统界面或 QuietDesk 中停止。技术员通过「共享」页的连接信息接入；请只发给你信任的人。</string>
+    <string name="assist_view_only">仅观看</string>
+    <string name="assist_share_with_control">观看并控制</string>
+    <string name="assist_managed_unavailable">企业受管协助当前不可用。需受支持的设备、企业授权及厂商集成。</string>
 </resources>
