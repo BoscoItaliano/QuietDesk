@@ -215,6 +215,8 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
         release = self.jobs["release"]
         self.assertRegex(package, r"(?m)^    needs: release-version$")
         self.assertIn("runs-on: ubuntu-24.04", package)
+        self.assertIn("outputs.server == 'true' && 'server/go.mod' || 'relay/go.mod'", package)
+        self.assertNotIn("GOTOOLCHAIN:", package)
         self.assertIn("needs.linux-packages.result == 'success'", release)
         self.assertIn(
             "needs.release-version.outputs.relay != 'true' && needs.release-version.outputs.server != 'true' && needs.linux-packages.result == 'skipped'",

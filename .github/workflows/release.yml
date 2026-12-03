@@ -118,7 +118,7 @@ jobs:
       - name: Set up Go for Linux packages
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          go-version-file: ${{ needs.release-version.outputs.relay == 'true' && 'tailnet/go.mod' || 'server/go.mod' }}
+          go-version-file: ${{ needs.release-version.outputs.server == 'true' && 'server/go.mod' || 'relay/go.mod' }}
           cache-dependency-path: server/go.sum
       - name: Build Linux relay packages
         if: needs.release-version.outputs.relay == 'true'
@@ -138,8 +138,6 @@ jobs:
           compression-level: 0
       - name: Build Linux account service packages
         if: needs.release-version.outputs.server == 'true'
-        env:
-          GOTOOLCHAIN: go1.25.0
         run: |
           ./scripts/build-server.sh
           python3 scripts/package-server.py outputs/server
