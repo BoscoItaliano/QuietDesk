@@ -1,10 +1,12 @@
+mod brand;
 mod session;
 mod window_capture;
 mod window_host;
 mod window_pixels;
 
 use super::util::{from_wide, wide};
-use session::{Decision, Update};
+use brand::{Brand, Profile};
+use session::{Decision, Identity, Update};
 use std::cell::RefCell;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
@@ -51,7 +53,8 @@ struct Window {
     exit_requested: bool,
     close_at: Option<Instant>,
     live_control: Option<bool>,
-    technician: String,
+    identity: Option<Identity>,
+    brand: Option<Brand>,
 }
 
 thread_local! { static WINDOW: RefCell<Option<Window>> = const { RefCell::new(None) }; }
@@ -78,7 +81,8 @@ fn enabled(window: HWND, enabled: bool) {
 
 impl Window {
     fn idle(&self, idle: bool) {
-        for handle in [self.server, self.code, self.join, self.create] {
+        enabled(self.server, idle && self.brand.is_none());
+        for handle in [self.code, self.join, self.create] {
             enabled(handle, idle);
         }
         enabled(self.end, !idle);
@@ -87,7 +91,12 @@ impl Window {
     fn choices(&self, view: bool, control: bool) {
         enabled(self.view, view);
         enabled(self.view_window, view);
-        enabled(self.control, control);
+        enabled(self.control, control && self.brand.as_ref().is_none_or(|brand| brand.profile != Profile::ViewOnly));
+    }
+
+    fn sharing_status(&self, status: &str) {
+        let message = self.identity.as_ref().map_or_else(|| status.to_owned(), |identity| identity.display(status));
+        label(self.status, &message);
     }
 
     fn hide_picker(&mut self) {
@@ -99,6 +108,7 @@ impl Window {
     }
 
     fn select_window(&mut self) -> Option<Decision> {
+        let identity = self.identity.clone()?;
         if let Some(entries) = &mut self.candidates {
             let index = unsafe { SendMessageW(self.picker, CB_GETCURSEL, None, None) }.0 as usize;
             if index >= entries.len() {
@@ -110,7 +120,7 @@ impl Window {
             self.choices(false, false);
             label(self.status, "正在确认所选窗口…");
             label(self.end, "停止共享");
-            return Some(Decision::ViewWindow { choice: selected, technician: self.technician.clone() });
+            return Some(Decision::ViewWindow { choice: selected, identity });
         }
         let mut entries = window_capture::choices(self.window);
         if entries.is_empty() {
@@ -129,7 +139,7 @@ impl Window {
             return None;
         }
         self.candidates = Some(entries);
-        label(self.status, &format!("技术员  {}\r\n请选择一个窗口并确认，仅允许观看。", self.technician));
+        self.sharing_status("请选择一个窗口并确认，仅允许观看。");
         self.choices(false, false);
         label(self.view_window, "确认共享窗口");
         label(self.end, "取消协助");
@@ -142,7 +152,8 @@ impl Window {
     }
 
     fn start(&mut self, joining: bool) {
-        let server = text(self.server).trim().to_owned();
+        let brand = self.brand.clone();
+        let server = brand.as_ref().map_or_else(|| text(self.server).trim().to_owned(), |brand| brand.origin.clone());
         let code = if joining { text(self.code).trim().to_owned() } else { String::new() };
         if server.is_empty() || joining && code.is_empty() {
             label(self.status, "请输入技术员提供的账号服务器地址和协助码。");
@@ -153,7 +164,7 @@ impl Window {
         let (ui, updates) = channel();
         let worker =
             std::thread::Builder::new().name("assistance".into()).spawn(move || match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                Ok(runtime) => runtime.block_on(session::run(server, code, inbox, stopping, ui)),
+                Ok(runtime) => runtime.block_on(session::run(server, brand, code, inbox, stopping, ui)),
                 Err(_) => {
                     let _ = ui.send(Update::Finished("无法启动临时协助。".into()));
                 }
@@ -208,9 +219,9 @@ impl Window {
                     label(self.status, "等待技术员领取。请通过你信任的渠道把协助码发给技术员。");
                     label(self.code, &code);
                 }
-                Update::Confirm { technician, error } => {
+                Update::Confirm { identity, error } => {
                     if self.candidates.is_some() || self.window_mode {
-                        if self.technician != technician {
+                        if self.identity.as_ref() != Some(&identity) {
                             self.stop_with("技术员已更换，协助已结束。");
                         }
                         continue;
@@ -218,10 +229,10 @@ impl Window {
                     if self.desktop_attempted && error.is_none() {
                         continue;
                     }
-                    self.technician = technician;
+                    self.identity = Some(identity);
                     label(self.code, "");
                     let prompt = error.as_deref().unwrap_or("请先核对技术员身份，再选择是否允许观看。此时尚未共享。");
-                    label(self.status, &format!("技术员  {}\r\n{prompt}", self.technician));
+                    self.sharing_status(prompt);
                     self.choices(true, false);
                     enabled(self.view_window, !self.desktop_attempted);
                     label(self.end, "拒绝／结束");
@@ -230,26 +241,26 @@ impl Window {
                     self.choices(false, false);
                     label(self.end, if self.window_mode { "停止共享" } else { "结束协助" });
                     let connecting = if self.window_mode { "正在连接，所选窗口仅允许观看。" } else { "正在建立加密连接。" };
-                    label(self.status, &format!("技术员  {}\r\n{connecting}", self.technician));
+                    self.sharing_status(connecting);
                 }
                 Update::Viewing(control) => {
                     self.live_control = Some(control);
                     self.choices(false, true);
                     label(self.control, if control { "收回键鼠控制" } else { "允许键鼠控制" });
                     let status = if control { "正在共享屏幕，已允许键鼠控制。" } else { "正在共享屏幕，仅允许观看。" };
-                    label(self.status, &format!("技术员  {}\r\n{status}", self.technician));
+                    self.sharing_status(status);
                 }
                 Update::ViewingWindow(title) => {
-                    label(self.status, &format!("技术员  {}\r\n正在共享窗口（仅观看）\r\n{title}\r\n选择“停止共享”即可结束。", self.technician));
+                    self.sharing_status(&format!("正在共享窗口（仅观看）\r\n{title}\r\n选择“停止共享”即可结束。"));
                     label(self.end, "停止共享");
                 }
                 Update::Finished(reason) => {
-                    let completed = self.live_control.take().is_some() || !self.technician.is_empty() || session.stop.borrow().is_some();
+                    let completed = self.live_control.take().is_some() || self.identity.take().is_some() || session.stop.borrow().is_some();
                     self.session = None;
                     self.hide_picker();
                     self.window_mode = false;
                     self.desktop_attempted = false;
-                    self.technician.clear();
+                    self.identity = None;
                     self.choices(false, false);
                     self.idle(!completed);
                     enabled(self.end, false);
@@ -286,7 +297,8 @@ impl Window {
                 VIEW if unsafe { IsWindowEnabled(self.view).as_bool() } => {
                     self.desktop_attempted = true;
                     self.choices(false, false);
-                    Decision::View
+                    let Some(identity) = &self.identity else { return };
+                    Decision::View(identity.clone())
                 }
                 CONTROL if !self.window_mode && unsafe { IsWindowEnabled(self.control).as_bool() } => {
                     self.choices(false, false);
@@ -357,14 +369,23 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
 }
 
 pub fn run() {
-    if launch().is_err() {
+    let brand = match Brand::load() {
+        Ok(brand) => brand,
+        Err(error) => {
+            unsafe {
+                MessageBoxW(None, PCWSTR(wide(&error.to_string()).as_ptr()), w!("QuietDesk 临时协助"), MB_ICONERROR);
+            }
+            return;
+        }
+    };
+    if launch(brand).is_err() {
         unsafe {
             MessageBoxW(None, w!("无法打开临时协助窗口。"), w!("QuietDesk 临时协助"), MB_ICONERROR);
         }
     }
 }
 
-fn launch() -> windows::core::Result<()> {
+fn launch(brand: Option<Brand>) -> windows::core::Result<()> {
     unsafe {
         let module = HINSTANCE(GetModuleHandleW(None)?.0);
         let cursor = LoadCursorW(None, IDC_ARROW)?;
@@ -377,10 +398,11 @@ fn launch() -> windows::core::Result<()> {
             ..Default::default()
         };
         RegisterClassW(&class);
+        let branded_title = brand.as_ref().map(|brand| wide(&format!("{} · QuietDesk 临时协助", brand.name)));
         let window = CreateWindowExW(
             WS_EX_TOPMOST,
             CLASS,
-            w!("QuietDesk 临时协助"),
+            branded_title.as_ref().map_or(w!("QuietDesk 临时协助"), |title| PCWSTR(title.as_ptr())),
             WS_CAPTION | WS_SYSMENU,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -412,8 +434,13 @@ fn launch() -> windows::core::Result<()> {
         };
         let static_style = WINDOW_STYLE::default();
         let edit_style = WINDOW_STYLE(ES_AUTOHSCROLL as u32) | WS_BORDER | WS_TABSTOP;
-        child(w!("STATIC"), w!("技术员提供的账号服务器（HTTPS）"), static_style, 20, 18, 490, 20, 0)?;
+        let server_label =
+            if brand.is_some() { w!("此协助包绑定的账号服务器（HTTPS）") } else { w!("技术员提供的账号服务器（HTTPS）") };
+        child(w!("STATIC"), server_label, static_style, 20, 18, 490, 20, 0)?;
         let server = child(w!("EDIT"), w!(""), edit_style, 20, 40, 490, 25, 0)?;
+        if let Some(brand) = &brand {
+            label(server, &brand.origin);
+        }
         child(w!("STATIC"), w!("协助码"), static_style, 20, 76, 490, 20, 0)?;
         let code = child(w!("EDIT"), w!(""), edit_style, 20, 98, 490, 25, 0)?;
         let button = |title, x, y, width, id| child(w!("BUTTON"), title, WS_TABSTOP, x, y, width, 29, id);
@@ -435,6 +462,9 @@ fn launch() -> windows::core::Result<()> {
         let control = button(w!("允许键鼠控制"), 263, 308, 116, CONTROL)?;
         let end = button(w!("结束协助"), 385, 308, 125, END)?;
         let _ = ShowWindow(picker, SW_HIDE);
+        if brand.as_ref().is_some_and(|brand| brand.profile == Profile::ViewOnly) {
+            let _ = ShowWindow(control, SW_HIDE);
+        }
         let state = Window {
             window,
             server,
@@ -454,7 +484,8 @@ fn launch() -> windows::core::Result<()> {
             exit_requested: false,
             close_at: None,
             live_control: None,
-            technician: String::new(),
+            identity: None,
+            brand,
         };
         state.choices(false, false);
         state.idle(true);

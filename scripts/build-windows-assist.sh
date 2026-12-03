@@ -9,6 +9,15 @@ case "$arch" in
     *) echo "Usage: $0 [x64|arm64]" >&2; exit 2 ;;
 esac
 
+manifest="${QUIETDESK_ASSIST_BRAND_MANIFEST:-}"
+trust="${QUIETDESK_ASSIST_BRAND_TRUST:-}"
+if [[ -n "$manifest" || -n "$trust" ]]; then
+    if [[ "$manifest" != /* || "$trust" != /* || ! -s "$manifest" || ! -s "$trust" ]]; then
+        echo "Provide absolute paths to both the signed assistance manifest and organization trust." >&2
+        exit 2
+    fi
+fi
+
 source scripts/windows-toolchain.sh
 version="${QUIETDESK_VERSION:-$(python3 scripts/version.py current | head -1)}"
 output="${QUIETDESK_WINDOWS_ASSIST_DIST_DIR:-$PWD/outputs/windows-assist}"
@@ -23,8 +32,13 @@ cp "$CARGO_TARGET_DIR/$assist_target/release/QuietDeskAssist.exe" "$stage/"
 file "$stage/QuietDeskAssist.exe" | grep -q "PE32+ executable (GUI) $machine"
 file "$stage/QuietDeskAssistKernel.exe" | grep -q "PE32+ executable (console) $machine"
 cp LICENSE windows/licenses/THIRD-PARTY-OPUS.txt account/THIRD-PARTY.md "$stage/"
+files=(QuietDeskAssist.exe QuietDeskAssistKernel.exe LICENSE THIRD-PARTY-OPUS.txt THIRD-PARTY.md)
+if [[ -n "$manifest" ]]; then
+    cp "$manifest" "$stage/assist-brand.json"
+    files+=(assist-brand.json)
+fi
 archive="$output/QuietDesk-Assist-$version-Windows-$arch.zip"
 rm -f "$archive"
-(cd "$stage" && zip -q -X "$archive" QuietDeskAssist.exe QuietDeskAssistKernel.exe LICENSE THIRD-PARTY-OPUS.txt THIRD-PARTY.md)
+(cd "$stage" && zip -q -X "$archive" "${files[@]}")
 unzip -tq "$archive"
 (cd "$output" && shasum -a 256 "$(basename "$archive")" | tee "$(basename "$archive").sha256")
