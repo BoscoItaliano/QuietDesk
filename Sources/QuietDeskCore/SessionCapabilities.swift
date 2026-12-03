@@ -20,6 +20,7 @@ public enum SessionCapability: UInt16, CaseIterable, Sendable {
     case participantPointers = 16
     case controlHandoff = 17
     case reverseShare = 18
+    case sessionPrintQueue = 19
 }
 
 private let maximumCapabilityOfferBytes = 128

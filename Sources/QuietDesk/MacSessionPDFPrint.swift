@@ -32,6 +32,7 @@ final class MacSessionPDFPrint: ObservableObject {
         let action: Action
         let id: UUID
         var outcome: SessionPDFPrintOutcome?
+        var fromQueue: Bool?
     }
 
     private final class Job {
@@ -41,6 +42,8 @@ final class MacSessionPDFPrint: ObservableObject {
         var receivedBegin = false
         var transferred = false
         var pendingPrintResult: SessionPDFPrintOutcome?
+        var fromQueue = false
+        var sourceDirectory: URL?
 
         init(id: UUID, host: Bool, temporaryDirectory: URL) {
             self.id = id
@@ -56,11 +59,17 @@ final class MacSessionPDFPrint: ObservableObject {
     @Published private(set) var readyName: String?
     @Published private(set) var status: String?
     @Published private(set) var permitted = false
+    @Published private(set) var queuePermitted = false
+    @Published private(set) var queueName: String?
+    var queueURI: String? { queueName == nil ? nil : ingress?.uri }
+    @Published private(set) var queuedJob: MacPrintIngress.Job?
+    @Published private(set) var queueActive = false
     private(set) var selecting = false
     var selectionChanged: (() -> Void)?
     private let host: Bool
     private let temporaryDirectory: URL
     private let makePanel: () -> SessionPDFPrintPanel
+    private let consoleUnlocked: () -> Bool
     private weak var extensions: AppleSessionExtensions?
     private var allowed = { false }
     private var send: (Message) -> Void = { _ in }
@@ -69,11 +78,16 @@ final class MacSessionPDFPrint: ObservableObject {
     private var readyDocument: PDFDocument?
     private var printPanel: SessionPDFPrintPanel?
     private var expiry: Task<Void, Never>?
+    private var ingress: MacPrintIngress?
+    private var seenQueueOffers = Set<UUID>()
+    private var localConfirmation: () -> Bool = { false }
 
     init(host: Bool, temporaryDirectory: URL = FileManager.default.temporaryDirectory,
+         consoleUnlocked: @escaping () -> Bool = { ScreenLockState.isUnlockedOnConsole },
          makePanel: @escaping @MainActor () -> SessionPDFPrintPanel = { SystemPDFPrintPanel() }) {
         self.host = host
         self.temporaryDirectory = temporaryDirectory
+        self.consoleUnlocked = consoleUnlocked
         self.makePanel = makePanel
     }
 
@@ -81,13 +95,22 @@ final class MacSessionPDFPrint: ObservableObject {
         extensions?.capabilities?.negotiated.isSuperset(of: [.sessionPDFPrint, .sessionPermissions]) == true && allowed()
     }
 
-    func register(in extensions: AppleSessionExtensions, allowed: @escaping () -> Bool, send: @escaping (Message) -> Void) {
+    private var queueNegotiated: Bool {
+        extensions?.capabilities?.negotiated.contains(.sessionPrintQueue) == true
+    }
+
+    func register(in extensions: AppleSessionExtensions, allowed: @escaping () -> Bool,
+                  localConfirmation: @escaping () -> Bool = { false }, send: @escaping (Message) -> Void) {
         self.extensions = extensions
         self.allowed = allowed
         self.send = send
+        self.localConfirmation = localConfirmation
+        extensions.registerOutbound(.sessionPrintQueue)
         extensions.register(.pdfPrintControl, requiring: .sessionPDFPrint, consent: { .init(hostAllows: true, viewerAllows: true) },
                             onEnd: { [weak self] in
             self?.permitted = false
+            self?.queuePermitted = false
+            self?.seenQueueOffers.removeAll()
             self?.finish(.cancelled, notify: false)
         }) { [weak self] in
             try self?.receiveControl($0)
@@ -98,7 +121,7 @@ final class MacSessionPDFPrint: ObservableObject {
     }
 
     func choosePDF() {
-        guard host, available, !active, !selecting else { return }
+        guard host, available, !active, !selecting, !queueActive else { return }
         selecting = true
         selectionChanged?()
         let panel = NSOpenPanel()
@@ -116,7 +139,7 @@ final class MacSessionPDFPrint: ObservableObject {
     }
 
     func sendPDF(_ url: URL) {
-        guard host, available, !active else { return }
+        guard host, available, !active, !queueActive else { return }
         do {
             try FileTransferPath.validateName(url.lastPathComponent)
             let properties = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
@@ -125,17 +148,73 @@ final class MacSessionPDFPrint: ObservableObject {
                   size > 0, UInt64(size) <= Self.maximumBytes else {
                 throw DeskError.invalid("请选择 64 MiB 以内、文件名不超过 120 字节的普通 PDF 文件")
             }
-            let job = begin(UUID())
-            status = "等待控制端接收 PDF"
-            sendControl(.init(action: .offer, id: job.id))
-            job.transfer.sendExplicitFiles([url])
+            dispatchPDF(url, sourceDirectory: nil)
         } catch {
             status = error.localizedDescription
         }
     }
 
+    func startQueue() {
+        guard host, available, queueNegotiated, !active, !queueActive, !selecting, localConfirmation() else { return }
+        do {
+            let ingress = try MacPrintIngress(root: temporaryDirectory)
+            self.ingress = ingress
+            let name = ingress.name
+            queueActive = true
+            status = "正在开启本机打印队列"
+            ingress.watch(allowed: { [weak self] in
+                self?.available == true && self?.consoleUnlocked() == true
+            }, ready: { [weak self] in
+                self?.queueName = name
+                self?.status = "一次性队列已就绪 · 等待本机应用提交 PDF（最多 64 MiB）"
+            }, completion: { [weak self] result in
+                guard let self else { return }
+                self.ingress = nil
+                self.queueName = nil
+                switch result {
+                case .success(let queuedJob):
+                    self.queuedJob = queuedJob
+                    self.status = "本机队列已接收 PDF · 请预览并确认发送给此会话"
+                    self.expiry = Task { [weak self] in
+                        do { try await Task.sleep(for: .seconds(120)) } catch { return }
+                        self?.finish(.cancelled, detail: "预览确认已超时 · 请重新开启队列")
+                    }
+                case .failure(let error):
+                    self.queueActive = false
+                    self.status = switch error {
+                    case MacPrintIngress.Failure.invalidJob: "本机作业已取消或无法读取 · 请重新开启队列"
+                    case MacPrintIngress.Failure.expired: "等候本机应用提交已超时 · 请重新开启队列"
+                    case is CancellationError: "本机队列已关闭"
+                    default: "本机打印队列不可用 · 请重新开启队列"
+                    }
+                }
+            })
+        } catch {
+            status = "无法开启本机打印队列"
+        }
+    }
+
+    func sendQueuedPDF() {
+        guard available, localConfirmation(), let queuedJob else { return }
+        self.queuedJob = nil
+        queueActive = false
+        expiry?.cancel()
+        expiry = nil
+        dispatchPDF(queuedJob.file, sourceDirectory: queuedJob.temporaryDirectory)
+    }
+
+    private func dispatchPDF(_ url: URL, sourceDirectory: URL?) {
+        let job = begin(UUID())
+        job.sourceDirectory = sourceDirectory
+        job.fromQueue = sourceDirectory != nil
+        status = "等待控制端接收 PDF"
+        sendControl(.init(action: .offer, id: job.id, fromQueue: job.fromQueue ? true : nil))
+        job.transfer.sendExplicitFiles([url])
+    }
+
     func accept() {
         guard let job, let offer, available else { return }
+        guard !job.fromQueue || localConfirmation() else { return }
         self.offer = nil
         status = "正在接收 PDF"
         job.transfer.respondToFileOffer(id: offer.id, accept: true)
@@ -143,6 +222,7 @@ final class MacSessionPDFPrint: ObservableObject {
 
     func openPanel() {
         guard available, let job, let document = readyDocument, let name = readyName else { return }
+        guard !job.fromQueue || localConfirmation() else { return }
         let panel = makePanel()
         guard panel.canPresent else {
             status = "另一个系统打印面板已打开，关闭后可重试"
@@ -162,6 +242,8 @@ final class MacSessionPDFPrint: ObservableObject {
     func accessChanged() {
         let current = available
         if permitted != current { permitted = current }
+        let queueCurrent = current && queueNegotiated
+        if queuePermitted != queueCurrent { queuePermitted = queueCurrent }
         if !current { finish(.cancelled) }
     }
 
@@ -223,7 +305,7 @@ final class MacSessionPDFPrint: ObservableObject {
             guard available else { finish(.cancelled); return }
             job.transferred = true
             if host {
-                if let result = job.pendingPrintResult { finish(result, notify: false) }
+                if let result = job.pendingPrintResult { finish(result, notify: false, receivedOutcome: true) }
                 else { status = "PDF 已传输 · 等待控制端打印" }
             } else {
                 guard result.files.count == 1, let url = result.files.first,
@@ -239,8 +321,20 @@ final class MacSessionPDFPrint: ObservableObject {
         }
     }
 
-    private func finish(_ result: SessionPDFPrintOutcome, notify: Bool = true, detail: String? = nil) {
+    private func finish(_ result: SessionPDFPrintOutcome, notify: Bool = true,
+                        receivedOutcome: Bool = false, detail: String? = nil) {
         closePicker()
+        if queueActive {
+            ingress?.stop()
+            ingress = nil
+            if let queuedJob { try? FileManager.default.removeItem(at: queuedJob.temporaryDirectory) }
+            queuedJob = nil
+            queueName = nil
+            queueActive = false
+            expiry?.cancel()
+            expiry = nil
+            status = detail ?? result.label
+        }
         guard let job else { return }
         self.job = nil
         expiry?.cancel()
@@ -254,11 +348,17 @@ final class MacSessionPDFPrint: ObservableObject {
         readyDocument = nil
         job.transfer.stop {
             try? FileManager.default.removeItem(at: job.directory)
+            if let sourceDirectory = job.sourceDirectory { try? FileManager.default.removeItem(at: sourceDirectory) }
         }
         if notify { sendControl(.init(action: .outcome, id: job.id, outcome: result)) }
         let transferStatus = job.transferred ? "PDF 传输完成 · " : ""
         let remoteResult = host && !notify && (result == .submitted || result == .finished) ? "控制端报告：" : ""
-        status = detail ?? transferStatus + remoteResult + result.label
+        let paperStatus = job.fromQueue && result == .submitted ? " · 出纸状态未知" : ""
+        if job.fromQueue && host && !receivedOutcome {
+            status = transferStatus + "打印结果未确认 · 重试前请核对控制端队列"
+        } else {
+            status = detail ?? transferStatus + remoteResult + result.label + paperStatus
+        }
     }
 
     private func sendControl(_ control: Control) {
@@ -271,18 +371,26 @@ final class MacSessionPDFPrint: ObservableObject {
         switch control.action {
         case .offer where !host:
             guard job?.id != control.id else { return }
+            guard !seenQueueOffers.contains(control.id) else { return }
+            if control.fromQueue == true {
+                guard queueNegotiated, seenQueueOffers.count < 1024 else {
+                    sendControl(.init(action: .outcome, id: control.id, outcome: .cancelled))
+                    return
+                }
+                seenQueueOffers.insert(control.id)
+            }
             guard available, job == nil else {
                 sendControl(.init(action: .outcome, id: control.id, outcome: .cancelled))
                 return
             }
-            _ = begin(control.id)
+            begin(control.id).fromQueue = control.fromQueue == true
         case .outcome:
             guard let job, job.id == control.id, let result = control.outcome else { return }
             if result == .submitted || result == .finished {
                 guard host else { return }
                 if !job.transferred { job.pendingPrintResult = result; return }
             }
-            finish(result, notify: false)
+            finish(result, notify: false, receivedOutcome: true)
         default:
             break
         }
@@ -314,7 +422,8 @@ private final class SystemPDFPrintPanel: NSObject, SessionPDFPrintPanel {
     var canPresent: Bool { Self.current == nil }
 
     func show(document: PDFDocument, title: String, completion: @escaping (SessionPDFPrintOutcome) -> Void) {
-        guard let operation = document.printOperation(for: NSPrintInfo.shared, scalingMode: .pageScaleToFit, autoRotate: true) else {
+        guard let jobSettings = NSPrintInfo.shared.copy() as? NSPrintInfo,
+              let operation = document.printOperation(for: jobSettings, scalingMode: .pageScaleToFit, autoRotate: true) else {
             completion(.failed)
             return
         }
