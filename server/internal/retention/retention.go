@@ -28,6 +28,7 @@ var operations = [...]operation{
 	{"audit", "审计与举报", pruneAudit},
 	{"sessions", "连接记录", pruneSessions},
 	{"events", "事件", pruneEvents},
+	{"machine-health", "设备资产与健康", pruneMachineHealth},
 	{"tokens", "失效令牌", pruneTokens},
 }
 
@@ -111,6 +112,16 @@ func pruneSessions(ctx context.Context, tx *sql.Tx, now time.Time, settings conf
 
 func pruneEvents(ctx context.Context, tx *sql.Tx, now time.Time, settings config.Settings) (int64, error) {
 	return events.Retain(ctx, tx, now.Unix()-int64(settings.EventHours)*3600)
+}
+
+func pruneMachineHealth(ctx context.Context, tx *sql.Tx, now time.Time, _ config.Settings) (int64, error) {
+	result, err := tx.ExecContext(ctx, `UPDATE organization_machine_health
+		SET collected_at=0,received_at=0,inventory='',inventory_hash='',disk_free=NULL
+		WHERE received_at>0 AND received_at<=?`, now.Add(-30*24*time.Hour).Unix())
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 func pruneTokens(ctx context.Context, tx *sql.Tx, now time.Time, settings config.Settings) (int64, error) {

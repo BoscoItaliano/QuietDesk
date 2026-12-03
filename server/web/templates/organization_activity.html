@@ -15,7 +15,7 @@
   {{if $d.Next}}<a href="{{$d.Next}}">下一页</a>{{end}}
 </section>
 <section class="panel">
-  <h2>来访与离线通知</h2>
+  <h2>来访、设备在线状态与磁盘通知</h2>
   <form method="post" action="{{$d.Path}}">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     {{if $d.Subscribed}}<button class="secondary" name="action" value="notice-off">关闭邮件通知</button>{{else}}<button class="secondary" name="action" value="notice-on">向我的已验证邮箱发送通知</button>{{end}}

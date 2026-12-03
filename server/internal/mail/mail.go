@@ -18,11 +18,15 @@ import (
 type Purpose string
 
 const (
-	Verify              Purpose = "verify"
-	Reset               Purpose = "reset"
-	NewDevice           Purpose = "new-device"
-	OrganizationVisit   Purpose = "organization-visit"
-	OrganizationOffline Purpose = "organization-offline"
+	Verify                    Purpose = "verify"
+	Reset                     Purpose = "reset"
+	NewDevice                 Purpose = "new-device"
+	OrganizationVisit         Purpose = "organization-visit"
+	OrganizationAgentOnline   Purpose = "organization-agent-online"
+	OrganizationAgentOffline  Purpose = "organization-agent-offline"
+	OrganizationOffline       Purpose = "organization-offline"
+	OrganizationDiskPressure  Purpose = "organization-disk-pressure"
+	OrganizationDiskRecovered Purpose = "organization-disk-recovered"
 )
 
 var ErrUnavailable = errors.New("email service is unavailable")
@@ -127,6 +131,14 @@ func (c *SMTP) Send(ctx context.Context, to string, purpose Purpose, payload str
 	switch purpose {
 	case OrganizationVisit:
 		subject, content = "QuietDesk 组织设备来访", "有连接请求通过组织授权校验，可能仍在等待本机确认。\r\n"+payload
+	case OrganizationAgentOnline:
+		subject, content = "QuietDesk 受管服务上线", payload
+	case OrganizationAgentOffline:
+		subject, content = "QuietDesk 受管服务离线", payload
+	case OrganizationDiskPressure:
+		subject, content = "QuietDesk 组织设备磁盘空间不足", payload
+	case OrganizationDiskRecovered:
+		subject, content = "QuietDesk 组织设备磁盘空间已恢复", payload
 	case OrganizationOffline:
 		subject, content = "QuietDesk 组织设备离线", "组织设备已超过心跳有效期。\r\n"+payload
 	}

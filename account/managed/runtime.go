@@ -287,8 +287,21 @@ func (r *Runtime) send(ctx context.Context, version int64, role wire.ManagedMach
 		return nil, err
 	}
 	var status wire.ManagedMachineStatus
-	err = call(ctx, b, "machine.report", map[string]any{"credential": r.state.Credential,
-		"request": wire.ManagedMachineRuntimeRequest{Version: version, Role: role}}, &status)
+	request := wire.ManagedMachineRuntimeRequest{Version: version, Role: role, HealthCapable: role == wire.MachineAgent}
+	report := func(status *wire.ManagedMachineStatus) error {
+		return call(ctx, b, "machine.report", map[string]any{"credential": r.state.Credential, "request": request}, status)
+	}
+	err = report(&status)
+	if err == nil && status.HealthGrant != nil {
+		request.Health = CollectHealth(r.Private, *status.HealthGrant)
+		if request.Health != nil {
+			var next wire.ManagedMachineStatus
+			if report(&next) == nil {
+				status = next
+			}
+		}
+	}
+	status.HealthGrant = nil
 	status.WakeChallenge = ""
 	return &status, err
 }

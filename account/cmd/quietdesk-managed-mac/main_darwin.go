@@ -154,6 +154,7 @@ func execute(ctx context.Context, dir string, args []string, output io.Writer) e
 			return nil
 		}
 		request.Role = wire.MachineAgent
+		request.HealthCapable = true
 	default:
 		return errors.New("unknown managed machine command")
 	}
@@ -175,6 +176,14 @@ func execute(ctx context.Context, dir string, args []string, output io.Writer) e
 		return kernel.PublicError(err)
 	}
 	if request.Role == wire.MachineAgent {
+		if status.HealthGrant != nil {
+			request.Health = managed.CollectHealth(dir, *status.HealthGrant)
+			if request.Health != nil {
+				if _, err := k.ReportMachine(ctx, state.Identity, request); err != nil {
+					log.Print("managed health report unavailable")
+				}
+			}
+		}
 		if state.Wake != nil && status.State == wire.MachineBound {
 			binding, err := localWakeBinding(state.Wake.Site, state.Wake.Interface)
 			if err != nil || binding != *state.Wake {

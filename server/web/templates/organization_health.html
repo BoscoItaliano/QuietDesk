@@ -1,0 +1,31 @@
+{{define "organization-health"}}
+{{$h := .Data.Health}}
+<section class="panel">
+  <div class="panel-head"><h2>{{$h.Name}}</h2><a href="{{$h.Back}}">返回组织设备</a></div>
+  <dl>
+    <dt>设备在线状态</dt>
+    <dd>{{if eq $h.Presence "online"}}在线{{else if eq $h.Presence "offline"}}离线{{else}}未知{{end}}</dd>
+    <dt>健康上报</dt>
+    <dd>{{if not $h.Enabled}}未启用{{else if eq $h.Sample "expired"}}数据已过期{{else if eq $h.Sample "failed"}}磁盘采集失败{{else if eq $h.Sample "unknown"}}未知 · 等待首次采集{{else}}数据有效{{end}}</dd>
+    {{if $h.Collected}}<dt>最后采集时间（UTC）</dt><dd>{{$h.Collected}}</dd>{{end}}
+    {{if eq $h.Sample "current"}}
+    <dt>服务数据卷剩余空间</dt><dd>{{$h.DiskFree}}%
+      {{if eq $h.DiskState "pressure"}}· 磁盘空间不足{{else if eq $h.DiskState "recovered"}}· 已恢复{{end}}</dd>
+    {{end}}
+    {{if $h.Inventory}}<dt>最近一次资产清单</dt><dd>{{$h.Inventory.Platform}} {{$h.Inventory.Architecture}} · {{$h.Inventory.LogicalCPUs}} 个逻辑 CPU
+      {{if $h.Inventory.OSVersion}} · 系统版本 {{$h.Inventory.OSVersion}}{{end}}
+      {{if $h.Inventory.AgentVersion}} · QuietDesk 受管服务 {{$h.Inventory.AgentVersion}}{{end}}</dd>{{end}}
+    {{if $h.Quiet}}<dt>告警静默至（UTC）</dt><dd>{{$h.Quiet}}</dd>{{end}}
+  </dl>
+  <p>启用后，支持的 Windows 和 macOS 受管服务会报告系统与服务版本、CPU 架构及核心数、服务数据卷剩余空间。磁盘可用空间降至 10% 或更低时告警，回升至 15% 或更高时恢复。</p>
+  <form method="post" action="{{$h.Path}}" class="action-row">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    {{if $h.Enabled}}
+    <button class="secondary" name="action" value="disable" data-confirm="停用健康上报并删除当前资产与健康数据？">停用并删除数据</button>
+    {{if $h.Quiet}}<button class="secondary" name="action" value="resume">结束静默</button>
+    {{else}}<button class="secondary" name="action" value="quiet">静默健康与上下线通知 1 小时</button>{{end}}
+    <a href="{{$h.Path}}&amp;format=csv">导出该设备 CSV</a>
+    {{else}}<button name="action" value="enable">启用资产与健康上报</button>{{end}}
+  </form>
+</section>
+{{end}}

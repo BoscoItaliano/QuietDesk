@@ -46,7 +46,7 @@ for TARGET_ARCH in "${ARCHES[@]}"; do
   TAILNET_BINARIES+=("$TAILNET_SLICE")
   MANAGED_SLICE="$BIN_DIR/QuietDeskManagedMac"
   CGO_ENABLED=0 GOARCH="$GO_ARCH" GOOS=darwin go -C account build -mod=readonly -trimpath -buildvcs=false \
-    -ldflags="-s -w" -o "${MANAGED_SLICE:A}" ./cmd/quietdesk-managed-mac
+    -ldflags="-s -w -X quietdesk/account/managed.AgentVersion=$APP_VERSION" -o "${MANAGED_SLICE:A}" ./cmd/quietdesk-managed-mac
   MANAGED_BINARIES+=("$MANAGED_SLICE")
 done
 APP="$DIST_ROOT/QuietDesk.app"

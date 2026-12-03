@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"time"
@@ -263,6 +264,17 @@ func (s *Service) ReportMachine(ctx context.Context, id string, key ed25519.Publ
 			m.OnlineUntil = 0
 		}
 		reply = m.status(now)
+		if req.Role.Live() && previousUntil > 0 && previousUntil <= now {
+			if _, err := tx.ExecContext(ctx, `UPDATE organization_machine_health SET epoch=? WHERE machine_id=?`, rand.Text(), id); err != nil {
+				return err
+			}
+		}
+		if req.Role == wire.MachineAgent && req.HealthCapable {
+			reply.HealthGrant, err = s.machineHealth(ctx, tx, m, req, now, previousUntil)
+			if err != nil {
+				return err
+			}
+		}
 		if req.Role.Live() {
 			reply.WakeChallenge, err = wakeHeartbeat(ctx, tx, m, req.WakeProof, now)
 			if err != nil {
@@ -275,6 +287,11 @@ func (s *Service) ReportMachine(ctx context.Context, id string, key ed25519.Publ
 		if _, err := tx.ExecContext(ctx, `UPDATE managed_machines SET last_role=?,last_seen_at=?,online_until=? WHERE id=?`,
 			m.LastRole, m.LastSeen, m.OnlineUntil, id); err != nil {
 			return err
+		}
+		if (previousUntil > 0) != (m.OnlineUntil > 0) {
+			if err := s.recordManagedPresence(ctx, tx, id, m.account, m.OnlineUntil > 0, now); err != nil {
+				return err
+			}
 		}
 		if previousUntil != m.OnlineUntil || previousRole != m.LastRole {
 			return s.changed(ctx, tx, m.account)
@@ -295,21 +312,31 @@ func (s *Service) SweepManagedMachines(ctx context.Context) error {
 	}
 	return store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
 		rows, err := tx.QueryContext(ctx, `UPDATE managed_machines SET online_until=0
-			WHERE online_until>0 AND online_until<=? RETURNING account_id`, now)
+			WHERE online_until>0 AND online_until<=? RETURNING id,account_id`, now)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		accounts := make(map[string]bool)
+		var expired []struct{ id, account string }
 		for rows.Next() {
-			var account string
-			if err := rows.Scan(&account); err != nil {
+			var machine struct{ id, account string }
+			if err := rows.Scan(&machine.id, &machine.account); err != nil {
 				return err
 			}
-			accounts[account] = true
+			accounts[machine.account] = true
+			expired = append(expired, machine)
 		}
 		if err := rows.Err(); err != nil {
 			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		for _, m := range expired {
+			if err := s.recordManagedPresence(ctx, tx, m.id, m.account, false, now); err != nil {
+				return err
+			}
 		}
 		for account := range accounts {
 			if err := s.changed(ctx, tx, account); err != nil {

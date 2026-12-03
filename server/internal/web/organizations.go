@@ -24,6 +24,7 @@ type organizationView struct {
 	Back                   string
 	NextURL                string
 	Activity               *activityView
+	Health                 *healthView
 }
 
 func organizationURL(id, view, after, machine string) string {
@@ -62,6 +63,10 @@ func (w *Web) organizationPage(response http.ResponseWriter, request *http.Reque
 		view = "machines"
 	}
 	actor := auth.Actor{AccountID: session.Account.ID, IP: w.ClientIP(request)}
+	if view == "health" {
+		w.organizationHealth(response, request, session, org, query.Get("machine"), actor)
+		return
+	}
 	data := organizationView{View: view, Actor: actor.AccountID, Back: organizationURL(org, view, "", "")}
 	if request.Method == http.MethodPost {
 		req := wire.OrganizationWriteRequest{OrganizationID: org, MutationID: collected(request, "mutation"),
