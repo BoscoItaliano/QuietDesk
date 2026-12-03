@@ -216,8 +216,8 @@ struct ConnectionView: View {
                     viewOnlyLocked: existing.viewerViewOnlyLock,
                     resolution: existing.resolution,
                     qualitySummary: existing.videoQualitySummary,
-                    frameRate: existing.frameRate,
-                    latency: existing.latency,
+                    frameRate: existing.metrics.frameRate,
+                    latency: existing.metrics.latency,
                     transportLabel: existing.mediaTransportStatus,
                     toggleViewOnly: {
                         existing.setViewerViewOnlyLock(!existing.viewerViewOnlyLock)

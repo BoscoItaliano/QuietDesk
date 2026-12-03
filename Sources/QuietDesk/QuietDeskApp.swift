@@ -1074,10 +1074,12 @@ struct DeskView: View {
                     endDrag: { model.resumeControlAfterLocalUI() },
                     capsule: model.fullScreenStatusCompact
                 ) {
-                    if model.fullScreenStatusCompact {
-                        compactFullScreenMetrics
-                    } else {
-                        fullScreenMetrics
+                    SessionMetricsContent {
+                        if model.fullScreenStatusCompact {
+                            compactFullScreenMetrics
+                        } else {
+                            fullScreenMetrics
+                        }
                     }
                 }
             }
@@ -1391,7 +1393,9 @@ struct DeskView: View {
                 viewer: models.viewer,
                 updates: updates,
                 subTab: $preferencesSubTab,
-                activeSessions: models.activeSessionSummaries,
+                connectedSessions: models.viewerSessions.filter(\.connected).map {
+                    .init(id: $0.sessionID, title: $0.sessionWindowTitle, endpoint: $0.sessionEndpointSubtitle)
+                },
                 openSession: { models.focusViewerSession(id: $0) },
                 openBenchmark: {
                     diagnosticsSubTab = .benchmark
@@ -1464,8 +1468,10 @@ struct DeskView: View {
                 Text(model.status).lineLimit(1).textSelection(.enabled)
                 Spacer(minLength: 8)
                 if !model.resolution.isEmpty { statusPill(model.resolution) }
-                statusPill(model.frameRate)
-                statusPill(model.traffic)
+                SessionMetricsContent {
+                    statusPill(model.metrics.frameRate)
+                    statusPill(model.metrics.traffic)
+                }
             } else if sessionLayout {
                 HStack(spacing: 9) {
                     Circle()
@@ -1481,8 +1487,10 @@ struct DeskView: View {
                         if !shortTransportLabel.isEmpty {
                             Text(shortTransportLabel).help(model.mediaTransportStatus)
                         }
-                        Text(model.latency).help("控制通道往返延迟（RTT）")
-                        Text(model.frameRate).help("已解码的帧率")
+                        SessionMetricsContent {
+                            Text(model.metrics.latency).help("控制通道往返延迟（RTT）")
+                            Text(model.metrics.frameRate).help("已解码的帧率")
+                        }
                         if !model.resolution.isEmpty { Text(model.resolution) }
                     }
                 }
@@ -1501,7 +1509,7 @@ struct DeskView: View {
                 if model.connected && model.effectiveViewerCanControl {
                     Text("⌃⌥Esc 释放键鼠").fixedSize()
                 }
-                SessionMetricsPopover { metrics }
+                SessionMetricsPopover { SessionMetricsContent { metrics } }
             } else {
                 if models.viewer.working {
                     ProgressView().controlSize(.mini)
@@ -1579,7 +1587,7 @@ struct DeskView: View {
                 Text(model.remoteName.isEmpty ? (!model.effectiveViewerCanControl ? "仅观看" : (model.controlling ? "控制中" : "已释放")) : model.remoteName)
             }
             Text("·").foregroundStyle(DeskPalette.muted)
-            Text(model.latency.isEmpty ? shortTransportLabel : model.latency)
+            Text(model.metrics.latency.isEmpty ? shortTransportLabel : model.metrics.latency)
             if !model.mediaLoss.isEmpty {
                 if model.mediaLossHigh {
                     Text(model.mediaLoss).foregroundStyle(DeskPalette.coral)
@@ -1588,7 +1596,7 @@ struct DeskView: View {
                 }
             }
             Text("·").foregroundStyle(DeskPalette.muted)
-            Text(model.frameRate)
+            Text(model.metrics.frameRate)
             if let since = model.connectedSince {
                 Text("·").foregroundStyle(DeskPalette.muted)
                 Text(since, style: .timer)
@@ -1615,9 +1623,9 @@ struct DeskView: View {
             if !model.mediaLoss.isEmpty {
                 Text(model.mediaLoss).help("约 5 秒内 UDP 视频分片未按时到达（需补传或最终缺失）的比例；TCP 视频由系统重传，不显示")
             }
-            Text(model.latency).help("控制通道往返延迟（RTT），约每 5 秒更新；不代表画面上屏延迟")
-            Text(model.frameRate).help("解码完成 FPS；静止画面细化完成后，0 fps 正常")
-            Text(model.traffic).help("视频、控制和剪贴板的收发流量")
+            Text(model.metrics.latency).help("控制通道往返延迟（RTT），约每 5 秒更新；不代表画面上屏延迟")
+            Text(model.metrics.frameRate).help("解码完成 FPS；静止画面细化完成后，0 fps 正常")
+            Text(model.metrics.traffic).help("视频、控制和剪贴板的收发流量")
         } else { Text(model.sessionPaused ? "空闲暂停" : model.reconnecting ? "正在重连" : "未连接") }
     }
 
@@ -1636,10 +1644,10 @@ struct DeskView: View {
             case "直连 UDP 视频（中继打洞）": Text("直连 UDP")
             default: Text(model.mediaTransportStatus)
             }
-            Text(model.frameRate)
-            Text(model.traffic)
-            if !model.sessionTraffic.isEmpty { Text("累计 " + model.sessionTraffic) }
-            Text(model.latency)
+            Text(model.metrics.frameRate)
+            Text(model.metrics.traffic)
+            if !model.metrics.sessionTraffic.isEmpty { Text("累计 " + model.metrics.sessionTraffic) }
+            Text(model.metrics.latency)
             if !model.mediaLoss.isEmpty {
                 if model.mediaLossHigh { Text(model.mediaLoss).foregroundStyle(Color.red) } else { Text(model.mediaLoss) }
             }
@@ -1680,6 +1688,13 @@ struct DeskView: View {
     }
 }
 
+/// Evaluate metric reads in the metric view's body, keeping its parent out of Observation tracking.
+private struct SessionMetricsContent<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View { content() }
+}
+
 private struct SessionMetricsPopover<Content: View>: View {
     @ViewBuilder let content: () -> Content
     @State private var isPresented = false
@@ -1702,6 +1717,37 @@ private struct SessionMetricsPopover<Content: View>: View {
                 .foregroundStyle(DeskPalette.ink)
                 .background(DeskPalette.cardBackground)
         }
+    }
+}
+
+private struct DeviceSidebarStatus: ViewModifier {
+    let title: String
+    let session: DeskModel?
+
+    func body(content: Content) -> some View {
+        if let session {
+            content.modifier(ConnectedDeviceSidebarStatus(title: title, session: session))
+        } else {
+            content
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(title)
+                .accessibilityValue("未连接")
+                .help("\(title)\n点按查看设备；连按两次或按 Return 连接，右键可重命名，按住拖动可调整顺序")
+        }
+    }
+}
+
+private struct ConnectedDeviceSidebarStatus: ViewModifier {
+    let title: String
+    @ObservedObject var session: DeskModel
+
+    func body(content: Content) -> some View {
+        let status = session.activeSessionSummary.statusLabel
+        content
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(title)
+            .accessibilityValue(status)
+            .help("\(title)\n\(status)")
     }
 }
 
@@ -1883,7 +1929,6 @@ private struct DeskWorkspaceSidebar: View {
     private func deviceRow(_ record: ConnectionRecord) -> some View {
         let session = models.existingSession(for: record)
         let title = ConnectionEntryPresentation.title(record)
-        let status = session?.activeSessionSummary.statusLabel
         return HStack(spacing: 9) {
             Image(systemName: ConnectionEntryPresentation.deviceSymbol(record))
                 .font(.system(size: 13))
@@ -1903,10 +1948,7 @@ private struct DeskWorkspaceSidebar: View {
         }
         .padding(.leading, Self.listRowLeading)
         .frame(minHeight: 31)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(title)
-        .accessibilityValue(status ?? "未连接")
-        .help("\(title)\n\(status ?? "点按查看设备；连按两次或按 Return 连接，右键可重命名，按住拖动可调整顺序")")
+        .modifier(DeviceSidebarStatus(title: title, session: session))
         .padding(.trailing, deviceSelection.wrappedValue == record.id ? 25 : 0)
         .overlay(alignment: .trailing) {
             if deviceSelection.wrappedValue == record.id {
