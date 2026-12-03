@@ -497,7 +497,7 @@ impl Workspace {
                 (Button, ACCOUNT_LOOKUP, "核对设备码", 335, 393, 101, 28),
                 (Button, ACCOUNT_WEB, "网页管理", 0, 449, 105, 28),
                 (Button, ACCOUNT_LOGOUT, "退出登录…", 115, 449, 104, 28),
-                (Button, ACCOUNT_FILES, "传输文件", 230, 449, 98, 28),
+                (Button, ACCOUNT_FILES, "文件中心", 230, 449, 98, 28),
                 (Button, ACCOUNT_MAPPING, "TCP 端口映射", 339, 449, 121, 28),
             ],
         )?;

@@ -1,17 +1,23 @@
 //! Standalone file protocol shared by the host and viewer.
 mod host;
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests;
 mod storage;
 mod viewer;
 
-pub use host::FileTransferHost;
-pub use viewer::{FileListing, FileTransferViewer};
+pub use host::{DistributionGrant, DistributionRequest, FileTransferHost};
+pub use viewer::{DownloadTask, FileListing, FileTransferViewer, LocalFolder, TransferAction, TransferOutcome};
 
 use crate::error::{DeskError, Result};
 use crate::tls::SecureStream;
 use crate::wire::{self, Message, MessageKind};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
+use tokio::io::WriteHalf;
+use tokio::sync::{Mutex, mpsc};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 const VERSION: u32 = 1;
@@ -60,12 +66,34 @@ enum Control {
         client_name: String,
         #[serde(rename = "deviceID")]
         device_id: Option<Uuid>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        distribution: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        checksums: Option<bool>,
     },
     Welcome {
         server_version: u32,
         host_name: String,
         platform: String,
         scope_title: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        distribution: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        checksums: Option<bool>,
+    },
+    RequestDistribution {
+        #[serde(rename = "requestID")]
+        id: Uuid,
+        destination: Option<String>,
+        item_count: usize,
+    },
+    DistributionApproved {
+        #[serde(rename = "requestID")]
+        id: Uuid,
+        destination: String,
+    },
+    DistributionRevoked {
+        reason: String,
     },
     Rejected {
         reason: String,
@@ -150,6 +178,8 @@ enum Control {
     UploadFinish {
         #[serde(rename = "transferID")]
         id: Uuid,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
     },
     DownloadBegin {
         #[serde(rename = "transferID")]
@@ -174,6 +204,8 @@ enum Control {
     DownloadEof {
         #[serde(rename = "transferID")]
         id: Uuid,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
     },
     TransferStop {
         #[serde(rename = "transferID")]
@@ -223,7 +255,7 @@ impl Control {
         Ok(control)
     }
 
-    async fn send(self, stream: &mut SecureStream) -> Result<()> {
+    async fn send(self, stream: &mut FileStream) -> Result<()> {
         let payload = serde_json::to_vec(&self).map_err(|_| protocol_error())?;
         if payload.len() > self.max_size() {
             return Err(protocol_error());
@@ -249,7 +281,7 @@ impl<'a> DataFrame<'a> {
         Ok(Self { id, offset, bytes: reader.bytes(reader.remaining())? })
     }
 
-    async fn send(self, stream: &mut SecureStream) -> Result<()> {
+    async fn send(self, stream: &mut FileStream) -> Result<()> {
         let mut bytes = Vec::with_capacity(24 + self.bytes.len());
         bytes.extend_from_slice(self.id.as_bytes());
         bytes.extend_from_slice(&self.offset.to_be_bytes());
@@ -258,11 +290,88 @@ impl<'a> DataFrame<'a> {
     }
 }
 
-async fn send(stream: &mut SecureStream, message: Message) -> Result<()> {
-    stream.write_all(&message.framed()?).await?;
+async fn send(stream: &mut FileStream, message: Message) -> Result<()> {
+    write_frame(&stream.output, message).await?;
     Ok(())
 }
 
 fn protocol_error() -> DeskError {
     DeskError::invalid("无效的独立文件传输消息")
+}
+
+// Swift Codable represents Data as standard base64.
+fn verify_digest(expected: Option<&str>, digest: openssl::sha::Sha256) -> Result<()> {
+    if expected == Some(openssl::base64::encode_block(&digest.finish()).as_str()) { Ok(()) } else { Err(DeskError::invalid("文件 SHA-256 校验失败")) }
+}
+
+async fn hash_prefix(file: &mut tokio::fs::File, mut bytes: u64) -> Result<openssl::sha::Sha256> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    file.seek(std::io::SeekFrom::Start(0)).await?;
+    let mut digest = openssl::sha::Sha256::new();
+    let mut buffer = vec![0; CHUNK];
+    while bytes > 0 {
+        let length = bytes.min(CHUNK as u64) as usize;
+        file.read_exact(&mut buffer[..length]).await?;
+        digest.update(&buffer[..length]);
+        bytes -= length as u64;
+    }
+    Ok(digest)
+}
+
+struct FileStream {
+    input: mpsc::Receiver<Result<Message>>,
+    output: Arc<Mutex<WriteHalf<SecureStream>>>,
+    reader: JoinHandle<()>,
+}
+
+impl FileStream {
+    fn new(stream: SecureStream, maximum: usize) -> Self {
+        let (mut read, write) = tokio::io::split(stream);
+        let output = Arc::new(Mutex::new(write));
+        let writer = output.clone();
+        let (send, input) = mpsc::channel(16);
+        let reader = tokio::spawn(async move {
+            loop {
+                match wire::read_message_limited(&mut read, maximum).await {
+                    Ok(Some(message)) if message.kind == MessageKind::Ping => {
+                        let echo = if message.payload.len() == 8 { message.payload } else { Vec::new() };
+                        if let Err(error) = write_frame(&writer, Message::new(MessageKind::Pong, echo)).await {
+                            let _ = send.send(Err(error)).await;
+                            break;
+                        }
+                    }
+                    Ok(Some(message)) if message.kind == MessageKind::Pong => {}
+                    Ok(Some(message)) => {
+                        if send.send(Ok(message)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(error) => {
+                        let _ = send.send(Err(error)).await;
+                        break;
+                    }
+                }
+            }
+        });
+        Self { input, output, reader }
+    }
+
+    async fn read(&mut self) -> Result<Option<Message>> {
+        self.input.recv().await.transpose()
+    }
+}
+
+impl Drop for FileStream {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+async fn write_frame(output: &Mutex<WriteHalf<SecureStream>>, message: Message) -> Result<()> {
+    let bytes = message.framed()?;
+    tokio::time::timeout(Duration::from_secs(30), async { output.lock().await.write_all(&bytes).await })
+        .await
+        .map_err(|_| DeskError::Network("写入文件通道超时".into()))??;
+    Ok(())
 }

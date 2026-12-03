@@ -182,7 +182,7 @@ impl StandaloneHost {
                     }
                     ChannelRole::Files => {
                         if let Some(files) = files {
-                            let _ = files.serve(stream, permission.clone()).await;
+                            let _ = files.serve(stream, credential, permission.clone()).await;
                         }
                     }
                     _ => {}

@@ -126,6 +126,7 @@ struct Main {
     sharing: Option<UnboundedSender<HostCommand>>,
     end_lock: Option<Arc<super::session_effects::EndLock>>,
     notices: Arc<Mutex<VecDeque<HostNotice>>>,
+    file_grants: Vec<super::file_viewer::IncomingGrant>,
     viewers: Vec<(canvas::ViewerWindow, Option<ViewerHistory>)>,
     updater: super::update::WindowUpdater,
     managed_install: bool,
@@ -1795,16 +1796,34 @@ impl Main {
             return;
         }
         if matches!(id, ACCOUNT_MAPPING | ACCOUNT_FILES) {
+            use super::file_viewer::{self, CenterAction};
+            if id == ACCOUNT_FILES {
+                match file_viewer::center(self.window) {
+                    CenterAction::Close => return,
+                    CenterAction::Grants => return file_viewer::grants(self.window, &mut self.file_grants),
+                    CenterAction::Distribute => {
+                        let Some(state) = account.snapshot() else { return };
+                        let Some(member) = state.membership() else { return };
+                        let peers: Vec<_> = state.devices.iter().filter(|peer| !peer.local).collect();
+                        let names: Vec<_> = peers.iter().map(|peer| format!("{} · {}", peer.device.name, peer.device.nid)).collect();
+                        return file_viewer::distribute(self.window, &self.runtime, &names, |index| {
+                            let device = &peers[index].device;
+                            super::account_routes::ViewerTarget::new(account.clone(), member.clone(), device.nid, Some(device.uuid), None, None)
+                        });
+                    }
+                    CenterAction::Browse => {}
+                }
+            }
             let Some(state) = account.snapshot() else { return };
             let Some(member) = state.membership() else { return };
-            let Some(uuid) = self.account_selected(ACCOUNT_DEVICES) else { return self.alert("请先选择设备") };
+            let Some(uuid) = self.account_selected(ACCOUNT_DEVICES) else { return self.alert("请先在账号设备页选择设备") };
             let Some(device) = state.devices.iter().find(|peer| peer.device.uuid == uuid && !peer.local && peer.status == DeviceStatus::Connectable) else {
                 return self.alert("请选择已开启共享的另一台账号设备");
             };
             let target = super::account_routes::ViewerTarget::new(account, member, device.device.nid, Some(uuid), None, None);
             if id == ACCOUNT_FILES {
-                if let Some(route) = super::file_viewer::prepare(self.window, &self.runtime, target) {
-                    super::file_viewer::open(self.window, &self.runtime, route);
+                if let Some(route) = file_viewer::prepare(self.window, &self.runtime, target) {
+                    file_viewer::open(self.window, &self.runtime, route);
                 }
             } else if let Err(error) = canvas::open_account_device_mapping(self.window, &self.runtime, target) {
                 self.alert(&format!("无法打开 TCP 端口映射：{error}"));
@@ -2413,6 +2432,7 @@ impl Main {
     fn toggle_sharing(&mut self) {
         self.viewer_name = None;
         if self.sharing.take().is_some() {
+            self.file_grants.clear();
             self.host_effects = Default::default();
             self.tailnet.share(None);
             self.account_share = ShareState::default();
@@ -2536,6 +2556,14 @@ impl Main {
                     let result = unsafe { TaskDialogIndirect(&config, Some(&mut button), None, None) };
                     self.modal_prompt_open.store(false, Ordering::Release);
                     let _ = reply.send(result.is_ok() && button == IDYES.0);
+                }
+            }
+            HostNotice::DistributionApproval { request, peer, consent: _consent, reply } => {
+                self.modal_prompt_open.store(true, Ordering::Release);
+                let grant = super::file_viewer::approve(self.window, request, peer, reply);
+                self.modal_prompt_open.store(false, Ordering::Release);
+                if let Some(grant) = grant {
+                    self.file_grants.push(grant);
                 }
             }
             HostNotice::EffectsApproval { add, consent: _consent, reply } => {
@@ -3862,6 +3890,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             sharing: None,
             end_lock: None,
             notices: Arc::new(Mutex::new(VecDeque::new())),
+            file_grants: Vec::new(),
             viewers: Vec::new(),
             updater,
             managed_install,
@@ -3942,7 +3971,7 @@ fn workspace_enter(window: HWND, message: &MSG) -> bool {
             | HEADSCALE_LOGOUT | HEADSCALE_COPY | CONTINUE_CONNECTION | CONNECT | SHARE | COPY_CODE | NEW_CODE | UPDATE_ACTION | UPDATE_NOTES
             | RECENT_SCOPE | ALL_SCOPE | OPEN_DEVICE | DETAIL_CONNECT | DETAIL_OPTIONS | DETAIL_DISPLAY | DETAIL_TRANSPORT | DETAIL_SETTINGS | DETAIL_EDIT
             | DETAIL_MENU | DIRECT_MODE | TAILNET_MODE | SYNCED_RELAY_MODE | OPEN_SYNCED_RELAY | CANCEL_CONNECTION | ACCOUNT_LOGIN | ACCOUNT_PROBE
-            | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN | ACCOUNT_CODE_LOGIN | ACCOUNT_CONNECT | ACCOUNT_BOOK_EDIT | ACCOUNT_BOOK_GROUPS | ACCOUNT_TEAM
+            | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN | ACCOUNT_CODE_LOGIN | ACCOUNT_CONNECT | ACCOUNT_BOOK_EDIT | ACCOUNT_BOOK_GROUPS | ACCOUNT_TEAM | ACCOUNT_FILES
             | APP_LANGUAGE | NEW_OPTIONS | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | PRIVACY_SHARING | DIAGNOSTIC_EXPORT | ABOUT | DETAIL_READY
             | MANAGE_RECORDS | FINISH_MANAGING | AUTHORIZED_DEVICES | DRAFT_DISPLAY | DRAFT_TRANSPORT | RETURN_CONNECTION | FORGET | TAB_ACCOUNT_LINES
             | LINE_WEB | LINE_PREV | LINE_NEXT | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_LIST_ADD | ID_LIST_REMOVE
