@@ -7,6 +7,7 @@ use crate::audio::{self, AudioPacket};
 use crate::audio_session::{AudioPlayback, ViewerAudio};
 use crate::auxiliary::{Auxiliary, AuxiliaryEvent};
 use crate::capabilities::{SessionCapabilities, SessionCapability};
+use crate::clipboard::pdf_print;
 use crate::clipboard_session::SessionClipboard;
 use crate::collaboration::{Access, Effect, Packet, Point, Receiver as CollaborationReceiver, Surface, SurfaceAction, SurfaceUpdate, TalkAction, TalkControl};
 use crate::cursor::{CursorControl, CursorOperation, CursorPosition, CursorPresentationState, CursorShape};
@@ -116,6 +117,7 @@ pub enum ViewerCommand {
     UnlockSession(String),
     DesktopAction(RemoteDesktopAction),
     Tool(SessionToolCommand),
+    CancelPdfPrint(Uuid),
     Collaboration(CollaborationCommand),
     TalkPressed(bool),
     ListenToVoice(bool),
@@ -272,6 +274,8 @@ pub trait ViewerPlatform {
         &[]
     }
     /// Interactive tool menus can serialize requests and wait for a correlated result.
+    fn pdf_print_event(&mut self, _event: pdf_print::Event) {}
+
     fn tracks_tool_replies(&self) -> bool {
         false
     }
@@ -338,6 +342,7 @@ struct ViewerSession<'a, P: ViewerPlatform> {
     control_requested: bool,
     control_withdrawn: bool,
     tools: ViewerTools,
+    pdf_print: pdf_print::Receiver,
     mobile_collaboration: Option<CollaborationReceiver>,
     mobile_collaboration_started: Instant,
     annotation_consent: bool,
@@ -426,6 +431,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         control_requested: false,
         control_withdrawn: false,
         tools: ViewerTools::default(),
+        pdf_print: Default::default(),
         mobile_collaboration: None,
         mobile_collaboration_started: Instant::now(),
         annotation_consent: false,
@@ -501,6 +507,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         let typing_by = session.pending_type_text.filter(|_| session.tracks_tool_replies).map(|(_, deadline)| deadline);
         let desktop_by = session.pending_desktop_actions.front().map(|(_, deadline)| *deadline);
         let tool_by = session.tools.deadline().map(Instant::from_std);
+        let print_by = session.pdf_print.deadline();
         let fragment_by = session.udp_receiver.as_ref().map(|receiver| receiver.poll_at);
         let bulk = session.auxiliary.peer(AuxiliaryRole::Bulk).cloned();
         let voice_by = session
@@ -525,6 +532,18 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
                 }
                 let notice = session.tools.expire_recording(&peer);
                 session.report_recording(notice)
+            }
+            _ = tokio::time::sleep_until(print_by.unwrap_or(hello_by)), if print_by.is_some() => {
+                let effects = session.pdf_print.close(pdf_print::Outcome::Failed, true);
+                session.print_effects(effects)
+            }
+            decision = session.pdf_print.next() => {
+                let effects = if session.print_allowed() {
+                    session.pdf_print.decide(decision)
+                } else {
+                    session.pdf_print.close(pdf_print::Outcome::Cancelled, true)
+                };
+                session.print_effects(effects)
             }
             notice = ViewerTools::next_recording_notice(&mut session.tools.writer) => {
                 let notice = session.tools.recording_notice(notice, &peer);
@@ -648,6 +667,8 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         }
     }
     if !session.platform.session_capabilities().is_empty() {
+        let effects = session.pdf_print.close(pdf_print::Outcome::Cancelled, false);
+        let _ = session.print_effects(effects);
         session.platform.event(ViewerEvent::Tool(SessionToolEvent::Closed));
     }
     let _ = progress.end.set(std::time::Instant::now());
@@ -738,6 +759,22 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         Ok(())
     }
 
+    fn print_allowed(&self) -> bool {
+        self.capabilities.supports(SessionCapability::SessionPDFPrint)
+            && self.capabilities.supports(SessionCapability::SessionPermissions)
+            && self.tools.allowed(SessionPermission::VIEW | SessionPermission::FILES_TO_VIEWER)
+    }
+
+    fn print_effects(&mut self, effects: pdf_print::Effects) -> Result<()> {
+        if let Some(event) = effects.event {
+            self.platform.pdf_print_event(event);
+        }
+        for message in effects.messages {
+            self.peer.send(&message)?;
+        }
+        Ok(())
+    }
+
     fn receive(&mut self, message: Message) -> Result<()> {
         let Some(hello) = &self.hello else {
             return self.connected(initial_hello(&message)?);
@@ -779,6 +816,12 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 let effects = self.mobile_collaboration.as_mut().unwrap().receive(&message, now)?;
                 self.platform.collaboration_effects(effects);
             }
+            MessageKind::PdfPrintControl | MessageKind::PdfPrintFile => {
+                if self.capabilities.supports(SessionCapability::SessionPDFPrint) {
+                    let effects = self.pdf_print.receive(message, self.print_allowed(), self.capabilities.supports(SessionCapability::SessionPrintQueue));
+                    self.print_effects(effects)?;
+                }
+            }
             MessageKind::SessionPermissions | MessageKind::SessionChat | MessageKind::SessionSystemSummaryResult => {
                 let allowed_input = self.tools.allowed(SessionPermission::INPUT);
                 if let Some(event) = self.tools.receive(message, &self.capabilities, self.peer)? {
@@ -788,6 +831,10 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     };
                     self.platform.event(ViewerEvent::Tool(event));
                     if let Some(grants) = permissions {
+                        if !self.print_allowed() {
+                            let effects = self.pdf_print.close(pdf_print::Outcome::Cancelled, true);
+                            self.print_effects(effects)?;
+                        }
                         self.sync_collaboration();
                         if self.talk.as_ref().is_some_and(|(revision, _, _)| self.tools.snapshot().is_none_or(|snapshot| snapshot.revision != *revision)) {
                             self.stop_talk()?;
@@ -1664,6 +1711,10 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
 
     fn command(&mut self, command: ViewerCommand) -> Result<()> {
         match command {
+            ViewerCommand::CancelPdfPrint(id) => {
+                let effects = self.pdf_print.cancel(id);
+                self.print_effects(effects)
+            }
             ViewerCommand::Quality(settings) => self.choose_quality(settings, None),
             ViewerCommand::QualityPreset(settings, id) => self.choose_quality(settings, Some(id)),
             _ if self.hello.is_none() => Ok(()),

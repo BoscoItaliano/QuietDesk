@@ -43,6 +43,7 @@ pub mod inject;
 mod lan_tools;
 mod outbound_proxy;
 pub mod pipeline;
+mod pdf_print;
 mod qr_dialog;
 mod relative_mouse;
 mod relay_dialog;

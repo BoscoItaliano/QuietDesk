@@ -34,8 +34,14 @@ pub(super) struct Begin {
 }
 impl Begin {
     pub fn validate(&self) -> Result<()> {
-        if self.sequence != 0 || self.count == 0 || self.count > MAX_FILE_ENTRIES || self.chunk_window == Some(true) || self.independent_file_lane == Some(true)
-        {
+        if self.independent_file_lane == Some(true) {
+            return Err(DeskError::invalid("剪贴板传输信息不兼容"));
+        }
+        self.validate_stop_and_wait()
+    }
+
+    pub(super) fn validate_stop_and_wait(&self) -> Result<()> {
+        if self.sequence != 0 || self.count == 0 || self.count > MAX_FILE_ENTRIES || self.chunk_window == Some(true) {
             return Err(DeskError::invalid("剪贴板传输信息不兼容"));
         }
         if self.kind == Kind::Files {
@@ -61,9 +67,9 @@ impl Begin {
 pub(super) struct Entry {
     pub revision: Revision,
     pub sequence: u64,
-    path: String,
-    directory: bool,
-    bytes: u64,
+    pub path: String,
+    pub directory: bool,
+    pub bytes: u64,
     mode: u32,
     modified: f64,
 }

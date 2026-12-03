@@ -494,6 +494,10 @@ fn session_route(route: &AccountRoute) -> &'static str {
 }
 
 impl ViewerRoute {
+    pub(super) fn allows_pdf_print(&self) -> bool {
+        self.team_epoch.is_none() && self.id_session.is_none() && self.credential.scope == CredentialScope::Full
+    }
+
     pub fn label(&self) -> String {
         match &self.route {
             AccountRoute::Lan { .. } if self.proxied_direct() => "局域网直连 · 出站代理 · 代理端 DNS".into(),

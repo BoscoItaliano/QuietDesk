@@ -1,4 +1,5 @@
 //! Clipboard negotiation and stop-and-wait transfers, isolated from the session and native pasteboard threads.
+pub mod pdf_print;
 pub(crate) mod storage;
 #[cfg(test)]
 mod tests;
@@ -150,6 +151,15 @@ struct Pull {
 
 fn read_control<T: DeserializeOwned>(message: &Message) -> Result<T> {
     message.read_json().map_err(|_| DeskError::invalid("剪贴板控制消息过大或格式无效"))
+}
+
+fn file_chunk_header(payload: &[u8]) -> Result<(Revision, u64, &[u8])> {
+    if payload.len() < 32 {
+        return Err(DeskError::invalid("剪贴板分块长度无效"));
+    }
+    let revision = Revision { counter: u64::from_be_bytes(payload[..8].try_into().unwrap()), origin: Uuid::from_bytes(payload[8..24].try_into().unwrap()) };
+    let sequence = u64::from_be_bytes(payload[24..32].try_into().unwrap());
+    Ok((revision, sequence, &payload[32..]))
 }
 
 pub struct Exchange {
@@ -729,19 +739,12 @@ impl State {
                 self.deadline = Some(Instant::now() + STALL);
             }
             M::ClipboardChunk => {
-                if msg.payload.len() < 32 {
-                    return Err(DeskError::invalid("剪贴板分块长度无效"));
-                }
-                let r = Revision {
-                    counter: u64::from_be_bytes(msg.payload[..8].try_into().unwrap()),
-                    origin: Uuid::from_bytes(msg.payload[8..24].try_into().unwrap()),
-                };
-                let seq = u64::from_be_bytes(msg.payload[24..32].try_into().unwrap());
+                let (r, seq, data) = file_chunk_header(&msg.payload)?;
                 let Some(t) = self.incoming.as_mut().filter(|t| t.begin.revision == r) else { return Ok(()) };
-                if msg.payload.len() == 32 || msg.payload.len() > 32 + CHUNK {
+                if data.is_empty() || data.len() > CHUNK {
                     return Err(DeskError::invalid("剪贴板分块长度无效"));
                 }
-                t.chunk(seq, &msg.payload[32..])?;
+                t.chunk(seq, data)?;
                 self.ack(r, seq);
                 self.deadline = Some(Instant::now() + STALL);
             }

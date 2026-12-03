@@ -14,6 +14,7 @@ use super::pipeline::WindowsHost;
 use super::session_effects::EndLock;
 pub use super::tailnet::{TailnetRoute, ViewerTarget};
 use super::util::Com;
+use quietdesk_core::clipboard::pdf_print;
 use quietdesk_core::clipboard::{Exchange, Role};
 use quietdesk_core::clipboard_session::SessionClipboard;
 use quietdesk_core::error::{DeskError, Result};
@@ -1001,6 +1002,7 @@ pub trait ViewerSink: Send + Sync + 'static {
         None
     }
     fn event(&self, event: ViewerEvent);
+    fn pdf_print_event(&self, _event: pdf_print::Event) {}
     fn tailnet_route(&self, _: Option<TailnetRoute>) {}
     fn diagnostic_control_route(&self, _: DiagnosticControlRoute) {}
     fn account_route(&self, _: String) {}
@@ -1022,6 +1024,7 @@ struct WindowsViewer<S: ViewerSink> {
     media_display: Option<DisplayGeometry>,
     display_window: Option<quietdesk_core::display::DisplayWindow>,
     relay: Option<Arc<quietdesk_core::relay::RelayViewerBridge>>,
+    pdf_print: bool,
 }
 
 enum DecodeCommand {
@@ -1124,7 +1127,7 @@ impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
     fn session_capabilities(&self) -> &[quietdesk_core::capabilities::SessionCapability] {
         if self.sink.session_tools() {
             use quietdesk_core::capabilities::SessionCapability::*;
-            &[
+            const TOOLS: &[quietdesk_core::capabilities::SessionCapability] = &[
                 SessionPermissions,
                 TextChat,
                 SystemSummary,
@@ -1137,11 +1140,18 @@ impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
                 TalkToViewer,
                 Gamepad,
                 ControlHandoff,
-            ]
+                SessionPDFPrint,
+                SessionPrintQueue,
+            ];
+            if self.pdf_print { TOOLS } else { &TOOLS[..TOOLS.len() - 2] }
         } else {
             &[quietdesk_core::capabilities::SessionCapability::QualityPreset]
         }
     }
+    fn pdf_print_event(&mut self, event: pdf_print::Event) {
+        self.sink.pdf_print_event(event);
+    }
+
     fn tracks_tool_replies(&self) -> bool {
         true
     }
@@ -1489,7 +1499,16 @@ pub(super) async fn run_prepared_viewer<S: ViewerSink>(
                         sink.account_identity(route.device.clone(), route.credential.persistent.then(|| route.credential.clone()));
                         sink.account_tools(route.tools());
                         sink.diagnostic_control_route(route.diagnostic_control_route());
-                        let session = viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink.clone(), route.relay(), display_window);
+                        let session = viewer_session(
+                            connection.stream,
+                            connection.initial_hello,
+                            attempt,
+                            frame,
+                            sink.clone(),
+                            route.relay(),
+                            display_window,
+                            route.allows_pdf_print(),
+                        );
                         let valid = async {
                             while route.valid() {
                                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1524,7 +1543,7 @@ pub(super) async fn run_prepared_viewer<S: ViewerSink>(
                         };
                         sink.account_route(label);
                         let session =
-                            viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink, Some(route.bridge.clone()), display_window);
+                            viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink, Some(route.bridge.clone()), display_window, true);
                         tokio::select! {
                             end = session => end,
                             () = route.withdrawn() => ViewerEnd {
@@ -1539,12 +1558,12 @@ pub(super) async fn run_prepared_viewer<S: ViewerSink>(
                         if quietdesk_core::outbound_proxy::required(quietdesk_core::outbound_proxy::Scope::Direct) {
                             sink.account_route("设备直连 · 出站代理 · 代理端 DNS".into());
                         }
-                        viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink, None, display_window).await
+                        viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink, None, display_window, true).await
                     }
                     ViewerRoute::Tailnet(bridge, mut previous) => {
                         sink.diagnostic_control_route(DiagnosticControlRoute::Tailnet);
                         sink.tailnet_route(Some(bridge.route(previous.clone())));
-                        let session = viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink.clone(), None, display_window);
+                        let session = viewer_session(connection.stream, connection.initial_hello, attempt, frame, sink.clone(), None, display_window, true);
                         let updates = async {
                             loop {
                                 tokio::time::sleep(std::time::Duration::from_secs(4)).await;
@@ -1575,6 +1594,7 @@ async fn viewer_session<S: ViewerSink>(
     sink: Arc<S>,
     relay: Option<Arc<quietdesk_core::relay::RelayViewerBridge>>,
     display_window: Option<quietdesk_core::display::DisplayWindow>,
+    personal_route: bool,
 ) -> ViewerEnd {
     let packets = Arc::new(DecodeQueue::new(window::MAX_BUFFERED_BYTES));
     let (acknowledgements, acknowledged) = mpsc::unbounded_channel();
@@ -1601,7 +1621,9 @@ async fn viewer_session<S: ViewerSink>(
         };
     };
     let (peer, incoming) = peer::spawn_with_initial_message(stream, PeerConfig::default(), initial_hello);
-    let mut platform = WindowsViewer { packets, hevc_decodable, main10_pq, av1_decodable, sink, display: None, media_display: None, relay, display_window };
+    let pdf_print = personal_route && display_window.is_none() && !crate::managed::is_managed_app();
+    let mut platform =
+        WindowsViewer { packets, hevc_decodable, main10_pq, av1_decodable, sink, display: None, media_display: None, relay, display_window, pdf_print };
     let mut end = attempt.run(peer.clone(), incoming, &mut platform, acknowledged).await;
     drop(platform);
     let (_, decode_result) = tokio::join!(peer.finished(), decode_result);
@@ -1681,6 +1703,7 @@ mod display_tests {
             media_display: None,
             display_window: None,
             relay: None,
+            pdf_print: false,
         };
         let stream = MediaStreamId { session_id: Default::default(), transport_epoch: 1, codec_epoch: 1 };
         viewer.media_receiving(Some(stream));
@@ -1733,6 +1756,7 @@ mod display_tests {
             media_display: None,
             display_window: None,
             relay: None,
+            pdf_print: false,
         };
         let displays = vec![RemoteDisplayInfo::new(8, "左", 1920, 1080, true), RemoteDisplayInfo::new(9, "右", 1920, 1080, false)];
         let selection = |id, revision| ViewerEvent::Displays { displays: displays.clone(), selected: Some(id), pending: None, error: None, revision };

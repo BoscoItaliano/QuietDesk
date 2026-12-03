@@ -49,6 +49,9 @@ struct MacSessionPDFPrintChecks {
         var localViewerAction = false
         var lastPrintOffer: Message?
         var tamperFileName = false
+        let wireFixture = ProcessInfo.processInfo.environment["QUIETDESK_WINDOWS_PDF_FIXTURE"].map { URL(fileURLWithPath: $0) }
+        var captureWire = false
+        var printWire = Data()
         hostExtensions.registerOutbound(.sessionPermissions)
         viewerExtensions.registerOutbound(.sessionPermissions)
         host.register(in: hostExtensions, allowed: { permission }, localConfirmation: { localHostAction }) { message in
@@ -61,6 +64,7 @@ struct MacSessionPDFPrintChecks {
                 payload.append(try! JSONSerialization.data(withJSONObject: entry))
                 message = Message(.pdfPrintFile, payload)
             }
+            if captureWire { printWire.append(try! message.framed()) }
             _ = try! viewerExtensions.receive(message, reply: { _ in })
         }
         viewer.register(in: viewerExtensions, allowed: { permission }, localConfirmation: { localViewerAction }) {
@@ -177,6 +181,7 @@ struct MacSessionPDFPrintChecks {
         host.sendQueuedPDF()
         precondition(host.queuedJob != nil)
         localHostAction = true
+        captureWire = wireFixture != nil
         host.sendQueuedPDF()
         try await wait { viewer.offer != nil }
         let queueOffer = lastPrintOffer!
@@ -185,6 +190,11 @@ struct MacSessionPDFPrintChecks {
         localViewerAction = true
         viewer.accept()
         try await wait { viewer.readyName != nil }
+        captureWire = false
+        if let wireFixture {
+            try printWire.write(to: wireFixture, options: .atomic)
+            try Data(contentsOf: pdf).write(to: wireFixture.deletingLastPathComponent().appendingPathComponent("sample.pdf"), options: .atomic)
+        }
         localViewerAction = false
         viewer.openPanel()
         precondition(viewer.readyName != nil)

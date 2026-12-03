@@ -20,7 +20,7 @@ Linux 桌面包已补录两种架构。Ubuntu 24.04 ARM64 的安装、X11/Waylan
 | [73 屏幕墙](cards/RWP-73.md) · `a2a675a9`、`7a2e9446` | Mac 连接页「屏幕墙」→ 多台兼容 Mac，逐台同意，缩略流只看。进入单机控制须独立授权。 | 4、16 格隔离回环及凭据作用域见 `rwp-73/evidence/`。实体设备负载与多站线路待验；Windows 屏幕墙入口未实现。 |
 | [74 现场摄像](cards/RWP-74.md) · `b0679b02` | Mac 技术员 ↔ iOS 现场端，账号页「临时协助 → 现场摄像协助」，授权后开启后摄和可选按住说话。冻结帧支持二维标注。 | 隔离 Mac 合成帧与 iOS 模拟器构建见 `rwp-74/evidence/parent.log`。实体相机、暗光、权限撤回与公网对讲待验；Android 和 AR 空间锚点未实现。 |
 | [75 音视频设备映射](cards/RWP-75.md) · `91a13ee8`、`1adc6d0b` | 无产品会话入口。Windows 本地实验工具分别生成麦克风和摄像头数据，预期被控端应用选取系统端点。 | 合成工具双架构交叉构建见 `rwp-75/evidence/cross-build.log`。主控采集、会话映射和设备租约未接入。Windows 实机端点、签名发行与会议软件实测待验；Mac 被控端无对应实现。 |
-| [76 系统打印](cards/RWP-76.md) · `4b708384` | 被控 Mac 在入站会话选择「开启此会话的打印队列」，从办公应用提交 PDF 并确认发送。主控 Mac 独立接收并在系统面板选择打印机。 | 隔离队列和合成 PDF 见 `rwp-76/evidence/`。真实办公软件、实体纸张方向/双面/脱机待验；Windows 系统队列未实现。 |
+| [76 系统打印](cards/RWP-76.md) · `4b708384` | 被控 Mac 在入站会话选择「开启此会话的打印队列」，从办公应用提交 PDF 并确认发送。主控 Mac 或 Windows 独立接收并在系统面板选择打印机。 | 隔离队列和合成 PDF 见 `rwp-76/evidence/`。真实办公软件、实体纸张方向/双面/脱机待验；Windows 收件的协议复验和正常入口见[验收步骤](rwp76-windows-print-receive.md)，Windows 原生 spool 实机及被控端输入队列待验。 |
 | [77 外设桥接](cards/RWP-77.md) · `c633da7f` | Mac ↔ Mac，主控会话工具与被控入站会话面板打开「串口转发」，双方选择并批准设备。 | 伪终端、TLS 与释放复验见 `rwp-77/evidence/`。实体串口及目标应用待验。通用 USB、智能卡、扫描仪和 Windows 系统设备映射无产品入口。[串口协议](../../protocol/SessionSerialBridge.md) |
 | [78 键位和输入法](cards/RWP-78.md) · `e0598aca`、`fed06798` | iOS/Android 主控 → 支持输入的被控端。「操作 → 游戏触屏键位」单次启用，输入法仅转已确认文字；Windows 主控的现有相对鼠标使用 Raw Input。 | Android AVD 与合成互通、iOS 构建见 `rwp-78/evidence/`。物理手机输入法、实体高回报率鼠标待验；六轴虚拟设备未实现且需可发行的签名组件及 CAD 实机。 |
 | [79 文件中心](cards/RWP-79.md) · `413707f2`、`a4aaf61f`、`1fe74206`、`c6f7f56f` | Mac 应用菜单或菜单栏「文件中心」，可使用受限目录、校验续传和逐目标获准的分发。 | 十目标合成回环见 `rwp-79/evidence/parent.log`。分发大文件的跨公网实测待验，跨启动历史待实现。后续 `68d38943` 接入 Windows 账号设备页的文件中心；Wine 正常入口与双向传输回环见[Windows 证据](../../outputs/agent-roadmap/rwp-79/evidence/file-center-final-ui-wine.log)。 |
@@ -51,7 +51,7 @@ Linux 桌面包已补录两种架构。Ubuntu 24.04 ARM64 的安装、X11/Waylan
 
 | 可继续开发的软件范围 | 现有工作卡与责任 |
 | --- | --- |
-| 单窗口输入隔离、其他端屏幕墙、Android 现场摄像、媒体映射会话、Windows 系统打印、文件传输队列的跨启动恢复及内嵌协议 | [72–80](cards/RWP-72.md)，桌面、移动及外设负责人按各卡范围实施。 |
+| 单窗口输入隔离、其他端屏幕墙、Android 现场摄像、媒体映射会话、Windows 被控端系统打印输入、文件传输队列的跨启动恢复及内嵌协议 | [72–80](cards/RWP-72.md)，桌面、移动及外设负责人按各卡范围实施。 |
 | Windows/Android 的受管准入与数据规则、商业连接器、媒体归档、其他平台品牌入口 | [82–88](cards/RWP-82.md)、[98](cards/RWP-98.md)，服务端和对应平台、发行负责人。 |
 | 其他端线路评分、环绕声、TV/HarmonyOS 目标、跨平台工作台、会议和助手正式入口 | [89–90](cards/RWP-89.md)、[92](cards/RWP-92.md)、[94](cards/RWP-94.md)、[97](cards/RWP-97.md)、[99](cards/RWP-99.md)，各功能主责。 |
 
