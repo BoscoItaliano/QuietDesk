@@ -434,7 +434,11 @@ async fn invitation(
                 status = result;
             }
             Ok(result) => status = result,
-            Err(error) if approving && selected.is_none() => approval_error = Some(error.to_string()),
+            // A lost reply can be reconciled with status. A failed organization or identity
+            // check is terminal even if a later reply would carry the expected organization.
+            Err(error) if approving && selected.is_none() && (profile.is_none() || matches!(error, DeskError::Network(_))) => {
+                approval_error = Some(error.to_string());
+            }
             Err(error) => return Err(error),
         }
     }
