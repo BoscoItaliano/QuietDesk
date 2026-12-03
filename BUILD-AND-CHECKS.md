@@ -1,5 +1,7 @@
 # 构建与检查记录
 
+[RWP 路线候选、分项验收与发行门槛](docs/agent-plan/rwp100-final-acceptance.md)
+
 ## 账号四项补齐与线路复测
 
 功能源码冻结为 `ea06fac78ed6`。逐项范围和现场待验见 [账号最终核对](docs/account/11-final-verification.md)，容量归因和原始报告见 [线路列表取消修复与复测](docs/account/10-capacity.md#线路列表-503-复测)。

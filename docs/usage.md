@@ -2,7 +2,9 @@
 
 [返回首页](../README.md) · [Windows](windows.md) · [iOS / iPadOS 与 Android](mobile.md) · [安全与隐私](security.md)
 
-QuietDesk 有两种角色。被控端负责共享屏幕和接收操作，主控端发起连接。macOS、Windows 和 Android 可以担任两种角色，iOS / iPadOS 是主控端。本指南介绍首次连接、通用功能和 Mac 的操作，其他平台的菜单与系统权限见各自指南。
+QuietDesk 有两种角色。被控端负责共享屏幕和接收操作，主控端发起连接。macOS、Windows 和 Android 可以担任两种角色，iOS / iPadOS 日常用作主控端。路线候选另有经现场同意的 iOS / iPadOS 屏幕分享，限于观看。[新功能入口与验收范围](agent-plan/rwp100-final-acceptance.md)
+
+本指南介绍首次连接、通用功能和 Mac 的操作，其他平台的菜单与系统权限见各自指南。
 
 ## 安装并建立第一次连接
 
