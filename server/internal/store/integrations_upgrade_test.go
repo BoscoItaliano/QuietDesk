@@ -45,6 +45,35 @@ func TestIntegrationsUpgradeFrom38AndRestore(t *testing.T) {
 	if err := old.Close(); err != nil {
 		t.Fatal(err)
 	}
+	verify := func(ctx context.Context, db *sql.DB) error {
+		var check string
+		if err := db.QueryRowContext(ctx, "PRAGMA quick_check").Scan(&check); err != nil {
+			return err
+		}
+		if check != "ok" {
+			t.Fatalf("snapshot quick_check: %s", check)
+		}
+		return nil
+	}
+	legacySnapshot := filepath.Join(t.TempDir(), "schema-38.db")
+	if err := Backup(ctx, root, legacySnapshot, verify); err != nil {
+		t.Fatal(err)
+	}
+	legacyDestination := t.TempDir()
+	if err := Restore(ctx, legacyDestination, legacySnapshot, verify); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := Open(ctx, legacyDestination, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Close()
+	var legacyVersion int
+	var legacyShift string
+	if err := legacy.QueryRow(`SELECT value,(SELECT id FROM support_shifts)
+		FROM meta WHERE key='schema_version'`).Scan(&legacyVersion, &legacyShift); err != nil || legacyVersion != len(files) || legacyShift != "shift" {
+		t.Fatalf("legacy restore migrated to %d with shift %q: %v", legacyVersion, legacyShift, err)
+	}
 	db, err := Open(ctx, root, false)
 	if err != nil {
 		t.Fatal(err)
@@ -56,16 +85,6 @@ func TestIntegrationsUpgradeFrom38AndRestore(t *testing.T) {
 		INSERT INTO organization_integration_requests(id,key_id,mutation,reason,state)
 		VALUES('request','key','mutation','connectivity','approved');`); err != nil {
 		t.Fatal(err)
-	}
-	verify := func(ctx context.Context, db *sql.DB) error {
-		var check string
-		if err := db.QueryRowContext(ctx, "PRAGMA quick_check").Scan(&check); err != nil {
-			return err
-		}
-		if check != "ok" {
-			t.Fatalf("snapshot quick_check: %s", check)
-		}
-		return nil
 	}
 	snapshot := filepath.Join(t.TempDir(), "snapshot.db")
 	if err := Backup(ctx, root, snapshot, verify); err != nil {
