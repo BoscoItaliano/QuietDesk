@@ -151,6 +151,18 @@ func (r *Runtime) Tick(ctx context.Context) error {
 	default:
 		return err
 	}
+	if r.state != nil && !r.state.Retired && r.state.Version > 0 {
+		if err := ProcessUpdate(r.Control, r.Private, r.state.Version, func(req wire.ManagedUpdateRequest) (wire.ManagedUpdateReply, error) {
+			var reply wire.ManagedUpdateReply
+			b, err := r.channel()
+			if err == nil {
+				err = call(ctx, b, "machine.update", map[string]any{"credential": r.state.Credential, "request": req}, &reply)
+			}
+			return reply, err
+		}); err != nil {
+			return err
+		}
+	}
 	r.runWake(ctx)
 	if r.publishStatus {
 		if err := Write(filepath.Join(r.Public, "status.json"), r.status); err != nil {

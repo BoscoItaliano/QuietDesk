@@ -70,3 +70,32 @@ Use an existing Intune, domain Group Policy, or macOS MDM assignment for devices
 Loopback HTTP uses ephemeral accounts, two organizations, synthetic signed requests and private temporary install-state directories. The isolated tests exercise scope mismatch, proof of possession, retry and receipt recovery, concurrent exhaustion, expiry, revocation, release, audit redaction, and organization policy snapshot. The macOS helper uses a temporary HTTPS test server. The Windows worker's shared runtime uses an isolated state directory, with the platform's DPAPI call substituted by fixture storage. The macOS package check uses a previously built Universal test app with ad hoc signatures, an unsigned outer test PKG and native extraction and tamper checks. It does not install the package.
 
 Before rollout, exercise an Intune/GPO System startup and repeat install on clean x64/ARM64 Windows endpoints, including Authenticode trust, SCM, actual DPAPI/ACLs and package failure recovery. Use enrolled Intel and Apple silicon Macs to verify real Developer ID Installer trust, notarization and stapling, MDM result and package replacement, actual service approval, login and TCC. Test the endpoint-management secret delivery and OS inventory on both platforms. Treat these as separate gates before broad assignment.
+
+## QuietDesk managed Windows rollouts
+
+Use **Organization → Managed Updates** to approve one native-architecture QuietDesk Windows Managed Setup and select devices in one group. Devices must have a current RWP-53 enrollment receipt. This workflow uses the existing managed-service heartbeat for online status and the existing signed Setup for installation. Each device still requires a local administrator to open Setup in an interactive session. Bootstrap the worker with the RWP-53 installer before using this workflow. The candidate Setup must include the signed Managed Setup product description produced by the current installer source.
+
+1. Use the organization's trusted release catalog and verify the complete Authenticode signature, timestamp, native architecture, SHA-256 and four-part file version of the Managed Setup. Obtain the local trusted publisher thumbprint independently of the rollout. Approve those exact values, the devices, one pilot and the UTC window on the organization page. Approve separate plans for distinct Setup packages.
+2. Use the organization's existing protected distribution channel to stage the approved file as `%ProgramFiles%\QuietDesk Managed\MachineState\Control\rollout-<ROLLOUT_UUID>.exe`. Keep the original Control ACL. On each target an administrator runs the local [update-windows.ps1](update-windows.ps1) helper from a trusted location in a no-profile elevated Windows PowerShell session.
+
+   ```powershell
+   .\update-windows.ps1 -Rollout ROLLOUT_UUID -TrustedSigner LOCAL_PUBLISHER_THUMBPRINT
+   ```
+
+   Preflight checks the timestamped publisher, approved checksum, exact signed package version, native architecture and currently installed signed version. Any failed preflight stops the plan. A request for an online device reaches the worker through the protected Control directory and uses the existing machine signing key.
+3. Add `-Install` to perform preflight again and request a one-time permit. Start within the maintenance window while the device is online, the device's wave is open and the plan has no unresolved install. The wrapper opens the interactive Setup with automatic system reboot disabled. Plan for a managed service restart and use a separate approved reboot if Windows requires one.
+4. Check the pilot's receipt and the actual managed service and application before opening the next batch. The service allocates up to ten targets per batch after the pilot and issues one permit at a time. An offline device stays pending, can be skipped when advancing its batch and can resume in the same window. The pilot must complete before any expansion. Unresolved installs halt further permits and failures stop the plan. Stop an active plan to withdraw future permits. A permit already delivered can open Setup until its short deadline, and a running installer may finish after the stop or the window.
+
+### Recover the endpoint
+
+- Run the helper again after a connection failure to retransmit a locally recorded result. If the console says that the outcome is uncertain, inspect the Setup log, managed service and signed installed app before reporting. A confirmed success needs the exact approved published version. If Setup never opened, was canceled, failed, or left recovery pending, report failure. From elevated PowerShell use the installed signed worker and the same approved metadata.
+
+  ```powershell
+  & "$env:ProgramFiles\QuietDesk Managed\QuietDeskMachine.exe" update ROLLOUT_UUID succeeded VERSION SHA256 SIGNER
+  ```
+
+  Use `failed` in place of `succeeded` for a verified failure. Keep any interrupted journal until the result is reconciled. A stopped plan continues to accept the completion of a previously issued permit while the device remains assigned.
+- If Setup failed during file replacement, check its transaction log. Setup attempts to restore the prior binaries and service state. When recovery is pending, rerun the same trusted Managed Setup locally following the existing Windows managed installation recovery procedure. Validate the service and preserve `MachineState` and user data. A successful committed update has no managed downgrade operation. Use the organization's evaluated endpoint recovery procedure or approve a corrected newer build.
+- On the server, stop active plans before rolling back the feature. An older account server needs the pre-033 database backup through the existing offline restore procedure. That restore also rewinds account changes made since the backup.
+
+Before production use, validate actual Authenticode and timestamp trust, interactive Setup and cancellation, service restarts, result recovery and the reboot behavior on isolated enrolled x64 and ARM64 Windows machines. The repository's synthetic tests exercise approvals, device scope, maintenance windows, failure and deduplication against temporary tenants and directories.

@@ -61,7 +61,11 @@ AppVerName={#AppTitle} {#MyAppVersion} ({#TargetArch})
 VersionInfoVersion={#MyAppVersion}.{#MyAppBuild}
 VersionInfoProductName=QuietDesk
 VersionInfoProductTextVersion={#MyAppVersion}
+#ifdef ManagedServicePath
+VersionInfoDescription=QuietDesk Managed Setup ({#TargetArch})
+#else
 VersionInfoDescription=QuietDesk 远程桌面安装程序
+#endif
 AppPublisher=QuietDesk
 AppSupportURL=https://github.com/nXiaoK/QuietDesk
 AppUpdatesURL=https://github.com/nXiaoK/QuietDesk/releases
