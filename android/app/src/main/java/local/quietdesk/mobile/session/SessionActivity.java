@@ -4,10 +4,12 @@ import local.quietdesk.mobile.AppLanguage;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ActivityInfo;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
@@ -133,6 +135,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
     private static final int REQ_PICK_SEND_FILES = 401;
     private static final int REQ_PICK_SAVE_FILES = 402;
+    private static final int REQ_PICK_SCREENSHOT = 403;
     private ArrayList<String> receivedFiles;
     private ArrayList<String> exportingFiles;
     private boolean savingReceivedFiles;
@@ -347,6 +350,20 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private final RemoteScreenshot screenshot = new RemoteScreenshot(this, uiHandler, REQ_PICK_SCREENSHOT, picking -> {
+        if (Build.VERSION.SDK_INT >= 34 && surfaceView != null) {
+            surfaceView.setSurfaceLifecycle(picking ? SurfaceView.SURFACE_LIFECYCLE_FOLLOWS_ATTACHMENT
+                    : SurfaceView.SURFACE_LIFECYCLE_DEFAULT);
+        }
+    });
+    private final BroadcastReceiver screenshotScreenOff = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            screenshot.foreground(false);
+            screenshot.invalidate();
+        }
+    };
+    private boolean screenshotResumed;
+    private boolean screenshotPickerStopped;
     private final Runnable pollTask = new Runnable() {
         @Override
         public void run() {
@@ -354,6 +371,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 return;
             }
             pollEventsOnce();
+            screenshot.scopeChanged();
             uiHandler.postDelayed(this, 16);
         }
     };
@@ -494,6 +512,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         });
 
         setupHiddenImeField();
+        registerReceiver(screenshotScreenOff, new IntentFilter(Intent.ACTION_SCREEN_OFF));
         buildCenterOverlay();
         buildMouseControls();
         buildVoiceControl();
@@ -1852,8 +1871,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
         startWhenVisible();
         if (sessionHandle != 0) {
             sendCommandJson("{\"op\":\"idle\",\"idle\":false}");
-            sendCommandJson("{\"op\":\"pause\",\"paused\":false}");
+            if (!screenshotPickerStopped) sendCommandJson("{\"op\":\"pause\",\"paused\":false}");
         }
+        screenshotPickerStopped = false;
     }
 
     @Override
@@ -1866,6 +1886,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     @Override
     public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
+        screenshot.foreground(focused && screenshotResumed);
         if (!focused) {
             discardImeText();
             sendCommandJson("{\"op\":\"releaseInput\"}");
@@ -1882,7 +1903,22 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        screenshotResumed = true;
+        screenshot.foreground(hasWindowFocus());
+    }
+
+    @Override
+    protected void onUserLeaveHint() {
+        screenshot.invalidate();
+        super.onUserLeaveHint();
+    }
+
+    @Override
     protected void onPause() {
+        screenshotResumed = false;
+        screenshot.foreground(false);
         discardImeText();
         clearGameKeys();
         collaboration.cancelGesture();
@@ -1906,7 +1942,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
         }
         if (sessionHandle != 0 && !isFinishing()) {
             sendCommandJson("{\"op\":\"releaseInput\"}");
-            sendCommandJson("{\"op\":\"pause\",\"paused\":true}");
+            // A SAF activity covers this window and can destroy its SurfaceView. Keep the
+            // negotiated media binding alive for the one already captured image.
+            screenshotPickerStopped = screenshot.picking();
+            if (!screenshotPickerStopped) sendCommandJson("{\"op\":\"pause\",\"paused\":true}");
             sendCommandJson("{\"op\":\"idle\",\"idle\":true}");
         }
         super.onStop();
@@ -1914,6 +1953,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     @Override
     protected void onDestroy() {
+        screenshot.invalidate();
+        if (surfaceView != null) unregisterReceiver(screenshotScreenOff);
         if (decoderProbe != null) decoderProbe.interrupt();
         decoderProbe = null;
         pendingNativeStart = null;
@@ -2539,7 +2580,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
         boolean control = canInjectControl();
         boolean display = supportsLiveSettings || !remoteDisplays.isEmpty();
         boolean security = supportsSessionEffects || (supportsSessionUnlock && hostCanControl) || control;
-        boolean more = supportsRecording || supportsChat || receivedFiles != null || supportsClipboardSync || (control && (supportsInputActions || supportsDesktopActions)) || touchController.getZoomScale() > 1.02f;
+        boolean more = "macos".equals(hostPlatform) || supportsRecording || supportsChat || receivedFiles != null
+                || supportsClipboardSync || (control && (supportsInputActions || supportsDesktopActions))
+                || touchController.getZoomScale() > 1.02f;
         boolean system = control && allows("power") && (supportsLockScreenAction || supportsRestartSystem || supportsShutDownSystem);
         if (control || display || security || more || system) addSection("操作");
         if (control) {
@@ -2739,6 +2782,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void selectDisplay(long id) {
+        screenshot.invalidate();
         collaboration.pendingDisplay(true);
         try {
             JSONObject cmd = new JSONObject();
@@ -2783,6 +2827,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     private void buildMorePage() {
         LinearLayout card = SessionWidgets.card(this);
+        if ("macos".equals(hostPlatform)) {
+            SessionWidgets.addRow(card, SessionWidgets.row(this, 0, getString(R.string.save_remote_screenshot), null, true,
+                    () -> screenshot.begin(sessionHandle, decoder)));
+        }
         if (supportsRecording && sessionPermissions != null && allows("recording")) {
             boolean active = recordingBadge.getVisibility() == View.VISIBLE;
             SessionWidgets.addRow(card, SessionWidgets.row(this, 0, active ? getString(R.string.stop_recording) : "录制到本机",
@@ -3138,6 +3186,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_PICK_SCREENSHOT) {
+            screenshot.pickerResult(resultCode, data);
+            return;
+        }
         if (requestCode == REQ_PICK_SAVE_FILES) {
             saveReceivedFiles(resultCode == RESULT_OK && data != null ? data.getData() : null);
             return;

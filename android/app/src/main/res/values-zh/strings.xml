@@ -169,4 +169,9 @@
     <item type="string" name="address_qr">@string/zh_address_qr</item>
     <item type="string" name="copy_invitation">@string/zh_copy_invitation</item>
     <item type="string" name="show_offline_qr">@string/zh_show_offline_qr</item>
+    <item type="string" name="save_remote_screenshot">@string/zh_save_remote_screenshot</item>
+    <item type="string" name="remote_screenshot_unavailable">@string/zh_remote_screenshot_unavailable</item>
+    <item type="string" name="remote_screenshot_changed">@string/zh_remote_screenshot_changed</item>
+    <item type="string" name="remote_screenshot_failed">@string/zh_remote_screenshot_failed</item>
+    <item type="string" name="remote_screenshot_saved">@string/zh_remote_screenshot_saved</item>
 </resources>

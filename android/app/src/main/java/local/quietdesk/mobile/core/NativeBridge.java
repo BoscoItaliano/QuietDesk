@@ -52,6 +52,8 @@ public final class NativeBridge {
 
     public static native int viewerCommand(long handle, String commandJson);
 
+    public static native long viewerScreenshotToken(long handle, long sessionHigh, long sessionLow,
+                                                    long transportEpoch, long codecEpoch, int width, int height);
     public static native String viewerPollEvents(long handle, int maxEvents);
 
     public static native long viewerStartTalk(long handle, long revision);
