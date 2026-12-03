@@ -159,6 +159,8 @@ IGNORED_EXACT_FILES = frozenset({
 
 IGNORED_PREFIXES = (
     "prototypes/browser-control/",
+    "windows/labs/rwp75/",
+    "examples/assist-host/",
     "protocol/fixtures/",
     "docs/",
     ".devin/",
@@ -228,6 +230,7 @@ def classify_path(path: str) -> tuple[frozenset[str], str]:
     if (
         normalized.startswith("Sources/QuietDesk/")
         or normalized.startswith("Sources/QuietDeskAssist/")
+        or normalized.startswith("Sources/QuietDeskAssistSDK/")
         or normalized.startswith("Resources/")
         or normalized in MACOS_EXACT_FILES
     ):
