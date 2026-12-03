@@ -66,7 +66,7 @@ impl Duplication {
             for (row, target) in frame.chunks_exact_mut(row_bytes).enumerate() {
                 let line = std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(row * pitch), source_bytes);
                 if is_float {
-                    for (input, output) in line.chunks_exact(8).zip(target.chunks_exact_mut(4)) {
+                    for (input, output) in line.as_chunks::<8>().0.iter().zip(target.as_chunks_mut::<4>().0) {
                         let rgb = [0, 2, 4].map(|i| finite_half(u16::from_le_bytes([input[i], input[i + 1]])));
                         scrgb.push(rgb);
                         output.copy_from_slice(&quietdesk_core::pixel::hdr::scrgb_to_sdr(rgb));

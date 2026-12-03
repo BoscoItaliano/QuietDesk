@@ -1215,7 +1215,7 @@ fn decode<S: ViewerSink>(
             rendered.update(picture);
             y.abs_diff(128) <= 2
                 && uv.abs_diff(514) <= 2
-                && rendered.bgra.chunks_exact(4).all(|pixel| (20..=60).contains(&pixel[0]) && pixel[0].abs_diff(pixel[2]) <= 6 && pixel[3] == 255)
+                && rendered.bgra.as_chunks::<4>().0.iter().all(|&[b, g, r, a]| (20..=60).contains(&b) && b.abs_diff(g) <= 6 && b.abs_diff(r) <= 6 && a == 255)
         })
     });
     let av1 = VideoDecoder::probe_codec(VideoCodec::Av1, false, |_| true);
