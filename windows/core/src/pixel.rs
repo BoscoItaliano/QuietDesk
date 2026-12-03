@@ -3,6 +3,8 @@
 //! captured frame. NV12 uses BT.709 coefficients and video range. Tagged Display P3 uses those same
 //! coefficients and additionally maps its RGB primaries to the viewer's sRGB output.
 
+pub mod hdr;
+
 use std::sync::OnceLock;
 use std::thread;
 
@@ -308,6 +310,16 @@ pub struct PointerPatch {
 }
 
 impl PointerPatch {
+    pub fn original_pixel(&self, x: usize, y: usize) -> Option<&[u8]> {
+        let x = x.checked_sub(self.left)?;
+        let y = y.checked_sub(self.top)?;
+        if x >= self.width {
+            return None;
+        }
+        let offset = (y * self.width + x) * 4;
+        self.rows.get(offset..offset + 4)
+    }
+
     pub fn restore(self, frame: &mut [u8], stride: usize) {
         for (offset, row) in self.rows.chunks_exact(self.width * 4).enumerate() {
             let start = (self.top + offset) * stride + self.left * 4;

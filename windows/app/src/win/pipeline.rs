@@ -42,8 +42,8 @@ enum Command {
     InitialSize(oneshot::Sender<Result<(u32, u32)>>),
     Displays(oneshot::Sender<Result<HostDisplays>>),
     SwitchDisplay(u32, StreamSettings, FrameSink, oneshot::Sender<Result<DisplaySwitch>>),
-    ProbeCodec(StreamSettings, VideoCodec, oneshot::Sender<bool>),
-    Configure(StreamSettings, VideoCodec, FrameSink, oneshot::Sender<Result<(VideoStreamState, VideoCodec)>>),
+    ProbeCodec(StreamSettings, VideoCodec, bool, oneshot::Sender<bool>),
+    Configure(StreamSettings, VideoCodec, bool, FrameSink, oneshot::Sender<Result<(VideoStreamState, VideoCodec)>>),
     Bitrate(i64, oneshot::Sender<Result<()>>),
     Pause(bool, oneshot::Sender<Result<()>>),
     KeyFrame(oneshot::Sender<Result<()>>),
@@ -58,13 +58,14 @@ struct PictureConversion {
     size: (u32, u32),
     fps: u32,
     nv12: Vec<u8>,
+    p010: Vec<u8>,
 }
 
 impl PictureConversion {
     fn new(source: (usize, usize), size: (u32, u32), fps: u32) -> Self {
         let cpu = Nv12Converter::new(source, (size.0 as usize, size.1 as usize));
         let nv12 = vec![0; cpu.output_bytes()];
-        Self { cpu, gpu: None, gpu_unavailable: false, gpu_picture: false, size, fps, nv12 }
+        Self { cpu, gpu: None, gpu_unavailable: false, gpu_picture: false, size, fps, nv12, p010: Vec::new() }
     }
 
     fn prepare(&mut self, screen: &mut ScreenCapture) -> Result<()> {
@@ -110,6 +111,45 @@ impl PictureConversion {
         Ok(())
     }
 
+    fn convert_main10(&mut self, pixels: &mut [u8], scrgb: &[[f32; 3]], source: (usize, usize), pointer: Option<&Pointer>) {
+        let target = (self.size.0 as usize, self.size.1 as usize);
+        self.p010.resize(target.0 * target.1 * 3, 0);
+        let stride = source.0 * 4;
+        let patch =
+            pointer.and_then(|pointer| draw_pointer(pixels, stride, source, &pointer.shape, pointer.x - pointer.hotspot.0, pointer.y - pointer.hotspot.1));
+        let sample = |x, y| {
+            let index = y * source.0 + x;
+            if patch.as_ref().and_then(|patch| patch.original_pixel(x, y)).is_some_and(|old| old != &pixels[index * 4..index * 4 + 4]) {
+                [2, 1, 0].map(|channel| {
+                    let srgb = f32::from(pixels[index * 4 + channel]) / 255.0;
+                    if srgb <= 0.04045 { srgb / 12.92 } else { ((srgb + 0.055) / 1.055).powf(2.4) }
+                })
+            } else {
+                scrgb[index]
+            }
+        };
+        quietdesk_core::pixel::hdr::scrgb_to_p010(
+            target,
+            |x, y| {
+                if source == target {
+                    return sample(x, y);
+                }
+                let scale = |position: usize, from: usize, to: usize| ((position as f32 + 0.5) * from as f32 / to as f32 - 0.5).clamp(0.0, (from - 1) as f32);
+                let (sx, sy) = (scale(x, source.0, target.0), scale(y, source.1, target.1));
+                let (ix, iy) = (sx as usize, sy as usize);
+                let (next_x, next_y) = ((ix + 1).min(source.0 - 1), (iy + 1).min(source.1 - 1));
+                let (fx, fy) = (sx - ix as f32, sy - iy as f32);
+                let [a, b, c, d] = [sample(ix, iy), sample(next_x, iy), sample(ix, next_y), sample(next_x, next_y)];
+                std::array::from_fn(|i| (a[i] * (1.0 - fx) + b[i] * fx) * (1.0 - fy) + (c[i] * (1.0 - fx) + d[i] * fx) * fy)
+            },
+            &mut self.p010,
+        );
+        if let Some(patch) = patch {
+            patch.restore(pixels, stride);
+        }
+        self.gpu_picture = false;
+    }
+
     fn convert_pixels(&mut self, pixels: &mut [u8], size: (usize, usize), pointer: Option<&Pointer>) {
         self.gpu_picture = false;
         let stride = size.0 * 4;
@@ -130,16 +170,18 @@ struct HardwareVideo {
 }
 
 impl HardwareVideo {
-    fn new(device: &ID3D11Device, width: u32, height: u32, settings: StreamSettings, codec: VideoCodec) -> Result<Self> {
+    fn new(device: &ID3D11Device, width: u32, height: u32, settings: StreamSettings, codec: VideoCodec, main10_pq: bool) -> Result<Self> {
         let context = unsafe { device.GetImmediateContext() }.map_err(failed("读取硬件编码设备上下文"))?;
         let adapter = unsafe { device.cast::<IDXGIDevice>().and_then(|device| device.GetAdapter()).and_then(|adapter| adapter.GetDesc()) }
             .map_err(failed("读取硬件编码显卡"))?;
-        let encoder = HardwareEncoder::new(width, height, settings, device, codec)?;
+        let encoder = HardwareEncoder::new(width, height, settings, device, codec, main10_pq)?;
         Ok(Self { encoder, device: device.clone(), context, flush_cpu_upload: adapter.VendorId == 0x10de })
     }
 
     fn submit(&mut self, picture: &PictureConversion) -> Result<bool> {
-        let texture = encoder_texture(&self.device, picture.size, (!picture.gpu_picture).then_some(picture.nv12.as_slice()))?;
+        let pq = self.encoder.main10_pq;
+        let pixels = if pq { &picture.p010 } else { &picture.nv12 };
+        let texture = encoder_texture(&self.device, picture.size, (!picture.gpu_picture).then_some(pixels), pq)?;
         if picture.gpu_picture {
             // The transform may still own the submitted texture at the next desktop update.
             let scaled = picture.gpu.as_ref().expect("GPU picture was produced by a scaler").texture();
@@ -158,6 +200,7 @@ enum Encoder {
 }
 
 struct Stream {
+    main10_requested: bool,
     stats: Option<VideoStats>,
     picture: PictureConversion,
     encoder: Encoder,
@@ -175,6 +218,10 @@ struct Stream {
 }
 
 impl Stream {
+    fn main10_pq(&self) -> bool {
+        matches!(&self.encoder, Encoder::Hardware(hardware) if hardware.encoder.main10_pq)
+    }
+
     fn codec(&self) -> VideoCodec {
         match &self.encoder {
             Encoder::Hardware(hardware) => hardware.encoder.codec(),
@@ -301,6 +348,7 @@ fn open_stream(
     codec: VideoCodec,
     sink: FrameSink,
     hardware_allowed: bool,
+    main10_requested: bool,
 ) -> Result<(Stream, VideoStreamState)> {
     let source = (screen.width(), screen.height());
     let settings = settings.high_refresh_compatible();
@@ -308,8 +356,14 @@ fn open_stream(
     if matches!(codec, VideoCodec::Hevc | VideoCodec::Av1)
         && let Some(device) = screen.gpu_device().filter(|_| hardware_allowed)
     {
-        match HardwareVideo::new(device, width, height, settings, codec) {
-            Ok(hardware) => return Ok(build_stream(source, (width, height), settings, Encoder::Hardware(Box::new(hardware)), sink)),
+        if codec == VideoCodec::Hevc && main10_requested && !screen.scrgb.is_empty() {
+            match HardwareVideo::new(device, width, height, settings, codec, true) {
+                Ok(hardware) => return Ok(build_stream(source, (width, height), settings, Encoder::Hardware(Box::new(hardware)), sink, true)),
+                Err(error) => log::info!("HEVC Main10 PQ at {width}x{height} was unavailable; trying HEVC Main: {error}"),
+            }
+        }
+        match HardwareVideo::new(device, width, height, settings, codec, false) {
+            Ok(hardware) => return Ok(build_stream(source, (width, height), settings, Encoder::Hardware(Box::new(hardware)), sink, main10_requested)),
             Err(error) => log::info!("{codec:?} at {width}x{height} was unavailable; opening H.264: {error}"),
         }
     }
@@ -322,12 +376,12 @@ fn open_stream(
             Ok(encoder) => {
                 let mut encoder = Encoder::Software(encoder);
                 if let Some(device) = screen.gpu_device().filter(|_| hardware_allowed) {
-                    match HardwareVideo::new(device, width, height, applied, VideoCodec::H264) {
+                    match HardwareVideo::new(device, width, height, applied, VideoCodec::H264, false) {
                         Ok(hardware) => encoder = Encoder::Hardware(Box::new(hardware)),
                         Err(error) => log::info!("H.264 hardware encoding unavailable; using software: {error}"),
                     }
                 }
-                return Ok(build_stream(source, (width, height), applied, encoder, sink));
+                return Ok(build_stream(source, (width, height), applied, encoder, sink, false));
             }
             Err(error) => {
                 log::warn!("H.264 encoder refused {width}x{height}: {error}");
@@ -344,10 +398,11 @@ fn build_stream(
     settings: StreamSettings,
     encoder: Encoder,
     sink: FrameSink,
+    main10_requested: bool,
 ) -> (Stream, VideoStreamState) {
     let picture = PictureConversion::new(source, (width, height), settings.frames_per_second as u32);
     let cadence = CaptureCadence::new(Instant::now(), settings.frames_per_second as u32);
-    let stream = Stream { stats: None, picture, encoder, settings, sink, cadence, fresh: true, refused_key_frames: 0, fed: 0, flush: 0 };
+    let stream = Stream { main10_requested, stats: None, picture, encoder, settings, sink, cadence, fresh: true, refused_key_frames: 0, fed: 0, flush: 0 };
     (stream, VideoStreamState { canvas_generation: None, canvas_binding: None, settings, width: i64::from(width), height: i64::from(height) })
 }
 
@@ -362,7 +417,7 @@ struct CaptureSurface {
 
 #[derive(Default)]
 struct CaptureLatest {
-    picture: Option<Arc<Vec<u8>>>,
+    picture: Option<Arc<CapturedPixels>>,
     producer: Option<(std::thread::ThreadId, Instant, Duration)>,
 }
 
@@ -381,15 +436,20 @@ impl SharedCaptures {
     }
 }
 
+struct CapturedPixels {
+    bgra: Vec<u8>,
+    scrgb: Vec<[f32; 3]>,
+}
+
 struct CaptureSubscription {
     surface: Arc<CaptureSurface>,
-    seen: Option<Weak<Vec<u8>>>,
+    seen: Option<Weak<CapturedPixels>>,
     cursor: EmbeddedPointer,
     pixels: Vec<u8>,
 }
 
 impl CaptureSubscription {
-    fn sample(&mut self, screen: &mut ScreenCapture, waited: &mut Duration, interval: Duration) -> Result<(Option<Arc<Vec<u8>>>, bool)> {
+    fn sample(&mut self, screen: &mut ScreenCapture, waited: &mut Duration, interval: Duration) -> Result<(Option<Arc<CapturedPixels>>, bool)> {
         // An exclusive viewer keeps the native GPU path. When multiple encoders are active,
         // viewers copy the current raw picture and perform conversion outside the capture lock.
         if Arc::strong_count(&self.surface) == 1 {
@@ -413,7 +473,7 @@ impl CaptureSubscription {
             };
             latest.producer = Some((producer, Instant::now() + (interval * 2).min(Duration::from_millis(100)), interval));
             if screen.has_frame() && (changed || handover || latest.picture.is_none()) {
-                latest.picture = Some(Arc::new(screen.frame.clone()));
+                latest.picture = Some(Arc::new(CapturedPixels { bgra: screen.frame.clone(), scrgb: screen.scrgb.clone() }));
             }
         }
         let picture = latest.picture.clone();
@@ -586,7 +646,8 @@ fn run(commands: Receiver<Command>, preferred: Option<u32>, capture_lost: impl F
                         };
                         let screen = replacement.as_ref().or(capture.as_ref()).expect("the target capture was opened above");
                         let codec = stream.as_ref().map_or(VideoCodec::H264, Stream::codec);
-                        let new_stream = open_stream(screen, settings, codec, sink, hardware_allowed)?;
+                        let main10 = stream.as_ref().is_some_and(|stream| stream.main10_requested);
+                        let new_stream = open_stream(screen, settings, codec, sink, hardware_allowed, main10)?;
                         if !display.still_at_bounds() {
                             return Err(DeskError::platform("准备采集期间显示器布局已改变"));
                         }
@@ -616,25 +677,29 @@ fn run(commands: Receiver<Command>, preferred: Option<u32>, capture_lost: impl F
                 })();
                 let _ = reply.send(result);
             }
-            Ok(Command::ProbeCodec(settings, codec, reply)) => {
+            Ok(Command::ProbeCodec(settings, codec, main10_pq, reply)) => {
+                if main10_pq && let Some(screen) = &mut capture {
+                    // InitialSize only opens the source. The format of an acquired frame is authoritative.
+                    let _ = screen.grab(250);
+                }
                 let available = media.is_ok()
                     && capture
                         .as_ref()
                         .and_then(|screen| {
-                            let device = screen.gpu_device()?;
+                            let device = screen.gpu_device().filter(|_| !main10_pq || !screen.scrgb.is_empty())?;
                             let (width, height) = settings.dimensions(screen.width() as u32, screen.height() as u32);
-                            HardwareEncoder::new(width, height, settings, device, codec).ok()
+                            HardwareEncoder::new(width, height, settings, device, codec, main10_pq).ok()
                         })
                         .is_some();
                 let _ = reply.send(available);
             }
-            Ok(Command::Configure(settings, codec, sink, reply)) => {
+            Ok(Command::Configure(settings, codec, main10_pq, sink, reply)) => {
                 capture_revision += 1;
                 stream = None;
                 let opened = match &media {
                     Ok(_) => open(&mut capture, &mut selected, sampler.as_ref(), paused).and_then(|_| {
                         let screen = capture.as_ref().expect("capture was opened above");
-                        let (stream, mut state) = open_stream(screen, settings, codec, sink, hardware_allowed)?;
+                        let (stream, mut state) = open_stream(screen, settings, codec, sink, hardware_allowed, main10_pq)?;
                         if assist.is_none() {
                             generation.update(&screen.display, &mut state, false)?;
                         }
@@ -787,6 +852,8 @@ fn run(commands: Receiver<Command>, preferred: Option<u32>, capture_lost: impl F
             continue;
         }
         let hardware = matches!(active.encoder, Encoder::Hardware(_));
+        let main10_pq = active.main10_pq();
+        let mut hdr_lost = false;
         let stats = active.stats.as_mut().expect("statistics were started above");
         let (converted, changed) = match (if subscription.as_ref().is_none_or(|sub| Arc::strong_count(&sub.surface) == 1) {
             active.picture.prepare(screen)
@@ -821,18 +888,35 @@ fn run(commands: Receiver<Command>, preferred: Option<u32>, capture_lost: impl F
                 if !changed && !active.fresh {
                     return Ok((false, false));
                 }
-                if let Some(pointer) = pointer {
-                    sub.pixels.clone_from(&picture);
+                if main10_pq && !picture.scrgb.is_empty() {
+                    if pointer.is_some() {
+                        sub.pixels.clone_from(&picture.bgra);
+                    }
+                    active.picture.convert_main10(&mut sub.pixels, &picture.scrgb, size, pointer);
+                } else if main10_pq {
+                    hdr_lost = true;
+                    return Ok((false, false));
+                } else if let Some(pointer) = pointer {
+                    sub.pixels.clone_from(&picture.bgra);
                     active.picture.convert_pixels(&mut sub.pixels, size, Some(pointer));
                 } else {
                     active.picture.gpu_picture = false;
-                    active.picture.cpu.convert(&picture, size.0 * 4, &mut active.picture.nv12);
+                    active.picture.cpu.convert(&picture.bgra, size.0 * 4, &mut active.picture.nv12);
                 }
             } else {
                 if !screen.has_frame() || !(changed || active.fresh) {
                     return Ok((false, false));
                 }
-                active.picture.convert(screen, hardware)?;
+                if main10_pq && !screen.scrgb.is_empty() {
+                    let size = (screen.width(), screen.height());
+                    let pointer = screen.pointer();
+                    active.picture.convert_main10(&mut screen.frame, &screen.scrgb, size, pointer.as_ref());
+                } else if main10_pq {
+                    hdr_lost = true;
+                    return Ok((false, false));
+                } else {
+                    active.picture.convert(screen, hardware)?;
+                }
             }
             stats.convert.record(start.elapsed());
             Ok((true, changed))
@@ -856,6 +940,14 @@ fn run(commands: Receiver<Command>, preferred: Option<u32>, capture_lost: impl F
                 continue;
             }
         };
+        if hdr_lost {
+            if let Err(error) = active.use_software(&DeskError::platform("桌面采集回退为 SDR")) {
+                log::error!("the software encoder could not resume the stream: {error}");
+                stream = None;
+            }
+            continue;
+        }
+        let stats = active.stats.as_mut().expect("statistics were started above");
         // Desktop duplication can time out before delivering the very first surface.
         if !converted && active.flush == 0 {
             continue;
@@ -1285,17 +1377,32 @@ impl HostPlatform for WindowsHost {
 
     async fn probe_hevc(&mut self, settings: StreamSettings) -> bool {
         let (reply, answer) = oneshot::channel();
-        self.commands.send(Command::ProbeCodec(settings, VideoCodec::Hevc, reply)).is_ok() && answer.await.unwrap_or(false)
+        self.commands.send(Command::ProbeCodec(settings, VideoCodec::Hevc, false, reply)).is_ok() && answer.await.unwrap_or(false)
     }
 
     async fn probe_av1(&mut self, settings: StreamSettings) -> bool {
         let (reply, answer) = oneshot::channel();
-        self.commands.send(Command::ProbeCodec(settings, VideoCodec::Av1, reply)).is_ok() && answer.await.unwrap_or(false)
+        self.commands.send(Command::ProbeCodec(settings, VideoCodec::Av1, false, reply)).is_ok() && answer.await.unwrap_or(false)
+    }
+
+    async fn probe_main10_pq(&mut self, settings: StreamSettings) -> bool {
+        let (reply, answer) = oneshot::channel();
+        self.commands.send(Command::ProbeCodec(settings, VideoCodec::Hevc, true, reply)).is_ok() && answer.await.unwrap_or(false)
     }
 
     async fn configure_codec(&mut self, settings: StreamSettings, codec: VideoCodec, frames: FrameSink) -> Result<(VideoStreamState, VideoCodec)> {
+        self.configure_color(settings, codec, false, frames).await
+    }
+
+    async fn configure_color(
+        &mut self,
+        settings: StreamSettings,
+        codec: VideoCodec,
+        main10_pq: bool,
+        frames: FrameSink,
+    ) -> Result<(VideoStreamState, VideoCodec)> {
         let (reply, answer) = oneshot::channel();
-        self.commands.send(Command::Configure(settings, codec, frames, reply)).map_err(|_| stopped())?;
+        self.commands.send(Command::Configure(settings, codec, main10_pq, frames, reply)).map_err(|_| stopped())?;
         answer.await.map_err(|_| stopped())?
     }
 

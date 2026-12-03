@@ -201,13 +201,16 @@ struct Segment {
 impl Segment {
     fn open(path: PathBuf, first: &Video, audio: Option<AudioTime>) -> io::Result<Self> {
         let Video { time, format, packet } = first;
+        let main10_pq = packet.codec == VideoCodec::Hevc && quietdesk_core::video::hevc_sps_is_main10_pq(&packet.sps);
         match packet.codec {
             VideoCodec::H264 if packet.sps.len() >= 4 => {}
             VideoCodec::Av1 => {}
             VideoCodec::Hevc => {
-                // The fMP4 library writes 8-bit 4:2:0 metadata. Main-profile video matches it.
                 let config = HevcConfig::new(packet.vps.clone(), packet.sps.clone(), packet.pps.clone());
-                if config.general_profile_tier_level().is_none() || config.general_profile_idc() != 1 || config.general_profile_space() != 0 {
+                if config.general_profile_tier_level().is_none()
+                    || config.general_profile_idc() != if main10_pq { 2 } else { 1 }
+                    || config.general_profile_space() != 0
+                {
                     return Err(invalid("当前 HEVC 配置无法封装，请选择兼容的画质"));
                 }
             }
@@ -230,7 +233,10 @@ impl Segment {
             FragmentedMuxer::new(config)
         }
         .map_err(invalid)?;
-        let init = muxer.init_segment();
+        let mut init = muxer.init_segment();
+        if main10_pq {
+            mark_main10_init_segment(&mut init).ok_or_else(|| invalid("HEVC 录制缺少有效的配置框"))?;
+        }
         let mut file = File::create_new(&path)?;
         if let Err(error) = file.write_all(&init) {
             drop(file);
@@ -371,6 +377,18 @@ fn set_fragment_clock(bytes: &mut [u8], video: Option<u64>, audio: Option<u64>) 
     Ok(())
 }
 
+// muxide carries SPS/VPS color information but hard-codes 8-bit depth in hvcC.
+fn mark_main10_init_segment(init: &mut [u8]) -> Option<()> {
+    let mut data = init;
+    for kind in [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd"] {
+        data = boxes(data).find_map(|(name, bytes)| (&name == kind).then_some(bytes))?;
+    }
+    let entry = boxes(data.get_mut(8..)?).find_map(|(name, bytes)| (&name == b"hvc1").then_some(bytes))?;
+    let config = boxes(entry.get_mut(78..)?).find_map(|(name, bytes)| (&name == b"hvcC").then_some(bytes))?;
+    config.get_mut(17..19)?.copy_from_slice(&[0xfa, 0xfa]);
+    Some(())
+}
+
 fn boxes(mut data: &mut [u8]) -> impl Iterator<Item = ([u8; 4], &mut [u8])> {
     std::iter::from_fn(move || {
         let header = data.get(..8)?;
@@ -448,6 +466,30 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn records_main10_pq_with_the_correct_configuration_box() {
+        let bytes = include_bytes!("../../core/src/video/fixtures/main10-p3-pq.hevc");
+        let opening = FrameAssembler::new(VideoCodec::Hevc).assemble(bytes).unwrap().unwrap();
+        let packet = VideoPacket::from_encoded(0, opening);
+        let path = if let Some(directory) = std::env::var_os("QUIETDESK_RECORDING_FIXTURE") {
+            PathBuf::from(directory).join("main10-pq.mp4")
+        } else {
+            std::env::temp_dir().join(format!("quietdesk-main10-{}.mp4", std::process::id()))
+        };
+        let time = Instant::now();
+        let format = VideoStreamState { canvas_generation: None, canvas_binding: None, width: 64, height: 64, settings: StreamSettings::new(1280, 30, 3) };
+        let mut recorder = Recorder::new(path.clone(), false);
+        recorder.sample(RecordingSample::Video { time, format, packet, opening: true }).unwrap();
+        assert!(matches!(recorder.finish(Ok(())), RecordingStatus::Saved { .. }));
+        let file = fs::read(&path).unwrap();
+        let config = file.windows(4).position(|word| word == b"hvcC").unwrap() + 4;
+        assert_eq!(file[config + 1] & 31, 2);
+        assert_eq!(file[config + 17..config + 19], [0xfa, 0xfa]);
+        if std::env::var_os("QUIETDESK_RECORDING_FIXTURE").is_none() {
+            fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]

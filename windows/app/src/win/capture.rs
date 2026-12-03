@@ -10,7 +10,10 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HMODULE, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION_IDENTITY,
+    DXGI_MODE_ROTATION_UNSPECIFIED, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::{CURSOR_SHOWING, CURSORINFO};
@@ -29,6 +32,7 @@ struct Duplication {
     context: ID3D11DeviceContext,
     duplication: IDXGIOutputDuplication,
     staging: ID3D11Texture2D,
+    advanced_color: bool,
     gpu: Option<GpuCapture>,
     shape: Option<PointerShape>,
     position: Option<POINT>,
@@ -42,22 +46,50 @@ struct GpuCapture {
 }
 
 impl Duplication {
-    fn read_bgra(&self, frame: &mut [u8], row_bytes: usize) -> Result<()> {
+    fn read_pixels(&self, frame: &mut [u8], scrgb: &mut Vec<[f32; 3]>, row_bytes: usize) -> Result<()> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { self.staging.GetDesc(&mut desc) };
+        let is_float = desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let source_bytes = if is_float { row_bytes * 2 } else { row_bytes };
         unsafe {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).map_err(failed("读取桌面画面"))?;
             let pitch = mapped.RowPitch as usize;
-            if pitch < row_bytes || mapped.pData.is_null() {
+            if pitch < source_bytes || mapped.pData.is_null() {
                 self.context.Unmap(&self.staging, 0);
                 return Err(DeskError::platform("GPU 返回的 BGRA 布局无效"));
             }
+            scrgb.clear();
+            if is_float {
+                scrgb.reserve(frame.len() / 4);
+            }
             for (row, target) in frame.chunks_exact_mut(row_bytes).enumerate() {
-                let line = std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(row * pitch), row_bytes);
-                target.copy_from_slice(line);
+                let line = std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(row * pitch), source_bytes);
+                if is_float {
+                    for (input, output) in line.chunks_exact(8).zip(target.chunks_exact_mut(4)) {
+                        let rgb = [0, 2, 4].map(|i| finite_half(u16::from_le_bytes([input[i], input[i + 1]])));
+                        scrgb.push(rgb);
+                        output.copy_from_slice(&quietdesk_core::pixel::hdr::scrgb_to_sdr(rgb));
+                    }
+                } else {
+                    target.copy_from_slice(line);
+                }
             }
             self.context.Unmap(&self.staging, 0);
             Ok(())
         }
+    }
+}
+
+// DXGI float surfaces store IEEE binary16 scRGB. Discard non-finite samples before conversion.
+fn finite_half(word: u16) -> f32 {
+    let fraction = u32::from(word & 1023);
+    let exponent = u32::from(word >> 10 & 31);
+    let sign = u32::from(word & 0x8000) << 16;
+    match exponent {
+        0 => (fraction as f32) * if sign == 0 { 1.0 / 16_777_216.0 } else { -1.0 / 16_777_216.0 },
+        31 => 0.0,
+        _ => f32::from_bits(sign | ((exponent + 112) << 23) | (fraction << 13)),
     }
 }
 
@@ -189,6 +221,7 @@ pub struct ScreenCapture {
     pub(super) display: Display,
     /// Top-down BGRA rows of `width * 4` bytes.
     pub frame: Vec<u8>,
+    pub(super) scrgb: Vec<[f32; 3]>,
     has_frame: bool,
     independent: bool,
     accumulated_frames: u32,
@@ -299,7 +332,22 @@ impl ScreenCapture {
                         .map_err(failed("创建 Direct3D 设备"))?;
                     let (device, context) =
                         (device.ok_or_else(|| DeskError::platform("没有 Direct3D 设备"))?, context.ok_or_else(|| DeskError::platform("没有 Direct3D 上下文"))?);
-                    let duplication = output.cast::<IDXGIOutput1>().map_err(failed("读取显示器接口"))?.DuplicateOutput(&device).map_err(failed("复制桌面"))?;
+                    let hdr_output = output
+                        .cast::<IDXGIOutput6>()
+                        .and_then(|output| output.GetDesc1())
+                        .is_ok_and(|desc| desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+                    let advanced = hdr_output
+                        .then(|| {
+                            output
+                                .cast::<IDXGIOutput5>()
+                                .and_then(|output| output.DuplicateOutput1(&device, 0, &[DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM]))
+                        })
+                        .and_then(std::result::Result::ok);
+                    let advanced_color = advanced.is_some();
+                    let duplication = match advanced {
+                        Some(duplication) => duplication,
+                        None => output.cast::<IDXGIOutput1>().map_err(failed("读取显示器接口"))?.DuplicateOutput(&device).map_err(failed("复制桌面"))?,
+                    };
                     let mode = duplication.GetDesc();
                     if mode.Rotation != DXGI_MODE_ROTATION_IDENTITY && mode.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED {
                         return Err(DeskError::platform("显示器已旋转，改用 GDI 采集"));
@@ -313,7 +361,7 @@ impl ScreenCapture {
                         Height: height,
                         MipLevels: 1,
                         ArraySize: 1,
-                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        Format: mode.ModeDesc.Format,
                         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                         Usage: D3D11_USAGE_STAGING,
                         CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
@@ -327,6 +375,7 @@ impl ScreenCapture {
                         context,
                         duplication,
                         staging,
+                        advanced_color,
                         gpu: None,
                         shape: None,
                         position: None,
@@ -337,6 +386,7 @@ impl ScreenCapture {
                         source,
                         display: display.clone(),
                         frame: vec![0; (width * height * 4) as usize],
+                        scrgb: Vec::new(),
                         has_frame: false,
                         independent: false,
                         accumulated_frames: 0,
@@ -350,7 +400,7 @@ impl ScreenCapture {
     fn open_gdi(display: &Display, independent: bool) -> Result<Self> {
         let gdi = Gdi::open(display.bounds)?;
         let frame = vec![0; gdi.surface.bytes];
-        Ok(Self { source: Source::Gdi(gdi), display: display.clone(), frame, has_frame: false, independent, accumulated_frames: 0 })
+        Ok(Self { source: Source::Gdi(gdi), display: display.clone(), frame, scrgb: Vec::new(), has_frame: false, independent, accumulated_frames: 0 })
     }
 
     /// Waits up to `wait_milliseconds` for the screen or pointer to change. `Ok(true)` means `frame` or the
@@ -392,7 +442,10 @@ impl ScreenCapture {
     }
 
     pub(super) fn gpu_scaling_device(&self) -> Option<&ID3D11Device> {
-        self.gpu_device().filter(|_| self.independent)
+        match &self.source {
+            Source::Duplication(source) if self.independent && !source.advanced_color => Some(&source.device),
+            _ => None,
+        }
     }
 
     pub(super) fn enable_gpu_capture(&mut self) -> Result<()> {
@@ -426,7 +479,7 @@ impl ScreenCapture {
         let Source::Duplication(source) = &mut self.source else { return Ok(()) };
         if let Some(gpu) = source.gpu.take().filter(|gpu| gpu.current) {
             unsafe { source.context.CopyResource(&source.staging, &gpu.texture) };
-            if let Err(error) = source.read_bgra(&mut self.frame, row_bytes) {
+            if let Err(error) = source.read_pixels(&mut self.frame, &mut self.scrgb, row_bytes) {
                 self.has_frame = false;
                 return Err(error);
             }
@@ -493,8 +546,23 @@ impl ScreenCapture {
                             gpu.current = true;
                             return Ok(());
                         }
+                        let mut incoming = D3D11_TEXTURE2D_DESC::default();
+                        let mut staging = D3D11_TEXTURE2D_DESC::default();
+                        texture.GetDesc(&mut incoming);
+                        source.staging.GetDesc(&mut staging);
+                        if (incoming.Width, incoming.Height) != (staging.Width, staging.Height)
+                            || !matches!(incoming.Format, DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R16G16B16A16_FLOAT)
+                        {
+                            return Err(DeskError::platform("桌面采集格式已改变"));
+                        }
+                        if incoming.Format != staging.Format {
+                            staging.Format = incoming.Format;
+                            let mut replacement = None;
+                            source.device.CreateTexture2D(&staging, None, Some(&mut replacement)).map_err(failed("更新桌面回读格式"))?;
+                            source.staging = replacement.ok_or_else(|| DeskError::platform("没有回读纹理"))?;
+                        }
                         source.context.CopyResource(&source.staging, &texture);
-                        source.read_bgra(&mut self.frame, row_bytes)?;
+                        source.read_pixels(&mut self.frame, &mut self.scrgb, row_bytes)?;
                         if let Some(gpu) = &mut source.gpu {
                             gpu.current = false;
                         }
@@ -506,13 +574,14 @@ impl ScreenCapture {
                 if acquired {
                     source.duplication.ReleaseFrame().map_err(failed("释放桌面画面"))?;
                 }
-                if cursorless || (refresh_surface && copied.is_none()) {
+                if cursorless || (refresh_surface && copied.is_none() && self.scrgb.is_empty()) {
                     let fallback = match &mut source.fallback {
                         Some(fallback) => fallback,
                         None => source.fallback.insert(Gdi::open(self.display.bounds)?),
                     };
                     let changed = fallback.grab(&self.display, independent, first || !source.frame_from_gdi, &mut self.frame)?;
                     source.frame_from_gdi = true;
+                    self.scrgb.clear();
                     if let Some(gpu) = &mut source.gpu {
                         gpu.current = false;
                     }

@@ -1535,6 +1535,13 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
     fn send_settings(&mut self, mut request: StreamSettingsRequest, selection: Selection, automatic: bool) -> Result<()> {
         let named_codec = self.hello.as_ref().is_some_and(|hello| hello.hevc_video_v1 == Some(true) || hello.av1_video_v1 == Some(true));
         request.codec = (named_codec && (selection.codec != VideoCodec::H264 || self.awaiting_h264)).then_some(selection.codec);
+        let main10 = crate::messages::VideoColorProfile::main10_pq();
+        if selection.codec == VideoCodec::Hevc
+            && self.video_capabilities.main10_pq
+            && self.hello.as_ref().and_then(|hello| hello.main10_encode_color_v1.as_ref()) == Some(&main10)
+        {
+            request.main10_decode_color_v1 = Some(main10);
+        }
         request.in_place_bitrate_v1 = self.adaptive.is_some().then_some(true);
         self.pending_settings =
             Some(SettingsRequest { id: request.id, sent: Instant::now(), selection, automatic, cursor_request_id: request.cursor_request_id });
