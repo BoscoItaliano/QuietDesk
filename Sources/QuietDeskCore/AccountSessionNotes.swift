@@ -41,6 +41,7 @@ public struct AccountSessionNotes: Hashable, Sendable {
         let server: String
         let account: String
         let device: String
+        let directoryEpoch: UInt64?
         let request: Request
     }
 
@@ -52,7 +53,7 @@ public struct AccountSessionNotes: Hashable, Sendable {
                      body: String? = nil) async throws -> [Note] {
         try Task.checkCancellation()
         let params = Parameters(server: server, account: account.uuidString.lowercased(),
-                                device: device.uuidString.lowercased(),
+                                device: device.uuidString.lowercased(), directoryEpoch: directoryEpoch,
                                 request: Request(action: action, session: session, body: body))
         let response: Response = try await bridge.call("account.sessionNotes", params: params)
         try Task.checkCancellation()

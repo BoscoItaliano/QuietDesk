@@ -15,6 +15,7 @@ type SessionNote struct {
 	Direction  string `json:"direction"`
 	State      string `json:"state"`
 	Body       string `json:"body,omitempty"`
+	ExpiresAt  int64  `json:"expiresAt,omitempty"`
 }
 
 type SessionNotesResponse struct {

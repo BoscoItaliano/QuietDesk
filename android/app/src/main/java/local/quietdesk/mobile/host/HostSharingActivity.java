@@ -46,6 +46,7 @@ import local.quietdesk.mobile.MainActivity;
 import local.quietdesk.mobile.MobileUi;
 import local.quietdesk.mobile.R;
 import local.quietdesk.mobile.account.AccountManager;
+import local.quietdesk.mobile.account.SessionNotesScope;
 import local.quietdesk.mobile.core.NativeBridge;
 import local.quietdesk.mobile.storage.AccountHostTrustStore;
 import local.quietdesk.mobile.storage.DeviceRecordStore;
@@ -87,6 +88,9 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     private TextView viewerBanner;
     private Button disconnectViewerBtn;
     private Button summaryPermissionBtn;
+    private Button sessionNoteBtn;
+    private HostCaptureService.SessionNoteConsent pendingNoteConsent;
+    private HostCaptureService.SessionNoteConsent grantedNoteConsent;
     private Button sessionChatBtn;
     private Button sessionRecordingBtn;
     private Button toggleShareBtn;
@@ -283,6 +287,10 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         });
         sharingCard.addView(actions, spaced(12));
         sharingCard.addView(summaryPermissionBtn, spaced(8));
+        sessionNoteBtn = button("允许本次会话结束后接收一条留言", false);
+        sessionNoteBtn.setVisibility(View.GONE);
+        sessionNoteBtn.setOnClickListener(v -> allowSessionNote());
+        sharingCard.addView(sessionNoteBtn, spaced(8));
         sessionChatBtn = button("会话聊天", false);
         sessionChatBtn.setVisibility(View.GONE);
         sessionChatBtn.setOnClickListener(v -> HostCaptureService.showSessionChat(this));
@@ -1177,6 +1185,28 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
                 .show();
     }
 
+    private boolean canAllowNote(SessionNotesScope scope, HostCaptureService.SessionNoteConsent consent) {
+        return !personalAssistance() && scope != null && consent != null
+                && scope.epoch() == consent.epoch() && scope.account().equals(consent.account())
+                && scope.online(account.state());
+    }
+
+    private void allowSessionNote() {
+        SessionNotesScope scope = SessionNotesScope.from(account.state());
+        HostCaptureService.SessionNoteConsent consent = HostCaptureService.currentSessionNoteConsent();
+        if (!canAllowNote(scope, consent) || consent.equals(pendingNoteConsent) || consent.equals(grantedNoteConsent)) return;
+        pendingNoteConsent = consent;
+        renderSnapshot(HostCaptureService.currentSnapshot());
+        scope.call(account, "allow", consent.session(), null, (reply, error) -> {
+            if (!consent.equals(pendingNoteConsent)) return;
+            pendingNoteConsent = null;
+            if (isFinishing() || isDestroyed() || !scope.online(account.state())) return;
+            if (error.isEmpty()) grantedNoteConsent = consent;
+            Toast.makeText(this, error.isEmpty() ? "已授权，可在账号的会后留言中撤销。" : error, Toast.LENGTH_SHORT).show();
+            renderSnapshot(HostCaptureService.currentSnapshot());
+        });
+    }
+
     private void renderSnapshot(HostCaptureService.HostSnapshot snap) {
         statusBadge.setText(snap.sharing ? getString(R.string.sharing_now) : getString(R.string.not_sharing));
         statusBadge.setTextColor(snap.sharing ? ui.success : ui.muted);
@@ -1191,6 +1221,12 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
 
         boolean hasViewer = snap.sharing && snap.viewerConnected;
         disconnectViewerBtn.setVisibility(hasViewer ? View.VISIBLE : View.GONE);
+        HostCaptureService.SessionNoteConsent note = HostCaptureService.currentSessionNoteConsent();
+        boolean offerNote = hasViewer && canAllowNote(SessionNotesScope.from(account.state()), note);
+        sessionNoteBtn.setVisibility(offerNote ? View.VISIBLE : View.GONE);
+        boolean granted = offerNote && note.equals(grantedNoteConsent);
+        sessionNoteBtn.setText(granted ? "已允许接收本次会后留言" : "允许本次会话结束后接收一条留言");
+        sessionNoteBtn.setEnabled(offerNote && !granted && !note.equals(pendingNoteConsent));
         sessionChatBtn.setVisibility(hasViewer && HostCaptureService.hasSessionChat() ? View.VISIBLE : View.GONE);
         HostCaptureService.RecordingNotice recording = HostCaptureService.currentRecordingNotice();
         sessionRecordingBtn.setVisibility(hasViewer && recording != null ? View.VISIBLE : View.GONE);

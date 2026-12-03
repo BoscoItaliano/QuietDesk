@@ -296,7 +296,18 @@ func checkAndroidIDConnect(rustLibrary: String, tailnetLibrary: String, packets:
         session.start(.init(displayTitle: "Android ID host", host: "127.0.0.1", port: localPort, key: credential.pairingKey,
                             udpEnabled: false, autoReconnect: false, handshakeTimeout: 6))
         try await AccountIDConnection.begin(sid, role: .viewer, route: .relay, through: viewer)
-        try await receiveAndroidHostVideo(session, android: android, handle: handle, frames: try framesForAndroidHost(packets))
+        var noteEvent: [String: Any]?
+        try await receiveAndroidHostVideo(session, android: android, handle: handle, frames: try framesForAndroidHost(packets)) { events in
+            noteEvent = events.first { $0["event"] as? String == "sessionNoteConsent" } ?? noteEvent
+        }
+        guard let noteParams = noteEvent?["scope"] as? [String: Any],
+              noteParams["session"] as? String == sid,
+              (noteParams["account"] as? String).flatMap(UUID.init(uuidString:)) == host.account?.id,
+              (noteParams["directoryEpoch"] as? NSNumber)?.uint64Value == host.directoryEpoch,
+              let hostNotes = AccountSessionNotes(host), let viewerNotes = AccountSessionNotes(viewerState) else {
+            throw MobileCheckFailure("Android note consent was not bound to the verified session and login")
+        }
+        _ = try await hostNotes.call(android, action: .allow, session: sid)
         // Offer the standalone roles with the issued key and ID so the host enforces the scope.
         let standaloneOffer = try AccountSessionCredential(id: credential.id, key: credential.key, scope: .full,
                                                            exp: credential.exp, persistent: credential.persistent)
@@ -307,6 +318,19 @@ func checkAndroidIDConnect(rustLibrary: String, tailnetLibrary: String, packets:
         }
         session.disconnect()
         try await AccountIDConnection.end(sid, result: .ok, through: viewer)
+        let eligible = try await viewerNotes.call(viewer, action: .list)
+        try require(eligible.contains { $0.id == sid && $0.state == "allowed" && !$0.incoming },
+                    "Completed Android host session did not appear in the viewer's eligible notes")
+        let text = "Synthetic Android after-session note"
+        _ = try await viewerNotes.call(viewer, action: .send, session: sid, body: text)
+        _ = try await viewerNotes.call(viewer, action: .send, session: sid, body: text)
+        let inbox = try await hostNotes.call(android, action: .list)
+        try require(inbox.contains { $0.id == sid && $0.incoming && $0.state == "pending" && $0.body == nil },
+                    "Android inbox disclosed a note before manual open")
+        let opened = try await hostNotes.call(android, action: .open, session: sid)
+        try require(opened.count == 1 && opened[0].body == text && opened[0].state == "delivered",
+                    "Opening the Android note did not return the synthetic message")
+        print("PASS signed Android JNI note authorization, delivery, retry and manual open")
         let changed: String = try await pollAndroidAccountHost("afterSession rotates the Android temporary code") {
             let state: AccountStateSnapshot = try await android.call("account.state", params: AccountStateParameters())
             return state.idConnect.flatMap { $0.code != before && !$0.code.isEmpty ? $0.code : nil }
