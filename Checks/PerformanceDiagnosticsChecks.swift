@@ -141,7 +141,10 @@ func runPerformanceDiagnosticsChecks() {
             }
         }
         let summaries = diagnostics.drain()
-        try check(summaries.count == PerformanceMetric.allCases.count * kinds.count && summaries.allSatisfy { $0.count == 100 },
+        let reportedKinds = Set(kinds.filter { $0 != .terminalSession }.map(\.rawValue))
+        try check(summaries.allSatisfy { $0.messageKind != MessageKind.terminalSession.rawValue },
+                  "Terminal traffic appeared in per-message diagnostics")
+        try check(summaries.count == PerformanceMetric.allCases.count * reportedKinds.count && summaries.allSatisfy { $0.count == 100 },
                   "Sample or frame IDs created unbounded aggregation keys")
     }
 }
