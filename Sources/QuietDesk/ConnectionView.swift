@@ -342,7 +342,7 @@ struct ConnectionView: View {
         // Failed inputs stay in this sheet. The hub's last accepted inputs still serve mapping and diagnostics.
         let failure = ConnectionEntryAttemptFailure(
             draft: model.hubConnectionDraft,
-            message: model.connectionFailure ?? "暂时无法发起连接，请稍后重试。"
+            message: model.connectionFailure ?? QuietDeskText.text("暂时无法发起连接，请稍后重试。")
         )
         model.hubConnectionDraft = previous
         model.clearConnectionError()

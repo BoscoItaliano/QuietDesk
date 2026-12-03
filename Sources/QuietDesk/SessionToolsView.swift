@@ -1,3 +1,6 @@
+#if SWIFT_PACKAGE || QUIETDESK_LINKED_CORE
+import QuietDeskCore
+#endif
 import SwiftUI
 
 struct SessionControlPresentation: Equatable {
@@ -15,13 +18,13 @@ struct SessionControlPresentation: Equatable {
 
     var title: String {
         switch state {
-        case .pausedReconnect: return "空闲暂停 · 返回窗口后继续连接"
-        case .suspended: return "画面暂停或恢复中 · 暂不发送键盘鼠标"
-        case .reconnecting: return "自动重连中 · 键盘鼠标暂不发送"
-        case .viewing: return "仅观看 · 共享端未允许控制或辅助功能未生效"
-        case .localViewOnly: return "仅观看 · 本机已开启键鼠防误触锁定"
-        case .controlling: return "正在控制远端 · ⌃⌥Esc 释放键盘鼠标"
-        case .released: return "已释放 · 点按画面开始控制"
+        case .pausedReconnect: return QuietDeskText.text("空闲暂停 · 返回窗口后继续连接")
+        case .suspended: return QuietDeskText.text("画面暂停或恢复中 · 暂不发送键盘鼠标")
+        case .reconnecting: return QuietDeskText.text("自动重连中 · 键盘鼠标暂不发送")
+        case .viewing: return QuietDeskText.text("仅观看 · 共享端未允许控制或辅助功能未生效")
+        case .localViewOnly: return QuietDeskText.text("仅观看 · 本机已开启键鼠防误触锁定")
+        case .controlling: return QuietDeskText.text("正在控制远端 · ⌃⌥Esc 释放键盘鼠标")
+        case .released: return QuietDeskText.text("已释放 · 点按画面开始控制")
         }
     }
 
@@ -42,17 +45,17 @@ enum SessionToolAction: CaseIterable {
 
     func title(fullScreen: Bool = false, hasSession: Bool = true) -> String {
         switch self {
-        case .releaseControl: return "释放控制"
-        case .fullScreen: return fullScreen ? "退出全屏" : "进入全屏"
-        case .sendText: return "发送文字"
-        case .receiveText: return "获取文字"
-        case .captureFrame: return "截取远端画面"
-        case .keyboard: return "键盘与快捷键"
-        case .portMapping: return "TCP 端口映射"
-        case .fileTransfer: return "文件传输"
-        case .privacy: return "被控端隐私与安全"
-        case .traffic: return "设备历史流量"
-        case .endSession: return hasSession ? "断开" : "返回连接"
+        case .releaseControl: return QuietDeskText.text("释放控制")
+        case .fullScreen: return fullScreen ? QuietDeskText.text("退出全屏") : QuietDeskText.text("进入全屏")
+        case .sendText: return QuietDeskText.text("发送文字")
+        case .receiveText: return QuietDeskText.text("获取文字")
+        case .captureFrame: return QuietDeskText.text("截取远端画面")
+        case .keyboard: return QuietDeskText.text("键盘与快捷键")
+        case .portMapping: return QuietDeskText.text("TCP 端口映射")
+        case .fileTransfer: return QuietDeskText.text("文件传输")
+        case .privacy: return QuietDeskText.text("被控端隐私与安全")
+        case .traffic: return QuietDeskText.text("设备历史流量")
+        case .endSession: return hasSession ? QuietDeskText.text("断开") : QuietDeskText.text("返回连接")
         }
     }
 
@@ -83,17 +86,17 @@ enum SessionToolAction: CaseIterable {
 
     var help: String {
         switch self {
-        case .releaseControl: return "在本机释放键盘鼠标（⌃⌥Esc）；点按远程画面后才重新控制"
-        case .fullScreen: return "切换窗口与全屏（⌃⌘F），不结束连接"
-        case .sendText: return "发送本机剪贴板文字"
-        case .receiveText: return "获取远端剪贴板文字"
-        case .captureFrame: return "把当前远端画面复制到剪贴板（⌃⌘S），防窥遮罩不会出现在截图里"
-        case .keyboard: return "系统快捷键、Caps Lock 转发与本机权限的实际生效状态"
-        case .portMapping: return "在本机访问被控 Mac 允许的 TCP 服务"
-        case .fileTransfer: return "打开独立窗口，在本机与远端之间传送文件"
-        case .privacy: return "被控端防窥、静音、亮度与断开锁屏设置"
-        case .traffic: return "查看本机保存的设备历史流量"
-        case .endSession: return "结束本次远程连接，沿用原有停止与取消重连行为"
+        case .releaseControl: return QuietDeskText.text("在本机释放键盘鼠标（⌃⌥Esc）；点按远程画面后才重新控制")
+        case .fullScreen: return QuietDeskText.text("切换窗口与全屏（⌃⌘F），不结束连接")
+        case .sendText: return QuietDeskText.text("发送本机剪贴板文字")
+        case .receiveText: return QuietDeskText.text("获取远端剪贴板文字")
+        case .captureFrame: return QuietDeskText.text("把当前远端画面复制到剪贴板（⌃⌘S），防窥遮罩不会出现在截图里")
+        case .keyboard: return QuietDeskText.text("系统快捷键、Caps Lock 转发与本机权限的实际生效状态")
+        case .portMapping: return QuietDeskText.text("在本机访问被控 Mac 允许的 TCP 服务")
+        case .fileTransfer: return QuietDeskText.text("打开独立窗口，在本机与远端之间传送文件")
+        case .privacy: return QuietDeskText.text("被控端防窥、静音、亮度与断开锁屏设置")
+        case .traffic: return QuietDeskText.text("查看本机保存的设备历史流量")
+        case .endSession: return QuietDeskText.text("结束本次远程连接，沿用原有停止与取消重连行为")
         }
     }
 }
@@ -111,8 +114,8 @@ struct SessionToolsPresentation {
     var standaloneServicesAvailable = true
 
     var connectionSummary: String {
-        if connected { return latency.isEmpty ? "已连接" : "已连接 · \(latency)" }
-        return reconnecting ? "正在重连" : "未连接"
+        if connected { return latency.isEmpty ? QuietDeskText.text("已连接") : QuietDeskText.format("已连接 · %@", latency) }
+        return reconnecting ? QuietDeskText.text("正在重连") : QuietDeskText.text("未连接")
     }
 
     func isEnabled(_ action: SessionToolAction) -> Bool {
@@ -144,7 +147,7 @@ struct SessionToolsView<Settings: View, Keyboard: View, Desktop: View>: View {
     private enum Page { case main, keyboard }
 
     private var title: String {
-        page == .main ? "会话设置" : SessionToolAction.keyboard.title()
+        page == .main ? QuietDeskText.text("会话设置") : SessionToolAction.keyboard.title()
     }
 
     var body: some View {
@@ -158,8 +161,8 @@ struct SessionToolsView<Settings: View, Keyboard: View, Desktop: View>: View {
                         Image(systemName: "chevron.left")
                     }
                     .buttonStyle(DeskButtonStyle(.quiet))
-                    .help("返回会话设置")
-                    .accessibilityLabel("返回会话设置")
+                    .help(QuietDeskText.text("返回会话设置"))
+                    .accessibilityLabel(QuietDeskText.text("返回会话设置"))
                 }
                 Text(title)
                     .font(.system(size: 16, weight: .bold))
@@ -170,8 +173,8 @@ struct SessionToolsView<Settings: View, Keyboard: View, Desktop: View>: View {
                         .font(.system(size: 11.5, weight: .semibold))
                 }
                 .buttonStyle(DeskButtonStyle(.quiet))
-                .accessibilityLabel("收起会话设置")
-                .help("收起会话设置")
+                .accessibilityLabel(QuietDeskText.text("收起会话设置"))
+                .help(QuietDeskText.text("收起会话设置"))
             }
             .padding(.horizontal, 15)
 
@@ -179,8 +182,7 @@ struct SessionToolsView<Settings: View, Keyboard: View, Desktop: View>: View {
                 Image(systemName: presentation.control.symbol)
                     .accessibilityHidden(true)
                 Text(presentation.control.title)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 6)
                 Text(presentation.connectionSummary)
                     .monospacedDigit()
@@ -201,14 +203,14 @@ struct SessionToolsView<Settings: View, Keyboard: View, Desktop: View>: View {
                         Divider()
 
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("远端空间与快捷操作")
+                            Text(QuietDeskText.text("远端空间与快捷操作"))
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(DeskPalette.secondary)
 
                             HStack(spacing: 6) {
                                 quickAction(.releaseControl)
                                 quickAction(.fullScreen)
-                                quickAction(.captureFrame, shortLabel: "截图")
+                                quickAction(.captureFrame, shortLabel: QuietDeskText.text("截图"))
                             }
                             HStack(spacing: 6) {
                                 quickAction(.sendText)
@@ -255,7 +257,7 @@ struct SessionToolsView<Settings: View, Keyboard: View, Desktop: View>: View {
                             .truncationMode(.middle)
                     }
                     Spacer(minLength: 6)
-                    Button(presentation.hasSession ? "断开连接" : "返回连接") { activate(.endSession) }
+                    Button(presentation.hasSession ? QuietDeskText.text("断开连接") : QuietDeskText.text("返回连接")) { activate(.endSession) }
                         .buttonStyle(DeskButtonStyle(presentation.hasSession ? .danger : .secondary))
                         .disabled(!presentation.isEnabled(.endSession))
                         .help(SessionToolAction.endSession.help)
@@ -283,7 +285,7 @@ struct SessionToolsView<Settings: View, Keyboard: View, Desktop: View>: View {
         Button { activate(action) } label: {
             Label(shortLabel ?? action.title(fullScreen: presentation.fullScreen),
                   systemImage: action.symbol(fullScreen: presentation.fullScreen))
-                .lineLimit(1)
+                .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity)
         }
         .buttonStyle(DeskButtonStyle(.secondary, compact: true))

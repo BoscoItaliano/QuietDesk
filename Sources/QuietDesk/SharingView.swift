@@ -239,7 +239,7 @@ struct SharingView: View {
                         }
                         Spacer(minLength: 8)
                         if model.hasIncomingControlConnection {
-                            Button("断开控制端", role: .destructive) { model.disconnectController() }
+                            Button(QuietDeskText.text("断开控制端"), role: .destructive) { model.disconnectController() }
                                 .buttonStyle(DeskButtonStyle(.danger))
                                 .help("结束当前控制连接，共享保持开启；旧版控制端可能自动重连")
                         }
@@ -259,7 +259,7 @@ struct SharingView: View {
                                 } else if model.canMatchSessionDisplay(session.id) {
                                     Button("匹配本机显示模式…") { model.matchSessionDisplay(session.id) }
                                 }
-                                Button("断开", role: .destructive) { model.disconnectInboundSession(session.id) }
+                                Button(QuietDeskText.text("断开"), role: .destructive) { model.disconnectInboundSession(session.id) }
                             }
                             if let printer = model.inboundPDFPrint(session.id) {
                                 MacSessionPDFPrintControls(printer: printer, host: true) { model.chooseInboundPDF(session.id) }
@@ -315,7 +315,7 @@ struct SharingView: View {
             DeskPillBadge(text: sharingStatusText, symbol: "circle.fill", tint: sharingStatusTint)
                 .fixedSize()
             if locked {
-                Button("停止共享", role: .destructive) { model.stop() }
+                Button(QuietDeskText.text("停止共享"), role: .destructive) { model.stop() }
                     .buttonStyle(DeskButtonStyle(.danger))
             } else {
                 Button {
@@ -603,7 +603,7 @@ struct SharingView: View {
                     showQRCodeSheet = false
                     model.regenerateKey()
                 }
-                Button("取消", role: .cancel) {}
+                Button(QuietDeskText.text("取消"), role: .cancel) {}
             } message: {
                 Text("旧配对码会立即失效。所有已配对的控制端都需要输入新配对码才能再次连接。")
             }
@@ -633,7 +633,7 @@ struct SharingView: View {
 
             HStack(spacing: 10) {
                 Spacer()
-                Button("取消") {
+                Button(QuietDeskText.text("取消")) {
                     previousCode = ""
                     showRestoreCodeSheet = false
                 }
@@ -660,11 +660,11 @@ struct SharingView: View {
     private var permissionHealth: some View {
         DeskSurfaceCard(padding: 16, cornerRadius: 14) {
             VStack(alignment: .leading, spacing: 10) {
-                DeskWorkspaceCardTitle(title: "系统权限", symbol: "checkmark.shield")
-                permissionRow("屏幕录制与系统音频", detail: "用于发送桌面画面", symbol: "display",
+                DeskWorkspaceCardTitle(title: QuietDeskText.text("系统权限"), symbol: "checkmark.shield")
+                permissionRow(QuietDeskText.text("屏幕录制与系统音频"), detail: QuietDeskText.text("用于发送桌面画面"), symbol: "display",
                               granted: model.localScreenRecording, action: model.openScreenPermission)
                 Divider()
-                permissionRow("辅助功能", detail: "用于接收远端键盘和鼠标", symbol: "keyboard",
+                permissionRow(QuietDeskText.text("辅助功能"), detail: QuietDeskText.text("用于接收远端键盘和鼠标"), symbol: "keyboard",
                               granted: model.localAccessibility, action: model.requestAccessibility)
                 Divider()
                 settingToggle("允许控制端操作键盘、鼠标与自动解锁", isOn: Binding(
@@ -727,7 +727,7 @@ struct SharingView: View {
             }
             .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
-            DeskPillBadge(text: granted ? "已生效" : "尚未生效", symbol: "circle.fill",
+            DeskPillBadge(text: granted ? QuietDeskText.text("已生效") : QuietDeskText.text("尚未生效"), symbol: "circle.fill",
                           tint: granted ? DeskPalette.emerald : DeskPalette.amber)
                 .fixedSize()
             Button(action: action) {
@@ -735,8 +735,8 @@ struct SharingView: View {
                     .font(.system(size: 12, weight: .medium))
             }
             .buttonStyle(DeskButtonStyle(.quiet, compact: true))
-            .help("打开\(title)系统设置")
-            .accessibilityLabel("打开\(title)系统设置")
+            .help(QuietDeskText.format("打开%@系统设置", title))
+            .accessibilityLabel(QuietDeskText.format("打开%@系统设置", title))
         }
         .frame(minHeight: 38)
     }
