@@ -3006,7 +3006,10 @@ mod tests {
         {
             let mut shared = instance.shared.lock().unwrap();
             shared.viewer_active = true;
-            shared.policy = Some(HostSessionPolicy::new(Uuid::new_v4(), authorization.clone()));
+            shared.policy = Some(HostSessionPolicy::new(
+                Uuid::new_v4(),
+                authorization.clone(),
+            ));
         }
         let mut platform = AndroidHostPlatform::new(instance.clone(), None, authorization);
         let set_allowed = |allowed| {
@@ -3015,7 +3018,10 @@ mod tests {
             assert_eq!(serde_json::from_str::<Value>(&reply).unwrap()["ok"], true);
         };
         let key = |code| InjectOp::Key {
-            key: PcKey::Scan { code, extended: false },
+            key: PcKey::Scan {
+                code,
+                extended: false,
+            },
             down: true,
         };
         set_allowed(false);
