@@ -24,3 +24,13 @@
 ## Deployment and host integration
 
 See [signed assistance instances and macOS host SDK](../assist-brand-sdk.md) for the package inputs, v1 contract, example and rollback.
+
+## Windows 便携求助端
+
+解压整个 ZIP，从 `QuietDeskAssist.exe` 打开协助面板。带签名品牌的包固定组织和 HTTPS 服务器。服务端返回的组织和技术员分别显示在只读字段中，长名称可滚动查看。用户可在开始前主动打开签名的支持链接。只看配置仅提供观看选择，现场可拒绝或结束。普通包保留手填服务器和旧服务入口。Windows 此次交付便携面板，现有宿主 SDK v1 适用于 macOS。
+
+产品基线为 `76fe3e6b`。打包脚本和 Windows 面板共用验证器。签名、有效期、组织或 HTTPS 地址校验失败时不会替换上一次成功的归档。运行中，品牌包在本机批准后收到无法确认组织归属的答复时结束邀请。恢复发行可重新分发仍有效、已批准的整套程序和清单。回收一项正在运行的协助可通过服务端撤销该邀请。[部署与回退](../assist-brand-sdk.md)
+
+最终 x64 包已在隔离 Wine 中从普通界面验证旧服务、两组织隔离、支持链接和现场同意。批准回执缺少组织标识时，服务端轨迹为领取、批准请求、关闭，没有后续交接。实际账号服务另验了已领取租约在技术员离组后被撤销。隔离 TLS 中继将合成视频传到 Swift 观看端并解码。Windows 原包的真机桌面、物理输入及正式 Authenticode 仍待验。[验证包与复验索引](../../../outputs/agent-roadmap/base-76fe3e6b/README.md) · [Windows 普通入口](../../../outputs/agent-roadmap/base-76fe3e6b/evidence/windows-wine/验收记录.md)
+
+最终提交在共享 Rust 会话逻辑中另跑了四个合成场景。观看端均收到 H.264 首个关键帧，只看会话全程零输入。控制模式在现场批准后记录一次按下，主动停止和续租失败均释放一次。续租失败约 3 秒后结束。此处使用合成捕获与内存传输。[合成媒体复验](../../../outputs/agent-roadmap/base-76fe3e6b/evidence/synthetic-final/README.md)
