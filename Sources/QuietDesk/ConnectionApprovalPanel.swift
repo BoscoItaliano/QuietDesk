@@ -55,10 +55,11 @@ final class ConnectionApprovalPanel: NSObject, NSWindowDelegate {
 
     private init(prompt: Prompt, onDecision: @escaping (Decision) -> Void) {
         self.onDecision = onDecision
-        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: prompt.height), styleMask: [.titled, .closable],
+        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: prompt.height + 60), styleMask: [.titled, .closable, .resizable],
                         backing: .buffered, defer: false)
         super.init()
-        panel.title = "QuietDesk · 连接请求"
+        panel.title = QuietDeskText.text("QuietDesk · 连接请求")
+        panel.contentMinSize = NSSize(width: 360, height: 220)
         panel.isReleasedWhenClosed = false
         panel.isRestorable = false
         panel.level = .floating
@@ -110,66 +111,78 @@ final class ConnectionApprovalPanel: NSObject, NSWindowDelegate {
         @State private var failure: String?
 
         var body: some View {
-            VStack(alignment: .leading, spacing: 13) {
-                if showingReport, case .idConnect(let name, _, _, let actions) = prompt, let report = actions?.report {
-                    AccountIDReportFlow(subject: name, cancel: { showingReport = false }, permitsSubmission: isLocalAction,
-                                        submit: report)
-                } else {
-                    promptBody
+            VStack(spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 13) {
+                        if showingReport, case .idConnect(let name, _, _, let actions) = prompt, let report = actions?.report {
+                            AccountIDReportFlow(subject: name, cancel: { showingReport = false },
+                                                permitsSubmission: isLocalAction, submit: report)
+                        } else {
+                            promptBody
+                        }
+                    }
+                    .padding(24)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if !showingReport {
+                    Divider()
+                    promptActions
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 12)
                 }
             }
-            .padding(24)
-            .frame(width: 460, alignment: .leading)
+            .frame(minWidth: 360, minHeight: 220)
             .deskSurface()
             .onDisappear { blockRequest?.cancel() }
         }
 
         @ViewBuilder private var promptBody: some View {
-            Text("允许这台设备远程连接？")
+            Text(QuietDeskText.text("允许这台设备远程连接？"))
                 .font(.title2.weight(.semibold))
                 .accessibilityAddTraits(.isHeader)
             switch prompt {
             case .manual(let name, let number):
-                Text("请求设备  \(name)")
+                Text(QuietDeskText.format("请求设备  %@", name))
                     .font(.headline)
-                    .lineLimit(2)
-                    .truncationMode(.middle)
-                Text("请确认下方数字与控制端显示的一致。")
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                Text(QuietDeskText.text("请确认下方数字与控制端显示的一致。"))
                     .foregroundStyle(DeskPalette.secondary)
                 Text(number)
                     .font(.system(size: 27, weight: .semibold, design: .monospaced))
                     .textSelection(.enabled)
-                Text("同意后，此设备可在共享开启时直接连接。可在「本机共享」撤销信任。")
+                Text(QuietDeskText.text("同意后，此设备可在共享开启时直接连接。可在「本机共享」撤销信任。"))
                     .foregroundStyle(DeskPalette.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             case .account(let name, let id):
-                Text("「\(name)」（\(id.displayName)）请求连接此设备。它与此设备登录了同一账号。")
+                Text(QuietDeskText.format("「%@」（%@）请求连接此设备。它与此设备登录了同一账号。", name, id.displayName))
                     .foregroundStyle(DeskPalette.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             case .organization(let name, let id, let policy):
-                Text("「\(name)」（设备 ID \(id.displayName)）请求发起组织桌面会话。")
+                Text(QuietDeskText.format("「%@」（设备 ID %@）请求发起组织桌面会话。", name, id.displayName))
                     .foregroundStyle(DeskPalette.secondary)
-                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
                 if let policy {
                     ForEach(policy.sources, id: \.scope) { source in
-                        let scope = source.scope == .organization ? "组织" : (source.scope == .group ? "组" : "设备")
-                        let limits = [source.denyControl ? "禁止键鼠控制" : nil,
-                                      source.requireWatermark ? "强制水印" : nil].compactMap { $0 }
-                        Text("\(scope)版本 \(source.version) · \(limits.isEmpty ? "沿用上级限制" : limits.joined(separator: "、"))")
+                        let scope = source.scope == .organization ? QuietDeskText.text("组织") : (source.scope == .group ? QuietDeskText.text("组") : QuietDeskText.text("设备"))
+                        let limits = [source.denyControl ? QuietDeskText.text("禁止键鼠控制") : nil,
+                                      source.requireWatermark ? QuietDeskText.text("强制水印") : nil].compactMap { $0 }
+                        Text(QuietDeskText.format("%@版本 %lld · %@", scope, Int64(source.version),
+                            limits.isEmpty ? QuietDeskText.text("沿用上级限制") : ListFormatter.localizedString(byJoining: limits)))
                             .font(.subheadline)
                     }
                 }
             case .idConnect(let name, let account, let id, let actions):
-                Text("「\(name)」（账号 \(account)，设备 ID \(id.displayName)）请求远程此设备。验证码已核对正确。")
+                Text(QuietDeskText.format("「%@」（账号 %@，设备 ID %@）请求远程此设备。验证码已核对正确。", name, account, id.displayName))
                     .foregroundStyle(DeskPalette.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 if let actions {
                     HStack(spacing: 10) {
-                        Button(blockRequest == nil ? "加入黑名单" : "正在加入…", role: .destructive) {
+                        Button(blockRequest == nil ? QuietDeskText.text("加入黑名单") : QuietDeskText.text("正在加入…"), role: .destructive) {
                             block(actions)
                         }.buttonStyle(DeskButtonStyle(.quiet))
                         if actions.report != nil {
-                            Button("举报…") { showingReport = true }
+                            Button(QuietDeskText.text("举报…")) { showingReport = true }
                                 .buttonStyle(DeskButtonStyle(.quiet))
                         }
                     }.disabled(blockRequest != nil)
@@ -179,16 +192,19 @@ final class ConnectionApprovalPanel: NSObject, NSWindowDelegate {
                     }
                 }
             }
+        }
+
+        private var promptActions: some View {
             HStack(spacing: 10) {
                 Spacer()
-                Button("拒绝") { decide(.deny) }
+                Button(QuietDeskText.text("拒绝"), role: .cancel) { decide(.deny) }
                     .buttonStyle(DeskButtonStyle(.secondary))
                     .keyboardShortcut(.cancelAction)
                 if case .idConnect = prompt {
-                    Button("同意并信任") { decide(.trust) }.buttonStyle(DeskButtonStyle(.secondary)).disabled(blockRequest != nil)
-                    Button("同意") { decide(.allow) }.buttonStyle(DeskButtonStyle(.primary)).disabled(blockRequest != nil)
+                    Button(QuietDeskText.text("同意并信任")) { decide(.trust) }.buttonStyle(DeskButtonStyle(.secondary)).disabled(blockRequest != nil)
+                    Button(QuietDeskText.text("同意")) { decide(.allow) }.buttonStyle(DeskButtonStyle(.primary)).disabled(blockRequest != nil)
                 } else {
-                    Button(prompt.requiresPhysicalConfirmation ? "同意连接" : "同意并信任") { decide(.allow) }
+                    Button(prompt.requiresPhysicalConfirmation ? QuietDeskText.text("同意连接") : QuietDeskText.text("同意并信任")) { decide(.allow) }
                         .buttonStyle(DeskButtonStyle(.primary))
                 }
             }
@@ -206,7 +222,7 @@ final class ConnectionApprovalPanel: NSObject, NSWindowDelegate {
                 } catch is CancellationError {
                     return
                 } catch {
-                    failure = accountIDActionMessage(error, fallback: "暂时无法加入黑名单，请重试")
+                    failure = accountIDActionMessage(error, fallback: QuietDeskText.text("暂时无法加入黑名单，请重试"))
                 }
             }
         }

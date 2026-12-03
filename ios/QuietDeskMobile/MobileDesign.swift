@@ -20,11 +20,11 @@ enum MobilePalette {
         static let toolbarActive = Color(uiColor: rgb(0x1E1E1E))
         static let panel = Color(uiColor: rgb(0x202025)).opacity(0.96)
         static let card = Color(uiColor: rgb(0x5B5B62))
-        static let accent = Color(uiColor: rgb(0x3A7BFC))
+        static let accent = Color(uiColor: rgb(0x235DCC))
         static let segmentTrack = Color(uiColor: rgb(0x34373E))
         static let segmentIdle = Color(uiColor: rgb(0xCDCDCF))
         static let label = Color.white
-        static let secondary = Color(uiColor: rgb(0x989899))
+        static let secondary = Color(uiColor: rgb(0xE0E0E4))
         static let divider = Color(uiColor: rgb(0x68696F))
         static let chevron = Color(uiColor: rgb(0xC4C4C7))
         static let switchOff = Color(uiColor: rgb(0x4F5157))

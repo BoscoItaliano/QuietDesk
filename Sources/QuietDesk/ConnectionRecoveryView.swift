@@ -1,3 +1,6 @@
+#if SWIFT_PACKAGE
+import QuietDeskCore
+#endif
 import SwiftUI
 
 struct ReconnectWait: Equatable {
@@ -19,7 +22,8 @@ struct ReconnectWait: Equatable {
 
     func countdown(at now: TimeInterval) -> String {
         let seconds = remainingSeconds(at: now)
-        return seconds > 0 ? "\(seconds) 秒后第 \(attempt) 次重连" : "即将开始第 \(attempt) 次重连"
+        return seconds > 0 ? QuietDeskText.secondsUntilRetry(seconds, attempt: attempt)
+            : QuietDeskText.format("即将开始第 %lld 次重连", Int64(attempt))
     }
 
     var status: String { "等待第 \(attempt) 次重连 · \(reason)" }
@@ -41,56 +45,56 @@ struct ConnectionRecoveryPresentation {
         now: TimeInterval,
         connecting: Bool = false,
         failure: String? = nil,
-        disconnectedActionTitle: String = "返回连接",
+        disconnectedActionTitle: String = QuietDeskText.text("返回连接"),
         isDedicatedSessionWindow: Bool = false,
         hostUpdateStatus: String? = nil
     ) {
         if reconnecting, let hostUpdateStatus {
             state = wait == nil ? .connecting : .waiting
-            title = "等待被控端更新重启"
+            title = QuietDeskText.text("等待被控端更新重启")
             detail = hostUpdateStatus
             reason = wait?.countdown(at: now)
-            actionTitle = "取消连接"
+            actionTitle = QuietDeskText.text("取消连接")
         } else if reconnecting && paused {
             state = .paused
-            title = "空闲暂停，等待返回窗口"
+            title = QuietDeskText.text("空闲暂停，等待返回窗口")
             detail = status
             reason = nil
-            actionTitle = "停止重连"
+            actionTitle = QuietDeskText.text("停止重连")
         } else if reconnecting, let wait {
             state = .waiting
-            title = "连接中断，等待自动重连"
+            title = QuietDeskText.text("连接中断，等待自动重连")
             detail = wait.countdown(at: now)
             reason = wait.reason
-            actionTitle = "停止重连"
+            actionTitle = QuietDeskText.text("停止重连")
         } else if reconnecting {
             state = .connecting
-            title = "连接中断，正在自动重连…"
+            title = QuietDeskText.text("连接中断，正在自动重连…")
             detail = status
             reason = nil
-            actionTitle = "停止重连"
+            actionTitle = QuietDeskText.text("停止重连")
         } else if connecting {
             state = .connecting
-            title = "正在建立加密连接…"
+            title = QuietDeskText.text("正在建立加密连接…")
             detail = status
             reason = nil
-            actionTitle = "取消连接"
+            actionTitle = QuietDeskText.text("取消连接")
         } else if let failure, !failure.isEmpty {
             state = .disconnected
-            title = "连接未建立或已断开"
-            detail = failure
+            title = QuietDeskText.text("连接未建立或已断开")
+            detail = QuietDeskText.text(failure)
             reason = nil
             actionTitle = disconnectedActionTitle
         } else if isDedicatedSessionWindow {
             state = .disconnected
-            title = "远程连接已结束"
-            detail = "可关闭此窗口返回主界面，或重新连接此设备。"
+            title = QuietDeskText.text("远程连接已结束")
+            detail = QuietDeskText.text("可关闭此窗口返回主界面，或重新连接此设备。")
             reason = nil
             actionTitle = disconnectedActionTitle
         } else {
             state = .disconnected
-            title = "尚未连接"
-            detail = "退出全屏后输入地址和配对码"
+            title = QuietDeskText.text("尚未连接")
+            detail = QuietDeskText.text("退出全屏后输入地址和配对码")
             reason = nil
             actionTitle = disconnectedActionTitle
         }
@@ -117,7 +121,7 @@ struct ConnectionRecoveryView: View {
     let returnToConnection: () -> Void
     var connecting: Bool = false
     var failure: String? = nil
-    var disconnectedActionTitle: String = "返回连接"
+    var disconnectedActionTitle: String = QuietDeskText.text("返回连接")
     var isDedicatedSessionWindow: Bool = false
     var retry: (() -> Void)? = nil
     var hostUpdateStatus: String? = nil
@@ -148,18 +152,18 @@ struct ConnectionRecoveryView: View {
                             .accessibilityHidden(true)
                     }
                     Text(presentation.title)
-                        .font(.system(size: 18, weight: .bold))
+                        .font(.headline)
                         .accessibilityAddTraits(.isHeader)
                 }
 
-                Text(presentation.detail)
+                Text(QuietDeskText.text(presentation.detail))
                     .font(.system(size: 13.5))
                     .foregroundStyle(DeskPalette.ink)
                     .monospacedDigit()
                     .fixedSize(horizontal: false, vertical: true)
 
                 if let reason = presentation.reason {
-                    Text(reason)
+                    Text(QuietDeskText.text(reason))
                         .font(.system(size: 12.5))
                         .foregroundStyle(DeskPalette.secondary)
                         .textSelection(.enabled)
@@ -167,9 +171,9 @@ struct ConnectionRecoveryView: View {
                 }
 
                 if reconnecting {
-                    Text("键盘鼠标暂不发送；可随时取消重连。")
+                    Text(QuietDeskText.text("键盘鼠标暂不发送；可随时取消重连。"))
                         .font(.system(size: 12))
-                        .foregroundStyle(DeskPalette.muted)
+                        .foregroundStyle(DeskPalette.secondary)
                 }
 
                 HStack(spacing: 8) {
@@ -181,7 +185,7 @@ struct ConnectionRecoveryView: View {
                         Button(presentation.actionTitle, action: returnToConnection)
                             .buttonStyle(DeskButtonStyle(retry == nil ? .primary : .secondary))
                         if let retry {
-                            Button("重新连接", action: retry)
+                            Button(QuietDeskText.text("重新连接"), action: retry)
                                 .buttonStyle(DeskButtonStyle(.primary))
                         }
                     }

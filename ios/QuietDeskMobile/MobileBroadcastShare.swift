@@ -16,54 +16,54 @@ struct MobileBroadcastShare: View {
         NavigationStack {
             Form {
                 Section {
-                    Text(share.status).accessibilityIdentifier("broadcastShareStatus")
+                    Text(QuietDeskText.text(share.status)).accessibilityIdentifier("broadcastShareStatus")
                     if let code = share.invitationCode {
                         Text(code).font(.title3.monospaced()).textSelection(.enabled)
-                        Text("把协助码发给你信任的技术员。")
+                        Text(QuietDeskText.text("把协助码发给你信任的技术员。"))
                     }
                 }
                 if !share.running && share.available {
                     Section {
-                        TextField("技术员提供的协助码", text: $code)
+                        TextField(QuietDeskText.text("技术员提供的协助码"), text: $code)
                             .textInputAutocapitalization(.characters)
                             .autocorrectionDisabled()
-                        Button("领取邀请") {
+                        Button(QuietDeskText.text("领取邀请")) {
                             share.start(code: code.trimmingCharacters(in: .whitespacesAndNewlines))
                             code = ""
                         }
                         .disabled(code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        Button("生成协助码") { share.start(code: nil) }
+                        Button(QuietDeskText.text("生成协助码")) { share.start(code: nil) }
                     }
                 }
                 if let technician = share.technician {
                     Section {
-                        Text("技术员：\(technician)")
-                        Button("同意仅观看") { share.decide("view") }
-                        Button("拒绝", role: .destructive) { share.decide("deny") }
+                        Text(QuietDeskText.format("技术员：%@", technician))
+                        Button(QuietDeskText.text("同意仅观看")) { share.decide("view") }
+                        Button(QuietDeskText.text("拒绝"), role: .destructive) { share.decide("deny") }
                     }
                 }
                 if share.armed, let extensionID = share.extensionID {
                     Section {
                         if share.showPicker {
                             HStack {
-                                Text("打开系统广播面板")
+                                Text(QuietDeskText.text("打开系统广播面板")).accessibilityHidden(true)
                                 Spacer()
                                 BroadcastPicker(extensionID: extensionID).frame(width: 44, height: 44)
                             }
                         }
-                        Text("系统广播会共享切换后的屏幕。可在控制中心或系统录屏指示处随时停止。系统会遮挡受保护的内容。")
+                        Text(QuietDeskText.text("系统广播会共享切换后的屏幕。可在控制中心或系统录屏指示处随时停止。系统会遮挡受保护的内容。"))
                             .font(.footnote)
                     }
                 }
                 if share.running {
-                    Button("结束共享", role: .destructive) { share.finish("已结束共享") }
+                    Button(QuietDeskText.text("结束共享"), role: .destructive) { share.finish(QuietDeskText.text("已结束共享")) }
                 }
             }
-            .navigationTitle("共享此设备屏幕")
+            .navigationTitle(QuietDeskText.text("共享此设备屏幕"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { share.finish("已关闭共享"); dismiss() }
+                    Button(QuietDeskText.text("关闭")) { share.finish(QuietDeskText.text("已关闭共享")); dismiss() }
                 }
             }
         }
@@ -78,7 +78,7 @@ private struct BroadcastPicker: UIViewRepresentable {
         let picker = RPSystemBroadcastPickerView()
         picker.preferredExtension = extensionID
         picker.showsMicrophoneButton = false
-        picker.accessibilityLabel = "打开系统广播面板"
+        picker.accessibilityLabel = QuietDeskText.text("打开系统广播面板")
         return picker
     }
 

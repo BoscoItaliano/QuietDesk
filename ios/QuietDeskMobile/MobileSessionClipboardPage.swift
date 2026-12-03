@@ -1,5 +1,6 @@
 #if os(iOS)
 import PhotosUI
+import QuietDeskCore
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -14,10 +15,10 @@ struct MobileSessionClipboardPage: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("按需剪贴板与文件传输（零后台读取）")
+            Text(QuietDeskText.text("按需剪贴板与文件传输（零后台读取）"))
                 .font(.subheadline).foregroundStyle(MobilePalette.Session.secondary)
             SessionCard {
-                TextField("输入要发送到远端的文字", text: $outgoingText)
+                TextField(QuietDeskText.text("输入要发送到远端的文字"), text: $outgoingText)
                     .padding(.horizontal, 20).frame(minHeight: 56)
                 SessionDivider()
                 SessionRow(title: "发送上方文字") {
@@ -59,12 +60,12 @@ struct MobileSessionClipboardPage: View {
             }
             .disabled(!session.permitsSessionOperation(.filesToHost))
             if let status = exportStatus ?? session.clipboardStatusMessage {
-                Text(status).font(.caption).foregroundStyle(MobilePalette.Session.secondary)
+                Text(QuietDeskText.text(status)).font(.caption).foregroundStyle(MobilePalette.Session.secondary)
             }
             if !session.savedFileURLs.isEmpty {
                 SessionCard {
                     SessionRow(title: "导出已接收文件…", symbol: "square.and.arrow.up",
-                               value: "\(session.savedFileURLs.count) 项") { exportingFiles = true }
+                               value: QuietDeskText.count(session.savedFileURLs.count, key: "%lld 项")) { exportingFiles = true }
                 }
             }
         }

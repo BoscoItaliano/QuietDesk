@@ -12,6 +12,7 @@ struct FullScreenControlsButton: View {
     @Binding var position: Double?
     let containerHeight: CGFloat
     let toggle: () -> Void
+    @FocusState private var keyboardFocused: Bool
     @State private var hovering = false
     @State private var dragOffset: CGFloat?
 
@@ -36,11 +37,13 @@ struct FullScreenControlsButton: View {
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .opacity(dimmed && !hovering && !expanded ? 0.45 : 1.0)
+        .focused($keyboardFocused)
+        .overlay { Capsule().strokeBorder(keyboardFocused ? DeskPalette.accent : .clear, lineWidth: 2).allowsHitTesting(false) }
+        .opacity(dimmed && !hovering && !keyboardFocused && !expanded ? 0.45 : 1.0)
         .onHover { hovering = $0 }
         .animation(.easeOut(duration: 0.16), value: hovering)
-        .help(expanded ? "收起控制与设置" : "展开控制与设置；上下拖动可移开被遮挡的远端内容")
-        .accessibilityLabel(expanded ? "收起控制与设置" : "展开控制与设置")
+        .help(expanded ? QuietDeskText.text("收起控制与设置") : QuietDeskText.text("展开控制与设置；上下拖动可移开被遮挡的远端内容"))
+        .accessibilityLabel(expanded ? QuietDeskText.text("收起控制与设置") : QuietDeskText.text("展开控制与设置"))
         .offset(y: dragOffset ?? restingOffset)
         .highPriorityGesture(DragGesture(minimumDistance: 4, coordinateSpace: .global)
             .onChanged { value in
@@ -56,7 +59,7 @@ struct FullScreenControlsButton: View {
                 dragOffset = nil
             })
         .contextMenu {
-            Button("恢复居中位置") { position = nil }
+            Button(QuietDeskText.text("恢复居中位置")) { position = nil }
                 .disabled(position == nil)
         }
     }
@@ -86,7 +89,7 @@ struct FullScreenToolbar<Content: View>: View {
             .onTapGesture {}
             .fixedSize()
             .accessibilityElement(children: .contain)
-            .accessibilityLabel("全屏工具条")
+            .accessibilityLabel(QuietDeskText.text("全屏工具条"))
     }
 }
 
@@ -113,6 +116,7 @@ struct FullScreenToolbarButton: View {
     var iconOnly = false
     let action: () -> Void
     @Environment(\.isEnabled) private var isEnabled
+    @FocusState private var keyboardFocused: Bool
     @State private var hovering = false
 
     var body: some View {
@@ -134,6 +138,11 @@ struct FullScreenToolbarButton: View {
                 .opacity(isEnabled ? 1 : 0.46)
         }
         .buttonStyle(.plain)
+        .focused($keyboardFocused)
+        .overlay {
+            RoundedRectangle(cornerRadius: 7).strokeBorder(keyboardFocused ? DeskPalette.accent : .clear, lineWidth: 2)
+                .allowsHitTesting(false)
+        }
         .onHover { hovering = $0 }
         .accessibilityLabel(title)
         .help(title)

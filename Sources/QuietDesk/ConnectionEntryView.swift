@@ -437,11 +437,11 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
 
     private var devicesHeading: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(selectedRecord == nil && records.isEmpty ? "第一次使用 QuietDesk" : "全部设备")
+            Text(selectedRecord == nil && records.isEmpty ? QuietDeskText.text("第一次使用 QuietDesk") : QuietDeskText.text("全部设备"))
                 .font(.system(size: 26, weight: .bold))
                 .accessibilityAddTraits(.isHeader)
             if selectedRecord == nil, !records.isEmpty {
-                Text("\(records.count) 条本机连接记录")
+                Text(QuietDeskText.count(records.count, key: "%lld 条本机连接记录"))
                     .font(.system(size: 12))
                     .foregroundStyle(DeskPalette.secondary)
             }
@@ -453,22 +453,22 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
         HStack(spacing: 8) {
             if let openIDConnect {
                 VStack(alignment: .trailing, spacing: 3) {
-                    Button(action: openIDConnect) { Label("设备 ID", systemImage: "person.text.rectangle") }
+                    Button(action: openIDConnect) { Label(QuietDeskText.text("设备 ID"), systemImage: "person.text.rectangle") }
                         .buttonStyle(DeskButtonStyle(.secondary))
                         .disabled(locked || idConnectUnavailable != nil)
-                        .accessibilityLabel("通过设备 ID 连接")
+                        .accessibilityLabel(QuietDeskText.text("通过设备 ID 连接"))
                     if let idConnectUnavailable {
                         Text(idConnectUnavailable).font(.caption).foregroundStyle(DeskPalette.secondary)
                     }
                 }
             }
             if selectedRecord == nil && !records.isEmpty {
-                Button("扫描局域网", action: openDiscovery)
+                Button(QuietDeskText.text("扫描局域网"), action: openDiscovery)
                     .buttonStyle(DeskButtonStyle(.secondary))
                     .disabled(locked)
             }
             if selectedRecord != nil || !records.isEmpty {
-                Button(action: openNewConnection) { Label("新建连接", systemImage: "plus") }
+                Button(action: openNewConnection) { Label(QuietDeskText.text("新建连接"), systemImage: "plus") }
                     .buttonStyle(DeskButtonStyle(selectedRecord == nil ? .primary : .secondary))
                     .disabled(locked)
             }
@@ -491,27 +491,27 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                 .font(.system(size: 46, weight: .light))
                 .foregroundStyle(DeskPalette.muted.opacity(0.76))
                 .accessibilityHidden(true)
-            Text("从另一台 Mac 开启共享")
+            Text(QuietDeskText.text("从另一台 Mac 开启共享"))
                 .font(.system(size: 22, weight: .bold))
-            Text("在被控 Mac 的「本机共享」里点“复制连接信息”，回到这里新建连接并粘贴。")
+            Text(QuietDeskText.text("在被控 Mac 的「本机共享」里点“复制连接信息”，回到这里新建连接并粘贴。"))
                 .font(.system(size: 13.5))
                 .foregroundStyle(DeskPalette.secondary)
 
             Button(action: openNewConnection) {
-                Text("新建连接")
+                Text(QuietDeskText.text("新建连接"))
                     .frame(minWidth: 124)
             }
             .buttonStyle(DeskButtonStyle(.primary))
             .disabled(locked)
             .padding(.top, 10)
 
-            Text("同一局域网可扫描开启发现广播的设备。")
+            Text(QuietDeskText.text("同一局域网可扫描开启发现广播的设备。"))
                 .font(.system(size: 12.5))
                 .foregroundStyle(DeskPalette.secondary)
                 .padding(.top, 8)
 
             Button(action: openDiscovery) {
-                Text("扫描局域网")
+                Text(QuietDeskText.text("扫描局域网"))
                     .frame(minWidth: 124)
             }
             .buttonStyle(DeskButtonStyle(.secondary))
@@ -544,12 +544,12 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
             if matches.isEmpty {
                 DeskSurfaceCard(padding: 36, cornerRadius: 11) {
                     VStack(spacing: 10) {
-                        Text("没有匹配的连接记录")
+                        Text(QuietDeskText.text("没有匹配的连接记录"))
                             .font(.system(size: 18, weight: .semibold))
-                        Text("尝试名称、域名、IP、MAC 或完整标识，或清除搜索。")
+                        Text(QuietDeskText.text("尝试名称、域名、IP、MAC 或完整标识，或清除搜索。"))
                             .font(.system(size: 13))
                             .foregroundStyle(DeskPalette.secondary)
-                        Button("清除搜索") { query = "" }
+                        Button(QuietDeskText.text("清除搜索")) { query = "" }
                             .buttonStyle(DeskButtonStyle(.secondary))
                             .padding(.top, 4)
                     }
@@ -608,10 +608,10 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
     ) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 7) {
-                Label("本机连接记录", systemImage: ConnectionEntryPresentation.deviceSymbol(record))
+                Label(QuietDeskText.text("本机连接记录"), systemImage: ConnectionEntryPresentation.deviceSymbol(record))
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(DeskDeviceHeroArtwork.secondary)
-                    .accessibilityLabel("本机连接记录")
+                    .accessibilityLabel(QuietDeskText.text("本机连接记录"))
                 DeskPillBadge(
                     text: live?.badgeTitle ?? session?.statusLabel ?? "未连接",
                     symbol: "circle.fill",
@@ -665,10 +665,10 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                 if let live {
                     Button(action: live.enterFullScreen) { Image(systemName: "viewfinder") }
                         .buttonStyle(DeskDeviceHeroButtonStyle(.secondary))
-                        .accessibilityLabel("进入全屏")
+                        .accessibilityLabel(QuietDeskText.text("进入全屏"))
                         .help("进入全屏")
                 } else {
-                    Button("取消连接", role: .destructive) { disconnectSession(session.id) }
+                    Button(QuietDeskText.text("取消连接"), role: .destructive) { disconnectSession(session.id) }
                         .buttonStyle(DeskDeviceHeroButtonStyle(.secondary))
                 }
             } else {
@@ -678,7 +678,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                 .buttonStyle(DeskDeviceHeroButtonStyle(.primary))
                 .disabled(locked)
                 Button { connectSavedDevice(record, startViewOnly: true) } label: {
-                    Label("仅观看", systemImage: "eye")
+                    Label(QuietDeskText.text("仅观看"), systemImage: "eye")
                 }
                 .buttonStyle(DeskDeviceHeroButtonStyle(.secondary))
                 .disabled(locked)
@@ -810,7 +810,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
 
     private func deviceActions(_ record: ConnectionRecord, live: LiveDeviceSessionOverview?) -> some View {
         Menu {
-            Button("打开接收文件目录", action: openReceivedFiles)
+            Button(QuietDeskText.text("打开接收文件目录"), action: openReceivedFiles)
             if openFileTransferRecord != nil, allowsStandaloneForRecord(record) {
                 Button("文件传输…") { requestFileTransfer(record) }
             }
@@ -829,7 +829,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
             if let live {
                 Button(live.viewOnlyLocked ? "解除仅观看锁定" : "锁定为仅观看", action: live.toggleViewOnly)
                 Divider()
-                Button("断开远程连接", role: .destructive) { disconnectSession(live.sessionID) }
+                Button(QuietDeskText.text("断开远程连接"), role: .destructive) { disconnectSession(live.sessionID) }
             } else {
                 Toggle(
                     "新会话默认仅观看",
@@ -850,7 +850,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
         .background(DeskDeviceHeroArtwork.controlFill, in: RoundedRectangle(cornerRadius: 9))
         .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(DeskDeviceHeroArtwork.controlBorder) }
         .help("更多连接操作")
-        .accessibilityLabel("更多连接操作")
+        .accessibilityLabel(QuietDeskText.text("更多连接操作"))
     }
 
     private func relaySwitching(_ record: ConnectionRecord, nodes: [RelaySwitchableNodeOption]) -> some View {
@@ -1003,7 +1003,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                         }
 
                         HStack(spacing: 6) {
-                            Button(session != nil ? "切到窗口" : (credentialSaved ? "连接" : (accountRecord ? "输入验证码" : "输入配对码"))) {
+                            Button(session != nil ? QuietDeskText.text("切到窗口") : (credentialSaved ? QuietDeskText.text("连接") : (accountRecord ? QuietDeskText.text("输入验证码") : QuietDeskText.text("输入配对码")))) {
                                 connectSavedDevice(record)
                             }
                             .buttonStyle(DeskButtonStyle(.secondary, compact: true))
@@ -1018,7 +1018,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                     .padding(.vertical, 8)
                     .frame(minHeight: 46)
                     .contextMenu {
-                        Button(session != nil ? "切到窗口" : (credentialSaved ? "连接" : "输入配对码")) {
+                        Button(session != nil ? QuietDeskText.text("切到窗口") : (credentialSaved ? QuietDeskText.text("连接") : QuietDeskText.text("输入配对码"))) {
                             connectSavedDevice(record)
                         }
                         .disabled(locked)
@@ -1068,7 +1068,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                 .disabled(locked)
         }
         if let session {
-            Button("断开连接", role: .destructive) { disconnectSession(session.id) }
+            Button(QuietDeskText.text("断开连接"), role: .destructive) { disconnectSession(session.id) }
         }
         Divider()
         Button("移除此记录…", role: .destructive) { recordToRemove = record }
@@ -1141,12 +1141,12 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                             .foregroundStyle(DeskPalette.secondary)
 
                         HStack(spacing: 8) {
-                            Button("切到窗口") {
+                            Button(QuietDeskText.text("切到窗口")) {
                                 if sheet == .sessions { dismissSheet() }
                                 focusSession(session.id)
                             }
                             .buttonStyle(DeskButtonStyle(.quiet))
-                            Button("断开", role: .destructive) { disconnectSession(session.id) }
+                            Button(QuietDeskText.text("断开"), role: .destructive) { disconnectSession(session.id) }
                                 .buttonStyle(DeskButtonStyle(.quiet))
                                 .foregroundStyle(DeskPalette.coral)
                         }
@@ -1202,7 +1202,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                     Button {
                         showOptions = false
                     } label: {
-                        Label("返回连接", systemImage: "arrow.left")
+                        Label(QuietDeskText.text("返回连接"), systemImage: "arrow.left")
                     }
                     .buttonStyle(DeskButtonStyle(.primary))
                     .keyboardShortcut(.cancelAction)
@@ -1221,7 +1221,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                         HStack {
                             connectionTools
                             Spacer(minLength: 0)
-                            Button(action: openOptions) { Label("连接选项", systemImage: "slider.horizontal.3") }
+                            Button(action: openOptions) { Label(QuietDeskText.text("连接选项"), systemImage: "slider.horizontal.3") }
                                 .buttonStyle(DeskButtonStyle(.secondary, compact: true))
                                 .disabled(locked)
                         }
@@ -1279,12 +1279,12 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
         }
         .disabled(locked)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("连接方式")
+        .accessibilityLabel(QuietDeskText.text("连接方式"))
     }
 
     private var connectionActionTitle: String {
-        if draft.startViewOnly { return draftFailure == nil ? "仅观看连接" : "重试仅观看" }
-        return draftFailure == nil ? "连接" : "重试"
+        if draft.startViewOnly { return draftFailure == nil ? QuietDeskText.text("仅观看连接") : QuietDeskText.text("重试仅观看") }
+        return draftFailure == nil ? QuietDeskText.text("连接") : QuietDeskText.text("重试")
     }
 
     @ViewBuilder
@@ -1313,7 +1313,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
     private var connectionTools: some View {
         Menu {
             Button("测试线路", action: benchmarkDraft)
-            Button("扫描局域网", action: openDiscovery)
+            Button(QuietDeskText.text("扫描局域网"), action: openDiscovery)
             if let openFileTransferDraft {
                 Button("文件传输…") {
                     let input = draft
@@ -1345,7 +1345,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                     .font(.system(size: 13, design: .monospaced))
                     .focused($invitationFocused)
                     .deskInputBox(focused: invitationFocused)
-                    .accessibilityLabel("连接邀请")
+                    .accessibilityLabel(QuietDeskText.text("连接邀请"))
             }
             Text("在被控端的「本机共享」中复制完整的连接信息。")
                 .font(.system(size: 12))
@@ -1370,7 +1370,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                         .deskInputBox(focused: focusedField == .address)
                 }
                 if let draftFailure {
-                    DeskCalloutBox(message: draftFailure, symbol: "exclamationmark.circle", tone: .danger)
+                    DeskCalloutBox(message: QuietDeskText.text(draftFailure), symbol: "exclamationmark.circle", tone: .danger)
                 }
             } else {
                 if relayEnabled {
@@ -1406,11 +1406,11 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                 if showsAddress {
                     HStack(alignment: .top, spacing: 12) {
                         labeledField(usesTailnet ? "对端 Tailscale IPv4" : (usesRelay ? "可选直连地址" : "被控设备地址")) {
-                            TextField(usesTailnet ? "100.x.y.z" : "域名、IP 或粘贴连接信息", text: addressField)
+                            TextField(usesTailnet ? "100.x.y.z" : QuietDeskText.text("域名、IP 或粘贴连接信息"), text: addressField)
                                 .font(.system(size: 13))
                                 .focused($focusedField, equals: .address)
                                 .deskInputBox(focused: focusedField == .address)
-                                .accessibilityLabel("被控 Mac 的地址")
+                                .accessibilityLabel(QuietDeskText.text("被控 Mac 的地址"))
                                 .onSubmit { focusedField = .code }
                         }
                         labeledField("端口") {
@@ -1418,7 +1418,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                                 .font(.system(size: 13, design: .monospaced))
                                 .focused($focusedField, equals: .port)
                                 .deskInputBox(focused: focusedField == .port)
-                                .accessibilityLabel("目标端口")
+                                .accessibilityLabel(QuietDeskText.text("目标端口"))
                                 .onSubmit { focusedField = .code }
                         }
                         .frame(width: 96)
@@ -1435,7 +1435,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                 labeledField("配对码") { pairingField }
 
                 if let draftFailure {
-                    DeskCalloutBox(message: draftFailure, symbol: "exclamationmark.circle", tone: .danger)
+                    DeskCalloutBox(message: QuietDeskText.text(draftFailure), symbol: "exclamationmark.circle", tone: .danger)
                 } else if usesRelay {
                     VStack(alignment: .leading, spacing: 8) {
                         DeskCalloutBox(
@@ -1451,7 +1451,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                         .foregroundStyle(DeskPalette.secondary)
                 }
                 if !usesRelay {
-                    Text("连接成功后保存设备记录和配对码。")
+                    Text(QuietDeskText.text("连接成功后保存设备记录和配对码。"))
                         .font(.system(size: 12))
                         .foregroundStyle(DeskPalette.secondary)
                 }
@@ -1473,9 +1473,9 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             if let draftFailure {
-                DeskCalloutBox(message: draftFailure, symbol: "exclamationmark.circle", tone: .danger) {
+                DeskCalloutBox(message: QuietDeskText.text(draftFailure), symbol: "exclamationmark.circle", tone: .danger) {
                     if !fileTransferCredential {
-                        Button("编辑连接") { sheet = .connection }
+                        Button(QuietDeskText.text("编辑连接")) { sheet = .connection }
                             .buttonStyle(DeskButtonStyle(.secondary))
                     }
                 }
@@ -1484,7 +1484,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
             HStack(spacing: 10) {
                 Spacer()
                 cancelButton
-                Button(fileTransferCredential ? "打开文件传输" : draft.startViewOnly ? "仅观看连接" : "继续连接",
+                Button(fileTransferCredential ? "打开文件传输" : draft.startViewOnly ? QuietDeskText.text("仅观看连接") : QuietDeskText.text("继续连接"),
                        action: submitConnection)
                     .buttonStyle(DeskButtonStyle(.primary))
                     .keyboardShortcut(.defaultAction)
@@ -1502,16 +1502,16 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
     }
 
     private var pairingField: some View {
-        SecureField("粘贴完整配对码", text: $draft.code)
+        SecureField(QuietDeskText.text("粘贴完整配对码"), text: $draft.code)
             .font(.system(size: 13, design: .monospaced))
             .focused($focusedField, equals: .code)
             .deskInputBox(focused: focusedField == .code)
-            .accessibilityLabel("被控 Mac 显示的配对码")
+            .accessibilityLabel(QuietDeskText.text("被控 Mac 显示的配对码"))
             .onSubmit(submitConnection)
     }
 
     private var cancelButton: some View {
-        Button("取消", action: dismissSheet)
+        Button(QuietDeskText.text("取消"), action: dismissSheet)
             .buttonStyle(DeskButtonStyle(.secondary))
             .keyboardShortcut(.cancelAction)
     }
@@ -1566,7 +1566,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                                             .font(.system(size: 12.5, design: .monospaced))
                                         tableCell(hasCredential ? "已配对" : "未配对", width: 92)
                                             .foregroundStyle(hasCredential ? DeskPalette.emerald : DeskPalette.secondary)
-                                        Button(hasCredential ? "连接" : "填写配对码") {
+                                        Button(hasCredential ? QuietDeskText.text("连接") : "填写配对码") {
                                             let attempt = selectDiscoveredHost(host)
                                             if attempt != nil { dismissLANScan() }
                                             discoveryFromComposer = false
@@ -1599,7 +1599,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
 
             HStack {
                 Spacer()
-                Button("完成", action: dismissDiscovery)
+                Button(QuietDeskText.text("完成"), action: dismissDiscovery)
                     .buttonStyle(DeskButtonStyle(.primary))
                     .keyboardShortcut(.cancelAction)
             }
@@ -1622,7 +1622,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
             }
             HStack {
                 Spacer()
-                Button("完成", action: dismissSheet)
+                Button(QuietDeskText.text("完成"), action: dismissSheet)
                     .buttonStyle(DeskButtonStyle(.primary))
                     .keyboardShortcut(.cancelAction)
             }
@@ -1638,7 +1638,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
             HStack(alignment: .top) {
                 sheetHeading("当前活动会话", detail: "每个远端桌面在独立窗口运行；可继续新建连接")
                 Spacer()
-                Button("新建连接", action: openNewConnection)
+                Button(QuietDeskText.text("新建连接"), action: openNewConnection)
                     .buttonStyle(DeskButtonStyle(.primary))
                     .disabled(locked)
             }
@@ -1659,7 +1659,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                         .buttonStyle(DeskButtonStyle(.danger))
                 }
                 Spacer()
-                Button("完成", action: dismissSheet)
+                Button(QuietDeskText.text("完成"), action: dismissSheet)
                     .buttonStyle(DeskButtonStyle(.secondary))
                     .keyboardShortcut(.cancelAction)
             }
@@ -1692,7 +1692,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                 Button("偏好设置…") { dismissSheet(then: openCaps) }
                     .buttonStyle(DeskButtonStyle(.secondary))
                 Spacer()
-                Button("关闭", action: dismissSheet)
+                Button(QuietDeskText.text("关闭"), action: dismissSheet)
                     .buttonStyle(DeskButtonStyle(.primary))
                     .keyboardShortcut(.cancelAction)
             }
@@ -1730,14 +1730,14 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
             HStack(spacing: 12) {
                 ProgressView().controlSize(.small)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("正在建立加密连接…")
+                    Text(QuietDeskText.text("正在建立加密连接…"))
                         .font(.system(size: 14.5, weight: .semibold))
                     Text(status.isEmpty ? "握手期间保留取消入口，不展示远端画面或控制中状态。" : status)
                         .font(.system(size: 12))
                         .foregroundStyle(DeskPalette.secondary)
                 }
                 Spacer()
-                Button("取消连接", action: cancel)
+                Button(QuietDeskText.text("取消连接"), action: cancel)
                     .buttonStyle(DeskButtonStyle(.secondary))
             }
         }
@@ -1972,7 +1972,7 @@ struct RecordRemovalAlert: ViewModifier {
             set: { if active && !$0 { record = nil } }
         )
         content.alert("移除此连接记录？", isPresented: presented, presenting: record) { target in
-            Button("取消", role: .cancel) {}
+            Button(QuietDeskText.text("取消"), role: .cancel) {}
             Button("移除", role: .destructive) { remove(target) }
         } message: { target in
             Text("将移除「\(ConnectionEntryPresentation.title(target))」的本机连接记录、配对码、已保存的远端锁屏密码和端口映射规则。")

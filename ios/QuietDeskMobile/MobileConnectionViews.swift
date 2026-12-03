@@ -8,11 +8,11 @@ struct MobileRootView: View {
     private enum Tab: String, CaseIterable {
         case connect, devices, settings
 
-        var title: LocalizedStringKey {
+        var title: String {
             switch self {
-            case .connect: "连接"
-            case .devices: "设备"
-            case .settings: "设置"
+            case .connect: QuietDeskText.text("连接")
+            case .devices: QuietDeskText.text("设备")
+            case .settings: QuietDeskText.text("设置")
             }
         }
 
@@ -28,11 +28,11 @@ struct MobileRootView: View {
     private enum DeviceFilter: CaseIterable {
         case saved, nearby, account
 
-        var title: LocalizedStringKey {
+        var title: String {
             switch self {
-            case .saved: "已保存"
-            case .nearby: "附近设备"
-            case .account: "账号设备"
+            case .saved: QuietDeskText.text("已保存")
+            case .nearby: QuietDeskText.text("附近设备")
+            case .account: QuietDeskText.text("账号设备")
             }
         }
     }
@@ -126,9 +126,9 @@ struct MobileRootView: View {
                 set: { if !$0 { viewModel.alertMessage = nil } }
             )
         ) {
-            Button("确定", role: .cancel) { viewModel.alertMessage = nil }
+            Button(QuietDeskText.text("确定"), role: .cancel) { viewModel.alertMessage = nil }
         } message: {
-            Text(viewModel.alertMessage ?? "")
+            Text(QuietDeskText.text(viewModel.alertMessage ?? ""))
         }
     }
 
@@ -146,9 +146,9 @@ struct MobileRootView: View {
             Spacer()
             switch tab {
             case .connect:
-                headerButton("连接帮助", symbol: "questionmark.circle") { show(.help) }
+                headerButton(QuietDeskText.text("连接帮助"), symbol: "questionmark.circle") { show(.help) }
             case .devices:
-                headerButton("新建连接", symbol: "plus") { openEditor() }
+                headerButton(QuietDeskText.text("新建连接"), symbol: "plus") { openEditor() }
             case .settings:
                 Color.clear.frame(width: 44, height: 44).accessibilityHidden(true)
             }
@@ -161,7 +161,7 @@ struct MobileRootView: View {
     }
 
     private func headerButton(
-        _ title: LocalizedStringKey,
+        _ title: String,
         symbol: String,
         action: @escaping () -> Void
     ) -> some View {
@@ -210,11 +210,11 @@ struct MobileRootView: View {
     private var connectionPage: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 19) {
-                MobilePageTitle(title: "连接设备")
+                MobilePageTitle(title: LocalizedStringKey(QuietDeskText.text("连接设备")))
                 MobileAccountDevicesSection(account: account, onTeamConnect: viewModel.connectTeamDevice) { viewModel.connectAccount($0) }
                 Button { show(.idConnection(nil, recordID: nil)) } label: {
-                    MobileEntryRow(title: "通过设备 ID 连接",
-                                   subtitle: account.snapshot?.phase == .loggedIn ? nil : "请先登录账号",
+                    MobileEntryRow(title: QuietDeskText.text("通过设备 ID 连接"),
+                                   subtitle: account.snapshot?.phase == .loggedIn ? nil : QuietDeskText.text("请先登录账号"),
                                    symbol: "number", available: account.snapshot?.phase == .loggedIn,
                                    accessory: "chevron.right")
                 }
@@ -230,10 +230,10 @@ struct MobileRootView: View {
                         ? AnyLayout(VStackLayout(spacing: 9)) : AnyLayout(HStackLayout(spacing: 9))
                     layout {
                         Button { show(.invite) } label: {
-                            Label("粘贴邀请", systemImage: "clipboard")
+                            Label(QuietDeskText.text("粘贴邀请"), systemImage: "clipboard")
                         }
                         Button { openEditor() } label: {
-                            Label("手动输入", systemImage: "square.and.pencil")
+                            Label(QuietDeskText.text("手动输入"), systemImage: "square.and.pencil")
                         }
                     }
                     .buttonStyle(MobileActionStyle())
@@ -241,7 +241,7 @@ struct MobileRootView: View {
 
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
-                        Text("常用设备")
+                        Text(QuietDeskText.text("常用设备"))
                             .font(.headline)
                             .foregroundStyle(MobilePalette.ink)
                             .accessibilityAddTraits(.isHeader)
@@ -253,7 +253,7 @@ struct MobileRootView: View {
                                 tab = .devices
                             } label: {
                                 HStack(spacing: 5) {
-                                    Text("全部设备")
+                                    Text(QuietDeskText.text("全部设备"))
                                     Image(systemName: "chevron.right").accessibilityHidden(true)
                                 }
                                 .font(.footnote.weight(.semibold))
@@ -267,8 +267,8 @@ struct MobileRootView: View {
 
                     if viewModel.savedRecords.isEmpty {
                         MobileEmptyState(
-                            title: "还没有保存的设备",
-                            message: "完成首次配对后，可在这里一键连接。",
+                            title: LocalizedStringKey(QuietDeskText.text("还没有保存的设备")),
+                            message: LocalizedStringKey(QuietDeskText.text("完成首次配对后，可在这里一键连接。")),
                             symbol: "desktopcomputer"
                         )
                     } else if !homeRecords.isEmpty {
@@ -308,8 +308,8 @@ struct MobileRootView: View {
 
     private var scanCard: some View {
         VStack(alignment: .leading, spacing: 7) {
-            Text("扫码连接").font(.title2.weight(.bold))
-            Text("在电脑端打开连接二维码").font(.caption)
+            Text(QuietDeskText.text("扫码连接")).font(.title2.weight(.bold))
+            Text(QuietDeskText.text("在电脑端打开连接二维码")).font(.caption)
             Image(systemName: "arrow.right")
                 .font(.subheadline.weight(.medium))
                 .padding(.top, 3)
@@ -347,7 +347,7 @@ struct MobileRootView: View {
         List {
             Section {
                 VStack(alignment: .leading, spacing: 13) {
-                    MobilePageTitle(title: "我的设备")
+                    MobilePageTitle(title: LocalizedStringKey(QuietDeskText.text("我的设备")))
                     HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass")
                             .foregroundStyle(MobilePalette.muted)
@@ -357,7 +357,7 @@ struct MobileRootView: View {
                             .foregroundStyle(MobilePalette.ink)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                            .accessibilityLabel("搜索设备名称或地址")
+                            .accessibilityLabel(QuietDeskText.text("搜索设备名称或地址"))
                         if !viewModel.searchText.isEmpty {
                             Button { viewModel.searchText = "" } label: {
                                 Image(systemName: "xmark.circle.fill")
@@ -366,7 +366,7 @@ struct MobileRootView: View {
                                     .frame(width: 44, height: 44)
                             }
                             .buttonStyle(.borderless)
-                            .accessibilityLabel("清除搜索")
+                            .accessibilityLabel(QuietDeskText.text("清除搜索"))
                         }
                     }
                     .padding(.horizontal, 11)
@@ -423,7 +423,7 @@ struct MobileRootView: View {
                     }
                     .buttonStyle(.plain)
                     Menu {
-                        Button { edit(record) } label: { Label("编辑连接", systemImage: "pencil") }
+                        Button { edit(record) } label: { Label(QuietDeskText.text("编辑连接"), systemImage: "pencil") }
                         if record.wakeOnLAN != nil {
                             Button { viewModel.sendWakeOnLAN(record) } label: { Label("唤醒设备", systemImage: "power") }
                         }
@@ -505,7 +505,7 @@ struct MobileRootView: View {
     private var settingsPage: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 19) {
-                MobilePageTitle(title: "设置")
+                MobilePageTitle(title: LocalizedStringKey(QuietDeskText.text("设置")))
                 VStack(alignment: .leading, spacing: 8) {
                     sectionTitle("网络")
                     VStack(spacing: 0) {
@@ -840,19 +840,19 @@ private struct MobileIDConnectionSheet: View {
                         .autocorrectionDisabled()
                         .accessibilityIdentifier("mobile.idSecret")
                 } footer: {
-                    Text(loggedIn ? "连接本账号的设备无需验证码。" : "请先登录账号")
+                    Text(loggedIn ? "连接本账号的设备无需验证码。" : QuietDeskText.text("请先登录账号"))
                 }
                 if let validationMessage {
                     Text(validationMessage).foregroundStyle(.red)
                 }
-                Button("连接") { connect() }
+                Button(QuietDeskText.text("连接")) { connect() }
                     .disabled(!loggedIn || deviceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-            .navigationTitle("通过设备 ID 连接")
+            .navigationTitle(QuietDeskText.text("通过设备 ID 连接"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消", role: .cancel) { dismiss() }
+                    Button(QuietDeskText.text("取消"), role: .cancel) { dismiss() }
                 }
             }
         }
@@ -889,8 +889,8 @@ private struct ConnectionEditorSheet: View {
     }
 
     private var title: LocalizedStringKey {
-        if draft.editingID != nil { return "编辑连接" }
-        return draft.importSource == nil ? "新建连接" : "确认连接信息"
+        if draft.editingID != nil { return LocalizedStringKey(QuietDeskText.text("编辑连接")) }
+        return LocalizedStringKey(QuietDeskText.text(draft.importSource == nil ? "新建连接" : "确认连接信息"))
     }
 
     var body: some View {
@@ -899,31 +899,31 @@ private struct ConnectionEditorSheet: View {
                 VStack(alignment: .leading, spacing: 14) {
                     MobilePageTitle(title: title)
                     if let source = draft.importSource {
-                        Label("已填入\(source)中的连接信息", systemImage: "checkmark.circle")
+                        Label(QuietDeskText.format("已填入%@中的连接信息", QuietDeskText.text(source)), systemImage: "checkmark.circle")
                             .font(.footnote)
                             .foregroundStyle(MobilePalette.success)
                     }
 
-                    MobileField(label: "设备名称（选填）") {
-                        TextField("例如：办公室电脑", text: $draft.name)
-                            .accessibilityLabel("设备名称（选填）")
+                    MobileField(label: LocalizedStringKey(QuietDeskText.text("设备名称（选填）"))) {
+                        TextField(QuietDeskText.text("例如：办公室电脑"), text: $draft.name)
+                            .accessibilityLabel(QuietDeskText.text("设备名称（选填）"))
                     }
                     if draft.relayStrategy != .relay {
                         let addressLayout = dynamicTypeSize.isAccessibilitySize
                             ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(alignment: .top, spacing: 8))
                         addressLayout {
-                            MobileField(label: "主机地址") {
-                                TextField("IP 或域名", text: $draft.address)
+                            MobileField(label: LocalizedStringKey(QuietDeskText.text("主机地址"))) {
+                                TextField(QuietDeskText.text("IP 或域名"), text: $draft.address)
                                     .keyboardType(.URL)
                                     .textInputAutocapitalization(.never)
                                     .autocorrectionDisabled()
-                                    .accessibilityLabel("主机地址")
+                                    .accessibilityLabel(QuietDeskText.text("主机地址"))
                             }
                             if !isAccountAddress {
-                                MobileField(label: "端口") {
+                                MobileField(label: LocalizedStringKey(QuietDeskText.text("端口"))) {
                                     TextField("5908", text: $draft.port)
                                         .keyboardType(.numberPad)
-                                        .accessibilityLabel("端口")
+                                        .accessibilityLabel(QuietDeskText.text("端口"))
                                 }
                                 .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : 100)
                             }
@@ -932,19 +932,19 @@ private struct ConnectionEditorSheet: View {
 
                     if !isAccountAddress {
                         VStack(alignment: .leading, spacing: 5) {
-                            MobileField(label: "配对码（可选）") {
+                            MobileField(label: LocalizedStringKey(QuietDeskText.text("配对码（可选）"))) {
                                 HStack(spacing: 0) {
                                     Group {
                                         if revealCode {
-                                            TextField("64 位十六进制", text: $draft.code)
+                                            TextField(QuietDeskText.text("64 位十六进制"), text: $draft.code)
                                         } else {
-                                            SecureField("64 位十六进制", text: $draft.code)
+                                            SecureField(QuietDeskText.text("64 位十六进制"), text: $draft.code)
                                         }
                                     }
                                     .textInputAutocapitalization(.never)
                                     .autocorrectionDisabled()
                                     .font(.system(.body, design: .monospaced))
-                                    .accessibilityLabel("配对码")
+                                    .accessibilityLabel(QuietDeskText.text("配对码"))
                                     Button { revealCode.toggle() } label: {
                                         Image(systemName: revealCode ? "eye.slash" : "eye")
                                             .frame(width: 44, height: 44)
@@ -952,21 +952,21 @@ private struct ConnectionEditorSheet: View {
                                     }
                                     .buttonStyle(.plain)
                                     .foregroundStyle(MobilePalette.brand)
-                                    .accessibilityLabel(revealCode ? "隐藏配对码" : "显示配对码")
+                                    .accessibilityLabel(revealCode ? QuietDeskText.text("隐藏配对码") : QuietDeskText.text("显示配对码"))
                                 }
                             }
-                            Text("留空时由对方在被控设备上确认。对方同意后，此设备可直接连接。")
+                            Text(QuietDeskText.text("留空时由对方在被控设备上确认。对方同意后，此设备可直接连接。"))
                                 .font(.caption)
                                 .foregroundStyle(MobilePalette.muted)
                             if draft.hasApprovedConnection && draft.code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                Toggle("保存并连接时重新申请授权", isOn: $draft.resetApproval)
+                                Toggle(QuietDeskText.text("保存并连接时重新申请授权"), isOn: $draft.resetApproval)
                                     .font(.footnote)
                             }
                         }
                         advancedOptions
                     }
 
-                    DisclosureGroup("从邀请填入", isExpanded: $inviteExpanded) {
+                    DisclosureGroup(QuietDeskText.text("从邀请填入"), isExpanded: $inviteExpanded) {
                         InvitationInput(text: $inviteText)
                             .padding(.top, 6)
                             .onChange(of: inviteText) { _, value in
@@ -986,7 +986,7 @@ private struct ConnectionEditorSheet: View {
                     .padding(.horizontal, 4)
 
                     if let errorMessage {
-                        Label(errorMessage, systemImage: "exclamationmark.circle")
+                        Label(QuietDeskText.text(errorMessage), systemImage: "exclamationmark.circle")
                             .font(.footnote)
                             .foregroundStyle(MobilePalette.danger)
                             .accessibilityIdentifier("connectionEditorError")
@@ -1006,10 +1006,10 @@ private struct ConnectionEditorSheet: View {
                         dismiss()
                     } catch {
                         errorMessage = error.localizedDescription
-                        UIAccessibility.post(notification: .announcement, argument: error.localizedDescription)
+                        UIAccessibility.post(notification: .announcement, argument: QuietDeskText.text(error.localizedDescription))
                     }
                 } label: {
-                    Label("保存并连接", systemImage: "arrow.right")
+                    Label(QuietDeskText.text("保存并连接"), systemImage: "arrow.right")
                 }
                 .buttonStyle(MobileActionStyle(prominent: true))
                 .frame(maxWidth: 570)
@@ -1023,7 +1023,7 @@ private struct ConnectionEditorSheet: View {
             .toolbarBackground(.visible, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button(QuietDeskText.text("取消")) { dismiss() }
                         .frame(minWidth: 44, minHeight: 44)
                 }
             }
@@ -1099,7 +1099,7 @@ private struct InvitationInput: View {
                 .font(.system(.body, design: .monospaced))
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-                .accessibilityLabel("连接邀请")
+                .accessibilityLabel(QuietDeskText.text("连接邀请"))
         }
     }
 }
@@ -1114,7 +1114,7 @@ private struct ConnectionInviteSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    MobilePageTitle(title: "粘贴连接邀请")
+                    MobilePageTitle(title: LocalizedStringKey(QuietDeskText.text("粘贴连接邀请")))
                     Text("在远端设备的共享页面复制连接信息，然后粘贴到这里。")
                         .font(.footnote)
                         .foregroundStyle(MobilePalette.muted)
@@ -1141,7 +1141,7 @@ private struct ConnectionInviteSheet: View {
             .background(MobilePalette.page.ignoresSafeArea())
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button(QuietDeskText.text("取消")) { dismiss() } }
             }
         }
         .presentationDetents([.medium, .large])
@@ -1155,7 +1155,7 @@ private struct ConnectionHelpSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    MobilePageTitle(title: "如何连接")
+                    MobilePageTitle(title: LocalizedStringKey(QuietDeskText.text("如何连接")))
                     Text("在 Mac、Windows 或支持屏幕共享的 Android 设备打开 QuietDesk 的共享页。扫码或复制连接邀请后，在手机上确认设备信息并连接。")
                     Text("也可以手动输入远端地址和端口，配对码可留空。")
                 }
@@ -1167,7 +1167,7 @@ private struct ConnectionHelpSheet: View {
             .background(MobilePalette.page.ignoresSafeArea())
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) { Button(QuietDeskText.text("完成")) { dismiss() } }
             }
         }
         .presentationDetents([.medium, .large])
@@ -1196,7 +1196,7 @@ private struct MobileDiagnosticExportSheet: View {
             .navigationTitle("匿名诊断报告")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button(QuietDeskText.text("关闭")) { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存…") { exporting = true }
                         .disabled(document == nil)

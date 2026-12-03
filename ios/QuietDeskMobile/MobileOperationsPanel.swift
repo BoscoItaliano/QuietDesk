@@ -30,6 +30,7 @@ struct MobileOperationsPanel: View {
     let onMessage: (String) -> Void
 
     @State private var page: Page = .root
+    @AccessibilityFocusState private var pageHeadingFocused: Bool
     @State private var customBitrate = false
     @State private var sliderIndex = 0.0
     @State private var draggingBitrate = false
@@ -48,7 +49,7 @@ struct MobileOperationsPanel: View {
     private let rates = [15, 30, 60, 120]
     private let edges = [1280, 1920, 2560, 3840, StreamSettings.nativeLongestEdge]
 
-    private var title: String { session.hostName.isEmpty ? "远程桌面" : session.hostName }
+    private var title: String { session.hostName.isEmpty ? QuietDeskText.text("远程桌面") : session.hostName }
     private var hasUnlockRow: Bool { session.supportsSessionUnlock && session.canControl }
     private var hasSecurityPage: Bool {
         session.supportsSessionEffects || hasUnlockRow || session.effectiveCanControl
@@ -56,7 +57,7 @@ struct MobileOperationsPanel: View {
     private var status: String {
         var result = session.mediaPathLabel
         if let rtt = session.roundTripMilliseconds { result += " · \(String(format: "%.0f ms", rtt))" }
-        if !session.effectiveCanControl { result += " · 仅观看" }
+        if !session.effectiveCanControl { result += " · " + QuietDeskText.text("仅观看") }
         return result
     }
 
@@ -67,10 +68,13 @@ struct MobileOperationsPanel: View {
                     Button { page = page.parent } label: {
                         Image(systemName: "chevron.left").frame(width: 48, height: 48)
                     }
-                    .buttonStyle(.plain).accessibilityLabel("返回")
-                    Text(page.rawValue).font(.system(size: headingSize))
+                    .buttonStyle(.plain).accessibilityLabel(QuietDeskText.text("返回"))
+                        .keyboardShortcut(.cancelAction)
+                    Text(QuietDeskText.text(page.rawValue)).font(.system(size: headingSize))
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityFocused($pageHeadingFocused)
                         .frame(maxWidth: .infinity)
-                    Color.clear.frame(width: 48, height: 48)
+                    Color.clear.frame(width: 48, height: 48).accessibilityHidden(true)
                 }
             }
             ScrollView {
@@ -97,6 +101,7 @@ struct MobileOperationsPanel: View {
             }
             .id(page)
         }
+        .onChange(of: page) { _, next in pageHeadingFocused = next != .root }
         .background(MobilePalette.Session.panel)
         .contentShape(Rectangle())
         .onChange(of: session.sessionTools.allows(.chat)) { _, allowed in
@@ -117,14 +122,14 @@ struct MobileOperationsPanel: View {
                 recordingExportStatus = saved ? "已导出录制" : "已取消导出"
             }
         }
-        .alert("远端锁屏密码解锁", isPresented: $unlockPrompt) {
-            SecureField("输入被控电脑锁屏密码", text: $unlockPassword)
-            Button("取消", role: .cancel) { unlockPassword = "" }
-            Button("解锁") {
+        .alert(QuietDeskText.text("远端锁屏密码解锁"), isPresented: $unlockPrompt) {
+            SecureField(QuietDeskText.text("输入被控电脑锁屏密码"), text: $unlockPassword)
+            Button(QuietDeskText.text("取消"), role: .cancel) { unlockPassword = "" }
+            Button(QuietDeskText.text("解锁")) {
                 do {
                     try session.unlockRemoteScreen(password: unlockPassword)
                     unlockPassword = ""
-                    onMessage("已发送加密解锁请求")
+                    onMessage(QuietDeskText.text("已发送加密解锁请求"))
                 } catch {
                     onMessage(error.localizedDescription)
                 }
@@ -137,17 +142,20 @@ struct MobileOperationsPanel: View {
         VStack(alignment: .leading, spacing: 14) {
             Button { page = .details } label: {
                 HStack(spacing: 12) {
-                    Image(systemName: "display").font(.system(size: 22))
+                    Image(systemName: "display").font(.system(size: 22)).accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(title).font(.system(size: detailSize, weight: .semibold)).lineLimit(1)
-                        Text(status).font(.system(size: statusSize)).foregroundStyle(MobilePalette.Session.secondary).lineLimit(1)
+                        Text(title).font(.system(size: detailSize, weight: .semibold)).fixedSize(horizontal: false, vertical: true)
+                        Text(status).font(.system(size: statusSize)).foregroundStyle(MobilePalette.Session.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer()
-                    Image(systemName: "chevron.right").foregroundStyle(MobilePalette.Session.chevron)
+                    Image(systemName: "chevron.right").foregroundStyle(MobilePalette.Session.chevron).accessibilityHidden(true)
                 }
-                .frame(height: 52).contentShape(Rectangle())
+                .frame(minHeight: 52).contentShape(Rectangle())
             }
-            .buttonStyle(.plain).accessibilityIdentifier("连接详情")
+            .buttonStyle(.plain)
+            .accessibilityLabel(QuietDeskText.format("%@：%@", QuietDeskText.text("连接详情"), title))
+            .accessibilityValue(status)
+            .accessibilityIdentifier("连接详情")
             ScrollView(.horizontal) {
                 HStack(spacing: 9) {
                     SessionTile(title: "退出远控", symbol: "rectangle.portrait.and.arrow.right", action: onDisconnect)
@@ -169,7 +177,7 @@ struct MobileOperationsPanel: View {
             }
             .scrollIndicators(.hidden)
             .padding(.trailing, -19)
-            Text("操作").font(.system(size: sectionSize)).foregroundStyle(MobilePalette.Session.secondary)
+            Text(QuietDeskText.text("操作")).font(.system(size: sectionSize)).foregroundStyle(MobilePalette.Session.secondary)
             if session.effectiveCanControl {
                 SessionCard {
                     SessionSegments(labels: ["屏幕触控", "鼠标指针"], selected: session.touchMode == .directTouch ? 0 : 1) {
@@ -203,7 +211,8 @@ struct MobileOperationsPanel: View {
     }
 
     private func section(_ text: String) -> some View {
-        Text(text).font(.system(size: sectionSize)).foregroundStyle(MobilePalette.Session.secondary)
+        Text(QuietDeskText.text(text)).font(.system(size: sectionSize))
+            .accessibilityAddTraits(.isHeader).foregroundStyle(MobilePalette.Session.secondary)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -212,7 +221,7 @@ struct MobileOperationsPanel: View {
             if session.hostSupportsLiveSettings {
                 section("帧率与画面")
                 SessionCard {
-                    SessionSegments(labels: rates.map { "\($0) 帧" },
+                    SessionSegments(labels: rates.map { QuietDeskText.count($0, key: "%lld 帧") },
                                     selected: rates.firstIndex(of: session.appliedSettings.framesPerSecond) ?? -1) {
                         quality(fps: rates[$0])
                     }
@@ -243,7 +252,8 @@ struct MobileOperationsPanel: View {
                     }
                 }
                 let usage = Int((Double(session.appliedSettings.megabits) * 60 / 8 / 1.048576).rounded())
-                Text("使用流量时，预估消耗：约 \(usage) MB/分钟")
+                Text(QuietDeskText.format("使用流量时，预估消耗：约 %@/分钟",
+                                          Int64(usage * 1_000_000).formatted(.byteCount(style: .decimal))))
                     .font(.system(size: captionSize)).foregroundStyle(MobilePalette.Session.secondary)
                 if session.supportsHEVC && VideoDecoder.hardwareHEVCAvailable {
                     SessionCard {
@@ -266,7 +276,7 @@ struct MobileOperationsPanel: View {
                 SessionCard {
                     ForEach(Array(session.displays.enumerated()), id: \.element.id) { index, display in
                         if index > 0 { SessionDivider() }
-                        SessionRadioRow(title: "显示屏 \(index + 1)（\(display.name)）",
+                        SessionRadioRow(title: QuietDeskText.format("显示屏 %lld（%@）", Int64(index + 1), display.name),
                                         selected: display.id == session.selectedDisplayID) {
                             session.selectDisplay(display.id)
                         }
@@ -409,9 +419,9 @@ struct MobileOperationsPanel: View {
                 SessionCard {
                     SessionRow(title: "远端桌面空间")
                     HStack(spacing: 8) {
-                        spaceButton("上一空间", action: .previousSpace)
-                        spaceButton(session.usesWindowsKeyboard ? "窗口总览" : "调度中心", action: .missionControl)
-                        spaceButton("下一空间", action: .nextSpace)
+                        spaceButton(QuietDeskText.text("上一空间"), action: .previousSpace)
+                        spaceButton(session.usesWindowsKeyboard ? QuietDeskText.text("窗口总览") : QuietDeskText.text("调度中心"), action: .missionControl)
+                        spaceButton(QuietDeskText.text("下一空间"), action: .nextSpace)
                     }.padding(.horizontal, 12).padding(.bottom, 12)
                 }
             }
@@ -451,7 +461,7 @@ struct MobileOperationsPanel: View {
                 if tools.localChatConsent && tools.peerChatConsent {
                     ForEach(tools.transcript) { line in
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(line.incoming ? "远端" : "我").font(.caption)
+                            Text(line.incoming ? QuietDeskText.text("远端") : QuietDeskText.text("我")).font(.caption)
                                 .foregroundStyle(MobilePalette.Session.secondary)
                             Text(verbatim: line.text).font(.body)
                         }
@@ -543,7 +553,7 @@ struct MobileOperationsPanel: View {
             if !tools.recordingURLs.isEmpty {
                 SessionCard {
                     SessionRow(title: "导出录制…", symbol: "square.and.arrow.up",
-                               value: "\(tools.recordingURLs.count) 段") {
+                               value: QuietDeskText.count(tools.recordingURLs.count, key: "%lld 段")) {
                         recordingExportStatus = nil
                         exportingRecordings = true
                     }
@@ -559,7 +569,7 @@ struct MobileOperationsPanel: View {
 
     private func spaceButton(_ title: String, action: RemoteDesktopAction) -> some View {
         Button(title) { session.sendDesktopAction(action) }
-            .font(.system(size: detailSize)).lineLimit(1).minimumScaleFactor(0.7)
+            .font(.system(size: detailSize)).fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, minHeight: 44)
             .background(MobilePalette.Session.segmentTrack, in: RoundedRectangle(cornerRadius: 8))
             .buttonStyle(.plain)

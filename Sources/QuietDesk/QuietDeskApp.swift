@@ -226,7 +226,7 @@ private struct RemoteControlCommands: Commands {
             }
             .keyboardShortcut(.escape, modifiers: [.control, .option])
 
-            Button(activeViewer.isFullScreen ? "退出全屏" : "进入全屏") { activeViewer.toggleFullScreen() }
+            Button(activeViewer.isFullScreen ? QuietDeskText.text("退出全屏") : QuietDeskText.text("进入全屏")) { activeViewer.toggleFullScreen() }
                 .keyboardShortcut("f", modifiers: [.control, .command])
 
             Toggle("仅观看防误触（锁定键鼠发送）", isOn: Binding(
@@ -236,14 +236,14 @@ private struct RemoteControlCommands: Commands {
 
             Divider()
 
-            Button("发送本机剪贴板文字") {
+            Button(QuietDeskText.text("发送本机剪贴板文字")) {
                 activeViewer.releaseControlForLocalUI()
                 activeViewer.pushClipboard()
                 activeViewer.resumeControlAfterLocalUI()
             }
             .disabled(!activeViewer.connected)
 
-            Button("获取远端剪贴板文字") {
+            Button(QuietDeskText.text("获取远端剪贴板文字")) {
                 activeViewer.releaseControlForLocalUI()
                 activeViewer.pullClipboard()
                 activeViewer.resumeControlAfterLocalUI()
@@ -254,10 +254,10 @@ private struct RemoteControlCommands: Commands {
                 .disabled(activeViewer.remoteTypingUnavailableReason != nil)
 
             if activeViewer.remoteTypingWorking {
-                Button("停止模拟键入") { activeViewer.cancelRemoteTypedText() }
+                Button(QuietDeskText.text("停止模拟键入")) { activeViewer.cancelRemoteTypedText() }
             }
 
-            Button("打开文件传输…") { models.openFileTransfer(for: activeViewer) }
+            Button(QuietDeskText.text("打开文件传输…")) { models.openFileTransfer(for: activeViewer) }
                 .disabled(activeViewer.activeAccountFileTransferTarget == nil && activeViewer.selectedFileTransferRecord == nil && activeViewer.activeFileTransferDraft == nil)
 
             Button("截取远端画面到剪贴板") { activeViewer.copyRemoteFrame() }
@@ -266,7 +266,7 @@ private struct RemoteControlCommands: Commands {
 
             Divider()
 
-            Button("断开远程连接") {
+            Button(QuietDeskText.text("断开远程连接")) {
                 if activeViewer !== models.viewer {
                     models.disconnectViewerSession(id: activeViewer.sessionID)
                 } else {
@@ -282,8 +282,8 @@ private struct RemoteControlCommands: Commands {
             }
 
             Divider()
-            Button("断开控制端") { host.disconnectController() }.disabled(!host.hasIncomingControlConnection)
-            Button("停止共享") { host.stop() }.disabled(!host.active && !host.working)
+            Button(QuietDeskText.text("断开控制端")) { host.disconnectController() }.disabled(!host.hasIncomingControlConnection)
+            Button(QuietDeskText.text("停止共享")) { host.stop() }.disabled(!host.active && !host.working)
         }
     }
 }
@@ -673,7 +673,7 @@ struct DeskView: View {
                     sessionAction { model.toggleFullScreen() }
                 }
                 sessionMoreMenu.fullScreenToolbarMenu()
-                FullScreenToolbarButton(title: "会话设置", symbol: "gearshape", iconOnly: true) {
+                FullScreenToolbarButton(title: QuietDeskText.text("会话设置"), symbol: "gearshape", iconOnly: true) {
                     model.releaseControlForLocalUI()
                     showOptions.toggle()
                 }
@@ -688,13 +688,13 @@ struct DeskView: View {
                         endSession: endCurrentSessionAction
                     )
                 }
-                FullScreenToolbarButton(title: "断开", symbol: SessionToolAction.endSession.symbol(), destructive: true) {
+                FullScreenToolbarButton(title: QuietDeskText.text("断开"), symbol: SessionToolAction.endSession.symbol(), destructive: true) {
                     model.releaseControlForLocalUI()
                     showEndSessionConfirmation = true
                 }
-                .confirmationDialog("断开远程会话？", isPresented: $showEndSessionConfirmation, titleVisibility: .visible) {
-                    Button("断开连接", role: .destructive, action: endCurrentSessionAction)
-                    Button("取消", role: .cancel) {}
+                .confirmationDialog(QuietDeskText.text("断开远程会话？"), isPresented: $showEndSessionConfirmation, titleVisibility: .visible) {
+                    Button(QuietDeskText.text("断开连接"), role: .destructive, action: endCurrentSessionAction)
+                    Button(QuietDeskText.text("取消"), role: .cancel) {}
                 }
             }
         }
@@ -727,8 +727,8 @@ struct DeskView: View {
         return Menu {
             if model.supportsDisplaySwitching, !model.remoteDisplays.isEmpty {
                 Section("多屏观看") {
-                    Button("缩略图…") { openDisplayOverview(stitched: false) }
-                    Button("拼接观看…") { openDisplayOverview(stitched: true) }
+                    Button(QuietDeskText.text("缩略图…")) { openDisplayOverview(stitched: false) }
+                    Button(QuietDeskText.text("拼接观看…")) { openDisplayOverview(stitched: true) }
                 }
                 Section("屏幕与远端空间") {
                     ForEach(model.remoteDisplays) { display in
@@ -768,7 +768,7 @@ struct DeskView: View {
             Button {
                 sessionAction { model.sendDesktopAction(.missionControl) }
             } label: {
-                Label("调度中心…", systemImage: RemoteDesktopAction.missionControl.toolbarSymbol)
+                Label(QuietDeskText.text("调度中心…"), systemImage: RemoteDesktopAction.missionControl.toolbarSymbol)
             }
             .disabled(model.desktopActionUnavailableReason != nil)
 
@@ -784,7 +784,7 @@ struct DeskView: View {
                 .truncationMode(.middle)
                 .frame(maxWidth: 135)
         }
-        .help(model.desktopActionUnavailableReason ?? "切换远端显示器、桌面空间与调度中心")
+        .help(model.desktopActionUnavailableReason ?? QuietDeskText.text("切换远端显示器、桌面空间与调度中心"))
     }
 
     private var sessionClipboardMenu: some View {
@@ -793,21 +793,21 @@ struct DeskView: View {
                 Button {
                     sessionAction { model.pushClipboard() }
                 } label: {
-                    Label("发送本机文字", systemImage: SessionToolAction.sendText.symbol())
+                    Label(QuietDeskText.text("发送本机文字"), systemImage: SessionToolAction.sendText.symbol())
                 }
                 .disabled(!model.connected)
 
                 Button {
                     sessionAction { model.pullClipboard() }
                 } label: {
-                    Label("获取远端文字", systemImage: SessionToolAction.receiveText.symbol())
+                    Label(QuietDeskText.text("获取远端文字"), systemImage: SessionToolAction.receiveText.symbol())
                 }
                 .disabled(!model.connected)
 
                 Button {
                     model.typeLocalClipboardText()
                 } label: {
-                    Label("模拟键入剪贴板", systemImage: "keyboard.badge.ellipsis")
+                    Label(QuietDeskText.text("模拟键入剪贴板"), systemImage: "keyboard.badge.ellipsis")
                 }
                 .disabled(model.remoteTypingUnavailableReason != nil)
 
@@ -815,7 +815,7 @@ struct DeskView: View {
                     model.releaseControlForLocalUI()
                     showTypeTextSheet = true
                 } label: {
-                    Label("输入文字 / 密码…", systemImage: "ellipsis.rectangle")
+                    Label(QuietDeskText.text("输入文字 / 密码…"), systemImage: "ellipsis.rectangle")
                 }
                 .disabled(model.remoteTypingUnavailableReason != nil)
 
@@ -823,7 +823,7 @@ struct DeskView: View {
                     Button(role: .destructive) {
                         model.cancelRemoteTypedText()
                     } label: {
-                        Label("停止模拟键入", systemImage: "xmark.circle")
+                        Label(QuietDeskText.text("停止模拟键入"), systemImage: "xmark.circle")
                     }
                 }
 
@@ -832,7 +832,7 @@ struct DeskView: View {
                 Button {
                     sessionAction { model.copyRemoteFrame() }
                 } label: {
-                    Label("截取当前远端画面（⌃⌘S）", systemImage: SessionToolAction.captureFrame.symbol())
+                    Label(QuietDeskText.text("截取当前远端画面（⌃⌘S）"), systemImage: SessionToolAction.captureFrame.symbol())
                 }
                 .disabled(!model.connected)
 
@@ -840,13 +840,13 @@ struct DeskView: View {
                     model.canvas.releaseControl()
                     model.openReceivedFiles()
                 } label: {
-                    Label("打开接收文件目录", systemImage: "folder")
+                    Label(QuietDeskText.text("打开接收文件目录"), systemImage: "folder")
                 }
             }
         } label: {
-            Label("剪贴板", systemImage: "doc.on.clipboard")
+            Label(QuietDeskText.text("剪贴板"), systemImage: "doc.on.clipboard")
         }
-        .help("发送/获取剪贴板文字、模拟键入、截取远端画面（⌃⌘S）与接收文件目录")
+        .help(QuietDeskText.text("发送/获取剪贴板文字、模拟键入、截取远端画面（⌃⌘S）与接收文件目录"))
     }
 
     private var sessionInputMenu: some View {
@@ -855,7 +855,7 @@ struct DeskView: View {
                 model.cancelRemoteTypedText()
                 model.releaseControlByChoice()
             } label: {
-                Label("释放控制（⌃⌥Esc）", systemImage: "cursorarrow")
+                Label(QuietDeskText.text("释放控制（⌃⌥Esc）"), systemImage: "cursorarrow")
             }
 
             Button {
@@ -887,12 +887,12 @@ struct DeskView: View {
                 model.releaseControlForLocalUI()
                 showCapsSettings = true
             } label: {
-                Label("键盘与快捷键…", systemImage: "keyboard")
+                Label(QuietDeskText.text("键盘与快捷键…"), systemImage: "keyboard")
             }
         } label: {
-            Label(model.relativeMouseCaptured ? "视角已锁" : "键鼠", systemImage: model.relativeMouseCaptured ? "scope" : "keyboard")
+            Label(model.relativeMouseCaptured ? QuietDeskText.text("视角已锁") : QuietDeskText.text("键鼠"), systemImage: model.relativeMouseCaptured ? "scope" : "keyboard")
         }
-        .help("释放控制、防误触、相对鼠标与键盘设置")
+        .help(QuietDeskText.text("释放控制、防误触、相对鼠标与键盘设置"))
     }
 
     private var sessionMoreMenu: some View {
@@ -900,32 +900,32 @@ struct DeskView: View {
             Button {
                 openSessionEffects()
             } label: {
-                Label("被控端隐私与安全…", systemImage: "lock.shield")
+                Label(QuietDeskText.text("被控端隐私与安全…"), systemImage: "lock.shield")
             }
 
             Button {
                 models.openFileTransfer(for: model)
             } label: {
-                Label("打开文件传输…", systemImage: "arrow.left.arrow.right.square")
+                Label(QuietDeskText.text("打开文件传输…"), systemImage: "arrow.left.arrow.right.square")
             }
             .disabled(model.activeAccountFileTransferTarget == nil && model.selectedFileTransferRecord == nil && model.activeFileTransferDraft == nil)
 
             Button {
                 openPortMapping()
             } label: {
-                Label("TCP 端口映射…", systemImage: "point.3.connected.trianglepath.dotted")
+                Label(QuietDeskText.text("TCP 端口映射…"), systemImage: "point.3.connected.trianglepath.dotted")
             }
 
             Button {
                 openTrafficStatistics()
             } label: {
-                Label("地址历史流量…", systemImage: "chart.bar.xaxis")
+                Label(QuietDeskText.text("地址历史流量…"), systemImage: "chart.bar.xaxis")
             }
 
         } label: {
-            Label("更多", systemImage: "ellipsis.circle")
+            Label(QuietDeskText.text("更多"), systemImage: "ellipsis.circle")
         }
-        .help("隐私安全、文件传输、端口映射与流量")
+        .help(QuietDeskText.text("隐私安全、文件传输、端口映射与流量"))
     }
 
     private var sessionQualityMenu: some View {
@@ -1051,7 +1051,7 @@ struct DeskView: View {
                     },
                     connecting: model.working && !model.reconnecting,
                     failure: model.connectionFailure,
-                    disconnectedActionTitle: isDedicatedSessionWindow ? "关闭窗口" : "返回连接",
+                    disconnectedActionTitle: isDedicatedSessionWindow ? QuietDeskText.text("关闭窗口") : QuietDeskText.text("返回连接"),
                     isDedicatedSessionWindow: isDedicatedSessionWindow,
                     retry: (isDedicatedSessionWindow && model.canRetryLastSessionLaunch)
                         ? { model.retryLastSessionLaunch() }
@@ -1294,7 +1294,7 @@ struct DeskView: View {
                         workspaceDeviceID = nil
                         models.workspaceSection = .connect
                     }
-                    Button("本机共享") { models.workspaceSection = .sharing }
+                    Button(QuietDeskText.text("本机共享")) { models.workspaceSection = .sharing }
                     Button("网络与线路") { models.workspaceSection = .network }
                     Button("账号") { models.workspaceSection = .account }
                     Button("设置") { models.workspaceSection = .preferences }
@@ -1973,7 +1973,7 @@ private struct DeskWorkspaceSidebar: View {
             Button(session == nil ? "连接" : "切到窗口") { openDevice(record.id) }
             Button("文件传输…") { models.openFileTransfer(record) }
             if let session {
-                Button("断开连接", role: .destructive) { models.disconnectViewerSession(id: session.sessionID) }
+                Button(QuietDeskText.text("断开连接"), role: .destructive) { models.disconnectViewerSession(id: session.sessionID) }
             }
             Divider()
             Button("重命名…") { renameDevice(record) }
@@ -2036,9 +2036,9 @@ private struct DeskWorkspaceSidebar: View {
                 }
             }
             if host.hasIncomingControlConnection {
-                Button("断开控制端", role: .destructive) { host.disconnectController() }
+                Button(QuietDeskText.text("断开控制端"), role: .destructive) { host.disconnectController() }
             } else {
-                Button(host.active || host.working ? "停止共享" : "开启共享") {
+                Button(host.active || host.working ? QuietDeskText.text("停止共享") : QuietDeskText.text("开启共享")) {
                     if host.active || host.working { host.stop() } else { host.startHosting() }
                 }
             }
@@ -2194,7 +2194,7 @@ private struct TrayView: View {
 
         Text(hostHeadline)
         if host.hasIncomingControlConnection {
-            Button("断开控制端") { host.disconnectController() }
+            Button(QuietDeskText.text("断开控制端")) { host.disconnectController() }
         }
         Button(host.active || host.working ? "停止本机共享" : "开启本机共享") {
             if host.active || host.working { host.stop() } else { host.startHosting() }
@@ -2218,7 +2218,7 @@ private struct TrayView: View {
         } else if viewer.isControllingAnotherMac {
             Divider()
             Text("远程连接：" + viewer.status)
-            Button("断开远程连接", role: .destructive) { viewer.stop() }
+            Button(QuietDeskText.text("断开远程连接"), role: .destructive) { viewer.stop() }
         }
 
         Divider()

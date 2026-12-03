@@ -37,9 +37,12 @@ struct MobileSessionContainerView: View {
     @ScaledMetric(relativeTo: .body) private var statusTitleSize: CGFloat = 18
     @ScaledMetric(relativeTo: .footnote) private var statusMessageSize: CGFloat = 14
 
+    @AccessibilityFocusState private var connectionStatusFocused: Bool
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     private var connected: Bool { session.phase == .connected }
     private var controlsHidden: Bool { connected && immersive }
-    private var title: String { session.hostName.isEmpty ? "远程桌面" : session.hostName }
+    private var title: String { session.hostName.isEmpty ? QuietDeskText.text("远程桌面") : session.hostName }
 
     var body: some View {
         GeometryReader { geometry in
@@ -62,29 +65,29 @@ struct MobileSessionContainerView: View {
         .persistentSystemOverlays(.hidden)
         .tint(MobilePalette.Session.accent)
         .sheet(isPresented: $passwordSheet) { MobileSecurePasswordSheet(session: session) }
-        .confirmationDialog("结束远控会话？", isPresented: $disconnectConfirmation, titleVisibility: .visible) {
-            Button("断开连接", role: .destructive, action: onClose)
-            Button("取消", role: .cancel) {}
+        .confirmationDialog(QuietDeskText.text("结束远控会话？"), isPresented: $disconnectConfirmation, titleVisibility: .visible) {
+            Button(QuietDeskText.text("断开连接"), role: .destructive, action: onClose)
+            Button(QuietDeskText.text("取消"), role: .cancel) {}
         } message: {
-            Text("将结束与「\(title)」的连接。")
+            Text(QuietDeskText.format("将结束与「%@」的连接。", title))
         }
         .alert("重启远端电脑？", isPresented: $restartConfirmation) {
-            Button("取消", role: .cancel) {}
-            Button("重启", role: .destructive) { sendSystemAction(.restartSystem) }
+            Button(QuietDeskText.text("取消"), role: .cancel) {}
+            Button(QuietDeskText.text("重启"), role: .destructive) { sendSystemAction(.restartSystem) }
         } message: {
             Text("远端电脑会请求所有应用退出后重新启动，未保存的内容可能丢失。重启期间连接会中断，远端重新登录并运行 QuietDesk 后才能再次连接。")
         }
         .alert("关闭远端电脑？", isPresented: $shutdownConfirmation) {
-            Button("取消", role: .cancel) {}
-            Button("关机", role: .destructive) { sendSystemAction(.shutDownSystem) }
+            Button(QuietDeskText.text("取消"), role: .cancel) {}
+            Button(QuietDeskText.text("关机"), role: .destructive) { sendSystemAction(.shutDownSystem) }
         } message: {
             Text("远端电脑会请求所有应用退出后关机，未保存的内容可能丢失。关机后需要在现场开机或使用网络唤醒，才能再次连接。")
         }
-        .alert("旋转屏幕", isPresented: Binding(
+        .alert(QuietDeskText.text("旋转屏幕"), isPresented: Binding(
             get: { orientationMessage != nil },
             set: { if !$0 { orientationMessage = nil } }
         )) {
-            Button("好", role: .cancel) { orientationMessage = nil }
+            Button(QuietDeskText.text("好"), role: .cancel) { orientationMessage = nil }
         } message: {
             Text(orientationMessage ?? "")
         }
@@ -96,12 +99,13 @@ struct MobileSessionContainerView: View {
             ),
             presenting: session.pendingFileOffer
         ) { _ in
-            Button("接收并保存") { session.respondToFileOffer(accept: true) }
-            Button("拒绝", role: .cancel) { session.respondToFileOffer(accept: false) }
+            Button(QuietDeskText.text("接收并保存")) { session.respondToFileOffer(accept: true) }
+            Button(QuietDeskText.text("拒绝"), role: .cancel) { session.respondToFileOffer(accept: false) }
         } message: { offer in
-            let names = offer.names.prefix(3).joined(separator: "、")
-            let size = ByteCountFormatter.string(fromByteCount: Int64(offer.bytes), countStyle: .file)
-            Text("远端请求发送 \(offer.count) 项（共 \(size)）：\(names)")
+            let names = ListFormatter.localizedString(byJoining: Array(offer.names.prefix(3)))
+            let size = Int64(offer.bytes).formatted(.byteCount(style: .file))
+            Text(QuietDeskText.format("远端请求发送 %@（共 %@）：%@",
+                                     QuietDeskText.count(offer.count, key: "%lld 项"), size, names))
         }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { setKeyboardMode(nil) }
@@ -224,7 +228,7 @@ struct MobileSessionContainerView: View {
             HStack(spacing: 4) {
                 if available.count > 1 {
                     Menu {
-                        Picker("输入模式", selection: Binding(get: { session.collaboration.mode },
+                        Picker(QuietDeskText.text("输入模式"), selection: Binding(get: { session.collaboration.mode },
                                                             set: session.selectCollaborationMode)) {
                             ForEach(available, id: \.self) { mode in Text(mode.rawValue).tag(mode) }
                         }
@@ -240,7 +244,7 @@ struct MobileSessionContainerView: View {
                             .padding(.horizontal, 12)
                             .frame(minHeight: 44)
                     }
-                    .accessibilityLabel("输入模式")
+                    .accessibilityLabel(QuietDeskText.text("输入模式"))
                     .accessibilityValue(session.collaboration.mode.rawValue)
                 }
                 if canListen {
@@ -264,7 +268,7 @@ struct MobileSessionContainerView: View {
         if connected && !controlsHidden && (session.viewOnly || !session.canControl || session.isPaused || zoomScale > 1.02) {
             HStack(spacing: 8) {
                 if session.viewOnly || !session.canControl || session.isPaused {
-                    Label(session.isPaused ? "画面已暂停" : "仅观看",
+                    Label(session.isPaused ? "画面已暂停" : QuietDeskText.text("仅观看"),
                           systemImage: session.isPaused ? "pause.circle" : "eye")
                         .font(.caption).padding(.horizontal, 6).padding(.vertical, 5)
                 }
@@ -308,7 +312,7 @@ struct MobileSessionContainerView: View {
                         .background(MobilePalette.Session.closeDisc, in: Circle())
                         .frame(width: 58, height: 46)
                 }
-                .buttonStyle(.plain).accessibilityLabel("收起键盘")
+                .buttonStyle(.plain).accessibilityLabel(QuietDeskText.text("收起键盘"))
             }
             .frame(height: 46).background(MobilePalette.Session.keyboardTabs)
             if mode == .computer {
@@ -365,25 +369,46 @@ struct MobileSessionContainerView: View {
     }
 
     private var portraitToolbar: some View {
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                ScrollView(.horizontal) { portraitToolbarItems }
+            } else {
+                portraitToolbarItems.frame(height: 70)
+            }
+        }
+        .background(MobilePalette.Session.bg.ignoresSafeArea(edges: .bottom))
+    }
+
+    private var portraitToolbarItems: some View {
         HStack(spacing: 0) {
             windowOverviewButton
             desktopButton
             keyboardButton
             operationButton
         }
-        .frame(maxWidth: 560).frame(maxWidth: .infinity).frame(height: 70)
-        .background(MobilePalette.Session.bg.ignoresSafeArea(edges: .bottom))
+        .frame(maxWidth: 560).frame(maxWidth: .infinity)
     }
 
     private var landscapeToolbar: some View {
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                ScrollView { landscapeToolbarItems }
+            } else {
+                landscapeToolbarItems
+            }
+        }
+        .frame(width: dynamicTypeSize.isAccessibilitySize ? 126 : 84).frame(maxHeight: .infinity)
+        .background(MobilePalette.Session.bg.ignoresSafeArea(edges: .trailing))
+    }
+
+    private var landscapeToolbarItems: some View {
         VStack(spacing: 0) {
             operationButton
             keyboardButton
             desktopButton
             windowOverviewButton
         }
-        .frame(width: 84).frame(maxHeight: .infinity)
-        .background(MobilePalette.Session.bg.ignoresSafeArea(edges: .trailing))
+
     }
 
     @ViewBuilder private var windowOverviewButton: some View {
@@ -414,14 +439,18 @@ struct MobileSessionContainerView: View {
         Button(action: action) {
             VStack(spacing: 4) {
                 Image(systemName: symbol).font(.system(size: 26)).accessibilityHidden(true)
-                Text(title).font(.system(size: toolbarLabelSize)).multilineTextAlignment(.center).lineLimit(2)
+                Text(QuietDeskText.text(title)).font(.system(size: toolbarLabelSize)).multilineTextAlignment(.center)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(dynamicTypeSize.isAccessibilitySize ? 8 : 0)
+            .frame(minWidth: dynamicTypeSize.isAccessibilitySize ? 116 : 44, maxWidth: .infinity,
+                   minHeight: 44, maxHeight: dynamicTypeSize.isAccessibilitySize ? nil : .infinity)
             .contentShape(Rectangle())
             .background(selected ? MobilePalette.Session.toolbarActive : .clear,
                         in: RoundedRectangle(cornerRadius: 6))
         }
         .buttonStyle(.plain).foregroundStyle(MobilePalette.Session.toolbarItem)
+        .accessibilityLabel(QuietDeskText.text(title))
         .accessibilityIdentifier(title)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
@@ -432,7 +461,7 @@ struct MobileSessionContainerView: View {
                 .background(MobilePalette.Session.launcher, in: Circle())
                 .frame(width: 48, height: 48)
         }
-        .buttonStyle(.plain).accessibilityLabel("显示工具栏")
+        .buttonStyle(.plain).accessibilityLabel(QuietDeskText.text("显示工具栏"))
         .padding(.trailing, 8).padding(.bottom, 8)
     }
 
@@ -442,36 +471,36 @@ struct MobileSessionContainerView: View {
         case .idle, .connected: EmptyView()
         case .connecting(let attempt):
             statusCard(
-                session.awaitingIDConfirmation ? "等待对方确认" : session.requestingConnectionApproval
-                    ? (session.comparisonCode != nil && !session.comparisonConfirmed ? "确认本次连接" : "等待对方同意连接")
-                    : (attempt <= 1 ? "正在建立加密连接" : "正在尝试第 \(attempt) 次连接"),
-                message: session.comparisonCode.map { "校验号 \($0)\n请与被控端核对。号码一致时，双方分别确认。" }
-                    ?? (session.awaitingIDConfirmation ? "请对方在被控设备上确认连接。"
-                        : session.requestingConnectionApproval ? "正在向被控设备发起授权请求。" : "正在等待远端设备响应。"),
+                session.awaitingIDConfirmation ? QuietDeskText.text("等待对方确认") : session.requestingConnectionApproval
+                    ? (session.comparisonCode != nil && !session.comparisonConfirmed ? QuietDeskText.text("确认本次连接") : QuietDeskText.text("等待对方同意连接"))
+                    : (attempt <= 1 ? QuietDeskText.text("正在建立加密连接") : QuietDeskText.count(attempt, key: "正在尝试第 %lld 次连接")),
+                message: session.comparisonCode.map { QuietDeskText.format("校验号 %@\n请与被控端核对。号码一致时，双方分别确认。", $0) }
+                    ?? (session.awaitingIDConfirmation ? QuietDeskText.text("请对方在被控设备上确认连接。")
+                        : session.requestingConnectionApproval ? QuietDeskText.text("正在向被控设备发起授权请求。") : QuietDeskText.text("正在等待远端设备响应。")),
                 progress: true
             ) {
                 if session.comparisonCode != nil && !session.comparisonConfirmed {
-                    Button("校验号一致", action: session.confirmConnectionComparisonCode)
+                    Button(QuietDeskText.text("校验号一致"), action: session.confirmConnectionComparisonCode)
                         .buttonStyle(SessionStatusButtonStyle(primary: true))
                 }
-                Button("取消连接", role: .cancel, action: onClose)
+                Button(QuietDeskText.text("取消连接"), role: .cancel, action: onClose)
                     .buttonStyle(SessionStatusButtonStyle(primary: false))
             }
         case .reconnecting(let attempt, let secondsRemaining, let reason):
-            statusCard("连接中断，正在重连", message: "\(secondsRemaining) 秒后自动尝试第 \(attempt) 次重连。\n\(reason)", progress: true) {
-                statusActions(retry: "立即重连", exit: "退出会话")
+            statusCard(QuietDeskText.text("连接中断，正在重连"), message: QuietDeskText.secondsUntilRetry(secondsRemaining, attempt: attempt) + "\n" + QuietDeskText.text(reason), progress: true) {
+                statusActions(retry: QuietDeskText.text("立即重连"), exit: QuietDeskText.text("退出会话"))
             }
         case .ended(let reason):
-            statusCard("连接已结束", message: reason, progress: false) {
+            statusCard(QuietDeskText.text("连接已结束"), message: QuietDeskText.text(reason), progress: false) {
                 if session.needsIDCode && session.idAddress != nil {
                     HStack(spacing: 8) {
-                        Button("返回列表", role: .cancel, action: onClose)
+                        Button(QuietDeskText.text("返回列表"), role: .cancel, action: onClose)
                             .buttonStyle(SessionStatusButtonStyle(primary: false))
-                        Button("输入验证码", action: onEnterIDCode)
+                        Button(QuietDeskText.text("输入验证码"), action: onEnterIDCode)
                             .buttonStyle(SessionStatusButtonStyle(primary: true))
                     }
                 } else {
-                    statusActions(retry: "重新连接", exit: "返回列表")
+                    statusActions(retry: QuietDeskText.text("重新连接"), exit: QuietDeskText.text("返回列表"))
                 }
             }
         }
@@ -484,6 +513,7 @@ struct MobileSessionContainerView: View {
             ScrollView { statusCardBody(title, message: message, progress: progress, actions: actions) }
         }
         .frame(maxWidth: 338).padding(.horizontal, 18)
+        .onChange(of: title, initial: true) { _, _ in connectionStatusFocused = true }
     }
 
     private func statusCardBody<Actions: View>(_ title: String, message: String, progress: Bool,
@@ -491,7 +521,9 @@ struct MobileSessionContainerView: View {
         VStack(spacing: 10) {
             if progress { ProgressView().tint(.white).accessibilityHidden(true) }
             else { Image(systemName: "exclamationmark.circle").font(.title2).accessibilityHidden(true) }
-            Text(title).font(.system(size: statusTitleSize, weight: .semibold)).accessibilityAddTraits(.isHeader)
+            Text(title).font(.system(size: statusTitleSize, weight: .semibold))
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityFocused($connectionStatusFocused)
             Text(message).font(.system(size: statusMessageSize)).foregroundStyle(MobilePalette.Session.secondary)
             actions()
         }
@@ -499,8 +531,10 @@ struct MobileSessionContainerView: View {
         .background(MobilePalette.Session.panel, in: RoundedRectangle(cornerRadius: 14))
     }
 
-    private func statusActions(retry: LocalizedStringKey, exit: LocalizedStringKey) -> some View {
-        HStack(spacing: 8) {
+    private func statusActions(retry: String, exit: String) -> some View {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout(spacing: 8))
+        return layout {
             Button(exit, role: .cancel, action: onClose).buttonStyle(SessionStatusButtonStyle(primary: false))
             Button(retry) { session.retryNow() }.buttonStyle(SessionStatusButtonStyle(primary: true))
         }
@@ -541,7 +575,7 @@ private struct MobileTalkButton: View {
 private struct SessionStatusButtonStyle: ButtonStyle {
     let primary: Bool
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label.font(.system(size: 15, weight: .semibold))
+        configuration.label.font(.subheadline.weight(.semibold))
             .foregroundStyle(.white)
             .frame(maxWidth: .infinity, minHeight: 44)
             .background(primary ? MobilePalette.Session.accent : MobilePalette.Session.card,

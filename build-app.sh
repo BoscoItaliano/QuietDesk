@@ -56,6 +56,7 @@ cp "$PWD/Resources/local.quietdesk.managed-mac.plist" "$APP/Contents/Library/Lau
 cp "$PWD/Resources/QuietDesk.icns" "$APP/Contents/Resources/QuietDesk.icns"
 cp "$PWD/Resources/DeskDeviceIllustration.jpg" "$APP/Contents/Resources/"
 cp "$PWD/Resources/Tailnet-Licenses.txt" "$APP/Contents/Resources/"
+cp -R "$BIN_DIR/QuietDesk_QuietDeskCore.bundle" "$APP/Contents/Resources/"
 if [[ "${#BINARIES[@]}" == "2" ]]; then
   xcrun lipo -create "${BINARIES[@]}" -output "$APP/Contents/MacOS/QuietDesk.building"
   xcrun lipo -create "${TAILNET_BINARIES[@]}" -output "$APP/Contents/Helpers/QuietDeskTailnet"
@@ -71,6 +72,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>CFBundleIdentifier</key><string>local.quietdesk.app</string>
+  <key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
+  <key>CFBundleLocalizations</key><array><string>zh-Hans</string><string>en</string></array>
   <key>CFBundleName</key><string>QuietDesk</string>
   <key>CFBundleDisplayName</key><string>QuietDesk</string>
   <key>CFBundleExecutable</key><string>QuietDesk</string>
