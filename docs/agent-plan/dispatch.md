@@ -118,7 +118,7 @@
 | [RWP-73　跨设备屏幕墙与只读监看](cards/RWP-73.md) | 桌面 | RWP-18、RWP-48 | Mac 只读屏幕墙已合入，逐台同意及 4、16 格回环通过。实体多台负载待验 |
 | [RWP-74　手机现场摄像协助与 AR 标注](cards/RWP-74.md) | 移动 | RWP-33、RWP-40 | iOS、Android → Mac 现场摄像与冻结二维标注已合入。Android 虚拟镜头经中继解码，iOS 对讲已接入，空间锚点及 Android 对讲待实现 |
 | [RWP-75　本地麦克风和摄像头映射到远端应用](cards/RWP-75.md) | 外设 | RWP-33、RWP-16 | Windows 合成摄像与麦克风端点工具通过双架构交叉构建。正式会话映射与会议应用验收待完成 |
-| [RWP-76　系统级远程打印与打印队列](cards/RWP-76.md) | 外设 | RWP-40、RWP-16 | Mac 一次性 IPP 队列与逐任务接收已合入，合成打印通过。办公应用及实体打印待验，Windows 入口待实现 |
+| [RWP-76　系统级远程打印与打印队列](cards/RWP-76.md) | 外设 | RWP-40、RWP-16 | Mac 一次性 IPP/PDF 已合入，Mac 或 Windows 主控逐份确认接收。Windows 原生预览与实体 spool 待验，Windows 被控端的系统输入队列待实现 |
 | [RWP-77　USB、智能卡、扫描仪与串口重定向](cards/RWP-77.md) | 外设 | RWP-16、RWP-18 | Mac 单向串口桥已合入，须两端批准所选设备。伪终端及 TLS 通过，实体串口待验，USB、智能卡和扫描仪待实现 |
 | [RWP-78　六轴鼠标、移动游戏键位和输入法](cards/RWP-78.md) | 外设 | RWP-33、RWP-46 | iOS、Android 触屏键位与已确认的输入法文本已合入。Android 模拟器通过，iOS UIKit 会话与实体六轴待验 |
 | [RWP-79　独立文件中心、目录映射和批量分发](cards/RWP-79.md) | 桌面 | RWP-18 | Mac、Windows 文件中心与逐目标分发已合入，双向传输和 Wine 入口通过。跨启动历史待实现，跨公网大文件与实体 Windows 待验 |
