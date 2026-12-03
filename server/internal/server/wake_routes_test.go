@@ -72,6 +72,11 @@ func TestWakeRelayUsesSiteAndFreshTargetProof(t *testing.T) {
 		t.Fatalf("cross-site enrollment = %+v", got)
 	}
 	register.Proxy = relayA.Device.UUID
+	testRegistration := register
+	testRegistration.TestDevice = f.device().Device.UUID
+	fail(t, owner, http.MethodPost, wire.WakeOwnerPath, testRegistration, wire.CodeNotAllowed)
+	fail(t, relayA, http.MethodPost, wire.WakeRuntimePath,
+		wire.WakeRuntimeRequest{Version: 1, Site: siteA, TestDevice: testRegistration.TestDevice}, wire.CodeNotAllowed)
 	injected := register
 	injected.MAC = "ff:ff:ff:ff:ff:ff"
 	fail(t, owner, http.MethodPost, wire.WakeOwnerPath, injected, wire.CodeBadRequest)

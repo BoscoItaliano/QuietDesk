@@ -22,6 +22,10 @@ func (s *Services) wakeOwner(w http.ResponseWriter, r *http.Request) {
 		s.reply(w, 0, nil, badRequest())
 		return
 	}
+	if request.TestDevice != "" && !s.options.Features.WakeTestDevices {
+		s.reply(w, 0, nil, auth.Reject(wire.CodeNotAllowed, "唤醒设备测试未启用"))
+		return
+	}
 	actor, _ := auth.DeviceActor(ctx)
 	reply, err := s.Devices.WakeOwner(ctx, actor, request)
 	s.reply(w, http.StatusOK, reply, err)
@@ -30,6 +34,9 @@ func (s *Services) wakeOwner(w http.ResponseWriter, r *http.Request) {
 func (s *Services) wakeRuntime(w http.ResponseWriter, r *http.Request) {
 	var request wire.WakeRuntimeRequest
 	s.withMachine(w, r, &request, func(id string, key ed25519.PublicKey) (any, error) {
+		if (request.TestDevice != "" || request.TestReceipt != nil) && !s.options.Features.WakeTestDevices {
+			return nil, auth.Reject(wire.CodeNotAllowed, "唤醒设备测试未启用")
+		}
 		return s.Devices.WakeRuntime(r.Context(), id, key, request)
 	})
 }
