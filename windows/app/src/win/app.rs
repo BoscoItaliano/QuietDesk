@@ -1191,10 +1191,18 @@ pub trait ViewerSink: Send + Sync + 'static {
     fn local_identity(&self) -> Option<&DeviceIdentity> {
         None
     }
-    fn video_scenario(&self) -> Option<VideoScenario> {
-        None
+    fn confirms_quality(&self) -> bool {
+        false
     }
-    fn quality_selection(&self, _: Option<VideoScenario>, _: bool) {}
+    fn confirmed_quality_for_host(
+        &self,
+        _: Option<uuid::Uuid>,
+        settings: StreamSettings,
+        scenario: Option<VideoScenario>,
+    ) -> (StreamSettings, Option<VideoScenario>) {
+        (settings, scenario)
+    }
+    fn quality_selection(&self, _: StreamSettings, _: Option<VideoScenario>, _: bool) {}
     fn system_audio_layout(&self, _: quietdesk_core::audio::AudioLayout) {}
     fn event(&self, event: ViewerEvent);
     fn pdf_print_event(&self, _event: pdf_print::Event) {}
@@ -1432,8 +1440,17 @@ impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
         self.packets.send(DecodeCommand::Commit(stream))
     }
 
-    fn quality_selection(&mut self, scenario: Option<VideoScenario>, applied: bool) {
-        self.sink.quality_selection(scenario, applied);
+    fn confirmed_quality_for_host(
+        &mut self,
+        device_id: Option<uuid::Uuid>,
+        settings: StreamSettings,
+        scenario: Option<VideoScenario>,
+    ) -> (StreamSettings, Option<VideoScenario>) {
+        self.sink.confirmed_quality_for_host(device_id, settings, scenario)
+    }
+
+    fn quality_selection(&mut self, settings: StreamSettings, scenario: Option<VideoScenario>, applied: bool) {
+        self.sink.quality_selection(settings, scenario, applied);
     }
 
     fn system_audio_layout(&mut self, layout: quietdesk_core::audio::AudioLayout) {
@@ -1681,12 +1698,12 @@ pub(super) struct ViewerLaunch {
     pub target: Arc<ViewerTarget>,
     pub key: Option<PairingKey>,
     pub display_window: Option<quietdesk_core::display::DisplayWindow>,
-    pub initial_scenario: Option<VideoScenario>,
+    pub saved_scenario: Option<(uuid::Uuid, VideoScenario)>,
 }
 
 impl ViewerLaunch {
-    pub(super) fn ordinary(target: ViewerTarget, key: Option<PairingKey>, initial_scenario: Option<VideoScenario>) -> Self {
-        Self { target: Arc::new(target), key, display_window: None, initial_scenario }
+    pub(super) fn ordinary(target: ViewerTarget, key: Option<PairingKey>, saved_scenario: Option<(uuid::Uuid, VideoScenario)>) -> Self {
+        Self { target: Arc::new(target), key, display_window: None, saved_scenario }
     }
 }
 
@@ -1712,7 +1729,7 @@ pub(super) async fn run_prepared_viewer<S: ViewerSink>(
             result
         },
         |connection, attempt| {
-            let attempt = attempt.with_video_scenario(sink.video_scenario());
+            let attempt = if sink.confirms_quality() { attempt.with_confirmed_quality(quality, None) } else { attempt };
             let attempt = match (connection.stream.get_ref().peer_addr(), &connection.route, key.as_ref()) {
                 (_, super::tailnet::ViewerRoute::Direct, _) if quietdesk_core::outbound_proxy::required(quietdesk_core::outbound_proxy::Scope::Direct) => {
                     attempt

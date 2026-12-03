@@ -17,7 +17,7 @@ use super::app::{
     ConnectionApproval, HostActivity, HostNotice, Participant, ViewerLaunch, computer_name, network_runtime, serve_host_with_account, start_logging,
 };
 use super::approved_connections::ApprovedConnections;
-use super::canvas::{self, WM_CANVAS_CLOSED, WM_CANVAS_CONNECTED, WM_CANVAS_OPEN_DISPLAY, WM_CAPS_PREFERENCE, WM_ID_SECRET_REQUIRED, WM_VIDEO_PRESET};
+use super::canvas::{self, RecordUpdate, WM_CANVAS_CLOSED, WM_CANVAS_OPEN_DISPLAY, WM_CANVAS_RECORDS, WM_CAPS_PREFERENCE, WM_ID_SECRET_REQUIRED};
 use super::clipboard;
 use super::desktop_session::DesktopLease;
 use super::settings::{
@@ -87,10 +87,11 @@ struct ViewerHistory {
 fn same_saved_record(first: &Connection, second: &Connection) -> bool {
     first.port == second.port
         && first.address.eq_ignore_ascii_case(&second.address)
-        && first.code == second.code
+        && first.device_id == second.device_id
         && first.tailnet_source == second.tailnet_source
         && first.tailnet_control_url == second.tailnet_control_url
         && first.synced_relay == second.synced_relay
+        && (first.code == second.code || first.pairing_key().is_some_and(|key| second.pairing_key().as_ref() == Some(&key)))
 }
 
 struct PendingRelayProbe {
@@ -628,14 +629,7 @@ impl Main {
         for connection in self.settings.connections.iter().take(3) {
             self.message(RECENT, LB_ADDSTRING, 0, wide(&device_display_name(&connection.name)).as_ptr() as isize);
         }
-        let selected = selection.and_then(|selected| {
-            self.settings.connections.iter().position(|connection| {
-                connection.port == selected.port
-                    && connection.address.eq_ignore_ascii_case(&selected.address)
-                    && connection.tailnet_source == selected.tailnet_source
-                    && connection.tailnet_control_url == selected.tailnet_control_url
-            })
-        });
+        let selected = selection.and_then(|selected| self.settings.connections.iter().position(|connection| same_saved_record(connection, selected)));
         self.selected_record.set(selected);
         self.message(RECENT, LB_SETCURSEL, selected.filter(|index| *index < 3).unwrap_or(usize::MAX), 0);
         self.refresh_device_list();
@@ -1622,7 +1616,7 @@ impl Main {
         match canvas::open(
             &self.runtime,
             self.window,
-            ViewerLaunch::ordinary(target, None, connection.video_scenario()),
+            ViewerLaunch::ordinary(target, None, connection.device_id.zip(connection.video_scenario())),
             &self.settings,
             self.local_identity.clone(),
             self.auto_reconnect.subscribe(),
@@ -2423,9 +2417,10 @@ impl Main {
             Ok(target) => target,
             Err(error) => return self.alert(&error.to_string()),
         };
-        let previous = previous.filter(|record| unprotect(&record.code).and_then(|code| PairingKey::parse(&code).ok()).as_ref() == Some(&key));
+        let previous = previous.filter(|record| record.pairing_key().as_ref() == Some(&key));
+        let saved_scenario = previous.as_ref().and_then(|record| record.device_id.zip(record.video_scenario()));
         let connection = Connection {
-            video_preset_id: previous.as_ref().and_then(|record| record.video_preset_id.clone()),
+            video_preset_id: None,
             address: target.address_label(),
             port,
             name: String::new(),
@@ -2439,7 +2434,7 @@ impl Main {
         match canvas::open(
             &self.runtime,
             self.window,
-            ViewerLaunch::ordinary(target, Some(key), connection.video_scenario()),
+            ViewerLaunch::ordinary(target, Some(key), saved_scenario),
             &self.settings,
             self.local_identity.clone(),
             self.auto_reconnect.subscribe(),
@@ -3506,7 +3501,7 @@ impl Main {
                     let _ = sharing.send(HostCommand::RefreshDisplays);
                 }
             }
-            WM_CANVAS_CONNECTED => self.remember_viewer(wparam.0),
+            WM_CANVAS_RECORDS => self.remember_viewer_updates(wparam.0),
             WM_ID_SECRET_REQUIRED => {
                 if let Some((_, nid, _)) =
                     self.viewers.iter().find(|(viewer, _)| viewer.window.0 as usize == wparam.0).and_then(|(_, history)| history.as_ref()?.account.as_ref())
@@ -3534,18 +3529,10 @@ impl Main {
                 }
             }
             WM_CANVAS_CLOSED => {
+                self.remember_viewer_updates(wparam.0);
                 self.viewers.retain(|(viewer, _)| viewer.window.0 as usize != wparam.0);
                 self.updater.observe_remote_sessions(self.host_activity.connected(), self.viewers.len());
                 self.refresh_update_controls();
-            }
-            WM_VIDEO_PRESET => {
-                let selected = if lparam.0 == 0 {
-                    None
-                } else {
-                    let Some((_, scenario)) = super::settings::PROFESSIONAL_QUALITY.get((lparam.0 as usize).wrapping_sub(1)) else { return };
-                    Some(scenario.id().to_owned())
-                };
-                self.remember_video_preset(wparam.0, selected);
             }
             WM_CAPS_PREFERENCE => {
                 self.settings.caps_forwarding = wparam.0 != 0;
@@ -3555,17 +3542,25 @@ impl Main {
         }
     }
 
-    fn remember_video_preset(&mut self, window: usize, preset: Option<String>) {
+    fn remember_viewer_updates(&mut self, window: usize) {
+        let Some((viewer, _)) = self.viewers.iter().find(|(viewer, _)| viewer.window.0 as usize == window) else { return };
+        for update in viewer.take_record_updates() {
+            match update {
+                RecordUpdate::Connected(host) => self.remember_viewer(window, host),
+                RecordUpdate::Quality { peer, scenario } => self.remember_video_preset(window, peer, scenario.map(|scenario| scenario.id().to_owned())),
+            }
+        }
+    }
+
+    fn remember_video_preset(&mut self, window: usize, peer: Uuid, preset: Option<String>) {
         let Some(history) = self.viewers.iter_mut().find_map(|(viewer, history)| (viewer.window.0 as usize == window).then_some(history.as_mut()).flatten())
         else {
             return;
         };
-        if !history.confirmed {
+        if !history.confirmed || history.connection.device_id != Some(peer) {
             return;
         }
-        let identity = history.previous.as_ref().unwrap_or(&history.connection);
-        let Some(index) = self.settings.connections.iter().position(|record| record.device_id == identity.device_id && same_saved_record(record, identity))
-        else {
+        let Some(index) = self.settings.connections.iter().position(|record| same_saved_record(record, &history.connection)) else {
             return;
         };
         let record = &mut self.settings.connections[index];
@@ -3581,11 +3576,12 @@ impl Main {
         history.connection.video_preset_id = preset;
     }
 
-    fn remember_viewer(&mut self, window: usize) {
+    fn remember_viewer(&mut self, window: usize, host: canvas::ConnectedHost) {
         let mut selection = self.selected().map(|index| self.settings.connections[index].clone());
-        let Some((viewer, history)) = self.viewers.iter_mut().find(|(viewer, _)| viewer.window.0 as usize == window) else { return };
-        let Some(host) = viewer.connected.take() else { return };
-        let Some(history) = history else { return };
+        let Some(history) = self.viewers.iter_mut().find_map(|(viewer, history)| (viewer.window.0 as usize == window).then_some(history.as_mut()).flatten())
+        else {
+            return;
+        };
         if let Some((member, _, remember)) = history.account.as_ref() {
             if *remember
                 && !history.confirmed
@@ -3626,35 +3622,44 @@ impl Main {
             }
             return;
         }
-        let connection = &mut history.connection;
+        let mut connection = history.connection.clone();
         let route_changed = connection.tailnet_source != host.tailnet_source || connection.tailnet_control_url != host.tailnet_control_url;
-        if history.confirmed && !route_changed {
+        if history.confirmed && !route_changed && connection.device_id == host.id {
             return;
         }
 
-        let known = history.previous.as_ref();
+        let known = if history.confirmed { Some(&history.connection) } else { history.previous.as_ref() };
         let index = known.and_then(|known| self.settings.connections.iter().position(|record| same_saved_record(record, known)));
         // QuietDesk must not recreate a device the user removed during an existing session.
         if history.confirmed && index.is_none() {
             return;
         }
-        let same_device = known.and_then(|known| known.device_id).zip(host.id).is_none_or(|(saved, received)| saved == received);
         connection.name = host.name;
-        connection.device_id = host.id.or(known.and_then(|known| known.device_id).filter(|_| same_device));
+        connection.device_id = host.id;
         connection.tailnet_source = host.tailnet_source;
         connection.tailnet_control_url = host.tailnet_control_url;
-        let connection = connection.clone();
-        history.confirmed = true;
-        history.previous = Some(connection.clone());
+        connection.video_preset_id = None;
 
-        if same_device && let Some(index) = index {
-            let previous = self.settings.connections.remove(index);
-            if selection.as_ref().is_some_and(|selected| same_saved_record(selected, &previous)) {
-                selection = Some(connection.clone());
-            }
+        let selected_previous = selection.as_ref().filter(|selected| index.is_some_and(|index| same_saved_record(selected, &self.settings.connections[index])));
+        let previous_records = self.settings.connections.clone();
+        if let Some(index) = index
+            && host.id.is_some()
+            && self.settings.connections[index].device_id == host.id
+        {
+            connection.video_preset_id = self.settings.connections.remove(index).video_preset_id;
         }
         self.settings.remember(connection);
-        self.save();
+        if let Err(error) = self.settings.save() {
+            self.settings.connections = previous_records;
+            self.alert(&error.to_string());
+            return;
+        }
+        history.confirmed = true;
+        history.connection = self.settings.connections[0].clone();
+        history.previous = None;
+        if selected_previous.is_some_and(|selected| self.settings.connections.iter().all(|record| !same_saved_record(selected, record))) {
+            selection = Some(history.connection.clone());
+        }
         self.refresh_recent(selection.as_ref());
     }
 
@@ -3910,10 +3915,9 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             | WM_UPDATE_EVENT
             | WM_TIMER
             | WM_DISPLAYCHANGE
-            | WM_CANVAS_CONNECTED
+            | WM_CANVAS_RECORDS
             | WM_CANVAS_OPEN_DISPLAY
             | WM_CANVAS_CLOSED
-            | WM_VIDEO_PRESET
             | WM_CAPS_PREFERENCE
             | WM_ID_SECRET_REQUIRED => {}
             _ => return DefWindowProcW(window, message, wparam, lparam),

@@ -97,6 +97,11 @@ pub enum ViewerCommand {
     },
     Quality(StreamSettings),
     QualityPreset(StreamSettings, String),
+    /// A manual choice that requires confirmation from the currently connected host.
+    SessionQuality {
+        settings: StreamSettings,
+        preset: Option<String>,
+    },
     VideoScenario(VideoScenario),
     SelectDisplay(u32),
     RemoteAudio(bool),
@@ -335,7 +340,15 @@ pub trait ViewerPlatform {
     /// Called once a DTLS datagram path passes session-key authentication and bilateral challenge,
     /// providing the 32-byte HKDF secret for `QDP1` relay-assisted direct UDP hole punching.
     fn datagram_authenticated(&mut self, _secret: [u8; 32]) {}
-    fn quality_selection(&mut self, _scenario: Option<VideoScenario>, _applied: bool) {}
+    fn confirmed_quality_for_host(
+        &mut self,
+        _device_id: Option<Uuid>,
+        settings: StreamSettings,
+        scenario: Option<VideoScenario>,
+    ) -> (StreamSettings, Option<VideoScenario>) {
+        (settings, scenario)
+    }
+    fn quality_selection(&mut self, _settings: StreamSettings, _scenario: Option<VideoScenario>, _applied: bool) {}
     fn system_audio_layout(&mut self, _layout: crate::audio::AudioLayout) {}
     fn event(&mut self, event: ViewerEvent);
 }
@@ -392,7 +405,9 @@ struct ViewerSession<'a, P: ViewerPlatform> {
     scenario: Option<VideoScenario>,
     confirmed_quality: (StreamSettings, Option<VideoScenario>),
     quality_revision: u64,
+    confirm_quality: bool,
     manual_quality: bool,
+    negotiated_preset_due: bool,
     applied_main10_request: bool,
     video_capabilities: ViewerVideoCapabilities,
     applied_codec: VideoCodec,
@@ -447,7 +462,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
     attempt: Attempt,
     mut acknowledgements: mpsc::UnboundedReceiver<DecodeReceipt>,
 ) -> ViewerEnd {
-    let Attempt { quality, video_scenario, mut commands, progress, auxiliary, datagram } = attempt;
+    let Attempt { quality, video_scenario, confirm_quality, mut commands, progress, auxiliary, datagram } = attempt;
     let display_window = platform.display_window();
     let mut session = ViewerSession {
         capabilities: SessionCapabilities::viewer(false, &[]),
@@ -489,7 +504,9 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         scenario: video_scenario,
         confirmed_quality: (quality, video_scenario),
         quality_revision: 0,
+        confirm_quality,
         manual_quality: false,
+        negotiated_preset_due: false,
         applied_main10_request: false,
         applied_codec: VideoCodec::H264,
         allow_advanced: true,
@@ -819,6 +836,12 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             }
             MessageKind::CapabilityOffer => {
                 self.capabilities.receive(&message.payload)?;
+                if self.scenario.is_some() && self.capabilities.supports(SessionCapability::QualityPreset) {
+                    // Hello may have required an immediate numeric answer while the offer was in flight.
+                    self.negotiated_preset_due = true;
+                    self.quality_revision = self.quality_revision.wrapping_add(1);
+                    self.request_settings()?;
+                }
                 if self.capabilities.supports(SessionCapability::SurroundSystemAudio) {
                     let playing = self.audio.playing();
                     self.audio.enable_surround(self.peer, self.platform)?;
@@ -1206,6 +1229,10 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             self.clipboard = self.platform.open_clipboard();
         }
         self.audio.supported = hello.remote_audio_v1 == Some(true) && self.platform.supports_audio_playback();
+        if self.confirm_quality {
+            (self.desired, self.scenario) = self.platform.confirmed_quality_for_host(hello.device_id, self.desired, self.scenario);
+            self.confirmed_quality = (self.desired, self.scenario);
+        }
         self.platform.event(ViewerEvent::Connected {
             remote_audio: self.audio.supported,
             clipboard_sync: self.clipboard.is_some(),
@@ -1678,6 +1705,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         if self.stream.is_some_and(|stream| stream.settings == desired.settings)
             && self.applied_codec == desired.codec
             && self.applied_main10_request == desired.main10_pq
+            && !self.negotiated_preset_due
             && self.scenario == self.confirmed_quality.1
         {
             return self.finish_manual_quality(true);
@@ -1698,6 +1726,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             request.main10_decode_color_v1 = Some(crate::messages::VideoColorProfile::main10_pq());
         }
         if !automatic {
+            self.negotiated_preset_due = false;
             request.set_preset_id(self.scenario.map(VideoScenario::id).or(self.desired_preset.as_deref()), &self.capabilities);
         }
         request.in_place_bitrate_v1 = self.adaptive.is_some().then_some(true);
@@ -1777,10 +1806,13 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             return Ok(());
         }
         if scenario.is_some() && (self.display_window.is_some() || !self.permits(SessionPermission::VIEW)) {
-            self.platform.quality_selection(self.confirmed_quality.1, false);
+            self.platform.quality_selection(self.confirmed_quality.0, self.confirmed_quality.1, false);
             return Ok(());
         }
-        self.manual_quality |= scenario.is_some() || self.scenario.is_some() || self.confirmed_quality.1.is_some();
+        if self.confirm_quality {
+            self.video_capabilities = self.platform.video_capabilities();
+        }
+        self.manual_quality |= self.confirm_quality || scenario.is_some() || self.scenario.is_some() || self.confirmed_quality.1.is_some();
         self.quality_revision = self.quality_revision.wrapping_add(1);
         self.desired = settings;
         self.desired_preset = preset;
@@ -1808,7 +1840,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             self.update_quality_ceiling()?;
         }
         if std::mem::take(&mut self.manual_quality) {
-            self.platform.quality_selection(self.confirmed_quality.1, succeeded);
+            self.platform.quality_selection(self.confirmed_quality.0, self.confirmed_quality.1, succeeded);
         }
         Ok(())
     }
@@ -1821,6 +1853,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             }
             ViewerCommand::Quality(settings) => self.choose_quality(settings, None, None),
             ViewerCommand::QualityPreset(settings, id) => self.choose_quality(settings, Some(id), None),
+            ViewerCommand::SessionQuality { settings, preset } => self.choose_quality(settings, preset, None),
             ViewerCommand::VideoScenario(scenario) => self.choose_quality(self.desired, None, Some(scenario)),
             _ if self.hello.is_none() => Ok(()),
             ViewerCommand::Input(input) => self.queue_input(input, false),
@@ -2398,7 +2431,7 @@ mod tests {
 
     #[tokio::test]
     async fn professional_request_is_capped_and_only_a_confirmed_selection_is_remembered() {
-        struct Observer(mpsc::UnboundedSender<(Option<VideoScenario>, bool)>);
+        struct Observer(mpsc::UnboundedSender<(StreamSettings, Option<VideoScenario>, bool)>, Arc<std::sync::atomic::AtomicI64>);
         impl ViewerPlatform for Observer {
             fn session_capabilities(&self) -> &[SessionCapability] {
                 &[SessionCapability::QualityPreset]
@@ -2406,7 +2439,7 @@ mod tests {
             fn video_capabilities(&self) -> ViewerVideoCapabilities {
                 ViewerVideoCapabilities {
                     main10_pq: true,
-                    display_refresh_hz: Some(120),
+                    display_refresh_hz: Some(self.1.load(std::sync::atomic::Ordering::Relaxed)),
                     decoders: vec![
                         DecoderCapability { codec: VideoCodec::H264, maximum_frame_rate: 60, maximum_megabits: 100 },
                         DecoderCapability { codec: VideoCodec::Hevc, maximum_frame_rate: 60, maximum_megabits: 100 },
@@ -2419,20 +2452,21 @@ mod tests {
             fn media_video(&mut self, _: VideoPacket, _: MediaStreamId, _: bool) -> Result<()> {
                 unreachable!()
             }
-            fn quality_selection(&mut self, scenario: Option<VideoScenario>, applied: bool) {
-                self.0.send((scenario, applied)).unwrap();
+            fn quality_selection(&mut self, settings: StreamSettings, scenario: Option<VideoScenario>, applied: bool) {
+                self.0.send((settings, scenario, applied)).unwrap();
             }
             fn event(&mut self, _: ViewerEvent) {}
         }
 
-        for modern in [false, true] {
+        for (modern, restore) in [(false, false), (true, false), (true, true)] {
             let (left, right) = tokio::io::duplex(8192);
             let (host, mut requests) = peer::spawn(left, PeerConfig::default());
             let (viewer, incoming) = peer::spawn(right, PeerConfig::default());
             let (input, commands) = mpsc::unbounded_channel();
             let (_decoder, acks) = mpsc::unbounded_channel();
             let (notices, mut outcomes) = mpsc::unbounded_channel();
-            let mut platform = Observer(notices);
+            let refresh = Arc::new(std::sync::atomic::AtomicI64::new(120));
+            let mut platform = Observer(notices, refresh.clone());
             let initial = StreamSettings::new(1920, 30, 8);
             let ceiling = StreamSettings::new(2560, 60, 20);
             let exchange = async {
@@ -2469,7 +2503,15 @@ mod tests {
                     let mut caps = SessionCapabilities::host(true, &[SessionCapability::QualityPreset]);
                     host.send(&caps.receive(&offer.payload).unwrap().unwrap()).unwrap();
                     let baseline = receive(next(&mut requests).await);
-                    reply(baseline, initial, None);
+                    assert!(serde_json::to_value(&baseline).unwrap().get("presetID").is_none());
+                    let initial_settings = baseline.settings;
+                    reply(baseline, initial_settings, None);
+                    if restore {
+                        let named = receive(next(&mut requests).await);
+                        assert_eq!(serde_json::to_value(&named).unwrap()["presetID"], "clearOffice");
+                        assert_eq!(named.settings, initial_settings);
+                        reply(named, initial_settings, None);
+                    }
                 }
                 input.send(ViewerCommand::VideoScenario(VideoScenario::DesignGradient)).unwrap();
                 let gradient = receive(next(&mut requests).await);
@@ -2480,14 +2522,26 @@ mod tests {
                 let applied = if modern { ceiling } else { StreamSettings::new(3840, 30, 12) };
                 assert_eq!(gradient.settings, applied);
                 reply(gradient, applied, None);
-                assert_eq!(outcomes.recv().await, Some((Some(VideoScenario::DesignGradient), true)));
+                assert_eq!(outcomes.recv().await, Some((initial, Some(VideoScenario::DesignGradient), true)));
 
+                refresh.store(30, std::sync::atomic::Ordering::Relaxed);
                 input.send(ViewerCommand::VideoScenario(VideoScenario::HighRefresh)).unwrap();
                 let motion = receive(next(&mut requests).await);
-                assert_eq!(motion.settings, if modern { StreamSettings::new(1920, 60, 20) } else { StreamSettings::new(1920, 30, 12) });
+                assert_eq!(motion.settings, if modern { StreamSettings::new(1920, 30, 20) } else { StreamSettings::new(1920, 30, 12) });
                 assert!(motion.main10_decode_color_v1.is_none());
                 reply(motion, applied, Some("synthetic encoder refusal"));
-                assert_eq!(outcomes.recv().await, Some((Some(VideoScenario::DesignGradient), false)));
+                assert_eq!(outcomes.recv().await, Some((initial, Some(VideoScenario::DesignGradient), false)));
+
+                let custom = StreamSettings::new(1280, 30, 4);
+                input.send(ViewerCommand::SessionQuality { settings: custom, preset: None }).unwrap();
+                let requested = receive(next(&mut requests).await);
+                let applied_custom = requested.settings;
+                reply(requested, applied_custom, None);
+                assert_eq!(outcomes.recv().await, Some((custom, None, true)));
+                input.send(ViewerCommand::Quality(initial)).unwrap();
+                let rejected = receive(next(&mut requests).await);
+                reply(rejected, applied_custom, Some("synthetic refusal"));
+                assert_eq!(outcomes.recv().await, Some((custom, None, false)));
 
                 input.send(ViewerCommand::VideoScenario(VideoScenario::ClearOffice)).unwrap();
                 let office = receive(next(&mut requests).await);
@@ -2495,8 +2549,9 @@ mod tests {
                 input.send(ViewerCommand::Disconnect).unwrap();
                 // The office request intentionally never receives a result.
             };
+            let attempt = Attempt::new(initial, commands).with_confirmed_quality(initial, restore.then_some(VideoScenario::ClearOffice));
             let (end, ()) =
-                tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(run(viewer, incoming, &mut platform, initial, commands, acks), exchange) })
+                tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(run_attempt(viewer, incoming, &mut platform, attempt, acks), exchange) })
                     .await
                     .unwrap();
             assert!(end.local_stop);

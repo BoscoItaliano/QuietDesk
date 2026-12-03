@@ -27,7 +27,7 @@ use quietdesk_core::session_permissions::SessionPermission;
 use quietdesk_core::viewer::{VideoScenario, ViewerCommand, ViewerEnd, ViewerEvent};
 use std::cell::Cell;
 use std::collections::{BTreeSet, VecDeque};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -62,11 +62,10 @@ const CANVAS_CLASS: PCWSTR = w!("QuietDeskCanvas");
 const WM_SESSION_EVENT: u32 = WM_APP + 1;
 const WM_SESSION_FRAME: u32 = WM_APP + 2;
 const WM_SESSION_ENDED: u32 = WM_APP + 3;
-/// The owner can now take authenticated host details from its viewer window.
-pub const WM_CANVAS_CONNECTED: u32 = WM_APP + 20;
+/// The owner can now consume saved-record updates in session order.
+pub const WM_CANVAS_RECORDS: u32 = WM_APP + 20;
 pub const WM_CANVAS_CLOSED: u32 = WM_APP + 21;
 pub const WM_CANVAS_OPEN_DISPLAY: u32 = WM_APP + 29;
-pub const WM_VIDEO_PRESET: u32 = WM_APP + 35;
 pub const WM_CAPS_PREFERENCE: u32 = WM_APP + 22;
 pub const WM_ID_SECRET_REQUIRED: u32 = WM_APP + 24;
 const WM_ID_SECRET_PROMPT: u32 = WM_APP + 34;
@@ -95,20 +94,55 @@ struct Mailbox {
     diagnostic: Arc<super::diagnostic_export::Recording>,
     local_identity: Option<DeviceIdentity>,
     window: isize,
+    owner: isize,
     events: Mutex<VecDeque<Notice>>,
     screenshot: Mutex<screenshot::Session>,
-    account_details: Mutex<Option<ConnectedAccount>>,
+    records: Arc<Mutex<RecordUpdates>>,
     frame: Arc<Mutex<Frame>>,
     generation: AtomicU64,
     ended: Mutex<Option<ViewerEnd>>,
     frame_posted: AtomicBool,
     clipboard_enabled: AtomicBool,
-    video_scenario: Mutex<Option<VideoScenario>>,
+    quality: Option<Mutex<QualityPreference>>,
+}
+
+struct QualityPreference {
+    saved: Option<(uuid::Uuid, VideoScenario)>,
+    peer: Option<uuid::Uuid>,
+    selection: Option<(StreamSettings, Option<VideoScenario>)>,
+}
+
+impl QualityPreference {
+    fn start(&mut self, peer: Option<uuid::Uuid>, settings: StreamSettings) -> (StreamSettings, Option<VideoScenario>) {
+        if self.peer != peer {
+            self.peer = peer;
+            self.selection = None;
+        }
+        *self.selection.get_or_insert_with(|| {
+            let scenario = self.saved.filter(|(id, _)| Some(*id) == peer).map(|(_, scenario)| scenario);
+            (settings, scenario)
+        })
+    }
+}
+
+#[derive(Default)]
+struct RecordUpdates {
+    account: Option<ConnectedAccount>,
+    tailnet: Option<(TailnetSource, Option<String>)>,
+    pending: VecDeque<RecordUpdate>,
 }
 
 impl Mailbox {
     fn post(&self, message: u32) {
         let _ = unsafe { PostMessageW(Some(HWND(self.window as _)), message, WPARAM(0), LPARAM(0)) };
+    }
+
+    fn records_ready(&self) {
+        let _ = unsafe { PostMessageW(Some(HWND(self.owner as _)), WM_CANVAS_RECORDS, WPARAM(self.window as usize), LPARAM(0)) };
+    }
+
+    fn video_scenario(&self) -> Option<VideoScenario> {
+        self.quality.as_ref().and_then(|quality| quality.lock().unwrap().selection.and_then(|(_, scenario)| scenario))
     }
 }
 
@@ -139,13 +173,32 @@ impl ViewerSink for Mailbox {
         self.diagnostic.route_selection(reason);
     }
 
-    fn video_scenario(&self) -> Option<VideoScenario> {
-        *self.video_scenario.lock().unwrap()
+    fn confirms_quality(&self) -> bool {
+        self.quality.is_some()
     }
 
-    fn quality_selection(&self, scenario: Option<VideoScenario>, applied: bool) {
-        if applied {
-            *self.video_scenario.lock().unwrap() = scenario;
+    fn confirmed_quality_for_host(
+        &self,
+        device_id: Option<uuid::Uuid>,
+        settings: StreamSettings,
+        scenario: Option<VideoScenario>,
+    ) -> (StreamSettings, Option<VideoScenario>) {
+        let Some(quality) = &self.quality else { return (settings, scenario) };
+        let peer = device_id.or_else(|| self.records.lock().unwrap().account.as_ref().map(|account| account.device.uuid));
+        quality.lock().unwrap().start(peer, settings)
+    }
+
+    fn quality_selection(&self, settings: StreamSettings, scenario: Option<VideoScenario>, applied: bool) {
+        if let Some(quality) = self.quality.as_ref().filter(|_| applied) {
+            let peer = {
+                let mut quality = quality.lock().unwrap();
+                quality.selection = Some((settings, scenario));
+                quality.peer
+            };
+            if let Some(peer) = peer {
+                self.records.lock().unwrap().pending.push_back(RecordUpdate::Quality { peer, scenario });
+                self.records_ready();
+            }
         }
         self.events.lock().unwrap().push_back(Notice::QualitySelection(scenario, applied));
         self.post(WM_SESSION_EVENT);
@@ -157,6 +210,20 @@ impl ViewerSink for Mailbox {
     }
 
     fn event(&self, event: ViewerEvent) {
+        if let ViewerEvent::Connected { device_id, name, .. } = &event {
+            let mut records = self.records.lock().unwrap();
+            let account = records.account.take();
+            let (tailnet_source, tailnet_control_url) = records.tailnet.clone().unzip();
+            records.pending.push_back(RecordUpdate::Connected(ConnectedHost {
+                account,
+                name: name.clone(),
+                id: *device_id,
+                tailnet_source,
+                tailnet_control_url: tailnet_control_url.flatten(),
+            }));
+            drop(records);
+            self.records_ready();
+        }
         self.screenshot.lock().unwrap().observe(&event);
         let mut events = self.events.lock().unwrap();
         // A newer snapshot includes the previous shape and position. One pending notification suffices.
@@ -180,7 +247,7 @@ impl ViewerSink for Mailbox {
     }
 
     fn account_identity(&self, device: quietdesk_core::account::AccountDevice, trust: Option<quietdesk_core::account::AccountCredential>) {
-        *self.account_details.lock().unwrap() = Some(ConnectedAccount { device, trust });
+        self.records.lock().unwrap().account = Some(ConnectedAccount { device, trust });
     }
 
     fn account_tools(&self, route: Option<ViewerToolsRoute>) {
@@ -193,12 +260,17 @@ impl ViewerSink for Mailbox {
     }
 
     fn tailnet_route(&self, route: Option<TailnetRoute>) {
+        self.records.lock().unwrap().tailnet = route.as_ref().map(|route| (route.source, route.control_url.clone()));
         self.events.lock().unwrap().push_back(Notice::TailnetRoute(route));
         self.post(WM_SESSION_EVENT);
     }
 
     fn retry(&self, status: RetryStatus) {
-        self.account_details.lock().unwrap().take();
+        {
+            let mut records = self.records.lock().unwrap();
+            records.account = None;
+            records.tailnet = None;
+        }
         // Invalidate input even if the window thread has not yet processed its disconnect.
         let generation = {
             let mut screenshot = self.screenshot.lock().unwrap();
@@ -260,7 +332,18 @@ pub(super) struct ConnectedHost {
 
 pub(super) struct ViewerWindow {
     pub window: HWND,
-    pub connected: Rc<Cell<Option<ConnectedHost>>>,
+    records: Arc<Mutex<RecordUpdates>>,
+}
+
+impl ViewerWindow {
+    pub(super) fn take_record_updates(&self) -> VecDeque<RecordUpdate> {
+        std::mem::take(&mut self.records.lock().unwrap().pending)
+    }
+}
+
+pub(super) enum RecordUpdate {
+    Connected(ConnectedHost),
+    Quality { peer: uuid::Uuid, scenario: Option<VideoScenario> },
 }
 
 #[derive(Default)]
@@ -294,7 +377,6 @@ struct Canvas {
     display_host: Option<uuid::Uuid>,
     needs_display_binding: bool,
     diagnostic: Arc<super::diagnostic_export::Recording>,
-    host_details: Weak<Cell<Option<ConnectedHost>>>,
     window: HWND,
     owner: HWND,
     runtime: tokio::runtime::Handle,
@@ -405,7 +487,7 @@ pub(super) fn open_account_device_mapping(
     mapping::open(owner, runtime, mapping::Source::Account(Box::new(target)))
 }
 
-/// Opens a viewer window and starts its session on `runtime`. `owner` hears `WM_CANVAS_CONNECTED`.
+/// Opens a viewer window and starts its session on `runtime`.
 pub(super) fn open(
     runtime: &tokio::runtime::Handle,
     owner: HWND,
@@ -444,7 +526,7 @@ pub(super) unsafe fn open_display_window(
         source.mailbox.local_identity.clone(),
         source.display_group.clone(),
     );
-    let launch = ViewerLaunch { target: Arc::new(target), key, display_window: Some(display), initial_scenario: None };
+    let launch = ViewerLaunch { target: Arc::new(target), key, display_window: Some(display), saved_scenario: None };
     open_window(&runtime, owner, launch, settings, identity, auto_reconnect, group).map(Some)
 }
 
@@ -457,7 +539,7 @@ fn open_window(
     mut auto_reconnect: watch::Receiver<bool>,
     display_group: DisplayGroup,
 ) -> windows::core::Result<ViewerWindow> {
-    let ViewerLaunch { ref target, ref key, display_window, initial_scenario } = launch;
+    let ViewerLaunch { ref target, ref key, display_window, saved_scenario } = launch;
     let professional_quality = display_window.is_none() && !target.is_team() && !crate::managed::is_managed_app();
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -504,19 +586,21 @@ fn open_window(
         let (commands, queue) = unbounded_channel();
         let frame = Arc::new(Mutex::new(Frame::default()));
         let diagnostic = Arc::new(super::diagnostic_export::Recording::begin());
+        let records = Arc::new(Mutex::new(RecordUpdates::default()));
         let mailbox = Arc::new(Mailbox {
             diagnostic: diagnostic.clone(),
             local_identity,
             window: window.0 as isize,
+            owner: owner.0 as isize,
             events: Mutex::new(VecDeque::new()),
             screenshot: Mutex::default(),
-            account_details: Mutex::new(None),
+            records: records.clone(),
             frame: frame.clone(),
             generation: AtomicU64::new(0),
             ended: Mutex::new(None),
             frame_posted: AtomicBool::new(false),
             clipboard_enabled: AtomicBool::new(settings.clipboard),
-            video_scenario: Mutex::new(initial_scenario.filter(|_| professional_quality)),
+            quality: professional_quality.then(|| Mutex::new(QualityPreference { saved: saved_scenario, peer: None, selection: None })),
         });
         let double_click = DoubleClick { interval: Duration::from_millis(u64::from(GetDoubleClickTime())), distance: GetSystemMetrics(SM_CXDOUBLECLK) / 2 };
         let quality = settings.viewer_quality();
@@ -524,7 +608,6 @@ fn open_window(
         let preferences = commands.clone();
         let is_team = target.is_team();
         let enabled = !is_team && *auto_reconnect.borrow_and_update();
-        let host_details = Rc::new(Cell::new(None));
         display_group.borrow_mut().insert(window.0 as isize, (display_window.map(|display| display.id), None));
         let canvas = Box::new(Canvas {
             launch: target.clone(),
@@ -535,7 +618,6 @@ fn open_window(
             display_host: None,
             needs_display_binding: display_window.is_some(),
             diagnostic,
-            host_details: Rc::downgrade(&host_details),
             window,
             owner,
             runtime: runtime.clone(),
@@ -649,7 +731,7 @@ fn open_window(
             *mailbox.ended.lock().unwrap() = Some(end);
             mailbox.post(WM_SESSION_ENDED);
         });
-        Ok(ViewerWindow { window, connected: host_details })
+        Ok(ViewerWindow { window, records })
     }
 }
 
@@ -1091,10 +1173,17 @@ impl Canvas {
     }
 
     fn choose_quality(&mut self, command: ViewerCommand) {
-        if self.professional_quality && (matches!(command, ViewerCommand::VideoScenario(_)) || self.mailbox.video_scenario().is_some()) {
+        let command = if self.professional_quality && self.current_generation() {
             self.quality_pending = true;
             self.set_status("正在等待对端确认画质…");
-        }
+            match command {
+                ViewerCommand::Quality(settings) => ViewerCommand::SessionQuality { settings, preset: None },
+                ViewerCommand::QualityPreset(settings, preset) => ViewerCommand::SessionQuality { settings, preset: Some(preset) },
+                command => command,
+            }
+        } else {
+            command
+        };
         self.send(command);
     }
 
@@ -1114,8 +1203,10 @@ impl Canvas {
                 *input = input.clone().at_current_pointer();
             }
         }
+        // Date the command before checking the generation so a retry cannot carry it into the next session.
+        let control = command.into();
         if self.current_generation() {
-            let _ = self.commands.send(command.into());
+            let _ = self.commands.send(control);
         }
     }
 
@@ -1860,16 +1951,6 @@ impl Canvas {
                 self.reconcile_pause();
                 self.set_device_title(None);
                 self.set_status(if can_control { "点击画面开始操作" } else { "被控端未开放控制" });
-                if let Some(details) = self.host_details.upgrade() {
-                    details.set(Some(ConnectedHost {
-                        account: self.mailbox.account_details.lock().unwrap().take(),
-                        name: self.name.clone(),
-                        id: device_id,
-                        tailnet_source: self.tailnet_route.as_ref().map(|route| route.source),
-                        tailnet_control_url: self.tailnet_route.as_ref().and_then(|route| route.control_url.clone()),
-                    }));
-                    unsafe { SendMessageW(self.owner, WM_CANVAS_CONNECTED, Some(WPARAM(self.window.0 as usize)), None) };
-                }
                 unsafe {
                     self.draw();
                 }
@@ -1892,10 +1973,7 @@ impl Canvas {
                     None => self.set_status(&stream.settings.summary()),
                 }
             }
-            ViewerEvent::Displays { canvas, displays, selected, pending, error, revision } => unsafe {
-                if let Some(stream) = canvas {
-                    self.confirmed_quality = Some(stream.settings);
-                }
+            ViewerEvent::Displays { displays, selected, pending, error, revision, .. } => unsafe {
                 let next = DisplayGeometry::selected(&displays, selected, revision);
                 if self.displays.selected != next || pending.is_some() {
                     self.release();
@@ -2334,8 +2412,6 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                             Notice::QualitySelection(scenario, applied) if canvas.current_generation() => {
                                 canvas.quality_pending = false;
                                 if applied {
-                                    let value = PROFESSIONAL_QUALITY.iter().position(|&(_, item)| Some(item) == scenario).map_or(0, |index| index + 1);
-                                    SendMessageW(canvas.owner, WM_VIDEO_PRESET, Some(WPARAM(window.0 as usize)), Some(LPARAM(value as isize)));
                                     let message = scenario
                                         .and_then(|selected| PROFESSIONAL_QUALITY.iter().find(|&&(_, item)| item == selected))
                                         .map_or_else(|| "画质设置已确认".into(), |(title, _)| format!("已选择{title} · 实际格式见画质菜单"));
@@ -2754,7 +2830,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 }
                 id if canvas.connected
                     && !canvas.closing
-                    && (!canvas.professional_quality || canvas.supports_quality && !canvas.quality_pending && id == MENU_PRESET + 2)
+                    && (!canvas.professional_quality || canvas.supports_quality && !canvas.quality_pending)
                     && (MENU_PRESET..MENU_PRESET + SESSION_QUALITY_PRESETS.len()).contains(&id) =>
                 {
                     let (_, settings, preset) = SESSION_QUALITY_PRESETS[id - MENU_PRESET];

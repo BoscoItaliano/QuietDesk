@@ -71,17 +71,21 @@ pub struct Attempt {
     pub(crate) datagram: Option<std::net::SocketAddr>,
     pub(crate) quality: StreamSettings,
     pub(crate) video_scenario: Option<viewer::VideoScenario>,
+    pub(crate) confirm_quality: bool,
     pub(crate) commands: mpsc::UnboundedReceiver<ViewerCommand>,
     pub(crate) progress: Arc<AttemptProgress>,
 }
 
 impl Attempt {
     pub(crate) fn new(quality: StreamSettings, commands: mpsc::UnboundedReceiver<ViewerCommand>) -> Self {
-        Self { quality, video_scenario: None, commands, progress: Arc::default(), auxiliary: None, datagram: None }
+        Self { quality, video_scenario: None, confirm_quality: false, commands, progress: Arc::default(), auxiliary: None, datagram: None }
     }
 
-    pub fn with_video_scenario(mut self, scenario: Option<viewer::VideoScenario>) -> Self {
+    /// Start from the last accepted preference of a viewer that tracks quality replies.
+    pub fn with_confirmed_quality(mut self, settings: StreamSettings, scenario: Option<viewer::VideoScenario>) -> Self {
+        self.quality = settings;
         self.video_scenario = scenario;
+        self.confirm_quality = true;
         self
     }
 
@@ -300,6 +304,25 @@ mod tests {
         input.send(ViewerControl::RetryNow).unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         completes(supervisor.wait(deadline, 6, "断线", &mut |_| {})).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_window_selection_cannot_advance_to_a_new_attempt() {
+        let (input, controls) = mpsc::unbounded_channel();
+        let mut supervisor = Supervisor { controls, quality: QUALITY, enabled: true, idle: false };
+        let (commands, mut received) = mpsc::unbounded_channel();
+        let next = AttemptProgress::default();
+        let before_hello = Instant::now() - Duration::from_millis(1);
+        next.hello.set(Instant::now()).unwrap();
+        input
+            .send(ViewerControl::Session {
+                sent: before_hello,
+                command: ViewerCommand::SessionQuality { settings: StreamSettings::new(1280, 30, 4), preset: None },
+            })
+            .unwrap();
+        supervisor.control(true, Some((&next, &commands))).await;
+        assert!(received.try_recv().is_err());
+        assert_eq!(supervisor.quality, QUALITY);
     }
 
     #[tokio::test]

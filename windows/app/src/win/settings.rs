@@ -42,8 +42,8 @@ pub const SESSION_QUALITY_PRESETS: [(&str, StreamSettings, &str); 3] = [
 ];
 
 pub(super) const PROFESSIONAL_QUALITY: [(&str, quietdesk_core::viewer::VideoScenario); 3] = [
-    ("清晰办公", quietdesk_core::viewer::VideoScenario::ClearOffice),
-    ("高刷流畅", quietdesk_core::viewer::VideoScenario::HighRefresh),
+    ("办公细字", quietdesk_core::viewer::VideoScenario::ClearOffice),
+    ("快速运动", quietdesk_core::viewer::VideoScenario::HighRefresh),
     ("设计渐变", quietdesk_core::viewer::VideoScenario::DesignGradient),
 ];
 
@@ -105,6 +105,10 @@ impl Connection {
     pub(super) fn video_scenario(&self) -> Option<quietdesk_core::viewer::VideoScenario> {
         let id = self.video_preset_id.as_deref()?;
         PROFESSIONAL_QUALITY.iter().find_map(|&(_, scenario)| (scenario.id() == id).then_some(scenario))
+    }
+
+    pub(super) fn pairing_key(&self) -> Option<PairingKey> {
+        PairingKey::parse(&unprotect(&self.code)?).ok()
     }
 
     pub fn endpoint_label(&self) -> String {
@@ -351,13 +355,24 @@ impl Settings {
         }
         if let Some(reference) = &connection.synced_relay {
             connection.address = reference.label();
-            self.connections.retain(|known| known.synced_relay.as_ref() != Some(reference));
+            let key = connection.pairing_key();
+            self.connections.retain(|known| {
+                if known.synced_relay.as_ref() != Some(reference) {
+                    return true;
+                }
+                if known.device_id == connection.device_id && key.as_ref().is_some_and(|key| known.pairing_key().as_ref() == Some(key)) {
+                    if connection.video_preset_id.is_none() {
+                        connection.video_preset_id.clone_from(&known.video_preset_id);
+                    }
+                    return false;
+                }
+                known.video_preset_id.is_some()
+            });
             self.connections.insert(0, connection);
             self.connections.truncate(12);
             return;
         }
-        let read_key = |stored: &str| unprotect(stored).and_then(|code| PairingKey::parse(&code).ok());
-        let key = read_key(&connection.code);
+        let key = connection.pairing_key();
         let advertised = connection.device_id;
         let embedded = connection.normalize_route();
         self.connections.retain(|known| {
@@ -377,9 +392,17 @@ impl Settings {
             if !same_id && !endpoint {
                 return true;
             }
-            let same_key = key.as_ref().is_some_and(|key| read_key(&known.code).as_ref() == Some(key));
+            let same_key = key.as_ref().is_some_and(|key| known.pairing_key().as_ref() == Some(key));
             if endpoint && connection.device_id.is_none() && same_key {
                 connection.device_id = known.device_id;
+            }
+            if same_key && known.device_id == connection.device_id {
+                if connection.video_preset_id.is_none() {
+                    connection.video_preset_id.clone_from(&known.video_preset_id);
+                }
+            } else if known.video_preset_id.is_some() {
+                // A replaced address can still belong to a different saved device.
+                return true;
             }
             if endpoint && same_key {
                 connection.tailnet_source = connection.tailnet_source.or(known.tailnet_source);
@@ -596,6 +619,39 @@ mod tests {
         settings.remember(connection("host.example", None, 2));
         assert_eq!(settings.connections.len(), 1);
         assert_eq!(settings.connections[0].device_id, None);
+    }
+
+    #[test]
+    fn replacing_an_endpoint_preserves_the_previous_devices_named_preference() {
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let mut settings = Settings::default();
+        let mut original = connection("shared.example", Some(first), 1);
+        original.video_preset_id = Some("designGradient".into());
+        settings.remember(original);
+        settings.remember(connection("shared.example", Some(second), 1));
+        assert_eq!(settings.connections[0].device_id, Some(second));
+        assert_eq!(settings.connections[0].video_preset_id, None);
+        assert_eq!(settings.connections[1].device_id, Some(first));
+        assert_eq!(settings.connections[1].video_preset_id.as_deref(), Some("designGradient"));
+    }
+
+    #[test]
+    fn a_relay_target_only_reuses_the_named_preference_for_its_authenticated_device() {
+        let expected = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let account = [0u8; 32];
+        let relay: super::super::account_synced_relay::Reference =
+            serde_json::from_value(serde_json::json!({"account": account, "node": "synthetic", "device": expected})).unwrap();
+        let record = |device| Connection { synced_relay: Some(relay.clone()), ..connection("ignored", Some(device), 1) };
+        let mut settings = Settings::default();
+        settings.remember(Connection { video_preset_id: Some("highRefresh".into()), ..record(expected) });
+        settings.remember(record(other));
+        assert_eq!(settings.connections[0].video_preset_id, None);
+        assert_eq!(settings.connections[1].device_id, Some(expected));
+        settings.remember(record(expected));
+        assert_eq!(settings.connections[0].video_preset_id.as_deref(), Some("highRefresh"));
+        assert_eq!(settings.connections.len(), 1);
     }
 
     #[test]

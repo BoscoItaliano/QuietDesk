@@ -173,7 +173,7 @@ impl Chrome {
             for (index, (label, _)) in VIEWER_QUALITIES.iter().enumerate() {
                 AppendMenuW(quality.0, MF_STRING, MENU_QUALITY + index, PCWSTR(wide(label).as_ptr()))?;
             }
-            for (index, (label, _, _)) in SESSION_QUALITY_PRESETS.iter().enumerate().skip(if professional { 2 } else { 0 }) {
+            for (index, (label, _, _)) in SESSION_QUALITY_PRESETS.iter().enumerate() {
                 AppendMenuW(quality.0, MF_STRING, MENU_PRESET + index, PCWSTR(wide(label).as_ptr()))?;
             }
             if professional {
@@ -465,7 +465,9 @@ impl Chrome {
             for (index, (_, settings)) in VIEWER_QUALITIES.iter().enumerate() {
                 self.quality.set_item(MENU_QUALITY + index, can_change, selected.is_none() && confirmed == Some(*settings));
             }
-            self.quality.set_item(MENU_PRESET + 2, can_change, selected.is_none() && confirmed == Some(SESSION_QUALITY_PRESETS[2].1));
+            for (index, (_, settings, _)) in SESSION_QUALITY_PRESETS.iter().enumerate() {
+                self.quality.set_item(MENU_PRESET + index, can_change, selected.is_none() && confirmed == Some(*settings));
+            }
             for (index, (_, scenario)) in PROFESSIONAL_QUALITY.iter().enumerate() {
                 self.quality.set_item(MENU_SCENARIO + index, can_change, selected == Some(*scenario));
             }

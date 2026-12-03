@@ -274,48 +274,82 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
             let (_change, reconnect) = watch::channel(false);
             let scenario = VideoScenario::DesignGradient;
+            let host = Uuid::new_v4();
+            let owner = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).unwrap();
             // Keep the runtime parked, with only synthetic media and no connection.
             let viewer = open(
                 runtime.handle(),
-                HWND::default(),
-                ViewerLaunch::ordinary(("127.0.0.1".into(), 1).into(), None, Some(scenario)),
+                owner,
+                ViewerLaunch::ordinary(("127.0.0.1".into(), 1).into(), None, Some((host, scenario))),
                 &Settings::default(),
                 None,
                 reconnect,
             )
             .unwrap();
-            let canvas = &mut *(GetWindowLongPtrW(viewer.window, GWLP_USERDATA) as *mut Canvas);
-            canvas.connected = true;
-            canvas.supports_quality = true;
-            canvas.supports_audio = true;
-            canvas.confirmed_quality = Some(StreamSettings::new(1920, 60, 12));
-            let popup = canvas.chrome.popup(TOOL_QUALITY, &canvas.displays.popup).unwrap();
+            let canvas = GetWindowLongPtrW(viewer.window, GWLP_USERDATA) as *mut Canvas;
+            let mailbox = (*canvas).mailbox.clone();
+            let initial = StreamSettings::new(1920, 60, 12);
+            assert_eq!(mailbox.confirmed_quality_for_host(Some(Uuid::new_v4()), initial, None), (initial, None));
+            (*canvas).connected = true;
+            (*canvas).supports_quality = true;
+            (*canvas).supports_audio = true;
+            SendMessageW(viewer.window, WM_COMMAND, Some(WPARAM(MENU_PRESET)), None);
+            assert!((*canvas).quality_pending, "a fixed quality preset waits for the host even with no professional preset selected");
+            mailbox.quality_selection(initial, None, false);
+            SendMessageW(viewer.window, WM_SESSION_EVENT, None, None);
+            assert!(!(*canvas).quality_pending);
+            assert_eq!(mailbox.confirmed_quality_for_host(Some(host), initial, None), (initial, Some(scenario)));
+            let media = MediaStreamId { session_id: Uuid::new_v4(), transport_epoch: 1, codec_epoch: 1 };
+            let stale = stream_state(media, 1);
+            declare_stream(&mailbox, VideoStreamState { settings: initial, ..stale });
+            let displays = [RemoteDisplayInfo::new(1, "Synthetic display", 1920, 1080, true)];
+            declare_display(&mailbox, &displays, None, 1, Some(stale));
+            SendMessageW(viewer.window, WM_SESSION_EVENT, None, None);
+            let popup = (*canvas).chrome.popup(TOOL_QUALITY, &(*canvas).displays.popup).unwrap();
             let line = |index| {
                 let mut buffer = [0u16; 160];
                 let length = GetMenuStringW(popup.0, (QUALITY_FEEDBACK + index) as u32, Some(&mut buffer), MF_BYCOMMAND);
                 String::from_utf16_lossy(&buffer[..length as usize])
             };
-            canvas.update_quality_menu();
+            (*canvas).update_quality_menu();
             assert_eq!(line(1), "等待解码画面");
             assert!(line(2).contains("编码上限 60 fps · 目标 12 Mbps"));
             assert_eq!(line(3), "音轨未启用");
 
-            *canvas.mailbox.frame.lock().unwrap() =
+            *mailbox.frame.lock().unwrap() =
                 Frame { codec: Some(VideoCodec::Hevc), width: 1920, height: 1080, tone_mapped_pq: true, serial: 1, ..Frame::default() };
-            canvas.audio_playing = true;
-            canvas.audio_layout = AudioLayout::Surround51;
-            canvas.update_quality_menu();
+            (*canvas).audio_playing = true;
+            (*canvas).audio_layout = AudioLayout::Surround51;
+            (*canvas).update_quality_menu();
             assert_eq!(line(1), "最近解码  1920 × 1080 · HEVC · 4:2:0 · 10 位 PQ → SDR");
             assert_eq!(line(3), "音轨 · Opus 48 kHz 5.1 环绕声");
             assert_eq!(GetMenuState(popup.0, (MENU_SCENARIO + 2) as u32, MF_BYCOMMAND) & MF_CHECKED.0, MF_CHECKED.0);
 
-            canvas.quality_pending = true;
-            canvas.audio_pending = true;
-            canvas.update_quality_menu();
+            SendMessageW(viewer.window, WM_COMMAND, Some(WPARAM(MENU_QUALITY + 1)), None);
+            (*canvas).audio_pending = true;
+            (*canvas).update_quality_menu();
             assert_eq!(line(0), "正在等待对端确认画质…");
             assert_eq!(line(3), "音轨切换中…");
             assert_ne!(GetMenuState(popup.0, MENU_SCENARIO as u32, MF_BYCOMMAND) & MF_GRAYED.0, 0);
+            let professional = StreamSettings::new(2560, 30, 30);
+            mailbox.quality_selection(professional, Some(scenario), true);
+            mailbox.quality_selection(SESSION_QUALITY_PRESETS[2].1, None, false);
+            mailbox.retry(RetryStatus::Connecting { attempt: 1 });
+            assert_eq!(mailbox.confirmed_quality_for_host(Some(host), initial, None), (professional, Some(scenario)));
+            let accepted = VIEWER_QUALITIES[1].1;
+            mailbox.quality_selection(accepted, None, true);
+            mailbox.retry(RetryStatus::Connecting { attempt: 2 });
+            assert_eq!(mailbox.confirmed_quality_for_host(Some(host), initial, None), (accepted, None));
+            let mut notice = MSG::default();
+            assert!(PeekMessageW(&mut notice, Some(owner), WM_CANVAS_RECORDS, WM_CANVAS_RECORDS, PM_REMOVE).as_bool());
+            assert_eq!(notice.wParam.0, viewer.window.0 as usize);
             DestroyWindow(viewer.window).unwrap();
+            let updates = viewer.take_record_updates();
+            let mut updates = updates.into_iter();
+            assert!(matches!(updates.next(), Some(RecordUpdate::Quality { peer, scenario: Some(value) }) if peer == host && value == scenario));
+            assert!(matches!(updates.next(), Some(RecordUpdate::Quality { peer, scenario: None }) if peer == host));
+            assert!(updates.next().is_none());
+            DestroyWindow(owner).unwrap();
         }
     }
 
