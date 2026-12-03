@@ -6,7 +6,7 @@ mod window_host;
 mod window_pixels;
 
 use super::util::{from_wide, wide};
-use brand::{Brand, Profile};
+use brand::{Brand, EXPIRED, Profile};
 use host_sdk::HostSdk;
 use quietdesk_assist_sdk::State;
 use session::{Decision, Identity, Update};
@@ -69,6 +69,7 @@ struct Window {
     live_control: Option<bool>,
     identity: Option<Identity>,
     brand: Option<Brand>,
+    brand_expired: bool,
     branded_fields: Option<BrandedFields>,
 }
 
@@ -110,23 +111,28 @@ impl Window {
             if host.poll(self) {
                 self.host = Some(host);
             } else {
-                self.exit_requested = true;
-                unsafe {
-                    let _ = PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0));
-                }
+                self.request_close();
             }
         }
     }
 
-    fn idle(&self, idle: bool) {
-        enabled(self.server, idle && self.brand.is_none());
+    fn idle_actions(&self, available: bool) {
+        enabled(self.server, available && self.brand.is_none());
         for handle in [self.code, self.join, self.create] {
-            enabled(handle, idle);
+            enabled(handle, available);
         }
         if let Some(support) = self.branded_fields.as_ref().and_then(|fields| fields.support) {
-            enabled(support, idle);
+            enabled(support, available);
         }
-        enabled(self.end, !idle);
+    }
+
+    fn refresh_idle_brand(&mut self) {
+        if self.session.is_none() && !self.brand_expired && self.brand.as_ref().is_some_and(|brand| brand.remaining().is_err()) {
+            self.brand_expired = true;
+            self.sdk_state = State::Expired;
+            self.idle_actions(false);
+            label(self.status, EXPIRED);
+        }
     }
 
     fn choices(&self, view: bool, control: bool) {
@@ -242,18 +248,22 @@ impl Window {
         }
         self.session = Some(Session { decisions, stop, updates });
         self.sdk_state = State::Starting;
-        self.idle(false);
+        self.idle_actions(false);
+        enabled(self.end, true);
         label(self.code, "");
         label(self.status, "正在连接账号服务器…");
     }
 
-    fn stop(&self) {
+    fn stop(&mut self) {
         self.stop_with("已取消或结束协助");
     }
 
-    fn stop_with(&self, reason: &'static str) {
-        if let Some(session) = &self.session {
+    fn stop_with(&mut self, reason: &'static str) {
+        if let Some(session) = &self.session
+            && session.stop.borrow().is_none()
+        {
             session.stop.send_replace(Some(reason));
+            self.sdk_state = State::Stopping;
             enabled(self.picker, false);
             self.choices(false, false);
             enabled(self.end, false);
@@ -261,14 +271,28 @@ impl Window {
         }
     }
 
+    fn request_close(&mut self) {
+        self.exit_requested = true;
+        self.close_at = None;
+        self.idle_actions(false);
+        self.stop();
+    }
+
     fn tick(&mut self) {
+        self.update_session();
+        self.refresh_idle_brand();
         if self.close_at.is_some_and(|deadline| Instant::now() >= deadline) {
-            self.close_at = None;
-            unsafe {
-                let _ = PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
-            return;
+            self.request_close();
         }
+        self.poll_host();
+        if self.exit_requested && self.session.is_none() && self.host.as_ref().is_none_or(|host| !host.is_ending()) {
+            unsafe {
+                let _ = DestroyWindow(self.window);
+            }
+        }
+    }
+
+    fn update_session(&mut self) {
         let Some(session) = &self.session else { return };
         if self.window_mode && session.stop.borrow().is_none() && !window_capture::visible(self.window) {
             self.stop_with("协助窗口已隐藏，共享已停止。");
@@ -351,17 +375,13 @@ impl Window {
                     self.desktop_attempted = false;
                     self.set_identity(None);
                     self.choices(false, false);
-                    self.idle(!completed);
+                    self.idle_actions(!completed && !self.exit_requested);
                     enabled(self.end, false);
                     label(self.code, "");
                     label(self.control, "允许键鼠控制");
                     label(self.end, "结束协助");
                     label(self.status, &reason);
-                    if self.exit_requested {
-                        unsafe {
-                            let _ = PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0));
-                        }
-                    } else if completed && self.host.as_ref().is_none_or(|host| !host.is_ending()) {
+                    if completed && !self.exit_requested {
                         self.close_at = Some(Instant::now() + Duration::from_secs(2));
                     }
                     return;
@@ -371,7 +391,7 @@ impl Window {
     }
 
     fn action(&mut self, id: u16) {
-        if self.exit_requested || self.host.as_ref().is_some_and(HostSdk::is_ending) {
+        if self.exit_requested {
             return;
         }
         if self.session.is_some() {
@@ -411,6 +431,10 @@ impl Window {
             };
             let _ = session.decisions.send(choice);
         } else if self.close_at.is_none() {
+            self.refresh_idle_brand();
+            if self.brand_expired {
+                return;
+            }
             match id {
                 JOIN | CREATE => self.start(id == JOIN),
                 SUPPORT => {
@@ -432,6 +456,10 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
         WM_COMMAND | WM_TIMER | WM_CLOSE => {
             let handled = WINDOW.with(|shared| {
                 let Ok(mut shared) = shared.try_borrow_mut() else {
+                    if message == WM_CLOSE {
+                        let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, wparam, lparam) };
+                        return true;
+                    }
                     return false;
                 };
                 let Some(state) = shared.as_mut() else {
@@ -447,14 +475,8 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                         CBN_SELENDCANCEL => state.stop(),
                         _ => {}
                     },
-                    WM_TIMER => {
-                        state.tick();
-                        state.poll_host();
-                    }
-                    WM_CLOSE if state.session.is_some() => {
-                        state.exit_requested = true;
-                        state.stop();
-                    }
+                    WM_TIMER => state.tick(),
+                    WM_CLOSE => state.request_close(),
                     _ => return false,
                 }
                 true
@@ -520,7 +542,7 @@ fn launch(brand: Option<Brand>, host: Option<HostSdk>) -> windows::core::Result<
             if message.message == WM_KEYDOWN
                 && message.wParam.0 == usize::from(VK_ESCAPE.0)
                 && WINDOW.with(|shared| {
-                    shared.borrow().as_ref().is_some_and(|state| {
+                    shared.borrow_mut().as_mut().is_some_and(|state| {
                         if state.candidates.is_none() {
                             return false;
                         }
@@ -668,11 +690,13 @@ fn build_window(brand: Option<Brand>) -> windows::core::Result<Window> {
             live_control: None,
             identity: None,
             brand,
+            brand_expired: false,
             branded_fields,
         };
         state.set_identity(None);
         state.choices(false, false);
-        state.idle(true);
+        state.idle_actions(true);
+        enabled(state.end, false);
         Ok(state)
     }
 }

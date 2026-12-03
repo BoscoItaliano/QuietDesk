@@ -14,6 +14,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Write};
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc::Sender};
@@ -138,7 +139,12 @@ impl Process {
 impl Drop for Process {
     fn drop(&mut self) {
         self.input.take();
-        let _ = self.child.wait();
+        // The guest attempts a two-second server close on stdin EOF. A stalled helper
+        // must not hold the local panel open after its media and input have stopped.
+        let handle = windows::Win32::Foundation::HANDLE(self.child.as_raw_handle());
+        if unsafe { windows::Win32::System::Threading::WaitForSingleObject(handle, 3_000) } == windows::Win32::Foundation::WAIT_TIMEOUT {
+            let _ = self.child.kill();
+        }
     }
 }
 
@@ -464,14 +470,16 @@ pub(super) async fn run(
     mut stop: watch::Receiver<Option<&'static str>>,
     ui: Sender<Update>,
 ) {
+    // Keep guest cleanup (including the kernel's network close) outside the local session future.
+    let mut guest = None;
     let result = async {
-        let guest = Guest(Arc::new(Mutex::new(Process::launch(brand.is_some())?)));
+        let guest = guest.insert(Guest(Arc::new(Mutex::new(Process::launch(brand.is_some())?))));
         let open = match &brand {
             Some(brand) => json!({"server":brand.origin, "serverId":brand.server_id, "organizationId":brand.organization_id}),
             None => json!({"server":server}),
         };
         let _: bool = guest.request(open).await?;
-        invitation(&guest, code, brand.as_ref().map(|brand| brand.profile), &mut decisions, &ui).await
+        invitation(guest, code, brand.as_ref().map(|brand| brand.profile), &mut decisions, &ui).await
     };
     let expiry = async {
         if let Some(brand) = &brand {
@@ -547,7 +555,8 @@ mod tests {
         let (stop, stopped) = watch::channel(None);
         let (ui, updates) = std::sync::mpsc::channel();
         panel.session = Some(Session { decisions, stop, updates });
-        panel.idle(false);
+        panel.idle_actions(false);
+        super::super::enabled(panel.end, true);
 
         let provider = format!("{}组织尾", "W".repeat(77));
         let technician = format!("{}技术尾", "W".repeat(61));

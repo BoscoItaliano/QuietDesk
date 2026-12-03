@@ -6,7 +6,9 @@ The Rust crate `quietdesk-assist-sdk` exposes `AssistanceHost::CONTRACT_VERSION`
 
 The child opens its native window when `present()` is called. Invoke it from a user gesture in the host. Windows applies its normal focus policy. `status()` reports the panel's state as a typed enum and can return `Ready` before presentation. Both Create and Claim require actions in the native panel. Codes, identities and consent stay in that panel. The SDK sends one command byte per request and reads a bounded JSON state over inherited anonymous pipes. There is no system-wide listener or instance lookup.
 
-`end()` requests the native close flow and acknowledges `Ended` when that panel's active work has stopped. Host exit or dropping the SDK closes the command pipe, which requests the same close flow. Broken pipes, a closed panel and replies that time out are reported as `Closed`. Allow up to four seconds per request and run the synchronous SDK calls off a host GUI event loop. Network cleanup uses the guest kernel's existing close path and server-side lease.
+`end()` requests the native close flow immediately. `Ended` acknowledges that the panel has stopped local sharing. Account-service cleanup can finish later under the guest kernel's close path and server lease. A local stop in progress can report `Stopping`. Host exit or dropping the SDK closes its own command pipe and requests the same local shutdown.
+
+Run these synchronous calls off the host's GUI event loop. A presentation or status query that has no complete reply within four seconds returns `Unknown` and keeps the panel alive. A later call consumes the outstanding reply in order. A broken pipe or closed panel returns `Closed`. An explicit end allows up to eight seconds for its reply, then closes the pipes and returns `Closed` if it could not confirm completion. The constructor checks the SDK marker and launches the process. The application validates its brand before serving commands, so a package rejected at startup reports `Closed` on the first exchange.
 
 #### Run the Windows example
 
