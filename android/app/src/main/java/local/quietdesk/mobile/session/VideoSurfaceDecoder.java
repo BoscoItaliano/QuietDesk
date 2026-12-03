@@ -1,5 +1,6 @@
 package local.quietdesk.mobile.session;
 
+import android.graphics.Bitmap;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaCodecList;
@@ -10,6 +11,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
+import android.view.PixelCopy;
 import android.view.Surface;
 import java.io.IOException;
 import java.nio.ByteBuffer;
@@ -45,6 +47,27 @@ public final class VideoSurfaceDecoder {
     private PresentationListener presentationListener;
     private MediaCodec presentingCodec;
     private Presented presented;
+    private long renderedTag, releasedTag;
+    private long renderedAt;
+
+    synchronized Presented screenshotFrame() {
+        return running.get() && presentingCodec != null && renderedTag != 0
+                && SystemClock.elapsedRealtime() - renderedAt < 3_000 ? presented : null;
+    }
+
+    synchronized boolean copyPresented(Presented frame, Bitmap target, Handler handler,
+                                       PixelCopy.OnPixelCopyFinishedListener done) {
+        if (!frame.equals(screenshotFrame()) || renderedTag != releasedTag) return false;
+        long tag = renderedTag;
+        PixelCopy.request(surface, target, result -> {
+            boolean sameBuffer;
+            synchronized (this) {
+                sameBuffer = releasedTag == tag && frame.equals(screenshotFrame());
+            }
+            done.onPixelCopyFinished(sameBuffer ? result : PixelCopy.ERROR_SOURCE_NO_DATA);
+        }, handler);
+        return true;
+    }
 
     void setPresentationListener(PresentationListener listener) {
         presentationListener = listener;
@@ -52,6 +75,7 @@ public final class VideoSurfaceDecoder {
 
     private synchronized void retirePresentation() {
         presentingCodec = null;
+        renderedTag = releasedTag = 0;
         released.clear();
         if (presentationListener != null) {
             new Handler(Looper.getMainLooper()).post(() -> publishPresentation(null, null, 0));
@@ -61,7 +85,11 @@ public final class VideoSurfaceDecoder {
     private void publishPresentation(MediaCodec codec, Presented frame, long tag) {
         synchronized (this) {
             if (!running.get() || (codec != null && codec != presentingCodec)) return;
-            if (codec != null) released.entrySet().removeIf(entry -> entry.getKey() <= tag);
+            if (codec != null) {
+                released.entrySet().removeIf(entry -> entry.getKey() <= tag);
+                renderedTag = tag;
+                renderedAt = SystemClock.elapsedRealtime();
+            }
             if (Objects.equals(presented, frame)) return;
             presented = frame;
         }
@@ -328,6 +356,7 @@ public final class VideoSurfaceDecoder {
             int width = visibleSize(output, MediaFormat.KEY_WIDTH, "crop-left", "crop-right");
             int height = visibleSize(output, MediaFormat.KEY_HEIGHT, "crop-top", "crop-bottom");
             synchronized (this) {
+                releasedTag = newestTag;
                 released.put(newestTag, new Presented(newestIdentity, width, height));
                 if (released.size() > 64) released.remove(released.keySet().iterator().next());
             }

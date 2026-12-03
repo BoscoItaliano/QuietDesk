@@ -174,4 +174,9 @@
     <string name="assist_view_only">View only</string>
     <string name="assist_share_with_control">View and control</string>
     <string name="assist_managed_unavailable">Managed device assistance is unavailable. It requires a supported device, enterprise authorization, and a vendor integration.</string>
+    <string name="save_remote_screenshot">Save Remote Screenshot…</string>
+    <string name="remote_screenshot_unavailable">Screenshot unavailable. Wait for host permission and a confirmed picture.</string>
+    <string name="remote_screenshot_changed">The session, remote picture, or permission changed. Take another screenshot.</string>
+    <string name="remote_screenshot_failed">Could not save the remote screenshot. Check the destination and try again.</string>
+    <string name="remote_screenshot_saved">Remote screenshot saved</string>
 </resources>

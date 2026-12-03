@@ -16,6 +16,7 @@ mod host_bridge;
 pub mod jni_ffi;
 #[cfg(any(target_os = "android", test))]
 mod relay_trust;
+mod screenshot;
 mod tailnet_bridge;
 
 use jni_ffi::{
@@ -170,6 +171,7 @@ impl VideoQueue {
 struct ViewerSharedState {
     events: VecDeque<Value>,
     video: VideoQueue,
+    screenshot: screenshot::Screenshot,
     audio_pcm: VecDeque<Vec<f32>>,
     voice: collaboration_bridge::Voice,
     ack_sender: Option<mpsc::UnboundedSender<DecodeReceipt>>,
@@ -422,6 +424,7 @@ struct BridgeViewerPlatform {
 impl BridgeViewerPlatform {
     fn permission_snapshot_changed(&mut self, snapshot: Option<SessionPermissionSnapshot>) {
         let mut shared = self.shared.shared.lock().unwrap();
+        shared.screenshot.permission(snapshot);
         shared.permissions = snapshot;
         if snapshot.is_none() {
             shared.clipboard_tx = None;
@@ -553,6 +556,10 @@ impl BridgeViewerPlatform {
 }
 
 impl ViewerPlatform for BridgeViewerPlatform {
+    fn requests_presentation_binding(&self) -> bool {
+        self.collaboration
+    }
+
     fn manages_collaboration(&self) -> bool {
         self.collaboration
     }
@@ -743,7 +750,9 @@ impl ViewerPlatform for BridgeViewerPlatform {
     }
 
     fn media_receiving(&mut self, stream: Option<MediaStreamId>) {
-        self.shared.shared.lock().unwrap().video.receiving(stream);
+        let mut shared = self.shared.shared.lock().unwrap();
+        shared.screenshot.receiving(stream);
+        shared.video.receiving(stream);
     }
 
     fn media_video(
@@ -780,6 +789,9 @@ impl ViewerPlatform for BridgeViewerPlatform {
     }
 
     fn event(&mut self, event: ViewerEvent) {
+        if self.collaboration {
+            self.shared.shared.lock().unwrap().screenshot.observe(&event);
+        }
         let serialized = match event {
             ViewerEvent::Annotation { .. }
             | ViewerEvent::GamepadAccess(_)
@@ -1988,6 +2000,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                     {
                         let mut guard = platform_ref.shared.lock().unwrap();
                         guard.video.reset();
+                        guard.screenshot.reset();
                         guard.audio_pcm.clear();
                         guard.ack_sender = Some(ack_tx);
                         guard.relay_bridge = relay_bridge.clone();
@@ -2025,6 +2038,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                     } else {
                         run.await
                     };
+                    platform_ref.shared.lock().unwrap().screenshot.reset();
                     if let Some(mut route) = account_route {
                         route.ended(&result);
                         route.report(started_at, if result.retryable { "failed" } else { "ok" });
@@ -2961,6 +2975,30 @@ pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_view
 ) -> jstring {
     let events = poll_viewer_events_internal(handle as u64, max_events.max(1) as usize);
     unsafe { make_jstring(env, &events) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_viewerScreenshotToken(
+    _env: *mut JNIEnv,
+    _class: jclass,
+    handle: jlong,
+    session_high: jlong,
+    session_low: jlong,
+    transport_epoch: jlong,
+    codec_epoch: jlong,
+    width: jint,
+    height: jint,
+) -> jlong {
+    let Some(session) = VIEWERS.lock().unwrap().get(&(handle as u64)).cloned() else {
+        return 0;
+    };
+    let shared = session.shared.lock().unwrap();
+    let stream = MediaStreamId {
+        session_id: Uuid::from_u64_pair(session_high as u64, session_low as u64),
+        transport_epoch: transport_epoch as u32,
+        codec_epoch: codec_epoch as u32,
+    };
+    shared.screenshot.token(stream, width.into(), height.into()) as jlong
 }
 
 /// Android-private prefix: presentation tag, codec and flags, then the negotiated stream identity.
