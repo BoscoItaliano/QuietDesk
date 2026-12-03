@@ -114,6 +114,7 @@ struct Main {
     talk_pressed: Option<uuid::Uuid>,
     annotations: std::collections::BTreeMap<uuid::Uuid, super::annotation::Overlay>,
     participants: Vec<Participant>,
+    note_offers: std::collections::BTreeMap<Uuid, super::session_notes::Offer>,
     session_status: String,
     host_effects: quietdesk_core::messages::SessionEffectsState,
     displays: Vec<RemoteDisplayInfo>,
@@ -1027,6 +1028,8 @@ impl Main {
         );
         self.set_text(ACCOUNT_RESET, if state.login.web_url.is_empty() { "忘记密码" } else { "开启两步验证" });
         let _ = unsafe { EnableWindow(self.item(ACCOUNT_RESET), !state.login.web_url.is_empty() || !state.server.web_url.is_empty()) };
+        let notes = super::session_notes::Scope::from(&state).is_some();
+        let _ = unsafe { EnableWindow(self.item(ACCOUNT_NOTES), notes) };
         self.refresh_account_connect();
     }
 
@@ -1723,6 +1726,14 @@ impl Main {
     }
 
     fn account_command(&mut self, id: usize) {
+        if id == ACCOUNT_NOTES {
+            if let Some(account) = self.account.get() {
+                self.modal_prompt_open.store(true, Ordering::Release);
+                super::session_notes::show(self.window, account);
+                self.modal_prompt_open.store(false, Ordering::Release);
+            }
+            return;
+        }
         if id == ACCOUNT_TEAM {
             if let Some(account) = self.account.get()
                 && let Some(state) = account.snapshot()
@@ -2538,6 +2549,23 @@ impl Main {
         match notice {
             HostNotice::Approval(request) => self.show_connection_approval(request),
             HostNotice::AccountApproval(request) => self.show_account_approval(request),
+            HostNotice::SessionNoteOffer(id, offer) => {
+                self.note_offers.retain(|_, offer| !offer.approve.is_closed());
+                if !offer.approve.is_closed() {
+                    self.note_offers.insert(id, offer);
+                }
+            }
+            HostNotice::SessionNoteResult(id, scope, result) => {
+                if self.account.get().is_some_and(|account| scope.current(&account)) {
+                    match result {
+                        Ok(()) => {
+                            self.note_offers.remove(&id);
+                            self.update_session_status("已允许此设备在会话成功结束后投递一条留言。".into());
+                        }
+                        Err(error) => self.update_session_status(format!("无法授权会后留言：{error}")),
+                    }
+                }
+            }
             HostNotice::MappingApproval { target, consent: _consent, reply } => {
                 if !reply.is_closed() {
                     let host = target.host().parse::<std::net::IpAddr>().expect("validated mapping IP");
@@ -2830,6 +2858,9 @@ impl Main {
     fn participant_menu(&self) -> bool {
         let Ok(menu) = (unsafe { CreatePopupMenu() }) else { return false };
         let participants = self.participants.clone();
+        let account = self.account.get();
+        let notes =
+            |id| self.note_offers.get(&id).filter(|offer| !offer.approve.is_closed() && account.as_ref().is_some_and(|account| offer.scope.current(account)));
         let action = unsafe {
             let mut anchor = RECT::default();
             let _ = AppendMenuW(menu, MF_STRING, 1, w!("会话工具…"));
@@ -2837,7 +2868,7 @@ impl Main {
                 let _ = AppendMenuW(menu, MF_STRING, 2, w!("临时匹配或恢复本机显示模式…"));
             }
             for (index, viewer) in participants.iter().enumerate() {
-                let base = 10 + index * 2;
+                let base = 10 + index * 3;
                 let role = if viewer.controls { "键鼠控制" } else { "仅观看" };
                 let header = wide(&format!("{}（{}）", viewer.name.replace('&', "&&"), role));
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
@@ -2846,6 +2877,9 @@ impl Main {
                 let flags = if self.settings.allow_control && !viewer.deny_control { MF_STRING } else { MF_STRING | MF_GRAYED };
                 let _ = AppendMenuW(menu, flags, base, access);
                 let _ = AppendMenuW(menu, MF_STRING, base + 1, w!("移除观看者"));
+                if notes(viewer.id).is_some() {
+                    let _ = AppendMenuW(menu, MF_STRING, base + 2, w!("允许本次会后留言…"));
+                }
             }
             self.modal_prompt_open.store(true, Ordering::Release);
             let selected = if GetWindowRect(self.item(HOST_SESSION_TOOLS), &mut anchor).is_ok() {
@@ -2863,10 +2897,39 @@ impl Main {
             let _ = sharing.send(HostCommand::MatchLocalDisplay);
         }
         if let Some(index) = action.checked_sub(10)
-            && let Some(viewer) = participants.get(index / 2)
+            && let Some(viewer) = participants.get(index / 3)
             && let Some(sharing) = &self.sharing
         {
-            let action = if index % 2 == 1 {
+            if index % 3 == 2 {
+                if let Some(offer) = notes(viewer.id)
+                    && let Some(_consent) = super::app::acquire_local_consent(&offer.input_suspended)
+                {
+                    let expired = || notes(viewer.id).is_none();
+                    let consent = LocalHardwareConsent { expired: &expired, hardware_button: Cell::new(false) };
+                    let prompt = wide(&format!("允许 {} 在本次会话成功结束后向本机投递一条留言？", offer.label));
+                    let config = TASKDIALOGCONFIG {
+                        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+                        hwndParent: self.window,
+                        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_CALLBACK_TIMER,
+                        dwCommonButtons: TDCBF_YES_BUTTON | TDCBF_NO_BUTTON,
+                        pszWindowTitle: w!("QuietDesk · 会后留言"),
+                        pszMainInstruction: PCWSTR(prompt.as_ptr()),
+                        nDefaultButton: IDNO.0,
+                        pfCallback: Some(local_hardware_approval_event),
+                        lpCallbackData: std::ptr::from_ref(&consent) as isize,
+                        ..Default::default()
+                    };
+                    let mut button = 0;
+                    self.modal_prompt_open.store(true, Ordering::Release);
+                    let result = unsafe { TaskDialogIndirect(&config, Some(&mut button), None, None) };
+                    self.modal_prompt_open.store(false, Ordering::Release);
+                    if result.is_ok() && button == IDYES.0 && !expired() {
+                        let _ = offer.approve.try_send(());
+                    }
+                }
+                return false;
+            }
+            let action = if index % 3 == 1 {
                 ParticipantAction::Remove
             } else if viewer.controls {
                 ParticipantAction::ViewOnly
@@ -2939,6 +3002,7 @@ impl Main {
                 | ACCOUNT_REGISTER
                 | ACCOUNT_RESET
                 | ACCOUNT_FILES
+                | ACCOUNT_NOTES
                 | ACCOUNT_MAPPING,
                 BN_CLICKED,
             ) => self.account_command(id),
@@ -3881,6 +3945,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             annotations: Default::default(),
             talk_pressed: None,
             participants: Vec::new(),
+            note_offers: Default::default(),
             session_status: String::new(),
             host_effects: Default::default(),
             auto_reconnect: watch::Sender::new(settings.auto_reconnect),
@@ -3983,7 +4048,7 @@ fn workspace_enter(window: HWND, message: &MSG) -> bool {
             | UPDATE_NOTES | RECENT_SCOPE | ALL_SCOPE | OPEN_DEVICE | DETAIL_CONNECT | DETAIL_OPTIONS | DETAIL_DISPLAY | DETAIL_TRANSPORT | DETAIL_SETTINGS
             | DETAIL_EDIT | DETAIL_MENU | DIRECT_MODE | TAILNET_MODE | SYNCED_RELAY_MODE | OPEN_SYNCED_RELAY | CANCEL_CONNECTION | ACCOUNT_LOGIN
             | ACCOUNT_PROBE | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN | ACCOUNT_CODE_LOGIN | ACCOUNT_CONNECT | ACCOUNT_BOOK_EDIT | ACCOUNT_BOOK_GROUPS
-            | ACCOUNT_TEAM | ACCOUNT_FILES | APP_LANGUAGE | NEW_OPTIONS | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | PRIVACY_SHARING
+            | ACCOUNT_TEAM | ACCOUNT_FILES | ACCOUNT_NOTES | APP_LANGUAGE | NEW_OPTIONS | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | PRIVACY_SHARING
             | DIAGNOSTIC_EXPORT | ABOUT | DETAIL_READY | MANAGE_RECORDS | FINISH_MANAGING | AUTHORIZED_DEVICES | DRAFT_DISPLAY | DRAFT_TRANSPORT
             | RETURN_CONNECTION | FORGET | TAB_ACCOUNT_LINES | LINE_WEB | LINE_PREV | LINE_NEXT | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH
             | ID_LIST_BACK | ID_LIST_ADD | ID_LIST_REMOVE | ID_VISIT_BLOCK | ID_VISIT_REPORT | HOST_SESSION_TOOLS | MACHINE_DISABLE | MACHINE_RESERVE
