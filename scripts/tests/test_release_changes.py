@@ -164,6 +164,7 @@ class PathClassificationTests(unittest.TestCase):
             "prototypes/browser-control/controller.js",
             "windows/labs/rwp75/camera.cpp",
             "examples/assist-host/HostExample.swift",
+            "examples/integration-v1/quietdesk_v1.py",
             "scripts/browser-host-checks.cjs",
             "scripts/browser-account-checks.cjs",
             "protocol/README.md",

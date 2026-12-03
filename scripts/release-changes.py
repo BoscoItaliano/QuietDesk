@@ -160,7 +160,7 @@ IGNORED_EXACT_FILES = frozenset({
 IGNORED_PREFIXES = (
     "prototypes/browser-control/",
     "windows/labs/rwp75/",
-    "examples/assist-host/",
+    "examples/",
     "protocol/fixtures/",
     "docs/",
     ".devin/",
