@@ -18,6 +18,7 @@ final class GuestSession: ObservableObject {
     @Published private(set) var invitationCode: String?
     @Published private(set) var technician: String?
     @Published private(set) var confirming = false
+    @Published private(set) var windowOnly = false
     @Published private(set) var sharing = false
     @Published private(set) var controlling = false
     @Published private(set) var screenAllowed = false
@@ -27,26 +28,32 @@ final class GuestSession: ObservableObject {
     private let screenPermission: () -> Bool
     private let inputPermission: () -> Bool
     private let prepareDesktop: () async throws -> Desktop
+    private let prepareWindow: (@escaping (String) -> Void) async throws -> Desktop
     private let onExit: () -> Void
     private let clock = ContinuousClock()
     private var helper: GuestHelper?
     private var worker: Task<Void, Never>?
     private var expiryTimer: Task<Void, Never>?
     private var captureTask: Task<Void, Never>?
+    private var selectionTask: Task<Void, Never>?
     private var lease: ContinuousClock.Instant?
     private var desktop: Desktop?
     private var host: TemporaryAssistanceHost?
     private var admitted = false
+    private var choosingWindow = false
     private var pendingDecision: String?
     private var approvedLocally = false
     private var didShare = false
 
     init(executable: URL, screenPermission: @escaping () -> Bool, inputPermission: @escaping () -> Bool,
-         prepareDesktop: @escaping () async throws -> Desktop, onExit: @escaping () -> Void) {
+         prepareDesktop: @escaping () async throws -> Desktop,
+         prepareWindow: @escaping (@escaping (String) -> Void) async throws -> Desktop,
+         onExit: @escaping () -> Void) {
         self.executable = executable
         self.screenPermission = screenPermission
         self.inputPermission = inputPermission
         self.prepareDesktop = prepareDesktop
+        self.prepareWindow = prepareWindow
         self.onExit = onExit
     }
 
@@ -66,7 +73,7 @@ final class GuestSession: ObservableObject {
     }
 
     func decide(view: Bool) {
-        guard confirming else { return }
+        guard confirming, !windowOnly else { return }
         refreshPermissions()
         guard !view || screenAllowed else { return }
         pendingDecision = view ? "view" : "deny"
@@ -75,15 +82,37 @@ final class GuestSession: ObservableObject {
         status = "正在提交选择…"
     }
 
+    func chooseWindow() {
+        guard confirming, !windowOnly else { return }
+        choosingWindow = true
+        confirming = false
+        status = "请在系统选择器中选择一个窗口。技术员只能观看这个窗口。"
+        selectionTask = Task {
+            do {
+                let selected = try await prepareWindow { [weak self] reason in self?.finish(reason) }
+                guard !Task.isCancelled else { selected.stop(); return }
+                desktop = selected
+                windowOnly = true
+                choosingWindow = false
+                pendingDecision = "view"
+                approvedLocally = true
+                confirming = false
+                status = "正在提交单窗口观看批准…"
+            } catch {
+                if !Task.isCancelled { finish(error.localizedDescription) }
+            }
+        }
+    }
+
     func refreshPermissions() {
         screenAllowed = screenPermission()
         inputAllowed = inputPermission()
         if controlling && !inputAllowed { setControl(false) }
-        if host != nil && !screenAllowed { finish("屏幕录制权限已撤回") }
+        if host != nil && !windowOnly && !screenAllowed { finish("屏幕录制权限已撤回") }
     }
 
     func toggleControl() {
-        guard sharing else { return }
+        guard sharing, !windowOnly else { return }
         refreshPermissions()
         if sharing && inputAllowed { setControl(!controlling) }
     }
@@ -93,6 +122,8 @@ final class GuestSession: ObservableObject {
         host = nil
         captureTask?.cancel()
         captureTask = nil
+        selectionTask?.cancel()
+        selectionTask = nil
         desktop?.stop()
         desktop = nil
         expiryTimer?.cancel()
@@ -106,6 +137,8 @@ final class GuestSession: ObservableObject {
         sharing = false
         controlling = false
         confirming = false
+        choosingWindow = false
+        windowOnly = false
         admitted = false
         pendingDecision = nil
         approvedLocally = false
@@ -149,8 +182,10 @@ final class GuestSession: ObservableObject {
             case "confirmation":
                 invitationCode = nil
                 technician = latest.technician
-                confirming = pendingDecision == nil
-                if confirming { status = approvalError ?? "请核对技术员身份，再决定是否共享主屏幕。" }
+                confirming = pendingDecision == nil && !choosingWindow
+                if confirming {
+                    status = approvalError ?? "请核对技术员身份，再选择共享范围。"
+                }
             case "approved", "connected":
                 guard approvedLocally else { throw DeskError.invalid("仍需在本机同意观看") }
                 confirming = false
@@ -181,6 +216,9 @@ final class GuestSession: ObservableObject {
 
             do {
                 latest = try await request(next, helper: helper)
+                if windowOnly, next.action == "decide", latest.state == "confirmation" {
+                    throw DeskError.invalid("单窗口观看批准未生效，协助已结束")
+                }
                 if next.action == "decide" { approvalError = nil }
                 delay = latest.pollInterval
                 if latest.state == "connected" { reported = true }
@@ -191,6 +229,10 @@ final class GuestSession: ObservableObject {
                 delay = .seconds(1)
             } catch let error as GuestHelper.Failure where next.action == "decide" && next.decision == "view" {
                 try Task.checkCancellation()
+                if windowOnly {
+                    finish(error.localizedDescription)
+                    return
+                }
                 // A relay provisioning failure leaves confirmation open on the service.
                 approvalError = error.localizedDescription
                 status = error.localizedDescription
@@ -228,20 +270,28 @@ final class GuestSession: ObservableObject {
     }
 
     private func openHost(_ route: TemporaryAssistance.Route) async throws {
-        let desktop = try await prepareDesktop()
+        let desktop: Desktop
+        if windowOnly {
+            guard let selected = self.desktop else { throw DeskError.invalid("所选窗口已失效") }
+            desktop = selected
+        } else {
+            desktop = try await prepareDesktop()
+        }
         try Task.checkCancellation()
-        guard screenPermission(), let lease, clock.now < lease else {
+        guard (windowOnly || screenPermission()), let lease, clock.now < lease else {
             throw DeskError.invalid("录屏权限或协助授权已失效")
         }
         self.desktop = desktop
         let host = try TemporaryAssistanceHost(route: route, hello: desktop.hello, deadline: lease)
         self.host = host
-        host.onInput = desktop.input
-        host.onRelease = desktop.release
+        if !windowOnly {
+            host.onInput = desktop.input
+            host.onRelease = desktop.release
+        }
         host.onAcknowledgement = desktop.acknowledge
         host.onEnd = { [weak self] reason in self?.finish(reason) }
         host.onAdmitted = { [weak self, weak host] in
-            guard let self, let host else { return }
+            guard let self, let host, !self.admitted else { return }
             self.admitted = true
             self.didShare = true
             let send = host.frameSender()
@@ -254,7 +304,7 @@ final class GuestSession: ObservableObject {
                     }
                     try Task.checkCancellation()
                     self.sharing = true
-                    self.status = "正在共享主屏幕"
+                    self.status = self.windowOnly ? "正在共享所选窗口，仅观看" : "正在共享主屏幕"
                 } catch is CancellationError {}
                 catch { if !Task.isCancelled { self.finish(error.localizedDescription) } }
             }

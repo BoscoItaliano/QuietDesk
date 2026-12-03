@@ -149,7 +149,8 @@ func TestTemporaryAssistMacGuest(t *testing.T) {
 		return startMacAssist(t, path, append(args, code...)...)
 	}
 
-	for _, terminal := range []wire.AssistState{wire.AssistDenied, wire.AssistRevoked} {
+	for _, choice := range []string{"deny", "withdraw", "cancel-picker"} {
+		terminal := wire.AssistRevoked
 		create, err := kernel.NewAssistInvitation()
 		if err != nil {
 			t.Fatal(err)
@@ -159,12 +160,25 @@ func TestTemporaryAssistMacGuest(t *testing.T) {
 		}
 		guest := start(f.url, create.Code)
 		guest.expect(technician)
-		if terminal == wire.AssistDenied {
+		switch choice {
+		case "deny":
+			terminal = wire.AssistDenied
 			guest.send("deny")
 			guest.expect("求助者拒绝了邀请")
-		} else {
+		case "withdraw":
 			request(wire.AssistClose, create.Invite)
 			guest.expect("邀请已撤回")
+		case "cancel-picker":
+			guest.send("choose-window")
+			guest.expect("picking-window")
+			if reply := request(wire.AssistStatus, create.Invite); reply.State != wire.AssistConfirmation {
+				t.Fatalf("picker must complete before local approval, got %s", reply.State)
+			}
+			guest.send("cancel-picker")
+			guest.expect("synthetic picker canceled")
+			waitStatus(wire.AssistStatus, create.Invite, func(reply wire.AssistStatusResponse) bool {
+				return reply.State == terminal
+			})
 		}
 		if result := request(wire.AssistStatus, create.Invite); result.State != terminal || result.Handoff != nil {
 			t.Fatalf("expected terminal invitation %s, got %s", terminal, result.State)
@@ -194,7 +208,8 @@ func TestTemporaryAssistMacGuest(t *testing.T) {
 	}))
 	defer outer.Close()
 	// Run a fresh guest process after the offline lease expires.
-	for _, ending := range []string{"offline", "revoke-screen", "end"} {
+	for _, ending := range []string{"offline", "revoke-screen", "end", "lose-window", "end-window"} {
+		window := ending == "lose-window" || ending == "end-window"
 		offline.Store(false)
 		guest := start(outer.URL)
 		code := guest.next()
@@ -231,7 +246,13 @@ func TestTemporaryAssistMacGuest(t *testing.T) {
 		if before := request(wire.AssistHandoff, claim.Invite); before.Handoff != nil {
 			t.Fatal("handoff was available before local screen permission and approval")
 		}
-		guest.send("view")
+		if window {
+			guest.send("choose-window")
+			guest.expect("picking-window")
+			guest.send("select-window")
+		} else {
+			guest.send("view")
+		}
 		route := waitStatus(wire.AssistHandoff, claim.Invite, func(reply wire.AssistStatusResponse) bool { return reply.Handoff != nil })
 		// The viewer app retries briefly while the host registers its relay listener.
 		time.Sleep(750 * time.Millisecond)
@@ -242,7 +263,11 @@ func TestTemporaryAssistMacGuest(t *testing.T) {
 		}
 		viewer.send(string(encoded))
 		viewer.expect("view")
-		guest.expect("capture")
+		if window {
+			guest.expect("window-capture")
+		} else {
+			guest.expect("capture")
+		}
 		viewer.expect("first-frame")
 		waitStatus(wire.AssistStatus, claim.Invite, func(reply wire.AssistStatusResponse) bool { return reply.State == wire.AssistActive })
 		for _, action := range []wire.AssistAction{wire.AssistHandoff, wire.AssistClose} {
@@ -256,12 +281,14 @@ func TestTemporaryAssistMacGuest(t *testing.T) {
 		viewer.send("barrier")
 		guest.expect("barrier")
 		guest.send("toggle")
-		viewer.expect("control")
-		viewer.send("6")
-		guest.expect("input-6")
-		guest.send("toggle")
-		guest.expect("released")
-		viewer.expect("view")
+		if !window {
+			viewer.expect("control")
+			viewer.send("6")
+			guest.expect("input-6")
+			guest.send("toggle")
+			guest.expect("released")
+			viewer.expect("view")
+		}
 		viewer.send("7")
 		viewer.send("barrier")
 		guest.expect("barrier")
@@ -281,6 +308,13 @@ func TestTemporaryAssistMacGuest(t *testing.T) {
 		case "end":
 			guest.send("end")
 			guest.expect("stopped")
+		case "lose-window":
+			guest.send("lose-window")
+			guest.expect("window-stopped")
+			guest.expect("synthetic selected window lost")
+		case "end-window":
+			guest.send("end")
+			guest.expect("window-stopped")
 		}
 		viewer.expect("disconnected")
 		guest.expect("exit")
@@ -300,4 +334,5 @@ func TestTemporaryAssistMacGuest(t *testing.T) {
 	}
 	t.Log("PASS one technician won each simultaneous claim, the other account could neither join nor end it, and a fresh code connected after offline lease expiry")
 	t.Log("PASS the Swift viewer decoded video, control withdrawal released keys, and screen permission withdrawal, normal end, or lease lapse disconnected both processes")
+	t.Log("PASS synthetic single-window selection held approval until picked, forwarded its fixture frame, rejected input, and terminated on picker cancellation, source loss or local end")
 }

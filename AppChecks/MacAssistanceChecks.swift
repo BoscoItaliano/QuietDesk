@@ -22,11 +22,14 @@ enum MacAssistanceChecks {
         var pressed = false
         var exit = false
         var captured = false
+        var selection: CheckedContinuation<Void, Error>?
+        var endWindow: ((String) -> Void)?
         let hello = Hello(name: "Synthetic Mac guest", width: 32, height: 32, settings: StreamSettings(),
                           canControl: false, capabilityNegotiationV1: true)
         let session = GuestSession(executable: URL(fileURLWithPath: args[3]), screenPermission: { screen },
             inputPermission: { true }, prepareDesktop: {
-                GuestSession.Desktop(hello: hello, start: { send, _ in
+                if endWindow != nil { emit("unexpected-desktop") }
+                return GuestSession.Desktop(hello: hello, start: { send, _ in
                     captured = true
                     emit("capture")
                     send(frame)
@@ -39,6 +42,19 @@ enum MacAssistanceChecks {
                 }, release: {
                     if pressed { emit("released"); pressed = false }
                 }, acknowledge: { _ in emit("barrier") })
+            }, prepareWindow: { onEnd in
+                try await withCheckedThrowingContinuation { continuation in
+                    selection = continuation
+                    emit("picking-window")
+                }
+                endWindow = onEnd
+                return GuestSession.Desktop(hello: hello, start: { send, _ in
+                    captured = true
+                    emit("window-capture")
+                    send(frame)
+                }, stop: { emit("window-stopped") }, input: { _ in
+                    emit("unexpected-window-input")
+                }, release: {}, acknowledge: { _ in emit("barrier") })
             }, onExit: { exit = true; emit("exit") })
         session.start(server: args[2], code: args.count > 5 ? args[5] : nil)
         var postedCode = false
@@ -64,6 +80,14 @@ enum MacAssistanceChecks {
             case "view":
                 screen = true
                 session.decide(view: true)
+            case "choose-window": session.chooseWindow()
+            case "select-window":
+                selection?.resume()
+                selection = nil
+            case "cancel-picker":
+                selection?.resume(throwing: DeskError.invalid("synthetic picker canceled"))
+                selection = nil
+            case "lose-window": endWindow?("synthetic selected window lost")
             case "deny": session.decide(view: false)
             case "toggle": session.toggleControl()
             case "revoke-screen":
@@ -72,7 +96,7 @@ enum MacAssistanceChecks {
             case "end": session.finish("协助已结束", exit: true)
             default: throw DeskError.invalid("Unexpected fixture command")
             }
-            if command == "end" || command == "revoke-screen" { break }
+            if ["end", "revoke-screen", "cancel-picker", "lose-window"].contains(command) { break }
         }
         while session.running || !exit && (captured || session.status == "协助已结束") {
             try await Task.sleep(for: .milliseconds(20))

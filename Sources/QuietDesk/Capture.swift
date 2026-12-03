@@ -523,7 +523,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
     struct CapturePlan {
         fileprivate let filter: SCContentFilter
-        fileprivate let displayID: CGDirectDisplayID
+        fileprivate let displayID: CGDirectDisplayID?
         let sourceWidth: Int
         let sourceHeight: Int
         fileprivate let settings: StreamSettings
@@ -556,6 +556,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var encoder: VideoEncoder?
     private var encoderID = UUID()
     private var displayID: CGDirectDisplayID?
+    private var windowCaptureSignalAt: TimeInterval?
     private var currentSettings = StreamSettings()
     private var videoSendBacklogLimited = false
     private var outputWidth = 0
@@ -707,6 +708,23 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         return CapturePlan(filter: filter, displayID: display.displayID, sourceWidth: source.width,
                            sourceHeight: source.height, settings: settings, viewport: viewport, width: width, height: height,
                            colorSpace: displayColorSpace(display.displayID))
+    }
+
+    @available(macOS 14.2, *)
+    static func prepareSelectedWindow(filter: SCContentFilter, settings: StreamSettings) throws -> CapturePlan {
+        guard filter.style == .window else { throw DeskError.invalid("只能共享一个窗口") }
+        if #available(macOS 15.2, *), filter.includedWindows.count != 1 {
+            throw DeskError.invalid("找不到可共享的单个窗口")
+        }
+        let size = filter.contentRect.size
+        let scale = CGFloat(filter.pointPixelScale)
+        let width = size.width * scale, height = size.height * scale
+        guard (1...65535).contains(width), (1...65535).contains(height) else {
+            throw DeskError.invalid("所选窗口无法采集")
+        }
+        let (outputWidth, outputHeight) = settings.dimensions(width: Int(width), height: Int(height))
+        return CapturePlan(filter: filter, displayID: nil, sourceWidth: Int(width), sourceHeight: Int(height),
+                           settings: settings, viewport: nil, width: outputWidth, height: outputHeight, colorSpace: .sRGB)
     }
 
     private static func sourceDimensions(filter: SCContentFilter, displayID: CGDirectDisplayID) -> (width: Int, height: Int) {
@@ -880,7 +898,8 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                chromaSubsampling: VideoChromaSubsampling = .yuv420,
                capturesAudio: Bool = false,
                includesCursor: Bool = true, main10PQ: Bool = false) async throws {
-        let wantsHDR = main10PQ && allowsMain10PQ
+        let wantsHDR = capture.displayID != nil && main10PQ && allowsMain10PQ
+        let capturesAudio = capture.displayID != nil && capturesAudio
         do {
             try await startCapture(capture, codec: codec, chromaSubsampling: chromaSubsampling,
                                    capturesAudio: capturesAudio, includesCursor: includesCursor, main10PQ: wantsHDR)
@@ -904,9 +923,9 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let source: HostCapturePool.Source?
         let stream: SCStream
         let lifecycle: CaptureLifecycle
-        if let sharedCapture {
+        if let displayID = capture.displayID, let sharedCapture {
             configuration.queueDepth = max(configuration.queueDepth, 6)
-            let format = HostCapturePool.Format(display: capture.displayID, width: width, height: height,
+            let format = HostCapturePool.Format(display: displayID, width: width, height: height,
                 fps: settings.framesPerSecond, cursor: includesCursor, chroma: encoder.chromaSubsampling,
                 color: capture.colorSpace, main10PQ: encoder.main10PQ)
             let attached = try sharedCapture.attach(self, format: capturesAudio ? nil : format,
@@ -916,6 +935,10 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             lifecycle = attached.lifecycle
         } else {
             source = nil
+            if capture.displayID == nil {
+                configuration.ignoreGlobalClipSingleWindow = true
+                if #available(macOS 14.2, *) { configuration.includeChildWindows = false }
+            }
             stream = SCStream(filter: capture.filter, configuration: configuration, delegate: self)
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
             lifecycle = CaptureLifecycle(stream: stream)
@@ -943,6 +966,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             activeFilter = capture.filter
             excludedWindowIDs = []
             displayID = capture.displayID
+            windowCaptureSignalAt = capture.displayID == nil ? SessionClock.now : nil
             outputWidth = width
             outputHeight = height
             sourceWidth = capture.sourceWidth
@@ -958,9 +982,13 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             let watchdog = DispatchSource.makeTimerSource(queue: queue)
             watchdog.schedule(deadline: .now() + 2, repeating: 2)
             watchdog.setEventHandler { [weak self] in
-                guard let self, self.running,
-                      let message = self.frameFlow.stalled(at: SessionClock.now) else { return }
-                self.reportError(DeskError.invalid(message))
+                guard let self, self.running else { return }
+                let now = SessionClock.now
+                if let seen = self.windowCaptureSignalAt, now - seen >= 10 {
+                    self.endSelectedWindow("所选窗口已停止提供画面")
+                } else if let message = self.frameFlow.stalled(at: now) {
+                    self.reportError(DeskError.invalid(message))
+                }
             }
             self.watchdog = watchdog
             watchdog.resume()
@@ -968,10 +996,13 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         do {
             if let source, let sharedCapture { try await sharedCapture.start(source, output: self) }
             else { try await lifecycle.start() }
-            if encoder.main10PQ {
-                let deadline = SessionClock.now + 2
+            let selectedWindow = capture.displayID == nil
+            if encoder.main10PQ || selectedWindow {
+                let deadline = SessionClock.now + (selectedWindow ? 10 : 2)
                 while !queue.sync(execute: { self.stream === stream && lastCapture != nil }) {
-                    guard SessionClock.now < deadline else { throw DeskError.invalid("HDR 采集格式未就绪") }
+                    guard SessionClock.now < deadline else {
+                        throw DeskError.invalid(selectedWindow ? "所选窗口未提供可共享的画面" : "HDR 采集格式未就绪")
+                    }
                     try await Task.sleep(for: .milliseconds(25))
                 }
             }
@@ -980,7 +1011,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 guard self.stream === stream, running else { return false }
                 captureStarted = true
                 syncAudioDeliveryState()
-                if encoder.main10PQ { pump() }
+                if encoder.main10PQ || selectedWindow { pump() }
                 return true
             }
             guard current else { throw CancellationError() }
@@ -1407,6 +1438,9 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let snapshot = try queue.sync { () throws -> (SCStream, StreamSettings, Bool, VideoCodec, VideoChromaSubsampling, CGDirectDisplayID?, SCContentFilter?, Int, Int, Int, Int, VideoColorSpace, Set<CGWindowID>, Bool, Bool, main10PQ: Bool) in
             guard running, captureStarted, let stream else {
                 throw DeskError.invalid("屏幕采集尚未就绪，请稍后切换显示器")
+            }
+            guard windowCaptureSignalAt == nil, capture.displayID != nil else {
+                throw DeskError.invalid("单窗口共享期间无法切换采集来源")
             }
             if let operation = cursorOperationID {
                 cancelCursorOperation(operation)
@@ -1872,6 +1906,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             audioOutputAttached = false
             syncAudioDeliveryState()
             activeFilter = nil
+            windowCaptureSignalAt = nil
             displayChangeTime = nil
             stream = nil
             lifecycle = nil
@@ -1883,6 +1918,10 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         queue.async { [weak self] in
             guard let self, self.running, self.stream === stream else { return }
+            if self.windowCaptureSignalAt != nil {
+                self.endSelectedWindow("窗口共享已停止：\(error.localizedDescription)")
+                return
+            }
             if let waiter = self.cursorFrameWaiter { self.finishCursorFrameWaiter(waiter.id, result: .failure(error)) }
             if (error as NSError).domain == SCStreamErrorDomain,
                (error as NSError).code == SCStreamError.Code.userStopped.rawValue {
@@ -1891,6 +1930,27 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             }
             self.reportError(error, message: "屏幕采集停止：\(error.localizedDescription)")
         }
+    }
+
+    func streamDidBecomeInactive(_ stream: SCStream) {
+        endSelectedWindow(stream, reason: "所选窗口已关闭")
+    }
+
+    func outputVideoEffectDidStart(for stream: SCStream) {
+        endSelectedWindow(stream, reason: "所选窗口的共享画面启用了视频效果")
+    }
+
+    private func endSelectedWindow(_ stream: SCStream, reason: String) {
+        queue.async { [weak self] in
+            guard let self, self.stream === stream else { return }
+            self.endSelectedWindow(reason)
+        }
+    }
+
+    private func endSelectedWindow(_ reason: String) {
+        guard running, windowCaptureSignalAt != nil else { return }
+        running = false
+        reportError(DeskError.invalid(reason))
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -1903,8 +1963,21 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         guard type == .screen else { return }
         guard running, self.stream === stream, CMSampleBufferIsValid(sampleBuffer),
               let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-              let status = attachments.first?[.status] as? Int,
-              status == SCFrameStatus.complete.rawValue,
+              let info = attachments.first,
+              let status = info[.status] as? Int else { return }
+        if windowCaptureSignalAt != nil {
+            if #available(macOS 14.2, *), info[.presenterOverlayContentRect] != nil {
+                endSelectedWindow("所选窗口的共享画面启用了视频效果")
+                return
+            }
+            switch SCFrameStatus(rawValue: status) {
+            case .complete, .idle, .started: windowCaptureSignalAt = SessionClock.now
+            default:
+                endSelectedWindow("所选窗口已不可共享")
+                return
+            }
+        }
+        guard status == SCFrameStatus.complete.rawValue,
               let buffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         if !reconfiguring, (CVPixelBufferGetWidth(buffer) != outputWidth || CVPixelBufferGetHeight(buffer) != outputHeight) { return }
         guard reconfiguring || acceptsCaptureFormat(buffer) else { return }
@@ -2076,7 +2149,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
     private func pump() {
         guard running, !reconfiguring, !sessionPaused, !cursorGate.needsFreshFrame, !frameFlow.encodingFailed else { return }
-        if !captureStarted && encoder?.main10PQ == true { return }
+        if !captureStarted && (encoder?.main10PQ == true || windowCaptureSignalAt != nil) { return }
         discardMismatchedFrame()
         guard let latest else {
             // A one-shot timer may have fired during a configuration that was cancelled or rolled back.
