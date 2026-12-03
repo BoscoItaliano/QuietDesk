@@ -36,13 +36,13 @@ impl ConnectionInvitation {
     /// Parses pasted invitation text; returns `None` if incomplete or malformed so ordinary text fields stay untouched.
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim();
-        if text.len() > Self::MAXIMUM_LENGTH || text.len() < Self::PREFIX.len() {
+        if text.len() > Self::MAXIMUM_LENGTH {
             return None;
         }
-        if !text[..Self::PREFIX.len()].eq_ignore_ascii_case(Self::PREFIX) {
+        let (scheme, body) = text.split_at_checked(Self::PREFIX.len())?;
+        if !scheme.eq_ignore_ascii_case(Self::PREFIX) {
             return None;
         }
-        let body = &text[Self::PREFIX.len()..];
         let (endpoint, code_part) = body.split_once('#')?;
         if code_part.contains('#') {
             return None;
@@ -204,6 +204,7 @@ mod tests {
         let code = key.code();
         for invalid in [
             "192.168.1.10".to_string(),
+            "来自 Mac 的邀请链接".to_string(),
             "192.168.1.10:5908".to_string(),
             code.clone(),
             "quietdesk://192.168.1.10:5908".to_string(),

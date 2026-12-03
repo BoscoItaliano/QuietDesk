@@ -33,16 +33,6 @@ impl Destination {
     }
 
     pub fn invitation(text: &str) -> Result<Self> {
-        let text = text.trim();
-        // The shared parser expects the ASCII scheme before splitting the invitation.
-        if !text
-            .get(..ConnectionInvitation::PREFIX.len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(ConnectionInvitation::PREFIX))
-        {
-            return Err(DeskError::invalid(
-                "Expected a QuietDesk pairing invitation",
-            ));
-        }
         let invite = ConnectionInvitation::parse(text)
             .ok_or_else(|| DeskError::invalid("Invalid QuietDesk pairing invitation"))?;
         Self::paired(
