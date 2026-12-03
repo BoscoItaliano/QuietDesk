@@ -188,6 +188,18 @@ public final class MobileViewerSession: ObservableObject {
     // M-WP6 embedded Tailscale / Headscale state
     @Published public private(set) var activeTailnetBridge: MobileTailnetManager.OpenedBridge?
     @Published public private(set) var accountLineLabel: String?
+    @Published private(set) var accountRouteSelectionReason: DiagnosticRoute.SelectionReason?
+    private var accountRequiresProxy = false
+
+    var accountRouteSelectionLabel: String? {
+        switch accountRouteSelectionReason {
+        case .accountPlan: "账号线路顺序"
+        case .accountMeasuredQuality: "近期建连耗时与会话延迟"
+        case .accountRecentFailure: "避开近期连接失败的线路"
+        case .routeFallback: "已切换到可用备选线路"
+        default: nil
+        }
+    }
     @Published public private(set) var awaitingIDConfirmation = false
     @Published public private(set) var needsIDCode = false
     @Published private var savedIDRecordID: UUID?
@@ -982,7 +994,7 @@ public final class MobileViewerSession: ObservableObject {
         }
     }
 
-    private func dialAttempt(attemptNumber: Int) {
+    private func dialAttempt(attemptNumber: Int, reopenAccountRoute: (@MainActor () async throws -> MobileAccountRoute)? = nil) {
         guard let target else { return }
         teardownActiveTransport()
         attemptGeneration &+= 1
@@ -1003,6 +1015,12 @@ public final class MobileViewerSession: ObservableObject {
         decoder = VideoDecoder()
         relayPeerPathState = .relay
 
+        if let reopenAccountRoute {
+            mediaPathLabel = "正在建立账号连接…"
+            updateIdleTimer()
+            openAccountRoute(target: target, generation: generation, open: reopenAccountRoute)
+            return
+        }
         let trimmedHost = target.host.trimmingCharacters(in: .whitespacesAndNewlines)
         if teamDevice != nil || idAddress != nil || target.accountDeviceID != nil || AccountAddress.hasPrefix(trimmedHost) {
             dialAccount(target: target, generation: generation)
@@ -1153,15 +1171,15 @@ public final class MobileViewerSession: ObservableObject {
             return
         }
         let address = idAddress
-        let directoryID = address == nil ? target.accountDeviceID ?? (try? AccountAddress.parsed(target.host)).flatMap { parsed in
+        let directoryID = accountTargetID ?? (address == nil ? target.accountDeviceID ?? (try? AccountAddress.parsed(target.host)).flatMap { parsed in
             account.snapshot?.devices.first(where: { $0.nid == parsed.nid })?.uuid
-        } : nil
+        } : nil)
         guard teamDevice != nil || address != nil || directoryID != nil else {
             phase = .ended(reason: "未在本账号目录中找到该设备")
             return
         }
 
-        accountTargetID = address == nil ? directoryID : nil
+        accountTargetID = directoryID
         if accountObservation == nil {
             knownAccountRevocations = account.snapshot?.revocationCutoffs ?? [:]
             accountObservation = account.$snapshot.sink { [weak self] state in
@@ -1177,16 +1195,25 @@ public final class MobileViewerSession: ObservableObject {
             self.awaitingIDConfirmation = true
         }
         let team = teamDevice
+        let requireProxy = accountRequiresProxy
+        let onProxy: @MainActor (UUID) -> Void = { [weak self] device in
+            guard let self, !Task.isCancelled else { return }
+            self.accountTargetID = device
+            self.accountRequiresProxy = true
+        }
         openAccountRoute(target: target, generation: generation) {
             if let team {
                 return try await account.openTeamRoute(to: team, onAwaitingHostResult: waitForHost)
             }
+            if let directoryID {
+                return try await account.openRoute(to: directoryID, onProxy: onProxy, requireProxy: requireProxy)
+            }
             if let address {
                 return try await account.openIDRoute(to: address, secret: secret, approval: approval,
-                                                     onAwaitingHostResult: waitForHost)
+                                                     onAwaitingHostResult: waitForHost, onProxy: onProxy,
+                                                     requireProxy: requireProxy)
             }
-            guard let directoryID else { throw CancellationError() }
-            return try await account.openRoute(to: directoryID)
+            throw CancellationError()
         }
     }
 
@@ -1201,7 +1228,15 @@ public final class MobileViewerSession: ObservableObject {
                 }
                 self.accountTask = nil
                 self.awaitingIDConfirmation = false
+                if let desktop = route.desktop, let scope = desktop.proxyScope {
+                    guard OutboundProxyRouting.required(scope) else {
+                        route.close()
+                        throw OutboundProxy.Failure.configuration
+                    }
+                    self.accountRequiresProxy = true
+                }
                 self.activeAccountRoute = route
+                self.accountRouteSelectionReason = route.desktop?.reason
                 if route.offer == nil && self.teamDevice == nil { self.accountTargetID = route.target.uuid }
                 self.accountLineLabel = route.lineName
                 self.sessionPairingKey = route.credential.pairingKey
@@ -1362,6 +1397,7 @@ public final class MobileViewerSession: ObservableObject {
             peer.onRoundTripMilliseconds = { [weak self] ms in
                 Task { @MainActor [weak self] in
                     guard let self, self.attemptGeneration == generation else { return }
+                    if self.connectedAtUptime != nil { self.activeAccountRoute?.desktop?.record(.roundTrip(ms)) }
                     self.roundTripMilliseconds = ms
                     self.diagnosticExport?.update { $0.roundTripMilliseconds = ms }
                 }
@@ -1373,8 +1409,14 @@ public final class MobileViewerSession: ObservableObject {
                 let authenticated = authenticatedControl
                 let retryable = peer?.closeIsRetryable ?? false
                 let allowsAlternate = peer?.closeAllowsAlternateRoute ?? false
+                let handshakeTimedOut = peer?.closeHandshakeTimedOut ?? false
+                let securityFailure = peer?.closeIsSecurityFailure ?? false
+                let proxyFailure = peer?.closeOutboundProxyFailure
                 DispatchQueue.main.async { [weak self, weak peer] in
                     guard let self, let peer, self.attemptGeneration == generation, self.controlPeer === peer else { return }
+                    if self.handleAccountControlFailure(reason: reason, retryable: retryable, authenticated: authenticated,
+                                                        allowsAlternate: allowsAlternate, securityFailure: securityFailure,
+                                                        proxyFailure: proxyFailure, handshakeTimedOut: handshakeTimedOut) { return }
                     if self.handleIDControlFailure(reason: reason, retryable: retryable,
                                                    authenticated: authenticated, allowsAlternate: allowsAlternate) { return }
                     if self.usingRelayTransport,
@@ -1500,6 +1542,10 @@ public final class MobileViewerSession: ObservableObject {
                         return
                     }
                 }
+                if let route = activeAccountRoute, route.desktop != nil,
+                   let deviceID = hello.deviceID, deviceID != route.target.uuid {
+                    throw DeskError.invalid("对端返回的设备身份无效")
+                }
                 var outboundTools: Set<SessionCapability> = hello.liveSettings == true ? [.qualityPreset] : []
                 #if os(iOS)
                 if #available(iOS 17.4, *) {
@@ -1510,6 +1556,7 @@ public final class MobileViewerSession: ObservableObject {
                 #endif
                 if let offer = extensions?.beginViewer(hostAdvertised: hello.capabilityNegotiationV1 == true,
                                                         outbound: outboundTools) { peer.send(offer) }
+                activeAccountRoute?.desktop?.record(.connected)
                 connectedAtUptime = SessionClock.uptime
                 if teamDevice == nil && activeAccountRoute?.offer == nil && activeAccountRoute != nil {
                     accountSessionStartedAt = Int64(Date().timeIntervalSince1970)
@@ -1550,6 +1597,7 @@ public final class MobileViewerSession: ObservableObject {
                 supportsClipboardSync = hello.clipboardSync == true
                 diagnosticExport?.connected(hello: hello)
                 diagnosticExport?.update {
+                    $0.routeSelectionReason = accountRouteSelectionReason
                     $0.controlRoute = activeAccountRoute?.diagnosticControlRoute ?? (activeTailnetBridge != nil ? .tailnet : usingRelayTransport ? .relay : .direct)
                 }
                 phase = .connected
@@ -2062,6 +2110,43 @@ public final class MobileViewerSession: ObservableObject {
         }
     }
 
+    private func handleAccountControlFailure(reason: String, retryable: Bool, authenticated: Bool,
+                                             allowsAlternate: Bool, securityFailure: Bool, proxyFailure: OutboundProxy.Failure?,
+                                             handshakeTimedOut: Bool) -> Bool {
+        guard let route = activeAccountRoute, let desktop = route.desktop, let target, !hostEndedExplicitly else { return false }
+        let established = connectedAtUptime != nil
+        let setupFailure = (proxyFailure as (any Error)?) ?? route.relayBridge?.setupFailure
+        if !authenticated, (securityFailure || handshakeTimedOut), setupFailure == nil,
+           let refresh = desktop.refreshCredential, !isBackgrounded {
+            account?.invalidateCredential(for: route.target.uuid)
+            reopenAccountAfterFailure({ try await refresh(!securityFailure) }, reason: reason)
+            return true
+        }
+        let recoverable = !securityFailure && (setupFailure.map { MobileAccountRouteExecutor.canTryAlternate(after: $0) }
+            ?? (established ? retryable || allowsAlternate : !authenticated && allowsAlternate))
+        if recoverable {
+            desktop.record(.failed)
+            if !isBackgrounded, (!established || target.autoReconnect), let alternate = route.takeAlternate() {
+                reopenAccountAfterFailure(alternate, reason: reason)
+                return true
+            }
+            return false
+        }
+        let message = setupFailure?.localizedDescription ?? reason
+        stopInternal(reason: message, resetTarget: false)
+        return true
+    }
+
+    private func reopenAccountAfterFailure(_ open: @escaping @MainActor () async throws -> MobileAccountRoute, reason: String) {
+        teardownActiveTransport(result: "failed", reason: reason)
+        dialAttempt(attemptNumber: max(1, backoff.attempt)) { [weak account] in
+            let route = try await open()
+            guard let account else { route.close(); throw CancellationError() }
+            try account.validate(route)
+            return route
+        }
+    }
+
     private func handleIDControlFailure(reason: String, retryable: Bool, authenticated: Bool, allowsAlternate: Bool) -> Bool {
         guard let route = activeAccountRoute, route.offer != nil, route.reusedCredential,
               connectedAtUptime == nil, !idSessionStarting, let target else { return false }
@@ -2099,10 +2184,11 @@ public final class MobileViewerSession: ObservableObject {
             && OutboundProxyRouting.required(.relay) && !OutboundProxyRouting.required(.direct)
         let idRoute = activeAccountRoute?.offer != nil
         let reusedAccountCredential = !idRoute && activeAccountRoute?.reusedCredential == true
+        let usesAccountRouteSelection = activeAccountRoute?.desktop != nil
         teardownActiveTransport(result: hostEndedExplicitly ? "ok" : "failed", reason: reason)
         updateIdleTimer()
 
-        if !hadEstablishedSession, reusedAccountCredential, let id = accountTargetID {
+        if !hadEstablishedSession, reusedAccountCredential, !usesAccountRouteSelection, let id = accountTargetID {
             account?.invalidateCredential(for: id)
             if !isBackgrounded {
                 dialAttempt(attemptNumber: max(1, backoff.attempt))
@@ -2248,6 +2334,7 @@ public final class MobileViewerSession: ObservableObject {
         let accountRoute = activeAccountRoute
         activeAccountRoute = nil
         accountLineLabel = nil
+        accountRouteSelectionReason = nil
         if let accountRoute, accountRoute.offer == nil, let started = accountSessionStartedAt, let account {
             let report = MobileAccountSessionReport(peer: accountRoute.target.uuid.uuidString.lowercased(),
                                                     route: accountRoute.auditRoute, startedAt: started,
@@ -2312,6 +2399,7 @@ public final class MobileViewerSession: ObservableObject {
             accountTargetID = nil
             knownAccountRevocations.removeAll()
             accountSessionPreviouslyEstablished = false
+            accountRequiresProxy = false
             accountObservation?.cancel()
             accountObservation = nil
             stopNetworkMonitor()

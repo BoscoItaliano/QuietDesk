@@ -908,6 +908,8 @@ extension DiagnosticRoute.SelectionReason {
         case .relayCapacityFallback: return "上一节点容量不足，已切换"
         case .routeFallback: return "上一条线路未接通，已切换"
         case .accountPlan: return "按账号线路策略接通"
+        case .accountMeasuredQuality: return "按近期建连耗时与会话延迟排序"
+        case .accountRecentFailure: return "避开近期接通失败的线路"
         case .accountCachedRoute: return "使用上次接通且仍获授权的线路"
         }
     }

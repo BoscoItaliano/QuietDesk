@@ -78,6 +78,9 @@ public final class Peer {
     public var onRoundTripMilliseconds: ((Double) -> Void)?
     public private(set) var closeIsRetryable = false
     public private(set) var closeAllowsAlternateRoute = false
+    public private(set) var closeHandshakeTimedOut = false
+    public var closeIsSecurityFailure: Bool { sawTLSFailure }
+    public private(set) var closeOutboundProxyFailure: OutboundProxy.Failure?
     private var sawTLSFailure = false
     var allowsUnauthenticatedRouteRetry: Bool { !ready && !sawTLSFailure && closeAllowsAlternateRoute }
     public var isLocalNetwork: Bool { localNetworkClassification == true }
@@ -179,8 +182,10 @@ public final class Peer {
                 // Keep sending heartbeats while the consumer handles its frame.
                 let waitingForConsumer = (self.isMapping || self.isFileTransfer) && self.waitingForMessage
                 if !waitingForConsumer, !self.livenessGrace.isActive(at: now), now - self.lastReceived > timeout {
+                    self.closeHandshakeTimedOut = !self.ready
                     self.closeAllowsAlternateRoute = !self.ready && !self.usesProxy
                     if self.usesProxy, !self.ready {
+                        self.closeOutboundProxyFailure = .connection
                         self.finish(OutboundProxy.Failure.connection.localizedDescription, retryable: true)
                         return
                     }
@@ -217,6 +222,7 @@ public final class Peer {
                     }
                     else if self.usesProxy, !self.ready {
                         let failure = OutboundProxy.Failure(transportError: error)
+                        self.closeOutboundProxyFailure = failure
                         self.finish(failure.localizedDescription, retryable: failure.retryable)
                     } else {
                         self.closeAllowsAlternateRoute = true
@@ -227,6 +233,11 @@ public final class Peer {
                     if case .tls = error { self.sawTLSFailure = true }
                     if case .tls(let code) = error, SecureTransport.pairingFailureCodes.contains(code) {
                         self.finish("TLS 配对验证失败：\(error.localizedDescription)", retryable: false)
+                    } else if self.usesProxy, !self.ready,
+                              !OutboundProxy.Failure(transportError: error).retryable {
+                        let failure = OutboundProxy.Failure(transportError: error)
+                        self.closeOutboundProxyFailure = failure
+                        self.finish(failure.localizedDescription, retryable: false)
                     } else if !self.usesProxy, let reason = SecureTransport.connectionFailureReason(error) {
                         self.closeAllowsAlternateRoute = true
                         self.finish(reason, retryable: error != .posix(.ECONNREFUSED))
@@ -389,7 +400,10 @@ public final class Peer {
             }
             guard let self else { if last { message.completion?(false) }; return }
             self.pendingBytes -= range.count
-            if let error { self.finish("发送失败：\(error.localizedDescription)") }
+            if let error {
+                if case .tls = error { self.sawTLSFailure = true }
+                self.finish("发送失败：\(error.localizedDescription)")
+            }
             if last {
                 self.onTraffic?(message.data.count)
                 message.completion?(error == nil && !self.closed)
@@ -582,6 +596,7 @@ public final class Peer {
             if buffer.data.count == count {
                 completion(buffer.data)
             } else if let error {
+                if case .tls = error { self.sawTLSFailure = true }
                 self.finish("接收失败：\(error.localizedDescription)")
             } else if ended {
                 self.finish("对方已断开连接")

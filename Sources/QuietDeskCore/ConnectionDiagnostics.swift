@@ -7,6 +7,7 @@ public struct DiagnosticRoute: Codable, Hashable, Sendable {
     public enum SelectionReason: String, Codable, Hashable, Sendable {
         case configuredOrder, relayHostOnline, relayProbeQuality, relaySharedConfiguration, relayAvailabilityUnconfirmed
         case relayCapacityFallback, routeFallback, accountPlan, accountCachedRoute
+        case accountMeasuredQuality, accountRecentFailure
     }
 
     public enum Media: String, Codable, Hashable, Sendable {

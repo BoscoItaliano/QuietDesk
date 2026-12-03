@@ -112,7 +112,7 @@ public struct AccountRoutePlan: Codable, Equatable, Sendable {
     public let routes: [Route]
     public let nextStage: Stage?
 
-    public struct Route: Codable, Equatable, Sendable {
+    public struct Route: Codable, Hashable, Sendable {
         public enum Kind: String, Codable, Sendable { case lan, line, relay }
         public let kind: Kind
         public let host: String?

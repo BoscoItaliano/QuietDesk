@@ -18,6 +18,16 @@ public final class MobileAccountRoute: @unchecked Sendable {
     let isDirect: Bool
     let offer: MobileIDOffer?
     let membership: MobileAccountMembership
+    let desktop: DesktopSelection?
+
+    struct DesktopSelection {
+        let reason: DiagnosticRoute.SelectionReason
+        let proxyScope: OutboundProxyRouting.Scope?
+        let refreshCredential: (@MainActor (_ allowNetworkFallback: Bool) async throws -> MobileAccountRoute)?
+        let record: @MainActor (Observation) -> Void
+
+        enum Observation { case connected, roundTrip(Double), failed }
+    }
     private let lineID: String?
     private let release: @Sendable () -> Void
     private let alternate: (@MainActor () async throws -> MobileAccountRoute)?
@@ -28,7 +38,7 @@ public final class MobileAccountRoute: @unchecked Sendable {
                      candidate: AccountRoutePlan.Route, lineName: String, reusedCredential: Bool,
                      relayBridge: RelayViewerBridge?, offer: MobileIDOffer?, membership: MobileAccountMembership,
                      alternate: (@MainActor () async throws -> MobileAccountRoute)?,
-                     release: @escaping @Sendable () -> Void) {
+                     desktop: DesktopSelection?, release: @escaping @Sendable () -> Void) {
         self.target = target
         self.credential = credential
         self.endpoint = endpoint
@@ -40,6 +50,7 @@ public final class MobileAccountRoute: @unchecked Sendable {
         isDirect = candidate.kind == .lan
         self.offer = offer
         self.membership = membership
+        self.desktop = desktop
         self.alternate = alternate
         self.release = release
     }
@@ -145,7 +156,34 @@ final class MobileAccountRouteExecutor {
     private struct CacheEntry {
         let account: UUID
         let credential: AccountSessionCredential
+        let route: AccountRoutePlan.Route
     }
+
+    private struct QualityKey: Hashable {
+        let device: UUID
+        let route: AccountRoutePlan.Route
+        let proxied: Bool
+    }
+
+    private struct Quality {
+        var connected: Double?
+        var roundTrip: Double?
+        var failed: TimeInterval?
+        var updated: TimeInterval
+    }
+
+    private struct DesktopAttempt {
+        let onProxy: @MainActor (UUID) -> Void
+        let epoch: UInt64
+        let revocation: Int64
+        let reason: DiagnosticRoute.SelectionReason
+        let remainingAfterRefresh: Set<AccountRoutePlan.Route>
+    }
+
+    private var quality: [QualityKey: Quality] = [:]
+    private var membership: MobileAccountMembership?
+    private var epoch: UInt64 = 0
+
 
     private weak var bridge: MobileAccountManager?
     private var cache: [UUID: CacheEntry] = [:]
@@ -156,20 +194,40 @@ final class MobileAccountRouteExecutor {
     func invalidate(_ device: UUID) { cache.removeValue(forKey: device) }
 
     func reconcile(_ snapshot: AccountStateSnapshot, previouslyRevoked: [UUID: Int64]) {
-        guard snapshot.phase == .loggedIn, let account = snapshot.account?.id else {
+        let current = MobileAccountMembership(snapshot)
+        if current != membership {
+            membership = current
+            epoch &+= 1
             cache.removeAll()
-            return
+            quality.removeAll()
         }
+        guard let account = current?.accountID else { return }
         let revoked = snapshot.revocations(newerThan: previouslyRevoked)
         let present = Set(snapshot.devices.map(\.uuid))
+        quality = quality.filter { present.contains($0.key.device) && !revoked.contains($0.key.device) }
         let now = Date().timeIntervalSince1970
         cache = cache.filter { id, entry in
             entry.account == account && present.contains(id) && !revoked.contains(id) && Double(entry.credential.exp) > now
         }
     }
 
-    func open(device: UUID, membership: MobileAccountMembership, reuse: Bool) async throws -> MobileAccountRoute {
+    func open(device: UUID, membership: MobileAccountMembership, reuse: Bool,
+              onProxy: (@MainActor (UUID) -> Void)? = nil, requireProxy: Bool = false) async throws -> MobileAccountRoute {
+        try await openAccount(device: device, membership: membership, reuse: reuse, onProxy: onProxy,
+                              requireProxy: requireProxy)
+    }
+
+    private func openAccount(device: UUID, membership: MobileAccountMembership, reuse: Bool,
+              onProxy: (@MainActor (UUID) -> Void)? = nil, requireProxy: Bool = false,
+              restrictedTo allowed: Set<AccountRoutePlan.Route>? = nil, expectedNID: Int? = nil,
+              previous: DesktopAttempt? = nil, renewing: AccountRoutePlan.Route? = nil,
+              remainingAfterRefresh: Set<AccountRoutePlan.Route> = []) async throws -> MobileAccountRoute {
         guard let bridge else { throw DeskError.invalid("账号内核尚未启动") }
+        let startedEpoch = epoch
+        let revocation = bridge.snapshot?.revocationCutoffs[device] ?? 0
+        if let previous, previous.epoch != startedEpoch || previous.revocation != revocation {
+            throw CancellationError()
+        }
         let plan: AccountRoutePlan
         do {
             plan = try await AccountIDConnection.routes(for: device, through: bridge)
@@ -177,11 +235,14 @@ final class MobileAccountRouteExecutor {
             let name = bridge.snapshot?.devices.first(where: { $0.uuid == device })?.name ?? "设备"
             throw AccountKernelError(code: failure.code, message: "无法连接「\(name)」：\(failure.message)")
         }
-        guard plan.mode == .account, plan.session == nil, let identity = plan.target.identity, identity.uuid == device else {
+        guard plan.mode == .account, plan.session == nil, let identity = plan.target.identity, identity.uuid == device, expectedNID.map({ $0 == identity.nid }) ?? true else {
             throw DeskError.invalid("账号线路计划无效")
         }
-        return try await select(from: plan.routes[...], name: plan.target.name,
-                                authentication: .account(identity, reuse: reuse), membership: membership, offer: nil)
+        return try await selectAccount(plan.routes.filter { allowed?.contains($0) ?? true }, identity: identity,
+                                       membership: membership, reuse: reuse, onProxy: onProxy,
+                                       requireProxy: requireProxy, epoch: startedEpoch, revocation: revocation,
+                                       recovering: previous != nil && reuse, renewing: renewing,
+                                       remainingAfterRefresh: remainingAfterRefresh)
     }
 
     func open(team device: AccountTeamDevice, membership: MobileAccountMembership,
@@ -196,8 +257,11 @@ final class MobileAccountRouteExecutor {
     }
 
     func open(address: AccountAddress, membership: MobileAccountMembership, secret: String?,
-              approval: MobileIDApproval?, onAwaitingHostResult: @escaping @Sendable () async -> Void) async throws -> MobileAccountRoute {
+              approval: MobileIDApproval?, onAwaitingHostResult: @escaping @Sendable () async -> Void,
+              onProxy: (@MainActor (UUID) -> Void)? = nil, requireProxy: Bool = false) async throws -> MobileAccountRoute {
         guard let bridge else { throw DeskError.invalid("账号内核尚未启动") }
+        let startedEpoch = epoch
+        let prior = bridge.snapshot?.revocationCutoffs
         let plan = try await AccountIDConnection.routes(for: address, through: bridge)
         let offer = plan.session.map { MobileIDOffer(id: $0, bridge: bridge) }
         do {
@@ -208,7 +272,9 @@ final class MobileAccountRouteExecutor {
                 throw DeskError.invalid("设备 ID 线路计划无效")
             case .account:
                 guard offer == nil, let identity = plan.target.identity else { throw DeskError.invalid("账号线路计划无效") }
-                authentication = .account(identity, reuse: true)
+                return try await selectAccount(plan.routes, identity: identity, membership: membership, reuse: true,
+                                               onProxy: onProxy, requireProxy: requireProxy, epoch: startedEpoch,
+                                               revocation: prior?[identity.uuid] ?? 0)
             case .code:
                 guard offer != nil else { throw DeskError.invalid("连接已过期，请重新发起。") }
                 if let secret, !secret.isEmpty {
@@ -230,14 +296,114 @@ final class MobileAccountRouteExecutor {
         }
     }
 
+    private static func proxyScope(_ route: AccountRoutePlan.Route) -> OutboundProxyRouting.Scope? {
+        switch route.kind {
+        case .lan: .direct
+        case .relay: .relay
+        case .line: nil
+        }
+    }
+
+    private static func isProxied(_ route: AccountRoutePlan.Route) -> Bool {
+        proxyScope(route).map { OutboundProxyRouting.required($0) } ?? false
+    }
+
+    private func selectAccount(_ candidates: [AccountRoutePlan.Route], identity: AccountDeviceIdentity,
+                               membership: MobileAccountMembership, reuse: Bool, onProxy: (@MainActor (UUID) -> Void)?,
+                               requireProxy: Bool, epoch: UInt64, revocation: Int64,
+                               recovering: Bool = false, renewing: AccountRoutePlan.Route? = nil,
+                               remainingAfterRefresh: Set<AccountRoutePlan.Route> = []) async throws -> MobileAccountRoute {
+        var routes = candidates
+        var reason: DiagnosticRoute.SelectionReason = recovering ? .routeFallback : .accountPlan
+        if let onProxy {
+            var mandatory = requireProxy
+            var direct: [AccountRoutePlan.Route] = []
+            var proxied: [AccountRoutePlan.Route] = []
+            // Keep the kernel's boundary between direct attempts and mandatory proxy attempts.
+            for route in candidates where route.relay.map({ $0.deviceID == identity.uuid }) ?? true {
+                if Self.isProxied(route) {
+                    mandatory = true
+                    proxied.append(route)
+                } else if !mandatory {
+                    direct.append(route)
+                }
+            }
+            let (first, directReason) = ranked(direct, device: identity.uuid, proxied: false)
+            let (second, proxyReason) = ranked(proxied, device: identity.uuid, proxied: true)
+            routes = first + second
+            if let renewing, let index = routes.firstIndex(of: renewing) {
+                routes.remove(at: index)
+                routes.insert(renewing, at: 0)
+            } else if !recovering {
+                reason = first.isEmpty ? proxyReason : directReason
+            }
+            let attempt = DesktopAttempt(onProxy: onProxy, epoch: epoch, revocation: revocation, reason: reason,
+                                         remainingAfterRefresh: remainingAfterRefresh)
+            return try await select(from: routes[...], name: identity.name, authentication: .account(identity, reuse: reuse),
+                                    membership: membership, offer: nil, requireProxy: requireProxy, desktop: attempt)
+        }
+        return try await select(from: routes[...], name: identity.name, authentication: .account(identity, reuse: reuse),
+                                membership: membership, offer: nil)
+    }
+
+    private func ranked(_ routes: [AccountRoutePlan.Route], device: UUID, proxied: Bool)
+        -> ([AccountRoutePlan.Route], DiagnosticRoute.SelectionReason) {
+        let now = SessionClock.uptime
+        let scores = routes.enumerated().map { index, route in
+            let entry = quality[QualityKey(device: device, route: route, proxied: proxied)]
+            let recent = entry.flatMap { now - $0.updated < 600 ? $0 : nil }
+            let failed = recent?.failed.map { now - $0 < 60 } ?? false
+            let score = recent?.connected.map { $0 + (recent?.roundTrip ?? 0) }
+            let tier = failed ? 2 : (score == nil ? 1 : 0)
+            return (route: route, index: index, failed: failed, rank: (tier, score ?? .infinity, index))
+        }
+        let sorted = scores.sorted { $0.rank < $1.rank }
+        let reason: DiagnosticRoute.SelectionReason
+        if let winner = sorted.first, winner.index != 0 {
+            reason = scores[0].failed && !winner.failed ? .accountRecentFailure : .accountMeasuredQuality
+        } else {
+            reason = .accountPlan
+        }
+        return (sorted.map(\.route), reason)
+    }
+
+    private func record(_ observation: MobileAccountRoute.DesktopSelection.Observation,
+                        key: QualityKey, started: TimeInterval) {
+        let now = SessionClock.uptime
+        quality = quality.filter { now - $0.value.updated < 600 }
+        var entry = quality[key] ?? Quality(updated: now)
+        switch observation {
+        case .connected: entry.connected = (now - started) * 1_000; entry.failed = nil
+        case .roundTrip(let ms): entry.roundTrip = ms
+        case .failed: entry.failed = now
+        }
+        entry.updated = now
+        quality[key] = entry
+    }
+
+    private func checkDesktop(_ attempt: DesktopAttempt, device: UUID, in bridge: MobileAccountManager) throws {
+        guard attempt.epoch == epoch, (bridge.snapshot?.revocationCutoffs[device] ?? 0) == attempt.revocation,
+              bridge.snapshot?.devices.contains(where: { $0.uuid == device }) == true else { throw CancellationError() }
+    }
+
+    static func canTryAlternate(after error: any Error) -> Bool {
+        if let proxy = error as? OutboundProxy.Failure { return proxy.retryable }
+        if let relay = error as? RelayTransportError { return relay.retryable && relay != .ticketUnavailable }
+        if let relay = error as? RelayServiceError { return relay.retryable }
+        if case .tls = error as? NWError { return false }
+        if let kernel = error as? AccountKernelError { return kernel.code == "network" || kernel.code == "no_route" }
+        return !(error is CancellationError)
+    }
+
     private func select(from routes: ArraySlice<AccountRoutePlan.Route>, name: String, authentication: Authentication,
                         membership: MobileAccountMembership, offer: MobileIDOffer?,
                         onAwaitingHostResult: (@Sendable () async -> Void)? = nil,
-                        requireProxy: Bool = false) async throws -> MobileAccountRoute {
+                        requireProxy: Bool = false, desktop: DesktopAttempt? = nil) async throws -> MobileAccountRoute {
         guard let bridge else { throw CancellationError() }
         var failure: (any Error)?
         var stages: [AccountExchangeFailure] = []
         var requiresProxy = requireProxy
+        var attempted = 0
         for index in routes.indices {
             try Task.checkCancellation()
             guard MobileAccountMembership(bridge.snapshot) == membership else { throw CancellationError() }
@@ -253,13 +419,29 @@ final class MobileAccountRouteExecutor {
                 }
             }
 
-            let proxied = switch candidate.kind {
-            case .lan: OutboundProxyRouting.required(.direct)
-            case .relay: OutboundProxyRouting.required(.relay)
-            case .line: false
-            }
+            let proxied = Self.isProxied(candidate)
             if requiresProxy && !proxied { continue }
             requiresProxy = proxied
+            attempted += 1
+            let started = SessionClock.uptime
+            let desktopIdentity: AccountDeviceIdentity?
+            if desktop != nil, case .account(let identity, _) = authentication { desktopIdentity = identity }
+            else { desktopIdentity = nil }
+            if let desktop, let identity = desktopIdentity {
+                try checkDesktop(desktop, device: identity.uuid, in: bridge)
+                if proxied { desktop.onProxy(identity.uuid) }
+            }
+            let key = desktopIdentity.map { QualityKey(device: $0.uuid, route: candidate, proxied: proxied) }
+
+            func noteFailure(_ error: any Error) throws {
+                try Task.checkCancellation()
+                if let desktop, let key {
+                    try checkDesktop(desktop, device: key.device, in: bridge)
+                    guard Self.canTryAlternate(after: error) else { throw error }
+                    record(.failed, key: key, started: started)
+                }
+                failure = error
+            }
 
             let endpoint: MobileAccountRoute.Endpoint
             let lease: @Sendable () -> Void
@@ -297,13 +479,17 @@ final class MobileAccountRouteExecutor {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                failure = error
+                try noteFailure(error)
                 continue
             }
 
             do {
                 try Task.checkCancellation()
                 guard MobileAccountMembership(bridge.snapshot) == membership else { throw CancellationError() }
+                if let desktop, let key {
+                    try checkDesktop(desktop, device: key.device, in: bridge)
+                    guard !requiresProxy || Self.isProxied(candidate) else { throw OutboundProxy.Failure.configuration }
+                }
                 var title: String
                 switch candidate.kind {
                 case .lan: title = "局域网直连"
@@ -315,16 +501,47 @@ final class MobileAccountRouteExecutor {
 
                 func selected(_ target: AccountDeviceIdentity, _ credential: AccountSessionCredential, reused: Bool,
                               alternate: (@MainActor () async throws -> MobileAccountRoute)? = nil) -> MobileAccountRoute {
-                    MobileAccountRoute(target: target, credential: credential, endpoint: endpoint,
-                                       candidate: candidate, lineName: title, reusedCredential: reused,
-                                       relayBridge: relay, offer: offer, membership: membership,
-                                       alternate: alternate, release: lease)
+                    var next = alternate
+                    var selection: MobileAccountRoute.DesktopSelection?
+                    if let desktop, let key {
+                        let remaining = Set(routes[routes.index(after: index)...]).union(desktop.remainingAfterRefresh).subtracting([candidate])
+                        if !remaining.isEmpty {
+                            next = { [self] in
+                                try await openAccount(device: target.uuid, membership: membership, reuse: true,
+                                                      onProxy: desktop.onProxy, requireProxy: proxied, restrictedTo: remaining,
+                                                      expectedNID: target.nid, previous: desktop)
+                            }
+                        }
+                        let refresh: (@MainActor (Bool) async throws -> MobileAccountRoute)?
+                        if reused {
+                            refresh = { [self] allowNetworkFallback in
+                                try await openAccount(device: target.uuid, membership: membership, reuse: false,
+                                                      onProxy: desktop.onProxy, requireProxy: proxied,
+                                                      restrictedTo: allowNetworkFallback ? remaining.union([candidate]) : [candidate],
+                                                      expectedNID: target.nid, previous: desktop, renewing: candidate,
+                                                      remainingAfterRefresh: allowNetworkFallback ? [] : remaining)
+                            }
+                        } else {
+                            refresh = nil
+                        }
+                        selection = .init(reason: attempted > 1 ? .routeFallback : desktop.reason,
+                                          proxyScope: proxied ? Self.proxyScope(candidate) : nil,
+                                          refreshCredential: refresh) { [weak self, weak bridge] observation in
+                            guard let self, let bridge, (try? checkDesktop(desktop, device: key.device, in: bridge)) != nil else { return }
+                            record(observation, key: key, started: started)
+                        }
+                    }
+                    return MobileAccountRoute(target: target, credential: credential, endpoint: endpoint,
+                                              candidate: candidate, lineName: title, reusedCredential: reused,
+                                              relayBridge: relay, offer: offer, membership: membership,
+                                              alternate: next, desktop: selection, release: lease)
                 }
 
                 let exchange: AccountExchangeTarget
                 switch authentication {
                 case .account(let identity, let reuse):
                     if reuse, let cached = cache[identity.uuid], cached.account == membership.accountID,
+                       desktop == nil || cached.route == candidate,
                        Double(cached.credential.exp) > Date().timeIntervalSince1970 {
                         return selected(identity, cached.credential, reused: true)
                     }
@@ -362,8 +579,8 @@ final class MobileAccountRouteExecutor {
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
+                    try noteFailure(error)
                     lease()
-                    failure = error
                     continue
                 }
                 let result = try await AccountExchange.request(connection: connection, bridge: bridge, target: exchange,
@@ -372,10 +589,9 @@ final class MobileAccountRouteExecutor {
                 case .approved(let credential, let peer):
                     switch authentication {
                     case .account(let identity, _):
-                        guard peer.uuid == identity.uuid, credential.scope == .full else {
+                        guard peer.uuid == identity.uuid, peer.nid == identity.nid, credential.scope == .full else {
                             throw DeskError.invalid("对端返回的账号权限无效")
                         }
-                        cache[peer.uuid] = CacheEntry(account: membership.accountID, credential: credential)
                     case .organization(let device, let identity):
                         guard AccountTeamScope(bridge.snapshot) == device.scope, peer.uuid == identity.uuid, peer.nid == identity.nid,
                               credential.scope == .desktop, !credential.persistent else {
@@ -390,6 +606,10 @@ final class MobileAccountRouteExecutor {
                     }
                     try Task.checkCancellation()
                     guard MobileAccountMembership(bridge.snapshot) == membership else { throw CancellationError() }
+                    if let desktop, let key { try checkDesktop(desktop, device: key.device, in: bridge) }
+                    if case .account = authentication {
+                        cache[peer.uuid] = CacheEntry(account: membership.accountID, credential: credential, route: candidate)
+                    }
                     return selected(peer, credential, reused: false)
                 case .rejected(let rejection):
                     throw AccountKernelError(code: rejection.reason, message: AccountIDConnection.message(for: rejection))
@@ -401,14 +621,16 @@ final class MobileAccountRouteExecutor {
                     throw error.underlyingError
                 }
                 guard error.allowsAlternateRoute else { throw error.underlyingError }
-                failure = relayFailure ?? error
+                if desktop != nil && error.stage == .invalidHostReply { throw error.underlyingError }
+                try noteFailure(relayFailure ?? error.underlyingError)
                 if relayFailure == nil { stages.append(error) }
             } catch {
                 lease()
                 throw error
             }
         }
-        if !stages.isEmpty, stages.count == routes.count, stages.allSatisfy(\.closedAfterPrefix) {
+        try Task.checkCancellation()
+        if !stages.isEmpty, stages.count == (desktop == nil ? routes.count : attempted), stages.allSatisfy(\.closedAfterPrefix) {
             if case .organization = authentication { throw DeskError.invalid("对端无法建立团队桌面连接") }
             throw DeskError.invalid(offer == nil
                 ? "对端版本不支持账号直连，请升级对端或改用配对码连接。"
@@ -432,13 +654,15 @@ final class MobileAccountRouteExecutor {
                     case .failed(let error):
                         if proxy != nil { finish(.failure(OutboundProxy.Failure(transportError: error))) }
                         else { finish(.failure(error)) }
+                    case .waiting(let error) where proxy != nil && !OutboundProxy.Failure(transportError: error).retryable:
+                        finish(.failure(OutboundProxy.Failure(transportError: error)))
                     case .cancelled: finish(.failure(DeskError.invalid("连接已关闭")))
                     default: break
                     }
                 }
                 dial.start(queue: queue)
                 queue.asyncAfter(deadline: .now() + 1.5) {
-                    finish(.failure(DeskError.invalid("线路连接超时")))
+                    finish(.failure(proxy == nil ? DeskError.invalid("线路连接超时") : OutboundProxy.Failure.connection))
                 }
             }
             dial.stateUpdateHandler = nil
