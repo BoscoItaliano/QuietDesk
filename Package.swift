@@ -11,7 +11,7 @@ let package = Package(
         .executable(name: "QuietDeskUpdateTool", targets: ["QuietDeskUpdateTool"])
     ],
     targets: [
-        .target(name: "QuietDeskCore"),
+        .target(name: "QuietDeskCore", swiftSettings: [.enableUpcomingFeature("StrictConcurrency")]),
         .executableTarget(name: "QuietDesk", dependencies: ["QuietDeskCore"]),
         .executableTarget(name: "QuietDeskChecks", dependencies: ["QuietDeskCore"], path: "Checks"),
         .executableTarget(name: "QuietDeskUpdateTool", dependencies: ["QuietDeskCore"])
