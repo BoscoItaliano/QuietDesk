@@ -43,14 +43,14 @@ impl Start {
     }
 
     fn restore(self, service: &Service) -> Result<()> {
-        Ok(change_start_type(
+        change_start_type(
             service,
             match self {
                 Self::Automatic => ServiceStartType::AutoStart,
                 Self::Manual => ServiceStartType::OnDemand,
                 Self::Disabled => ServiceStartType::Disabled,
             },
-        )?)
+        )
     }
 }
 

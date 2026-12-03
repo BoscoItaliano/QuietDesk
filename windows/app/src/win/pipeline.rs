@@ -444,16 +444,16 @@ impl CanvasGeneration {
     }
 }
 
-fn run(
-    commands: Receiver<Command>,
+struct CaptureSession {
     input_display: Arc<Mutex<Option<Display>>>,
-    preferred: Option<u32>,
-    capture_lost: impl Fn() -> bool,
     assist: Option<Arc<AssistScope>>,
     desktop: DesktopLease,
     privacy_state: Arc<PrivacyState>,
     shared_captures: Option<SharedCaptures>,
-) {
+}
+
+fn run(commands: Receiver<Command>, preferred: Option<u32>, capture_lost: impl Fn() -> bool, session: CaptureSession) {
+    let CaptureSession { input_display, assist, desktop, privacy_state, shared_captures } = session;
     let _com = Com::enter();
     let media = MediaFoundation::start();
     let mut capture: Option<ScreenCapture> = None;
@@ -918,6 +918,7 @@ fn run(
 }
 
 /// What a host session needs from this PC. Dropping it ends the capture thread.
+type AnnotationUpdate = Option<(windows::Win32::Foundation::RECT, Vec<quietdesk_core::collaboration::Point>)>;
 type EffectsDialog = Box<dyn Fn(SessionEffectsState, super::app::MappingConsent, oneshot::Sender<bool>) + Send + Sync>;
 
 #[derive(Clone)]
@@ -939,7 +940,7 @@ pub struct WindowsHost {
     session_tool_identity: Option<(String, String)>,
     effects_dialog: Option<EffectsDialog>,
     fine_input: super::gesture_host::FineInput,
-    annotation: Option<Box<dyn Fn(Option<(windows::Win32::Foundation::RECT, Vec<quietdesk_core::collaboration::Point>)>) + Send + Sync>>,
+    annotation: Option<Box<dyn Fn(AnnotationUpdate) + Send + Sync>>,
     local_mute: Option<super::local_mute::Lease>,
     privacy: Arc<PrivacyState>,
 }
@@ -949,10 +950,7 @@ impl WindowsHost {
         DisplayModeControl(self.commands.clone())
     }
 
-    pub fn bind_annotation(
-        &mut self,
-        update: impl Fn(Option<(windows::Win32::Foundation::RECT, Vec<quietdesk_core::collaboration::Point>)>) + Send + Sync + 'static,
-    ) {
+    pub fn bind_annotation(&mut self, update: impl Fn(AnnotationUpdate) + Send + Sync + 'static) {
         self.annotation = Some(Box::new(update));
     }
 
@@ -991,14 +989,10 @@ impl WindowsHost {
     ) -> Self {
         let (commands, queue) = channel();
         let input_display = Arc::new(Mutex::new(None));
-        let capture_display = input_display.clone();
-        let capture_desktop = desktop.clone();
         let privacy = Arc::new(PrivacyState::default());
-        let capture_privacy = privacy.clone();
-        std::thread::Builder::new()
-            .name("capture".to_string())
-            .spawn(move || run(queue, capture_display, preferred, capture_lost, assist, capture_desktop, capture_privacy, shared))
-            .expect("the capture thread starts");
+        let session =
+            CaptureSession { input_display: input_display.clone(), assist, desktop: desktop.clone(), privacy_state: privacy.clone(), shared_captures: shared };
+        std::thread::Builder::new().name("capture".to_string()).spawn(move || run(queue, preferred, capture_lost, session)).expect("the capture thread starts");
         Self {
             commands,
             buttons: inject::MouseButtons::default(),

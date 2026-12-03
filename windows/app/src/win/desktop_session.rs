@@ -133,7 +133,7 @@ impl Monitor {
         unsafe { WTSQuerySessionInformationW(None, self.session, WTSSessionInfoEx, &mut buffer, &mut bytes) }.map_err(|_| DesktopWait::Unavailable)?;
         let info = if !buffer.is_null() && bytes as usize >= size_of::<WTSINFOEXW>() {
             let info = unsafe { buffer.0.cast::<WTSINFOEXW>().read_unaligned() };
-            (info.Level == 1).then(|| unsafe { info.Data.WTSInfoExLevel1 })
+            if info.Level == 1 { Some(unsafe { info.Data.WTSInfoExLevel1 }) } else { None }
         } else {
             None
         };

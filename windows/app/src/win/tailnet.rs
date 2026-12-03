@@ -575,7 +575,7 @@ pub(super) enum ViewerRoute {
     Direct,
     Tailnet(Bridge, PeerRoute),
     Account(Box<super::account_routes::ViewerRoute>),
-    SelfHostedRelay(super::account_synced_relay::Connection),
+    SelfHostedRelay(Box<super::account_synced_relay::Connection>),
 }
 
 /// Preserve the entered host for history and allocate forwarding sockets for each TLS attempt.
@@ -679,7 +679,7 @@ impl ViewerTarget {
             }
             Endpoint::SelfHostedRelay(target) => {
                 let (stream, hello, route) = target.connect(key).await?;
-                return Ok(ViewerConnection { stream, initial_hello: Some(hello), route: ViewerRoute::SelfHostedRelay(route) });
+                return Ok(ViewerConnection { stream, initial_hello: Some(hello), route: ViewerRoute::SelfHostedRelay(Box::new(route)) });
             }
             Endpoint::Embedded { address, port, router, preference } => (*address, *port, router, preference),
             Endpoint::Account(_) => unreachable!("handled above"),

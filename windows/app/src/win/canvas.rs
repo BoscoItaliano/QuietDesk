@@ -353,7 +353,8 @@ pub(super) fn open(
     local_identity: Option<DeviceIdentity>,
     auto_reconnect: watch::Receiver<bool>,
 ) -> windows::core::Result<ViewerWindow> {
-    open_window(runtime, owner, target, key, settings, local_identity, auto_reconnect, None, DisplayGroup::default())
+    let launch = super::app::ViewerLaunch { target: Arc::new(target), key, display_window: None };
+    open_window(runtime, owner, launch, settings, local_identity, auto_reconnect, DisplayGroup::default())
 }
 
 // The workspace has already checked that the source belongs to its viewer window list.
@@ -383,21 +384,20 @@ pub(super) unsafe fn open_display_window(
         source.mailbox.local_identity.clone(),
         source.display_group.clone(),
     );
-    open_window(&runtime, owner, target, key, settings, identity, auto_reconnect, Some(display), group).map(Some)
+    let launch = super::app::ViewerLaunch { target: Arc::new(target), key, display_window: Some(display) };
+    open_window(&runtime, owner, launch, settings, identity, auto_reconnect, group).map(Some)
 }
 
 fn open_window(
     runtime: &tokio::runtime::Handle,
     owner: HWND,
-    target: ViewerTarget,
-    key: Option<PairingKey>,
+    launch: super::app::ViewerLaunch,
     settings: &Settings,
     local_identity: Option<DeviceIdentity>,
     mut auto_reconnect: watch::Receiver<bool>,
-    display_window: Option<DisplayWindow>,
     display_group: DisplayGroup,
 ) -> windows::core::Result<ViewerWindow> {
-    let target = Arc::new(target);
+    let super::app::ViewerLaunch { ref target, ref key, display_window } = launch;
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let definition = WNDCLASSEXW {
@@ -557,7 +557,7 @@ fn open_window(
         SetWindowLongPtrW(window, GWLP_USERDATA, Box::into_raw(canvas) as isize);
         let _ = ShowWindow(window, SW_SHOW);
         runtime.spawn(async move {
-            let session = super::app::run_prepared_viewer(target, key, quality, enabled, queue, frame, mailbox.clone(), display_window);
+            let session = super::app::run_prepared_viewer(launch, quality, enabled, queue, frame, mailbox.clone());
             tokio::pin!(session);
             let end = loop {
                 tokio::select! {

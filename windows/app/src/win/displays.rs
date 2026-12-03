@@ -71,8 +71,8 @@ fn mode_refresh(mode: Option<&DEVMODEW>) -> Option<i64> {
 fn mode_mapping(mode: Option<&DEVMODEW>) -> (Option<DEVMODE_DISPLAY_ORIENTATION>, Option<DEVMODE_DISPLAY_FIXED_OUTPUT>) {
     let Some(mode) = mode else { return (None, None) };
     (
-        mode.dmFields.contains(DM_DISPLAYORIENTATION).then(|| unsafe { mode.Anonymous1.Anonymous2.dmDisplayOrientation }),
-        mode.dmFields.contains(DM_DISPLAYFIXEDOUTPUT).then(|| unsafe { mode.Anonymous1.Anonymous2.dmDisplayFixedOutput }),
+        if mode.dmFields.contains(DM_DISPLAYORIENTATION) { Some(unsafe { mode.Anonymous1.Anonymous2.dmDisplayOrientation }) } else { None },
+        if mode.dmFields.contains(DM_DISPLAYFIXEDOUTPUT) { Some(unsafe { mode.Anonymous1.Anonymous2.dmDisplayFixedOutput }) } else { None },
     )
 }
 
@@ -318,7 +318,7 @@ fn mode_output(display: &Display, mode: &DEVMODEW) -> Option<ModeOutput> {
 }
 
 fn mode_flags(mode: &DEVMODEW) -> Option<u32> {
-    mode.dmFields.contains(DM_DISPLAYFLAGS).then(|| unsafe { mode.Anonymous2.dmDisplayFlags })
+    if mode.dmFields.contains(DM_DISPLAYFLAGS) { Some(unsafe { mode.Anonymous2.dmDisplayFlags }) } else { None }
 }
 
 fn set_mode(device: &[u16; 32], mode: &DEVMODEW, flags: CDS_TYPE) -> bool {

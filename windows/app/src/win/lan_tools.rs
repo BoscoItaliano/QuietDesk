@@ -121,9 +121,7 @@ fn parse_mac(text: &str) -> Option<[u8; 6]> {
 
 fn magic_packet(mac: [u8; 6]) -> [u8; 102] {
     let mut packet = [0xff; 102];
-    for target in packet[6..].chunks_exact_mut(6) {
-        target.copy_from_slice(&mac);
-    }
+    packet[6..].as_chunks_mut::<6>().0.fill(mac);
     packet
 }
 
@@ -192,7 +190,7 @@ mod tests {
         let length = receiver.recv(&mut packet).unwrap();
         assert_eq!(length, 102);
         assert_eq!(packet[..6], [0xff; 6]);
-        assert!(packet[6..length].chunks_exact(6).all(|bytes| bytes == mac));
+        assert!(packet[6..length].as_chunks::<6>().0.iter().all(|bytes| *bytes == mac));
     }
 
     #[test]

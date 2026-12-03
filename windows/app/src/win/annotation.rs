@@ -12,6 +12,8 @@ const MARK: COLORREF = COLORREF(0x001954FF);
 pub(super) struct Overlay {
     window: HWND,
     bounds: RECT,
+    // GWLP_USERDATA borrows the Vec header while the Overlay itself can move.
+    #[expect(clippy::box_collection, reason = "Win32 requires a stable address for the Vec header")]
     points: Box<Vec<Point>>,
 }
 

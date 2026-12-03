@@ -1363,19 +1363,25 @@ pub async fn run_viewer<S: ViewerSink>(
     frame: Arc<Mutex<Frame>>,
     sink: Arc<S>,
 ) -> ViewerEnd {
-    run_prepared_viewer(Arc::new(target.into()), Some(key), quality, auto_reconnect, controls, frame, sink, None).await
+    let launch = ViewerLaunch { target: Arc::new(target.into()), key: Some(key), display_window: None };
+    run_prepared_viewer(launch, quality, auto_reconnect, controls, frame, sink).await
+}
+
+pub(super) struct ViewerLaunch {
+    pub target: Arc<ViewerTarget>,
+    pub key: Option<PairingKey>,
+    pub display_window: Option<quietdesk_core::display::DisplayWindow>,
 }
 
 pub(super) async fn run_prepared_viewer<S: ViewerSink>(
-    target: Arc<ViewerTarget>,
-    key: Option<PairingKey>,
+    launch: ViewerLaunch,
     quality: StreamSettings,
     auto_reconnect: bool,
     controls: mpsc::UnboundedReceiver<ViewerControl>,
     frame: Arc<Mutex<Frame>>,
     sink: Arc<S>,
-    display_window: Option<quietdesk_core::display::DisplayWindow>,
 ) -> ViewerEnd {
+    let ViewerLaunch { target, key, display_window } = launch;
     reliability::run(
         quality,
         auto_reconnect,

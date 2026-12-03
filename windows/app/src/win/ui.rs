@@ -2440,10 +2440,9 @@ impl Main {
             if !repeated
                 && self.talk_pressed.is_none()
                 && let Some(sharing) = &self.sharing
+                && sharing.send(HostCommand::Tool(snapshot.session_id, HostToolCommand::TalkPressed(true))).is_ok()
             {
-                if sharing.send(HostCommand::Tool(snapshot.session_id, HostToolCommand::TalkPressed(true))).is_ok() {
-                    self.talk_pressed = Some(snapshot.session_id);
-                }
+                self.talk_pressed = Some(snapshot.session_id);
             }
             true
         } else if let Some(id) = self.talk_pressed.take() {
@@ -2539,16 +2538,12 @@ impl Main {
                 if self.annotations.get(&id).is_some_and(|overlay| overlay.bounds() != bounds) {
                     self.annotations.remove(&id);
                 }
-                if !self.annotations.contains_key(&id) {
-                    match super::annotation::Overlay::open(bounds) {
-                        Ok(overlay) => {
-                            self.annotations.insert(id, overlay);
-                        }
+                match self.annotations.entry(id) {
+                    std::collections::btree_map::Entry::Occupied(mut entry) => entry.get_mut().add(points),
+                    std::collections::btree_map::Entry::Vacant(entry) => match super::annotation::Overlay::open(bounds) {
+                        Ok(overlay) => entry.insert(overlay).add(points),
                         Err(error) => self.update_session_status(format!("本机无法显示标注：{error}")),
-                    }
-                }
-                if let Some(overlay) = self.annotations.get_mut(&id) {
-                    overlay.add(points);
+                    },
                 }
             }
             HostNotice::Annotation(id, None) => {
@@ -3607,10 +3602,9 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             return DefWindowProcW(window, message, wparam, lparam);
         };
         let workspace = &state.workspace;
-        if (message == WM_ACTIVATE && wparam.0 as u16 == WA_INACTIVE as u16) || message == WM_ENTERMENULOOP || message == WM_CANCELMODE {
-            if let Ok(mut main) = state.main.try_borrow_mut() {
-                main.talk_key(false, false);
-            }
+        let release_talk = (message == WM_ACTIVATE && wparam.0 as u16 == WA_INACTIVE as u16) || message == WM_ENTERMENULOOP || message == WM_CANCELMODE;
+        if release_talk && let Ok(mut main) = state.main.try_borrow_mut() {
+            main.talk_key(false, false);
         }
         match message {
             WM_PAINT => {

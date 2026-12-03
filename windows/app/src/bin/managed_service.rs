@@ -308,7 +308,7 @@ mod platform {
         let mut quoted_path = OsString::from("\"");
         quoted_path.push(executable);
         quoted_path.push("\"");
-        if config.executable_path != PathBuf::from(quoted_path)
+        if config.executable_path != Path::new(&quoted_path)
             || config.service_type != ServiceType::OWN_PROCESS
             || !config.account_name.is_some_and(|name| name.eq_ignore_ascii_case(ACCOUNT))
         {
