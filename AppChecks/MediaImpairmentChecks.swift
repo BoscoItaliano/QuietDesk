@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 import Network
-import QuietDeskCore
+@_spi(MediaChecks) import QuietDeskCore
 
 // Parameterized weak-network checks: real MediaSession endpoints over loopback TLS/DTLS, with a
 // ciphertext proxy that drops, delays and rate-limits datagrams. The proxy never holds session keys.
@@ -122,6 +122,7 @@ private final class ImpairmentProxy: @unchecked Sendable {
         var forwarded = 0, dropped = 0, bytes = 0, promptCopies = 0
         var reliableBytes = 0
         var maxReleaseLag: TimeInterval = 0
+        var reliableMaxReleaseLag: TimeInterval = 0
     }
     private enum CopyReceipt { case dropped(at: TimeInterval), repeated }
     private struct Direction {
@@ -292,7 +293,10 @@ private final class ImpairmentProxy: @unchecked Sendable {
                 else { toHost.counts.maxReleaseLag = max(toHost.counts.maxReleaseLag, now - release) }
             }
             lane.destination.send(content: data, completion: .idempotent)
-            if lane.reliableDownlink, now < measurementEndsAt { toViewer.counts.reliableBytes += data.count }
+            if lane.reliableDownlink, now < measurementEndsAt {
+                toViewer.counts.reliableBytes += data.count
+                toViewer.counts.reliableMaxReleaseLag = max(toViewer.counts.reliableMaxReleaseLag, now - release)
+            }
             lane.head += 1
         }
         if lane.head == lane.pending.count { lane.pending.removeAll(keepingCapacity: true); lane.head = 0; return }
@@ -372,6 +376,7 @@ private struct Scenario {
         settings.megabits * 125_000 / settings.framesPerSecond * 6 / 10
     }
     var restartFramePatternAfterKeyframe = false
+    var initialHostSchedulingStall: TimeInterval?
     var downlink: Impairment?
     var uplink: Impairment?
     var controlDelay: TimeInterval = 0
@@ -385,6 +390,9 @@ private struct Outcome {
     var decodedBytes = 0
     var submitted = 0
     var creditBlocked = 0
+    var returnedCredits = 0
+    var hostSchedulingGap: TimeInterval = 0
+    var viewerSchedulingGap: TimeInterval = 0
     var missedCaptureTicks: UInt = 0
     var recoveries = 0
     var states: [String] = []
@@ -417,6 +425,8 @@ private struct Outcome {
             + "longestGap=\(Int(longestGap * 1_000))ms loss=\(String(format: "%.3f", highestLoss)) "
             + "linkDropped=\(toViewer.dropped)/\(toViewer.dropped + toViewer.forwarded) tcp=\(usedTCP) tcpBytes=\(toViewer.reliableBytes) switches=\(switches) "
             + "captureTicksCoalesced=\(missedCaptureTicks) proxyReleaseLagDown/Up=\(Int(toViewer.maxReleaseLag * 1_000))/\(Int(toHost.maxReleaseLag * 1_000))ms "
+            + "tcpReleaseLag=\(Int(toViewer.reliableMaxReleaseLag * 1_000))ms credits=\(returnedCredits) "
+            + "mediaSchedulingGapHost/Viewer=\(Int(hostSchedulingGap * 1_000))/\(Int(viewerSchedulingGap * 1_000))ms "
             + "recoveryMs=\(recoveryTimes.map { Int($0 * 1_000) }) timeline=\(timeline.joined(separator: " "))"
     }
 }
@@ -501,7 +511,21 @@ private func play(_ scenario: Scenario) throws -> Outcome {
                 let media = try MediaSession.host(control: peer, key: key, port: port.rawValue, settings: scenario.settings)
                 hostMedia.update { $0 = media }
                 media.onReceiveFrameWindow = { limit in work.async { window = limit ?? MediaBufferLimits.legacyFrameWindow } }
-                media.onAcknowledged = { number in work.async { outstanding.remove(number) } }
+                media.onAcknowledged = { number in
+                    work.async {
+                        if outstanding.remove(number) != nil { outcome.update { $0.returnedCredits += 1 } }
+                    }
+                }
+                media.onMediaSchedulingGap = { gap in
+                    outcome.update { $0.hostSchedulingGap = max($0.hostSchedulingGap, gap) }
+                    trace("host media queue gap \(gap)s")
+                }
+                if let stall = scenario.initialHostSchedulingStall {
+                    media.onHostStreamPrepared = { [weak media] _ in
+                        media?.onHostStreamPrepared = nil
+                        Thread.sleep(forTimeInterval: stall)
+                    }
+                }
                 media.onPrepareRecovery = { complete in work.async { held = true; outstanding.removeAll(); complete(true) } }
                 media.onProduceRecoveryFrame = { [weak media] in
                     work.async {
@@ -569,6 +593,10 @@ private func play(_ scenario: Scenario) throws -> Outcome {
             let media = try MediaSession.viewer(control: client, key: key, host: "127.0.0.1", port: proxyPort.rawValue,
                                                 settings: scenario.settings, udpEnabled: true)
             viewerMedia.update { $0 = media }
+            media.onMediaSchedulingGap = { gap in
+                outcome.update { $0.viewerSchedulingGap = max($0.viewerSchedulingGap, gap) }
+                trace("viewer media queue gap \(gap)s")
+            }
             let recoveringSince = Shared<TimeInterval?>(nil)
             media.onState = { state in
                 outcome.update { if $0.states.last != state, $0.states.count < 64 { $0.states.append(state) } }
@@ -588,7 +616,11 @@ private func play(_ scenario: Scenario) throws -> Outcome {
                     if let next = quality.reduceLoad(for: cause, severe: cause == .network, now: SessionClock.now) { apply(next) }
                 }
             }
-            media.onSample = { sample in work.async { if let next = quality.observe(sample, now: SessionClock.now) { apply(next) } } }
+            media.onSample = { sample in
+                trace(String(format: "viewer sample %.2fs: %d decoded, %.2f Mbps received",
+                             sample.duration, sample.decodedFrames, sample.receivedMegabits ?? 0))
+                work.async { if let next = quality.observe(sample, now: SessionClock.now) { apply(next) } }
+            }
             media.onVideo = { frame, complete in
                 var expected: (idr: Bool, packet: VideoPacket, at: TimeInterval)?
                 submitted.update { expected = $0.removeValue(forKey: frame.packet.sequence) }
@@ -605,6 +637,7 @@ private func play(_ scenario: Scenario) throws -> Outcome {
                     lastDecodedAt = now
                 }
                 outcome.update { $0.decoded += 1; $0.decodedBytes += frame.packet.avcc.count; $0.latencies.append(now - expected.at) }
+                if expected.idr { trace("viewer decoded keyframe sequence \(frame.packet.sequence)") }
                 complete(true)
             }
             client.onMessageHandled = { message, resume in traceControl("viewer", message); _ = media.receive(message); resume() }
@@ -703,6 +736,15 @@ private struct MediaImpairmentChecks {
         run(jittery) { outcome in
             try expect(outcome.finalSettings == jittery.settings, "Jitter alone lowered the quality")
             try expect(!outcome.usedTCP && outcome.recoveries == 0 && outcome.decoded >= 250, "Jitter alone broke playback")
+        }
+
+        var stalledHost = Scenario(name: "A host scheduling stall during UDP preparation preserves playback")
+        stalledHost.seconds = 6
+        stalledHost.initialHostSchedulingStall = 0.5
+        run(stalledHost) { outcome in
+            try expect(outcome.hostSchedulingGap >= 0.5, "The host media queue did not observe the injected stall")
+            try expect(outcome.finalSettings == stalledHost.settings, "The host stall lowered the quality")
+            try expect(!outcome.usedTCP && outcome.decoded >= 250, "The host stall broke sustained UDP playback")
         }
 
         var narrow = Scenario(name: "A bottleneck a third of the stream still lowers the bitrate to what it carries")
