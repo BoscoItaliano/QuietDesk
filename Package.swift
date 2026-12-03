@@ -3,6 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "QuietDesk",
+    defaultLocalization: "zh-Hans",
     platforms: [.macOS(.v14), .iOS(.v17)],
     products: [
         .library(name: "QuietDeskCore", targets: ["QuietDeskCore"]),
@@ -11,7 +12,7 @@ let package = Package(
         .executable(name: "QuietDeskUpdateTool", targets: ["QuietDeskUpdateTool"])
     ],
     targets: [
-        .target(name: "QuietDeskCore", swiftSettings: [.enableUpcomingFeature("StrictConcurrency")]),
+        .target(name: "QuietDeskCore", resources: [.process("Localization")], swiftSettings: [.enableUpcomingFeature("StrictConcurrency")]),
         .executableTarget(name: "QuietDesk", dependencies: ["QuietDeskCore"]),
         .executableTarget(name: "QuietDeskChecks", dependencies: ["QuietDeskCore"], path: "Checks"),
         .executableTarget(name: "QuietDeskUpdateTool", dependencies: ["QuietDeskCore"])

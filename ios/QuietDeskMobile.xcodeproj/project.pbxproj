@@ -155,6 +155,7 @@
 			developmentRegion = zh-Hans;
 			hasScannedForEncodings = 0;
 			knownRegions = (
+				"zh-Hans",
 				en,
 				"zh-Hans",
 				Base,
