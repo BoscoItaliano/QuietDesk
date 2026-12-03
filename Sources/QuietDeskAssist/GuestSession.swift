@@ -31,7 +31,7 @@ final class GuestSession: ObservableObject {
     private let screenPermission: () -> Bool
     private let inputPermission: () -> Bool
     private let prepareDesktop: () async throws -> Desktop
-    private let prepareWindow: (@escaping (String) -> Void) async throws -> Desktop
+    private let prepareWindow: (ApprovedApplication?, @escaping (String) -> Void) async throws -> Desktop
     private let onExit: () -> Void
     private let clock = ContinuousClock()
     private var helper: GuestHelper?
@@ -50,7 +50,7 @@ final class GuestSession: ObservableObject {
 
     init(executable: URL, brand: AssistBrand? = nil, screenPermission: @escaping () -> Bool, inputPermission: @escaping () -> Bool,
          prepareDesktop: @escaping () async throws -> Desktop,
-         prepareWindow: @escaping (@escaping (String) -> Void) async throws -> Desktop,
+         prepareWindow: @escaping (ApprovedApplication?, @escaping (String) -> Void) async throws -> Desktop,
          onExit: @escaping () -> Void) {
         self.executable = executable
         self.brand = brand
@@ -88,14 +88,15 @@ final class GuestSession: ObservableObject {
         status = "正在提交选择…"
     }
 
-    func chooseWindow() {
+    func chooseWindow(opening app: ApprovedApplication? = nil) {
         guard confirming, !windowOnly else { return }
         choosingWindow = true
         confirming = false
-        status = "请在系统选择器中选择一个窗口。技术员只能观看这个窗口。"
+        status = app == nil ? "请在系统选择器中选择一个窗口。技术员只能观看这个窗口。"
+            : "正在打开登记的 App。请在系统选择器中确认要共享的窗口。"
         selectionTask = Task {
             do {
-                let selected = try await prepareWindow { [weak self] reason in self?.finish(reason) }
+                let selected = try await prepareWindow(app) { [weak self] reason in self?.finish(reason) }
                 guard !Task.isCancelled else { selected.stop(); return }
                 desktop = selected
                 windowOnly = true

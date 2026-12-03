@@ -4,6 +4,7 @@ import ApplicationServices
 import QuietDeskCore
 import ScreenCaptureKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 @main
 @MainActor
@@ -128,28 +129,64 @@ private final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         if let eventMonitor { NSEvent.removeMonitor(eventMonitor) }
     }
 
-    private func prepareWindow(onEnd: @escaping (String) -> Void) async throws -> GuestSession.Desktop {
+    private func prepareWindow(app: ApprovedApplication?, onEnd: @escaping (String) -> Void) async throws -> GuestSession.Desktop {
         // Earlier versions have no frame-level Presenter Overlay metadata to reject composite frames.
         guard #available(macOS 14.2, *) else {
             throw DeskError.invalid("单窗口协助需要 macOS 14.2 或更新版本")
         }
+        var launched: NSRunningApplication?
+        if let app {
+            guard #available(macOS 15.2, *) else {
+                throw DeskError.invalid("登记 App 的窗口共享需要 macOS 15.2 或更新版本")
+            }
+            launched = try await app.launch()
+        }
         let picker = SelectedWindowPicker()
+        let termination = launched?.observe(\.isTerminated, options: [.initial, .new]) { [weak picker] application, _ in
+            if application.isTerminated {
+                Task { @MainActor in picker?.applicationDidTerminate() }
+            }
+        }
         do {
             let filter = try await picker.select(onEnd: onEnd)
             try Task.checkCancellation()
+            var validateWindow: (() throws -> Void)?
+            if #available(macOS 15.2, *), let app, let launched {
+                let windows = filter.includedWindows
+                guard windows.count == 1, let window = windows.first,
+                      app.matchesWindowOwner(bundleID: window.owningApplication?.bundleIdentifier,
+                                             pid: window.owningApplication?.processID,
+                                             applicationPID: launched.processIdentifier) else {
+                    throw DeskError.invalid("所选窗口不属于刚打开的 App，协助已结束")
+                }
+                validateWindow = {
+                    try app.validateRunning(launched)
+                    let entries = CGWindowListCopyWindowInfo(.optionIncludingWindow, window.windowID) as? [[String: Any]]
+                    guard entries?.contains(where: {
+                        $0[kCGWindowNumber as String] as? CGWindowID == window.windowID &&
+                        $0[kCGWindowOwnerPID as String] as? pid_t == launched.processIdentifier
+                    }) == true else {
+                        throw DeskError.invalid("所选窗口已关闭或不可用，协助已结束")
+                    }
+                }
+                try validateWindow?()
+            }
             let settings = StreamSettings()
             let plan = try ScreenStreamer.prepareSelectedWindow(filter: filter, settings: settings)
             let streamer = ScreenStreamer()
             let hello = Self.hello(name: "QuietDesk 单窗口协助", plan: plan, settings: settings)
             return GuestSession.Desktop(hello: hello, start: { send, end in
+                try validateWindow?()
                 streamer.onFrame = send
                 streamer.onError = end
                 try await streamer.start(plan, includesCursor: false)
             }, stop: {
+                termination?.invalidate()
                 picker.stop()
                 Task { await streamer.stop() }
             }, input: { _ in }, release: {}, acknowledge: streamer.acknowledge)
         } catch {
+            termination?.invalidate()
             picker.stop()
             throw error
         }
@@ -197,6 +234,8 @@ private struct GuestView: View {
     @ObservedObject var session: GuestSession
     @State private var server = ""
     @State private var code = ""
+    @State private var approvedApp: ApprovedApplication?
+    @State private var registrationError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -237,10 +276,13 @@ private struct GuestView: View {
                 }
                 HStack {
                     Button("拒绝邀请") { session.decide(view: false) }
-                    Button("选择一个窗口…", action: session.chooseWindow)
+                    Button("选择一个窗口…") { session.chooseWindow() }
                         .buttonStyle(.borderedProminent)
                     Button("同意观看主屏幕") { session.decide(view: true) }
                         .disabled(!session.screenAllowed)
+                }
+                if #available(macOS 15.2, *) {
+                    applicationShortcut
                 }
             } else if session.sharing && session.windowOnly {
                 Label("单窗口 · 仅观看", systemImage: "macwindow")
@@ -271,6 +313,9 @@ private struct GuestView: View {
                     Button("领取邀请") { start(claiming: true) }
                         .disabled((session.brand == nil && server.isEmpty) || code.isEmpty)
                 }
+                if #available(macOS 15.2, *) {
+                    applicationShortcut
+                }
             }
 
             if let supportURL = session.brand?.supportURL {
@@ -289,6 +334,49 @@ private struct GuestView: View {
         .frame(width: 420)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             session.refreshPermissions()
+        }
+    }
+
+    private var applicationShortcut: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let approvedApp {
+                Text(approvedApp.url.path)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if session.confirming {
+                    Button("打开已登记的 App 并选窗…") { session.chooseWindow(opening: approvedApp) }
+                }
+            }
+            HStack {
+                Button(approvedApp == nil ? "登记本机 App…" : "更换已登记的 App…", action: registerApp)
+                if approvedApp != nil {
+                    Button("移除登记") {
+                        approvedApp = nil
+                        registrationError = nil
+                    }
+                }
+            }
+            Text(registrationError ?? "登记保留到退出临时协助。共享前须在系统选择器中确认窗口。")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func registerApp() {
+        guard let window = NSApp.keyWindow else { return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        panel.prompt = "登记"
+        panel.beginSheetModal(for: window) { response in
+            guard response == .OK, let url = panel.url else { return }
+            do {
+                approvedApp = try ApprovedApplication(at: url)
+                registrationError = nil
+            } catch {
+                registrationError = error.localizedDescription
+            }
         }
     }
 

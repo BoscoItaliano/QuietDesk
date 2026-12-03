@@ -1,3 +1,4 @@
+import AppKit
 import CoreVideo
 import Foundation
 import Network
@@ -7,11 +8,55 @@ import QuietDeskCore
 @main
 enum MacAssistanceChecks {
     static func main() async throws {
-        if CommandLine.arguments[1] == "viewer" {
-            try await viewer()
-        } else {
-            try await guest()
+        switch CommandLine.arguments[1] {
+        case "viewer": try await viewer()
+        case "viewer-without-permissions": try await viewer(supportsPermissions: false)
+        case "approved-app":
+            try await approvedApp(at: URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true))
+        default: try await guest()
         }
+    }
+
+    private static func approvedApp(at url: URL) async throws {
+        let application = try ApprovedApplication(at: url)
+        let running = try await application.launch()
+        defer { running.terminate() }
+        let id = application.bundleID
+        let pid = running.processIdentifier
+        try require(application.matchesWindowOwner(bundleID: id, pid: pid, applicationPID: pid))
+        try require(!application.matchesWindowOwner(bundleID: id, pid: pid + 1, applicationPID: pid))
+        try require(!application.matchesWindowOwner(bundleID: "local.quietdesk.checks.other-app", pid: pid, applicationPID: pid))
+        try require(!application.matchesWindowOwner(bundleID: nil, pid: nil, applicationPID: pid))
+
+        let changed = url.deletingLastPathComponent().appendingPathComponent("changed", isDirectory: true)
+        try FileManager.default.createDirectory(at: changed, withIntermediateDirectories: true)
+        let copy = changed.appendingPathComponent(url.lastPathComponent)
+        try FileManager.default.copyItem(at: url, to: copy)
+        defer { try? FileManager.default.removeItem(at: copy) }
+        let registeredCopy = try ApprovedApplication(at: copy)
+        do {
+            try registeredCopy.validateRunning(running)
+            fatalError("Accepted an instance at a different URL with the same name and bundle ID")
+        } catch is DeskError {}
+        let plist = copy.appendingPathComponent("Contents/Info.plist")
+        var contents = try Data(contentsOf: plist)
+        contents.append(10)
+        try contents.write(to: plist)
+        do {
+            try registeredCopy.validateRegistration()
+            fatalError("Accepted changed signed content")
+        } catch is DeskError {}
+        try require(running.terminate())
+        for _ in 0..<40 {
+            if running.isTerminated { break }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try require(running.isTerminated)
+        do {
+            try application.validateRunning(running)
+            fatalError("Accepted a terminated process")
+        } catch is DeskError {}
+        emit("approved-app identity, native launch and exit passed")
     }
 
     private static func guest() async throws {
@@ -42,7 +87,8 @@ enum MacAssistanceChecks {
                 }, release: {
                     if pressed { emit("released"); pressed = false }
                 }, acknowledge: { _ in emit("barrier") })
-            }, prepareWindow: { onEnd in
+            }, prepareWindow: { app, onEnd in
+                if app != nil { emit("synthetic-app-launched") }
                 try await withCheckedThrowingContinuation { continuation in
                     selection = continuation
                     emit("picking-window")
@@ -81,6 +127,9 @@ enum MacAssistanceChecks {
                 screen = true
                 session.decide(view: true)
             case "choose-window": session.chooseWindow()
+            case "open-approved-app":
+                let fixture = ProcessInfo.processInfo.environment["QUIETDESK_ASSIST_TEST_APPROVED_APP"]!
+                session.chooseWindow(opening: try ApprovedApplication(at: URL(fileURLWithPath: fixture, isDirectory: true)))
             case "select-window":
                 selection?.resume()
                 selection = nil
@@ -104,7 +153,7 @@ enum MacAssistanceChecks {
         if !exit { try await Task.sleep(for: .milliseconds(100)) }
     }
 
-    private static func viewer() async throws {
+    private static func viewer(supportsPermissions: Bool = true) async throws {
         let commands = lines()
         var iterator = commands.makeAsyncIterator()
         let route = try JSONDecoder().decode(TemporaryAssistance.Route.self, from: Data((await iterator.next())!.utf8))
@@ -120,6 +169,11 @@ enum MacAssistanceChecks {
                                                   using: SecureTransport.parameters(key: key)))
         let receiver = ViewerFixture(session: route.session)
         peer.onMessage = { message in
+            if !supportsPermissions, message.kind == .hello {
+                peer.send(Message(.capabilityOffer, Data()))
+                emit("legacy-hello")
+                return
+            }
             do { try receiver.receive(message, peer: peer) }
             catch { peer.close("fixture receive failed: \(error.localizedDescription)") }
         }
