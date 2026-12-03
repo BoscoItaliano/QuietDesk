@@ -607,7 +607,7 @@ impl ViewerPlatform for ReportingViewer {
             ViewerEvent::SessionUnlock(res) => json!({"event":"sessionUnlock","outcome":res.outcome,"error":res.error}),
             ViewerEvent::Tool(_) => return,
             ViewerEvent::DesktopAction(res) => json!({"event":"desktopAction","error":res.error}),
-            ViewerEvent::Annotation { .. } => return,
+            ViewerEvent::Annotation { .. } | ViewerEvent::GamepadAccess(_) | ViewerEvent::GamepadFeedback(_) => return,
         });
     }
 }

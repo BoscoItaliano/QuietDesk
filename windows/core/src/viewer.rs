@@ -86,6 +86,7 @@ pub enum ViewerCommand {
     /// The local decoder lost its reference chain. The receipt fences callbacks from retired streams.
     DecoderFailed(DecodeReceipt),
     Input(RemoteInput),
+    Gamepad(crate::gamepad::WireUpdate),
     /// The canvas flushed this movement before a reliable click, wheel, gesture or key.
     FlushPointer(Box<RemoteInput>),
     /// The window lost the keyboard: the host lets go of every key and button.
@@ -168,6 +169,8 @@ pub enum ViewerEvent {
     MediaCommitted(MediaStreamId),
     Cursor(Arc<CursorPresentationState>),
     Control(bool),
+    GamepadAccess(Option<u64>),
+    GamepadFeedback(crate::gamepad::Feedback),
     InputStatus(InputFeedback),
     InputActionTimeout,
     Displays {
@@ -313,6 +316,7 @@ struct SettingsRequest {
 
 struct ViewerSession<'a, P: ViewerPlatform> {
     capabilities: SessionCapabilities,
+    gamepad_access: Option<u64>,
     tools: ViewerTools,
     mobile_collaboration: Option<CollaborationReceiver>,
     mobile_collaboration_started: Instant,
@@ -398,6 +402,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
     let display_window = platform.display_window();
     let mut session = ViewerSession {
         capabilities: SessionCapabilities::viewer(false, &[]),
+        gamepad_access: None,
         tools: ViewerTools::default(),
         mobile_collaboration: None,
         mobile_collaboration_started: Instant::now(),
@@ -481,6 +486,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
             .as_ref()
             .and_then(crate::collaboration::Receiver::next_expiry)
             .map(|time| session.collaboration_started + Duration::from_millis(time));
+        session.sync_gamepad_access();
         let outcome = tokio::select! {
             _ = tokio::time::sleep_until(collaboration_by.unwrap_or(hello_by)), if collaboration_by.is_some() => {
                 session.sync_collaboration();
@@ -878,6 +884,11 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     self.cancel_input_replies(false)?;
                 }
                 self.platform.event(ViewerEvent::Control(status.can_control));
+            }
+            MessageKind::GamepadFeedback if self.gamepad_access.is_some() => {
+                let feedback: crate::gamepad::Feedback = message.read_json()?;
+                feedback.device.index()?;
+                self.platform.event(ViewerEvent::GamepadFeedback(feedback));
             }
             MessageKind::InputStatus if hello.input_actions == Some(true) => {
                 let feedback: InputFeedback = message.read_json()?;
@@ -1565,6 +1576,21 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         !self.capabilities.supports(SessionCapability::SessionPermissions) || self.tools.allowed(required)
     }
 
+    fn sync_gamepad_access(&mut self) {
+        let allowed = self.capabilities.supports(SessionCapability::Gamepad)
+            && self.capabilities.supports(SessionCapability::SessionPermissions)
+            && self.tools.allowed(SessionPermission::INPUT | SessionPermission::VIEW)
+            && self.hello.as_ref().is_some_and(|hello| hello.can_control)
+            && !self.paused
+            && self.pending_pause.is_none()
+            && self.display_request.is_none();
+        let revision = self.tools.snapshot().filter(|_| allowed).map(|snapshot| snapshot.revision);
+        if self.gamepad_access != revision {
+            self.gamepad_access = revision;
+            self.platform.event(ViewerEvent::GamepadAccess(revision));
+        }
+    }
+
     fn choose_quality(&mut self, settings: StreamSettings, preset: Option<String>) -> Result<()> {
         settings.validate_control_values()?;
         if self.hello.is_some() {
@@ -1584,6 +1610,12 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             ViewerCommand::QualityPreset(settings, id) => self.choose_quality(settings, Some(id)),
             _ if self.hello.is_none() => Ok(()),
             ViewerCommand::Input(input) => self.queue_input(input, false),
+            ViewerCommand::Gamepad(frame) => {
+                if self.gamepad_access == Some(frame.revision) {
+                    self.peer.send(&Message::json(MessageKind::GamepadState, &frame)?)?;
+                }
+                Ok(())
+            }
             ViewerCommand::FlushPointer(input) => self.queue_input(*input, true),
             ViewerCommand::DecoderFailed(receipt) => match receipt {
                 DecodeReceipt::HevcFailed | DecodeReceipt::Av1Failed => self.decoded(receipt),

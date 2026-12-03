@@ -11,6 +11,7 @@ use crate::datagram_frames::{DatagramFrames, LossHistory};
 use crate::datagram_path::{DatagramPath, PathEvent};
 use crate::display::{DisplayControl, DisplaySwitch, HostDisplays, RemoteDisplayInfo};
 use crate::error::{DeskError, Result};
+use crate::gamepad::{self, HostDevices, HostGamepads};
 use crate::input::{HostInputTranslator, InjectOp};
 use crate::keymap::MacModifierMapping;
 use crate::media::window::{self, RoundTrips};
@@ -333,6 +334,10 @@ pub trait HostPlatform {
         true
     }
 
+    fn open_gamepads(&mut self) -> Option<Box<dyn HostGamepads>> {
+        None
+    }
+
     fn session_capabilities(&self) -> &[SessionCapability] {
         &[]
     }
@@ -601,6 +606,7 @@ struct HostSession<'a, P: HostPlatform> {
     remote_display: Option<u32>,
     keeps_display: bool,
     translator: HostInputTranslator,
+    gamepads: Option<HostDevices>,
     input_actions: bool,
     relative_mouse: bool,
     trackpad_gestures: bool,
@@ -733,7 +739,9 @@ async fn run_session<P: HostPlatform>(
     let relative_mouse = assist.is_none() && platform.supports_relative_mouse();
     let trackpad_gestures = assist.is_none() && platform.supports_trackpad_gestures();
     let clipboard = if assist.is_none() { platform.open_clipboard(options.clipboard) } else { None };
+    let gamepads = if assist.is_none() && !connections.deny_control { platform.open_gamepads().map(HostDevices::new) } else { None };
     let mut session = HostSession {
+        gamepads,
         assist,
         deny_control: connections.deny_control,
         tools: if assist.is_none() {
@@ -868,6 +876,8 @@ impl<P: HostPlatform> HostSession<'_, P> {
         let negotiate_by = Instant::now() + Duration::from_secs(8);
         let mut statistics = tokio::time::interval(Duration::from_secs(1));
         statistics.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut gamepad_poll = tokio::time::interval(gamepad::POLL);
+        gamepad_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             if let Err(reason) = self.platform.desktop_status() {
                 return DeskError::Network(reason.message().into());
@@ -894,6 +904,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 .and_then(crate::collaboration::Receiver::next_expiry)
                 .map(|time| self.collaboration_started + Duration::from_millis(time));
             let outcome = tokio::select! {
+                _ = gamepad_poll.tick(), if self.gamepads.as_ref().is_some_and(HostDevices::active) => self.poll_gamepads(),
                 _ = tokio::time::sleep_until(contact_by.unwrap_or(start_by)), if contact_by.is_some() => {
                     self.refresh_collaboration();
                     Ok(())
@@ -1062,10 +1073,15 @@ impl<P: HostPlatform> HostSession<'_, P> {
             host_platform: self.platform.host_platform().map(str::to_owned),
         }
         .announce_capabilities()?;
-        self.capabilities = SessionCapabilities::host(
-            advertised,
-            if self.assist.is_some() { &[SessionCapability::SessionPermissions] } else { self.platform.session_capabilities() },
-        );
+        let mut local = if self.assist.is_some() {
+            vec![SessionCapability::SessionPermissions]
+        } else {
+            self.platform.session_capabilities().iter().copied().filter(|capability| *capability != SessionCapability::Gamepad).collect()
+        };
+        if self.gamepads.is_some() && self.tools.is_some() && local.contains(&SessionCapability::SessionPermissions) {
+            local.push(SessionCapability::Gamepad);
+        }
+        self.capabilities = SessionCapabilities::host(advertised, &local);
         self.peer.send(&hello)?;
         Ok(initial)
     }
@@ -1737,6 +1753,11 @@ impl<P: HostPlatform> HostSession<'_, P> {
         self.refresh_collaboration();
         if let Some(tools) = &self.tools {
             let snapshot = tools.snapshot();
+            if !snapshot.permissions().contains(SessionPermission::INPUT | SessionPermission::VIEW)
+                && let Some(gamepads) = &mut self.gamepads
+            {
+                gamepads.clear(Some(self.peer));
+            }
             if self.published_tool_revision != Some(snapshot.revision)
                 && let Some(message) = snapshot.message(&self.capabilities)?
             {
@@ -1858,6 +1879,9 @@ impl<P: HostPlatform> HostSession<'_, P> {
     }
 
     fn release_input(&mut self) {
+        if let Some(gamepads) = &mut self.gamepads {
+            gamepads.clear(Some(self.peer));
+        }
         self.release_contacts();
         self.input_action = None;
         self.queued_input.clear();
@@ -1872,6 +1896,43 @@ impl<P: HostPlatform> HostSession<'_, P> {
     fn require_keyboard_refocus(&mut self) {
         self.release_input();
         self.keyboard_needs_click = true;
+    }
+
+    fn gamepad_canvas_available(&mut self) -> bool {
+        self.options.allow_control && !self.paused && self.state.is_some() && !self.canvas_transition && self.check_canvas()
+    }
+
+    fn poll_gamepads(&mut self) -> Result<()> {
+        use SessionPermission as Grant;
+        let allowed = self.platform.session_authorized() && self.gamepad_canvas_available();
+        let gamepads = self.gamepads.as_mut().expect("active gamepad backend");
+        if allowed
+            && let Some(tools) = &self.tools
+            && let Some(ticket) = tools.authorize(Grant::INPUT | Grant::VIEW)
+            && let Some(result) = tools.commit(&ticket, Grant::INPUT | Grant::VIEW, || gamepads.poll(self.peer))
+        {
+            return result;
+        }
+        gamepads.clear(Some(self.peer));
+        Ok(())
+    }
+
+    fn receive_gamepad(&mut self, message: &Message) -> Result<()> {
+        if !self.capabilities.supports(SessionCapability::Gamepad) || !self.capabilities.supports(SessionCapability::SessionPermissions) {
+            return Ok(());
+        }
+        let allowed = self.gamepad_canvas_available();
+        let gamepads = self.gamepads.as_mut().expect("advertised gamepad backend");
+        let required = SessionPermission::INPUT | SessionPermission::VIEW;
+        let Some((tools, ticket)) = self.tools.as_ref().filter(|_| allowed).and_then(|tools| tools.authorize(required).map(|ticket| (tools, ticket))) else {
+            gamepads.clear(Some(self.peer));
+            return Ok(());
+        };
+        let frame: gamepad::WireUpdate = message.read_json()?;
+        if frame.revision != ticket.revision() {
+            return Ok(());
+        }
+        tools.commit(&ticket, required, || gamepads.receive(frame.update, self.peer)).unwrap_or(Ok(()))
     }
 
     fn receive_input_message(&mut self, message: Message, from_datagram: bool) -> Result<()> {
@@ -2207,6 +2268,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
             }
             MessageKind::Ping => self.peer.send(&Message::new(MessageKind::Pong, message.payload))?,
             MessageKind::Input => self.receive_input_message(message, false)?,
+            MessageKind::GamepadState => self.receive_gamepad(&message)?,
             MessageKind::ReleaseInput => {
                 self.release_input();
             }

@@ -3,8 +3,10 @@
 
 use quietdesk_core::audio::{AudioControl, AudioEncoder, AudioPacket, AudioState, INTERLEAVED_SAMPLES};
 use quietdesk_core::audio_session::{AudioCapture, AudioPlayback, CaptureEvent, CaptureWorker, PlaybackEvent, PlaybackWorker};
+use quietdesk_core::capabilities::SessionCapability as Cap;
 use quietdesk_core::display::{DisplaySwitch, DisplayWindow, HostDisplays, RemoteDisplayInfo};
 use quietdesk_core::error::{DeskError, Result};
+use quietdesk_core::gamepad::{Device, Feedback, GamepadState, HostGamepads, LEASE, Update, ViewerDevices, WireUpdate};
 use quietdesk_core::host::{self, FrameSink, HostCommand, HostEvent, HostOptions, HostPlatform, InputActionOutcome};
 use quietdesk_core::input::InjectOp;
 use quietdesk_core::keymap::MacModifierMapping;
@@ -23,6 +25,7 @@ use tokio::sync::{mpsc, oneshot};
 
 #[derive(Default)]
 struct HostLog {
+    gamepad_bindings: Option<Arc<Mutex<GamepadLog>>>,
     audio_input: Option<(std::num::NonZeroU32, CaptureWorker)>,
     supports_sound: bool,
     configured: Vec<StreamSettings>,
@@ -66,7 +69,33 @@ struct FakeHost {
     sink: Arc<Mutex<Option<Capture>>>,
 }
 
+type GamepadLog = Vec<(u8, Option<GamepadState>)>;
+
+struct SyntheticGamepads(Arc<Mutex<GamepadLog>>);
+
+impl HostGamepads for SyntheticGamepads {
+    fn set_state(&mut self, slot: u8, state: Option<GamepadState>) {
+        self.0.lock().unwrap().push((slot, state));
+    }
+
+    fn motors(&mut self, slot: u8) -> Option<[u8; 4]> {
+        (slot == 1).then_some([0, 180, 0, 0])
+    }
+}
+
 impl HostPlatform for FakeHost {
+    fn open_gamepads(&mut self) -> Option<Box<dyn HostGamepads>> {
+        self.log.lock().unwrap().gamepad_bindings.clone().map(|log| Box::new(SyntheticGamepads(log)) as Box<dyn HostGamepads>)
+    }
+
+    fn session_capabilities(&self) -> &[Cap] {
+        if self.log.lock().unwrap().gamepad_bindings.is_some() { &[Cap::SessionPermissions] } else { &[] }
+    }
+
+    fn session_tool_binding(&self) -> Option<(String, String)> {
+        self.log.lock().unwrap().gamepad_bindings.as_ref().map(|_| ("fixture-viewer".to_owned(), "fixture-host".to_owned()))
+    }
+
     fn supports_display_windows(&self) -> bool {
         true
     }
@@ -300,6 +329,7 @@ fn key_frame() -> EncodedFrame {
 
 #[derive(Default)]
 struct ViewerLog {
+    gamepad_support: bool,
     display_window: Option<DisplayWindow>,
     hevc_available: bool,
     supports_sound: bool,
@@ -330,6 +360,10 @@ impl FakeViewer {
 }
 
 impl ViewerPlatform for FakeViewer {
+    fn session_capabilities(&self) -> &[Cap] {
+        if self.log.lock().unwrap().gamepad_support { &[Cap::SessionPermissions, Cap::Gamepad] } else { &[] }
+    }
+
     fn display_window(&self) -> Option<DisplayWindow> {
         self.log.lock().unwrap().display_window
     }
@@ -388,6 +422,7 @@ async fn until(what: &str, mut condition: impl FnMut() -> bool) {
 }
 
 struct Fixture {
+    viewer_link: peer::PeerHandle,
     host_log: Arc<Mutex<HostLog>>,
     viewer_log: Arc<Mutex<ViewerLog>>,
     host_events: Arc<Mutex<Vec<HostEvent>>>,
@@ -454,11 +489,43 @@ where
     S: FnOnce(Arc<Fixture>) -> F,
     F: Future<Output = ()>,
 {
+    run_session_fixture(quality, refuse, (host_hevc, viewer_hevc), None, scenario).await
+}
+
+async fn run_session_fixture<S, F>(
+    quality: StreamSettings,
+    refuse: Option<StreamSettings>,
+    (host_hevc, viewer_hevc): (bool, bool),
+    gamepad_bindings: Option<Arc<Mutex<GamepadLog>>>,
+    scenario: S,
+) -> (DeskError, ViewerEnd, Fixture)
+where
+    S: FnOnce(Arc<Fixture>) -> F,
+    F: Future<Output = ()>,
+{
+    let gamepad_support = gamepad_bindings.is_some();
     let config = PeerConfig { heartbeat: Duration::from_millis(50), idle_timeout: Duration::from_secs(5) };
-    let (host_stream, viewer_stream) = tokio::io::duplex(256 * 1024);
-    let (host_peer, host_incoming) = peer::spawn(host_stream, config);
-    let (viewer_peer, viewer_incoming) = peer::spawn(viewer_stream, config);
+    let ((host_peer, host_incoming), (viewer_peer, viewer_incoming)) = if gamepad_support {
+        use quietdesk_core::{
+            PairingKey,
+            tls::{self, Acceptor},
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let key = PairingKey::generate().unwrap();
+        let acceptor = Acceptor::new(&key).unwrap();
+        let server = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            acceptor.accept(tcp).await.unwrap()
+        };
+        let (host, client) = tokio::join!(server, tls::connect("127.0.0.1", address.port(), &key));
+        (peer::spawn(host, config), peer::spawn(client.unwrap(), config))
+    } else {
+        let (host, viewer) = tokio::io::duplex(256 * 1024);
+        (peer::spawn(host, config), peer::spawn(viewer, config))
+    };
     let host_log = Arc::new(Mutex::new(HostLog {
+        gamepad_bindings,
         hevc_available: host_hevc,
         clipboard: Some("来自被控端".to_string()),
         refuse,
@@ -469,13 +536,14 @@ where
     }));
     let sink = Arc::new(Mutex::new(None));
     let mut host_platform = FakeHost { log: host_log.clone(), sink: sink.clone() };
-    let viewer_log = Arc::new(Mutex::new(ViewerLog { hevc_available: viewer_hevc, ..ViewerLog::default() }));
+    let viewer_log = Arc::new(Mutex::new(ViewerLog { gamepad_support, hevc_available: viewer_hevc, ..ViewerLog::default() }));
     let (acknowledgements, acknowledged) = mpsc::unbounded_channel();
     let mut viewer_platform = FakeViewer { log: viewer_log.clone(), acknowledgements: acknowledgements.clone(), identity: None };
     let (host_commands, host_command_queue) = mpsc::unbounded_channel();
     let (viewer_commands, viewer_command_queue) = mpsc::unbounded_channel();
     let host_events = Arc::new(Mutex::new(Vec::new()));
     let fixture = Arc::new(Fixture {
+        viewer_link: viewer_peer.clone(),
         host_log: host_log.clone(),
         viewer_log,
         host_events: host_events.clone(),
@@ -2454,4 +2522,124 @@ async fn organization_tls_lease_blocks_upgrades_and_closes_bound_channels() {
     let offline = OrganizationGrant::new(&decision, bridge, deadline).unwrap();
     offline.invalidated().await;
     assert!(!offline.valid() && offline.begin().is_none());
+}
+
+#[tokio::test]
+async fn rwp46_gamepad_snapshots_follow_focus_permission_and_device_lifetimes_over_tls() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let changes = log.clone();
+    let quality = StreamSettings::new(1280, 30, 8);
+    run_session_fixture(quality, None, (false, false), Some(log.clone()), |fixture| async move {
+        let access = || {
+            fixture
+                .viewer_log
+                .lock()
+                .unwrap()
+                .events
+                .iter()
+                .rev()
+                .find_map(|event| match event {
+                    ViewerEvent::GamepadAccess(revision) => Some(*revision),
+                    _ => None,
+                })
+                .flatten()
+        };
+        until("negotiated gamepad input and committed picture", || access().is_some() && fixture.packet_count() != 0).await;
+        let revision = std::cell::Cell::new(access().unwrap());
+        let mut local = ViewerDevices::default();
+        let mut motors = Vec::new();
+        let send = |updates: Vec<Update>| {
+            for update in updates {
+                fixture.viewer_commands.send(ViewerCommand::Gamepad(WireUpdate { update, revision: revision.get() })).unwrap();
+            }
+        };
+        let send_one = |device, sequence, state| {
+            send(vec![Update { device, sequence, state }]);
+        };
+        let neutral = GamepadState::default();
+        let first = Device { slot: 0, generation: 1 };
+        let second = Device { slot: 1, generation: 2 };
+        let now = tokio::time::Instant::now();
+        let feedback = Feedback { device: second, motors: Some([0, 180, 0, 0]) };
+        send(local.poll([(10, neutral), (20, neutral)], now, |_, _| unreachable!()));
+        until("only player two receives feedback", || fixture.has_event(&ViewerEvent::GamepadFeedback(feedback))).await;
+        local.feedback(feedback, now, |pad, values| {
+            motors.push((*pad, values));
+            true
+        });
+        assert_eq!(motors, [(20, [0, 180, 0, 0])]);
+
+        let left = GamepadState::mapped(4, [0.6, -0.8, 0.04, 0.05], [0.05, 1.0]);
+        let right = GamepadState::mapped(8, [0.0, 0.0, -1.0, 0.0], [0.0, 0.0]);
+        assert_eq!(left.sticks, [19660, -26214, 0, 0]);
+        assert_eq!(left.triggers, [0, 255]);
+        assert_eq!(right.sticks, [0, 0, -32767, 0]);
+        send(local.poll([(20, right), (10, left)], now, |_, _| unreachable!()));
+        until("player one and two get different axes and buttons", || {
+            let observed = changes.lock().unwrap();
+            observed.contains(&(0, Some(left))) && observed.contains(&(1, Some(right)))
+        })
+        .await;
+        send_one(first, 2, Some(neutral)); // Replay with a different value.
+        send_one(first, 3, Some(left)); // Heartbeat: renew without repeating the press.
+        send(local.poll([(10, left)], now, |pad, values| {
+            motors.push((*pad, values));
+            true
+        }));
+        until("hot unplug ends only player two", || changes.lock().unwrap().last() == Some(&(1, None))).await;
+        assert_eq!(&changes.lock().unwrap()[..], &[(0, Some(neutral)), (1, Some(neutral)), (0, Some(left)), (1, Some(right)), (1, None)]);
+        assert_eq!(motors.last(), Some(&(20, [0; 4])));
+        send(local.poll([(10, left), (30, neutral)], now, |_, _| unreachable!()));
+        let replacement = Device { slot: 1, generation: 3 };
+        let replacement_feedback = Feedback { device: replacement, motors: feedback.motors };
+        until("hotplug registers a different device lease", || fixture.has_event(&ViewerEvent::GamepadFeedback(replacement_feedback))).await;
+        local.feedback(feedback, now, |_, _| panic!("old feedback reached a replacement controller"));
+        local.feedback(replacement_feedback, now, |pad, values| {
+            motors.push((*pad, values));
+            true
+        });
+        assert_eq!(motors.last(), Some(&(30, [0, 180, 0, 0])));
+        let _ = local.poll([(10, left), (30, neutral)], now + LEASE, |pad, values| {
+            motors.push((*pad, values));
+            true
+        });
+        assert_eq!(motors.last(), Some(&(30, [0; 4])));
+
+        until("lost heartbeats expire player one's lease", || fixture.has_event(&ViewerEvent::GamepadFeedback(Feedback { device: first, motors: None }))).await;
+        send_one(first, 4, Some(left)); // Late retry cannot reactivate an expired lease.
+        let _ = local.clear(|_, _| unreachable!());
+        send(local.poll([(10, neutral)], now, |_, _| unreachable!()));
+        send(local.poll([(10, left)], now, |_, _| unreachable!()));
+        until("refocus accepts a fresh neutral registration and press", || {
+            changes.lock().unwrap().iter().filter(|item| **item == (0, Some(left))).count() == 2
+        })
+        .await;
+        fixture.viewer_commands.send(ViewerCommand::ReleaseInput).unwrap();
+        until("focus release clears the virtual controller", || changes.lock().unwrap().last() == Some(&(0, None))).await;
+
+        let _ = local.clear(|_, _| unreachable!());
+        send(local.poll([(10, neutral)], now, |_, _| unreachable!()));
+        until("before role handoff", || changes.lock().unwrap().last() == Some(&(0, Some(neutral)))).await;
+        let (released, receipt) = oneshot::channel();
+        fixture.host_commands.send(HostCommand::RelinquishInput(released)).unwrap();
+        receipt.await.unwrap();
+        assert_eq!(changes.lock().unwrap().last(), Some(&(0, None)));
+        until("view-only role loses gamepad input", || fixture.has_event(&ViewerEvent::GamepadAccess(None))).await;
+        send(local.poll([(10, left)], now, |_, _| unreachable!()));
+        fixture.host_commands.send(HostCommand::AllowControl(true)).unwrap();
+        until("input role returns", || access().is_some_and(|current| current > revision.get())).await;
+        // A queued neutral registration from the previous grant must not revive that controller.
+        send_one(Device { slot: 2, generation: 1 }, 1, Some(neutral));
+        revision.set(access().unwrap());
+        assert_eq!(changes.lock().unwrap().last(), Some(&(0, None)));
+        let _ = local.clear(|_, _| unreachable!());
+        send(local.poll([(10, neutral)], now, |_, _| unreachable!()));
+        send(local.poll([(10, left)], now, |_, _| unreachable!()));
+        until("new input owner can use the controller", || changes.lock().unwrap().last() == Some(&(0, Some(left)))).await;
+        fixture.viewer_link.abort();
+    })
+    .await;
+    let observed = log.lock().unwrap();
+    assert_eq!(observed.last(), Some(&(0, None)));
+    assert!(!observed.iter().any(|(slot, _)| *slot == 2));
 }

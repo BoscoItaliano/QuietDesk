@@ -93,6 +93,8 @@ MESSAGE_KINDS = {
     66: "pdfPrintControl",
     67: "pdfPrintFile",
     68: "terminalSession",
+    69: "gamepadState",
+    70: "gamepadFeedback",
 }
 # END WIRE REGISTRY
 OTHER_EVENTS = set((

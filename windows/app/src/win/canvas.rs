@@ -14,6 +14,7 @@ use chrome::*;
 use quietdesk_core::collaboration::{Point as Mark, Surface as RemoteSurface, SurfaceAction, SurfaceUpdate};
 use quietdesk_core::cursor::CursorPresentationState;
 use quietdesk_core::display::{DisplayWindow, RemoteDisplayInfo};
+use quietdesk_core::gamepad::{POLL as GAMEPAD_POLL, Update as GamepadUpdate, ViewerDevices, WireUpdate};
 use quietdesk_core::input::{CapsLockPress, DoubleClick, PcKeyEvent, ViewerInputTranslator};
 use quietdesk_core::media::MediaStreamId;
 use quietdesk_core::messages::{DeviceIdentity, InputKind, RemoteDesktopAction, RemoteInput};
@@ -49,6 +50,7 @@ use windows::core::{PCWSTR, w};
 
 mod chrome;
 mod display_overview;
+mod gamepad;
 mod mapping;
 mod tools;
 
@@ -68,6 +70,7 @@ const RETRY_TIMER: usize = 2;
 const IDLE_TIMER: usize = 3;
 const TOUCHPAD_TIMER: usize = 4;
 const CONTACT_TIMER: usize = 5;
+const GAMEPAD_TIMER: usize = 6;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const MOVE_INTERVAL: Duration = Duration::from_millis(8);
 
@@ -291,6 +294,10 @@ struct Canvas {
     tailnet_route: Option<TailnetRoute>,
     tools: Option<ViewerToolsRoute>,
     can_control: bool,
+    gamepad_access: Option<u64>,
+    gamepad_enabled: bool,
+    gamepads: ViewerDevices<windows::Gaming::Input::Gamepad>,
+    gamepad_runtime: Option<gamepad::Runtime>,
     extension_tools: super::session_tools::ToolView,
     session_tools: tools::Tools,
     supports_pause: bool,
@@ -517,6 +524,10 @@ fn open_window(
             tailnet_route: None,
             tools: None,
             can_control: false,
+            gamepad_access: None,
+            gamepad_enabled: true,
+            gamepads: ViewerDevices::default(),
+            gamepad_runtime: None,
             extension_tools: Default::default(),
             session_tools: tools::Tools::default(),
             supports_pause: false,
@@ -995,6 +1006,7 @@ impl Canvas {
     fn update_input_menu(&self) {
         for (id, supported, selected) in [
             (MENU_CAPS_ACTIONS, self.supports_input_actions, self.caps_forwarding),
+            (MENU_GAMEPAD, self.gamepad_access.is_some(), self.gamepad_enabled),
             (MENU_RELATIVE_MOUSE, self.relative_supported, self.relative_enabled),
             (MENU_AUTO_CLIPBOARD, self.supports_clipboard, self.mailbox.clipboard_enabled.load(Ordering::Relaxed)),
             (MENU_REMOTE_AUDIO, self.supports_audio && !self.audio_pending, self.audio_playing),
@@ -1004,6 +1016,55 @@ impl Canvas {
             (MENU_LISTEN, self.extension_tools.allowed(SessionPermission::TALK_TO_VIEWER), self.voice_in),
         ] {
             self.chrome.set_action(id, self.connected && supported, selected);
+        }
+    }
+
+    fn can_forward_gamepads(&self) -> bool {
+        self.gamepad_runtime.is_some() && self.owns_input() && self.controlling() && !self.marking
+    }
+
+    fn send_gamepad(&self, update: GamepadUpdate) {
+        if let Some(revision) = self.gamepad_access {
+            self.send(ViewerCommand::Gamepad(WireUpdate { update, revision }));
+        }
+    }
+
+    fn stop_gamepads(&mut self) {
+        for update in self.gamepads.clear(gamepad::vibrate) {
+            self.send_gamepad(update);
+        }
+    }
+
+    fn update_gamepad_timer(&mut self) {
+        if self.gamepad_access.is_some() && self.gamepad_enabled {
+            if self.gamepad_runtime.is_none() {
+                match gamepad::Runtime::start() {
+                    Ok(runtime) if unsafe { SetTimer(Some(self.window), GAMEPAD_TIMER, GAMEPAD_POLL.as_millis() as u32, None) } != 0 => {
+                        self.gamepad_runtime = Some(runtime);
+                    }
+                    _ => {
+                        self.gamepad_enabled = false;
+                        self.set_status("本机手柄接口不可用");
+                    }
+                }
+            }
+        } else {
+            self.stop_gamepads();
+            let _ = unsafe { KillTimer(Some(self.window), GAMEPAD_TIMER) };
+            self.gamepad_runtime.take();
+        }
+        self.update_input_menu();
+    }
+
+    fn poll_gamepads(&mut self) {
+        if self.can_forward_gamepads()
+            && let Ok(readings) = gamepad::readings()
+        {
+            for update in self.gamepads.poll(readings, tokio::time::Instant::now(), gamepad::vibrate) {
+                self.send_gamepad(update);
+            }
+        } else {
+            self.stop_gamepads();
         }
     }
 
@@ -1359,6 +1420,7 @@ impl Canvas {
 
     /// Stops forwarding keys and tells the host to let go of everything.
     unsafe fn release(&mut self) {
+        self.stop_gamepads();
         self.marker_down = false;
         self.release_contacts();
         self.caps_press.reset();
@@ -1483,6 +1545,8 @@ impl Canvas {
             self.touchpad = None;
             self.relative_enabled = false;
             self.relative_supported = false;
+            self.gamepad_access = None;
+            self.update_gamepad_timer();
             self.chrome.set_connected(false);
             self.tailnet_route = None;
             self.tools = None;
@@ -1688,6 +1752,15 @@ impl Canvas {
                 }
                 self.draw();
             },
+            ViewerEvent::GamepadAccess(revision) => {
+                self.gamepad_access = revision;
+                self.update_gamepad_timer();
+            }
+            ViewerEvent::GamepadFeedback(feedback) => {
+                if self.can_forward_gamepads() {
+                    self.gamepads.feedback(feedback, tokio::time::Instant::now(), gamepad::vibrate);
+                }
+            }
             ViewerEvent::Control(can_control) => {
                 self.can_control = can_control;
                 if !can_control {
@@ -2062,6 +2135,8 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 let Some(end) = canvas.mailbox.ended.lock().unwrap().take() else { return LRESULT(0) };
                 canvas.diagnostic.ended(!end.local_stop && !end.host_ended);
                 canvas.connected = false;
+                canvas.gamepad_access = None;
+                canvas.update_gamepad_timer();
                 canvas.release();
                 if !canvas.closing && !end.local_stop {
                     canvas.closing = true;
@@ -2097,7 +2172,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 canvas.draw();
             }
             WM_ACTIVATE => {
-                if (wparam.0 & 0xffff) as u32 == WA_INACTIVE && canvas.relative_mouse.is_some() {
+                if (wparam.0 & 0xffff) as u32 == WA_INACTIVE && (canvas.relative_mouse.is_some() || (canvas.gamepad_runtime.is_some() && canvas.owns_input())) {
                     canvas.release();
                 }
                 canvas.update_attention((wparam.0 & 0xffff) as u32 != WA_INACTIVE, IsWindowVisible(window).as_bool(), IsIconic(window).as_bool());
@@ -2208,6 +2283,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 }
                 return DefWindowProcW(window, message, wparam, lparam);
             }
+            WM_TIMER if wparam.0 == GAMEPAD_TIMER => canvas.poll_gamepads(),
             WM_TIMER if wparam.0 == CONTACT_TIMER => canvas.contact_heartbeat(),
             WM_MOVE | WM_ENTERSIZEMOVE | WM_ENTERMENULOOP | WM_CANCELMODE
                 if canvas.relative_mouse.is_some() || !canvas.pen.is_empty() || !canvas.touches.is_empty() =>
@@ -2349,6 +2425,10 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                     canvas.audio_pending = true;
                     canvas.update_input_menu();
                     canvas.send(ViewerCommand::RemoteAudio(canvas.audio_wanted));
+                }
+                MENU_GAMEPAD if canvas.gamepad_access.is_some() && canvas.current_generation() => {
+                    canvas.gamepad_enabled = !canvas.gamepad_enabled;
+                    canvas.update_gamepad_timer();
                 }
                 MENU_RELATIVE_MOUSE if canvas.connected && canvas.current_generation() && canvas.relative_supported && !canvas.closing => {
                     canvas.release();
