@@ -24,7 +24,7 @@ struct FieldCameraAssistanceChecks {
         let gate = SessionPermissionGate(binding: .init(sessionID: session, actorID: "tech", targetID: "guest"),
                                          permissions: .view)
         var receiver = CollaborationReceiver(access: .init(host))
-        let stage = FieldCameraViewer()
+        let stage = FieldCameraViewer(talk: MacPushToTalk(useSystemDevices: false))
         var outgoing: [Message] = []
         var timedOut = false
         stage.connect(access: viewer.collaborationAccess, send: { message, _ in outgoing.append(message) },
@@ -64,6 +64,9 @@ struct FieldCameraAssistanceChecks {
         require(stage.frozen && stage.image?.width == 480 && stage.image?.height == 640 && stage.mayTalk,
                 "frozen portrait/low-light frame or negotiated voice unavailable")
 
+        stage.voiceConsent = false
+        require(!stage.mayTalk && stage.voiceOffered && stage.frozen && stage.image != nil,
+                "local voice refusal changed the frozen camera view")
         stage.annotate(at: .init(x: 30, y: 10), size: .init(width: 60, height: 40))
         let annotation = outgoing.last!
         let effects = try receiver.receive(annotation, now: 100)
@@ -75,6 +78,8 @@ struct FieldCameraAssistanceChecks {
         let clearing = try receiver.receive(outgoing.last!, now: 250)
         require(clearing.count == 1 && stage.marks.isEmpty, "clear did not reach both endpoints")
 
+        stage.voiceConsent = true
+        require(stage.mayTalk && !stage.talk.transmitting, "voice regrant started without a new press")
         try permissions(.view, canvas: 0)
         try stage.receive(SessionCameraControl(.stopped, portrait).message())
         let rejected = try receiver.receive(annotation, now: 300)

@@ -3,6 +3,7 @@ package e2e
 import (
 	"context"
 	"os"
+	"os/exec"
 	"testing"
 	"time"
 
@@ -19,9 +20,9 @@ func TestAndroidFieldCamera(t *testing.T) {
 		t.Skip("isolated Android field camera and Mac viewer fixtures")
 	}
 
-	for _, mode := range []string{"denial", "app-permission", "device-permission", "background"} {
+	for _, mode := range []string{"denial", "app-permission", "device-permission", "background", "voice-denial", "voice"} {
 		t.Run(mode, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), 150*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 200*time.Second)
 			defer cancel()
 			f, pin := pinnedAccountFixture(t)
 			if err := config.Update(ctx, f.db, func(s *config.Settings) error {
@@ -48,7 +49,7 @@ func TestAndroidFieldCamera(t *testing.T) {
 			})
 
 			phone, input, events := startMobileAssistProcess(t, ctx, ui)
-			inputData := map[string]string{"url": f.url, "pin": pin, "user": user, "password": password, "mode": mode, "relay": relay}
+			inputData := map[string]string{"url": f.url, "pin": pin, "user": user, "password": password, "mode": mode, "relay": relay, "reconnect": "true"}
 			var invite string
 			if mode == "denial" {
 				create, err := kernel.NewAssistInvitation()
@@ -63,7 +64,7 @@ func TestAndroidFieldCamera(t *testing.T) {
 			if err := input.Encode(inputData); err != nil {
 				t.Fatal(err)
 			}
-			if invite == "" {
+			claimInvitation := func() {
 				code := readMobileAssistEvent(t, events)
 				claim, err := technician.AssistDevice(ctx, wire.AssistRequest{Action: wire.AssistClaim, Code: code})
 				if err != nil {
@@ -71,18 +72,13 @@ func TestAndroidFieldCamera(t *testing.T) {
 				}
 				invite = claim.Invite
 			}
+			if invite == "" {
+				claimInvitation()
+			}
 			request := func(action wire.AssistAction) (wire.AssistStatusResponse, error) {
 				return technician.AssistDevice(ctx, wire.AssistRequest{Action: action, Invite: invite})
 			}
-			assertMobileAssistEvent(t, events, "confirm")
-			if mode == "denial" || mode == "app-permission" {
-				expected := "denied"
-				if mode == "app-permission" {
-					expected = "permission-denied"
-				}
-				assertMobileAssistEvent(t, events, expected)
-			} else {
-				assertMobileAssistEvent(t, events, "approved")
+			attachViewer := func(viewerMode string) (*exec.Cmd, <-chan string) {
 				var answer wire.AssistStatusResponse
 				waitIDCondition(t, "approved Android camera invitation", func() bool {
 					time.Sleep(500 * time.Millisecond)
@@ -96,16 +92,54 @@ func TestAndroidFieldCamera(t *testing.T) {
 				}
 				// Give the host its initial registration window before attaching the existing Mac viewer.
 				time.Sleep(1500 * time.Millisecond)
-				viewer, routeInput, macEvents := startMobileAssistProcess(t, ctx, mac)
+				viewer, routeInput, macEvents := startMobileAssistProcess(t, ctx, mac, viewerMode)
 				if err := routeInput.Encode(answer.Handoff); err != nil {
 					t.Fatal(err)
 				}
+				return viewer, macEvents
+			}
+			waitInvitationClosed := func() {
+				waitIDCondition(t, "Android camera invitation closed", func() bool {
+					time.Sleep(500 * time.Millisecond)
+					reply, err := request(wire.AssistStatus)
+					return err == nil && !reply.State.Live() && reply.Handoff == nil
+				})
+			}
+			assertMobileAssistEvent(t, events, "confirm")
+			if mode == "denial" || mode == "app-permission" {
+				expected := "denied"
+				if mode == "app-permission" {
+					expected = "permission-denied"
+				}
+				assertMobileAssistEvent(t, events, expected)
+			} else {
+				assertMobileAssistEvent(t, events, "approved")
+				viewer, macEvents := attachViewer(mode)
 				assertMobileAssistEvent(t, macEvents, "decoded")
 				assertMobileAssistEvent(t, macEvents, "marked")
 				assertMobileAssistEvent(t, events, "cleared")
 				assertMobileAssistEvent(t, macEvents, "resumed")
+				switch mode {
+				case "voice-denial", "voice":
+					assertMobileAssistEvent(t, macEvents, "voice-armed-1")
+					if mode == "voice" {
+						assertMobileAssistEvent(t, events, "mac-audiotrack-started")
+						assertMobileAssistEvent(t, macEvents, "android-opus-decoded-1")
+						assertMobileAssistEvent(t, macEvents, "android-released-1")
+					}
+					assertMobileAssistEvent(t, macEvents, "voice-revoked-1")
+					if mode == "voice" {
+						assertMobileAssistEvent(t, macEvents, "voice-armed-2")
+						assertMobileAssistEvent(t, macEvents, "android-opus-decoded-2")
+						assertMobileAssistEvent(t, macEvents, "android-released-2")
+						assertMobileAssistEvent(t, macEvents, "voice-revoked-2")
+						t.Log("Mac AudioToolbox Opus reached Android AudioTrack, and Android PCM reached the Mac playout sink via Rust Opus across two press epochs")
+					}
+					assertMobileAssistEvent(t, events, "voice-ended-camera-live")
+					t.Log("voice withdrawal left the field camera connected")
+				}
 				expected := "device-stopped"
-				if mode == "background" {
+				if mode != "device-permission" {
 					expected = "background-stopped"
 				}
 				assertMobileAssistEvent(t, events, expected)
@@ -114,11 +148,24 @@ func TestAndroidFieldCamera(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			waitIDCondition(t, "Android camera invitation closed", func() bool {
-				time.Sleep(500 * time.Millisecond)
-				reply, err := request(wire.AssistStatus)
-				return err == nil && !reply.State.Live() && reply.Handoff == nil
-			})
+			waitInvitationClosed()
+			if mode == "voice" {
+				if err := input.Encode("reconnect"); err != nil {
+					t.Fatal(err)
+				}
+				claimInvitation()
+				assertMobileAssistEvent(t, events, "confirm")
+				assertMobileAssistEvent(t, events, "approved")
+				viewer, macEvents := attachViewer("reconnect")
+				assertMobileAssistEvent(t, macEvents, "decoded")
+				assertMobileAssistEvent(t, events, "reconnected-view-only")
+				assertMobileAssistEvent(t, macEvents, "ended")
+				if err := viewer.Wait(); err != nil {
+					t.Fatal(err)
+				}
+				waitInvitationClosed()
+				t.Log("new invitation restored the view without carrying over voice consent")
+			}
 			if err := phone.Wait(); err != nil {
 				t.Fatal(err)
 			}

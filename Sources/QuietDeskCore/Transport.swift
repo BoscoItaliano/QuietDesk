@@ -307,6 +307,14 @@ public final class Peer {
         sendGuarded(message, committing: { $0() }, completion: completion)
     }
 
+    /// A real-time sample may expire while the transport queue is busy.
+    public func sendRealtime(_ message: Message, fresh: @escaping () -> Bool, completion: ((Bool) -> Void)? = nil) {
+        sendGuarded(message, committing: { commit in
+            if fresh() { commit() }
+            else { completion?(false) }
+        }, completion: completion)
+    }
+
     func sendGuarded(_ message: Message, committing: @escaping (@escaping () -> Void) -> Void,
               completion: ((Bool) -> Void)? = nil) {
         let queuedAt = diagnostics?.start()

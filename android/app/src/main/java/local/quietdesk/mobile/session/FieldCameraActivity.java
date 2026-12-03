@@ -18,6 +18,8 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.text.InputType;
 import android.view.Surface;
+import android.view.MotionEvent;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
@@ -43,6 +45,7 @@ import org.json.JSONObject;
 public final class FieldCameraActivity extends Activity {
     private static final int SCAN = 1;
     private static final int CAMERA_PERMISSION = 2;
+    private static final int MICROPHONE_PERMISSION = 3;
     private static final String PERMISSION_LOST = "相机访问已关闭或画面中断，共享已停止";
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable pollTask = this::poll;
@@ -67,6 +70,13 @@ public final class FieldCameraActivity extends Activity {
     private Button deny;
     private Button stop;
     private Button freeze;
+    private Button voiceToggle;
+    private Button talk;
+    private TextView voiceStatus;
+    private SessionAudio audio;
+    private long pendingMicrophone;
+    private long playbackEpoch;
+    private boolean permissionWasGranted;
     private EditText code;
     private Preview preview;
 
@@ -164,6 +174,58 @@ public final class FieldCameraActivity extends Activity {
         freeze.setVisibility(View.GONE);
         freeze.setOnClickListener(v -> resetStream(!frozen));
         body.addView(freeze);
+        audio = new SessionAudio(this, () -> handle, null,
+                active -> talk.setText(active ? "正在说话" : "按住说话"),
+                () -> disableVoice("音频设备或焦点已变化，可重新开启语音。"), true);
+        voiceToggle = ui.button("开启双向语音", false);
+        voiceToggle.setVisibility(View.GONE);
+        voiceToggle.setOnClickListener(v -> {
+            if (audio.isListening()) {
+                disableVoice("");
+            } else if (audio.setListening(true)) {
+                permissionWasGranted = microphoneAllowed();
+                voiceStatus.setText("");
+                updateVoice();
+            } else {
+                voiceStatus.setText("音频暂不可用，可继续摄像协助。");
+            }
+        });
+        body.addView(voiceToggle);
+        talk = ui.button("按住说话", false);
+        talk.setVisibility(View.GONE);
+        talk.setOnTouchListener((v, event) -> {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN -> {
+                    v.getParent().requestDisallowInterceptTouchEvent(true);
+                    v.setPressed(true);
+                    beginTalk();
+                }
+                case MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> {
+                    v.setPressed(false);
+                    audio.stopTalking();
+                }
+                case MotionEvent.ACTION_MOVE -> {
+                    if (event.getX() < 0 || event.getY() < 0
+                            || event.getX() >= v.getWidth() || event.getY() >= v.getHeight()) {
+                        v.setPressed(false);
+                        audio.stopTalking();
+                    }
+                }
+            }
+            return true;
+        });
+        talk.setOnKeyListener((v, key, event) -> {
+            if (key != KeyEvent.KEYCODE_SPACE && key != KeyEvent.KEYCODE_ENTER && key != KeyEvent.KEYCODE_DPAD_CENTER)
+                return false;
+            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) beginTalk();
+            if (event.getAction() == KeyEvent.ACTION_UP) audio.stopTalking();
+            return true;
+        });
+        talk.setOnFocusChangeListener((v, focused) -> { if (!focused) audio.stopTalking(); });
+        body.addView(talk);
+        voiceStatus = ui.text("", 14, ui.text, false);
+        voiceStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        body.addView(voiceStatus);
         stop = ui.button("关闭", false);
         stop.setOnClickListener(v -> {
             if (handle == 0) finish();
@@ -217,6 +279,16 @@ public final class FieldCameraActivity extends Activity {
 
     @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
+        if (request == MICROPHONE_PERMISSION) {
+            boolean current = pendingMicrophone != 0 && pendingMicrophone == handle;
+            pendingMicrophone = 0;
+            if (current && audio.isListening()) {
+                permissionWasGranted = microphoneAllowed();
+                if (permissionWasGranted) voiceStatus.setText("麦克风已授权，请重新按住说话。");
+                else disableVoice("麦克风未获准，可继续摄像协助。");
+            }
+            return;
+        }
         if (request != CAMERA_PERMISSION || pendingConsent == null || handle == 0) return;
         String shown = pendingConsent;
         pendingConsent = null;
@@ -241,6 +313,46 @@ public final class FieldCameraActivity extends Activity {
 
     private boolean cameraAllowed() {
         return checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean microphoneAllowed() {
+        return checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void beginTalk() {
+        if (!admitted || !audio.isListening() || !hasWindowFocus() || pendingMicrophone != 0) return;
+        if (!microphoneAllowed()) {
+            pendingMicrophone = handle;
+            requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, MICROPHONE_PERMISSION);
+        } else if (!audio.startTalking(0)) {
+            voiceStatus.setText("语音暂不可用，请重新按住说话。");
+        } else {
+            permissionWasGranted = true;
+            voiceStatus.setText("");
+        }
+    }
+
+    private void disableVoice(String status) {
+        audio.suspend();
+        playbackEpoch = 0;
+        permissionWasGranted = false;
+        voiceStatus.setText(status);
+        updateVoice();
+    }
+
+    private void updateVoice() {
+        boolean enabled = audio.isListening();
+        voiceToggle.setText(enabled ? "关闭双向语音" : "开启双向语音");
+        talk.setVisibility(enabled ? View.VISIBLE : View.GONE);
+        if (!enabled) talk.setPressed(false);
+    }
+
+    @Override public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (!focused && audio != null) {
+            audio.stopTalking();
+            if (talk != null) talk.setPressed(false);
+        }
     }
 
     private void poll() {
@@ -272,6 +384,7 @@ public final class FieldCameraActivity extends Activity {
                     case "connecting" -> status.setText("正在建立加密连接…");
                     case "admitted" -> {
                         admitted = true;
+                        voiceToggle.setVisibility(event.optBoolean("voice") ? View.VISIBLE : View.GONE);
                         status.setText("正在启动后置摄像头…");
                         preview.setVisibility(View.VISIBLE);
                         freeze.setVisibility(View.VISIBLE);
@@ -298,6 +411,17 @@ public final class FieldCameraActivity extends Activity {
         } catch (JSONException error) {
             stop("摄像协助响应无效");
             return;
+        }
+        if (audio.isListening()) {
+            if (permissionWasGranted && !microphoneAllowed()) {
+                disableVoice("麦克风权限已撤回，可继续摄像协助。");
+            } else {
+                long epoch = NativeBridge.fieldCameraVoiceEpoch(handle);
+                if (playbackEpoch != epoch) {
+                    playbackEpoch = epoch;
+                    audio.voiceEpoch(epoch);
+                }
+            }
         }
         if (admitted && !frozen && !resetting && activeRotation != displayDegrees()) changeLens();
         main.postDelayed(pollTask, 50);
@@ -372,6 +496,9 @@ public final class FieldCameraActivity extends Activity {
 
     private void stop(String reason) {
         if (handle == 0) return;
+        disableVoice("");
+        pendingMicrophone = 0;
+        voiceToggle.setVisibility(View.GONE);
         if (capture != null) capture.close();
         capture = null;
         NativeBridge.fieldCameraStop(handle);
@@ -393,7 +520,8 @@ public final class FieldCameraActivity extends Activity {
     }
 
     @Override protected void onPause() {
-        if (pendingConsent == null) stop("已离开现场摄像页面。重新共享须发起邀请并再次同意。");
+        audio.stopTalking();
+        if (pendingConsent == null && pendingMicrophone == 0) stop("已离开现场摄像页面。重新共享须发起邀请并再次同意。");
         super.onPause();
     }
 
