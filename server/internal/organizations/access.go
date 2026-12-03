@@ -26,6 +26,8 @@ type AccessRequest struct {
 
 type AccessPage struct {
 	HostAccessRequired          bool
+	DataRules                   *wire.OrganizationDataRules
+	PolicyRevision              int64
 	Organization                wire.Organization
 	Delegations                 []Delegation
 	Requests                    []AccessRequest
@@ -260,8 +262,15 @@ func (s *Service) ReadAccess(ctx context.Context, actor auth.Actor, org, afterDe
 		if !page.Organization.Role.Manages() && page.Organization.Role != wire.OrganizationTechnician {
 			return denied()
 		}
+		page.DataRules, err = dataRules(ctx, tx, org)
+		if err != nil {
+			return err
+		}
 		manager := page.Organization.Role.Manages()
 		if manager {
+			if err := tx.QueryRowContext(ctx, "SELECT policy_revision FROM organizations WHERE id=?", org).Scan(&page.PolicyRevision); err != nil {
+				return err
+			}
 			page.HostAccessRequired, err = hostAccessRequired(ctx, tx, org)
 			if err != nil {
 				return err

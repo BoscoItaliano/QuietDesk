@@ -6951,15 +6951,33 @@ final class DeskModel: ObservableObject, Identifiable {
         }, stop: { [weak tools = host.tools] in tools?.stopRecording() })
     }
 
+    private var hostClipboardPolicy: ClipboardTransferPolicy {
+        let rules = mode == .host ? hostSession.organizationPolicy?.dataRules : nil
+        return ClipboardTransferPolicy(sendFiles: rules?.denyFilesToViewer != true,
+            receiveFiles: rules?.denyFilesToHost != true, sendClipboard: rules?.denyClipboardToViewer != true,
+            receiveClipboard: rules?.denyClipboardToHost != true)
+    }
+
+    private var clipboardSessionAuthorization: @Sendable () -> Bool {
+        guard mode == .host, hostSession.organizationPolicy?.dataRules != nil else { return { true } }
+        guard let id = hostSession.accountConnection?.credentialID else { return { false } }
+        let credentials = hostRoot.accountHost.credentials
+        let managed = hostRoot.services.account.managedHostAccess
+        return { credentials.isCurrent(id) && managed.permitsOrganization(true) }
+    }
+
     private func refreshHostToolPermissions() {
         guard let tools = hostSession.tools, connected else { return }
-        var grants: SessionPermission = [.view, .chat, .systemSummary, .recording]
+        var grants: SessionPermission = [.view, .chat, .systemSummary]
+        if hostSession.organizationPolicy?.dataRules?.denyRecording != true { grants.insert(.recording) }
+        let policy = hostClipboardPolicy
         if hostSession.canControl { grants.formUnion([.input, .power]) }
         if clipboardEnabled, usesInboundClipboard {
-            grants.formUnion([.clipboardToHost, .clipboardToViewer])
+            if policy.receiveClipboard { grants.insert(.clipboardToHost) }
+            if policy.sendClipboard { grants.insert(.clipboardToViewer) }
             if remoteClipboardEnabled, supportsClipboard {
-                grants.insert(.filesToHost)
-                if remoteFileApproval { grants.insert(.filesToViewer) }
+                if policy.receiveFiles { grants.insert(.filesToHost) }
+                if remoteFileApproval, policy.sendFiles { grants.insert(.filesToViewer) }
             }
         }
         if hostSession.collaboration.annotationConsent { grants.insert(.annotate) }
@@ -7059,13 +7077,13 @@ final class DeskModel: ObservableObject, Identifiable {
         case .acknowledgement: break // Routed through SessionDataChannel; a late one has no frame to release.
         case .releaseInput: hostSession.injector?.releaseAll()
         case .clipboard:
-            guard hostSession.tools?.gate.snapshot.permissions.contains(.clipboardToHost) == true else {
+            guard clipboardSessionAuthorization(), hostSession.tools?.gate.snapshot.permissions.contains(.clipboardToHost) == true else {
                 clipboardStatus = "已忽略远端发送的剪贴板文字（剪贴板同步已关闭）"
                 return
             }
             try receiveClipboard(message.payload)
         case .requestClipboard:
-            guard hostSession.tools?.gate.snapshot.permissions.contains(.clipboardToViewer) == true else {
+            guard clipboardSessionAuthorization(), hostSession.tools?.gate.snapshot.permissions.contains(.clipboardToViewer) == true else {
                 clipboardStatus = "已拒绝远端读取剪贴板（剪贴板同步已关闭）"
                 return
             }
@@ -9334,7 +9352,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private var clipboardControlsRemote: Bool { mode == .viewer && controlling }
 
     private func sendClipboardPreference(to peer: Peer) throws {
-        let enabled = activeRouteBenchmarkOverride == nil && clipboardEnabled && usesInboundClipboard
+        let enabled = activeRouteBenchmarkOverride == nil && clipboardEnabled && usesInboundClipboard && hostClipboardPolicy.hasAllowedContent
         let receives = enabled && !sessionInputSuspended && !hostSession.paused && (mode == .viewer ? !controlling : true)
         peer.send(try Wire.json(.clipboardSettings, ClipboardPreference(enabled: enabled,
             session: clipboardSession, receivesAutomaticUpdates: receives, physicalFilePasteV1: remotePhysicalFilePaste ? true : nil,
@@ -9395,8 +9413,9 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func updateClipboardSync() {
         refreshHostToolPermissions()
+        let policy = hostClipboardPolicy
         let enabled = activeRouteBenchmarkOverride == nil && connected && supportsClipboard
-            && clipboardEnabled && remoteClipboardEnabled && usesInboundClipboard
+            && clipboardEnabled && remoteClipboardEnabled && usesInboundClipboard && policy.hasAllowedContent
         canvas.synchronizesClipboard = enabled
         if enabled, remotePhysicalFilePaste, remoteProvidesFileRootNames, let sync = clipboardSync, !sync.usesFinderFilePaste {
             clipboardHandledChange = sync.handledChange
@@ -9420,7 +9439,8 @@ final class DeskModel: ObservableObject, Identifiable {
                 deferFileOfferUntilPaste: remoteOnDemandClipboard && mode == .viewer, allowsPhysicalFilePaste: remotePhysicalFilePaste,
                 usesFinderFilePaste: remoteProvidesFileRootNames,
                 controllingRemote: clipboardControlsRemote, handledChange: clipboardHandledChange,
-                syncInitialLocalClipboard: mode == .viewer && clipboardHandledChange == nil) { [weak peer, weak channel] message in
+                syncInitialLocalClipboard: mode == .viewer && clipboardHandledChange == nil,
+                policy: policy, sessionAuthorized: clipboardSessionAuthorization) { [weak peer, weak channel] message in
                     if let channel { channel.sendReliableData(message) }
                     else { peer?.send(message) }
                 }

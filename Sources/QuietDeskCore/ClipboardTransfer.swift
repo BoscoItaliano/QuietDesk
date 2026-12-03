@@ -33,6 +33,23 @@ public enum ClipboardManifestKind: String, Codable, Equatable, Sendable {
     case files
 }
 
+public struct ClipboardTransferPolicy: Sendable {
+    public var sendFiles: Bool
+    public var receiveFiles: Bool
+    public var sendClipboard: Bool
+    public var receiveClipboard: Bool
+
+    public init(sendFiles: Bool = true, receiveFiles: Bool = true,
+                sendClipboard: Bool = true, receiveClipboard: Bool = true) {
+        self.sendFiles = sendFiles
+        self.receiveFiles = receiveFiles
+        self.sendClipboard = sendClipboard
+        self.receiveClipboard = receiveClipboard
+    }
+
+    public var hasAllowedContent: Bool { sendFiles || receiveFiles || sendClipboard || receiveClipboard }
+}
+
 public struct ClipboardManifest: Codable, Equatable, Sendable {
     public let revision: ClipboardRevision
     public let kind: ClipboardManifestKind
@@ -262,6 +279,8 @@ public final class ClipboardTransfer {
     private let storage: URL
     private let requireFileApproval: Bool
     private let allowsChunkWindow: Bool
+    private let policy: ClipboardTransferPolicy
+    private let sessionAuthorized: @Sendable () -> Bool
     private let allowsDecoupledFileTransfer: Bool
     private let allowsOnDemandClipboard: Bool
     private let allowsPhysicalFilePaste: Bool
@@ -415,7 +434,10 @@ public final class ClipboardTransfer {
     public init(storage: URL, requireFileApproval: Bool = false, allowsChunkWindow: Bool = false,
                 allowsDecoupledFileTransfer: Bool = false, allowsOnDemandClipboard: Bool = false,
                 allowsPhysicalFilePaste: Bool = false, allowsFileRootNames: Bool = false,
-                singleFileReceiveLimit: UInt64? = nil, availableCapacity: ((URL) throws -> UInt64)? = nil) {
+                singleFileReceiveLimit: UInt64? = nil, availableCapacity: ((URL) throws -> UInt64)? = nil,
+                policy: ClipboardTransferPolicy = .init(), sessionAuthorized: @escaping @Sendable () -> Bool = { true }) {
+        self.policy = policy
+        self.sessionAuthorized = sessionAuthorized
         self.storage = storage; self.requireFileApproval = requireFileApproval
         self.allowsChunkWindow = allowsChunkWindow
         self.allowsDecoupledFileTransfer = allowsDecoupledFileTransfer
@@ -429,7 +451,7 @@ public final class ClipboardTransfer {
 
     public func announceManifest(kind: ClipboardManifestKind, fileRootCount: Int? = nil, completion: @escaping (ClipboardRevision?) -> Void = { _ in }) {
         queue.async { [self] in
-            guard !stopped, allowsOnDemandClipboard else {
+            guard !stopped, sessionAuthorized(), allowsOnDemandClipboard, kind == .files ? policy.sendFiles : policy.sendClipboard else {
                 completion(nil)
                 return
             }
@@ -651,7 +673,7 @@ public final class ClipboardTransfer {
 
     public func respondToFileOffer(id: UUID, accept: Bool) {
         queue.async { [self] in
-            guard !stopped, let pending = pendingFileOffer, pending.id == id else { return }
+            guard !stopped, sessionAuthorized(), let pending = pendingFileOffer, pending.id == id else { return }
             let fileLane = pending.begin.independentFileLane == true
             if accept {
                 do {
@@ -747,9 +769,10 @@ public final class ClipboardTransfer {
                              pullRequestID: UUID? = nil,
                              deferred: (() -> Void)?, completion: @escaping (Bool) -> Void) {
         queue.async { [self] in
-            guard !stopped else { completion(false); return }
+            guard !stopped, sessionAuthorized() else { completion(false); return }
             let isFile: Bool
             if case .files = payload { isFile = true } else { isFile = false }
+            guard isFile ? policy.sendFiles : policy.sendClipboard else { completion(false); return }
             if let pullRequestID {
                 guard allowsOnDemandClipboard else { completion(false); return }
                 if isFile {
@@ -776,6 +799,7 @@ public final class ClipboardTransfer {
             do {
                 onStatus?(explicitDrop ? "正在准备拖拽文件…" : (pullRequestID != nil ? "正在响应按需粘贴…" : "正在准备剪贴板…"))
                 let (type, parts) = try plan(payload)
+                guard sessionAuthorized() else { completion(false); return }
                 if type == "files", !explicitDrop, pullRequestID == nil, matchesAppliedFiles(parts) {
                     completion(true)
                     onStatus?("接收的文件未变化，已跳过回传")
@@ -864,7 +888,7 @@ public final class ClipboardTransfer {
 
     public func receive(_ message: Message) {
         queue.async { [self] in
-            guard !stopped else { return }
+            guard !stopped, sessionAuthorized() else { return }
             do {
                 switch message.kind {
                 case .clipboardManifest:
@@ -877,6 +901,10 @@ public final class ClipboardTransfer {
                         return
                     }
                     clock = max(clock, manifest.revision.counter)
+                    guard manifest.kind == .files ? policy.receiveFiles : policy.receiveClipboard else {
+                        rejectByPolicy(revision: manifest.revision)
+                        return
+                    }
                     guard newest == nil || manifest.revision > newest! else { return }
                     newest = manifest.revision
                     invalidateFilePaste(reason: "对端有更新的剪贴板内容")
@@ -1118,6 +1146,7 @@ public final class ClipboardTransfer {
     }
 
     private func advance(_ transfer: Outgoing) throws {
+        guard sessionAuthorized() else { throw DeskError.invalid("组织桌面会话授权已失效") }
         transfer.sequence &+= 1
         if transfer.remaining > 0 {
             let part = transfer.parts[transfer.index]
@@ -1174,7 +1203,18 @@ public final class ClipboardTransfer {
         }
     }
 
+    private func rejectByPolicy(revision: ClipboardRevision) {
+        let reason = "组织策略禁止此方向或类型的数据传输"
+        sendJSON(.clipboardCancel, ClipboardReceipt(revision: revision, sequence: 0, reason: reason))
+        onStatus?(reason)
+    }
+
     private func begin(_ value: ClipboardBegin) throws {
+        clock = max(clock, value.revision.counter)
+        guard value.type == "files" ? policy.receiveFiles : policy.receiveClipboard else {
+            rejectByPolicy(revision: value.revision)
+            return
+        }
         if let limit = singleFileReceiveLimit {
             guard value.type == "files", value.count == 1, value.bytes > 0, value.bytes <= limit,
                   let names = value.names, names.count == 1, let name = names.first else {
@@ -1182,7 +1222,6 @@ public final class ClipboardTransfer {
             }
             try FileTransferPath.validateName(name)
         }
-        clock = max(clock, value.revision.counter)
         guard value.independentFileLane != true || (allowsDecoupledFileTransfer && value.type == "files") else {
             throw DeskError.invalid("对端未协商独立文件传输通道")
         }
@@ -1450,6 +1489,7 @@ public final class ClipboardTransfer {
             let mode = (entry.mode & 0o777) | (entry.directory ? 0o700 : 0o600)
             try FileManager.default.setAttributes([.posixPermissions: mode, .modificationDate: Date(timeIntervalSince1970: entry.modified)], ofItemAtPath: url.path)
         }
+        guard sessionAuthorized() else { throw DeskError.invalid("组织桌面会话授权已失效") }
         let payload: ClipboardPayload
         if activeIncoming.begin.type == "files" {
             let complete = storage.appendingPathComponent("received", isDirectory: true)
@@ -1489,7 +1529,7 @@ public final class ClipboardTransfer {
                             return
                         }
                         self.queue.async {
-                            guard !self.stopped, !pull.isFinished else {
+                            guard !self.stopped, self.sessionAuthorized(), !pull.isFinished else {
                                 pull.settle(nil)
                                 return
                             }

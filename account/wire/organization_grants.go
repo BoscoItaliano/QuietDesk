@@ -12,11 +12,12 @@ const (
 )
 
 type OrganizationGrantIssue struct {
-	DirectoryEpoch   *uint64 `json:"directoryEpoch,omitempty"`
-	OrganizationID   string  `json:"organizationId"`
-	MachineID        string  `json:"machineId"`
-	Action           string  `json:"action"`
-	ExpectedAudience string  `json:"expectedAudience,omitempty"`
+	DirectoryEpoch      *uint64 `json:"directoryEpoch,omitempty"`
+	OrganizationID      string  `json:"organizationId"`
+	MachineID           string  `json:"machineId"`
+	Action              string  `json:"action"`
+	ExpectedAudience    string  `json:"expectedAudience,omitempty"`
+	DataRulesCapability string  `json:"dataRulesCapability,omitempty"`
 }
 
 type OrganizationGrant struct {
@@ -27,12 +28,13 @@ type OrganizationGrant struct {
 }
 
 type OrganizationGrantCheck struct {
-	PolicyCapability string `json:"policyCapability,omitempty"`
-	ID               string `json:"id,omitempty"`
-	Token            string `json:"token,omitempty"`
-	SubjectAccount   string `json:"subjectAccount,omitempty"`
-	SubjectDevice    string `json:"subjectDevice,omitempty"`
-	Action           string `json:"action"`
+	PolicyCapability    string `json:"policyCapability,omitempty"`
+	DataRulesCapability string `json:"dataRulesCapability,omitempty"`
+	ID                  string `json:"id,omitempty"`
+	Token               string `json:"token,omitempty"`
+	SubjectAccount      string `json:"subjectAccount,omitempty"`
+	SubjectDevice       string `json:"subjectDevice,omitempty"`
+	Action              string `json:"action"`
 }
 
 type OrganizationGrantLease struct {

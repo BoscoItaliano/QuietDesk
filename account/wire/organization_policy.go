@@ -23,7 +23,8 @@ type OrganizationPolicySource struct {
 
 type OrganizationSessionPolicy struct {
 	OrganizationPermissionProfile
-	Sources []OrganizationPolicySource `json:"sources"`
+	DataRules *OrganizationDataRules     `json:"dataRules,omitempty"`
+	Sources   []OrganizationPolicySource `json:"sources"`
 }
 
 type OrganizationPolicyRead struct {
@@ -51,4 +52,16 @@ type OrganizationPolicyWritten struct {
 
 func (p OrganizationPermissionProfile) SupportedBy(full, viewOnly bool) bool {
 	return full || !p.RequireWatermark && viewOnly
+}
+
+const OrganizationDataRulesCapability = "org-data-rules1"
+
+// OrganizationDataRules applies to the host side of an organization desktop session.
+type OrganizationDataRules struct {
+	VerifyViewer      bool `json:"verifyViewer,omitempty"`
+	FilesToHost       bool `json:"denyFilesToHost,omitempty"`
+	FilesToViewer     bool `json:"denyFilesToViewer,omitempty"`
+	ClipboardToHost   bool `json:"denyClipboardToHost,omitempty"`
+	ClipboardToViewer bool `json:"denyClipboardToViewer,omitempty"`
+	Recording         bool `json:"denyRecording,omitempty"`
 }
