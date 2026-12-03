@@ -12,6 +12,9 @@ fn main() {
             "xcb-xtest",
             "xcb",
             "libsystemd",
+            "gio-unix-2.0",
+            "gstreamer-app-1.0",
+            "gstreamer-video-1.0",
         ];
         let probe = |package, cargo_metadata| {
             let mut config = pkg_config::Config::new();
@@ -32,6 +35,7 @@ fn main() {
                 "src/native/decoder.c",
                 "src/native/x11_host.c",
                 "src/native/share_panel.c",
+                "src/native/portal_host.c",
             ])
             .compile("quietdesk_desktop");
 

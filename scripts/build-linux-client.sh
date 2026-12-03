@@ -73,7 +73,7 @@ Source: quietdesk-client
 Section: net
 Priority: optional
 Maintainer: QuietDesk
-Build-Depends: libsdl2-dev (>= 2.26), libgtk-3-dev, libxcb1-dev, libxcb-xtest0-dev, libsystemd-dev, libavcodec-dev, libavutil-dev, libswscale-dev
+Build-Depends: libsdl2-dev (>= 2.26), libgtk-3-dev, libxcb1-dev, libxcb-xtest0-dev, libsystemd-dev, libavcodec-dev, libavutil-dev, libswscale-dev, libgstreamer-plugins-base1.0-dev
 
 Package: quietdesk-client
 Architecture: any
@@ -81,8 +81,8 @@ Description: QuietDesk native Linux client
 SHLIBS
     shlib_depends="$(cd "$stage" && dpkg-shlibdeps -O -e "$package/usr/bin/quietdesk")"
     # SDL loads EGL and GLES at runtime for the Wayland renderer.
-    depends="$depends, zenity, libegl1, libgles2, ${shlib_depends#shlibs:Depends=}"
-    description='Remote desktop viewer, attended X11 sharing, and account sign-in.'
+    depends="$depends, zenity, libegl1, libgles2, gstreamer1.0-pipewire, gstreamer1.0-plugins-base, ${shlib_depends#shlibs:Depends=}"
+    description='Remote desktop viewer, attended desktop sharing, and account sign-in.'
 fi
 
 cat LICENSE Resources/Tailnet-Licenses.txt windows/licenses/THIRD-PARTY-OPUS.txt \
