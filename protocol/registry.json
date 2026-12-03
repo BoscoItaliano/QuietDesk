@@ -838,6 +838,30 @@
       "requires": "interactiveTerminal + owner approval for stream traffic",
       "max_payload_bytes": 11264,
       "example": "InteractiveTerminal.md"
+    },
+    {
+      "id": 69,
+      "swift": "gamepadState",
+      "rust": "GamepadState",
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "gamepad + current input permission",
+      "max_payload_bytes": 4096,
+      "example": "SessionGamepads.md"
+    },
+    {
+      "id": 70,
+      "swift": "gamepadFeedback",
+      "rust": "GamepadFeedback",
+      "direction": "host",
+      "channels": [
+        "control"
+      ],
+      "requires": "gamepad + matching live device lease",
+      "max_payload_bytes": 4096,
+      "example": "SessionGamepads.md"
     }
   ],
   "capabilities": [
@@ -952,6 +976,14 @@
       "direction": "both",
       "requires": "macOS desktop session with eligible credentials",
       "example": "InteractiveTerminal.md"
+    },
+    {
+      "id": 15,
+      "swift": "gamepad",
+      "rust": "Gamepad",
+      "direction": "both",
+      "requires": "sessionPermissions + available host virtual gamepad backend",
+      "example": "SessionGamepads.md"
     }
   ],
   "fixtures": "fixtures/rwp-01",

@@ -779,7 +779,9 @@ impl ViewerPlatform for BridgeViewerPlatform {
 
     fn event(&mut self, event: ViewerEvent) {
         let serialized = match event {
-            ViewerEvent::Annotation { .. } => return,
+            ViewerEvent::Annotation { .. }
+            | ViewerEvent::GamepadAccess(_)
+            | ViewerEvent::GamepadFeedback(_) => return,
             ViewerEvent::Connected {
                 name,
                 device_id,

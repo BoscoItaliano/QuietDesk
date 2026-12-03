@@ -83,6 +83,8 @@ public enum MessageKind: UInt8, Sendable {
     case pdfPrintControl = 66
     case pdfPrintFile = 67
     case terminalSession = 68
+    case gamepadState = 69
+    case gamepadFeedback = 70
 }
 // END WIRE REGISTRY
 

@@ -24,6 +24,7 @@ pub mod datagram_transport;
 pub mod display;
 pub mod error;
 pub mod file_transfer;
+pub mod gamepad;
 pub mod host;
 pub mod input;
 pub mod invitation;

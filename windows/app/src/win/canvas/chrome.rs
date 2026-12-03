@@ -34,6 +34,7 @@ pub(super) const MENU_ANNOTATE: usize = 135;
 pub(super) const MENU_CLEAR_ANNOTATION: usize = 136;
 pub(super) const MENU_TALK: usize = 137;
 pub(super) const MENU_LISTEN: usize = 138;
+pub(super) const MENU_GAMEPAD: usize = 139;
 pub(super) const MENU_QUALITY: usize = 200;
 pub(super) const MENU_PRESET: usize = 210;
 pub(super) const MENU_DISPLAY: usize = 300;
@@ -172,6 +173,7 @@ impl Chrome {
             let more = Popup::items(&[
                 (MENU_RELEASE, w!("释放控制\tCtrl+Alt+Esc")),
                 (MENU_RELATIVE_MOUSE, w!("相对鼠标")),
+                (MENU_GAMEPAD, w!("手柄转发（当前会话不可用）")),
                 (MENU_PORT_MAPPING, w!("TCP 端口映射…")),
                 (MENU_EXTENSIONS, w!("会话工具…")),
                 (MENU_ANNOTATE, w!("画面标注")),
@@ -349,6 +351,11 @@ impl Chrome {
         unsafe {
             match id {
                 MENU_CAPS_ACTIONS | MENU_AUTO_CLIPBOARD => self.settings.set_item(id, enabled, selected),
+                MENU_GAMEPAD => {
+                    let title = if enabled { w!("手柄转发") } else { w!("手柄转发（当前会话不可用）") };
+                    let _ = ModifyMenuW(self.more.0, id as u32, MF_BYCOMMAND | MF_STRING, id, title);
+                    self.more.set_item(id, enabled, selected);
+                }
                 MENU_RELATIVE_MOUSE | MENU_ANNOTATE | MENU_CLEAR_ANNOTATION | MENU_TALK | MENU_LISTEN => self.more.set_item(id, enabled, selected),
                 MENU_REMOTE_AUDIO => {
                     let button = self.button(id);

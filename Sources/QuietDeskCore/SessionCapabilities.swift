@@ -16,6 +16,7 @@ public enum SessionCapability: UInt16, CaseIterable, Sendable {
     case localCamera = 12
     case sessionPDFPrint = 13
     case interactiveTerminal = 14
+    case gamepad = 15
 }
 
 private let maximumCapabilityOfferBytes = 128
