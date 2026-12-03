@@ -4,6 +4,8 @@
 
 补录后的产品候选为 `16e658ae`。macOS Universal 及求助版、iOS/iPadOS、两种 Windows 架构的普通安装器及便携包和求助包、Android 两种 APK、Linux 两种桌面 deb、浏览器控制器、账号服务、中继与源码均按该提交构建或归档。源码 ZIP 已核对 1,815 个条目。该提交的全量回归以 0 退出。Windows x64 普通安装器在隔离 Wine 通过安装和卸载；受管安装器的可信发布签名、系统打印面板及实体外设留待现场验收。[下载与各端运行记录](../../outputs/agent-roadmap/base-16e658ae/README.md) · [总回归](../../outputs/agent-roadmap/base-16e658ae/evidence/full-regression.txt) · [22 件制品的 SHA-256](../../outputs/agent-roadmap/base-16e658ae/SHA256SUMS.txt)
 
+文件中心跨启动恢复和受管 Mac 空闲锁定在 `1a85b73a` 另做了完整回归。这个提交的 macOS、iOS、Windows 和账号服务共有八份归档。Ubuntu ARM64 的会话麦克风及双会话音源竞争另在 `16e8b431` 上从安装包复测。[桌面与账号服务验证包](../../outputs/agent-roadmap/base-1a85b73a/README.md) · [完整回归](../../outputs/agent-roadmap/base-1a85b73a/evidence/full-regression.txt) · [Linux 音源复验](../../outputs/agent-roadmap/rwp-75/linux/16e8b431-independent-acceptance.log)
+
 - **找操作入口**　从[使用指南](../usage.md)进入日常远控，再按下表核查新功能的平台、方向、授权与测试边界。
 - **查基础能力**　[RWP-01 至 68 逐卡矩阵及 RWP-69 验收结论](rwp69-foundation-acceptance.md)包含桌面、移动、Linux、网页、账号服务、旧端兼容和发行门槛。
 - **查竞品与档位**　[公开出处和对应场景](rwp100-competitor-review.md)保留厂商原始链接。表中采用公开文档和 QuietDesk 的分范围证据，付费 SKU、同环境性能和真实运营条件均须另验。
@@ -28,7 +30,7 @@ Linux 桌面包已补录两种架构。Ubuntu 24.04 ARM64 的安装、X11/Waylan
 | [79 文件中心](cards/RWP-79.md) · `c6f7f56f`、`68d38943`、`8429b012`、`f332a021` | Mac 文件中心及 Windows 账号设备页可收发、保存目录映射，在重启应用后核对账号、设备及源文件并恢复任务。批量分发逐台重新请求授权。 | Mac 进程被强制终止后，恢复传输的 SHA-256 一致。十个接收端可单独重试失败项。Wine 验证了 Windows 历史、映射和取消。实体 Windows 与跨公网大文件待验。[Mac 恢复](../../outputs/agent-roadmap/rwp-79/recovery/apple-transfer.log) · [Windows 恢复](../../outputs/agent-roadmap/rwp-79/recovery/file-recovery-win-wine.log) |
 | [80 外部协议](cards/RWP-80.md) · `3447afe5` | Mac/Windows「新建连接 → 外部协议」→ 已部署的 RDP、VNC、SSH 服务；身份核验由所选系统或已注册客户端完成。 | Mac 初始协议字节回环与 Windows 构建见 `rwp-80/evidence/`。完整真实认证、每种 Windows VNC 处理器待验。内嵌观看、RemoteApp 单窗和所需服务器许可待完成。[启动与回退](rwp80-system-client-handoff.md) |
 | [81 企业身份](cards/RWP-81.md) · `f540c70d`、`61a773ee`、`90aa8231` | 账号服务对接组织 IdP，通过 SAML 或 LDAPS 登录，SCIM 管理用户与组；依现有客户端授权流程进入设备。 | 迁移 030、隔离身份提供方与存储见 `rwp-81/evidence/`。生产供应商配置、轮换与四端真实停用后撤权待验。 |
-| [82 条件访问](cards/RWP-82.md) · `5bf3876f`、`14360cb3` | 网页「我的组织 → 委派与审批」，技术员经受限来源、时段和设备组获准，再从团队设备访问受管 Mac。 | 迁移 031，隔离租户/设备强制准入见 `rwp-82/evidence/`，本次另复跑服务端。Windows/Android 被控端强制模式未开放，Mac 离线及现场转换待验。 |
+| [82 条件访问](cards/RWP-82.md) · `5bf3876f`、`14360cb3` | 网页「我的组织 → 委派与审批」，技术员经受限来源、时段和设备组获准，再从团队设备访问受管 Mac。 | 迁移 031，隔离租户/设备强制准入见 `rwp-82/evidence/`，本次另复跑服务端。Windows 补充提交 `0a4142d0` 在当前桌面监听器中处理强制规则和已记住绑定的验证过期。旧版并存程序和便携求助端仍需覆盖，后台继续禁止 Windows 启用强制策略。Android 强制模式和 Mac 现场转换待验。[Windows 复验范围](../../outputs/agent-roadmap/rwp-82/windows/validation.md) |
 | [83 Webhook](cards/RWP-83.md) · `b1ba0286` | 组织「审计与管理令牌 → 出站订阅」管理 Webhook，账号服务对接租户的审计或工单接收端。 | 迁移 029；隔离签名、重试、撤销恢复及工单幂等见 `rwp-83/evidence/tenant-delivery-race.log`，本次另复跑。商业 SIEM/ServiceNow 的供应商集成和验收待完成。 |
 | [84 资产与健康](cards/RWP-84.md) · `bcf46d57` | 受管 Mac/Windows 自愿上报，管理员在「我的组织 → 设备 → 资产与健康」查看和设阈值。 | 迁移 032，隔离健康、恢复与租户权限见 `rwp-84/evidence/`。Windows 实机及真实通知待验，完整软件资产盘点和运营告警待补。 |
 | [85 受管更新](cards/RWP-85.md) · `fc206e1b` | 网页「我的组织 → 受管更新」配置 Windows 受管安装包、试点及维护窗口，已登记目标进行签名预检和一次性安装授权。 | 迁移 033 与合成包见 `rwp-85/evidence/rollout.log`。正式 Authenticode、原生安装/重启/回退待验；任意第三方补丁目录未交付。 |

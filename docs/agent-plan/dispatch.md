@@ -129,7 +129,7 @@
 | --- | --- | --- | --- |
 | [RWP-80　RDP、VNC、SSH 与远程应用入口](cards/RWP-80.md) | 桌面 | RWP-18、RWP-39 | Mac 与 Windows 的 RDP、VNC、SSH 系统客户端交接已合入。Mac 回环验证，内嵌视图与 RemoteApp 待实现 |
 | [RWP-81　SAML、LDAP 与 SCIM 生命周期](cards/RWP-81.md) | 服务端 | RWP-52 | SCIM、SAML 和 LDAPS 已合入。030 迁移和本地身份提供方专项通过，生产供应商与四端真实撤权待验 |
-| [RWP-82　条件访问、MSP 客户隔离与限时审批](cards/RWP-82.md) | 服务端 | RWP-48、RWP-50 | 条件访问、客户委派、限时复核及受管 Mac 强制准入已合入。031 迁移与隔离回环通过，Windows、Android 强制模式未开放 |
+| [RWP-82　条件访问、MSP 客户隔离与限时审批](cards/RWP-82.md) | 服务端 | RWP-48、RWP-50 | 条件访问、客户委派、限时复核及受管 Mac 强制准入已合入。Windows 当前桌面监听器遇到强制规则会停共享。旧版并存和便携求助端尚未覆盖，控制台继续拒绝为 Windows 或 Android 启用强制模式。 |
 | [RWP-83　Webhook、SIEM 与工单连接器](cards/RWP-83.md) | 服务端 | RWP-51、RWP-70 | 组织 Webhook、审计事件和建单信号已合入。迁移 029、租户隔离、重试、撤销与恢复通过隔离竞态检查，商业平台待验 |
 | [RWP-84　设备资产、健康监测与告警](cards/RWP-84.md) | 服务端 | RWP-47、RWP-51 | 受管 Mac/Windows 的可选健康上报、阈值告警和恢复已合入。030 → 031 → 032 及租户隔离通过，真实通知与 Windows 实机待验 |
 | [RWP-85　受管补丁与软件分发](cards/RWP-85.md) | 发行 | RWP-53、RWP-84 | Windows 受管版的签名包预检、试点和一次性安装许可已合入。033 迁移和合成包回环通过，真实安装、重启与恢复待验 |
