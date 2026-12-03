@@ -15,6 +15,7 @@ const PCM: usize = 1920;
 const HEADER: usize = 9;
 const START_TIMEOUT: Duration = Duration::from_secs(4);
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(30);
+const SOURCE_BUSY: c_int = -2;
 
 const OFFER: u8 = 1;
 const READY: u8 = 2;
@@ -34,6 +35,7 @@ pub enum Status {
     Muted,
     Stopped,
     Failed,
+    SourceBusy,
 }
 
 impl Status {
@@ -54,6 +56,9 @@ impl Status {
             Self::Muted => "Mic muted · Ctrl+Alt+Shift+8 to resume · Ctrl+Alt+Shift+7 to stop",
             Self::Stopped => "Mic stopped · Ctrl+Alt+Shift+7 to request again",
             Self::Failed => "PipeWire mic unavailable · Ctrl+Alt+Shift+7 to retry",
+            Self::SourceBusy => {
+                "Mic source in use by another QuietDesk session · Ctrl+Alt+Shift+7 to retry"
+            }
         }
     }
 }
@@ -138,6 +143,7 @@ pub struct Microphone {
     deadline: Instant,
     device: Option<Device>,
     send_consent: Option<Arc<()>>,
+    peer: Option<PeerHandle>,
 }
 
 impl Microphone {
@@ -158,6 +164,7 @@ impl Microphone {
             deadline: Instant::now(),
             device: None,
             send_consent: None,
+            peer: None,
         }
     }
 
@@ -186,9 +193,9 @@ impl Microphone {
     }
 
     fn stop(&mut self, peer: &PeerHandle, status: Status) {
-        self.device.take();
         self.publish(status);
         self.message(peer, STOP, &[]);
+        self.device.take();
     }
 
     fn open(&mut self, peer: &PeerHandle) {
@@ -222,8 +229,8 @@ impl Microphone {
         }
         match (tag, pcm.len(), receiver, self.status) {
             (STOP, 0, _, _) => {
-                self.device.take();
                 self.publish(Status::Stopped);
+                self.device.take();
             }
             (READY, 0, false, Status::Pending) => self.open(peer),
             (MUTE, 0, true, Status::Live) => {
@@ -238,6 +245,7 @@ impl Microphone {
 
     pub fn update(&mut self, peer: &PeerHandle, body: Option<&[u8]>) {
         if self.status == Status::Unavailable {
+            self.peer = Some(peer.clone());
             self.publish(Status::Ready);
         }
         // Consume a local stop before processing further input from the wire.
@@ -288,7 +296,9 @@ impl Microphone {
         }
         let Some(device) = &self.device else { return };
         let health = device.status();
-        if health < 0 || (self.status == Status::Starting && now >= self.deadline) {
+        if health == SOURCE_BUSY {
+            self.stop(peer, Status::SourceBusy);
+        } else if health < 0 || (self.status == Status::Starting && now >= self.deadline) {
             self.stop(peer, Status::Failed);
         } else if matches!(self.role, Role::Receiver) {
             if self.status == Status::Starting && health == 1 {
@@ -314,7 +324,13 @@ impl Microphone {
 
 impl Drop for Microphone {
     fn drop(&mut self) {
-        self.device.take();
+        self.send_consent.take();
+        if self.status.in_use()
+            && let Some(peer) = &self.peer
+        {
+            self.message(peer, STOP, &[]);
+        }
         *self.panel.lock().unwrap() = Controls::default();
+        self.device.take();
     }
 }
