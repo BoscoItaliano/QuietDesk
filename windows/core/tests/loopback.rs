@@ -688,15 +688,15 @@ async fn rwp31_tcp_viewers_isolate_backpressure_release_input_and_replace_the_di
         };
 
         key(&slow_peer);
-        until("owner has a held key", || slow_log.lock().unwrap().injected == [down.clone()]).await;
+        until("owner has a held key", || slow_log.lock().unwrap().injected == [down]).await;
         let (released, confirmation) = oneshot::channel();
         slow_commands.send(HostCommand::RelinquishInput(released)).unwrap();
         confirmation.await.unwrap();
-        assert_eq!(slow_log.lock().unwrap().injected, [down.clone(), up.clone()]);
+        assert_eq!(slow_log.lock().unwrap().injected, [down, up]);
         fast_commands.send(HostCommand::AllowControl(true)).unwrap();
         until("other viewer receives control", || view.lock().unwrap().events.contains(&ViewerEvent::Control(true))).await;
         key(&fast_peer);
-        until("second viewer holds a key after handoff", || fast_log.lock().unwrap().injected == [down.clone()]).await;
+        until("second viewer holds a key after handoff", || fast_log.lock().unwrap().injected == [down]).await;
         slow_peer.abort();
         until("old viewer disconnects", || slow_log.lock().unwrap().stopped).await;
         let received = view.lock().unwrap().packets.len();
@@ -704,7 +704,7 @@ async fn rwp31_tcp_viewers_isolate_backpressure_release_input_and_replace_the_di
 
         fast_log.lock().unwrap().displays.retain(|display| display.id == 2);
         key(&fast_peer);
-        until("detached canvas releases the old key before topology refresh", || fast_log.lock().unwrap().injected == [down.clone(), up.clone()]).await;
+        until("detached canvas releases the old key before topology refresh", || fast_log.lock().unwrap().injected == [down, up]).await;
         fast_commands.send(HostCommand::RefreshDisplays).unwrap();
         until("a new same-size canvas commits", || view.lock().unwrap().commits.len() > 1).await;
         {
@@ -733,7 +733,7 @@ async fn rwp31_tcp_viewers_isolate_backpressure_release_input_and_replace_the_di
     .unwrap();
     drop(fast_controls);
     assert!(ended.to_string().contains(DesktopWait::SessionChanged.message()));
-    assert_eq!(fast_log.lock().unwrap().injected, [down.clone(), up.clone(), down, up]);
+    assert_eq!(fast_log.lock().unwrap().injected, [down, up, down, up]);
     assert!(fast.sink.lock().unwrap().is_none());
     for producer in producers {
         producer.abort();

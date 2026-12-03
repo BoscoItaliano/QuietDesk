@@ -71,8 +71,10 @@ impl Drop for RecordingWriter {
     }
 }
 
-impl RecordingWorker {
-    pub fn next(&mut self) -> Option<RecordingSample> {
+impl Iterator for RecordingWorker {
+    type Item = RecordingSample;
+
+    fn next(&mut self) -> Option<Self::Item> {
         let (ticket, sample) = self.queue.blocking_recv()?;
         // Claim one sample before I/O. Withdrawal can retire the queue while this claim finishes.
         (*self.current.lock().unwrap() == Some(ticket)).then_some(sample)

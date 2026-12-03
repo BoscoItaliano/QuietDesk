@@ -438,7 +438,8 @@ mod tests {
             recording.sample(RecordingSample::Video { time: origin + Duration::from_millis(video_ms), format, packet, opening: index == 0 })?;
             while with_audio && next_audio <= video_ms {
                 let mut tone = [0.0; INTERLEAVED_SAMPLES];
-                for (index, stereo) in tone.chunks_exact_mut(2).enumerate() {
+                let (frames, _) = tone.as_chunks_mut::<2>();
+                for (index, stereo) in frames.iter_mut().enumerate() {
                     let phase = std::f32::consts::TAU * 440.0 * (next_audio as f32 / 1000.0 + index as f32 / SAMPLE_RATE as f32);
                     stereo.fill(phase.sin() * 0.2);
                 }

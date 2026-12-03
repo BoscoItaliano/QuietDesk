@@ -687,7 +687,7 @@ mod tests {
             let mut mirror = SessionPermissionMirror::default();
             mirror.receive(&next(&mut replies, MessageKind::SessionPermissions).await, &caps).unwrap();
             let session = mirror.snapshot().unwrap();
-            assert_eq!(session.permissions().contains(SessionPermission::POWER), false);
+            assert!(!session.permissions().contains(SessionPermission::POWER));
 
             let mut summary = SessionSystemSummaryQuery::new(session.session_id, &caps).unwrap();
             let query = |summary: &mut SessionSystemSummaryQuery| {
