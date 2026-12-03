@@ -25,7 +25,7 @@
 - In the host's active sharing session, explicitly enable screenshot saving for that viewer. The viewer uses **Save Remote Screenshot** in the Remote Control menu or the existing Control–Command–S shortcut. The app checks the active window and its AVFoundation presented surface before opening the PNG save sheet. An organization view-only policy blocks the grant, and a required watermark is already part of the encoded host frame. macOS 14.4 is required for screenshot capture. The app remains compatible with macOS 14.0.
 - In a verified device-ID session, the host can allow one after-session note. The sender opens **Account → After-session notes** after a successful session. The server holds the note for the exact recipient installation and permits cancellation until the recipient explicitly opens it. Both parties can remove the server copy after delivery. The database expires grants and notes after seven days. Restore clears note bodies and closes restored grants. Temporary invites, organization sessions, and legacy pairing do not use this mailbox.
 - The existing per-device video quality selection remains the starting preference for a saved record. Keyboard settings now offer a device override for forwarding system shortcuts in windowed mode. Select the global setting to clear the override. Remove a device record to clear its saved preferences and favorite. Session windows can be grouped as native tabs from **Remote Control** while a session window has focus. Use the sidebar star to filter saved records.
-- Source inspection covered macOS canvas scaling and record-backed quality, Windows workspace keyboard and quality settings, and iOS pinch/zoom and device game-key profiles. Windows and iOS have no new RWP-94 product entry points in this implementation.
+- Source inspection covered macOS canvas scaling and record-backed quality, Windows workspace keyboard and quality settings, and iOS pinch/zoom and device game-key profiles. Windows workspace support is tracked separately.
 
 ## Evidence and rollback
 
@@ -33,3 +33,10 @@
 - The account service tests use isolated SQLite directories and synthetic accounts and devices. `go test ./internal/sessions ./internal/store -run TestSessionNote -count=1` from `server` covers 036 → 037, offline delivery, repeat submission and receipt, cancellation, same-account device isolation, account deletion, and restore invalidation.
 - The integration handoff includes the full product build status. Live hardware, a real disk-full volume, save-panel cancellation and native tab switching require manual verification. No production screen, clipboard, message, server or signing material was used.
 - For rollback, use a database snapshot taken before 037 if redeploying a server version that cannot open schema 037. Reverting the macOS changes removes these entry points. Removing a local screenshot is a normal file deletion.
+
+
+## iPhone 和 iPad 截图
+
+iOS/iPadOS 17.4 及以上的普通主控会话可从「连接详情 → 保存远端截图…」选择目标文件夹。Mac 主机须为该会话单独开启截图。仅观看者获得此授权后也可保存，键鼠仍受原有输入权限约束。组织只看策略会阻止主机授予截图。旧端或尚未确认实际呈现帧时，截图入口保持关闭。
+
+选择目录期间撤权、挂断、切换屏幕或退到后台会使本次保存失效。受管会话空闲锁定后，即使收到了解锁消息，仍要等新流实际呈现才能截图。PNG 保留主机已经烧录的水印。隔离 iPad 使用合成 TLS 对端和实际显示层复验了这些条件，也验证了取消和写入失败。真机、真实文件提供方和生产会话仍待验。[模拟器回归](../../../outputs/agent-roadmap/rwp-94/ios/fixture-run.log)
