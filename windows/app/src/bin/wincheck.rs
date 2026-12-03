@@ -69,15 +69,15 @@ fn main() {
             for line in [&mut manifest, &mut password] {
                 input.read_line(line).unwrap_or_else(|error| fail("relay sync fixture input", error));
             }
-            quietdesk_windows::win::app::verify_relay_sync(manifest.trim_end(), password.trim_end_matches(['\r', '\n']), || {
-                println!("READY relay sync withdrawal");
+            quietdesk_windows::win::app::verify_relay_sync(manifest.trim_end(), password.trim_end_matches(['\r', '\n']), |operation| {
+                println!("READY relay sync {operation}");
                 std::io::stdout().flush().map_err(|_| "relay sync checkpoint output failed")?;
                 let mut confirmation = String::new();
                 input.read_line(&mut confirmation).map_err(|_| "relay sync checkpoint input failed")?;
-                if confirmation.trim_end() == "withdrawn" { Ok(()) } else { Err("relay sync fixture failed to withdraw config".into()) }
+                if confirmation.trim_end() == operation { Ok(()) } else { Err("relay sync checkpoint failed".into()) }
             })
             .unwrap_or_else(|error| fail("Windows synchronized relay", error));
-            println!("PASS signed Windows relay sync, pinned access, pairing-code admission and live withdrawal");
+            println!("PASS signed Windows relay sync, pinned pairing, two-node outage and recovery, proxy failure, cancellation and live withdrawal");
         }
         Some("idconnect") => {
             let mut manifest = String::new();

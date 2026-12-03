@@ -589,10 +589,8 @@ impl RelayCredential {
         match self {
             Self::AccessKey(key) => message.access_key = Some(key.to_vec()),
             Self::Ticket(provider) => {
-                let ticket = tokio::time::timeout(Duration::from_secs(10), provider())
-                    .await
-                    .map_err(|_| DeskError::Network("获取账号中继票据超时".into()))?
-                    .map_err(|_| DeskError::platform("无法取得账号中继票据"))?;
+                let ticket =
+                    tokio::time::timeout(Duration::from_secs(10), provider()).await.map_err(|_| DeskError::Network("获取账号中继票据超时".into()))??;
                 message.ticket = Some(ticket);
             }
         }
@@ -1755,7 +1753,16 @@ async fn open_viewer_tcp(cfg: &RelayViewerConfig) -> Result<SslStream<TcpStream>
     let (remote, reply) = cfg.credential.open(&cfg.endpoint, &cfg.trust, req, Duration::from_secs(12)).await?;
     match reply.op {
         RelayOp::Ready => Ok(remote),
-        RelayOp::Error => Err(cfg.credential.rejection(reply.error.as_deref())),
+        RelayOp::Error => {
+            let code = reply.error.as_deref();
+            let message = RelayMessage::error_description(code);
+            Err(match code {
+                Some("offline") => DeskError::RelayOffline(message),
+                Some("capacity") => DeskError::RelayCapacity(message),
+                Some("timeout" | "storage") => DeskError::Network(message),
+                _ => cfg.credential.rejection(code),
+            })
+        }
         _ => Err(DeskError::invalid("中继连接握手返回意外状态")),
     }
 }

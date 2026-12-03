@@ -14,8 +14,10 @@ if [[ "$(docker version --format '{{.Server.Arch}}')" == arm64 ]]; then
     stage=qemu
     image=quietdesk-wine-qemu-check:local
 fi
-docker build --platform linux/amd64 --target "$stage" -t "$image" -f windows/wine-check.Dockerfile windows >/dev/null
-docker run -i --rm --init --network none --platform linux/amd64 \
+if ! docker image inspect "$image" >/dev/null 2>&1; then
+    docker build --platform linux/amd64 --target "$stage" -t "$image" -f windows/wine-check.Dockerfile windows >/dev/null
+fi
+docker run --pull never -i --rm --init --network none --platform linux/amd64 \
     -v "$CARGO_TARGET_DIR/x86_64-pc-windows-gnullvm/release:/app:ro" \
     -v "$work_root/relay-sync-fixture:/qa/relay-sync-fixture:ro" "$image" bash -s <<'CHECK'
 set -euo pipefail
@@ -54,7 +56,7 @@ service=$!
 printf '{"password":"%s"}\n' "$password" >&8
 manifest=
 for tick in {1..30}; do
-    IFS= read -r manifest <"$scratch/service-events" && break
+    [[ -s "$scratch/service-events" ]] && IFS= read -r manifest <"$scratch/service-events" && break
     kill -0 "$service" 2>/dev/null || break
     sleep 1
 done
@@ -65,24 +67,25 @@ timeout 130 "${wine_command[@]}" /app/quietdesk-wincheck.exe relay-sync \
 check=$!
 printf '%s\n' "$manifest" "$password" >&9
 unset manifest password
-for tick in {1..110}; do
-    if grep -Fq 'READY relay sync withdrawal' "$scratch/check-events"; then break; fi
-    kill -0 "$check" 2>/dev/null || break
-    sleep 1
-done
-if grep -Fq 'READY relay sync withdrawal' "$scratch/check-events"; then
-    printf '{"op":"delete"}\n' >&8
-    confirmation=failed
-    for tick in {1..10}; do
-        if grep -Fq '"type":"ack"' "$scratch/service-events"; then
-            confirmation=withdrawn
-            break
-        fi
+checkpoint=0
+for operation in capacity recovery outage recovery delete; do
+    checkpoint=$((checkpoint + 1))
+    for tick in {1..55}; do
+        if [[ "$(grep -c "^READY relay sync " "$scratch/check-events" || true)" -ge "$checkpoint" ]]; then break; fi
+        kill -0 "$check" 2>/dev/null || break
+        sleep 1
+    done
+    if ! [[ "$(grep -c "^READY relay sync " "$scratch/check-events" || true)" -ge "$checkpoint" ]]; then break; fi
+    printf '{"op":"%s"}\n' "$operation" >&8
+    for tick in {1..15}; do
+        acknowledgement="$(sed -n "$((checkpoint + 1))p" "$scratch/service-events")"
+        if [[ -n "$acknowledgement" ]]; then break; fi
         kill -0 "$service" 2>/dev/null || break
         sleep 1
     done
-    printf '%s\n' "$confirmation" >&9
-fi
+    [[ "$acknowledgement" == *'"type":"ack"'* && "$acknowledgement" == *'"op":"'"$operation"'"'* ]]
+    printf '%s\n' "$operation" >&9
+done
 status=0
 wait "$check" || status=$?
 check=

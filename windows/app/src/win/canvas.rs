@@ -130,6 +130,10 @@ impl ViewerSink for Mailbox {
         self.diagnostic.control_route(route);
     }
 
+    fn diagnostic_route_selection(&self, reason: Option<super::route_history::Reason>) {
+        self.diagnostic.route_selection(reason);
+    }
+
     fn event(&self, event: ViewerEvent) {
         self.screenshot.lock().unwrap().observe(&event);
         let mut events = self.events.lock().unwrap();

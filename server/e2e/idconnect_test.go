@@ -1,6 +1,7 @@
 package e2e
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -318,45 +319,92 @@ func accountIDRelay(t *testing.T, f fixture) (string, *tls.Config) {
 
 func startRelayFixture(t *testing.T, cfg protocol.Config) (string, string, *tls.Config) {
 	t.Helper()
+	address, pin, trust, _, _, _ := startRestartableRelayFixture(t, cfg)
+	return address, pin, trust
+}
+
+func startRestartableRelayFixture(t *testing.T, cfg protocol.Config) (string, string, *tls.Config, func(), func(), func()) {
+	t.Helper()
 	source := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	certificate := source.TLS.Certificates[0]
 	source.Close()
-	var err error
-	var listener net.Listener
-	var packets net.PacketConn
-	for range 6 {
-		listener, err = tls.Listen("tcp4", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12})
+	address := "127.0.0.1:0"
+	var stop func()
+	stopRelay := func() {
+		if stop != nil {
+			stop()
+			stop = nil
+		}
+	}
+	startRelay := func() {
+		t.Helper()
+		if stop != nil {
+			t.Fatal("fixture relay already started")
+		}
+		var err error
+		var listener net.Listener
+		var packets net.PacketConn
+		for range 6 {
+			listener, err = tls.Listen("tcp4", address, &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12})
+			if err != nil {
+				t.Fatal(err)
+			}
+			packets, err = net.ListenPacket("udp4", listener.Addr().String())
+			if err == nil {
+				break
+			}
+			_ = listener.Close()
+		}
 		if err != nil {
+			t.Fatal("could not bind a paired TCP/UDP relay port")
+		}
+		service, err := protocol.NewServer(cfg)
+		if err != nil {
+			_ = listener.Close()
+			_ = packets.Close()
 			t.Fatal(err)
 		}
-		packets, err = net.ListenPacket("udp4", listener.Addr().String())
-		if err == nil {
-			break
+		address = listener.Addr().String()
+		done := make(chan struct{})
+		go func() { defer close(done); _ = service.Serve(listener, packets) }()
+		stop = func() { _ = service.Close(); _ = listener.Close(); _ = packets.Close(); <-done }
+	}
+	startCapacityReply := func() {
+		t.Helper()
+		stopRelay()
+		listener, err := tls.Listen("tcp4", address, &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12})
+		if err != nil {
+			t.Fatal("could not bind the synthetic capacity endpoint")
 		}
-		_ = listener.Close()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for {
+				conn, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+				req, err := protocol.ReadMessage(conn)
+				if err == nil && req.Op == "connect" && bytes.Equal(req.AccessKey, cfg.AccessKey) {
+					_ = protocol.WriteMessage(conn, protocol.Message{Op: "error", Error: "capacity"})
+				}
+				_ = conn.Close()
+			}
+		}()
+		stop = func() { _ = listener.Close(); <-done }
 	}
-	if err != nil {
-		t.Fatal("could not bind a paired TCP/UDP relay port")
-	}
-	service, err := protocol.NewServer(cfg)
-	if err != nil {
-		_ = listener.Close()
-		_ = packets.Close()
-		t.Fatal(err)
-	}
-	done := make(chan struct{})
-	go func() { defer close(done); _ = service.Serve(listener, packets) }()
-	t.Cleanup(func() { _ = service.Close(); _ = listener.Close(); _ = packets.Close(); <-done })
+	startRelay()
+	t.Cleanup(stopRelay)
 	fingerprint := sha256.Sum256(certificate.Certificate[0])
 	pin := hex.EncodeToString(fingerprint[:])
-	address := listener.Addr().String()
 	leaf, err := x509.ParseCertificate(certificate.Certificate[0])
 	if err != nil {
 		t.Fatal(err)
 	}
 	pool := x509.NewCertPool()
 	pool.AddCert(leaf)
-	return address, pin, &tls.Config{RootCAs: pool, ServerName: "127.0.0.1", MinVersion: tls.VersionTLS12}
+	return address, pin, &tls.Config{RootCAs: pool, ServerName: "127.0.0.1", MinVersion: tls.VersionTLS12}, stopRelay, startRelay, startCapacityReply
 }
 
 func waitIDCondition(t *testing.T, name string, condition func() bool) {

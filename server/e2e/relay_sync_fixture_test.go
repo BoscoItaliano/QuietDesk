@@ -31,6 +31,7 @@ type nativeRelaySyncManifest struct {
 	Username    string `json:"username"`
 	Endpoint    string `json:"endpoint"`
 	CertSHA256  string `json:"certSHA256"`
+	Alternative string `json:"alternative"`
 }
 
 func TestNativeRelaySyncFixture(t *testing.T) {
@@ -66,9 +67,16 @@ func TestNativeRelaySyncFixture(t *testing.T) {
 		t.Fatal("could not generate the relay fixture access key")
 	}
 	defer clear(key[:])
-	address, pin, trust := startRelayFixture(t, protocol.Config{AccessKey: key[:]})
+	address, pin, trust, stopPrimary, startPrimary, capacityPrimary := startRestartableRelayFixture(t, protocol.Config{AccessKey: key[:]})
+	alternative, altPin, _ := startRelayFixture(t, protocol.Config{AccessKey: key[:]})
 	checkFixtureAccessKey(t, address, trust, key[:])
 
+	if err := f.service.Lines.PutRelayConfig(ctx, actor, lines.RelayConfigInput{
+		RelayConfigMetadata: lines.RelayConfigMetadata{Name: "Fixture alternative", Address: "tls://" + alternative, CertSHA256: altPin},
+		AccessKey:           hex.EncodeToString(key[:]),
+	}); err != nil {
+		t.Fatal("could not provision the synthetic relay alternative")
+	}
 	var nodeID string
 	restore := func() {
 		t.Helper()
@@ -83,10 +91,17 @@ func TestNativeRelaySyncFixture(t *testing.T) {
 			t.Fatal("could not provision the synthetic account relay config")
 		}
 		list, err := f.service.Lines.ListRelayConfigMetadata(ctx, account.ID)
-		if err != nil || len(list.Nodes) != 1 {
+		if err != nil || len(list.Nodes) != 2 {
 			t.Fatal("synthetic relay config was not available")
 		}
-		nodeID = list.Nodes[0].ID
+		for _, node := range list.Nodes {
+			if node.Address == "tls://"+address {
+				nodeID = node.ID
+			}
+		}
+		if nodeID == "" {
+			t.Fatal("primary relay missing from fixture account")
+		}
 	}
 	restore()
 	reply, err := f.http.Client().Get(f.url + wire.APIPrefix + "/server/info")
@@ -102,7 +117,7 @@ func TestNativeRelaySyncFixture(t *testing.T) {
 	output := json.NewEncoder(os.Stdout)
 	if err := output.Encode(nativeRelaySyncManifest{
 		Type: "ready", Origin: f.url, Fingerprint: fingerprint, Username: username,
-		Endpoint: "tls://" + address, CertSHA256: pin,
+		Endpoint: "tls://" + address, CertSHA256: pin, Alternative: "tls://" + alternative,
 	}); err != nil {
 		t.Fatal("could not publish fixture readiness")
 	}
@@ -118,6 +133,13 @@ func TestNativeRelaySyncFixture(t *testing.T) {
 			t.Fatal("fixture control must be valid JSON")
 		}
 		switch control.Op {
+		case "capacity":
+			capacityPrimary()
+		case "outage":
+			stopPrimary()
+		case "recovery":
+			stopPrimary()
+			startPrimary()
 		case "delete":
 			if nodeID != "" {
 				if err := f.service.Lines.DeleteRelayConfig(ctx, actor, nodeID); err != nil {

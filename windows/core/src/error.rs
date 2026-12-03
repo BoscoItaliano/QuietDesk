@@ -9,6 +9,10 @@ pub enum DeskError {
     /// The network path failed before or after the session was established.
     #[error("{0}")]
     Network(String),
+    #[error("{0}")]
+    RelayCapacity(String),
+    #[error("{0}")]
+    RelayOffline(String),
     /// The TLS handshake failed; with a pre-shared key this usually means the pairing codes differ.
     #[error("{0}")]
     Pairing(String),
@@ -61,7 +65,7 @@ impl DeskError {
 
     /// Whether connecting again without changing anything could succeed.
     pub fn is_retryable(&self) -> bool {
-        matches!(self, Self::Network(_) | Self::Platform(_))
+        matches!(self, Self::Network(_) | Self::RelayCapacity(_) | Self::RelayOffline(_) | Self::Platform(_))
     }
 }
 

@@ -1,5 +1,6 @@
 use super::account::{Account, LineLease, Membership, unix_time};
 use super::id_session::IdSession;
+use super::route_history::{History, Reason};
 use quietdesk_core::account::{
     AccountBridge, AccountCredential, AccountDevice, AccountRoute, DeviceId, ExchangeResult, RoutePlan, SessionId, TeamDeviceReference, TeamRoutePlan,
 };
@@ -14,7 +15,7 @@ use serde_json::{Value, json};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -27,7 +28,9 @@ pub(super) struct ViewerTarget {
     expected: Option<Uuid>,
     secret: Mutex<Option<String>>,
     trusted: Mutex<Option<(Uuid, AccountCredential)>>,
-    cached: Mutex<Option<(AccountRoute, AccountCredential, i64)>>,
+    cached: Mutex<Option<(Uuid, AccountRoute, AccountCredential, i64)>>,
+    history: History<(Uuid, AccountRoute)>,
+    proxy_fence: Arc<AtomicBool>,
     needs_secret: AtomicBool,
 }
 
@@ -43,6 +46,13 @@ pub(super) struct ViewerRoute {
     started: i64,
     cutoff: i64,
     team_epoch: Option<u64>,
+    history: Option<History<(Uuid, AccountRoute)>>,
+    pub selection: Option<Reason>,
+}
+
+enum AccountAttempt {
+    Open(DeskError),
+    Exchange(quietdesk_core::account_exchange::ViewerExchangeError),
 }
 
 struct Dial {
@@ -96,6 +106,8 @@ impl ViewerTarget {
             secret: Mutex::new(secret),
             trusted: Mutex::new(expected.zip(trusted)),
             cached: Mutex::new(None),
+            history: History::default(),
+            proxy_fence: Arc::default(),
             needs_secret: AtomicBool::new(false),
         }
     }
@@ -110,6 +122,8 @@ impl ViewerTarget {
             secret: Mutex::new(None),
             trusted: Mutex::new(None),
             cached: Mutex::new(None),
+            history: History::default(),
+            proxy_fence: Arc::default(),
             needs_secret: AtomicBool::new(false),
         }
     }
@@ -124,6 +138,8 @@ impl ViewerTarget {
             secret: Mutex::new(None),
             trusted: Mutex::new(self.trusted.lock().unwrap().clone()),
             cached: Mutex::new(None),
+            history: self.history.clone(),
+            proxy_fence: self.proxy_fence.clone(),
             needs_secret: AtomicBool::new(false),
         }
     }
@@ -254,78 +270,154 @@ impl ViewerTarget {
         Ok(route)
     }
 
-    async fn connect_account(&self, target: AccountDevice, mut routes: Vec<AccountRoute>) -> Result<(SecureStream, Message, ViewerRoute)> {
+    async fn connect_account(&self, target: AccountDevice, routes: Vec<AccountRoute>) -> Result<(SecureStream, Message, ViewerRoute)> {
+        if Some(target.nid) != self.nid {
+            return Err(DeskError::invalid("账号线路的目标设备 ID 不一致"));
+        }
         let cutoff = self.peer_cutoff(target.uuid)?;
         self.secret.lock().unwrap().take();
-        let cached = self.cached.lock().unwrap().clone().filter(|(route, credential, cached_cutoff)| {
-            cutoff <= *cached_cutoff && credential.exp > unix_time() && route.reconnect_position(&routes).is_some()
+        let cached = self.cached.lock().unwrap().take().filter(|(peer, route, credential, cached_cutoff)| {
+            *peer == target.uuid && cutoff <= *cached_cutoff && credential.exp > unix_time() && route.reconnect_position(&routes).is_some()
         });
-        let require_proxy = cached.as_ref().is_some_and(|(route, _, _)| requires_proxy(route));
-        if let Some((route, credential, cached_cutoff)) = cached
-            && let Ok(dial) = self.prepare(&route, None).await
-            && let Ok((stream, hello)) = dial.trusted(&credential).await
-        {
-            if self.account.peer_cutoff(&self.membership, target.uuid).is_none_or(|now| now > cached_cutoff) {
-                return Err(DeskError::invalid("账号状态在重连期间发生变化"));
-            }
-            return Ok((stream, hello, self.connection(target, route, credential, dial, None, cached_cutoff)));
-        }
-        self.cached.lock().unwrap().take();
-        if require_proxy {
-            routes.retain(requires_proxy);
-        }
-
-        let (route, credential, dial) = self.authorize_account(target.uuid, routes).await?;
-        let (stream, hello) = dial.trusted(&credential).await?;
+        let (route, credential, dial, (stream, hello, elapsed), selection) = self
+            .try_account_routes(target.uuid, routes, |route| {
+                let cached = cached.as_ref().filter(|(_, previous, _, _)| previous == &route).map(|(_, _, credential, _)| credential.clone());
+                async move {
+                    let started = Instant::now();
+                    if let Some(credential) = cached {
+                        let dial = self.prepare(&route, None).await.map_err(AccountAttempt::Open)?;
+                        let tcp = dial.connect(Duration::from_secs(8)).await.map_err(AccountAttempt::Open)?;
+                        match authenticate(tcp, &credential).await {
+                            Ok((stream, hello)) => return Ok((credential, dial, (stream, hello, started.elapsed()))),
+                            Err(DeskError::Pairing(_)) => {} // Renew the credential on the same route.
+                            Err(error) => return Err(AccountAttempt::Open(error)),
+                        }
+                    }
+                    let (credential, dial) = self.authorize_route(target.uuid, &route).await?;
+                    let (stream, hello) = dial.trusted(&credential).await.map_err(AccountAttempt::Open)?;
+                    Ok((credential, dial, (stream, hello, started.elapsed())))
+                }
+            })
+            .await?;
         if self.account.peer_cutoff(&self.membership, target.uuid).is_none_or(|now| now > cutoff) {
             return Err(DeskError::invalid("账号状态在握手期间发生变化"));
         }
-        *self.cached.lock().unwrap() = Some((route.clone(), credential.clone(), cutoff));
-        Ok((stream, hello, self.connection(target, route, credential, dial, None, cutoff)))
+        self.history.connected(&(target.uuid, route.clone()), elapsed);
+        *self.cached.lock().unwrap() = Some((target.uuid, route.clone(), credential.clone(), cutoff));
+        let mut connection = self.connection(target, route, credential, dial, None, cutoff);
+        connection.history = Some(self.history.clone());
+        connection.selection = Some(selection);
+        Ok((stream, hello, connection))
     }
 
     async fn authorize_account(&self, target: Uuid, routes: Vec<AccountRoute>) -> Result<(AccountRoute, AccountCredential, Dial)> {
+        let (route, credential, dial, (), _) = self
+            .try_account_routes(target, routes, |route| async move {
+                let (credential, dial) = self.authorize_route(target, &route).await?;
+                Ok((credential, dial, ()))
+            })
+            .await?;
+        Ok((route, credential, dial))
+    }
+
+    pub(super) async fn verify_legacy_peer(&self, device: AccountDevice) -> std::result::Result<(), String> {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let old = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.map_err(|error| error.to_string())?;
+        let address = old.local_addr().map_err(|error| error.to_string())?;
+        let server = async {
+            let (mut tcp, _) = old.accept().await?;
+            let mut prefix = [0; 5];
+            tcp.read_exact(&mut prefix).await?;
+            if prefix != quietdesk_core::account_exchange::PREFIX {
+                return Err(std::io::Error::other("legacy fixture: wrong prefix"));
+            }
+            let length = tcp.read_u16().await?;
+            tcp.read_exact(&mut vec![0; length.into()]).await?;
+            Ok::<_, std::io::Error>(())
+        };
+        let plan = vec![AccountRoute::Lan { host: address.ip(), port: address.port() }];
+        let (result, served) = tokio::join!(self.connect_account(device, plan), server);
+        served.map_err(|error| error.to_string())?;
+        match result {
+            Err(DeskError::Invalid(message)) if message.contains("版本不支持账号直连") => Ok(()),
+            _ => Err("legacy host did not retain the account upgrade message".into()),
+        }
+    }
+
+    async fn try_account_routes<T, F>(
+        &self,
+        target: Uuid,
+        routes: Vec<AccountRoute>,
+        mut attempt: impl FnMut(AccountRoute) -> F,
+    ) -> Result<(AccountRoute, AccountCredential, Dial, T, Reason)>
+    where
+        F: Future<Output = std::result::Result<(AccountCredential, Dial, T), AccountAttempt>>,
+    {
+        if routes.iter().any(|route| matches!(route, AccountRoute::Relay(relay) if relay.device_id != target)) {
+            return Err(DeskError::invalid("账号中继线路的目标设备不一致"));
+        }
+        let cutoff = self.peer_cutoff(target)?;
+        let first_proxy = routes.iter().position(requires_proxy).unwrap_or(routes.len());
+        let mut ordered = Vec::new();
+        if !self.proxy_fence.load(Ordering::Acquire) {
+            ordered.extend(self.history.ranked(routes[..first_proxy].iter().cloned().map(|route| (target, route))));
+        }
+        ordered.extend(self.history.ranked(routes[first_proxy..].iter().filter(|route| requires_proxy(route)).cloned().map(|route| (target, route))));
         let mut failure = no_route();
-        let mut old_host = !routes.is_empty();
-        let mut attempted_proxy = false;
-        for route in routes {
-            let proxied = requires_proxy(&route);
-            if attempted_proxy && !proxied {
+        let mut old_host = !ordered.is_empty();
+        let mut fallback = None;
+        for ((_, route), reason) in ordered {
+            if self.peer_cutoff(target)? > cutoff {
+                return Err(DeskError::invalid("账号状态在线路切换期间发生变化"));
+            }
+            if requires_proxy(&route) {
+                self.proxy_fence.store(true, Ordering::Release);
+            } else if self.proxy_fence.load(Ordering::Acquire) {
                 continue;
             }
-            attempted_proxy = proxied;
-            let (dial, tcp) = match self.open(&route, None).await {
-                Ok(result) => result,
-                Err(error) => {
-                    old_host = false;
-                    failure = error;
-                    continue;
-                }
-            };
-            let result = match request_account(tcp, &self.account, target).await {
-                Ok(result) => result,
-                Err(error) if error.retry_next_route() => {
-                    old_host &= error.closed_after_prefix();
+            match attempt(route.clone()).await {
+                Ok((credential, dial, result)) => return Ok((route, credential, dial, result, fallback.unwrap_or(reason))),
+                Err(AccountAttempt::Exchange(error)) if error.retry_next_route() => {
+                    let closed = error.closed_after_prefix();
+                    old_host &= closed;
+                    let reason = if closed { Reason::OldPeer } else { Reason::ConnectionFailed };
+                    self.history.failed(&(target, route), reason);
+                    fallback = Some(reason);
                     failure = DeskError::Network(error.to_string());
-                    continue;
                 }
-                Err(error) => return Err(DeskError::invalid(error.to_string())),
-            };
-            let credential = match result {
-                ExchangeResult::Approved { credential, host }
-                    if host.uuid == target && credential.scope == CredentialScope::Full && credential.exp > unix_time() && !credential.persistent =>
-                {
-                    credential
+                Err(AccountAttempt::Open(error)) if error.is_retryable() => {
+                    old_host = false;
+                    let reason = Reason::failed(&error);
+                    self.history.failed(&(target, route), reason);
+                    fallback = Some(reason);
+                    failure = error;
                 }
-                ExchangeResult::Approved { .. } => return Err(DeskError::invalid("账号会话凭据无效")),
-                ExchangeResult::Rejected(rejection) => return Err(DeskError::invalid(rejection.message).with_access_problem(&rejection.reason)),
-            };
-            return Ok((route, credential, dial));
+                Err(AccountAttempt::Open(error)) => return Err(error),
+                Err(AccountAttempt::Exchange(error)) => return Err(DeskError::invalid(error.to_string())),
+            }
         }
         if old_host {
             return Err(DeskError::invalid("对端版本不支持账号直连，请升级对端或改用配对码连接。"));
         }
         Err(failure)
+    }
+
+    async fn authorize_route(&self, target: Uuid, route: &AccountRoute) -> std::result::Result<(AccountCredential, Dial), AccountAttempt> {
+        let (dial, tcp) = self.open(route, None).await.map_err(AccountAttempt::Open)?;
+        let credential = match request_account(tcp, &self.account, target).await.map_err(AccountAttempt::Exchange)? {
+            ExchangeResult::Approved { credential, host }
+                if host.uuid == target && credential.scope == CredentialScope::Full && credential.exp > unix_time() && !credential.persistent =>
+            {
+                credential
+            }
+            ExchangeResult::Approved { .. } => return Err(AccountAttempt::Open(DeskError::invalid("账号会话凭据无效"))),
+            ExchangeResult::Rejected(rejection) => {
+                return Err(AccountAttempt::Open(DeskError::invalid(rejection.message).with_access_problem(&rejection.reason)));
+            }
+        };
+        Ok((credential, dial))
     }
 
     async fn connect_code(&self, mut session: IdSession, nid: DeviceId, routes: Vec<AccountRoute>) -> Result<(SecureStream, Message, ViewerRoute)> {
@@ -432,7 +524,10 @@ impl ViewerTarget {
                 let lease = tokio::task::spawn_blocking(move || account.line_open(&line, ip, port, session.as_ref().map(SessionId::as_str)))
                     .await
                     .map_err(|_| DeskError::platform("无法打开账号线路"))?
-                    .map_err(|error| DeskError::Network(error.message))?;
+                    .map_err(|error| match error.code.as_str() {
+                        "line" | "no_route" | "unavailable" | "timeout" => DeskError::Network(error.message),
+                        _ => DeskError::invalid(error.message),
+                    })?;
                 Ok(Dial { endpoint: (Ipv4Addr::LOCALHOST, lease.port).into(), line: Some(lease), relay: None, path: None })
             }
             AccountRoute::Relay(route) => {
@@ -469,6 +564,8 @@ impl ViewerTarget {
             started: unix_time(),
             cutoff,
             team_epoch: self.team.map(|team| team.directory_epoch),
+            history: None,
+            selection: None,
         }
     }
 }
@@ -499,7 +596,7 @@ impl ViewerRoute {
     }
 
     pub fn label(&self) -> String {
-        match &self.route {
+        let mut label = match &self.route {
             AccountRoute::Lan { .. } if self.proxied_direct() => "局域网直连 · 出站代理 · 代理端 DNS".into(),
             AccountRoute::Lan { .. } => "局域网直连".into(),
             AccountRoute::Line { line, .. } => self
@@ -511,7 +608,12 @@ impl ViewerRoute {
             AccountRoute::Relay(_) => {
                 self.dial.path.as_ref().and_then(|path| *path.lock().unwrap()).map_or("平台中继", super::account_relay::path_label).into()
             }
+        };
+        if let Some(reason) = self.selection {
+            label.push_str(" · ");
+            label.push_str(reason.label());
         }
+        label
     }
 
     pub async fn observed_label(&self) -> String {
@@ -572,7 +674,14 @@ impl ViewerRoute {
         DeskError::invalid("设备授权已撤销，或账号会话已结束").into()
     }
 
+    pub fn observe(&self) -> Option<super::route_history::RoundTripObserver> {
+        self.history.as_ref().map(|history| history.observe((self.device.uuid, self.route.clone())))
+    }
+
     pub fn report(&mut self, end: &ViewerEnd) {
+        if let Some(history) = &self.history {
+            history.ended(&(self.device.uuid, self.route.clone()), end);
+        }
         if self.team_epoch.is_some() {
             return;
         }
