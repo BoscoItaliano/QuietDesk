@@ -20,6 +20,8 @@ public actor AssistanceHost {
     private let output: FileHandle
     private let process: Process
     private var closed = false
+    private var pendingCommand: UInt8?
+    private var partialReply = Data()
 
     public init(application: URL) throws {
         guard let bundle = Bundle(url: application), let executable = bundle.executableURL else {
@@ -32,6 +34,10 @@ public actor AssistanceHost {
 
         let stdin = Pipe()
         let stdout = Pipe()
+        // The panel can exit between a liveness check and a write.
+        guard fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
         let process = Process()
         process.executableURL = executable
         process.arguments = ["--host-sdk-v1"]
@@ -66,29 +72,38 @@ public actor AssistanceHost {
     private func exchange(_ command: UInt8) -> State {
         guard !closed, process.isRunning else { return .closed }
         do {
-            // Avoid SIGPIPE if the standalone panel closes between the liveness check and write.
-            guard fcntl(input.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else {
-                closePipes()
-                return .closed
+            let deadline = ContinuousClock.now + .seconds(4)
+            let ending = command == 69
+            if ending { try input.write(contentsOf: Data([command])) }
+            if let previous = pendingCommand {
+                guard let state = try readReply(until: deadline) else { return ending ? .closed : .unknown }
+                if previous == command { return state }
             }
-            try input.write(contentsOf: Data([command]))
-            var reply = Data()
-            let clock = ContinuousClock()
-            let deadline = clock.now + .seconds(4)
-            while reply.count < 64, clock.now < deadline {
-                var ready = pollfd(fd: output.fileDescriptor, events: Int16(POLLIN), revents: 0)
-                if poll(&ready, 1, 100) == 0 { continue }
-                guard ready.revents & Int16(POLLIN) != 0,
-                      let byte = try output.read(upToCount: 1)?.first else { break }
-                if byte == 10 {
-                    let value = try JSONDecoder().decode(String.self, from: reply)
-                    return State(rawValue: value) ?? .unknown
-                }
-                reply.append(byte)
-            }
+            if !ending { try input.write(contentsOf: Data([command])) }
+            pendingCommand = command
+            return try readReply(until: deadline) ?? (ending ? .closed : .unknown)
         } catch {}
         closePipes()
         return .closed
+    }
+
+    private func readReply(until deadline: ContinuousClock.Instant) throws -> State? {
+        while partialReply.count < 64 {
+            if ContinuousClock.now >= deadline { return nil }
+            var ready = pollfd(fd: output.fileDescriptor, events: Int16(POLLIN), revents: 0)
+            let result = poll(&ready, 1, 100)
+            if result == 0 || (result < 0 && errno == EINTR) { continue }
+            guard result > 0, ready.revents & Int16(POLLIN) != 0,
+                  let byte = try output.read(upToCount: 1)?.first else { throw CocoaError(.fileReadUnknown) }
+            if byte == 10 {
+                let value = try JSONDecoder().decode(String.self, from: partialReply)
+                partialReply.removeAll(keepingCapacity: true)
+                pendingCommand = nil
+                return State(rawValue: value) ?? .unknown
+            }
+            partialReply.append(byte)
+        }
+        throw CocoaError(.fileReadCorruptFile)
     }
 
     private func closePipes() {

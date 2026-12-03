@@ -11,6 +11,30 @@ import QuietDeskCore
 enum MacAssistanceChecks {
     static func main() async throws {
         switch CommandLine.arguments[1] {
+        case "host-sdk":
+            let host = try AssistanceHost(application: Bundle.main.bundleURL)
+            let timedOut = await host.status()
+            try require(timedOut == .unknown)
+            let recovered = await host.status()
+            try require(recovered == .confirmation)
+            let presented = await host.present()
+            try require(presented == .unknown)
+            let ended = await host.end()
+            try require(ended == .ended)
+            let closed = await host.status()
+            try require(closed == .closed)
+            emit("Host SDK kept a slow panel alive and acknowledged end after a pending reply")
+        case "--host-sdk-v1":
+            // Simulate a busy panel, including a reply split across the SDK deadline.
+            let input = FileHandle.standardInput
+            let output = FileHandle.standardOutput
+            try require(try input.read(upToCount: 1) == Data("S".utf8))
+            try output.write(contentsOf: Data("\"conf".utf8))
+            try await Task.sleep(for: .milliseconds(4500))
+            try output.write(contentsOf: Data("irmation\"\n".utf8))
+            try require(try input.read(upToCount: 1) == Data("P".utf8))
+            try require(try input.read(upToCount: 1) == Data("E".utf8))
+            try output.write(contentsOf: Data("\"ready\"\n\"ended\"\n".utf8))
         case "viewer": try await viewer()
         case "viewer-without-permissions": try await viewer(supportsPermissions: false)
         case "approved-app":

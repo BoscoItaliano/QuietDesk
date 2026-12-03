@@ -19,13 +19,16 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>QuietDesk Mac Assistance (Synthetic)</string>
   <key>CFBundleExecutable</key><string>MacAssistanceChecks</string>
   <key>CFBundlePackageType</key><string>APPL</string>
+  <key>QuietDeskHostSDKVersion</key><integer>1</integer>
 </dict></plist>
 PLIST
 export QUIETDESK_ASSIST_TEST_MAC="$app/Contents/MacOS/MacAssistanceChecks"
 swiftc -j 2 -parse-as-library -target "$(uname -m)-apple-macosx14.0" -I "$bin/Modules" \
     "$bin"/QuietDeskCore.build/*.swift.o Sources/QuietDeskAssist/{GuestSession,GuestHelper,AssistBrand,ApprovedApplication}.swift \
+    Sources/QuietDeskAssistSDK/AssistanceHost.swift \
     AppChecks/MacAssistanceChecks.swift -o "$QUIETDESK_ASSIST_TEST_MAC"
 codesign --force --sign - "$app"
+"$QUIETDESK_ASSIST_TEST_MAC" host-sdk
 fixtures="$(mktemp -d "$scratch/approved-app.XXXXXX")"
 trap 'rm -rf "$fixtures"' EXIT
 mkdir -p "$fixtures"/{universal,changed,thin}
