@@ -4,11 +4,13 @@ import (
 	"crypto/rand"
 	"net/netip"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"quietdesk/account/kernel"
 	"quietdesk/account/wire"
 	"quietdesk/server/internal/auth"
+	"quietdesk/server/internal/presence"
 )
 
 func TestOrganizationWindowsAndroidSignedRegistrationAndAdmission(t *testing.T) {
@@ -80,10 +82,25 @@ func TestOrganizationWindowsAndroidSignedRegistrationAndAdmission(t *testing.T) 
 			t.Fatalf("ordinary registration: %+v %v", result, err)
 		}
 		d.machine = result.ID
-		if err := d.kernel.SetHost(kernel.HostStatus{Sharing: true, Port: 5908 + i,
-			LAN: []string{[]string{"192.168.71.12", "192.168.71.13"}[i]}, LANPrefixes: []netip.Prefix{netip.MustParsePrefix("192.168.71.0/24")}}); err != nil {
+		port := 5908 + i
+		address := []string{"192.168.71.12", "192.168.71.13"}[i]
+		if err := d.kernel.SetHost(kernel.HostStatus{Sharing: true, Port: port,
+			LAN: []string{address}, LANPrefixes: []netip.Prefix{netip.MustParsePrefix("192.168.71.0/24")}}); err != nil {
 			t.Fatal(err)
 		}
+		var epoch int64
+		if err := f.db.QueryRowContext(ctx, "SELECT presence_epoch FROM devices WHERE uuid=?", d.actor.DeviceUUID).Scan(&epoch); err != nil {
+			t.Fatal(err)
+		}
+		waitIDCondition(t, "published team host "+address, func() bool {
+			var ready bool
+			_ = f.service.Presence.WithOnline(func(lookup presence.Lookup) error {
+				host, ok := lookup(d.actor.AccountID, d.actor.DeviceUUID, epoch)
+				ready = ok && host.Sharing && host.AccountDirect && int(host.Port) == port && slices.Contains(host.LAN, address)
+				return nil
+			})
+			return ready
+		})
 	}
 	profile := wire.OrganizationPermissionProfile{DenyControl: true}
 	writePolicy := func(revision int64) {
