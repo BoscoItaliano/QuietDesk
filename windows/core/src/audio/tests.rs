@@ -16,7 +16,12 @@ fn enabled_status_round_trips_apple_cookie_and_accepts_an_unsolicited_status() {
         control,
         AudioControl::Status {
             request_id: None,
-            state: AudioState::Enabled { epoch: NonZeroU32::new(9).unwrap(), magic_cookie: Some(b"Opus".to_vec()), redundant_opus: true }
+            state: AudioState::Enabled {
+                epoch: NonZeroU32::new(9).unwrap(),
+                magic_cookie: Some(b"Opus".to_vec()),
+                redundant_opus: true,
+                layout: Default::default()
+            }
         }
     );
     assert_eq!(AudioControl::read(&control.message().unwrap()).unwrap(), control);
@@ -25,7 +30,7 @@ fn enabled_status_round_trips_apple_cookie_and_accepts_an_unsolicited_status() {
 #[test]
 fn a_disabled_request_omits_optional_audio_configuration() {
     let id = Uuid::new_v4();
-    let request = AudioControl::Request { request_id: id, enabled: false, redundant_opus: false };
+    let request = AudioControl::Request { request_id: id, enabled: false, redundant_opus: false, layout: Default::default() };
     let message = request.message().unwrap();
     assert_eq!(message.read_json::<Value>().unwrap(), json!({"operation":"request","requestID":id,"enabled":false}));
     assert_eq!(AudioControl::read(&message).unwrap(), request);
@@ -164,4 +169,25 @@ fn restarting_playout_flushes_pending_packets_and_primes_with_the_new_epoch() {
     assert!(player.next(0).unwrap().is_none());
     player.push(new.encode(&tone(1)).unwrap(), 0);
     assert!(player.next(0).unwrap().is_some());
+}
+
+#[test]
+fn surround_requires_a_valid_negotiated_wire_format() {
+    let layout = AudioLayout::Surround51;
+    let epoch = NonZeroU32::MIN;
+    let status =
+        AudioControl::Status { request_id: Some(Uuid::new_v4()), state: AudioState::Enabled { epoch, magic_cookie: None, redundant_opus: true, layout } };
+    let message = status.message().unwrap();
+    let mut fields = message.read_json::<Value>().unwrap();
+    assert_eq!(fields["speakerMask"], json!(0x003f));
+    assert_eq!(AudioControl::read(&message).unwrap(), status);
+    fields["speakerMask"] = json!(0x063f);
+    assert!(AudioControl::read(&Message::json(MessageKind::AudioControl, &fields).unwrap()).is_err());
+
+    let mut encoder = AudioEncoder::with_layout(epoch, true, layout).unwrap();
+    let packet = encoder.encode(&vec![0.0; FRAMES_PER_PACKET * layout.channels()]).unwrap();
+    let frame = packet.message().payload;
+    assert_eq!(&frame[..4], &[2, 0, 6, 0]);
+    assert!(AudioPacket::read(&frame).is_err(), "voice and legacy use the version 1 parser");
+    assert_eq!(AudioPacket::read_system(&frame, true).unwrap(), packet);
 }

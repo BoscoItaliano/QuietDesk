@@ -1,7 +1,7 @@
 use muxide::api::AudioCodec;
 use muxide::codec::h265::HevcConfig;
 use muxide::fragmented::{FragmentAudioConfig, FragmentConfig, FragmentedMuxer};
-use quietdesk_core::audio::{AudioPacket, FRAMES_PER_PACKET, SAMPLE_RATE};
+use quietdesk_core::audio::{AudioLayout, AudioPacket, FRAMES_PER_PACKET, SAMPLE_RATE};
 #[cfg(windows)]
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::messages::{VideoCodec, VideoStreamState};
@@ -111,7 +111,14 @@ impl Recorder {
             }
             RecordingSample::Audio { time, packet } if self.wants_audio => {
                 if self.output.is_none() && !self.pending.is_empty() {
-                    self.open_pending(Some(AudioTime { epoch: packet.epoch(), channels: packet.channels(), first: packet.sequence(), time, last: None }))?;
+                    self.open_pending(Some(AudioTime {
+                        epoch: packet.epoch(),
+                        channels: packet.channels(),
+                        surround: packet.surround_layout(),
+                        first: packet.sequence(),
+                        time,
+                        last: None,
+                    }))?;
                 }
                 if let Some(segment) = &mut self.output {
                     segment.audio(time, packet)?;
@@ -173,6 +180,7 @@ fn segment_path(base: &Path, index: usize) -> PathBuf {
 struct AudioTime {
     epoch: NonZeroU32,
     channels: u8,
+    surround: Option<AudioLayout>,
     first: u64,
     time: Instant,
     last: Option<u64>,
@@ -236,6 +244,9 @@ impl Segment {
         let mut init = muxer.init_segment();
         if main10_pq {
             mark_main10_init_segment(&mut init).ok_or_else(|| invalid("HEVC 录制缺少有效的配置框"))?;
+        }
+        if let Some(layout) = audio.as_ref().and_then(|track| track.surround) {
+            mark_opus_surround_init_segment(&mut init, layout).ok_or_else(|| invalid("录制文件缺少 Opus 环绕声映射配置"))?;
         }
         let mut file = File::create_new(&path)?;
         if let Err(error) = file.write_all(&init) {
@@ -389,6 +400,27 @@ fn mark_main10_init_segment(init: &mut [u8]) -> Option<()> {
     Some(())
 }
 
+// muxide 0.5 emits mapping family 1 with placeholder stream counts and channel order.
+fn mark_opus_surround_init_segment(init: &mut [u8], layout: AudioLayout) -> Option<()> {
+    let moov = boxes(init).find_map(|(name, bytes)| (&name == b"moov").then_some(bytes))?;
+    for (_, track) in boxes(moov).filter(|(name, _)| name == b"trak") {
+        let mut data = track;
+        for kind in [b"mdia", b"minf", b"stbl", b"stsd"] {
+            data = boxes(data).find_map(|(name, bytes)| (&name == kind).then_some(bytes))?;
+        }
+        if let Some(entry) = boxes(data.get_mut(8..)?).find_map(|(name, bytes)| (&name == b"Opus").then_some(bytes)) {
+            let config = boxes(entry.get_mut(28..)?).find_map(|(name, bytes)| (&name == b"dOps").then_some(bytes))?;
+            let mapping = layout.opus_surround_mapping();
+            if config.get(10) == Some(&1) && config.len() == 11 + mapping.len() {
+                config[11..].copy_from_slice(&mapping);
+                return Some(());
+            }
+            return None;
+        }
+    }
+    None
+}
+
 fn boxes(mut data: &mut [u8]) -> impl Iterator<Item = ([u8; 4], &mut [u8])> {
     std::iter::from_fn(move || {
         let header = data.get(..8)?;
@@ -489,6 +521,46 @@ mod tests {
         assert_eq!(file[config + 17..config + 19], [0xfa, 0xfa]);
         if std::env::var_os("QUIETDESK_RECORDING_FIXTURE").is_none() {
             fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn records_surround_with_an_explicit_opus_decoder_mapping() {
+        let bytes = include_bytes!("../../core/src/video/fixtures/main10-p3-pq.hevc");
+        let format = VideoStreamState { canvas_generation: None, canvas_binding: None, width: 64, height: 64, settings: StreamSettings::new(1280, 30, 3) };
+        for (layout, mapping) in [(AudioLayout::Surround51, &[4, 2, 0, 4, 1, 2, 3, 5][..]), (AudioLayout::Surround71, &[5, 3, 0, 6, 1, 2, 3, 4, 5, 7][..])] {
+            let channels = layout.channels();
+            let directory = std::env::var_os("QUIETDESK_RECORDING_FIXTURE");
+            let path = if let Some(directory) = &directory {
+                PathBuf::from(directory).join(format!("surround-{channels}.mp4"))
+            } else {
+                std::env::temp_dir().join(format!("quietdesk-surround-{channels}-{}.mp4", std::process::id()))
+            };
+            let time = Instant::now();
+            let mut recorder = Recorder::new(path.clone(), true);
+            let opening = FrameAssembler::new(VideoCodec::Hevc).assemble(bytes).unwrap().unwrap();
+            recorder.sample(RecordingSample::Video { time, format, packet: VideoPacket::from_encoded(0, opening), opening: true }).unwrap();
+            let mut encoder = AudioEncoder::with_layout(NonZeroU32::MIN, true, layout).unwrap();
+            let mut pcm = vec![0.0; FRAMES_PER_PACKET * channels];
+            for chunk in 0..30 {
+                for (frame, samples) in pcm.chunks_exact_mut(channels).enumerate() {
+                    for (sample, frequency) in samples.iter_mut().zip([400.0, 550.0, 700.0, 100.0, 850.0, 1_000.0, 1_150.0, 1_300.0]) {
+                        let position = (chunk * FRAMES_PER_PACKET + frame) as f32 / SAMPLE_RATE as f32;
+                        *sample = 0.2 * (std::f32::consts::TAU * frequency * position).sin();
+                    }
+                }
+                let packet = encoder.encode(&pcm).unwrap();
+                recorder.sample(RecordingSample::Audio { time: time + Duration::from_millis(chunk as u64 * 20), packet }).unwrap();
+            }
+            assert!(matches!(recorder.finish(Ok(())), RecordingStatus::Saved { remote_audio: true, .. }));
+            let file = fs::read(&path).unwrap();
+            let config = file.windows(4).position(|word| word == b"dOps").unwrap() + 4;
+            assert_eq!(file[config + 1], channels as u8);
+            assert_eq!(file[config + 10], 1);
+            assert_eq!(&file[config + 11..config + 11 + mapping.len()], mapping);
+            if directory.is_none() {
+                fs::remove_file(path).unwrap();
+            }
         }
     }
 

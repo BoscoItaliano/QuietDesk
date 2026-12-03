@@ -24,6 +24,7 @@ public enum SessionCapability: UInt16, CaseIterable, Sendable {
     case serialBridge = 20
     case presentation = 21
     case sessionMicrophone = 22
+    case surroundSystemAudio = 23
 }
 
 private let maximumCapabilityOfferBytes = 128

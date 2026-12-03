@@ -1,5 +1,5 @@
 //! Bounded connections between one authenticated desktop and its audio device workers.
-use crate::audio::{AudioControl, AudioPacket, AudioState};
+use crate::audio::{AudioControl, AudioLayout, AudioPacket, AudioState};
 use crate::datagram_path::DatagramPath;
 use crate::error::{DeskError, Result};
 use crate::host::HostPlatform;
@@ -34,6 +34,8 @@ impl AudioRunState {
 
 pub enum CaptureEvent {
     Ready,
+    SurroundReady(AudioLayout),
+    SurroundLayoutLost,
     Packet(AudioPacket, u64),
     Failed(DeskError),
 }
@@ -116,26 +118,33 @@ pub(crate) struct HostAudio {
     starting: Option<(Uuid, Instant)>,
     epoch: u32,
     redundant: bool,
+    offered: AudioLayout,
+    active_layout: AudioLayout,
 }
 
 impl HostAudio {
-    pub fn control(&mut self, message: &Message, platform: &mut impl HostPlatform, paused: bool, peer: &PeerHandle) -> Result<()> {
-        let AudioControl::Request { request_id, enabled, redundant_opus } = AudioControl::read(message)? else {
+    pub fn control(&mut self, message: &Message, platform: &mut impl HostPlatform, paused: bool, peer: &PeerHandle, surround_supported: bool) -> Result<()> {
+        let AudioControl::Request { request_id, enabled, redundant_opus, layout } = AudioControl::read(message)? else {
             return Err(DeskError::invalid("声音控制消息方向无效"));
         };
+        if layout != AudioLayout::Stereo && !surround_supported {
+            return Err(DeskError::invalid("尚未协商系统环绕声"));
+        }
         if self.starting.is_some_and(|(id, _)| id == request_id) {
             return Ok(());
         }
         self.capture = None;
         self.starting = None;
+        self.active_layout = AudioLayout::Stereo;
         let next_epoch = self.epoch.checked_add(1).and_then(NonZeroU32::new);
         let error = if !enabled {
             None
         } else if let Some(epoch) = next_epoch {
-            match platform.start_audio_capture(epoch, redundant_opus, paused) {
+            match platform.start_system_audio_capture(epoch, redundant_opus, paused, layout) {
                 Ok(capture) => {
                     self.epoch = epoch.get();
                     self.redundant = redundant_opus;
+                    self.offered = layout;
                     self.capture = Some(capture);
                     self.starting = Some((request_id, Instant::now() + Duration::from_secs(12)));
                     return Ok(());
@@ -176,12 +185,19 @@ impl HostAudio {
 
     pub fn deliver(&mut self, event: CaptureEvent, paused: bool, peer: &PeerHandle, datagrams: Option<&DatagramPath>) -> Result<()> {
         match event {
-            CaptureEvent::Ready => {
+            CaptureEvent::Ready | CaptureEvent::SurroundReady(_) => {
+                let layout = match event {
+                    CaptureEvent::SurroundReady(layout) if layout == self.offered => layout,
+                    CaptureEvent::SurroundReady(_) => return Err(DeskError::invalid("系统声音设备返回未请求的布局")),
+                    _ => AudioLayout::Stereo,
+                };
                 let Some((request_id, _)) = self.starting.take() else { return Ok(()) };
+                self.active_layout = layout;
                 let state = AudioState::Enabled {
                     epoch: NonZeroU32::new(self.epoch).expect("active capture epoch"),
                     magic_cookie: None,
                     redundant_opus: self.redundant,
+                    layout,
                 };
                 peer.send(&AudioControl::Status { request_id: Some(request_id), state }.message()?)
             }
@@ -197,6 +213,15 @@ impl HostAudio {
                 }
                 Ok(())
             }
+            CaptureEvent::SurroundLayoutLost => {
+                self.capture = None;
+                if self.active_layout == AudioLayout::Stereo {
+                    return Ok(());
+                }
+                self.active_layout = AudioLayout::Stereo;
+                let epoch = NonZeroU32::new(self.epoch).expect("active surround epoch");
+                peer.send(&AudioControl::Status { request_id: None, state: AudioState::LayoutLost { epoch } }.message()?)
+            }
             CaptureEvent::Failed(error) => {
                 self.capture = None;
                 let request_id = self.starting.take().map(|(id, _)| id);
@@ -209,6 +234,8 @@ impl HostAudio {
 #[derive(Default)]
 pub(crate) struct ViewerAudio {
     pub supported: bool,
+    pub surround_supported: bool,
+    layout: AudioLayout,
     desired: bool,
     playing: bool,
     epoch: Option<NonZeroU32>,
@@ -218,6 +245,19 @@ pub(crate) struct ViewerAudio {
 }
 
 impl ViewerAudio {
+    pub fn enable_surround(&mut self, peer: &PeerHandle, platform: &mut impl ViewerPlatform) -> Result<()> {
+        self.surround_supported = true;
+        // A reconnect can restore the user's audio toggle before the host's capability reply.
+        if self.desired {
+            let layout = platform.system_audio_output_layout();
+            if layout != AudioLayout::Stereo {
+                self.stop();
+                self.send_request(true, layout, peer, platform)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn request(&mut self, enabled: bool, peer: &PeerHandle, platform: &mut impl ViewerPlatform) -> Result<()> {
         if !self.supported || enabled == self.desired {
             return Ok(());
@@ -226,10 +266,16 @@ impl ViewerAudio {
         if !enabled {
             self.stop();
         }
+        let layout = if enabled && self.surround_supported { platform.system_audio_output_layout() } else { AudioLayout::Stereo };
+        self.send_request(enabled, layout, peer, platform)
+    }
+
+    fn send_request(&mut self, enabled: bool, layout: AudioLayout, peer: &PeerHandle, platform: &mut impl ViewerPlatform) -> Result<()> {
+        self.layout = layout;
         let id = Uuid::new_v4();
         self.request = Some(id);
         self.deadline = Some(Instant::now() + Duration::from_secs(15));
-        peer.send(&AudioControl::Request { request_id: id, enabled, redundant_opus: enabled }.message()?)?;
+        peer.send(&AudioControl::Request { request_id: id, enabled, redundant_opus: enabled, layout }.message()?)?;
         platform.event(ViewerEvent::Audio { enabled: self.playing, pending: true, error: None });
         Ok(())
     }
@@ -238,6 +284,7 @@ impl ViewerAudio {
         self.output = None;
         self.playing = false;
         self.epoch = None;
+        self.layout = AudioLayout::Stereo;
         self.request = None;
         self.deadline = None;
     }
@@ -246,7 +293,7 @@ impl ViewerAudio {
         self.stop();
         self.desired = false;
         // Shut down capture even if a late enable succeeds after a local device failure.
-        peer.send(&AudioControl::Request { request_id: Uuid::new_v4(), enabled: false, redundant_opus: false }.message()?)?;
+        peer.send(&AudioControl::Request { request_id: Uuid::new_v4(), enabled: false, redundant_opus: false, layout: AudioLayout::Stereo }.message()?)?;
         platform.event(ViewerEvent::Audio { enabled: false, pending: false, error: Some(error_text(error)) });
         Ok(())
     }
@@ -260,27 +307,45 @@ impl ViewerAudio {
         }
         self.request = None;
         match state {
+            AudioState::LayoutLost { epoch } if self.desired && self.epoch == Some(epoch) && self.layout != AudioLayout::Stereo => {
+                self.stop();
+                self.send_request(true, AudioLayout::Stereo, peer, platform)?;
+            }
+            AudioState::LayoutLost { .. } => {}
             AudioState::Disabled { error } => {
                 self.stop();
                 self.desired = false;
                 platform.event(ViewerEvent::Audio { enabled: false, pending: false, error });
             }
-            AudioState::Enabled { epoch, .. } if self.desired => {
+            AudioState::Enabled { epoch, layout, .. } if self.desired => {
+                if layout != AudioLayout::Stereo && layout != self.layout {
+                    return Err(DeskError::invalid("远端选择了未提供的系统音频布局"));
+                }
                 if self.epoch != Some(epoch) {
                     self.stop();
-                    match platform.start_audio_playback(epoch, paused) {
+                    self.layout = layout;
+                    match platform.start_system_audio_playback(epoch, paused, layout) {
                         Ok(output) => {
                             self.epoch = Some(epoch);
                             self.output = Some(output);
                             self.deadline = Some(Instant::now() + Duration::from_secs(12));
                         }
-                        Err(error) => return self.failed(error, peer, platform),
+                        Err(error) => return self.output_failed(error, peer, platform),
                     }
                 }
             }
             AudioState::Enabled { .. } => {}
         }
         Ok(())
+    }
+
+    fn output_failed(&mut self, error: DeskError, peer: &PeerHandle, platform: &mut impl ViewerPlatform) -> Result<()> {
+        if self.desired && self.layout != AudioLayout::Stereo {
+            self.stop();
+            self.send_request(true, AudioLayout::Stereo, peer, platform)
+        } else {
+            self.failed(error, peer, platform)
+        }
     }
 
     pub fn pause(&self, paused: bool) {
@@ -305,11 +370,12 @@ impl ViewerAudio {
         sample: impl FnOnce(&AudioPacket) -> Result<()>,
     ) -> Result<()> {
         if self.epoch == Some(packet.epoch())
+            && (packet.channels() == self.layout.channels() as u8 || (self.layout == AudioLayout::Stereo && packet.channels() == 1))
             && let Some(output) = &self.output
         {
             sample(&packet)?;
             if let Err(error) = output.play(packet) {
-                return self.failed(error, peer, platform);
+                return self.output_failed(error, peer, platform);
             }
         }
         Ok(())
@@ -332,7 +398,7 @@ impl ViewerAudio {
                 platform.event(ViewerEvent::Audio { enabled: true, pending: false, error: None });
                 Ok(())
             }
-            PlaybackEvent::Failed(error) => self.failed(error, peer, platform),
+            PlaybackEvent::Failed(error) => self.output_failed(error, peer, platform),
         }
     }
 }

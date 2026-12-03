@@ -24,6 +24,7 @@ for line in sys.stdin:
 "$test_bin" --ignored --exact recording::tests::writes_playable_audio_video_segments_across_codec_and_resolution_changes
 
 "$test_bin" --exact recording::tests::records_main10_pq_with_the_correct_configuration_box
+"$test_bin" --exact recording::tests::records_surround_with_an_explicit_opus_decoder_mapping
 
 # Let one fragment fit and make a later flush fail through the real file API.
 packet_cut="$(ffprobe -v error -show_entries packet=size -of csv=p=0 "$fixture/intro.h264" | python3 -c '
@@ -45,7 +46,7 @@ for file in "$fixture"/*.mp4; do
 done
 
 python3 - "$fixture" <<'PYPROBE'
-import json, pathlib, subprocess, sys
+import cmath, json, math, pathlib, struct, subprocess, sys
 root = pathlib.Path(sys.argv[1])
 for filename, codec, size, frames in (
     ("synthetic.mp4", "h264", (320, 180), 45),
@@ -69,4 +70,24 @@ hdr = subprocess.check_output(
 video, = json.loads(hdr)["streams"]
 assert (video["profile"], video["pix_fmt"], video["color_range"]) == ("Main 10", "yuv420p10le", "pc")
 assert (video["color_primaries"], video["color_transfer"], video["color_space"]) == ("smpte432", "smpte2084", "bt709")
+
+frequencies = (400, 550, 700, 100, 850, 1000, 1150, 1300)
+for channels, layout in ((6, "5.1"), (8, "7.1")):
+    path = str(root / f"surround-{channels}.mp4")
+    stream, = json.loads(subprocess.check_output(
+        ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_streams", "-of", "json", path]
+    ))["streams"]
+    assert (stream["codec_name"], stream["channels"], stream["channel_layout"]) == ("opus", channels, layout), stream
+    raw = subprocess.check_output(
+        ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", path, "-map", "0:a:0", "-f", "f32le", "-"]
+    )
+    frames = list(struct.iter_unpack("<" + "f" * channels, raw))[4800:24000]
+    assert len(frames) == 19200, (layout, len(frames))
+    for channel, expected in enumerate(frequencies[:channels]):
+        levels = {}
+        for frequency in frequencies[:channels]:
+            angle = 2 * math.pi * frequency / 48000
+            levels[frequency] = abs(sum(frame[channel] * cmath.exp(-1j * angle * t) for t, frame in enumerate(frames))) * 2 / len(frames)
+        assert levels[expected] > 0.04 and levels[expected] > 4 * max(value for hz, value in levels.items() if hz != expected), (layout, channel, levels)
+    print(f"Opus {layout}: all WAVE-order speaker markers verified by independent FFmpeg decode")
 PYPROBE

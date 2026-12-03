@@ -1129,6 +1129,7 @@ impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
         if self.sink.session_tools() {
             use quietdesk_core::capabilities::SessionCapability::*;
             const TOOLS: &[quietdesk_core::capabilities::SessionCapability] = &[
+                SurroundSystemAudio,
                 SessionPermissions,
                 TextChat,
                 SystemSummary,
@@ -1144,7 +1145,11 @@ impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
                 SessionPDFPrint,
                 SessionPrintQueue,
             ];
-            if self.pdf_print { TOOLS } else { &TOOLS[..TOOLS.len() - 2] }
+            let start = usize::from(!self.sink.plays_audio());
+            let end = TOOLS.len() - if self.pdf_print { 0 } else { 2 };
+            &TOOLS[start..end]
+        } else if self.sink.plays_audio() {
+            &[quietdesk_core::capabilities::SessionCapability::QualityPreset, quietdesk_core::capabilities::SessionCapability::SurroundSystemAudio]
         } else {
             &[quietdesk_core::capabilities::SessionCapability::QualityPreset]
         }
@@ -1179,6 +1184,17 @@ impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
         }
     }
 
+    fn system_audio_output_layout(&self) -> quietdesk_core::audio::AudioLayout {
+        super::audio::output_layout()
+    }
+    fn start_system_audio_playback(
+        &mut self,
+        epoch: std::num::NonZeroU32,
+        paused: bool,
+        layout: quietdesk_core::audio::AudioLayout,
+    ) -> Result<quietdesk_core::audio_session::AudioPlayback> {
+        super::audio::start_system_playback(epoch, paused, layout)
+    }
     fn supports_audio_playback(&self) -> bool {
         self.sink.plays_audio()
     }

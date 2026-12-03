@@ -1122,6 +1122,14 @@
       "direction": "both",
       "requires": "native session microphone consent UI",
       "example": "SessionMicrophone.md"
+    },
+    {
+      "id": 23,
+      "swift": "surroundSystemAudio",
+      "rust": "SurroundSystemAudio",
+      "direction": "both",
+      "requires": "remoteAudioV1 and native system capture and render layout negotiation",
+      "example": "../docs/agent-plan/rwp-90-media-presets.md"
     }
   ],
   "fixtures": "fixtures/rwp-01",

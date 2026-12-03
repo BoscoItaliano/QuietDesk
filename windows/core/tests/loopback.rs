@@ -1,7 +1,7 @@
 //! A host session and a viewer session of this crate talking over an in-memory connection, with
 //! stand-ins for capture, decoding, input and the clipboard.
 
-use quietdesk_core::audio::{AudioControl, AudioEncoder, AudioPacket, AudioState, INTERLEAVED_SAMPLES};
+use quietdesk_core::audio::{AudioControl, AudioEncoder, AudioLayout, AudioPacket, AudioState, INTERLEAVED_SAMPLES};
 use quietdesk_core::audio_session::{AudioCapture, AudioPlayback, CaptureEvent, CaptureWorker, PlaybackEvent, PlaybackWorker};
 use quietdesk_core::capabilities::SessionCapability as Cap;
 use quietdesk_core::display::{DisplaySwitch, DisplayWindow, HostDisplays, RemoteDisplayInfo};
@@ -28,6 +28,8 @@ struct HostLog {
     gamepad_bindings: Option<Arc<Mutex<GamepadLog>>>,
     audio_input: Option<(std::num::NonZeroU32, CaptureWorker)>,
     supports_sound: bool,
+    surround_supported: bool,
+    audio_offer: AudioLayout,
     configured: Vec<StreamSettings>,
     injected: Vec<InjectOp>,
     clipboard: Option<String>,
@@ -91,7 +93,14 @@ impl HostPlatform for FakeHost {
     }
 
     fn session_capabilities(&self) -> &[Cap] {
-        if self.log.lock().unwrap().gamepad_bindings.is_some() { &[Cap::SessionPermissions] } else { &[] }
+        let log = self.log.lock().unwrap();
+        if log.surround_supported {
+            &[Cap::SurroundSystemAudio]
+        } else if log.gamepad_bindings.is_some() {
+            &[Cap::SessionPermissions]
+        } else {
+            &[]
+        }
     }
 
     fn session_tool_binding(&self) -> Option<(String, String)> {
@@ -159,6 +168,11 @@ impl HostPlatform for FakeHost {
         let (input, worker) = AudioCapture::channel(paused);
         self.log.lock().unwrap().audio_input = Some((epoch, worker));
         Ok(input)
+    }
+
+    fn start_system_audio_capture(&mut self, epoch: std::num::NonZeroU32, redundant: bool, paused: bool, offered: AudioLayout) -> Result<AudioCapture> {
+        self.log.lock().unwrap().audio_offer = offered;
+        self.start_audio_capture(epoch, redundant, paused)
     }
 
     fn supports_trackpad_gestures(&self) -> bool {
@@ -357,6 +371,10 @@ struct ViewerLog {
     hevc_available: bool,
     main10_pq: bool,
     supports_sound: bool,
+    surround_supported: bool,
+    surround_agreed: bool,
+    output_layout: AudioLayout,
+    rendered_layout: AudioLayout,
     audio_output: Option<PlaybackWorker>,
     events: Vec<ViewerEvent>,
     packets: Vec<VideoPacket>,
@@ -385,7 +403,14 @@ impl FakeViewer {
 
 impl ViewerPlatform for FakeViewer {
     fn session_capabilities(&self) -> &[Cap] {
-        if self.log.lock().unwrap().gamepad_support { &[Cap::SessionPermissions, Cap::Gamepad] } else { &[] }
+        let log = self.log.lock().unwrap();
+        if log.surround_supported {
+            &[Cap::SurroundSystemAudio]
+        } else if log.gamepad_support {
+            &[Cap::SessionPermissions, Cap::Gamepad]
+        } else {
+            &[]
+        }
     }
 
     fn display_window(&self) -> Option<DisplayWindow> {
@@ -401,6 +426,19 @@ impl ViewerPlatform for FakeViewer {
         }
         capabilities
     }
+    fn collaboration_negotiated(&mut self, capabilities: &quietdesk_core::capabilities::SessionCapabilities) {
+        self.log.lock().unwrap().surround_agreed = capabilities.supports(Cap::SurroundSystemAudio);
+    }
+
+    fn system_audio_output_layout(&self) -> AudioLayout {
+        self.log.lock().unwrap().output_layout
+    }
+
+    fn start_system_audio_playback(&mut self, epoch: std::num::NonZeroU32, paused: bool, layout: AudioLayout) -> Result<AudioPlayback> {
+        self.log.lock().unwrap().rendered_layout = layout;
+        self.start_audio_playback(epoch, paused)
+    }
+
     fn supports_audio_playback(&self) -> bool {
         self.log.lock().unwrap().supports_sound
     }
@@ -1861,7 +1899,12 @@ async fn an_unanswered_sound_request_releases_capture_and_a_late_status_cannot_s
                 .any(|e| matches!(e, ViewerEvent::Audio { enabled:false, pending:false, error:Some(error) } if error.contains("超时")))
         );
         let status = |id, epoch| {
-            AudioControl::Status { request_id: Some(id), state: AudioState::Enabled { epoch, magic_cookie: None, redundant_opus: true } }.message().unwrap()
+            AudioControl::Status {
+                request_id: Some(id),
+                state: AudioState::Enabled { epoch, magic_cookie: None, redundant_opus: true, layout: Default::default() },
+            }
+            .message()
+            .unwrap()
         };
         host.send(&status(request_id, 1.try_into().unwrap())).unwrap();
         host.send(&Message::new(MessageKind::Video, VideoPacket::h264(9, key_frame()).encode().unwrap())).unwrap();
@@ -1901,7 +1944,7 @@ async fn audio_encoded_before_a_pause_cannot_escape_after_the_same_epoch_resumes
         let hello: Hello = next_message(&mut messages).await.read_json().unwrap();
         assert_eq!(hello.remote_audio_v1, Some(true));
         let request_id = uuid::Uuid::new_v4();
-        viewer.send(&AudioControl::Request { request_id, enabled: true, redundant_opus: false }.message().unwrap()).unwrap();
+        viewer.send(&AudioControl::Request { request_id, enabled: true, redundant_opus: false, layout: Default::default() }.message().unwrap()).unwrap();
         until("the host creates its capture worker", || log.lock().unwrap().audio_input.is_some()).await;
         let (epoch, worker) = log.lock().unwrap().audio_input.take().unwrap();
         let original = worker.paused.borrow().revision;
@@ -1932,6 +1975,118 @@ async fn audio_encoded_before_a_pause_cannot_escape_after_the_same_epoch_resumes
     tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(host::run(host, incoming, &mut platform, host_options(), queue, |_| {}), exchange) })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn audio_preference_restored_before_the_capability_reply_upgrades_the_subscription() {
+    let (left, right) = tokio::io::duplex(8192);
+    let (host, mut messages) = peer::spawn(left, PeerConfig::default());
+    let (viewer, incoming) = peer::spawn(right, PeerConfig::default());
+    let (commands, queue) = mpsc::unbounded_channel();
+    let (acknowledgements, decoded) = mpsc::unbounded_channel();
+    let log = Arc::new(Mutex::new(ViewerLog { supports_sound: true, surround_supported: true, output_layout: AudioLayout::Surround71, ..Default::default() }));
+    let mut platform = FakeViewer { log: log.clone(), acknowledgements, identity: None };
+    let settings = StreamSettings::new(1920, 30, 8);
+    let exchange = async {
+        let hello = serde_json::json!({"version":1,"name":"fixture","width":640,"height":360,"settings":settings,
+            "canControl":false,"remoteAudioV1":true,"capabilityNegotiationV1":true});
+        host.send(&Message::json(MessageKind::Hello, &hello).unwrap()).unwrap();
+        assert_eq!(next_message(&mut messages).await.kind, MessageKind::CapabilityOffer);
+        commands.send(ViewerCommand::RemoteAudio(true)).unwrap();
+        let AudioControl::Request { request_id: old_request, layout: AudioLayout::Stereo, .. } =
+            AudioControl::read(&next_message(&mut messages).await).unwrap()
+        else {
+            panic!("expected an initial legacy subscription")
+        };
+
+        host.send(&Message::new(MessageKind::CapabilityOffer, (Cap::SurroundSystemAudio as u16).to_be_bytes().to_vec())).unwrap();
+        let AudioControl::Request { request_id, layout: AudioLayout::Surround71, .. } = AudioControl::read(&next_message(&mut messages).await).unwrap() else {
+            panic!("expected a replacement surround subscription")
+        };
+        assert_ne!(request_id, old_request);
+        for (id, epoch, layout) in [(old_request, 1, AudioLayout::Stereo), (request_id, 2, AudioLayout::Surround71)] {
+            let state = AudioState::Enabled { epoch: std::num::NonZeroU32::new(epoch).unwrap(), magic_cookie: None, redundant_opus: true, layout };
+            host.send(&AudioControl::Status { request_id: Some(id), state }.message().unwrap()).unwrap();
+        }
+        until("only the new audio request opens output", || log.lock().unwrap().audio_output.is_some()).await;
+        assert_eq!(log.lock().unwrap().rendered_layout, AudioLayout::Surround71);
+        commands.send(ViewerCommand::Disconnect).unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(viewer::run(viewer, incoming, &mut platform, settings, queue, decoded), exchange) })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn system_surround_restarts_stereo_on_device_loss_and_old_peers_stay_stereo() {
+    for (negotiated, preferred, capture_changes) in
+        [(true, AudioLayout::Surround71, false), (true, AudioLayout::Surround51, true), (false, AudioLayout::Surround71, false)]
+    {
+        let (left, right) = tokio::io::duplex(32_768);
+        let (host, host_in) = peer::spawn(left, PeerConfig::default());
+        let (viewer, viewer_in) = peer::spawn(right, PeerConfig::default());
+        let capture = Arc::new(Mutex::new(HostLog { supports_sound: true, surround_supported: negotiated, ..Default::default() }));
+        let output = Arc::new(Mutex::new(ViewerLog { supports_sound: true, surround_supported: true, output_layout: preferred, ..Default::default() }));
+        let mut host_platform = FakeHost { log: capture.clone(), sink: Arc::default() };
+        let (acknowledgements, decoded) = mpsc::unbounded_channel();
+        let mut viewer_platform = FakeViewer { log: output.clone(), acknowledgements, identity: None };
+        let (host_commands, host_queue) = mpsc::unbounded_channel();
+        let (viewer_commands, viewer_queue) = mpsc::unbounded_channel();
+        let settings = StreamSettings::new(1920, 30, 8);
+        let exercise = async {
+            until("connection and capability exchange", || {
+                let log = output.lock().unwrap();
+                log.events.iter().any(|e| matches!(e, ViewerEvent::Connected { remote_audio: true, .. })) && (!negotiated || log.surround_agreed)
+            })
+            .await;
+            viewer_commands.send(ViewerCommand::RemoteAudio(true)).unwrap();
+            let mut last_epoch = None;
+            let layouts: &[_] = if negotiated { &[preferred, AudioLayout::Stereo] } else { &[AudioLayout::Stereo] };
+            for &layout in layouts {
+                until("audio worker", || capture.lock().unwrap().audio_input.is_some()).await;
+                let (epoch, worker) = {
+                    let mut log = capture.lock().unwrap();
+                    assert_eq!(log.audio_offer, layout);
+                    log.audio_input.take().unwrap()
+                };
+                assert!(last_epoch.is_none_or(|previous| previous < epoch));
+                last_epoch = Some(epoch);
+                let ready = if layout == AudioLayout::Stereo { CaptureEvent::Ready } else { CaptureEvent::SurroundReady(layout) };
+                worker.events.send(ready).await.unwrap();
+                until("output is opened with selected layout", || output.lock().unwrap().audio_output.is_some()).await;
+                let mut renderer = {
+                    let mut log = output.lock().unwrap();
+                    assert_eq!(log.rendered_layout, layout);
+                    log.audio_output.take().unwrap()
+                };
+                renderer.events.send(PlaybackEvent::Ready).await.unwrap();
+                let mut encoder = AudioEncoder::with_layout(epoch, true, layout).unwrap();
+                let packet = encoder.encode(&vec![0.0; layout.channels() * 960]).unwrap();
+                worker.events.send(CaptureEvent::Packet(packet.clone(), 0)).await.unwrap();
+                assert_eq!(renderer.packets.recv().await, Some(packet));
+                if layout != AudioLayout::Stereo && capture_changes {
+                    worker.events.send(CaptureEvent::SurroundLayoutLost).await.unwrap();
+                } else if layout != AudioLayout::Stereo {
+                    renderer.events.send(PlaybackEvent::Failed(DeskError::platform("synthetic output layout loss"))).await.unwrap();
+                } else {
+                    viewer_commands.send(ViewerCommand::RemoteAudio(false)).unwrap();
+                }
+                worker.events.closed().await;
+                assert!(renderer.packets.recv().await.is_none());
+            }
+            viewer_commands.send(ViewerCommand::Disconnect).unwrap();
+            let _ = host_commands.send(HostCommand::End);
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                host::run(host, host_in, &mut host_platform, host_options(), host_queue, |_| {}),
+                viewer::run(viewer, viewer_in, &mut viewer_platform, settings, viewer_queue, decoded),
+                exercise,
+            );
+        })
+        .await
+        .unwrap();
+    }
 }
 
 mod account_exchange {

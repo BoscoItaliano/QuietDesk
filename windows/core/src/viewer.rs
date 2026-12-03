@@ -294,6 +294,12 @@ pub trait ViewerPlatform {
     fn video_capabilities(&self) -> ViewerVideoCapabilities {
         ViewerVideoCapabilities::default()
     }
+    fn system_audio_output_layout(&self) -> crate::audio::AudioLayout {
+        crate::audio::AudioLayout::Stereo
+    }
+    fn start_system_audio_playback(&mut self, epoch: std::num::NonZeroU32, paused: bool, _layout: crate::audio::AudioLayout) -> Result<AudioPlayback> {
+        self.start_audio_playback(epoch, paused)
+    }
     fn supports_audio_playback(&self) -> bool {
         false
     }
@@ -793,6 +799,11 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             }
             MessageKind::CapabilityOffer => {
                 self.capabilities.receive(&message.payload)?;
+                if self.capabilities.supports(SessionCapability::SurroundSystemAudio) {
+                    let playing = self.audio.playing();
+                    self.audio.enable_surround(self.peer, self.platform)?;
+                    self.audio_changed(playing)?;
+                }
                 if self.supports_handoff() {
                     self.report_handoff();
                 }
@@ -1041,7 +1052,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             }
             MessageKind::AudioFrame if self.audio.supported => {
                 if !self.paused && self.audio.receives() {
-                    self.play_audio(AudioPacket::read(&message.payload)?)?;
+                    self.play_audio(AudioPacket::read_system(&message.payload, self.audio.surround_supported)?)?;
                 }
             }
             kind if SessionClipboard::accepts(kind) => {
@@ -1396,7 +1407,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 self.receive_cursor(Message::new(MessageKind::CursorPosition, data.split_off(1)))
             }
             PathEvent::Record(audio::DATAGRAM_KIND, data) if self.media.as_ref().is_some_and(ViewerMedia::receives_datagram_audio) => {
-                let packet = AudioPacket::read(&data[1..])?;
+                let packet = AudioPacket::read_system(&data[1..], self.audio.surround_supported)?;
                 if self.paused { Ok(()) } else { self.play_audio(packet) }
             }
             PathEvent::Record(kind @ (3 | 5 | 8 | 10), data) => {
@@ -2958,7 +2969,7 @@ mod tests {
                 }
             };
             let epoch = NonZeroU32::new(15).unwrap();
-            let state = AudioState::Enabled { epoch, magic_cookie: None, redundant_opus: true };
+            let state = AudioState::Enabled { epoch, magic_cookie: None, redundant_opus: true, layout: crate::audio::AudioLayout::Stereo };
             host.send(&AudioControl::Status { request_id: Some(id), state }.message().unwrap()).unwrap();
             let mut worker = worker.await.unwrap();
             worker.events.send(PlaybackEvent::Ready).await.unwrap();
