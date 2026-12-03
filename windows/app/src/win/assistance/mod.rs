@@ -369,7 +369,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
 }
 
 pub fn run() {
-    let brand = match Brand::load() {
+    let brand = match brand::load() {
         Ok(brand) => brand,
         Err(error) => {
             unsafe {

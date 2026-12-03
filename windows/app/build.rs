@@ -107,7 +107,8 @@ fn main() {
             let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("parse assistance organization trust");
             assert!(parsed["organizationId"].as_str().is_some(), "Missing assistance organization ID");
             assert_eq!(parsed["publicKey"].as_str().and_then(decode_base64_len), Some(32), "Expected a raw Ed25519 public key");
-            serde_json::to_vec(&parsed).expect("encode assistance organization trust")
+            let public = serde_json::json!({ "organizationId": parsed["organizationId"], "publicKey": parsed["publicKey"] });
+            serde_json::to_vec(&public).expect("encode assistance organization trust")
         });
         let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo output directory"));
         std::fs::write(output.join("assist-brand-trust.json"), trust.unwrap_or_default()).expect("embed assistance organization trust");

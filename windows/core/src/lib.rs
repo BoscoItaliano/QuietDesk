@@ -9,6 +9,8 @@
 
 pub mod account;
 pub mod account_exchange;
+#[cfg(feature = "assist-brand")]
+pub mod assist_brand;
 pub mod audio;
 pub mod audio_session;
 mod auxiliary;

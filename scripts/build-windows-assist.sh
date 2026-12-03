@@ -24,21 +24,45 @@ output="${QUIETDESK_WINDOWS_ASSIST_DIST_DIR:-$PWD/outputs/windows-assist}"
 mkdir -p "$output" work
 output="$(cd "$output" && pwd)"
 stage="$(mktemp -d "$PWD/work/windows-assist.XXXXXX")"
-trap 'rm -rf "$stage"' EXIT
+publish="$(mktemp -d "$output/.assist-publish.XXXXXX")"
+trap 'rm -rf "$stage" "$publish"' EXIT
 
-(cd windows && cargo build --locked --release --target "$assist_target" -p quietdesk-app --features portable-assistance --bin QuietDeskAssist)
-cp "$CARGO_TARGET_DIR/$assist_target/release/QuietDeskAssist.exe" "$stage/"
+if [[ -n "$manifest" ]]; then
+    (cd windows && cargo run --quiet --locked -p quietdesk-core --features assist-brand --bin verify-assist-brand -- "$manifest" "$trust" "$stage")
+    export QUIETDESK_ASSIST_BRAND_MANIFEST="$stage/assist-brand.json"
+    export QUIETDESK_ASSIST_BRAND_TRUST="$stage/assist-brand-trust.json"
+fi
+
+# Each organization gets a different binary at the same Cargo output path. Keep the
+# build and its copy together when independent packages share an architecture cache.
+python3 - "$assist_target" "$stage" <<'PY_BUILD'
+import fcntl
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+
+target, staging = sys.argv[1:]
+cache = pathlib.Path(os.environ["CARGO_TARGET_DIR"])
+with (cache / f".quietdesk-assist-{target}.lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    subprocess.run(["cargo", "build", "--locked", "--release", "--target", target,
+                    "-p", "quietdesk-app", "--features", "portable-assistance", "--bin", "QuietDeskAssist"],
+                   cwd="windows", check=True)
+    shutil.copy2(cache / target / "release" / "QuietDeskAssist.exe", pathlib.Path(staging) / "QuietDeskAssist.exe")
+PY_BUILD
 (cd account && CGO_ENABLED=0 GOOS=windows GOARCH="$go_arch" go build -trimpath -ldflags="-s -w" -o "$stage/QuietDeskAssistKernel.exe" ./cmd/quietdesk-assist-guest)
 file "$stage/QuietDeskAssist.exe" | grep -q "PE32+ executable (GUI) $machine"
 file "$stage/QuietDeskAssistKernel.exe" | grep -q "PE32+ executable (console) $machine"
 cp LICENSE windows/licenses/THIRD-PARTY-OPUS.txt account/THIRD-PARTY.md "$stage/"
 files=(QuietDeskAssist.exe QuietDeskAssistKernel.exe LICENSE THIRD-PARTY-OPUS.txt THIRD-PARTY.md)
 if [[ -n "$manifest" ]]; then
-    cp "$manifest" "$stage/assist-brand.json"
     files+=(assist-brand.json)
 fi
-archive="$output/QuietDesk-Assist-$version-Windows-$arch.zip"
-rm -f "$archive"
-(cd "$stage" && zip -q -X "$archive" "${files[@]}")
-unzip -tq "$archive"
-(cd "$output" && shasum -a 256 "$(basename "$archive")" | tee "$(basename "$archive").sha256")
+name="QuietDesk-Assist-$version-Windows-$arch.zip"
+(cd "$stage" && zip -q -X "$publish/$name" "${files[@]}")
+unzip -tq "$publish/$name"
+(cd "$publish" && shasum -a 256 "$name" | tee "$name.sha256")
+mv -f "$publish/$name" "$output/$name"
+mv -f "$publish/$name.sha256" "$output/$name.sha256"

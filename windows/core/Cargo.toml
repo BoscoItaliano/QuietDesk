@@ -7,6 +7,14 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+assist-brand = []
+
+[[bin]]
+name = "verify-assist-brand"
+path = "src/bin/verify_assist_brand.rs"
+required-features = ["assist-brand"]
+
 [dependencies]
 crc32fast = "1.5.5"
 flate2 = "1.1.11"

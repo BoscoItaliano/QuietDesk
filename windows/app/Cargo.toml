@@ -26,6 +26,7 @@ required-features = ["portable-assistance"]
 
 [features]
 portable-assistance = [
+    "quietdesk-core/assist-brand",
     "windows/Graphics_Capture",
     "windows/Graphics_DirectX_Direct3D11",
     "windows/Win32_Graphics_Dwm",
