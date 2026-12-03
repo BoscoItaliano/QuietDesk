@@ -18,6 +18,7 @@ public final class LatestMobileFrameMailbox: @unchecked Sendable {
     private var latestDimensions: (width: Int, height: Int) = (0, 0)
     private var generation: UInt64 = 0
     private var sampleStream: MediaStreamID?
+    private var latestFrameID: UInt64?
     private var connectionToken: UInt64 = 0
 
     var activeConnectionToken: UInt64 { lock.withLock { connectionToken } }
@@ -26,6 +27,9 @@ public final class LatestMobileFrameMailbox: @unchecked Sendable {
         lock.withLock {
             connectionToken &+= 1
             latestSample = nil
+            formatCache = nil
+            sampleStream = nil
+            latestFrameID = nil
         }
     }
 
@@ -33,16 +37,27 @@ public final class LatestMobileFrameMailbox: @unchecked Sendable {
 
     @discardableResult
     public func offer(_ pixelBuffer: CVPixelBuffer, stream: MediaStreamID? = nil,
-                      connectionToken: UInt64? = nil) -> Bool {
+                      connectionToken: UInt64? = nil, frameID: UInt64? = nil) -> Bool {
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
         let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
 
         return lock.withLock {
             if let connectionToken, connectionToken != self.connectionToken { return false }
+            if let stream, let previous = sampleStream {
+                guard stream.sessionID == previous.sessionID else { return false }
+                if stream == previous {
+                    if let frameID, let latestFrameID, frameID <= latestFrameID { return false }
+                } else {
+                    guard stream.transportEpoch > previous.transportEpoch
+                        || (stream.transportEpoch == previous.transportEpoch && stream.codecEpoch > previous.codecEpoch)
+                    else { return false }
+                }
+            }
             let description: CMVideoFormatDescription
             if let cached = formatCache,
-               cached.width == width, cached.height == height, cached.pixelFormat == pixelFormat {
+               cached.width == width, cached.height == height, cached.pixelFormat == pixelFormat,
+               CMVideoFormatDescriptionMatchesImageBuffer(cached.format, imageBuffer: pixelBuffer) {
                 description = cached.format
             } else {
                 var created: CMVideoFormatDescription?
@@ -86,6 +101,7 @@ public final class LatestMobileFrameMailbox: @unchecked Sendable {
             }
             latestSample = sample
             sampleStream = stream
+            latestFrameID = frameID
             latestDimensions = (width, height)
             generation &+= 1
             return true
@@ -119,6 +135,9 @@ final class MobileSampleBufferUIView: UIView {
     private var provedGeometry = false
     private var displayLink: CADisplayLink?
     private weak var mailbox: LatestMobileFrameMailbox?
+    private let toneMapper = VideoSDRToneMapper()
+    private var displayUsesHDR = false
+    private var displayConnectionToken: UInt64?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -152,8 +171,24 @@ final class MobileSampleBufferUIView: UIView {
     }
 
     @objc private func stepDisplayLink() {
+        guard let mailbox else { return }
+        let connection = mailbox.activeConnectionToken
+        if displayConnectionToken != connection {
+            displayConnectionToken = connection
+            resetVideoImage()
+            setExtendedRange(false)
+            displayUsesHDR = false
+        }
         confirmDisplayedGeometry()
-        guard let mailbox, let item = mailbox.takeLatest() else { return }
+        guard let item = mailbox.takeLatest(), let image = CMSampleBufferGetImageBuffer(item.sample) else { return }
+        let hdr = VideoColorProfile.isPQDecoded(image)
+        setExtendedRange(hdr)
+        let useHDR = hdr && (window?.windowScene?.screen.currentEDRHeadroom ?? 1) > 1
+        guard let sample = hdr && !useHDR ? toneMapper.sample(for: item.sample) : item.sample else { return }
+        if useHDR != displayUsesHDR {
+            resetVideoImage()
+            displayUsesHDR = useHDR
+        }
         if #available(iOS 18.0, *) {
             let renderer = sampleLayer.sampleBufferRenderer
             if renderer.status == .failed {
@@ -161,8 +196,8 @@ final class MobileSampleBufferUIView: UIView {
                 renderer.flush()
             }
             if renderer.isReadyForMoreMediaData {
-                renderer.enqueue(item.sample)
-                trackSubmission(item.sample, width: item.width, height: item.height, stream: item.stream)
+                renderer.enqueue(sample)
+                trackSubmission(sample, width: item.width, height: item.height, stream: item.stream)
             }
         } else {
             if sampleLayer.status == .failed {
@@ -170,10 +205,20 @@ final class MobileSampleBufferUIView: UIView {
                 sampleLayer.flush()
             }
             if sampleLayer.isReadyForMoreMediaData {
-                sampleLayer.enqueue(item.sample)
-                trackSubmission(item.sample, width: item.width, height: item.height, stream: item.stream)
+                sampleLayer.enqueue(sample)
+                trackSubmission(sample, width: item.width, height: item.height, stream: item.stream)
             }
         }
+    }
+
+    private func setExtendedRange(_ enabled: Bool) {
+        if #available(iOS 26.0, *) { sampleLayer.preferredDynamicRange = enabled ? .high : .standard }
+        else { sampleLayer.wantsExtendedDynamicRangeContent = enabled }
+    }
+
+    private func resetVideoImage() {
+        invalidateDisplayedGeometry()
+        sampleLayer.flushAndRemoveImage()
     }
 
     private func trackSubmission(_ sample: CMSampleBuffer, width: Int, height: Int, stream: MediaStreamID?) {

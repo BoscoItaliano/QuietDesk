@@ -2,6 +2,11 @@ import CoreMedia
 import Foundation
 import VideoToolbox
 
+public struct VideoHDRDecodeError: LocalizedError {
+    let underlying: Error
+    public var errorDescription: String? { underlying.localizedDescription }
+}
+
 public final class VideoDecoder {
     private let queue = DispatchQueue(label: "quietdesk.decode", qos: .userInteractive)
     private var session: VTDecompressionSession?
@@ -26,7 +31,7 @@ public final class VideoDecoder {
               let format = CMSampleBufferGetFormatDescription(sample) else { return false }
         var session: VTDecompressionSession?
         let status = VTDecompressionSessionCreate(allocator: nil, formatDescription: format,
-            decoderSpecification: av1DecoderSpecification,
+            decoderSpecification: hardwareDecoderSpecification,
             imageBufferAttributes: nil, outputCallback: nil, decompressionSessionOut: &session)
         guard status == noErr, let session else { return false }
         defer { VTDecompressionSessionInvalidate(session) }
@@ -39,7 +44,7 @@ public final class VideoDecoder {
         return decode == noErr && opened
     }()
 
-    private static var av1DecoderSpecification: CFDictionary {
+    static var hardwareDecoderSpecification: CFDictionary {
         [kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: kCFBooleanTrue,
          kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: kCFBooleanTrue] as CFDictionary
     }
@@ -104,17 +109,27 @@ public final class VideoDecoder {
                 diagnostics?.record(.decodeQueue, since: timingLock.withLock { timings[timingID] },
                                     kind: .video, identifier: UInt64(packet.sequence))
             }
+            var main10PQ = false
             do {
                 let sample = try samples.sample(for: packet)
                 guard let description = CMSampleBufferGetFormatDescription(sample) else { throw DeskError.invalid("缺少视频格式") }
+                let isHDR = packet.codec == .hevc && VideoColorProfile.hasPQTransfer(description)
+                main10PQ = isHDR
                 if format == nil || !CMFormatDescriptionEqual(format!, otherFormatDescription: description) {
                     if let session { VTDecompressionSessionWaitForAsynchronousFrames(session); VTDecompressionSessionInvalidate(session) }
                     session = nil
-                    let specification = packet.codec == .av1 ? Self.av1DecoderSpecification
+                    format = nil
+                    if main10PQ {
+                        guard Self.hardwareMain10PQAvailable, VideoColorProfile.matchesFormat(description) else {
+                            throw DeskError.invalid("不支持此 HDR 视频格式")
+                        }
+                    }
+                    let specification = packet.codec == .av1 || main10PQ ? Self.hardwareDecoderSpecification
                         : [kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: kCFBooleanTrue] as CFDictionary
                     let result = VTDecompressionSessionCreate(allocator: nil, formatDescription: description,
                         decoderSpecification: specification,
-                        imageBufferAttributes: [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary,
+                        imageBufferAttributes: main10PQ ? Self.main10OutputAttributes
+                            : [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary,
                         outputCallback: nil, decompressionSessionOut: &session)
                     guard result == noErr, let created = session else { throw DeskError.system("创建视频解码器失败", result) }
                     _ = VTSessionSetProperty(created, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
@@ -148,8 +163,15 @@ public final class VideoDecoder {
                             self.diagnostics?.record(.decode, since: self.timingLock.withLock { self.timings.removeValue(forKey: timingID) },
                                                      kind: .video, identifier: UInt64(packet.sequence))
                         }
-                        if status == noErr, let image { completion(.success(image)) }
-                        else { completion(.failure(DeskError.system("视频解码失败", status))) }
+                        if status == noErr, let image {
+                            if isHDR && !VideoColorProfile.isPQDecoded(image) {
+                                completion(.failure(VideoHDRDecodeError(underlying: DeskError.invalid("HDR 解码未保留位深和色彩标签"))))
+                            } else { completion(.success(image)) }
+                        }
+                        else {
+                            let error = DeskError.system("视频解码失败", status)
+                            completion(.failure(isHDR ? VideoHDRDecodeError(underlying: error) : error))
+                        }
                     }
                 guard result == noErr else { throw DeskError.system("提交视频解码失败", result) }
             } catch {
@@ -157,7 +179,7 @@ public final class VideoDecoder {
                     diagnostics?.record(.decodePrepare, since: preparationStarted, kind: .video, identifier: UInt64(packet.sequence))
                 }
                 if let timingID { _ = timingLock.withLock { timings.removeValue(forKey: timingID) } }
-                completion(.failure(error))
+                completion(.failure(main10PQ ? VideoHDRDecodeError(underlying: error) : error))
             }
         }
     }

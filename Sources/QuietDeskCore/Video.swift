@@ -11,6 +11,7 @@ public final class VideoEncoder {
     public let codec: VideoCodec
     public let chromaSubsampling: VideoChromaSubsampling
     public let colorSpace: VideoColorSpace
+    public let main10PQ: Bool
     private var configuredSettings: StreamSettings
     private var refinementBoostActive = false
     private var qualityToRestore: NSNumber?
@@ -65,19 +66,24 @@ public final class VideoEncoder {
 
     public convenience init(width: Int, height: Int, settings: StreamSettings, codec: VideoCodec = .h264,
                             chromaSubsampling: VideoChromaSubsampling = .yuv420,
-                            colorSpace: VideoColorSpace = .sRGB, h264Baseline: Bool = false) throws {
+                            colorSpace: VideoColorSpace = .sRGB, h264Baseline: Bool = false,
+                            main10PQ: Bool = false) throws {
         try self.init(width: width, height: height, settings: settings, codec: codec,
                       chromaSubsampling: chromaSubsampling, colorSpace: colorSpace, h264Baseline: h264Baseline,
-                      writeProperty: VTSessionSetProperty)
+                      main10PQ: main10PQ, writeProperty: VTSessionSetProperty)
     }
 
     init(width: Int, height: Int, settings: StreamSettings, codec: VideoCodec = .h264,
          chromaSubsampling: VideoChromaSubsampling = .yuv420, colorSpace: VideoColorSpace = .sRGB,
-         h264Baseline: Bool = false, writeProperty: @escaping (VTCompressionSession, CFString, CFTypeRef?) -> OSStatus) throws {
+         h264Baseline: Bool = false, main10PQ: Bool = false, writeProperty: @escaping (VTCompressionSession, CFString, CFTypeRef?) -> OSStatus) throws {
         guard codec != .av1 else { throw DeskError.invalid("AV1 编码器不可用") }
         guard chromaSubsampling == .yuv420 || codec == .hevc else {
             throw DeskError.invalid("4:4:4 真彩模式需要 HEVC 编码")
         }
+        guard !main10PQ || (codec == .hevc && chromaSubsampling == .yuv420) else {
+            throw DeskError.invalid("HDR 需要 HEVC Main10 4:2:0")
+        }
+        self.main10PQ = main10PQ
         self.codec = codec
         self.chromaSubsampling = chromaSubsampling
         self.colorSpace = colorSpace
@@ -97,7 +103,7 @@ public final class VideoEncoder {
                 guard let context else { return }
                 let encoder = Unmanaged<VideoEncoder>.fromOpaque(context).takeUnretainedValue()
                 let sequence = UInt32(UInt(bitPattern: frameContext))
-                switch VideoEncoder.output(status: status, info: info, sample: sample, sequence: sequence, codec: encoder.codec) {
+                switch VideoEncoder.output(status: status, info: info, sample: sample, sequence: sequence, codec: encoder.codec, main10PQ: encoder.main10PQ) {
                 case .success(let packet?): encoder.onOutput?(.success(packet))
                 case .success(nil): encoder.onDropped?(sequence)
                 case .failure(let error): encoder.onOutput?(.failure(error))
@@ -114,10 +120,15 @@ public final class VideoEncoder {
             try set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
             let profile: CFString = codec == .h264
                 ? (h264Baseline ? kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel : kVTProfileLevel_H264_High_AutoLevel)
-                : (chromaSubsampling == .yuv444 ? Self.hevcMain444AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel)
+                : (main10PQ ? kVTProfileLevel_HEVC_Main10_AutoLevel
+                    : (chromaSubsampling == .yuv444 ? Self.hevcMain444AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel))
             try set(kVTCompressionPropertyKey_ProfileLevel, profile)
-            Self.applyColorSpaceTags(colorSpace) { key, value in
-                _ = self.writeProperty(created, key, value)
+            if main10PQ {
+                for (key, _, _, value) in VideoColorProfile.formatTags { try set(key, value) }
+            } else {
+                Self.applyColorSpaceTags(colorSpace) { key, value in
+                    _ = self.writeProperty(created, key, value)
+                }
             }
             try set(kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: settings.framesPerSecond))
             try Self.setBitrate(settings.megabits, using: set)
@@ -144,11 +155,11 @@ public final class VideoEncoder {
     }
 
     static func output(status: OSStatus, info: VTEncodeInfoFlags, sample: CMSampleBuffer?,
-                       sequence: UInt32, codec: VideoCodec = .h264) -> Result<VideoPacket?, Error> {
+                       sequence: UInt32, codec: VideoCodec = .h264, main10PQ: Bool = false) -> Result<VideoPacket?, Error> {
         guard status == noErr else { return .failure(DeskError.system("视频编码失败", status)) }
         // Real-time rate control may intentionally produce no compressed sample.
         guard !info.contains(.frameDropped), let sample else { return .success(nil) }
-        do { return .success(try packet(from: sample, sequence: sequence, codec: codec)) }
+        do { return .success(try packet(from: sample, sequence: sequence, codec: codec, main10PQ: main10PQ)) }
         catch { return .failure(error) }
     }
 
@@ -313,13 +324,16 @@ public final class VideoEncoder {
         return nil
     }
 
-    private static func packet(from sample: CMSampleBuffer, sequence: UInt32, codec: VideoCodec) throws -> VideoPacket {
+    private static func packet(from sample: CMSampleBuffer, sequence: UInt32, codec: VideoCodec, main10PQ: Bool) throws -> VideoPacket {
         guard let format = CMSampleBufferGetFormatDescription(sample),
               let block = CMSampleBufferGetDataBuffer(sample) else {
             throw DeskError.invalid("编码输出为空")
         }
         let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]]
         let isKeyFrame = attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool != true
+        if isKeyFrame, main10PQ, !VideoColorProfile.matchesFormat(format) {
+            throw DeskError.invalid("HEVC Main10 编码输出色彩格式不符")
+        }
         var vps = Data(), sps = Data(), pps = Data()
         if isKeyFrame, codec == .h264 {
             for index in 0..<2 {

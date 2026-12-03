@@ -291,6 +291,7 @@ public struct Hello: Codable, Sendable {
     public let hostPlatform: String?
     // The host has a hardware HEVC encoder and switches to it when a stream settings request asks for HEVC.
     public let av1VideoV1: Bool?
+    public let main10EncodeColorV1: VideoColorProfile?
     public let hevcVideoV1: Bool?
     // The host briefly awaits the viewer's initial stream settings/codec before starting capture once.
     public let initialStreamNegotiationV1: Bool?
@@ -322,7 +323,7 @@ public struct Hello: Codable, Sendable {
     public private(set) var capabilityNegotiationV1: Bool?
     public let relayNodeDigests: [String]?
     public let organizationWatermark: Bool?
-    public init(name: String, width: Int, height: Int, settings: StreamSettings, canControl: Bool, inputActions: Bool? = true, clipboardSync: Bool? = true, liveSettings: Bool? = true, controlStatusUpdates: Bool? = true, extendedVideoSettings: Bool? = true, preferredSettings: StreamSettings? = nil, deviceID: UUID? = nil, deviceIdentityExchange: Bool? = nil, highRefreshVideoSettings: Bool? = nil, preferredHighRefreshSettings: StreamSettings? = nil, sessionEffects: Bool? = nil, sessionPause: Bool? = nil, mediaTransportV1: Bool? = nil, independentCursorV1: Bool? = nil, relayTransportV1: Bool? = nil, relayDeviceID: UUID? = nil, sessionLockV1: Bool? = nil, adaptiveVideoV1: Bool? = nil, sessionUnlockV1: Bool? = nil, screenLocked: Bool? = nil, higherFrameRateVideoV1: Bool? = nil, preferredHigherFrameRateSettings: StreamSettings? = nil, displayDimmingV1: Bool? = nil, builtInDisplayDimmable: Bool? = nil, sessionTerminationV1: Bool? = nil, desktopActionsV1: Bool? = nil, hevcVideoV1: Bool? = nil, initialStreamNegotiationV1: Bool? = nil, hevc444VideoV1: Bool? = nil, displaySwitchingV1: Bool? = nil, displayWindowsV1: Bool? = nil, displays: [RemoteDisplayInfo]? = nil, selectedDisplayID: UInt32? = nil, remoteAudioV1: Bool? = nil, relativeMouseV1: Bool? = nil, trackpadGesturesV1: Bool? = nil, initialCursorNegotiationV1: Bool? = nil, qualityProbeV1: Bool? = nil, typeTextV1: Bool? = nil, physicalFilePasteV1: Bool? = nil, automaticDefaultQualityV1: Bool? = nil, videoViewportV1: Bool? = nil, hostUpdateRestartV1: Bool? = nil, relayNodeDigests: [String]? = nil, showDesktopV1: Bool? = nil, lockScreenActionV1: Bool? = nil, restartSystemV1: Bool? = nil, shutDownSystemV1: Bool? = nil, hostPlatform: String? = nil, capabilityNegotiationV1: Bool? = nil, organizationWatermark: Bool? = nil, av1VideoV1: Bool? = nil) {
+    public init(name: String, width: Int, height: Int, settings: StreamSettings, canControl: Bool, inputActions: Bool? = true, clipboardSync: Bool? = true, liveSettings: Bool? = true, controlStatusUpdates: Bool? = true, extendedVideoSettings: Bool? = true, preferredSettings: StreamSettings? = nil, deviceID: UUID? = nil, deviceIdentityExchange: Bool? = nil, highRefreshVideoSettings: Bool? = nil, preferredHighRefreshSettings: StreamSettings? = nil, sessionEffects: Bool? = nil, sessionPause: Bool? = nil, mediaTransportV1: Bool? = nil, independentCursorV1: Bool? = nil, relayTransportV1: Bool? = nil, relayDeviceID: UUID? = nil, sessionLockV1: Bool? = nil, adaptiveVideoV1: Bool? = nil, sessionUnlockV1: Bool? = nil, screenLocked: Bool? = nil, higherFrameRateVideoV1: Bool? = nil, preferredHigherFrameRateSettings: StreamSettings? = nil, displayDimmingV1: Bool? = nil, builtInDisplayDimmable: Bool? = nil, sessionTerminationV1: Bool? = nil, desktopActionsV1: Bool? = nil, hevcVideoV1: Bool? = nil, initialStreamNegotiationV1: Bool? = nil, hevc444VideoV1: Bool? = nil, displaySwitchingV1: Bool? = nil, displayWindowsV1: Bool? = nil, displays: [RemoteDisplayInfo]? = nil, selectedDisplayID: UInt32? = nil, remoteAudioV1: Bool? = nil, relativeMouseV1: Bool? = nil, trackpadGesturesV1: Bool? = nil, initialCursorNegotiationV1: Bool? = nil, qualityProbeV1: Bool? = nil, typeTextV1: Bool? = nil, physicalFilePasteV1: Bool? = nil, automaticDefaultQualityV1: Bool? = nil, videoViewportV1: Bool? = nil, hostUpdateRestartV1: Bool? = nil, relayNodeDigests: [String]? = nil, showDesktopV1: Bool? = nil, lockScreenActionV1: Bool? = nil, restartSystemV1: Bool? = nil, shutDownSystemV1: Bool? = nil, hostPlatform: String? = nil, capabilityNegotiationV1: Bool? = nil, organizationWatermark: Bool? = nil, av1VideoV1: Bool? = nil, main10EncodeColorV1: VideoColorProfile? = nil) {
         self.capabilityNegotiationV1 = capabilityNegotiationV1
         self.organizationWatermark = organizationWatermark
         self.name = name
@@ -363,6 +364,7 @@ public struct Hello: Codable, Sendable {
         self.shutDownSystemV1 = shutDownSystemV1
         self.hostPlatform = hostPlatform
         self.av1VideoV1 = av1VideoV1
+        self.main10EncodeColorV1 = main10EncodeColorV1
         self.hevcVideoV1 = hevcVideoV1
         self.initialStreamNegotiationV1 = initialStreamNegotiationV1
         self.hevc444VideoV1 = hevc444VideoV1

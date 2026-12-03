@@ -3543,7 +3543,8 @@ final class DeskModel: ObservableObject, Identifiable {
                             showDesktopV1: true, lockScreenActionV1: true,
                             restartSystemV1: true, shutDownSystemV1: true,
                             hostPlatform: "macos",
-                            organizationWatermark: host.organizationPolicy?.requireWatermark == true ? true : nil).announceCapabilities()
+                            organizationWatermark: host.organizationPolicy?.requireWatermark == true ? true : nil,
+                            main10EncodeColorV1: streamer.allowsMain10PQ ? .main10PQ : nil).announceCapabilities()
                         self.refreshHostToolPermissions()
                         host.extensions.beginHost(advertised: hello.advertised)
                         candidate.send(hello.message)
@@ -3623,7 +3624,8 @@ final class DeskModel: ObservableObject, Identifiable {
                         }
                         try await streamer.start(activeCapture, codec: activeCodec,
                                                  chromaSubsampling: activeChroma,
-                                                 includesCursor: initialIncludesCursor)
+                                                 includesCursor: initialIncludesCursor,
+                                                 main10PQ: negotiatedInitial?.main10DecodeColorV1 == .main10PQ)
                         guard !activeInputGate.snapshot().closed else { return }
                         if let request = negotiatedInitial {
                             host.videoViewport = request.viewport
@@ -4769,6 +4771,9 @@ final class DeskModel: ObservableObject, Identifiable {
         let renderer = canvas.makeMediaReceiver(diagnostics: performanceDiagnostics, onAV1Failure: { [weak self, weak viewer] in
             guard let self, let viewer, self.viewerSession === viewer else { return }
             self.fallbackFromAV1()
+        }, onHDRFailure: { [weak self, weak viewer] in
+            guard let self, let viewer, self.viewerSession === viewer else { return }
+            self.fallbackFromHDR()
         })
         let media = try MediaSession.viewer(control: peer, key: target.key, host: viewer.transportHost ?? target.address, port: viewer.transportPort ?? target.port,
                                             settings: settings, udpEnabled: !effectiveMediaTCPOnly, relayRouting: relayRouting,
@@ -6774,6 +6779,9 @@ final class DeskModel: ObservableObject, Identifiable {
                 onAV1Failure: { [weak self, weak viewer = viewerSession] in
                     guard let self, let viewer, self.viewerSession === viewer else { return }
                     self.fallbackFromAV1()
+                }, onHDRFailure: { [weak self, weak viewer = viewerSession] in
+                    guard let self, let viewer, self.viewerSession === viewer else { return }
+                    self.fallbackFromHDR()
                 })
             dataChannel?.configureVideo { [weak self, weak viewer = viewerSession] packet, acknowledge in
                 let receivedAt = SessionClock.uptime
@@ -6897,6 +6905,9 @@ final class DeskModel: ObservableObject, Identifiable {
                     videoTuning?.chooseCodec(.av1)
                 }
                 // HEVC needs the host's hardware encoder and this Mac's hardware decoder; either missing keeps H.264.
+                if hello.main10EncodeColorV1 == .main10PQ && VideoDecoder.hardwareMain10PQAvailable {
+                    videoTuning?.acceptMain10PQ(true)
+                }
                 if hevcSupported && videoTuning?.desiredCodec != .av1 {
                     videoTuning?.chooseCodec(.hevc)
                     if supportsHEVC444Video {
@@ -8034,6 +8045,13 @@ final class DeskModel: ObservableObject, Identifiable {
         }
     }
 
+    private func fallbackFromHDR() {
+        guard var tuning = videoTuning, tuning.acceptsMain10PQ else { return }
+        tuning.acceptMain10PQ(false)
+        videoTuning = tuning
+        sendNextVideoSettings()
+    }
+
     private func fallbackFromAV1() {
         guard var tuning = videoTuning, tuning.desiredCodec == .av1 else { return }
         tuning.chooseCodec(.h264)
@@ -8396,7 +8414,7 @@ final class DeskModel: ObservableObject, Identifiable {
             var limited = StreamSettingsRequest(id: incoming.id, settings: bounded, codec: incoming.codec,
                 chromaSubsampling: incoming.chromaSubsampling, cursorRequestID: incoming.cursorRequestID,
                 independentCursor: incoming.independentCursor, inPlaceBitrateV1: incoming.inPlaceBitrateV1,
-                viewport: incoming.viewport)
+                viewport: incoming.viewport, main10DecodeColorV1: incoming.main10DecodeColorV1)
             if let capabilities = hostSession.extensions.capabilities {
                 limited.setPresetID(incoming.negotiatedPresetID(using: capabilities), using: capabilities)
             }
@@ -8408,6 +8426,8 @@ final class DeskModel: ObservableObject, Identifiable {
         let chroma: VideoChromaSubsampling = codec == .hevc
             && request.chromaSubsampling == .yuv444
             && VideoEncoder.hardwareHEVC444Available ? .yuv444 : .yuv420
+        let main10PQ = codec == .hevc && chroma == .yuv420 && streamer.allowsMain10PQ
+            && request.main10DecodeColorV1 == .main10PQ
         let reply = { [weak self] (state: VideoStreamState, error: String?, restartsStream: Bool?) -> StreamSettingsResult in
             StreamSettingsResult(id: request.id, state: state, error: error,
                                  codec: request.codec == nil ? nil : self?.activeVideoCodec ?? .h264,
@@ -8430,7 +8450,7 @@ final class DeskModel: ObservableObject, Identifiable {
             applyHostCursorRequest(CursorControl(.request, requestID: cursorReqID, enabled: wantIndependent), peer: peer)
         }
         if request.settings == state.settings, codec == activeVideoCodec, chroma == activeVideoChroma,
-           request.viewport == host.videoViewport {
+           request.viewport == host.videoViewport, main10PQ == streamer.sendsMain10PQ {
             if let preset {
                 host.appliedPreset = preset
                 objectWillChange.send()
@@ -8464,7 +8484,7 @@ final class DeskModel: ObservableObject, Identifiable {
                       host.settingsRequestID == request.id, !Task.isCancelled else { return }
                 // Same-size, same-codec, same-chroma changes (bitrate and/or frame rate) update the running encoder in place.
                 let inPlace: VideoStreamState?
-                if self.activeVideoState != nil, codec == self.activeVideoCodec, chroma == self.activeVideoChroma {
+                if self.activeVideoState != nil, codec == self.activeVideoCodec, chroma == self.activeVideoChroma, main10PQ == streamer.sendsMain10PQ {
                     inPlace = try? await streamer.updateEncodingParameters(request.settings, viewport: request.viewport,
                                                                           codec: codec, chromaSubsampling: chroma)
                     guard self.generation == token, self.peer === peer, self.hostSession === host, host.streamer === streamer,
@@ -8484,7 +8504,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 await self.suspendMediaForConfiguration(host.media)
                 guard self.generation == token, self.peer === peer, self.hostSession === host, !Task.isCancelled else { return }
                 let updated = try await streamer.reconfigure(request.settings, viewport: request.viewport,
-                                                             codec: codec, chromaSubsampling: chroma)
+                                                             codec: codec, chromaSubsampling: chroma, main10PQ: main10PQ)
                 guard self.generation == token, self.peer === peer, self.hostSession === host, host.streamer === streamer,
                       host.settingsRequestID == request.id, !Task.isCancelled else { return }
                 host.videoViewport = request.viewport

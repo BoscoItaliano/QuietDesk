@@ -1602,6 +1602,9 @@ public final class MobileViewerSession: ObservableObject {
                         videoTuning.chooseChromaSubsampling(.yuv444)
                     }
                 }
+                if hello.main10EncodeColorV1 == .main10PQ && VideoDecoder.hardwareMain10PQAvailable {
+                    videoTuning.acceptMain10PQ(true)
+                }
                 if hostSupportsIndependentCursor && hello.initialCursorNegotiationV1 == true && hello.liveSettings == true {
                     let cursorReqID = UUID()
                     videoTuning.chooseInitialCursor(requestID: cursorReqID, enabled: true)
@@ -1701,7 +1704,8 @@ public final class MobileViewerSession: ObservableObject {
                             case .success(let pixelBuffer):
                                 let w = CVPixelBufferGetWidth(pixelBuffer)
                                 let h = CVPixelBufferGetHeight(pixelBuffer)
-                                guard frameMailbox.offer(pixelBuffer, stream: frame.header.stream, connectionToken: frameToken)
+                                guard frameMailbox.offer(pixelBuffer, stream: frame.header.stream, connectionToken: frameToken,
+                                                         frameID: frame.header.frameID)
                                 else { ack(false); return }
                                 ack(true)
                                 Task { @MainActor [weak self] in
@@ -1713,9 +1717,11 @@ public final class MobileViewerSession: ObservableObject {
                                     self.sessionTools.record(frame.packet, stream: frame.header.stream,
                                                              frameID: frame.header.frameID, receivedAt: receivedAt)
                                 }
-                            case .failure:
+                            case .failure(let error):
                                 ack(false)
-                                if frame.packet.codec == .av1 {
+                                if error is VideoHDRDecodeError {
+                                    Task { @MainActor [weak self] in self?.fallbackFromHDR(generation: generation) }
+                                } else if frame.packet.codec == .av1 {
                                     Task { @MainActor [weak self] in self?.fallbackFromAV1(generation: generation) }
                                 }
                             }
@@ -1927,8 +1933,12 @@ public final class MobileViewerSession: ObservableObject {
                             self.recordDiagnosticFrame(packet.codec)
                             self.sessionTools.record(packet, receivedAt: receivedAt)
                         }
-                    } else if packet.codec == .av1 {
-                        Task { @MainActor [weak self] in self?.fallbackFromAV1(generation: generation) }
+                    } else if case .failure(let error) = result {
+                        if error is VideoHDRDecodeError {
+                            Task { @MainActor [weak self] in self?.fallbackFromHDR(generation: generation) }
+                        } else if packet.codec == .av1 {
+                            Task { @MainActor [weak self] in self?.fallbackFromAV1(generation: generation) }
+                        }
                     }
                 }
 
@@ -1938,6 +1948,15 @@ public final class MobileViewerSession: ObservableObject {
         } catch {
             peer.close(error.localizedDescription)
         }
+    }
+
+    private func fallbackFromHDR(generation: UInt64) {
+        guard attemptGeneration == generation, let peer = controlPeer,
+              var videoTuning = tuning, videoTuning.acceptsMain10PQ else { return }
+        videoTuning.acceptMain10PQ(false)
+        let request = videoTuning.nextRequest()
+        tuning = videoTuning
+        if let request { try? sendQualityRequest(request, via: peer) }
     }
 
     private func fallbackFromAV1(generation: UInt64) {
