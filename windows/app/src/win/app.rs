@@ -101,6 +101,8 @@ pub enum HostNotice {
     Failed(String),
     Approval(ConnectionApproval),
     AccountApproval(super::account_host::Approval),
+    SessionNoteOffer(Uuid, super::session_notes::Offer),
+    SessionNoteResult(Uuid, super::session_notes::Scope, Result<()>),
     MappingApproval {
         target: quietdesk_core::port_mapping::PortMappingTarget,
         consent: MappingConsent,
@@ -728,7 +730,7 @@ pub(super) async fn serve_host_with_account(
                     tokio::pin!(revoked);
                     let run = async {
                         let mut id_session = if let Some(grant) = &grant
-                            && matches!(grant.origin, GrantOrigin::Code(_) | GrantOrigin::TrustedId(_))
+                            && matches!(grant.origin, GrantOrigin::Code(..) | GrantOrigin::TrustedId(_))
                         {
                             let route = id_route.ok_or_else(|| DeskError::Pairing("账号会话连接路径无效".into()))?;
                             let authorization = tokio::select! {
@@ -777,14 +779,32 @@ pub(super) async fn serve_host_with_account(
                         *capture_mode.lock().unwrap() = Some(platform.display_mode_control());
                         let annotations = report.clone();
                         platform.bind_annotation(move |update| annotations(HostNotice::Annotation(id, update)));
-                        platform.suspend_input_while(input_suspended);
-                        platform.bind_effects_dialog(move |add, consent, reply| report(HostNotice::EffectsApproval { add, consent, reply }));
+                        platform.suspend_input_while(input_suspended.clone());
+                        let effects = report.clone();
+                        platform.bind_effects_dialog(move |add, consent, reply| effects(HostNotice::EffectsApproval { add, consent, reply }));
                         let relay_assist = registration.map(|relay| Arc::new(move |secret| relay.enable_peer_assist(secret)) as Arc<dyn Fn([u8; 32]) + Send + Sync>);
+                        let notes = id_session.as_ref().and_then(|session| {
+                            let (bridge, scope) = session.notes()?;
+                            let label = grant.as_ref()?.origin.note_label()?;
+                            Some((bridge.clone(), scope.clone(), session.id().clone(), label))
+                        });
+                        let (approve_note, mut note_requests) = mpsc::channel(1);
+                        let offered_note = std::sync::atomic::AtomicBool::new(false);
+                        let mut note_request = JoinSet::new();
                         let session = host::run_with_relay_assist(
                             peer.clone(), incoming, &mut platform, current, queue,
                             |event| {
-                                if matches!(event, HostEvent::Streaming(_)) && let Some(choice) = lock_choice {
-                                    choice.stream_started();
+                                if matches!(event, HostEvent::Streaming(_)) {
+                                    if let Some(choice) = lock_choice {
+                                        choice.stream_started();
+                                    }
+                                    if let Some((_, scope, _, label)) = &notes
+                                        && !offered_note.swap(true, std::sync::atomic::Ordering::Relaxed)
+                                    {
+                                        report(HostNotice::SessionNoteOffer(id, super::session_notes::Offer {
+                                            label: label.clone(), scope: scope.clone(), approve: approve_note.clone(), input_suspended: input_suspended.clone(),
+                                        }));
+                                    }
                                 }
                                 let _ = events.send((id, Some(event)));
                             },
@@ -796,21 +816,45 @@ pub(super) async fn serve_host_with_account(
                         let mut revoking = false;
                         let reason = loop {
                             tokio::select! {
+                                biased;
                                 reason = &mut session => break reason,
                                 _ = &mut revoked, if !revoking => {
                                     super::display_mode_session::Fence::invalidate_approval();
                                     revoking = true;
+                                    note_requests.close();
                                     let _ = session_commands.send(HostCommand::End);
+                                }
+                                Some(()) = note_requests.recv(), if !revoking && notes.is_some() && note_request.is_empty() => {
+                                    if !grant_ended() && desktop.check().is_ok() && let Some((bridge, scope, session, _)) = &notes {
+                                        let (bridge, scope, session) = (bridge.clone(), scope.clone(), session.clone());
+                                        let active = approve_note.clone();
+                                        note_request.spawn_blocking(move || {
+                                            let result = if active.is_closed() {
+                                                Err(DeskError::invalid("本次会话已结束"))
+                                            } else {
+                                                scope.allow(&bridge, &session).map_err(DeskError::invalid)
+                                            };
+                                            (scope, result)
+                                        });
+                                    }
+                                }
+                                Some(Ok((scope, result))) = note_request.join_next(), if !note_request.is_empty() => {
+                                    if result.is_ok() {
+                                        note_requests.close();
+                                    }
+                                    report(HostNotice::SessionNoteResult(id, scope, result));
                                 }
                                 _ = checks.tick(), if !revoking => {
                                     if grant_ended() {
                                         super::display_mode_session::Fence::invalidate_approval();
                                         revoking = true;
+                                        note_requests.close();
                                         let _ = session_commands.send(HostCommand::End);
                                     }
                                 }
                             }
                         };
+                        note_requests.close();
                         if tokio::time::timeout(Duration::from_millis(250), peer.finished()).await.is_err() {
                             peer.abort();
                         }
@@ -819,7 +863,18 @@ pub(super) async fn serve_host_with_account(
                         let mut id_lock = false;
                         if let Some(mut id_session) = id_session.take() {
                             id_lock = id_session.lock_after_session();
-                            id_session.set_result(if revoking || !available { "failed" } else { "ok" });
+                            if revoking || !available {
+                                id_session.set_result("failed");
+                            } else if offered_note.load(std::sync::atomic::Ordering::Relaxed) {
+                                match &reason {
+                                    DeskError::Network(detail) if detail == quietdesk_core::messages::HOST_ENDED_REASON => id_session.set_result("ok"),
+                                    // A remote close alone cannot distinguish the viewer's explicit disconnect from a failed session.
+                                    DeskError::Network(detail) if detail == "对方已断开连接" || detail == "连接已关闭" => id_session.end_after_remote_close(),
+                                    _ => id_session.set_result("failed"),
+                                }
+                            } else {
+                                id_session.set_result("ok");
+                            }
                         }
                         *capture_mode.lock().unwrap() = None;
                         let mut detail = if revoking { ACCOUNT_GRANT_ENDED.into() } else { reason.to_string() };

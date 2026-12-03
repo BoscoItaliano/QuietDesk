@@ -47,9 +47,19 @@ impl std::fmt::Debug for Approval {
 pub(super) enum GrantOrigin {
     Manual,
     Account,
-    Code(SessionId),
+    Code(SessionId, String),
     Organization(Arc<OrganizationGrant>),
     TrustedId(IdOrigin),
+}
+
+impl GrantOrigin {
+    pub(super) fn note_label(&self) -> Option<String> {
+        match self {
+            Self::Code(_, label) => Some(label.clone()),
+            Self::TrustedId(origin) => Some(format!("已信任设备 · {}", origin.peer)),
+            _ => None,
+        }
+    }
 }
 
 struct Grant {
@@ -142,7 +152,7 @@ impl Host {
     pub async fn id_session(&self, origin: GrantOrigin, route: &'static str) -> Result<Option<IdSession>> {
         match origin {
             GrantOrigin::Manual | GrantOrigin::Account | GrantOrigin::Organization(_) => Ok(None),
-            GrantOrigin::Code(id) => {
+            GrantOrigin::Code(id, _) => {
                 let account = self.slot.get().ok_or_else(|| DeskError::invalid("本机未登录账号"))?;
                 let member = account.snapshot().and_then(|s| s.membership()).ok_or_else(|| DeskError::invalid("本机未登录账号"))?;
                 let mut session = IdSession::new(account, member, id);
@@ -218,7 +228,9 @@ impl Host {
                     let (Some(session), Some(peer_account)) = (decision.session.clone(), decision.peer.account_id) else {
                         return Ok(None);
                     };
-                    (GrantOrigin::Code(session), Some(IdOrigin { peer, account: peer_account, local: membership.clone() }))
+                    let name = quietdesk_core::messages::device_display_name(&decision.peer.device.name);
+                    let label = format!("{name} · {}", decision.peer.device.nid.grouped());
+                    (GrantOrigin::Code(session, label), Some(IdOrigin { peer, account: peer_account, local: membership.clone() }))
                 }
                 (ExchangeMode::Organization, CredentialScope::Desktop) if decision.action == DecisionAction::Confirm => {
                     let Some(grant) = OrganizationGrant::new(&decision, Arc::new(callback_account.clone()), deadline) else {
@@ -239,7 +251,7 @@ impl Host {
                         _ => None,
                     },
                     visitor: match &origin {
-                        GrantOrigin::Code(session) => Some(PendingVisitor { owner: membership.clone(), session: session.clone() }),
+                        GrantOrigin::Code(session, _) => Some(PendingVisitor { owner: membership.clone(), session: session.clone() }),
                         _ => None,
                     },
                     reply,
@@ -283,7 +295,7 @@ impl Host {
             if !valid(&grant) || grants.len() >= 128 {
                 return Ok(None);
             }
-            if let GrantOrigin::Code(session) = &grant.origin {
+            if let GrantOrigin::Code(session, _) = &grant.origin {
                 issuance.failure = Some(IdSession::new(callback_account, membership, session.clone()));
             }
             let credential = grant.credential.clone();
@@ -321,7 +333,7 @@ fn valid(grant: &Grant) -> bool {
                         && state.id_connect.as_ref().is_none_or(|id| id.permission != "none")
                         && state.revocation_cutoff(grant.peer) <= grant.cutoff
                 }
-                GrantOrigin::Code(id) => code_allowed(&state) && !state.ended_sessions.iter().any(|ended| ended == id.as_str()),
+                GrantOrigin::Code(id, _) => code_allowed(&state) && !state.ended_sessions.iter().any(|ended| ended == id.as_str()),
                 GrantOrigin::Manual | GrantOrigin::TrustedId(_) => false,
             }
         })

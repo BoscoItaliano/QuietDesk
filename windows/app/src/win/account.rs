@@ -127,6 +127,7 @@ pub(super) struct Features {
     pub managed_machines: bool,
     pub address_book: bool,
     pub wake_relay: bool,
+    pub session_notes: bool,
     pub mail_configured: Option<bool>,
 }
 
@@ -263,6 +264,8 @@ pub(super) struct Snapshot {
     pub rev: u64,
     #[serde(default, rename = "directoryEpoch")]
     pub directory_epoch: u64,
+    #[serde(skip)]
+    pub(super) helper_generation: u64,
     pub phase: Phase,
     pub server: ServerState,
     pub login: LoginState,
@@ -490,7 +493,8 @@ impl Account {
                         let params = revision.map_or_else(|| json!({}), |rev| json!({"since": rev}));
                         let result = process.send("account.state", params, REQUEST_TIMEOUT)?;
                         if result.get("unchanged").and_then(Value::as_bool) != Some(true) {
-                            let snapshot: Snapshot = serde_json::from_value(result).map_err(|_| failure("invalid", "账号状态格式无效"))?;
+                            let mut snapshot: Snapshot = serde_json::from_value(result).map_err(|_| failure("invalid", "账号状态格式无效"))?;
+                            snapshot.helper_generation = generation;
                             revision = Some(snapshot.rev);
                             *account.0.snapshot.write().unwrap() = Some(Arc::new(snapshot));
                         }
@@ -509,6 +513,18 @@ impl Account {
 
     pub fn snapshot(&self) -> Option<Arc<Snapshot>> {
         self.0.snapshot.read().unwrap().clone()
+    }
+
+    pub(super) fn notes_snapshot(&self) -> Option<Arc<Snapshot>> {
+        self.snapshot().filter(|state| state.helper_generation == self.0.generation.load(Ordering::Relaxed) && !self.0.stopped.load(Ordering::Acquire))
+    }
+
+    pub(super) fn request_session_notes(&self, generation: u64, params: Value) -> Reply {
+        let channel = self.channel()?;
+        if channel.generation != generation {
+            return Err(failure("not_logged_in", "本机账号会话已更换"));
+        }
+        channel.send("account.sessionNotes", params, REQUEST_TIMEOUT)
     }
 
     pub fn synced_relay_owner(&self) -> [u8; 32] {

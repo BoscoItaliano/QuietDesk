@@ -49,6 +49,7 @@ mod relative_mouse;
 mod relay_dialog;
 mod route_history;
 mod session_effects;
+mod session_notes;
 mod session_tools;
 pub mod settings;
 mod site_wake;
