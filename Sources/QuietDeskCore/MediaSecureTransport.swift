@@ -6,6 +6,9 @@ import Security
 public enum MediaChannelRole: String, Codable, CaseIterable, Hashable, Sendable {
     case control, video, bulk, portMapping, fileTransfer, screenWall
 
+    /// Roles available to the ordinary TLS listener. A screen-wall connection uses its own derived key and handshake.
+    public static let desktopRoles: [Self] = [.control, .video, .bulk, .portMapping, .fileTransfer]
+
     var isMediaAuxiliary: Bool { self == .video || self == .bulk }
 
     public var applicationProtocol: String {

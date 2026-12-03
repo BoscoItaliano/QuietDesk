@@ -486,7 +486,7 @@ private func play(_ scenario: Scenario) throws -> Outcome {
     }
 
     let bound = try listenOnFreePair(queue: DispatchQueue(label: "checks.media-impairment.host"), parameters: {
-        try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.allCases)
+        try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.desktopRoles)
     }) { connection, port in
         let peer = Peer(connection: connection)
         hostPeers.update { $0.append(peer) }

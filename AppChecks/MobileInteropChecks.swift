@@ -186,7 +186,7 @@ final class SyntheticMacHost {
             let credentials = accountCredentials
             params = try ConnectionApproval.serverParameters(legacyKey: key, lookup: { credentials.get()[$0] })
         } else {
-            params = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.allCases)
+            params = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.desktopRoles)
         }
         params.allowLocalEndpointReuse = true
         let endpointPort = preferredPort.flatMap { NWEndpoint.Port(rawValue: $0) } ?? .any

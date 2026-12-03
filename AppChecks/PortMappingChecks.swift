@@ -190,12 +190,12 @@ final class MappingTestHost {
     var onDesktop: ((Peer, MediaChannelRole) -> Void)?
     let otherRoles = FixtureValue(0)
 
-    convenience init(key: PairingKey, roles: [MediaChannelRole] = MediaChannelRole.allCases,
+    convenience init(key: PairingKey, roles: [MediaChannelRole] = MediaChannelRole.desktopRoles,
                      authorize: @escaping (PortMappingTarget, @escaping (Bool) -> Void) -> Void) throws {
         try self.init(key: key, roles: roles) { target, _, reply in authorize(target, reply) }
     }
 
-    init(key: PairingKey, roles: [MediaChannelRole] = MediaChannelRole.allCases,
+    init(key: PairingKey, roles: [MediaChannelRole] = MediaChannelRole.desktopRoles,
          authorize: @escaping (PortMappingTarget, UUID?, @escaping (Bool) -> Void) -> Void) throws {
         host = PortMappingHost(authorize: authorize)
         listener = try loopbackListener(MediaSecureTransport.tlsParameters(key: key, roles: roles))

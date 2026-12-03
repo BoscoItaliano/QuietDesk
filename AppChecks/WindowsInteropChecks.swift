@@ -1383,7 +1383,7 @@ private final class MacHost: @unchecked Sendable {
                 }
             },
             inputSources: sources, capsLockState: { false }, pointerLocation: { state.get().pointer })
-        let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.allCases)
+        let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.desktopRoles)
         parameters.allowLocalEndpointReuse = true
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: port)
         listener = try NWListener(using: parameters)

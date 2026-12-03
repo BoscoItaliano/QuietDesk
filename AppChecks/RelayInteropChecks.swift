@@ -118,7 +118,7 @@ func exerciseRelay(_ fixture: Fixture, udp: Bool, blocked: Bool = false, wrongPa
     let settings = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: ticketCredentials == nil ? 8 : 1)
     // The ticket fixture keyframe exceeds the 1,000 kbps bucket's 12,500-byte burst.
     let keyframeBytes = ticketCredentials == nil ? 2 : 32 * 1024
-    let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.allCases)
+    let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.desktopRoles)
     parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
     let hostPort = RelayBox<UInt16>(0)
     let online = DispatchSemaphore(value: 0), localReady = DispatchSemaphore(value: 0)
@@ -285,7 +285,7 @@ private func exerciseMixedRelay(_ fixture: Fixture, drop: Bool, blocked: Bool = 
     let queue = DispatchQueue(label: "checks.relay.mixed-host")
     let key = try PairingKey.generate(), device = UUID()
     let settings = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: 8)
-    let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.allCases)
+    let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.desktopRoles)
     parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
     let hostPort = RelayBox<UInt16>(0)
     let online = DispatchSemaphore(value: 0), proxyReady = DispatchSemaphore(value: 0)
@@ -447,7 +447,7 @@ func exerciseAssistedRelay(_ fixture: Fixture, hotEnable: Bool = false,
     let queue = DispatchQueue(label: "checks.relay.assisted-host")
     let key = try PairingKey.generate(), device = ticketCredentials?.deviceID ?? UUID()
     let settings = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: 8)
-    let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.allCases)
+    let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.desktopRoles)
     parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
     let hostPort = RelayBox<UInt16>(0), bridgePort = RelayBox<UInt16?>(nil)
     let online = DispatchSemaphore(value: 0), localReady = DispatchSemaphore(value: 0), committed = DispatchSemaphore(value: 0)

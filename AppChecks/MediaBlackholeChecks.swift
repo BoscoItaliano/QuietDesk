@@ -459,7 +459,7 @@ private func exerciseMediaBlackhole(blockAllUDP: Bool = false, probeDelay: TimeI
     let diagnostics = PerformanceDiagnostics(enabled: true)
     let hostQueue = DispatchQueue(label: "checks.media-blackhole.host", qos: .userInteractive)
     let reservation = try BlackholePortReservation()
-    let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.allCases)
+    let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.desktopRoles)
     parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: reservation.port)
     let listener = try NWListener(using: parameters)
     let listenerReady = DispatchSemaphore(value: 0), committedTCP = DispatchSemaphore(value: 0)

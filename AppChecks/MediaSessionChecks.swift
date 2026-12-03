@@ -71,7 +71,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
     let reservation = try reserveMediaPort()
     var udpReservation = reservation.socket
     defer { if udpReservation >= 0 { close(udpReservation) } }
-    let params = try MediaSecureTransport.tlsParameters(key:key,roles:MediaChannelRole.allCases)
+    let params = try MediaSecureTransport.tlsParameters(key:key,roles:MediaChannelRole.desktopRoles)
     params.requiredLocalEndpoint = .hostPort(host:"127.0.0.1",port:NWEndpoint.Port(rawValue:reservation.port)!)
     let listener = try NWListener(using:params)
     let listenReady = DispatchSemaphore(value:0), committed = DispatchSemaphore(value:0), dataDone = DispatchSemaphore(value:0), pathStable = DispatchSemaphore(value:0)
@@ -784,7 +784,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
        let port = reservation.port
        var udpReservation = reservation.socket
        defer { if udpReservation >= 0 { close(udpReservation) } }
-       let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.allCases)
+       let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.desktopRoles)
        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!)
        let listener = try NWListener(using: parameters)
        defer { listener.cancel() }
@@ -876,7 +876,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
        defer { if udpReservation >= 0 { close(udpReservation) } }
        let port = reservation.port
        let highFPS = StreamSettings(longestEdge: 2560, framesPerSecond: 120, megabits: 60)
-       let listener = try NWListener(using: MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.allCases),
+       let listener = try NWListener(using: MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.desktopRoles),
                                      on: NWEndpoint.Port(rawValue: port)!)
        let listenReady = DispatchSemaphore(value: 0)
        let committed = DispatchSemaphore(value: 0)
@@ -958,7 +958,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
            var udpReservation = reservation.socket
            defer { if udpReservation >= 0 { close(udpReservation) } }
            let port = reservation.port
-           let listener = try NWListener(using: MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.allCases),
+           let listener = try NWListener(using: MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.desktopRoles),
                                          on: NWEndpoint.Port(rawValue: port)!)
            let listenReady = DispatchSemaphore(value: 0)
            let offerReceived = DispatchSemaphore(value: 0)

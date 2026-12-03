@@ -274,7 +274,7 @@ private struct MediaTransportChecks {
                 throw MediaTransportCheckFailure("Accepted an invalid PSK identity")
             }
             let key = try PairingKey.generate()
-            for roles: [MediaChannelRole] in [[], [.control, .control]] {
+            for roles: [MediaChannelRole] in [[], [.control, .control], [.screenWall], [.control, .screenWall]] {
                 do { _ = try MediaSecureTransport.tlsParameters(key: key, roles: roles) }
                 catch { continue }
                 throw MediaTransportCheckFailure("Accepted invalid ALPN roles")
@@ -286,16 +286,16 @@ private struct MediaTransportChecks {
             run("Bounded DTLS wrapper delivers datagrams and enforces payload limits") { try exerciseBoundedDatagrams(cancelPending: false) }
             run("Bounded DTLS cancellation settles sends once and fences callbacks") { try exerciseBoundedDatagrams(cancelPending: true) }
             run("Wrong-key DTLS handshakes close at the application deadline") { try exerciseHandshakeDeadline() }
-            for role in MediaChannelRole.allCases {
+            for role in MediaChannelRole.desktopRoles {
                 run("TLS 1.2 PSK negotiates \(role.rawValue)") {
                     let key = try PairingKey.generate()
-                    try exerciseTLS(serverParameters: MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.allCases),
+                    try exerciseTLS(serverParameters: MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.desktopRoles),
                         clientParameters: MediaSecureTransport.tlsParameters(key: key, roles: [role]), role: role)
                 }
             }
             run("New ALPN listener accepts a legacy client without a negotiated role") {
                 let key = try PairingKey.generate()
-                try exerciseTLS(serverParameters: MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.allCases),
+                try exerciseTLS(serverParameters: MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.desktopRoles),
                     clientParameters: SecureTransport.parameters(key: key), role: nil)
             }
             run("New ALPN client accepts a legacy listener without a negotiated role") {

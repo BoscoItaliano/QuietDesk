@@ -68,7 +68,7 @@ private struct InputSourceOrderingChecks {
     @MainActor
     static func exercise(udp: Bool) async throws {
         let key = try PairingKey.generate()
-        let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.allCases)
+        let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.desktopRoles)
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         let listener = try NWListener(using: parameters)
         let listening = OrderingBox(false), host = OrderingBox<MediaSession?>(nil), accepted = OrderingBox<[Peer]>([])

@@ -197,7 +197,7 @@ final class ApprovalTransportFramer: NWProtocolFramerImplementation {
 
     private static func roles(offersFiles: Bool) -> [MediaChannelRole] {
         // TLS 1.2 does not bind the PSK identity to ALPN. Keep the file PSK in a separate TLS configuration.
-        offersFiles ? [.fileTransfer] : MediaChannelRole.allCases.filter { $0 != .fileTransfer && $0 != .screenWall }
+        offersFiles ? [.fileTransfer] : MediaChannelRole.desktopRoles.filter { $0 != .fileTransfer }
     }
 
     /// Inspect the bounded ClientHello without consuming it. It can span multiple TLS records.
