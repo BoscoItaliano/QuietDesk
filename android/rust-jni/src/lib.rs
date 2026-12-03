@@ -11,6 +11,7 @@ mod account_session;
 mod account_viewer;
 mod assistance;
 mod collaboration_bridge;
+mod field_camera;
 mod host_bridge;
 pub mod jni_ffi;
 #[cfg(any(target_os = "android", test))]

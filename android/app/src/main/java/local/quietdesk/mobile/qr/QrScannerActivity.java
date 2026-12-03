@@ -56,6 +56,7 @@ public final class QrScannerActivity extends Activity {
     public static final String EXTRA_PORT = "port";
     public static final String EXTRA_CODE = "code";
     public static final String EXTRA_INVITATION = "invitation";
+    public static final String EXTRA_FIELD_ASSISTANCE = "field_assistance";
     public static final String EXTRA_LOGIN_ONLY = "login_only";
     public static final String EXTRA_ACCOUNT_LINK = "account_link";
     public static final int RESULT_MANUAL_ENTRY = RESULT_FIRST_USER;
@@ -84,7 +85,10 @@ public final class QrScannerActivity extends Activity {
 
     private boolean loginOnly() { return getIntent().getBooleanExtra(EXTRA_LOGIN_ONLY, false); }
 
+    private boolean fieldAssistance() { return getIntent().getBooleanExtra(EXTRA_FIELD_ASSISTANCE, false); }
+
     private String scanHint() {
+        if (fieldAssistance()) return "扫描 QuietDesk 临时协助码，或从相册导入。";
         return loginOnly() ? "用相机扫描或从相册导入账号登录二维码。" : SCAN_HINT;
     }
 
@@ -459,6 +463,16 @@ public final class QrScannerActivity extends Activity {
                 return false;
             }
             String decodedText = qrRes.optString("text", "");
+            if (fieldAssistance()) {
+                if (!decodedText.matches("quietdesk-assist:[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{16}")) return false;
+                if (!delivered.compareAndSet(false, true)) return true;
+                runOnUiThread(() -> {
+                    vibrateBrief();
+                    setResult(RESULT_OK, new Intent().putExtra(EXTRA_CODE, decodedText.substring("quietdesk-assist:".length())));
+                    finish();
+                });
+                return true;
+            }
             if (!AccountActivity.loginLinkOrigin(decodedText).isEmpty()) {
                 if (!delivered.compareAndSet(false, true)) return true;
                 runOnUiThread(() -> {
