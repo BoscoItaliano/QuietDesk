@@ -55,7 +55,7 @@
 | [RWP-35　Win32 标注、通话、压感与触摸](cards/RWP-35.md) | Windows | RWP-31、RWP-33 | Windows 标注、笔/触控和按住通话已合入，真机输入与音频待验 |
 | [RWP-36　iPad Pencil、移动标注与对讲](cards/RWP-36.md) | 移动 | RWP-02、RWP-33 | iOS 标注、细分输入、双向语音已合入，模拟进程回环已验；真实 UIKit 呈现及配件待验 |
 | [RWP-37　Android 标注、手写笔、触控与语音](cards/RWP-37.md) | 移动 | RWP-15、RWP-33 | Android 画布、笔触、标注及独立音轨已合入，隔离 AVD 已验，真机待验 |
-| [RWP-38　授权的交互式终端](cards/RWP-38.md) | 桌面 | RWP-18 | 待领取 |
+| [RWP-38　授权的交互式终端](cards/RWP-38.md) | 桌面 | RWP-18 | 开发中，现场授权与系统终端服务接入 |
 | [RWP-39　HTTP CONNECT、SOCKS5 与线路诊断](cards/RWP-39.md) | 网络 | RWP-03 | 四端三类出站代理配置已合入，认证与必经代理隔离测试通过；真机凭据和切网待验 |
 | [RWP-40　看远端摄像头与 PDF 打印](cards/RWP-40.md) | 桌面 | RWP-18、RWP-33 | Mac 桌面端两项流程及 Universal 临时签名包已验，真实外设、系统面板与正式签名待验 |
 | [RWP-41　协作与会话工具联调](cards/RWP-41.md) | 质量 | RWP-32、RWP-34、RWP-35、RWP-36、RWP-37、RWP-38、RWP-39、RWP-40 | 待领取 |
@@ -95,7 +95,7 @@
 | [RWP-60　中继浏览器入口和短期网页设备](cards/RWP-60.md) | Web | RWP-59、RWP-04 | 新版主机配对、短期浏览器身份及账号会合已合并；生产 HTTPS、双公网待验 |
 | [RWP-61　网页主控首个闭环](cards/RWP-61.md) | Web | RWP-60 | 已合入，Chrome/WebKit 账号会话、持续键鼠和撤回已验；正式 Safari 与公网待验 |
 | [RWP-62　网页端文件、剪贴板与协作](cards/RWP-62.md) | Web | RWP-61、RWP-18 | 已合入，双浏览器通过逐项授权、文件中断与协作回环；系统采音和物理多屏待验 |
-| [RWP-63　iPhone/iPad 发起仅观看共享](cards/RWP-63.md) | 移动 | RWP-01、RWP-03 | 开发中，ReplayKit 主动发起的仅观看共享 |
+| [RWP-63　iPhone/iPad 发起仅观看共享](cards/RWP-63.md) | 移动 | RWP-01、RWP-03 | 主动发起的 ReplayKit 仅观看共享已合入，模拟回环和扩展包已验，真实系统广播与签名待验 |
 | [RWP-64　新平台互通与可用性表](cards/RWP-64.md) | 质量 | RWP-56、RWP-57、RWP-58、RWP-62、RWP-63 | 待领取 |
 
 ## G　工程、国际化与基础验收
