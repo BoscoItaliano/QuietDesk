@@ -256,7 +256,7 @@ struct ConnectionView: View {
                     openAccountDevice: { peer in _ = performAttempt { models.connectAccountDevice(peer) != nil } },
                     openFileTransfer: models.openFileTransfer,
                     teamDirectory: AccountTeamScope(account.snapshot).map { scope in
-                        AccountTeamDirectory(bridge: account.bridge, scope: scope, disabled: locked,
+                        AccountTeamDirectory(bridge: account.bridge, scope: scope, disabled: locked, allowsHostEnrollment: true,
                                              currentScope: { AccountTeamScope(account.snapshot) }) { device in
                             _ = performAttempt { models.connectTeamDevice(device) != nil }
                         }

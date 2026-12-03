@@ -81,6 +81,7 @@ struct SharingView: View {
                             }
                         } trailing: {
                             VStack(alignment: .leading, spacing: 18) {
+                                ManagedHostRecoverySettings(account: model.services.account)
                                 AccountSharingSettings(account: model.services.account, hasManualCode: !model.hostCode.isEmpty)
                                 AccountIDSharingSettings(account: model.services.account)
                                 if locked { sharingLockedNoticeGroup }
@@ -1194,5 +1195,24 @@ private struct AccountManualCodeStatus: View {
 
     var body: some View {
         Text(account.isLoggedIn ? "待配置" : "尚未生成")
+    }
+}
+
+private struct ManagedHostRecoverySettings: View {
+    @ObservedObject var account: AccountModel
+    @State private var confirmReset = false
+
+    var body: some View {
+        if account.managedHostMode != .personal {
+            Text(account.managedHostMode == .organization ? ManagedHostMode.reason : ManagedHostMode.unavailable)
+                .foregroundStyle(.secondary)
+        }
+        if account.managedHostBound, account.snapshot?.phase == .loggedOut {
+            Button("解除本机受管绑定…", role: .destructive) { confirmReset = true }
+                .confirmationDialog("解除后可重新开启个人共享。仅在确认此设备已退出组织管理时继续。",
+                                    isPresented: $confirmReset) {
+                    Button("解除本机受管绑定", role: .destructive) { account.clearManagedHostBinding() }
+                }
+        }
     }
 }

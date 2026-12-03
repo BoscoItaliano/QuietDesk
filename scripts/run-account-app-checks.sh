@@ -19,12 +19,12 @@ core_objects=("$build_directory"/QuietDeskCore.build/*.swift.o)
 swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
     -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
     "${core_objects[@]}" Sources/QuietDesk/AppDataLocation.swift Sources/QuietDesk/KeyStore.swift \
-    Sources/QuietDesk/AccountKernelProcess.swift Sources/QuietDesk/AccountModel.swift \
+    Sources/QuietDesk/{AccountKernelProcess,AccountModel,ManagedHostAccess}.swift \
     AppChecks/AccountKernelChecks.swift -o "$build_directory/AccountKernelChecks"
 
 swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
     -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
-    "${core_objects[@]}" Sources/QuietDesk/{AppDataLocation,KeyStore,AccountKernelProcess,AccountCredentialTable,AccountHostAccess,AccountHostExchange}.swift \
+    "${core_objects[@]}" Sources/QuietDesk/{AppDataLocation,KeyStore,AccountKernelProcess,AccountCredentialTable,AccountHostAccess,ManagedHostAccess,AccountHostExchange}.swift \
     AppChecks/AccountHostChecks.swift -o "$build_directory/AccountHostChecks"
 
 "${swift_build[@]}" --product QuietDesk
@@ -128,7 +128,7 @@ PYTHON
 go -C server test -mod=readonly -c -o "$check_root/native-id-fixture" ./e2e
 swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
     -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
-    "${core_objects[@]}" Sources/QuietDesk/{AppDataLocation,KeyStore,AccountKernelProcess,AccountCredentialTable,AccountHostAccess,AccountHostExchange,AccountRouteRunner}.swift \
+    "${core_objects[@]}" Sources/QuietDesk/{AppDataLocation,KeyStore,AccountKernelProcess,AccountCredentialTable,AccountHostAccess,ManagedHostAccess,AccountHostExchange,AccountRouteRunner}.swift \
     AppChecks/AccountIDAppChecks.swift -o "$build_directory/AccountIDAppChecks"
 python3 - "$check_root" "$build_directory/AccountIDAppChecks" <<'PYTHON'
 import json

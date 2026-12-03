@@ -15,6 +15,11 @@ final class AccountHostAccess {
     }
 
     let credentials = AccountCredentialTable()
+    let managed: ManagedHostAccess
+
+    init(managed: ManagedHostAccess = ManagedHostAccess()) {
+        self.managed = managed
+    }
     private var allowedAccount: UUID?
     private var accountDirect = false
     private var idAllowed = false
@@ -34,7 +39,8 @@ final class AccountHostAccess {
     }
 
     func permits(_ decision: AccountExchangeDecision, for exchange: Exchange) -> Bool {
-        switch decision.mode {
+        guard managed.permitsOrganization(decision.mode == .organization) else { return false }
+        return switch decision.mode {
         case .account, .organization: permits(decision.peer.uuid, for: exchange)
         case .code: idAllowed && allowedAccount != nil && exchange.accountGeneration == generation && decision.session != nil
         }
@@ -103,23 +109,40 @@ enum AccountHostChannelIdentity {
     }
 
     static func authenticate(_ connection: NWConnection, peer: Peer, connectionID: UUID,
-                             credentials: AccountCredentialTable,
+                             credentials: AccountCredentialTable, managed: ManagedHostAccess,
                              approved: ApprovedConnectionStore? = nil) -> Self? {
-        guard let source = ConnectionApproval.authenticatedCredential(on: connection) else { return .manual }
-        let entry = credentials.attach(connection: connectionID, credential: source.id,
-                                       role: MediaSecureTransport.negotiatedRole(on: connection), close: { [weak peer] reason in
-            peer?.close(reason, retryable: false)
-        })
-        guard let entry else {
-            guard source.scope == .desktop,
-                  let storedKey = try? approved?.credential(for: source.id),
-                  let key = ConnectionApproval.authenticatedKey(on: connection),
-                  storedKey.data == key.data else { return nil }
-            return .trusted
+        let source = ConnectionApproval.authenticatedCredential(on: connection)
+        let identity: Self
+        if let source {
+            let entry = credentials.attach(connection: connectionID, credential: source.id,
+                                           role: MediaSecureTransport.negotiatedRole(on: connection), close: { [weak peer] reason in
+                peer?.close(reason, retryable: false)
+            })
+            if let entry {
+                identity = .account(entry)
+            } else {
+                guard source.scope == .desktop,
+                      let storedKey = try? approved?.credential(for: source.id),
+                      let key = ConnectionApproval.authenticatedKey(on: connection),
+                      storedKey.data == key.data else { return nil }
+                identity = .trusted
+            }
+        } else {
+            identity = .manual
         }
-        peer.onTransportClosed = { credentials.detach(connection: connectionID, credential: source.id) }
-        return .account(entry)
+        guard managed.attach(connectionID, organization: identity.account?.mode == .organization, close: { [weak peer] in
+            peer?.close(ManagedHostMode.reason, retryable: false)
+        }) else {
+            if let source { credentials.detach(connection: connectionID, credential: source.id) }
+            return nil
+        }
+        peer.onTransportClosed = {
+            managed.detach(connectionID)
+            if let source { credentials.detach(connection: connectionID, credential: source.id) }
+        }
+        return identity
     }
+
 }
 
 final class AccountHostHandshakeReservation: @unchecked Sendable {

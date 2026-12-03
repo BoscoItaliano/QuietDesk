@@ -33,6 +33,9 @@ func (s *Service) IssueGrant(ctx context.Context, actor auth.Actor, req wire.Org
 		if target.DeviceUUID == actor.DeviceUUID || req.ExpectedAudience != "" && req.ExpectedAudience != target.DeviceUUID {
 			return denied()
 		}
+		if err := rejectUnsupportedManagedHost(ctx, tx, target.OrganizationID, target.DeviceUUID); err != nil {
+			return err
+		}
 		policy, err := sessionPolicy(ctx, tx, target)
 		if err != nil {
 			return err

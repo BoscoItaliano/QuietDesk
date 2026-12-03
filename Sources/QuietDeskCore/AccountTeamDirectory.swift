@@ -53,6 +53,7 @@ public struct AccountTeamDirectory: View {
             case "available": return "桌面访问 · 需现场批准"
             case "view": return "仅查看 · 需现场批准"
             case "denied": return "当前角色无桌面访问权限"
+            case "approval-required": return "须使用已审批的委派访问"
             case "self": return "本机"
             default: return "此设备不支持团队桌面访问"
             }
@@ -61,7 +62,12 @@ public struct AccountTeamDirectory: View {
 
     private struct RefreshKey: Hashable { let scope: AccountTeamScope; let selection: UUID? }
 
-    private struct Page: Decodable { let entries: [Entry]; let next: String? }
+    private struct Page: Decodable {
+        struct Organization: Decodable { let role: String }
+        let entries: [Entry]
+        let next: String?
+        let organization: Organization?
+    }
 
     private let bridge: any AccountKernelBridge
     private let scope: AccountTeamScope
@@ -69,6 +75,11 @@ public struct AccountTeamDirectory: View {
     private let disabled: Bool
     private let connect: (AccountTeamDevice) -> Void
     private let connectTitle: String
+    private let allowsHostEnrollment: Bool
+    @State private var confirmsEnrollment = false
+    @State private var enrolling = false
+    @State private var enrollmentMessage: String?
+    @State private var canEnroll = false
     @State private var organizations: [Entry] = []
     @State private var loadedDevices: (RefreshKey, [Entry])?
     @State private var organizationID: UUID?
@@ -77,13 +88,14 @@ public struct AccountTeamDirectory: View {
     @State private var loading = true
 
     public init(bridge: any AccountKernelBridge, scope: AccountTeamScope, disabled: Bool = false,
-                connectTitle: String = "连接", currentScope: @escaping @MainActor () -> AccountTeamScope?,
+                connectTitle: String = "连接", allowsHostEnrollment: Bool = false, currentScope: @escaping @MainActor () -> AccountTeamScope?,
                 connect: @escaping (AccountTeamDevice) -> Void) {
         self.bridge = bridge
         self.scope = scope
         self.currentScope = currentScope
         self.disabled = disabled
         self.connectTitle = connectTitle
+        self.allowsHostEnrollment = allowsHostEnrollment
         self.connect = connect
     }
 
@@ -109,6 +121,15 @@ public struct AccountTeamDirectory: View {
                 Text(error).font(.footnote).foregroundStyle(.secondary)
             } else if organizationID != nil {
                 if devices.isEmpty { Text("此团队暂无设备").foregroundStyle(.secondary) }
+                if allowsHostEnrollment, canEnroll, let organizationID, !devices.contains(where: { $0.desktopAccess == "self" }) {
+                    Button("将本机加入此团队…") { confirmsEnrollment = true }
+                        .disabled(disabled || enrolling)
+                        .confirmationDialog("加入后，本机共享将受此团队的主机策略约束。",
+                                            isPresented: $confirmsEnrollment) {
+                            Button("加入团队") { Task { await enrollHost(in: organizationID) } }
+                        }
+                    if let enrollmentMessage { Text(enrollmentMessage).foregroundStyle(.secondary) }
+                }
                 ForEach(devices) { device in
                     Button {
                         selectedID = device.id
@@ -149,6 +170,8 @@ public struct AccountTeamDirectory: View {
             loading = true
         }
         .onChange(of: organizationID) { _, _ in
+            enrollmentMessage = nil
+            canEnroll = false
             selectedID = nil
             loadedDevices = nil
             error = nil
@@ -163,6 +186,28 @@ public struct AccountTeamDirectory: View {
         }
     }
 
+    @MainActor
+    private func enrollHost(in organization: UUID) async {
+        struct Receipt: Decodable { let id: UUID }
+        struct Request: Encodable { let organizationId: String; let directoryEpoch: UInt64 }
+        guard currentScope() == scope, organizationID == organization, !enrolling else { return }
+        enrolling = true
+        defer { enrolling = false }
+        do {
+            let _: Receipt = try await bridge.call("account.organization.registerDevice",
+                params: Request(organizationId: organization.uuidString.lowercased(), directoryEpoch: scope.directoryEpoch))
+            try checkCurrent(organization)
+            enrollmentMessage = nil
+            await refresh(organization)
+        } catch is CancellationError {
+            return
+        } catch {
+            if (try? checkCurrent(organization)) != nil {
+                enrollmentMessage = error.localizedDescription
+            }
+        }
+    }
+
     private func title(_ entry: Entry, in entries: [Entry]) -> String {
         let name = entry.name ?? entry.id.uuidString
         if entries.contains(where: { $0.id != entry.id && $0.name == entry.name }) {
@@ -173,7 +218,7 @@ public struct AccountTeamDirectory: View {
 
     @MainActor private func refresh(_ selection: UUID?) async {
         do {
-            let teams = try await pages(view: "organizations", organization: nil)
+            let (teams, _) = try await pages(view: "organizations", organization: nil)
             try checkCurrent(selection)
             organizations = teams
             if let selection, !teams.contains(where: { $0.id == selection }) {
@@ -182,9 +227,11 @@ public struct AccountTeamDirectory: View {
                 return
             }
             let rows: [Entry]
-            if let selection { rows = try await pages(view: "team-devices", organization: selection) }
-            else { rows = [] }
+            let role: String?
+            if let selection { (rows, role) = try await pages(view: "team-devices", organization: selection) }
+            else { (rows, role) = ([], nil) }
             try checkCurrent(selection)
+            canEnroll = role == "owner" || role == "admin" || role == "member"
             loadedDevices = (refreshKey, rows)
             if !rows.contains(where: { $0.id == selectedID && $0.canConnect }) { selectedID = nil }
             error = nil
@@ -205,7 +252,7 @@ public struct AccountTeamDirectory: View {
         guard organizationID == selection, currentScope() == scope else { throw CancellationError() }
     }
 
-    private func pages(view: String, organization: UUID?) async throws -> [Entry] {
+    private func pages(view: String, organization: UUID?) async throws -> ([Entry], String?) {
         struct Request: Encodable {
             let directoryEpoch: UInt64
             let view: String
@@ -214,12 +261,14 @@ public struct AccountTeamDirectory: View {
         }
         var query = Request(directoryEpoch: scope.directoryEpoch, view: view, organizationId: organization?.uuidString.lowercased())
         var entries: [Entry] = []
+        var role: String?
         repeat {
             try Task.checkCancellation()
             let page: Page = try await bridge.call("account.organization.list", params: query)
             entries.append(contentsOf: page.entries)
+            role = page.organization?.role
             query.after = page.next
         } while query.after != nil
-        return entries
+        return (entries, role)
     }
 }

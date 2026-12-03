@@ -31,6 +31,9 @@ func (s *Service) Route(ctx context.Context, actor auth.Actor, ref wire.Organiza
 				return denied()
 			}
 
+			if err := rejectUnsupportedManagedHost(ctx, tx, target.OrganizationID, target.DeviceUUID); err != nil {
+				return err
+			}
 			var epoch int64
 			var supportsGrant, supportsPolicy, supportsViewOnly bool
 			err = tx.QueryRowContext(ctx, `SELECT nid,name,platform,presence_epoch,

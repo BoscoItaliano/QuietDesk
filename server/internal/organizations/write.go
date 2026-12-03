@@ -276,6 +276,12 @@ func assignMachine(ctx context.Context, tx *sql.Tx, org, account, machine string
 		SELECT m.id,?,m.account_id FROM managed_machines m JOIN devices d ON d.uuid=m.device_uuid
 		WHERE m.id=? AND m.account_id=? AND m.state='bound' AND d.status='active'
 		ON CONFLICT(machine_id) DO NOTHING RETURNING machine_id`, org, machine, account).Scan(&assigned)
+	if err == nil {
+		if err := checkAssignedManagedHost(ctx, tx, org, assigned); err != nil {
+			return err
+		}
+		return rememberManagedHosts(ctx, tx, org)
+	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}

@@ -18,7 +18,7 @@ bin="$("${swift_build[@]}" --show-bin-path)"
 swiftc -j 2 -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
     -module-cache-path "$bin/ModuleCache" -I "$bin/Modules" \
     "$bin"/QuietDeskCore.build/*.swift.o \
-    Sources/QuietDesk/{AppDataLocation,KeyStore,AccountKernelProcess,AccountCredentialTable,AccountHostAccess,AccountHostExchange}.swift \
+    Sources/QuietDesk/{AppDataLocation,KeyStore,AccountKernelProcess,AccountCredentialTable,AccountHostAccess,ManagedHostAccess,AccountHostExchange}.swift \
     AppChecks/AccountHostChecks.swift -o "$bin/AccountHostChecks"
 mkdir -p "$check_root/tmp"
 TMPDIR="$check_root/tmp" QUIETDESK_ACCOUNT_HELPER="$check_root/QuietDeskTailnet" QUIETDESK_ORGANIZATION_NATIVE="$bin/AccountHostChecks" \

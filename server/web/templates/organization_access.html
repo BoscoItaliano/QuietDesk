@@ -12,6 +12,18 @@
 </section>
 {{if $org.Role.Manages}}
 <section class="panel">
+  <h2>受管主机条件访问</h2>
+  <p>开启后，兼容的受管主机只接受经审批且现场确认的团队桌面连接。旧配对、独立文件和映射服务将关闭。</p>
+  <form method="post" action="{{$d.Back}}" class="fields">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    {{if $page.HostAccessRequired}}
+    <button name="action" value="relax-host-access">停用强制条件访问</button>
+    {{else}}
+    <button name="action" value="require-host-access">启用强制条件访问</button>
+    {{end}}
+  </form>
+</section>
+<section class="panel">
   <h2>新建技术员委派</h2>
   <form method="post" action="{{$d.Back}}" class="fields">
     <input type="hidden" name="csrf" value="{{.CSRF}}">

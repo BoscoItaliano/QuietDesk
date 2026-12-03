@@ -26,6 +26,9 @@ private final class HostCheckListener {
     let access = AccountHostAccess()
     var credentials: AccountCredentialTable { access.credentials }
     let listener: NWListener
+    let oldPairing: PairingKey
+    let formerApproval: AccountSessionCredential
+    private let approvals: ApprovedConnectionStore
     var confirmation: Confirmation = .deny
     var confirmationCount = 0
     private(set) var organizationPolicy: OrganizationSessionPolicy?
@@ -33,10 +36,18 @@ private final class HostCheckListener {
     private let bridge: any AccountKernelBridge
     private var retained: [UUID: Peer] = [:]
 
-    init(bridge: any AccountKernelBridge) throws {
+    init(bridge: any AccountKernelBridge, directory: URL) throws {
         self.bridge = bridge
         let credentials = access.credentials
-        let parameters = try ConnectionApproval.serverParameters(legacyKey: PairingKey.generate()) { credentials.key(for: $0) }
+        let approvals = ApprovedConnectionStore(directory: directory)
+        self.approvals = approvals
+        let approvalID = UUID()
+        let key = try approvals.approve(id: approvalID, name: "Historical synthetic pair")
+        formerApproval = try AccountSessionCredential(id: approvalID, key: key.data, scope: .desktop, exp: 0, persistent: true)
+        oldPairing = try PairingKey.generate()
+        let parameters = try ConnectionApproval.serverParameters(legacyKey: oldPairing) {
+            credentials.key(for: $0) ?? (try? approvals.credential(for: $0))
+        }
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         listener = try NWListener(using: parameters)
     }
@@ -60,6 +71,8 @@ private final class HostCheckListener {
         }
     }
 
+    func resetRoles() { authenticatedRoles.removeAll() }
+
     func stop() {
         listener.cancel()
         credentials.removeAll(reason: "Fixture stopped")
@@ -71,6 +84,8 @@ private final class HostCheckListener {
         let peer = Peer(connection: connection, handshakeTimeout: 6, heartbeatInterval: 1)
         let id = UUID()
         let credentials = self.credentials
+        let managed = access.managed
+        let approvals = self.approvals
         retained[id] = peer
         peer.onUnsecuredReady = { [weak self, weak peer] connection in
             Task { @MainActor in
@@ -100,9 +115,8 @@ private final class HostCheckListener {
         }
         peer.onReady = { [weak self, weak peer] in
             guard let peer, let role = MediaSecureTransport.negotiatedRole(on: connection),
-                  let identity = AccountHostChannelIdentity.authenticate(connection, peer: peer, connectionID: id,
-                                                                         credentials: credentials),
-                  identity.account != nil else { peer?.close("Fixture credential unavailable"); return }
+                  AccountHostChannelIdentity.authenticate(connection, peer: peer, connectionID: id,
+                                                         credentials: credentials, managed: managed, approved: approvals) != nil else { peer?.close("Fixture credential unavailable"); return }
             Task { @MainActor in _ = self?.authenticatedRoles.insert(role) }
         }
         peer.onClose = { [weak self] _ in
@@ -183,7 +197,7 @@ struct AccountHostChecks {
         do {
             let hostState = try await logIn(host, username: args[4], password: password, origin: origin)
             let outsiderState = try await logIn(outsider, username: args[5], password: otherPassword, origin: origin)
-            let listener = try HostCheckListener(bridge: host)
+            let listener = try HostCheckListener(bridge: host, directory: directory.appendingPathComponent("historical-approvals"))
             listener.access.apply(try await state(host))
             defer { listener.stop() }
             let port = try await listener.start()
@@ -198,6 +212,38 @@ struct AccountHostChecks {
                 return
             }
             let viewerState = try await logIn(viewer, username: args[4], password: password, origin: origin)
+            let formerlyAllowed = try [
+                HostCheckChannel(listener.oldPairing, endpoint: endpoint, role: .control),
+                HostCheckChannel(listener.oldPairing, endpoint: endpoint, role: .fileTransfer),
+                HostCheckChannel(listener.oldPairing, endpoint: endpoint, role: .portMapping),
+                HostCheckChannel(listener.formerApproval.pairingKey, endpoint: endpoint, role: .control),
+            ]
+            let oldCredential = try credential(from: await Self.exchange(
+                with: viewer, target: .account(hostState.device.uuid), endpoint: endpoint))
+            let oldSaved = try HostCheckChannel(oldCredential.pairingKey, endpoint: endpoint, role: .control)
+            for channel in formerlyAllowed + [oldSaved] {
+                let opened = try await channel.open()
+                try requireHost(opened, "Historical channel was rejected by the permissive host")
+            }
+            let admitted = ContinuousClock.now + .seconds(2)
+            while !listener.authenticatedRoles.contains(.portMapping) && ContinuousClock.now < admitted {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            listener.access.managed.update(.organization)
+            try await closed(formerlyAllowed + [oldSaved], label: "Strict policy closes old desktop, file and mapping channels")
+            for role in [MediaChannelRole.control, .fileTransfer, .portMapping] {
+                let historical = try HostCheckChannel(listener.oldPairing, endpoint: endpoint, role: role)
+                _ = try await historical.open()
+                try await closed([historical], label: "Historical pairing was admitted while strict")
+            }
+            for key in [oldCredential.pairingKey, listener.formerApproval.pairingKey] {
+                let cached = try HostCheckChannel(key, endpoint: endpoint, role: .control)
+                _ = try await cached.open()
+                try await closed([cached], label: "An existing saved credential was admitted while strict")
+            }
+            listener.access.managed.update(.personal)
+            listener.resetRoles()
+            print("PASS managed host closes historical desktop, file and mapping channels")
             let legacy = try HostCheckChannel(PairingKey.generate(), endpoint: endpoint, role: .control)
             try await assertReject(legacy)
 
