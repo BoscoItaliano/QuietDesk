@@ -247,7 +247,7 @@ struct MobileSessionContainerView: View {
                     mapping: mapping,
                     virtualMouseExpanded: virtualMouseExpanded && showVirtualMouse && !controlsHidden && keyboardMode == nil && !gameKeysActive,
                     gameKeysActive: gameKeysActive,
-                    surfaceBlocked: operationsVisible || scenePhase != .active || !connected,
+                    surfaceBlocked: operationsVisible || passwordSheet || gameProfileSheet || scenePhase != .active || !connected,
                     keyboardPresented: $keyboardPresented,
                     zoomScale: $zoomScale,
                     landscape: $landscape

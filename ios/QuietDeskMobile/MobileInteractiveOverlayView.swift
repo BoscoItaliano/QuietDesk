@@ -81,7 +81,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
     private let videoView = MobileSampleBufferUIView()
     private let cursorImageView = UIImageView()
     private let fallbackCursorLayer = CAShapeLayer()
-    private let hiddenInput = BackspaceAwareTextField()
+    private let hiddenInput = MobileRemoteImeField()
     private let draggingLabel = UILabel()
 
     private(set) var currentZoomScale: CGFloat = 1.0
@@ -99,7 +99,9 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
     private var lastTap: (position: CGPoint, time: TimeInterval, count: Int)?
     private var virtualMouseExpanded = false
     private var gameKeysActive = false
+    private var hardwareKeyboardBlocked = false
     private var keyboardRequested = false
+    private var imeFlushTask: Task<Void, Never>?
     private var lastCursorPngCount: Int = -1
     private var pointerLocked = false
     private var gcObservers: [NSObjectProtocol] = []
@@ -154,6 +156,8 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
         configureGestureRecognizers()
         configureHardwarePeripherals()
         configureDraggingLabel()
+        NotificationCenter.default.addObserver(self, selector: #selector(lostKeyWindow),
+                                               name: UIWindow.didResignKeyNotification, object: nil)
     }
 
     override func viewDidLayoutSubviews() {
@@ -167,6 +171,11 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
         reportOrientation()
     }
 
+    override func viewWillTransition(to size: CGSize, with coordinator: any UIViewControllerTransitionCoordinator) {
+        discardImeText()
+        super.viewWillTransition(to: size, with: coordinator)
+    }
+
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         reportOrientation()
@@ -175,6 +184,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        discardImeText()
         collaborationSurface.cancelContacts()
         finishTwoFingerGesture(cancelled: true)
         if oneFingerPanMode == .directTouch || longPressMode != nil {
@@ -187,6 +197,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
     }
 
     deinit {
+        NotificationCenter.default.removeObserver(self)
         for obs in gcObservers {
             NotificationCenter.default.removeObserver(obs)
         }
@@ -195,6 +206,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
 
     func syncSessionState(virtualMouseExpanded: Bool, surfaceBlocked: Bool, gameKeysActive: Bool) {
         self.gameKeysActive = gameKeysActive
+        hardwareKeyboardBlocked = surfaceBlocked
         collaborationSurface.sync(blocked: surfaceBlocked)
         let mouseMode = session.collaboration.mode == .mouse
         for gesture in view.gestureRecognizers ?? [] where gesture.isEnabled != mouseMode {
@@ -221,10 +233,13 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
         keyboardRequested = wantVisible
         guard isViewLoaded, view.window != nil else { return }
         if wantVisible && !hiddenInput.isFirstResponder {
+            discardImeText()
+            session.releaseAllInputs()
             if !hiddenInput.becomeFirstResponder() {
                 DispatchQueue.main.async { [weak self] in self?.onKeyboardVisibilityChanged?(false) }
             }
         } else if !wantVisible && hiddenInput.isFirstResponder {
+            discardImeText()
             hiddenInput.resignFirstResponder()
         }
     }
@@ -644,40 +659,61 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
         hiddenInput.returnKeyType = .default
         hiddenInput.text = Self.sentinel
         hiddenInput.delegate = self
-        hiddenInput.onDeleteBackwardWhenEmpty = { [weak self] in
-            self?.session.tapKey(0x33)
-        }
+        hiddenInput.onCompositionChange = { [weak self] in self?.hiddenTextDidChange() }
         hiddenInput.addTarget(self, action: #selector(hiddenTextDidChange), for: .editingChanged)
         view.addSubview(hiddenInput)
+    }
 
+    private var canForwardIme: Bool {
+        keyboardRequested && hiddenInput.isFirstResponder && view.window?.isKeyWindow == true && session.effectiveCanControl
     }
 
     @objc private func hiddenTextDidChange() {
-        // Wait while IME (e.g. Pinyin / Kana) is actively composing marked text.
-        if hiddenInput.markedTextRange != nil {
-            return
+        imeFlushTask?.cancel()
+        imeFlushTask = Task { @MainActor [weak self] in
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            self?.flushImeText()
         }
+    }
+
+    private func flushImeText(submitReturn: Bool = false) {
+        guard canForwardIme, hiddenInput.markedTextRange == nil else { return }
         let raw = hiddenInput.text ?? ""
-        if raw.isEmpty {
-            // User pressed Backspace and consumed the sentinel.
+        let composed = hiddenInput.hadComposition
+        let committed = raw.hasPrefix(Self.sentinel) ? String(raw.dropFirst()) : raw
+        discardImeText()
+        if !committed.isEmpty {
+            session.sendCommittedText(committed, submitReturn: submitReturn, composed: composed)
+        } else if submitReturn {
+            session.tapKey(0x24)
+        } else if raw.isEmpty && !composed {
             session.tapKey(0x33)
-            hiddenInput.text = Self.sentinel
-            return
         }
-        let committed = raw.replacingOccurrences(of: Self.sentinel, with: "")
-        guard !committed.isEmpty else { return }
+    }
+
+    private func discardImeText() {
+        imeFlushTask?.cancel()
+        imeFlushTask = nil
+        hiddenInput.hadComposition = false
         hiddenInput.text = Self.sentinel
-        session.sendCommittedText(committed)
+    }
+
+    @objc private func lostKeyWindow(_ note: Notification) {
+        guard let window = note.object as? UIWindow, window === viewIfLoaded?.window else { return }
+        discardImeText()
+        session.releaseAllInputs()
     }
 
     func textFieldShouldReturn(_ textField: UITextField) -> Bool {
-        if textField.markedTextRange == nil {
-            session.tapKey(0x24)
+        if canForwardIme && textField.markedTextRange == nil {
+            flushImeText(submitReturn: true)
         }
         return false
     }
 
     func textFieldDidEndEditing(_ textField: UITextField) {
+        discardImeText()
         onKeyboardVisibilityChanged?(false)
     }
 
@@ -716,7 +752,8 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
         keyboard.keyboardInput?.keyChangedHandler = { [weak self] _, _, keyCode, pressed in
             guard let macCode = MobileKeyMap.macKeyCode(for: keyCode) else { return }
             Task { @MainActor [weak self] in
-                guard let self, !self.gameKeysActive else { return }
+                guard let self, !self.hardwareKeyboardBlocked, !self.gameKeysActive,
+                      !self.hiddenInput.isFirstResponder, self.viewIfLoaded?.window?.isKeyWindow == true else { return }
                 if keyCode == .escape && pressed && self.pointerLocked {
                     self.pointerLocked = false
                     self.setNeedsUpdateOfPrefersPointerLocked()
@@ -830,15 +867,24 @@ private final class MobileTwoFingerMotion: UIGestureRecognizer {
     }
 }
 
-private final class BackspaceAwareTextField: UITextField {
-    var onDeleteBackwardWhenEmpty: (() -> Void)?
+private final class MobileRemoteImeField: UITextField {
+    var hadComposition = false
+    var onCompositionChange: (() -> Void)?
+
+    override func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
+        hadComposition = hadComposition || !(markedText?.isEmpty ?? true)
+        super.setMarkedText(markedText, selectedRange: selectedRange)
+        onCompositionChange?()
+    }
+
+    override func unmarkText() {
+        super.unmarkText()
+        onCompositionChange?()
+    }
 
     override func deleteBackward() {
-        let current = text ?? ""
-        if markedTextRange == nil && current.isEmpty {
-            onDeleteBackwardWhenEmpty?()
-        }
         super.deleteBackward()
+        onCompositionChange?()
     }
 }
 

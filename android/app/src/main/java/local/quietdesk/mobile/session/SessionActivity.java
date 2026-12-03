@@ -25,10 +25,8 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
-import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
-import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.DisplayCutout;
 import android.view.Gravity;
@@ -41,8 +39,6 @@ import android.view.ViewConfiguration;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
-import android.view.inputmethod.BaseInputConnection;
-import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.CheckBox;
@@ -135,7 +131,6 @@ public final class SessionActivity extends Activity implements TouchInputControl
     public static long lastSessionEndedElapsedMs() {
         return lastSessionEndedElapsedMs;
     }
-    private static final String IME_SENTINEL = "\u200B";
     private static final int REQ_PICK_SEND_FILES = 401;
     private static final int REQ_PICK_SAVE_FILES = 402;
     private ArrayList<String> receivedFiles;
@@ -207,7 +202,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private FrameLayout zoomContainer;
     private SurfaceView surfaceView;
     private CursorOverlayView cursorView;
-    private EditText hiddenImeInput;
+    private RemoteImeInput hiddenImeInput;
 
     private String hostName = "";
     private TextView panelStatus;
@@ -321,7 +316,6 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private View operationsDismissLayer;
     private LinearLayout operationsContent;
     private boolean customBitrate;
-    private boolean updatingImeText;
     private boolean polling;
 
     // 0 = off, 1 = one-shot, 2 = locked
@@ -643,75 +637,32 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void setupHiddenImeField() {
-        hiddenImeInput = new EditText(this) {
+        hiddenImeInput = new RemoteImeInput(this, this::canForwardIme, this::handleCommittedImeText,
+                key -> sendMacKeyTap(key, 0L)) {
             @Override
             public boolean onKeyPreIme(int keyCode, KeyEvent event) {
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R
                         && keyCode == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
                     keyboardRequested = false;
                     keyboardPanelVisible = false;
+                    discard();
                     updateSessionChrome();
                 }
                 return super.onKeyPreIme(keyCode, event);
             }
         };
-        hiddenImeInput.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        hiddenImeInput.setImeOptions(EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_ACTION_NONE);
-        hiddenImeInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        hiddenImeInput.setText(IME_SENTINEL);
-        hiddenImeInput.setSelection(IME_SENTINEL.length());
         hiddenImeInput.setAlpha(0f);
         FrameLayout.LayoutParams imeLp = new FrameLayout.LayoutParams(dp(2), dp(2), Gravity.TOP | Gravity.START);
         stageLayout.addView(hiddenImeInput, imeLp);
-
-        hiddenImeInput.setOnKeyListener((v, keyCode, event) -> {
-            if (keyCode == KeyEvent.KEYCODE_DEL && event.getAction() == KeyEvent.ACTION_DOWN) {
-                sendMacKeyTap(0x33, 0L);
-                return true;
-            }
-            if (keyCode == KeyEvent.KEYCODE_ENTER && event.getAction() == KeyEvent.ACTION_DOWN) {
-                sendMacKeyTap(0x24, 0L);
-                return true;
-            }
-            return false;
-        });
-
-        hiddenImeInput.addTextChangedListener(new TextWatcher() {
-            @Override
-            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-
-            @Override
-            public void onTextChanged(CharSequence s, int start, int before, int count) {}
-
-            @Override
-            public void afterTextChanged(Editable s) {
-                if (updatingImeText) {
-                    return;
-                }
-                if (BaseInputConnection.getComposingSpanStart(s) != -1) {
-                    return;
-                }
-                String raw = s.toString();
-                if (raw.isEmpty()) {
-                    sendMacKeyTap(0x33, 0L);
-                    resetImeSentinel();
-                    return;
-                }
-                String committed = raw.replace(IME_SENTINEL, "");
-                if (committed.isEmpty()) {
-                    return;
-                }
-                resetImeSentinel();
-                handleCommittedImeText(committed, false);
-            }
-        });
     }
 
-    private void resetImeSentinel() {
-        updatingImeText = true;
-        hiddenImeInput.setText(IME_SENTINEL);
-        hiddenImeInput.setSelection(IME_SENTINEL.length());
-        updatingImeText = false;
+    private boolean canForwardIme() {
+        return canInjectControl() && keyboardPanelVisible && !computerKeyboardSelected
+                && hasWindowFocus() && hiddenImeInput.hasFocus();
+    }
+
+    private void discardImeText() {
+        if (hiddenImeInput != null) hiddenImeInput.discard();
     }
 
     private void configureSessionInsets(LinearLayout root) {
@@ -732,6 +683,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         keyboardRequested = false;
                         if (!computerKeyboardSelected) {
                             keyboardPanelVisible = false;
+                            discardImeText();
+                            if (hiddenImeInput.hasFocus()) stageLayout.requestFocus();
                         }
                     }
                     updateSessionChrome();
@@ -875,6 +828,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     public void onConfigurationChanged(Configuration configuration) {
         super.onConfigurationChanged(configuration);
         if (sessionRow != null) {
+            discardImeText();
             clearGameKeys();
             collaboration.cancelGesture();
             sessionAudio.stopTalking();
@@ -1611,6 +1565,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         if (keyCode == KeyEvent.KEYCODE_ESCAPE && event.getAction() == KeyEvent.ACTION_DOWN) {
             touchController.releasePointerCaptureIfHeld();
         }
+        if (canForwardIme()) return super.dispatchKeyEvent(event);
         if (canUseGameKeys() && event.getDeviceId() > 0) return true;
         if (canInjectControl() && event.getDeviceId() > 0) {
             boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
@@ -1637,6 +1592,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void handleCommittedImeText(String text, boolean submitReturn) {
+        handleCommittedImeText(text, submitReturn, false);
+    }
+
+    private void handleCommittedImeText(String text, boolean submitReturn, boolean composed) {
         if (!canInjectControl() || text == null || text.isEmpty()) {
             return;
         }
@@ -1644,7 +1603,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         boolean singleAscii = text.length() == 1 && text.charAt(0) < 128;
 
         try {
-            if (supportsTypeText && (!singleAscii || (!hasNonShiftSticky && submitReturn))) {
+            if (supportsTypeText && (composed || !singleAscii || (!hasNonShiftSticky && submitReturn))) {
                 JSONObject cmd = new JSONObject();
                 cmd.put("op", "typeText");
                 cmd.put("text", text);
@@ -1656,7 +1615,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
             JSONObject cmd = new JSONObject();
             cmd.put("op", "asciiText");
             cmd.put("text", text);
-            cmd.put("stickyFlags", activeModifierFlags());
+            cmd.put("stickyFlags", composed ? 0L : activeModifierFlags());
             NativeBridge.viewerCommand(sessionHandle, cmd.toString());
             if (submitReturn) {
                 sendMacKeyTap(0x24, 0L);
@@ -1742,7 +1701,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 }
                 InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
                 if (imm != null && hiddenImeInput.requestFocus()) {
-                    resetImeSentinel();
+                    sendCommandJson("{\"op\":\"releaseInput\"}");
+                    discardImeText();
                     keyboardRequested = imm.showSoftInput(hiddenImeInput, InputMethodManager.SHOW_IMPLICIT);
                 }
             });
@@ -1750,6 +1710,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void dismissInputMethod() {
+        discardImeText();
         if (keyboardRequested || keyboardVisible || hiddenImeInput.hasFocus()) {
             InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
             if (imm != null) {
@@ -1905,6 +1866,11 @@ public final class SessionActivity extends Activity implements TouchInputControl
     @Override
     public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
+        if (!focused) {
+            discardImeText();
+            sendCommandJson("{\"op\":\"releaseInput\"}");
+            if (virtualMouse != null) clearAllStickyModifiers();
+        }
         syncGameKeys();
         if (!focused && collaboration != null) {
             clearGameKeys();
@@ -1917,6 +1883,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     @Override
     protected void onPause() {
+        discardImeText();
         clearGameKeys();
         collaboration.cancelGesture();
         sessionAudio.suspend();
@@ -2056,6 +2023,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         if (!canInjectControl()) {
                             touchController.cancelInteractions();
                             clearAllStickyModifiers();
+                            hideSoftKeyboard();
                         }
                         updateSessionChrome();
                         refreshOperationsPage(true);

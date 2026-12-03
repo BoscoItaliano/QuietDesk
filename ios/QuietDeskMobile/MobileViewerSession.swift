@@ -565,9 +565,13 @@ public final class MobileViewerSession: ObservableObject {
 
     func sendGameKey(_ code: UInt16, down: Bool) {
         guard effectiveCanControl, let peer = inputPeer else { return }
+        sendKeyEdge(code, down: down, flags: 0, peer: peer)
+    }
+
+    private func sendKeyEdge(_ code: UInt16, down: Bool, flags: UInt64, peer: Peer) {
         var input = RemoteInput(kind: down ? .keyDown : .keyUp)
         input.keyCode = code
-        input.flags = MobileKeyMap.intrinsicFlags(for: code)
+        input.flags = MobileKeyMap.intrinsicFlags(for: code) | flags
         if let message = try? Wire.json(.input, input) { peer.send(message) }
     }
 
@@ -623,12 +627,11 @@ public final class MobileViewerSession: ObservableObject {
         }
     }
 
-    /// Routes soft-keyboard text commits: single ASCII with active modifiers uses keystrokes;
-    /// multi-character or non-ASCII (e.g. Chinese IME) uses `typeTextV1` when negotiated.
-    public func sendCommittedText(_ text: String, submitReturn: Bool = false) {
+    /// Routes local text commits without carrying shortcut modifiers into IME candidates.
+    public func sendCommittedText(_ text: String, submitReturn: Bool = false, composed: Bool = false) {
         guard effectiveCanControl, !text.isEmpty, let peer = inputPeer else { return }
 
-        if text.count == 1, let onlyChar = text.first, let (code, needsShift) = MobileKeyMap.asciiKey(for: onlyChar) {
+        if !composed, text.count == 1, let onlyChar = text.first, let (code, needsShift) = MobileKeyMap.asciiKey(for: onlyChar) {
             if stickyModifiers.hasNonShiftActive || !supportsTypeText {
                 let shiftFlag = needsShift ? MobileKeyMap.flagShift : 0
                 tapKey(code, extraFlags: shiftFlag)
@@ -646,13 +649,21 @@ public final class MobileViewerSession: ObservableObject {
             return
         }
 
-        // Fallback for legacy hosts without typeTextV1: send representable ASCII characters.
+        // Legacy hosts can receive the ASCII subset as physical keys.
+        func sendAsciiKey(_ code: UInt16, flags: UInt64 = 0) {
+            if composed {
+                sendKeyEdge(code, down: true, flags: flags, peer: peer)
+                sendKeyEdge(code, down: false, flags: flags, peer: peer)
+            } else {
+                tapKey(code, extraFlags: flags)
+            }
+        }
         for ch in text {
             guard let (code, needsShift) = MobileKeyMap.asciiKey(for: ch) else { continue }
-            let shiftFlag = needsShift ? MobileKeyMap.flagShift : 0
-            tapKey(code, extraFlags: shiftFlag)
+            sendAsciiKey(code, flags: needsShift ? MobileKeyMap.flagShift : 0)
         }
-        if submitReturn { tapKey(0x24) }
+        if submitReturn { sendAsciiKey(0x24) }
+        if composed { stickyModifiers.consumeOneShot() }
     }
 
     public func sendSecurePassword(_ password: String, submitReturn: Bool) throws {
