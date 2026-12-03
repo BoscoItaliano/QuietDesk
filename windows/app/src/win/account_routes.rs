@@ -618,6 +618,11 @@ pub struct ViewerToolsRoute {
 }
 
 impl ViewerToolsRoute {
+    pub(super) fn file_history_target(&self) -> Option<super::file_viewer::history::Target> {
+        let ToolsOwner::Account { member, peer, .. } = &self.owner else { return None };
+        Some(super::file_viewer::history::Target { member: member.clone(), peer: *peer })
+    }
+
     pub(super) fn active(&self) -> bool {
         credential_current(&self.credential)
             && match &self.owner {

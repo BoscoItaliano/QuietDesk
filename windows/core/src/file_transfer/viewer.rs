@@ -60,12 +60,37 @@ pub struct DownloadTask {
     id: Uuid,
     revision: Option<(u64, Option<f64>)>,
     staged: bool,
+    persistent: bool,
 }
 
 impl DownloadTask {
     pub fn new(folder: LocalFolder, name: String) -> Result<Self> {
         storage::name(&name)?;
-        Ok(Self { folder, name, id: Uuid::new_v4(), revision: None, staged: false })
+        Ok(Self { folder, name, id: Uuid::new_v4(), revision: None, staged: false, persistent: false })
+    }
+
+    pub fn persistent(folder: LocalFolder, name: String, id: Uuid, size: u64, modified: Option<f64>) -> Result<Self> {
+        let mut task = Self::new(folder, name)?;
+        task.id = id;
+        let part = task.staging();
+        task.staged = match task.folder.directory.partial(&part, false) {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(error) => return Err(storage::disk_error(error)),
+        };
+        task.revision = Some((size, modified));
+        task.persistent = true;
+        Ok(task)
+    }
+
+    pub fn discard(&self) -> Result<()> {
+        let part = self.staging();
+        let directory = &self.folder.directory;
+        match directory.partial(&part, false) {
+            Ok(file) => directory.remove_partial(&part, &file).map_err(storage::disk_error),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(storage::disk_error(error)),
+        }
     }
 
     fn staging(&self) -> String {
@@ -75,10 +100,8 @@ impl DownloadTask {
 
 impl Drop for DownloadTask {
     fn drop(&mut self) {
-        let part = self.staging();
-        let directory = &self.folder.directory;
-        if let Ok(file) = directory.partial(&part, false) {
-            let _ = directory.remove_partial(&part, &file);
+        if !self.persistent {
+            let _ = self.discard();
         }
     }
 }
@@ -125,11 +148,15 @@ impl FileTransferViewer {
     }
 
     pub async fn request_distribution(&mut self, item_count: usize) -> Result<String> {
+        self.request_distribution_at(item_count, None).await
+    }
+
+    pub async fn request_distribution_at(&mut self, item_count: usize, destination: Option<String>) -> Result<String> {
         if !self.distribution {
             return Err(protocol_error());
         }
         let id = Uuid::new_v4();
-        Control::RequestDistribution { id, destination: None, item_count }.send(self.stream()).await?;
+        Control::RequestDistribution { id, destination, item_count }.send(self.stream()).await?;
         let reply = control_reply(self.read_with_timeout(Duration::from_secs(120)).await?)?;
         match reply {
             Control::DistributionApproved { id: reply, destination } if reply == id => {
@@ -308,7 +335,7 @@ impl FileTransferViewer {
         progress: impl Fn(u64, u64) -> TransferAction,
     ) -> Result<TransferOutcome> {
         let mut offset = file.metadata().await?.len();
-        if revision.is_some() && !self.checksums {
+        if revision.is_some() && !self.checksums && offset != 0 {
             return Err(protocol_error());
         }
         let mut digest = if self.checksums { Some(hash_prefix(file, offset).await?) } else { None };

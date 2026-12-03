@@ -1,5 +1,9 @@
-use super::account_routes::ViewerToolsRoute;
+pub(super) mod history;
+
+use super::account::{Account, Membership};
+use super::account_routes::{ViewerTarget, ViewerToolsRoute};
 use super::util::{failed, wide};
+use history::{Entry, Journal, Mapping, Payload, State, Target};
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::file_transfer::{
     DistributionGrant, DistributionRequest, DownloadTask, FileEntry, FileKind, FileListing, FileTransferViewer, LocalFolder, TransferAction, TransferOutcome,
@@ -48,55 +52,89 @@ pub(super) fn prepare(owner: HWND, runtime: &Handle, target: super::account_rout
 }
 
 pub(super) fn open(owner: HWND, runtime: &Handle, route: ViewerToolsRoute) {
+    let Some(target) = route.file_history_target() else { return };
+    let Some(mut journal) = show_result(owner, Journal::open()) else { return };
     let mut requested = String::new();
-    let mut mapping = None;
     loop {
         let path = requested.clone();
         let Some(result) = run(owner, runtime, route.clone(), w!("正在读取远端文件夹"), move |mut client, _| async move { client.list(path).await })
         else {
             break;
         };
-        let listing = match result {
-            Ok(listing) => listing,
-            Err(error) => {
-                message(owner, &error.to_string());
-                break;
-            }
-        };
-        match browse(owner, &listing, mapping.as_ref().map(|(path, _): &(PathBuf, LocalFolder)| path.as_path())) {
+        let Some(listing) = show_result(owner, result) else { break };
+        let mapped = journal.mapping(&target, &listing.path).map(Path::to_path_buf);
+        match browse(owner, &listing, mapped.as_deref()) {
             Choice::Enter(folder) => requested = folder,
             Choice::Map => {
-                if let Some(folder) = pick_folder(owner, w!("选择映射到此文件中心的本机文件夹")) {
-                    mapping = Some(folder);
+                if let Some((local, _)) = pick_folder(owner, w!("选择映射到此文件中心的本机文件夹")) {
+                    journal.mappings.retain(|mapping| mapping.target != target || mapping.remote != listing.path);
+                    journal.mappings.push(Mapping { target: target.clone(), remote: listing.path.clone(), local });
+                    if show_result(owner, journal.save()).is_none() {
+                        break;
+                    }
                 }
             }
-            Choice::Unmap => mapping = None,
+            Choice::Unmap => {
+                journal.mappings.retain(|mapping| mapping.target != target || mapping.remote != listing.path);
+                if show_result(owner, journal.save()).is_none() {
+                    break;
+                }
+            }
             Choice::Upload => {
-                let mut sources = pick_sources(owner, false, mapping.as_ref());
-                if let Some(source) = sources.pop()
-                    && let Some(client) = connect(owner, runtime, route.clone(), false, 0)
-                {
-                    let result = upload(owner, runtime, &route, client.0, source, listing.path.clone(), false);
+                let mapping = match mapped {
+                    Some(path) => {
+                        let Some(folder) = show_result(owner, LocalFolder::open(&path, Arc::new(super::clipboard_storage::WindowsStorage))) else { continue };
+                        Some((path, folder))
+                    }
+                    None => None,
+                };
+                let Some(source) = pick_sources(owner, false, mapping.as_ref()).pop() else { continue };
+                let destination = Some(listing.path.clone());
+                let target = target.clone();
+                let Some(Ok(entry)) = wait(owner, runtime, w!("正在校验本机文件"), ProgressMode::Abort, move |_| async move {
+                    tokio::task::spawn_blocking(move || Entry::upload(target, String::new(), &source, destination, None))
+                        .await
+                        .map_err(|_| DeskError::invalid("无法校验本机文件"))?
+                })
+                .map(|result| result.inspect_err(|error| message(owner, &error.to_string()))) else {
+                    continue;
+                };
+                journal.tasks.push(entry);
+                if show_result(owner, journal.save()).is_none() {
+                    break;
+                }
+                let index = journal.tasks.len() - 1;
+                if let Some((client, _)) = connect(owner, runtime, route.clone(), false, 0, None) {
+                    let result = run_upload(owner, runtime, &route, client, &mut journal, index, false, false);
                     report(owner, result.map(|(_, result)| result), "上传完成");
                 }
             }
             Choice::Download(entry) => {
-                let folder = match &mapping {
-                    Some((_, folder)) => folder.clone(),
+                let folder = match mapped {
+                    Some(path) => path,
                     None => {
-                        let Some((_, folder)) = pick_folder(owner, w!("选择接收文件的本机文件夹")) else { continue };
-                        folder
+                        let Some((path, _)) = pick_folder(owner, w!("选择接收文件的本机文件夹")) else { continue };
+                        path
                     }
                 };
-                let task = match DownloadTask::new(folder, entry.name) {
-                    Ok(task) => task,
-                    Err(error) => {
-                        message(owner, &error.to_string());
-                        continue;
-                    }
-                };
-                if let Some((client, _)) = connect(owner, runtime, route.clone(), false, 0) {
-                    download(owner, runtime, &route, client, task, entry.path);
+                journal.tasks.push(Entry {
+                    id: Uuid::new_v4(),
+                    target: target.clone(),
+                    label: String::new(),
+                    folder,
+                    name: entry.name,
+                    destination: None,
+                    mapped_destination: None,
+                    batch: None,
+                    payload: Payload::Download { source: entry.path, size: entry.size, modified: entry.modified_at },
+                    state: State::Interrupted,
+                });
+                if show_result(owner, journal.save()).is_none() {
+                    break;
+                }
+                let index = journal.tasks.len() - 1;
+                if let Some((client, _)) = connect(owner, runtime, route.clone(), false, 0, None) {
+                    run_download(owner, runtime, &route, client, &mut journal, index, false);
                 }
             }
             Choice::Close => break,
@@ -104,7 +142,71 @@ pub(super) fn open(owner: HWND, runtime: &Handle, route: ViewerToolsRoute) {
     }
 }
 
-fn connect(owner: HWND, runtime: &Handle, route: ViewerToolsRoute, distribution: bool, count: usize) -> Option<(FileTransferViewer, String)> {
+fn show_result<T>(owner: HWND, result: Result<T>) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            message(owner, &error.to_string());
+            None
+        }
+    }
+}
+
+fn run_upload(
+    owner: HWND,
+    runtime: &Handle,
+    route: &ViewerToolsRoute,
+    client: FileTransferViewer,
+    journal: &mut Journal,
+    index: usize,
+    distribution: bool,
+    recovering: bool,
+) -> Option<(FileTransferViewer, Result<TransferOutcome>)> {
+    let entry = journal.tasks[index].clone();
+    let id = entry.id;
+    let destination = entry.destination.clone()?;
+    let source = show_result(
+        owner,
+        wait(owner, runtime, w!("正在复核本机文件"), ProgressMode::Abort, move |_| async move {
+            tokio::task::spawn_blocking(move || entry.source()).await.map_err(|_| DeskError::invalid("无法校验本机文件"))?
+        })?,
+    )?;
+    let result = upload(owner, runtime, route, client, source, destination, distribution, id, recovering)?;
+    save_outcome(owner, journal, index, &result.1)?;
+    Some(result)
+}
+
+fn run_download(owner: HWND, runtime: &Handle, route: &ViewerToolsRoute, client: FileTransferViewer, journal: &mut Journal, index: usize, recovering: bool) {
+    let entry = &journal.tasks[index];
+    let Payload::Download { source, size, modified } = &entry.payload else { return };
+    if recovering && !client.supports_resume() {
+        return message(owner, "对端不支持带校验的恢复");
+    }
+    let Some(folder) = show_result(owner, entry.folder()) else { return };
+    let Some(task) = show_result(owner, DownloadTask::persistent(folder, entry.name.clone(), entry.id, *size, *modified)) else { return };
+    if let Some(outcome) = download(owner, runtime, route, client, task, source.clone()) {
+        save_outcome(owner, journal, index, &outcome);
+        report(owner, Some(outcome), "下载完成");
+    }
+}
+
+fn save_outcome(owner: HWND, journal: &mut Journal, index: usize, outcome: &Result<TransferOutcome>) -> Option<()> {
+    journal.tasks[index].state = match outcome {
+        Ok(TransferOutcome::Completed(_)) => State::Completed,
+        Ok(TransferOutcome::Cancelled) => State::Cancelled,
+        _ => return Some(()),
+    };
+    show_result(owner, journal.save())
+}
+
+fn connect(
+    owner: HWND,
+    runtime: &Handle,
+    route: ViewerToolsRoute,
+    distribution: bool,
+    count: usize,
+    destination: Option<String>,
+) -> Option<(FileTransferViewer, String)> {
     let heading = if distribution { w!("等待目标设备批准分发") } else { w!("正在连接文件服务") };
     match wait(owner, runtime, heading, ProgressMode::Abort, move |_| async move {
         tokio::select! {
@@ -115,7 +217,7 @@ fn connect(owner: HWND, runtime: &Handle, route: ViewerToolsRoute, distribution:
                 let name = super::app::computer_name();
                 if distribution {
                     let mut client = FileTransferViewer::connect_distribution(stream, &name).await?;
-                    let path = client.request_distribution(count).await?;
+                    let path = client.request_distribution_at(count, destination).await?;
                     Ok((client, path))
                 } else {
                     Ok((FileTransferViewer::connect(stream, &name).await?, String::new()))
@@ -135,6 +237,7 @@ fn connect(owner: HWND, runtime: &Handle, route: ViewerToolsRoute, distribution:
 struct Source {
     file: Arc<std::fs::File>,
     name: String,
+    folder: PathBuf,
 }
 
 fn upload(
@@ -145,9 +248,13 @@ fn upload(
     source: Source,
     path: String,
     distribution: bool,
+    id: Uuid,
+    recovering: bool,
 ) -> Option<(FileTransferViewer, Result<TransferOutcome>)> {
-    let mut resume = false;
-    let id = Uuid::new_v4();
+    if recovering && !distribution && !client.supports_resume() {
+        return Some((client, Err(DeskError::invalid("对端不支持带校验的恢复"))));
+    }
+    let mut resume = recovering && client.supports_resume();
     loop {
         let destination = path.clone();
         let source_for_run = source.clone();
@@ -179,7 +286,7 @@ fn upload(
             Err(DeskError::Network(error)) if !distribution && client.supports_resume() && route.active() => {
                 drop(client);
                 let retry = action(owner, &format!("上传连接中断 · {error}"), &[button(RESUME, w!("重新连接并续传"))]) == RESUME;
-                let Some((next, _)) = connect(owner, runtime, route.clone(), false, 0) else {
+                let Some((next, _)) = connect(owner, runtime, route.clone(), false, 0, None) else {
                     message(owner, "无法重新连接，远端临时文件的清理状态未知。");
                     return None;
                 };
@@ -199,7 +306,14 @@ fn upload(
     }
 }
 
-fn download(owner: HWND, runtime: &Handle, route: &ViewerToolsRoute, mut client: FileTransferViewer, mut task: DownloadTask, source: String) {
+fn download(
+    owner: HWND,
+    runtime: &Handle,
+    route: &ViewerToolsRoute,
+    mut client: FileTransferViewer,
+    mut task: DownloadTask,
+    source: String,
+) -> Option<Result<TransferOutcome>> {
     loop {
         let path = source.clone();
         let active = route.clone();
@@ -223,15 +337,18 @@ fn download(owner: HWND, runtime: &Handle, route: &ViewerToolsRoute, mut client:
                 if action(owner, &format!("下载连接中断 · {error}"), &[button(RESUME, w!("重新连接并续传"))]) != RESUME {
                     break;
                 }
-                let Some((next, _)) = connect(owner, runtime, route.clone(), false, 0) else { break };
+                let Some((next, _)) = connect(owner, runtime, route.clone(), false, 0, None) else { break };
                 (client, task) = (next, next_task);
             }
             result => {
-                report(owner, Some(result), "下载完成");
-                break;
+                if matches!(result, Ok(TransferOutcome::Cancelled)) {
+                    return Some(next_task.discard().map(|()| TransferOutcome::Cancelled));
+                }
+                return Some(result);
             }
         }
     }
+    None
 }
 
 enum Choice {
@@ -395,7 +512,7 @@ fn pick_sources(owner: HWND, multiple: bool, mapping: Option<&(PathBuf, LocalFol
                 None => LocalFolder::open(parent, Arc::new(super::clipboard_storage::WindowsStorage))?,
             };
             let name = path.file_name().and_then(|name| name.to_str()).ok_or_else(|| DeskError::invalid("无效的本机文件名"))?;
-            Ok(Source { file: Arc::new(folder.source(name)?), name: name.into() })
+            Ok(Source { file: Arc::new(folder.source(name)?), name: name.into(), folder: parent.to_path_buf() })
         })
         .collect();
     match sources {
@@ -533,20 +650,32 @@ const SEND: i32 = 224;
 const RETRY: i32 = 225;
 const REVOKE: i32 = 226;
 const APPROVE: i32 = 227;
+const HISTORY: i32 = 228;
+const REMOVE: i32 = 229;
 
 pub(super) enum CenterAction {
     Browse,
     Distribute,
     Grants,
+    History,
     Close,
 }
 
 pub(super) fn center(owner: HWND) -> CenterAction {
-    match action(owner, "文件中心", &[button(BROWSE, w!("打开所选设备的文件")), button(DISTRIBUTE, w!("分发到多台设备…")), button(GRANTS, w!("管理接收批准…"))])
-    {
+    match action(
+        owner,
+        "文件中心",
+        &[
+            button(BROWSE, w!("打开所选设备的文件")),
+            button(DISTRIBUTE, w!("分发到多台设备…")),
+            button(GRANTS, w!("管理接收批准…")),
+            button(HISTORY, w!("传输历史…")),
+        ],
+    ) {
         BROWSE => CenterAction::Browse,
         DISTRIBUTE => CenterAction::Distribute,
         GRANTS => CenterAction::Grants,
+        HISTORY => CenterAction::History,
         _ => CenterAction::Close,
     }
 }
@@ -596,12 +725,18 @@ pub(super) fn grants(owner: HWND, grants: &mut Vec<IncomingGrant>) {
 }
 
 struct BatchTarget {
-    completed: usize,
-    status: String,
     selected: bool,
 }
 
-pub(super) fn distribute(owner: HWND, runtime: &Handle, names: &[String], make_target: impl Fn(usize) -> super::account_routes::ViewerTarget) {
+pub(super) fn distribute(
+    owner: HWND,
+    runtime: &Handle,
+    account: Account,
+    member: Membership,
+    peers: &[Uuid],
+    names: &[String],
+    make_target: impl Fn(usize) -> super::account_routes::ViewerTarget,
+) {
     if names.is_empty() {
         return message(owner, "当前账号没有可选择的其他设备。");
     }
@@ -609,7 +744,7 @@ pub(super) fn distribute(owner: HWND, runtime: &Handle, names: &[String], make_t
     if sources.is_empty() {
         return;
     }
-    let mut targets: Vec<_> = names.iter().map(|_| BatchTarget { completed: 0, status: String::new(), selected: false }).collect();
+    let mut targets: Vec<_> = names.iter().map(|_| BatchTarget { selected: false }).collect();
     loop {
         let count = targets.iter().filter(|target| target.selected).count();
         let labels: Vec<_> =
@@ -627,59 +762,178 @@ pub(super) fn distribute(owner: HWND, runtime: &Handle, names: &[String], make_t
             _ => return,
         }
     }
-    let mut indexes: Vec<_> = targets.iter().enumerate().filter_map(|(index, target)| target.selected.then_some(index)).collect();
-    loop {
-        for index in indexes.drain(..) {
-            let target = &mut targets[index];
-            let remaining = &sources[target.completed..];
-            target.status = "批准未完成或连接失败".into();
-            let Some(route) = prepare(owner, runtime, make_target(index)) else { continue };
-            let Some((mut client, destination)) = connect(owner, runtime, route.clone(), true, remaining.len()) else { continue };
-            for source in remaining {
-                let result = upload(owner, runtime, &route, client, source.clone(), destination.clone(), true);
-                let Some((next, outcome)) = result else {
-                    target.status = "传输已中断".into();
-                    break;
-                };
-                client = next;
-                match outcome {
-                    Ok(TransferOutcome::Completed(_)) => {
-                        target.completed += 1;
-                    }
-                    Ok(_) => {
-                        target.status = "已取消".into();
-                        break;
-                    }
-                    Err(error) => {
-                        target.status = error.to_string();
-                        break;
-                    }
+    let Some(mut journal) = show_result(owner, Journal::open()) else { return };
+    let batch = Uuid::new_v4();
+    let selections = targets
+        .iter()
+        .enumerate()
+        .filter(|(_, target)| target.selected)
+        .map(|(index, _)| (Target { member: member.clone(), peer: peers[index] }, names[index].clone()))
+        .collect::<Vec<_>>();
+    let mapped = selections
+        .iter()
+        .map(|(target, _)| {
+            let mut matching =
+                journal.mappings.iter().filter(|mapping| &mapping.target == target && sources.iter().all(|source| source.folder == mapping.local));
+            let first = matching.next();
+            first.filter(|_| matching.next().is_none()).map(|mapping| mapping.remote.clone())
+        })
+        .collect::<Vec<_>>();
+    let Some(Ok(entries)) = wait(owner, runtime, w!("正在校验分发文件"), ProgressMode::Abort, move |_| async move {
+        tokio::task::spawn_blocking(move || {
+            let mut entries = Vec::new();
+            for source in &sources {
+                let revision = history::Revision::read(&source.file)?;
+                for ((target, label), destination) in selections.iter().zip(&mapped) {
+                    entries.push(Entry {
+                        id: Uuid::new_v4(),
+                        target: target.clone(),
+                        label: label.clone(),
+                        name: source.name.clone(),
+                        folder: source.folder.clone(),
+                        destination: None,
+                        mapped_destination: destination.clone(),
+                        batch: Some(batch),
+                        payload: Payload::Upload { revision: revision.clone() },
+                        state: State::Interrupted,
+                    });
                 }
             }
-            if target.completed == sources.len() {
-                target.status = "发送完成".into();
-            }
+            Ok(entries)
+        })
+        .await
+        .map_err(|_| DeskError::invalid("无法校验本机文件"))?
+    })
+    .map(|result| result.inspect_err(|error| message(owner, &error.to_string()))) else {
+        return;
+    };
+    let start = journal.tasks.len();
+    journal.tasks.extend(entries);
+    if show_result(owner, journal.save()).is_none() {
+        return;
+    }
+    for (index, _) in targets.iter().enumerate().filter(|(_, target)| target.selected) {
+        let indexes = (start..journal.tasks.len()).filter(|&row| journal.tasks[row].target.peer == peers[index]).collect::<Vec<_>>();
+        run_batch(owner, runtime, &mut journal, &indexes, make_target(index), false);
+    }
+    review(owner, runtime, &account, &member, &mut journal, Some(batch));
+}
+
+fn run_batch(owner: HWND, runtime: &Handle, journal: &mut Journal, indexes: &[usize], target: ViewerTarget, recovering: bool) {
+    let Some(&first) = indexes.first() else { return };
+    let entry = &journal.tasks[first];
+    let requested = entry.mapped_destination.clone().or_else(|| entry.destination.clone().filter(|path| path != "/"));
+    let Some(route) = prepare(owner, runtime, target) else { return };
+    let Some((mut client, destination)) = connect(owner, runtime, route.clone(), true, indexes.len(), requested.clone()) else { return };
+    if requested.is_some_and(|path| path != destination) {
+        return message(owner, "接收端批准的目录与任务记录不同");
+    }
+    for &index in indexes {
+        journal.tasks[index].destination = Some(destination.clone());
+    }
+    if show_result(owner, journal.save()).is_none() {
+        return;
+    }
+    for &index in indexes {
+        let Some((next, result)) = run_upload(owner, runtime, &route, client, journal, index, true, recovering) else { return };
+        client = next;
+        match result {
+            Ok(TransferOutcome::Completed(_)) => {}
+            Ok(_) => return,
+            Err(error) => return message(owner, &error.to_string()),
         }
-        let selected: Vec<_> = targets.iter().enumerate().filter_map(|(index, target)| target.selected.then_some(index)).collect();
-        let labels: Vec<_> = selected
+    }
+}
+
+pub(super) fn show_history(owner: HWND, runtime: &Handle, account: &Account, member: &Membership) {
+    let Some(mut journal) = show_result(owner, Journal::open()) else { return };
+    review(owner, runtime, account, member, &mut journal, None);
+}
+
+fn review(owner: HWND, runtime: &Handle, account: &Account, member: &Membership, journal: &mut Journal, batch: Option<Uuid>) {
+    loop {
+        if account.snapshot().and_then(|state| state.membership()).as_ref() != Some(member) {
+            return;
+        }
+        let rows = journal
+            .tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| &entry.target.member == member && batch.is_none_or(|id| entry.batch == Some(id)))
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        let labels = rows
             .iter()
             .map(|&index| {
-                let target = &targets[index];
-                format!("{} · {}/{} · {}", safe_label(&names[index]), target.completed, sources.len(), safe_label(&target.status))
+                let entry = &journal.tasks[index];
+                let state = match entry.state {
+                    State::Interrupted => "已中断 · 待复核",
+                    State::Completed => "已完成",
+                    State::Cancelled => "已取消",
+                };
+                let device = account
+                    .snapshot()
+                    .and_then(|state| state.devices.iter().find(|peer| peer.device.uuid == entry.target.peer).map(|peer| peer.device.name.clone()))
+                    .unwrap_or_else(|| entry.label.clone());
+                format!("{} · {} · {}", safe_label(&entry.name), safe_label(&device), state)
             })
-            .collect();
-        let Some((RETRY, row)) = select(owner, "文件分发结果", &labels, |start, end| {
-            if selected[start..end].iter().any(|&index| targets[index].completed < sources.len()) {
-                vec![button(RETRY, w!("仅重试选中设备的未完成文件"))]
-            } else {
-                Vec::new()
+            .collect::<Vec<_>>();
+        if labels.is_empty() {
+            return message(owner, "没有传输历史");
+        }
+        let Some((choice, row)) = select(owner, "文件传输历史", &labels, |start, end| {
+            let mut buttons = vec![button(REMOVE, w!("移除所选记录"))];
+            if rows[start..end].iter().any(|&index| journal.tasks[index].state == State::Interrupted) {
+                buttons.push(button(RETRY, w!("复核并继续所选任务")));
             }
+            buttons
         }) else {
             return;
         };
-        let index = selected[row];
-        if targets[index].completed < sources.len() {
-            indexes.push(index);
+        let index = rows[row];
+        let entry = &journal.tasks[index];
+        if choice == REMOVE {
+            if let Payload::Download { size, modified, .. } = &entry.payload {
+                if entry.state == State::Interrupted {
+                    let cleanup = entry.folder().and_then(|folder| DownloadTask::persistent(folder, entry.name.clone(), entry.id, *size, *modified)?.discard());
+                    if show_result(owner, cleanup).is_none() {
+                        continue;
+                    }
+                }
+            }
+            journal.tasks.remove(index);
+            if show_result(owner, journal.save()).is_none() {
+                return;
+            }
+        } else if choice == RETRY && entry.state == State::Interrupted {
+            let peer = entry.target.peer;
+            let Some(nid) = account.snapshot().and_then(|state| {
+                state.devices.iter().find(|candidate| !candidate.local && candidate.device.uuid == peer).map(|candidate| candidate.device.nid)
+            }) else {
+                message(owner, "当前账号中找不到历史任务的目标设备");
+                continue;
+            };
+            let target = ViewerTarget::new(account.clone(), member.clone(), nid, Some(peer), None, None);
+            if let Some(batch) = entry.batch {
+                let indexes = rows
+                    .iter()
+                    .copied()
+                    .filter(|&row| {
+                        let entry = &journal.tasks[row];
+                        entry.batch == Some(batch) && entry.target.peer == peer && entry.state == State::Interrupted
+                    })
+                    .collect::<Vec<_>>();
+                run_batch(owner, runtime, journal, &indexes, target, true);
+            } else {
+                let Some(route) = prepare(owner, runtime, target) else { continue };
+                let Some((client, _)) = connect(owner, runtime, route.clone(), false, 0, None) else { continue };
+                if matches!(journal.tasks[index].payload, Payload::Upload { .. }) {
+                    let result = run_upload(owner, runtime, &route, client, journal, index, false, true);
+                    report(owner, result.map(|(_, result)| result), "上传完成");
+                } else {
+                    run_download(owner, runtime, &route, client, journal, index, true);
+                }
+            }
         }
     }
 }
@@ -769,32 +1023,84 @@ mod tests {
         let data = vec![0x29; 140_000];
         fs::write(&source, &data).unwrap();
         let storage = Arc::new(super::super::clipboard_storage::WindowsStorage);
-        let host = FileTransferHost::new(&received, storage.clone(), "Fixture", "Windows").unwrap();
+        let sender = Uuid::new_v4();
+        let host = FileTransferHost::new(&received, storage.clone(), "Fixture", "Windows").unwrap().with_sender_namespace(move |_| Some(sender));
         let folder = LocalFolder::open(&local, storage).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(20), async {
                 let id = Uuid::new_v4();
                 let key = PairingKey::generate().unwrap();
+                let next_id = Uuid::new_v4();
+                let next_key = PairingKey::generate().unwrap();
                 let acceptor = Acceptor::new_trusted_scoped(id, &key, CredentialScope::Full).unwrap();
+                let next_acceptor = Acceptor::new_trusted_scoped(next_id, &next_key, CredentialScope::Full).unwrap();
                 let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
                 let port = listener.local_addr().unwrap().port();
                 let server = tokio::spawn(async move {
                     let mut standalone = StandaloneHost::new(Some(host));
-                    let (mut tcp, _) = listener.accept().await.unwrap();
-                    assert!(matches!(pairing_approval::classify(&mut tcp).await.unwrap(), pairing_approval::Incoming::Trusted(peer) if peer == id));
-                    let (role, stream) = acceptor.accept_channel(tcp).await.unwrap();
-                    standalone.accept(stream, role, id, || true, |_| oneshot::channel().1);
-                    std::future::pending::<()>().await;
+                    loop {
+                        let (mut tcp, _) = listener.accept().await.unwrap();
+                        let pairing_approval::Incoming::Trusted(credential) = pairing_approval::classify(&mut tcp).await.unwrap() else {
+                            panic!("trusted fixture")
+                        };
+                        let selected = if credential == id {
+                            &acceptor
+                        } else {
+                            assert_eq!(credential, next_id);
+                            &next_acceptor
+                        };
+                        let (role, stream) = selected.accept_channel(tcp).await.unwrap();
+                        standalone.accept(stream, role, credential, || true, |_| oneshot::channel().1);
+                    }
                 });
                 let stream = tls::connect_trusted_files("127.0.0.1", port, id, &key).await.unwrap();
                 let mut viewer = FileTransferViewer::connect(stream, "Native fixture").await.unwrap();
-                viewer.upload(&source, "/".into(), |_, _| {}).await.unwrap();
-                let mut download = DownloadTask::new(folder, "verified.bin".into()).unwrap();
                 let pause = |offset, _| if offset == 0 { TransferAction::Continue } else { TransferAction::Pause };
+                let upload_id = Uuid::new_v4();
+                let first = tokio::fs::File::open(&source).await.unwrap();
+                assert_eq!(viewer.upload_task(first, "fixture.bin".into(), "/".into(), upload_id, false, pause).await.unwrap(), TransferOutcome::Paused);
+                drop(viewer);
+                let stream = tls::connect_trusted_files("127.0.0.1", port, next_id, &next_key).await.unwrap();
+                let mut viewer = FileTransferViewer::connect(stream, "New authorized fixture").await.unwrap();
+                let first_upload_offset = std::cell::Cell::new(None);
+                let next = tokio::fs::File::open(&source).await.unwrap();
+                assert_eq!(
+                    viewer
+                        .upload_task(next, "fixture.bin".into(), "/".into(), upload_id, true, |offset, _| {
+                            if first_upload_offset.get().is_none() {
+                                first_upload_offset.set(Some(offset));
+                            }
+                            TransferAction::Continue
+                        })
+                        .await
+                        .unwrap(),
+                    TransferOutcome::Completed(data.len() as u64)
+                );
+                assert!(first_upload_offset.get().is_some_and(|offset| offset > 0));
+                let source_revision = viewer.list("/".into()).await.unwrap().entries.into_iter().find(|entry| entry.name == "fixture.bin").unwrap();
+                let download_id = Uuid::new_v4();
+                let task =
+                    |folder| DownloadTask::persistent(folder, "verified.bin".into(), download_id, source_revision.size, source_revision.modified_at).unwrap();
+                let mut download = task(folder.clone());
                 assert_eq!(viewer.download_task("/fixture.bin".into(), &mut download, pause).await.unwrap(), TransferOutcome::Paused);
                 assert!(!local.join("verified.bin").exists());
-                let done = viewer.download_task("/fixture.bin".into(), &mut download, |_, _| TransferAction::Continue).await.unwrap();
+                drop(download);
+                drop(viewer);
+                let stream = tls::connect_trusted_files("127.0.0.1", port, id, &key).await.unwrap();
+                let mut viewer = FileTransferViewer::connect(stream, "Relaunched fixture").await.unwrap();
+                let mut download = task(folder);
+                let first_offset = std::cell::Cell::new(None);
+                let done = viewer
+                    .download_task("/fixture.bin".into(), &mut download, |offset, _| {
+                        if first_offset.get().is_none() {
+                            first_offset.set(Some(offset));
+                        }
+                        TransferAction::Continue
+                    })
+                    .await
+                    .unwrap();
+                assert!(first_offset.get().is_some_and(|offset| offset > 0));
                 assert_eq!(done, TransferOutcome::Completed(data.len() as u64));
                 assert_eq!(fs::read(local.join("verified.bin")).unwrap(), data);
                 assert_eq!(fs::read_dir(local).unwrap().count(), 2);

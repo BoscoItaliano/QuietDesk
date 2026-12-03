@@ -119,6 +119,17 @@ impl Host {
             .map(|grant| (grant.credential.key.clone(), grant.origin.clone(), grant.credential.persistent, grant.credential.scope))
     }
 
+    pub(super) fn file_sender_namespace(&self, id: Uuid) -> Option<Uuid> {
+        let grants = self.grants.lock().unwrap();
+        let grant = grants.iter().find(|grant| {
+            grant.credential.id == id && grant.credential.scope == CredentialScope::Full && matches!(grant.origin, GrantOrigin::Account) && valid(grant)
+        })?;
+        let mut hash = openssl::sha::Sha256::new();
+        hash.update(&grant.membership.relay_scope());
+        hash.update(grant.peer.as_bytes());
+        Some(Uuid::from_bytes(hash.finish()[..16].try_into().expect("SHA-256 output length")))
+    }
+
     pub(super) fn file_peer(&self, id: Uuid) -> Option<Uuid> {
         self.grants
             .lock()

@@ -30,6 +30,7 @@ pub struct FileTransferHost {
     platform: &'static str,
     channels: Semaphore,
     completed: Mutex<Completed>,
+    sender_namespace: Option<Box<dyn Fn(Uuid) -> Option<Uuid> + Send + Sync>>,
     approve_distribution: Option<Box<DistributionApproval>>,
 }
 
@@ -113,6 +114,11 @@ impl Drop for GrantPartial {
 }
 
 impl FileTransferHost {
+    pub fn with_sender_namespace(mut self, namespace: impl Fn(Uuid) -> Option<Uuid> + Send + Sync + 'static) -> Self {
+        self.sender_namespace = Some(Box::new(namespace));
+        self
+    }
+
     pub fn with_distribution(mut self, approve: impl Fn(DistributionRequest) -> oneshot::Receiver<Option<DistributionGrant>> + Send + Sync + 'static) -> Self {
         self.approve_distribution = Some(Box::new(approve));
         self
@@ -125,6 +131,7 @@ impl FileTransferHost {
             platform,
             channels: Semaphore::new(MAX_CHANNELS),
             completed: Mutex::default(),
+            sender_namespace: None,
             approve_distribution: None,
         })
     }
@@ -159,8 +166,8 @@ impl FileTransferHost {
         }
         .send(&mut stream)
         .await?;
-        let mut session =
-            Session { root: self.root.clone(), namespace: credential, checksums, transfer: None, inactive: None, partial: None, distribution_items: None };
+        let namespace = self.sender_namespace.as_ref().and_then(|resolve| resolve(credential)).unwrap_or(credential);
+        let mut session = Session { root: self.root.clone(), namespace, checksums, transfer: None, inactive: None, partial: None, distribution_items: None };
         let mut grant = None;
         if distribution {
             let Some(approve) = self.approve_distribution.as_ref().filter(|_| checksums) else { return Ok(()) };
