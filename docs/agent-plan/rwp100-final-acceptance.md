@@ -6,6 +6,8 @@
 
 文件中心跨启动恢复和受管 Mac 空闲锁定在 `1a85b73a` 另做了完整回归。这个提交的 macOS、iOS、Windows 和账号服务共有八份归档。Ubuntu ARM64 的会话麦克风及双会话音源竞争另在 `16e8b431` 上从安装包复测。[桌面与账号服务验证包](../../outputs/agent-roadmap/base-1a85b73a/README.md) · [完整回归](../../outputs/agent-roadmap/base-1a85b73a/evidence/full-regression.txt) · [Linux 音源复验](../../outputs/agent-roadmap/rwp-75/linux/16e8b431-independent-acceptance.log)
 
+后续跨端候选 `e8260d87` 收录 Android 摄像对讲、iOS 独立截图授权、Linux 麦克风与 Windows 多声道。全量回归以 0 退出，源码归档的 1,824 个文件均匹配该提交。Windows 截图与线路排序的后续补充包来自 `32f222bd`，含两种架构，源码 1,826 项已核对。[跨端下载](../../outputs/agent-roadmap/base-e8260d87/README.md) · [完整回归](../../outputs/agent-roadmap/base-e8260d87/evidence/full-regression.txt) · [Windows 补充包](../../outputs/agent-roadmap/base-32f222bd/README.md)
+
 - **找操作入口**　从[使用指南](../usage.md)进入日常远控，再按下表核查新功能的平台、方向、授权与测试边界。
 - **查基础能力**　[RWP-01 至 68 逐卡矩阵及 RWP-69 验收结论](rwp69-foundation-acceptance.md)包含桌面、移动、Linux、网页、账号服务、旧端兼容和发行门槛。
 - **查竞品与档位**　[公开出处和对应场景](rwp100-competitor-review.md)保留厂商原始链接。表中采用公开文档和 QuietDesk 的分范围证据，付费 SKU、同环境性能和真实运营条件均须另验。
