@@ -55,10 +55,10 @@
 | [RWP-35　Win32 标注、通话、压感与触摸](cards/RWP-35.md) | Windows | RWP-31、RWP-33 | Windows 标注、笔/触控和按住通话已合入，真机输入与音频待验 |
 | [RWP-36　iPad Pencil、移动标注与对讲](cards/RWP-36.md) | 移动 | RWP-02、RWP-33 | iOS 标注、细分输入、双向语音已合入，模拟进程回环已验；真实 UIKit 呈现及配件待验 |
 | [RWP-37　Android 标注、手写笔、触控与语音](cards/RWP-37.md) | 移动 | RWP-15、RWP-33 | Android 画布、笔触、标注及独立音轨已合入，隔离 AVD 已验，真机待验 |
-| [RWP-38　授权的交互式终端](cards/RWP-38.md) | 桌面 | RWP-18 | 开发中，现场授权与系统终端服务接入 |
+| [RWP-38　授权的交互式终端](cards/RWP-38.md) | 桌面 | RWP-18 | Mac 对 Mac 系统 SSH 交互入口已合入，现场审批、撤销和租约通过隔离回环，真实双机待验 |
 | [RWP-39　HTTP CONNECT、SOCKS5 与线路诊断](cards/RWP-39.md) | 网络 | RWP-03 | 四端三类出站代理配置已合入，认证与必经代理隔离测试通过；真机凭据和切网待验 |
 | [RWP-40　看远端摄像头与 PDF 打印](cards/RWP-40.md) | 桌面 | RWP-18、RWP-33 | Mac 桌面端两项流程及 Universal 临时签名包已验，真实外设、系统面板与正式签名待验 |
-| [RWP-41　协作与会话工具联调](cards/RWP-41.md) | 质量 | RWP-32、RWP-34、RWP-35、RWP-36、RWP-37、RWP-38、RWP-39、RWP-40 | 待领取 |
+| [RWP-41　协作与会话工具联调](cards/RWP-41.md) | 质量 | RWP-32、RWP-34、RWP-35、RWP-36、RWP-37、RWP-38、RWP-39、RWP-40 | 开发中，多主控、仅看参与者和会话工具的组合验收 |
 
 ## D　显示、编解码与游戏
 
@@ -222,6 +222,8 @@
 
 - **44** 的 `b95c252d` 接入 Windows/Android AV1 编解码探测和 Apple 硬解探测，`487554e9` 将 AV1 与 H.264/HEVC Annex B 转换入口区分。主线已复验实际序列头、关键帧、重新协商和 H.264 回退。M2 Pro 的硬解探测结果为不可用。[样本和设备边界](RWP-44-validation.md)
 - **57** 的 `71940fb8` 接入 X11 现场批准入口，`b988fcad` 修正跨平台锁屏和注销提示。Ubuntu ARM64/Xvfb 的隔离测试验证了 H.264 的 1024×768 和 800×600 两种实收画面，以及锁屏和注销时释放按键。实际用户席位切换和物理设备待验。[X11 验收](cards/RWP-57.md)
+
+- **38** 的 `cf8fb1c1` 复用设备所有者预先配置的系统 SSH 服务。被控端单独批准端口和租期，系统 Terminal 与 OpenSSH 处理主机身份和系统账号认证。隔离测试验证了撤销、关窗、断线及租约到期后的连接释放，日志只留起止。[配置与回退](../../protocol/InteractiveTerminal.md)
 
 ## 领取登记
 
