@@ -52,18 +52,18 @@ for arch in arm64 x86_64; do
     bin="$("${swift_build[@]}" --show-bin-path)"
     swiftc -j 2 -parse-as-library -target "$arch-apple-macosx14.0" -I "$bin/Modules" \
         "$bin"/QuietDeskCore.build/*.swift.o Sources/QuietDesk/{Capture,CaptureLifecycle,OrganizationWatermark,InputSources,InputSourceContext}.swift \
-        Sources/QuietDeskAssist/*.swift ${brand_sources[@]+"${brand_sources[@]}"} -o "$build_root/guest-$arch"
+        Sources/QuietDeskAssist/*.swift ${brand_sources[@]+"${brand_sources[@]}"} -o "$stage/guest-$arch"
 
     go_arch="$arch"
     if [[ "$arch" == x86_64 ]]; then go_arch=amd64; fi
     CGO_ENABLED=0 GOOS=darwin GOARCH="$go_arch" go -C account build -p 2 -mod=readonly -trimpath -buildvcs=false \
-        -ldflags="-s -w" -o "$build_root/helper-$arch" ./cmd/quietdesk-assist-guest
+        -ldflags="-s -w" -o "$stage/helper-$arch" ./cmd/quietdesk-assist-guest
 done
 
 guest="$app/Contents/MacOS/QuietDeskAssist"
 helper="$app/Contents/Helpers/QuietDeskAssistKernel"
-xcrun lipo -create "$build_root"/guest-{arm64,x86_64} -output "$guest"
-xcrun lipo -create "$build_root"/helper-{arm64,x86_64} -output "$helper"
+xcrun lipo -create "$stage"/guest-{arm64,x86_64} -output "$guest"
+xcrun lipo -create "$stage"/helper-{arm64,x86_64} -output "$helper"
 cp Resources/QuietDesk.icns "$app/Contents/Resources/"
 cp LICENSE "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<PLIST
