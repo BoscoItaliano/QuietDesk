@@ -6563,11 +6563,6 @@ final class DeskModel: ObservableObject, Identifiable {
         startLaunchedSession(launch)
     }
 
-    func setFavorite(_ id: UUID, enabled: Bool) {
-        do { try updateConnectionRecord(id) { $0.favorite = enabled ? true : nil } }
-        catch { self.error = error.localizedDescription }
-    }
-
     private func updateConnectionRecord(_ id: UUID, _ mutate: (inout ConnectionRecord) -> Void) throws {
         var records = ConnectionStore.load()
         guard let index = records.firstIndex(where: { $0.id == id }) else {
@@ -6577,6 +6572,11 @@ final class DeskModel: ObservableObject, Identifiable {
         try ConnectionStore.save(records)
         connections = records
         services.notifyConnectionsChanged(excluding: self)
+    }
+
+    func setFavorite(_ id: UUID, enabled: Bool) {
+        do { try updateConnectionRecord(id) { $0.favorite = enabled ? true : nil } }
+        catch { self.error = error.localizedDescription }
     }
 
     func renameConnection(id: UUID, to name: String) throws {

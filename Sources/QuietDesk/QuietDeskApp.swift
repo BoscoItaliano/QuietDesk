@@ -289,6 +289,9 @@ private struct RemoteControlCommands: Commands {
             .disabled(!activeViewer.active && !activeViewer.working && !activeViewer.reconnecting)
 
             if models.viewerSessions.count > 1 {
+                Button("将会话窗口合并为标签") { models.groupViewerWindows() }
+                    .disabled(!models.canGroupViewerWindows)
+
                 Button("断开全部远程连接（\(models.viewerSessions.count)）") {
                     models.disconnectAllViewerSessions()
                 }
@@ -1783,8 +1786,9 @@ private struct DeskWorkspaceSidebar: View {
     @State private var copiedHostCode = false
     @State private var recordToRemove: ConnectionRecord?
     @State private var deviceSearch = ""
+    @State private var favoritesOnly = false
 
-    private var isFiltering: Bool { !deviceSearch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var isFiltering: Bool { favoritesOnly || !deviceSearch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
     /// The device whose page shows; none while another section does. Clicking empty space keeps it.
     private var deviceSelection: Binding<UUID?> {
@@ -1885,11 +1889,21 @@ private struct DeskWorkspaceSidebar: View {
     @ViewBuilder
     private var sidebarDeviceRecords: some View {
         let records = ConnectionEntryPresentation.matching(
-            models.arrangedConnections, query: deviceSearch, relayNodeNames: viewer.relayNodeNames
+            models.arrangedConnections.filter { !favoritesOnly || $0.favorite == true },
+            query: deviceSearch, relayNodeNames: viewer.relayNodeNames
         )
         HStack {
             Text("设备记录").accessibilityAddTraits(.isHeader)
             Spacer(minLength: 4)
+            Button {
+                favoritesOnly.toggle()
+            } label: {
+                Image(systemName: favoritesOnly ? "star.fill" : "star")
+            }
+            .buttonStyle(.borderless)
+            .disabled(roleLocked)
+            .accessibilityLabel(favoritesOnly ? "显示全部设备" : "只看收藏设备")
+            .help(favoritesOnly ? "显示全部设备" : "只看收藏设备")
             Text(records.count.formatted())
                 .monospacedDigit()
                 .accessibilityLabel(Text("\(records.count) 条设备记录"))
@@ -1953,6 +1967,12 @@ private struct DeskWorkspaceSidebar: View {
             Text(title)
                 .font(.system(size: 13))
                 .lineLimit(1)
+            if record.favorite == true {
+                Image(systemName: "star.fill")
+                    .font(.system(size: 9))
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("已收藏")
+            }
             Spacer(minLength: 0)
             if let session, session.connected || session.working || session.reconnecting {
                 Circle()
@@ -1991,6 +2011,9 @@ private struct DeskWorkspaceSidebar: View {
                 Button(QuietDeskText.text("断开连接"), role: .destructive) { models.disconnectViewerSession(id: session.sessionID) }
             }
             Divider()
+            Button(record.favorite == true ? "取消收藏" : "收藏设备") {
+                viewer.setFavorite(record.id, enabled: record.favorite != true)
+            }
             Button("重命名…") { renameDevice(record) }
             Button("移除此记录…", role: .destructive) { recordToRemove = record }
                 .disabled(viewer.active || viewer.working || viewer.isRunningRouteBenchmark)
