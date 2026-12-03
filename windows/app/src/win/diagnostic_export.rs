@@ -45,6 +45,7 @@ struct Observation {
     first_frame_milliseconds: Option<f64>,
     round_trip_milliseconds: Option<f64>,
     control_route: Option<ControlRoute>,
+    route_selection: Option<super::route_history::Reason>,
     codec: Option<VideoCodec>,
     width: Option<i64>,
     height: Option<i64>,
@@ -94,6 +95,10 @@ impl Recording {
 
     pub(super) fn control_route(&self, route: ControlRoute) {
         self.observation.lock().unwrap().control_route = Some(route);
+    }
+
+    pub(super) fn route_selection(&self, reason: Option<super::route_history::Reason>) {
+        self.observation.lock().unwrap().route_selection = reason;
     }
 
     pub(super) fn round_trip(&self, milliseconds: f64) {

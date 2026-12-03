@@ -43,10 +43,13 @@ impl Ticket {
 }
 
 async fn request_ticket(account: Account, operation: &'static str, params: Value) -> Result<Ticket> {
-    let result = tokio::task::spawn_blocking(move || account.request(operation, params))
-        .await
-        .map_err(|_| DeskError::platform("无法调用账号内核"))?
-        .map_err(|error| DeskError::Network(error.message))?;
+    let result = tokio::task::spawn_blocking(move || account.request(operation, params)).await.map_err(|_| DeskError::platform("无法调用账号内核"))?.map_err(
+        |error| match error.code.as_str() {
+            "capacity" => DeskError::RelayCapacity(error.message),
+            "network" | "relay_unavailable" | "unavailable" | "helper_timeout" => DeskError::Network(error.message),
+            _ => DeskError::invalid(error.message).with_access_problem(&error.code),
+        },
+    )?;
     serde_json::from_value(result).map_err(|_| DeskError::invalid("账号内核返回的中继票据无效"))
 }
 

@@ -47,6 +47,7 @@ pub mod pipeline;
 mod qr_dialog;
 mod relative_mouse;
 mod relay_dialog;
+mod route_history;
 mod session_effects;
 mod session_tools;
 pub mod settings;

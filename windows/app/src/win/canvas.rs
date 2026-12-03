@@ -128,6 +128,10 @@ impl ViewerSink for Mailbox {
         self.diagnostic.control_route(route);
     }
 
+    fn diagnostic_route_selection(&self, reason: Option<super::route_history::Reason>) {
+        self.diagnostic.route_selection(reason);
+    }
+
     fn event(&self, event: ViewerEvent) {
         let mut events = self.events.lock().unwrap();
         // A newer snapshot includes the previous shape and position. One pending notification suffices.

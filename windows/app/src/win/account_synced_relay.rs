@@ -1,4 +1,5 @@
 use super::account::{AccountSlot, Membership, Snapshot};
+use super::route_history::{History, Reason, RoundTripObserver};
 use openssl::{memcmp, sha::Sha256};
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::pairing::PairingKey;
@@ -13,7 +14,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -32,6 +33,12 @@ pub(super) struct Node {
 impl std::fmt::Debug for Node {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SyncedRelayNode").finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for Node {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_transport(other)
     }
 }
 
@@ -161,13 +168,21 @@ pub(super) async fn probe(slot: AccountSlot, reference: Reference) -> Result<Rel
 pub(super) struct Target {
     config: RelayViewerConfig,
     selected: Option<Selection>,
+    alternatives: Vec<Node>,
+    history: History<Node>,
 }
 
 impl Target {
     pub fn new(slot: AccountSlot, reference: Reference) -> Result<Self> {
         let selected = Selection::current(slot, reference)?;
         let config = Self::config(selected.node.endpoint.clone(), selected.node.credential(), selected.node.trust(), selected.reference.device);
-        Ok(Self { config, selected: Some(selected) })
+        let alternatives = selected
+            .slot
+            .get()
+            .and_then(|account| account.snapshot())
+            .filter(|snapshot| snapshot.membership().as_ref() == Some(&selected.member))
+            .map_or_else(Vec::new, |snapshot| snapshot.relay_configs.clone());
+        Ok(Self { config, selected: Some(selected), alternatives, history: History::default() })
     }
 
     pub fn manual(address: &str, access_key: &str, fingerprint: &str, device: &str) -> Result<Self> {
@@ -176,7 +191,7 @@ impl Target {
         let trust = RelayTrust::from_fingerprint(Some(fingerprint.trim()))?;
         let device =
             Uuid::parse_str(device.trim()).ok().filter(|device| !device.is_nil()).ok_or_else(|| DeskError::invalid("请输入被控端的中继设备标识（UUID）"))?;
-        Ok(Self { config: Self::config(endpoint, credential, trust, device), selected: None })
+        Ok(Self { config: Self::config(endpoint, credential, trust, device), selected: None, alternatives: Vec::new(), history: History::default() })
     }
 
     fn config(endpoint: RelayEndpoint, credential: RelayCredential, trust: RelayTrust, device_id: Uuid) -> RelayViewerConfig {
@@ -188,20 +203,57 @@ impl Target {
     }
 
     pub async fn connect(&self, key: &PairingKey) -> Result<(SecureStream, Message, Connection)> {
-        if self.selected.as_ref().is_some_and(|selected| !selected.valid()) {
+        let Some(anchor) = &self.selected else {
+            return Self::connect_candidate(self.config.clone(), None, format!("手动自托管中继 · {}", self.config.endpoint.address()), None, key).await;
+        };
+        if !anchor.valid() {
             return Err(unavailable());
         }
-        let bridge = Arc::new(RelayViewerBridge::start(self.config.clone()).await?);
-        let label = self
-            .selected
-            .as_ref()
-            .map_or_else(|| format!("手动自托管中继 · {}", self.config.endpoint.address()), |selected| format!("账号自托管中继 · {}", selected.node.name));
-        let connection = Connection { selected: self.selected.clone(), bridge, label };
+
+        let nodes = std::iter::once(anchor.node.clone()).chain(self.alternatives.iter().filter(|node| *node != &anchor.node).cloned());
+        let mut failure = unavailable();
+        let mut fallback = None;
+        for (node, reason) in self.history.ranked(nodes) {
+            let selected = Selection { node: node.clone(), ..anchor.clone() };
+            if !selected.valid() {
+                continue;
+            }
+            let config = Self::config(node.endpoint.clone(), node.credential(), node.trust(), anchor.reference.device);
+            let started = Instant::now();
+            let selection = fallback.unwrap_or(reason);
+            let health = Some((self.history.clone(), node.clone()));
+            match Self::connect_candidate(config, Some((anchor.clone(), selected)), format!("账号自托管中继 · {}", node.name), health, key).await {
+                Ok((stream, hello, mut connection)) => {
+                    self.history.connected(&node, started.elapsed());
+                    connection.selection = Some(selection);
+                    return Ok((stream, hello, connection));
+                }
+                Err(error) if error.is_retryable() => {
+                    let reason = Reason::failed(&error);
+                    self.history.failed(&node, reason);
+                    fallback = Some(reason);
+                    failure = error;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(failure)
+    }
+
+    async fn connect_candidate(
+        config: RelayViewerConfig,
+        selected: Option<(Selection, Selection)>,
+        label: String,
+        health: Option<(History<Node>, Node)>,
+        key: &PairingKey,
+    ) -> Result<(SecureStream, Message, Connection)> {
+        let bridge = Arc::new(RelayViewerBridge::start(config).await?);
+        let connection = Connection { selected, bridge, label, health, selection: None };
         let connect = async {
             let tcp = connection.bridge.connect_tcp().await?;
             let mut stream = tls::connect_on(tcp, key).await?;
             let hello = read_initial_hello(&mut stream).await?;
-            if connection.selected.as_ref().is_some_and(|selected| !selected.valid()) {
+            if connection.selected.as_ref().is_some_and(|(anchor, selected)| !anchor.valid() || !selected.valid()) {
                 return Err(unavailable());
             }
             Ok((stream, hello))
@@ -215,17 +267,29 @@ impl Target {
 }
 
 pub(super) struct Connection {
-    selected: Option<Selection>,
+    selected: Option<(Selection, Selection)>,
+    health: Option<(History<Node>, Node)>,
+    pub selection: Option<Reason>,
     pub bridge: Arc<RelayViewerBridge>,
     pub label: String,
 }
 
 impl Connection {
+    pub fn observe(&self) -> Option<RoundTripObserver> {
+        self.health.as_ref().map(|(history, node)| history.observe(node.clone()))
+    }
+
+    pub fn ended(&self, end: &quietdesk_core::viewer::ViewerEnd) {
+        if let Some((history, node)) = &self.health {
+            history.ended(node, end);
+        }
+    }
+
     pub async fn withdrawn(&self) {
-        let Some(selected) = &self.selected else {
+        let Some((anchor, selected)) = &self.selected else {
             return std::future::pending().await;
         };
-        while selected.valid() {
+        while anchor.valid() && (anchor.node == selected.node || selected.valid()) {
             tokio::time::sleep(REFRESH).await;
         }
         self.bridge.stop();
@@ -326,15 +390,15 @@ async fn reconcile(slot: AccountSlot, device: Uuid, share_port: u16, port: u16, 
 }
 
 /// Checks the signed account snapshot and native pairing path using disposable loopback services.
-pub fn verify_relay_sync(manifest: &str, password: &str, withdraw_config: impl FnOnce() -> std::result::Result<(), String>) -> std::result::Result<(), String> {
+pub fn verify_relay_sync(manifest: &str, password: &str, mut control: impl FnMut(&str) -> std::result::Result<(), String>) -> std::result::Result<(), String> {
     use super::account::{Account, ShareState};
-    use super::app::{HostActivity, HostNotice, network_runtime, serve_host_with_account};
+    use super::app::network_runtime;
     use quietdesk_core::account::AccountBridge;
-    use quietdesk_core::host::HostOptions;
-    use quietdesk_core::keymap::MacModifierMapping;
     use quietdesk_core::messages::{Hello, StreamSettings};
+    use quietdesk_core::wire::{self, MessageKind};
     use serde_json::json;
-    use tokio::sync::mpsc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::task::JoinSet;
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -345,11 +409,13 @@ pub fn verify_relay_sync(manifest: &str, password: &str, withdraw_config: impl F
         endpoint: String,
         #[serde(rename = "certSHA256")]
         pin: String,
+        alternative: String,
     }
 
     let fixture: Fixture = serde_json::from_str(manifest).map_err(|_| "invalid relay sync fixture manifest")?;
     let endpoint = RelayEndpoint::parse(&fixture.endpoint).map_err(|error| error.to_string())?;
-    if !fixture.origin.starts_with("https://127.0.0.1:") || endpoint.host != "127.0.0.1" {
+    let alternate = RelayEndpoint::parse(&fixture.alternative).map_err(|error| error.to_string())?;
+    if !fixture.origin.starts_with("https://127.0.0.1:") || endpoint.host != "127.0.0.1" || alternate.host != "127.0.0.1" {
         return Err("relay sync check requires isolated loopback services".into());
     }
     let pin = RelayTrust::from_fingerprint(Some(&fixture.pin)).map_err(|error| error.to_string())?;
@@ -374,7 +440,7 @@ pub fn verify_relay_sync(manifest: &str, password: &str, withdraw_config: impl F
                     loop {
                         if let Some(status) = account.snapshot()
                             && status.membership().is_some()
-                            && status.relay_configs.len() == 1
+                            && status.relay_configs.len() == 2
                         {
                             break status;
                         }
@@ -399,13 +465,15 @@ pub fn verify_relay_sync(manifest: &str, password: &str, withdraw_config: impl F
             }
         };
         let checked = async {
-            let node = &status.relay_configs[0];
+            let node = status.relay_configs.iter().find(|node| node.endpoint == endpoint).ok_or("missing primary signed relay")?;
+            let other = status.relay_configs.iter().find(|node| node.endpoint == alternate).ok_or("missing alternative signed relay")?;
             let pin_matches = matches!((node.trust(), pin), (RelayTrust::Fingerprint(left), RelayTrust::Fingerprint(right)) if left == right);
             if node.endpoint != endpoint || !pin_matches {
                 return Err("signed relay configuration did not match the fixture address and certificate".into());
             }
             let member = status.membership().ok_or("missing signed-in membership")?;
             let reference = Reference::new(member.relay_scope(), node, device);
+            let alternative = Reference::new(member.relay_scope(), other, device);
             let viewer_slot = AccountSlot::fixture(viewer.clone());
             let host_slot = AccountSlot::fixture(host.clone());
             if probe(viewer_slot.clone(), reference.clone()).await.map_err(|error| error.to_string())?.device_online != Some(false) {
@@ -418,46 +486,63 @@ pub fn verify_relay_sync(manifest: &str, password: &str, withdraw_config: impl F
             }
             host_slot.set_synced_relay_enabled(true);
             let pairing = PairingKey::generate().map_err(|error| error.to_string())?;
-            let (commands, queue) = mpsc::unbounded_channel();
-            let (events, mut event) = mpsc::unbounded_channel();
-            let options = HostOptions {
-                name: "Synthetic Windows synced relay host".into(),
-                device_id: Some(device),
-                allow_control: false,
-                clipboard: false,
-                preferred: StreamSettings::new(1280, 30, 3),
-                limit: StreamSettings::new(1280, 30, 3),
-                modifiers: MacModifierMapping::CommandAsControl,
-                preferred_display: None,
-            };
-            let activity = Arc::new(HostActivity::default());
-            let host_task = tokio::spawn(serve_host_with_account(
-                0,
-                Some(pairing.clone()),
-                Arc::new(Mutex::new(options)),
-                queue,
-                activity.clone(),
-                host_slot.clone(),
-                None,
-                move |notice| {
-                    let _ = events.send(notice);
-                },
-            ));
+            // Keep the real signed registration and paired transport while giving Wine a synthetic
+            // desktop peer. The interactive host requires Windows WTS session information.
+            let direct = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.map_err(|error| error.to_string())?;
+            let port = direct.local_addr().map_err(|error| error.to_string())?.port();
+            let relay = HostRelay::open(host_slot.clone(), device, port).await.map_err(|error| error.to_string())?;
+            let acceptor = tls::Acceptor::new(&pairing).map_err(|error| error.to_string())?;
+            let hello_bytes = Arc::new(
+                Message::json(
+                    MessageKind::Hello,
+                    &json!({
+                        "version": wire::VERSION, "name": "Synthetic paired host", "deviceID": device,
+                        "width": 1280, "height": 720, "canControl": false, "settings": StreamSettings::new(1280, 30, 3),
+                    }),
+                )
+                .and_then(|hello| hello.framed())
+                .map_err(|error| error.to_string())?,
+            );
+            let host_task = tokio::spawn(async move {
+                let mut peers = JoinSet::new();
+                loop {
+                    tokio::select! {
+                        result = relay.accept() => {
+                            let Ok(tcp) = result else { break };
+                            let (acceptor, hello) = (acceptor.clone(), hello_bytes.clone());
+                            peers.spawn(async move {
+                                let mut stream = acceptor.accept(tcp).await?;
+                                stream.write_all(&hello).await?;
+                                tokio::io::copy(&mut stream, &mut tokio::io::sink()).await?;
+                                Ok::<_, DeskError>(())
+                            });
+                        }
+                        Some(_) = peers.join_next(), if !peers.is_empty() => {}
+                    }
+                }
+            });
             let transfer = async {
-                let Some(HostNotice::Listening(listener)) = event.recv().await else {
-                    return Err("Windows did not start sharing".into());
-                };
-                let port = listener.local_addr().map_err(|error| error.to_string())?.port();
-                drop(listener);
                 host_slot.share(ShareState { sharing: true, port, udp: false, lan: Vec::new() });
                 loop {
                     let state = probe(viewer_slot.clone(), reference.clone()).await.map_err(|error| error.to_string())?;
-                    if state.device_online == Some(true) {
+                    if state.device_online == Some(true)
+                        && probe(viewer_slot.clone(), alternative.clone()).await.map_err(|error| error.to_string())?.device_online == Some(true)
+                    {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(150)).await;
                 }
-                let target = Target::new(viewer_slot.clone(), reference).map_err(|error| error.to_string())?;
+                let host_device = loop {
+                    if let Some(device) = viewer.snapshot().and_then(|snapshot| {
+                        snapshot.devices.iter().find(|entry| entry.device.uuid == host_status.device.uuid).map(|entry| entry.device.clone())
+                    }) {
+                        break device;
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                };
+                let personal = super::account_routes::ViewerTarget::new(viewer.clone(), member.clone(), host_device.nid, Some(host_device.uuid), None, None);
+                personal.verify_legacy_peer(host_device).await?;
+                let target = Target::new(viewer_slot.clone(), reference.clone()).map_err(|error| error.to_string())?;
                 let access_only = RelayViewerBridge::start(target.config.clone()).await.map_err(|error| error.to_string())?;
                 let raw = access_only.connect_tcp().await.map_err(|error| error.to_string())?;
                 if quietdesk_core::account_exchange::request_account(raw, &viewer, host_status.device.uuid).await.is_ok() {
@@ -470,10 +555,76 @@ pub fn verify_relay_sync(manifest: &str, password: &str, withdraw_config: impl F
                 }
                 let (mut stream, message, live) = target.connect(&pairing).await.map_err(|error| error.to_string())?;
                 let hello: Hello = message.read_json().map_err(|error| error.to_string())?;
-                if !activity.connected() || hello.device_id != Some(device) {
+                if hello.device_id != Some(device) {
                     return Err("the paired stream did not enter the expected Windows host".into());
                 }
-                withdraw_config()?;
+                control("capacity")?;
+                while let Ok(Some(_)) = quietdesk_core::wire::read_message(&mut stream).await {}
+                drop(live);
+                let capacity_trial = Target::new(viewer_slot.clone(), reference.clone()).map_err(|error| error.to_string())?;
+                let (_, message, replacement) = capacity_trial.connect(&pairing).await.map_err(|error| error.to_string())?;
+                let hello: Hello = message.read_json().map_err(|error| error.to_string())?;
+                if hello.device_id != Some(device) || replacement.selection != Some(Reason::Capacity) {
+                    return Err("primary capacity rejection did not switch to the same device".into());
+                }
+                drop(replacement);
+                control("recovery")?;
+                loop {
+                    if probe(viewer_slot.clone(), reference.clone()).await.is_ok_and(|state| state.device_online == Some(true)) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+                let (mut stream, _, live) = target.connect(&pairing).await.map_err(|error| error.to_string())?;
+                control("outage")?;
+                while let Ok(Some(_)) = quietdesk_core::wire::read_message(&mut stream).await {}
+                live.ended(&DeskError::Network("fixture circuit interrupted".into()).into());
+                drop(live);
+                let (alternate_stream, message, alternate_route) = target.connect(&pairing).await.map_err(|error| error.to_string())?;
+                let hello: Hello = message.read_json().map_err(|error| error.to_string())?;
+                if hello.device_id != Some(device)
+                    || alternate_route.health.as_ref().map(|(_, node)| node) != Some(other)
+                    || alternate_route.selection != Some(Reason::Interrupted)
+                {
+                    return Err("outage did not select the authorized alternative for the same device".into());
+                }
+                drop((alternate_stream, alternate_route));
+                control("recovery")?;
+                loop {
+                    if probe(viewer_slot.clone(), reference.clone()).await.is_ok_and(|state| state.device_online == Some(true)) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+
+                use quietdesk_core::outbound_proxy::{self, Scope};
+                let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.map_err(|error| error.to_string())?;
+                let proxy_port = proxy.local_addr().map_err(|error| error.to_string())?.port();
+                outbound_proxy::configure(&json!({"relay":{"protocol":"connect","host":"127.0.0.1","port":proxy_port}}));
+                if !outbound_proxy::required(Scope::Relay) {
+                    return Err("fixture did not enable mandatory relay proxy".into());
+                }
+                let mut proxy_socket = {
+                    let connect = target.connect(&pairing);
+                    tokio::pin!(connect);
+                    tokio::select! {
+                        result = proxy.accept() => result.map_err(|error| error.to_string())?.0,
+                        _ = &mut connect => return Err("mandatory relay proxy was bypassed".into()),
+                    }
+                };
+                let mut remaining = Vec::new();
+                proxy_socket.read_to_end(&mut remaining).await.map_err(|error| error.to_string())?;
+                drop(proxy);
+                if target.connect(&pairing).await.is_ok() {
+                    return Err("required proxy failure reached the otherwise healthy relay".into());
+                }
+                outbound_proxy::configure(&json!({}));
+                let fresh = Target::new(viewer_slot.clone(), reference).map_err(|error| error.to_string())?;
+                let (mut stream, _, live) = fresh.connect(&pairing).await.map_err(|error| error.to_string())?;
+                if live.health.as_ref().map(|(_, node)| node) != Some(node) {
+                    return Err("primary relay did not recover after restart".into());
+                }
+                control("delete")?;
                 live.withdrawn().await;
                 if !matches!(target.connect(&pairing).await, Err(DeskError::Invalid(_))) {
                     return Err("old connection reference survived config deletion".into());
@@ -483,7 +634,7 @@ pub fn verify_relay_sync(manifest: &str, password: &str, withdraw_config: impl F
                 Ok(())
             };
             let outcome = tokio::time::timeout(Duration::from_secs(55), transfer).await;
-            drop(commands);
+            host_task.abort();
             let _ = host_task.await;
             outcome.map_err(|_| "relay sync session or withdrawal timed out")?
         }
