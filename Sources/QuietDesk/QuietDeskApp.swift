@@ -103,9 +103,9 @@ struct QuietDeskApp: App {
         .defaultSize(width: 1220, height: 800)
         .windowToolbarStyle(.unified)
         Window("文件中心", id: "file-center") {
-            FileCenterView(models: models, manager: models.fileTransfers, viewer: models.viewer)
+            FileCenterView(models: models, manager: models.fileTransfers, viewer: models.viewer, host: models.host)
         }
-        .defaultSize(width: 760, height: 560)
+        .defaultSize(width: 1020, height: 580)
         WindowGroup("文件传输", id: "file-transfer", for: UUID.self) { $sessionID in
             FileTransferScene(manager: models.fileTransfers, sessionID: sessionID)
         }
@@ -2201,6 +2201,12 @@ private struct TrayView: View {
             models.openSessionWindow = { id in
                 open(id: "remote-session", value: id)
             }
+        }
+
+        let pendingFiles = host.distributionApprovals.filter { $0.respond != nil }.count
+        Button(pendingFiles == 0 ? "打开文件中心…" : "文件中心 · \(pendingFiles) 个分发待批准") {
+            openWindow(id: "file-center")
+            NSApp.activate(ignoringOtherApps: true)
         }
 
         Divider()

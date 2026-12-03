@@ -5,6 +5,7 @@ public struct FileTransferRemote: Equatable, Sendable {
     public let hostName: String
     public let platform: String
     public let scopeTitle: String
+    public let supportsDistribution: Bool
 }
 
 public struct FileTransferResult: Equatable, Sendable {
@@ -31,9 +32,10 @@ public enum FileTransferClientError: LocalizedError, Sendable {
 
 /// A desktop-independent control connection. Directory requests may coexist with one active file stream.
 public actor FileTransferClient {
-    private enum RequestKind { case listing, directory, manifest, discard }
+    private enum RequestKind { case listing, directory, manifest, discard, distribution }
     private enum Reply {
         case listing(FileDirectoryListing), directory(FileBrowserEntry), manifest(FileTreeManifest), discarded
+        case distribution(String)
     }
     private final class Request {
         let kind: RequestKind
@@ -79,6 +81,7 @@ public actor FileTransferClient {
     private let peer: Peer
     private let name: String
     private let deviceID: UUID?
+    private let distribution: Bool
     private let files: FileTransferFileSystem
     private let traffic: PortMappingTraffic?
     private let onDisconnect: @Sendable (FileTransferClientError) -> Void
@@ -90,7 +93,7 @@ public actor FileTransferClient {
 
     public init(host: String, port: UInt16, key: PairingKey, clientName: String = ProcessInfo.processInfo.hostName,
                 deviceID: UUID? = nil, localScope: FileTransferAccessScope = .userAndVolumes,
-                traffic: PortMappingTraffic? = nil, outboundProxy: OutboundProxy? = nil, onDisconnect: @escaping @Sendable (FileTransferClientError) -> Void = { _ in }) throws {
+                distribution: Bool = false, traffic: PortMappingTraffic? = nil, outboundProxy: OutboundProxy? = nil, onDisconnect: @escaping @Sendable (FileTransferClientError) -> Void = { _ in }) throws {
         let host = host.hasPrefix("[") && host.hasSuffix("]") ? String(host.dropFirst().dropLast()) : host
         guard !host.isEmpty, let port = NWEndpoint.Port(rawValue: port), port != .any else {
             throw DeskError.invalid("远端地址或端口无效")
@@ -102,6 +105,7 @@ public actor FileTransferClient {
                     usesProxy: outboundProxy != nil)
         name = String(clientName.prefix(96))
         self.deviceID = deviceID
+        self.distribution = distribution
         files = FileTransferFileSystem(scope: localScope)
         self.traffic = traffic
         self.onDisconnect = onDisconnect
@@ -111,7 +115,8 @@ public actor FileTransferClient {
         if let disconnectError { throw disconnectError }
         if let remote { return remote }
         guard opening == nil else { throw DeskError.invalid("文件传输连接正在建立") }
-        let hello = try FileTransferControl.hello(clientVersion: FileTransferControl.version, clientName: name, deviceID: deviceID).message()
+        let hello = try FileTransferControl.hello(clientVersion: FileTransferControl.version, clientName: name, deviceID: deviceID,
+                                                  distribution: distribution ? true : nil).message()
         return try await withCheckedThrowingContinuation { continuation in
             opening = continuation
             peer.onReady = { [weak peer] in
@@ -146,6 +151,19 @@ public actor FileTransferClient {
     private func checkHelloTimeout() {
         guard opening != nil else { return }
         disconnect(.disconnected("等待文件传输服务响应超时", mayTryAlternateRoute: true))
+    }
+
+    public func requestDistribution(destination: String?, itemCount: Int) async throws -> String {
+        guard distribution, remote?.supportsDistribution == true else {
+            throw DeskError.invalid("目标设备不支持批准批量分发")
+        }
+        let id = UUID()
+        guard case .distribution(let approved) = try await request(id,
+            .requestDistribution(requestID: id, destination: destination, itemCount: itemCount), kind: .distribution),
+            destination == nil || destination == approved else {
+            throw DeskError.invalid("目标设备批准的目录与任务不一致")
+        }
+        return approved
     }
 
     public func listDirectory(_ path: String) async throws -> FileDirectoryListing {
@@ -298,8 +316,9 @@ public actor FileTransferClient {
     private func receiveControl(_ control: FileTransferControl) throws {
         if let opening {
             switch control {
-            case let .welcome(version, name, platform, scope) where version == FileTransferControl.version:
-                let info = FileTransferRemote(hostName: name, platform: platform, scopeTitle: scope)
+            case let .welcome(version, name, platform, scope, supported) where version == FileTransferControl.version:
+                let info = FileTransferRemote(hostName: name, platform: platform, scopeTitle: scope,
+                                              supportsDistribution: supported == true)
                 remote = info
                 self.opening = nil
                 opening.resume(returning: info)
@@ -326,6 +345,12 @@ public actor FileTransferClient {
             try receiveManifest(id, root: root, entries: entries, final: true)
         case let .treeManifestPage(id, root, entries, final):
             try receiveManifest(id, root: root, entries: entries, final: final)
+        case let .distributionRevoked(reason) where distribution:
+            disconnect(.disconnected(reason, mayTryAlternateRoute: false))
+        case let .distributionApproved(id, destination):
+            guard requests[id]?.kind == .distribution else { throw DeskError.invalid("收到未请求的分发批准") }
+            _ = try FileTransferPath.absoluteComponents(destination)
+            complete(id, with: .success(.distribution(destination)))
         case let .operationFailed(id, reason):
             guard requests[id] != nil else { throw DeskError.invalid("收到未请求的文件操作结果") }
             complete(id, with: .failure(DeskError.invalid(reason)))

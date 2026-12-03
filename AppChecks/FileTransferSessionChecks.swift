@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Network
 import QuietDeskCore
@@ -151,7 +152,138 @@ struct FileTransferSessionChecks {
                     "Opening another record for the same machine created another window")
         manager.dismiss(id)
         try require(!manager.hasWindowsOrTasks, "Closing an idle transfer window kept it active")
-        print("PASS file-transfer queue, gated file-only host, opaque relay fallback and reconnect")
+        print("PASS file-transfer queue, scoped mapping, gated file-only host, opaque relay fallback and reconnect")
+        try await checkDistribution(key: key, port: port, ingress: ingress, local: local, remote: remote, traffic: traffic)
+    }
+
+    @MainActor
+    static func checkDistribution(key: PairingKey, port: UInt16, ingress: FileTransferHostIngress,
+                                  local: URL, remote: URL, traffic: PortMappingTraffic) async throws {
+        let manager = FileTransferManager()
+        defer { manager.shutdown() }
+        let approvals = ApprovalFixture()
+        let host = FileTransferHost(scope: .directoryOnly(remote), traffic: traffic,
+                                    approveDistribution: { request, reply in approvals.record(request, reply) })
+        ingress.replace(with: host)
+        let source = local.appendingPathComponent("distribution.bin")
+        traffic.setDesktopActive(false)
+        let payload = Data(repeating: 0x4d, count: 64 * 1024)
+        let digest = SHA256.hash(data: payload)
+        try payload.write(to: source)
+
+        let destinations = try (0..<10).map { index in
+            let folder = remote.appendingPathComponent("distribution-\(index)", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            return folder
+        }
+        let browserLink = destinations[0].appendingPathComponent("escape")
+        try FileManager.default.createSymbolicLink(at: browserLink, withDestinationURL: destinations[1])
+
+        var lastOnline = false
+        var connections = Array(repeating: 0, count: destinations.count)
+        let devices = destinations.indices.map { index in
+            FileTransferTarget(identities: ["device-\(index)"], title: "Fixture \(index)") {
+                connections[index] += 1
+                guard index != destinations.count - 1 || lastOnline else {
+                    throw DeskError.invalid("Fixture offline")
+                }
+                return [.init(label: "Loopback") { opened, _ in
+                    opened("127.0.0.1", port, key)
+                    return {}
+                }]
+            }
+        }
+        let ids = manager.distribute([source], in: local, to: devices, deviceID: nil, traffic: traffic)
+        let jobs = ids.compactMap(manager.session)
+        try require(jobs.count == 10, "A target was dropped from the queue")
+        try await until("Nine targets did not wait for approval") { approvals.count == 9 }
+        try require(jobs.dropLast().allSatisfy { $0.connection == .awaitingApproval }, "Target bypassed its own approval")
+        try require(destinations.allSatisfy {
+            !FileManager.default.fileExists(atPath: $0.appendingPathComponent(source.lastPathComponent).path)
+        }, "A file was published before approval")
+        for (folder, approval) in zip(destinations, approvals.take()) { approval.reply(folder.path) }
+        try await until("The nine online targets did not complete", seconds: 25) {
+            jobs.dropLast().allSatisfy { $0.tasks.first?.state == .completed }
+        }
+        guard let offline = jobs.last, case .failed(let reason) = offline.tasks.first?.state else {
+            throw DeskError.invalid("The offline target did not retain a retryable failed row")
+        }
+        try require(reason == "Fixture offline", "Offline target lost its own failure")
+        lastOnline = true
+        offline.startAll()
+        try await until("Offline target did not request its own approval") { approvals.count == 1 }
+        approvals.take().first?.reply(destinations[9].path)
+        try await until("The retried target did not complete") { offline.tasks.first?.state == .completed }
+        try require(connections == Array(repeating: 1, count: 9) + [2], "Retry contacted a successful target")
+        for folder in destinations {
+            let bytes = try Data(contentsOf: folder.appendingPathComponent(source.lastPathComponent))
+            try require(SHA256.hash(data: bytes) == digest, "A distribution destination had a different SHA-256")
+        }
+
+        let restricted = try FileTransferClient(host: "127.0.0.1", port: port, key: key,
+                                                localScope: .directoryOnly(local), distribution: true)
+        _ = try await restricted.connect()
+        let approved = Task { try await restricted.requestDistribution(destination: destinations[0].path, itemCount: 1) }
+        try await until("Mapped authorization request was not shown") { approvals.count == 1 }
+        guard let request = approvals.take().first else { throw DeskError.invalid("Approval missing") }
+        try require(request.request.destination == destinations[0].path, "Mapped path not shown to receiver")
+        request.reply(destinations[0].path)
+        let approvedPath = try await approved.value
+        try require(approvedPath == destinations[0].path, "Mapping was not honored")
+        try await reject("Approved distribution could write to a sibling root") {
+            _ = try await restricted.upload(id: UUID(), sourcePath: source.path, destinationDirectory: destinations[1].path,
+                                            relativePath: "escape-sibling", expectedSize: UInt64(payload.count), expectedModifiedAt: nil)
+        }
+        try await reject("Approved distribution followed a symlink") {
+            _ = try await restricted.upload(id: UUID(), sourcePath: source.path, destinationDirectory: destinations[0].path,
+                                            relativePath: "escape/escape-link", expectedSize: UInt64(payload.count), expectedModifiedAt: nil)
+        }
+        try await reject("Upload-only approval allowed browsing") { _ = try await restricted.listDirectory(destinations[0].path) }
+        await restricted.close()
+
+        let resumedFolder = destinations[9]
+        let resumeSource = local.appendingPathComponent("interrupted.bin")
+        let largePayload = Data(repeating: 0x37, count: 3 * 1024 * 1024)
+        try largePayload.write(to: resumeSource)
+        traffic.setDesktopActive(true)
+        let resumeJob = FileTransferWindowSession(target: devices[9], deviceID: nil, traffic: traffic,
+                                                   localScope: .directoryOnly(local),
+                                                   distribution: .init(destination: resumedFolder.path))
+        defer { resumeJob.shutdown() }
+        resumeJob.enqueueDistribution([resumeSource])
+        try await until("Interrupted job did not request approval") { approvals.count == 1 }
+        guard let firstApproval = approvals.take().first else { throw DeskError.invalid("First approval missing") }
+        firstApproval.reply(resumedFolder.path)
+        try await until("No progress before revocation") { (resumeJob.tasks.first?.transferredBytes ?? 0) > 0 }
+        host.revokeDistribution(firstApproval.request.id)
+        try await until("Revocation did not stop the target") {
+            if case .failed = resumeJob.tasks.first?.state { return true }
+            return false
+        }
+        let names = try FileManager.default.contentsOfDirectory(atPath: resumedFolder.path)
+        try require(names.contains { $0.hasSuffix(".qdpart") } && !names.contains(resumeSource.lastPathComponent),
+                    "Revocation failed to retain only the partial")
+        resumeJob.startAll()
+        try await until("Retry reused a revoked approval") { approvals.count == 1 }
+        approvals.take().first?.reply(nil)
+        try await until("Denial did not leave a separate failure") {
+            if case .failed(let reason) = resumeJob.tasks.first?.state { return reason.contains("拒绝") }
+            return false
+        }
+        resumeJob.startAll()
+        try await until("Reapproval after denial did not arrive") { approvals.count == 1 }
+        approvals.take().first?.reply(resumedFolder.path)
+        traffic.setDesktopActive(false)
+        try await until("Approved retry did not complete") { resumeJob.tasks.first?.state == .completed }
+        let resumed = try Data(contentsOf: resumedFolder.appendingPathComponent(resumeSource.lastPathComponent))
+        try require(SHA256.hash(data: resumed) == SHA256.hash(data: largePayload), "Interrupted distribution changed the SHA-256")
+        print("PASS ten-target distribution, isolated retry, path/approval boundaries, revocation and resumed SHA-256")
+    }
+
+    static func reject(_ reason: String, _ operation: () async throws -> Void) async throws {
+        do { try await operation() }
+        catch { return }
+        throw DeskError.invalid(reason)
     }
 
     static func makeListener(_ key: PairingKey, ingress: FileTransferHostIngress,
@@ -193,4 +325,28 @@ final class NotificationFlag: @unchecked Sendable {
     private var ready = false
     var value: Bool { lock.withLock { ready } }
     func set() { lock.withLock { ready = true } }
+}
+
+private final class ApprovalFixture: @unchecked Sendable {
+    struct Pending {
+        let request: FileDistributionRequest
+        let reply: @Sendable (String?) -> Void
+    }
+
+    private let lock = NSLock()
+    private var pending: [Pending] = []
+
+    var count: Int { lock.withLock { pending.count } }
+
+    func record(_ request: FileDistributionRequest, _ reply: @escaping @Sendable (String?) -> Void) {
+        lock.withLock { pending.append(.init(request: request, reply: reply)) }
+    }
+
+    func take() -> [Pending] {
+        lock.withLock {
+            let result = pending
+            pending.removeAll()
+            return result
+        }
+    }
 }

@@ -135,6 +135,29 @@ final class DeskModel: ObservableObject, Identifiable {
 
     @Published private(set) var fileTransferHosting = false
     @Published private(set) var fileTransferHostingStatus = "独立文件传输服务已关闭"
+    struct DistributionApproval: Identifiable {
+        let request: FileDistributionRequest
+        var id: UUID { request.id }
+        var approvedPath: String?
+        var respond: (@Sendable (String?) -> Void)?
+    }
+
+    @Published private(set) var distributionApprovals: [DistributionApproval] = []
+
+    func respondToDistribution(_ id: UUID, path: String?) {
+        guard let index = distributionApprovals.firstIndex(where: { $0.id == id }),
+              let respond = distributionApprovals[index].respond else { return }
+        if let path {
+            distributionApprovals[index].approvedPath = path
+            distributionApprovals[index].respond = nil
+        } else { distributionApprovals.remove(at: index) }
+        respond(path)
+    }
+
+    func revokeDistribution(_ id: UUID) {
+        fileTransferIngress.host?.revokeDistribution(id)
+    }
+
     @Published private(set) var activeIncomingFileTransfers = 0
 
     /// When the current viewer connection received the host's hello; an automatic reconnect starts a new one.
@@ -2696,7 +2719,14 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         let generation = fileTransferHostGeneration
         let host = FileTransferHost(scope: scope, hostName: Host.current().localizedName ?? "QuietDesk Mac",
-                                    traffic: services.fileTransferTraffic, onActiveSessionsChanged: { [weak self] count in
+                                    traffic: services.fileTransferTraffic, approveDistribution: { [weak self] request, respond in
+            DispatchQueue.main.async {
+                guard let self, self.fileTransferHostGeneration == generation else { respond(nil); return }
+                self.distributionApprovals.append(.init(request: request, respond: respond))
+            }
+        }, onDistributionClosed: { [weak self] id in
+            DispatchQueue.main.async { self?.distributionApprovals.removeAll { $0.id == id } }
+        }, onActiveSessionsChanged: { [weak self] count in
             DispatchQueue.main.async {
                 guard let self, self.fileTransferHostGeneration == generation else { return }
                 self.activeIncomingFileTransfers = count
@@ -2707,6 +2737,7 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func disableFileTransferHost() {
         fileTransferHostGeneration = UUID()
+        distributionApprovals.removeAll()
         fileTransferIngress.replace(with: nil)
         activeIncomingFileTransfers = 0
     }

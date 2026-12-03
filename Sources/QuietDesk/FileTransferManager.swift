@@ -81,7 +81,7 @@ struct FileTransferTaskItem: Identifiable {
     let name: String
     let isDirectory: Bool
     let sourcePath: String
-    let destinationDirectory: String
+    var destinationDirectory: String
     var destinationPath: String
     var totalBytes: UInt64
     var transferredBytes: UInt64 = 0
@@ -111,6 +111,19 @@ final class FileTransferManager: ObservableObject {
         return session.id
     }
 
+    func distribute(_ sources: [URL], in folder: URL, to targets: [FileTransferTarget], deviceID: UUID?,
+                    traffic: PortMappingTraffic) -> [UUID] {
+        targets.map { target in
+            let destination = session(for: target.identities, folder: folder)?.mappedRemotePath
+            let session = FileTransferWindowSession(target: target, deviceID: deviceID, traffic: traffic,
+                                                    localScope: .directoryOnly(folder),
+                                                    distribution: .init(destination: destination))
+            observe(session)
+            session.enqueueDistribution(sources)
+            return session.id
+        }
+    }
+
     private func observe(_ session: FileTransferWindowSession) {
         observations[session.id] = session.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         sessions.append(session)
@@ -119,7 +132,7 @@ final class FileTransferManager: ObservableObject {
     func session(_ id: UUID?) -> FileTransferWindowSession? { sessions.first { $0.id == id } }
 
     func session(for identities: Set<String>, folder: URL? = nil) -> FileTransferWindowSession? {
-        sessions.first { $0.localFolder == folder && !$0.identities.isDisjoint(with: identities) }
+        sessions.first { !$0.isDistribution && $0.localFolder == folder && !$0.identities.isDisjoint(with: identities) }
     }
 
     func focus(_ session: FileTransferWindowSession) -> UUID {
@@ -146,11 +159,15 @@ final class FileTransferManager: ObservableObject {
 @MainActor
 final class FileTransferWindowSession: ObservableObject, Identifiable {
     enum Connection: Equatable {
-        case connecting, connected(FileTransferRemote, route: String), disconnected(String)
+        case connecting, awaitingApproval, connected(FileTransferRemote, route: String), disconnected(String)
         var ready: Bool {
             if case .connected = self { return true }
             return false
         }
+    }
+
+    struct Distribution {
+        var destination: String?
     }
 
     private enum Navigation { case push, back, refresh }
@@ -183,6 +200,8 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
     private let files: FileTransferFileSystem
     private let localScope: FileTransferAccessScope
     private let initialLocalPath: String
+    private var distribution: Distribution?
+    var isDistribution: Bool { distribution != nil }
     private var attempt: Attempt?
     private var remainingRoutes: [PortMappingManager.RouteCandidate] = []
     private var retry: Task<Void, Never>?
@@ -213,17 +232,29 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
     func clearMapping() { mappedRemotePath = nil }
 
     var title: String { target.title }
+    var connectionLabel: String {
+        switch connection {
+        case .connecting: "正在连接"
+        case .awaitingApproval: "等待接收端批准"
+        case .connected(_, let route): route
+        case .disconnected(let reason):
+            isDistribution && !hasTasks ? "分发已结束" : reason
+        }
+    }
     var hasTasks: Bool { tasks.contains { !$0.state.finished } }
     var connectedClient: FileTransferClient? { connection.ready ? attempt?.client : nil }
 
     init(target: FileTransferTarget, deviceID: UUID?, traffic: PortMappingTraffic,
-         localScope: FileTransferAccessScope = .userAndVolumes, initialLocalPath: String? = nil) {
+         localScope: FileTransferAccessScope = .userAndVolumes, initialLocalPath: String? = nil,
+         distribution: Distribution? = nil) {
         self.target = target
         identities = target.identities
         self.deviceID = deviceID
         self.traffic = traffic
         self.localScope = localScope
         files = FileTransferFileSystem(scope: localScope)
+        self.distribution = distribution
+        windowVisible = distribution == nil
         self.initialLocalPath = initialLocalPath ?? FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Documents", isDirectory: true).path
     }
@@ -242,6 +273,18 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
             if !(await navigate(.local, to: path, mode: .refresh)) {
                 _ = await navigate(.local, to: fallback, mode: .refresh)
             }
+        }
+        reconnect()
+    }
+
+    func enqueueDistribution(_ urls: [URL]) {
+        guard isDistribution else { return }
+        tasks = urls.map { url in
+            let folder = distribution?.destination ?? ""
+            return .init(direction: .upload, name: url.lastPathComponent, isDirectory: url.hasDirectoryPath,
+                         sourcePath: url.path, destinationDirectory: folder,
+                         destinationPath: (try? FileTransferPath.appending(folder, relativePath: url.lastPathComponent)) ?? folder,
+                         totalBytes: 0)
         }
         reconnect()
     }
@@ -275,6 +318,7 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
     }
 
     private func beginConnection() {
+        guard !isDistribution || hasTasks else { return }
         retry?.cancel()
         retry = nil
         clearAttempt()
@@ -282,12 +326,12 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
         do {
             remainingRoutes = try target.routes()
             tryNextRoute(after: "没有可用的文件传输线路")
-        } catch { connection = .disconnected(error.localizedDescription) }
+        } catch { markDisconnected(error.localizedDescription) }
     }
 
     private func tryNextRoute(after failure: String) {
         guard !remainingRoutes.isEmpty else {
-            connection = .disconnected(failure)
+            markDisconnected(failure)
             if (1..<3).contains(reconnectNumber), windowVisible || hasTasks {
                 reconnectNumber += 1
                 scheduleReconnect()
@@ -302,8 +346,12 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
                 guard let self, let current, self.attempt === current, current.client == nil else { return }
                 self.openClient(host: host, port: port, key: key, tailnet: tailnet, direct: direct, in: current)
             }, { [weak self, weak current] failure in
-                guard let self, let current, self.attempt === current, !current.opened else { return }
-                self.routeFailed(current, failure: failure)
+                guard let self, let current, self.attempt === current else { return }
+                if current.opened {
+                    if !failure.mayTryAlternateRoute {
+                        self.connectionLost(.disconnected(failure.localizedDescription, mayTryAlternateRoute: false))
+                    }
+                } else { self.routeFailed(current, failure: failure) }
             })
             if attempt === current { current.closeRoute = close }
             else { close() }
@@ -318,7 +366,7 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
         let client: FileTransferClient
         do {
             client = try FileTransferClient(host: host, port: port, key: key, clientName: Host.current().localizedName ?? "QuietDesk Mac",
-                                            deviceID: deviceID, localScope: localScope, traffic: traffic,
+                                            deviceID: deviceID, localScope: localScope, distribution: isDistribution, traffic: traffic,
                                             outboundProxy: direct ? try OutboundProxyRouting.proxy(.direct) : nil) { [weak self, weak current] error in
                 Task { @MainActor in
                     guard let self, let current, self.attempt === current, current.opened else { return }
@@ -333,6 +381,23 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
                 guard let self, let current, attempt === current else { await client.close(); return }
                 current.opened = true
                 current.tailnet?.confirmed()
+                if let distribution {
+                    connection = .awaitingApproval
+                    let destination = try await client.requestDistribution(destination: distribution.destination,
+                        itemCount: tasks.filter { !$0.state.finished }.count)
+                    guard attempt === current else { return }
+                    let paths = try tasks.map {
+                        try FileTransferPath.appending(destination, relativePath: $0.name)
+                    }
+                    self.distribution?.destination = destination
+                    for (index, path) in paths.enumerated() where tasks[index].destinationDirectory.isEmpty {
+                        tasks[index].destinationDirectory = destination
+                        tasks[index].destinationPath = path
+                    }
+                    connection = .connected(remote, route: current.tailnet?.label ?? current.candidate.label)
+                    beginWork()
+                    return
+                }
                 connection = .connected(remote, route: current.tailnet?.label ?? current.candidate.label)
                 reconnectNumber = 0
                 beginWork()
@@ -351,7 +416,10 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
                 }
             } catch {
                 guard let self, let current, attempt === current else { return }
-                if case FileTransferClientError.disconnected(let reason, true) = error {
+                if current.opened {
+                    clearAttempt()
+                    markDisconnected(error.localizedDescription)
+                } else if case FileTransferClientError.disconnected(let reason, true) = error {
                     routeFailed(current, failure: current.candidate.viewerNetworkFailure(reason))
                 } else { routeFailed(current, failure: .terminal(error.localizedDescription)) }
             }
@@ -364,7 +432,7 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
         if failure.mayTryAlternateRoute {
             if let fallback = current.tailnet?.fallback { remainingRoutes.insert(fallback, at: 0) }
             tryNextRoute(after: failure.localizedDescription)
-        } else { connection = .disconnected(failure.localizedDescription) }
+        } else { markDisconnected(failure.localizedDescription) }
     }
 
     private func clearAttempt() {
@@ -376,10 +444,23 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
 
     private func connectionLost(_ error: FileTransferClientError) {
         clearAttempt()
+        if isDistribution {
+            markDisconnected(error.localizedDescription)
+            return
+        }
         connection = .disconnected(error.localizedDescription)
         guard case .disconnected(_, true) = error, (windowVisible || hasTasks), reconnectNumber < 3 else { return }
         reconnectNumber += 1
         scheduleReconnect()
+    }
+
+    private func markDisconnected(_ reason: String) {
+        connection = .disconnected(reason)
+        if isDistribution {
+            for index in tasks.indices where tasks[index].state == .queued || tasks[index].cancelling {
+                tasks[index].state = .failed(tasks[index].cancelling ? "取消待清理 · " + reason : reason)
+            }
+        }
     }
 
     private func scheduleReconnect() {
@@ -503,8 +584,8 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
     }
 
     func startAll() {
+        for item in tasks where item.state.canStart && !item.cancelling { edit(item.id) { $0.state = .queued } }
         if case .disconnected = connection { reconnect() }
-        for item in tasks where item.state.canStart && !item.cancelling { start(item.id) }
         beginWork()
     }
 
@@ -537,11 +618,13 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
         guard let item = item(id), !item.state.finished, !item.cancelling else { return }
         if runningID != id, work[id]?.stepID == nil {
             endCancellation(id)
+            if isDistribution, !hasTasks { shutdown() }
             return
         }
         intents[id] = .cancel
         edit(id) { $0.cancelling = true; $0.speedBytesPerSecond = 0 }
         if runningID == id { signalStop(id, deleting: true) }
+        if isDistribution, case .disconnected = connection { reconnect() }
         beginWork()
     }
 
@@ -644,7 +727,7 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
             edit(id) {
                 $0.speedBytesPerSecond = 0
                 if intents[id] == .pause { $0.state = .paused }
-                else if case FileTransferClientError.disconnected(_, true) = error { $0.state = .queued }
+                else if !isDistribution, case FileTransferClientError.disconnected(_, true) = error { $0.state = .queued }
                 else { $0.state = .failed(error.localizedDescription) }
             }
         }
@@ -706,6 +789,7 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
 
     private func complete(_ item: FileTransferTaskItem) {
         edit(item.id) { $0.state = .completed; $0.speedBytesPerSecond = 0 }
+        guard !isDistribution else { return }
         let pane: FileTransferPane = item.direction == .upload ? .remote : .local
         if browser(pane).path == item.destinationDirectory { refresh(pane) }
     }

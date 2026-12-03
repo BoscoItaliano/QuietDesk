@@ -90,7 +90,7 @@ struct FileTransferView: View {
                     .help(route)
                 DeskPillBadge(text: "远端", symbol: "circle.fill", tint: DeskPalette.emerald)
             }
-        case .connecting:
+        case .connecting, .awaitingApproval:
             HStack(spacing: 7) {
                 Text(session.title).lineLimit(1)
                 ProgressView().controlSize(.small)
@@ -390,7 +390,7 @@ struct FileTransferQueueView: View {
                 .background(DeskPalette.insetBackground)
                 Divider()
                 if session.tasks.isEmpty {
-                    Text("勾选本机或远端文件后点击上方「发送」开始互传，无需开启远程桌面控制")
+                    Text(session.isDistribution ? "没有分发任务" : "勾选本机或远端文件后点击上方「发送」开始互传，无需开启远程桌面控制")
                         .font(.system(size: 12))
                         .foregroundStyle(DeskPalette.secondary)
                         .padding(8)

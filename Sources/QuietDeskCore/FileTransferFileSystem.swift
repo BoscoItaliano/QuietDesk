@@ -75,6 +75,8 @@ public struct FileTransferFileSystem: Sendable {
         return try TransferDescriptor(fd)
     }
 
+    func checkedDirectoryPath(_ path: String) throws -> String { try openDirectory(path).0 }
+
     public func listDirectory(_ path: String) throws -> FileDirectoryListing {
         let locations = roots
         if path.isEmpty {

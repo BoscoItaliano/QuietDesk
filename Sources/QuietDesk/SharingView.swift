@@ -439,6 +439,10 @@ struct SharingView: View {
 
     private var standaloneFiles: some View {
         DeskSettingsGroup(title: "独立文件传输") {
+            if !model.distributionApprovals.isEmpty {
+                FileDistributionApprovalsView(host: model)
+                Divider()
+            }
             Toggle("允许配对设备使用独立文件传输", isOn: $model.hostFileTransferEnabled)
             Divider()
             Toggle(isOn: Binding(get: { model.fileTransferHosting }, set: model.setFileTransferHosting)) {
