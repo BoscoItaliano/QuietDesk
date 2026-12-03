@@ -888,6 +888,12 @@ final class DeskModel: ObservableObject, Identifiable {
         owner.closeHostSession(owner.hostSession, reason: "已断开控制端", notify: true)
     }
 
+    func inboundSessionNoteID(_ id: UUID) -> String? {
+        guard let model = inboundSessions.first(where: { $0.hostSession.connectionID == id }), model.connected,
+              let account = model.hostSession.accountConnection, !account.organization else { return nil }
+        return account.session
+    }
+
     func inboundTools(_ id: UUID) -> MacHostSessionTools? {
         inboundSessions.first { $0.hostSession.connectionID == id }?.hostSession.tools
     }

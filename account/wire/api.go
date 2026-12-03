@@ -37,6 +37,7 @@ type ServerFeatures struct {
 	WakeRelay           bool  `json:"wakeRelay,omitempty"`
 	WakeTestDevices     bool  `json:"wakeTestDevices,omitempty"`
 	BrowserHost         bool  `json:"browserHost,omitempty"`
+	SessionNotes        bool  `json:"sessionNotes,omitempty"`
 	AddressBook         bool  `json:"addressBook,omitempty"`
 	ManagedMachines     bool  `json:"managedMachines,omitempty"`
 	ScopedAssist        bool  `json:"scopedAssist,omitempty"`
