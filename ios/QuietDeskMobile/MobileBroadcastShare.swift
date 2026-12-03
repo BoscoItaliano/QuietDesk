@@ -121,7 +121,12 @@ struct MobileBroadcastShare: View {
         }
         .onChange(of: lens) { _, value in share.updateLens(value, rotation: rotation) }
         .onChange(of: scenePhase) { _, phase in
-            if fieldCamera && phase == .background { share.finish("应用进入后台，摄像协助已结束") }
+            guard phase == .background else { return }
+            if fieldCamera {
+                share.finish("应用进入后台，摄像协助已结束")
+            } else if !share.armed {
+                share.finish("应用进入后台，屏幕共享邀请已结束")
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
             if fieldCamera { updateRotation() }
@@ -207,19 +212,16 @@ private final class MobileBroadcastApproval: ObservableObject {
         self.fieldCamera = fieldCamera
         if fieldCamera {
             status = available ? "扫码或输入协助码，确认技术员后共享后置摄像头。" : "当前设备没有可用的后置摄像头。"
-            observation = account.$snapshot.sink { [weak self] snapshot in
-                guard let self, let membership = self.membership, membership != MobileAccountMembership(snapshot) else { return }
-                self.finish("账号已更改，摄像协助已结束")
-            }
         } else if !available { status = "屏幕共享不可用。请在真机上使用包含广播扩展和共享容器签名的安装包。" }
+        observation = account.$snapshot.sink { [weak self] snapshot in
+            guard let self, let membership = self.membership, membership != MobileAccountMembership(snapshot) else { return }
+            self.finish("账号已更改，本次共享已结束")
+        }
     }
 
     func start(code: String?) {
         guard !running, available else { return }
-        if fieldCamera {
-            guard let owner = MobileAccountMembership(account.snapshot) else { return }
-            membership = owner
-        }
+        guard let owner = MobileAccountMembership(account.snapshot) else { return }
         guard let server = account.snapshot?.server, !server.pinned,
               let origin = BroadcastGuestService.origin(server.url) else {
             status = "共享需要受系统信任的 HTTPS 账号服务器。当前服务器使用了证书指纹或无效的 HTTPS 地址。"
@@ -231,6 +233,7 @@ private final class MobileBroadcastApproval: ObservableObject {
         }
         let service = BroadcastGuestService(origin: origin, token: token)
         self.service = service
+        membership = owner
         running = true
         status = "正在联系协助服务…"
         worker = Task {
@@ -399,8 +402,8 @@ private final class MobileBroadcastApproval: ObservableObject {
             cameraHost = nil
             cameraSelection = nil
             sharingCamera = false
-            membership = nil
         }
+        membership = nil
         if let grantID { mailbox?.disarm(grantID) }
         grantID = nil
         if let service, let invite {

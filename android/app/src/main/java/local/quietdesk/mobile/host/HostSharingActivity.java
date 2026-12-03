@@ -57,6 +57,7 @@ import org.json.JSONObject;
  * rendering, and live session status screen.
  */
 public final class HostSharingActivity extends Activity implements HostCaptureService.SnapshotListener {
+    public static final String EXTRA_PERSONAL_ASSISTANCE = "personal_assistance";
     private static final int REQ_MEDIA_PROJECTION = 4101;
     private static final int REQ_RECORD_AUDIO = 4102;
     private static final int REQ_POST_NOTIFICATIONS = 4103;
@@ -117,6 +118,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     private boolean updatingAccountSettings;
     private boolean resumed;
     private boolean pendingAccountSharing;
+    private boolean pendingAssistControl;
     private String approvalId;
     private AlertDialog accountApprovalDialog;
     private AlertDialog pairingApprovalDialog;
@@ -143,6 +145,8 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         account = AccountManager.get(this);
         pendingAccountSharing = savedInstanceState != null
                 && savedInstanceState.getBoolean(HostCaptureService.EXTRA_ACCOUNT_SHARING);
+        pendingAssistControl = savedInstanceState != null
+                && savedInstanceState.getBoolean(HostCaptureService.EXTRA_ALLOW_CONTROL);
         pairingCode = HostCaptureService.readPersistedPairingCode(store);
         updateManualCode();
         HostCaptureService.HostSnapshot snap = HostCaptureService.currentSnapshot();
@@ -209,6 +213,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         state.putBoolean(HostCaptureService.EXTRA_ACCOUNT_SHARING, pendingAccountSharing);
+        state.putBoolean(HostCaptureService.EXTRA_ALLOW_CONTROL, pendingAssistControl);
     }
 
     @Override
@@ -258,7 +263,8 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
             if (HostCaptureService.isSharingActive()) {
                 stopSharingService();
             } else {
-                requestStartSharing();
+                if (personalAssistance()) showPersonalConsent();
+                else requestStartSharing();
             }
         });
         actions.addView(toggleShareBtn, new LinearLayout.LayoutParams(0, -2, 1f));
@@ -1052,6 +1058,27 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
         return normalized;
     }
 
+    private boolean personalAssistance() {
+        return getIntent().getBooleanExtra(EXTRA_PERSONAL_ASSISTANCE, false);
+    }
+
+    private void showPersonalConsent() {
+        AlertDialog.Builder dialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.assist_share_personal)
+                .setMessage(R.string.assist_share_personal_detail)
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.assist_view_only, (d, w) -> startPersonalSharing(false));
+        if (QuietDeskAccessibilityService.isServiceConnected()) {
+            dialog.setNeutralButton(R.string.assist_share_with_control, (d, w) -> startPersonalSharing(true));
+        }
+        dialog.show();
+    }
+
+    private void startPersonalSharing(boolean control) {
+        pendingAssistControl = control;
+        requestStartSharing();
+    }
+
     private void requestStartSharing() {
         if (pairingCode.isEmpty() && account.willRestore() && account.state().optString("phase").isEmpty()) {
             Toast.makeText(this, "正在加载账号，请稍后重试，或先设置配对码", Toast.LENGTH_LONG).show();
@@ -1062,7 +1089,12 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
                         != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(
                     new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_POST_NOTIFICATIONS);
+            return;
         }
+        requestMediaProjection();
+    }
+
+    private void requestMediaProjection() {
         MediaProjectionManager mgr =
                 (MediaProjectionManager) getSystemService(Context.MEDIA_PROJECTION_SERVICE);
         if (mgr == null) {
@@ -1083,11 +1115,14 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_MEDIA_PROJECTION) {
-            if (resultCode == RESULT_OK && data != null) {
+            if (resultCode == RESULT_OK && data != null && !HostCaptureService.isSharingActive()) {
                 Intent svc = new Intent(this, HostCaptureService.class);
                 svc.setAction(HostCaptureService.ACTION_START);
                 svc.putExtra(HostCaptureService.EXTRA_RESULT_CODE, resultCode);
                 svc.putExtra(HostCaptureService.EXTRA_RESULT_DATA, data);
+                boolean personal = personalAssistance();
+                if (personal) desiredAllowControl = pendingAssistControl;
+                svc.putExtra(EXTRA_PERSONAL_ASSISTANCE, personal);
                 svc.putExtra(HostCaptureService.EXTRA_ALLOW_CONTROL, desiredAllowControl);
                 svc.putExtra(HostCaptureService.EXTRA_AUDIO_ENABLED, desiredAudioEnabled);
                 svc.putExtra(HostCaptureService.EXTRA_PAIRING_CODE, pairingCode);
@@ -1101,6 +1136,7 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
                 Toast.makeText(this, getString(R.string.projection_denied), Toast.LENGTH_SHORT).show();
             }
             pendingAccountSharing = false;
+            pendingAssistControl = false;
         }
     }
 
@@ -1108,6 +1144,10 @@ public final class HostSharingActivity extends Activity implements HostCaptureSe
     public void onRequestPermissionsResult(
             int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_POST_NOTIFICATIONS) {
+            // MediaProjection presents a separate system prompt and has its own stop affordance.
+            if (!isFinishing() && !HostCaptureService.isSharingActive()) requestMediaProjection();
+        }
         if (requestCode == REQ_RECORD_AUDIO) {
             boolean granted = grantResults.length > 0
                     && grantResults[0] == PackageManager.PERMISSION_GRANTED;

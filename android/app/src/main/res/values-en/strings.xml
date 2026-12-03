@@ -169,4 +169,9 @@
     <string name="address_qr">Address and offline QR code</string>
     <string name="copy_invitation">Copy connection invitation</string>
     <string name="show_offline_qr">Show offline QR code</string>
+    <string name="assist_share_personal">Share this Android screen</string>
+    <string name="assist_share_personal_detail">Confirm each share in the system dialog. Sharing can continue when you switch apps. Stop it from the system UI or QuietDesk. Send the connection details on the Share page only to someone you trust.</string>
+    <string name="assist_view_only">View only</string>
+    <string name="assist_share_with_control">View and control</string>
+    <string name="assist_managed_unavailable">Managed device assistance is unavailable. It requires a supported device, enterprise authorization, and a vendor integration.</string>
 </resources>
