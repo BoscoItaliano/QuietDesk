@@ -242,6 +242,12 @@ func TestWebEnterpriseOIDC(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if _, err := f.db.Exec(`INSERT INTO scim_resources(organization_id,kind,id,external_id,name,active,issuer,client_id)
+		VALUES(?,'Users','fixture-staged','synthetic-stable-subject','fixture username',1,?,?)`,
+		org, p.server.URL+"/first", testClientID); err != nil {
+		t.Fatal(err)
+	}
+
 	start := func(b *browserFixture, provider string, link bool) string {
 		t.Helper()
 		page, path := "/login", "/oidc/start"
@@ -277,6 +283,11 @@ func TestWebEnterpriseOIDC(t *testing.T) {
 	confirm(local, "/me/oidc/confirm", url.Values{"password": {syntheticPass}}, http.StatusSeeOther)
 	if body := local.get("/me/oidc", http.StatusOK).body; !strings.Contains(body, "解除关联") {
 		t.Fatal("binding not listed")
+	}
+
+	var linkedAccount string
+	if err := f.db.QueryRow("SELECT account_id FROM scim_resources WHERE id='fixture-staged'").Scan(&linkedAccount); err != nil || linkedAccount != user.ID {
+		t.Fatalf("confirmed OIDC association did not bind the provisioned user: %v", err)
 	}
 
 	foreign := newBrowser(f)

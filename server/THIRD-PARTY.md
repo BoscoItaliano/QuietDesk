@@ -16,6 +16,8 @@ The service uses the following Go modules. The versioned module sources contain 
 | [modernc.org/libc](https://pkg.go.dev/modernc.org/libc@v1.75.7?tab=licenses) | v1.75.7 | BSD-3-Clause |
 | [modernc.org/mathutil](https://pkg.go.dev/modernc.org/mathutil@v1.7.1?tab=licenses) | v1.7.1 | BSD-3-Clause |
 | [modernc.org/memory](https://pkg.go.dev/modernc.org/memory@v1.12.1?tab=licenses) | v1.12.1 | BSD-3-Clause |
+| [github.com/scim2/filter-parser/v2](https://github.com/scim2/filter-parser/blob/v2.3.1/LICENSE) | v2.3.1 | MIT |
+| [github.com/q-uint/parser](https://github.com/q-uint/parser/blob/v0.3.1/LICENSE) | v0.3.1 | Apache-2.0 |
 | [rsc.io/qr](https://pkg.go.dev/rsc.io/qr@v0.2.0?tab=licenses) | v0.2.0 | BSD-3-Clause |
 
 The account service also uses the Go standard library. Its license and compiled-in third-party notices ship with the corresponding [Go source](https://go.dev/src/go/).

@@ -85,6 +85,17 @@ func (p ProxyPolicy) SourceIP(r *http.Request) netip.Addr {
 	return ip.Unmap()
 }
 
+// HTTPS reports direct TLS or an HTTPS indication from a configured reverse proxy.
+func (p ProxyPolicy) HTTPS(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	remote, _, _ := net.SplitHostPort(r.RemoteAddr)
+	peer, _ := netip.ParseAddr(remote)
+	proto := r.Header.Values("X-Forwarded-Proto")
+	return p.Enabled && p.trusts(peer.Unmap().WithZone("")) && len(proto) == 1 && proto[0] == "https"
+}
+
 func (p ProxyPolicy) trusts(peer netip.Addr) bool {
 	if peer.IsLoopback() {
 		return true

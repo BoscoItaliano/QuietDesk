@@ -54,8 +54,8 @@ func TestWebhookMigrationUpgradesAndRestoresSchema28Snapshot(t *testing.T) {
 	assertState := func(db *sql.DB, revoked bool) {
 		t.Helper()
 		version, err := currentVersion(ctx, db, len(files))
-		if err != nil || version != organizationWebhookSchemaVersion {
-			t.Fatalf("expected schema 29, got %d, %v", version, err)
+		if err != nil || version != len(files) {
+			t.Fatalf("expected current schema %d, got %d, %v", len(files), version, err)
 		}
 		var ticket string
 		var gotRevoked bool

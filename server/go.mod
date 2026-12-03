@@ -13,7 +13,12 @@ require (
 	quietdesk/relay v0.0.0
 )
 
-require github.com/go-jose/go-jose/v4 v4.1.4
+require (
+	github.com/go-jose/go-jose/v4 v4.1.4
+	github.com/scim2/filter-parser/v2 v2.3.1
+)
+
+require github.com/q-uint/parser v0.3.1 // indirect
 
 require (
 	github.com/google/uuid v1.6.0 // indirect

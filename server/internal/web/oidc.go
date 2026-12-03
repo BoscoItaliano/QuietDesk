@@ -13,6 +13,7 @@ import (
 	"quietdesk/server/internal/audit"
 	"quietdesk/server/internal/auth"
 	"quietdesk/server/internal/oidclogin"
+	"quietdesk/server/internal/scim"
 	"quietdesk/server/internal/store"
 )
 
@@ -322,6 +323,12 @@ func (w *Web) linkOIDC(ctx context.Context, tx *sql.Tx, account, ip string, pend
 	}
 	if count == 0 {
 		return auth.Reject(wire.CodeNotAllowed, "此提供方已有账号关联，请检查企业账号关联")
+	}
+	if err := scim.BindOIDC(ctx, tx, pending.org, account, pending.issuer, pending.clientID, pending.subject); err != nil {
+		if errors.Is(err, scim.ErrBinding) {
+			return unavailableOIDC
+		}
+		return err
 	}
 	return w.oidcAudit(ctx, tx, account, ip, pending.org, "auth.oidc.link")
 }
