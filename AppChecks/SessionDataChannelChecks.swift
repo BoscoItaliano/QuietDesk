@@ -224,6 +224,29 @@ private struct SessionDataChannelChecks {
             try require(fresh.read() == [token], "New candidate failed to unlock its token")
         }
 
+        run("Managed recovery waits for the first enqueued sample from the new stream") {
+            let fresh = ChannelBox<[UUID]>([])
+            let channel = SessionDataChannel(send: { _ in }, onFreshFrame: { token in fresh.update { $0.append(token) } })
+            let old = MediaStreamID(sessionID: UUID(), transportEpoch: 1, codecEpoch: 1)
+            channel.mediaStreamCommitted(old)
+            channel.expectFreshFrame(nil, requireEnqueue: true)
+            let token = UUID()
+            channel.expectFreshFrame(token, requireEnqueue: true)
+            channel.configureVideo { _, complete in complete() }
+            _ = try channel.receive(videoMessage(11, keyFrame: true))
+            channel.mediaFrameReceived(MediaFrameHeader(stream: old, frameID: 12, isIDR: true))
+            channel.mediaStreamCommitted(old, enqueued: true)
+            try require(fresh.read().isEmpty, "A late pre-lock sample uncovered the desktop")
+
+            let next = MediaStreamID(sessionID: old.sessionID, transportEpoch: 2, codecEpoch: 2)
+            channel.mediaFrameReceived(MediaFrameHeader(stream: next, frameID: 1, isIDR: true))
+            channel.mediaStreamCommitted(next)
+            try require(fresh.read().isEmpty, "Commit uncovered the desktop before the canvas got a sample")
+            channel.mediaStreamCommitted(next, enqueued: true)
+            channel.mediaStreamCommitted(next, enqueued: true)
+            try require(fresh.read() == [token], "The new stream did not uncover the desktop exactly once")
+        }
+
         run("Invalidation fences late decode completions, endpoints and drained session metrics") {
             let sent = ChannelBox<[Message]>([]), fresh = ChannelBox<[UUID]>([])
             let completions = ChannelBox<[() -> Void]>([]), endpointCalls = ChannelBox(0)

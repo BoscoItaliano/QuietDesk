@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -11,6 +12,9 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -336,7 +340,7 @@ func TestWebPasskeyDesktopReverification(t *testing.T) {
 	fail(t, viewer, http.MethodPost, wire.OrganizationGrantIssuePath, issue, wire.CodeOrganizationPolicyUnsupported)
 	issue.IdleLockCapability = wire.OrganizationIdleLockCapability
 
-	lockSession := func() (wire.OrganizationGrantCheck, url.Values) {
+	claimSession := func() wire.OrganizationGrantCheck {
 		t.Helper()
 		grant := signed[wire.OrganizationGrant](t, viewer, http.MethodPost, wire.OrganizationGrantIssuePath, issue, http.StatusOK)
 		claim := wire.OrganizationGrantCheck{Action: wire.OrganizationDesktopAction, Token: grant.Token, SubjectAccount: owner.ID,
@@ -348,18 +352,23 @@ func TestWebPasskeyDesktopReverification(t *testing.T) {
 		if lease.Policy.DataRules.IdleLockSeconds != 15 {
 			t.Fatal("managed host was not sent the effective idle timeout")
 		}
+		return wire.OrganizationGrantCheck{ID: grant.ID, Action: claim.Action, PolicyCapability: claim.PolicyCapability,
+			DataRulesCapability: claim.DataRulesCapability, IdleLockCapability: claim.IdleLockCapability}
+	}
+	lockSession := func() (wire.OrganizationGrantCheck, url.Values) {
+		t.Helper()
+		poll := claimSession()
 		f.now.Add(15)
 		challenge, err := auth.NewUUID()
 		if err != nil {
 			t.Fatal(err)
 		}
-		poll := wire.OrganizationGrantCheck{ID: grant.ID, Action: claim.Action, IdleChallenge: challenge,
-			PolicyCapability: claim.PolicyCapability, DataRulesCapability: claim.DataRulesCapability, IdleLockCapability: claim.IdleLockCapability}
+		poll.IdleChallenge = challenge
 		locked := signed[wire.OrganizationGrantLease](t, host, http.MethodPost, wire.OrganizationGrantCheckPath, poll, http.StatusOK)
 		if locked.IdleVerified || locked.IdleRecovery == nil || locked.IdleRecovery.Challenge != challenge || locked.IdleRecovery.ViewerDevice != viewer.Device.UUID {
 			t.Fatalf("unexpected idle recovery state: %+v", locked)
 		}
-		recoveryParams := url.Values{"idleGrant": {grant.ID}, "idleChallenge": {challenge}, "viewerDevice": {viewer.Device.UUID},
+		recoveryParams := url.Values{"idleGrant": {poll.ID}, "idleChallenge": {challenge}, "viewerDevice": {viewer.Device.UUID},
 			"targetMachine": {machine}}
 		body := b.get(path+"&"+recoveryParams.Encode(), http.StatusOK).body
 		if !strings.Contains(body, `name="idleChallenge" value="`+challenge+`"`) {
@@ -391,6 +400,36 @@ func TestWebPasskeyDesktopReverification(t *testing.T) {
 	finish(b, path, secondForm, pending, newProof(), http.StatusForbidden)
 	assertLocked(firstWindow, false)
 	assertLocked(secondWindow, false)
+
+	if binary := os.Getenv("QUIETDESK_IDLE_NATIVE_MEDIA"); binary != "" {
+		for _, method := range []string{"TOTP", "software passkey"} {
+			t.Logf("Native idle recovery with %s", method)
+			poll := claimSession()
+			runNativeIdleProof(t, binary, poll.ID, func(root, challenge string) {
+				poll.IdleChallenge = challenge
+				f.now.Add(15)
+				locked := signed[wire.OrganizationGrantLease](t, host, http.MethodPost, wire.OrganizationGrantCheckPath, poll, http.StatusOK)
+				if locked.IdleVerified || locked.IdleRecovery == nil || locked.IdleRecovery.GrantID != poll.ID || locked.IdleRecovery.Challenge != challenge {
+					t.Fatal("Signed grant check did not return the native host's recovery challenge")
+				}
+				writeIdleNativeSignal(t, root, "recovery", locked.IdleRecovery)
+			}, func() {
+				proof := url.Values{"idleGrant": {poll.ID}, "idleChallenge": {poll.IdleChallenge}, "viewerDevice": {viewer.Device.UUID},
+					"targetMachine": {machine}, "action": {"verify-desktop"}}
+				page := b.get(path+"&"+proof.Encode(), http.StatusOK).body
+				proof.Set("csrf", hidden(t, page, "csrf"))
+				if method == "TOTP" {
+					proof.Set("totp", nextTOTP())
+					b.post(path, proof, http.StatusSeeOther)
+				} else {
+					pending = start(b, path, proof)
+					finish(b, path, proof, pending, newProof(), http.StatusOK)
+				}
+				assertLocked(poll, true)
+				assertLocked(poll, false)
+			})
+		}
+	}
 
 	pending = start(b, path, firstForm)
 	finish(b, path, firstForm, pending, newProof(), http.StatusOK)
@@ -429,5 +468,72 @@ func TestWebPasskeyDesktopReverification(t *testing.T) {
 	var remaining int
 	if err := f.db.QueryRow("SELECT count(*) FROM account_passkeys WHERE account_id=?", owner.ID).Scan(&remaining); err != nil || remaining != 0 {
 		t.Fatalf("account deletion retained credentials: count=%d, error=%v", remaining, err)
+	}
+}
+
+func writeIdleNativeSignal(t *testing.T, root, name string, value any) {
+	t.Helper()
+	data, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := filepath.Join(root, name+".tmp")
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, filepath.Join(root, name)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func runNativeIdleProof(t *testing.T, binary, grant string, challenge func(root, id string), verify func()) {
+	t.Helper()
+	root := t.TempDir()
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, "--match", "Managed idle")
+	cmd.Env = append(os.Environ(), "QUIETDESK_IDLE_PROOF_ROOT="+root)
+	out, err := os.Create(filepath.Join(root, "native.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	cmd.Stdout, cmd.Stderr = out, out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait(); close(done) }()
+	defer func() {
+		cancel()
+		<-done
+		log, _ := os.ReadFile(out.Name())
+		t.Logf("Native media:\n%s", log)
+	}()
+	wait := func(name string) []byte {
+		t.Helper()
+		for {
+			data, err := os.ReadFile(filepath.Join(root, name))
+			if err == nil {
+				return data
+			}
+			if !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("native media exited before %s: %v", name, err)
+			case <-ctx.Done():
+				t.Fatalf("native media did not signal %s: %v", name, ctx.Err())
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+	}
+	challenge(root, string(wait("challenge")))
+	wait("recovery-received")
+	verify()
+	writeIdleNativeSignal(t, root, "verified", grant)
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
