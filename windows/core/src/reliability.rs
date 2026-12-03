@@ -70,13 +70,19 @@ pub struct Attempt {
     pub(crate) auxiliary: Option<ViewerTarget>,
     pub(crate) datagram: Option<std::net::SocketAddr>,
     pub(crate) quality: StreamSettings,
+    pub(crate) video_scenario: Option<viewer::VideoScenario>,
     pub(crate) commands: mpsc::UnboundedReceiver<ViewerCommand>,
     pub(crate) progress: Arc<AttemptProgress>,
 }
 
 impl Attempt {
     pub(crate) fn new(quality: StreamSettings, commands: mpsc::UnboundedReceiver<ViewerCommand>) -> Self {
-        Self { quality, commands, progress: Arc::default(), auxiliary: None, datagram: None }
+        Self { quality, video_scenario: None, commands, progress: Arc::default(), auxiliary: None, datagram: None }
+    }
+
+    pub fn with_video_scenario(mut self, scenario: Option<viewer::VideoScenario>) -> Self {
+        self.video_scenario = scenario;
+        self
     }
 
     /// Dials media connections back to the endpoint authenticated by this control attempt.

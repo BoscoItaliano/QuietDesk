@@ -32,25 +32,76 @@ impl Default for ViewerVideoCapabilities {
     }
 }
 
+/// The professional scenarios shared with the Apple viewer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoScenario {
+    ClearOffice,
+    HighRefresh,
+    DesignGradient,
+}
+
+impl VideoScenario {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::ClearOffice => "clearOffice",
+            Self::HighRefresh => "highRefresh",
+            Self::DesignGradient => "designGradient",
+        }
+    }
+
+    fn ceiling(self) -> StreamSettings {
+        match self {
+            Self::ClearOffice => StreamSettings::new(2560, 30, 12),
+            Self::HighRefresh => StreamSettings::new(2560, 120, 30),
+            Self::DesignGradient => StreamSettings::new(3840, 60, 60),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Selection {
     pub settings: StreamSettings,
     pub codec: VideoCodec,
+    pub main10_pq: bool,
 }
 
 impl ViewerVideoCapabilities {
-    pub(super) fn select(&self, hello: &Hello, preferred: StreamSettings, advanced_allowed: bool) -> Option<Selection> {
-        let decoder = [VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264].into_iter().find_map(|codec| {
-            let offered = match codec {
-                VideoCodec::Av1 => hello.av1_video_v1,
-                VideoCodec::Hevc => hello.hevc_video_v1,
-                _ => Some(true),
-            };
-            if codec != VideoCodec::H264 && (!advanced_allowed || offered != Some(true) || hello.live_settings != Some(true)) {
-                return None;
-            }
-            self.decoders.iter().find(|decoder| decoder.codec == codec && decoder.maximum_frame_rate >= 10 && decoder.maximum_megabits >= 1)
-        })?;
+    pub(super) fn select(&self, hello: &Hello, preferred: StreamSettings, advanced_allowed: bool, scenario: Option<VideoScenario>) -> Option<Selection> {
+        let codecs = if matches!(scenario, Some(VideoScenario::ClearOffice | VideoScenario::DesignGradient)) {
+            [VideoCodec::Hevc, VideoCodec::Av1, VideoCodec::H264]
+        } else {
+            [VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264]
+        };
+        let mut choices = codecs
+            .into_iter()
+            .filter_map(|codec| self.select_codec(hello, scenario.map_or(preferred, VideoScenario::ceiling), advanced_allowed, codec, scenario));
+        let first = choices.next()?;
+        if scenario == Some(VideoScenario::HighRefresh) {
+            // Preserve codec preference among paths with the same cadence.
+            Some(choices.fold(first, |best, next| if next.settings.frames_per_second > best.settings.frames_per_second { next } else { best }))
+        } else {
+            Some(first)
+        }
+    }
+
+    pub(super) fn select_codec(
+        &self,
+        hello: &Hello,
+        preferred: StreamSettings,
+        advanced_allowed: bool,
+        codec: VideoCodec,
+        scenario: Option<VideoScenario>,
+    ) -> Option<Selection> {
+        let offered = match codec {
+            VideoCodec::Av1 => hello.av1_video_v1,
+            VideoCodec::Hevc => hello.hevc_video_v1,
+            VideoCodec::H264 => Some(true),
+            VideoCodec::Unknown => None,
+        };
+        if offered != Some(true) || (codec != VideoCodec::H264 && (!advanced_allowed || hello.live_settings != Some(true))) {
+            return None;
+        }
+        let decoder = self.decoders.iter().find(|decoder| decoder.codec == codec && decoder.maximum_frame_rate >= 10 && decoder.maximum_megabits >= 1)?;
         let extended = hello.extended_video_settings == Some(true);
         let refresh = if extended && hello.high_refresh_video_settings == Some(true) {
             if hello.higher_frame_rate_video_v1 == Some(true) { 240 } else { 60 }
@@ -75,7 +126,14 @@ impl ViewerVideoCapabilities {
         if !extended {
             settings.megabits = StreamSettings::LEGACY_BIT_RATES.into_iter().rev().find(|rate| *rate <= settings.megabits).unwrap_or(1);
         }
-        Some(Selection { settings, codec: decoder.codec })
+        if scenario == Some(VideoScenario::HighRefresh) && settings.frames_per_second <= 60 {
+            settings.longest_edge = settings.longest_edge.min(1920);
+        }
+        let main10_pq = matches!(scenario, None | Some(VideoScenario::DesignGradient))
+            && codec == VideoCodec::Hevc
+            && self.main10_pq
+            && hello.main10_encode_color_v1.as_ref() == Some(&crate::messages::VideoColorProfile::main10_pq());
+        Some(Selection { settings, codec, main10_pq })
     }
 }
 
@@ -356,8 +414,8 @@ mod tests {
             hello.as_object_mut().unwrap().extend(case.advertised);
             let hello: Hello = serde_json::from_value(hello).unwrap();
             hello.validate().unwrap();
-            let want = case.settings.zip(case.codec).map(|(settings, codec)| Selection { settings, codec });
-            assert_eq!(case.viewer.select(&hello, case.user, true), want, "{}", case.name);
+            let want = case.settings.zip(case.codec).map(|(settings, codec)| Selection { settings, codec, main10_pq: false });
+            assert_eq!(case.viewer.select(&hello, case.user, true, None), want, "{}", case.name);
         }
     }
 
