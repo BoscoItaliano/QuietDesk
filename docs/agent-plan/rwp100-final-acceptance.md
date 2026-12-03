@@ -6,7 +6,7 @@
 
 文件中心跨启动恢复和受管 Mac 空闲锁定在 `1a85b73a` 另做了完整回归。这个提交的 macOS、iOS、Windows 和账号服务共有八份归档。Ubuntu ARM64 的会话麦克风及双会话音源竞争另在 `16e8b431` 上从安装包复测。[桌面与账号服务验证包](../../outputs/agent-roadmap/base-1a85b73a/README.md) · [完整回归](../../outputs/agent-roadmap/base-1a85b73a/evidence/full-regression.txt) · [Linux 音源复验](../../outputs/agent-roadmap/rwp-75/linux/16e8b431-independent-acceptance.log)
 
-后续跨端候选 `e8260d87` 收录 Android 摄像对讲、iOS 独立截图授权、Linux 麦克风与 Windows 多声道。全量回归以 0 退出，源码归档的 1,824 个文件均匹配该提交。Windows 截图与线路排序的后续补充包来自 `32f222bd`，含两种架构，源码 1,826 项已核对。[跨端下载](../../outputs/agent-roadmap/base-e8260d87/README.md) · [完整回归](../../outputs/agent-roadmap/base-e8260d87/evidence/full-regression.txt) · [Windows 补充包](../../outputs/agent-roadmap/base-32f222bd/README.md)
+后续跨端候选 `e8260d87` 收录 Android 摄像对讲、iOS 独立截图授权、Linux 麦克风与 Windows 多声道。17 件归档通过 SHA-256 核验，包含 Ubuntu ARM64 和 Debian amd64 的桌面包。全量回归以 0 退出，源码归档的 1,824 个文件均匹配该提交。Windows 截图与线路排序的后续补充包来自 `32f222bd`，含两种架构，源码 1,826 项已核对。[跨端下载](../../outputs/agent-roadmap/base-e8260d87/README.md) · [完整回归](../../outputs/agent-roadmap/base-e8260d87/evidence/full-regression.txt) · [Windows 补充包](../../outputs/agent-roadmap/base-32f222bd/README.md)
 
 - **找操作入口**　从[使用指南](../usage.md)进入日常远控，再按下表核查新功能的平台、方向、授权与测试边界。
 - **查基础能力**　[RWP-01 至 68 逐卡矩阵及 RWP-69 验收结论](rwp69-foundation-acceptance.md)包含桌面、移动、Linux、网页、账号服务、旧端兼容和发行门槛。
@@ -39,7 +39,7 @@ Linux 桌面包已补录两种架构。Ubuntu 24.04 ARM64 的安装、X11/Waylan
 | [86 文件备份](cards/RWP-86.md) · `7af6a7eb` | 受管 Mac 本机管理员用已登记 helper 和批准目录归档，恢复到新位置。服务端策略默认关闭。 | 隔离合成文件删除后恢复并验哈希，见 `rwp-86/evidence/`。S3、EDR 和 MDM 连接器未实现，涉及供应商许可及正式身份。[操作与回退](managed-file-backup.md) |
 | [87 事件归档](cards/RWP-87.md) · `b3d546e2` | 网页「我的组织 → 事件归档」，归档双方同意的会话授权领取事件，供获准成员审阅。 | 迁移 034、隔离保留期/清理/租户检查见 `rwp-87/evidence/`。媒体上传、转写及 AI 摘要未实现，模型供应商访问须另行获得授权。 |
 | [88 品牌与宿主 SDK](cards/RWP-88.md) · `5d6872d9` | Mac 嵌入宿主经签名清单启用品牌，打开原生协助确认面板，读取状态和结束；现场同意仍由 QuietDesk 管理。 | 迁移 035，隔离宿主与组织绑定复核见 `rwp-88/evidence/`。Windows/移动品牌产品入口未实现；实际企业品牌签名、公证与分发待验。[部署与 SDK](assist-brand-sdk.md) |
-| [89 中继选择](cards/RWP-89.md) · `c4dc16c2`、`79af2c8d` | Mac 和 Windows 在已授权的候选中按实际测量和近期失败排序，诊断显示切换原因。Windows 手填中继继续固定该地址。 | 隔离 Wine 验证了两个账号同步中继之间的容量拒绝、切换、恢复、取消与配置撤回。普通账号成功跨线路连接单独复验。真实跨区、PAC 和移动端待验或待接入。[Windows 中继复验](../../outputs/agent-roadmap/rwp-89/windows/branch-relay.log) |
+| [89 中继选择](cards/RWP-89.md) · `c4dc16c2`、`79af2c8d` | Mac 和 Windows 在已授权的候选中按实际测量和近期失败排序，诊断显示切换原因。Windows 手填中继继续固定该地址。 | 隔离 Wine 验证了两个账号同步中继之间的容量拒绝、切换、恢复、取消与配置撤回。普通账号的两次隔离复验在断线后 295 和 84 毫秒从同一设备的另一条授权 LAN 线路取得合成显示器状态，必经代理 502 时直连数为零。实际视频首帧、跨区及移动端仍待验或待接入。[中继](../../outputs/agent-roadmap/base-32f222bd/evidence/relay-sync.log) · [普通账号复验](../../outputs/agent-roadmap/rwp-89/windows/merged-ordinary.log) |
 | [90 专业媒体](cards/RWP-90.md) · `d1972555`、`9d6e862e`、`5776eb54` | Mac 会话画质菜单提供三档预设和实际协商回执。Windows 主被控端在扬声器布局匹配时传输后置 5.1 或 7.1，设备变化或旧端连接可回落到立体声。 | Wine 隔离软件端点验证了逐声道音频和暂停恢复。录制由 FFmpeg 独立解码核对声道顺序。物理 Windows 音频设备、端到端时延、HDR、高刷和长期功耗待验，空间音频待开发。[画质与音频说明](rwp-90-media-presets.md) · [5.1](../../outputs/agent-roadmap/rwp-90/surround/wasapi-51.log) · [7.1](../../outputs/agent-roadmap/rwp-90/surround/wasapi-71.log) |
 | [91 开机设备](cards/RWP-91.md) · `8b31748a` | 默认发行关闭硬件测试接口。隔离服务对一台绑定设备记录供方回执、代理发包和目标签名上线。日常 WoL 见 RWP-23。 | 迁移 036、旧登记和回执隔离见 `rwp-91/evidence/parent.log`。开机盒/插座正式连接器和 KVM 视频/键鼠缺实现，须取得样机及正式接口后验收。[关闭与采购边界](wake-test-device.md) |
 | [92 浏览器与新终端](cards/RWP-92.md) · `f9a635de` | HTTPS 只看网页 → Mac「本机共享 → 浏览器接入」，本地遥控器只操作网页。 | Mac 上真实 Chrome 解码合成 H.264；Android TV 模拟器以独立 WebView 验指纹和焦点，完整电视播放未验。Chromebook、实体电视待验；原生 TV、HarmonyOS 和无线投屏无已验实现。[型号与入口](rwp92-viewer-coverage.md) |
