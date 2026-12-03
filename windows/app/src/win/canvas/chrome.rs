@@ -360,7 +360,9 @@ impl Chrome {
                     let _ = ModifyMenuW(self.more.0, id as u32, MF_BYCOMMAND | MF_STRING, id, title);
                     self.more.set_item(id, enabled, selected);
                 }
-                MENU_RELATIVE_MOUSE | MENU_ANNOTATE | MENU_CLEAR_ANNOTATION | MENU_TALK | MENU_LISTEN | MENU_REQUEST_CONTROL | MENU_WITHDRAW_CONTROL => self.more.set_item(id, enabled, selected),
+                MENU_RELATIVE_MOUSE | MENU_ANNOTATE | MENU_CLEAR_ANNOTATION | MENU_TALK | MENU_LISTEN | MENU_REQUEST_CONTROL | MENU_WITHDRAW_CONTROL => {
+                    self.more.set_item(id, enabled, selected)
+                }
                 MENU_REMOTE_AUDIO => {
                     let button = self.button(id);
                     let label = if selected { w!("关闭声音") } else { w!("开启声音") };

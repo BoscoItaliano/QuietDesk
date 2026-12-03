@@ -781,7 +781,8 @@ impl ViewerPlatform for BridgeViewerPlatform {
         let serialized = match event {
             ViewerEvent::Annotation { .. }
             | ViewerEvent::GamepadAccess(_)
-            | ViewerEvent::GamepadFeedback(_) => return,
+            | ViewerEvent::GamepadFeedback(_)
+            | ViewerEvent::ControlHandoff { .. } => return,
             ViewerEvent::Connected {
                 name,
                 device_id,
