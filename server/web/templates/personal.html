@@ -187,6 +187,30 @@
 <div class="form-actions"><button name="action" value="security-preferences">保存偏好</button></div>
 </form></section>
 {{end}}</div>
+{{if and (not .Session.SetupOnly) $d.PasskeysAvailable}}
+<section class="panel">
+<h2>通行密钥</h2>
+<p>登录后，可用通行密钥再次验证启用此选项的组织桌面连接。</p>
+{{if $d.Enabled}}
+<form method="post" class="fields" data-passkey="create" hidden>
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label>密钥名称<input name="passkeyLabel" maxlength="64" required></label>
+  <label>动态验证码<input name="totp" required inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}"></label>
+  <div class="form-actions"><button type="submit" data-passkey-start>登记通行密钥</button></div>
+  <p role="status" data-passkey-status></p>
+</form>
+{{else}}<p>请先开启两步验证，再登记或撤销通行密钥。</p>{{end}}
+{{range $d.Passkeys}}
+<form method="post" class="fields">
+  <input type="hidden" name="csrf" value="{{$.CSRF}}">
+  <input type="hidden" name="passkeyID" value="{{.ID}}">
+  <p><strong>{{.Label}}</strong> · {{formatTime .Created}}</p>
+  {{if $d.Enabled}}<label>动态验证码<input name="totp" required inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}"></label>
+  <div class="form-actions"><button class="danger" name="action" value="revoke-passkey">撤销通行密钥</button></div>{{end}}
+</form>
+{{else}}<p>暂无已登记的通行密钥。</p>{{end}}
+</section>
+{{end}}
 {{if not .Session.SetupOnly}}
 <section class="panel"><div class="panel-head"><div><h2>网页会话</h2><p class="panel-sub">管理当前保持登录态的浏览器会话</p></div></div>
 <div class="table-wrap inset-table"><table class="has-actions"><thead><tr><th>浏览器</th><th>来源 IP</th><th>创建时间</th><th>最近活动</th><th class="col-actions">操作</th></tr></thead>

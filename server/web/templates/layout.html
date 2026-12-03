@@ -7,6 +7,7 @@
 <title>{{.Title}} · QuietDesk</title>
 <link rel="stylesheet" href="/static/console.css">
 <script src="/static/console.js" defer></script>
+{{if or (eq .View "security") (and (eq .View "organizations") .Data.Access)}}<script src="/static/passkeys.js" defer></script>{{end}}
 </head>
 <body>
 {{if not .Session}}

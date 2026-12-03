@@ -35,11 +35,17 @@ func (w *Web) organizationAccess(response http.ResponseWriter, request *http.Req
 				ClipboardToHost:   collected(request, "clipboardToHost") == "on",
 				ClipboardToViewer: collected(request, "clipboardToViewer") == "on",
 				Recording:         collected(request, "recording") == "on",
-			}, verify)
-		case "verify-desktop":
+			}, collected(request, "allowPasskey") == "on", verify)
+		case "verify-desktop", "passkey-start", "passkey-finish", "passkey-cancel":
 			device := actor
 			device.DeviceUUID = collected(request, "viewerDevice")
-			err = w.Organizations.VerifyDesktop(ctx, device, org, collected(request, "targetMachine"), session.digest, verify)
+			target := collected(request, "targetMachine")
+			if action != "verify-desktop" {
+				w.passkeyPost(response, request, session, passkeyOperation{actor: device, org: org, machine: target})
+				return
+			}
+			err = w.Organizations.VerifyDesktop(ctx, device, org, target, session.digest, false,
+				func(tx *sql.Tx, _ organizations.DesktopBinding) (string, error) { return "", verify(tx) })
 		case "require-host-access", "relax-host-access":
 			err = w.Organizations.SetHostAccess(ctx, actor, org, action == "require-host-access")
 		case "delegate":
@@ -81,6 +87,7 @@ func (w *Web) organizationAccess(response http.ResponseWriter, request *http.Req
 		return
 	}
 	data.Access = &page
+	data.PasskeysAvailable = w.passkeys != nil
 	if page.Organization.Role == wire.OrganizationTechnician {
 		devices, err := w.Organizations.List(ctx, actor, wire.OrganizationListRequest{
 			OrganizationID: org, View: "team-devices", After: query.Get("after"),

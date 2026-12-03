@@ -14,6 +14,7 @@ import (
 const organizationHome = "/me/organizations"
 
 type organizationView struct {
+	PasskeysAvailable bool
 	wire.OrganizationPage
 	View                        string
 	Actor                       string

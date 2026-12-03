@@ -26,7 +26,8 @@ An owner or administrator can save or clear the organization-wide switches with 
 approvals must be reissued after a change.
 
 When viewer verification is enabled, sign in to the same organization console, enter the target
-machine ID, the UUID of the viewer's own signed installation, and a new TOTP. The grant is scoped to
+machine ID and the UUID of the viewer's own signed installation, and verify with a new TOTP or an
+allowed passkey. The grant is scoped to
 that account, signing key, organization, bound machine, machine version and desktop action. It can be
 issued once within five minutes, while the browser sign-in remains valid. Grant lifetime remains
 capped at two minutes. Verifying a different target on the same viewer installation replaces the
@@ -44,8 +45,7 @@ continue to apply.
 
 System screenshots, system or external recording and printing, viewer frame copying, and data copied
 through arbitrary applications inside a remotely controlled desktop are outside these controls.
-No passkey, physical security key, mobile approval notification or inactivity-based desktop lock is
-provided by this change.
+Mobile approval notifications and inactivity-based desktop lock remain outside this implementation.
 
 A managed installation polls its binding. At the next successful update it removes personal
 channels when managed-only access becomes required. Already accepted organization sessions recheck
@@ -59,5 +59,40 @@ For recovery, use the existing account recovery codes to sign in and replace the
 then submit a new live TOTP for subsequent policy edits or desktop verification. A second
 organization manager with TOTP can clear all switches from the same page. Use the current server to
 clear the rules before a server binary downgrade. After a database restore, users must verify again
-and obtain fresh grants. Rules retained in the restored snapshot remain active. No schema migration
-is used.
+and obtain fresh grants. Rules retained in the restored snapshot remain active.
+
+
+## Passkey re-verification
+
+The account server uses the DNS hostname of its configured public HTTPS URL as the WebAuthn RP ID
+and accepts the configured origin including its port. IP-only public URLs continue to use TOTP.
+Use a secure browser with WebAuthn JSON serialization support for enrollment and verification.
+
+1. Sign in and open **Account security → Passkeys**. With TOTP enabled, enter a name and a fresh
+   code, then complete the browser authenticator prompt. Each account can register up to ten keys
+   at the configured RP. Account security lists the keys and their registration times.
+2. In **My organizations → Delegation and approvals → Desktop verification and data transfer**,
+   enable viewer verification and allow passkeys, then save with a fresh TOTP. This option applies
+   to that organization and defaults to off.
+3. On the same page, enter the desktop target and the viewer installation UUID, then choose
+   **Use passkey**. Keep that browser session active. This completes the existing one-time
+   desktop verification. The passkey assertion itself expires after two minutes and is consumed
+   before verification, including on failure. If the browser prompt is cancelled, start again.
+4. Use **Account security → Passkeys** and a fresh TOTP to revoke a lost or retired key. Any
+   desktop verification and dependent grants from that key become invalid. A new installation
+   needs its own desktop verification. A replacement authenticator can be enrolled using TOTP.
+
+Password login, the local emergency administrator, TOTP step-up, and account recovery codes use
+their existing paths. On account disable, pending passkey challenges and passkey desktop proofs
+are invalidated. Re-enabling the account requires a fresh ceremony. Deletion removes the account's
+credentials. Database restore removes saved passkeys and pending challenges from the restored
+database so a previously revoked key cannot return. Sign in with the existing recovery path and
+enroll again. Use TOTP to turn off passkey verification for an organization.
+
+The isolated software fixture uses a synthetic HTTPS RP and an in-process P-256 authenticator in
+`TestWebPasskeyDesktopReverification`. It covers enrollment, RP and origin, user presence and
+verification, account and organization binding, one-time challenge and grant behavior, cancellation,
+device replacement, disable behavior, revocation, and account deletion. Platform
+authenticators, external security keys, and authenticator synchronization require device validation.
+Migration 040 follows RWP-99 migration 039. The upgrade and restore regressions cover the consecutive 038 → 039 → 040 path and direct 039 → 040 upgrade. Earlier server binaries require a compatible pre-upgrade
+database snapshot to roll back schema 040.

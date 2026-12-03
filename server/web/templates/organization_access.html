@@ -13,13 +13,17 @@
 {{if and $page.DataRules $page.DataRules.VerifyViewer}}
 <section class="panel">
   <h2>验证下一次桌面连接</h2>
-  <p>核对目标组织设备和本人的观看设备后输入当前动态验证码。验证五分钟内有效，只能签发一次授权。请保持此网页会话登录。</p>
-  <form method="post" action="{{$d.Back}}" class="fields">
+  <p>核对目标组织设备和本人的观看设备后选择可用的验证方式。验证五分钟内有效，只能签发一次授权。请保持此网页会话登录。</p>
+  <form method="post" action="{{$d.Back}}" class="fields" {{if and $page.DesktopPasskeyEnabled $d.PasskeysAvailable}}data-passkey="get"{{end}}>
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <label>组织设备 ID<input name="targetMachine" required maxlength="36"></label>
     <label>本人的观看设备 UUID<input name="viewerDevice" required maxlength="36"></label>
     <label>动态验证码<input name="totp" required inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}"></label>
-    <button name="action" value="verify-desktop">验证桌面连接</button>
+    <div class="form-actions">
+      <button name="action" value="verify-desktop">使用动态验证码</button>
+      {{if and $page.DesktopPasskeyEnabled $d.PasskeysAvailable}}<button type="button" class="secondary" data-passkey-start hidden>使用通行密钥</button>{{end}}
+    </div>
+    {{if and $page.DesktopPasskeyEnabled $d.PasskeysAvailable}}<p role="status" data-passkey-status></p>{{end}}
   </form>
 </section>
 {{end}}
@@ -31,7 +35,10 @@
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <input type="hidden" name="policyRevision" value="{{$page.PolicyRevision}}">
     {{$r := $page.DataRules}}
-    <label><input type="checkbox" name="verifyViewer" {{if and $r $r.VerifyViewer}}checked{{end}}>观看者每次连接前验证动态验证码</label>
+    <label><input type="checkbox" name="verifyViewer" {{if and $r $r.VerifyViewer}}checked{{end}}>观看者每次连接前再次验证</label>
+    {{if or $d.PasskeysAvailable $page.DesktopPasskeyEnabled}}
+    <label><input type="checkbox" name="allowPasskey" {{if $page.DesktopPasskeyEnabled}}checked{{end}}>允许使用已登记的通行密钥验证桌面连接</label>
+    {{end}}
     <label><input type="checkbox" name="filesToHost" {{if and $r $r.FilesToHost}}checked{{end}}>禁止观看端发送文件到主机</label>
     <label><input type="checkbox" name="filesToViewer" {{if and $r $r.FilesToViewer}}checked{{end}}>禁止主机发送文件到观看端</label>
     <label><input type="checkbox" name="clipboardToHost" {{if and $r $r.ClipboardToHost}}checked{{end}}>禁止观看端同步文字和图片到主机</label>

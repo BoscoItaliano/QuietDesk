@@ -49,6 +49,7 @@ const (
 	organizationAccessSchemaVersion          = 31
 	sessionNotesSchemaVersion                = 37
 	integrationSchemaVersion                 = 39
+	passkeySchemaVersion                     = 40
 )
 
 // Backup opens the current schema without triggering a migration.
@@ -224,6 +225,11 @@ func revokeRestoredOrganizationCredentials(ctx context.Context, name string, ver
 		}
 		if version >= integrationSchemaVersion {
 			if _, err := tx.ExecContext(ctx, "DELETE FROM organization_integration_keys"); err != nil {
+				return err
+			}
+		}
+		if version >= passkeySchemaVersion {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM web_passkey_challenges; DELETE FROM account_passkeys"); err != nil {
 				return err
 			}
 		}
