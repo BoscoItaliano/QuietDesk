@@ -36,7 +36,7 @@ Linux 桌面包已补录两种架构。Ubuntu 24.04 ARM64 的安装、X11/Waylan
 | [87 事件归档](cards/RWP-87.md) · `b3d546e2` | 网页「我的组织 → 事件归档」，归档双方同意的会话授权领取事件，供获准成员审阅。 | 迁移 034、隔离保留期/清理/租户检查见 `rwp-87/evidence/`。媒体上传、转写及 AI 摘要未实现，模型供应商访问须另行获得授权。 |
 | [88 品牌与宿主 SDK](cards/RWP-88.md) · `5d6872d9` | Mac 嵌入宿主经签名清单启用品牌，打开原生协助确认面板，读取状态和结束；现场同意仍由 QuietDesk 管理。 | 迁移 035，隔离宿主与组织绑定复核见 `rwp-88/evidence/`。Windows/移动品牌产品入口未实现；实际企业品牌签名、公证与分发待验。[部署与 SDK](assist-brand-sdk.md) |
 | [89 中继选择](cards/RWP-89.md) · `1b19774b`、`5cf3824e`、`c4dc16c2` | Mac 当前连接挑选账号配置的中继节点，线路诊断解释延迟、失败和回退，遵从必经代理。 | 隔离路由、代理及脱敏检查见 `rwp-89/evidence/`。跨区节点、生产 PAC、真实 NAT/IPv6/换网和成本待验；其他端未接入同款评分。 |
-| [90 专业媒体](cards/RWP-90.md) · `d1972555`、`9d6e862e` | Mac 会话画质入口提供三档预设，并按两端能力和实际回执显示结果；音频覆盖立体声。 | 合成编码样本、立体声与测量见 `rwp-90/evidence/`。物理 HDR、高刷显示、长期功耗待验；5.1/7.1、空间音频未实现。[设置与测量](rwp-90-media-presets.md) |
+| [90 专业媒体](cards/RWP-90.md) · `d1972555`、`9d6e862e`、`5776eb54` | Mac 会话画质菜单提供三档预设和实际协商回执。Windows 主被控端在扬声器布局匹配时传输后置 5.1 或 7.1，设备变化或旧端连接可回落到立体声。 | Wine 隔离软件端点验证了逐声道音频和暂停恢复。录制由 FFmpeg 独立解码核对声道顺序。物理 Windows 音频设备、端到端时延、HDR、高刷和长期功耗待验，空间音频待开发。[画质与音频说明](rwp-90-media-presets.md) · [5.1](../../outputs/agent-roadmap/rwp-90/surround/wasapi-51.log) · [7.1](../../outputs/agent-roadmap/rwp-90/surround/wasapi-71.log) |
 | [91 开机设备](cards/RWP-91.md) · `8b31748a` | 默认发行关闭硬件测试接口。隔离服务对一台绑定设备记录供方回执、代理发包和目标签名上线。日常 WoL 见 RWP-23。 | 迁移 036、旧登记和回执隔离见 `rwp-91/evidence/parent.log`。开机盒/插座正式连接器和 KVM 视频/键鼠缺实现，须取得样机及正式接口后验收。[关闭与采购边界](wake-test-device.md) |
 | [92 浏览器与新终端](cards/RWP-92.md) · `f9a635de` | HTTPS 只看网页 → Mac「本机共享 → 浏览器接入」，本地遥控器只操作网页。 | Mac 上真实 Chrome 解码合成 H.264；Android TV 模拟器以独立 WebView 验指纹和焦点，完整电视播放未验。Chromebook、实体电视待验；原生 TV、HarmonyOS 和无线投屏无已验实现。[型号与入口](rwp92-viewer-coverage.md) |
 | [93 私有部署与恢复](cards/RWP-93.md) · `0478d1a0` | 运维使用企业部署的单写账号服务、冷备及人工写入仲裁。 | 同机隔离停机恢复与凭据失效见 `rwp-93/evidence/`。跨站隔离、真实客户端恢复、RPO/RTO 和容量 SLA 待验；自动多写与云桌面计费未实现。[恢复手册](../../server/deploy/enterprise/recovery.md) |
@@ -55,7 +55,7 @@ Linux 桌面包已补录两种架构。Ubuntu 24.04 ARM64 的安装、X11/Waylan
 | --- | --- |
 | 单窗口输入隔离、其他端屏幕墙、空间锚点与 Android 现场对讲、摄像头与其他平台的麦克风映射、Windows 被控端系统打印输入及内嵌协议 | [72–80](cards/RWP-72.md)，桌面、移动及外设负责人按各卡范围实施。 |
 | Windows/Android 的受管准入与数据规则、商业连接器、媒体归档、其他平台品牌入口 | [82–88](cards/RWP-82.md)、[98](cards/RWP-98.md)，服务端和对应平台、发行负责人。 |
-| 其他端线路评分、环绕声、TV/HarmonyOS 目标、跨平台工作台、会议和助手正式入口 | [89–90](cards/RWP-89.md)、[92](cards/RWP-92.md)、[94](cards/RWP-94.md)、[97](cards/RWP-97.md)、[99](cards/RWP-99.md)，各功能主责。 |
+| 其他端线路评分、其他平台多声道和空间音频、TV/HarmonyOS 目标、跨平台工作台、会议和助手正式入口 | [89–90](cards/RWP-89.md)、[92](cards/RWP-92.md)、[94](cards/RWP-94.md)、[97](cards/RWP-97.md)、[99](cards/RWP-99.md)，各功能主责。 |
 
 | 外部条件 | 验收门槛与责任 |
 | --- | --- |
