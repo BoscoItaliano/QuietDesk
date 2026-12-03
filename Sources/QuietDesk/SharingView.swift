@@ -261,6 +261,9 @@ struct SharingView: View {
                                 }
                                 Button(QuietDeskText.text("断开"), role: .destructive) { model.disconnectInboundSession(session.id) }
                             }
+                            if let share = model.inboundReverseShare(session.id) {
+                                MacReverseShareControls(share: share)
+                            }
                             if let printer = model.inboundPDFPrint(session.id) {
                                 MacSessionPDFPrintControls(printer: printer, host: true) { model.chooseInboundPDF(session.id) }
                             }

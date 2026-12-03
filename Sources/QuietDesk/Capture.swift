@@ -591,6 +591,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var excludedWindowIDs = Set<CGWindowID>()
     private var reconfiguring = false
     private var sessionPaused = false
+    private var reversePlaybackGate = ReversePlaybackCaptureGate()
     private var capturesAudio = false
     private var audioOutputAttached = false
     private var cursorGate = CursorCaptureGate()
@@ -1565,6 +1566,20 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
     }
 
+    // A private playback window is shown only after every forward capture stops
+    // accepting samples. Upon dismissal, discard captures queued by the compositor.
+    func setLocalPresentationVisible(_ visible: Bool) {
+        queue.sync {
+            reversePlaybackGate.setPlaybackVisible(visible, at: mach_absolute_time())
+            latest = nil
+            lastCapture = nil
+            cancelRefinement()
+            frameFlow.cancelEncoding()
+            frameFlow.requestKeyFrame()
+            completeFrameBoundary()
+        }
+    }
+
     func setSessionPaused(_ paused: Bool) async throws -> Bool {
         let snapshot = try queue.sync { () throws -> (SCStream, Bool, Bool) in
             guard running, captureStarted, let stream else { throw DeskError.invalid("屏幕采集尚未就绪") }
@@ -1982,6 +1997,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         if !reconfiguring, (CVPixelBufferGetWidth(buffer) != outputWidth || CVPixelBufferGetHeight(buffer) != outputHeight) { return }
         guard reconfiguring || acceptsCaptureFormat(buffer) else { return }
         let displayTime = attachments.first?[.displayTime] as? UInt64
+        guard reversePlaybackGate.permitsFrame(displayTime: displayTime) else { return }
         if let displayChangeTime {
             guard let displayTime, displayTime >= displayChangeTime else { return }
             self.displayChangeTime = nil
@@ -2148,7 +2164,8 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
 
     private func pump() {
-        guard running, !reconfiguring, !sessionPaused, !cursorGate.needsFreshFrame, !frameFlow.encodingFailed else { return }
+        guard running, !reconfiguring, !sessionPaused, !reversePlaybackGate.isSuppressed,
+              !cursorGate.needsFreshFrame, !frameFlow.encodingFailed else { return }
         if !captureStarted && (encoder?.main10PQ == true || windowCaptureSignalAt != nil) { return }
         discardMismatchedFrame()
         guard let latest else {

@@ -61,6 +61,7 @@ final class HostSession {
     let extensions = AppleSessionExtensions()
     let collaboration = MacCollaboration()
     let controlHandoff = MacControlHandoff()
+    let reverseShare = MacReverseShare(role: .originalHost)
     let camera = MacSessionCamera(source: AVSessionCameraSource())
     let pdfPrint = MacSessionPDFPrint(host: true)
     let terminal = MacInteractiveTerminal(host: true)
@@ -288,6 +289,7 @@ final class ViewerSession {
     let extensions = AppleSessionExtensions()
     let collaboration = MacCollaboration()
     let controlHandoff = MacControlHandoff()
+    let reverseShare = MacReverseShare(role: .originalViewer)
     struct HostUpdateWait {
         let version: String
         let startedAt: TimeInterval

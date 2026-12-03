@@ -54,8 +54,7 @@ Offer `participantPointers` only when the endpoint can handle the negotiated
 lane. Annotation consent and the current `view + annotate` grant also apply.
 Kind 71 carries JSON with the current permission `revision` and presented
 `canvas` generation. An update has a `point` containing normalized integer
-`x` and `y` in 0 through 10000 and an optional-in-use `caption` (the empty
-string for no caption). Omit `point` to clear it. Captions and labels are plain
+`x` and `y` in 0 through 10000 and a `caption` (the empty string for no caption). Omit `point` to clear it. Captions and labels are plain
 single-line text of at most 240 UTF-8 bytes.
 
 Only the host publishes `participant` and `label`, assigned from its own
@@ -75,3 +74,26 @@ and releases input before assigning the new holder. Withdrawing disables
 local input immediately, and a new request after withdrawal waits for a
 fresh grant. The existing local handoff remains available for compatible
 older viewers that do not negotiate this lane.
+
+## Reverse screen sharing
+
+Capability 18 creates a separate viewing grant on an existing authenticated
+desktop control connection. Only the original viewer may share a screen. The
+original host can send an `invite`; this grants nothing. An `offer` follows
+the presenter's local confirmation of their main display. The original host
+must independently accept the proposed screen before the presenter starts
+capture. Either side can send `stop`.
+
+Kind 73 carries JSON with `action` and a UUID `id` for the request. After
+`accept`, the presenter sends `ready` with integer `width` and `height` up
+to 1280. Kind 74 carries the 16-byte UUID followed by a standard H.264
+`VideoPacket`, up to 512 KiB total. One frame may be outstanding. The original
+host sends `acknowledge` with the decoded frame's UInt32 `sequence`.
+Retired IDs cannot deliver video. There is no reverse input, remote audio,
+clipboard or file lane.
+
+On macOS the original host revokes local input control before opening
+playback. Forward desktop video pauses across that Mac's inbound viewers to
+keep the private reverse view out of their streams. Video resumes after the
+reverse window is off-screen and the capture pipeline observes a newer
+compositor timestamp. The host must approve a fresh handoff to restore input.

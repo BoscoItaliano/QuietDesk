@@ -886,6 +886,30 @@
       "requires": "controlHandoff + sessionPermissions",
       "max_payload_bytes": 32,
       "example": "Collaboration.md"
+    },
+    {
+      "id": 73,
+      "swift": "reverseShareControl",
+      "rust": null,
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "reverseShare + sessionPermissions",
+      "max_payload_bytes": 4096,
+      "example": "Collaboration.md"
+    },
+    {
+      "id": 74,
+      "swift": "reverseShareVideo",
+      "rust": null,
+      "direction": "viewer",
+      "channels": [
+        "control"
+      ],
+      "requires": "reverseShare + current bilateral view-only consent",
+      "max_payload_bytes": 524288,
+      "example": "Collaboration.md"
     }
   ],
   "capabilities": [
@@ -1023,6 +1047,14 @@
       "rust": "ControlHandoff",
       "direction": "both",
       "requires": "sessionPermissions + native control review UI",
+      "example": "Collaboration.md"
+    },
+    {
+      "id": 18,
+      "swift": "reverseShare",
+      "rust": null,
+      "direction": "both",
+      "requires": "sessionPermissions + native reverse share UI",
       "example": "Collaboration.md"
     }
   ],

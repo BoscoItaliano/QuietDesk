@@ -19,7 +19,7 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
 PLIST
 swiftc -j 2 -parse-as-library -target "$(uname -m)-apple-macosx14.0" -I "$bin/Modules" \
     "$bin"/QuietDeskCore.build/*.swift.o Sources/QuietDesk/{MacCollaboration,MacControlHandoff,MacHostSessionTools,MacPushToTalk,RemoteAudioStream}.swift \
-    AppChecks/MacCollaborationChecks.swift AppChecks/MacCollaborationTLS.swift -o "$bundle/Contents/MacOS/MacCollaborationChecks"
+    AppChecks/MacCollaborationChecks.swift AppChecks/MacCollaborationTLS.swift AppChecks/SessionRoleExchangeChecks.swift -o "$bundle/Contents/MacOS/MacCollaborationChecks"
 codesign --force --sign - "$bundle"
 "$bundle/Contents/MacOS/MacCollaborationChecks"
 

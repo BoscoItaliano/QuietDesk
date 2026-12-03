@@ -11,6 +11,7 @@ struct MacCollaborationChecks {
             try await MacCollaborationTLS.run(portFile: portFile)
             return
         }
+        try await SessionRoleExchangeChecks.run()
         try checkControlHandoff()
         let first = try Participants()
         let second = try Participants()
