@@ -389,6 +389,8 @@ impl Window {
                 enabled(self.view_window, false);
                 enabled(self.open_app, true);
                 label(self.end, "取消协助");
+            } else if ambiguous {
+                self.stop_with("无法区分同名窗口，协助已结束。请移动其中一个窗口后重试。");
             } else {
                 self.stop_with("没有可共享的窗口，协助已结束。");
             }
@@ -406,8 +408,8 @@ impl Window {
             return;
         }
         self.candidates = Some(entries);
-        let status = if self.launched_app.is_some() && ambiguous {
-            "请选择一个窗口并确认，仅允许观看。部分同名同位置窗口已省略。"
+        let status = if ambiguous {
+            "请选择一个窗口并确认，仅允许观看。列表已省略无法区分的同名窗口。"
         } else {
             "请选择一个窗口并确认，仅允许观看。"
         };

@@ -145,7 +145,7 @@ pub(super) fn choices_for_app(owner: HWND, app: Option<&Arc<LaunchedApplication>
     }
     let mut state = Enumeration { owner, app, entries: Vec::new() };
     let _ = unsafe { EnumWindows(Some(visit), LPARAM((&raw mut state) as isize)) };
-    let omitted = app.is_some() && distinguish_windows(&mut state.entries, window_bounds);
+    let omitted = distinguish_windows(&mut state.entries, window_bounds);
     (state.entries, omitted)
 }
 
@@ -390,7 +390,7 @@ mod tests {
     use windows::core::{PCWSTR, w};
 
     #[test]
-    fn duplicate_shortcut_titles_require_distinct_visible_positions() {
+    fn duplicate_window_titles_require_distinct_visible_positions() {
         let entry = |handle, title: &str| WindowChoice {
             handle,
             thread: 1,
@@ -413,6 +413,20 @@ mod tests {
         assert!(distinguish_windows(&mut entries, |_| Some([0, 0, 300, 200])));
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].label(), "Other");
+    }
+
+    #[test]
+    #[ignore = "opens two synthetic windows in an isolated Windows or Wine desktop"]
+    fn manual_picker_distinguishes_identical_titles_before_confirmation() {
+        let title = w!("Synthetic identical QuietDesk captions");
+        let left = Fixture::show(w!("QuietDeskManualPickerLeft"), title, 0, 50, 200);
+        let right = Fixture::show(w!("QuietDeskManualPickerRight"), title, 0, 300, 200);
+        let (choices, _) = choices_for_app(HWND::default(), None);
+        let left = choices.iter().find(|choice| choice.hwnd() == left.0).unwrap();
+        let right = choices.iter().find(|choice| choice.hwnd() == right.0).unwrap();
+        assert_ne!(left.label(), right.label());
+        assert_eq!(left.displayed_bounds, window_bounds(left.hwnd()));
+        assert_eq!(right.displayed_bounds, window_bounds(right.hwnd()));
     }
 
     #[test]
