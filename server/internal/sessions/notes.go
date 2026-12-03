@@ -133,7 +133,7 @@ func listSessionNotes(ctx context.Context, tx *sql.Tx, actor auth.Actor, now int
 		CASE WHEN n.sender_device=? THEN h.name ELSE v.name END,
 		CASE WHEN n.sender_device=? THEN h.nid ELSE v.nid END,
 		CASE WHEN n.sender_device=? THEN 'outgoing' ELSE 'incoming' END,
-		n.state,CASE WHEN n.sender_device=? OR n.state='delivered' THEN COALESCE(n.body,'') ELSE '' END
+		n.state,n.expires_at,CASE WHEN n.sender_device=? OR n.state='delivered' THEN COALESCE(n.body,'') ELSE '' END
 		FROM session_notes n JOIN sessions x ON x.id=n.session_id
 		JOIN devices v ON v.uuid=x.viewer_device AND v.account_id=x.viewer_account AND v.presence_epoch=x.viewer_epoch AND v.status='active'
 		JOIN devices h ON h.uuid=x.host_device AND h.account_id=x.host_account AND h.presence_epoch=x.host_epoch AND h.status='active'
@@ -152,7 +152,7 @@ func listSessionNotes(ctx context.Context, tx *sql.Tx, actor auth.Actor, now int
 	var notes []wire.SessionNote
 	for rows.Next() {
 		var note wire.SessionNote
-		if err := rows.Scan(&note.Session, &note.DeviceName, &note.DeviceNID, &note.Direction, &note.State, &note.Body); err != nil {
+		if err := rows.Scan(&note.Session, &note.DeviceName, &note.DeviceNID, &note.Direction, &note.State, &note.ExpiresAt, &note.Body); err != nil {
 			return nil, err
 		}
 		notes = append(notes, note)

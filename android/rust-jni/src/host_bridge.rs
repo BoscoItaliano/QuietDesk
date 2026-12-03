@@ -1355,6 +1355,11 @@ async fn serve_mobile_host(
         let mut platform =
             AndroidHostPlatform::new(instance.clone(), storage_dir.clone(), authorization.clone());
         let evt_inst = instance.clone();
+        let session_note = if organization_session.is_none() {
+            id_session.as_ref().and_then(|session| session.note_scope())
+        } else {
+            None
+        };
 
         let session_fut = host::run_with_relay_assist(
             peer.clone(),
@@ -1372,6 +1377,9 @@ async fn serve_mobile_host(
                 }
                 HostEvent::ViewerIdentity(_) => {}
                 HostEvent::Streaming(state) => {
+                    if let Some(scope) = &session_note {
+                        evt_inst.emit(json!({ "event": "sessionNoteConsent", "scope": scope }));
+                    }
                     evt_inst.emit(json!({
                         "event": "streaming",
                         "width": state.width,

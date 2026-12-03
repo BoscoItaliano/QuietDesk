@@ -52,12 +52,18 @@ func TestSessionNotesSignedOfflineDelivery(t *testing.T) {
 	legacy := start()
 	end(legacy)
 	fail(t, viewer, http.MethodPost, wire.SessionNotesPath, request("send", legacy, "synthetic without consent"), wire.CodeNotAllowed)
+	failed := start()
+	call(host, request("allow", failed, ""))
+	signed[wire.OKResponse](t, viewer, http.MethodPost, "/sessions/"+failed+"/end",
+		wire.EndSessionRequest{Result: wire.SessionFailed}, http.StatusOK)
+	fail(t, viewer, http.MethodPost, wire.SessionNotesPath, request("send", failed, "synthetic failed session"), wire.CodeNotAllowed)
 
 	// Let presence expire before sending, then re-publish once the target comes back.
 	f.now.Add(int64((10 * time.Minute) / time.Second))
 	list := request("list", "", "")
 	grants := call(viewer, list)
-	if len(grants) != 2 || grants[0].DeviceNID != target.Device.NID || grants[1].DeviceNID != target.Device.NID {
+	if len(grants) != 2 || grants[0].DeviceNID != target.Device.NID || grants[1].DeviceNID != target.Device.NID ||
+		grants[0].ExpiresAt != f.now.Load()+int64((7*24*time.Hour-10*time.Minute)/time.Second) {
 		t.Fatalf("unexpected targets: %+v", grants)
 	}
 	send := request("send", deliver, "synthetic offline note")
@@ -83,4 +89,9 @@ func TestSessionNotesSignedOfflineDelivery(t *testing.T) {
 		}
 	}
 	call(viewer, send)
+	f.now.Add(int64(7 * 24 * time.Hour / time.Second))
+	if notes := call(host, list); len(notes) != 0 {
+		t.Fatalf("expired message remained visible: %+v", notes)
+	}
+	fail(t, host, http.MethodPost, wire.SessionNotesPath, request("open", deliver, ""), wire.CodeNotFound)
 }

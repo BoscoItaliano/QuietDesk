@@ -174,6 +174,14 @@ public final class HostCaptureService extends Service {
     private List<String> publishedTailnetAddresses = Collections.emptyList();
     private final Runnable refreshTailnet = this::refreshTailnetPublication;
     private String relaySummary = "未配置";
+    public record SessionNoteConsent(String session, String account, long epoch) {}
+    private volatile SessionNoteConsent sessionNoteConsent;
+
+    public static SessionNoteConsent currentSessionNoteConsent() {
+        HostCaptureService svc = sActiveService;
+        return svc == null ? null : svc.sessionNoteConsent;
+    }
+
     private boolean viewerConnected = false;
     private volatile SummaryPermission summaryPermission;
     private RecordingNotice recordingNotice;
@@ -828,6 +836,13 @@ public final class HostCaptureService extends Service {
                         mainHandler.post(this::updateForegroundBanner);
                         break;
                     }
+                    case "sessionNoteConsent": {
+                        JSONObject scope = ev.getJSONObject("scope");
+                        sessionNoteConsent = new SessionNoteConsent(scope.getString("session"),
+                                scope.getString("account"), scope.getLong("directoryEpoch"));
+                        dirty = true;
+                        break;
+                    }
                     case "streaming": {
                         streamSummary = ev.optInt("width", 0)
                                 + "×"
@@ -871,6 +886,7 @@ public final class HostCaptureService extends Service {
                         break;
                     }
                     case "viewerDisconnected": {
+                        sessionNoteConsent = null;
                         mainHandler.post(() -> {
                             chatSessionId = null;
                             chat.reset();
@@ -1246,6 +1262,7 @@ public final class HostCaptureService extends Service {
             account.updateHostService(false, 0, false);
             account = null;
         }
+        sessionNoteConsent = null;
         viewerConnected = false;
         viewerName = "";
         streamSummary = "";

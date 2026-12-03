@@ -34,19 +34,31 @@ pub struct IDSession {
     kernel: Arc<Kernel>,
     pub id: SessionId,
     owner: (Uuid, u64),
+    directory_epoch: Option<u64>,
     started: Option<Instant>,
     ended: bool,
 }
 
 impl IDSession {
     pub fn new(kernel: Arc<Kernel>, id: SessionId, owner: (Uuid, u64)) -> Self {
+        let directory_epoch = {
+            let states = kernel.states();
+            let state = states.borrow();
+            (state.owner() == Some(owner)).then_some(state.directory_epoch)
+        };
         Self {
             kernel,
             id,
             owner,
+            directory_epoch,
             started: None,
             ended: false,
         }
+    }
+
+    pub fn note_scope(&self) -> Option<Value> {
+        self.directory_epoch
+            .map(|epoch| json!({"session": self.id, "account": self.owner.0, "directoryEpoch": epoch}))
     }
 
     fn valid(&self) -> bool {

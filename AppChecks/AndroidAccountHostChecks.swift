@@ -334,11 +334,13 @@ func framesForAndroidHost(_ packets: [VideoPacket]) throws -> [Data] {
 
 @MainActor
 func receiveAndroidHostVideo(_ viewer: MobileViewerSession, android: AndroidNativeDylib, handle: UInt64,
-                                     frames: [Data]) async throws {
+                                     frames: [Data], observe: ([[String: Any]]) -> Void = { _ in }) async throws {
     var frameIndex = 0
     let _: Bool = try await pollAndroidAccountHost("Swift decodes real Android host H.264") {
         if case .ended(let reason) = viewer.phase { throw MobileCheckFailure(reason) }
-        if android.hostPollEvents(handle).contains(where: {
+        let events = android.hostPollEvents(handle)
+        observe(events)
+        if events.contains(where: {
             ["requestKeyFrame", "encoderConfigure"].contains($0["event"] as? String ?? "")
         }) { frameIndex = 0 }
         if frameIndex == 0 || android.hostHasFrameCredit(handle) {
