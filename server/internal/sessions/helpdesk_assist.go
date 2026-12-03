@@ -67,11 +67,36 @@ func deskAssistAllowed(ctx context.Context, tx *sql.Tx, ticket, account string) 
 	return permitted, err
 }
 
-func recordDeskAssist(ctx context.Context, tx *sql.Tx, x assistInvite, now int64) error {
-	_, err := tx.ExecContext(ctx, `UPDATE helpdesk_attempts SET state=?,
+func (s *Service) recordDeskAssist(ctx context.Context, tx *sql.Tx, x assistInvite, now int64) error {
+	var booking string
+	err := tx.QueryRowContext(ctx, `UPDATE helpdesk_attempts SET state=?,
 		session_id=COALESCE((SELECT id FROM assist_sessions WHERE invite=?),session_id),
 		active_at=CASE WHEN ? THEN COALESCE(active_at,?) ELSE active_at END,
-		ended_at=CASE WHEN ? THEN MIN(?,?) ELSE ended_at END WHERE invite=?`,
-		x.State, x.Invite, x.State == wire.AssistActive, now, !x.State.Live(), now, x.ExpiresAt, x.Invite)
-	return err
+		technician_account=CASE WHEN ? THEN ? ELSE technician_account END,
+		booking=CASE WHEN ? AND active_at IS NULL THEN COALESCE((SELECT id FROM support_bookings
+			WHERE ticket=helpdesk_attempts.ticket AND state='claimed' AND technician=? AND ends_at>?), '') ELSE booking END,
+		ended_at=CASE WHEN ? THEN MIN(?,?) ELSE ended_at END WHERE invite=?
+		RETURNING booking`,
+		x.State, x.Invite, x.State == wire.AssistActive, now, x.State == wire.AssistActive, x.technician.AccountID,
+		x.State == wire.AssistActive, x.technician.AccountID, now, !x.State.Live(), now, x.ExpiresAt, x.Invite).Scan(&booking)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil || x.State.Live() || booking == "" {
+		return err
+	}
+	// Close only the claim that was already in effect when this session started.
+	var id, org string
+	err = tx.QueryRowContext(ctx, `UPDATE support_bookings SET
+		state='released',ended_at=MIN(ends_at,?),revision=revision+1
+		WHERE id=? AND state='claimed'
+		RETURNING id,(SELECT organization_id FROM support_shifts WHERE support_shifts.id=support_bookings.shift)`,
+		min(now, x.ExpiresAt), booking).Scan(&id, &org)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return s.auditBookingEnd(ctx, tx, org, id, "released")
 }

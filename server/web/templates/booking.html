@@ -1,0 +1,118 @@
+{{define "booking-state"}}
+{{if eq . "waiting"}}等待技术员{{else if eq . "claimed"}}已认领{{else if eq . "released"}}已释放{{else if eq . "cancelled"}}已取消{{else if eq . "expired"}}已过期{{else}}已重新安排{{end}}
+{{end}}
+
+{{define "booking"}}
+{{$d := .Data}}
+{{$manager := $d.Organization.Role.Manages}}
+<section class="panel">
+  <nav class="action-row" aria-label="排班与预约">
+    <a href="/me/organizations/{{$d.Organization.ID}}/helpdesk">组织服务台</a>
+  </nav>
+  <p>技术员从预约列表认领席位。建立连接仍须通过服务台的现场确认流程。</p>
+  <form method="get" class="fields">
+    <label>日期<input type="date" name="date" required value="{{$d.Date}}"></label>
+    <label>显示时区<input name="tz" required value="{{$d.Zone}}" placeholder="Asia/Shanghai"></label>
+    <button>查看</button>
+  </form>
+</section>
+{{if $manager}}
+<section class="panel">
+  <h2>新增班次</h2>
+  {{if $d.Machines}}
+  <p>起止时间须带 UTC 偏移，例如 <code>2026-12-03T09:00:00+08:00</code>。夏令时结束时，请用偏移区分重复的本地时间。</p>
+  <form method="post" class="fields">
+    {{template "organization-fields" .CSRF}}
+    <label>可预约设备<select name="machine" required>{{range $d.Machines}}<option value="{{.ID}}">{{if .Group}}{{.Group}} / {{end}}{{.Name}} ({{.ID}})</option>{{end}}</select></label>
+    <label>班次时区<input name="zone" value="{{$d.Zone}}" required></label>
+    <label>开始<input name="start" required placeholder="YYYY-MM-DDTHH:MM:SS±HH:MM"></label>
+    <label>结束<input name="end" required placeholder="YYYY-MM-DDTHH:MM:SS±HH:MM"></label>
+    <label>并发席位<input name="capacity" type="number" min="1" max="100" value="1" required></label>
+    <button name="action" value="add-shift">新增班次</button>
+  </form>
+  {{else}}<p>请先在组织设备中分配可预约设备。</p>{{end}}
+</section>
+{{end}}
+<section class="panel">
+  <h2>班次</h2>
+  {{range $d.Shifts}}
+  <article id="{{.ID}}">
+    <h3>{{.Name}}</h3>
+    <p>{{$d.Display .Start}} 至 {{$d.Display .End}} · {{.Capacity}} 席 · {{.Zone}}</p>
+    {{if $manager}}<p>班次号 <code>{{.ID}}</code></p>{{end}}
+    {{if and $manager (gt .End $d.Now)}}
+    <details><summary>编辑班次</summary>
+      <form method="post" class="fields">
+        {{template "organization-fields" $.CSRF}}
+        <input type="hidden" name="id" value="{{.ID}}">
+        <input type="hidden" name="revision" value="{{.Revision}}">
+        <label>班次时区<input name="zone" value="{{.Zone}}" required></label>
+        <label>开始<input name="start" required value="{{$d.ShiftTime .Start .Zone}}"></label>
+        <label>结束<input name="end" required value="{{$d.ShiftTime .End .Zone}}"></label>
+        <label>并发席位<input name="capacity" type="number" min="1" max="100" value="{{.Capacity}}" required></label>
+        <button name="action" value="edit-shift">保存班次</button>
+      </form>
+    </details>
+    <details{{if $d.Ticket}} open{{end}}><summary>安排预约</summary>
+      <form method="post" class="fields">
+        {{template "organization-fields" $.CSRF}}
+        <input type="hidden" name="shift" value="{{.ID}}">
+        <input type="hidden" name="zone" value="{{.Zone}}">
+        <label>工单号<input name="ticket" value="{{$d.Ticket}}" required></label>
+        <label>开始（{{.Zone}}）<input name="start" required value="{{$d.ShiftTime .Start .Zone}}"></label>
+        <label>结束（{{.Zone}}）<input name="end" required value="{{$d.ShiftTime .End .Zone}}"></label>
+        <button name="action" value="book">保存预约</button>
+      </form>
+    </details>
+    {{end}}
+  </article>
+  {{else}}<p>此日期暂无班次。</p>{{end}}
+</section>
+<section class="panel">
+  <h2>预约</h2>
+  {{if $manager}}<datalist id="booking-shifts">{{range $d.Shifts}}{{if gt .End $d.Now}}<option value="{{.ID}}">{{.Name}} · {{$d.Display .Start}} · {{.Zone}}</option>{{end}}{{end}}</datalist>{{end}}
+  {{range $d.Bookings}}
+  <article id="{{.ID}}">
+    <h3><a href="/me/organizations/{{$d.Organization.ID}}/helpdesk/{{.Ticket}}">{{.Subject}}</a></h3>
+    <p>{{.Name}} · {{$d.Display .Start}} 至 {{$d.Display .End}} · {{template "booking-state" .State}}</p>
+    {{if or .CanClaim .CanRelease (and $manager (or (eq .State "waiting") (eq .State "claimed")))}}
+    <div class="action-row">
+      {{if .CanClaim}}
+      <form method="post">{{template "organization-fields" $.CSRF}}<input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="revision" value="{{.Revision}}"><button name="action" value="claim-seat">认领席位</button></form>
+      {{end}}
+      {{if .CanRelease}}
+      <form method="post">{{template "organization-fields" $.CSRF}}<input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="revision" value="{{.Revision}}"><button name="action" value="release-seat">释放席位</button></form>
+      {{end}}
+      {{if and $manager (or (eq .State "waiting") (eq .State "claimed"))}}
+      <form method="post">{{template "organization-fields" $.CSRF}}<input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="revision" value="{{.Revision}}"><button class="danger" name="action" value="cancel-booking" data-confirm="取消这条预约并释放席位？">取消预约</button></form>
+      {{end}}
+    </div>
+    {{end}}
+    {{if and $manager (or (eq .State "waiting") (eq .State "claimed"))}}
+    <details><summary>重新安排</summary>
+      <form method="post" class="fields">
+        {{template "organization-fields" $.CSRF}}
+        <input type="hidden" name="id" value="{{.ID}}">
+        <input type="hidden" name="revision" value="{{.Revision}}">
+        <label>目标班次号<input name="shift" value="{{.Shift}}" list="booking-shifts" required></label>
+        <label>目标班次时区<input name="zone" value="{{.Zone}}" required></label>
+        <label>开始<input name="start" value="{{$d.ShiftTime .Start .Zone}}" required></label>
+        <label>结束<input name="end" value="{{$d.ShiftTime .End .Zone}}" required></label>
+        <button name="action" value="reschedule">重新安排预约</button>
+      </form>
+    </details>
+    {{end}}
+  </article>
+  {{else}}<p>此日期暂无预约。</p>{{end}}
+</section>
+{{if $manager}}
+<section class="panel">
+  <h2>使用报表</h2>
+  <p>当前在线组织账号数 <strong>{{$d.Online}}</strong></p>
+  <h3>技术员工时（已确认的服务台会话）</h3>
+  <ul>{{range $d.Work}}<li>{{.Name}} · {{.Seconds}} 秒</li>{{else}}<li>此日期暂无可归属工时。</li>{{end}}</ul>
+  <h3>设备席位占用（按认领时段累加）</h3>
+  <ul>{{range $d.Seats}}<li>{{.Name}} · {{.Seconds}} 席位秒</li>{{else}}<li>此日期暂无席位占用。</li>{{end}}</ul>
+</section>
+{{end}}
+{{end}}
