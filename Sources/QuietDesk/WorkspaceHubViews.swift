@@ -671,17 +671,19 @@ struct DiagnosticsWorkspaceView: View {
 }
 
 struct PreferencesWorkspaceView: View {
+    struct ConnectedSession: Identifiable {
+        let id: UUID
+        let title: String
+        let endpoint: String
+    }
+
     @ObservedObject var viewer: DeskModel
     @ObservedObject var updates: UpdateController
     @Binding var subTab: PreferencesWorkspaceSubTab
-    let activeSessions: [ActiveRemoteSessionSummary]
+    let connectedSessions: [ConnectedSession]
     let openSession: (UUID) -> Void
     let openBenchmark: () -> Void
     let openTraffic: () -> Void
-
-    private var connectedSessions: [ActiveRemoteSessionSummary] {
-        activeSessions.filter(\.connected)
-    }
 
     var body: some View {
         DeskSettingsPageTabs(
@@ -741,7 +743,7 @@ struct PreferencesWorkspaceView: View {
             DeskSettingsGroup(title: "当前已连接会话（可在对应会话窗口即时调整）") {
                 ForEach(connectedSessions) { session in
                     if session.id != connectedSessions.first?.id { Divider() }
-                    DeskSettingsRow(title: session.title, detail: session.endpointLabel) {
+                    DeskSettingsRow(title: session.title, detail: session.endpoint) {
                         Button("切到会话窗口") { openSession(session.id) }
                             .buttonStyle(DeskButtonStyle(.secondary))
                             .accessibilityLabel("切到 \(session.title) 的会话窗口")

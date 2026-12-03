@@ -138,17 +138,12 @@ final class DeskModel: ObservableObject, Identifiable {
         guard mode == .viewer, !active, !working, !connected else { return nil }
         return connectionError
     }
-    @Published var traffic = "0.00 Mbps"
-    /// What the current viewer connection has sent and received on all of its channels, for the full-screen status;
-    /// empty until the host's hello, and an automatic reconnect starts a new count like `connectedSince`.
-    @Published private(set) var sessionTraffic = ""
+    let metrics = SessionMetrics()
     let portMappings: PortMappingManager
     let trafficHistory: TrafficHistoryFeed
     let connectionReportHistory: ConnectionReportHistoryFeed
     let connectionReportHistoryStore: ConnectionReportHistoryStore
     @Published private(set) var trafficHistoryStatus = "按网址/IP＋端口累计；旧版按设备统计单独保留。"
-    @Published var frameRate = "0 fps"
-    @Published var latency = "— ms"
     @Published private(set) var mediaTransportStatus = "TCP 兼容模式"
     @Published private(set) var supportsMediaTransport = false
     @Published private(set) var supportsIndependentCursor = false
@@ -4009,8 +4004,8 @@ final class DeskModel: ObservableObject, Identifiable {
         if connected {
             var details: [String] = []
             if !mediaTransportStatus.isEmpty { details.append(mediaTransportStatus) }
-            if !latency.isEmpty, latency != "— ms" { details.append(latency) }
-            if !frameRate.isEmpty { details.append(frameRate) }
+            if !metrics.latency.isEmpty, metrics.latency != "— ms" { details.append(metrics.latency) }
+            if !metrics.frameRate.isEmpty { details.append(metrics.frameRate) }
             statusText = details.isEmpty ? "已连接" : details.joined(separator: " · ")
         } else if reconnecting {
             statusText = sessionPaused ? "空闲暂停 · 待返回重连" : status
@@ -5641,7 +5636,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     DiagnosticLog.shared.record(.connectionMetrics, role: .viewer, values: [.roundTripMicroseconds: microseconds])
                 }
                 let latency = String(format: milliseconds < 10 ? "%.1f ms" : "%.0f ms", milliseconds)
-                if self.latency != latency { self.latency = latency }
+                if self.metrics.latency != latency { self.metrics.latency = latency }
                 self.connectionDiagnostics?.recordControlRTT(milliseconds)
                 if viewer.helloReceived, let attempt = self.accountAttempt { self.refreshAccountPath(attempt) }
                 viewer.lastLatencyAt = SessionClock.now
@@ -6724,7 +6719,7 @@ final class DeskModel: ObservableObject, Identifiable {
             viewerSession.mappingHostDeviceID = hello.deviceID
             connected = true
             connectedSince = Date()
-            sessionTraffic = peer.trafficMeter.snapshot().totals.runningTotalLabel
+            metrics.sessionTraffic = peer.trafficMeter.snapshot().totals.runningTotalLabel
             working = false
             remoteName = hello.name
             reconnecting = false
@@ -9155,18 +9150,18 @@ final class DeskModel: ObservableObject, Identifiable {
                 if self.mode == .host, self.hostSession.effects?.state.privacy != true { self.removeStrayPrivacyCovers() }
                 let seconds = max(0.01, SessionClock.now - self.lastMetrics)
                 self.connectionDiagnostics?.sample()
-                let metrics = self.dataChannel?.takeMetrics() ?? (bytes: 0, frames: 0)
-                // @Published notifies on every assignment; a static picture keeps the same strings each second.
-                let traffic = String(format: "%.2f Mbps", Double(metrics.bytes) * 8 / seconds / 1_000_000)
-                let frameRate = String(format: "%.0f fps", Double(metrics.frames) / seconds)
-                if self.traffic != traffic { self.traffic = traffic }
-                if self.frameRate != frameRate { self.frameRate = frameRate }
+                let sample = self.dataChannel?.takeMetrics() ?? (bytes: 0, frames: 0)
+                // A static picture can keep the same display values across samples.
+                let traffic = String(format: "%.2f Mbps", Double(sample.bytes) * 8 / seconds / 1_000_000)
+                let frameRate = String(format: "%.0f fps", Double(sample.frames) / seconds)
+                if self.metrics.traffic != traffic { self.metrics.traffic = traffic }
+                if self.metrics.frameRate != frameRate { self.metrics.frameRate = frameRate }
                 if self.mode == .viewer, self.connected, let peer = self.peer {
                     let sessionTraffic = peer.trafficMeter.snapshot().totals.runningTotalLabel
-                    if self.sessionTraffic != sessionTraffic { self.sessionTraffic = sessionTraffic }
+                    if self.metrics.sessionTraffic != sessionTraffic { self.metrics.sessionTraffic = sessionTraffic }
                 }
-                if let measured = self.viewerSession.lastLatencyAt, SessionClock.now - measured > 15, self.latency != "— ms" {
-                    self.latency = "— ms"
+                if let measured = self.viewerSession.lastLatencyAt, SessionClock.now - measured > 15, self.metrics.latency != "— ms" {
+                    self.metrics.latency = "— ms"
                 }
                 self.lastMetrics = SessionClock.now
             }
@@ -9395,7 +9390,7 @@ final class DeskModel: ObservableObject, Identifiable {
         capsLockRunning = false
         capsLockStartAttempted = false
         resolution = ""
-        latency = "— ms"
+        metrics.latency = "— ms"
         viewerQualityPolicy.discardUnfinishedSample()
         supportsLiveSettings = false
         supportsExtendedVideoSettings = false
@@ -9431,7 +9426,7 @@ final class DeskModel: ObservableObject, Identifiable {
         else { viewerPeer = nil }
         connected = false
         connectedSince = nil
-        sessionTraffic = ""
+        metrics.sessionTraffic = ""
         working = false
         controlling = false
         canControl = false
@@ -9559,8 +9554,8 @@ final class DeskModel: ObservableObject, Identifiable {
         if let activity { ProcessInfo.processInfo.endActivity(activity); self.activity = nil }
         metricsTimer?.invalidate()
         metricsTimer = nil
-        traffic = "0.00 Mbps"
-        frameRate = "0 fps"
+        metrics.traffic = "0.00 Mbps"
+        metrics.frameRate = "0 fps"
         resolution = ""
         remoteName = ""
         clipboardStatus = ""
@@ -9592,9 +9587,9 @@ final class DeskModel: ObservableObject, Identifiable {
         if !route.isEmpty, route != "TCP 兼容模式" || connected {
             parts.append(route)
         }
-        if !traffic.isEmpty { parts.append(traffic) }
-        if !frameRate.isEmpty { parts.append(frameRate) }
-        if !latency.isEmpty, latency != "— ms" { parts.append("往返 \(latency)") }
+        if !metrics.traffic.isEmpty { parts.append(metrics.traffic) }
+        if !metrics.frameRate.isEmpty { parts.append(metrics.frameRate) }
+        if !metrics.latency.isEmpty, metrics.latency != "— ms" { parts.append("往返 \(metrics.latency)") }
         if !videoQualitySummary.isEmpty { parts.append("画质 \(videoQualitySummary)") }
         return parts.joined(separator: " · ")
     }

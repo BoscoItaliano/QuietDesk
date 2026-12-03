@@ -746,7 +746,7 @@ struct SessionControlsView: View {
     private var presentation: SessionToolsPresentation {
         SessionToolsPresentation(connected: model.connected, reconnecting: model.reconnecting,
             hasSession: model.active || model.working || model.reconnecting,
-            fullScreen: model.isFullScreen, remoteName: model.remoteName, latency: model.latency,
+            fullScreen: model.isFullScreen, remoteName: model.remoteName, latency: model.metrics.latency,
             control: SessionControlPresentation(reconnecting: model.reconnecting, sessionPaused: model.sessionPaused,
                 inputSuspended: model.sessionInputSuspended, canControl: model.canControl, controlling: model.controlling,
                 localViewOnly: model.viewerViewOnlyLock),
