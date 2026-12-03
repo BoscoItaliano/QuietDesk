@@ -26,21 +26,22 @@ func orgPasswordAccount(t *testing.T, f fixture, name string) {
 	}
 }
 
-func orgGrantSetup(t *testing.T, f fixture, host, viewer auth.Actor) wire.OrganizationGrantIssue {
+func writeOrgFixture(t *testing.T, f fixture, actor auth.Actor, req wire.OrganizationWriteRequest) string {
 	t.Helper()
-	write := func(actor auth.Actor, req wire.OrganizationWriteRequest) string {
-		t.Helper()
-		id, err := auth.NewUUID()
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.MutationID = id
-		res, err := f.service.Organizations.Write(t.Context(), actor, req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return res.ID
+	id, err := auth.NewUUID()
+	if err != nil {
+		t.Fatal(err)
 	}
+	req.MutationID = id
+	reply, err := f.service.Organizations.Write(t.Context(), actor, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return reply.ID
+}
+
+func orgGrantTarget(t *testing.T, f fixture, host auth.Actor) wire.OrganizationGrantIssue {
+	t.Helper()
 	machine, err := kernel.NewMachineIdentity()
 	if err != nil {
 		t.Fatal(err)
@@ -65,16 +66,22 @@ func orgGrantSetup(t *testing.T, f fixture, host, viewer auth.Actor) wire.Organi
 	}); err != nil {
 		t.Fatal(err)
 	}
-	org := write(host, wire.OrganizationWriteRequest{Action: "create", Name: "Disposable team"})
-	write(host, wire.OrganizationWriteRequest{Action: "assign-machine", OrganizationID: org, TargetID: req.ID})
+	org := writeOrgFixture(t, f, host, wire.OrganizationWriteRequest{Action: "create", Name: "Disposable team"})
+	writeOrgFixture(t, f, host, wire.OrganizationWriteRequest{Action: "assign-machine", OrganizationID: org, TargetID: req.ID})
+	return wire.OrganizationGrantIssue{OrganizationID: org, MachineID: req.ID, Action: wire.OrganizationDesktopAction}
+}
+
+func orgGrantSetup(t *testing.T, f fixture, host, viewer auth.Actor) wire.OrganizationGrantIssue {
+	t.Helper()
+	target := orgGrantTarget(t, f, host)
 	code, err := auth.RandomToken()
 	if err != nil {
 		t.Fatal(err)
 	}
-	write(host, wire.OrganizationWriteRequest{Action: "issue-invite", OrganizationID: org, InviteCode: code})
-	write(viewer, wire.OrganizationWriteRequest{Action: "accept", InviteCode: code})
-	write(host, wire.OrganizationWriteRequest{Action: "set-role", OrganizationID: org, TargetID: viewer.AccountID, Role: wire.OrganizationAdmin})
-	return wire.OrganizationGrantIssue{OrganizationID: org, MachineID: req.ID, Action: wire.OrganizationDesktopAction}
+	writeOrgFixture(t, f, host, wire.OrganizationWriteRequest{Action: "issue-invite", OrganizationID: target.OrganizationID, InviteCode: code})
+	writeOrgFixture(t, f, viewer, wire.OrganizationWriteRequest{Action: "accept", InviteCode: code})
+	writeOrgFixture(t, f, host, wire.OrganizationWriteRequest{Action: "set-role", OrganizationID: target.OrganizationID, TargetID: viewer.AccountID, Role: wire.OrganizationAdmin})
+	return target
 }
 
 type skewedOrganizationClock struct{ quickPoll }

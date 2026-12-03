@@ -17,7 +17,10 @@ func (s *Service) Route(ctx context.Context, actor auth.Actor, ref wire.Organiza
 	}
 	err := s.Presence.WithOnline(func(lookup presence.Lookup) error {
 		return store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
-			if err := requirePolicyManager(ctx, tx, actor, ref.OrganizationID); err != nil {
+			if err := active(ctx, tx, actor); err != nil {
+				return err
+			}
+			if _, _, err := s.desktopAccess(ctx, tx, actor, ref.OrganizationID, ref.MachineID); err != nil {
 				return err
 			}
 			target, err := Machine(ctx, tx, ref.OrganizationID, ref.MachineID)

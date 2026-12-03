@@ -8,22 +8,25 @@ import (
 
 	"quietdesk/account/wire"
 	"quietdesk/server/internal/auth"
+	"quietdesk/server/internal/organizations"
 )
 
 const organizationHome = "/me/organizations"
 
 type organizationView struct {
 	wire.OrganizationPage
-	View                   string
-	Actor                  string
-	MoveTarget             string
-	InviteCode             string
-	DeploymentInviteID     string
-	DeploymentOrganization string
-	DeploymentGroup        string
-	Back                   string
-	NextURL                string
-	Activity               *activityView
+	View                        string
+	Actor                       string
+	MoveTarget                  string
+	InviteCode                  string
+	DeploymentInviteID          string
+	DeploymentOrganization      string
+	DeploymentGroup             string
+	Back                        string
+	NextURL                     string
+	Activity                    *activityView
+	Access                      *organizations.AccessPage
+	DelegationNext, RequestNext string
 }
 
 func organizationURL(id, view, after, machine string) string {
@@ -63,6 +66,10 @@ func (w *Web) organizationPage(response http.ResponseWriter, request *http.Reque
 	}
 	actor := auth.Actor{AccountID: session.Account.ID, IP: w.ClientIP(request)}
 	data := organizationView{View: view, Actor: actor.AccountID, Back: organizationURL(org, view, "", "")}
+	if view == "access" && org != "" {
+		w.organizationAccess(response, request, session, actor, org, data)
+		return
+	}
 	if request.Method == http.MethodPost {
 		req := wire.OrganizationWriteRequest{OrganizationID: org, MutationID: collected(request, "mutation"),
 			Action: collected(request, "action"), TargetID: collected(request, "target"), Name: collected(request, "name"),
