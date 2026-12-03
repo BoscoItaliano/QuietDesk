@@ -124,8 +124,38 @@ final class DeskModel: ObservableObject, Identifiable {
             refreshFileTransferHost()
         }
     }
+    @Published private(set) var fileTransferSharedFolder = UserDefaults.standard.url(forKey: "fileTransferSharedFolder")
+
+    func setFileTransferSharedFolder(_ folder: URL?) {
+        fileTransferSharedFolder = folder
+        UserDefaults.standard.set(folder, forKey: "fileTransferSharedFolder")
+        disableFileTransferHost()
+        refreshFileTransferHost()
+    }
+
     @Published private(set) var fileTransferHosting = false
     @Published private(set) var fileTransferHostingStatus = "独立文件传输服务已关闭"
+    struct DistributionApproval: Identifiable {
+        let request: FileDistributionRequest
+        var id: UUID { request.id }
+        var approvedPath: String?
+        var respond: (@Sendable (String?) -> Void)?
+    }
+
+    @Published private(set) var distributionApprovals: [DistributionApproval] = []
+
+    func respondToDistribution(_ id: UUID, path: String?) {
+        guard let index = distributionApprovals.firstIndex(where: { $0.id == id }),
+              let respond = distributionApprovals[index].respond else { return }
+        if path != nil { distributionApprovals[index].respond = nil }
+        else { distributionApprovals.remove(at: index) }
+        respond(path)
+    }
+
+    func revokeDistribution(_ id: UUID) {
+        fileTransferIngress.host?.revokeDistribution(id)
+    }
+
     @Published private(set) var activeIncomingFileTransfers = 0
 
     /// When the current viewer connection received the host's hello; an automatic reconnect starts a new one.
@@ -2739,7 +2769,9 @@ final class DeskModel: ObservableObject, Identifiable {
         ) else { disableFileTransferHost(); return }
         guard fileTransferIngress.host == nil else { return }
         let scope: FileTransferAccessScope
-        if hostFileTransferRestrictedToReceivedFiles {
+        if let folder = fileTransferSharedFolder {
+            scope = .directoryOnly(folder)
+        } else if hostFileTransferRestrictedToReceivedFiles {
             let path = (ClipboardSync.receivingDirectory as NSString).expandingTildeInPath
             let url = URL(fileURLWithPath: path, isDirectory: true)
             do { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true) }
@@ -2753,7 +2785,19 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         let generation = fileTransferHostGeneration
         let host = FileTransferHost(scope: scope, hostName: Host.current().localizedName ?? "QuietDesk Mac",
-                                    traffic: services.fileTransferTraffic, onActiveSessionsChanged: { [weak self] count in
+                                    traffic: services.fileTransferTraffic, approveDistribution: { [weak self] request, respond in
+            DispatchQueue.main.async {
+                guard let self, self.fileTransferHostGeneration == generation else { respond(nil); return }
+                self.distributionApprovals.append(.init(request: request, respond: respond))
+            }
+        }, onDistributionApproved: { [weak self] id, path in
+            DispatchQueue.main.async {
+                guard let self, let index = self.distributionApprovals.firstIndex(where: { $0.id == id }) else { return }
+                self.distributionApprovals[index].approvedPath = path
+            }
+        }, onDistributionClosed: { [weak self] id in
+            DispatchQueue.main.async { self?.distributionApprovals.removeAll { $0.id == id } }
+        }, onActiveSessionsChanged: { [weak self] count in
             DispatchQueue.main.async {
                 guard let self, self.fileTransferHostGeneration == generation else { return }
                 self.activeIncomingFileTransfers = count
@@ -2764,6 +2808,7 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func disableFileTransferHost() {
         fileTransferHostGeneration = UUID()
+        distributionApprovals.removeAll()
         fileTransferIngress.replace(with: nil)
         activeIncomingFileTransfers = 0
     }

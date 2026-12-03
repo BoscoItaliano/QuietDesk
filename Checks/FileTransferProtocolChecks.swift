@@ -273,6 +273,47 @@ func runFileTransferProtocolChecks() {
             }
         }
     }
+    run("File transfer rejects a corrupt resume prefix before publishing either direction") {
+        try fileAsyncCheck { fixture in
+            let client = fixture.client
+            _ = try await client.connect()
+            let contents = Data(repeating: 0x34, count: 3 * 1024 * 1024)
+            try contents.write(to: fixture.local.appendingPathComponent("large.bin"))
+            try contents.write(to: fixture.remote.appendingPathComponent("upload.bin"))
+            for downloading in [false, true] {
+                let id = UUID()
+                let target = downloading ? fixture.local : fixture.remote
+                let name = "verify.bin"
+                fixture.traffic.setDesktopActive(true)
+                let firstBytes = DispatchSemaphore(value: 0)
+                let first = Task {
+                    try await runCheckedFile(fixture, id: id, downloading: downloading, size: contents.count, name: name) {
+                        if $0.receivedBytes > 0 { firstBytes.signal() }
+                    }
+                }
+                try wait(firstBytes, seconds: 12, "No bytes before corrupt prefix fixture pause")
+                try await client.stopTransfer(id: id, deletePartial: false)
+                try await fileRejects("Paused file reported completion") { _ = try await first.value }
+                let part = target.appendingPathComponent(".\(name).\(id.uuidString.lowercased()).qdpart")
+                let handle = try FileHandle(forWritingTo: part)
+                try handle.write(contentsOf: Data([0xff]))
+                try handle.close()
+
+                fixture.traffic.setDesktopActive(false)
+                do {
+                    _ = try await runCheckedFile(fixture, id: id, downloading: downloading, size: contents.count, name: name) { _ in }
+                    throw CheckFailure("Corrupt prefix was published")
+                } catch let error as DeskError {
+                    try check(error.localizedDescription.contains("文件校验失败"), "Wrong corrupt prefix rejection")
+                }
+                try check(!FileManager.default.fileExists(atPath: part.path) &&
+                          !FileManager.default.fileExists(atPath: target.appendingPathComponent(name).path),
+                          "Checksum failure left staged or published output")
+                let retry = try await runCheckedFile(fixture, id: id, downloading: downloading, size: contents.count, name: name) { _ in }
+                try check(try Data(contentsOf: URL(fileURLWithPath: retry.finalPath)) == contents, "Clean retry changed bytes")
+            }
+        }
+    }
 }
 
 private final class FileCheckListener: @unchecked Sendable {

@@ -86,8 +86,11 @@ public enum FileTransferAccessScope: Sendable {
 }
 
 public enum FileTransferControl: Codable, Equatable, Sendable {
-    case hello(clientVersion: Int, clientName: String, deviceID: UUID?)
-    case welcome(serverVersion: Int, hostName: String, platform: String, scopeTitle: String)
+    case hello(clientVersion: Int, clientName: String, deviceID: UUID?, distribution: Bool? = nil, checksums: Bool? = nil)
+    case welcome(serverVersion: Int, hostName: String, platform: String, scopeTitle: String, distribution: Bool? = nil, checksums: Bool? = nil)
+    case requestDistribution(requestID: UUID, destination: String?, itemCount: Int)
+    case distributionApproved(requestID: UUID, destination: String)
+    case distributionRevoked(reason: String)
     case rejected(reason: String)
     case listDirectory(requestID: UUID, path: String)
     case directoryListing(requestID: UUID, path: String, displayName: String, parentPath: String?, isVirtualRoot: Bool,
@@ -103,11 +106,11 @@ public enum FileTransferControl: Codable, Equatable, Sendable {
                      modifiedAt: Double?, resumeIfPartial: Bool, overwrite: Bool)
     case uploadReady(transferID: UUID, resumeOffset: UInt64, windowBytes: UInt32)
     case uploadAck(transferID: UUID, receivedOffset: UInt64)
-    case uploadFinish(transferID: UUID)
+    case uploadFinish(transferID: UUID, sha256: Data? = nil)
     case downloadBegin(transferID: UUID, sourcePath: String, resumeOffset: UInt64, windowBytes: UInt32)
     case downloadReady(transferID: UUID, totalBytes: UInt64, resumeOffset: UInt64, modifiedAt: Double?)
     case downloadAck(transferID: UUID, receivedOffset: UInt64)
-    case downloadEOF(transferID: UUID)
+    case downloadEOF(transferID: UUID, sha256: Data? = nil)
     case transferStop(transferID: UUID, deletePartial: Bool)
     case transferStopped(transferID: UUID, failure: String? = nil)
     case discardUpload(transferID: UUID, destinationDirectory: String, relativePath: String)

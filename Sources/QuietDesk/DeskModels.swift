@@ -487,6 +487,30 @@ final class DeskModels: ObservableObject {
         return viewer.hasFileTransferPairing(for: record)
     }
 
+    func distributeFiles(_ sources: [URL], folder: URL, records: [ConnectionRecord]) -> [UUID] {
+        var targets: [FileTransferTarget] = []
+        for record in records {
+            let target: FileTransferTarget
+            do { target = try viewer.fileTransferTarget(for: record) }
+            catch {
+                let reason = error.localizedDescription
+                target = .init(identities: [record.id.uuidString], title: ConnectionEntryPresentation.title(record)) {
+                    throw DeskError.invalid(reason)
+                }
+            }
+            guard !targets.contains(where: { !$0.identities.isDisjoint(with: target.identities) }) else { continue }
+            targets.append(target)
+        }
+        return fileTransfers.distribute(sources, in: folder, to: targets,
+                                        deviceID: services.trafficHistoryStore.localDeviceID,
+                                        traffic: services.fileTransferTraffic)
+    }
+
+    func openScopedFileTransfer(_ record: ConnectionRecord, folder: URL) {
+        do { showFileTransfer(try viewer.fileTransferTarget(for: record), folder: folder) }
+        catch { fileTransferError = error.localizedDescription }
+    }
+
     func openFileTransfer(_ record: ConnectionRecord) {
         do {
             let target = try viewer.fileTransferTarget(for: record)
@@ -522,9 +546,9 @@ final class DeskModels: ObservableObject {
         }
     }
 
-    private func showFileTransfer(_ target: FileTransferTarget) {
+    private func showFileTransfer(_ target: FileTransferTarget, folder: URL? = nil) {
         let id = fileTransfers.open(target, deviceID: services.trafficHistoryStore.localDeviceID,
-                                    traffic: services.fileTransferTraffic)
+                                    traffic: services.fileTransferTraffic, folder: folder)
         openFileTransferWindow?(id)
     }
 

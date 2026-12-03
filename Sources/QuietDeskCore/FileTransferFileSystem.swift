@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import UniformTypeIdentifiers
@@ -74,6 +75,8 @@ public struct FileTransferFileSystem: Sendable {
         }
         return try TransferDescriptor(fd)
     }
+
+    func checkedDirectoryPath(_ path: String) throws -> String { try openDirectory(path).0 }
 
     public func listDirectory(_ path: String) throws -> FileDirectoryListing {
         let locations = roots
@@ -195,7 +198,7 @@ public struct FileTransferFileSystem: Sendable {
         let available = capacity.map { $0(URL(fileURLWithPath: path, isDirectory: true)) } ?? Self.availableBytes(dir)
         guard let available, available >= (bytes - offset) + 16 * 1024 * 1024 else { throw DeskError.invalid("目标磁盘空间不足") }
         let file = try reused ?? TransferDescriptor(openat(dir.fd, partial,
-            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600))
+            O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600))
         if reused == nil { try Self.lockPartial(file) }
         return TransferPartial(parent: dir, parentPath: path, file: file, leaf: leaf, partial: partial, bytes: bytes,
                                offset: offset, modifiedAt: modifiedAt, overwrite: overwrite)
@@ -308,7 +311,7 @@ public struct FileTransferFileSystem: Sendable {
         do { info = try Self.info(at: dir.fd, name: name) }
         catch DeskError.system(_, ENOENT) { return nil }
         try validatePartial(info)
-        let file = try TransferDescriptor(openat(dir.fd, name, O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC))
+        let file = try TransferDescriptor(openat(dir.fd, name, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC))
         try lockPartial(file)
         try verifyPartial(dir, name: name, file: file)
         return file
@@ -369,6 +372,17 @@ struct TransferSource {
         guard FileTransferFileSystem.size(info) == size, FileTransferFileSystem.modified(info) == modifiedAt else {
             throw DeskError.invalid("传输期间源文件发生变化")
         }
+    }
+
+    func hashPrefix(_ bytes: UInt64) throws -> SHA256 {
+        var hash = SHA256()
+        var offset: UInt64 = 0
+        while offset < bytes {
+            let data = try read(offset: offset, count: Int(min(bytes - offset, 1024 * 1024)))
+            hash.update(data: data)
+            offset += UInt64(data.count)
+        }
+        return hash
     }
 
     func read(offset: UInt64, count: Int) throws -> Data {
@@ -432,11 +446,18 @@ final class TransferPartial {
         else { try sync() }
     }
 
-    func finish() throws -> String {
+    func finish(checksum: Data? = nil) throws -> String {
         guard offset == total, FileTransferFileSystem.size(try file.info()) == total else {
             throw DeskError.invalid("接收的文件大小与源文件不符")
         }
         try FileTransferFileSystem.verifyPartial(parent, name: partial, file: file)
+        if let checksum {
+            let staged = TransferSource(file: file, size: total, modifiedAt: 0)
+            guard checksum.count == 32, Data(try staged.hashPrefix(total).finalize()) == checksum else {
+                try stop(delete: true)
+                throw DeskError.invalid("文件校验失败，重试将从头传输")
+            }
+        }
         if let modifiedAt {
             guard abs(modifiedAt) <= 253_402_300_799 else { throw DeskError.invalid("文件修改时间无效") }
             let seconds = floor(modifiedAt)

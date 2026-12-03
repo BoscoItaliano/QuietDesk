@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 final class TransferFileSender {
@@ -8,8 +9,9 @@ final class TransferFileSender {
     var pacingPending = false
     private(set) var sent: UInt64
     private(set) var acknowledged: UInt64
+    private var digest: SHA256?
 
-    init(id: UUID, source: TransferSource, offset: UInt64, window: UInt32) throws {
+    init(id: UUID, source: TransferSource, offset: UInt64, window: UInt32, checksums: Bool) throws {
         guard offset <= source.size, window > 0, window <= FileTransferControl.windowBytes else {
             throw DeskError.invalid("文件偏移或传输窗口无效")
         }
@@ -18,6 +20,7 @@ final class TransferFileSender {
         self.window = UInt64(window)
         sent = offset
         acknowledged = offset
+        digest = checksums ? try source.hashPrefix(offset) : nil
     }
 
     var available: Int {
@@ -29,14 +32,24 @@ final class TransferFileSender {
     func nextMessage(maximumBytes: Int = FileTransferDataFrame.maximumChunkBytes) throws -> Message {
         let data = try source.read(offset: sent, count: min(available, maximumBytes))
         let frame = FileTransferDataFrame(transferID: id, offset: sent, bytes: data)
+        digest?.update(data: data)
         sent += UInt64(frame.bytes.count)
         return try frame.message()
     }
+
+    var checksum: Data? { digest.map { Data($0.finalize()) } }
 
     func acknowledge(_ offset: UInt64) throws {
         guard offset >= acknowledged, offset <= sent else { throw DeskError.invalid("文件确认偏移无效") }
         acknowledged = offset
     }
+}
+
+public struct FileDistributionRequest: Identifiable, Sendable {
+    public let id: UUID
+    public let clientName: String
+    public let destination: String?
+    public let itemCount: Int
 }
 
 /// Admits only peers with the standalone ALPN. Policy and pairing admission are owned by the listener.
@@ -53,6 +66,12 @@ public final class FileTransferHost: @unchecked Sendable {
         let id = UUID()
         let peer: Peer
         var welcomed = false
+        var distribution = false
+        var checksums = false
+        var revoking = false
+        var clientName = ""
+        var distributionRequest: FileDistributionRequest?
+        var approvedFiles: FileTransferFileSystem?
         var upload: (id: UUID, request: UploadRequest, partial: TransferPartial)?
         var download: TransferFileSender?
         var lastInactiveID: UUID?
@@ -65,6 +84,10 @@ public final class FileTransferHost: @unchecked Sendable {
     private let scope: FileTransferAccessScope
     private let files: FileTransferFileSystem
     private let traffic: PortMappingTraffic?
+    private let approveDistribution: (@Sendable (FileDistributionRequest, @escaping @Sendable (String?) -> Void) -> Void)?
+    private let onDistributionApproved: (@Sendable (UUID, String) -> Void)?
+    private let onDistributionClosed: (@Sendable (UUID) -> Void)?
+    private let availableCapacity: (@Sendable (URL) -> UInt64?)?
     private let onActiveSessionsChanged: (@Sendable (Int) -> Void)?
     private var sessions: [UUID: Session] = [:]
     private var completed: [UUID: (request: UploadRequest, path: String)] = [:]
@@ -75,11 +98,18 @@ public final class FileTransferHost: @unchecked Sendable {
 
     public init(scope: FileTransferAccessScope, hostName: String = ProcessInfo.processInfo.hostName,
                 traffic: PortMappingTraffic? = nil, availableCapacity: (@Sendable (URL) -> UInt64?)? = nil,
+                approveDistribution: (@Sendable (FileDistributionRequest, @escaping @Sendable (String?) -> Void) -> Void)? = nil,
+                onDistributionApproved: (@Sendable (UUID, String) -> Void)? = nil,
+                onDistributionClosed: (@Sendable (UUID) -> Void)? = nil,
                 onActiveSessionsChanged: (@Sendable (Int) -> Void)? = nil) {
         self.hostName = String(hostName.prefix(128))
         self.scope = scope
         files = FileTransferFileSystem(scope: scope, availableCapacity: availableCapacity)
         self.traffic = traffic
+        self.availableCapacity = availableCapacity
+        self.approveDistribution = approveDistribution
+        self.onDistributionApproved = onDistributionApproved
+        self.onDistributionClosed = onDistributionClosed
         self.onActiveSessionsChanged = onActiveSessionsChanged
     }
 
@@ -127,7 +157,24 @@ public final class FileTransferHost: @unchecked Sendable {
         }
     }
 
+    public func revokeDistribution(_ id: UUID) {
+        queue.async { [self] in
+            guard let session = sessions.values.first(where: { $0.distributionRequest?.id == id }) else { return }
+            let reason = "接收端已撤销分发批准"
+            session.revoking = true
+            guard let message = try? FileTransferControl.distributionRevoked(reason: reason).message() else {
+                remove(session.id, reason: reason)
+                return
+            }
+            let sessionID = session.id
+            session.peer.send(message) { [weak self] _ in
+                self?.queue.async { [weak self] in self?.remove(sessionID, reason: reason) }
+            }
+        }
+    }
+
     private func receive(_ message: Message, session: Session, processed: @escaping () -> Void) throws -> Bool {
+        if session.revoking { return true }
         if message.kind == .fileData, session.welcomed {
             let frame = try FileTransferDataFrame.read(message)
             if let upload = session.upload, upload.id == frame.transferID {
@@ -142,13 +189,18 @@ public final class FileTransferHost: @unchecked Sendable {
         }
         let control = try FileTransferControl.read(message, fromClient: true)
         guard session.welcomed else {
-            guard case let .hello(version, name, _) = control, version == FileTransferControl.version,
+            guard case let .hello(version, name, _, distribution, checksums) = control, version == FileTransferControl.version,
                   name.utf8.count <= 512 else {
                 let response = try FileTransferControl.rejected(reason: "文件传输协议版本不兼容").message()
                 session.peer.send(response) { [weak session] _ in session?.peer.close("文件传输握手失败") }
                 return false
             }
             session.welcomed = true
+            session.distribution = distribution == true
+            session.checksums = checksums == true
+            session.clientName = String(name.unicodeScalars.filter {
+                $0.properties.generalCategory != .control && $0.properties.generalCategory != .format
+            })
             onActiveSessionsChanged?(sessions.values.filter(\.welcomed).count)
             #if os(macOS)
             let platform = "macOS"
@@ -156,9 +208,25 @@ public final class FileTransferHost: @unchecked Sendable {
             let platform = "iOS"
             #endif
             try send(.welcome(serverVersion: FileTransferControl.version, hostName: hostName, platform: platform,
-                              scopeTitle: scope.title), to: session)
+                              scopeTitle: scope.title,
+                              distribution: session.distribution && approveDistribution != nil ? true : nil,
+                              checksums: session.checksums ? true : nil), to: session)
             return true
         }
+        if case let .requestDistribution(id, destination, count) = control {
+            try operation(id, in: session) { try requestDistribution(id, destination: destination, count: count, in: session) }
+            return true
+        }
+        let files: FileTransferFileSystem
+        if session.distribution {
+            guard let approved = session.approvedFiles else { throw DeskError.invalid("接收端尚未批准分发") }
+            switch control {
+            case .uploadBegin(_, _, _, _, _, _, false), .uploadFinish, .transferStop, .discardUpload, .ensureDirectory:
+                break
+            default: throw DeskError.invalid("分发授权仅允许接收文件及清理未完成传输")
+            }
+            files = approved
+        } else { files = self.files }
         switch control {
         case let .listDirectory(id, path):
             try operation(id, in: session) {
@@ -189,14 +257,15 @@ public final class FileTransferHost: @unchecked Sendable {
             }
         case let .uploadBegin(id, directory, path, size, date, resume, overwrite):
             let request = UploadRequest(directory: directory, path: path, size: size, modifiedAt: date, overwrite: overwrite)
-            try transfer(id, in: session) { try beginUpload(id, request: request, resume: resume, in: session) }
-        case let .uploadFinish(id):
+            try transfer(id, in: session) { try beginUpload(id, request: request, resume: resume, files: files, in: session) }
+        case let .uploadFinish(id, checksum):
             try transfer(id, in: session) {
                 guard let upload = session.upload, upload.id == id else {
                     if session.lastInactiveID == id { return }
                     throw DeskError.invalid("找不到上传任务")
                 }
-                let path = try upload.partial.finish()
+                guard !session.checksums || checksum != nil else { throw DeskError.invalid("缺少文件校验值") }
+                let path = try upload.partial.finish(checksum: session.checksums ? checksum : nil)
                 completed[id] = (upload.request, path)
                 completedIDs.append(id)
                 if completedIDs.count > 512 { completed.removeValue(forKey: completedIDs.removeFirst()) }
@@ -208,7 +277,8 @@ public final class FileTransferHost: @unchecked Sendable {
             try transfer(id, in: session) {
                 try requireIdle(session)
                 let source = try files.openRead(path)
-                let sender = try TransferFileSender(id: id, source: source, offset: offset, window: window)
+                let sender = try TransferFileSender(id: id, source: source, offset: offset, window: window,
+                                                    checksums: session.checksums)
                 session.download = sender
                 try send(.downloadReady(transferID: id, totalBytes: source.size, resumeOffset: offset,
                                         modifiedAt: source.modifiedAt), to: session)
@@ -245,7 +315,36 @@ public final class FileTransferHost: @unchecked Sendable {
         return true
     }
 
-    private func beginUpload(_ id: UUID, request: UploadRequest, resume: Bool, in session: Session) throws {
+    private func requestDistribution(_ id: UUID, destination: String?, count: Int, in session: Session) throws {
+        guard session.distribution, session.distributionRequest == nil, let approveDistribution,
+              (1...1_000).contains(count) else { throw DeskError.invalid("分发批准请求无效") }
+        let requested = try destination.map(files.checkedDirectoryPath)
+        // A local identifier keeps requests from different peers independent.
+        let request = FileDistributionRequest(id: UUID(), clientName: session.clientName, destination: requested, itemCount: count)
+        session.distributionRequest = request
+        let sessionID = session.id
+        approveDistribution(request) { [weak self] selected in
+            self?.queue.async { [weak self] in
+                guard let self, let session = self.sessions[sessionID],
+                      !self.isStopped, !session.revoking, session.approvedFiles == nil else { return }
+                do {
+                    try self.operation(id, in: session) {
+                        guard let selected else { throw DeskError.invalid("接收端拒绝了分发请求") }
+                        let path = try self.files.checkedDirectoryPath(selected)
+                        guard requested == nil || requested == path else { throw DeskError.invalid("请选择请求中的映射目录") }
+                        let scoped = FileTransferFileSystem(scope: .directoryOnly(URL(fileURLWithPath: path)),
+                                                            availableCapacity: self.availableCapacity)
+                        try self.send(.distributionApproved(requestID: id, destination: path), to: session)
+                        session.approvedFiles = scoped
+                        self.onDistributionApproved?(request.id, path)
+                    }
+                } catch { self.remove(session.id, reason: error.localizedDescription) }
+            }
+        }
+    }
+
+    private func beginUpload(_ id: UUID, request: UploadRequest, resume: Bool,
+                             files: FileTransferFileSystem, in session: Session) throws {
         try requireIdle(session)
         if let prior = completed[id] {
             guard resume, prior.request == request else { throw DeskError.invalid("上传任务标识已使用") }
@@ -268,7 +367,7 @@ public final class FileTransferHost: @unchecked Sendable {
         if sender.fullyAcknowledged {
             try sender.source.verifyUnchanged()
             stopDownload(sender, in: session)
-            try send(.downloadEOF(transferID: sender.id), to: session)
+            try send(.downloadEOF(transferID: sender.id, sha256: sender.checksum), to: session)
         } else if sender.available > 0, let traffic {
             guard !sender.pacingPending else { return }
             sender.pacingPending = true
@@ -362,11 +461,12 @@ public final class FileTransferHost: @unchecked Sendable {
         }
     }
 
-    private func remove(_ id: UUID, reason: String) {
+    private func remove(_ id: UUID, reason: String, retryable: Bool = false) {
         guard let session = sessions.removeValue(forKey: id) else { return }
         if let upload = session.upload { try? upload.partial.stop(delete: false); session.upload = nil }
         if let download = session.download { stopDownload(download, in: session) }
-        session.peer.close(reason)
+        session.peer.close(reason, retryable: retryable)
+        if let request = session.distributionRequest { onDistributionClosed?(request.id) }
         if session.welcomed { onActiveSessionsChanged?(sessions.values.filter(\.welcomed).count) }
     }
 }
