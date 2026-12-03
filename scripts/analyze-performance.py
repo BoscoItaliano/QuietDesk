@@ -95,6 +95,7 @@ MESSAGE_KINDS = {
     68: "terminalSession",
     69: "gamepadState",
     70: "gamepadFeedback",
+    71: "participantPointer",
 }
 # END WIRE REGISTRY
 OTHER_EVENTS = set((

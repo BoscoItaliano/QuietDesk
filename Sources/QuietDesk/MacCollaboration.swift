@@ -21,6 +21,97 @@ final class MacCollaboration: ObservableObject {
         }
     }
 
+    struct LabeledPointer {
+        let label: String
+        let point: ParticipantPointer
+        var displayText: String { point.caption.isEmpty ? label : "\(label) · \(point.caption)" }
+    }
+
+    @Published private(set) var pointersAvailable = false
+    @Published private(set) var participantPointers: [UUID: LabeledPointer] = [:]
+    @Published var pointerMode = false {
+        didSet { if oldValue && !pointerMode { sendPointer(nil) } }
+    }
+    @Published var pointerCaption = ""
+    var presenterPointer: ((ParticipantPointer?) -> Void)?
+    var forwardPointer: ((ParticipantPointer?) -> Void)?
+    private var pointerExpiry: [UUID: Task<Void, Never>] = [:]
+    private var lastPointerSent: TimeInterval?
+    private var lastPointerReceived: TimeInterval?
+
+    private var pointerBinding: (revision: UInt64, canvas: UInt32)? {
+        guard pointersAvailable, drawable, let snapshot else { return nil }
+        return (snapshot.revision, canvas)
+    }
+
+    func point(_ point: CollaborationPoint) {
+        let pointer = ParticipantPointer(x: point.x, y: point.y, caption: pointerCaption)
+        guard pointer.isValid else { return }
+        sendPointer(pointer)
+    }
+
+    private func sendPointer(_ point: ParticipantPointer?) {
+        guard let binding = pointerBinding else { return }
+        let now = SessionClock.uptime
+        if point != nil {
+            guard lastPointerSent.map({ now - $0 >= 0.060 }) ?? true else { return }
+            lastPointerSent = now
+        }
+        if let presenterPointer {
+            presenterPointer(point)
+        } else {
+            let packet = ParticipantPointerPacket(revision: binding.revision, canvas: binding.canvas, point: point)
+            if let message = try? packet.message() { send?(message) }
+        }
+    }
+
+    func publishPointer(_ point: ParticipantPointer?, participant: UUID, label: String) {
+        guard let binding = pointerBinding else { return }
+        displayPointer(point, participant: participant, label: label)
+        let packet = ParticipantPointerPacket(revision: binding.revision, canvas: binding.canvas,
+                                              participant: participant, label: label, point: point)
+        if let message = try? packet.message() { send?(message) }
+    }
+
+    private func receivePointer(_ message: Message, viewer: Bool) throws {
+        guard let binding = pointerBinding else { return }
+        let packet = try ParticipantPointerPacket.read(message, fromHost: viewer)
+        guard packet.revision == binding.revision, packet.canvas == binding.canvas else { return }
+        if let participant = packet.participant, let label = packet.label {
+            displayPointer(packet.point, participant: participant, label: label)
+        } else {
+            let now = SessionClock.uptime
+            guard lastPointerReceived.map({ now - $0 >= 0.045 }) ?? true else { return }
+            lastPointerReceived = now
+            forwardPointer?(packet.point)
+        }
+    }
+
+    private func displayPointer(_ point: ParticipantPointer?, participant: UUID, label: String) {
+        pointerExpiry[participant]?.cancel()
+        if let point, participantPointers[participant] != nil || participantPointers.count < 8 {
+            participantPointers[participant] = .init(label: label, point: point)
+            pointerExpiry[participant] = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                self?.displayPointer(nil, participant: participant, label: label)
+            }
+        } else {
+            pointerExpiry.removeValue(forKey: participant)
+            participantPointers.removeValue(forKey: participant)
+        }
+        layersChanged?()
+    }
+
+    private func resetPointers() {
+        forwardPointer?(nil)
+        presenterPointer?(nil)
+        guard !participantPointers.isEmpty else { return }
+        for task in pointerExpiry.values { task.cancel() }
+        pointerExpiry.removeAll()
+        participantPointers.removeAll()
+        layersChanged?()
+    }
+
     @Published private(set) var canOfferTalkSend = false
     @Published private(set) var canOfferTalkReceive = false
     @Published private(set) var canSpeak = false
@@ -171,6 +262,11 @@ final class MacCollaboration: ObservableObject {
 
         if #available(macOS 14.4, *) {
             if viewer { extensions.registerOutbound(.penInput) }
+            extensions.register(.participantPointer, requiring: .participantPointers, consent: {
+                .init(hostAllows: true, viewerAllows: true)
+            }) { [weak self] in
+                try self?.receivePointer($0, viewer: viewer)
+            }
             extensions.register(.annotationUpdate, requiring: .annotation, consent: {
                 .init(hostAllows: true, viewerAllows: true)
             }) { [weak self] in
@@ -186,6 +282,7 @@ final class MacCollaboration: ObservableObject {
         self.access = access
         receiver = CollaborationReceiver(access: access)
         annotationAvailable = access.requiredPermission(for: .annotationUpdate, sending: true) != nil
+        pointersAvailable = annotationAvailable && capabilities.negotiated.contains(.participantPointers)
         penGrant = access.requiredPermission(for: .penUpdate, sending: true)
         penAvailable = penGrant != nil
         talkSendGrant = access.requiredPermission(for: .talkControl, sending: true)
@@ -216,6 +313,7 @@ final class MacCollaboration: ObservableObject {
         if regranted(.annotate) { annotationWithdrawn = false }
         if regranted(talkSendGrant) { speechWithdrawn = false }
         if regranted(talkReceiveGrant) { listeningWithdrawn = false }
+        if self.snapshot?.revision != snapshot?.revision { resetPointers() }
         self.snapshot = snapshot
         if let pen = activePen, penRevision != pen.revision { endPen() }
         configure()
@@ -243,6 +341,7 @@ final class MacCollaboration: ObservableObject {
     func setCanvas(_ canvas: UInt32) {
         guard canvas != self.canvas else { return }
         endPen()
+        resetPointers()
         self.canvas = canvas
         clearLocal()
         configure()
@@ -295,7 +394,10 @@ final class MacCollaboration: ObservableObject {
         let allowed = canvas != 0 && annotationAvailable && annotationAllowed
             && snapshot?.permissions.contains([.view, .annotate]) == true
         if drawable != allowed { drawable = allowed }
-        if !allowed { clearLocal() }
+        if !allowed {
+            clearLocal()
+            resetPointers()
+        }
         let effects = receiver?.configure(snapshot: snapshot, local: grants, canvas: canvas) ?? []
         apply(effects)
     }
@@ -336,9 +438,15 @@ final class MacCollaboration: ObservableObject {
         canOfferTalkReceive = false
         annotationAvailable = false
         drawingEnabled = false
+        pointersAvailable = false
         penAvailable = false
         tabletDetected = false
     }
+}
+
+func participantColor(_ id: UUID) -> NSColor {
+    let colors: [NSColor] = [.systemCyan, .systemYellow, .systemPink, .systemGreen, .systemOrange, .systemPurple]
+    return colors[Int(id.uuid.0) % colors.count]
 }
 
 func annotationPath(_ batches: [[CollaborationPoint]], in bounds: CGRect, flipped: Bool) -> CGPath {
@@ -369,11 +477,29 @@ struct MacAnnotationControls: View {
         if collaboration.annotationAvailable {
             Toggle("同意本次会话标注", isOn: $collaboration.annotationConsent)
             if !host {
-                Toggle("在画面上标注", isOn: Binding(get: { collaboration.drawingEnabled },
-                                                  set: { drawingChanged?($0) }))
+                Toggle("在画面上标注", isOn: Binding(get: { collaboration.drawingEnabled && !collaboration.pointerMode },
+                                                  set: { enabled in
+                                                      collaboration.pointerMode = false
+                                                      drawingChanged?(enabled)
+                                                  }))
                     .disabled(!collaboration.drawable && !collaboration.drawingEnabled)
             }
             if collaboration.drawable {
+                if collaboration.pointersAvailable {
+                    if host {
+                        Toggle("在下面的预览中指示", isOn: $collaboration.pointerMode)
+                    } else {
+                        Toggle("使用参与者指针", isOn: Binding(get: {
+                            collaboration.pointerMode && collaboration.drawingEnabled
+                        }, set: { enabled in
+                            collaboration.pointerMode = enabled
+                            drawingChanged?(enabled)
+                        }))
+                    }
+                    if collaboration.pointerMode {
+                        TextField("指针字幕", text: $collaboration.pointerCaption)
+                    }
+                }
                 if host {
                     Text("此面板位于正在共享的屏幕上时，观看者可能看到它的内容。")
                         .font(.caption)
@@ -384,6 +510,16 @@ struct MacAnnotationControls: View {
                                        with: .color(.cyan), style: StrokeStyle(lineWidth: 2, lineCap: .round))
                         context.stroke(Path(annotationPath(collaboration.remoteLayer, in: bounds, flipped: true)),
                                        with: .color(.orange), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                        for (id, pointer) in collaboration.participantPointers {
+                            let position = CGPoint(x: size.width * CGFloat(pointer.point.x) / 10000,
+                                                   y: size.height * CGFloat(pointer.point.y) / 10000)
+                            let color = Color(nsColor: participantColor(id))
+                            context.fill(Path(ellipseIn: CGRect(x: position.x - 4, y: position.y - 4,
+                                                                 width: 8, height: 8)), with: .color(color))
+                            context.draw(Text(pointer.displayText).font(.caption).foregroundStyle(.white),
+                                         at: CGPoint(x: min(position.x + 6, size.width * 0.55), y: max(14, position.y)),
+                                         anchor: .leading)
+                        }
                     }
                     .background(.quaternary)
                     .aspectRatio(aspectRatio, contentMode: .fit)
@@ -391,7 +527,8 @@ struct MacAnnotationControls: View {
                     .gesture(DragGesture(minimumDistance: 0).onChanged { event in
                         guard let point = normalizedAnnotationPoint(event.location, in: CGRect(
                             origin: .zero, size: eventSize), flipped: true) else { previous = nil; return }
-                        if collaboration.draw(previous.map { [$0, point] } ?? [point]) { previous = point }
+                        if collaboration.pointerMode { collaboration.point(point) }
+                        else if collaboration.draw(previous.map { [$0, point] } ?? [point]) { previous = point }
                     }.onEnded { _ in previous = nil })
                     .onGeometryChange(for: CGSize.self) { $0.size } action: { eventSize = $0 }
                 }

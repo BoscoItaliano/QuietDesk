@@ -85,6 +85,7 @@ public enum MessageKind: UInt8, Sendable {
     case terminalSession = 68
     case gamepadState = 69
     case gamepadFeedback = 70
+    case participantPointer = 71
 }
 // END WIRE REGISTRY
 

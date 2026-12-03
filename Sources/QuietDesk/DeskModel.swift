@@ -646,6 +646,20 @@ final class DeskModel: ObservableObject, Identifiable {
     private var inboundPanel: InboundSessionsPanel?
     private var inboundFileApproval = false
     private let sharedHostCapture = HostCapturePool()
+    private let presenterPointerID = UUID()
+    private var presenterPointerOwner: UUID?
+
+    private func publishParticipantPointer(_ point: ParticipantPointer?, source: HostSession,
+                                           participant: UUID, label: String) {
+        let display = source.capturedDisplay?.id
+        guard point == nil || (display != nil && !source.paused) else { return }
+        for owner in inboundSessions {
+            let destination = owner.hostSession
+            if point == nil || (destination.capturedDisplay?.id == display && !destination.paused) {
+                destination.collaboration.publishPointer(point, participant: participant, label: label)
+            }
+        }
+    }
 
     private var holdsInboundControl: Bool {
         hostSession.connectionID.map { hostRoot.inboundControl.holder == $0 } ?? false
@@ -3331,6 +3345,28 @@ final class DeskModel: ObservableObject, Identifiable {
                 host.collaboration.register(in: host.extensions) { [weak candidate] message, completion in
                     guard let candidate else { completion?(false); return }
                     candidate.send(message, completion: completion)
+                }
+                host.collaboration.forwardPointer = { [weak owner, weak host] point in
+                    guard let owner, let host, let id = host.connectionID else { return }
+                    let name = String(host.inboundLabel.unicodeScalars.filter {
+                        !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0)
+                    }.prefix(48))
+                    owner.hostRoot.publishParticipantPointer(point, source: host, participant: id,
+                        label: "\(name) · \(id.uuidString.prefix(6))")
+                }
+                host.collaboration.presenterPointer = { [weak owner, weak host] point in
+                    guard let owner, let host, let id = host.connectionID else { return }
+                    let root = owner.hostRoot
+                    if point == nil {
+                        guard root.presenterPointerOwner == id else { return }
+                        root.presenterPointerOwner = nil
+                    } else if root.presenterPointerOwner != id {
+                        if root.presenterPointerOwner != nil {
+                            root.publishParticipantPointer(nil, source: host, participant: root.presenterPointerID, label: "主持人")
+                        }
+                        root.presenterPointerOwner = id
+                    }
+                    root.publishParticipantPointer(point, source: host, participant: root.presenterPointerID, label: "主持人")
                 }
                 tools.onSnapshot = { [weak host] in host?.collaboration.updateSnapshot($0) }
                 host.collaboration.consentChanged = { [weak self = owner] in self?.refreshHostToolPermissions() }

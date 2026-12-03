@@ -47,3 +47,19 @@ On physical release, microphone authorization withdrawal, OS interruption, or se
 Run `bash scripts/run-collaboration-protocol-checks.sh` on macOS with the Rust toolchain specified in `windows/Cargo.toml`. The harness consumes committed samples and independently emits fresh frames in both languages. The checks exercise protocol effects with synthetic actors, normalized coordinates and a fixed Opus silence packet. They require no microphone, system input, app session or user data. Platform-specific hardware and transport acceptance belong to the downstream cards.
 
 Rollback is a revert of the RWP-33 contract commit before any platform advertises the IDs. Once an endpoint ships a handler, disable that endpoint's capability offer first and keep these wire ID reservations.
+
+## Participant pointers
+
+Offer `participantPointers` only when the endpoint can handle the negotiated
+lane. Annotation consent and the current `view + annotate` grant also apply.
+Kind 71 carries JSON with the current permission `revision` and presented
+`canvas` generation. An update has a `point` containing normalized integer
+`x` and `y` in 0 through 10000 and an optional-in-use `caption` (the empty
+string for no caption). Omit `point` to clear it. Captions and labels are plain
+single-line text of at most 240 UTF-8 bytes.
+
+Only the host publishes `participant` and `label`, assigned from its own
+authenticated connection records. Host forwarding scopes updates to
+participants viewing the same display and restamps each delivery with that
+recipient's binding. Revocation, departure and a canvas change clear the
+pointer. Renderers also expire idle pointers after five seconds.

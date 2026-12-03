@@ -14,6 +14,7 @@ struct MacCollaborationChecks {
         let first = try Participants()
         let second = try Participants()
         let point = CollaborationPoint(id: 0, x: 1234, y: 5678)
+        try checkPointers(first, second, point: point)
 
         first.viewer.draw([point])
         second.viewer.draw([.init(id: 0, x: 9876, y: 5432)])
@@ -103,6 +104,38 @@ struct MacCollaborationChecks {
         first.viewerExtensions.end()
         precondition(!first.host.drawable && !first.viewer.drawable)
         print("Mac collaboration passed: independent viewers and directions, view-only drawing, clear, rebind, revoke, teardown, synthetic pen snapshots, and bidirectional decoded push-to-talk with release and focus loss")
+    }
+
+    @MainActor
+    private static func checkPointers(_ first: Participants, _ second: Participants,
+                                      point: CollaborationPoint) throws {
+        let firstID = UUID(), secondID = UUID()
+        func connect(_ sender: Participants, id: UUID, label: String) {
+            sender.host.forwardPointer = { [weak first, weak second] point in
+                first?.host.publishPointer(point, participant: id, label: label)
+                second?.host.publishPointer(point, participant: id, label: label)
+            }
+        }
+        connect(first, id: firstID, label: "First viewer")
+        connect(second, id: secondID, label: "Second viewer")
+        first.viewer.pointerCaption = "First synthetic caption"
+        first.viewer.point(point)
+        second.viewer.point(.init(id: 0, x: 8000, y: 2000))
+        try first.toHost()
+        try second.toHost()
+        try first.toViewer()
+        try second.toViewer()
+        precondition(first.viewer.participantPointers.count == 2)
+        precondition(second.viewer.participantPointers[firstID]?.point.caption == "First synthetic caption")
+        precondition(second.viewer.participantPointers[secondID]?.point.x == 8000)
+        precondition(!first.tools.gate.snapshot.permissions.contains(.input))
+        first.host.updateSnapshot(nil)
+        try second.toViewer()
+        precondition(second.viewer.participantPointers[firstID] == nil)
+        precondition(second.viewer.participantPointers[secondID] != nil)
+        first.host.forwardPointer = nil
+        second.host.forwardPointer = nil
+        first.host.updateSnapshot(first.tools.gate.snapshot)
     }
 
     @MainActor

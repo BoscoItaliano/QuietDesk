@@ -862,6 +862,18 @@
       "requires": "gamepad + matching live device lease",
       "max_payload_bytes": 4096,
       "example": "SessionGamepads.md"
+    },
+    {
+      "id": 71,
+      "swift": "participantPointer",
+      "rust": null,
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "participantPointers + sessionPermissions + annotate",
+      "max_payload_bytes": 4096,
+      "example": "Collaboration.md"
     }
   ],
   "capabilities": [
@@ -984,6 +996,14 @@
       "direction": "both",
       "requires": "sessionPermissions + available host virtual gamepad backend",
       "example": "SessionGamepads.md"
+    },
+    {
+      "id": 16,
+      "swift": "participantPointers",
+      "rust": null,
+      "direction": "both",
+      "requires": "sessionPermissions + annotation",
+      "example": "Collaboration.md"
     }
   ],
   "fixtures": "fixtures/rwp-01",
