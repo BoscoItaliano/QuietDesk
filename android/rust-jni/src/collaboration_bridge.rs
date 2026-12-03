@@ -25,12 +25,12 @@ impl Voice {
                     .map(|_| json!({"event": "collaborationVoice", "epoch": epoch}))
             }
             Effect::Play(packet) => {
-                if let Some((_, playout)) = &mut self.play {
-                    if packet.has_session_duration() {
-                        playout.push(packet, self.pcm.len());
-                        while let Ok(Some(pcm)) = playout.next(self.pcm.len()) {
-                            self.pcm.push_back(pcm.to_vec());
-                        }
+                if let Some((_, playout)) = &mut self.play
+                    && packet.has_session_duration()
+                {
+                    playout.push(packet, self.pcm.len());
+                    while let Ok(Some(pcm)) = playout.next(self.pcm.len()) {
+                        self.pcm.push_back(pcm.to_vec());
                     }
                 }
                 None
@@ -169,8 +169,13 @@ fn encode_mono(encoder: &mut AudioEncoder, bytes: &[u8]) -> Option<AudioPacket> 
         return None;
     }
     let mut pcm = [0.0; INTERLEAVED_SAMPLES];
-    for (sample, stereo) in bytes.chunks_exact(2).zip(pcm.chunks_exact_mut(2)) {
-        stereo.fill(f32::from(i16::from_ne_bytes([sample[0], sample[1]])) / 32768.0);
+    for (&sample, stereo) in bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(pcm.as_chunks_mut::<2>().0)
+    {
+        stereo.fill(f32::from(i16::from_ne_bytes(sample)) / 32768.0);
     }
     encoder.encode(&pcm).ok()
 }
