@@ -516,6 +516,7 @@ struct DeskView: View {
                 restorable: !isDedicatedSessionWindow,
                 resolved: { window in
                     if isDedicatedSessionWindow {
+                        window.tabbingIdentifier = "QuietDesk.ViewerSession"
                         model.attachWindow(window)
                         model.fitSessionWindowToPicture(window)
                     } else {

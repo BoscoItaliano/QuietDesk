@@ -254,13 +254,13 @@ final class DeskModels: ObservableObject {
     var canGroupViewerWindows: Bool {
         let windows = groupableViewerWindows
         guard let selected = windows.first(where: \.isKeyWindow) else { return false }
-        return windows.contains { $0 !== selected && $0.tabGroup == nil }
+        return windows.contains { $0 !== selected && ($0.tabbedWindows?.count ?? 0) < 2 }
     }
 
     func groupViewerWindows() {
         let windows = groupableViewerWindows
         guard let selected = windows.first(where: \.isKeyWindow) else { return }
-        for window in windows where window !== selected && window.tabGroup == nil {
+        for window in windows where window !== selected && (window.tabbedWindows?.count ?? 0) < 2 {
             selected.addTabbedWindow(window, ordered: .above)
         }
         selected.makeKeyAndOrderFront(nil)
