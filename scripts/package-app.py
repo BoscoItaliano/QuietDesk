@@ -22,6 +22,19 @@ def require_clean_tree(root):
         raise ValueError("Commit or stash changes before packaging source")
 
 
+def write_source_archive(root, destination, revision, version, build):
+    require_clean_tree(root)
+    head = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+    if revision != head:
+        raise ValueError("Rebuild the application from the current clean commit before packaging source")
+    metadata = json.dumps({"version": version, "build": build}, indent=2) + "\n"
+    subprocess.run([
+        "git", "-C", str(root), "archive", "--format=zip", "-9", "-o", str(destination.resolve()),
+        "--add-virtual-file=QuietDesk/version.json:" + metadata, "--prefix=QuietDesk/",
+        head, "--", ".", ":(top,exclude,literal)version.json",
+    ], check=True)
+
+
 def extract_self_signed_certificate(executable_path):
     """Return the embedded PEM certificate if and only if the Mach-O binary is signed with a self-signed certificate."""
     data = Path(executable_path).read_bytes()
@@ -197,6 +210,7 @@ def main():
     names = [f"QuietDesk-{version}-macOS-{architecture}.dmg", f"QuietDesk-{version}-macOS-{architecture}.zip", f"QuietDesk-{version}-Source.zip"]
     with tempfile.TemporaryDirectory(prefix=".package-", dir=output) as temporary:
         staging = Path(temporary)
+        write_source_archive(ROOT, staging / names[2], info.get("QuietDeskBuildRevision"), version, build)
         volume = staging / "volume"
         volume.mkdir()
         subprocess.run(["ditto", str(app), str(volume / app.name)], check=True)
@@ -209,16 +223,6 @@ def main():
         subprocess.run(["hdiutil", "create", "-volname", "QuietDesk", "-srcfolder", str(volume), "-format", "UDZO", "-ov", str(staging / names[0])], check=True)
         subprocess.run(["hdiutil", "verify", str(staging / names[0])], check=True)
         subprocess.run(["ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", str(app), str(staging / names[1])], check=True)
-        require_clean_tree(ROOT)
-        tracked = subprocess.check_output(["git", "-C", str(ROOT), "ls-files", "-z"]).decode().split("\0")
-        if "version.json" not in tracked or "Package.swift" not in tracked:
-            raise ValueError("Source packaging requires tracked project files")
-        with zipfile.ZipFile(staging / names[2], "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-            for name in sorted(filter(None, tracked)):
-                if name == "version.json":
-                    archive.writestr("QuietDesk/" + name, json.dumps({"version": version, "build": build}, indent=2) + "\n")
-                else:
-                    archive.write(ROOT / name, "QuietDesk/" + name)
         for name in names[1:]:
             with zipfile.ZipFile(staging / name) as archive:
                 if archive.testzip() is not None:

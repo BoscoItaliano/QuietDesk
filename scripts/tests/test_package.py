@@ -1,9 +1,11 @@
 import importlib.util
+import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "package-app.py"
@@ -42,6 +44,26 @@ class PackageTests(unittest.TestCase):
         (self.root / "new.swift").write_text("new source\n")
         with self.assertRaisesRegex(ValueError, "Commit or stash changes before packaging source"):
             package_module.require_clean_tree(self.root)
+
+    def test_source_zip_follows_the_built_commit_and_release_version(self):
+        previous = self.git("rev-parse", "HEAD").strip()
+        (self.root / "version.json").write_text('{"version":"0.7.3","build":25}')
+        (self.root / "source.swift").chmod(0o755)
+        self.git("add", "version.json", "source.swift")
+        self.git("commit", "-m", "New candidate")
+        revision = self.git("rev-parse", "HEAD").strip()
+        with tempfile.TemporaryDirectory() as output:
+            destination = Path(output) / "source.zip"
+            for stale in (previous, ""):
+                with self.assertRaisesRegex(ValueError, "Rebuild the application"):
+                    package_module.write_source_archive(self.root, destination, stale, "0.8.0", 31)
+            package_module.write_source_archive(self.root, destination, revision, "0.8.0", 31)
+            with zipfile.ZipFile(destination) as archive:
+                self.assertEqual(archive.comment.decode(), revision)
+                self.assertEqual(archive.namelist().count("QuietDesk/version.json"), 1)
+                self.assertEqual(json.loads(archive.read("QuietDesk/version.json")), {"version": "0.8.0", "build": 31})
+                self.assertEqual(archive.read("QuietDesk/source.swift"), b"source\n")
+                self.assertTrue(archive.getinfo("QuietDesk/source.swift").external_attr >> 16 & 0o111)
 
     def _build_synthetic_macho_with_cms(self, cms_der: bytes) -> Path:
         import struct
