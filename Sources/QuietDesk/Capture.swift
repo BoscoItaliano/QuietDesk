@@ -535,9 +535,9 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     let queue = DispatchQueue(label: "quietdesk.capture", qos: .userInteractive)
     private let audioQueue = DispatchQueue(label: "quietdesk.audio-capture", qos: .userInteractive)
     private let audioCallbackLock = NSLock()
-    private var _onAudioSample: ((CMSampleBuffer) -> Void)?
-    private var audioDeliveryActive = false
-    var onAudioSample: ((CMSampleBuffer) -> Void)? {
+    private var _onAudioSample: (@Sendable (CMSampleBuffer) -> Void)?
+    private var audioDeliveryStream: ObjectIdentifier?
+    var onAudioSample: (@Sendable (CMSampleBuffer) -> Void)? {
         get { audioCallbackLock.withLock { _onAudioSample } }
         set { audioCallbackLock.withLock { _onAudioSample = newValue } }
     }
@@ -655,7 +655,8 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
     private func syncAudioDeliveryState() {
         let active = running && captureStarted && !sessionPaused && capturesAudio && audioOutputAttached
-        audioCallbackLock.withLock { audioDeliveryActive = active }
+        let identity = active ? stream.map(ObjectIdentifier.init) : nil
+        audioCallbackLock.withLock { audioDeliveryStream = identity }
     }
 
     private func cursorState() -> (actual: Bool?, target: Bool?) {
@@ -1032,11 +1033,6 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                                                                   chromaSubsampling: currentChroma,
                                                                   colorSpace: currentColorSpace,
                                                                   capturesAudio: capturesAudio)
-                    let screenshotConfiguration = Self.configuration(width: width, height: height,
-                                                                     settings: currentSettings, includesCursor: included,
-                                                                     chromaSubsampling: currentChroma,
-                                                                     colorSpace: currentColorSpace,
-                                                                     capturesAudio: false)
                     activeStream.updateConfiguration(updatedConfiguration, completionHandler: { [weak self] error in
                             self?.queue.async { [weak self] in
                                 guard let self, self.running, self.stream.map(ObjectIdentifier.init) == expectedStreamID,
@@ -1052,7 +1048,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                                     return
                                 }
                                 self.scheduleStaticCursorFrameFallback(request: request, expectedStreamID: expectedStreamID,
-                                                                       configuration: screenshotConfiguration)
+                                                                       includesCursor: included)
                             }
                         })
                 }
@@ -1064,7 +1060,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
 
     private func scheduleStaticCursorFrameFallback(request: UUID, expectedStreamID: ObjectIdentifier,
-                                                   configuration: SCStreamConfiguration) {
+                                                   includesCursor: Bool) {
         queue.asyncAfter(deadline: .now() + .milliseconds(80)) { [weak self] in
             guard let self, self.running, let activeStream = self.stream,
                   ObjectIdentifier(activeStream) == expectedStreamID,
@@ -1076,14 +1072,16 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                       self.cursorFrameWaiter?.id == request, self.cursorGate.configurationApplied,
                       let currentFilter = self.activeFilter else { return }
                 let capturedAfter = mach_absolute_time()
-                Task { [weak self] in
+                let configuration = Self.configuration(width: self.outputWidth, height: self.outputHeight,
+                    settings: self.currentSettings, includesCursor: includesCursor,
+                    chromaSubsampling: self.encoder?.chromaSubsampling ?? .yuv420,
+                    colorSpace: self.captureColorSpace, capturesAudio: false)
+                SCScreenshotManager.captureSampleBuffer(contentFilter: currentFilter, configuration: configuration) { [weak self] sample, _ in
                     struct StaticScreenshotSample: @unchecked Sendable {
                         let image: CVPixelBuffer
                         let sampleTime: CMTime
                     }
-                    guard let sample = try? await SCScreenshotManager.captureSampleBuffer(contentFilter: currentFilter,
-                                                                                          configuration: configuration),
-                          CMSampleBufferIsValid(sample),
+                    guard let sample, CMSampleBufferIsValid(sample),
                           let image = CMSampleBufferGetImageBuffer(sample) else { return }
                     let captured = StaticScreenshotSample(image: image, sampleTime: CMSampleBufferGetPresentationTimeStamp(sample))
                     self?.queue.async { [weak self] in
@@ -1396,11 +1394,16 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             try await snapshot.0.updateConfiguration(nextConfiguration)
             try Task.checkCancellation()
             var freshStaticSample: (CVPixelBuffer, CMTime)?
-            if !queue.sync(execute: { cursorGate.needsFreshFrame }),
-               let sample = try? await SCScreenshotManager.captureSampleBuffer(contentFilter: capture.filter,
-                                                                               configuration: screenshotConfiguration),
-               CMSampleBufferIsValid(sample), let image = CMSampleBufferGetImageBuffer(sample) {
-                freshStaticSample = (image, CMSampleBufferGetPresentationTimeStamp(sample))
+            if !queue.sync(execute: { cursorGate.needsFreshFrame }) {
+                let sample: CMSampleBuffer? = try await CallbackOperation.run { finish in
+                    SCScreenshotManager.captureSampleBuffer(contentFilter: capture.filter,
+                                                            configuration: screenshotConfiguration) { sample, _ in
+                        finish(.success(sample))
+                    }
+                }
+                if let sample, CMSampleBufferIsValid(sample), let image = CMSampleBufferGetImageBuffer(sample) {
+                    freshStaticSample = (image, CMSampleBufferGetPresentationTimeStamp(sample))
+                }
             }
             try Task.checkCancellation()
             try queue.sync {
@@ -1831,7 +1834,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         if type == .audio {
             guard CMSampleBufferIsValid(sampleBuffer), CMSampleBufferDataIsReady(sampleBuffer) else { return }
-            let handler = audioCallbackLock.withLock { audioDeliveryActive ? _onAudioSample : nil }
+            let handler = audioCallbackLock.withLock { audioDeliveryStream == ObjectIdentifier(stream) ? _onAudioSample : nil }
             handler?(sampleBuffer)
             return
         }

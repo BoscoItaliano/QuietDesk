@@ -444,7 +444,7 @@ public final class MediaSession: @unchecked Sendable {
         var packet = Data(capacity: 1 + encoded.count)
         packet.append(Self.cursorPositionDatagramKind)
         packet.append(encoded)
-        queue.async { [weak self] in
+        queue.async { [weak self, packet] in
             guard let self, !self.stopped else { return }
             if !self.paused, !self.configurationSuspended, self.datagramInteractiveNegotiated,
                self.udpVerified, let peer = self.udpPeer, self.sendDatagram(packet, using: peer) {
@@ -468,7 +468,7 @@ public final class MediaSession: @unchecked Sendable {
         var packet = Data(capacity: 1 + encoded.count)
         packet.append(Self.interactiveInputDatagramKind)
         packet.append(encoded)
-        queue.async { [weak self] in
+        queue.async { [weak self, packet] in
             guard let self, !self.stopped else { return }
             if !self.paused, !self.configurationSuspended, self.datagramInteractiveNegotiated,
                self.udpVerified, let peer = self.udpPeer {
@@ -488,7 +488,7 @@ public final class MediaSession: @unchecked Sendable {
         var datagram = Data(capacity: 1 + encoded.count)
         datagram.append(Self.audioPacketDatagramKind)
         datagram.append(encoded)
-        queue.async { [weak self] in
+        queue.async { [weak self, datagram] in
             guard let self, !self.stopped, !self.paused, !self.configurationSuspended else { return }
             if self.datagramAudioNegotiated, self.udpVerified, let peer = self.udpPeer {
                 _ = self.sendDatagram(datagram, using: peer)
@@ -628,7 +628,9 @@ public final class MediaSession: @unchecked Sendable {
         }
     }
 
-    public func suspendForConfiguration(completion: @escaping () -> Void) {
+    private var configurationWaiters: [UUID: @Sendable () -> Void] = [:]
+
+    public func suspendForConfiguration(completion: @escaping @Sendable () -> Void) {
         queue.async { [weak self] in
             guard let self, !self.stopped else { completion(); return }
             guard self.negotiated else { completion(); return }
@@ -645,16 +647,12 @@ public final class MediaSession: @unchecked Sendable {
             self.cache = nil
             self.handleActions(self.policy.setPaused(true, now: self.mediaTime))
             if self.side == .host, !self.paused, let prepare = self.onPrepareRecovery {
-                let lock = NSLock()
-                var completed = false
+                let id = UUID()
+                self.configurationWaiters[id] = completion
                 prepare { [weak self] _ in
-                    let finish = lock.withLock { () -> Bool in
-                        guard !completed else { return false }
-                        completed = true
-                        return true
+                    self?.queue.async { [weak self] in
+                        self?.configurationWaiters.removeValue(forKey: id)?()
                     }
-                    guard finish else { return }
-                    if let self { self.queue.async { completion() } } else { completion() }
                 }
             } else { completion() }
         }
@@ -676,8 +674,8 @@ public final class MediaSession: @unchecked Sendable {
     }
 
     public func stop() {
-        queue.async { [weak self] in
-            guard let self, !self.stopped else { return }
+        queue.async { [self] in
+            guard !self.stopped else { return }
             self.stopped = true
             self.refreshInteractiveDatagramAvailability()
             _ = self.policy.stop()
@@ -697,6 +695,9 @@ public final class MediaSession: @unchecked Sendable {
             self.bindingToken = nil; self.datagramKey = nil; self.grant = nil
             self.clearDatagrams()
             self.onDatagramPathRetired?(); self.alternateEndpoint?.retire?()
+            let waiters = self.configurationWaiters.values
+            self.configurationWaiters.removeAll()
+            for complete in waiters { complete() }
         }
     }
 
@@ -2320,6 +2321,7 @@ public final class MediaSession: @unchecked Sendable {
     }
 
     deinit {
+        for complete in configurationWaiters.values { complete() }
         releaseHostDatagramListener()
         timer?.cancel(); pacingTimer?.cancel(); pathMonitor?.cancel(); udpPeer?.close(); videoPeer?.close(); bulkPeer?.close()
         for peer in pendingAuxiliary.values { peer.close() }

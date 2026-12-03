@@ -36,12 +36,11 @@ let checkFilter: String? = {
     if let value = ProcessInfo.processInfo.environment["QUIETDESK_CHECK_FILTER"], !value.isEmpty { return value }
     return nil
 }()
-var failures = 0
-var successes = 0
+let checkTotals = Box((successes: 0, failures: 0))
 func run(_ name: String, _ body: () throws -> Void) {
     if let filter = checkFilter, !name.localizedCaseInsensitiveContains(filter) { return }
-    do { try body(); successes += 1; print("PASS \(name)") }
-    catch { failures += 1; print("FAIL \(name): \(error)") }
+    do { try body(); checkTotals.update { $0.successes += 1 }; print("PASS \(name)") }
+    catch { checkTotals.update { $0.failures += 1 }; print("FAIL \(name): \(error)") }
 }
 
 run("256-bit pairing key generation, round trip and strict validation") {
@@ -395,5 +394,6 @@ runHostSleepPolicyChecks()
 runMultiSessionPolicyChecks()
 runFileTransferProtocolChecks()
 runAccountProtocolChecks()
+let (successes, failures) = checkTotals.read()
 print("\(successes) passed, \(failures) failed")
 exit(failures == 0 ? 0 : 1)

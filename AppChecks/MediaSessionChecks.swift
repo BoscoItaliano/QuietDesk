@@ -665,6 +665,43 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
     }
     throw Failure(message:"Zero media port was accepted")
   }
+  run("Stopped media settles only its own display reconfiguration waiters") {
+    let key = try PairingKey.generate()
+    func makeHost() throws -> (MediaSession, Peer) {
+        let control = Peer(connection: NWConnection(host: "127.0.0.1", port: 1, using: .tcp))
+        return (try MediaSession.host(control: control, key: key, port: 1, settings: .init(), udpEnabled: false), control)
+    }
+    var (old, oldControl): (MediaSession?, Peer) = try makeHost()
+    let (other, otherControl) = try makeHost()
+    defer { old?.stop(); other.stop(); oldControl.close(); otherControl.close() }
+    let request = try MediaControl(.request).message()
+    let preparing = DispatchSemaphore(value: 0)
+    let oldPreparation = Box<((Bool) -> Void)?>(nil)
+    let otherPreparation = Box<((Bool) -> Void)?>(nil)
+    let oldCompleted = DispatchSemaphore(value: 0)
+    let otherCompleted = DispatchSemaphore(value: 0)
+    let oldRetired = DispatchSemaphore(value: 0)
+    old?.onDatagramPathRetired = { oldRetired.signal() }
+    old?.onPrepareRecovery = { let complete = $0; oldPreparation.update { $0 = complete }; preparing.signal() }
+    other.onPrepareRecovery = { let complete = $0; otherPreparation.update { $0 = complete }; preparing.signal() }
+    _ = old?.receive(request)
+    _ = other.receive(request)
+    old?.suspendForConfiguration { oldCompleted.signal() }
+    other.suspendForConfiguration { otherCompleted.signal() }
+    try wait(preparing, "First suspension never reached the capture boundary")
+    try wait(preparing, "Second suspension never reached the capture boundary")
+
+    old?.stop()
+    old = nil
+    try wait(oldRetired, "Releasing the owner skipped the media stop")
+    try wait(oldCompleted, "Stopping left a display reconfiguration suspended")
+    oldPreparation.get()?(true)
+    oldPreparation.get()?(false)
+    try require(otherCompleted.wait(timeout: .now()) == .timedOut, "Old completion affected the live session")
+    try require(oldCompleted.wait(timeout: .now()) == .timedOut, "Late completion ran a second time")
+    otherPreparation.get()?(true)
+    try wait(otherCompleted, "The live session did not finish its own display change")
+  }
   run("Stopped media forwards late auxiliary traffic exactly once") {
     let key=try PairingKey.generate()
     for role in [MediaChannelRole.video, .bulk] {
