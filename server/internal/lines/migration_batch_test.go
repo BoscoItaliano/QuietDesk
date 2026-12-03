@@ -60,3 +60,43 @@ func TestMigrationBatchResumesAndExpiresUnreportedOldNodes(t *testing.T) {
 		t.Fatalf("cleanup after deadline left %d users and %d nodes in the source", users, nodes)
 	}
 }
+
+func TestPublicNetworkExpansionAndRollback(t *testing.T) {
+	s, db := serviceFixture(t)
+	ctx := t.Context()
+	first, second, third := addDevice(t, db, 30), addDevice(t, db, 31), addDevice(t, db, 32)
+	source := install(t, s, fakeInstance(t), 1, 8)
+	enroll(t, s, first)
+	if result, err := s.List(ctx, second); err != nil || result.Lines[0].Reason != "capacity" {
+		t.Fatalf("full source did not report capacity: %+v (%v)", result, err)
+	}
+	target := install(t, s, fakeInstance(t), 2, 8)
+	if err := s.SetDrain(ctx, source.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	assertAssignment := func(account, instance string) {
+		t.Helper()
+		a, err := readAssignment(ctx, db, account)
+		if err != nil || a.instance != instance {
+			t.Fatalf("unexpected assignment: %+v (%v)", a, err)
+		}
+	}
+	enroll(t, s, second)
+	assertAssignment(first.AccountID, source.ID)
+	assertAssignment(second.AccountID, target.ID)
+	if ok, err := s.Migrate(ctx, first.AccountID, source.ID, target.ID); !ok || err != nil {
+		t.Fatalf("migration failed: committed=%t (%v)", ok, err)
+	}
+	assertAssignment(first.AccountID, target.ID)
+	if result, err := s.List(ctx, third); err != nil || result.Lines[0].Reason != "capacity" {
+		t.Fatalf("full destination did not report capacity: %+v (%v)", result, err)
+	}
+	if ok, err := s.Rollback(ctx, first.AccountID); !ok || err != nil {
+		t.Fatalf("rollback failed: committed=%t (%v)", ok, err)
+	}
+	assertAssignment(first.AccountID, source.ID)
+	assertAssignment(second.AccountID, target.ID)
+	enroll(t, s, third)
+	assertAssignment(third.AccountID, target.ID)
+	t.Log("two Headscale API doubles: capacity, drain, migration, rollback and released slot verified")
+}

@@ -260,6 +260,12 @@ struct AccountView: View {
             }.disabled(model.busy)
         }.accountCard()
 
+        if let scope = SessionNotesScope(state) {
+            SessionNotesView(model: model, scope: scope)
+                .id(scope)
+                .accountCard()
+        }
+
         VStack(alignment: .leading, spacing: 8) {
             sectionTitle("我的设备")
             if state.devices.isEmpty { Text("暂无已登记设备").foregroundStyle(DeskPalette.secondary) }

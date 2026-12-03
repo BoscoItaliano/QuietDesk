@@ -90,7 +90,7 @@ enum SessionToolAction: CaseIterable {
         case .fullScreen: return QuietDeskText.text("切换窗口与全屏（⌃⌘F），不结束连接")
         case .sendText: return QuietDeskText.text("发送本机剪贴板文字")
         case .receiveText: return QuietDeskText.text("获取远端剪贴板文字")
-        case .captureFrame: return QuietDeskText.text("把当前远端画面复制到剪贴板（⌃⌘S），防窥遮罩不会出现在截图里")
+        case .captureFrame: return QuietDeskText.text("经对方授权后将当前远端画面保存为 PNG（⌃⌘S）")
         case .keyboard: return QuietDeskText.text("系统快捷键、Caps Lock 转发与本机权限的实际生效状态")
         case .portMapping: return QuietDeskText.text("在本机访问被控 Mac 允许的 TCP 服务")
         case .fileTransfer: return QuietDeskText.text("打开独立窗口，在本机与远端之间传送文件")

@@ -85,6 +85,7 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 		features.ManagedMachines = true
 		features.WakeRelay = true
 		features.AddressBook = true
+		features.SessionNotes = true
 		features.Organizations = true
 		features.BrowserHost = true
 		features.RelayConfigs = true

@@ -21,3 +21,7 @@
 **外部条件**　先在隔离环境验证本卡所需的系统接口、设备、发行身份或供应商条件，交付可行组合与证据，再开启相应功能。
 
 **交回**　提交本卡实现或实证已有的结论、实际测试环境和证据路径、未验范围、回退办法、本地 main 收录的提交。开发遵循仓库 AGENTS.md，推送和发布由负责人另行安排。
+
+## Implementation evidence
+
+See the [private deployment and cold standby runbook](../../../server/deploy/enterprise/recovery.md) for the single-writer topology, manual fencing, credential and queue reconciliation, rollback, and repeatable capacity checks. The recovery drill uses real server processes and synthetic data on one host. Headscale expansion and migration rollback use loopback API doubles. These tests establish manually operated snapshot recovery. Physical host fencing, network partition, full client recovery, and WAN availability remain field acceptance gates.

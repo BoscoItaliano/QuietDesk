@@ -297,7 +297,12 @@ struct SharingView: View {
                                 MacHostCameraControls(camera: camera) { model.chooseInboundCamera(session.id) }
                             }
                             if let tools = model.inboundTools(session.id) {
-                                if !session.presenting { MacHostSessionToolsControls(tools: tools) }
+                                if !session.presenting {
+                                    MacHostSessionToolsControls(tools: tools)
+                                    if let noteID = model.inboundSessionNoteID(session.id) {
+                                        SessionNoteConsent(model: model.services.account, session: noteID).id(noteID)
+                                    }
+                                }
                                 if let collaboration = model.inboundCollaboration(session.id) {
                                     MacAnnotationControls(collaboration: collaboration, host: true)
                                     MacTalkControls(collaboration: collaboration)

@@ -259,6 +259,27 @@ final class DeskModels: ObservableObject {
         return existingSession(matching: identity)
     }
 
+    private var groupableViewerWindows: [NSWindow] {
+        viewerSessions.compactMap(\.mainWindow).filter {
+            !$0.styleMask.contains(.fullScreen) && !$0.isMiniaturized && $0.attachedSheet == nil
+        }
+    }
+
+    var canGroupViewerWindows: Bool {
+        let windows = groupableViewerWindows
+        guard let selected = windows.first(where: \.isKeyWindow) else { return false }
+        return windows.contains { $0 !== selected && ($0.tabbedWindows?.count ?? 0) < 2 }
+    }
+
+    func groupViewerWindows() {
+        let windows = groupableViewerWindows
+        guard let selected = windows.first(where: \.isKeyWindow) else { return }
+        for window in windows where window !== selected && (window.tabbedWindows?.count ?? 0) < 2 {
+            selected.addTabbedWindow(window, ordered: .above)
+        }
+        selected.makeKeyAndOrderFront(nil)
+    }
+
     func focusViewerSession(id: UUID) {
         guard let session = session(for: id) else { return }
         focusViewerSession(session)
