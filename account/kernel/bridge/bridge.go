@@ -526,7 +526,13 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 		}
 		return k.OrganizationRoutes(ctx, params)
 	case "account.organization.hostAccess":
-		return k.ManagedHostAccess(ctx)
+		var params struct {
+			DirectoryEpoch *uint64 `json:"directoryEpoch,omitempty"`
+		}
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return k.ManagedHostAccess(ctx, params.DirectoryEpoch)
 	case "account.organization.policy.read":
 		var params wire.OrganizationPolicyRead
 		if err := read(request.Params, &params); err != nil {

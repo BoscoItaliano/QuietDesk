@@ -222,3 +222,33 @@ func TestOrganizationManagedHostAccess(t *testing.T) {
 		t.Fatalf("released installation fell back to personal access: %+v", policy)
 	}
 }
+
+func TestOrganizationWindowsHostBlocksStrictActivation(t *testing.T) {
+	f := newFixture(t, false)
+	f.create("windows-host")
+	host := f.device()
+	host.Device.Platform = "windows"
+	host.Device.Caps = []string{"host", "viewer", "qdax1", "scope-full1", "org-grant1", "org-view-only1", "public-nodes1"}
+	f.logIn(host, "windows-host")
+	org := organizationCreate(t, host, "Synthetic Windows host")
+	machine := organizationBind(t, f, host)
+	assignment := organizationCommand(t, "assign-machine", org, machine)
+	organizationWrite(t, host, assignment)
+	report := hostReport()
+	report.Caps = host.Device.Caps
+	publishPresence(t, host, report)
+
+	policy := signed[wire.ManagedHostAccess](t, host, http.MethodPost, wire.ManagedHostAccessPath, wire.EmptyRequest{}, http.StatusOK)
+	if policy.Required || policy.Detached || policy.OrganizationID != org {
+		t.Fatalf("default host policy: %+v", policy)
+	}
+	admin := newBrowser(f)
+	admin.login("windows-host", syntheticPass, "")
+	path := "/me/organizations/" + org + "?view=access"
+	admin.post(path, organizationForm(t, admin.get(path, http.StatusOK).body, "require-host-access"), http.StatusForbidden)
+
+	organizationWrite(t, host, organizationCommand(t, "release-machine", org, machine))
+	admin.post(path, organizationForm(t, admin.get(path, http.StatusOK).body, "require-host-access"), http.StatusSeeOther)
+	fail(t, host, http.MethodPost, wire.OrganizationWritePath,
+		organizationCommand(t, "assign-machine", org, machine), wire.CodeOrganizationPolicyUnsupported)
+}

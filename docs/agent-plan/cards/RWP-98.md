@@ -120,3 +120,5 @@ device replacement, disable behavior, revocation, and account deletion. Platform
 authenticators, external security keys, and authenticator synchronization require device validation.
 Migration 040 follows RWP-99 migration 039. The upgrade and restore regressions cover the consecutive 038 → 039 → 040 path and direct 039 → 040 upgrade. Earlier server binaries require a compatible pre-upgrade
 database snapshot to roll back schema 040.
+
+Windows host deployment remains ineligible for these data rules and idle lock. If the signed host-policy endpoint reports required policy to a current Windows desktop, the listener closes sharing. Windows retains its existing site-approved team desktop for organizations without these rules. See [Windows managed installation](../../windows-managed-installation.md#organization-conditional-access).

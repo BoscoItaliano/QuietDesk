@@ -2,6 +2,8 @@
 #[cfg(any(windows, test))]
 mod display_modes;
 #[cfg(any(windows, test))]
+mod managed_host_access;
+#[cfg(any(windows, test))]
 mod recording;
 
 #[cfg(windows)]

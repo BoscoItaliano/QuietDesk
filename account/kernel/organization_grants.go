@@ -265,9 +265,9 @@ func (k *Kernel) ReportOrganizationEnd(ctx context.Context, req wire.Organizatio
 }
 
 // ManagedHostAccess reads the policy for the local signing installation.
-func (k *Kernel) ManagedHostAccess(ctx context.Context) (wire.ManagedHostAccess, error) {
+func (k *Kernel) ManagedHostAccess(ctx context.Context, directoryEpoch *uint64) (wire.ManagedHostAccess, error) {
 	var reply wire.ManagedHostAccess
-	active, err := k.activeTeamSession(nil)
+	active, err := k.activeTeamSession(directoryEpoch)
 	if err != nil {
 		return reply, err
 	}

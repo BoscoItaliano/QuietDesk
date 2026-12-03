@@ -14,6 +14,7 @@ use super::pipeline::WindowsHost;
 use super::session_effects::EndLock;
 pub use super::tailnet::{TailnetRoute, ViewerTarget};
 use super::util::Com;
+use crate::managed_host_access::{Access, LEASE};
 use quietdesk_core::clipboard::pdf_print;
 use quietdesk_core::clipboard::{Exchange, Role};
 use quietdesk_core::clipboard_session::SessionClipboard;
@@ -41,6 +42,55 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 const ACCOUNT_GRANT_ENDED: &str = "账号会话凭据已撤销或到期";
+const REQUIRED: &str = "组织要求强制准入或桌面数据策略，当前 Windows 客户端已停止共享";
+const UNVERIFIED: &str = "组织主机绑定或策略无法验证，请检查账号登录和服务器连接";
+
+#[derive(Clone, PartialEq, Eq)]
+struct PolicyIdentity {
+    membership: super::account::Membership,
+    epoch: u64,
+}
+
+fn policy_identity(account: &super::account::Account) -> Option<PolicyIdentity> {
+    let state = account.snapshot()?;
+    Some(PolicyIdentity { membership: state.membership()?, epoch: state.directory_epoch })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HostPolicy {
+    organization_id: Option<Uuid>,
+    #[serde(default)]
+    detached: bool,
+    #[serde(default)]
+    revision: u64,
+    required: bool,
+}
+
+async fn fetch_host_policy(account: super::account::Account, epoch: u64) -> Option<HostPolicy> {
+    use quietdesk_core::account::AccountBridge;
+    tokio::time::timeout(LEASE, tokio::task::spawn_blocking(move || {
+        let reply = account.request("account.organization.hostAccess", serde_json::json!({"directoryEpoch":epoch})).ok()?;
+        serde_json::from_value(reply).ok()
+    }))
+    .await.ok()?.ok()?
+}
+
+fn apply_host_policy(access: &mut Access<Instant>, identity: &PolicyIdentity, policy: HostPolicy, started: Instant) -> Option<&'static str> {
+    let binding = serde_json::to_vec(&identity.membership).expect("serializable account binding");
+    let applied = access.apply(&binding, policy.organization_id.is_some(), policy.detached, policy.required, started);
+    if applied.is_err() {
+        log::warn!("could not retain the local organization host binding");
+    }
+    if policy.required {
+        log::info!("organization host policy revision {} requires an unsupported policy", policy.revision);
+        Some(REQUIRED)
+    } else if applied.is_err() || !access.permits(Instant::now()) {
+        Some(UNVERIFIED)
+    } else {
+        None
+    }
+}
 
 #[derive(Debug)]
 pub enum HostNotice {
@@ -412,6 +462,22 @@ pub(super) async fn serve_host_with_account(
     mut lock_next_session: Option<Arc<EndLock>>,
     notify: impl Fn(HostNotice) + Clone + Send + Sync + 'static,
 ) {
+    let slot = account.clone();
+    let mut access = Access::new(account.policy_profile());
+    let account_at_start = slot.get();
+    let mut identity = account_at_start.as_ref().and_then(policy_identity);
+    if access.bound() {
+        let started = Instant::now();
+        let (Some(account), Some(signed_in)) = (account_at_start, identity.as_ref()) else {
+            return notify(HostNotice::Failed(UNVERIFIED.into()));
+        };
+        let Some(policy) = fetch_host_policy(account, signed_in.epoch).await.filter(|_| slot.get().as_ref().and_then(policy_identity) == identity) else {
+            return notify(HostNotice::Failed(UNVERIFIED.into()));
+        };
+        if let Some(reason) = apply_host_policy(&mut access, signed_in, policy, started) {
+            return notify(HostNotice::Failed(reason.into()));
+        }
+    }
     let listener = match TcpListener::bind(("0.0.0.0", port)).await {
         Ok(listener) => listener,
         Err(error) => return notify(HostNotice::Failed(format!("无法监听端口 {port}：{error}"))),
@@ -465,7 +531,7 @@ pub(super) async fn serve_host_with_account(
                 decision
             })
         });
-    let mut standalone = quietdesk_core::standalone_host::StandaloneHost::new(file_host);
+    let mut standalone = Some(quietdesk_core::standalone_host::StandaloneHost::new(file_host));
     let mut next_approval = Instant::now();
     let mut account_exchanges = JoinSet::new();
     let shared_capture = super::pipeline::SharedCaptures::default();
@@ -480,11 +546,68 @@ pub(super) async fn serve_host_with_account(
     let mut display_check = tokio::time::interval(Duration::from_secs(2));
     display_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let (events, mut session_events) = mpsc::unbounded_channel();
+    let mut policy_requests = JoinSet::new();
+    let mut policy_tick = tokio::time::interval(Duration::from_millis(250));
+    policy_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut next_policy = Instant::now();
+    let mut policy_failure: Option<&'static str> = None;
     loop {
+        if let Some(reason) = policy_failure
+            && !stopping
+        {
+            stopping = true;
+            waiting.abort_all();
+            approvals.abort_all();
+            account_exchanges.abort_all();
+            standalone.take();
+            super::display_mode_session::Fence::invalidate_approval();
+            for viewer in viewers.values_mut() {
+                viewer.ending = true;
+                let _ = viewer.commands.send(HostCommand::End);
+            }
+            log::info!("organization host stopped sharing: {reason}");
+        }
         if stopping && sessions.is_empty() {
+            if let Some(reason) = policy_failure {
+                notify(HostNotice::Failed(reason.into()));
+            }
             return;
         }
+        let expiry = access.deadline();
         tokio::select! {
+            _ = async { tokio::time::sleep_until(expiry.expect("policy deadline")).await }, if !stopping && expiry.is_some() => {
+                policy_failure = Some(UNVERIFIED);
+            }
+            _ = policy_tick.tick(), if !stopping => {
+                access.refresh_binding();
+                let account = slot.get();
+                let current = account.as_ref().and_then(policy_identity);
+                if identity != current {
+                    identity = current;
+                    access.reset();
+                    next_policy = Instant::now();
+                }
+                if !access.permits(Instant::now()) {
+                    policy_failure = Some(UNVERIFIED);
+                } else if policy_requests.is_empty() && Instant::now() >= next_policy
+                    && let Some(requested) = identity.clone()
+                    && let Some(account) = account.filter(|account| access.bound() || account.snapshot().is_some_and(|s| s.server.features.managed_machines))
+                {
+                    let started = Instant::now();
+                    next_policy = started + Duration::from_secs(3);
+                    policy_requests.spawn(async move {
+                        let policy = fetch_host_policy(account, requested.epoch).await;
+                        (requested, started, policy)
+                    });
+                }
+            }
+            result = policy_requests.join_next(), if !stopping && !policy_requests.is_empty() => {
+                if let Some(Ok((requested, started, Some(policy)))) = result
+                    && Some(&requested) == slot.get().as_ref().and_then(policy_identity).as_ref()
+                {
+                    policy_failure = apply_host_policy(&mut access, &requested, policy, started);
+                }
+            }
             accepted = accept_host(&listener, synced_relay.as_ref()), if !stopping => {
                 if let Ok((tcp, via_sync)) = accepted && waiting.len() < 4 {
                     let opening = open_host_connection(tcp, acceptor.clone(), approved.clone(), host_name.clone(), account.clone(), via_sync);
@@ -493,6 +616,12 @@ pub(super) async fn serve_host_with_account(
                 }
             }
             secured = waiting.join_next(), if !waiting.is_empty() && !stopping => {
+                if !access.permits(Instant::now())
+                    || access.bound() && slot.get().as_ref().and_then(policy_identity) != identity
+                {
+                    policy_failure = Some(UNVERIFIED);
+                    continue;
+                }
                 let (stream, grant, via_sync, desktop) = match secured {
                     Some(Ok(Ok((HostOpening::Control { stream, grant }, via_sync, desktop)))) => (stream, grant, via_sync, desktop),
                     Some(Ok(Ok((HostOpening::Approval { pending, address, store }, _, desktop)))) => {
@@ -507,7 +636,7 @@ pub(super) async fn serve_host_with_account(
                         continue;
                     }
                     Some(Ok(Ok((HostOpening::Standalone(role, id, stream), false, _)))) => {
-                        serve_standalone(&mut standalone, role, id, stream, account.clone(), input_suspended.clone(), notify.clone());
+                        serve_standalone(standalone.as_mut().expect("sharing is active"), role, id, stream, account.clone(), input_suspended.clone(), notify.clone());
                         continue;
                     }
                     Some(Ok(Ok((HostOpening::Auxiliary(credential, candidate), via_sync, _)))) => {
@@ -797,6 +926,8 @@ pub(super) async fn serve_host_with_account(
                         stopping = true;
                         waiting.abort_all();
                         approvals.abort_all();
+                        account_exchanges.abort_all();
+                        standalone.take();
                         HostCommand::End
                     }
                 };

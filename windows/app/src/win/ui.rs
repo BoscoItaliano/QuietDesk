@@ -229,7 +229,7 @@ impl Main {
             Ok(()) if self.settings.allow_control => "当前用户会话 · 桌面可共享 · 键鼠须经连接授权",
             Ok(()) => "当前用户会话 · 桌面可共享 · 键鼠已关闭",
         };
-        self.set_text(MACHINE_DESKTOP, text);
+        self.set_text(MACHINE_DESKTOP, &format!("{text} · 强制条件访问和组织桌面数据规则暂不可用"));
         let snapshot = self.account.get().and_then(|account| account.snapshot());
         let member = snapshot.as_ref().and_then(|state| state.membership());
         let supported = snapshot.as_ref().is_some_and(|state| state.server.features.managed_machines);
@@ -3907,7 +3907,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             managed_install,
             machine_result: None,
             tailnet: TailnetPanel::default(),
-            account: AccountSlot::default(),
+            account: AccountSlot::for_gui(),
             account_ui: super::account_ui::Ui::default(),
             directory: Default::default(),
             directory_member: None,
