@@ -47,3 +47,8 @@ iOS/iPadOS 17.4 及以上的普通主控会话可从「连接详情 → 保存�
 在会话窗口选「更多操作 → 保存远端截图…」，再在系统对话框选择 PNG 的保存位置。Mac 主机须单独授权截图。Windows 会向主机请求显示器与媒体流的对应关系，只导出经 Direct2D 确认呈现的画面。主机更换显示器、授予新的截图许可或锁定会话时，之前打开的保存操作会失效。键鼠控制仍需自己的授权。
 
 隔离 Wine 覆盖独立授权、原生对话框取消、PNG 像素与水印、旧流、迟到的显示声明和写入错误。实体 Mac 到 Windows 的完整保存流程、真实磁盘满和受管现场再认证仍待验证。[画布与保存](../../../outputs/agent-roadmap/rwp-94/windows/wine-screenshot.log) · [解码入口](../../../outputs/agent-roadmap/rwp-94/windows/wine-ingress.log)
+
+
+## iPhone 和 iPad 会后留言
+
+登录后进入「账号 → 会后留言」。普通设备 ID 连接成功结束后，目标设备可单独批准留言。发送者能向该设备投递一次，并在收件人打开前撤回。收件人须在对应账号和设备上主动打开。重复提交、无授权的旧端、错误目标及快照恢复均经隔离签名 HTTP 复验。iPhone 和 iPad 模拟器覆盖了打开、投递、撤回与删除。[服务端复验](../../../outputs/agent-roadmap/rwp-94/notes/merged-signed-http.log) · [iPhone](../../../outputs/agent-roadmap/rwp-94/notes/iphone-ui.log) · [iPad](../../../outputs/agent-roadmap/rwp-94/notes/ipad-ui.log)
