@@ -2091,6 +2091,7 @@ final class DeskModel: ObservableObject, Identifiable {
         relayAccountScope = scope
         syncedRelayNodes = next
         let updatedNodes = accountRelayNodes
+        services.updateAccountRelayRoutes(scope: next.isEmpty ? nil : scope, configs: next)
         let changedNodes = scopeChanged ? oldNodes + updatedNodes : oldNodes.filter { !updatedNodes.contains($0) } +
             updatedNodes.filter { !oldNodes.contains($0) }
         let changed = Set(changedNodes.compactMap { try? $0.endpoint() })
@@ -2167,6 +2168,7 @@ final class DeskModel: ObservableObject, Identifiable {
         } else { try KeyStore.save(try PairingKey(code: supplied), account: endpoint.credentialAccount) }
         if let certificate { try certificate.validate(for: endpoint) }
         try RelayCertificateStore(defaults: .standard).save(certificate, for: endpoint)
+        services.invalidateRelayRoutes()
         return endpoint.address
     }
 
@@ -2195,6 +2197,7 @@ final class DeskModel: ObservableObject, Identifiable {
         defaults.set(enabled, forKey: "relayEnabled")
         if !enabled { defaults.set(RelayConnectionStrategy.direct.rawValue, forKey: "relayStrategy") }
         if !endpoints.contains(where: { $0.address == relayNodeChoice }) { defaults.set("", forKey: "relayNodeChoice") }
+        services.invalidateRelayRoutes()
         reloadRelayConfiguration()
         for other in services.otherModels(excluding: self) {
             other.reloadRelayConfiguration()
@@ -4151,7 +4154,7 @@ final class DeskModel: ObservableObject, Identifiable {
                             relayCertificate: routes.first?.credentials.certificate, relayLeafPin: routes.first?.credentials.leafPin,
                             accountRelayID: routes.first?.credentials.accountRelayID)
         target.relayRoutes = routes
-        if !routes.isEmpty { target.relayRouteRevision = relayConfigurationRevision }
+        if !routes.isEmpty { target.relayRouteRevision = services.relayRouteRevision }
         if tailnetHost != nil, record?.id == selectedConnectionID { target.expectedSavedHostID = record?.deviceID }
         return target
     }
@@ -5742,7 +5745,7 @@ final class DeskModel: ObservableObject, Identifiable {
         guard relaySelectionTask == nil else { return }
         connectionDiagnostics?.waiting(.negotiating)
         let token = generation
-        let revision = relayConfigurationRevision
+        let revision = services.relayRouteRevision
         let endpoints = target.relayRoutes.map(\.info.endpoint)
         active = true; working = true
         controlTransportStatus = "正在选择中继节点"
@@ -5752,7 +5755,7 @@ final class DeskModel: ObservableObject, Identifiable {
             guard let self, !Task.isCancelled, self.generation == token else { return }
             self.relaySelectionTask = nil
             guard self.active, self.peer == nil, !self.systemSleeping else { return }
-            guard self.relayConfigurationRevision == revision else {
+            guard self.services.relayRouteRevision == revision else {
                 self.stopForRelayConfigurationChange()
                 return
             }
@@ -5827,7 +5830,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 reason: "远程桌面连接保活")
         }
         if relaySelectedForTarget, let relay = target.relay, let access = target.relayAccessKey {
-            if let revision = target.relayRouteRevision, revision != relayConfigurationRevision {
+            if let revision = target.relayRouteRevision, revision != services.relayRouteRevision {
                 stopForRelayConfigurationChange()
                 return
             }
@@ -6490,7 +6493,7 @@ final class DeskModel: ObservableObject, Identifiable {
         return Target(address: "", port: record.port, key: key, recordID: record.id, trafficEndpoint: endpoint,
                       relay: first.info, relayAccessKey: first.credentials.accessKey, relayCertificate: first.credentials.certificate,
                       relayLeafPin: first.credentials.leafPin, accountRelayID: first.credentials.accountRelayID,
-                      relayRoutes: candidates, relayRouteRevision: relayConfigurationRevision, reuseSavedRecord: true, expectedSavedHostID: record.deviceID, knownHostRelayDigests: identity.hostDigests)
+                      relayRoutes: candidates, relayRouteRevision: services.relayRouteRevision, reuseSavedRecord: true, expectedSavedHostID: record.deviceID, knownHostRelayDigests: identity.hostDigests)
     }
 
     func connectSavedRecord(_ record: ConnectionRecord, viaRelayNode nodeAddress: String?) {
