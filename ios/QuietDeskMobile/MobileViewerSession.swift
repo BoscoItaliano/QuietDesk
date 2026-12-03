@@ -222,7 +222,7 @@ public final class MobileViewerSession: ObservableObject {
     private var activeAccountRoute: MobileAccountRoute?
     private var accountSessionStartedAt: Int64?
     private var teamDevice: AccountTeamDevice?
-    private var idMembership: MobileAccountMembership?
+    private var sessionMembership: MobileAccountMembership?
     private var idSecret: String?
     private var idSessionStarting = false
     private var accountTargetID: UUID?
@@ -418,7 +418,7 @@ public final class MobileViewerSession: ObservableObject {
         diagnosticExport = .begin(platform: .iOS, environment: Self.diagnosticEnvironment)
         self.idAddress = idAddress
         teamDevice = team
-        idMembership = idAddress == nil ? nil : MobileAccountMembership(account?.snapshot)
+        sessionMembership = idAddress == nil ? nil : MobileAccountMembership(account?.snapshot)
         idSecret = secret
         self.target = target
         self.sessionPairingKey = target.key
@@ -1170,6 +1170,11 @@ public final class MobileViewerSession: ObservableObject {
             phase = .ended(reason: account?.snapshot?.phase == .suspended ? "账号已停用" : "请先登录账号")
             return
         }
+        if let bound = sessionMembership, MobileAccountMembership(account.snapshot) != bound {
+            stopInternal(reason: "账号状态已更改，请重新发起连接。", resetTarget: true)
+            return
+        }
+        if teamDevice == nil { sessionMembership = MobileAccountMembership(account.snapshot) }
         let address = idAddress
         let directoryID = accountTargetID ?? (address == nil ? target.accountDeviceID ?? (try? AccountAddress.parsed(target.host)).flatMap { parsed in
             account.snapshot?.devices.first(where: { $0.nid == parsed.nid })?.uuid
@@ -1279,7 +1284,7 @@ public final class MobileViewerSession: ObservableObject {
             stopInternal(reason: "此设备已被移出账号，需要重新登录。", resetTarget: true)
         } else if state.phase == .suspended {
             stopInternal(reason: "账号已停用", resetTarget: true)
-        } else if let idMembership, MobileAccountMembership(state) != idMembership {
+        } else if let sessionMembership, MobileAccountMembership(state) != sessionMembership {
             stopInternal(reason: "账号状态已更改，请重新发起连接。", resetTarget: true)
         } else if let offer = activeAccountRoute?.offer, state.endedSessions?.contains(offer.id) == true {
             stopInternal(reason: "连接已结束，请重新发起。", resetTarget: false)
@@ -2389,7 +2394,7 @@ public final class MobileViewerSession: ObservableObject {
         deferredReconnectReason = nil
         if resetTarget {
             idAddress = nil
-            idMembership = nil
+            sessionMembership = nil
             teamDevice = nil
             idSecret = nil
             needsIDCode = false

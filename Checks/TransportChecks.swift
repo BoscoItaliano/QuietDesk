@@ -42,6 +42,13 @@ func runTransportChecks() {
         }
     }
 
+    run("TLS stream shutdown after authentication is reported as a closed connection") {
+        for code in [errSSLClosedGraceful, errSSLClosedNoNotify, errSSLClosedAbort] {
+            let failure = SecureTransport.tlsFailure(code: code, description: "test", afterReady: true)
+            try check(failure.retryable && failure.reason == "加密连接已关闭：test", "TLS shutdown lost reconnect semantics")
+        }
+    }
+
     if CommandLine.arguments.contains("--skip-network") { return }
     run("A locally stalled peer queue gets a response window, then still closes a silent peer") {
         let key = try PairingKey.generate()

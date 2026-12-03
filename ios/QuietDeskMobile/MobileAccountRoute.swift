@@ -401,6 +401,7 @@ final class MobileAccountRouteExecutor {
                         requireProxy: Bool = false, desktop: DesktopAttempt? = nil) async throws -> MobileAccountRoute {
         guard let bridge else { throw CancellationError() }
         var failure: (any Error)?
+        var allFailuresWereNetwork = true
         var stages: [AccountExchangeFailure] = []
         var requiresProxy = requireProxy
         var attempted = 0
@@ -438,6 +439,11 @@ final class MobileAccountRouteExecutor {
                 if let desktop, let key {
                     try checkDesktop(desktop, device: key.device, in: bridge)
                     guard Self.canTryAlternate(after: error) else { throw error }
+                    // Only confirmed transport outages can continue the existing session's backoff.
+                    // A rejected identity, malformed reply or missing authorization must end the attempt.
+                    let networkFailure = error is NWError || error is OutboundProxy.Failure || error is RelayTransportError
+                        || error is RelayServiceError || (error as? AccountKernelError)?.code == "network"
+                    allFailuresWereNetwork = allFailuresWereNetwork && networkFailure
                     record(.failed, key: key, started: started)
                 }
                 failure = error
@@ -636,7 +642,11 @@ final class MobileAccountRouteExecutor {
                 ? "对端版本不支持账号直连，请升级对端或改用配对码连接。"
                 : "对端版本过低。")
         }
-        throw DeskError.invalid("无法连接「\(name)」：\(failure?.localizedDescription ?? "没有可用线路")")
+        let message = "无法连接「\(name)」：\(failure?.localizedDescription ?? "没有可用线路")"
+        if desktop != nil, failure != nil, allFailuresWereNetwork {
+            throw AccountKernelError(code: "network", message: message)
+        }
+        throw DeskError.invalid(message)
     }
 
     private func readyConnection(_ endpoint: MobileAccountRoute.Endpoint, direct: Bool) async throws -> NWConnection {
@@ -662,7 +672,7 @@ final class MobileAccountRouteExecutor {
                 }
                 dial.start(queue: queue)
                 queue.asyncAfter(deadline: .now() + 1.5) {
-                    finish(.failure(proxy == nil ? DeskError.invalid("线路连接超时") : OutboundProxy.Failure.connection))
+                    finish(.failure(proxy == nil ? AccountKernelError(code: "network", message: "线路连接超时") : OutboundProxy.Failure.connection))
                 }
             }
             dial.stateUpdateHandler = nil

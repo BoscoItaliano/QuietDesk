@@ -5,7 +5,12 @@ import Security
 public enum SecureTransport {
     static let pairingFailureCodes: [OSStatus] = [errSSLBadRecordMac, errSSLPeerDecryptError, errSSLPeerHandshakeFail]
 
+    static func isTLSClosure(_ code: OSStatus) -> Bool {
+        code == errSSLClosedGraceful || code == errSSLClosedNoNotify || code == errSSLClosedAbort
+    }
+
     public static func tlsFailure(code: OSStatus, description: String, afterReady: Bool) -> (reason: String, retryable: Bool) {
+        if afterReady, isTLSClosure(code) { return ("加密连接已关闭：\(description)", true) }
         if afterReady { return ("连接加密校验失败：\(description)", true) }
         return ("TLS 握手失败：\(description)", !pairingFailureCodes.contains(code))
     }
@@ -79,10 +84,13 @@ public final class Peer {
     public private(set) var closeIsRetryable = false
     public private(set) var closeAllowsAlternateRoute = false
     public private(set) var closeHandshakeTimedOut = false
-    public var closeIsSecurityFailure: Bool { sawTLSFailure }
+    public var closeIsSecurityFailure: Bool {
+        guard let tlsErrorCode else { return false }
+        return !ready || !SecureTransport.isTLSClosure(tlsErrorCode)
+    }
     public private(set) var closeOutboundProxyFailure: OutboundProxy.Failure?
-    private var sawTLSFailure = false
-    var allowsUnauthenticatedRouteRetry: Bool { !ready && !sawTLSFailure && closeAllowsAlternateRoute }
+    private var tlsErrorCode: OSStatus?
+    var allowsUnauthenticatedRouteRetry: Bool { !ready && tlsErrorCode == nil && closeAllowsAlternateRoute }
     public var isLocalNetwork: Bool { localNetworkClassification == true }
     public var queuedSendBytes: Int { pendingBytesLock.withLock { max(0, trackedPendingBytes) } }
     private let pendingBytesLock = NSLock()
@@ -209,6 +217,7 @@ public final class Peer {
                     }
                     self.isScreenWall = MediaSecureTransport.negotiatedRole(on: connection) == .screenWall
                     self.ready = true
+                    self.tlsErrorCode = nil
                     self.lastReceived = SessionClock.uptime
                     self.updateTransportDiagnostics()
                     self.onReady?()
@@ -216,7 +225,7 @@ public final class Peer {
                     self.receiveHeader()
                 case .failed(let error):
                     if case .tls(let code) = error {
-                        self.sawTLSFailure = true
+                        self.tlsErrorCode = code
                         let failure = SecureTransport.tlsFailure(code: code, description: error.localizedDescription, afterReady: self.ready)
                         self.finish(failure.reason, retryable: failure.retryable)
                     }
@@ -230,7 +239,7 @@ public final class Peer {
                                     retryable: error != .posix(.ECONNREFUSED))
                     }
                 case .waiting(let error):
-                    if case .tls = error { self.sawTLSFailure = true }
+                    if case .tls(let code) = error { self.tlsErrorCode = code }
                     if case .tls(let code) = error, SecureTransport.pairingFailureCodes.contains(code) {
                         self.finish("TLS 配对验证失败：\(error.localizedDescription)", retryable: false)
                     } else if self.usesProxy, !self.ready,
@@ -401,7 +410,7 @@ public final class Peer {
             guard let self else { if last { message.completion?(false) }; return }
             self.pendingBytes -= range.count
             if let error {
-                if case .tls = error { self.sawTLSFailure = true }
+                if case .tls(let code) = error { self.tlsErrorCode = code }
                 self.finish("发送失败：\(error.localizedDescription)")
             }
             if last {
@@ -596,7 +605,7 @@ public final class Peer {
             if buffer.data.count == count {
                 completion(buffer.data)
             } else if let error {
-                if case .tls = error { self.sawTLSFailure = true }
+                if case .tls(let code) = error { self.tlsErrorCode = code }
                 self.finish("接收失败：\(error.localizedDescription)")
             } else if ended {
                 self.finish("对方已断开连接")
