@@ -104,17 +104,7 @@ extension VideoDecoder {
               let sample = try? VideoSamples().sample(for: main10PQProbePacket),
               let format = CMSampleBufferGetFormatDescription(sample),
               VideoColorProfile.matchesFormat(format) else { return false }
-        var decoder: VTDecompressionSession?
-        let created = VTDecompressionSessionCreate(allocator: nil, formatDescription: format,
-            decoderSpecification: hardwareDecoderSpecification, imageBufferAttributes: main10OutputAttributes,
-            outputCallback: nil, decompressionSessionOut: &decoder)
-        guard created == noErr, let decoder else { return false }
-        defer { VTDecompressionSessionInvalidate(decoder) }
-        var proved = false
-        let status = VTDecompressionSessionDecodeFrame(decoder, sampleBuffer: sample, flags: [], infoFlagsOut: nil) { status, _, buffer, _, _ in
-            if status == noErr, let buffer { proved = VideoColorProfile.isPQDecoded(buffer) }
-        }
-        return status == noErr && proved
+        return decodesProbe(sample, format: format, outputAttributes: main10OutputAttributes) { VideoColorProfile.isPQDecoded($0) }
     }()
 
     static var main10OutputAttributes: CFDictionary {

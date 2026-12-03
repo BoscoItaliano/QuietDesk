@@ -1,5 +1,6 @@
 import CoreMedia
 import Foundation
+import os
 import VideoToolbox
 
 public struct VideoHDRDecodeError: LocalizedError {
@@ -35,20 +36,27 @@ public final class VideoDecoder {
         guard VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) else { return false }
         guard let sample = try? VideoSamples().sample(for: AV1Video.probePacket),
               let format = CMSampleBufferGetFormatDescription(sample) else { return false }
-        var session: VTDecompressionSession?
-        let status = VTDecompressionSessionCreate(allocator: nil, formatDescription: format,
-            decoderSpecification: hardwareDecoderSpecification,
-            imageBufferAttributes: nil, outputCallback: nil, decompressionSessionOut: &session)
-        guard status == noErr, let session else { return false }
-        defer { VTDecompressionSessionInvalidate(session) }
-        var opened = false
-        let decode = VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample, flags: [], infoFlagsOut: nil) { status, _, image, _, _ in
-            if status == noErr, let image {
-                opened = CVPixelBufferGetWidth(image) == 128 && CVPixelBufferGetHeight(image) == 128
+        return decodesProbe(sample, format: format) { image in
+            CVPixelBufferGetWidth(image) == 128 && CVPixelBufferGetHeight(image) == 128
+        }
+    }()
+
+    static func decodesProbe(_ sample: CMSampleBuffer, format: CMFormatDescription, outputAttributes: CFDictionary? = nil,
+                             matches: @escaping @Sendable (CVPixelBuffer) -> Bool) -> Bool {
+        var decoder: VTDecompressionSession?
+        let created = VTDecompressionSessionCreate(allocator: nil, formatDescription: format,
+            decoderSpecification: hardwareDecoderSpecification, imageBufferAttributes: outputAttributes,
+            outputCallback: nil, decompressionSessionOut: &decoder)
+        guard created == noErr, let decoder else { return false }
+        defer { VTDecompressionSessionInvalidate(decoder) }
+        let received = OSAllocatedUnfairLock(initialState: false)
+        let status = VTDecompressionSessionDecodeFrame(decoder, sampleBuffer: sample, flags: [], infoFlagsOut: nil) { status, _, image, _, _ in
+            if status == noErr, let image, matches(image) {
+                received.withLock { $0 = true }
             }
         }
-        return decode == noErr && opened
-    }()
+        return status == noErr && VTDecompressionSessionWaitForAsynchronousFrames(decoder) == noErr && received.withLock { $0 }
+    }
 
     static var hardwareDecoderSpecification: CFDictionary {
         [kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: kCFBooleanTrue,
