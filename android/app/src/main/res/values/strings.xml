@@ -353,4 +353,8 @@
     <string name="zh_remote_screenshot_changed">会话、远端画面或截图授权已变化，请重新截取。</string>
     <string name="zh_remote_screenshot_failed">无法保存远端截图，请检查目标位置后重试。</string>
     <string name="zh_remote_screenshot_saved">已保存远端截图</string>
+    <item type="string" name="remote_screenshot_save_current">@string/zh_remote_screenshot_save_current</item>
+    <item type="string" name="remote_screenshot_folder_ready">@string/zh_remote_screenshot_folder_ready</item>
+    <string name="zh_remote_screenshot_save_current">保存当前画面</string>
+    <string name="zh_remote_screenshot_folder_ready">已选好文件夹。请在「更多」点「保存当前画面」截图。</string>
 </resources>

@@ -174,4 +174,6 @@
     <item type="string" name="remote_screenshot_changed">@string/zh_remote_screenshot_changed</item>
     <item type="string" name="remote_screenshot_failed">@string/zh_remote_screenshot_failed</item>
     <item type="string" name="remote_screenshot_saved">@string/zh_remote_screenshot_saved</item>
+    <item type="string" name="remote_screenshot_save_current">@string/zh_remote_screenshot_save_current</item>
+    <item type="string" name="remote_screenshot_folder_ready">@string/zh_remote_screenshot_folder_ready</item>
 </resources>

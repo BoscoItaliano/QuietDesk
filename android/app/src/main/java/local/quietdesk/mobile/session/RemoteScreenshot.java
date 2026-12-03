@@ -13,7 +13,6 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.util.UUID;
-import java.util.function.Consumer;
 import local.quietdesk.mobile.R;
 import local.quietdesk.mobile.core.NativeBridge;
 
@@ -24,22 +23,22 @@ final class RemoteScreenshot {
     private final Activity activity;
     private final Handler handler;
     private final int requestCode;
-    private final Consumer<Boolean> pickerVisibility;
+    private final Runnable refreshMenu;
     private volatile boolean foreground;
     private volatile Capture pending;
-    private boolean picking;
-    private boolean pickerSurfaceHeld;
+    private long folderSession;
+    private Uri selectedFolder;
 
     private static final class Capture {
         final long handle, token;
         final VideoSurfaceDecoder.Presented frame;
-        byte[] png;
-        Uri destination;
+        final Uri directory;
 
-        Capture(long handle, long token, VideoSurfaceDecoder.Presented frame) {
+        Capture(long handle, long token, VideoSurfaceDecoder.Presented frame, Uri directory) {
             this.handle = handle;
             this.token = token;
             this.frame = frame;
+            this.directory = directory;
         }
 
         boolean authorized() {
@@ -47,11 +46,16 @@ final class RemoteScreenshot {
         }
     }
 
-    RemoteScreenshot(Activity activity, Handler handler, int requestCode, Consumer<Boolean> pickerVisibility) {
+    RemoteScreenshot(Activity activity, Handler handler, int requestCode, Runnable refreshMenu) {
         this.activity = activity;
         this.handler = handler;
         this.requestCode = requestCode;
-        this.pickerVisibility = pickerVisibility;
+        this.refreshMenu = refreshMenu;
+    }
+
+    int actionTitle(long handle) {
+        return selectedFolder != null && folderSession == handle
+                ? R.string.remote_screenshot_save_current : R.string.save_remote_screenshot;
     }
 
     private static long token(long handle, VideoSurfaceDecoder.Presented frame) {
@@ -63,15 +67,30 @@ final class RemoteScreenshot {
     }
 
     void begin(long handle, VideoSurfaceDecoder decoder) {
-        if (pending != null || picking) return;
+        if (pending != null) return;
         var frame = decoder == null ? null : decoder.screenshotFrame();
         long token = token(handle, frame);
         if (!foreground || token == 0) {
             message(R.string.remote_screenshot_unavailable);
             return;
         }
-        Capture capture = new Capture(handle, token, frame);
+        if (selectedFolder == null || folderSession != handle) {
+            selectedFolder = null;
+            folderSession = handle;
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION);
+            try {
+                activity.startActivityForResult(intent, requestCode);
+            } catch (RuntimeException failure) {
+                folderSession = 0;
+                message(FAILED);
+            }
+            return;
+        }
+        Capture capture = new Capture(handle, token, frame, selectedFolder);
+        selectedFolder = null;
+        folderSession = 0;
         pending = capture;
+        refreshMenu.run();
         try {
             Bitmap bitmap = Bitmap.createBitmap(frame.width(), frame.height(), Bitmap.Config.ARGB_8888);
             copy(decoder, capture, bitmap, SystemClock.uptimeMillis() + 750);
@@ -114,75 +133,40 @@ final class RemoteScreenshot {
             } finally {
                 bitmap.recycle();
             }
-            byte[] result = png;
-            handler.post(() -> chooseDestination(capture, result));
-        }, "quietdesk-screenshot-encode").start();
+            int result = png == null ? FAILED : write(capture, png);
+            handler.post(() -> finish(capture, result));
+        }, "quietdesk-screenshot-write").start();
     }
 
-    private void chooseDestination(Capture capture, byte[] png) {
-        if (!current(capture) || png == null) {
-            finish(capture, png == null ? FAILED : CHANGED);
-            return;
-        }
-        capture.png = png;
-        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT)
-                .addCategory(Intent.CATEGORY_OPENABLE)
-                .addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION)
-                .setType("image/png")
-                .putExtra(Intent.EXTRA_TITLE, "QuietDesk-" + UUID.randomUUID() + ".png");
-        try {
-            picking = true;
-            pickerVisibility.accept(true);
-            pickerSurfaceHeld = true;
-            activity.startActivityForResult(intent, requestCode);
-        } catch (RuntimeException failure) {
-            picking = false;
-            releasePickerSurface();
-            finish(capture, FAILED);
-        }
-    }
-
-    boolean picking() {
-        return picking;
-    }
-
-    void pickerResult(int resultCode, Intent data) {
-        picking = false;
-        releasePickerSurface();
-        Capture capture = pending;
-        if (capture == null) return;
-        if (resultCode != Activity.RESULT_OK || data == null || data.getData() == null) {
+    void pickerResult(long handle, int resultCode, Intent data) {
+        if (folderSession != handle || handle == 0 || resultCode != Activity.RESULT_OK
+                || data == null || data.getData() == null) {
             invalidate();
             return;
         }
-        Uri uri = data.getData();
-        if (!DocumentsContract.isDocumentUri(activity, uri)) {
-            finish(capture, FAILED);
+        Uri tree = data.getData();
+        if (!DocumentsContract.isTreeUri(tree) || !"content".equals(tree.getScheme())) {
+            invalidate();
+            message(FAILED);
             return;
         }
-        capture.destination = uri;
-        saveWhenFocused();
+        selectedFolder = tree;
+        refreshMenu.run();
+        message(R.string.remote_screenshot_folder_ready);
     }
 
     void foreground(boolean value) {
         foreground = value;
-        if (value) {
-            releasePickerSurface();
-            saveWhenFocused();
-        } else if (!picking) {
-            invalidate();
-        }
-    }
-
-    private void releasePickerSurface() {
-        if (!picking && foreground && pickerSurfaceHeld) {
-            pickerSurfaceHeld = false;
-            pickerVisibility.accept(false);
-        }
+        if (!value) pending = null;
     }
 
     void invalidate() {
         pending = null;
+        folderSession = 0;
+        if (selectedFolder != null) {
+            selectedFolder = null;
+            refreshMenu.run();
+        }
     }
 
     void scopeChanged() {
@@ -194,43 +178,38 @@ final class RemoteScreenshot {
         return pending == capture && foreground && capture.authorized();
     }
 
-    private void saveWhenFocused() {
-        Capture capture = pending;
-        if (!foreground || capture == null || capture.destination == null) return;
-        if (!current(capture)) {
-            finish(capture, CHANGED);
-            return;
-        }
-        Uri uri = capture.destination;
-        capture.destination = null;
-        new Thread(() -> write(capture, uri), "quietdesk-screenshot-write").start();
-    }
-
-    private void write(Capture capture, Uri uri) {
-        int outcome = CHANGED;
-        boolean wrote = false;
+    private int write(Capture capture, byte[] png) {
+        if (!current(capture)) return CHANGED;
+        var resolver = activity.getContentResolver();
+        Uri created = null;
+        boolean complete = false;
         try {
-            if (current(capture)) {
-                try (OutputStream output = activity.getContentResolver().openOutputStream(uri, "wt")) {
-                    if (output == null) throw new IOException("No document output");
-                    for (int offset = 0; offset < capture.png.length && current(capture); offset += 65_536) {
-                        wrote = true;
-                        output.write(capture.png, offset, Math.min(65_536, capture.png.length - offset));
-                    }
+            Uri parent = DocumentsContract.buildDocumentUriUsingTree(capture.directory,
+                    DocumentsContract.getTreeDocumentId(capture.directory));
+            created = DocumentsContract.createDocument(resolver, parent, "image/png",
+                    "QuietDesk-" + UUID.randomUUID() + ".png");
+            if (created == null) return FAILED;
+            if (!current(capture)) return CHANGED;
+            try (OutputStream output = resolver.openOutputStream(created, "w")) {
+                if (output == null) throw new IOException("No document output");
+                for (int offset = 0; offset < png.length; offset += 65_536) {
+                    if (!current(capture)) return CHANGED;
+                    output.write(png, offset, Math.min(65_536, png.length - offset));
                 }
-                if (current(capture)) outcome = R.string.remote_screenshot_saved;
             }
+            complete = current(capture);
+            return complete ? R.string.remote_screenshot_saved : CHANGED;
         } catch (IOException | RuntimeException failure) {
-            outcome = FAILED;
-        }
-        if (wrote && (!current(capture) || outcome == FAILED)) {
-            // SAF has no atomic replace. Clear an incomplete write where the provider allows it.
-            try (OutputStream ignored = activity.getContentResolver().openOutputStream(uri, "wt")) {
-            } catch (IOException | RuntimeException ignored) {
+            return FAILED;
+        } finally {
+            if (!complete && created != null) {
+                try {
+                    DocumentsContract.deleteDocument(resolver, created);
+                } catch (IOException | RuntimeException ignored) {
+                    // A disconnected document provider can leave the newly created file incomplete.
+                }
             }
         }
-        int result = outcome;
-        handler.post(() -> finish(capture, result));
     }
 
     private void finish(Capture capture, int text) {

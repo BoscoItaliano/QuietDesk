@@ -350,12 +350,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
-    private final RemoteScreenshot screenshot = new RemoteScreenshot(this, uiHandler, REQ_PICK_SCREENSHOT, picking -> {
-        if (Build.VERSION.SDK_INT >= 34 && surfaceView != null) {
-            surfaceView.setSurfaceLifecycle(picking ? SurfaceView.SURFACE_LIFECYCLE_FOLLOWS_ATTACHMENT
-                    : SurfaceView.SURFACE_LIFECYCLE_DEFAULT);
-        }
-    });
+    private final RemoteScreenshot screenshot = new RemoteScreenshot(this, uiHandler, REQ_PICK_SCREENSHOT,
+            () -> refreshOperationsPage(true));
     private final BroadcastReceiver screenshotScreenOff = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
             screenshot.foreground(false);
@@ -363,7 +359,6 @@ public final class SessionActivity extends Activity implements TouchInputControl
         }
     };
     private boolean screenshotResumed;
-    private boolean screenshotPickerStopped;
     private final Runnable pollTask = new Runnable() {
         @Override
         public void run() {
@@ -1871,9 +1866,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
         startWhenVisible();
         if (sessionHandle != 0) {
             sendCommandJson("{\"op\":\"idle\",\"idle\":false}");
-            if (!screenshotPickerStopped) sendCommandJson("{\"op\":\"pause\",\"paused\":false}");
+            sendCommandJson("{\"op\":\"pause\",\"paused\":false}");
         }
-        screenshotPickerStopped = false;
     }
 
     @Override
@@ -1942,10 +1936,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         }
         if (sessionHandle != 0 && !isFinishing()) {
             sendCommandJson("{\"op\":\"releaseInput\"}");
-            // A SAF activity covers this window and can destroy its SurfaceView. Keep the
-            // negotiated media binding alive for the one already captured image.
-            screenshotPickerStopped = screenshot.picking();
-            if (!screenshotPickerStopped) sendCommandJson("{\"op\":\"pause\",\"paused\":true}");
+            sendCommandJson("{\"op\":\"pause\",\"paused\":true}");
             sendCommandJson("{\"op\":\"idle\",\"idle\":true}");
         }
         super.onStop();
@@ -2828,7 +2819,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private void buildMorePage() {
         LinearLayout card = SessionWidgets.card(this);
         if ("macos".equals(hostPlatform)) {
-            SessionWidgets.addRow(card, SessionWidgets.row(this, 0, getString(R.string.save_remote_screenshot), null, true,
+            SessionWidgets.addRow(card, SessionWidgets.row(this, 0, getString(screenshot.actionTitle(sessionHandle)), null, true,
                     () -> screenshot.begin(sessionHandle, decoder)));
         }
         if (supportsRecording && sessionPermissions != null && allows("recording")) {
@@ -3187,7 +3178,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_PICK_SCREENSHOT) {
-            screenshot.pickerResult(resultCode, data);
+            screenshot.pickerResult(sessionHandle, resultCode, data);
             return;
         }
         if (requestCode == REQ_PICK_SAVE_FILES) {

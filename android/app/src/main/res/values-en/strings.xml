@@ -179,4 +179,6 @@
     <string name="remote_screenshot_changed">The session, remote picture, or permission changed. Take another screenshot.</string>
     <string name="remote_screenshot_failed">Could not save the remote screenshot. Check the destination and try again.</string>
     <string name="remote_screenshot_saved">Remote screenshot saved</string>
+    <string name="remote_screenshot_save_current">Save current picture</string>
+    <string name="remote_screenshot_folder_ready">Folder selected. Tap “Save current picture” in More to take the screenshot.</string>
 </resources>
