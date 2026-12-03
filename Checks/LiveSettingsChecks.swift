@@ -116,7 +116,9 @@ func runLiveSettingsChecks() {
                   && Wire.readJSON(StreamSettingsResult.self, JSONEncoder().encode(StreamSettingsResult(id: request.id, state: initial))).codec == nil
                   && Wire.readJSON(StreamSettingsResult.self, JSONEncoder().encode(StreamSettingsResult(id: request.id, state: initial))).restartsStream == nil,
                   "A message without a codec did not mean H.264 or fabricated restartsStream")
-        let unknown = #"{"id":"\#(UUID().uuidString)","settings":{"longestEdge":1920,"framesPerSecond":15,"megabits":3},"codec":"av1"}"#
+        let av1 = StreamSettingsRequest(settings: medium, codec: .av1)
+        try check(try Wire.readJSON(StreamSettingsRequest.self, JSONEncoder().encode(av1)).codec == .av1, "The AV1 request was lost")
+        let unknown = #"{"id":"\#(UUID().uuidString)","settings":{"longestEdge":1920,"framesPerSecond":15,"megabits":3},"codec":"unknown-test-codec"}"#
         try rejects("An unknown codec was accepted") { _ = try Wire.readJSON(StreamSettingsRequest.self, Data(unknown.utf8)) }
         let hello = Hello(name: "host", width: 1920, height: 1080, settings: .init(), canControl: true, hevcVideoV1: true)
         let decodedHello = try Wire.readJSON(Hello.self, JSONEncoder().encode(hello))
