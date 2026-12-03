@@ -10,7 +10,37 @@ import QuietDeskCore
 @main
 enum MacAssistanceChecks {
     static func main() async throws {
+        if CommandLine.arguments.count == 1 {
+            // GuestSession starts its helper without arguments and sends one request per line.
+            while let request = readLine() {
+                let fields = try JSONSerialization.jsonObject(with: Data(request.utf8)) as? [String: Any]
+                switch fields?["action"] as? String {
+                case nil: emit(#"{"result":true}"#)
+                case "claim", "status":
+                    emit(#"{"result":{"invite":"fixture","state":"confirmation","technician":"Fixture","provider":"Synthetic Alpha","pollAfter":1}}"#)
+                case "decide":
+                    emit(#"{"error":{"code":"assist_scope_unavailable","message":"Synthetic organization mismatch"}}"#)
+                default: throw DeskError.invalid("Unexpected helper command")
+                }
+            }
+            return
+        }
         switch CommandLine.arguments[1] {
+        case "scoped-approval":
+            let resources = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
+            let brand = try AssistBrand.load(resources: resources, trustData: Data(contentsOf: resources.appending(path: "trust.json")))
+            try require(brand != nil)
+            let guest = GuestSession(executable: Bundle.main.executableURL!, brand: brand,
+                screenPermission: { true }, inputPermission: { false }, prepareDesktop: { throw UnexpectedCapture() },
+                prepareWindow: { _, _ in throw UnexpectedCapture() }, onExit: {})
+            guest.start(server: "", code: "fixture")
+            let deadline = ContinuousClock.now + .seconds(6)
+            while guest.running, ContinuousClock.now < deadline {
+                if guest.confirming { guest.decide(view: true) }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            try require(!guest.running && guest.lastState == "ended" && guest.status == "Synthetic organization mismatch")
+            emit("Branded desktop approval ended on the kernel's organization rejection")
         case "host-sdk":
             let host = try AssistanceHost(application: Bundle.main.bundleURL)
             let timedOut = await host.status()
@@ -313,6 +343,8 @@ enum MacAssistanceChecks {
     private static func require(_ condition: Bool) throws {
         if !condition { throw DeskError.invalid("Fixture assertion failed") }
     }
+
+    private struct UnexpectedCapture: Error {}
 
     private static func lines() -> AsyncStream<String> {
         AsyncStream { continuation in

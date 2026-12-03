@@ -29,6 +29,7 @@ swiftc -j 2 -parse-as-library -target "$(uname -m)-apple-macosx14.0" -I "$bin/Mo
     AppChecks/MacAssistanceChecks.swift -o "$QUIETDESK_ASSIST_TEST_MAC"
 codesign --force --sign - "$app"
 "$QUIETDESK_ASSIST_TEST_MAC" host-sdk
+"$QUIETDESK_ASSIST_TEST_MAC" scoped-approval "$scratch/synthetic-brands/alpha.invalid"
 fixtures="$(mktemp -d "$scratch/approved-app.XXXXXX")"
 trap 'rm -rf "$fixtures"' EXIT
 mkdir -p "$fixtures"/{universal,changed,thin}

@@ -273,10 +273,7 @@ final class GuestSession: ObservableObject {
                 delay = .seconds(1)
             } catch let error as GuestHelper.Failure where next.action == "decide" && next.decision == "view" {
                 try Task.checkCancellation()
-                if windowOnly {
-                    finish(error.localizedDescription)
-                    return
-                }
+                if windowOnly || error.code == "assist_scope_unavailable" { throw error }
                 // A relay provisioning failure leaves confirmation open on the service.
                 approvalError = error.localizedDescription
                 status = error.localizedDescription
