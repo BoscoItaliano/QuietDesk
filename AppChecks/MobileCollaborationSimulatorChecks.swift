@@ -13,7 +13,7 @@ enum CollaborationFixtureEntry {
                 let fixture = MobileCollaborationSimulatorChecks()
                 do {
                     try await fixture.run(in: nil)
-                    print("PASS: iOS synthetic TLS, injected presentation identity, surfaces and voice mute")
+                    print("PASS: iOS synthetic TLS, injected presentation identity, surfaces, voice mute and RWP78 input routes")
                     exit(0)
                 } catch {
                     print("FAIL: \(error)")
@@ -40,6 +40,9 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
                                              permissions: [.view, .annotate, .talkToHost, .talkToViewer])
     private var hostReceiver: CollaborationReceiver?
     private var hostEffects: [CollaborationEffect] = []
+    private var inputs: [RemoteInput] = []
+    private var textRequests: [String] = []
+    private var inputReleases = 0
     private let display = RemoteDisplayInfo(id: 1, name: "SYNTHETIC iOS loopback", width: 320, height: 240, isMain: true)
 
     func start(in scene: UIWindowScene) {
@@ -51,7 +54,7 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
             let outcome: String
             do {
                 try await run(in: fixtureWindow)
-                outcome = "PASS: synthetic Swift TLS loopback, iOS stage, canvas, annotation, contacts, voice mute"
+                outcome = "PASS: synthetic Swift TLS loopback, iOS stage, canvas, annotation, contacts, voice mute and RWP78 input routes"
             } catch {
                 outcome = "FAIL: \(error)"
             }
@@ -160,6 +163,7 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
         try sendDraw(sequence: 2, canvas: 2, point: point)
         try await until("remote ink") { viewer.collaboration.remoteInk.count == 1 }
         try require(viewer.collaboration.remoteInk == [[point]], "old drawing crossed canvases")
+        try await verifyInputRoutes(viewer: viewer, stage: stage)
         let retired = viewer.mailbox.activeConnectionToken
         viewer.disconnect()
         let lateFrame = try makeFrame()
@@ -176,7 +180,7 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
                 let hello = Hello(name: self.display.name, width: 320, height: 240, settings: .automaticDefault,
                                   canControl: true, inputActions: false, clipboardSync: false, liveSettings: false,
                                   controlStatusUpdates: false, displaySwitchingV1: true,
-                                  displays: [self.display], selectedDisplayID: 1, capabilityNegotiationV1: true)
+                                  displays: [self.display], selectedDisplayID: 1, typeTextV1: true, capabilityNegotiationV1: true)
                 peer?.send(try! Wire.json(.hello, hello))
             }
         }
@@ -194,6 +198,12 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
             if let reply = try hostCapabilities.receive(message.payload) { hostPeer?.send(reply) }
             if let snapshot = try gate.snapshot.message(using: hostCapabilities) { hostPeer?.send(snapshot) }
             hostReceiver = CollaborationReceiver(access: .init(hostCapabilities))
+        } else if message.kind == .input {
+            inputs.append(try Wire.readJSON(RemoteInput.self, message.payload))
+        } else if message.kind == .typeTextRequest {
+            textRequests.append(try Wire.readJSON(TypeTextRequest.self, message.payload).text)
+        } else if message.kind == .releaseInput {
+            inputReleases += 1
         } else if [.annotationUpdate, .penUpdate, .touchUpdate, .talkControl, .talkFrame].contains(message.kind) {
             let permissions = gate.snapshot
             let canvas = currentCanvas
@@ -202,6 +212,61 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
             hostEffects += hostReceiver?.expire(now: now) ?? []
             hostEffects += try hostReceiver?.receive(message, now: now) ?? []
         }
+    }
+
+    private func verifyInputRoutes(viewer: MobileViewerSession, stage: MobileStageViewController?) async throws {
+        try require(MobileGameKeyProfile.defaults.codes == [0x0D, 0, 1, 2, 0x7B, 0x7C], "default game profile")
+        try require(MobileGameKeyProfile("z q s d j l")?.labels == ["Z", "Q", "S", "D", "J", "L"], "alternate game profile")
+        try require(MobileGameKeyProfile("W W S D LEFT RIGHT") == nil &&
+                    MobileGameKeyProfile("W A S D A+B RIGHT") == nil, "invalid game profile")
+
+        let forward = MobileGameKeyProfile.defaults.codes[0]
+        let turn = MobileGameKeyProfile.defaults.codes[5]
+        viewer.sendGameKey(forward, down: true)
+        viewer.sendGameKey(turn, down: true)
+        viewer.sendGameKey(turn, down: false)
+        try await Task.sleep(for: .milliseconds(200))
+        viewer.sendGameKey(forward, down: false)
+        try await until("game key edges") { self.inputs.count >= 4 }
+        let keys = inputs.suffix(4)
+        try require(keys.map(\.keyCode) == [forward, turn, turn, forward] &&
+                    keys.map(\.kind) == [.keyDown, .keyDown, .keyUp, .keyUp], "short and long game key edges")
+
+        if let stage {
+            stage.setKeyboardPresented(true)
+            guard let field = stage.view.subviews.compactMap({ $0 as? UITextField }).first else {
+                throw Failure("missing native composition field")
+            }
+            try await until("composition field focused") { field.isFirstResponder }
+            field.insertText("x")
+            try await until("plain text commit") { self.textRequests == ["x"] }
+            field.setMarkedText("nihon", selectedRange: NSRange(location: 5, length: 0))
+            try await Task.sleep(for: .milliseconds(100))
+            try require(textRequests == ["x"], "pre-edit crossed the wire")
+            field.setMarkedText("日本", selectedRange: NSRange(location: 2, length: 0))
+            field.unmarkText()
+            try await until("IME candidate commit") { self.textRequests == ["x", "日本"] }
+            field.setMarkedText("cancel", selectedRange: NSRange(location: 6, length: 0))
+            stage.setKeyboardPresented(false)
+            try await Task.sleep(for: .milliseconds(100))
+            try require(textRequests == ["x", "日本"], "resigning editor committed pre-edit")
+        } else {
+            viewer.stickyModifiers.control = .oneShot
+            viewer.sendCommittedText("x", composed: true)
+            try await until("composed ASCII text routing") { self.textRequests == ["x"] }
+        }
+
+        viewer.sendGameKey(forward, down: true)
+        try await until("held key") { self.inputs.count == 5 }
+        let releases = inputReleases
+        _ = gate.replace([.view, .annotate])
+        try hostPeer?.send(gate.snapshot.message(using: hostCapabilities)!)
+        try await until("revoked input released") { !viewer.effectiveCanControl && self.inputReleases > releases }
+        viewer.sendGameKey(turn, down: true)
+        viewer.sendCommittedText("revoked", composed: true)
+        let textCount = textRequests.count
+        try await Task.sleep(for: .milliseconds(75))
+        try require(inputs.count == 5 && textRequests.count == textCount, "revoked key or text reached host")
     }
 
     private var currentCanvas: UInt32 = 0

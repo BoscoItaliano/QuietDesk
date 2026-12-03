@@ -3,10 +3,13 @@ package local.quietdesk.mobile.session;
 import android.app.Activity;
 import android.app.Instrumentation;
 import android.content.Context;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.view.InputDevice;
 import android.view.MotionEvent;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
 import android.widget.FrameLayout;
 import java.util.ArrayList;
 import java.util.List;
@@ -42,7 +45,8 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             onMain(this::quickContacts);
             SystemClock.sleep(80);
             onMain(this::checkQuickContacts);
-            result.putString("stream", "\nPASS Android MotionEvent collaboration checks\n");
+            onMain(this::inputRoutes);
+            result.putString("stream", "\nPASS Android MotionEvent collaboration checks and RWP78 input routes\n");
             finish(Activity.RESULT_OK, result);
         } catch (Throwable error) {
             result.putString("stream", "\nFAIL " + error + "\n");
@@ -152,6 +156,58 @@ public final class AndroidCollaborationChecks extends Instrumentation {
         for (int i = 4; i < 8; i++) {
             require(finger.get(i).optString("action").equals(i % 2 == 0 ? "begin" : "end"), "ordered touch boundaries");
         }
+    }
+
+    private void inputRoutes() {
+        require(List.of(GameTouchKeys.parse(GameTouchKeys.DEFAULT)).equals(List.of("W", "A", "S", "D", "LEFT", "RIGHT")),
+                "default touch-key layout");
+        require(List.of(GameTouchKeys.parse("z q s d j l")).equals(List.of("Z", "Q", "S", "D", "J", "L")),
+                "alternate keyboard layout import");
+        require(GameTouchKeys.parse("W W S D LEFT RIGHT") == null && GameTouchKeys.parse("W A S D A+B RIGHT") == null,
+                "ambiguous or multi-key binding rejected");
+
+        ArrayList<String> text = new ArrayList<>();
+        ArrayList<Integer> taps = new ArrayList<>();
+        RemoteImeInput editor = new RemoteImeInput(getTargetContext(), () -> inject,
+                (value, enter, composed) -> text.add(value + ":" + enter + ":" + composed), taps::add);
+        InputConnection connection = editor.onCreateInputConnection(new EditorInfo());
+        require(connection != null, "native editor input connection");
+        connection.commitText("x", 1);
+        editor.flush(false);
+        require(text.equals(List.of("x:false:false")), "ordinary key text");
+        connection.beginBatchEdit();
+        connection.setComposingText("nihon", 1);
+        editor.flush(false);
+        require(text.size() == 1, "marked text or active batch reached the session");
+        connection.commitText("日本", 1);
+        editor.flush(false);
+        require(text.size() == 1, "commit reached session before batch completion");
+        connection.endBatchEdit();
+        editor.flush(false);
+        require(text.equals(List.of("x:false:false", "日本:false:true")), "selected candidate committed once");
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            connection.setComposingText("한글", 1, null);
+        } else {
+            connection.setComposingText("한글", 1);
+        }
+        connection.finishComposingText();
+        editor.flush(true);
+        require(text.equals(List.of("x:false:false", "日本:false:true", "한글:true:true")), "span-only finish committed with return");
+        connection.setComposingText("cancel", 1);
+        editor.discard();
+        editor.flush(false);
+        require(text.size() == 3 && taps.isEmpty(), "cancel discarded candidate and avoided a remote backspace");
+
+        inject = false;
+        connection.commitText("revoked", 1);
+        editor.flush(false);
+        require(text.size() == 3, "revoked input reached session");
+        editor.discard();
+        inject = true;
+        connection.deleteSurroundingText(1, 0);
+        editor.flush(false);
+        require(taps.equals(List.of(0x33)), "ordinary backspace forwarded once");
     }
 
     private boolean touch(int action, int tool, int... ids) {

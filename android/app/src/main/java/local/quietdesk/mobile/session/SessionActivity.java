@@ -25,10 +25,8 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
-import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
-import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.DisplayCutout;
 import android.view.Gravity;
@@ -41,8 +39,6 @@ import android.view.ViewConfiguration;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
-import android.view.inputmethod.BaseInputConnection;
-import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.CheckBox;
@@ -60,8 +56,10 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import local.quietdesk.mobile.DiagnosticReport;
 import local.quietdesk.mobile.R;
 import local.quietdesk.mobile.core.NativeBridge;
@@ -133,7 +131,6 @@ public final class SessionActivity extends Activity implements TouchInputControl
     public static long lastSessionEndedElapsedMs() {
         return lastSessionEndedElapsedMs;
     }
-    private static final String IME_SENTINEL = "\u200B";
     private static final int REQ_PICK_SEND_FILES = 401;
     private static final int REQ_PICK_SAVE_FILES = 402;
     private ArrayList<String> receivedFiles;
@@ -196,13 +193,16 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private static final int TALK_MIC_REQUEST = 370;
     private JSONObject collaborationCapabilities;
     private TouchInputController touchController;
+    private LinearLayout gameKeys;
+    private boolean gameKeysEnabled;
+    private final Set<Integer> heldGameKeys = new HashSet<>();
     private CollaborationSurface collaboration;
 
     private FrameLayout stageLayout;
     private FrameLayout zoomContainer;
     private SurfaceView surfaceView;
     private CursorOverlayView cursorView;
-    private EditText hiddenImeInput;
+    private RemoteImeInput hiddenImeInput;
 
     private String hostName = "";
     private TextView panelStatus;
@@ -316,7 +316,6 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private View operationsDismissLayer;
     private LinearLayout operationsContent;
     private boolean customBitrate;
-    private boolean updatingImeText;
     private boolean polling;
 
     // 0 = off, 1 = one-shot, 2 = locked
@@ -454,6 +453,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         || super.onGenericMotionEvent(event);
             }
         };
+        stageLayout.setMotionEventSplittingEnabled(true);
         stageLayout.setBackgroundColor(SessionPalette.BG);
         stageLayout.setFocusable(true);
         stageLayout.setFocusableInTouchMode(true);
@@ -508,6 +508,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         buildOperationsPanel();
         buildTransientMessage();
         buildKeyboardPanel(root);
+        buildGameKeys();
         applySessionOrientation(getResources().getConfiguration());
         configureSessionInsets(root);
 
@@ -515,76 +516,153 @@ public final class SessionActivity extends Activity implements TouchInputControl
         updateSessionChrome();
     }
 
+    private String gameProfileKey() {
+        return "session.gameKeys." + (record.id.isEmpty() ? record.address : record.id);
+    }
+
+    private String[] gameProfile() {
+        String[] saved = GameTouchKeys.parse(getPreferences(MODE_PRIVATE)
+                .getString(gameProfileKey(), GameTouchKeys.DEFAULT));
+        return saved == null ? GameTouchKeys.parse(GameTouchKeys.DEFAULT) : saved;
+    }
+
+    private void buildGameKeys() {
+        if (gameKeys == null) {
+            gameKeys = new LinearLayout(this);
+            gameKeys.setGravity(Gravity.BOTTOM);
+            gameKeys.setMotionEventSplittingEnabled(true);
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
+            lp.setMargins(dp(8), 0, dp(8), dp(8));
+            stageLayout.addView(gameKeys, lp);
+        }
+        gameKeys.removeAllViews();
+        String[] labels = {"前进", "左移", "后退", "右移", "左转", "右转"};
+        String[] keys = gameProfile();
+        for (int index = 0; index < keys.length; index++) {
+            if (index == 4) gameKeys.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+            String key = keys[index];
+            int code = KeyEvent.keyCodeFromString(switch (key) {
+                case "LEFT", "RIGHT", "UP", "DOWN" -> "KEYCODE_DPAD_" + key;
+                default -> "KEYCODE_" + key;
+            });
+            Button button = sessionButton(key, v -> {
+                gameKey(code, true);
+                gameKey(code, false);
+            });
+            button.setTextSize(11);
+            button.setPadding(0, 0, 0, 0);
+            button.setMinWidth(0);
+            button.setMinimumWidth(0);
+            button.setContentDescription(labels[index] + " " + key);
+            button.setOnTouchListener((v, event) -> {
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        if (event.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER) return true;
+                        if (gameKey(code, true)) v.setPressed(true);
+                        break;
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        gameKey(code, false);
+                        v.setPressed(false);
+                        break;
+                    default: break;
+                }
+                return true;
+            });
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(48), 8f);
+            lp.rightMargin = index == keys.length - 1 ? 0 : dp(4);
+            gameKeys.addView(button, lp);
+        }
+        syncGameKeys();
+    }
+
+    private boolean gameKey(int code, boolean down) {
+        if (down) {
+            if (!canUseGameKeys() || !heldGameKeys.add(code)) return false;
+        } else if (!heldGameKeys.remove(code) || !canInjectControl()) {
+            return false;
+        }
+        sendCommandJson("{\"op\":\"androidKey\",\"keyCode\":" + code + ",\"down\":" + down + "}");
+        return true;
+    }
+
+    private boolean canUseGameKeys() {
+        return gameKeysEnabled && canInjectControl() && hasWindowFocus()
+                && !keyboardPanelVisible && !operationsVisible && !collaboration.isDrawing();
+    }
+
+    private void clearGameKeys() {
+        if (heldGameKeys.isEmpty()) return;
+        heldGameKeys.clear();
+        sendCommandJson("{\"op\":\"releaseInput\"}");
+        for (int i = 0; i < gameKeys.getChildCount(); i++) gameKeys.getChildAt(i).setPressed(false);
+    }
+
+    private void syncGameKeys() {
+        if (gameKeys == null) return;
+        boolean visible = canUseGameKeys();
+        if (!visible) clearGameKeys();
+        gameKeys.setVisibility(visible ? View.VISIBLE : View.GONE);
+    }
+
+    private void showGameKeyProfile() {
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setFilters(new android.text.InputFilter[] {new android.text.InputFilter.LengthFilter(64)});
+        input.setText(String.join(" ", gameProfile()));
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("游戏触屏键位")
+                .setMessage("预览与导入（物理键位置）\n前进 左移 后退 右移 左转 右转\n可用 A–Z、0–9、UP、LEFT、DOWN、RIGHT、SPACE")
+                .setView(input)
+                .setNegativeButton("取消", null)
+                .setNeutralButton("恢复默认", (d, w) -> saveGameProfile(null))
+                .setPositiveButton("导入", null)
+                .create();
+        dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String[] keys = GameTouchKeys.parse(input.getText().toString());
+            if (keys == null) {
+                input.setError("请输入 6 个不同的键，以空格分隔");
+                return;
+            }
+            saveGameProfile(String.join(" ", keys));
+            dialog.dismiss();
+        }));
+        dialog.show();
+    }
+
+    private void saveGameProfile(String keys) {
+        clearGameKeys();
+        getPreferences(MODE_PRIVATE).edit().putString(gameProfileKey(), keys).apply();
+        buildGameKeys();
+    }
+
     private void setupHiddenImeField() {
-        hiddenImeInput = new EditText(this) {
+        hiddenImeInput = new RemoteImeInput(this, this::canForwardIme, this::handleCommittedImeText,
+                key -> sendMacKeyTap(key, 0L)) {
             @Override
             public boolean onKeyPreIme(int keyCode, KeyEvent event) {
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R
                         && keyCode == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
                     keyboardRequested = false;
                     keyboardPanelVisible = false;
+                    discard();
                     updateSessionChrome();
                 }
                 return super.onKeyPreIme(keyCode, event);
             }
         };
-        hiddenImeInput.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        hiddenImeInput.setImeOptions(EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_ACTION_NONE);
-        hiddenImeInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-        hiddenImeInput.setText(IME_SENTINEL);
-        hiddenImeInput.setSelection(IME_SENTINEL.length());
         hiddenImeInput.setAlpha(0f);
         FrameLayout.LayoutParams imeLp = new FrameLayout.LayoutParams(dp(2), dp(2), Gravity.TOP | Gravity.START);
         stageLayout.addView(hiddenImeInput, imeLp);
-
-        hiddenImeInput.setOnKeyListener((v, keyCode, event) -> {
-            if (keyCode == KeyEvent.KEYCODE_DEL && event.getAction() == KeyEvent.ACTION_DOWN) {
-                sendMacKeyTap(0x33, 0L);
-                return true;
-            }
-            if (keyCode == KeyEvent.KEYCODE_ENTER && event.getAction() == KeyEvent.ACTION_DOWN) {
-                sendMacKeyTap(0x24, 0L);
-                return true;
-            }
-            return false;
-        });
-
-        hiddenImeInput.addTextChangedListener(new TextWatcher() {
-            @Override
-            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-
-            @Override
-            public void onTextChanged(CharSequence s, int start, int before, int count) {}
-
-            @Override
-            public void afterTextChanged(Editable s) {
-                if (updatingImeText) {
-                    return;
-                }
-                if (BaseInputConnection.getComposingSpanStart(s) != -1) {
-                    return;
-                }
-                String raw = s.toString();
-                if (raw.isEmpty()) {
-                    sendMacKeyTap(0x33, 0L);
-                    resetImeSentinel();
-                    return;
-                }
-                String committed = raw.replace(IME_SENTINEL, "");
-                if (committed.isEmpty()) {
-                    return;
-                }
-                resetImeSentinel();
-                handleCommittedImeText(committed, false);
-            }
-        });
     }
 
-    private void resetImeSentinel() {
-        updatingImeText = true;
-        hiddenImeInput.setText(IME_SENTINEL);
-        hiddenImeInput.setSelection(IME_SENTINEL.length());
-        updatingImeText = false;
+    private boolean canForwardIme() {
+        return canInjectControl() && keyboardPanelVisible && !computerKeyboardSelected
+                && hasWindowFocus() && hiddenImeInput.hasFocus();
+    }
+
+    private void discardImeText() {
+        if (hiddenImeInput != null) hiddenImeInput.discard();
     }
 
     private void configureSessionInsets(LinearLayout root) {
@@ -605,6 +683,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         keyboardRequested = false;
                         if (!computerKeyboardSelected) {
                             keyboardPanelVisible = false;
+                            discardImeText();
+                            if (hiddenImeInput.hasFocus()) stageLayout.requestFocus();
                         }
                     }
                     updateSessionChrome();
@@ -748,6 +828,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
     public void onConfigurationChanged(Configuration configuration) {
         super.onConfigurationChanged(configuration);
         if (sessionRow != null) {
+            discardImeText();
+            clearGameKeys();
             collaboration.cancelGesture();
             sessionAudio.stopTalking();
             touchController.cancelInteractions();
@@ -1099,6 +1181,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         overviewBtn.setVisibility(control && supportsDesktopActions ? View.VISIBLE : View.GONE);
         showDesktopBtn.setVisibility(control && supportsShowDesktop ? View.VISIBLE : View.GONE);
         updateMouseControls();
+        syncGameKeys();
     }
 
     private void styleKeyboardTab(Button button, boolean selected) {
@@ -1482,6 +1565,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
         if (keyCode == KeyEvent.KEYCODE_ESCAPE && event.getAction() == KeyEvent.ACTION_DOWN) {
             touchController.releasePointerCaptureIfHeld();
         }
+        if (canForwardIme()) return super.dispatchKeyEvent(event);
+        if (canUseGameKeys() && event.getDeviceId() > 0) return true;
         if (canInjectControl() && event.getDeviceId() > 0) {
             boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
             if (down || event.getAction() == KeyEvent.ACTION_UP) {
@@ -1507,6 +1592,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void handleCommittedImeText(String text, boolean submitReturn) {
+        handleCommittedImeText(text, submitReturn, false);
+    }
+
+    private void handleCommittedImeText(String text, boolean submitReturn, boolean composed) {
         if (!canInjectControl() || text == null || text.isEmpty()) {
             return;
         }
@@ -1514,7 +1603,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         boolean singleAscii = text.length() == 1 && text.charAt(0) < 128;
 
         try {
-            if (supportsTypeText && (!singleAscii || (!hasNonShiftSticky && submitReturn))) {
+            if (supportsTypeText && (composed || !singleAscii || (!hasNonShiftSticky && submitReturn))) {
                 JSONObject cmd = new JSONObject();
                 cmd.put("op", "typeText");
                 cmd.put("text", text);
@@ -1526,7 +1615,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
             JSONObject cmd = new JSONObject();
             cmd.put("op", "asciiText");
             cmd.put("text", text);
-            cmd.put("stickyFlags", activeModifierFlags());
+            cmd.put("stickyFlags", composed ? 0L : activeModifierFlags());
             NativeBridge.viewerCommand(sessionHandle, cmd.toString());
             if (submitReturn) {
                 sendMacKeyTap(0x24, 0L);
@@ -1612,7 +1701,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 }
                 InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
                 if (imm != null && hiddenImeInput.requestFocus()) {
-                    resetImeSentinel();
+                    sendCommandJson("{\"op\":\"releaseInput\"}");
+                    discardImeText();
                     keyboardRequested = imm.showSoftInput(hiddenImeInput, InputMethodManager.SHOW_IMPLICIT);
                 }
             });
@@ -1620,6 +1710,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void dismissInputMethod() {
+        discardImeText();
         if (keyboardRequested || keyboardVisible || hiddenImeInput.hasFocus()) {
             InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
             if (imm != null) {
@@ -1775,7 +1866,14 @@ public final class SessionActivity extends Activity implements TouchInputControl
     @Override
     public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
+        if (!focused) {
+            discardImeText();
+            sendCommandJson("{\"op\":\"releaseInput\"}");
+            if (virtualMouse != null) clearAllStickyModifiers();
+        }
+        syncGameKeys();
         if (!focused && collaboration != null) {
+            clearGameKeys();
             collaboration.cancelGesture();
             sessionAudio.stopTalking();
             touchController.cancelInteractions();
@@ -1785,6 +1883,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     @Override
     protected void onPause() {
+        discardImeText();
+        clearGameKeys();
         collaboration.cancelGesture();
         sessionAudio.suspend();
         remoteAudioEnabled = false;
@@ -1923,6 +2023,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         if (!canInjectControl()) {
                             touchController.cancelInteractions();
                             clearAllStickyModifiers();
+                            hideSoftKeyboard();
                         }
                         updateSessionChrome();
                         refreshOperationsPage(true);
@@ -2412,6 +2513,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
             addTile(tiles, "标注", R.drawable.qd_session_tools, collaboration.isDrawing(), () -> {
                 boolean enabled = !collaboration.isDrawing();
                 collaboration.setDrawing(enabled);
+                syncGameKeys();
                 if (enabled) closeOperations(); else refreshOperationsPage(true);
             });
             if (collaboration.isDrawing()) addTile(tiles, "清除标注", R.drawable.qd_session_tools, false, collaboration::clearInk);
@@ -2432,6 +2534,19 @@ public final class SessionActivity extends Activity implements TouchInputControl
         boolean system = control && allows("power") && (supportsLockScreenAction || supportsRestartSystem || supportsShutDownSystem);
         if (control || display || security || more || system) addSection("操作");
         if (control) {
+            LinearLayout game = SessionWidgets.card(this);
+            game.addView(SessionWidgets.switchRow(this, "游戏触屏键位", gameKeysEnabled, enabled -> {
+                gameKeysEnabled = enabled;
+                sendCommandJson("{\"op\":\"releaseInput\"}");
+                clearAllStickyModifiers();
+                if (enabled) {
+                    collaboration.setDrawing(false);
+                    closeOperations();
+                }
+                syncGameKeys();
+            }));
+            game.addView(SessionWidgets.row(this, 0, "预览与编辑键位", null, true, this::showGameKeyProfile));
+            addBlock(game);
             LinearLayout card = SessionWidgets.card(this);
             boolean direct = touchController.getTouchMode() == TouchInputController.MODE_DIRECT_TOUCH;
             LinearLayout segments = SessionWidgets.segments(this, new String[] {"屏幕触控", "鼠标指针"}, direct ? 0 : 1, index -> {
@@ -3210,6 +3325,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void clearDisconnectedSessionUi() {
+        gameKeysEnabled = false;
+        clearGameKeys();
         collaboration.reset();
         collaborationCapabilities = null;
         touchController.cancelInteractions();
