@@ -18,6 +18,8 @@ for (const form of document.querySelectorAll("form[data-passkey]")) {
 
   form.hidden = false;
   button.hidden = false;
+  // The TOTP submit button is named "action", which shadows form.action.
+  const endpoint = new URL(form.getAttribute("action") || window.location.href, document.baseURI);
   (create ? form : button).addEventListener(create ? "submit" : "click", async (event) => {
     event.preventDefault();
     const fields = create ? ["passkeyLabel", "totp"] : ["targetMachine", "viewerDevice"];
@@ -29,7 +31,7 @@ for (const form of document.querySelectorAll("form[data-passkey]")) {
     }
     const post = async (action) => {
       data.set("action", action);
-      const response = await fetch(form.action, { method: "POST", body: data, redirect: "error" });
+      const response = await fetch(endpoint, { method: "POST", body: data, redirect: "error" });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error);
       return result;
@@ -56,7 +58,7 @@ for (const form of document.querySelectorAll("form[data-passkey]")) {
       }
       data.set("credential", JSON.stringify(credential.toJSON()));
       await post("passkey-finish");
-      const next = new URL(form.action);
+      const next = new URL(endpoint);
       if (!create) next.searchParams.set("saved", "1");
       window.location.assign(next);
     } catch (error) {
