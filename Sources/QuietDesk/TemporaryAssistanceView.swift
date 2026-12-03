@@ -233,7 +233,7 @@ final class TemporaryAssistanceViewer: ObservableObject {
     }
 
     private func showPermission() {
-        status = control ? "已获准键鼠控制" : "仅观看。需要键鼠控制时，请联系求助者，请其在本机同意。"
+        status = control ? "已获准键鼠控制" : "仅观看"
     }
 
     private func desktopClosed(_ transportReason: String) {

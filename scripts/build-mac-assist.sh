@@ -49,7 +49,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$build</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
-  <key>NSScreenCaptureUsageDescription</key><string>你同意观看后，临时协助会将主屏幕共享给你已核对的技术员。</string>
+  <key>NSScreenCaptureUsageDescription</key><string>你同意观看后，临时协助会向你已核对的技术员共享所选窗口或经你批准的主屏幕。</string>
 </dict></plist>
 PLIST
 

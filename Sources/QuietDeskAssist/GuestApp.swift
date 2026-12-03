@@ -28,7 +28,8 @@ private final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
     func applicationDidFinishLaunching(_ notification: Notification) {
         let executable = Bundle.main.bundleURL.appending(path: "Contents/Helpers/QuietDeskAssistKernel")
         let session = GuestSession(executable: executable, screenPermission: CGPreflightScreenCaptureAccess,
-                                   inputPermission: AXIsProcessTrusted, prepareDesktop: prepareDesktop) {
+                                   inputPermission: AXIsProcessTrusted, prepareDesktop: prepareDesktop,
+                                   prepareWindow: prepareWindow) {
             NSApp.terminate(nil)
         }
         self.session = session
@@ -69,6 +70,33 @@ private final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
         if let eventMonitor { NSEvent.removeMonitor(eventMonitor) }
     }
 
+    private func prepareWindow(onEnd: @escaping (String) -> Void) async throws -> GuestSession.Desktop {
+        // Earlier versions have no frame-level Presenter Overlay metadata to reject composite frames.
+        guard #available(macOS 14.2, *) else {
+            throw DeskError.invalid("单窗口协助需要 macOS 14.2 或更新版本")
+        }
+        let picker = SelectedWindowPicker()
+        do {
+            let filter = try await picker.select(onEnd: onEnd)
+            try Task.checkCancellation()
+            let settings = StreamSettings()
+            let plan = try ScreenStreamer.prepareSelectedWindow(filter: filter, settings: settings)
+            let streamer = ScreenStreamer()
+            let hello = Self.hello(name: "QuietDesk 单窗口协助", plan: plan, settings: settings)
+            return GuestSession.Desktop(hello: hello, start: { send, end in
+                streamer.onFrame = send
+                streamer.onError = end
+                try await streamer.start(plan, includesCursor: false)
+            }, stop: {
+                picker.stop()
+                Task { await streamer.stop() }
+            }, input: { _ in }, release: {}, acknowledge: streamer.acknowledge)
+        } catch {
+            picker.stop()
+            throw error
+        }
+    }
+
     private func prepareDesktop() async throws -> GuestSession.Desktop {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let main = CGMainDisplayID()
@@ -82,10 +110,7 @@ private final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             event.setIntegerValueField(.eventSourceUserData, value: remoteEventTag)
             event.post(tap: .cghidEventTap)
         })
-        let hello = Hello(name: "QuietDesk 临时协助", width: plan.width, height: plan.height, settings: settings,
-                          canControl: false, inputActions: false, clipboardSync: false, liveSettings: false,
-                          controlStatusUpdates: false, extendedVideoSettings: false, hostPlatform: "macos",
-                          capabilityNegotiationV1: true)
+        let hello = Self.hello(name: "QuietDesk 临时协助", plan: plan, settings: settings)
         return GuestSession.Desktop(hello: hello, start: { send, end in
             streamer.onFrame = send
             streamer.onError = end
@@ -100,6 +125,13 @@ private final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
             default: break
             }
         }, release: injector.releaseAll, acknowledge: streamer.acknowledge)
+    }
+
+    private static func hello(name: String, plan: ScreenStreamer.CapturePlan, settings: StreamSettings) -> Hello {
+        Hello(name: name, width: plan.width, height: plan.height, settings: settings,
+              canControl: false, inputActions: false, clipboardSync: false, liveSettings: false,
+              controlStatusUpdates: false, extendedVideoSettings: false, hostPlatform: "macos",
+              capabilityNegotiationV1: true)
     }
 }
 
@@ -134,10 +166,14 @@ private struct GuestView: View {
                 }
                 HStack {
                     Button("拒绝邀请") { session.decide(view: false) }
-                    Button("同意仅观看") { session.decide(view: true) }
+                    Button("选择一个窗口…", action: session.chooseWindow)
                         .buttonStyle(.borderedProminent)
+                    Button("同意观看主屏幕") { session.decide(view: true) }
                         .disabled(!session.screenAllowed)
                 }
+            } else if session.sharing && session.windowOnly {
+                Label("单窗口 · 仅观看", systemImage: "macwindow")
+                    .font(.headline)
             } else if session.sharing {
                 Label(session.controlling ? "键鼠控制已开启" : "仅观看",
                       systemImage: session.controlling ? "keyboard" : "eye")
