@@ -34,7 +34,7 @@
 {{if $org.Role.Manages}}
 <section class="panel">
   <h2>桌面验证与数据传输</h2>
-  <p>启用任一选项后，受管主机只接受团队桌面连接。兼容主机会在策略变更后终止现有会话。独立文件中心、打印和映射入口不可用。</p>
+  <p>启用任一选项后，受管主机只接受团队桌面连接。兼容主机会在策略变更后终止现有会话。独立文件中心、打印和映射入口不可用。受管桌面数据规则目前支持兼容的 macOS 主机。</p>
   <form method="post" action="{{$d.Back}}" class="fields">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <input type="hidden" name="policyRevision" value="{{$page.PolicyRevision}}">
@@ -55,7 +55,7 @@
 </section>
 <section class="panel">
   <h2>受管主机条件访问</h2>
-  <p>开启后，兼容的受管主机只接受经审批且现场确认的团队桌面连接。旧配对、独立文件和映射服务将关闭。</p>
+  <p>开启后，兼容的受管主机只接受经审批且现场确认的团队桌面连接。旧配对、独立文件和映射服务将关闭。目前支持兼容的 macOS 主机。组织包含 Windows 或 Android 被控设备时无法启用。</p>
   <form method="post" action="{{$d.Back}}" class="fields">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     {{if $page.HostAccessRequired}}

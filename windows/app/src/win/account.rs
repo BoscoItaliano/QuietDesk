@@ -328,14 +328,30 @@ struct Shared {
     account: Mutex<Option<Account>>,
     share: Mutex<ShareState>,
     synced_relay_enabled: AtomicBool,
+    use_default_profile: bool,
 }
 
 #[derive(Clone, Default)]
 pub(super) struct AccountSlot(Arc<Shared>);
 
 impl AccountSlot {
+    pub(super) fn for_gui() -> Self {
+        Self(Arc::new(Shared { use_default_profile: true, ..Shared::default() }))
+    }
+
     pub(super) fn fixture(account: Account) -> Self {
         Self(Arc::new(Shared { account: Mutex::new(Some(account)), ..Shared::default() }))
+    }
+
+    pub(super) fn policy_profile(&self) -> Option<PathBuf> {
+        if let Some(account) = self.get() {
+            return Some(account.0.root.join("Account"));
+        }
+        // GUI editions share this profile. The listener must see the binding even before sign-in.
+        if self.0.use_default_profile {
+            return helper_root().ok().map(|root| root.join("Account"));
+        }
+        None
     }
 
     pub fn get(&self) -> Option<Account> {

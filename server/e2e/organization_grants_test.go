@@ -110,10 +110,20 @@ func TestOrganizationGrantKernel(t *testing.T) {
 	}
 	t.Cleanup(skewedHost.Close)
 	host.Kernel = skewedHost
-	waitSnapshot(t, host.Kernel, func(s kernel.Snapshot) bool { return s.Phase == kernel.LoggedIn && len(s.Devices) > 0 })
+	hostState := waitSnapshot(t, host.Kernel, func(s kernel.Snapshot) bool { return s.Phase == kernel.LoggedIn && len(s.Devices) > 0 })
 	viewer, viewerActor := login("org-viewer")
 	wrong, wrongActor := login("org-wrong")
 	req := orgGrantSetup(t, f, hostActor, viewerActor)
+	for _, epoch := range []*uint64{nil, &hostState.DirectoryEpoch} {
+		policy, err := host.ManagedHostAccess(t.Context(), epoch)
+		if err != nil || policy.OrganizationID != req.OrganizationID || policy.Required {
+			t.Fatalf("signed host policy: %+v, %v", policy, err)
+		}
+	}
+	staleEpoch := hostState.DirectoryEpoch + 1
+	if _, err := host.ManagedHostAccess(t.Context(), &staleEpoch); kernel.PublicError(err) != kernel.ErrNotLogged {
+		t.Fatalf("host policy accepted a different sign-in generation: %v", err)
+	}
 	if err := host.SetHost(kernel.HostStatus{Sharing: true, Port: 5908}); err != nil {
 		t.Fatal(err)
 	}
