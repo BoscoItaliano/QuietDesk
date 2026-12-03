@@ -2,7 +2,7 @@
 
 Audit baseline `32690856a5c68b502b21f379f1fefc8fccc32e94`, local main at intake. [Version](../../version.json) is 0.7.3 build 25. Every implementation or integration revision below is reachable from that baseline. The table records the strongest scoped evidence located for each card. Implementation ancestry, test revision and package provenance are separate.
 
-**Disposition.** Foundation evidence is sufficient for local review. Release acceptance remains open. The archived builds cover different source snapshots, and every production trust or physical acceptance gate below remains scoped to the corresponding SKU. The integration task started a separate four-platform build and aggregate regression for clean `963f7b6f` in the primary project’s `outputs/agent-roadmap/base-963f7b6f/`. Status at handoff is in progress, pending integration confirmation. Results do not authorize a push, release or deployment.
+**Disposition.** Foundation evidence is sufficient for local review. Release acceptance remains open. The archived builds cover different source snapshots, and every production trust or physical acceptance gate below remains scoped to the corresponding SKU. The integration task built macOS Universal, iOS arm64, Windows x64/ARM64 and Android packages from clean `963f7b6f`. The [package evidence](../../outputs/agent-roadmap/base-963f7b6f/evidence/) records the source comparison, platform identities and archive integrity. The full regression on that revision stopped at four UDP blackhole cases. A subsequent fixture fix passed all ten blackhole cases on the integrated tree. Jitter and bandwidth-limited playback still failed in the parent impairment rerun. Results do not authorize a push, release or deployment.
 
 ## Direction and capability gates
 
