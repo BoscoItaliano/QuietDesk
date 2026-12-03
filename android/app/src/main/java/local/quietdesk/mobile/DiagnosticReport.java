@@ -28,6 +28,7 @@ public final class DiagnosticReport {
     private State state;
     private Failure failure;
     private Route controlRoute;
+    private String routeSelectionReason;
     private Long connectedMs;
     private Long firstFrameMs;
     private Double rttMs;
@@ -60,6 +61,10 @@ public final class DiagnosticReport {
     }
 
     public void route(Route route) { controlRoute = route; }
+    public void accountRoute(Route route, String reason) {
+        controlRoute = route;
+        routeSelectionReason = reason;
+    }
     public void roundTrip(double milliseconds) {
         if (Double.isFinite(milliseconds) && milliseconds >= 0) rttMs = milliseconds;
     }
@@ -82,6 +87,7 @@ public final class DiagnosticReport {
                 .put("state", state == null ? null : state.name())
                 .put("failure", failure == null ? null : failure.name())
                 .put("controlRoute", controlRoute == null ? null : controlRoute.name())
+                .put("routeSelectionReason", routeSelectionReason)
                 .put("connectedMilliseconds", connectedMs).put("firstFrameMilliseconds", firstFrameMs)
                 .put("roundTripMilliseconds", rttMs).put("gpuUtilization", "unknown")
                 .put("width", width).put("height", height).put("codec", codec)

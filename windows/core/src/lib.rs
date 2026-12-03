@@ -43,6 +43,7 @@ pub mod qr_decode;
 pub mod recording_consent;
 pub mod relay;
 pub mod reliability;
+pub mod route_history;
 pub mod session_chat;
 pub mod session_permissions;
 pub mod session_recording;

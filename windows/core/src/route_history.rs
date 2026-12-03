@@ -1,8 +1,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use quietdesk_core::error::DeskError;
-use quietdesk_core::viewer::ViewerEnd;
+use crate::error::DeskError;
+use crate::viewer::ViewerEnd;
 use serde::Serialize;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -48,9 +48,9 @@ struct Observation {
     failed: Option<(Instant, Reason)>,
 }
 
-pub(super) type RoundTripObserver = Arc<dyn Fn(f64) + Send + Sync>;
+pub type RoundTripObserver = Arc<dyn Fn(f64) + Send + Sync>;
 
-pub(super) struct History<K>(Arc<Mutex<Vec<(K, Observation)>>>);
+pub struct History<K>(Arc<Mutex<Vec<(K, Observation)>>>);
 
 impl<K> Clone for History<K> {
     fn clone(&self) -> Self {

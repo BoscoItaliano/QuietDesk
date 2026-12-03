@@ -47,7 +47,7 @@ pub mod pipeline;
 mod qr_dialog;
 mod relative_mouse;
 mod relay_dialog;
-mod route_history;
+use quietdesk_core::route_history;
 mod session_effects;
 mod session_notes;
 mod session_tools;

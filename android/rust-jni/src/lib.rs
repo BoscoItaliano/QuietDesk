@@ -1746,13 +1746,13 @@ fn start_viewer_internal(config_json: &str) -> u64 {
     let account_approved = cfg.account_approved.map(Arc::new);
     let allow_udp = cfg.allow_udp;
     let session_ref = bridge;
+    let account_routes = account_target.map(|nid| (nid, Arc::new(account_viewer::ViewerRoutes::new(nid))));
 
     RUNTIME.spawn(async move {
         let status_ref = session_ref.clone();
         let dial_host = host.clone();
         let dial_events_ref = session_ref.clone();
         let run_key = legacy.as_ref().map(|(key, _, _)| key.clone());
-        let account_grant = Arc::new(account_viewer::ReconnectGrant::default());
         let manual_requires_proxy = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let run_ref = session_ref.clone();
         let run_identity = identity.clone();
@@ -1789,7 +1789,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                 let host = dial_host.clone();
                 let legacy = legacy.clone();
                 let ev_ref = dial_events_ref.clone();
-                let account_grant = account_grant.clone();
+                let account_routes = account_routes.clone();
                 let manual_requires_proxy = manual_requires_proxy.clone();
                 let account_secret = account_secret.clone();
                 let account_approved = account_approved.clone();
@@ -1803,9 +1803,9 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                         }));
                         return Ok((stream, Some(hello), route.relay.clone(), None, Some(route)));
                     }
-                    if let Some(nid) = account_target {
+                    if let Some((nid, account_routes)) = account_routes {
                         let (stream, hello, mut route) = account_viewer::viewer(
-                            nid, &account_grant, account_secret.as_deref(), account_approved.as_deref(), allow_udp,
+                            nid, account_routes, account_secret.as_deref(), account_approved.as_deref(), allow_udp,
                             || ev_ref.shared.lock().unwrap().events.push_back(json!({"event":"accountWaiting"})),
                         ).await?;
                         if let Some(saved) = route.saved.take() {
@@ -1813,6 +1813,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                         }
                         ev_ref.shared.lock().unwrap().events.push_back(json!({
                             "event": "accountRoute", "label": &route.label, "scope": route.credential.scope,
+                            "controlRoute": route.diagnostic_route(), "selection": route.selection(),
                         }));
                         return Ok((stream, Some(hello), route.relay.clone(), None, Some(route)));
                     }
@@ -2021,6 +2022,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                         run.await
                     };
                     if let Some(mut route) = account_route {
+                        route.ended(&result);
                         route.report(started_at, if result.retryable { "failed" } else { "ok" });
                     }
                     if let Some(rb) = relay_bridge {

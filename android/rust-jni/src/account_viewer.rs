@@ -14,14 +14,16 @@ use quietdesk_core::relay::{
     RelayCredential, RelayEndpoint, RelayPeerAssistMode, RelayTrust, RelayViewerBridge,
     RelayViewerConfig,
 };
+use quietdesk_core::route_history::{History, Reason};
 use quietdesk_core::tls::{self, CredentialScope, SecureStream};
-use quietdesk_core::viewer::read_initial_hello;
+use quietdesk_core::viewer::{ViewerEnd, read_initial_hello};
 use quietdesk_core::wire::Message;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
 use uuid::Uuid;
 
@@ -62,6 +64,7 @@ pub struct AuthorizedRoute {
     audit_route: String,
     id_session: Option<IDSession>,
     team_epoch: Option<u64>,
+    selection: Option<Selection>,
     _lease: Option<LineLease>,
 }
 
@@ -81,7 +84,36 @@ impl AuthorizedRoute {
                 _ = tokio::time::sleep(Duration::from_secs(seconds)) => {}
             }
         } else {
-            self.kernel.wait_removed(self.owner.0, self.peer).await;
+            let cutoff = match &self.selection {
+                Some(selection) => selection.cutoff,
+                None => match self.kernel.peer_cutoff(self.owner, self.peer) {
+                    Some(cutoff) => cutoff,
+                    None => return,
+                },
+            };
+            self.kernel
+                .wait_removed(self.owner, self.peer, cutoff)
+                .await;
+        }
+    }
+
+    pub fn selection(&self) -> Option<&'static str> {
+        self.selection
+            .as_ref()
+            .map(|selection| selection.reason.label())
+    }
+
+    pub fn diagnostic_route(&self) -> &'static str {
+        match self.audit_route.as_str() {
+            "lan" => "direct",
+            "relay" => "relay",
+            _ => "tailnet",
+        }
+    }
+
+    pub fn ended(&self, end: &ViewerEnd) {
+        if let Some(selection) = &self.selection {
+            selection.history.ended(&selection.route, end);
         }
     }
 
@@ -132,16 +164,108 @@ impl FileRoute {
     }
 }
 
-#[derive(Clone)]
 struct CachedGrant {
-    owner: (Uuid, u64),
-    peer: Uuid,
     route: AccountRoute,
     credential: AccountCredential,
 }
 
+struct Selection {
+    route: AccountRoute,
+    cutoff: i64,
+    reason: Reason,
+    history: History<AccountRoute>,
+}
+
+struct ViewerOwner {
+    kernel: Arc<Kernel>,
+    owner: (Uuid, u64),
+    peer: Option<(Uuid, i64)>,
+}
+
 #[derive(Default)]
-pub struct ReconnectGrant(Mutex<Option<CachedGrant>>);
+pub struct ViewerRoutes {
+    owner: Mutex<Option<ViewerOwner>>,
+    cached: Mutex<Option<CachedGrant>>,
+    history: History<AccountRoute>,
+    proxy_fence: AtomicBool,
+}
+
+impl ViewerRoutes {
+    pub fn new(nid: DeviceId) -> Self {
+        let viewer = Self::default();
+        if let Ok(kernel) = account_bridge::active() {
+            let owner = kernel.states().borrow().owner();
+            if let Some(owner) = owner {
+                let _ = viewer.bind(&kernel, owner, kernel.member(nid));
+            }
+        }
+        viewer
+    }
+
+    fn allows_attempt(&self, route: &AccountRoute) -> bool {
+        if requires_proxy(route) {
+            self.proxy_fence.store(true, Ordering::Release);
+            true
+        } else {
+            !self.proxy_fence.load(Ordering::Acquire)
+        }
+    }
+
+    fn bind(
+        &self,
+        kernel: &Arc<Kernel>,
+        owner: (Uuid, u64),
+        peer: Option<Uuid>,
+    ) -> Result<Option<i64>> {
+        let mut binding = self.owner.lock().unwrap();
+        let binding = binding.get_or_insert_with(|| ViewerOwner {
+            kernel: kernel.clone(),
+            owner,
+            peer: None,
+        });
+        if !Arc::ptr_eq(&binding.kernel, kernel) || binding.owner != owner {
+            return Err(invalidated());
+        }
+        if let Some((expected, cutoff)) = binding.peer {
+            if peer != Some(expected)
+                || kernel
+                    .peer_cutoff(owner, expected)
+                    .is_none_or(|value| value > cutoff)
+            {
+                return Err(invalidated());
+            }
+            return Ok(Some(cutoff));
+        }
+        let Some(peer) = peer else { return Ok(None) };
+        let cutoff = kernel.peer_cutoff(owner, peer).ok_or_else(invalidated)?;
+        binding.peer = Some((peer, cutoff));
+        Ok(Some(cutoff))
+    }
+
+    fn ranked(&self, routes: &[AccountRoute]) -> Vec<(AccountRoute, Reason)> {
+        let first_proxy = routes
+            .iter()
+            .position(requires_proxy)
+            .unwrap_or(routes.len());
+        let mut ordered = Vec::new();
+        if !self.proxy_fence.load(Ordering::Acquire) {
+            ordered.extend(self.history.ranked(routes[..first_proxy].iter().cloned()));
+        }
+        ordered.extend(
+            self.history.ranked(
+                routes[first_proxy..]
+                    .iter()
+                    .filter(|route| requires_proxy(route))
+                    .cloned(),
+            ),
+        );
+        ordered
+    }
+}
+
+fn invalidated() -> DeskError {
+    DeskError::Pairing("设备已被移出账号，或此设备已退出登录".into())
+}
 
 pub fn now() -> i64 {
     SystemTime::now()
@@ -193,8 +317,14 @@ impl RouteSocket {
     }
 
     async fn control(&self, credential: &AccountCredential) -> Result<(SecureStream, Message)> {
-        let mut stream =
-            tls::connect_trusted_on(self.dial().await?, credential.id, &credential.key).await?;
+        Self::authenticate(self.dial().await?, credential).await
+    }
+
+    async fn authenticate(
+        tcp: TcpStream,
+        credential: &AccountCredential,
+    ) -> Result<(SecureStream, Message)> {
+        let mut stream = tls::connect_trusted_on(tcp, credential.id, &credential.key).await?;
         let hello = read_initial_hello(&mut stream).await?;
         Ok((stream, hello))
     }
@@ -353,9 +483,10 @@ struct Plan {
     peer: Option<Uuid>,
     id_session: Option<IDSession>,
     routes: Vec<AccountRoute>,
+    cutoff: Option<i64>,
 }
 
-async fn get_plan(destination: Destination) -> Result<Plan> {
+async fn get_plan(destination: Destination, viewer: Option<Arc<ViewerRoutes>>) -> Result<Plan> {
     tokio::task::spawn_blocking(move || {
         let kernel = account_bridge::active()?;
         kernel.refresh_state()?;
@@ -365,11 +496,14 @@ async fn get_plan(destination: Destination) -> Result<Plan> {
             .owner()
             .ok_or_else(|| DeskError::invalid("尚未登录账号"))?;
         let (nid, peer, params) = match destination {
-            Destination::Viewer(nid) => (
-                Some(nid),
-                kernel.member(nid),
-                json!({"nid": nid, "ticketRelay": true}),
-            ),
+            Destination::Viewer(nid) => {
+                let peer = kernel.member(nid);
+                let params = peer.map_or_else(
+                    || json!({"nid": nid, "ticketRelay": true}),
+                    |peer| json!({"uuid": peer, "ticketRelay": true}),
+                );
+                (Some(nid), peer, params)
+            }
             Destination::Mapping(nid) => {
                 let peer = kernel
                     .member(nid)
@@ -384,11 +518,14 @@ async fn get_plan(destination: Destination) -> Result<Plan> {
                 (None, Some(peer), json!({"uuid": peer, "ticketRelay": true}))
             }
         };
+        if let Some(viewer) = &viewer {
+            viewer.bind(&kernel, owner, peer)?;
+        }
         let payload = kernel
             .request("account.routes", params)
             .map_err(account_error)?;
         let route_plan: RoutePlan = serde_json::from_value(payload)
-            .map_err(|_| DeskError::platform("账号线路计划格式无效"))?;
+            .map_err(|_| DeskError::invalid("账号线路计划格式无效"))?;
         let (nid, peer, id_session, routes) = match route_plan {
             RoutePlan::Account { target, routes }
                 if nid.is_none_or(|nid| nid == target.nid)
@@ -400,13 +537,21 @@ async fn get_plan(destination: Destination) -> Result<Plan> {
                 target,
                 session,
                 routes,
-            } if matches!(destination, Destination::Viewer(nid) if nid == target.nid) => (
-                target.nid,
-                None,
-                Some(IDSession::new(kernel.clone(), session, owner)),
-                routes,
-            ),
-            _ => return Err(DeskError::platform("账号线路计划与目标不匹配")),
+            } if peer.is_none()
+                && matches!(destination, Destination::Viewer(nid) if nid == target.nid) =>
+            {
+                (
+                    target.nid,
+                    None,
+                    Some(IDSession::new(kernel.clone(), session, owner)),
+                    routes,
+                )
+            }
+            _ => return Err(DeskError::invalid("账号线路计划与目标不匹配")),
+        };
+        let cutoff = match &viewer {
+            Some(viewer) => viewer.bind(&kernel, owner, peer)?,
+            None => None,
         };
         Ok(Plan {
             nid,
@@ -415,6 +560,7 @@ async fn get_plan(destination: Destination) -> Result<Plan> {
             peer,
             id_session,
             routes,
+            cutoff,
         })
     })
     .await
@@ -442,23 +588,153 @@ fn rejection_result(rejection: &ExchangeRejection) -> &'static str {
 
 pub async fn viewer(
     nid: DeviceId,
-    cache: &ReconnectGrant,
+    viewer: Arc<ViewerRoutes>,
     secret: Option<&str>,
     saved: Option<&SavedCredential>,
     allow_udp: bool,
     waiting: impl Fn(),
 ) -> Result<(SecureStream, Message, AuthorizedRoute)> {
-    let (route, connected) = authorize(
-        Destination::Viewer(nid),
-        Some(cache),
-        secret,
-        saved,
-        allow_udp,
-        waiting,
-    )
-    .await?;
+    let plan = get_plan(Destination::Viewer(nid), Some(viewer.clone())).await?;
+    if let (Some(peer), Some(cutoff)) = (plan.peer, plan.cutoff) {
+        let kernel = plan.kernel.clone();
+        let owner = plan.owner;
+        return tokio::select! {
+            biased;
+            _ = kernel.wait_removed(owner, peer, cutoff) => Err(invalidated()),
+            result = connect_account(plan, &viewer, peer, cutoff, allow_udp) => result,
+        };
+    }
+    let (route, connected) = authorize(plan, true, secret, saved, allow_udp, waiting).await?;
     let (stream, hello) = connected.ok_or_else(|| DeskError::platform("账号连接尚未就绪"))?;
     Ok((stream, hello, route))
+}
+
+async fn connect_account(
+    plan: Plan,
+    viewer: &ViewerRoutes,
+    peer: Uuid,
+    cutoff: i64,
+    allow_udp: bool,
+) -> Result<(SecureStream, Message, AuthorizedRoute)> {
+    let Plan {
+        nid,
+        kernel,
+        owner,
+        routes,
+        ..
+    } = plan;
+    if routes
+        .iter()
+        .any(|route| matches!(route, AccountRoute::Relay(relay) if relay.device_id != peer))
+    {
+        return Err(DeskError::invalid("账号中继线路的目标设备不一致"));
+    }
+    let cached = viewer
+        .cached
+        .lock()
+        .unwrap()
+        .take()
+        .filter(|grant| grant.credential.exp > now());
+    let ordered = viewer.ranked(&routes);
+    let mut old_peer = !ordered.is_empty();
+    let mut failure = DeskError::Network("没有可用的账号线路".into());
+    let mut fallback = None;
+    for (route, reason) in ordered {
+        if kernel
+            .peer_cutoff(owner, peer)
+            .is_none_or(|value| value > cutoff)
+        {
+            return Err(invalidated());
+        }
+        if !viewer.allows_attempt(&route) {
+            continue;
+        }
+
+        let started = Instant::now();
+        let attempt = async {
+            let socket = open(&kernel, &route, None, allow_udp)
+                .await
+                .map_err(AttemptError::dial)?;
+            if let Some(grant) = cached.as_ref().filter(|grant| grant.route == route) {
+                let tcp = socket.dial().await.map_err(AttemptError::dial)?;
+                match RouteSocket::authenticate(tcp, &grant.credential).await {
+                    Ok((stream, hello)) => {
+                        return Ok((socket, grant.credential.clone(), stream, hello));
+                    }
+                    Err(DeskError::Pairing(_)) => {} // Renew an expired or discarded grant on the same endpoint.
+                    Err(error) => return Err(AttemptError::dial(error)),
+                }
+            }
+            let tcp = socket.dial().await.map_err(AttemptError::dial)?;
+            let (credential, _, _, _) =
+                exchange(&kernel, tcp, Some(peer), nid, None, None, &|| {}).await?;
+            let (stream, hello) = socket
+                .control(&credential)
+                .await
+                .map_err(AttemptError::dial)?;
+            Ok((socket, credential, stream, hello))
+        }
+        .await;
+
+        let (socket, credential, stream, hello) = match attempt {
+            Ok(connected) => connected,
+            Err(AttemptError::Network(error, closed)) => {
+                old_peer &= closed;
+                let reason = if closed {
+                    Reason::OldPeer
+                } else {
+                    Reason::failed(&error)
+                };
+                viewer.history.failed(&route, reason);
+                fallback = Some(reason);
+                failure = error;
+                continue;
+            }
+            Err(AttemptError::Rejected(error)) => return Err(error),
+        };
+        if kernel
+            .peer_cutoff(owner, peer)
+            .is_none_or(|value| value > cutoff)
+        {
+            return Err(invalidated());
+        }
+        viewer.history.connected(&route, started.elapsed());
+        *viewer.cached.lock().unwrap() = Some(CachedGrant {
+            route: route.clone(),
+            credential: credential.clone(),
+        });
+        return Ok((
+            stream,
+            hello,
+            AuthorizedRoute {
+                kernel,
+                owner,
+                peer,
+                endpoint: socket.endpoint,
+                credential,
+                label: socket.label,
+                relay: socket.relay,
+                allow_udp: socket.allow_udp,
+                saved: None,
+                audit_route: socket.audit_route,
+                id_session: None,
+                team_epoch: None,
+                selection: Some(Selection {
+                    route,
+                    cutoff,
+                    reason: fallback.unwrap_or(reason),
+                    history: viewer.history.clone(),
+                }),
+                _lease: socket.lease,
+            },
+        ));
+    }
+    if old_peer {
+        return Err(DeskError::Pairing(
+            "对端版本不支持账号连接，请升级对端或改用配对码连接。".into(),
+        ));
+    }
+    Err(failure)
 }
 
 pub async fn viewer_team(
@@ -549,6 +825,7 @@ pub async fn viewer_team(
                 audit_route: socket.audit_route,
                 id_session: None,
                 team_epoch: Some(team.directory_epoch),
+                selection: None,
                 _lease: socket.lease,
             },
         ));
@@ -557,20 +834,34 @@ pub async fn viewer_team(
 }
 
 pub async fn mapping(nid: DeviceId) -> Result<AuthorizedRoute> {
-    authorize(Destination::Mapping(nid), None, None, None, false, || {})
-        .await
-        .map(|(route, _)| route)
+    authorize(
+        get_plan(Destination::Mapping(nid), None).await?,
+        false,
+        None,
+        None,
+        false,
+        || {},
+    )
+    .await
+    .map(|(route, _)| route)
 }
 
 pub async fn files(peer: Uuid) -> Result<FileRoute> {
-    authorize(Destination::Files(peer), None, None, None, false, || {})
-        .await
-        .map(|(route, _)| FileRoute(route))
+    authorize(
+        get_plan(Destination::Files(peer), None).await?,
+        false,
+        None,
+        None,
+        false,
+        || {},
+    )
+    .await
+    .map(|(route, _)| FileRoute(route))
 }
 
 async fn authorize(
-    destination: Destination,
-    cache: Option<&ReconnectGrant>,
+    plan: Plan,
+    connect_control: bool,
     secret: Option<&str>,
     saved: Option<&SavedCredential>,
     allow_udp: bool,
@@ -582,19 +873,9 @@ async fn authorize(
         owner,
         peer,
         mut id_session,
-        mut routes,
-    } = get_plan(destination).await?;
-    let cached = cache
-        .and_then(|cache| cache.0.lock().unwrap().take())
-        .filter(|grant| {
-            grant.owner == owner && Some(grant.peer) == peer && grant.credential.exp > now()
-        });
-    if let Some(index) = cached
-        .as_ref()
-        .and_then(|grant| grant.route.reconnect_position(&routes))
-    {
-        routes[..=index].rotate_right(1);
-    }
+        routes,
+        ..
+    } = plan;
     let mut last_network_error = None;
     let mut closed_after_prefix = 0;
     let total = routes.len();
@@ -639,19 +920,22 @@ async fn authorize(
                 }
                 Err(_) => None,
             }
-        } else if let Some(grant) = cached.as_ref().filter(|grant| grant.route == route)
-            && let Ok(connected) = socket.control(&grant.credential).await
-        {
-            Some((grant.credential.clone(), grant.peer, Some(connected), false))
         } else {
             None
         };
         let (credential, actual_peer, connected, remember) = if let Some(reused) = reused {
             reused
         } else {
+            let tcp = match socket.dial().await {
+                Ok(tcp) => tcp,
+                Err(error) => {
+                    last_network_error = Some(error);
+                    continue;
+                }
+            };
             match exchange(
                 &kernel,
-                &socket,
+                tcp,
                 peer,
                 nid,
                 id_session.as_mut(),
@@ -680,7 +964,7 @@ async fn authorize(
         if matches!(&route, AccountRoute::Relay(relay) if relay.device_id != actual_peer) {
             return Err(DeskError::Pairing("账号握手返回了错误的目标设备".into()));
         }
-        let connected = match (connected, cache.is_some()) {
+        let connected = match (connected, connect_control) {
             (None, true) => Some(socket.control(&credential).await?),
             (connected, _) => connected,
         };
@@ -691,13 +975,6 @@ async fn authorize(
                 RouteKind::Line
             };
             lease.begin("viewer", kind).await?;
-        } else if let Some(cache) = cache {
-            *cache.0.lock().unwrap() = Some(CachedGrant {
-                owner,
-                peer: actual_peer,
-                route,
-                credential: credential.clone(),
-            });
         }
         let saved = remember.then(|| {
             json!({
@@ -719,6 +996,7 @@ async fn authorize(
                 audit_route: socket.audit_route,
                 id_session,
                 team_epoch: None,
+                selection: None,
                 _lease: socket.lease,
             },
             connected,
@@ -737,9 +1015,19 @@ enum AttemptError {
     Rejected(DeskError),
 }
 
+impl AttemptError {
+    fn dial(error: DeskError) -> Self {
+        if error.is_retryable() {
+            Self::Network(error, false)
+        } else {
+            Self::Rejected(error)
+        }
+    }
+}
+
 async fn exchange(
     kernel: &Arc<Kernel>,
-    socket: &RouteSocket,
+    tcp: TcpStream,
     peer: Option<Uuid>,
     nid: DeviceId,
     id_session: Option<&mut IDSession>,
@@ -754,10 +1042,6 @@ async fn exchange(
     ),
     AttemptError,
 > {
-    let tcp = socket
-        .dial()
-        .await
-        .map_err(|error| AttemptError::Network(error, false))?;
     let result = if let Some(lease) = &id_session {
         let secret = secret
             .filter(|value| !value.trim().is_empty())
@@ -812,5 +1096,60 @@ async fn exchange(
         Err(error) => Err(AttemptError::Rejected(DeskError::Pairing(
             error.to_string(),
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn rejected_proxy_does_not_dial_the_device_or_release_the_route_fence() {
+        let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let endpoint = target.local_addr().unwrap();
+        let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        outbound_proxy::configure(&json!({
+            "direct": {"protocol": "connect", "host": "127.0.0.1", "port": proxy.local_addr().unwrap().port()}
+        }));
+        let reject_connect = async {
+            let (mut stream, _) = proxy.accept().await.unwrap();
+            let mut request = vec![0; format!("CONNECT {endpoint} HTTP/1.1").len()];
+            stream.read_exact(&mut request).await.unwrap();
+            assert_eq!(request, format!("CONNECT {endpoint} HTTP/1.1").as_bytes());
+            stream
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                .await
+                .unwrap();
+        };
+        let (result, ()) = tokio::join!(dial_route(endpoint, None, true), reject_connect);
+        assert!(matches!(result, Err(error) if error.is_retryable()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), target.accept())
+                .await
+                .is_err()
+        );
+
+        let direct = AccountRoute::Lan {
+            host: endpoint.ip(),
+            port: endpoint.port(),
+        };
+        let backup = AccountRoute::Line {
+            line: "platform".into(),
+            ip: endpoint.ip(),
+            port: endpoint.port(),
+        };
+        let viewer = ViewerRoutes::default();
+        let plan = [backup, direct];
+        assert_eq!(viewer.ranked(&plan).len(), 2);
+        assert!(viewer.allows_attempt(&plan[1]));
+        assert!(!viewer.allows_attempt(&plan[0]));
+        assert_eq!(
+            viewer.ranked(&plan),
+            vec![(plan[1].clone(), Reason::ConfiguredOrder)]
+        );
+        outbound_proxy::configure(&json!({}));
+        assert!(viewer.ranked(&plan).is_empty());
     }
 }

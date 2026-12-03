@@ -167,6 +167,11 @@ impl AccountState {
         self.account_id() == Some(account) && self.devices.iter().any(|member| member.uuid == peer)
     }
 
+    fn peer_cutoff(&self, owner: (Uuid, u64), peer: Uuid) -> Option<i64> {
+        (self.owner() == Some(owner) && self.lists(peer))
+            .then(|| self.revocation_cutoff(peer))
+    }
+
     pub fn signed_in(&self) -> bool {
         self.account_id().is_some()
     }
@@ -365,14 +370,20 @@ impl Kernel {
             .map_err(account_error)
     }
 
-    pub async fn wait_removed(&self, account: Uuid, peer: Uuid) {
+    pub fn peer_cutoff(&self, owner: (Uuid, u64), peer: Uuid) -> Option<i64> {
+        self.state.borrow().peer_cutoff(owner, peer)
+    }
+
+    pub async fn wait_removed(&self, owner: (Uuid, u64), peer: Uuid, cutoff: i64) {
         let mut updates = self.state.subscribe();
-        let cutoff = updates.borrow().revocation_cutoff(peer);
         let mut poll = tokio::time::interval(std::time::Duration::from_secs(1));
         loop {
             let revision = {
                 let state = updates.borrow_and_update();
-                if !state.permits(account, peer) || state.revocation_cutoff(peer) > cutoff {
+                if state
+                    .peer_cutoff(owner, peer)
+                    .is_none_or(|value| value > cutoff)
+                {
                     return;
                 }
                 state.rev

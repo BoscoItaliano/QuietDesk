@@ -2270,12 +2270,21 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         updatePanelStatus();
                         break;
                     }
-                    case "accountRoute":
+                    case "accountRoute": {
                         relayPathStatus = ev.optString("label");
+                        DiagnosticReport.Route controlRoute = switch (ev.optString("controlRoute")) {
+                            case "direct" -> DiagnosticReport.Route.direct;
+                            case "relay" -> DiagnosticReport.Route.relay;
+                            case "tailnet" -> DiagnosticReport.Route.tailnet;
+                            default -> null;
+                        };
+                        String selection = ev.isNull("selection") ? null : ev.optString("selection");
+                        diagnosticReport.accountRoute(controlRoute, selection);
                         updateSessionChrome();
                         updatePanelStatus();
                         refreshOperationsPage(true);
                         break;
+                    }
                     case "accountWaiting":
                         showOverlay(getString(R.string.id_wait), getString(R.string.id_verify), null, null, getString(R.string.cancel_connect));
                         break;

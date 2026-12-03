@@ -122,6 +122,8 @@ private final class AndroidCore: @unchecked Sendable {
     private typealias Stop = @convention(c) (UInt64) -> Void
     private typealias Free = @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
     private let tailnet: TextCall, account: TextCall, portMapping: TextCall
+    private typealias Frame = @convention(c) (UInt64, UnsafeMutableRawPointer?, UnsafeMutablePointer<UInt8>?, Int) -> Int
+    private let frame: Frame
     private let start: Start, events: Events, stop: Stop, free: Free
 
     init(library: DynamicLibrary) throws {
@@ -130,6 +132,7 @@ private final class AndroidCore: @unchecked Sendable {
         portMapping = try library.symbol("qd_mobile_port_mapping_command")
         start = try library.symbol("qd_mobile_viewer_start")
         events = try library.symbol("qd_mobile_viewer_poll_events")
+        frame = try library.symbol("qd_mobile_viewer_pop_video_frame")
         stop = try library.symbol("qd_mobile_viewer_stop")
         free = try library.symbol("qd_mobile_string_free")
     }
@@ -159,8 +162,8 @@ private final class AndroidCore: @unchecked Sendable {
         return result["mapping"] as? [String: Any] ?? [:]
     }
 
-    func open(nid: Int) throws -> UInt64 {
-        let config = try JSONSerialization.data(withJSONObject: ["host": "qd:\(nid)", "autoReconnect": false])
+    func open(nid: Int, autoReconnect: Bool = false) throws -> UInt64 {
+        let config = try JSONSerialization.data(withJSONObject: ["host": "qd:\(nid)", "autoReconnect": autoReconnect])
         let handle = config.withUnsafeBytes { start($0.bindMemory(to: UInt8.self).baseAddress, $0.count) }
         try require(handle != 0, "Android viewer rejected account addressing")
         return handle
@@ -176,15 +179,27 @@ private final class AndroidCore: @unchecked Sendable {
         return result
     }
 
+    func popFixtureFrame(_ handle: UInt64, marker: UInt8) -> Bool {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let count = bytes.withUnsafeMutableBufferPointer { frame(handle, nil, $0.baseAddress, $0.count) }
+        return count > 0 && bytes[count - 1] == marker
+    }
+
     func close(_ handle: UInt64) { stop(handle) }
 }
 
 private final class AccountFixtureHost: @unchecked Sendable {
     private let account: NativeAccount
     private let deviceID: UUID
+    private let sendProbeFrames: Bool
     private let listener: NWListener
+    private var backup: NWListener?
     private let echo: NWListener
     private let mapping: PortMappingHost
+    private let primaryControl = Locked<Peer?>(nil)
+    let controlLanes = Locked<[String]>([])
+    let exchangeLanes = Locked<[String]>([])
+    let denyAccount = Locked(false)
     private let credentials = Locked<[UUID: PairingKey]>([:])
     private let clients = Locked<[UUID: Peer]>([:])
     private let udpUnused = DispatchQueue(label: "quietdesk.android.account-fixture")
@@ -193,9 +208,10 @@ private final class AccountFixtureHost: @unchecked Sendable {
     var port: UInt16 { listener.port?.rawValue ?? 0 }
     var echoPort: UInt16 { echo.port?.rawValue ?? 0 }
 
-    init(account: NativeAccount, deviceID: UUID, ip: String) throws {
+    init(account: NativeAccount, deviceID: UUID, ip: String, sendProbeFrames: Bool) throws {
         self.account = account
         self.deviceID = deviceID
+        self.sendProbeFrames = sendProbeFrames
         let echoParameters = NWParameters.tcp
         echoParameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         echo = try NWListener(using: echoParameters)
@@ -209,7 +225,7 @@ private final class AccountFixtureHost: @unchecked Sendable {
         }
         parameters.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(ip), port: .any)
         listener = try NWListener(using: parameters)
-        listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
+        listener.newConnectionHandler = { [weak self] connection in self?.accept(connection, lane: "primary") }
         echo.newConnectionHandler = { connection in
             let queue = DispatchQueue(label: "quietdesk.android.account-echo")
             connection.start(queue: queue)
@@ -227,21 +243,44 @@ private final class AccountFixtureHost: @unchecked Sendable {
 
     deinit {
         listener.cancel()
+        backup?.cancel()
         echo.cancel()
         mapping.stop()
         for peer in clients.read().values { peer.close("合成测试结束") }
     }
 
-    private func accept(_ connection: NWConnection) {
+    func startBackup(ip: String) throws {
+        guard let endpointPort = NWEndpoint.Port(rawValue: port) else {
+            throw CheckFailure("Primary fixture listener has no port")
+        }
+        let trusted = credentials
+        let parameters = try ConnectionApproval.serverParameters(legacyKey: PairingKey.generate()) { id in
+            trusted.read()[id]
+        }
+        parameters.requiredLocalEndpoint = .hostPort(host: NWEndpoint.Host(ip), port: endpointPort)
+        let listener = try NWListener(using: parameters)
+        listener.newConnectionHandler = { [weak self] connection in self?.accept(connection, lane: "backup") }
+        listener.start(queue: udpUnused)
+        backup = listener
+    }
+
+    func interruptPrimary() {
+        listener.cancel()
+        primaryControl.read()?.close("Synthetic transport interruption", retryable: true)
+    }
+
+    private func accept(_ connection: NWConnection, lane: String) {
         let peer = Peer(connection: connection)
         let peerID = UUID()
         clients.update { $0[peerID] = peer }
         peer.onUnsecuredReady = { [weak self] connection in
             guard let self else { connection.cancel(); return }
+            self.exchangeLanes.update { $0.append(lane) }
             Task {
                 do {
                     try await Task.sleep(for: .milliseconds(700))
                     try await AccountExchange.serve(connection: connection, bridge: self.account) { decision in
+                        if self.denyAccount.read() { return .deny }
                         do {
                             let credential = try AccountSessionCredential(id: UUID(), key: PairingKey.generate().data,
                                 scope: decision.scope, exp: decision.exp, persistent: false)
@@ -268,9 +307,16 @@ private final class AccountFixtureHost: @unchecked Sendable {
             switch role {
             case .portMapping: self.mapping.accept(peer)
             case .control:
+                self.controlLanes.update { $0.append(lane) }
+                if lane == "primary" { self.primaryControl.update { $0 = peer } }
                 if let hello = try? Wire.json(.hello, Hello(name: "合成账号被控", width: 640, height: 360,
                         settings: StreamSettings(), canControl: true, deviceID: self.deviceID)) {
                     peer.send(hello)
+                    guard self.sendProbeFrames else { return }
+                    let marker: UInt8 = lane == "primary" ? 1 : 2
+                    let packet = VideoPacket(sequence: UInt32(marker), sps: Data([0x67, 1]), pps: Data([0x68, 1]),
+                                             avcc: Data([0, 0, 0, 2, 0x65, marker]))
+                    if let bytes = try? packet.encode() { peer.send(Message(.video, bytes)) }
                 }
             default: break
             }
@@ -361,10 +407,14 @@ private func makeQR(_ value: String, rustLibrary: String, output: URL) throws {
         let state = try await logIn(account, url: url, pin: pin, username: username, password: password)
         guard let device = state["device"] as? [String: Any], let rawID = device["uuid"] as? String,
               let deviceID = UUID(uuidString: rawID), let nid = device["nid"] as? Int else { throw CheckFailure("Host device identity missing") }
-        let host = try AccountFixtureHost(account: account, deviceID: deviceID, ip: args[4])
+        let backupAddress = serve ? nil : environment["QUIETDESK_ANDROID_ACCOUNT_FALLBACK_IP"]
+        let host = try AccountFixtureHost(account: account, deviceID: deviceID, ip: args[4],
+                                          sendProbeFrames: backupAddress != nil)
         let _: Bool = try await awaitCondition("Swift fixture listener") { host.port != 0 && host.echoPort != 0 ? true : nil }
         let announcedAddress = serve ? "10.0.2.2" : args[4]
-        _ = try account.call("account.host.set", ["sharing": true, "port": host.port, "udp": false, "lan": [announcedAddress]])
+        if let backupAddress { try host.startBackup(ip: backupAddress) }
+        let addresses = backupAddress.map { [announcedAddress, $0] } ?? [announcedAddress]
+        _ = try account.call("account.host.set", ["sharing": true, "port": host.port, "udp": false, "lan": addresses])
         let enrollment = try account.call("account.enroll.createLink")
         guard let link = enrollment["link"] as? String else { throw CheckFailure("Real server returned no login link") }
 
@@ -412,7 +462,42 @@ private func makeQR(_ value: String, rustLibrary: String, output: URL) throws {
         try require(enrollmentElapsed <= .seconds(30), "The Android enrollment link missed the directory target")
         print("PASS Android enrollment link reached the live directory in \(enrollmentElapsed)")
 
-        let viewer = try android.open(nid: nid)
+        if backupAddress != nil {
+            _ = try android.call("account.host.set", [
+                "sharing": false, "port": 0, "udp": false, "lan": [],
+                "lanPrefixes": addresses.map { "\($0)/32" },
+            ])
+        }
+
+        if backupAddress != nil {
+            host.denyAccount.update { $0 = true }
+            let rejected = try android.open(nid: nid, autoReconnect: true)
+            defer { android.close(rejected) }
+            let _: Bool = try await awaitCondition("Explicit account rejection is terminal") {
+                let events = try android.readEvents(rejected)
+                guard let end = events.first(where: { $0["event"] as? String == "ended" }) else { return nil }
+                try require(end["reasonCode"] as? String == "denied" && end["retryable"] as? Bool == false,
+                            "Explicit account rejection was reported as a recoverable error")
+                return true
+            }
+            try require(host.exchangeLanes.read() == ["primary"], "Rejected viewer tried the backup")
+            host.denyAccount.update { $0 = false }
+            host.exchangeLanes.update { $0.removeAll() }
+            print("PASS Android preserved explicit account denial without trying the backup")
+
+            let cancelled = try android.open(nid: nid, autoReconnect: true)
+            defer { android.close(cancelled) }
+            let _: Bool = try await awaitCondition("Android opened the cancellable account handshake") {
+                host.exchangeLanes.read() == ["primary"] ? true : nil
+            }
+            android.close(cancelled)
+            try await Task.sleep(for: .seconds(1))
+            try require(host.controlLanes.read().isEmpty && host.exchangeLanes.read() == ["primary"],
+                        "Cancelled viewer completed the handshake or tried the backup")
+            print("PASS Android cancelled the in-flight account handshake without trying the backup")
+        }
+
+        let viewer = try android.open(nid: nid, autoReconnect: backupAddress != nil)
         defer { android.close(viewer) }
         var route = false
         let _: Bool = try await awaitCondition("Android control channel") {
@@ -423,6 +508,33 @@ private func makeQR(_ value: String, rustLibrary: String, output: URL) throws {
             if events.contains(where: { $0["event"] as? String == "accountRoute" && $0["label"] as? String == "局域网直连" }) { route = true }
             return route && events.contains(where: { $0["event"] as? String == "connected" }) ? true : nil
         }
+        if backupAddress != nil {
+            try require(host.controlLanes.read() == ["primary"], "Configured primary route was skipped")
+            let _: Bool = try await awaitCondition("First synthetic frame on the primary route") {
+                android.popFixtureFrame(viewer, marker: 1) ? true : nil
+            }
+            let started = ContinuousClock.now
+            host.interruptPrimary()
+            var switched = false
+            var connected = false
+            let _: Bool = try await awaitCondition("Android control recovery on authorized backup") {
+                let events = try android.readEvents(viewer)
+                for event in events {
+                    switch event["event"] as? String {
+                    case "ended": throw CheckFailure("Android viewer ended before backup: \(event["reason"] ?? "")")
+                    case "accountRoute":
+                        switched = event["selection"] as? String == "其他线路会话断开"
+                            && event["controlRoute"] as? String == "direct"
+                    case "connected" where switched: connected = true
+                    default: break
+                    }
+                }
+                return connected && host.controlLanes.read() == ["primary", "backup"]
+                    && android.popFixtureFrame(viewer, marker: 2) ? true : nil
+            }
+            print("PASS Android recovered the authenticated control hello and first synthetic frame on the authorized backup in \(started.duration(to: .now))")
+        }
+
         let mapping = "account-synthetic-mapping"
         _ = try android.map(["op": "start", "id": mapping, "host": "qd:\(nid)", "targetHost": "127.0.0.1", "targetPort": host.echoPort])
         defer { _ = try? android.map(["op": "stop", "id": mapping]) }
@@ -439,7 +551,10 @@ private func makeQR(_ value: String, rustLibrary: String, output: URL) throws {
         _ = try account.call("account.devices.remove", ["uuid": androidID])
         var ended = false
         let _: Bool = try await awaitCondition("device removal clears account and closes viewer and mapping") {
-            if let events = try? android.readEvents(viewer), events.contains(where: { $0["event"] as? String == "ended" }) { ended = true }
+            if let event = try android.readEvents(viewer).first(where: { $0["event"] as? String == "ended" }) {
+                try require(event["retryable"] as? Bool == false, "Revoked viewer remained eligible for reconnection")
+                ended = true
+            }
             let state = try android.call("account.state")
             let mapped = try android.map(["op": "status", "id": mapping])
             guard ended && state["phase"] as? String == "loggedOut" && mapped["state"] as? String == "stopped",
@@ -449,6 +564,22 @@ private func makeQR(_ value: String, rustLibrary: String, output: URL) throws {
             return true
         }
         print("PASS Android account link login, Swift QDAX1 control, full port mapping and removal")
+        if backupAddress != nil {
+            let replacement = try account.call("account.enroll.createLink")
+            guard let link = replacement["link"] as? String else { throw CheckFailure("Missing replacement login link") }
+            _ = try android.call("account.login.link", ["link": link])
+            let _: Bool = try await awaitCondition("Same account signed in again") {
+                let state = try android.call("account.state")
+                let list = state["devices"] as? [[String: Any]] ?? []
+                return state["phase"] as? String == "loggedIn"
+                    && list.contains { $0["nid"] as? Int == nid && $0["status"] as? String == "connectable" } ? true : nil
+            }
+            try await Task.sleep(for: .seconds(2))
+            let oldEvents = try android.readEvents(viewer)
+            try require(host.controlLanes.read() == ["primary", "backup"] && oldEvents.isEmpty,
+                        "Previous viewer reopened after the new login")
+            print("PASS Android re-enrollment left the revoked viewer closed")
+        }
     }
 
     private static func checkEcho(port: UInt16) async throws {
