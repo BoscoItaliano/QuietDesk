@@ -10,6 +10,7 @@ if [[ "$(docker version --format '{{.Server.Arch}}')" == arm64 ]]; then
 fi
 docker image inspect "$image" >/dev/null
 (cd windows && cargo build --locked --release --target x86_64-pc-windows-gnullvm -p quietdesk-app --bin quietdesk-wincheck)
+mkdir -p "$PWD/work"
 scratch="$(mktemp -d "$PWD/work/account-failover.XXXXXXXX")"
 trap 'rm -rf "$scratch"' EXIT
 cp "$CARGO_TARGET_DIR/x86_64-pc-windows-gnullvm/release/quietdesk-wincheck.exe" "$scratch/check.exe"
