@@ -1355,16 +1355,16 @@ public final class MediaSession: @unchecked Sendable {
         guard let prepare else { abortTransaction(retry: true); return }
         prepare { [weak self] success in
             self?.queue.async { [weak self] in
-                guard let self, !self.stopped, self.transaction?.id == id,
-                      self.transaction?.stage == .preparing,
-                      self.transaction?.awaitingUDPVerification == false else { return }
-                guard success, self.transaction?.path != .udp || self.udpVerified else {
+                guard let self, !self.stopped, let pending = self.transaction, pending.id == id,
+                      pending.stage == .preparing, !pending.awaitingUDPVerification else { return }
+                guard success, pending.path != .udp || self.udpVerified else {
                     self.abortTransaction(retry: true)
                     return
                 }
                 do {
                     self.clearDatagrams()
-                    self.cache = try MediaRetransmissionCache(stream: stream, limits: self.bufferLimits)
+                    self.cache = try MediaRetransmissionCache(stream: stream, limits: self.bufferLimits,
+                                                              clock: self.deliveryClock(for: pending.path))
                     self.reassembledAtPeer.removeAll()
                     self.sentHeaders.removeAll()
                     self.nextFrameID = 1
