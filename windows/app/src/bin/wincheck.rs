@@ -60,6 +60,18 @@ fn main() {
             println!("PASS Windows host shared without a pairing code and disconnected after account revocation");
             println!("PASS Windows signed account standalone file SHA-256 and approved TCP mapping without starting desktop capture");
         }
+        Some("account-failover") => {
+            use std::io::BufRead;
+
+            let mut input = std::io::stdin().lock();
+            let mut manifest = String::new();
+            let mut password = String::new();
+            for line in [&mut manifest, &mut password] {
+                input.read_line(line).unwrap_or_else(|error| fail("account failover fixture input", error));
+            }
+            quietdesk_windows::win::app::verify_account_failover(manifest.trim_end(), password.trim_end_matches(['\r', '\n']))
+                .unwrap_or_else(|error| fail("ordinary account failover", error));
+        }
         Some("relay-sync") => {
             use std::io::{BufRead, Write};
 

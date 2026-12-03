@@ -2459,3 +2459,6 @@ pub fn verify_id_connection(manifest: &str, host_password: &str, viewer_password
     let _ = std::fs::remove_dir_all(root);
     result
 }
+
+mod account_failover_check;
+pub use account_failover_check::verify_account_failover;
