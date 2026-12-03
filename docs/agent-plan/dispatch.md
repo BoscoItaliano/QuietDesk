@@ -136,7 +136,7 @@
 | [RWP-86　终端备份、按文件恢复与安全产品集成](cards/RWP-86.md) | 服务端 | RWP-51、RWP-84 | 受管 Mac 本地归档和恢复到新位置已合入。合成文件删除后恢复并验哈希，S3、EDR、MDM 连接器待实现 |
 | [RWP-87　组织录制归档、审阅与可选 AI 摘要](cards/RWP-87.md) | 服务端 | RWP-18、RWP-51 | 会话授权领取事件的双人同意归档已合入，迁移 034。租户隔离、保留期及清理已验，媒体录制上传待实现 |
 | [RWP-88　品牌化协助与嵌入式 SDK](cards/RWP-88.md) | 发行 | RWP-27、RWP-53 | Mac 协助品牌签名清单与宿主 SDK 已合入。服务端组织成员复核通过，正式品牌签名和真实权限待验 |
-| [RWP-89　多区域中继与弱网运行指标](cards/RWP-89.md) | 网络 | RWP-03、RWP-39 | Mac 和 Windows 按已授权线路的实测延迟及失败记录选路，遵守必经代理。Windows 同步中继已验容量、切换、取消及撤回，普通账号在隔离 Wine 经备用线路重新握手并取得显示器状态。真实跨区与生产 PAC 待验。 |
+| [RWP-89　多区域中继与弱网运行指标](cards/RWP-89.md) | 网络 | RWP-03、RWP-39 | Mac、Windows、iPhone/iPad 和 Android 已接入普通账号选路。Windows 在 Wine 中经备用线路取得显示器状态；iOS 回环在两条线路中断后恢复解码，Android 15 模拟器从设备目录连接，IPv4 中断后经 IPv6 显示了新画面。真实跨区与生产 PAC 待验。 |
 
 ## J　专业体验、生态与总验收
 
@@ -146,13 +146,13 @@
 | [RWP-91　开机盒、智能插座与硬件 KVM 集成](cards/RWP-91.md) | 外设 | RWP-23、RWP-48 | 单台设备绑定和回执隔离仿真已合入，默认关闭。036 迁移和旧登记通过复验，真实硬件、KVM 和产品入口待完成 |
 | [RWP-92　鸿蒙、ChromeOS、电视与其他终端](cards/RWP-92.md) | 移动 | RWP-59 | 网页仅看入口与遥控器焦点已合入，Chrome 通过，Android TV 模拟器验证指纹和焦点。Chromebook、电视播放和 HarmonyOS 原生待验或待实现 |
 | [RWP-93　企业私有部署、高可用与运营容量](cards/RWP-93.md) | 服务端 | RWP-48、RWP-53 | 单写冷备、人工仲裁和同机恢复演练已合入。真实跨站网络、物理隔离和客户端恢复待验 |
-| [RWP-94　截图、会后留言、设备预设与工作台](cards/RWP-94.md) | 桌面 | RWP-18、RWP-27 | Mac 的设备快捷键和标签已合入。Mac 与 iPhone/iPad 可保存获准的截图。Mac、Windows、iPhone/iPad 和 Android 均已接入按授权目标设备投递和撤回会后留言。Android 15 已验旧页面在重登后失效。Windows 可从会话菜单保存同样经批准的截图。Wine 已验取消、像素和旧流拒绝。真实文件提供方、实体双机待验。 |
+| [RWP-94　截图、会后留言、设备预设与工作台](cards/RWP-94.md) | 桌面 | RWP-18、RWP-27 | Mac 的设备快捷键和标签已合入。Mac、Windows、iPhone/iPad 和 Android 可保存获被控 Mac 批准的截图。Mac、Windows、iPhone/iPad 和 Android 均已接入按授权目标设备投递和撤回会后留言。Android 15 已验旧页面在重登后失效。Windows 可从会话菜单保存同样经批准的截图。Wine 已验取消、像素和旧流拒绝。真实文件提供方、实体双机待验。 |
 | [RWP-95　手机被协助与商用受管设备能力](cards/RWP-95.md) | 移动 | RWP-28、RWP-48、RWP-63 | 个人 Android 受助和 iOS 主动共享已合入。Android AVD 实测单独撤销键鼠后继续观看；iOS 签名真机广播和 OEM 管理硬件仍待验 |
 | [RWP-96　排班预约、并发席位与使用报表](cards/RWP-96.md) | 服务端 | RWP-48、RWP-51、RWP-70 | 组织预约、席位与报表已合入。迁移 038、夏令时、双提交与独立现场授权通过隔离复验，真实外部日历待验 |
 | [RWP-97　一对多演示、音视频会议与投屏](cards/RWP-97.md) | 桌面 | RWP-18、RWP-33、RWP-71 | Mac 四人只读演示、逐人审批、举手与移除已合入。H.264 回环、慢端隔离和撤销停帧通过，完整音视频会议与无线投屏待实现 |
 | [RWP-98　强验证、受管设备访问与数据外发规则](cards/RWP-98.md) | 服务端 | RWP-50、RWP-51 | 受管 Mac 可按组织策略在无获准输入 15–60 秒后锁定会话，通过 TOTP 或通行密钥再核验；默认关闭。真机与物理认证器待验。 |
 | [RWP-99　开放 API、产品 SDK 与用户授权的助手](cards/RWP-99.md) | 服务端 | RWP-51、RWP-88 | API v1、Python SDK 与离线建议示例已合入。039 迁移、租户设备绑定和人工批准通过；批准记录不签发桌面凭据 |
-| [RWP-100　扩展路线总验收与竞品复查](cards/RWP-100.md) | 质量 | RWP-69、RWP-70、RWP-71、RWP-72、RWP-73、RWP-74、RWP-75、RWP-76、RWP-77、RWP-78、RWP-79、RWP-80、RWP-81、RWP-82、RWP-83、RWP-84、RWP-85、RWP-86、RWP-87、RWP-88、RWP-89、RWP-90、RWP-91、RWP-92、RWP-93、RWP-94、RWP-95、RWP-96、RWP-97、RWP-98、RWP-99 | 100 张卡首轮审计与竞品复查已合入。16e658ae 六类客户端已同源验收。后续集成候选 e8260d87 通过全量回归，Windows 截图与线路补充包基于 32f222bd。各平台软件与现场缺口见总验收。 |
+| [RWP-100　扩展路线总验收与竞品复查](cards/RWP-100.md) | 质量 | RWP-69、RWP-70、RWP-71、RWP-72、RWP-73、RWP-74、RWP-75、RWP-76、RWP-77、RWP-78、RWP-79、RWP-80、RWP-81、RWP-82、RWP-83、RWP-84、RWP-85、RWP-86、RWP-87、RWP-88、RWP-89、RWP-90、RWP-91、RWP-92、RWP-93、RWP-94、RWP-95、RWP-96、RWP-97、RWP-98、RWP-99 | 100 张卡首轮审计与竞品复查已合入。16e658ae 六类客户端已同源验收。后续四端选路候选为 77d015c3，Android 截图候选 02d6b9da 已通过全量回归与实际 PNG 保存复验。各平台软件与现场缺口见总验收。 |
 
 ## 首批交接记录 · 2026-12-02
 

@@ -59,7 +59,7 @@ iOS/iPadOS 17.4 及以上的普通主控会话可从「连接详情 → 保存�
 
 Android、iOS 和 macOS 的新版请求均携带登录代际。同一账号和设备退出重登后，旧页面排队的写请求会在本机账号桥被拒绝。原有 Go 方法和省略代际的旧桥接调用均保留兼容。复验使用 schema 037。
 
-Android 15 的隔离模拟器用合成的已结束会话和授权验证了打开、投递、双方撤回和切回旧页面。另用真实签名服务和 Android JNI 的设备 ID 握手验证会话资格。在 `53019e9f` 的验证包上另走通了共享页批准、正常挂断、签名投递和手动打开；未批准的会话无法投递。缩短合成记录的剩余期限后，应用清除了到期正文和操作。实体 Android 仍待验。[连续流程](../../../outputs/agent-roadmap/rwp-94/android-notes/live-53019e9f/README.md)[Android 界面记录](../../../outputs/agent-roadmap/rwp-94/android-notes/android-15-ui.md) · [JNI 回环](../../../outputs/agent-roadmap/rwp-94/android-notes/branch-jni.log) · [服务端复验](../../../outputs/agent-roadmap/rwp-94/android-notes/merged-server.log)
+Android 15 的隔离模拟器用合成的已结束会话和授权验证了打开、投递、双方撤回和切回旧页面。另用真实签名服务和 Android JNI 的设备 ID 握手验证会话资格。在 `53019e9f` 的验证包上另走通了共享页批准、正常挂断、签名投递和手动打开；未批准的会话无法投递。缩短合成记录的剩余期限后，应用清除了到期正文和操作。实体 Android 仍待验。[连续流程](../../../outputs/agent-roadmap/rwp-94/android-notes/live-53019e9f/README.md) · [Android 界面记录](../../../outputs/agent-roadmap/rwp-94/android-notes/android-15-ui.md) · [JNI 回环](../../../outputs/agent-roadmap/rwp-94/android-notes/branch-jni.log) · [服务端复验](../../../outputs/agent-roadmap/rwp-94/android-notes/merged-server.log)
 
 
 `e804a5c1` 将已确认的批准与撤销结果保留在当前共享服务中。在账号页撤回后，重建共享页或切换画质仍显示「本次会后留言授权已撤销」，点按无效。后续新会话须重新批准。签名服务验证了原会话的发件拒绝和新会话的正常投递。[共享页状态](../../../outputs/agent-roadmap/base-e804a5c1/evidence/android-host/08-revoked-after-quality.json) · [签名复验](../../../outputs/agent-roadmap/base-e804a5c1/evidence/android-host/signed-viewer.log)
@@ -69,3 +69,19 @@ Android 15 的隔离模拟器用合成的已结束会话和授权验证了打开
 普通设备 ID 会话进行期间，被控人在「共享 → 会话工具」选中参与者后，单独确认允许接收一条会后留言。会话成功结束后，主控在「账号 → 会后留言」选择对应设备记录进行投递；收件人点「打开留言」才会看到正文。打开前可撤回，打开后双方可删除服务器记录。
 
 Windows 实现为 `f61544dc`，复用 schema 037 与现有签名账号桥。页面绑定服务器、账号、设备、登录代际和本地账号助手实例。x64 与 ARM64 通过严格编译。隔离 Wine 使用两个普通账号验证原生对话框的投递、打开前隐藏正文、明确打开和另一条留言的撤回。会话资格由隔离夹具提供。现场批准及实体 Windows 的完整会话仍待验。[Win32 复验](../../../outputs/agent-roadmap/rwp-94/windows-notes/wine-native.log) · [双架构检查](../../../outputs/agent-roadmap/rwp-94/windows-notes/merged-cross-check.log)
+
+### Windows 安装包与现场批准
+
+`c7492b58` 修正了 Windows 资源编译的中文编码。x64 和 ARM64 包内的 8 个对话框、47 处中文文案均已核对，x64 留言窗口已在 Wine 中实际显示。另用两个新安装的普通账号，从设备 ID 入口提交临时码，两次均在现场批准前断开。该环境无法读取 Windows 会话状态（`WTSSessionInfoEx`），独立批准和真实挂断后的发件资格仍需原生 Windows 复验。[各端验证包](../../../outputs/agent-roadmap/rwp-94/notes-release.md) · [窗口与收发](../../../outputs/agent-roadmap/base-c7492b58/evidence/mailbox-ui.log) · [现场批准复验记录](../../../outputs/agent-roadmap/rwp-94/windows-notes/onsite-boundary/README.md)
+
+## Android 保存远端截图
+
+普通会话连接 Mac 后，被控人须为该会话单独批准截图。主控在「更多 → 保存远端截图…」通过系统选择一个文件夹，回到会话后再点「保存当前画面」。此时应用重新检查截图权限、当前显示器与已呈现的视频流，然后从视频 Surface 复制画面。主机烧录的水印随画面保留。选取目录期间没有待写的截图，取消也不会创建文件。
+
+`04078cea` 接入了 MediaCodec 呈现回执、PixelCopy 和 JNI 权限检查，`02d6b9da` 改为在选定目录新建唯一命名的 PNG。失败或写入中撤权时，应用尝试删除本次新建文件。目标提供方离线时，未完成的新文件可能需要用户删除。[JNI 回归](../../../outputs/agent-roadmap/rwp-94/android-screenshot/merged-jni.log) · [Android 构建](../../../outputs/agent-roadmap/rwp-94/android-screenshot/folder-build.log)
+
+Android 15 模拟器通过系统目录选择器和真实 PixelCopy 保存了一张 640×360 合成 PNG。像素核对确认保留主机的组织水印。未授权、撤权和取消均未落盘；测试提供方在创建后拒绝写入时，应用删除了本次创建的文档，两处目标目录的已有文件哈希未变。长时间选址期间曾发生合成会话重连，成功保存用例在同一控制会话内完成。实体设备和全部提供方兼容性仍待验。[模拟器记录与原始证据](../../../outputs/agent-roadmap/rwp-94/android-screenshot/avd-02d6b9da/README.md) · [保存的合成画面](../../../outputs/agent-roadmap/rwp-94/android-screenshot/avd-02d6b9da/saved-frame-b.png)
+
+同一验证包另跑了 Home / 最近任务和写入中撤权。在选择器离开并返回后，点「保存当前画面」才写入恢复后显示的新素材。另一次提供方在写入 32 字节后阻塞，主机正常撤权，解除阻塞后应用删除了同一新文档，已有文件 SHA-256 保持一致。[补充回环与复现夹具](../../../outputs/agent-roadmap/rwp-94/android-screenshot/home-and-revocation/README.md)
+
+安卓截图的回退无需数据迁移。被控端可立刻撤回该会话的截图许可。需要整体回退 Android 入口时，可使用 `77d015c3` 的验证包；源码回退应一起撤销 `02d6b9da` 和 `04078cea`，以免重新引入向选中已有文档写入的中间实现。
