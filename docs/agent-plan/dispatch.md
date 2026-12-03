@@ -66,8 +66,8 @@
 | --- | --- | --- | --- |
 | [RWP-42　远端显示模式匹配与无头可行性](cards/RWP-42.md) | 媒体 | RWP-01、RWP-03 | Mac 启动核对和 Windows 现场批准的临时模式已合入，强制退出、真实驱动及热插拔待验 |
 | [RWP-43　虚拟显示器与扩展屏](cards/RWP-43.md) | 媒体 | RWP-42、RWP-16 | Windows 本机临时设备验收入口已合入；签名驱动、真实无头与扩展桌面待验 |
-| [RWP-44　AV1 分平台编解码](cards/RWP-44.md) | 媒体 | RWP-10、RWP-03 | 开发中，AV1 编解码探测、首帧协商及回退 |
-| [RWP-45　10-bit HDR 与跨平台色彩](cards/RWP-45.md) | 媒体 | RWP-10、RWP-03 | 待领取 |
+| [RWP-44　AV1 分平台编解码](cards/RWP-44.md) | 媒体 | RWP-10、RWP-03 | AV1 独立探测与回退已合入，跨语言码流及损坏帧专项已验；GPU 和手机真机待验 |
+| [RWP-45　10-bit HDR 与跨平台色彩](cards/RWP-45.md) | 媒体 | RWP-10、RWP-03 | 开发中，10-bit 色彩契约、HDR 能力与 SDR 回退 |
 | [RWP-46　手柄映射、多人和反馈](cards/RWP-46.md) | 外设 | RWP-33、RWP-16 | 待领取 |
 
 ## E　组织与受管设备
@@ -89,8 +89,8 @@
 | --- | --- | --- | --- |
 | [RWP-55　Linux 工程、打包与账号内核接入](cards/RWP-55.md) | Linux | RWP-01 | Linux 原生 CLI、账户桥与 amd64 deb 已合入；尝试联网需真实 Linux 验证 |
 | [RWP-56　Linux 原生主控](cards/RWP-56.md) | Linux | RWP-55 | Ubuntu ARM64 GNU ELF、桌面 deb 及 X11/Weston 的 TLS 首帧、控制撤销与会话结束已实测，amd64 桌面包和实机互通待验 |
-| [RWP-57　Linux X11 被控](cards/RWP-57.md) | Linux | RWP-55 | 开发中，X11 登录会话共享与本机撤销 |
-| [RWP-58　Wayland 被控与恢复边界](cards/RWP-58.md) | Linux | RWP-55 | 待领取 |
+| [RWP-57　Linux X11 被控](cards/RWP-57.md) | Linux | RWP-55 | Ubuntu ARM64 的 X11 被控已合入，Xvfb 实测批准、降权、变分辨率与注销释放；物理席位待验 |
+| [RWP-58　Wayland 被控与恢复边界](cards/RWP-58.md) | Linux | RWP-55 | 开发中，系统门户授予的 Wayland 共享与停止 |
 | [RWP-59　浏览器端到端互通原型](cards/RWP-59.md) | Web | RWP-01 | 双浏览器原型已验；新版主机 WebRTC 配对方案已选定 |
 | [RWP-60　中继浏览器入口和短期网页设备](cards/RWP-60.md) | Web | RWP-59、RWP-04 | 新版主机配对、短期浏览器身份及账号会合已合并；生产 HTTPS、双公网待验 |
 | [RWP-61　网页主控首个闭环](cards/RWP-61.md) | Web | RWP-60 | 已合入，Chrome/WebKit 账号会话、持续键鼠和撤回已验；正式 Safari 与公网待验 |
@@ -219,6 +219,9 @@
 
 - **63** 在 `a642281` 合入 ReplayKit 仅观看广播。父任务复跑了同意、结束与重连、H.264 和旧端协商模拟，核对未签名 IPA 内 App 与扩展的架构及身份。实际系统广播和 App Group 签名授权待真机。[接入条件](cards/RWP-63.md)
 - **65** 在 `8822dfe9` 合入会话指标观察调整。合成负载三轮中，20 次指标更新在无关窗口产生的刷新数由 20 降至 0；设备表与设置操作自身的次数保持一致。父任务复验应用检查 83 项、连接恢复 11 项。真实用户卡顿仍缺复现。
+
+- **44** 的 `b95c252d` 接入 Windows/Android AV1 编解码探测和 Apple 硬解探测，`487554e9` 将 AV1 与 H.264/HEVC Annex B 转换入口区分。主线已复验实际序列头、关键帧、重新协商和 H.264 回退。M2 Pro 的硬解探测结果为不可用。[样本和设备边界](RWP-44-validation.md)
+- **57** 的 `71940fb8` 接入 X11 现场批准入口，`b988fcad` 修正跨平台锁屏和注销提示。Ubuntu ARM64/Xvfb 的隔离测试验证了 H.264 的 1024×768 和 800×600 两种实收画面，以及锁屏和注销时释放按键。实际用户席位切换和物理设备待验。[X11 验收](cards/RWP-57.md)
 
 ## 领取登记
 
