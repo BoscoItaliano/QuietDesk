@@ -67,7 +67,7 @@
 | [RWP-42　远端显示模式匹配与无头可行性](cards/RWP-42.md) | 媒体 | RWP-01、RWP-03 | Mac 启动核对和 Windows 现场批准的临时模式已合入，强制退出、真实驱动及热插拔待验 |
 | [RWP-43　虚拟显示器与扩展屏](cards/RWP-43.md) | 媒体 | RWP-42、RWP-16 | Windows 本机临时设备验收入口已合入；签名驱动、真实无头与扩展桌面待验 |
 | [RWP-44　AV1 分平台编解码](cards/RWP-44.md) | 媒体 | RWP-10、RWP-03 | AV1 独立探测与回退已合入，跨语言码流及损坏帧专项已验；GPU 和手机真机待验 |
-| [RWP-45　10-bit HDR 与跨平台色彩](cards/RWP-45.md) | 媒体 | RWP-10、RWP-03 | Apple Main10/P3/PQ、SDR 映射及回退已合入；Windows 接入中，实体 HDR 待验 |
+| [RWP-45　10-bit HDR 与跨平台色彩](cards/RWP-45.md) | 媒体 | RWP-10、RWP-03 | Apple 与 Windows Main10/PQ、SDR 回退已合入。Windows 双架构交叉检查及 MP4 独立解码通过，实体 HDR 待验 |
 | [RWP-46　手柄映射、多人和反馈](cards/RWP-46.md) | 外设 | RWP-33、RWP-16 | 开发中，手柄状态、授权、释放与反馈 |
 
 ## E　组织与受管设备
@@ -104,8 +104,8 @@
 | --- | --- | --- | --- |
 | [RWP-65　分拆 DeskModel 与观察范围](cards/RWP-65.md) | Apple | RWP-02、RWP-03 | 会话指标的观察范围已拆分，合成负载及多窗口回归通过；其余状态仍依原有拥有者管理 |
 | [RWP-66　Swift 严格并发与采集生命周期](cards/RWP-66.md) | Apple | RWP-65 | 严格并发诊断与媒体停止、显示刷新、采集回调修复已合入，真实热插拔和其余告警待验 |
-| [RWP-67　macOS、iOS 国际化与无障碍](cards/RWP-67.md) | Apple | RWP-02 | 开发中，Apple 端本地化和无障碍关键流程 |
-| [RWP-68　Windows、Android、Web 国际化](cards/RWP-68.md) | 桌面 | RWP-18、RWP-62 | 待领取 |
+| [RWP-67　macOS、iOS 国际化与无障碍](cards/RWP-67.md) | Apple | RWP-02 | 中英文连接与现场授权等关键流程已合入。隔离 Mac 窄窗、iOS 最大辅助字号已验，真机 VoiceOver 和硬件键盘待验 |
+| [RWP-68　Windows、Android、Web 国际化](cards/RWP-68.md) | 桌面 | RWP-18、RWP-62 | 开发中，Windows、Android 与网页本地化 |
 | [RWP-69　基础路线完整性与发布候选验收](cards/RWP-69.md) | 质量 | RWP-17、RWP-29、RWP-41、RWP-43、RWP-44、RWP-45、RWP-46、RWP-54、RWP-64、RWP-66、RWP-67、RWP-68 | 待领取 |
 
 ## H　服务台、企业协作与外设
@@ -114,7 +114,7 @@
 | --- | --- | --- | --- |
 | [RWP-70　服务台、工单与技术员转派](cards/RWP-70.md) | 服务端 | RWP-18、RWP-27、RWP-47 | 组织服务台、工单和转派已合入，迁移 028 和服务端撤权已复验，旧客户端实际断开待验 |
 | [RWP-71　角色互换、演示与多人指针](cards/RWP-71.md) | 桌面 | RWP-30、RWP-31、RWP-33 | 待领取 |
-| [RWP-72　限定应用/窗口的远程协助](cards/RWP-72.md) | 桌面 | RWP-18、RWP-28 | 待领取 |
+| [RWP-72　限定应用/窗口的远程协助](cards/RWP-72.md) | 桌面 | RWP-18、RWP-28 | 开发中，现场选择单个窗口共享 |
 | [RWP-73　跨设备屏幕墙与只读监看](cards/RWP-73.md) | 桌面 | RWP-18、RWP-48 | 待领取 |
 | [RWP-74　手机现场摄像协助与 AR 标注](cards/RWP-74.md) | 移动 | RWP-33、RWP-40 | 待领取 |
 | [RWP-75　本地麦克风和摄像头映射到远端应用](cards/RWP-75.md) | 外设 | RWP-33、RWP-16 | 待领取 |
@@ -130,7 +130,7 @@
 | [RWP-80　RDP、VNC、SSH 与远程应用入口](cards/RWP-80.md) | 桌面 | RWP-18、RWP-39 | 待领取 |
 | [RWP-81　SAML、LDAP 与 SCIM 生命周期](cards/RWP-81.md) | 服务端 | RWP-52 | 待领取 |
 | [RWP-82　条件访问、MSP 客户隔离与限时审批](cards/RWP-82.md) | 服务端 | RWP-48、RWP-50 | 待领取 |
-| [RWP-83　Webhook、SIEM 与工单连接器](cards/RWP-83.md) | 服务端 | RWP-51、RWP-70 | 待领取 |
+| [RWP-83　Webhook、SIEM 与工单连接器](cards/RWP-83.md) | 服务端 | RWP-51、RWP-70 | 开发中，组织事件订阅与连接器 |
 | [RWP-84　设备资产、健康监测与告警](cards/RWP-84.md) | 服务端 | RWP-47、RWP-51 | 待领取 |
 | [RWP-85　受管补丁与软件分发](cards/RWP-85.md) | 发行 | RWP-53、RWP-84 | 待领取 |
 | [RWP-86　终端备份、按文件恢复与安全产品集成](cards/RWP-86.md) | 服务端 | RWP-51、RWP-84 | 待领取 |
