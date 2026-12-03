@@ -1,6 +1,10 @@
 # RWP-41 collaboration and session tools validation
 
-Status: partial integration evidence. Physical acceptance and the remainder of the combined run are open.
+The combined synthetic three-viewer scenario passed on the integration checkout at `2f581528`. Physical acceptance remains open.
+
+## Combined rerun
+
+The parent reran the corrected fixture with the Mac application objects built from `2f581528`, fresh temporary identities, an isolated print panel and the existing fixed SSH test service. The synthetic camera supplied a frame after the viewer was ready. A received the camera and PDF after approval, started recording on an H.264 frame, then finalized its recording on withdrawal. B and C received neither the PDF nor a recording notice. Closing A’s terminal connection preserved the desktop streams. A released its held key before B took input. C continued viewing and generated zero input events. After B disconnected, A and C kept receiving video and the legacy-mode peer joined with optional extensions disabled. The harness used Swift peers and synthetic video; the cross-platform and physical limits below still apply.
 
 ## Baseline and environment
 
@@ -8,7 +12,7 @@ The test branch started at `eb6754b0`. Both the test branch and the local main a
 
 The new run used Apple Silicon macOS 26.5.2 (25F84), an ad hoc signed background bundle with ID `local.quietdesk.checks.rwp41`, independent ephemeral PSKs and a temporary home. It linked the ordinary Mac `HostSession`, `MacHostSessionTools`, `ViewerSessionTools`, collaboration, and peripheral types. The fixture drives admission and handoff via `InboundControlPolicy` and session methods. Local clicks, system permissions, desktop capture, and the full `DeskModel` application entry points are outside this fixture. Its three modern peers all use Swift. Existing Rust, iOS, and Android results below supply cross-platform protocol evidence at their respective baselines.
 
-## Evidence matrix
+## Initial run at eb6754b0 and separate evidence
 
 | Workflow | RWP-41 run | Separate evidence and remaining scope |
 | --- | --- | --- |
@@ -34,8 +38,8 @@ The new run used Apple Silicon macOS 26.5.2 (25F84), an ad hoc signed background
 
 ## Reproduction and on-site checks
 
-Use the handoff archive's reproduction sources in a disposable checkout of the baseline. The native runner links the application objects plus the existing audio and encoder fixtures, and accepts `RWP41_SSH_FIXTURE` pointing to the existing fixed fixture executable. The camera correction waits for acknowledgement by supplying repeated synthetic frames. The previous executable and its raw transcript retain the original failure. No production regression was demonstrated, so this documentation commit changes no application code.
+Use the handoff archive's reproduction sources in a disposable checkout of the baseline. The native runner links the application objects plus the existing audio and encoder fixtures, and accepts `RWP41_SSH_FIXTURE` pointing to the existing fixed fixture executable. The camera correction waits for acknowledgement by supplying repeated synthetic frames; the combined rerun above exercised that correction. The previous executable and its raw transcript retain the original failure. No production regression was demonstrated, so this documentation commit changes no application code.
 
 For on-site acceptance use one isolated Mac host, two supported controllers, and one viewing-only peer, then repeat with the relevant current Windows or mobile viewer and an actual old client. Keep separate devices, accounts or pairing identities and two displays with different DPI or rotation. Hold a key on A while the owner transfers control to B, and record A's key release, the sole active holder and frame continuity for A/C. Repeat under shaping or actual relay with a bounded file transfer and approved print job in progress. Record separate timestamps for recording request, approval, first saved frame and withdrawal, as well as last camera image and last voice frame. Test a second file request while a different session is transferring, cancel one job, and confirm the other viewers and files remain intact. Use disposable files and a test printer queue. Repeat terminal approval, denial and revoke with the owner's preconfigured interactive test endpoint, and record the other two viewers' frame counters around each action.
 
-The run emitted one arm64 debug application and one signed arm64 test bundle. A fixture compile attempt failed in type checking before output. No new package was built. The inherited RWP-38 Mac Universal candidate and archive evidence are scoped to that earlier candidate. The parent can integrate this report independently of the remaining acceptance. Revert the documentation commit to roll back the repository change, and remove the reproduction and logs to clean up the local test artifacts.
+The run emitted one arm64 debug application and one signed arm64 test bundle. A fixture compile attempt failed in type checking before output. No new package was built. The inherited RWP-38 Mac Universal candidate and archive evidence are scoped to that earlier candidate. The follow-up used a separate application build and test bundle. Revert the documentation commit to roll back the repository change, and remove the reproduction and logs to clean up the local test artifacts.
