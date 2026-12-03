@@ -270,6 +270,9 @@ pub trait ViewerPlatform {
         Err(DeskError::platform("本机麦克风不可用"))
     }
 
+    /// Poll or deliver a microphone extension body after bilateral capability negotiation.
+    fn session_microphone(&mut self, _peer: &PeerHandle, _body: Option<&[u8]>) {}
+
     fn session_capabilities(&self) -> &[SessionCapability] {
         &[]
     }
@@ -492,6 +495,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         progress: &progress,
     };
     let hello_by = Instant::now() + HELLO_TIMEOUT;
+    let mut microphone_poll = crate::peer::microphone_poll();
     let end = loop {
         let collaboration_by = session
             .mobile_collaboration
@@ -517,6 +521,10 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
             .map(|time| session.collaboration_started + Duration::from_millis(time));
         session.sync_gamepad_access();
         let outcome = tokio::select! {
+            _ = microphone_poll.tick(), if session.capabilities.supports(SessionCapability::SessionMicrophone) => {
+                session.platform.session_microphone(&peer, None);
+                Ok(())
+            }
             _ = tokio::time::sleep_until(collaboration_by.unwrap_or(hello_by)), if collaboration_by.is_some() => {
                 session.sync_collaboration();
                 Ok(())
@@ -780,6 +788,9 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             return self.connected(initial_hello(&message)?);
         };
         match message.kind {
+            MessageKind::SessionMicrophone if self.capabilities.supports(SessionCapability::SessionMicrophone) => {
+                self.platform.session_microphone(self.peer, Some(&message.payload));
+            }
             MessageKind::CapabilityOffer => {
                 self.capabilities.receive(&message.payload)?;
                 if self.supports_handoff() {

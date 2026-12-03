@@ -31,6 +31,12 @@ impl Default for PeerConfig {
     }
 }
 
+pub(crate) fn microphone_poll() -> tokio::time::Interval {
+    let mut interval = tokio::time::interval(Duration::from_millis(10));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    interval
+}
+
 #[derive(Debug)]
 pub enum PeerEvent {
     Message(Message),
@@ -79,6 +85,14 @@ impl PeerHandle {
     /// a connection that has closed drops it, and `PeerEvent::Closed` tells the session why it closed.
     pub fn send(&self, message: &Message) -> Result<()> {
         self.enqueue(message, None)
+    }
+
+    /// A stale microphone period is less useful than timely control traffic.
+    pub fn send_microphone_period(&self, message: &Message) -> Result<()> {
+        if self.queued_send_bytes() < 512 * 1024 {
+            self.send(message)?;
+        }
+        Ok(())
     }
 
     /// Dedicated video connections may pace media without delaying input on the control connection.

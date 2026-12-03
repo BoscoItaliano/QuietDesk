@@ -1,4 +1,5 @@
 use super::native::*;
+use crate::session_microphone::{self, Microphone};
 use quietdesk_core::{
     DeskError,
     display::{DisplaySwitch, HostDisplays, RemoteDisplayInfo},
@@ -201,6 +202,7 @@ pub struct Platform {
     canvas: Option<u32>,
     generation: u32,
     paused: bool,
+    pub(super) microphone: Option<Microphone>,
 }
 
 impl Platform {
@@ -219,6 +221,7 @@ impl Platform {
             canvas: None,
             generation: 0,
             paused: false,
+            microphone: None,
         }
     }
 
@@ -299,6 +302,20 @@ fn keycode(key: PcKey) -> Option<u8> {
 }
 
 impl HostPlatform for Platform {
+    fn session_capabilities(&self) -> &[quietdesk_core::capabilities::SessionCapability] {
+        if self.microphone.is_some() {
+            session_microphone::CAPABILITIES
+        } else {
+            &[]
+        }
+    }
+
+    fn session_microphone(&mut self, peer: &quietdesk_core::peer::PeerHandle, body: Option<&[u8]>) {
+        if let Some(microphone) = &mut self.microphone {
+            microphone.update(peer, body);
+        }
+    }
+
     fn host_platform(&self) -> Option<&'static str> {
         Some("linux")
     }
@@ -535,6 +552,7 @@ impl HostPlatform for Platform {
     }
 
     fn stop(&mut self) {
+        self.microphone.take();
         self.capture = None;
     }
 }

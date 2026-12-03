@@ -1,7 +1,10 @@
 mod native;
 mod platform;
 
-use crate::Result;
+use crate::{
+    Result,
+    session_microphone::{Action as MicAction, Microphone, Panel as MicPanel, Status as MicStatus},
+};
 use native::*;
 use platform::{Platform, Portal, Screen, Source};
 use quietdesk_core::{
@@ -79,6 +82,32 @@ impl Panel {
             )
         }
     }
+
+    fn microphone(&self, status: MicStatus) {
+        let label = match status {
+            MicStatus::Unavailable => "",
+            MicStatus::Ready => "Session microphone off",
+            MicStatus::Pending => {
+                "Viewer requests a microphone for local apps. Approve only if you want to make this audio available."
+            }
+            MicStatus::Starting => "Starting the QuietDesk Session Microphone",
+            MicStatus::Live => {
+                "Session microphone enabled. Select QuietDesk Session Microphone as the input in your app."
+            }
+            MicStatus::Muted => "Session microphone muted by the sender",
+            MicStatus::Stopped => "Session microphone stopped",
+            MicStatus::Failed => "PipeWire session microphone stopped",
+        };
+        let label = CString::new(label).unwrap();
+        unsafe {
+            qd_panel_microphone(
+                self.0.as_ptr(),
+                label.as_ptr(),
+                i32::from(status == MicStatus::Pending),
+                i32::from(status.in_use()),
+            );
+        }
+    }
 }
 
 impl Drop for Panel {
@@ -104,7 +133,16 @@ async fn action(panel: &Panel, status: &impl Fn() -> Option<DesktopWait>) -> Res
     }
 }
 
-pub fn run(bind: Option<&str>) -> Result<()> {
+pub fn run(args: &[&str]) -> Result<()> {
+    let (microphone, args) = match args {
+        ["--session-microphone", rest @ ..] => (Some(MicPanel::default()), rest),
+        _ => (None, args),
+    };
+    let bind = match args {
+        [] => None,
+        [bind] => Some(*bind),
+        _ => return Err("Invalid share command. See quietdesk --help.".into()),
+    };
     let address: SocketAddr = bind.unwrap_or("0.0.0.0:9999").parse()?;
     let wayland = std::env::var_os("XDG_SESSION_TYPE").is_some_and(|value| value == "wayland")
         || std::env::var_os("WAYLAND_DISPLAY").is_some();
@@ -124,9 +162,14 @@ pub fn run(bind: Option<&str>) -> Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(share(address, &panel, source, portal.as_ref(), || {
-            login.status()
-        }))
+        .block_on(share(
+            address,
+            &panel,
+            source,
+            portal.as_ref(),
+            microphone,
+            || login.status(),
+        ))
 }
 
 async fn authenticated_connection(
@@ -147,6 +190,7 @@ async fn share(
     panel: &Panel,
     source: Source,
     portal: Option<&Arc<Portal>>,
+    microphone: Option<MicPanel>,
     status: impl Fn() -> Option<DesktopWait>,
 ) -> Result<()> {
     if action(panel, &status).await? != 1 || status().is_some() {
@@ -241,6 +285,7 @@ async fn share(
     }
     .into();
     let mut platform = Platform::new(source, desktop_status, input_allowed.clone());
+    platform.microphone = microphone.clone().map(Microphone::receiver);
     let options = HostOptions {
         name,
         device_id: None,
@@ -258,8 +303,21 @@ async fn share(
     panel.show(if allow_control { 4 } else { 3 }, &detail, false);
     let monitor = async {
         let mut next_check = time::Instant::now();
+        let mut last_mic = (0, MicStatus::Unavailable);
         loop {
             match panel.poll() {
+                action @ (6 | 7) => {
+                    if let Some(microphone) = &microphone {
+                        microphone.lock().unwrap().action = Some((
+                            last_mic.0,
+                            if action == 6 {
+                                MicAction::Accept
+                            } else {
+                                MicAction::Stop
+                            },
+                        ));
+                    }
+                }
                 4 => {
                     input_allowed.store(false, Ordering::Release);
                     let _ = commands.send(HostCommand::AllowControl(false));
@@ -270,6 +328,16 @@ async fn share(
                     break;
                 }
                 _ => {}
+            }
+            if let Some(microphone) = &microphone {
+                let state = {
+                    let mic = microphone.lock().unwrap();
+                    (mic.id, mic.status)
+                };
+                if state != last_mic {
+                    panel.microphone(state.1);
+                    last_mic = state;
+                }
             }
             let portal_failure = portal.and_then(|portal| portal.status());
             if portal_failure.is_some() || time::Instant::now() >= next_check {
@@ -313,6 +381,8 @@ async fn share(
             if event == HostEvent::ControlPermission(false) { panel.show(3, &detail, false); }
         }) => reason,
     };
+    drop(platform);
+    panel.microphone(MicStatus::Unavailable);
     if let Some(portal) = portal {
         portal.cancel();
     }

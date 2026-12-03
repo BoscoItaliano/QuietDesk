@@ -1,4 +1,5 @@
 use super::{Shared, native::*, playback};
+use crate::session_microphone::{self, Microphone};
 use quietdesk_core::audio_session::AudioPlayback;
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::media::{DecodeReceipt, MediaStreamId};
@@ -127,6 +128,7 @@ pub struct Platform {
     committed: Option<MediaStreamId>,
     staged: Option<Arc<Frame>>,
     hevc_failed: bool,
+    pub(super) microphone: Option<Microphone>,
 }
 
 impl Platform {
@@ -148,6 +150,7 @@ impl Platform {
             committed: None,
             staged: None,
             hevc_failed: false,
+            microphone: None,
         }
     }
 
@@ -205,6 +208,20 @@ impl Platform {
 }
 
 impl ViewerPlatform for Platform {
+    fn session_capabilities(&self) -> &[quietdesk_core::capabilities::SessionCapability] {
+        if self.microphone.is_some() {
+            session_microphone::CAPABILITIES
+        } else {
+            &[]
+        }
+    }
+
+    fn session_microphone(&mut self, peer: &quietdesk_core::peer::PeerHandle, body: Option<&[u8]>) {
+        if let Some(microphone) = &mut self.microphone {
+            microphone.update(peer, body);
+        }
+    }
+
     fn video_capabilities(&self) -> ViewerVideoCapabilities {
         ViewerVideoCapabilities {
             decoders: [VideoCodec::H264, VideoCodec::Hevc]

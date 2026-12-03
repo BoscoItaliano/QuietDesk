@@ -73,7 +73,7 @@ Source: quietdesk-client
 Section: net
 Priority: optional
 Maintainer: QuietDesk
-Build-Depends: libsdl2-dev (>= 2.26), libgtk-3-dev, libxcb1-dev, libxcb-xtest0-dev, libsystemd-dev, libavcodec-dev, libavutil-dev, libswscale-dev, libgstreamer-plugins-base1.0-dev
+Build-Depends: libsdl2-dev (>= 2.26), libgtk-3-dev, libxcb1-dev, libxcb-xtest0-dev, libsystemd-dev, libavcodec-dev, libavutil-dev, libswscale-dev, libgstreamer-plugins-base1.0-dev, libpipewire-0.3-dev
 
 Package: quietdesk-client
 Architecture: any
