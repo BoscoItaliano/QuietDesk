@@ -28,7 +28,7 @@ pub fn capture(epoch: NonZeroU32, redundant: bool, paused: bool, fail: bool) -> 
                         encoder.reset_after_pause()?;
                     }
                     _ = tick.tick(), if !state.paused => {
-                        let pcm = std::array::from_fn(|n| {
+                        let pcm: [f32; INTERLEAVED_SAMPLES] = std::array::from_fn(|n| {
                             let frequency = [440.0, 880.0][n % CHANNELS];
                             let frame = base + n / CHANNELS;
                             (0.15 * (std::f64::consts::TAU * frequency * frame as f64 / f64::from(SAMPLE_RATE)).sin()) as f32
