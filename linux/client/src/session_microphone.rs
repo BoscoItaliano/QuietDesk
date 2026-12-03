@@ -137,6 +137,7 @@ pub struct Microphone {
     id: u64,
     deadline: Instant,
     device: Option<Device>,
+    send_consent: Option<Arc<()>>,
 }
 
 impl Microphone {
@@ -156,10 +157,13 @@ impl Microphone {
             id: 0,
             deadline: Instant::now(),
             device: None,
+            send_consent: None,
         }
     }
 
     fn publish(&mut self, status: Status) {
+        self.send_consent =
+            (status == Status::Live && matches!(self.role, Role::Sender(_))).then(|| Arc::new(()));
         self.status = status;
         let mut panel = self.panel.lock().unwrap();
         panel.status = status;
@@ -172,11 +176,13 @@ impl Microphone {
         body.extend(self.id.to_be_bytes());
         body.extend(payload);
         let message = Message::new(MessageKind::SessionMicrophone, body);
-        let _ = if tag == AUDIO {
-            peer.send_microphone_period(&message)
+        if tag == AUDIO {
+            if let Some(consent) = &self.send_consent {
+                let _ = peer.send_microphone_period(&message, consent);
+            }
         } else {
-            peer.send(&message)
-        };
+            let _ = peer.send(&message);
+        }
     }
 
     fn stop(&mut self, peer: &PeerHandle, status: Status) {

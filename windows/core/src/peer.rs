@@ -10,7 +10,7 @@ use crate::wire::{self, MAXIMUM_MESSAGE_BYTES, Message, MessageKind};
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -47,10 +47,16 @@ pub enum PeerEvent {
     Closed(DeskError),
 }
 
+enum Delivery {
+    Ordered,
+    PacedVideo(u32),
+    Microphone(Weak<()>),
+}
+
 enum Outgoing {
     Message {
         bytes: Vec<u8>,
-        video_target: Option<u32>,
+        delivery: Delivery,
     },
     /// Send what is queued, then close; with a reason when the connection itself gave up.
     Close(Option<DeskError>),
@@ -84,13 +90,15 @@ impl PeerHandle {
     /// Queues a message behind those already queued. An error means the message itself cannot be sent;
     /// a connection that has closed drops it, and `PeerEvent::Closed` tells the session why it closed.
     pub fn send(&self, message: &Message) -> Result<()> {
-        self.enqueue(message, None)
+        self.enqueue(message, Delivery::Ordered)
     }
 
-    /// A stale microphone period is less useful than timely control traffic.
-    pub fn send_microphone_period(&self, message: &Message) -> Result<()> {
-        if self.queued_send_bytes() < 512 * 1024 {
-            self.send(message)?;
+    /// The sender owns consent for the current unmuted interval. Dropping it invalidates queued periods.
+    pub fn send_microphone_period(&self, message: &Message, consent: &Arc<()>) -> Result<()> {
+        debug_assert_eq!(message.kind, MessageKind::SessionMicrophone);
+        // Four 20 ms PCM periods fit within this control-channel budget.
+        if self.queued_send_bytes() + message.payload.len() + 5 <= 8 * 1024 {
+            self.enqueue(message, Delivery::Microphone(Arc::downgrade(consent)))?;
         }
         Ok(())
     }
@@ -98,16 +106,16 @@ impl PeerHandle {
     /// Dedicated video connections may pace media without delaying input on the control connection.
     pub(crate) fn send_video(&self, message: &Message, megabits: u32) -> Result<()> {
         debug_assert_eq!(message.kind, MessageKind::MediaFrame);
-        self.enqueue(message, Some(megabits))
+        self.enqueue(message, Delivery::PacedVideo(megabits))
     }
 
-    fn enqueue(&self, message: &Message, video_target: Option<u32>) -> Result<()> {
+    fn enqueue(&self, message: &Message, delivery: Delivery) -> Result<()> {
         let bytes = message.framed()?;
         // Video is paced by acknowledgements, so a queue this deep means the path has stalled.
         if self.shared.pending_bytes.fetch_add(bytes.len(), Ordering::Relaxed) + bytes.len() > MAXIMUM_MESSAGE_BYTES * 2 {
             let _ = self.outgoing.send(Outgoing::Close(Some(DeskError::Network("网络发送队列已满".to_string()))));
         } else {
-            let _ = self.outgoing.send(Outgoing::Message { bytes, video_target });
+            let _ = self.outgoing.send(Outgoing::Message { bytes, delivery });
         }
         Ok(())
     }
@@ -267,12 +275,13 @@ where
             let stopped = loop {
                 tokio::select! {
                     next = queued.recv() => match next {
-                        Some(Outgoing::Message { bytes, video_target }) => {
-                            if shared.retiring.load(Ordering::Acquire) {
+                        Some(Outgoing::Message { bytes, delivery }) => {
+                            let muted = matches!(&delivery, Delivery::Microphone(consent) if consent.strong_count() == 0);
+                            if shared.retiring.load(Ordering::Acquire) || muted {
                                 shared.pending_bytes.fetch_sub(bytes.len(), Ordering::Relaxed);
                                 continue;
                             }
-                            let written = if let Some(target) = video_target {
+                            let written = if let Delivery::PacedVideo(target) = delivery {
                                 let now = Instant::now();
                                 let pacing = pacer.get_or_insert_with(|| VideoPacer::at(target, now));
                                 pacing.set_target(target, now);
@@ -384,6 +393,47 @@ mod tests {
             }
         };
         assert!((0.0..1000.0).contains(&round_trip));
+    }
+
+    #[tokio::test]
+    async fn paused_microphone_discards_queued_periods_without_interrupting_the_desktop() {
+        let (left, right) = tokio::io::duplex(16);
+        let (sender, _events) = spawn(left, PeerConfig::default());
+        let desktop = Message::new(MessageKind::Input, vec![7; 512]);
+        sender.send(&desktop).unwrap();
+        tokio::task::yield_now().await;
+
+        let packet = |tag, sample: Option<u8>| {
+            let mut payload = vec![tag];
+            payload.extend_from_slice(&1u64.to_be_bytes());
+            if let Some(value) = sample {
+                payload.resize(9 + 1920, value);
+            }
+            Message::new(MessageKind::SessionMicrophone, payload)
+        };
+        let old = Arc::new(());
+        for _ in 0..10 {
+            sender.send_microphone_period(&packet(4, Some(1)), &old).unwrap();
+        }
+        assert!(sender.queued_send_bytes() > 1920 && sender.queued_send_bytes() <= 8 * 1024);
+        drop(old);
+        let mute = packet(5, None);
+        let resume = packet(6, None);
+        sender.send(&mute).unwrap();
+        sender.send(&resume).unwrap();
+
+        let (_peer, mut incoming) = spawn(right, PeerConfig::default());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for expected in [desktop, mute, resume] {
+                assert_eq!(next_message(&mut incoming).await.unwrap(), expected);
+            }
+            let current = Arc::new(());
+            let live = packet(4, Some(9));
+            sender.send_microphone_period(&live, &current).unwrap();
+            assert_eq!(next_message(&mut incoming).await.unwrap().payload, live.payload);
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test(start_paused = true)]

@@ -48,9 +48,12 @@ attempt within one transport connection.
 
 The viewer opens its selected input after host approval. The receiver
 writes PCM for the active, unmuted request. PipeWire fills underruns with
-silence. The app bounds the local PCM queues to four periods and drops
-new audio periods when the transport backs up. Raw audio uses about
-768 kbit/s before transport headers.
+silence. The app bounds the local PCM queues to four periods. The sender
+drops new periods when pending control-channel writes would exceed 8 KiB.
+Muting or stopping invalidates audio still in the application send queue.
+A frame already being written and audio already in transport or playback
+buffers can finish. The host clears its PCM buffer on mute and removes the
+source on local revocation. Raw audio uses about 768 kbit/s before headers.
 
 ## Isolated acceptance
 
