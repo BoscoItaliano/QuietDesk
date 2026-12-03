@@ -59,6 +59,10 @@ final class AccountCredentialTable: @unchecked Sendable {
         }
     }
 
+    func isCurrent(_ id: UUID) -> Bool {
+        lock.withLock { storage[id].map { $0.entry.deadline > ContinuousClock.now } ?? false }
+    }
+
     func key(for id: UUID) -> PairingKey? {
         lock.withLock {
             guard let entry = storage[id]?.entry, entry.deadline > ContinuousClock.now else { return nil }

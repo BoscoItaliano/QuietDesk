@@ -14,6 +14,11 @@ import (
 
 func sessionPolicy(ctx context.Context, tx *sql.Tx, target Resource) (wire.OrganizationSessionPolicy, error) {
 	policy := wire.OrganizationSessionPolicy{Sources: []wire.OrganizationPolicySource{}}
+	var err error
+	policy.DataRules, err = dataRules(ctx, tx, target.OrganizationID)
+	if err != nil {
+		return policy, err
+	}
 	rows, err := tx.QueryContext(ctx, `SELECT COALESCE(group_id,''),COALESCE(machine_id,''),version,deny_control,watermark
 		FROM organization_policy_versions
 		WHERE organization_id=? AND version IN (

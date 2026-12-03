@@ -28,6 +28,10 @@ func (k *Kernel) ViewerStartOrganization(ctx context.Context, req wire.Organizat
 		return ExchangeStart{}, err
 	}
 	req.DirectoryEpoch = nil
+	req.DataRulesCapability = ""
+	if slices.Contains(k.metadata.Caps, wire.OrganizationDataRulesCapability) {
+		req.DataRulesCapability = wire.OrganizationDataRulesCapability
+	}
 	var grant wire.OrganizationGrant
 	if err := k.deviceRequest(ctx, active, http.MethodPost, wire.OrganizationGrantIssuePath, req, &grant); err != nil {
 		return ExchangeStart{}, err
@@ -64,6 +68,9 @@ func (k *Kernel) checkOrganizationGrant(ctx context.Context, active session, req
 	req.Action = wire.OrganizationDesktopAction
 	if slices.Contains(k.metadata.Caps, wire.OrganizationPolicyCapability) {
 		req.PolicyCapability = wire.OrganizationPolicyCapability
+		if slices.Contains(k.metadata.Caps, wire.OrganizationDataRulesCapability) {
+			req.DataRulesCapability = wire.OrganizationDataRulesCapability
+		}
 	} else if slices.Contains(k.metadata.Caps, wire.OrganizationViewOnlyCapability) {
 		req.PolicyCapability = wire.OrganizationViewOnlyCapability
 	}
@@ -145,7 +152,9 @@ func sameOrganizationPolicy(a, b *wire.OrganizationSessionPolicy) bool {
 	if a == nil || b == nil {
 		return a == nil && b == nil
 	}
-	return a.OrganizationPermissionProfile == b.OrganizationPermissionProfile && slices.Equal(a.Sources, b.Sources)
+	sameRules := a.DataRules == nil && b.DataRules == nil ||
+		a.DataRules != nil && b.DataRules != nil && *a.DataRules == *b.DataRules
+	return sameRules && a.OrganizationPermissionProfile == b.OrganizationPermissionProfile && slices.Equal(a.Sources, b.Sources)
 }
 
 type OrganizationCredentialStatus struct {
@@ -182,7 +191,7 @@ func (k *Kernel) OrganizationCredentialStatus(ctx context.Context, credential st
 	if err == nil && sameOrganizationPolicy(grant.policy, lease.Policy) {
 		return OrganizationCredentialStatus{OK: true, State: "online"}
 	}
-	if err != nil && PublicError(err).Code == ErrNetwork.Code {
+	if err != nil && PublicError(err).Code == ErrNetwork.Code && (grant.policy == nil || grant.policy.DataRules == nil) {
 		return OrganizationCredentialStatus{OK: true, State: "offline"}
 	}
 	delete(k.organizationGrants, credential)

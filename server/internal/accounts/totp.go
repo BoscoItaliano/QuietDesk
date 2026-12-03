@@ -9,11 +9,13 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	"quietdesk/account/wire"
 	"quietdesk/server/internal/audit"
 	"quietdesk/server/internal/auth"
 	"quietdesk/server/internal/config"
+	"quietdesk/server/internal/ratelimit"
 	"quietdesk/server/internal/store"
 )
 
@@ -182,4 +184,40 @@ func (s *Service) consumeFactor(ctx context.Context, tx *sql.Tx, account Account
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE accounts SET recovery_codes=? WHERE id=?`, string(encoded), account.ID)
 	return err
+}
+
+// VerifyWebTOTP consumes a live code in the same transaction as the sensitive
+// action. Recovery credentials continue to work for ordinary sign-in.
+func (s *Service) VerifyWebTOTP(ctx context.Context, tx *sql.Tx, id string, session []byte, code, ip string) error {
+	settings, err := config.Read(ctx, tx)
+	if err != nil {
+		return err
+	}
+	for _, key := range []ratelimit.Key{{Scope: "step-up-ip", Value: ip}, {Scope: "step-up-account", Value: id}} {
+		if delay := s.Limits.Allow(key, settings.Limits.LoginIP); delay > 0 {
+			return auth.Limited(delay)
+		}
+	}
+	var live bool
+	now := s.Clock.Now()
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM web_sessions
+		WHERE account_id=? AND id_hash=? AND expires_at>? AND last_seen_at>?)`,
+		id, session, now.Unix(), now.Add(-12*time.Hour).Unix()).Scan(&live); err != nil {
+		return err
+	}
+	if !live {
+		return auth.Reject(wire.CodeNotAllowed, "网页会话已退出，请重新登录")
+	}
+	account, err := getAccount(ctx, tx, id)
+	if err != nil {
+		return err
+	}
+	if !account.totp {
+		return auth.Reject(wire.CodeTOTPRequired, "请先在账号安全中启用动态验证码")
+	}
+	code = strings.TrimSpace(code)
+	if len(code) != 6 {
+		return invalidFactor()
+	}
+	return s.consumeFactor(ctx, tx, account, code)
 }

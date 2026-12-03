@@ -10,7 +10,37 @@
   </nav>
   <p>当前客户 <strong>{{$org.Name}}</strong> · {{organizationRole $org.Role}}</p>
 </section>
+{{if and $page.DataRules $page.DataRules.VerifyViewer}}
+<section class="panel">
+  <h2>验证下一次桌面连接</h2>
+  <p>核对目标组织设备和本人的观看设备后输入当前动态验证码。验证五分钟内有效，只能签发一次授权。请保持此网页会话登录。</p>
+  <form method="post" action="{{$d.Back}}" class="fields">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <label>组织设备 ID<input name="targetMachine" required maxlength="36"></label>
+    <label>本人的观看设备 UUID<input name="viewerDevice" required maxlength="36"></label>
+    <label>动态验证码<input name="totp" required inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}"></label>
+    <button name="action" value="verify-desktop">验证桌面连接</button>
+  </form>
+</section>
+{{end}}
 {{if $org.Role.Manages}}
+<section class="panel">
+  <h2>桌面验证与数据传输</h2>
+  <p>启用任一选项后，受管主机只接受团队桌面连接。兼容主机会在策略变更后终止现有会话。独立文件中心、打印和映射入口不可用。</p>
+  <form method="post" action="{{$d.Back}}" class="fields">
+    <input type="hidden" name="csrf" value="{{.CSRF}}">
+    <input type="hidden" name="policyRevision" value="{{$page.PolicyRevision}}">
+    {{$r := $page.DataRules}}
+    <label><input type="checkbox" name="verifyViewer" {{if and $r $r.VerifyViewer}}checked{{end}}>观看者每次连接前验证动态验证码</label>
+    <label><input type="checkbox" name="filesToHost" {{if and $r $r.FilesToHost}}checked{{end}}>禁止观看端发送文件到主机</label>
+    <label><input type="checkbox" name="filesToViewer" {{if and $r $r.FilesToViewer}}checked{{end}}>禁止主机发送文件到观看端</label>
+    <label><input type="checkbox" name="clipboardToHost" {{if and $r $r.ClipboardToHost}}checked{{end}}>禁止观看端同步文字和图片到主机</label>
+    <label><input type="checkbox" name="clipboardToViewer" {{if and $r $r.ClipboardToViewer}}checked{{end}}>禁止主机同步文字和图片到观看端</label>
+    <label><input type="checkbox" name="recording" {{if and $r $r.Recording}}checked{{end}}>禁止 QuietDesk 会话录制授权</label>
+    <label>动态验证码<input name="totp" required inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}"></label>
+    <button name="action" value="save-data-rules">保存桌面策略</button>
+  </form>
+</section>
 <section class="panel">
   <h2>受管主机条件访问</h2>
   <p>开启后，兼容的受管主机只接受经审批且现场确认的团队桌面连接。旧配对、独立文件和映射服务将关闭。</p>

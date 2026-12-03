@@ -40,7 +40,7 @@ func (s *Service) IssueGrant(ctx context.Context, actor auth.Actor, req wire.Org
 		if err != nil {
 			return err
 		}
-		if approval != "" || req.ExpectedAudience != "" || policy.DenyControl || policy.RequireWatermark {
+		if approval != "" || req.ExpectedAudience != "" || policy.DenyControl || policy.RequireWatermark || policy.DataRules != nil {
 			var supportsGrant, supportsPolicy, supportsViewOnly bool
 			if err := tx.QueryRowContext(ctx, `SELECT
 				EXISTS(SELECT 1 FROM json_each(caps_json) WHERE value=?),
@@ -50,8 +50,23 @@ func (s *Service) IssueGrant(ctx context.Context, actor auth.Actor, req wire.Org
 				Scan(&supportsGrant, &supportsPolicy, &supportsViewOnly); err != nil {
 				return err
 			}
-			if !policy.SupportedBy(supportsPolicy, supportsViewOnly) || ((approval != "" || req.ExpectedAudience != "") && !supportsGrant) {
+			if !policy.SupportedBy(supportsPolicy, supportsViewOnly) || ((approval != "" || req.ExpectedAudience != "" || policy.DataRules != nil) && !supportsGrant) {
 				return policyUnsupported()
+			}
+		}
+		if policy.DataRules != nil {
+			if req.DataRulesCapability != wire.OrganizationDataRulesCapability {
+				return viewerPolicyUnsupported()
+			}
+			if err := requireDataRulesViewer(ctx, tx, actor.DeviceUUID); err != nil {
+				return err
+			}
+		}
+		var proof desktopProof
+		if policy.DataRules != nil && policy.DataRules.VerifyViewer {
+			proof, err = s.checkDesktopProof(ctx, tx, actor, target, "")
+			if err != nil {
+				return err
 			}
 		}
 		grant.ID, err = auth.NewUUID()
@@ -64,6 +79,13 @@ func (s *Service) IssueGrant(ctx context.Context, actor auth.Actor, req wire.Org
 		}
 		grant.Audience = target.DeviceUUID
 		grant.ExpiresAt = s.Clock.Now().Unix() + wire.OrganizationGrantSeconds
+		if proof.Until != 0 {
+			grant.ExpiresAt = min(grant.ExpiresAt, proof.Until)
+			proof.Grant = grant.ID
+			if err := saveDesktopProof(ctx, tx, actor.DeviceUUID, proof); err != nil {
+				return err
+			}
+		}
 		if approval != "" {
 			grant.ExpiresAt = min(grant.ExpiresAt, approvalExpires)
 			if grant.ExpiresAt <= s.Clock.Now().Unix() {
@@ -165,9 +187,26 @@ func (s *Service) CheckGrant(ctx context.Context, actor auth.Actor, req wire.Org
 		if err != nil {
 			return err
 		}
+		supportsRules := req.DataRulesCapability == wire.OrganizationDataRulesCapability && req.PolicyCapability == wire.OrganizationPolicyCapability
+		if policy.DataRules != nil {
+			if !supportsRules {
+				return policyUnsupported()
+			}
+			if err := rejectUnsupportedManagedHost(ctx, tx, org, actor.DeviceUUID); err != nil {
+				return err
+			}
+			if err := requireDataRulesViewer(ctx, tx, device); err != nil {
+				return err
+			}
+			if policy.DataRules.VerifyViewer {
+				if _, err := s.checkDesktopProof(ctx, tx, auth.Actor{AccountID: account, DeviceUUID: device}, target, lease.ID); err != nil {
+					return err
+				}
+			}
+		}
 		if policy.SupportedBy(req.PolicyCapability == wire.OrganizationPolicyCapability, req.PolicyCapability == wire.OrganizationViewOnlyCapability) {
 			lease.Policy = &policy
-		} else if policy.DenyControl || policy.RequireWatermark {
+		} else if policy.DenyControl || policy.RequireWatermark || policy.DataRules != nil {
 			return policyUnsupported()
 		}
 		if !claim {

@@ -547,6 +547,7 @@ final class ClipboardSync {
     private var hasSharedState = false
     private var lastSharedMarker: String?
     private let session: UUID
+    private let sessionAuthorized: @Sendable () -> Bool
 
     init(session: UUID, allowsFileSending: Bool, allowsAutomaticSending: Bool = true, allowsChunkWindow: Bool = false,
          allowsDecoupledFileTransfer: Bool = false, allowsOnDemandClipboard: Bool = false,
@@ -557,8 +558,10 @@ final class ClipboardSync {
              autoreleasepool { NSBitmapImageRep(data: data)?.representation(using: .png, properties: [:]) }
          },
          validatePNG: ((Data) -> Bool)? = nil,
+         policy: ClipboardTransferPolicy = .init(), sessionAuthorized: @escaping @Sendable () -> Bool = { true },
          send: @escaping (Message) -> Void) {
         self.session = session
+        self.sessionAuthorized = sessionAuthorized
         self.allowsFileSending = allowsFileSending
         self.allowsDecoupledFileTransfer = allowsDecoupledFileTransfer
         self.allowsOnDemandClipboard = allowsOnDemandClipboard
@@ -589,7 +592,8 @@ final class ClipboardSync {
         let transfer = ClipboardTransfer(storage: storage ?? Self.storageURL, requireFileApproval: true,
                                          allowsChunkWindow: allowsChunkWindow,
                                          allowsDecoupledFileTransfer: allowsDecoupledFileTransfer,
-                                         allowsOnDemandClipboard: allowsOnDemandClipboard, allowsPhysicalFilePaste: self.allowsPhysicalFilePaste, allowsFileRootNames: self.usesFinderFilePaste)
+                                         allowsOnDemandClipboard: allowsOnDemandClipboard, allowsPhysicalFilePaste: self.allowsPhysicalFilePaste, allowsFileRootNames: self.usesFinderFilePaste,
+                                         policy: policy, sessionAuthorized: sessionAuthorized)
         self.transfer = transfer
         receiveMessage = { [weak transfer] message in transfer?.receive(message) }
         transfer.onSend = send
@@ -1769,7 +1773,7 @@ final class ClipboardSync {
     }
 
     private func apply(_ payload: ClipboardPayload, contentMarker: String? = nil) -> Bool {
-        guard running else { return false }
+        guard running, sessionAuthorized() else { return false }
         let summary = diagnosticSummary(for: payload)
         switch payload {
         case .text(let bytes):
