@@ -1,0 +1,538 @@
+use crate::account_bridge::{self, Kernel, account_error};
+use crate::assistance::{Desktop, Owner, Status, expiry, lease_expired, request, status};
+use crate::jni_ffi::{
+    JNIEnv, jboolean, jbyteArray, jclass, jlong, jstring, make_jstring, read_jbyte_array,
+    read_jstring,
+};
+use crate::{NEXT_HANDLE, RUNTIME};
+use quietdesk_core::capabilities::{SessionCapabilities, SessionCapability::*};
+use quietdesk_core::collaboration::{Access, Effect, Receiver};
+use quietdesk_core::error::{DeskError, Result};
+use quietdesk_core::peer::{self, PeerEvent, PeerHandle};
+use quietdesk_core::session_permissions::SessionPermission as Grant;
+use quietdesk_core::temporary_assistance::{AssistHostRoute, AssistScope};
+use quietdesk_core::wire::{Message, MessageKind, VERSION};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, LazyLock, Mutex, atomic::Ordering};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch};
+use uuid::Uuid;
+
+const MAX_JPEG: usize = 96 * 1024;
+static SESSIONS: LazyLock<Mutex<HashMap<u64, Arc<Session>>>> = LazyLock::new(Default::default);
+
+type HostStatus = Status<AssistHostRoute>;
+
+enum Command {
+    Decision { allow: bool, technician: String },
+    Reset { frozen: bool },
+    Frame(Vec<u8>),
+}
+
+struct Session {
+    stop: watch::Sender<bool>,
+    command: mpsc::Sender<Command>,
+    events: Mutex<VecDeque<Value>>,
+}
+
+impl Session {
+    fn publish(&self, event: Value) {
+        self.events.lock().unwrap().push_back(event);
+    }
+}
+
+struct Guest {
+    kernel: Arc<Kernel>,
+    owner: Owner,
+    handle: u64,
+}
+
+impl Guest {
+    async fn call(&self, body: Value) -> Result<HostStatus> {
+        status(
+            request(
+                &self.kernel,
+                self.owner,
+                "assist.guest.request",
+                json!({"handle": self.handle, "request": body}),
+            )
+            .await
+            .map_err(account_error)?,
+        )
+    }
+
+    async fn action(&self, action: &str, invite: &str) -> Result<HostStatus> {
+        let reply = self
+            .call(json!({"action": action, "invite": invite}))
+            .await?;
+        if reply.invite != invite {
+            return Err(DeskError::invalid("协助邀请不匹配"));
+        }
+        Ok(reply)
+    }
+}
+
+impl Drop for Guest {
+    fn drop(&mut self) {
+        // Cleanup also runs if the account owner changed or the request was cancelled.
+        let kernel = self.kernel.clone();
+        let handle = self.handle;
+        RUNTIME.spawn_blocking(move || {
+            use quietdesk_core::account::AccountBridge;
+            let _ = kernel.request("assist.guest.close", json!({"handle": handle}));
+        });
+    }
+}
+
+fn start(code: Option<String>) -> u64 {
+    let Ok(kernel) = account_bridge::active() else {
+        return 0;
+    };
+    let mut states = kernel.states();
+    let Some(owner) = states.borrow().owner() else {
+        return 0;
+    };
+    if !states.borrow().temporary_assist() {
+        return 0;
+    }
+    let (stop, mut stopped) = watch::channel(false);
+    let (command, mut commands) = mpsc::channel(8);
+    let session = Arc::new(Session {
+        stop,
+        command,
+        events: Default::default(),
+    });
+    let id = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+    SESSIONS.lock().unwrap().insert(id, session.clone());
+    RUNTIME.spawn(async move {
+        let result = async {
+            let opened = request(&kernel, owner, "assist.guest.open", json!({})).await.map_err(account_error)?;
+            let handle = opened["handle"].as_u64().ok_or_else(|| DeskError::invalid("无法开启临时协助"))?;
+            let guest = Guest { kernel, owner, handle };
+            if *stopped.borrow() { return Ok(()); }
+            let body = match code {
+                Some(code) => json!({"action": "claim", "code": code}),
+                None => request(&guest.kernel, owner, "assist.invitation.new", json!({})).await.map_err(account_error)?,
+            };
+            if *stopped.borrow() { return Ok(()); }
+            let initial = guest.call(body.clone()).await?;
+            let invite = initial.invite.clone();
+            let result = tokio::select! {
+                biased;
+                _ = stopped.wait_for(|value| *value) => Ok(()),
+                _ = states.wait_for(|state| state.owner() != Some(owner)) => Err(DeskError::invalid("账号已更改")),
+                result = confirm(&session, &guest, initial, body["code"].as_str(), &mut commands) => result,
+            };
+            tokio::spawn(async move {
+                let _ = guest.action("close", &invite).await;
+            });
+            result
+        }.await;
+        let mut events = session.events.lock().unwrap();
+        events.clear();
+        events.push_back(json!({"event":"ended","message": ending(&result)}));
+    });
+    id
+}
+
+fn ending(result: &Result<()>) -> String {
+    match result {
+        Ok(()) => "摄像协助已结束".into(),
+        Err(error) => error.to_string(),
+    }
+}
+
+async fn confirm(
+    session: &Session,
+    guest: &Guest,
+    mut latest: HostStatus,
+    code: Option<&str>,
+    commands: &mut mpsc::Receiver<Command>,
+) -> Result<()> {
+    let invite = latest.invite.clone();
+    let mut next_event = Value::Null;
+    loop {
+        let technician = latest.technician.as_deref().unwrap_or("");
+        let event = match latest.state.as_str() {
+            "waiting" => json!({"event":"waiting","code":code}),
+            "confirmation" if !technician.trim().is_empty() => {
+                json!({"event":"confirm","technician":technician})
+            }
+            "confirmation" => return Err(DeskError::invalid("无法核对技术员身份")),
+            _ => return Err(latest.ended()),
+        };
+        if next_event != event {
+            session.publish(event.clone());
+            next_event = event;
+        }
+        let next = tokio::select! {
+            _ = tokio::time::sleep(latest.interval()) => guest.action("status", &invite).await?,
+            cmd = commands.recv(), if latest.state == "confirmation" => {
+                let Some(Command::Decision { allow, technician: shown }) = cmd else { return Ok(()) };
+                if shown != technician {
+                    return Err(DeskError::invalid("技术员已更换，请重新发起邀请"));
+                }
+                let decision = if allow { "view" } else { "deny" };
+                let reply = guest.call(json!({"action":"decide","invite":invite,"decision":decision})).await?;
+                if !allow { return Err(DeskError::invalid("已拒绝摄像协助")); }
+                if reply.invite != invite || reply.state != "approved" { return Err(reply.ended()); }
+                session.publish(json!({"event":"connecting"}));
+                let sent = Instant::now();
+                let handoff = guest.action("handoff", &invite).await?;
+                if handoff.state != "approved" { return Err(handoff.ended()); }
+                return live(session, guest, handoff, sent, commands).await;
+            }
+        };
+        latest = next;
+    }
+}
+
+async fn live(
+    session: &Session,
+    guest: &Guest,
+    mut latest: HostStatus,
+    sent: Instant,
+    commands: &mut mpsc::Receiver<Command>,
+) -> Result<()> {
+    let initial_deadline = latest.deadline(sent)?;
+    let route = latest
+        .handoff
+        .take()
+        .ok_or_else(|| DeskError::invalid("临时协助未提供连接凭据"))?;
+    let scope = AssistScope::new(
+        route.session,
+        latest.invite.clone(),
+        false,
+        initial_deadline,
+    );
+    let (lease_tx, lease) = watch::channel(initial_deadline);
+    let (admitted, authenticated) = watch::channel(false);
+    let renew = async {
+        loop {
+            tokio::time::sleep(latest.interval()).await;
+            let sent = Instant::now();
+            let action = if *authenticated.borrow() && latest.state != "connected" {
+                "connected"
+            } else {
+                "status"
+            };
+            let next = guest.action(action, &latest.invite).await?;
+            if !next.live() {
+                return Err(next.ended());
+            }
+            let deadline = next.deadline(sent)?;
+            if !scope.gate.renew(deadline) {
+                return Err(lease_expired());
+            }
+            let previous = *lease_tx.borrow();
+            lease_tx.send_replace(deadline.max(previous));
+            latest = next;
+        }
+    };
+    let camera = async {
+        let relay = route.register().await?;
+        let stream = tokio::time::timeout(Duration::from_secs(12), relay.accept())
+            .await
+            .map_err(|_| DeskError::invalid("等待技术员连接超时"))??;
+        serve(stream, &scope, session, commands, admitted).await
+    };
+    let result = tokio::select! {
+        biased;
+        result = expiry(lease) => result,
+        result = renew => result,
+        result = camera => result,
+    };
+    scope.gate.end();
+    result
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Action {
+    Started,
+    Ready,
+    Stopped,
+    Failed,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Control {
+    action: Action,
+    id: Uuid,
+}
+
+fn control(peer: &PeerHandle, action: Action, id: Uuid) -> Result<()> {
+    peer.send(&Message::json(
+        MessageKind::CameraControl,
+        &Control { action, id },
+    )?)
+}
+
+async fn serve<S>(
+    stream: S,
+    scope: &AssistScope,
+    session: &Session,
+    commands: &mut mpsc::Receiver<Command>,
+    admitted: watch::Sender<bool>,
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (peer, mut incoming) = peer::spawn(stream, Default::default());
+    let connection = Desktop(peer);
+    let peer = &connection.0;
+    peer.send(&Message::json(
+        MessageKind::Hello,
+        &json!({
+            "version":VERSION,"name":"QuietDesk Android","hostPlatform":"android","width":640,
+            "height":480,"settings":quietdesk_core::messages::StreamSettings::new(640, 5, 1),
+            "canControl":false,"capabilityNegotiationV1":true
+        }),
+    )?)?;
+    let mut capabilities =
+        SessionCapabilities::host(true, &[SessionPermissions, LocalCamera, Annotation]);
+    let offer = tokio::time::timeout(Duration::from_secs(4), incoming.recv())
+        .await
+        .ok()
+        .flatten()
+        .and_then(|event| match event {
+            PeerEvent::Message(message) if message.kind == MessageKind::CapabilityOffer => {
+                Some(message)
+            }
+            _ => None,
+        })
+        .ok_or_else(|| DeskError::invalid("技术员客户端不支持现场摄像协助"))?;
+    let response = capabilities
+        .receive(&offer.payload)
+        .map_err(|error| DeskError::invalid(error.to_string()))?;
+    if !capabilities.supports(SessionPermissions) || !capabilities.supports(LocalCamera) {
+        return Err(DeskError::invalid("技术员客户端不支持现场摄像协助"));
+    }
+    peer.send(&response.expect("host capability response"))?;
+    if let Some(snapshot) = scope.gate.snapshot().message(&capabilities)? {
+        peer.send(&snapshot)?;
+    }
+    let mut receiver = Receiver::new(Access::new(&capabilities));
+    let mut id = Uuid::new_v4();
+    let mut ready = false;
+    let mut frozen = false;
+    let mut frozen_sent = false;
+    let mut frozen_refresh = tokio::time::interval(Duration::from_secs(1));
+    frozen_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_jpeg: Option<Vec<u8>> = None;
+    let started = Instant::now();
+    control(peer, Action::Started, id)?;
+    admitted.send_replace(true);
+    session.publish(json!({"event":"admitted"}));
+    loop {
+        enum Next {
+            Peer(Option<PeerEvent>),
+            Local(Option<Command>),
+            RefreshFrozen,
+        }
+        let next = tokio::select! {
+            event = incoming.recv() => Next::Peer(event),
+            command = commands.recv() => Next::Local(command),
+            _ = frozen_refresh.tick(), if frozen && ready => Next::RefreshFrozen,
+        };
+        if let Next::Local(Some(Command::Reset { frozen: requested })) = next {
+            if !scope.gate.snapshot().permissions().contains(Grant::VIEW) {
+                return Err(lease_expired());
+            }
+            let new_frozen = requested && !frozen && last_jpeg.is_some();
+            control(peer, Action::Stopped, id)?;
+            id = Uuid::new_v4();
+            ready = false;
+            if !new_frozen {
+                last_jpeg = None;
+            }
+            frozen = new_frozen;
+            frozen_sent = false;
+            frozen_refresh.reset_immediately();
+            let mut grants = Grant::VIEW;
+            if frozen && capabilities.supports(Annotation) {
+                grants = grants | Grant::ANNOTATE;
+            }
+            scope.gate.replace(grants);
+            let snapshot = scope.gate.snapshot();
+            receiver.configure(Some(snapshot), grants, u32::from(frozen));
+            if let Some(message) = snapshot.message(&capabilities)? {
+                peer.send(&message)?;
+            }
+            {
+                let mut events = session.events.lock().unwrap();
+                events.clear();
+                events.push_back(json!({"event":"reset","frozen":frozen}));
+            }
+            control(peer, Action::Started, id)?;
+            continue;
+        }
+        scope
+            .perform(Grant::VIEW, || -> Result<()> {
+                match next {
+                    Next::Peer(Some(PeerEvent::Message(message)))
+                        if message.kind == MessageKind::CameraControl =>
+                    {
+                        if message.payload.len() > 256 {
+                            return Err(DeskError::invalid("摄像控制消息无效"));
+                        }
+                        let reply: Control = message.read_json()?;
+                        if reply.id == id {
+                            match reply.action {
+                                Action::Ready if !ready => {
+                                    ready = true;
+                                    if !frozen {
+                                        session.publish(json!({"event":"ready"}));
+                                    }
+                                }
+                                Action::Failed | Action::Stopped => {
+                                    return Err(DeskError::invalid("技术员已停止查看"));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Next::Peer(Some(PeerEvent::Message(message)))
+                        if message.kind == MessageKind::AnnotationUpdate
+                            && frozen
+                            && frozen_sent
+                            && message.payload.len() <= 4096 =>
+                    {
+                        for effect in
+                            receiver.receive(&message, started.elapsed().as_millis() as u64)?
+                        {
+                            match effect {
+                                Effect::Draw(points) => {
+                                    session.publish(json!({"event":"mark","points":points}))
+                                }
+                                Effect::Clear => session.publish(json!({"event":"clear"})),
+                                _ => {}
+                            }
+                        }
+                    }
+                    Next::Peer(Some(PeerEvent::Closed(error))) => return Err(error),
+                    Next::Peer(None) | Next::Local(None) => {
+                        return Err(DeskError::invalid("摄像协助连接已结束"));
+                    }
+                    Next::RefreshFrozen => {
+                        // The Mac refreshes its camera watchdog only after decoding a JPEG.
+                        if let Some(jpeg) = last_jpeg.as_deref() {
+                            send_frame(peer, id, jpeg)?;
+                            ready = false;
+                            frozen_sent = true;
+                        }
+                    }
+                    Next::Local(Some(Command::Frame(jpeg))) if !frozen && ready => {
+                        send_frame(peer, id, &jpeg)?;
+                        last_jpeg = Some(jpeg);
+                        ready = false;
+                    }
+                    _ => {}
+                }
+                Ok(())
+            })
+            .ok_or_else(lease_expired)??;
+    }
+}
+
+fn send_frame(peer: &PeerHandle, id: Uuid, jpeg: &[u8]) -> Result<()> {
+    let mut payload = Vec::with_capacity(16 + jpeg.len());
+    payload.extend_from_slice(id.as_bytes());
+    payload.extend_from_slice(jpeg);
+    peer.send(&Message::new(MessageKind::CameraJpeg, payload))
+}
+
+fn lookup(handle: jlong) -> Option<Arc<Session>> {
+    SESSIONS.lock().unwrap().get(&(handle as u64)).cloned()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_fieldCameraStart(
+    env: *mut JNIEnv,
+    _: jclass,
+    input: jstring,
+) -> jlong {
+    start(unsafe { read_jstring(env, input) }.filter(|code| !code.is_empty())) as jlong
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_fieldCameraPoll(
+    env: *mut JNIEnv,
+    _: jclass,
+    handle: jlong,
+) -> jstring {
+    let events = lookup(handle)
+        .map(|session| {
+            let mut events = session.events.lock().unwrap();
+            let count = events.len().min(64);
+            events.drain(..count).collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    unsafe { make_jstring(env, &json!(events).to_string()) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_fieldCameraDecision(
+    env: *mut JNIEnv,
+    _: jclass,
+    handle: jlong,
+    allow: jboolean,
+    technician: jstring,
+) -> jboolean {
+    let Some(technician) = (unsafe { read_jstring(env, technician) }) else {
+        return 0;
+    };
+    u8::from(lookup(handle).is_some_and(|s| {
+        s.command
+            .try_send(Command::Decision {
+                allow: allow != 0,
+                technician,
+            })
+            .is_ok()
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_fieldCameraReset(
+    _: *mut JNIEnv,
+    _: jclass,
+    handle: jlong,
+    frozen: jboolean,
+) -> jboolean {
+    u8::from(lookup(handle).is_some_and(|s| {
+        s.command
+            .try_send(Command::Reset {
+                frozen: frozen != 0,
+            })
+            .is_ok()
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_fieldCameraFrame(
+    env: *mut JNIEnv,
+    _: jclass,
+    handle: jlong,
+    bytes: jbyteArray,
+) -> jboolean {
+    let Some(jpeg) = (unsafe { read_jbyte_array(env, bytes, MAX_JPEG) }) else {
+        return 0;
+    };
+    u8::from(
+        !jpeg.is_empty()
+            && lookup(handle).is_some_and(|s| s.command.try_send(Command::Frame(jpeg)).is_ok()),
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_fieldCameraStop(
+    _: *mut JNIEnv,
+    _: jclass,
+    handle: jlong,
+) {
+    if let Some(session) = SESSIONS.lock().unwrap().remove(&(handle as u64)) {
+        session.stop.send_replace(true);
+    }
+}

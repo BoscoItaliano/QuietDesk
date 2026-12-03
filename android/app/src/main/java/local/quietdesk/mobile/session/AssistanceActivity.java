@@ -111,6 +111,9 @@ public final class AssistanceActivity extends Activity implements TouchInputCont
         Button create = ui.button("生成邀请", false);
         create.setOnClickListener(v -> start(null));
         actions.addView(create);
+        Button camera = ui.button("现场摄像协助", false);
+        camera.setOnClickListener(v -> startActivity(new Intent(this, FieldCameraActivity.class)));
+        actions.addView(camera);
         Button share = ui.button(getString(R.string.assist_share_personal), false);
         share.setOnClickListener(v -> startActivity(new Intent(this, HostSharingActivity.class)
                 .putExtra(HostSharingActivity.EXTRA_PERSONAL_ASSISTANCE, true)));

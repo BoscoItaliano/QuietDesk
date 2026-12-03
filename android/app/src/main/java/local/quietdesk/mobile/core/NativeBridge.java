@@ -29,6 +29,13 @@ public final class NativeBridge {
 
     public static native String decodeQrLuminance(byte[] yPlane, int width, int height, int rowStride);
 
+    public static native long fieldCameraStart(String code);
+    public static native String fieldCameraPoll(long handle);
+    public static native boolean fieldCameraDecision(long handle, boolean allow, String technician);
+    public static native boolean fieldCameraReset(long handle, boolean frozen);
+    public static native boolean fieldCameraFrame(long handle, byte[] jpeg);
+    public static native void fieldCameraStop(long handle);
+
     public static native long viewerStart(String configJson);
 
     public static native long approvalStart(String configJson);

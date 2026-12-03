@@ -31,21 +31,22 @@ pub(super) struct Invitation {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Status {
-    invite: String,
-    state: String,
+pub(super) struct Status<T = Route> {
+    pub(super) invite: String,
+    pub(super) state: String,
     reason: Option<String>,
+    pub(super) technician: Option<String>,
     poll_after: Option<u64>,
     lease: Option<u64>,
-    handoff: Option<Route>,
+    pub(super) handoff: Option<T>,
 }
 
-impl Status {
-    fn interval(&self) -> Duration {
+impl<T> Status<T> {
+    pub(super) fn interval(&self) -> Duration {
         Duration::from_secs(self.poll_after.unwrap_or(2).clamp(1, 10))
     }
 
-    fn deadline(&self, sent: Instant) -> Result<Instant> {
+    pub(super) fn deadline(&self, sent: Instant) -> Result<Instant> {
         let lease = self.lease.filter(|lease| (1..=10).contains(lease));
         let deadline = sent + Duration::from_secs(lease.unwrap_or(0));
         if Instant::now() >= deadline {
@@ -54,11 +55,11 @@ impl Status {
         Ok(deadline)
     }
 
-    fn live(&self) -> bool {
+    pub(super) fn live(&self) -> bool {
         matches!(self.state.as_str(), "approved" | "connected")
     }
 
-    fn ended(&self) -> DeskError {
+    pub(super) fn ended(&self) -> DeskError {
         DeskError::invalid(match self.reason.as_deref() {
             Some("host_denied") => "求助者拒绝了邀请",
             Some("helpdesk_transferred") => "工单已转派。请提交新邀请并重新确认技术员。",
@@ -73,7 +74,7 @@ impl Status {
 }
 
 #[derive(Deserialize)]
-struct Route {
+pub(super) struct Route {
     session: Uuid,
     password: String,
     relay: Relay,
@@ -89,7 +90,7 @@ struct Relay {
     ticket: String,
 }
 
-fn lease_expired() -> DeskError {
+pub(super) fn lease_expired() -> DeskError {
     DeskError::invalid("协助授权已过期")
 }
 
@@ -97,9 +98,9 @@ fn publish(session: &ViewerBridgeSession, event: Value) {
     session.shared.lock().unwrap().events.push_back(event);
 }
 
-type Owner = (Uuid, u64);
+pub(super) type Owner = (Uuid, u64);
 
-async fn request(
+pub(super) async fn request(
     kernel: &Arc<Kernel>,
     owner: Owner,
     op: &'static str,
@@ -122,7 +123,7 @@ async fn request(
     })?
 }
 
-fn status(value: Value) -> Result<Status> {
+pub(super) fn status<T: serde::de::DeserializeOwned>(value: Value) -> Result<Status<T>> {
     serde_json::from_value(value).map_err(|_| DeskError::invalid("临时协助响应无效"))
 }
 
@@ -174,7 +175,7 @@ pub(super) fn start(invitation: Invitation) -> u64 {
             if initial.as_ref().is_err_and(|error| error.code == "network") && !*stop.borrow() {
                 initial = request(&kernel, owner, "assist.device.request", request_body.clone()).await;
             }
-            let initial = status(initial.map_err(|error| {
+            let initial = status::<Route>(initial.map_err(|error| {
                 if error.code == "not_found" { DeskError::invalid("协助码已失效或已被领取，请获取新码") }
                 else { account_error(error) }
             })?)?;
@@ -262,7 +263,7 @@ async fn run(
     }
 }
 
-async fn expiry(mut lease: watch::Receiver<Instant>) -> Result<()> {
+pub(super) async fn expiry(mut lease: watch::Receiver<Instant>) -> Result<()> {
     loop {
         let deadline = *lease.borrow_and_update();
         tokio::select! {
@@ -272,7 +273,7 @@ async fn expiry(mut lease: watch::Receiver<Instant>) -> Result<()> {
     }
 }
 
-struct Desktop(PeerHandle);
+pub(super) struct Desktop(pub(super) PeerHandle);
 
 impl Drop for Desktop {
     fn drop(&mut self) {

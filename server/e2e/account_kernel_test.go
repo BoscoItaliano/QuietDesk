@@ -152,12 +152,17 @@ type installation struct {
 
 func openKernel(t *testing.T, serverURL, name string, caps ...string) installation {
 	t.Helper()
+	return openKernelWithClock(t, serverURL, name, quickPoll{}, caps...)
+}
+
+func openKernelWithClock(t *testing.T, serverURL, name string, clock kernel.Clock, caps ...string) installation {
+	t.Helper()
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		t.Fatal(err)
 	}
 	options := kernel.Options{StateDir: filepath.Join(t.TempDir(), "account"), StorageKey: key, Foreground: true,
-		DefaultServer: serverURL, AllowLoopbackHTTP: true, Clock: quickPoll{},
+		DefaultServer: serverURL, AllowLoopbackHTTP: true, Clock: clock,
 		Device: kernel.DeviceMetadata{Name: name, Platform: "macos", Model: "Fixture", AppVersion: "0.8.0",
 			OSVersion: "14", Caps: append([]string{"host", "viewer", "qdax1", "scope-full1"}, caps...)}}
 	k, err := kernel.Open(options)

@@ -790,7 +790,7 @@
     {
       "id": 64,
       "swift": "cameraControl",
-      "rust": null,
+      "rust": "CameraControl",
       "direction": "both",
       "channels": ["control"],
       "requires": "localCamera + sessionPermissions + current local camera lease",
@@ -800,7 +800,7 @@
     {
       "id": 65,
       "swift": "cameraJPEG",
-      "rust": null,
+      "rust": "CameraJpeg",
       "direction": "host",
       "channels": ["control"],
       "requires": "localCamera + sessionPermissions + current local camera lease",
