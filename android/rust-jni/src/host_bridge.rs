@@ -2178,7 +2178,7 @@ impl HostPlatform for AndroidHostPlatform {
                             code: 0x3D,
                             extended: false,
                         } => {
-                            guard.push_event(
+                            guard.push_control_event(
                                 json!({ "event": "globalAction", "action": "recents" }),
                             );
                         }
@@ -2186,7 +2186,7 @@ impl HostPlatform for AndroidHostPlatform {
                             code: 0x3E,
                             extended: false,
                         } => {
-                            guard.push_event(
+                            guard.push_control_event(
                                 json!({ "event": "globalAction", "action": "notifications" }),
                             );
                         }
@@ -2194,14 +2194,15 @@ impl HostPlatform for AndroidHostPlatform {
                             code: 0x0E,
                             extended: false,
                         } => {
-                            guard
-                                .push_event(json!({ "event": "keyAction", "action": "backspace" }));
+                            guard.push_control_event(
+                                json!({ "event": "keyAction", "action": "backspace" }),
+                            );
                         }
                         PcKey::Scan {
                             code: 0x53,
                             extended: true,
                         } => {
-                            guard.push_event(
+                            guard.push_control_event(
                                 json!({ "event": "keyAction", "action": "forwardDelete" }),
                             );
                         }
@@ -2217,7 +2218,7 @@ impl HostPlatform for AndroidHostPlatform {
                             code: 0x0F,
                             extended: false,
                         } => {
-                            guard.push_event(
+                            guard.push_control_event(
                                 json!({ "event": "typeText", "text": "\t", "submitReturn": false }),
                             );
                         }
@@ -2252,6 +2253,17 @@ impl HostPlatform for AndroidHostPlatform {
 
     fn supports_relative_mouse(&self) -> bool {
         true
+    }
+
+    fn release_input(&mut self, _operations: &[InjectOp]) {
+        self.shift_down = false;
+        self.last_tap_at = None;
+        if std::mem::take(&mut self.left_down) {
+            self.instance.shared.lock().unwrap().push_event(json!({
+                "event": "injectGesture",
+                "kind": "cancel",
+            }));
+        }
     }
 
     fn supports_type_text(&self) -> bool {
@@ -2982,6 +2994,70 @@ pub fn stop_host(handle: u64) {
 mod tests {
     use super::*;
     use FrameSubmission::{Dropped, Queued};
+
+    #[test]
+    fn input_withdrawal_invalidates_queued_keys_and_releases_android_state() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let response: Value =
+            serde_json::from_str(&start_host_json(&runtime, r#"{"port":0}"#)).unwrap();
+        let handle = response["handle"].as_u64().unwrap();
+        let instance = HOSTS.lock().unwrap().get(&handle).unwrap().clone();
+        let authorization = Authorization::Manual(1);
+        {
+            let mut shared = instance.shared.lock().unwrap();
+            shared.viewer_active = true;
+            shared.policy = Some(HostSessionPolicy::new(Uuid::new_v4(), authorization.clone()));
+        }
+        let mut platform = AndroidHostPlatform::new(instance.clone(), None, authorization);
+        let set_allowed = |allowed| {
+            let command = json!({"cmd": "setAllowControl", "allowed": allowed});
+            let reply = host_command_json(handle, &command.to_string());
+            assert_eq!(serde_json::from_str::<Value>(&reply).unwrap()["ok"], true);
+        };
+        let key = |code| InjectOp::Key {
+            key: PcKey::Scan { code, extended: false },
+            down: true,
+        };
+        set_allowed(false);
+        assert!(!platform.inject(&[key(0x0e)]));
+        set_allowed(true);
+        assert!(platform.inject(&[key(0x2a), key(0x0e)]));
+        assert!(platform.shift_down);
+        platform.left_down = true;
+        let queued = instance
+            .shared
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .find(|event| event["action"] == "backspace")
+            .unwrap()
+            .clone();
+        let authorize_queued = || {
+            let command = json!({
+                "cmd": "authorizeControlEvent",
+                "sessionId": queued["sessionID"],
+                "revision": queued["permissionRevision"]
+            });
+            serde_json::from_str::<Value>(&host_command_json(handle, &command.to_string())).unwrap()
+        };
+        assert_eq!(authorize_queued()["ok"], true);
+        set_allowed(false);
+        platform.release_input(&[]);
+        assert!(!platform.shift_down && !platform.left_down);
+        assert!(
+            instance
+                .shared
+                .lock()
+                .unwrap()
+                .events
+                .iter()
+                .any(|event| event["kind"] == "cancel")
+        );
+        set_allowed(true);
+        assert_eq!(authorize_queued()["ok"], false);
+        stop_host(handle);
+    }
 
     #[test]
     fn power_action_claim_observes_revocation_and_is_single_use() {

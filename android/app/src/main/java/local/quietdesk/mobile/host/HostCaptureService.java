@@ -1057,8 +1057,12 @@ public final class HostCaptureService extends Service {
 
     private void dispatchControlEvent(long handle, JSONObject event) {
         if (hostHandle != handle) return;
+        if ("injectGesture".equals(event.optString("event")) && "cancel".equals(event.optString("kind"))) {
+            QuietDeskAccessibilityService.cancelActiveGesture();
+            return;
+        }
         try {
-            if (event.has("sessionID") && !"cancel".equals(event.optString("kind"))) {
+            if (event.has("sessionID")) {
                 JSONObject authorization = new JSONObject().put("cmd", "authorizeControlEvent")
                         .put("sessionId", event.getString("sessionID")).put("revision", event.getLong("permissionRevision"));
                 if (!new JSONObject(NativeBridge.hostCommand(handle, authorization.toString())).optBoolean("ok")) return;

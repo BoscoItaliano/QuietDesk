@@ -90,7 +90,7 @@ public final class QuietDeskAccessibilityService extends AccessibilityService {
     public static void cancelActiveGesture() {
         QuietDeskAccessibilityService svc = ACTIVE.get();
         if (svc != null) {
-            svc.resetPointerState();
+            svc.finishActiveGesture();
         }
     }
 
@@ -203,23 +203,22 @@ public final class QuietDeskAccessibilityService extends AccessibilityService {
         return Math.max(1f, Math.min(Math.max(1f, maxPx - 2f), px));
     }
 
+    private synchronized void finishActiveGesture() {
+        if (activeStroke != null) {
+            Path releasePath = new Path();
+            releasePath.moveTo(lastX, lastY);
+            try {
+                GestureDescription.StrokeDescription end =
+                        activeStroke.continueStroke(releasePath, 0L, 12L, false);
+                dispatchGesture(new GestureDescription.Builder().addStroke(end).build(), null, null);
+            } catch (IllegalArgumentException | IllegalStateException ignored) {
+            }
+        }
+        resetPointerState();
+    }
+
     private synchronized void handleGesture(JSONObject ev) {
         String kind = ev.optString("kind", "");
-        if ("cancel".equals(kind)) {
-            if (activeStroke != null && lastX >= 0f && lastY >= 0f) {
-                Path releasePath = new Path();
-                releasePath.moveTo(lastX, lastY);
-                try {
-                    GestureDescription.StrokeDescription end =
-                            activeStroke.continueStroke(releasePath, 0L, 12L, false);
-                    dispatchGesture(new GestureDescription.Builder().addStroke(end).build(), null, null);
-                } catch (Exception ignored) {
-                }
-            }
-            resetPointerState();
-            return;
-        }
-
         int[] size = currentScreenSize();
         float px = clampCoord(ev.optDouble("x", 0.5), size[0]);
         float py = clampCoord(ev.optDouble("y", 0.5), size[1]);
