@@ -944,9 +944,10 @@ struct DeskView: View {
     private var sessionQualityMenu: some View {
         let activePreset = model.activeVideoState.flatMap { state in
             SessionQualityPreset.allCases.first { preset in
-                preset.resolvedSettings(longestEdges: model.viewerLongestEdges,
-                                        frameRates: model.viewerFrameRates, bitRates: model.viewerBitRates) == state.settings
-                    && (!model.supportsHEVC444Video || preset.prefersTrueColor == (model.activeVideoChroma == .yuv444))
+                (preset != .designGradient || model.sessionQualityReceipt?.preset == preset)
+                    && model.viewerSettings(for: preset) == state.settings
+                    && (preset == .designGradient || !model.supportsHEVC444Video
+                        || preset.prefersTrueColor == (model.activeVideoChroma == .yuv444))
             }
         }
         return Menu {
@@ -970,7 +971,7 @@ struct DeskView: View {
         } label: {
             Label(activePreset?.title ?? "画质", systemImage: "slider.horizontal.3")
         }
-        .disabled(!model.connected)
+        .disabled(!model.viewerMayTuneVideo)
         .help("当前生效的画质预设，或切换到另一项预设")
     }
 

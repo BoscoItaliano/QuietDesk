@@ -284,6 +284,7 @@ func runRemoteAudioChecks() {
         var decodedLeftPeak: Float = 0
         var decodedRightPeak: Float = 0
         var totalDecodedFrames = 0
+        var decodedSamples: [Float] = []
         for (idx, payload) in encodedPackets.enumerated() {
             try check(!payload.isEmpty && payload.count <= RemoteAudioPacket.maximumPayloadBytes,
                       "Packet \(idx) size \(payload.count) out of bounds")
@@ -291,6 +292,7 @@ func runRemoteAudioChecks() {
             let decoded = try decoder.decode(wire.opusPayload)
             try check(decoded.count % 2 == 0 && !decoded.isEmpty, "Decoded stereo sample count invalid")
             totalDecodedFrames += decoded.count / 2
+            decodedSamples.append(contentsOf: decoded)
             for frame in 0..<(decoded.count / 2) {
                 decodedLeftPeak = max(decodedLeftPeak, abs(decoded[frame * 2]))
                 decodedRightPeak = max(decodedRightPeak, abs(decoded[frame * 2 + 1]))
@@ -301,6 +303,19 @@ func runRemoteAudioChecks() {
                   "Unexpected total decoded frame count: \(totalDecodedFrames)")
         try check(decodedLeftPeak > 0.35 && decodedRightPeak > 0.25,
                   "Decoded stereo sine amplitude too low: L=\(decodedLeftPeak), R=\(decodedRightPeak)")
+        func toneEnergy(channel: Int, frequency: Double) -> Double {
+            var real = 0.0, imaginary = 0.0
+            for frame in 960..<totalDecodedFrames {
+                let phase = 2 * Double.pi * frequency * Double(frame) / 48_000
+                let sample = Double(decodedSamples[frame * 2 + channel])
+                real += sample * cos(phase)
+                imaginary += sample * sin(phase)
+            }
+            return real * real + imaginary * imaginary
+        }
+        try check(toneEnergy(channel: 0, frequency: 440) > 4 * toneEnergy(channel: 0, frequency: 880)
+               && toneEnergy(channel: 1, frequency: 880) > 4 * toneEnergy(channel: 1, frequency: 440),
+                  "The decoded stereo channels lost the left 440 Hz or right 880 Hz tone")
     }
 
     run("RemoteAudioJitterBuffer prebuffers, reorders out-of-order UDP, skips lost gaps and bounds latency") {

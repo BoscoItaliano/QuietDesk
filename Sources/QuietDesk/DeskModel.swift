@@ -546,6 +546,25 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published private(set) var videoTuning: VideoTuningSession?
     @Published private(set) var videoSettingsStatus = ""
     var viewerSettings: StreamSettings { viewerSession.mediaQuality?.upperBound ?? videoTuning?.desired ?? activeVideoState?.settings ?? StreamSettings() }
+    @Published private var observedVideoColor: SessionDecodedColor?
+    @Published private var observedVideoCodec: VideoCodec?
+    var viewerMayViewVideo: Bool { viewerSession.tools.snapshot?.permissions.contains(.view) ?? true }
+    var viewerMayTuneVideo: Bool { connected && supportsLiveSettings && viewerMayViewVideo }
+    var sessionQualityReceipt: SessionQualityReceipt? {
+        guard connected, viewerMayViewVideo,
+              let state = activeVideoState else { return nil }
+        return SessionQualityReceipt(state: state, codec: observedVideoCodec,
+            chroma: observedVideoCodec == .hevc ? activeVideoChroma : .yuv420,
+            color: observedVideoColor, audioActive: remoteAudioStreaming, audioAvailable: supportsRemoteAudio,
+            preset: viewerSession.selectedPreset, selected: viewerSession.selectedPresetPlan?.settings ?? viewerSettings,
+            selectedPlan: viewerSession.selectedPresetPlan,
+            displayRefreshLimit: canvas.window?.screen?.maximumFramesPerSecond, adjustment: automaticQualityNote)
+    }
+
+    func viewerSettings(for preset: SessionQualityPreset) -> StreamSettings {
+        if preset.isScenario, let caps = viewerSession.presetCapabilities { return caps.plan(for: preset).settings }
+        return preset.resolvedSettings(longestEdges: viewerLongestEdges, frameRates: viewerFrameRates, bitRates: viewerBitRates)
+    }
     /// The chosen chroma: 4:4:4 stays the choice while compute pressure has the stream in 4:2:0.
     var viewerTrueColor: Bool {
         (videoTuning?.desiredChroma ?? activeVideoChroma) == .yuv444 || viewerSession.mediaQuality?.leftTrueColor == true
@@ -1188,6 +1207,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private(set) var selectedConnectionID: UUID?
     private var savedTarget = false
     private var viewerQualityPolicy = ViewerQualityPolicy()
+    private var savedVideoPreset: SessionQualityPreset?
     private var savedChromaPreference: VideoChromaSubsampling?
     private var preferredDisplayID = CGMainDisplayID()
     private var screenObserver: NSObjectProtocol?
@@ -1325,6 +1345,11 @@ final class DeskModel: ObservableObject, Identifiable {
             guard let self else { return }
             self.canvas.canControl = self.effectiveViewerCanControl
             self.publishSessionPause()
+        }
+        canvas.onDecodedFormat = { [weak self] color, codec in
+            guard let self, self.connected, self.viewerMayViewVideo else { return }
+            if self.observedVideoColor != color { self.observedVideoColor = color }
+            if self.observedVideoCodec != codec { self.observedVideoCodec = codec }
         }
         canvas.onVideoViewportChange = { [weak self] in self?.scheduleViewerVideoViewport() }
         canvas.capturesSystemShortcutsInWindow = systemShortcutsInWindow
@@ -4936,6 +4961,7 @@ final class DeskModel: ObservableObject, Identifiable {
         clipboardHandledChange = nil
         let saved = preference?.videoSettings
         viewerQualityPolicy = ViewerQualityPolicy(preferred: saved.flatMap { (try? $0.validateControlValues()) != nil ? $0 : nil })
+        savedVideoPreset = preference?.videoPresetID.flatMap(SessionQualityPreset.init(rawValue:))
         savedChromaPreference = preference?.chromaSubsampling
         savedTarget = false
         retryBackoff.reset()
@@ -6018,11 +6044,17 @@ final class DeskModel: ObservableObject, Identifiable {
             canvas.collaboration = viewer.collaboration
             viewer.collaboration.layersChanged = { [weak canvas] in canvas?.updateAnnotationLayers() }
             viewer.tools.register(in: viewer.extensions, send: { [weak candidate] message in candidate?.send(message) },
-                                  permissionsChanged: { [weak self] removed in
-                guard let self else { return }
+                                  permissionsChanged: { [weak self, weak viewer] removed in
+                guard let self, let viewer, self.viewerSession === viewer else { return }
                 self.viewerSession.pdfPrint.accessChanged()
                 self.viewerSession.serialBridge.accessChanged()
-                if removed.contains(.view) { self.viewerSession.camera.stop() }
+                if removed.contains(.view) {
+                    viewer.camera.stop()
+                    viewer.pendingVideoPreferenceCanSave = false
+                    viewer.pendingPreset = nil
+                    self.observedVideoColor = nil
+                    self.observedVideoCodec = nil
+                }
                 self.viewerSession.collaboration.updateSnapshot(self.viewerSession.tools.snapshot)
                 if removed.contains(.input) || !self.effectiveViewerCanControl { self.canvas.releaseControl() }
                 self.canvas.canControl = self.effectiveViewerCanControl
@@ -6561,6 +6593,7 @@ final class DeskModel: ObservableObject, Identifiable {
             }
             var record = existing
                 ?? ConnectionRecord(address: target.address, port: target.port, name: name, videoSettings: viewerQualityPolicy.preferred, chromaSubsampling: savedChromaPreference, relay: target.relay, deviceID: remoteDeviceID)
+            if existing == nil { record.videoPresetID = savedVideoPreset?.rawValue }
             // Relay device IDs are scoped to a node, so another node gets its own record. This session
             // authenticated with the source record's pairing code, which proves it is the same Mac, so
             // that record's lock screen password follows.
@@ -7025,6 +7058,7 @@ final class DeskModel: ObservableObject, Identifiable {
         case .clipboardManifest, .clipboardPull, .clipboardBegin, .clipboardEntry, .clipboardChunk, .clipboardEnd, .clipboardReceipt, .clipboardCancel:
             clipboardSync?.receive(message)
         case .streamSettingsRequest:
+            guard hostSession.tools?.gate.snapshot.permissions.contains(.view) != false else { return }
             let request = try Wire.readJSON(StreamSettingsRequest.self, message.payload)
             applyHostVideoSettings(request, peer: peer)
         case .qualityProbeControl:
@@ -7314,10 +7348,22 @@ final class DeskModel: ObservableObject, Identifiable {
                     offered: offered, leftToViewer: defaultIsAutomatic,
                     localPath: viewerDialledLocally && activeRouteBenchmarkOverride == nil,
                     supportsExtended: supportsExtendedVideoSettings, supportsHighRefresh: supportsHighRefreshVideoSettings)
-                let preferred = viewerQualityPolicy.settingsForConnection(hostDefault: hostDefault, defaultIsAutomatic: defaultIsAutomatic,
+                var preferred = viewerQualityPolicy.settingsForConnection(hostDefault: hostDefault, defaultIsAutomatic: defaultIsAutomatic,
                                                                          supportsExtended: supportsExtendedVideoSettings,
                                                                          supportsHighRefresh: supportsHighRefreshVideoSettings,
                                                                          supportsHigherFrameRate: supportsHigherFrameRateVideo)
+                let presetCapabilities = SessionPresetCapabilities(longestEdges: viewerLongestEdges,
+                    frameRates: viewerFrameRates, bitRates: viewerBitRates, hostLimit: hello.maximumVideoSettings,
+                    hevc: hevcSupported, hevc444: supportsHEVC444Video,
+                    main10PQ: hevcSupported && hello.main10EncodeColorV1 == .main10PQ && VideoDecoder.hardwareMain10PQAvailable)
+                viewerSession.presetCapabilities = presetCapabilities
+                if activeRouteBenchmarkOverride == nil, let savedVideoPreset, savedVideoPreset.isScenario {
+                    let plan = presetCapabilities.plan(for: savedVideoPreset, ceiling: preferred)
+                    viewerSession.selectedPreset = savedVideoPreset
+                    viewerSession.selectedPresetPlan = plan
+                    preferred = plan.settings
+                    viewerQualityPolicy.chooseManually(savePreference: false)
+                }
                 videoTuning = try VideoTuningSession(applied: state, preferred: preferred, supportsInPlaceBitrate: supportsAdaptiveVideo)
                 if viewerSession.supportsVideoViewport { videoTuning?.chooseViewport(canvas.videoViewport) }
                 if hello.av1VideoV1 == true && (!supportsHEVC444Video || savedChromaPreference != .yuv444)
@@ -7348,6 +7394,11 @@ final class DeskModel: ObservableObject, Identifiable {
                             videoTuning?.chooseChromaSubsampling(.yuv444)
                         }
                     }
+                }
+                if let plan = viewerSession.selectedPresetPlan {
+                    videoTuning?.chooseCodec(plan.codec)
+                    videoTuning?.chooseChromaSubsampling(plan.chroma)
+                    videoTuning?.acceptMain10PQ(plan.acceptsMain10PQ)
                 }
                 videoSettingsStatus = "当前生效：\(state.settings.summary)"
                 if hello.mediaTransportV1 == true {
@@ -7536,7 +7587,9 @@ final class DeskModel: ObservableObject, Identifiable {
             let previousCodec = tuning.appliedCodec
             let previousChroma = tuning.appliedChroma
             let previousViewport = tuning.appliedViewport
-            guard let request = try tuning.completeRequest(result, maximumFrameRate: supportsHigherFrameRateVideo ? StreamSettings.frameRates.last! : 60) else { return }
+            guard let request = try tuning.completeRequest(result,
+                maximumFrameRate: supportsHigherFrameRateVideo ? StreamSettings.frameRates.last! : 60,
+                enforceRequestedCeiling: viewerSession.pendingVideoUsesPresetCeiling) else { return }
             let viewportOnly = request.viewport != previousViewport && request.settings == previous
                 && (request.codec ?? .h264) == previousCodec && (request.chromaSubsampling ?? .yuv420) == previousChroma
             viewerSession.videoRequestTimeout?.cancel()
@@ -7577,11 +7630,15 @@ final class DeskModel: ObservableObject, Identifiable {
             if let error = result.error { videoSettingsStatus = "调整失败：\(error)" }
             else {
                 videoSettingsStatus = "已生效：\(result.state.settings.summary)" + activeVideoFormatSuffix
-                if viewerSession.pendingVideoPreferenceCanSave, savedChromaPreference != nil {
-                    savedChromaPreference = tuning.appliedChroma
-                }
-                if viewerQualityPolicy.confirm(result.state.settings, maySave: viewerSession.pendingVideoPreferenceCanSave) {
-                    saveVideoPreference(result.state.settings)
+                if viewerSession.pendingVideoPreferenceCanSave {
+                    let plan = viewerSession.selectedPresetPlan
+                    let confirmed = plan?.settings ?? result.state.settings
+                    if savedChromaPreference != nil || plan != nil {
+                        savedChromaPreference = plan?.chroma ?? tuning.appliedChroma
+                    }
+                    savedVideoPreset = viewerSession.selectedPreset
+                    _ = viewerQualityPolicy.confirm(confirmed, maySave: true)
+                    saveVideoPreference(confirmed)
                 }
                 saveSustainedVideoSize()
             }
@@ -7756,16 +7813,15 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     func chooseViewerPreset(_ preset: SessionQualityPreset) {
-        let settings = preset.resolvedSettings(longestEdges: viewerLongestEdges,
-                                               frameRates: viewerFrameRates,
-                                               bitRates: viewerBitRates)
-        let chroma: VideoChromaSubsampling? = supportsHEVC444Video ? (preset.prefersTrueColor ? .yuv444 : .yuv420) : nil
-        applyManualViewerVideoChoice(settings: settings, chroma: chroma, preset: preset)
+        let plan = preset.isScenario ? viewerSession.presetCapabilities?.plan(for: preset) : nil
+        let chroma = plan?.chroma ?? (supportsHEVC444Video ? (preset.prefersTrueColor ? .yuv444 : .yuv420) : nil)
+        applyManualViewerVideoChoice(settings: plan?.settings ?? viewerSettings(for: preset),
+                                     chroma: chroma, preset: preset, plan: plan)
     }
 
     private func applyManualViewerVideoChoice(settings: StreamSettings, chroma: VideoChromaSubsampling?,
-                                              preset: SessionQualityPreset? = nil) {
-        guard connected, supportsLiveSettings, var tuning = videoTuning else { return }
+                                              preset: SessionQualityPreset? = nil, plan: SessionPresetPlan? = nil) {
+        guard viewerMayTuneVideo, var tuning = videoTuning else { return }
         guard supportsExtendedVideoSettings || settings == settings.legacyCompatible else {
             videoSettingsStatus = "共享端需更新后才能使用原分辨率和 30 Mbps"
             return
@@ -7780,28 +7836,39 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         do { try tuning.choose(settings) }
         catch { videoSettingsStatus = error.localizedDescription; return }
+        if let plan {
+            tuning.chooseCodec(plan.codec)
+            tuning.acceptMain10PQ(plan.acceptsMain10PQ)
+        }
         // Choosing again also brings back the 4:4:4 that compute pressure gave up.
         let chroma = chroma ?? (viewerSession.mediaQuality?.leftTrueColor == true ? .yuv444 : nil)
         if let chroma, supportsHEVC444Video {
             tuning.chooseChromaSubsampling(chroma)
-            savedChromaPreference = chroma
+            if plan == nil { savedChromaPreference = chroma }
         }
+        viewerSession.didChooseVideoManually = true
+        viewerSession.selectedPreset = preset.flatMap { $0.isScenario ? $0 : nil }
+        viewerSession.selectedPresetPlan = plan
         viewerSession.pendingPreset = preset.map { ($0, settings) }
         viewerQualityPolicy.chooseManually()
         viewerSession.automaticVideoSettings = nil
         viewerSession.automaticVideoAdjustment = nil
         _ = try? viewerSession.mediaQuality?.chooseManually(settings, now: SessionClock.now)
-        if tuning.pending?.settings == settings,
-           chroma == nil || (tuning.pending?.chromaSubsampling ?? .yuv420) == chroma {
-            viewerSession.pendingVideoPreferenceCanSave = true
+        if let pending = tuning.pending {
+            viewerSession.pendingVideoPreferenceCanSave = pending.settings == settings
+                && (pending.codec ?? .h264) == tuning.desiredCodec
+                && (pending.chromaSubsampling ?? .yuv420) == tuning.desiredChroma
+                && (pending.main10DecodeColorV1 == .main10PQ) == tuning.acceptsMain10PQ
         }
         videoTuning = tuning
         viewerSession.videoDebounceTask?.cancel()
         if tuning.pending == nil,
            tuning.applied.settings == settings,
            tuning.desiredCodec == tuning.appliedCodec,
-           tuning.desiredChroma == tuning.appliedChroma {
+           tuning.desiredChroma == tuning.appliedChroma, !tuning.colorPreferenceChanged {
             viewerSession.pendingPreset = nil
+            savedVideoPreset = viewerSession.selectedPreset
+            if let plan { savedChromaPreference = plan.chroma }
             _ = viewerQualityPolicy.confirm(settings, maySave: true)
             saveVideoPreference(settings)
             return
@@ -7815,7 +7882,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func applyInitialVideoQualityIfReady() {
-        guard connected, supportsLiveSettings, var tuning = videoTuning,
+        guard viewerMayTuneVideo, var tuning = videoTuning,
               let settings = viewerQualityPolicy.takeInitialAutomaticSettings(supportsExtended: supportsExtendedVideoSettings,
                                                                               supportsHighRefresh: supportsHighRefreshVideoSettings) else { return }
         do { try tuning.choose(settings) }
@@ -8480,7 +8547,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func sendNextVideoSettings() {
-        guard connected, supportsLiveSettings, let peer, var tuning = videoTuning,
+        guard viewerMayTuneVideo, let peer, var tuning = videoTuning,
               var request = tuning.nextRequest() else { return }
         if let pending = viewerSession.pendingPreset, request.settings == pending.settings {
             viewerSession.pendingPreset = nil
@@ -8491,8 +8558,9 @@ final class DeskModel: ObservableObject, Identifiable {
         videoTuning = tuning
         let viewportOnly = request.viewport != tuning.appliedViewport && tuning.applied.settings == request.settings
             && tuning.appliedCodec == tuning.desiredCodec && tuning.appliedChroma == tuning.desiredChroma
-        viewerSession.pendingVideoPreferenceCanSave = !viewportOnly && viewerQualityPolicy.maySaveCurrentChoice
+        viewerSession.pendingVideoPreferenceCanSave = viewerQualityPolicy.maySaveCurrentChoice
             && viewerSession.automaticVideoSettings != request.settings
+            && (!viewportOnly || viewerSession.selectedPreset != savedVideoPreset)
         videoSettingsStatus = "正在应用：\(request.settings.summary)"
         dispatchVideoSettingsRequest(request, peer: peer)
     }
@@ -8512,7 +8580,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func sendInitialVideoConfirmationIfNeeded() {
-        guard connected, supportsLiveSettings, let peer, var tuning = videoTuning,
+        guard viewerMayTuneVideo, let peer, var tuning = videoTuning,
               tuning.pending == nil, let request = tuning.initialConfirmationRequest() else { return }
         videoTuning = tuning
         viewerSession.pendingVideoPreferenceCanSave = false
@@ -8520,6 +8588,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func dispatchVideoSettingsRequest(_ request: StreamSettingsRequest, peer: Peer) {
+        viewerSession.pendingVideoUsesPresetCeiling = viewerSession.selectedPreset != nil
         do { peer.send(try Wire.json(.streamSettingsRequest, request)) }
         catch { videoSettingsStatus = error.localizedDescription; peer.close(error.localizedDescription); return }
         viewerSession.videoRequestTimeout?.cancel()
@@ -8554,9 +8623,12 @@ final class DeskModel: ObservableObject, Identifiable {
         guard activeRouteBenchmarkOverride == nil, let target,
               let record = ConnectionStore.matching(connections, address: target.address, port: target.port, preferredID: target.recordID, relay: target.relay),
               let index = connections.firstIndex(where: { $0.id == record.id }),
+              viewerSession.didChooseVideoManually || record.videoPresetID == nil,
               connections[index].videoSettings != settings
-              || connections[index].chromaSubsampling != savedChromaPreference else { return }
+              || connections[index].chromaSubsampling != savedChromaPreference
+              || connections[index].videoPresetID != savedVideoPreset?.rawValue else { return }
         connections[index].videoSettings = settings
+        connections[index].videoPresetID = savedVideoPreset?.rawValue
         connections[index].chromaSubsampling = savedChromaPreference
         // Measured under the previous choice.
         connections[index].sustainedVideoSize = nil
@@ -8906,7 +8978,8 @@ final class DeskModel: ObservableObject, Identifiable {
                 await display?.value
                 await audio?.value
                 guard self.generation == token, self.peer === peer, self.hostSession === host, host.streamer === streamer,
-                      host.settingsRequestID == request.id, !Task.isCancelled else { return }
+                      host.settingsRequestID == request.id, !Task.isCancelled,
+                      host.tools?.gate.snapshot.permissions.contains(.view) != false else { return }
                 // Same-size, same-codec, same-chroma changes (bitrate and/or frame rate) update the running encoder in place.
                 let inPlace: VideoStreamState?
                 if self.activeVideoState != nil, codec == self.activeVideoCodec, chroma == self.activeVideoChroma, main10PQ == streamer.sendsMain10PQ {
@@ -9935,6 +10008,8 @@ final class DeskModel: ObservableObject, Identifiable {
         supportsHighRefreshVideoSettings = false
         supportsHigherFrameRateVideo = false
         supportsHEVC444Video = false
+        observedVideoColor = nil
+        observedVideoCodec = nil
         videoTuning = nil
         activeVideoState = nil
         activeVideoCodec = .h264
@@ -10371,6 +10446,7 @@ final class DeskModel: ObservableObject, Identifiable {
         freshFrameRequiredOnReconnect = false
         let saved = recordPreference?.videoSettings
         viewerQualityPolicy = ViewerQualityPolicy(preferred: saved.flatMap { (try? $0.validateControlValues()) != nil ? $0 : nil })
+        savedVideoPreset = recordPreference?.videoPresetID.flatMap(SessionQualityPreset.init(rawValue:))
         savedChromaPreference = recordPreference?.chromaSubsampling
         savedTarget = true
         retryBackoff.reset()
