@@ -159,17 +159,17 @@ private final class GuestAppDelegate: NSObject, NSApplicationDelegate, NSWindowD
                                              applicationPID: launched.processIdentifier) else {
                     throw DeskError.invalid("所选窗口不属于刚打开的 App，协助已结束")
                 }
+                let windowID = window.windowID
+                let owner = launched.processIdentifier
                 validateWindow = {
                     try await app.validateRunning(launched)
-                    let entries = CGWindowListCopyWindowInfo(.optionIncludingWindow, window.windowID) as? [[String: Any]]
-                    guard entries?.contains(where: {
-                        $0[kCGWindowNumber as String] as? CGWindowID == window.windowID &&
-                        $0[kCGWindowOwnerPID as String] as? pid_t == launched.processIdentifier
-                    }) == true else {
+                    guard await SelectedWindowPicker.windowExists(windowID, owner: owner) else {
                         throw DeskError.invalid("所选窗口已关闭或不可用，协助已结束")
                     }
+                    try Task.checkCancellation()
                 }
                 try await validateWindow?()
+                picker.monitorWindow(windowID, owner: owner)
             }
             let settings = StreamSettings()
             let plan = try ScreenStreamer.prepareSelectedWindow(filter: filter, settings: settings)

@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -148,9 +150,8 @@ func TestTemporaryAssistMacGuest(t *testing.T) {
 		args := []string{"guest", server, os.Getenv("QUIETDESK_ASSIST_TEST_GUEST"), os.Getenv("QUIETDESK_ASSIST_TEST_FRAME")}
 		return startMacAssist(t, path, append(args, code...)...)
 	}
-
-	for _, choice := range []string{"deny", "withdraw", "cancel-picker", "cancel-shortcut-picker"} {
-		terminal := wire.AssistRevoked
+	newInvitation := func() wire.AssistRequest {
+		t.Helper()
 		create, err := kernel.NewAssistInvitation()
 		if err != nil {
 			t.Fatal(err)
@@ -158,6 +159,12 @@ func TestTemporaryAssistMacGuest(t *testing.T) {
 		if _, err := tech.AssistDevice(t.Context(), create); err != nil {
 			t.Fatal(err)
 		}
+		return create
+	}
+
+	for _, choice := range []string{"deny", "withdraw", "cancel-picker", "cancel-shortcut-picker"} {
+		terminal := wire.AssistRevoked
+		create := newInvitation()
 		guest := start(f.url, create.Code)
 		guest.expect(technician)
 		switch choice {
@@ -195,11 +202,80 @@ func TestTemporaryAssistMacGuest(t *testing.T) {
 	}
 	t.Log("PASS technician-created invitations can be claimed, denied or withdrawn without capture")
 
+	old := newInvitation()
+	guest := start(f.url, old.Code)
+	guest.expect(technician)
+	guest.send("choose-window")
+	guest.expect("picking-window")
+	request(wire.AssistClose, old.Invite)
+	guest.expect("邀请已撤回")
+	guest.send("check-no-capture")
+	guest.expect("no-capture")
+	if reply := request(wire.AssistHandoff, old.Invite); reply.State != wire.AssistRevoked || reply.Handoff != nil {
+		t.Fatalf("withdrawn picker invitation was not revoked without handoff: %s", reply.State)
+	}
+	tech = second
+	replacement := newInvitation()
+	guest.send("restart " + replacement.Code)
+	guest.expect(otherTechnician)
+	guest.send("choose-window")
+	guest.expect("picking-window")
+	guest.send("lose-old-window")
+	guest.expect("stale-source-ignored")
+	guest.send("select-old-window")
+	guest.expect("stale-window-stopped")
+	if reply := request(wire.AssistHandoff, replacement.Invite); reply.State != wire.AssistConfirmation || reply.Handoff != nil {
+		t.Fatalf("old picker changed the replacement invitation: %s", reply.State)
+	}
+	guest.send("check-no-capture")
+	guest.expect("no-capture")
+	guest.send("cancel-picker")
+	guest.expect("synthetic picker canceled")
+	if err := guest.cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	waitStatus(wire.AssistHandoff, replacement.Invite, func(reply wire.AssistStatusResponse) bool {
+		return reply.State == wire.AssistRevoked && reply.Handoff == nil
+	})
+	tech = first
+	t.Log("PASS old source termination and late selection left a replacement invitation pending on the same Swift guest")
+
 	origin, err := url.Parse(f.url)
 	if err != nil {
 		t.Fatal(err)
 	}
 	proxy := httputil.NewSingleHostReverseProxy(origin)
+	const (
+		changeProvider = iota + 1
+		changeTechnician
+	)
+	var identityChange atomic.Int32
+	proxy.ModifyResponse = func(res *http.Response) error {
+		change := identityChange.Load()
+		if change == 0 || res.StatusCode != http.StatusOK || res.Request.URL.Path != wire.APIPrefix+wire.AssistGuestPath {
+			return nil
+		}
+		defer res.Body.Close()
+		var reply wire.AssistStatusResponse
+		if err := json.NewDecoder(res.Body).Decode(&reply); err != nil {
+			return err
+		}
+		if reply.State == wire.AssistConfirmation {
+			if change == changeProvider {
+				reply.Provider = "Synthetic replacement provider"
+			} else {
+				reply.Technician = otherTechnician
+			}
+		}
+		body, err := json.Marshal(reply)
+		if err != nil {
+			return err
+		}
+		res.Body = io.NopCloser(bytes.NewReader(body))
+		res.ContentLength = int64(len(body))
+		res.Header.Set("Content-Length", strconv.Itoa(len(body)))
+		return nil
+	}
 	var offline atomic.Bool
 	outer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if offline.Load() {
@@ -212,6 +288,29 @@ func TestTemporaryAssistMacGuest(t *testing.T) {
 		proxy.ServeHTTP(w, r)
 	}))
 	defer outer.Close()
+	for _, change := range []int32{changeProvider, changeTechnician} {
+		create := newInvitation()
+		guest := start(outer.URL, create.Code)
+		guest.expect(technician)
+		guest.send("choose-window")
+		guest.expect("picking-window")
+		identityChange.Store(change)
+		guest.expect("服务组织或技术员已更换，请重新发起窗口协助")
+		identityChange.Store(0)
+		guest.send("select-window")
+		guest.expect("window-stopped")
+		guest.send("check-no-capture")
+		guest.expect("no-capture")
+		_ = guest.input.Close()
+		if err := guest.cmd.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		waitStatus(wire.AssistHandoff, create.Invite, func(reply wire.AssistStatusResponse) bool {
+			return reply.State == wire.AssistRevoked && reply.Handoff == nil
+		})
+	}
+	t.Log("PASS a changed provider or technician ended pending window selection and discarded the late result without capture or handoff")
+
 	// Run a fresh guest process after the offline lease expires.
 	for _, ending := range []string{"offline", "revoke-screen", "end", "lose-window", "end-window", "legacy-window"} {
 		window := ending == "lose-window" || ending == "end-window" || ending == "legacy-window"

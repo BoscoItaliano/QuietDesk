@@ -39,6 +39,22 @@ final class GuestSession: ObservableObject {
     private var expiryTimer: Task<Void, Never>?
     private var captureTask: Task<Void, Never>?
     private var selectionTask: Task<Void, Never>?
+    private struct WindowSelection {
+        let id = UUID()
+        let technician: String?
+        let provider: String?
+        let launchedApp: Bool
+
+        func matches(_ status: TemporaryAssistance.Status) -> Bool {
+            // Older unbranded hosts can omit labels outside the confirmation step.
+            if !launchedApp && status.state != "confirmation" {
+                return (status.technician.map { $0 == technician } ?? true)
+                    && (status.provider.map { $0 == provider } ?? true)
+            }
+            return status.technician == technician && status.provider == provider
+        }
+    }
+    private var windowSelection: WindowSelection?
     private var lease: ContinuousClock.Instant?
     private var desktop: Desktop?
     private var host: TemporaryAssistanceHost?
@@ -90,14 +106,23 @@ final class GuestSession: ObservableObject {
 
     func chooseWindow(opening app: ApprovedApplication? = nil) {
         guard confirming, !windowOnly else { return }
+        if app != nil && (technician?.isEmpty != false || (brand != nil && provider?.isEmpty != false)) {
+            finish("服务组织或技术员身份无法核对，请重新发起协助")
+            return
+        }
+        let selection = WindowSelection(technician: technician, provider: provider, launchedApp: app != nil)
+        windowSelection = selection
         choosingWindow = true
         confirming = false
         status = app == nil ? "请在系统选择器中选择一个窗口。技术员只能观看这个窗口。"
             : "正在打开登记的 App。请在系统选择器中确认要共享的窗口。"
         selectionTask = Task {
             do {
-                let selected = try await prepareWindow(app) { [weak self] reason in self?.finish(reason) }
-                guard !Task.isCancelled else { selected.stop(); return }
+                let selected = try await prepareWindow(app) { [weak self] reason in
+                    guard let self, self.windowSelection?.id == selection.id else { return }
+                    self.finish(reason)
+                }
+                guard !Task.isCancelled, windowSelection?.id == selection.id else { selected.stop(); return }
                 desktop = selected
                 windowOnly = true
                 choosingWindow = false
@@ -106,7 +131,7 @@ final class GuestSession: ObservableObject {
                 confirming = false
                 status = "正在提交单窗口观看批准…"
             } catch {
-                if !Task.isCancelled { finish(error.localizedDescription) }
+                if !Task.isCancelled, windowSelection?.id == selection.id { finish(error.localizedDescription) }
             }
         }
     }
@@ -126,6 +151,7 @@ final class GuestSession: ObservableObject {
 
     func finish(_ message: String, exit: Bool = false) {
         let runningStateWasLive = running && ["starting", "waiting", "confirmation", "approved", "connected"].contains(lastState)
+        windowSelection = nil
         host?.stop()
         host = nil
         captureTask?.cancel()
@@ -220,6 +246,11 @@ final class GuestSession: ObservableObject {
             let next: TemporaryAssistance.Request
             if let decision = pendingDecision {
                 pendingDecision = nil
+                if decision == "view", windowOnly {
+                    // The system picker may have been open for several polling intervals.
+                    let current = try await request(.init("status", invite: latest.invite), helper: helper)
+                    guard current.state == "confirmation" else { finish(current.endingMessage); return }
+                }
                 next = .init("decide", invite: latest.invite, decision: decision)
             } else if admitted && !reported {
                 next = .init("connected", invite: latest.invite)
@@ -264,6 +295,14 @@ final class GuestSession: ObservableObject {
             }
             let response: TemporaryAssistance.Status = try await helper.request(request)
             try Task.checkCancellation()
+            if let selection = windowSelection {
+                if let invite = request.invite, response.invite != invite {
+                    throw DeskError.invalid("窗口协助邀请已更换，请重新发起协助")
+                }
+                if ["confirmation", "approved", "connected"].contains(response.state), !selection.matches(response) {
+                    throw DeskError.invalid("服务组织或技术员已更换，请重新发起窗口协助")
+                }
+            }
             return response
         } catch let error as GuestHelper.Failure where error.code == "not_found" {
             throw DeskError.invalid("协助码已失效或已被领取，请获取新码")
@@ -305,7 +344,10 @@ final class GuestSession: ObservableObject {
             host.onRelease = desktop.release
         }
         host.onAcknowledgement = desktop.acknowledge
-        host.onEnd = { [weak self] reason in self?.finish(reason) }
+        host.onEnd = { [weak self, weak host] reason in
+            guard let self, let host, self.host === host else { return }
+            self.finish(reason)
+        }
         host.onAdmitted = { [weak self, weak host] in
             guard let self, let host, !self.admitted else { return }
             self.admitted = true

@@ -137,7 +137,8 @@ enum MacAssistanceChecks {
         var pressed = false
         var exit = false
         var captured = false
-        var selection: CheckedContinuation<Void, Error>?
+        var selectionNumber = 0
+        var selections: [Int: (result: CheckedContinuation<Void, Error>, onEnd: (String) -> Void)] = [:]
         var endWindow: ((String) -> Void)?
         let hello = Hello(name: "Synthetic Mac guest", width: 32, height: 32, settings: StreamSettings(),
                           canControl: false, capabilityNegotiationV1: true)
@@ -159,34 +160,41 @@ enum MacAssistanceChecks {
                 }, acknowledge: { _ in emit("barrier") })
             }, prepareWindow: { app, onEnd in
                 if app != nil { emit("synthetic-app-launched") }
+                selectionNumber += 1
+                let number = selectionNumber
                 try await withCheckedThrowingContinuation { continuation in
-                    selection = continuation
+                    selections[number] = (continuation, onEnd)
                     emit("picking-window")
                 }
-                endWindow = onEnd
+                let source = number == selectionNumber ? "window" : "stale-window"
+                if number == selectionNumber { endWindow = onEnd }
                 return GuestSession.Desktop(hello: hello, start: { send, _ in
                     captured = true
-                    emit("window-capture")
+                    emit("\(source)-capture")
                     send(frame)
-                }, stop: { emit("window-stopped") }, input: { _ in
+                }, stop: { emit("\(source)-stopped") }, input: { _ in
                     emit("unexpected-window-input")
                 }, release: {}, acknowledge: { _ in emit("barrier") })
             }, onExit: { exit = true; emit("exit") })
         session.start(server: args[2], code: args.count > 5 ? args[5] : nil)
         var postedCode = false
         var postedTechnician = false
+        var postedTerminal = false
         let observe = Task {
             while !Task.isCancelled {
                 if let code = session.invitationCode, !postedCode { emit(code); postedCode = true }
                 if let tech = session.technician, !postedTechnician { emit(tech); postedTechnician = true }
-                if !session.running && !exit && session.status != "协助已结束" {
+                if !session.running && !exit && !postedTerminal && session.status != "协助已结束" {
                     emit(session.status)
-                    return
+                    postedTerminal = true
                 }
                 try await Task.sleep(for: .milliseconds(20))
             }
         }
-        defer { observe.cancel() }
+        defer {
+            observe.cancel()
+            for selection in selections.values { selection.result.resume(throwing: CancellationError()) }
+        }
         for await command in lines() {
             switch command {
             case "blocked":
@@ -201,11 +209,19 @@ enum MacAssistanceChecks {
                 let fixture = ProcessInfo.processInfo.environment["QUIETDESK_ASSIST_TEST_APPROVED_APP"]!
                 session.chooseWindow(opening: try await ApprovedApplication(at: URL(fileURLWithPath: fixture, isDirectory: true)))
             case "select-window":
-                selection?.resume()
-                selection = nil
+                selections.removeValue(forKey: selectionNumber)?.result.resume()
             case "cancel-picker":
-                selection?.resume(throwing: DeskError.invalid("synthetic picker canceled"))
-                selection = nil
+                selections.removeValue(forKey: selectionNumber)?.result.resume(throwing: DeskError.invalid("synthetic picker canceled"))
+            case "lose-old-window":
+                let old = selections[selectionNumber - 1]!
+                old.onEnd("synthetic stale source ended")
+                try require(session.running)
+                emit("stale-source-ignored")
+            case "select-old-window":
+                selections.removeValue(forKey: selectionNumber - 1)!.result.resume()
+            case "check-no-capture":
+                try require(!captured)
+                emit("no-capture")
             case "lose-window": endWindow?("synthetic selected window lost")
             case "deny": session.decide(view: false)
             case "toggle": session.toggleControl()
@@ -213,7 +229,13 @@ enum MacAssistanceChecks {
                 screen = false
                 session.refreshPermissions()
             case "end": session.finish("协助已结束", exit: true)
-            default: throw DeskError.invalid("Unexpected fixture command")
+            default:
+                guard command.hasPrefix("restart ") else { throw DeskError.invalid("Unexpected fixture command") }
+                try require(!session.running && !exit && !captured)
+                postedCode = false
+                postedTechnician = false
+                postedTerminal = false
+                session.start(server: args[2], code: String(command.dropFirst("restart ".count)))
             }
             if ["end", "revoke-screen", "cancel-picker", "lose-window"].contains(command) { break }
         }
