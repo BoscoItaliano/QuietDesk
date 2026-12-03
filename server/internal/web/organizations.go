@@ -28,6 +28,7 @@ type organizationView struct {
 	Access                      *organizations.AccessPage
 	DelegationNext, RequestNext string
 	Health                      *healthView
+	Updates                     *updateView
 }
 
 func organizationURL(id, view, after, machine string) string {
@@ -66,6 +67,10 @@ func (w *Web) organizationPage(response http.ResponseWriter, request *http.Reque
 		view = "machines"
 	}
 	actor := auth.Actor{AccountID: session.Account.ID, IP: w.ClientIP(request)}
+	if view == "updates" {
+		w.organizationUpdates(response, request, session, org, actor)
+		return
+	}
 	if view == "health" {
 		w.organizationHealth(response, request, session, org, query.Get("machine"), actor)
 		return

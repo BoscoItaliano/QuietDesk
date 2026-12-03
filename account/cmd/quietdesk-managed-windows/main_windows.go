@@ -18,6 +18,7 @@ import (
 	"golang.org/x/sys/windows"
 	"quietdesk/account/kernel"
 	"quietdesk/account/managed"
+	"quietdesk/account/wire"
 )
 
 const servicePrincipal = `NT SERVICE\QuietDeskManaged`
@@ -36,13 +37,15 @@ func run(base string, args []string) error {
 	r := managed.Runtime{Private: filepath.Join(base, "Private"), Control: filepath.Join(base, "Control"),
 		Public: filepath.Join(base, "Public"), Seal: protect, Open: unprotect, WakeBinding: kernel.WindowsWakeBinding}
 	if len(args) == 0 {
-		return errors.New("specify provision, prove, status, deployment-status, disable, wake-enable, or wake-disable")
+		return errors.New("specify provision, prove, status, deployment-status, disable, wake-enable, wake-disable, or update")
 	}
 	switch args[0] {
 	case "--init":
 		return initialize(&r, base)
 	case "--run":
 		return serve(&r)
+	case "update":
+		return requestUpdate(&r, args[1:])
 	case "deployment-status":
 		var result managed.DeploymentResult
 		if err := managed.Read(filepath.Join(r.Private, managed.DeploymentResultFile), &result); err != nil {
@@ -199,4 +202,46 @@ func copyBlob(output windows.DataBlob, err error) ([]byte, error) {
 	defer windows.LocalFree(windows.Handle(unsafe.Pointer(output.Data)))
 	defer clear(data)
 	return append([]byte(nil), data...), nil
+}
+
+func requestUpdate(r *managed.Runtime, args []string) error {
+	if len(args) != 2 && len(args) != 5 {
+		return errors.New("usage: update rollout-UUID inspect | update rollout-UUID action version sha256 signer")
+	}
+	req := wire.ManagedUpdateRequest{Rollout: args[0], Action: args[1]}
+	if len(args) == 5 {
+		req.Package = &wire.ManagedUpdatePackage{Version: args[2], SHA256: args[3], Signer: args[4]}
+	}
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return err
+	}
+	request := managed.LocalUpdateRequest{ID: hex.EncodeToString(nonce[:]), ManagedUpdateRequest: req}
+	// Serialize invocation through reply consumption for the single control slot.
+	lockName, err := windows.UTF16PtrFromString(filepath.Join(r.Control, "update.lock"))
+	if err != nil {
+		return err
+	}
+	lock, err := windows.CreateFile(lockName, windows.GENERIC_WRITE, 0, nil, windows.OPEN_ALWAYS, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(lock)
+	path := filepath.Join(r.Control, managed.UpdateRequestFile)
+	if err := managed.Write(path, request); err != nil {
+		return err
+	}
+	defer os.Remove(path)
+	deadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(deadline) {
+		var reply managed.LocalUpdateReply
+		if err := managed.Read(filepath.Join(r.Private, managed.UpdateReplyFile), &reply); err == nil && reply.ID == request.ID {
+			if reply.Error != nil {
+				return *reply.Error
+			}
+			return json.NewEncoder(os.Stdout).Encode(reply.ManagedUpdateReply)
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	return errors.New("no update reply from the managed service; check its status and reconcile any outstanding claim")
 }

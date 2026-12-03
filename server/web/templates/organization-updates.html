@@ -1,0 +1,54 @@
+{{define "organization-updates"}}
+{{$d := .Data.Updates}}
+<section class="panel">
+  <div class="panel-head"><h2>批准 Windows 受管更新</h2><a href="{{$d.Back}}">返回组织设备</a></div>
+  <p>从可信发行目录选定一个 QuietDesk Managed Setup。端点管理员须预置该包、预检并在维护窗口内打开安装向导。安装会重启受管服务并可能断开会话，系统如需重启须另行安排。</p>
+  <p>安装事务失败时由 Managed Setup 尝试恢复。成功安装之后无法从本页面降级。请先确认恢复方案。</p>
+  {{if $d.Targets}}
+  <form method="post" action="{{$d.Path}}" class="fields">
+    {{template "organization-fields" .CSRF}}
+    <input type="hidden" name="rollout" value="{{$d.RequestID}}">
+    <label>设备组
+      <select name="group" required><option value="">选择一组</option>{{range $d.Groups}}<option value="{{.ID}}">{{.Name}}</option>{{end}}</select>
+    </label>
+    <fieldset><legend>选定组内的设备</legend>
+      {{range $d.Targets}}<label><input type="checkbox" name="target" value="{{.ID}}"> {{.GroupName}} · {{.Name}}（{{.ID}}）</label>{{end}}
+    </fieldset>
+    <label>试点设备
+      <select name="pilot" required><option value="">选择一台已勾选的设备</option>{{range $d.Targets}}<option value="{{.ID}}">{{.GroupName}} · {{.Name}}（{{.ID}}）</option>{{end}}</select>
+    </label>
+    <label>安装包文件版本<input name="version" maxlength="23" placeholder="0.7.72.133" required></label>
+    <label>SHA-256<input name="sha256" minlength="64" maxlength="64" spellcheck="false" required></label>
+    <label>Authenticode 发行证书指纹<input name="signer" minlength="40" maxlength="40" spellcheck="false" required></label>
+    <label>开始时间（UTC）<input type="datetime-local" name="start" required></label>
+    <label>结束时间（UTC）<input type="datetime-local" name="end" required></label>
+    <label><input type="checkbox" name="confirmed" value="yes" required> 我已核对发行来源、签名、版本与恢复要求。</label>
+    <div class="form-actions"><button name="action" value="approve">批准计划</button></div>
+  </form>
+  {{else}}<p>暂无通过设备入组登记且已分组的 Windows 设备。</p>{{end}}
+</section>
+{{range $d.Rollouts}}
+<section class="panel">
+  <h2>QuietDesk {{.Package.Version}}</h2>
+  <p>计划 <code>{{.ID}}</code> · 批次 {{.Wave}} · {{if eq .State "active"}}进行中{{else if eq .State "finished"}}已完成{{else if eq .State "expired"}}窗口已结束{{else}}已停止{{end}}</p>
+  <p>{{.Window}} · SHA-256 <code>{{.Package.SHA256}}</code> · 发行证书指纹 <code>{{.Package.Signer}}</code></p>
+  <div class="table-wrap"><table>
+    <thead><tr><th scope="col">设备</th><th scope="col">批次</th><th scope="col">设备在线状态</th><th scope="col">更新状态</th></tr></thead>
+    <tbody>{{range .Targets}}
+      <tr><td>{{.Name}}（{{.ID}}）</td><td>{{if eq .Wave 0}}试点{{else}}{{.Wave}}{{end}}</td><td>{{if .Online}}在线{{else}}离线或已移出{{end}}</td>
+      <td>{{if eq .State "queued"}}待预检{{else if eq .State "ready"}}预检通过{{else if eq .State "running"}}已放行，等待安装结果{{else if eq .State "succeeded"}}已确认安装{{else}}失败，请检查端点{{end}}</td></tr>
+    {{end}}</tbody>
+  </table></div>
+  {{if eq .State "active"}}
+  <p>试点必须成功。之后各批在线设备须完成安装，再放行下一批。离线设备保留原批次，恢复在线后可在当前维护窗口内继续。</p>
+  <form method="post" action="{{$d.Path}}" class="action-row">
+    {{template "organization-fields" $.CSRF}}
+    <input type="hidden" name="rollout" value="{{.ID}}">
+    <input type="hidden" name="wave" value="{{.Wave}}">
+    {{if .HasNext}}<button name="action" value="advance">放行下一批</button>{{end}}
+    <button class="secondary" name="action" value="stop" data-confirm="停止放行尚未开始的安装？">停止计划</button>
+  </form>
+  {{end}}
+</section>
+{{end}}
+{{end}}

@@ -34,6 +34,16 @@ func dispatchMachine(ctx context.Context, k *kernel.Kernel, request Request) (an
 		}
 		defer clear(params.Credential.Seed)
 		return k.EnrollMachine(ctx, params.Credential, params.Request)
+	case "machine.update":
+		params := struct {
+			Credential kernel.MachineIdentity    `json:"credential"`
+			Request    wire.ManagedUpdateRequest `json:"request"`
+		}{}
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		defer clear(params.Credential.Seed)
+		return k.MachineUpdate(ctx, params.Credential, params.Request)
 	case "machine.report":
 		params := struct {
 			Credential kernel.MachineIdentity            `json:"credential"`

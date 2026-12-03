@@ -124,3 +124,15 @@ func (k *Kernel) EnrollMachine(caller context.Context, credential MachineIdentit
 	}
 	return reply, nil
 }
+
+func (k *Kernel) MachineUpdate(caller context.Context, credential MachineIdentity, req wire.ManagedUpdateRequest) (wire.ManagedUpdateReply, error) {
+	var reply wire.ManagedUpdateReply
+	ctx, cancel, client, err := k.machineContext(caller, credential)
+	if err != nil {
+		return reply, err
+	}
+	defer cancel()
+	id := identity(credential)
+	_, err = client.request(ctx, http.MethodPost, wire.ManagedUpdatePath, req, &id, &reply)
+	return reply, err
+}
