@@ -159,6 +159,11 @@ fn main() {
             .expect("building the embedded Tailscale node requires Go");
         assert!(status.success(), "building the embedded Tailscale node failed");
         let file_version = format!("QD_FILE_VERSION={},{}", version.replace('.', ","), build);
+        if std::env::var_os("CARGO_FEATURE_PORTABLE_ASSISTANCE").is_some() {
+            embed_resource::compile_for("resources/assist-sdk.rc", ["QuietDeskAssist"], embed_resource::NONE)
+                .manifest_required()
+                .expect("the assistance SDK capability resource compiles");
+        }
         // Unit tests also call TaskDialogIndirect, which requires common controls v6.
         embed_resource::compile_for_everything("resources/app.rc", [file_version]).manifest_required().expect("the application resources compile");
     }
