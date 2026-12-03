@@ -51,8 +51,9 @@ private struct HostSessionLifecycleChecks {
                                       isTrusted: { true }, postEvent: { events.post($0) },
                                       capsLockState: { false }, pointerLocation: { nil })
         func keyDown() -> HostImmediateInputQueue.Item {
-            .init(input: RemoteInput(kind: .keyDown), fromDatagram: false,
-                  permission: host.inputGate.authorizeInput())
+            let input = RemoteInput(kind: .keyDown)
+            return .init(input: input, fromDatagram: false,
+                         permission: host.inputGate.authorizeInput(epoch: input.managedInputEpoch))
         }
         host.updateControl(accessibilityGranted: false, locallyAllowed: true)
         host.syncInput(ready: true, approvalBlocksInput: false)
@@ -164,7 +165,7 @@ private struct HostSessionLifecycleChecks {
         }
         closing.displayTask = update
         for await _ in started { break }
-        let revoked = closing.inputGate.authorizeInput()
+        let revoked = closing.inputGate.authorizeInput(epoch: nil)
         closing.tools?.setPermissions([.view])
         closing.updateControl(accessibilityGranted: false, locallyAllowed: true)
         closing.syncInput(ready: true, approvalBlocksInput: false)
@@ -174,9 +175,9 @@ private struct HostSessionLifecycleChecks {
         await update.value
 
         try require(update.isCancelled && !oldUpdateApplied && closing.inputGate.snapshot().closed
-                    && revoked != nil && closing.inputGate.authorizeInput() == nil,
+                    && revoked != nil && closing.inputGate.authorizeInput(epoch: nil) == nil,
                     "Closing the first window left its display work or revoked input active")
-        try require(staying.peer != nil && staying.capturedDisplay == second && staying.inputGate.authorizeInput() != nil,
+        try require(staying.peer != nil && staying.capturedDisplay == second && staying.inputGate.authorizeInput(epoch: nil) != nil,
                     "Closing or revoking one window changed the other session")
         staying.end(lockAfterSession: false)
         print("PASS synthetic display removal, per-window cancellation and permission isolation")
