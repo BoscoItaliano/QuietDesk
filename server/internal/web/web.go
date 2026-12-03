@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -47,6 +48,7 @@ type Dependencies struct {
 	Logger               *slog.Logger
 	PublicURL            string
 	ClientIP             func(*http.Request) string
+	HTTPS                func(*http.Request) bool
 	PublicLimit          func(*http.Request) error
 	Abuse                *abuse.Service
 	Accounts             *accounts.Service
@@ -234,6 +236,9 @@ func Mount(mux *http.ServeMux, dependencies Dependencies, lifecycle context.Cont
 	w.public(mux, "POST /login", w.login)
 	w.public(mux, "POST /oidc/start", w.oidcStart)
 	w.public(mux, "GET "+oidclogin.CallbackPath+"/{provider}", w.oidcCallback)
+	if slices.ContainsFunc(w.OIDC.List(), func(p *oidclogin.Provider) bool { return p.SAML != nil }) {
+		mux.Handle("POST "+oidclogin.SAMLCallbackPath+"/{provider}", security(http.HandlerFunc(w.samlCallback)))
+	}
 	w.public(mux, "GET /oidc/confirm", w.oidcConfirm)
 	w.public(mux, "POST /oidc/confirm", w.oidcConfirm)
 	w.protect(mux, "GET /me/oidc", "user", w.oidcSettings)

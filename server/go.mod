@@ -14,11 +14,18 @@ require (
 )
 
 require (
+	github.com/beevik/etree v1.8.1
+	github.com/crewjam/saml v0.6.3
 	github.com/go-jose/go-jose/v4 v4.1.4
 	github.com/scim2/filter-parser/v2 v2.3.1
 )
 
-require github.com/q-uint/parser v0.3.1 // indirect
+require (
+	github.com/golang-jwt/jwt/v5 v5.3.1 // indirect
+	github.com/jonboulle/clockwork v0.5.0 // indirect
+	github.com/q-uint/parser v0.3.1 // indirect
+	github.com/russellhaering/goxmldsig v1.6.1 // indirect
+)
 
 require (
 	github.com/google/uuid v1.6.0 // indirect

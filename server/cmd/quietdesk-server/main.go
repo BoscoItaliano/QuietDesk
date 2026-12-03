@@ -342,6 +342,10 @@ func serve(ctx context.Context, opts options, id string, ring keys.Ring, stderr 
 	if err != nil {
 		return err
 	}
+	providers, err = oidclogin.LoadSAML(os.Getenv("QUIETDESK_SERVER_SAML_CONFIG_FILE"), opts.publicURL, providers)
+	if err != nil {
+		return err
+	}
 	metrics := &httpx.RequestMetrics{}
 	app := server.Options{Lifecycle: ctx, ServerID: id, Name: "QuietDesk", Version: version, Revision: revision, PublicURL: opts.publicURL,
 		Proxy: opts.proxy, Mail: mailer, CertSHA256: opts.certSHA256, RequestMetrics: metrics, MetricsTokenDigest: token,

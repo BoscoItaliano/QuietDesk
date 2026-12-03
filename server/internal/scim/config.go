@@ -57,7 +57,7 @@ func Load(path, publicURL string, oidc *oidclogin.Registry) (*Config, error) {
 	for _, t := range entries {
 		p := oidc.Get(t.Provider)
 		digest, err := hex.DecodeString(t.TokenHash)
-		if !wire.ValidUUID(t.Organization) || p == nil || p.Organization != t.Organization ||
+		if !wire.ValidUUID(t.Organization) || p == nil || p.Organization != t.Organization || p.Protocol() != "oidc" ||
 			err != nil || len(digest) != sha256.Size || seen[[sha256.Size]byte(digest)] ||
 			cfg.tenants[t.Organization].Organization != "" {
 			return nil, invalid
