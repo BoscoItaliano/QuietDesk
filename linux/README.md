@@ -1,13 +1,13 @@
 # QuietDesk for Linux
 
-The Linux client includes a native remote desktop viewer, attended X11 sharing, account sign-in, and an authenticated LAN pairing check. It uses the shared Rust viewer and the existing Go account bridge. The package installs the QuietDesk launcher and its per-user account helper.
+The Linux client includes a native remote desktop viewer, attended X11 and Wayland sharing, account sign-in, and an authenticated LAN pairing check. It uses the shared Rust viewer and the existing Go account bridge. The package installs the QuietDesk launcher and its per-user account helper.
 
 ## Build a Debian package
 
 Build on a Debian-family system for the matching amd64 or arm64 architecture. Use the Rust version pinned in `windows/rust-toolchain.toml` and the Go toolchain declared by `tailnet/go.mod`. For a Debian 12 build host, install the development packages and build:
 
 ```sh
-sudo apt install build-essential cmake perl pkg-config python3 dpkg-dev libsdl2-dev libavcodec-dev libavutil-dev libswscale-dev libgtk-3-dev libxcb1-dev libxcb-xtest0-dev libsystemd-dev
+sudo apt install build-essential cmake perl pkg-config python3 dpkg-dev libsdl2-dev libavcodec-dev libavutil-dev libswscale-dev libgtk-3-dev libxcb1-dev libxcb-xtest0-dev libsystemd-dev libgstreamer-plugins-base1.0-dev
 ./scripts/build-linux-client.sh amd64
 ```
 
@@ -73,13 +73,19 @@ The title bar reports the current SDL video backend, the active decoder once a p
 
 Actual-pixel mode centers the image and crops it when the window is smaller. The viewer forwards focused keyboard and pointer input while the host allows control. System shortcuts that the compositor consumes stay local. Audio starts off and requires compatible host capture and a working local output. Clipboard transfers require explicit confirmation. Retryable disconnects reconnect while the window is attended. Closing the window cancels the session and its retries. A deliberate remote termination ends the session.
 
-### Share your X11 desktop
+### Share your desktop
 
-Launch **Share this X11 desktop** from the QuietDesk application menu or run `quietdesk share` from the active X11 desktop. The panel opens with sharing off. Select **Start sharing**, give the one-time pairing code, host address and displayed port to the viewer, then choose **Allow view only** or **Allow view and control** when the authenticated request appears. TCP port 9999 is the default. To bind to one interface, run `quietdesk share IP:PORT` with the local IP address and port.
+Launch **Share this desktop** from the QuietDesk application menu or run `quietdesk share` from the active local desktop. The panel opens with sharing off. Select **Start sharing**, give the one-time pairing code, host address and displayed port to the viewer, then choose **Allow view only** or **Allow view and control** when the authenticated request appears. TCP port 9999 is the default. To bind to one interface, run `quietdesk share IP:PORT` with the local IP address and port.
 
 The panel stays above other windows when the window manager honors that preference. **Switch to view only** releases the viewer's held keys and buttons. **Stop sharing**, closing the panel, or minimizing it ends the session. Lock, logout, and loss of the active login end sharing and require a new pairing code and approval. A code expires after five minutes and the local approval prompt expires after one minute.
 
-Sharing requires an active local X11 session with a matching display registered in systemd-logind. The primary X11 screen is shared as a single canvas, including all monitors on that root window. The host encodes compatibility H.264 with the distribution's FFmpeg/libx264. Keyboard and mouse require XTEST on a standard evdev X11 layout. Native Wayland, XWayland hosting, service or login-screen hosting, audio and clipboard sharing are outside this host. Viewers that support live display updates can renegotiate the canvas after a resize. Older viewers may require a new connection and local approval.
+On X11, sharing requires an active local session with a matching display registered in systemd-logind. The primary X11 screen is shared as a single canvas, including all monitors on that root window. The host encodes compatibility H.264 with the distribution's FFmpeg/libx264. Keyboard and mouse require XTEST on a standard evdev X11 layout. Service and login-screen hosting, audio, and clipboard sharing are unavailable. Viewers that support live display updates can renegotiate the canvas after a resize. Older viewers may require a new connection and local approval.
+
+On Wayland, QuietDesk opens the desktop's system chooser after the local viewer approval. **Allow view only** requests a single monitor or window through ScreenCast. **Allow view and control** is available when the portal advertises monitor capture, keyboard and pointer. It opens a combined RemoteDesktop request for one monitor, and enables input only when the portal grants both devices and reports a usable logical size. The desktop controls which sources and devices its dialog offers. Closing the QuietDesk panel cancels a pending selection.
+
+Wayland needs an active local logind session, a working ScreenCast backend for that desktop, and PipeWire. The deb supplies the GStreamer capture libraries and PipeWire plugin. Install the distro's desktop portal backend if it is missing. The host connects through the session's portal-provided PipeWire file descriptor. Backends that support only ScreenCast provide view-only sharing. QuietDesk offers KDE Portal sessions as view-only because the native deb cannot require the system control prompt on Plasma 5.27. Backends with keyboard and pointer permission must also support the RemoteDesktop D-Bus `Notify*` methods for remote input. A failed input call ends the share. A Wayland session uses the Wayland path even when XWayland is available.
+
+Every Wayland connection requires fresh consent. A portal cancellation, revoked permission, portal restart, logout, lock, inactive login, or loss or size change of the selected capture ends the share. Open a new panel to pair and select a source again. QuietDesk keeps restore tokens and screen selections out of persistent storage. During a live share, **Switch to view only** releases the viewer's held input and blocks further remote input. **Stop sharing** closes the portal session and its PipeWire source.
 
 To upgrade, install the newer `.deb` with APT. To roll back, reinstall the previous package with `apt install --allow-downgrades ./previous-package.deb`. Sign out using `quietdesk account logout` before removing the package if the account session should end. `sudo apt remove quietdesk-client` removes the packaged files. APT leaves user-owned account state in place so reinstalling can recover it. The Linux server and relay packages have separate binaries and paths.
 
