@@ -86,11 +86,19 @@ public enum TemporaryAssistance {
 
     public struct ViewerAdmission {
         private let session: UUID
+        private let local: Set<SessionCapability>
         private var capabilities = SessionCapabilities.viewer(hostAdvertised: false)
         private var mirror = SessionPermissionMirror()
         public private(set) var receivedHello = false
 
-        public init(session: UUID) { self.session = session }
+        public init(session: UUID, extensions: Set<SessionCapability> = []) {
+            self.session = session
+            self.local = extensions.union([.sessionPermissions])
+        }
+
+        public var negotiated: Set<SessionCapability> { capabilities.negotiated }
+        public var collaborationAccess: CollaborationAccess { .init(capabilities) }
+        public var snapshot: SessionPermissionSnapshot? { mirror.snapshot }
 
         public var permissions: SessionPermission { mirror.snapshot?.permissions ?? [] }
 
@@ -98,7 +106,7 @@ public enum TemporaryAssistance {
             guard !receivedHello else { throw DeskError.invalid("重复的临时协助握手") }
             let hello = try Wire.readJSON(Hello.self, message.payload)
             try hello.validate()
-            capabilities = .viewer(hostAdvertised: hello.capabilityNegotiationV1 == true, local: [.sessionPermissions])
+            capabilities = .viewer(hostAdvertised: hello.capabilityNegotiationV1 == true, local: local)
             guard let offer = capabilities.initialOffer() else { throw DeskError.invalid("求助端不支持临时协助授权") }
             receivedHello = true
             return (hello, offer)

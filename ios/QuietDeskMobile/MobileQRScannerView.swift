@@ -149,15 +149,17 @@ struct MobileQRScannerSheet: View {
     }
 }
 
-private struct CameraQRPreview: UIViewControllerRepresentable {
+struct CameraQRPreview: UIViewControllerRepresentable {
     let active: Bool
     let onCode: (String) -> Bool
     let onStatusMessage: (String?) -> Void
+    var permissionMessage = "相机权限未开启，可在系统设置中授权或从相册导入。"
 
     func makeUIViewController(context: Context) -> ScannerViewController {
         let controller = ScannerViewController()
         controller.onCode = onCode
         controller.onStatusMessage = onStatusMessage
+        controller.permissionMessage = permissionMessage
         return controller
     }
 
@@ -166,9 +168,10 @@ private struct CameraQRPreview: UIViewControllerRepresentable {
     }
 }
 
-private final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
     var onCode: ((String) -> Bool)?
     var onStatusMessage: ((String?) -> Void)?
+    var permissionMessage = ""
 
     private let session = AVCaptureSession()
     private let captureQueue = DispatchQueue(label: "quietdesk.mobile.qr-capture")
@@ -194,6 +197,9 @@ private final class ScannerViewController: UIViewController, AVCaptureMetadataOu
         sceneActive = active
         if active && presented {
             DispatchQueue.main.async { [weak self] in self?.checkPermissionAndConfigure() }
+        } else if !active {
+            let capture = session
+            captureQueue.async { if capture.isRunning { capture.stopRunning() } }
         }
     }
 
@@ -231,7 +237,7 @@ private final class ScannerViewController: UIViewController, AVCaptureMetadataOu
                 }
             }
         default:
-            onStatusMessage?("相机权限未开启，可在系统设置中授权或从相册导入。")
+            onStatusMessage?(permissionMessage)
         }
     }
 
@@ -283,6 +289,8 @@ private final class ScannerViewController: UIViewController, AVCaptureMetadataOu
                   let text = readable.stringValue,
                   onCode?(text) == true else { continue }
             delivered = true
+            let capture = session
+            captureQueue.async { if capture.isRunning { capture.stopRunning() } }
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             return
         }

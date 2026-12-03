@@ -1,3 +1,5 @@
+import AVFoundation
+import Combine
 import CryptoKit
 import QuietDeskCore
 import ReplayKit
@@ -7,9 +9,15 @@ struct MobileBroadcastShare: View {
     @StateObject private var share: MobileBroadcastApproval
     @Environment(\.dismiss) private var dismiss
     @State private var code = ""
+    @State private var scan = false
+    @State private var lens = ""
+    @State private var rotation: CGFloat = 90
+    @Environment(\.scenePhase) private var scenePhase
+    private let fieldCamera: Bool
 
-    init(account: MobileAccountManager) {
-        _share = StateObject(wrappedValue: MobileBroadcastApproval(account: account))
+    init(account: MobileAccountManager, fieldCamera: Bool = false) {
+        self.fieldCamera = fieldCamera
+        _share = StateObject(wrappedValue: MobileBroadcastApproval(account: account, fieldCamera: fieldCamera))
     }
 
     var body: some View {
@@ -32,14 +40,41 @@ struct MobileBroadcastShare: View {
                             code = ""
                         }
                         .disabled(code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        if fieldCamera {
+                            Button("扫描技术员的协助二维码") { scan = true }
+                        }
                         Button(QuietDeskText.text("生成协助码")) { share.start(code: nil) }
                     }
                 }
                 if let technician = share.technician {
                     Section {
                         Text(QuietDeskText.format("技术员：%@", technician))
-                        Button(QuietDeskText.text("同意仅观看")) { share.decide("view") }
+                        if fieldCamera {
+                            Picker("后置镜头", selection: $lens) {
+                                ForEach(MobileFieldCamera.lenses(), id: \.uniqueID) { device in
+                                    Text(device.localizedName).tag(device.uniqueID)
+                                }
+                            }
+                            .disabled(share.askingCameraPermission)
+                            Button("同意并共享后置摄像头") { share.approveCamera(lens: lens, rotation: rotation) }
+                                .disabled(lens.isEmpty || share.askingCameraPermission)
+                        } else {
+                            Button(QuietDeskText.text("同意仅观看")) { share.decide("view") }
+                        }
                         Button(QuietDeskText.text("拒绝"), role: .destructive) { share.decide("deny") }
+                    }
+                }
+                if fieldCamera && share.sharingCamera {
+                    Section {
+                        Picker("后置镜头", selection: $lens) {
+                            ForEach(MobileFieldCamera.lenses(), id: \.uniqueID) { device in
+                                Text(device.localizedName).tag(device.uniqueID)
+                            }
+                        }
+                        FieldCameraPreview(camera: share.camera) {
+                            share.camera.toggleFreeze()
+                            if !share.camera.frozen { share.updateLens(lens, rotation: rotation) }
+                        }
                     }
                 }
                 if share.armed, let extensionID = share.extensionID {
@@ -55,19 +90,63 @@ struct MobileBroadcastShare: View {
                             .font(.footnote)
                     }
                 }
-                if share.running {
+                if share.running && !fieldCamera {
                     Button(QuietDeskText.text("结束共享"), role: .destructive) { share.finish(QuietDeskText.text("已结束共享")) }
                 }
             }
-            .navigationTitle(QuietDeskText.text("共享此设备屏幕"))
+            .navigationTitle(fieldCamera ? (share.sharingCamera ? "正在共享后置摄像头" : "现场摄像协助")
+                                         : QuietDeskText.text("共享此设备屏幕"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(QuietDeskText.text("关闭")) { share.finish(QuietDeskText.text("已关闭共享")); dismiss() }
+                    if fieldCamera && share.running {
+                        Button("结束共享", role: .destructive) { share.finish("已结束摄像协助") }
+                    } else {
+                        Button(QuietDeskText.text("关闭")) { share.finish(QuietDeskText.text("已关闭共享")); dismiss() }
+                    }
                 }
             }
         }
-        .onDisappear { share.finish("已关闭共享") }
+        .onDisappear {
+            share.finish("已关闭共享")
+            if fieldCamera { UIDevice.current.endGeneratingDeviceOrientationNotifications() }
+        }
+        .onAppear {
+            if fieldCamera {
+                UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+                let lenses = MobileFieldCamera.lenses()
+                lens = (lenses.first { $0.deviceType == .builtInWideAngleCamera } ?? lenses.first)?.uniqueID ?? ""
+                updateRotation()
+            }
+        }
+        .onChange(of: lens) { _, value in share.updateLens(value, rotation: rotation) }
+        .onChange(of: scenePhase) { _, phase in
+            if fieldCamera && phase == .background { share.finish("应用进入后台，摄像协助已结束") }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+            if fieldCamera { updateRotation() }
+        }
+        .sheet(isPresented: $scan) {
+            FieldAssistScanner { value in
+                scan = false
+                share.start(code: value)
+            }
+        }
+    }
+
+    private func updateRotation() {
+        let angle: CGFloat
+        switch UIDevice.current.orientation {
+        case .portrait: angle = 90
+        case .portraitUpsideDown: angle = 270
+        case .landscapeLeft: angle = 0
+        case .landscapeRight: angle = 180
+        default: return
+        }
+        guard rotation != angle else { return }
+        rotation = angle
+        if !share.camera.frozen { share.updateLens(lens, rotation: angle) }
+
     }
 }
 
@@ -92,6 +171,15 @@ private final class MobileBroadcastApproval: ObservableObject {
     @Published private(set) var technician: String?
     @Published private(set) var invitationCode: String?
     @Published private(set) var showPicker = false
+    @Published private(set) var askingCameraPermission = false
+    @Published private(set) var sharingCamera = false
+    let camera = MobileFieldCamera()
+    private let fieldCamera: Bool
+    private var cameraHost: TemporaryAssistanceHost?
+    private var cameraSelection: (lens: String, rotation: CGFloat)?
+    private var permissionRequest: UUID?
+    private var membership: MobileAccountMembership?
+    private var observation: AnyCancellable?
 
     let extensionID = Bundle.main.builtInPlugInsURL
         .flatMap { Bundle(url: $0.appending(path: "QuietDeskBroadcast.appex")) }?.bundleIdentifier
@@ -106,23 +194,35 @@ private final class MobileBroadcastApproval: ObservableObject {
     var armed: Bool { grantID != nil }
 
     var available: Bool {
+        if fieldCamera { return !MobileFieldCamera.lenses().isEmpty }
         #if targetEnvironment(simulator)
-        false
+        return false
         #else
-        extensionID != nil && mailbox != nil
+        return extensionID != nil && mailbox != nil
         #endif
     }
 
-    init(account: MobileAccountManager) {
+    init(account: MobileAccountManager, fieldCamera: Bool) {
         self.account = account
-        if !available { status = "屏幕共享不可用。请在真机上使用包含广播扩展和共享容器签名的安装包。" }
+        self.fieldCamera = fieldCamera
+        if fieldCamera {
+            status = available ? "扫码或输入协助码，确认技术员后共享后置摄像头。" : "当前设备没有可用的后置摄像头。"
+            observation = account.$snapshot.sink { [weak self] snapshot in
+                guard let self, let membership = self.membership, membership != MobileAccountMembership(snapshot) else { return }
+                self.finish("账号已更改，摄像协助已结束")
+            }
+        } else if !available { status = "屏幕共享不可用。请在真机上使用包含广播扩展和共享容器签名的安装包。" }
     }
 
     func start(code: String?) {
-        guard !running, available, let mailbox else { return }
+        guard !running, available else { return }
+        if fieldCamera {
+            guard let owner = MobileAccountMembership(account.snapshot) else { return }
+            membership = owner
+        }
         guard let server = account.snapshot?.server, !server.pinned,
               let origin = BroadcastGuestService.origin(server.url) else {
-            status = "屏幕共享需要受系统信任的 HTTPS 账号服务器。当前版本未接入账号服务器的证书指纹配置。"
+            status = "共享需要受系统信任的 HTTPS 账号服务器。当前服务器使用了证书指纹或无效的 HTTPS 地址。"
             return
         }
         let token = SymmetricKey(size: .bits256).withUnsafeBytes {
@@ -154,7 +254,7 @@ private final class MobileBroadcastApproval: ObservableObject {
                     case "confirmation":
                         invitationCode = nil
                         technician = state.technician
-                        status = "请在现场核对技术员身份"
+                        if !fieldCamera || !askingCameraPermission { status = "请在现场核对技术员身份" }
                     default:
                         finish(state.endingMessage)
                         return
@@ -165,6 +265,11 @@ private final class MobileBroadcastApproval: ObservableObject {
                         let next = try await service.request("decide", invite: created.invite, decision: selected)
                         try Task.checkCancellation()
                         if selected == "view", next.state == "approved" {
+                            if fieldCamera {
+                                try await connectCamera(service: service, invite: next.invite)
+                                return
+                            }
+                            guard let mailbox else { throw DeskError.invalid("共享容器不可用") }
                             let grant = BroadcastInvitation(id: UUID(), origin: origin, token: token,
                                 invite: next.invite, startBefore: .now.addingTimeInterval(45))
                             try mailbox.arm(grant)
@@ -193,6 +298,76 @@ private final class MobileBroadcastApproval: ObservableObject {
         self.decision = decision
     }
 
+    func approveCamera(lens: String, rotation: CGFloat) {
+        guard technician != nil, permissionRequest == nil else { return }
+        let token = UUID()
+        permissionRequest = token
+        askingCameraPermission = true
+        Task {
+            let allowed: Bool
+            if AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined {
+                allowed = await AVCaptureDevice.requestAccess(for: .video)
+            } else {
+                allowed = AVCaptureDevice.authorizationStatus(for: .video) == .authorized
+            }
+            guard permissionRequest == token else { return }
+            permissionRequest = nil
+            askingCameraPermission = false
+            guard allowed else { finish("相机权限未开启，共享已停止"); return }
+            cameraSelection = (lens, rotation)
+            decide("view")
+        }
+    }
+
+    func updateLens(_ lens: String, rotation: CGFloat) {
+        guard cameraSelection != nil else { return }
+        cameraSelection = (lens, rotation)
+        if sharingCamera { camera.switchLens(lens, rotation: rotation) }
+    }
+
+    private func connectCamera(service: BroadcastGuestService, invite: String) async throws {
+        status = "正在连接技术员…"
+        let sent = ContinuousClock.now
+        let reply = try await service.request("handoff", invite: invite)
+        try Task.checkCancellation()
+        guard reply.invite == invite, reply.state == "approved", let route = reply.handoff else {
+            throw DeskError.invalid(reply.endingMessage)
+        }
+        let lease = try reply.deadline(since: sent)
+        guard ContinuousClock.now < lease else { throw DeskError.invalid("协助授权已过期") }
+        let hello = Hello(name: "QuietDesk iOS", width: 640, height: 480, settings: .init(),
+                          canControl: false, inputActions: nil, clipboardSync: nil, liveSettings: nil,
+                          controlStatusUpdates: nil, extendedVideoSettings: nil, hostPlatform: "ios",
+                          capabilityNegotiationV1: true)
+        let host = try TemporaryAssistanceHost(route: route, hello: hello, deadline: lease, camera: true)
+        cameraHost = host
+        host.onCameraMessage = { [weak self] message in try self?.camera.receive(message) }
+        host.onEnd = { [weak self] reason in self?.finish(reason) }
+        host.onAdmitted = { [weak self, weak host] in
+            guard let self, let host, let selection = self.cameraSelection else { return }
+            self.sharingCamera = true
+            self.status = "后置摄像头正在共享"
+            self.camera.connect(host, lens: selection.lens, rotation: selection.rotation) { [weak self] in self?.finish($0) }
+        }
+        host.start()
+        var reported = false
+        while !Task.isCancelled {
+            try await Task.sleep(for: reply.pollInterval)
+            let sent = ContinuousClock.now
+            let report = sharingCamera && !reported
+            let next = try await service.request(report ? "connected" : "status", invite: invite)
+            try Task.checkCancellation()
+            guard next.invite == invite, next.state == "approved" || next.state == "connected" else {
+                throw DeskError.invalid(next.endingMessage)
+            }
+            let renewal = try next.deadline(since: sent)
+            guard ContinuousClock.now < renewal, host.renew(until: renewal) else {
+                throw DeskError.invalid("协助授权已过期")
+            }
+            reported = next.state == "connected"
+        }
+    }
+
     private func monitor(_ grant: BroadcastInvitation, mailbox: BroadcastMailbox) async throws {
         while !Task.isCancelled {
             if let event = mailbox.status(for: grant.id) {
@@ -216,6 +391,16 @@ private final class MobileBroadcastApproval: ObservableObject {
         guard running else { return }
         worker?.cancel()
         worker = nil
+        permissionRequest = nil
+        askingCameraPermission = false
+        if fieldCamera {
+            camera.stop()
+            cameraHost?.stop()
+            cameraHost = nil
+            cameraSelection = nil
+            sharingCamera = false
+            membership = nil
+        }
         if let grantID { mailbox?.disarm(grantID) }
         grantID = nil
         if let service, let invite {

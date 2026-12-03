@@ -1,10 +1,8 @@
 import AppKit
 @preconcurrency import AVFoundation
 import CoreImage
-import ImageIO
 import QuietDeskCore
 import SwiftUI
-import UniformTypeIdentifiers
 
 @MainActor
 protocol SessionCameraSource: AnyObject {
@@ -14,12 +12,7 @@ protocol SessionCameraSource: AnyObject {
 
 @MainActor
 final class MacSessionCamera: ObservableObject {
-    static let maximumJPEGBytes = 96 * 1024
-    private struct Control: Codable {
-        enum Action: String, Codable { case started, ready, stopped, failed }
-        var action: Action
-        var id: UUID
-    }
+    static let maximumJPEGBytes = SessionCameraFrame.maximumJPEGBytes
 
     @Published private(set) var status: String?
     @Published private(set) var image: NSImage?
@@ -153,13 +146,13 @@ final class MacSessionCamera: ObservableObject {
         if notify { sendControl(failed ? .failed : .stopped, id) }
     }
 
-    private func sendControl(_ action: Control.Action, _ id: UUID) {
-        if let message = try? Wire.json(.cameraControl, Control(action: action, id: id)) { send(message) }
+    private func sendControl(_ action: SessionCameraControl.Action, _ id: UUID) {
+        if let message = try? SessionCameraControl(action, id).message() { send(message) }
     }
 
     private func receive(_ message: Message) throws {
         guard message.payload.count <= 256 else { return }
-        let control = try Wire.readJSON(Control.self, message.payload)
+        let control = try SessionCameraControl.decode(message)
         switch control.action {
         case .started where source == nil && available:
             stop(notify: false)
@@ -203,20 +196,11 @@ final class MacSessionCamera: ObservableObject {
         ready = false
         lastFrame = .now
         if status != "正在共享摄像头" { status = "正在共享摄像头" }
-        var bytes = withUnsafeBytes(of: lease.uuid) { Data($0) }
-        bytes.append(jpeg)
-        send(Message(.cameraJPEG, bytes))
+        send(SessionCameraFrame.message(jpeg, id: lease))
     }
 
     private func receiveJPEG(_ payload: Data) {
-        guard let id, payload.count > 16, payload.count <= 16 + Self.maximumJPEGBytes,
-              payload.prefix(16).withUnsafeBytes({ UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }) == id,
-              let source = CGImageSourceCreateWithData(Data(payload.dropFirst(16)) as CFData, nil),
-              CGImageSourceGetType(source) as String? == UTType.jpeg.identifier,
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-              let width = properties[kCGImagePropertyPixelWidth] as? Int, (1...640).contains(width),
-              let height = properties[kCGImagePropertyPixelHeight] as? Int, (1...640).contains(height),
-              let frame = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return }
+        guard let id, let frame = SessionCameraFrame.image(payload, id: id) else { return }
         image = NSImage(cgImage: frame, size: .zero)
         if status != "远端摄像头" { status = "远端摄像头" }
         lastFrame = .now
