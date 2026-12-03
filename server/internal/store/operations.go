@@ -13,7 +13,16 @@ import (
 )
 
 func Lock(directory string, exclusive bool) (*os.File, error) {
-	file, err := os.OpenFile(filepath.Join(directory, ".quietdesk.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	return lockFile(directory, ".quietdesk.lock", exclusive, "data directory is in use; stop the service and retry")
+}
+
+// LockServer admits one serve process per local data directory while preserving online backup.
+func LockServer(directory string) (*os.File, error) {
+	return lockFile(directory, ".quietdesk-serve.lock", true, "an account server already owns this data directory")
+}
+
+func lockFile(directory, name string, exclusive bool, busyMessage string) (*os.File, error) {
+	file, err := os.OpenFile(filepath.Join(directory, name), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
 	}
@@ -24,7 +33,7 @@ func Lock(directory string, exclusive bool) (*os.File, error) {
 	if err := syscall.Flock(int(file.Fd()), mode|syscall.LOCK_NB); err != nil {
 		file.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) {
-			return nil, errors.New("data directory is in use; stop the service and retry")
+			return nil, errors.New(busyMessage)
 		}
 		return nil, fmt.Errorf("lock data directory: %w", err)
 	}
