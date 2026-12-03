@@ -13,9 +13,11 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::account_host::ApprovalChoice;
-use super::app::{ConnectionApproval, HostActivity, HostNotice, Participant, computer_name, network_runtime, serve_host_with_account, start_logging};
+use super::app::{
+    ConnectionApproval, HostActivity, HostNotice, Participant, ViewerLaunch, computer_name, network_runtime, serve_host_with_account, start_logging,
+};
 use super::approved_connections::ApprovedConnections;
-use super::canvas::{self, WM_CANVAS_CLOSED, WM_CANVAS_CONNECTED, WM_CANVAS_OPEN_DISPLAY, WM_CAPS_PREFERENCE, WM_ID_SECRET_REQUIRED};
+use super::canvas::{self, WM_CANVAS_CLOSED, WM_CANVAS_CONNECTED, WM_CANVAS_OPEN_DISPLAY, WM_CAPS_PREFERENCE, WM_ID_SECRET_REQUIRED, WM_VIDEO_PRESET};
 use super::clipboard;
 use super::desktop_session::DesktopLease;
 use super::settings::{
@@ -1603,6 +1605,9 @@ impl Main {
         let expected = peer.map(|peer| peer.device.uuid).or_else(|| trusted.as_ref().and_then(|_| saved.and_then(|record| record.device_id)));
         let name = peer.map(|peer| peer.device.name.clone()).or_else(|| saved.map(|record| record.name.clone())).unwrap_or_else(|| address.clone());
         let connection = Connection {
+            video_preset_id: saved
+                .filter(|record| record.device_id.is_some() && record.device_id == expected)
+                .and_then(|record| record.video_preset_id.clone()),
             address,
             port: 5908,
             name,
@@ -1614,7 +1619,14 @@ impl Main {
             synced_relay: None,
         };
         let target = ViewerTarget::account(super::account_routes::ViewerTarget::new(account, scope.clone(), nid, expected, secret, trusted));
-        match canvas::open(&self.runtime, self.window, target, None, &self.settings, self.local_identity.clone(), self.auto_reconnect.subscribe()) {
+        match canvas::open(
+            &self.runtime,
+            self.window,
+            ViewerLaunch::ordinary(target, None, connection.video_scenario()),
+            &self.settings,
+            self.local_identity.clone(),
+            self.auto_reconnect.subscribe(),
+        ) {
             Ok(window) => {
                 let history = ViewerHistory { connection, previous: None, confirmed: false, account: Some((scope, nid, remember)) };
                 self.viewers.push((window, Some(history)));
@@ -1711,7 +1723,14 @@ impl Main {
             }
             let reference = quietdesk_core::account::TeamDeviceReference { organization_id, machine_id: id, directory_epoch: epoch };
             let target = ViewerTarget::account(super::account_routes::ViewerTarget::team(account, owner, reference));
-            match canvas::open(&self.runtime, self.window, target, None, &self.settings, self.local_identity.clone(), self.auto_reconnect.subscribe()) {
+            match canvas::open(
+                &self.runtime,
+                self.window,
+                ViewerLaunch::ordinary(target, None, None),
+                &self.settings,
+                self.local_identity.clone(),
+                self.auto_reconnect.subscribe(),
+            ) {
                 Ok(window) => self.viewers.push((window, None)),
                 Err(error) => self.alert(&format!("无法打开远程窗口：{error}")),
             }
@@ -2404,7 +2423,9 @@ impl Main {
             Ok(target) => target,
             Err(error) => return self.alert(&error.to_string()),
         };
+        let previous = previous.filter(|record| unprotect(&record.code).and_then(|code| PairingKey::parse(&code).ok()).as_ref() == Some(&key));
         let connection = Connection {
+            video_preset_id: previous.as_ref().and_then(|record| record.video_preset_id.clone()),
             address: target.address_label(),
             port,
             name: String::new(),
@@ -2415,8 +2436,14 @@ impl Main {
             id_trust: None,
             synced_relay,
         };
-        let previous = previous.filter(|record| unprotect(&record.code).and_then(|code| PairingKey::parse(&code).ok()).as_ref() == Some(&key));
-        match canvas::open(&self.runtime, self.window, target, Some(key), &self.settings, self.local_identity.clone(), self.auto_reconnect.subscribe()) {
+        match canvas::open(
+            &self.runtime,
+            self.window,
+            ViewerLaunch::ordinary(target, Some(key), connection.video_scenario()),
+            &self.settings,
+            self.local_identity.clone(),
+            self.auto_reconnect.subscribe(),
+        ) {
             Ok(window) => self.viewers.push((window, Some(ViewerHistory { connection, previous, confirmed: false, account: None }))),
             Err(error) => self.alert(&format!("无法打开远程窗口：{error}")),
         }
@@ -3061,8 +3088,7 @@ impl Main {
                         match canvas::open(
                             &self.runtime,
                             self.window,
-                            target,
-                            Some(key),
+                            ViewerLaunch::ordinary(target, Some(key), None),
                             &self.settings,
                             self.local_identity.clone(),
                             self.auto_reconnect.subscribe(),
@@ -3512,12 +3538,47 @@ impl Main {
                 self.updater.observe_remote_sessions(self.host_activity.connected(), self.viewers.len());
                 self.refresh_update_controls();
             }
+            WM_VIDEO_PRESET => {
+                let selected = if lparam.0 == 0 {
+                    None
+                } else {
+                    let Some((_, scenario)) = super::settings::PROFESSIONAL_QUALITY.get((lparam.0 as usize).wrapping_sub(1)) else { return };
+                    Some(scenario.id().to_owned())
+                };
+                self.remember_video_preset(wparam.0, selected);
+            }
             WM_CAPS_PREFERENCE => {
                 self.settings.caps_forwarding = wparam.0 != 0;
                 self.save();
             }
             _ => {}
         }
+    }
+
+    fn remember_video_preset(&mut self, window: usize, preset: Option<String>) {
+        let Some(history) = self.viewers.iter_mut().find_map(|(viewer, history)| (viewer.window.0 as usize == window).then_some(history.as_mut()).flatten())
+        else {
+            return;
+        };
+        if !history.confirmed {
+            return;
+        }
+        let identity = history.previous.as_ref().unwrap_or(&history.connection);
+        let Some(index) = self.settings.connections.iter().position(|record| record.device_id == identity.device_id && same_saved_record(record, identity))
+        else {
+            return;
+        };
+        let record = &mut self.settings.connections[index];
+        if record.video_preset_id == preset {
+            return;
+        }
+        let previous = std::mem::replace(&mut record.video_preset_id, preset.clone());
+        if let Err(error) = self.settings.save() {
+            self.settings.connections[index].video_preset_id = previous;
+            self.alert(&error.to_string());
+            return;
+        }
+        history.connection.video_preset_id = preset;
     }
 
     fn remember_viewer(&mut self, window: usize) {
@@ -3852,6 +3913,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             | WM_CANVAS_CONNECTED
             | WM_CANVAS_OPEN_DISPLAY
             | WM_CANVAS_CLOSED
+            | WM_VIDEO_PRESET
             | WM_CAPS_PREFERENCE
             | WM_ID_SECRET_REQUIRED => {}
             _ => return DefWindowProcW(window, message, wparam, lparam),

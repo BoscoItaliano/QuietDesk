@@ -267,6 +267,58 @@ mod tests {
         mailbox.event(ViewerEvent::Displays { displays: displays.to_vec(), selected: Some(1), pending, revision, canvas, error: None });
     }
 
+    #[test]
+    #[ignore = "requires an isolated Windows or Wine desktop"]
+    fn professional_quality_menu_reports_only_received_media() {
+        unsafe {
+            let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let (_change, reconnect) = watch::channel(false);
+            let scenario = VideoScenario::DesignGradient;
+            // Keep the runtime parked, with only synthetic media and no connection.
+            let viewer = open(
+                runtime.handle(),
+                HWND::default(),
+                ViewerLaunch::ordinary(("127.0.0.1".into(), 1).into(), None, Some(scenario)),
+                &Settings::default(),
+                None,
+                reconnect,
+            )
+            .unwrap();
+            let canvas = &mut *(GetWindowLongPtrW(viewer.window, GWLP_USERDATA) as *mut Canvas);
+            canvas.connected = true;
+            canvas.supports_quality = true;
+            canvas.supports_audio = true;
+            canvas.confirmed_quality = Some(StreamSettings::new(1920, 60, 12));
+            let popup = canvas.chrome.popup(TOOL_QUALITY, &canvas.displays.popup).unwrap();
+            let line = |index| {
+                let mut buffer = [0u16; 160];
+                let length = GetMenuStringW(popup.0, (QUALITY_FEEDBACK + index) as u32, Some(&mut buffer), MF_BYCOMMAND);
+                String::from_utf16_lossy(&buffer[..length as usize])
+            };
+            canvas.update_quality_menu();
+            assert_eq!(line(1), "等待解码画面");
+            assert!(line(2).contains("编码上限 60 fps · 目标 12 Mbps"));
+            assert_eq!(line(3), "音轨未启用");
+
+            *canvas.mailbox.frame.lock().unwrap() =
+                Frame { codec: Some(VideoCodec::Hevc), width: 1920, height: 1080, tone_mapped_pq: true, serial: 1, ..Frame::default() };
+            canvas.audio_playing = true;
+            canvas.audio_layout = AudioLayout::Surround51;
+            canvas.update_quality_menu();
+            assert_eq!(line(1), "最近解码  1920 × 1080 · HEVC · 4:2:0 · 10 位 PQ → SDR");
+            assert_eq!(line(3), "音轨 · Opus 48 kHz 5.1 环绕声");
+            assert_eq!(GetMenuState(popup.0, (MENU_SCENARIO + 2) as u32, MF_BYCOMMAND) & MF_CHECKED.0, MF_CHECKED.0);
+
+            canvas.quality_pending = true;
+            canvas.audio_pending = true;
+            canvas.update_quality_menu();
+            assert_eq!(line(0), "正在等待对端确认画质…");
+            assert_eq!(line(3), "音轨切换中…");
+            assert_ne!(GetMenuState(popup.0, MENU_SCENARIO as u32, MF_BYCOMMAND) & MF_GRAYED.0, 0);
+            DestroyWindow(viewer.window).unwrap();
+        }
+    }
+
     static CANCELLED_PICKER: AtomicBool = AtomicBool::new(false);
 
     unsafe extern "system" fn cancel_picker(_: HWND, _: u32, timer: usize, _: u32) {
@@ -288,7 +340,15 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
             let (_change, reconnect) = watch::channel(false);
             // The runtime stays parked. No host connection, local capture or clipboard is started.
-            let viewer = open(runtime.handle(), HWND::default(), ("127.0.0.1".into(), 1).into(), None, &Settings::default(), None, reconnect).unwrap();
+            let viewer = open(
+                runtime.handle(),
+                HWND::default(),
+                ViewerLaunch::ordinary(("127.0.0.1".into(), 1).into(), None, None),
+                &Settings::default(),
+                None,
+                reconnect,
+            )
+            .unwrap();
             let window = viewer.window;
             SetForegroundWindow(window).ok().unwrap();
             let pointer = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Canvas;

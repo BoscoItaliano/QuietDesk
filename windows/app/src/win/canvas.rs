@@ -1,17 +1,18 @@
 //! The viewer's window: draws the host's picture and sends this PC's keyboard and mouse to it.
 
 use super::account_routes::ViewerToolsRoute;
-use super::app::{DisplayGeometry, Frame, ViewerSink, ViewerTarget};
+use super::app::{DisplayGeometry, Frame, ViewerLaunch, ViewerSink, ViewerTarget};
 use super::clipboard;
 use super::localization::Message as L;
 use super::relative_mouse::RelativeMouse;
-use super::settings::{SESSION_QUALITY_PRESETS, Settings, TailnetSource, VIEWER_QUALITIES};
+use super::settings::{PROFESSIONAL_QUALITY, SESSION_QUALITY_PRESETS, Settings, TailnetSource, VIEWER_QUALITIES};
 use super::tailnet::TailnetRoute;
 use super::util::{display_label, wide};
 use super::viewer_cursor::ViewerCursor;
 use super::viewer_gestures::{TouchGestures, Touchpad};
 use super::workspace_style::{ButtonKind, FontRole, Surface, TextTone};
 use chrome::*;
+use quietdesk_core::audio::AudioLayout;
 use quietdesk_core::clipboard::pdf_print::Event as PrintEvent;
 use quietdesk_core::collaboration::{Point as Mark, Surface as RemoteSurface, SurfaceAction, SurfaceUpdate};
 use quietdesk_core::cursor::CursorPresentationState;
@@ -19,11 +20,11 @@ use quietdesk_core::display::{DisplayWindow, RemoteDisplayInfo};
 use quietdesk_core::gamepad::{POLL as GAMEPAD_POLL, Update as GamepadUpdate, ViewerDevices, WireUpdate};
 use quietdesk_core::input::{CapsLockPress, DoubleClick, PcKeyEvent, ViewerInputTranslator};
 use quietdesk_core::media::MediaStreamId;
-use quietdesk_core::messages::{DeviceIdentity, InputKind, RemoteDesktopAction, RemoteInput};
+use quietdesk_core::messages::{DeviceIdentity, InputKind, RemoteDesktopAction, RemoteInput, StreamSettings, VideoCodec};
 use quietdesk_core::pairing::PairingKey;
 use quietdesk_core::reliability::{RetryStatus, ViewerControl};
 use quietdesk_core::session_permissions::SessionPermission;
-use quietdesk_core::viewer::{ViewerCommand, ViewerEnd, ViewerEvent};
+use quietdesk_core::viewer::{VideoScenario, ViewerCommand, ViewerEnd, ViewerEvent};
 use std::cell::Cell;
 use std::collections::{BTreeSet, VecDeque};
 use std::rc::{Rc, Weak};
@@ -65,6 +66,7 @@ const WM_SESSION_ENDED: u32 = WM_APP + 3;
 pub const WM_CANVAS_CONNECTED: u32 = WM_APP + 20;
 pub const WM_CANVAS_CLOSED: u32 = WM_APP + 21;
 pub const WM_CANVAS_OPEN_DISPLAY: u32 = WM_APP + 29;
+pub const WM_VIDEO_PRESET: u32 = WM_APP + 35;
 pub const WM_CAPS_PREFERENCE: u32 = WM_APP + 22;
 pub const WM_ID_SECRET_REQUIRED: u32 = WM_APP + 24;
 const WM_ID_SECRET_PROMPT: u32 = WM_APP + 34;
@@ -80,6 +82,8 @@ const MOVE_INTERVAL: Duration = Duration::from_millis(8);
 /// What the session threads leave for the window thread.
 enum Notice {
     Session(ViewerEvent),
+    QualitySelection(Option<VideoScenario>, bool),
+    AudioLayout(AudioLayout),
     Print(PrintEvent),
     TailnetRoute(Option<TailnetRoute>),
     AccountRoute(String),
@@ -99,6 +103,7 @@ struct Mailbox {
     ended: Mutex<Option<ViewerEnd>>,
     frame_posted: AtomicBool,
     clipboard_enabled: AtomicBool,
+    video_scenario: Mutex<Option<VideoScenario>>,
 }
 
 impl Mailbox {
@@ -132,6 +137,23 @@ impl ViewerSink for Mailbox {
 
     fn diagnostic_route_selection(&self, reason: Option<super::route_history::Reason>) {
         self.diagnostic.route_selection(reason);
+    }
+
+    fn video_scenario(&self) -> Option<VideoScenario> {
+        *self.video_scenario.lock().unwrap()
+    }
+
+    fn quality_selection(&self, scenario: Option<VideoScenario>, applied: bool) {
+        if applied {
+            *self.video_scenario.lock().unwrap() = scenario;
+        }
+        self.events.lock().unwrap().push_back(Notice::QualitySelection(scenario, applied));
+        self.post(WM_SESSION_EVENT);
+    }
+
+    fn system_audio_layout(&self, layout: AudioLayout) {
+        self.events.lock().unwrap().push_back(Notice::AudioLayout(layout));
+        self.post(WM_SESSION_EVENT);
     }
 
     fn event(&self, event: ViewerEvent) {
@@ -328,6 +350,11 @@ struct Canvas {
     extension_tools: super::session_tools::ToolView,
     pdf_print: Option<PrintEvent>,
     session_tools: tools::Tools,
+    professional_quality: bool,
+    supports_quality: bool,
+    quality_pending: bool,
+    confirmed_quality: Option<StreamSettings>,
+    audio_layout: AudioLayout,
     supports_pause: bool,
     supports_clipboard: bool,
     supports_audio: bool,
@@ -382,13 +409,11 @@ pub(super) fn open_account_device_mapping(
 pub(super) fn open(
     runtime: &tokio::runtime::Handle,
     owner: HWND,
-    target: ViewerTarget,
-    key: Option<PairingKey>,
+    launch: ViewerLaunch,
     settings: &Settings,
     local_identity: Option<DeviceIdentity>,
     auto_reconnect: watch::Receiver<bool>,
 ) -> windows::core::Result<ViewerWindow> {
-    let launch = super::app::ViewerLaunch { target: Arc::new(target), key, display_window: None };
     open_window(runtime, owner, launch, settings, local_identity, auto_reconnect, DisplayGroup::default())
 }
 
@@ -419,20 +444,21 @@ pub(super) unsafe fn open_display_window(
         source.mailbox.local_identity.clone(),
         source.display_group.clone(),
     );
-    let launch = super::app::ViewerLaunch { target: Arc::new(target), key, display_window: Some(display) };
+    let launch = ViewerLaunch { target: Arc::new(target), key, display_window: Some(display), initial_scenario: None };
     open_window(&runtime, owner, launch, settings, identity, auto_reconnect, group).map(Some)
 }
 
 fn open_window(
     runtime: &tokio::runtime::Handle,
     owner: HWND,
-    launch: super::app::ViewerLaunch,
+    launch: ViewerLaunch,
     settings: &Settings,
     local_identity: Option<DeviceIdentity>,
     mut auto_reconnect: watch::Receiver<bool>,
     display_group: DisplayGroup,
 ) -> windows::core::Result<ViewerWindow> {
-    let super::app::ViewerLaunch { ref target, ref key, display_window } = launch;
+    let ViewerLaunch { ref target, ref key, display_window, initial_scenario } = launch;
+    let professional_quality = display_window.is_none() && !target.is_team() && !crate::managed::is_managed_app();
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let definition = WNDCLASSEXW {
@@ -464,7 +490,7 @@ fn open_window(
             Some(instance),
             None,
         )?;
-        let controls = Chrome::new(window, instance, GetDpiForWindow(window).max(96)).and_then(|chrome| {
+        let controls = Chrome::new(window, instance, GetDpiForWindow(window).max(96), professional_quality).and_then(|chrome| {
             let retry = RetryPanel::new(window, instance, &chrome)?;
             Ok((chrome, retry))
         });
@@ -490,6 +516,7 @@ fn open_window(
             ended: Mutex::new(None),
             frame_posted: AtomicBool::new(false),
             clipboard_enabled: AtomicBool::new(settings.clipboard),
+            video_scenario: Mutex::new(initial_scenario.filter(|_| professional_quality)),
         });
         let double_click = DoubleClick { interval: Duration::from_millis(u64::from(GetDoubleClickTime())), distance: GetSystemMetrics(SM_CXDOUBLECLK) / 2 };
         let quality = settings.viewer_quality();
@@ -564,6 +591,11 @@ fn open_window(
             extension_tools: Default::default(),
             pdf_print: None,
             session_tools: tools::Tools::default(),
+            professional_quality,
+            supports_quality: false,
+            quality_pending: false,
+            confirmed_quality: None,
+            audio_layout: AudioLayout::Stereo,
             supports_pause: false,
             supports_clipboard: false,
             supports_audio: false,
@@ -1005,6 +1037,65 @@ impl Canvas {
         self.chrome.set_pdf_print(action);
         self.set_status(status);
         self.pdf_print = action.map(|_| event);
+    }
+
+    fn update_quality_menu(&self) {
+        let selected = self.mailbox.video_scenario();
+        let frame = self.mailbox.frame.lock().unwrap();
+        let codec = match frame.codec {
+            Some(VideoCodec::H264) => Some("H.264"),
+            Some(VideoCodec::Hevc) => Some("HEVC"),
+            Some(VideoCodec::Av1) => Some("AV1"),
+            _ => None,
+        };
+        let picture = codec.filter(|_| self.fresh_after.is_none_or(|old| frame.serial > old)).map_or_else(
+            || "等待解码画面".into(),
+            |codec| {
+                let color = if frame.tone_mapped_pq { "10 位 PQ → SDR" } else { "SDR" };
+                format!("最近解码  {} × {} · {codec} · 4:2:0 · {color}", frame.width, frame.height)
+            },
+        );
+        drop(frame);
+        let mut rate = self
+            .confirmed_quality
+            .map_or_else(|| "等待编码参数".into(), |settings| format!("编码上限 {} fps · 目标 {} Mbps", settings.frames_per_second, settings.megabits));
+        if let Some(hz) = self.mailbox.display_refresh_hz() {
+            rate.push_str(&format!(" · 本机屏幕 {hz} Hz"));
+        }
+        let audio = if self.audio_pending {
+            "音轨切换中…"
+        } else if self.audio_playing && self.paused {
+            "音轨已暂停"
+        } else if self.audio_playing {
+            match self.audio_layout {
+                AudioLayout::Stereo => "音轨 · 48 kHz 立体声",
+                AudioLayout::Surround51 => "音轨 · Opus 48 kHz 5.1 环绕声",
+                AudioLayout::Surround71 => "音轨 · Opus 48 kHz 7.1 环绕声",
+            }
+        } else if self.supports_audio {
+            "音轨未启用"
+        } else {
+            "此会话不支持远端声音"
+        };
+        let status = if !self.supports_quality {
+            "对端不支持会话内调整画质".into()
+        } else if self.quality_pending {
+            "正在等待对端确认画质…".into()
+        } else {
+            PROFESSIONAL_QUALITY
+                .iter()
+                .find(|&&(_, scenario)| Some(scenario) == selected)
+                .map_or_else(|| "预设偏好 · 普通画质".into(), |(title, _)| format!("预设偏好 · {title}"))
+        };
+        self.chrome.set_quality_feedback(self.supports_quality && !self.quality_pending, selected, self.confirmed_quality, [&status, &picture, &rate, audio]);
+    }
+
+    fn choose_quality(&mut self, command: ViewerCommand) {
+        if self.professional_quality && (matches!(command, ViewerCommand::VideoScenario(_)) || self.mailbox.video_scenario().is_some()) {
+            self.quality_pending = true;
+            self.set_status("正在等待对端确认画质…");
+        }
+        self.send(command);
     }
 
     fn send(&self, mut command: ViewerCommand) {
@@ -1590,6 +1681,9 @@ impl Canvas {
         self.diagnostic.reconnecting();
         unsafe {
             self.connected = false;
+            self.supports_quality = false;
+            self.quality_pending = false;
+            self.confirmed_quality = None;
             self.supports_input_actions = false;
             self.supports_clipboard = false;
             self.supports_audio = false;
@@ -1729,6 +1823,8 @@ impl Canvas {
                         self.retry_panel.visible(false);
                     }
                 }
+                self.supports_quality = live_settings;
+                self.confirmed_quality = Some(stream.settings);
                 self.diagnostic.connected(stream, can_control, live_settings, remote_audio);
                 self.name = name;
                 self.connected = true;
@@ -1788,6 +1884,7 @@ impl Canvas {
                     self.marker_down = false;
                     unsafe { self.draw() };
                 }
+                self.confirmed_quality = Some(stream.settings);
                 self.diagnostic.stream(stream);
                 self.chrome.set_stream(stream);
                 match error {
@@ -1795,7 +1892,10 @@ impl Canvas {
                     None => self.set_status(&stream.settings.summary()),
                 }
             }
-            ViewerEvent::Displays { displays, selected, pending, error, revision, .. } => unsafe {
+            ViewerEvent::Displays { canvas, displays, selected, pending, error, revision } => unsafe {
+                if let Some(stream) = canvas {
+                    self.confirmed_quality = Some(stream.settings);
+                }
                 let next = DisplayGeometry::selected(&displays, selected, revision);
                 if self.displays.selected != next || pending.is_some() {
                     self.release();
@@ -2131,6 +2231,9 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                     (*canvas).release();
                     (*canvas).draw();
                 }
+                if id == TOOL_QUALITY && (*canvas).professional_quality {
+                    (*canvas).update_quality_menu();
+                }
                 if id == TOOL_MORE {
                     (*canvas).update_input_menu();
                     (*canvas).refresh_tools();
@@ -2228,7 +2331,27 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                             Notice::AccountTools(route) if canvas.current_generation() => {
                                 canvas.tools = route;
                             }
-                            Notice::Session(_) | Notice::Print(_) | Notice::TailnetRoute(_) | Notice::AccountRoute(_) | Notice::AccountTools(_) => {}
+                            Notice::QualitySelection(scenario, applied) if canvas.current_generation() => {
+                                canvas.quality_pending = false;
+                                if applied {
+                                    let value = PROFESSIONAL_QUALITY.iter().position(|&(_, item)| Some(item) == scenario).map_or(0, |index| index + 1);
+                                    SendMessageW(canvas.owner, WM_VIDEO_PRESET, Some(WPARAM(window.0 as usize)), Some(LPARAM(value as isize)));
+                                    let message = scenario
+                                        .and_then(|selected| PROFESSIONAL_QUALITY.iter().find(|&&(_, item)| item == selected))
+                                        .map_or_else(|| "画质设置已确认".into(), |(title, _)| format!("已选择{title} · 实际格式见画质菜单"));
+                                    canvas.set_status(&message);
+                                } else {
+                                    canvas.set_status("画质切换失败 · 预设偏好已保留");
+                                }
+                            }
+                            Notice::AudioLayout(layout) if canvas.current_generation() => canvas.audio_layout = layout,
+                            Notice::Session(_)
+                            | Notice::Print(_)
+                            | Notice::TailnetRoute(_)
+                            | Notice::AccountRoute(_)
+                            | Notice::AccountTools(_)
+                            | Notice::QualitySelection(..)
+                            | Notice::AudioLayout(_) => {}
                             Notice::Retry { status, serial, generation } => {
                                 canvas.generation = generation;
                                 canvas.retry_event(status, serial);
@@ -2620,14 +2743,31 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                         canvas.send(ViewerCommand::SelectDisplay(target));
                     }
                 }
-                id if canvas.connected && !canvas.closing && (MENU_PRESET..MENU_PRESET + SESSION_QUALITY_PRESETS.len()).contains(&id) => {
-                    let (_, settings, preset) = SESSION_QUALITY_PRESETS[id - MENU_PRESET];
-                    canvas.send(ViewerCommand::QualityPreset(settings, preset.into()));
+                id if canvas.connected
+                    && !canvas.closing
+                    && canvas.professional_quality
+                    && canvas.supports_quality
+                    && !canvas.quality_pending
+                    && (MENU_SCENARIO..MENU_SCENARIO + PROFESSIONAL_QUALITY.len()).contains(&id) =>
+                {
+                    canvas.choose_quality(ViewerCommand::VideoScenario(PROFESSIONAL_QUALITY[id - MENU_SCENARIO].1));
                 }
-                id if canvas.connected && !canvas.closing && (MENU_QUALITY..MENU_QUALITY + VIEWER_QUALITIES.len()).contains(&id) => {
+                id if canvas.connected
+                    && !canvas.closing
+                    && (!canvas.professional_quality || canvas.supports_quality && !canvas.quality_pending && id == MENU_PRESET + 2)
+                    && (MENU_PRESET..MENU_PRESET + SESSION_QUALITY_PRESETS.len()).contains(&id) =>
+                {
+                    let (_, settings, preset) = SESSION_QUALITY_PRESETS[id - MENU_PRESET];
+                    canvas.choose_quality(ViewerCommand::QualityPreset(settings, preset.into()));
+                }
+                id if canvas.connected
+                    && !canvas.closing
+                    && (!canvas.professional_quality || canvas.supports_quality && !canvas.quality_pending)
+                    && (MENU_QUALITY..MENU_QUALITY + VIEWER_QUALITIES.len()).contains(&id) =>
+                {
                     let index = id - MENU_QUALITY;
                     let settings = VIEWER_QUALITIES[index].1;
-                    canvas.send(match index {
+                    canvas.choose_quality(match index {
                         0 => ViewerCommand::QualityPreset(settings, "dataSaver".into()),
                         _ => ViewerCommand::Quality(settings),
                     });

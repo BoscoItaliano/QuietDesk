@@ -395,6 +395,7 @@ impl ViewerAudio {
             PlaybackEvent::Ready => {
                 self.deadline = None;
                 self.playing = true;
+                platform.system_audio_layout(self.layout);
                 platform.event(ViewerEvent::Audio { enabled: true, pending: false, error: None });
                 Ok(())
             }

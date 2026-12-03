@@ -1,5 +1,5 @@
 use super::super::localization::Message as L;
-use super::super::settings::{SESSION_QUALITY_PRESETS, VIEWER_QUALITIES};
+use super::super::settings::{PROFESSIONAL_QUALITY, SESSION_QUALITY_PRESETS, VIEWER_QUALITIES};
 use super::super::util::wide;
 use super::super::workspace_style::{ButtonKind, FontRole, Surface, TextTone, Theme};
 use quietdesk_core::messages::VideoStreamState;
@@ -24,7 +24,7 @@ pub(super) const MENU_RELATIVE_MOUSE: usize = 107;
 pub(super) const MENU_AUTO_CLIPBOARD: usize = 108;
 pub(super) const MENU_REMOTE_AUDIO: usize = 109;
 pub(super) const TOOL_DISPLAY: usize = 110;
-const TOOL_QUALITY: usize = 111;
+pub(super) const TOOL_QUALITY: usize = 111;
 const TOOL_CLIPBOARD: usize = 112;
 pub(super) const TOOL_MORE: usize = 113;
 const TOOL_SETTINGS: usize = 114;
@@ -42,6 +42,8 @@ pub(super) const MENU_WITHDRAW_CONTROL: usize = 141;
 pub(super) const MENU_SCREENSHOT: usize = 142;
 pub(super) const MENU_QUALITY: usize = 200;
 pub(super) const MENU_PRESET: usize = 210;
+pub(super) const MENU_SCENARIO: usize = 220;
+pub(super) const QUALITY_FEEDBACK: usize = 230;
 pub(super) const MENU_DISPLAY: usize = 300;
 pub(super) const MENU_DISPLAY_WINDOW: usize = 320;
 pub(super) const MENU_DISPLAY_PREVIEWS: usize = 336;
@@ -165,14 +167,24 @@ pub(super) struct Chrome {
 }
 
 impl Chrome {
-    pub(super) unsafe fn new(window: HWND, instance: HINSTANCE, dpi: u32) -> windows::core::Result<Self> {
+    pub(super) unsafe fn new(window: HWND, instance: HINSTANCE, dpi: u32, professional: bool) -> windows::core::Result<Self> {
         unsafe {
             let quality = Popup::new()?;
             for (index, (label, _)) in VIEWER_QUALITIES.iter().enumerate() {
                 AppendMenuW(quality.0, MF_STRING, MENU_QUALITY + index, PCWSTR(wide(label).as_ptr()))?;
             }
-            for (index, (label, _, _)) in SESSION_QUALITY_PRESETS.iter().enumerate() {
+            for (index, (label, _, _)) in SESSION_QUALITY_PRESETS.iter().enumerate().skip(if professional { 2 } else { 0 }) {
                 AppendMenuW(quality.0, MF_STRING, MENU_PRESET + index, PCWSTR(wide(label).as_ptr()))?;
+            }
+            if professional {
+                AppendMenuW(quality.0, MF_SEPARATOR, 0, PCWSTR::null())?;
+                for (index, (label, _)) in PROFESSIONAL_QUALITY.iter().enumerate() {
+                    AppendMenuW(quality.0, MF_STRING, MENU_SCENARIO + index, PCWSTR(wide(label).as_ptr()))?;
+                }
+                AppendMenuW(quality.0, MF_SEPARATOR, 0, PCWSTR::null())?;
+                for id in QUALITY_FEEDBACK..QUALITY_FEEDBACK + 4 {
+                    AppendMenuW(quality.0, MF_STRING | MF_GRAYED, id, w!(" "))?;
+                }
             }
             let clipboard = Popup::items(&[(MENU_SEND_CLIPBOARD, w!("发送本机剪贴板文字")), (MENU_REQUEST_CLIPBOARD, w!("获取远端剪贴板文字"))])?;
             let more = Popup::items(&[
@@ -440,6 +452,28 @@ impl Chrome {
             unsafe { self.quality.set_item(MENU_PRESET + index, true, stream.settings == *settings) };
         }
         self.update_metrics_text();
+    }
+
+    pub(super) fn set_quality_feedback(
+        &self,
+        can_change: bool,
+        selected: Option<quietdesk_core::viewer::VideoScenario>,
+        confirmed: Option<quietdesk_core::messages::StreamSettings>,
+        lines: [&str; 4],
+    ) {
+        unsafe {
+            for (index, (_, settings)) in VIEWER_QUALITIES.iter().enumerate() {
+                self.quality.set_item(MENU_QUALITY + index, can_change, selected.is_none() && confirmed == Some(*settings));
+            }
+            self.quality.set_item(MENU_PRESET + 2, can_change, selected.is_none() && confirmed == Some(SESSION_QUALITY_PRESETS[2].1));
+            for (index, (_, scenario)) in PROFESSIONAL_QUALITY.iter().enumerate() {
+                self.quality.set_item(MENU_SCENARIO + index, can_change, selected == Some(*scenario));
+            }
+            for (index, line) in lines.into_iter().enumerate() {
+                let id = QUALITY_FEEDBACK + index;
+                let _ = ModifyMenuW(self.quality.0, id as u32, MF_BYCOMMAND | MF_STRING | MF_GRAYED, id, PCWSTR(wide(line).as_ptr()));
+            }
+        }
     }
 
     pub(super) fn set_latency(&mut self, milliseconds: f64) {

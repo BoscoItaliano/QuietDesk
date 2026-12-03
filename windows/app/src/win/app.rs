@@ -31,7 +31,7 @@ use quietdesk_core::reliability::{self, Attempt, RetryStatus, ViewerControl};
 use quietdesk_core::tls;
 use quietdesk_core::tls::{ChannelRole, CredentialScope};
 use quietdesk_core::video::VideoPacket;
-use quietdesk_core::viewer::{DecoderCapability, ViewerEnd, ViewerEvent, ViewerPlatform, ViewerVideoCapabilities};
+use quietdesk_core::viewer::{DecoderCapability, VideoScenario, ViewerEnd, ViewerEvent, ViewerPlatform, ViewerVideoCapabilities};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Condvar, Mutex};
@@ -1115,6 +1115,7 @@ pub struct Frame {
     pub stream: Option<MediaStreamId>,
     pub codec: Option<quietdesk_core::messages::VideoCodec>,
     pub display: Option<DisplayGeometry>,
+    pub tone_mapped_pq: bool,
     pub width: usize,
     pub height: usize,
     /// Rows of `width * 4` bytes, top down.
@@ -1150,6 +1151,7 @@ impl Frame {
         self.width = picture.width;
         self.height = picture.height;
         self.bgra.resize(self.width * self.height * 4, 0);
+        self.tone_mapped_pq = picture.main10_pq;
         if picture.main10_pq {
             quietdesk_core::pixel::hdr::p010_to_bgra(picture.luma, picture.chroma, self.width, self.height, &mut self.bgra);
         } else {
@@ -1189,6 +1191,11 @@ pub trait ViewerSink: Send + Sync + 'static {
     fn local_identity(&self) -> Option<&DeviceIdentity> {
         None
     }
+    fn video_scenario(&self) -> Option<VideoScenario> {
+        None
+    }
+    fn quality_selection(&self, _: Option<VideoScenario>, _: bool) {}
+    fn system_audio_layout(&self, _: quietdesk_core::audio::AudioLayout) {}
     fn event(&self, event: ViewerEvent);
     fn pdf_print_event(&self, _event: pdf_print::Event) {}
     fn tailnet_route(&self, _: Option<TailnetRoute>) {}
@@ -1425,6 +1432,14 @@ impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
         self.packets.send(DecodeCommand::Commit(stream))
     }
 
+    fn quality_selection(&mut self, scenario: Option<VideoScenario>, applied: bool) {
+        self.sink.quality_selection(scenario, applied);
+    }
+
+    fn system_audio_layout(&mut self, layout: quietdesk_core::audio::AudioLayout) {
+        self.sink.system_audio_layout(layout);
+    }
+
     fn event(&mut self, event: ViewerEvent) {
         if let ViewerEvent::Displays { canvas, displays, selected, revision, .. } = &event {
             self.bound_display_stream = canvas.and_then(|state| state.canvas_binding);
@@ -1658,7 +1673,7 @@ pub async fn run_viewer<S: ViewerSink>(
     frame: Arc<Mutex<Frame>>,
     sink: Arc<S>,
 ) -> ViewerEnd {
-    let launch = ViewerLaunch { target: Arc::new(target.into()), key: Some(key), display_window: None };
+    let launch = ViewerLaunch::ordinary(target.into(), Some(key), None);
     run_prepared_viewer(launch, quality, auto_reconnect, controls, frame, sink).await
 }
 
@@ -1666,6 +1681,13 @@ pub(super) struct ViewerLaunch {
     pub target: Arc<ViewerTarget>,
     pub key: Option<PairingKey>,
     pub display_window: Option<quietdesk_core::display::DisplayWindow>,
+    pub initial_scenario: Option<VideoScenario>,
+}
+
+impl ViewerLaunch {
+    pub(super) fn ordinary(target: ViewerTarget, key: Option<PairingKey>, initial_scenario: Option<VideoScenario>) -> Self {
+        Self { target: Arc::new(target), key, display_window: None, initial_scenario }
+    }
 }
 
 pub(super) async fn run_prepared_viewer<S: ViewerSink>(
@@ -1676,7 +1698,7 @@ pub(super) async fn run_prepared_viewer<S: ViewerSink>(
     frame: Arc<Mutex<Frame>>,
     sink: Arc<S>,
 ) -> ViewerEnd {
-    let ViewerLaunch { target, key, display_window } = launch;
+    let ViewerLaunch { target, key, display_window, .. } = launch;
     reliability::run(
         quality,
         auto_reconnect,
@@ -1690,6 +1712,7 @@ pub(super) async fn run_prepared_viewer<S: ViewerSink>(
             result
         },
         |connection, attempt| {
+            let attempt = attempt.with_video_scenario(sink.video_scenario());
             let attempt = match (connection.stream.get_ref().peer_addr(), &connection.route, key.as_ref()) {
                 (_, super::tailnet::ViewerRoute::Direct, _) if quietdesk_core::outbound_proxy::required(quietdesk_core::outbound_proxy::Scope::Direct) => {
                     attempt

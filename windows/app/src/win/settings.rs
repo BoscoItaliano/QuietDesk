@@ -41,10 +41,18 @@ pub const SESSION_QUALITY_PRESETS: [(&str, StreamSettings, &str); 3] = [
     ("原画（原始分辨率 / 60 fps / 80 Mbps）", StreamSettings::new(StreamSettings::NATIVE_LONGEST_EDGE, 60, 80), "original"),
 ];
 
+pub(super) const PROFESSIONAL_QUALITY: [(&str, quietdesk_core::viewer::VideoScenario); 3] = [
+    ("清晰办公", quietdesk_core::viewer::VideoScenario::ClearOffice),
+    ("高刷流畅", quietdesk_core::viewer::VideoScenario::HighRefresh),
+    ("设计渐变", quietdesk_core::viewer::VideoScenario::DesignGradient),
+];
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Connection {
     pub address: String,
+    #[serde(default, rename = "videoPresetID", skip_serializing_if = "Option::is_none")]
+    pub video_preset_id: Option<String>,
     pub port: u16,
     pub name: String,
     #[serde(rename = "deviceID", default, skip_serializing_if = "Option::is_none")]
@@ -94,6 +102,11 @@ impl SavedIdTrust {
 }
 
 impl Connection {
+    pub(super) fn video_scenario(&self) -> Option<quietdesk_core::viewer::VideoScenario> {
+        let id = self.video_preset_id.as_deref()?;
+        PROFESSIONAL_QUALITY.iter().find_map(|&(_, scenario)| (scenario.id() == id).then_some(scenario))
+    }
+
     pub fn endpoint_label(&self) -> String {
         self.synced_relay.as_ref().map_or_else(|| format!("{}:{}", self.address, self.port), |relay| relay.device.hyphenated().to_string())
     }
@@ -525,6 +538,7 @@ mod tests {
     fn connection(address: &str, id: Option<Uuid>, key: u8) -> Connection {
         let pairing = PairingKey::from_bytes([key; 32]);
         Connection {
+            video_preset_id: None,
             address: address.into(),
             port: 5908,
             name: "测试".into(),
@@ -535,6 +549,21 @@ mod tests {
             id_trust: None,
             synced_relay: None,
         }
+    }
+
+    #[test]
+    fn professional_preference_round_trips_with_old_and_unknown_connection_records() {
+        let mut record = serde_json::json!({"address":"viewer.example","port":5908,"name":"Synthetic","code":"fixture"});
+        let legacy: Connection = serde_json::from_value(record.clone()).unwrap();
+        assert_eq!(legacy.video_scenario(), None);
+        record["videoPresetID"] = "designGradient".into();
+        let saved: Connection = serde_json::from_value(record.clone()).unwrap();
+        assert_eq!(saved.video_scenario(), Some(quietdesk_core::viewer::VideoScenario::DesignGradient));
+        assert_eq!(serde_json::to_value(saved).unwrap(), record);
+        record["videoPresetID"] = "futurePreset".into();
+        let future: Connection = serde_json::from_value(record.clone()).unwrap();
+        assert_eq!(future.video_scenario(), None);
+        assert_eq!(serde_json::to_value(future).unwrap(), record);
     }
 
     #[test]

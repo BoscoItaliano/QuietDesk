@@ -37,6 +37,14 @@ The separate UDP impairment loopback decoded 241 of 241 frames at a measured cal
 - Revert the RWP-90 implementation and its validation commit to restore the previous presentation and preset selection. The optional scenario identifier is ignored by earlier readers. Existing numeric picture and chroma preferences remain readable. No release, permission change, account access or production connection is part of this run.
 
 
+## Windows viewer
+
+The ordinary Windows viewer exposes Clear Office, High Refresh and Design Gradient in its existing quality menu. Clear Office requests up to 2560 pixels, 30 fps and 12 Mbps. High Refresh targets up to 2560 pixels, 120 fps and 30 Mbps, reducing the long edge to 1920 when the usable path tops out at 60 fps or below. Design Gradient requests up to 3840 pixels, 60 fps and 60 Mbps. The decoder budget, local display refresh, peer Hello flags and optional host encode ceiling constrain these requests. The current native decoder budget is 60 fps. Design Gradient offers HEVC Main10 PQ only after the local probe and the host profile agree. The Windows viewer decodes to 4:2:0 and tone maps PQ to SDR for presentation.
+
+The menu lists the last decoded picture, including its codec and color path, alongside the host's encoder frame-rate cap and bitrate target. The local refresh line comes from the window's current display mode. The audio line follows the playback-ready layout and shows a transition while audio is switching. Selecting a video scenario leaves the independent cursor and remote audio controls alone.
+
+The local device record retains a confirmed professional preference across reconnects. Rejection or disconnection before confirmation keeps the previous preference. Older devices with live quality controls receive compatible numeric settings. The preset identifier is sent when both endpoints have negotiated the existing capability. Sessions without live quality controls show the media feedback with quality changes disabled.
+
 ## Windows system-audio surround
 
 Windows-to-Windows system audio can use stereo, 5.1 with rear surrounds or 7.1. The viewer reads its default WASAPI render endpoint's shared mix layout when the listener enables remote sound. The host verifies the same exact speaker mask on its loopback endpoint and only confirms a layout after the stream opens. Both endpoints need matching supported layouts for surround. The legacy 48 kHz stereo path serves older peers, differing layouts, unknown masks and endpoints that refuse the surround format. A render failure during a surround subscription or a host notification that its active endpoint lost the layout can request stereo with a fresh epoch. The next manual enable or reconnection queries the current endpoint again.
