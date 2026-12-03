@@ -41,6 +41,7 @@ type Registry struct {
 }
 
 type Provider struct {
+	ldap                                     *directory
 	SAML                                     *saml.ServiceProvider
 	ID, Name, Organization, Issuer, ClientID string
 	mfaContexts                              []string
@@ -54,6 +55,9 @@ func (p *Provider) Protocol() string {
 }
 
 func ProtocolForIssuer(issuer string) string {
+	if strings.HasPrefix(issuer, "urn:quietdesk:ldap:") {
+		return "ldap"
+	}
 	if strings.HasPrefix(issuer, "urn:quietdesk:saml:") {
 		return "saml"
 	}

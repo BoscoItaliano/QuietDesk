@@ -44,3 +44,16 @@
 <p>当前账号还没有关联企业身份。</p>
 {{end}}
 {{end}}
+
+{{define "ldap-credentials"}}
+<form method="post" action="{{if .Session}}/me{{end}}/oidc/start" class="panel fields">
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<input type="hidden" name="provider" value="{{.Data.ID}}">
+<input type="hidden" name="directory_attempt" value="1">
+<p>目录提供方　{{.Data.Name}}</p>
+<label>目录用户名<input name="directory_username" autocomplete="username" maxlength="255" required></label>
+<label>目录密码<input name="directory_password" type="password" autocomplete="current-password" maxlength="1024" required></label>
+<button>验证目录账号</button>
+<a href="{{if .Session}}/me/oidc{{else}}/login{{end}}">返回</a>
+</form>
+{{end}}

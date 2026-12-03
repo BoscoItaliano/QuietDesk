@@ -68,6 +68,10 @@ func (w *Web) oidcStart(response http.ResponseWriter, request *http.Request, ses
 		}
 		sessionHash = session.digest
 	}
+	if provider.Protocol() == "ldap" {
+		w.ldapStart(response, request, session, sessionHash, provider)
+		return
+	}
 	verifier, err := auth.RandomToken()
 	if err != nil {
 		w.fail(response, request, session, err)
