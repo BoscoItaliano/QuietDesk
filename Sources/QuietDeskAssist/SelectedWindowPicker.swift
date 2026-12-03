@@ -38,6 +38,10 @@ final class SelectedWindowPicker: NSObject, SCContentSharingPickerObserver {
         selection = nil
     }
 
+    func applicationDidTerminate() {
+        fail(DeskError.invalid("登记的 App 已退出，协助已结束"))
+    }
+
     private func fail(_ error: Error) {
         let waiting = selection
         let end = onEnd

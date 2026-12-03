@@ -18,3 +18,11 @@
 **回归起点**　`scripts/run-session-tools-checks.sh`、`scripts/run-windows-interop-checks.sh`。按本卡的主被控组合补充专项验证，新平台还需运行自己的构建和真机用例。
 
 **交回**　提交本卡实现或实证已有的结论、实际测试环境和证据路径、未验范围、回退办法、本地 main 收录的提交。开发遵循仓库 AGENTS.md，推送和发布由负责人另行安排。
+
+## macOS approved application shortcut
+
+On macOS 15.2 and later, the guest can register, replace or remove one app from the temporary-assistance panel. The entry belongs to the current guest process and expires on exit. Registration accepts a validly signed local macOS application bundle intended to show ordinary windows. It keeps the canonical location, bundle identifier and code directory hash in memory. The launch uses the registered bundle through Launch Services. A changed, moved or invalid bundle requires a fresh registration.
+
+After confirming the technician's identity, the guest can open the registered app and select one of its windows in the system picker. The selected window must belong to the process that Launch Services returned. Cancellation, a mismatched owner, app exit or loss of the window ends the assistance flow. Sharing retains the existing view-only scope and lease. The manual window and full-screen choices remain available. On macOS 14.2–15.1, use manual window selection because the system filter does not expose the included window on those versions. Technicians with existing temporary-assistance permission negotiation can view the shortcut session without an update. Clients missing that negotiation cannot receive video.
+
+Run `scripts/run-mac-assist-checks.sh` for the isolated signed app, app identity checks and synthetic assistance sessions. Native acceptance still needs the macOS system picker with a dedicated test window, including selecting another app, cancelling selection, closing the selected window, quitting the app, and repeating under both brand profiles. Verify the manual window path on macOS 14.2–15.1 and the shortcut on macOS 15.2 or later.

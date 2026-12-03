@@ -149,7 +149,7 @@ func TestTemporaryAssistMacGuest(t *testing.T) {
 		return startMacAssist(t, path, append(args, code...)...)
 	}
 
-	for _, choice := range []string{"deny", "withdraw", "cancel-picker"} {
+	for _, choice := range []string{"deny", "withdraw", "cancel-picker", "cancel-shortcut-picker"} {
 		terminal := wire.AssistRevoked
 		create, err := kernel.NewAssistInvitation()
 		if err != nil {
@@ -168,8 +168,13 @@ func TestTemporaryAssistMacGuest(t *testing.T) {
 		case "withdraw":
 			request(wire.AssistClose, create.Invite)
 			guest.expect("邀请已撤回")
-		case "cancel-picker":
-			guest.send("choose-window")
+		case "cancel-picker", "cancel-shortcut-picker":
+			if choice == "cancel-shortcut-picker" {
+				guest.send("open-approved-app")
+				guest.expect("synthetic-app-launched")
+			} else {
+				guest.send("choose-window")
+			}
 			guest.expect("picking-window")
 			if reply := request(wire.AssistStatus, create.Invite); reply.State != wire.AssistConfirmation {
 				t.Fatalf("picker must complete before local approval, got %s", reply.State)
@@ -208,8 +213,8 @@ func TestTemporaryAssistMacGuest(t *testing.T) {
 	}))
 	defer outer.Close()
 	// Run a fresh guest process after the offline lease expires.
-	for _, ending := range []string{"offline", "revoke-screen", "end", "lose-window", "end-window"} {
-		window := ending == "lose-window" || ending == "end-window"
+	for _, ending := range []string{"offline", "revoke-screen", "end", "lose-window", "end-window", "legacy-window"} {
+		window := ending == "lose-window" || ending == "end-window" || ending == "legacy-window"
 		offline.Store(false)
 		guest := start(outer.URL)
 		code := guest.next()
@@ -247,7 +252,12 @@ func TestTemporaryAssistMacGuest(t *testing.T) {
 			t.Fatal("handoff was available before local screen permission and approval")
 		}
 		if window {
-			guest.send("choose-window")
+			if ending == "lose-window" || ending == "legacy-window" {
+				guest.send("open-approved-app")
+				guest.expect("synthetic-app-launched")
+			} else {
+				guest.send("choose-window")
+			}
 			guest.expect("picking-window")
 			guest.send("select-window")
 		} else {
@@ -256,12 +266,31 @@ func TestTemporaryAssistMacGuest(t *testing.T) {
 		route := waitStatus(wire.AssistHandoff, claim.Invite, func(reply wire.AssistStatusResponse) bool { return reply.Handoff != nil })
 		// The viewer app retries briefly while the host registers its relay listener.
 		time.Sleep(750 * time.Millisecond)
-		viewer := startMacAssist(t, path, "viewer")
+		viewerMode := "viewer"
+		if ending == "legacy-window" {
+			viewerMode = "viewer-without-permissions"
+		}
+		viewer := startMacAssist(t, path, viewerMode)
 		encoded, err := json.Marshal(route.Handoff)
 		if err != nil {
 			t.Fatal(err)
 		}
 		viewer.send(string(encoded))
+		if ending == "legacy-window" {
+			viewer.expect("legacy-hello")
+			guest.expect("window-stopped")
+			guest.expect("技术员客户端不支持临时协助授权")
+			viewer.expect("disconnected")
+			_ = guest.input.Close()
+			viewer.send("stop")
+			if err := guest.cmd.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			if err := viewer.cmd.Wait(); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
 		viewer.expect("view")
 		if window {
 			guest.expect("window-capture")
