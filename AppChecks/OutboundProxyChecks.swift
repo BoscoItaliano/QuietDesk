@@ -15,6 +15,10 @@ import Security
     }
 
     static func main() throws {
+        if CommandLine.arguments.contains("--fallback-policy") {
+            try verifyFallbackPolicy()
+            return
+        }
         let fixture = try JSONDecoder().decode(Fixture.self, from: FileHandle.standardInput.readDataToEndOfFile())
         let proxy = try OutboundProxy(kind: OutboundProxy.Kind(rawValue: fixture.proxy)!, host: "127.0.0.1",
                                       port: fixture.port, username: fixture.username, password: fixture.password)
@@ -50,5 +54,19 @@ import Security
         connection.start(queue: .main)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { print("unavailable"); exit(0) }
         dispatchMain()
+    }
+
+    private static func verifyFallbackPolicy() throws {
+        let proxy = try OutboundProxy(kind: .connect, host: "127.0.0.1", port: 8080)
+        OutboundProxyRouting.configure { scope in
+            if scope == .relay { return proxy }
+            throw OutboundProxy.Failure.configuration
+        }
+        precondition(!OutboundProxyRouting.allowsFallback(from: .relay, to: nil))
+        precondition(OutboundProxyRouting.allowsFallback(from: .relay, to: .direct))
+        OutboundProxyRouting.configure { $0 == .relay ? proxy : nil }
+        precondition(!OutboundProxyRouting.allowsFallback(from: .relay, to: .direct))
+        precondition(OutboundProxyRouting.allowsFallback(from: .direct, to: nil))
+        print("mandatory proxy fallback preserves the configured scope and rejects unproxied alternatives")
     }
 }

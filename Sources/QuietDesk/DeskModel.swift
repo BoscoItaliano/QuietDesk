@@ -4987,6 +4987,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 let resolved = try await runner.connect(requested, cached: reuseCredential ? attempt.cache : nil,
                     secret: secret, trusted: trusted, peerAssist: screenWallTile == nil ? effectiveRelayPeerAssist : .off,
                     requireProxy: attempt.requiresProxy,
+                    onMandatoryProxyAttempt: { [weak attempt] in attempt?.requiresProxy = true },
                     onAwaitingHostResult: { [weak self, weak attempt] in
                         await self?.waitingForIDResult(attempt, generation: token)
                     })
@@ -5878,7 +5879,7 @@ final class DeskModel: ObservableObject, Identifiable {
                             if retryable, self.effectiveAutoReconnect, self.target != nil,
                                serviceError != .offline || !target.reuseSavedRecord || self.reconnecting {
                                 if relay.strategy == .automatic, !target.address.isEmpty,
-                                   !OutboundProxyRouting.required(.relay) || OutboundProxyRouting.required(.direct) {
+                                   OutboundProxyRouting.allowsFallback(from: .relay, to: target.tailnetHost == nil ? .direct : nil) {
                                     self.relaySelectedForTarget = false; self.relayFallbackFailed()
                                 }
                                 self.scheduleReconnect(reason)
@@ -6254,7 +6255,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 } else if retryable, self.effectiveAutoReconnect, self.target != nil,
                           (relayError as? RelayServiceError) != .offline || !target.reuseSavedRecord || wasConnected || self.reconnecting {
                     if viaRelay, target.relay?.strategy == .automatic, !target.address.isEmpty,
-                       !OutboundProxyRouting.required(.relay) || OutboundProxyRouting.required(.direct) {
+                       OutboundProxyRouting.allowsFallback(from: .relay, to: target.tailnetHost == nil ? .direct : nil) {
                         self.relaySelectedForTarget = false; self.relayFallbackFailed()
                     }
                     self.scheduleReconnect(reason)
