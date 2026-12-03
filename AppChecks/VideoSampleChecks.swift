@@ -62,6 +62,44 @@ private func encodedPackets(framesPerSecond: Int = 15, codec: VideoCodec = .h264
     return packets
 }
 
+private func main10ColorChart() throws -> CVPixelBuffer {
+    var made: CVPixelBuffer?
+    let status = CVPixelBufferCreate(nil, 256, 128, VideoColorProfile.capturePixelFormat,
+        [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &made)
+    guard status == noErr, let image = made else { throw SampleCheckFailure("Could not allocate HDR chart") }
+    for (_, _, key, value) in VideoColorProfile.formatTags {
+        CVBufferSetAttachment(image, key, value, .shouldPropagate)
+    }
+    CVPixelBufferLockBaseAddress(image, [])
+    defer { CVPixelBufferUnlockBaseAddress(image, []) }
+    let luma = CVPixelBufferGetBaseAddressOfPlane(image, 0)!.assumingMemoryBound(to: UInt16.self)
+    let chroma = CVPixelBufferGetBaseAddressOfPlane(image, 1)!.assumingMemoryBound(to: UInt16.self)
+    let lumaStride = CVPixelBufferGetBytesPerRowOfPlane(image, 0) / 2
+    let chromaStride = CVPixelBufferGetBytesPerRowOfPlane(image, 1) / 2
+    let ramp: [UInt16] = [16, 256, 510, 700, 900, 990]
+    for y in 0..<128 {
+        for x in 0..<256 {
+            let text = y >= 92 && (12..<72).contains(x)
+            // Draw an E in a subtitle band with sharp edges.
+            let stroke = text && (x < 20 || (y - 92) % 12 < 4)
+            let skinPatch = y >= 56 && y < 84 && x >= 128
+            luma[y * lumaStride + x] = (text ? (stroke ? 700 : 32) : ramp[min(x / 42, 5)]) << 6
+            chroma[y * chromaStride + 2 * x] = (skinPatch ? 445 : 512) << 6
+            chroma[y * chromaStride + 2 * x + 1] = (skinPatch ? 610 : 512) << 6
+        }
+    }
+    return image
+}
+
+private func decode(_ packet: VideoPacket, using decoder: VideoDecoder) throws -> CVPixelBuffer {
+    let ready = DispatchSemaphore(value: 0)
+    let output = ResultBox<Result<CVPixelBuffer, Error>?>(nil)
+    decoder.decode(packet) { output.set($0); ready.signal() }
+    try require(ready.wait(timeout: .now() + 5) == .success, "Decoder did not complete")
+    guard let result = output.get() else { throw SampleCheckFailure("No decoded image") }
+    return try result.get()
+}
+
 @main
 private struct VideoSampleChecks {
     static func main() {
@@ -69,6 +107,83 @@ private struct VideoSampleChecks {
         func run(_ name: String, _ body: () throws -> Void) {
             do { try body(); passed += 1; print("PASS \(name)") }
             catch { failed += 1; print("FAIL \(name): \(error)") }
+        }
+
+        run("Main10 PQ chart keeps 10-bit samples and color through wire decode, tone maps to SDR and switches cleanly") {
+            #if arch(arm64)
+            try require(VideoEncoder.hardwareMain10PQAvailable && VideoDecoder.hardwareMain10PQAvailable,
+                        "Hardware Main10 probes failed")
+            let chart = try main10ColorChart()
+            let encoder = try VideoEncoder(width: 256, height: 128, settings: .init(), codec: .hevc, main10PQ: true)
+            let encoded = ResultBox<Result<VideoPacket, Error>?>(nil)
+            encoder.onOutput = { encoded.set($0) }
+            try encoder.encode(chart, time: .zero, sequence: 1, forceKeyFrame: true)
+            encoder.stop()
+            guard let keyframe = try encoded.get()?.get() else { throw SampleCheckFailure("No HDR IDR") }
+            let packet = try VideoPacket.decode(keyframe.encode())
+            let format = CMSampleBufferGetFormatDescription(try VideoSamples().sample(for: packet))!
+            try require(VideoColorProfile.matchesFormat(format), "Incorrect Main10 metadata on wire")
+            let decoder = VideoDecoder()
+            defer { decoder.stop() }
+            let decoded = try decode(packet, using: decoder)
+            try require(VideoColorProfile.isPQDecoded(decoded), "Decoder lost HDR output format")
+            CVPixelBufferLockBaseAddress(decoded, .readOnly)
+            let samples = CVPixelBufferGetBaseAddressOfPlane(decoded, 0)!.assumingMemoryBound(to: UInt16.self)
+            let step = CVPixelBufferGetBytesPerRowOfPlane(decoded, 0) / 2
+            let actual = [20, 62, 104, 146, 188, 230].map { Int(samples[20 * step + $0] >> 6) }
+            CVPixelBufferUnlockBaseAddress(decoded, .readOnly)
+            try require(zip(actual, [16, 256, 510, 700, 900, 990]).allSatisfy { abs($0 - $1) < 30 },
+                        "Incorrect 10-bit ramp: \(actual)")
+
+            guard let sdr = VideoSDRToneMapper().image(for: decoded) else {
+                throw SampleCheckFailure("Could not tone-map chart")
+            }
+            CVPixelBufferLockBaseAddress(sdr, .readOnly)
+            let bgra = CVPixelBufferGetBaseAddress(sdr)!.assumingMemoryBound(to: UInt8.self)
+            let row = CVPixelBufferGetBytesPerRow(sdr)
+            func rgb(_ x: Int, _ y: Int) -> [Int] {
+                let offset = y * row + x * 4
+                return [2, 1, 0].map { Int(bgra[offset + $0]) }
+            }
+            let sdrRamp = [20, 62, 104, 146, 188, 230].map { rgb($0, 20)[0] }
+            let skin = rgb(145, 70)
+            let text = rgb(16, 99)[0], shadow = rgb(29, 99)[0]
+            CVPixelBufferUnlockBaseAddress(sdr, .readOnly)
+            print("  Main10 luma: \(actual), SDR luma: \(sdrRamp), skin RGB: \(skin), text/background: \(text)/\(shadow)")
+            try require(sdrRamp[0] < 12 && zip(sdrRamp, sdrRamp.dropFirst()).allSatisfy { $0 < $1 } && sdrRamp[5] > 220,
+                        "SDR tone mapping lost shadow, midtone or white levels: \(sdrRamp)")
+            try require(skin[0] > skin[2] + 15 && text > shadow + 80,
+                        "SDR lost warm patch or subtitle contrast")
+            let damaged = VideoPacket(sequence: 2, codec: .hevc, vps: packet.vps, sps: packet.sps,
+                                      pps: packet.pps, avcc: Data([0, 0, 0, 1, 0]))
+            do {
+                _ = try decode(damaged, using: decoder)
+                throw SampleCheckFailure("Damaged HDR sample unexpectedly decoded")
+            } catch is VideoHDRDecodeError {
+                // The viewer can request SDR even if the first HDR sample cannot be decoded.
+            }
+            let legacy = try encodedPackets(codec: .hevc, count: 1)[0]
+            let fallback = try decode(legacy, using: decoder)
+            try require(!VideoColorProfile.isPQDecoded(fallback), "SDR HEVC retained old HDR tags")
+            let h264 = try encodedPackets(count: 1)[0]
+            try require(!VideoColorProfile.isPQDecoded(try decode(h264, using: decoder)), "H.264 retained old HDR tags")
+            #endif
+        }
+
+        run("HDR capability fields are optional and an opted-in viewer can request SDR with unchanged quality") {
+            let state = VideoStreamState(settings: .init(), width: 1280, height: 720)
+            var tuning = try VideoTuningSession(applied: state)
+            tuning.chooseCodec(.hevc)
+            tuning.acceptMain10PQ(true)
+            let hdr = tuning.nextRequest()!
+            let roundtrip = try Wire.readJSON(StreamSettingsRequest.self, Wire.json(.streamSettingsRequest, hdr).payload)
+            try require(roundtrip.main10DecodeColorV1 == .main10PQ, "Decoder capability was lost")
+            tuning.acceptMain10PQ(false)
+            _ = try tuning.receive(.init(id: hdr.id, state: state, codec: .hevc))
+            guard let sdr = tuning.nextRequest() else { throw SampleCheckFailure("SDR retry was lost") }
+            let legacy = try Wire.readJSON(StreamSettingsRequest.self, Wire.json(.streamSettingsRequest, sdr).payload)
+            try require(legacy.main10DecodeColorV1 == nil && legacy.codec == .hevc && legacy.settings == hdr.settings,
+                        "SDR fallback changed the requested codec or quality")
         }
 
         run("A sized AV1 keyframe crosses the media envelope and opens a 128x128 VideoToolbox format") {

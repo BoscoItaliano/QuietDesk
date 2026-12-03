@@ -57,12 +57,13 @@ public struct StreamSettingsRequest: Codable, Sendable {
     public let inPlaceBitrateV1: Bool?
     // Sent only to a host that advertised videoViewportV1. Missing clears the limit.
     public let viewport: VideoViewport?
+    public let main10DecodeColorV1: VideoColorProfile?
     private var presetID: String?
 
     public init(id: UUID = UUID(), settings: StreamSettings, codec: VideoCodec? = nil,
                 chromaSubsampling: VideoChromaSubsampling? = nil,
                 cursorRequestID: UUID? = nil, independentCursor: Bool? = nil, inPlaceBitrateV1: Bool? = nil,
-                viewport: VideoViewport? = nil) {
+                viewport: VideoViewport? = nil, main10DecodeColorV1: VideoColorProfile? = nil) {
         self.id = id
         self.settings = settings
         self.codec = codec
@@ -71,6 +72,7 @@ public struct StreamSettingsRequest: Codable, Sendable {
         self.independentCursor = independentCursor
         self.inPlaceBitrateV1 = inPlaceBitrateV1
         self.viewport = viewport
+        self.main10DecodeColorV1 = main10DecodeColorV1
     }
     /// Tag a request with its selected preset. The concrete settings remain authoritative.
     public mutating func setPresetID(_ id: String?, using capabilities: SessionCapabilities) {
@@ -134,6 +136,8 @@ public struct VideoTuningSession {
     public private(set) var appliedViewport: VideoViewport?
     public private(set) var desiredViewport: VideoViewport?
     private var pendingInitialCursor: (requestID: UUID, enabled: Bool)?
+    public private(set) var acceptsMain10PQ = false
+    private var colorPreferenceChanged = false
     private let supportsInPlaceBitrate: Bool
     public init(applied: VideoStreamState, preferred: StreamSettings? = nil, supportsInPlaceBitrate: Bool = false) throws {
         try applied.validate()
@@ -163,10 +167,15 @@ public struct VideoTuningSession {
     public mutating func chooseInitialCursor(requestID: UUID, enabled: Bool) {
         pendingInitialCursor = (requestID, enabled)
     }
+    public mutating func acceptMain10PQ(_ enabled: Bool) {
+        guard acceptsMain10PQ != enabled else { return }
+        acceptsMain10PQ = enabled
+        colorPreferenceChanged = true
+    }
     public mutating func nextRequest() -> StreamSettingsRequest? {
         guard pending == nil,
               desired != applied.settings || desiredCodec != appliedCodec || desiredChroma != appliedChroma
-                || desiredViewport != appliedViewport else {
+                || desiredViewport != appliedViewport || colorPreferenceChanged else {
             return nil
         }
         return makeRequest()
@@ -189,8 +198,10 @@ public struct VideoTuningSession {
             cursorRequestID: initialCursor?.requestID,
             independentCursor: initialCursor?.enabled,
             inPlaceBitrateV1: supportsInPlaceBitrate ? true : nil,
-            viewport: desiredViewport
+            viewport: desiredViewport,
+            main10DecodeColorV1: acceptsMain10PQ ? .main10PQ : nil
         )
+        colorPreferenceChanged = false
         pending = request
         return request
     }

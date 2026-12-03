@@ -154,6 +154,7 @@ final class MediaCanvasReceiver: @unchecked Sendable {
     private let makeDecoder: (PerformanceDiagnostics?) -> MediaCanvasDecoding
     private let display: @MainActor (LatestFrameMailbox) -> Void
     private let willDisplay: @MainActor (MediaStreamID) -> Void
+    private let hdrFailure: (@MainActor () -> Void)?
     private let av1Failure: (@MainActor () -> Void)?
     private var active: Stream?
     private var candidate: Stream?
@@ -164,10 +165,11 @@ final class MediaCanvasReceiver: @unchecked Sendable {
     init(diagnostics: PerformanceDiagnostics? = nil,
          makeDecoder: @escaping (PerformanceDiagnostics?) -> MediaCanvasDecoding = { VideoDecoder(diagnostics: $0) },
          willDisplay: @escaping @MainActor (MediaStreamID) -> Void = { _ in },
-         onAV1Failure: (@MainActor () -> Void)? = nil,
+         onAV1Failure: (@MainActor () -> Void)? = nil, onHDRFailure: (@MainActor () -> Void)? = nil,
          display: @escaping @MainActor (LatestFrameMailbox) -> Void) {
         self.diagnostics = diagnostics; self.makeDecoder = makeDecoder; self.display = display; self.willDisplay = willDisplay
         self.av1Failure = onAV1Failure
+        self.hdrFailure = onHDRFailure
     }
 
     func receive(_ frame: MediaFrame, completion: @escaping (Bool) -> Void) {
@@ -249,6 +251,7 @@ final class MediaCanvasReceiver: @unchecked Sendable {
         var success = false
         var shouldDisplay = false
         var av1Failed = false
+        var hdrFailed = false
         var serviceTime: (Double, (Double) -> Void)?
         let completion: ((Bool) -> Void)? = lock.withLock {
             guard let completion = stream.pending.removeValue(forKey: token) else { return nil }
@@ -268,7 +271,8 @@ final class MediaCanvasReceiver: @unchecked Sendable {
                     let offered = stream.mailbox.offer(image, sampleBuffer: preparedSample)
                     shouldDisplay = active === stream && offered
                 }
-            } else {
+            } else if case .failure(let error) = result {
+                hdrFailed = error is VideoHDRDecodeError
                 av1Failed = frame.packet.codec == .av1
             }
             return completion
@@ -277,6 +281,7 @@ final class MediaCanvasReceiver: @unchecked Sendable {
         // ACK/failure delivery does not wait for the main queue, visibility or layer readiness.
         completion?(success)
         if av1Failed, let av1Failure { DispatchQueue.main.async { av1Failure() } }
+        if hdrFailed, let hdrFailure { DispatchQueue.main.async { hdrFailure() } }
         if shouldDisplay { scheduleDisplay(stream) }
     }
 
@@ -425,6 +430,8 @@ final class RemoteCanvas: NSView {
     private var decoder: MediaCanvasDecoding = VideoDecoder()
     private var mailbox = LatestFrameMailbox()
     private var formatCache = VideoDisplayFormatCache()
+    private let toneMapper = VideoSDRToneMapper()
+    private var displayUsesHDR = false
     private var diagnostics: PerformanceDiagnostics?
     private var mediaReceiver: MediaCanvasReceiver?
     private var mediaReceiverID: UUID?
@@ -1175,7 +1182,7 @@ final class RemoteCanvas: NSView {
     }
 
     func makeVideoReceiver(diagnostics: PerformanceDiagnostics? = nil,
-                           onAV1Failure: (() -> Void)? = nil,
+                           onAV1Failure: (() -> Void)? = nil, onHDRFailure: (() -> Void)? = nil,
                            makeDecoder: (PerformanceDiagnostics?) -> MediaCanvasDecoding = { VideoDecoder(diagnostics: $0) }) -> (VideoPacket, @escaping () -> Void) -> Void {
         mediaReceiverID = nil
         displayStream = nil
@@ -1210,7 +1217,8 @@ final class RemoteCanvas: NSView {
                 case .failure(let error):
                     DispatchQueue.main.async {
                         guard let self, self.mailbox === inbox else { return }
-                        if packet.codec == .av1, let onAV1Failure { onAV1Failure() }
+                        if error is VideoHDRDecodeError, let onHDRFailure { onHDRFailure() }
+                        else if packet.codec == .av1, let onAV1Failure { onAV1Failure() }
                         else { self.onFailure?(error.localizedDescription) }
                     }
                 }
@@ -1219,7 +1227,7 @@ final class RemoteCanvas: NSView {
     }
 
     func makeMediaReceiver(diagnostics: PerformanceDiagnostics? = nil,
-                           onAV1Failure: (@MainActor () -> Void)? = nil,
+                           onAV1Failure: (@MainActor () -> Void)? = nil, onHDRFailure: (@MainActor () -> Void)? = nil,
                            makeDecoder: @escaping (PerformanceDiagnostics?) -> MediaCanvasDecoding = { VideoDecoder(diagnostics: $0) }) -> MediaCanvasReceiver {
         mediaReceiver?.stop()
         self.diagnostics = diagnostics
@@ -1234,7 +1242,7 @@ final class RemoteCanvas: NSView {
             if self.requiresDisplayWindowBinding { self.videoLayer.flushAndRemoveImage() }
             self.updateDisplayWindowCover()
             self.collaboration?.setCanvas(0)
-        }, onAV1Failure: onAV1Failure) { [weak self] inbox in
+        }, onAV1Failure: onAV1Failure, onHDRFailure: onHDRFailure) { [weak self] inbox in
             guard let self, self.mediaReceiverID == token else { return }
             if self.mailbox !== inbox {
                 self.decoder.stop()
@@ -1318,9 +1326,18 @@ final class RemoteCanvas: NSView {
             return
         }
         if !mailbox.hasPendingFrame { displayLink?.isPaused = true }
-        let image = received.frame
         let enqueueStarted = diagnostics?.start()
-        guard let sample = received.sampleBuffer ?? formatCache.sampleBuffer(for: image) else { return }
+        guard let input = received.sampleBuffer ?? formatCache.sampleBuffer(for: received.frame) else { return }
+        let hdr = VideoColorProfile.isPQDecoded(received.frame)
+        if #available(macOS 26, *) { videoLayer.preferredDynamicRange = hdr ? .high : .standard }
+        else { videoLayer.wantsExtendedDynamicRangeContent = hdr }
+        let useHDR = hdr && (window?.screen?.maximumExtendedDynamicRangeColorComponentValue ?? 1) > 1
+        guard let sample = hdr && !useHDR ? toneMapper.sample(for: input) : input,
+              let image = CMSampleBufferGetImageBuffer(sample) else { return }
+        if useHDR != displayUsesHDR {
+            videoLayer.flushAndRemoveImage()
+            displayUsesHDR = useHDR
+        }
         // Keep the old cursor mode while the layer is busy or sample creation fails.
         // Clear its retained image before changing modes so a burned-in old cursor
         // cannot remain visible underneath the immediate local cursor.
@@ -1394,6 +1411,9 @@ final class RemoteCanvas: NSView {
         diagnostics = nil
         cancelDisplayReadiness()
         videoLayer.flushAndRemoveImage()
+        if #available(macOS 26, *) { videoLayer.preferredDynamicRange = .standard }
+        else { videoLayer.wantsExtendedDynamicRangeContent = false }
+        displayUsesHDR = false
         displayedFrame = nil
         formatCache.reset()
     }
