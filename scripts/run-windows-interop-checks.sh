@@ -26,6 +26,14 @@ swift_build=(swift build --scratch-path "$check_root" --disable-sandbox --cache-
 "${swift_build[@]}" --target QuietDeskCore
 build_directory="$("${swift_build[@]}" --show-bin-path)"
 core_objects=("$build_directory"/QuietDeskCore.build/*.swift.o)
+if [[ $# -eq 0 ]]; then
+    file_fixture="$build_directory/WindowsFileCenterInterop"
+    swiftc -j 2 -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
+        -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
+        "${core_objects[@]}" AppChecks/WindowsFileCenterInterop.swift -o "$file_fixture"
+    (cd windows && QUIETDESK_MAC_FILE_FIXTURE="$file_fixture" cargo test --locked -p quietdesk-core --lib \
+        file_transfer::macos_tests::swift_and_rust_exchange_files_and_approve_distribution_in_both_directions -- --ignored --exact)
+fi
 swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
     -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
     "${core_objects[@]}" Sources/QuietDesk/Capture.swift Sources/QuietDesk/OrganizationWatermark.swift Sources/QuietDesk/CaptureLifecycle.swift Sources/QuietDesk/InputSources.swift Sources/QuietDesk/InputSourceContext.swift \
