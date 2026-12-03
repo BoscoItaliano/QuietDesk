@@ -22,10 +22,13 @@
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <label>组织设备 ID<input name="device" required maxlength="36"></label>
     <label>有效分钟数<input type="number" name="minutes" min="1" max="60" value="15" required></label>
-    <label><input type="checkbox" name="scope" value="devices:read">查询在线状态</label>
-    <label><input type="checkbox" name="scope" value="assist:create">提交协助请求</label>
-    <label><input type="checkbox" name="scope" value="assist:read">查询请求状态</label>
-    <label><input type="checkbox" name="scope" value="assist:revoke">撤销请求</label>
+    <fieldset>
+      <legend>令牌权限</legend>
+      <label class="checkbox"><input type="checkbox" name="scope" value="devices:read">查询在线状态</label>
+      <label class="checkbox"><input type="checkbox" name="scope" value="assist:create">提交协助请求</label>
+      <label class="checkbox"><input type="checkbox" name="scope" value="assist:read">查询请求状态</label>
+      <label class="checkbox"><input type="checkbox" name="scope" value="assist:revoke">撤销请求</label>
+    </fieldset>
     <button name="action" value="issue">签发令牌</button>
   </form>
   {{range $d.Keys}}
