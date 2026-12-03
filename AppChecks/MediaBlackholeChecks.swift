@@ -143,6 +143,14 @@ private final class CiphertextUDPRelay {
     var shouldForwardHostDatagram: ((Data) -> Bool)?
     var shouldForwardClientDatagram: ((Data) -> Bool)?
     var hostApplicationDelay: TimeInterval = 0
+    var canForwardDelayedDatagram: (() -> Bool)?
+    var onForwardedHostApplication: ((Int, TimeInterval) -> Void)?
+    private struct DelayedDatagram {
+        let data: Data
+        let receivedAt: TimeInterval
+        let deadline: DispatchTime
+    }
+    private var delayedHostDatagrams: [DelayedDatagram] = []
     var onClosed: (() -> Void)?
 
     init(incoming: NWConnection, hostPort: NWEndpoint.Port, queue: DispatchQueue) {
@@ -169,6 +177,7 @@ private final class CiphertextUDPRelay {
     func stop() {
         guard !closed else { return }
         closed = true
+        delayedHostDatagrams.removeAll()
         incoming.stateUpdateHandler = nil
         upstream.stateUpdateHandler = nil
         incoming.cancel()
@@ -196,17 +205,13 @@ private final class CiphertextUDPRelay {
                 self.forward(from: source, to: destination, fromHost: fromHost)
                 return
             }
-            // Surviving short media records share sequence numbers with pongs. Forwarding them
-            // ahead of delayed pongs can push those pongs out of DTLS's replay window.
-            if fromHost, self.hostApplicationDelay > 0, data.first == 23 {
-                self.queue.asyncAfter(deadline: .now() + self.hostApplicationDelay) { [weak self] in
-                    guard let self, !self.closed else { return }
-                    destination.send(content: data, completion: .contentProcessed { [weak self] error in
-                        if error != nil { self?.stop() }
-                    })
+            if fromHost, data.first == 23 {
+                if self.hostApplicationDelay > 0 {
+                    self.delayHostDatagram(data)
+                    self.forward(from: source, to: destination, fromHost: fromHost)
+                    return
                 }
-                self.forward(from: source, to: destination, fromHost: fromHost)
-                return
+                self.onForwardedHostApplication?(data.count, 0)
             }
             destination.send(content: data, completion: .contentProcessed { [weak self] sendError in
                 guard let self, !self.closed else { return }
@@ -215,11 +220,39 @@ private final class CiphertextUDPRelay {
             })
         }
     }
+
+    private func delayHostDatagram(_ data: Data) {
+        delayedHostDatagrams.append(DelayedDatagram(data: data, receivedAt: SessionClock.now,
+                                                    deadline: .now() + hostApplicationDelay))
+        if delayedHostDatagrams.count == 1 { scheduleDelayedHostDatagrams() }
+    }
+
+    private func scheduleDelayedHostDatagrams() {
+        guard let first = delayedHostDatagrams.first else { return }
+        // A late timer drains due records in receive order to stay inside the DTLS replay window.
+        queue.asyncAfter(deadline: first.deadline) { [weak self] in
+            guard let self, !self.closed else { return }
+            if self.canForwardDelayedDatagram?() == false {
+                self.delayedHostDatagrams.removeAll()
+                return
+            }
+            let now = DispatchTime.now()
+            let due = self.delayedHostDatagrams.prefix { $0.deadline <= now }
+            for datagram in due {
+                self.onForwardedHostApplication?(datagram.data.count, SessionClock.now - datagram.receivedAt)
+                self.incoming.send(content: datagram.data, completion: .contentProcessed { [weak self] error in
+                    if error != nil { self?.stop() }
+                })
+            }
+            self.delayedHostDatagrams.removeFirst(due.count)
+            self.scheduleDelayedHostDatagrams()
+        }
+    }
+
 }
 
 private final class LoopbackMediaBlackhole {
     struct Statistics {
-        var tcpConnections = 0
         var udpClients = 0
         var clientDatagrams = 0
         var blockedClientDatagrams = 0
@@ -229,13 +262,22 @@ private final class LoopbackMediaBlackhole {
         var droppedSizes: Set<Int> = []
         var allowedProbeSizes: Set<Int> = []
         var firstDropAt: TimeInterval?
+        var firstBlockedClientAt: TimeInterval?
+        var blockArmedAt: TimeInterval?
+        var firstProbeForwardAt: TimeInterval?
+        var lastProbeForwardAt: TimeInterval?
+        var maxProbeForwardGap: TimeInterval = 0
+        var maxProbeDelay: TimeInterval = 0
     }
 
     let firstDrop = DispatchSemaphore(value: 0)
-    private let queue = DispatchQueue(label: "checks.media-blackhole.proxy")
+    private let queue = DispatchQueue(label: "checks.media-blackhole.udp-proxy", qos: .userInteractive)
+    private let tcpQueue = DispatchQueue(label: "checks.media-blackhole.tcp-proxy", qos: .userInteractive)
     private let hostPort: NWEndpoint.Port
     private var blockAllUDP: Bool
     private let probeDelay: TimeInterval
+    private var tcpConnections = 0
+    private var tcpStopped = false
     private var tcpListener: NWListener?
     private var udpListener: NWListener?
     private var tcpRelays: [UUID: CiphertextTCPRelay] = [:]
@@ -262,7 +304,7 @@ private final class LoopbackMediaBlackhole {
             if case .failed = state { tcpReady.signal() }
         }
         tcpListener = tcp
-        tcp.start(queue: queue)
+        tcp.start(queue: tcpQueue)
         try waitBlackhole(tcpReady, "Transparent TCP proxy did not bind loopback")
         guard tcpIsReady.get(), let proxyPort = tcp.port else { throw BlackholeCheckFailure(description: "Transparent TCP proxy failed") }
 
@@ -286,29 +328,41 @@ private final class LoopbackMediaBlackhole {
 
     func snapshot() -> Statistics { queue.sync { statistics } }
 
-    func blockRemainingUDP() { queue.sync { blockAllUDP = true } }
+    func tcpConnectionCount() -> Int { tcpQueue.sync { tcpConnections } }
+
+    func blockRemainingUDP() {
+        queue.sync {
+            blockAllUDP = true
+            statistics.blockArmedAt = SessionClock.now
+        }
+    }
 
     func stop() {
+        tcpQueue.sync {
+            guard !tcpStopped else { return }
+            tcpStopped = true
+            tcpListener?.cancel()
+            let relays = Array(tcpRelays.values)
+            tcpRelays.removeAll()
+            relays.forEach { $0.stop() }
+        }
         queue.sync {
             guard !stopped else { return }
             stopped = true
-            tcpListener?.cancel()
             udpListener?.cancel()
-            let tcp = Array(tcpRelays.values), udp = Array(udpRelays.values)
-            tcpRelays.removeAll()
+            let relays = Array(udpRelays.values)
             udpRelays.removeAll()
-            tcp.forEach { $0.stop() }
-            udp.forEach { $0.stop() }
+            relays.forEach { $0.stop() }
         }
     }
 
     private func acceptTCP(_ connection: NWConnection) {
-        guard !stopped, tcpRelays.count < 4 else { connection.cancel(); return }
+        guard !tcpStopped, tcpRelays.count < 4 else { connection.cancel(); return }
         let id = UUID()
-        let relay = CiphertextTCPRelay(incoming: connection, hostPort: hostPort, queue: queue)
+        let relay = CiphertextTCPRelay(incoming: connection, hostPort: hostPort, queue: tcpQueue)
         relay.onClosed = { [weak self] in self?.tcpRelays.removeValue(forKey: id) }
         tcpRelays[id] = relay
-        statistics.tcpConnections += 1
+        tcpConnections += 1
         relay.start()
     }
 
@@ -317,6 +371,18 @@ private final class LoopbackMediaBlackhole {
         let id = UUID()
         let relay = CiphertextUDPRelay(incoming: connection, hostPort: hostPort, queue: queue)
         relay.hostApplicationDelay = probeDelay
+        relay.canForwardDelayedDatagram = { [weak self] in self?.blockAllUDP == false }
+        relay.onForwardedHostApplication = { [weak self] size, delay in
+            guard let self, (1_024...1_080).contains(size) else { return }
+            let now = SessionClock.now
+            if let previous = self.statistics.lastProbeForwardAt {
+                self.statistics.maxProbeForwardGap = max(self.statistics.maxProbeForwardGap, now - previous)
+            }
+            self.statistics.firstProbeForwardAt = self.statistics.firstProbeForwardAt ?? now
+            self.statistics.lastProbeForwardAt = now
+            self.statistics.maxProbeDelay = max(self.statistics.maxProbeDelay, delay)
+            if self.statistics.firstDropAt != nil { self.statistics.forwardedProbeSizedAfterDrop += 1 }
+        }
         relay.shouldForwardHostDatagram = { [weak self] data in
             guard let self, !self.stopped else { return false }
             if self.blockAllUDP || data.count > 1_080 {
@@ -331,7 +397,6 @@ private final class LoopbackMediaBlackhole {
             }
             if data.count >= 1_024 {
                 if self.statistics.allowedProbeSizes.count < 16 { self.statistics.allowedProbeSizes.insert(data.count) }
-                if self.statistics.firstDropAt != nil { self.statistics.forwardedProbeSizedAfterDrop += 1 }
             }
             return true
         }
@@ -340,6 +405,7 @@ private final class LoopbackMediaBlackhole {
             self.statistics.clientDatagrams += 1
             guard self.blockAllUDP else { return true }
             self.statistics.blockedClientDatagrams += 1
+            self.statistics.firstBlockedClientAt = self.statistics.firstBlockedClientAt ?? SessionClock.now
             if self.statistics.firstDropAt == nil {
                 self.statistics.firstDropAt = SessionClock.now
                 self.firstDrop.signal()
@@ -391,7 +457,7 @@ private func exerciseMediaBlackhole(blockAllUDP: Bool = false, probeDelay: TimeI
     let key = try PairingKey.generate()
     let settings = StreamSettings(longestEdge: 1920, framesPerSecond: 60, megabits: 12)
     let diagnostics = PerformanceDiagnostics(enabled: true)
-    let hostQueue = DispatchQueue(label: "checks.media-blackhole.host")
+    let hostQueue = DispatchQueue(label: "checks.media-blackhole.host", qos: .userInteractive)
     let reservation = try BlackholePortReservation()
     let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.allCases)
     parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: reservation.port)
@@ -413,7 +479,15 @@ private func exerciseMediaBlackhole(blockAllUDP: Bool = false, probeDelay: TimeI
     let firstDecodedAt = BlackholeBox<TimeInterval?>(nil)
     let authenticatedPongs = BlackholeBox<[TimeInterval]>([])
     let schedulingGaps = BlackholeBox<[TimeInterval]>([])
-    let lastInjectedStall = BlackholeBox<TimeInterval?>(nil)
+    let stallTrial = BlackholeBox((dropsAtReady: 0, pending: false, injected: 0))
+    let events = BlackholeBox<[(TimeInterval, String)]>([])
+    func trace(_ event: String) {
+        events.update { if $0.count < 100 { $0.append((SessionClock.now, event)) } }
+    }
+    func traceControl(_ endpoint: String, _ control: MediaControl) {
+        guard let path = control.path, let epoch = control.transportEpoch else { return }
+        trace("\(endpoint).\(control.operation)[\(path):\(epoch),failure=\(control.mediaFailure == true)]")
+    }
     let tcpCommittedAt = BlackholeBox<TimeInterval?>(nil)
     let requireNewControlPong = BlackholeBox(false)
     let deliveryHints = BlackholeBox(0)
@@ -462,10 +536,14 @@ private func exerciseMediaBlackhole(blockAllUDP: Bool = false, probeDelay: TimeI
                     if !rejectUDPPreparation || tcpPreparations.get() > 0 { complete(true) }
                     else if udpPreparations.get() < 3 { complete(false) }
                 }
-                media.onProduceRecoveryFrame = { [weak media] in media?.sendVideo(nextPacket(true)) }
+                media.onProduceRecoveryFrame = { [weak media] in
+                    trace("host.produceIDR")
+                    media?.sendVideo(nextPacket(true))
+                }
                 media.onResumeFrames = { [weak media] in media?.sendVideo(nextPacket(false)) }
                 peer.onMessageHandled = { message, resume in
                     if message.kind == .mediaControl, let value = try? MediaControl.read(message.payload) {
+                        traceControl("host", value)
                         if value.operation == .prepare {
                             if value.path == "udp" {
                                 udpPreparations.update { $0 += 1 }
@@ -514,14 +592,24 @@ private func exerciseMediaBlackhole(blockAllUDP: Bool = false, probeDelay: TimeI
             media.onReduceLoad = { cause in
                 guard cause == .network else { return }
                 switches.update { if let index = $0.indices.last { $0[index].networkReductions += 1 } }
+                trace("viewer.reduceLoad")
                 if loseProbesOnRetry { proxy.blockRemainingUDP() }
             }
-            media.onPathSwitch = { _, cause in switches.update { $0.append((cause, 0)) } }
+            media.onPathSwitch = { _, cause in
+                switches.update { $0.append((cause, 0)) }
+                trace("viewer.switch[\(cause)]")
+            }
             media.onDatagramLoss = { fraction in
                 lossReports.update { $0.append(fraction) }
                 if let fraction { highestLoss.update { $0 = max($0, fraction) } }
             }
-            media.onDiagnosticVideoPath = { path in reportPaths.update { $0.append(path) } }
+            media.onDiagnosticVideoPath = { path in
+                reportPaths.update { $0.append(path) }
+                if schedulingStalls, path == .trialUDP(relayed: false) {
+                    let dropped = proxy.snapshot().droppedHostDatagrams
+                    stallTrial.update { $0.dropsAtReady = dropped; $0.pending = true }
+                }
+            }
             media.onDiagnosticUDPLoss = { settled, lost in
                 let path = reportPaths.get().last
                 if path != .trialUDP(relayed: false) && !(interruptedStream && path == .committed(.udp, relayedUDP: false)) {
@@ -532,10 +620,14 @@ private func exerciseMediaBlackhole(blockAllUDP: Bool = false, probeDelay: TimeI
             media.onMediaSchedulingGap = { gap in schedulingGaps.update { $0.append(gap) } }
             media.onAuthenticatedUDPPong = { at in
                 authenticatedPongs.update { $0.append(at) }
-                if schedulingStalls, udpPreparations.get() > 0, tcpPreparations.get() == 0,
-                   at - (lastInjectedStall.get() ?? 0) >= 0.55 {
-                    lastInjectedStall.update { $0 = at }
-                    Thread.sleep(forTimeInterval: 0.28)
+                if schedulingStalls, reportPaths.get().last == .trialUDP(relayed: false) {
+                    let trial = stallTrial.get()
+                    if trial.pending, proxy.snapshot().droppedHostDatagrams - trial.dropsAtReady >= 100 {
+                        // Inject once per ready trial, after the filter is already dropping its encrypted IDR.
+                        stallTrial.update { $0.pending = false; $0.injected += 1 }
+                        trace("viewer.stall")
+                        Thread.sleep(forTimeInterval: 0.28)
+                    }
                 }
             }
             media.onDiagnosticUDPRoundTrip = { _ in reportPongs.update { $0 += 1 } }
@@ -586,8 +678,10 @@ private func exerciseMediaBlackhole(blockAllUDP: Bool = false, probeDelay: TimeI
                 }
             }
             client.onMessageHandled = { message, resume in
-                if message.kind == .mediaControl, let value = try? MediaControl.read(message.payload),
-                   value.operation == .recover, value.mediaFailure == true { deliveryHints.update { $0 += 1 } }
+                if message.kind == .mediaControl, let value = try? MediaControl.read(message.payload) {
+                    traceControl("viewer", value)
+                    if value.operation == .recover, value.mediaFailure == true { deliveryHints.update { $0 += 1 } }
+                }
                 _ = media.receive(message)
                 resume()
             }
@@ -610,6 +704,13 @@ private func exerciseMediaBlackhole(blockAllUDP: Bool = false, probeDelay: TimeI
         let largestGap = zip(arrivals.dropFirst(), arrivals).map(-).max() ?? 0
         let stalls = schedulingGaps.get()
         let firstDecode = firstDecodedAt.get().map { String(format: "%.3fs", $0 - droppedAt) } ?? "none"
+        let stats = proxy.snapshot()
+        func relative(_ at: TimeInterval?) -> String {
+            at.map { String(format: "%+.3fs", $0 - droppedAt) } ?? "none"
+        }
+        let transactionTrace = events.get().map { "\(relative($0.0)) \($0.1)" }.joined(separator: " | ")
+        print("BLACKHOLE TRACE \(transactionTrace)")
+        print("BLACKHOLE PROXY firstProbe=\(relative(stats.firstProbeForwardAt)) lastProbe=\(relative(stats.lastProbeForwardAt)) maxProbeForwardGap=\(String(format: "%.3fs", stats.maxProbeForwardGap)) maxProbeDelay=\(String(format: "%.3fs", stats.maxProbeDelay)) blockArmed=\(relative(stats.blockArmedAt)) firstBlockedClient=\(relative(stats.firstBlockedClientAt))")
         print("BLACKHOLE TIMING authenticatedPongsDuringFailure=\(arrivals.count - 2) maxPongGap=\(String(format: "%.3fs", largestGap)) schedulingGaps=\(stalls.count) maxSchedulingGap=\(String(format: "%.3fs", stalls.max() ?? 0)) firstDecode=\(firstDecode) switches=\(switches.get())")
     }
     // UDP gets udpMediaFailureLimit attempts at decreasing quality before a blackholed media path moves to TCP.
@@ -652,7 +753,7 @@ private func exerciseMediaBlackhole(blockAllUDP: Bool = false, probeDelay: TimeI
     print("BLACKHOLE FILTER mode=\(mode) dropped=\(stats.droppedHostDatagrams) bytes=\(stats.droppedHostBytes) ciphertextSizes=\(stats.droppedSizes.sorted()) blockedClientDatagrams=\(stats.blockedClientDatagrams)")
     print("BLACKHOLE PROBES forwardedAfterDrop=\(stats.forwardedProbeSizedAfterDrop) ciphertextSizes=\(stats.allowedProbeSizes.sorted()) authenticatedRTTSamples=\(pongSamples)")
     print("BLACKHOLE LOSS highest=\(String(format: "%.3f", highestLoss.get())) last=\(String(describing: lossReports.get().last ?? nil))")
-    print("BLACKHOLE COMMIT path=TCP 视频 elapsed=\(String(format: "%.3f", elapsed))s udpPrepare=\(udpPreparations.get()) tcpPrepare=\(tcpPreparations.get()) videoTLSConnections=\(videoConnections.get()) tcpRelays=\(stats.tcpConnections) networkLoadReductions=\(reductions)")
+    print("BLACKHOLE COMMIT path=TCP 视频 elapsed=\(String(format: "%.3f", elapsed))s udpPrepare=\(udpPreparations.get()) tcpPrepare=\(tcpPreparations.get()) videoTLSConnections=\(videoConnections.get()) tcpRelays=\(proxy.tcpConnectionCount()) networkLoadReductions=\(reductions)")
     print("BLACKHOLE SWITCHES \(attempts)")
 
     let fragments = reportFragments.get()
@@ -702,7 +803,7 @@ private func exerciseMediaBlackhole(blockAllUDP: Bool = false, probeDelay: TimeI
     try requireBlackhole(!states.get().contains("UDP 视频") && !states.get().contains("TCP 兼容模式"),
                          "Fixture selected an unexpected path")
     if schedulingStalls {
-        try requireBlackhole(schedulingGaps.get().count >= 2 && authenticatedPongs.get().count >= 3,
+        try requireBlackhole(stallTrial.get().injected >= 2 && schedulingGaps.get().count >= 2 && authenticatedPongs.get().count >= 3,
                              "Injected scheduling stalls or authenticated pongs did not reach the media queue")
     }
     try requireBlackhole(decodedFrames.get() >= 2 && errors.get().isEmpty,
