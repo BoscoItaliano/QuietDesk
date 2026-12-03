@@ -485,6 +485,11 @@ final class DeskModels: ObservableObject {
         return viewer.hasFileTransferPairing(for: record)
     }
 
+    func openScopedFileTransfer(_ record: ConnectionRecord, folder: URL) {
+        do { showFileTransfer(try viewer.fileTransferTarget(for: record), folder: folder) }
+        catch { fileTransferError = error.localizedDescription }
+    }
+
     func openFileTransfer(_ record: ConnectionRecord) {
         do {
             let target = try viewer.fileTransferTarget(for: record)
@@ -520,9 +525,9 @@ final class DeskModels: ObservableObject {
         }
     }
 
-    private func showFileTransfer(_ target: FileTransferTarget) {
+    private func showFileTransfer(_ target: FileTransferTarget, folder: URL? = nil) {
         let id = fileTransfers.open(target, deviceID: services.trafficHistoryStore.localDeviceID,
-                                    traffic: services.fileTransferTraffic)
+                                    traffic: services.fileTransferTraffic, folder: folder)
         openFileTransferWindow?(id)
     }
 

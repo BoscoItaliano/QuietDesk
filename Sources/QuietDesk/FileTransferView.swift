@@ -8,6 +8,7 @@ struct FileTransferView: View {
     var body: some View {
         VStack(spacing: 12) {
             header
+            if session.localFolder != nil { mapping }
             HSplitView {
                 FileBrowserPane(session: session, pane: .local)
                     .padding(.trailing, 4)
@@ -23,6 +24,21 @@ struct FileTransferView: View {
         .background(DeskPalette.canvasBackground)
         .foregroundStyle(DeskPalette.ink)
         .navigationTitle("文件传输 · " + session.title)
+    }
+
+    private var mapping: some View {
+        HStack {
+            if let path = session.mappedRemotePath {
+                Button("前往映射目录") { session.navigate(.remote, to: path) }
+                    .disabled(!session.connection.ready)
+                    .help(path)
+                Button("移除映射", action: session.clearMapping)
+            }
+            Spacer()
+            Button("将当前远端目录保存为映射", action: session.saveMapping)
+                .disabled(!session.connection.ready || session.remote.path.isEmpty || session.remote.busy || session.remote.error != nil)
+        }
+        .font(.callout)
     }
 
     private var header: some View {
@@ -339,7 +355,7 @@ private struct FileBrowserPane: View {
     }
 }
 
-private struct FileTransferQueueView: View {
+struct FileTransferQueueView: View {
     @ObservedObject var session: FileTransferWindowSession
 
     var body: some View {

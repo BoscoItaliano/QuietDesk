@@ -124,6 +124,15 @@ final class DeskModel: ObservableObject, Identifiable {
             refreshFileTransferHost()
         }
     }
+    @Published private(set) var fileTransferSharedFolder = UserDefaults.standard.url(forKey: "fileTransferSharedFolder")
+
+    func setFileTransferSharedFolder(_ folder: URL?) {
+        fileTransferSharedFolder = folder
+        UserDefaults.standard.set(folder, forKey: "fileTransferSharedFolder")
+        disableFileTransferHost()
+        refreshFileTransferHost()
+    }
+
     @Published private(set) var fileTransferHosting = false
     @Published private(set) var fileTransferHostingStatus = "独立文件传输服务已关闭"
     @Published private(set) var activeIncomingFileTransfers = 0
@@ -2671,7 +2680,9 @@ final class DeskModel: ObservableObject, Identifiable {
         ) else { disableFileTransferHost(); return }
         guard fileTransferIngress.host == nil else { return }
         let scope: FileTransferAccessScope
-        if hostFileTransferRestrictedToReceivedFiles {
+        if let folder = fileTransferSharedFolder {
+            scope = .directoryOnly(folder)
+        } else if hostFileTransferRestrictedToReceivedFiles {
             let path = (ClipboardSync.receivingDirectory as NSString).expandingTildeInPath
             let url = URL(fileURLWithPath: path, isDirectory: true)
             do { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true) }

@@ -90,6 +90,14 @@ struct FileTransferSessionChecks {
         session.navigate(.remote, to: remote.path)
         try await until("Remote listing did not navigate into directory") { session.remote.path == remote.path }
         try require(session.remote.canGoBack && session.remote.canGoUp, "Remote navigation history was not populated")
+        session.saveMapping()
+        try require(session.mappedRemotePath == remote.path, "Mapping did not capture the authorized remote directory")
+        session.navigate(.remote, to: local.path)
+        try await until("Out-of-scope remote path was not rejected") { session.remote.error != nil }
+        session.saveMapping()
+        try require(session.mappedRemotePath == remote.path, "A rejected directory replaced the mapping")
+        session.refresh(.remote)
+        try await until("Remote scoped directory did not refresh") { session.remote.error == nil && !session.remote.busy }
         session.selectAll(.local, selected: true)
         try require(session.canSend(.local), "Selected local items cannot be queued")
         session.enqueue(from: .local)

@@ -458,7 +458,21 @@ struct SharingView: View {
                 Text("本机个人目录与磁盘卷").tag(false)
                 Text("仅限接收文件目录").tag(true)
             }
-            .disabled(!model.hostFileTransferEnabled)
+            .disabled(!model.hostFileTransferEnabled || model.fileTransferSharedFolder != nil)
+            HStack {
+                Button("选择共享文件夹…") {
+                    Task { @MainActor in
+                        if let folder = await chooseFileTransferFolder() { model.setFileTransferSharedFolder(folder) }
+                    }
+                }
+                if let folder = model.fileTransferSharedFolder {
+                    Text(folder.path).lineLimit(1).truncationMode(.middle).help(folder.path)
+                    Button("移除文件夹授权") {
+                        model.hostFileTransferEnabled = false
+                        model.setFileTransferSharedFolder(nil)
+                    }
+                }
+            }
         }
     }
 

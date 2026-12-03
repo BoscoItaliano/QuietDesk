@@ -86,6 +86,7 @@ struct QuietDeskApp: App {
             CommandGroup(replacing: .newItem) {}
             QuietDeskAboutCommands()
             CommandGroup(after: .appInfo) {
+                FileCenterCommand()
                 if updates.enabled {
                     Button("检查更新…") { updates.check() }
                     Toggle("非远程控制时自动更新", isOn: Binding(
@@ -101,6 +102,10 @@ struct QuietDeskApp: App {
         }
         .defaultSize(width: 1220, height: 800)
         .windowToolbarStyle(.unified)
+        Window("文件中心", id: "file-center") {
+            FileCenterView(models: models, manager: models.fileTransfers, viewer: models.viewer)
+        }
+        .defaultSize(width: 760, height: 560)
         WindowGroup("文件传输", id: "file-transfer", for: UUID.self) { $sessionID in
             FileTransferScene(manager: models.fileTransfers, sessionID: sessionID)
         }
@@ -112,6 +117,14 @@ struct QuietDeskApp: App {
         MenuBarExtra("QuietDesk", systemImage: "display.2") {
             TrayView(models: models, viewer: models.viewer, host: models.host, updates: updates)
         }
+    }
+}
+
+private struct FileCenterCommand: View {
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Button("文件中心…") { openWindow(id: "file-center") }
     }
 }
 

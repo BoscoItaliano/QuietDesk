@@ -97,22 +97,29 @@ final class FileTransferManager: ObservableObject {
 
     var hasWindowsOrTasks: Bool { sessions.contains { $0.windowVisible || $0.hasTasks } }
 
-    func open(_ target: FileTransferTarget, deviceID: UUID?, traffic: PortMappingTraffic) -> UUID {
-        if let existing = session(for: target.identities) {
+    func open(_ target: FileTransferTarget, deviceID: UUID?, traffic: PortMappingTraffic,
+              folder: URL? = nil) -> UUID {
+        if let existing = session(for: target.identities, folder: folder) {
             existing.reopen(target)
             return existing.id
         }
-        let session = FileTransferWindowSession(target: target, deviceID: deviceID, traffic: traffic)
-        observations[session.id] = session.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
-        sessions.append(session)
+        let session = FileTransferWindowSession(target: target, deviceID: deviceID, traffic: traffic,
+                                                localScope: folder.map(FileTransferAccessScope.directoryOnly) ?? .userAndVolumes,
+                                                initialLocalPath: folder?.path)
+        observe(session)
         session.open()
         return session.id
     }
 
+    private func observe(_ session: FileTransferWindowSession) {
+        observations[session.id] = session.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        sessions.append(session)
+    }
+
     func session(_ id: UUID?) -> FileTransferWindowSession? { sessions.first { $0.id == id } }
 
-    func session(for identities: Set<String>) -> FileTransferWindowSession? {
-        sessions.first { !$0.identities.isDisjoint(with: identities) }
+    func session(for identities: Set<String>, folder: URL? = nil) -> FileTransferWindowSession? {
+        sessions.first { $0.localFolder == folder && !$0.identities.isDisjoint(with: identities) }
     }
 
     func focus(_ session: FileTransferWindowSession) -> UUID {
@@ -123,7 +130,7 @@ final class FileTransferManager: ObservableObject {
     func dismiss(_ id: UUID) {
         guard let session = session(id) else { return }
         session.windowClosed()
-        if !session.hasTasks {
+        if session.tasks.isEmpty && session.mappedRemotePath == nil {
             sessions.removeAll { $0.id == id }
             observations[id] = nil
         }
@@ -191,6 +198,19 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
     @Published private(set) var local = FileTransferBrowserState()
     @Published private(set) var remote = FileTransferBrowserState()
     @Published private(set) var tasks: [FileTransferTaskItem] = []
+    @Published private(set) var mappedRemotePath: String?
+
+    var localFolder: URL? {
+        if case .directoryOnly(let folder) = localScope { return folder }
+        return nil
+    }
+
+    func saveMapping() {
+        guard localFolder != nil, connection.ready, !remote.busy, remote.error == nil, !remote.path.isEmpty else { return }
+        mappedRemotePath = remote.path
+    }
+
+    func clearMapping() { mappedRemotePath = nil }
 
     var title: String { target.title }
     var hasTasks: Bool { tasks.contains { !$0.state.finished } }
@@ -324,7 +344,7 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
                 } catch { locations = nil }
                 guard attempt === current else { return }
                 self.remote.quickLocations = locations?.entries ?? []
-                let path = self.remote.path
+                let path = self.mappedRemotePath ?? self.remote.path
                 let opened = await navigate(.remote, to: path, mode: .refresh)
                 if !opened, !path.isEmpty, attempt === current {
                     _ = await navigate(.remote, to: "", mode: .refresh)
@@ -624,7 +644,7 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
             edit(id) {
                 $0.speedBytesPerSecond = 0
                 if intents[id] == .pause { $0.state = .paused }
-                else if case FileTransferClientError.disconnected = error { $0.state = .queued }
+                else if case FileTransferClientError.disconnected(_, true) = error { $0.state = .queued }
                 else { $0.state = .failed(error.localizedDescription) }
             }
         }
