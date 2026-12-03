@@ -106,7 +106,7 @@
 | [RWP-66　Swift 严格并发与采集生命周期](cards/RWP-66.md) | Apple | RWP-65 | 严格并发诊断与媒体停止、显示刷新、采集回调修复已合入，真实热插拔和其余告警待验 |
 | [RWP-67　macOS、iOS 国际化与无障碍](cards/RWP-67.md) | Apple | RWP-02 | 中英文连接与现场授权等关键流程已合入。隔离 Mac 窄窗、iOS 最大辅助字号已验，真机 VoiceOver 和硬件键盘待验 |
 | [RWP-68　Windows、Android、Web 国际化](cards/RWP-68.md) | 桌面 | RWP-18、RWP-62 | Windows、Android 与网页的中英文连接、共享、拒绝及结束流程已合入。隔离 Wine、模拟器、双浏览器通过，实际读屏待验 |
-| [RWP-69　基础路线完整性与发布候选验收](cards/RWP-69.md) | 质量 | RWP-17、RWP-29、RWP-41、RWP-43、RWP-44、RWP-45、RWP-46、RWP-54、RWP-64、RWP-66、RWP-67、RWP-68 | 开发中，核对 01–68 的主被控方向、实测证据与发布候选 |
+| [RWP-69　基础路线完整性与发布候选验收](cards/RWP-69.md) | 质量 | RWP-17、RWP-29、RWP-41、RWP-43、RWP-44、RWP-45、RWP-46、RWP-54、RWP-64、RWP-66、RWP-67、RWP-68 | [01–68 审核矩阵](rwp69-foundation-acceptance.md)已记录，统一候选与正式签名、真机门槛待验 |
 
 ## H　服务台、企业协作与外设
 
@@ -115,7 +115,7 @@
 | [RWP-70　服务台、工单与技术员转派](cards/RWP-70.md) | 服务端 | RWP-18、RWP-27、RWP-47 | 组织服务台、工单和转派已合入。两次隔离 Mac 转派的旧查看端在 1.93 和 1.99 秒内断开，其他实机待验 |
 | [RWP-71　角色互换、演示与多人指针](cards/RWP-71.md) | 桌面 | RWP-30、RWP-31、RWP-33 | 开发中，演示、多人指针及双方同意的角色互换 |
 | [RWP-72　限定应用/窗口的远程协助](cards/RWP-72.md) | 桌面 | RWP-18、RWP-28 | macOS 14.2+ 临时协助单窗口仅观看已合入，取消、失源及现场结束回环通过。Windows 开发中，实际系统选择器和遮挡待验 |
-| [RWP-73　跨设备屏幕墙与只读监看](cards/RWP-73.md) | 桌面 | RWP-18、RWP-48 | 待领取 |
+| [RWP-73　跨设备屏幕墙与只读监看](cards/RWP-73.md) | 桌面 | RWP-18、RWP-48 | 开发中，逐台授权的跨设备只读屏幕墙 |
 | [RWP-74　手机现场摄像协助与 AR 标注](cards/RWP-74.md) | 移动 | RWP-33、RWP-40 | 待领取 |
 | [RWP-75　本地麦克风和摄像头映射到远端应用](cards/RWP-75.md) | 外设 | RWP-33、RWP-16 | 待领取 |
 | [RWP-76　系统级远程打印与打印队列](cards/RWP-76.md) | 外设 | RWP-40、RWP-16 | 待领取 |
