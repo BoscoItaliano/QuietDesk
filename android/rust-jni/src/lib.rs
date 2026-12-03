@@ -783,7 +783,8 @@ impl ViewerPlatform for BridgeViewerPlatform {
             ViewerEvent::Annotation { .. }
             | ViewerEvent::GamepadAccess(_)
             | ViewerEvent::GamepadFeedback(_)
-            | ViewerEvent::ControlHandoff { .. } => return,
+            | ViewerEvent::ControlHandoff { .. }
+            | ViewerEvent::ManagedIdleLocked(_) => return,
             ViewerEvent::Connected {
                 name,
                 device_id,

@@ -260,6 +260,8 @@ impl Hello {
 #[serde(rename_all = "camelCase")]
 pub struct ControlStatus {
     pub can_control: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_idle_locked: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

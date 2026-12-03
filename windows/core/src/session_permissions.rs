@@ -26,6 +26,7 @@ impl SessionPermission {
     pub const TOUCH: Self = Self(1 << 12);
     pub const TALK_TO_HOST: Self = Self(1 << 13);
     pub const TALK_TO_VIEWER: Self = Self(1 << 14);
+    pub const SCREENSHOT: Self = Self(1 << 15);
 
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)

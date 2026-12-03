@@ -183,6 +183,7 @@ pub enum ViewerEvent {
     MediaCommitted(MediaStreamId),
     Cursor(Arc<CursorPresentationState>),
     Control(bool),
+    ManagedIdleLocked(bool),
     ControlHandoff {
         available: bool,
         requested: bool,
@@ -987,6 +988,9 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             MessageKind::ControlStatus if hello.control_status_updates == Some(true) => {
                 let status: ControlStatus = message.read_json()?;
                 self.hello.as_mut().unwrap().can_control = status.can_control;
+                if let Some(locked) = status.managed_idle_locked {
+                    self.platform.event(ViewerEvent::ManagedIdleLocked(locked));
+                }
                 if !status.can_control {
                     self.cancel_input_replies(false)?;
                 }
@@ -2466,7 +2470,7 @@ mod tests {
                     assert_eq!(offer.kind, MessageKind::CapabilityOffer);
                     let mut caps = SessionCapabilities::host(true, &[SessionCapability::QualityPreset]);
                     host.send(&caps.receive(&offer.payload).unwrap().unwrap()).unwrap();
-                    host.send(&Message::json(MessageKind::ControlStatus, &ControlStatus { can_control: true }).unwrap()).unwrap();
+                    host.send(&Message::json(MessageKind::ControlStatus, &ControlStatus { can_control: true, managed_idle_locked: None }).unwrap()).unwrap();
                     while !matches!(events.recv().await.unwrap(), ViewerEvent::Control(true)) {}
                 }
                 input.send(ViewerCommand::QualityPreset(preset, "dataSaver".into())).unwrap();
@@ -2655,7 +2659,7 @@ mod tests {
                 }
             }
 
-            host.send(&Message::json(MessageKind::ControlStatus, &ControlStatus { can_control: false }).unwrap()).unwrap();
+            host.send(&Message::json(MessageKind::ControlStatus, &ControlStatus { can_control: false, managed_idle_locked: None }).unwrap()).unwrap();
             loop {
                 if let ViewerEvent::Control(can_control) = events.recv().await.unwrap() {
                     assert!(!can_control);
@@ -3343,7 +3347,7 @@ mod tests {
                 let input: RemoteInput = serde_json::from_slice(&bytes[1..]).unwrap();
                 assert_eq!((input.kind, input.pointer_sequence), (kind, Some(sequence)));
             }
-            host.send(&Message::json(MessageKind::ControlStatus, &ControlStatus { can_control: false }).unwrap()).unwrap();
+            host.send(&Message::json(MessageKind::ControlStatus, &ControlStatus { can_control: false, managed_idle_locked: None }).unwrap()).unwrap();
             while !matches!(events.recv().await.unwrap(), ViewerEvent::Control(false)) {}
             commands.send(ViewerCommand::Input(RemoteInput::new(InputKind::Move))).unwrap();
             commands.send(ViewerCommand::ReleaseInput).unwrap();
@@ -3357,7 +3361,7 @@ mod tests {
                     break;
                 }
             }
-            host.send(&Message::json(MessageKind::ControlStatus, &ControlStatus { can_control: true }).unwrap()).unwrap();
+            host.send(&Message::json(MessageKind::ControlStatus, &ControlStatus { can_control: true, managed_idle_locked: None }).unwrap()).unwrap();
             while !matches!(events.recv().await.unwrap(), ViewerEvent::Control(true)) {}
             commands.send(ViewerCommand::Input(RemoteInput::new(InputKind::Move))).unwrap();
             let reliable: RemoteInput = next(&mut messages).await.read_json().unwrap();

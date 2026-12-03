@@ -41,13 +41,29 @@ impl Drop for Com {
     }
 }
 
+use windows::Win32::UI::Shell::{FILEOPENDIALOGOPTIONS, FOS_OVERWRITEPROMPT};
+
 pub(super) fn save_destination(owner: HWND, title: PCWSTR, filename: PCWSTR, extension: PCWSTR) -> windows::core::Result<std::path::PathBuf> {
+    save_destination_with_options(owner, title, filename, extension, FILEOPENDIALOGOPTIONS::default())
+}
+
+pub(super) fn save_destination_overwrite(owner: HWND, title: PCWSTR, filename: PCWSTR, extension: PCWSTR) -> windows::core::Result<std::path::PathBuf> {
+    save_destination_with_options(owner, title, filename, extension, FOS_OVERWRITEPROMPT)
+}
+
+fn save_destination_with_options(
+    owner: HWND,
+    title: PCWSTR,
+    filename: PCWSTR,
+    extension: PCWSTR,
+    extra: FILEOPENDIALOGOPTIONS,
+) -> windows::core::Result<std::path::PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
     use windows::Win32::UI::Shell::{FOS_DONTADDTORECENT, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FileSaveDialog, IFileSaveDialog, SIGDN_FILESYSPATH};
     unsafe {
         let picker: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
-        picker.SetOptions(FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_DONTADDTORECENT)?;
+        picker.SetOptions(FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_DONTADDTORECENT | extra)?;
         picker.SetTitle(title)?;
         picker.SetFileName(filename)?;
         picker.SetDefaultExtension(extension)?;

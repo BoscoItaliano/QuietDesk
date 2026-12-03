@@ -1783,7 +1783,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
             self.release_input();
         }
         if self.control_subscribed {
-            self.peer.send(&Message::json(MessageKind::ControlStatus, &ControlStatus { can_control: allowed })?)?;
+            self.peer.send(&Message::json(MessageKind::ControlStatus, &ControlStatus { can_control: allowed, managed_idle_locked: None })?)?;
         }
         Ok(())
     }
@@ -2391,7 +2391,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
                     return Err(DeskError::invalid("控制权限订阅消息无效"));
                 }
                 self.control_subscribed = true;
-                let status = ControlStatus { can_control: self.options.allow_control };
+                let status = ControlStatus { can_control: self.options.allow_control, managed_idle_locked: None };
                 self.peer.send(&Message::json(MessageKind::ControlStatus, &status)?)?;
             }
             MessageKind::SessionTermination => {
