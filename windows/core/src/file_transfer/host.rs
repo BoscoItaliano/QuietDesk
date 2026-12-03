@@ -22,13 +22,15 @@ use uuid::Uuid;
 const MAX_CHANNELS: usize = 16;
 const COMPLETED_LIMIT: usize = 512;
 
+type DistributionApproval = dyn Fn(DistributionRequest) -> oneshot::Receiver<Option<DistributionGrant>> + Send + Sync;
+
 pub struct FileTransferHost {
     root: Arc<Root>,
     name: String,
     platform: &'static str,
     channels: Semaphore,
     completed: Mutex<Completed>,
-    approve_distribution: Option<Box<dyn Fn(DistributionRequest) -> oneshot::Receiver<Option<DistributionGrant>> + Send + Sync>>,
+    approve_distribution: Option<Box<DistributionApproval>>,
 }
 
 #[derive(Debug)]
@@ -87,8 +89,8 @@ enum Transfer {
     Download(Download),
 }
 
-#[derive(Default)]
 struct Session {
+    root: Arc<Root>,
     transfer: Option<Transfer>,
     inactive: Option<Uuid>,
     checksums: bool,
@@ -157,9 +159,10 @@ impl FileTransferHost {
         }
         .send(&mut stream)
         .await?;
-        let mut session = Session { checksums, namespace: credential, ..Session::default() };
+        let mut session =
+            Session { root: self.root.clone(), namespace: credential, checksums, transfer: None, inactive: None, partial: None, distribution_items: None };
         let mut grant = None;
-        let root = if distribution {
+        if distribution {
             let Some(approve) = self.approve_distribution.as_ref().filter(|_| checksums) else { return Ok(()) };
             let Control::RequestDistribution { id, destination, item_count } = Control::decode(read_control(&mut stream).await?, MAX_REQUEST)? else {
                 return Err(protocol_error());
@@ -186,15 +189,12 @@ impl FileTransferHost {
             };
             require_permission(&permission)?;
             let (destination, folder) = destination.unwrap_or_else(|| ("/".into(), selected.folder));
-            let root = Arc::new(Root::scoped(folder.directory, destination.clone()));
+            session.root = Arc::new(Root::scoped(folder.directory, destination.clone()));
             session.namespace = Uuid::new_v4();
             session.distribution_items = Some((item_count, Default::default()));
             grant = Some(selected.revoked);
             Control::DistributionApproved { id, destination }.send(&mut stream).await?;
-            root
-        } else {
-            self.root.clone()
-        };
+        }
         let permission: Permission =
             if let Some(revoked) = grant.clone() { Arc::new(move || permission() && matches!(revoked.has_changed(), Ok(false))) } else { permission };
         loop {
@@ -240,28 +240,20 @@ impl FileTransferHost {
             {
                 return Err(protocol_error());
             }
-            self.receive(control, &root, distribution, &mut session, &mut stream, &permission).await?;
+            self.receive(control, &mut session, &mut stream, &permission).await?;
         }
     }
 
-    async fn receive(
-        &self,
-        control: Control,
-        root: &Arc<Root>,
-        distribution: bool,
-        session: &mut Session,
-        stream: &mut FileStream,
-        permission: &Permission,
-    ) -> Result<()> {
+    async fn receive(&self, control: Control, session: &mut Session, stream: &mut FileStream, permission: &Permission) -> Result<()> {
         let ensure = matches!(&control, Control::EnsureDirectory { .. });
         match control {
             Control::ListDirectory { id, path } => {
-                let root = root.clone();
+                let root = session.root.clone();
                 let response = disk(move || list(&root, id, path)).await;
                 operation(response, id, stream).await?;
             }
             Control::CreateDirectory { id, parent_path, name } | Control::EnsureDirectory { id, parent_path, name } => {
-                let root = root.clone();
+                let root = session.root.clone();
                 let permission = permission.clone();
                 let response = disk(move || {
                     storage::name(&name)?;
@@ -280,7 +272,7 @@ impl FileTransferHost {
                 operation(response, id, stream).await?;
             }
             Control::StatTree { id, source_path } => {
-                let root = root.clone();
+                let root = session.root.clone();
                 match disk(move || tree(&root, &source_path)).await {
                     Ok((name, entries)) => manifest(stream, id, name, entries).await?,
                     Err(error) => operation(Err(error), id, stream).await?,
@@ -288,7 +280,7 @@ impl FileTransferHost {
             }
             Control::UploadBegin { id, destination_directory, relative_path, total_bytes, modified_at, resume_if_partial, overwrite } => {
                 let request = UploadRequest { directory: destination_directory, path: relative_path, bytes: total_bytes, modified: modified_at, overwrite };
-                if let Err(error) = self.begin_upload(root, distribution, session, stream, id, request, resume_if_partial, permission.clone()).await {
+                if let Err(error) = self.begin_upload(session, stream, id, request, resume_if_partial, permission.clone()).await {
                     session.fail(id, error, stream).await?;
                 }
             }
@@ -303,7 +295,7 @@ impl FileTransferHost {
                 match upload.publish(permission.clone(), session.checksums, sha256).await {
                     Ok(path) => {
                         session.partial = None;
-                        if !distribution {
+                        if session.distribution_items.is_none() {
                             let key = (session.namespace, id);
                             let mut completed = self.completed.lock().unwrap();
                             if completed.sequence.len() == COMPLETED_LIMIT
@@ -321,7 +313,7 @@ impl FileTransferHost {
                 }
             }
             Control::DownloadBegin { id, source_path, resume_offset, window_bytes } => {
-                if let Err(error) = self.begin_download(root, session, stream, id, source_path, resume_offset, window_bytes).await {
+                if let Err(error) = session.begin_download(stream, id, source_path, resume_offset, window_bytes).await {
                     session.fail(id, error, stream).await?;
                 }
             }
@@ -364,7 +356,7 @@ impl FileTransferHost {
                 let namespace = session.namespace;
                 let result = match session.require_idle() {
                     Ok(()) => {
-                        let root = root.clone();
+                        let root = session.root.clone();
                         let permission = permission.clone();
                         disk(move || discard(&root, namespace, id, &destination_directory, &relative_path, &permission)).await
                     }
@@ -382,8 +374,6 @@ impl FileTransferHost {
 
     async fn begin_upload(
         &self,
-        root: &Arc<Root>,
-        distribution: bool,
         session: &mut Session,
         stream: &mut FileStream,
         id: Uuid,
@@ -406,13 +396,11 @@ impl FileTransferHost {
             let final_path = storage::append(&request.directory, &request.path)?;
             return Control::TransferCompleted { id, final_path, bytes: request.bytes }.send(stream).await;
         }
-        let root = root.clone();
+        let root = session.root.clone();
         let namespace = session.namespace;
         let mut upload = disk(move || Upload::open(&root, namespace, id, request, resume, &permission)).await?;
-        if distribution {
-            if session.partial.as_ref().is_none_or(|old| old.name != upload.staging) {
-                session.partial = Some(GrantPartial { directory: upload.staging_dir.clone(), name: upload.staging.clone() });
-            }
+        if session.distribution_items.is_some() && session.partial.as_ref().is_none_or(|old| old.name != upload.staging) {
+            session.partial = Some(GrantPartial { directory: upload.staging_dir.clone(), name: upload.staging.clone() });
         }
         upload.file.seek(SeekFrom::Start(upload.offset)).await?;
         let resume_offset = upload.offset;
@@ -420,22 +408,15 @@ impl FileTransferHost {
         session.inactive = None;
         Control::UploadReady { id, resume_offset, window_bytes: WINDOW }.send(stream).await
     }
+}
 
-    async fn begin_download(
-        &self,
-        root: &Arc<Root>,
-        session: &mut Session,
-        stream: &mut FileStream,
-        id: Uuid,
-        path: String,
-        offset: u64,
-        window: u32,
-    ) -> Result<()> {
-        session.require_idle()?;
+impl Session {
+    async fn begin_download(&mut self, stream: &mut FileStream, id: Uuid, path: String, offset: u64, window: u32) -> Result<()> {
+        self.require_idle()?;
         if !(1..=WINDOW).contains(&window) {
             return Err(protocol_error());
         }
-        let root = root.clone();
+        let root = self.root.clone();
         let (file, info) = disk(move || {
             let (directory, leaf) = root.item(&path)?;
             storage::read_file(&directory, leaf)
@@ -445,7 +426,7 @@ impl FileTransferHost {
             return Err(protocol_error());
         }
         let mut file = File::from_std(file);
-        let digest = if session.checksums {
+        let digest = if self.checksums {
             Some(hash_prefix(&mut file, offset).await?)
         } else {
             file.seek(SeekFrom::Start(offset)).await?;
@@ -454,16 +435,14 @@ impl FileTransferHost {
         let mut download = Download { id, file, size: info.size, sent: offset, acknowledged: offset, window: u64::from(window), digest };
         Control::DownloadReady { id, total_bytes: info.size, resume_offset: offset, modified_at: info.modified_at }.send(stream).await?;
         if download.pump(stream).await? {
-            session.inactive = Some(id);
+            self.inactive = Some(id);
         } else {
-            session.transfer = Some(Transfer::Download(download));
-            session.inactive = None;
+            self.transfer = Some(Transfer::Download(download));
+            self.inactive = None;
         }
         Ok(())
     }
-}
 
-impl Session {
     fn require_idle(&self) -> Result<()> {
         if self.transfer.is_some() {
             return Err(DeskError::invalid("此连接已有文件正在传输"));
