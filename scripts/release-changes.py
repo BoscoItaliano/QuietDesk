@@ -240,6 +240,7 @@ def classify_path(path: str) -> tuple[frozenset[str], str]:
     # Platform-specific: Windows
     if (
         normalized.startswith("windows/app/")
+        or normalized.startswith("windows/assist-sdk/")
         or normalized.startswith("windows/installer/")
         or normalized.startswith("windows/probe/")
         or normalized in WINDOWS_EXACT_FILES

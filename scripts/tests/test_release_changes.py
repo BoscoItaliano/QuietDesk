@@ -144,6 +144,7 @@ class PathClassificationTests(unittest.TestCase):
             ("Package.swift", {"macos", "ios"}),
             ("windows/core/src/lib.rs", {"windows", "android"}),
             ("scripts/build-windows-assist.sh", {"windows"}),
+            ("windows/assist-sdk/src/host.rs", {"windows"}),
             ("Sources/QuietDeskAssistSDK/AssistanceHost.swift", {"macos"}),
             ("windows/Cargo.lock", {"windows", "android"}),
             ("windows/licenses/THIRD-PARTY-OPUS.txt", {"windows", "android"}),
