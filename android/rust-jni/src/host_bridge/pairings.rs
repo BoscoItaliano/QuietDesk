@@ -211,7 +211,13 @@ mod tests {
                 assert_eq!(reply["ok"], true);
                 let result = request.await.unwrap();
                 if !allow {
-                    assert!(matches!(result, Err(DeskError::Pairing(_))));
+                    let denial = result.expect_err("host denied the pairing request");
+                    assert_eq!(
+                        denial.access_problem().map(|problem| problem.code()),
+                        Some("denied"),
+                        "expected explicit pairing denial, got {denial:?}"
+                    );
+                    assert!(!denial.is_retryable());
                     assert!(stored.lock().unwrap().is_empty());
                     continue;
                 }
