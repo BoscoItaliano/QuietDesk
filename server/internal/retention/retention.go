@@ -147,7 +147,9 @@ func pruneTokens(ctx context.Context, tx *sql.Tx, now time.Time, settings config
 		{"DELETE FROM organization_grants WHERE expires_at<=?", []any{now.Unix()}},
 		{"DELETE FROM organization_integration_keys WHERE expires_at<=?", []any{now.Unix()}},
 		{"DELETE FROM organization_management_tokens WHERE expires_at<=?", []any{now.Unix()}},
-		{"DELETE FROM session_notes WHERE expires_at<=?", []any{now.Unix()}},
+		// The live session still needs its expired record to keep the one-time decision final.
+		{`DELETE FROM session_notes WHERE expires_at<=? AND EXISTS
+			(SELECT 1 FROM sessions WHERE id=session_notes.session_id AND state='ended')`, []any{now.Unix()}},
 		{"DELETE FROM browser_host_sessions WHERE expires_at<=?", []any{now.Unix()}},
 		{"DELETE FROM request_nonces WHERE expires_ns<=?", []any{now.UnixNano()}},
 		{"DELETE FROM wake_jobs WHERE expires<=?", []any{now.Add(-24 * time.Hour).Unix()}},

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"quietdesk/account/wire"
+	"quietdesk/server/internal/retention"
 	"quietdesk/server/internal/testclient"
 )
 
@@ -62,7 +63,23 @@ func TestSessionNotesSignedOfflineDelivery(t *testing.T) {
 	call(host, request("allow", withdrawn, ""))
 	call(host, request("cancel", withdrawn, ""))
 	fail(t, host, http.MethodPost, wire.SessionNotesPath, request("allow", withdrawn, ""), wire.CodeNotAllowed)
+	// Model a session whose heartbeats continued past the note's seven-day deadline.
+	if _, err := f.db.Exec(`UPDATE session_notes SET expires_at=? WHERE session_id=?`, f.now.Load(), withdrawn); err != nil {
+		t.Fatal(err)
+	}
+	checkRetention := func(want int) {
+		t.Helper()
+		if err := retention.Sweep(t.Context(), f.db, time.Unix(f.now.Load(), 0)); err != nil {
+			t.Fatal(err)
+		}
+		var count int
+		if err := f.db.QueryRow(`SELECT count(*) FROM session_notes WHERE session_id=? AND state='closed'`, withdrawn).Scan(&count); err != nil || count != want {
+			t.Fatalf("retained %d withdrawn decisions, want %d: %v", count, want, err)
+		}
+	}
+	checkRetention(1)
 	end(withdrawn)
+	checkRetention(0)
 	fail(t, viewer, http.MethodPost, wire.SessionNotesPath, request("send", withdrawn, "after withdrawal"), wire.CodeNotAllowed)
 
 	// Let presence expire before sending, then re-publish once the target comes back.
