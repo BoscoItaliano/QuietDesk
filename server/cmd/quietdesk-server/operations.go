@@ -40,7 +40,7 @@ func rewrap(ctx context.Context, db *sql.DB, current *secret.Cipher, newKeyFile 
 	}
 	return store.Transaction(ctx, db, func(tx *sql.Tx) error {
 		for _, wrap := range []func(context.Context, *sql.Tx, *secret.Cipher, *secret.Cipher) error{
-			keys.Rewrap, accounts.Rewrap, lines.Rewrap, mail.Rewrap, rewrapOperationsSecrets, organizations.RewrapWebhooks,
+			keys.Rewrap, accounts.Rewrap, lines.Rewrap, mail.Rewrap, rewrapOperationsSecrets, organizations.RewrapWebhooks, organizations.RewrapArchive,
 		} {
 			if err := wrap(ctx, tx, current, next); err != nil {
 				return err

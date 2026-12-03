@@ -88,7 +88,10 @@ func record(ctx context.Context, db store.DBTX, kind string, at, removed int64, 
 
 func pruneAudit(ctx context.Context, tx *sql.Tx, now time.Time, settings config.Settings) (int64, error) {
 	cutoff := now.Unix() - int64(settings.AuditDays)*86400
-	var removed int64
+	removed, err := remove(ctx, tx, "DELETE FROM organization_event_archive WHERE expires_at<=?", now.Unix())
+	if err != nil {
+		return 0, err
+	}
 	for _, query := range []string{
 		"DELETE FROM audit WHERE at<=?",
 		"DELETE FROM organization_webhooks WHERE revoked_at<=?",

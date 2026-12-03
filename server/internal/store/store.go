@@ -156,5 +156,9 @@ func snapshot(ctx context.Context, db *sql.DB, directory, pattern string) (strin
 		os.Remove(name)
 		return "", fmt.Errorf("back up account database: %w", err)
 	}
+	if err := stripArchiveSnapshot(ctx, name); err != nil {
+		os.Remove(name)
+		return "", fmt.Errorf("exclude organization archives from backup: %w", err)
+	}
 	return name, nil
 }

@@ -27,6 +27,9 @@
     <dt>累计协助时长</dt><dd>{{.ServiceSeconds}} 秒</dd>
     {{if .Rating}}<dt>评价</dt><dd>{{.Rating}} / 5</dd>{{end}}
   </dl>
+  {{if $d.ArchiveSources}}<h3>已确认的组织事件摘录</h3><ul>{{range $d.ArchiveSources}}
+  <li><a href="/me/organizations/{{$d.Organization.ID}}/archive/{{.}}">审计记录 {{.}}</a></li>
+  {{end}}</ul>{{end}}
   {{if and (eq .Notice "transferred") (eq .State "open")}}
     <p role="status">工单已转派，旧邀请已撤销。请受助人提交新邀请，并在受助设备上重新确认。</p>
   {{end}}

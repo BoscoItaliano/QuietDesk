@@ -185,7 +185,7 @@ func verifySnapshot(ctx context.Context, name string, verify SnapshotVerifier) (
 }
 
 func revokeRestoredOrganizationCredentials(ctx context.Context, name string, version int) (err error) {
-	db, err := openDatabase(name, "rw")
+	db, err := openDatabase(name, "rw", "secure_delete(ON)")
 	if err != nil {
 		return err
 	}
@@ -200,6 +200,12 @@ func revokeRestoredOrganizationCredentials(ctx context.Context, name string, ver
 		return fmt.Errorf("unexpected restore journal mode %q", mode)
 	}
 	return Transaction(ctx, db, func(tx *sql.Tx) error {
+		if err := stripArchive(ctx, tx); err != nil {
+			return err
+		}
+		if err := invalidateRestoredArchiveForms(ctx, tx); err != nil {
+			return err
+		}
 		_, err := tx.ExecContext(ctx, `UPDATE organization_management_tokens
 			SET revoked_at=unixepoch() WHERE revoked_at IS NULL`)
 		if err != nil || version < helpdeskSchemaVersion {
