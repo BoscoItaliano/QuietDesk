@@ -2,7 +2,7 @@
 
 [返回首页](../README.md) · [完整使用指南](usage.md) · [Windows](windows.md) · [iOS / iPadOS 与 Android](mobile.md)
 
-QuietDesk 将线路接入、桌面配对、输入授权和更新签名分开处理。组网或中继节点可达后，仍要完成 QuietDesk 认证。认证成功后，会话能做什么由被控端的能力、共享设置和系统权限决定。
+QuietDesk 将线路接入、桌面配对、输入授权和更新签名分开处理。组网或中继节点可达后，仍要完成 QuietDesk 认证。认证成功后，会话能做什么由被控端的能力、共享设置和系统权限决定。组织策略、移动端受管限制和签名验收见路线验收表。[分项授权与验收范围](agent-plan/rwp100-final-acceptance.md)
 
 ## 会话认证与加密
 
