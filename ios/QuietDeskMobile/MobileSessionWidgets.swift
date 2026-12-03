@@ -1,4 +1,5 @@
 #if os(iOS)
+import QuietDeskCore
 import SwiftUI
 
 struct SessionCard<Content: View>: View {
@@ -14,6 +15,7 @@ struct SessionCard<Content: View>: View {
 struct SessionRow: View {
     @ScaledMetric(relativeTo: .body) private var labelSize: CGFloat = 17
     @ScaledMetric(relativeTo: .footnote) private var valueSize: CGFloat = 14
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let title: String
     var symbol: String? = nil
     var value: String? = nil
@@ -37,10 +39,19 @@ struct SessionRow: View {
                 Image(systemName: symbol).font(.system(size: 24))
                     .frame(width: 24).accessibilityHidden(true)
             }
-            Text(title).font(.system(size: labelSize)).frame(maxWidth: .infinity, alignment: .leading)
-            if let value {
-                Text(value).font(.system(size: valueSize)).foregroundStyle(MobilePalette.Session.secondary)
+            let layout = dynamicTypeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                : AnyLayout(HStackLayout(spacing: 12))
+            layout {
+                Text(QuietDeskText.text(title)).font(.system(size: labelSize))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if let value {
+                    Text(QuietDeskText.text(value)).font(.system(size: valueSize))
+                        .foregroundStyle(MobilePalette.Session.secondary)
+                }
             }
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityElement(children: .combine)
             if chevron {
                 Image(systemName: "chevron.right")
                     .foregroundStyle(MobilePalette.Session.chevron)
@@ -71,10 +82,14 @@ struct SessionTile: View {
     var body: some View {
         Button(action: action) {
             VStack(spacing: 6) {
-                Image(systemName: symbol).font(.system(size: 27))
-                Text(title).font(.system(size: labelSize))
+                Image(systemName: symbol).font(.system(size: 27)).accessibilityHidden(true)
+                Text(QuietDeskText.text(title)).font(.system(size: labelSize))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(width: 88, height: 88)
+            .padding(8)
+            .frame(width: max(88, labelSize * 5))
+            .frame(minHeight: 88)
             .background(selected ? MobilePalette.Session.accent : MobilePalette.Session.card,
                         in: RoundedRectangle(cornerRadius: 12))
         }
@@ -87,27 +102,32 @@ struct SessionTile: View {
 struct SessionSegments: View {
     @ScaledMetric(relativeTo: .body) private var labelSize: CGFloat = 17
     @ScaledMetric(relativeTo: .footnote) private var detailSize: CGFloat = 13
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let labels: [String]
     let selected: Int
     var height: CGFloat = 46
     let choose: (Int) -> Void
 
     var body: some View {
-        HStack(spacing: 0) {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 3)) : AnyLayout(HStackLayout(spacing: 0))
+        layout {
             ForEach(labels.indices, id: \.self) { index in
                 Button { choose(index) } label: {
                     VStack(spacing: 3) {
-                        let parts = labels[index].split(separator: "\n", maxSplits: 1)
+                        let parts = QuietDeskText.text(labels[index]).split(separator: "\n", maxSplits: 1)
                         Text(parts.first.map(String.init) ?? "")
-                            .font(.system(size: labelSize)).lineLimit(1).minimumScaleFactor(0.7)
+                            .font(.system(size: labelSize)).fixedSize(horizontal: false, vertical: true)
                         if parts.count > 1 {
                             Text(String(parts[1])).font(.system(size: detailSize))
                         }
                         if index == selected {
-                            Capsule().fill(.white).frame(width: 12, height: 3)
+                            Capsule().fill(.white).frame(width: 12, height: 3).accessibilityHidden(true)
                         }
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .multilineTextAlignment(.center)
+                    .padding(.vertical, 4)
+                    .frame(maxWidth: .infinity, minHeight: height)
                     .foregroundStyle(index == selected ? MobilePalette.Session.label : MobilePalette.Session.segmentIdle)
                     .background(index == selected ? MobilePalette.Session.accent : .clear,
                                 in: RoundedRectangle(cornerRadius: 8))
@@ -119,7 +139,6 @@ struct SessionSegments: View {
             }
         }
         .padding(3)
-        .frame(height: height)
         .background(MobilePalette.Session.segmentTrack, in: RoundedRectangle(cornerRadius: 8))
     }
 }
@@ -130,24 +149,13 @@ struct SessionSwitchRow: View {
     @Binding var value: Bool
 
     var body: some View {
-        HStack {
-            Text(title).font(.system(size: labelSize))
-            Spacer()
-            Button { value.toggle() } label: {
-                Capsule().fill(value ? MobilePalette.Session.accent : MobilePalette.Session.switchOff)
-                    .frame(width: 40, height: 24)
-                    .overlay(alignment: value ? .trailing : .leading) {
-                        Circle().fill(.white).frame(width: 18, height: 18).padding(3)
-                    }
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-                .buttonStyle(.plain)
-                .accessibilityLabel(title)
-                .accessibilityValue(value ? "开启" : "关闭")
-                .accessibilityIdentifier(title)
-                .accessibilityAddTraits(value ? .isSelected : [])
+        Toggle(isOn: $value) {
+            Text(QuietDeskText.text(title)).font(.system(size: labelSize))
+                .fixedSize(horizontal: false, vertical: true)
         }
+        .toggleStyle(.switch)
+        .tint(MobilePalette.Session.accent)
+        .accessibilityIdentifier(title)
         .padding(.horizontal, 20)
         .frame(minHeight: 56)
     }
@@ -166,8 +174,8 @@ struct SessionRadioRow: View {
                     Circle().stroke(selected ? MobilePalette.Session.accent : MobilePalette.Session.chevron, lineWidth: 2)
                     if selected { Circle().fill(MobilePalette.Session.accent).padding(5) }
                 }
-                .frame(width: 22, height: 22)
-                Text(title).font(.system(size: labelSize)).frame(maxWidth: .infinity, alignment: .leading)
+                .frame(width: 22, height: 22).accessibilityHidden(true)
+                Text(QuietDeskText.text(title)).font(.system(size: labelSize)).frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(.horizontal, 20)
             .frame(minHeight: 56)
@@ -212,7 +220,7 @@ struct SessionBitrateSlider: View {
         }
         .frame(height: 44)
         .onChange(of: interacting) { _, active in if !active { editing = false } }
-        .accessibilityLabel("自定义码率")
+        .accessibilityLabel(QuietDeskText.text("自定义码率"))
         .accessibilityValue("\(editing ? values[Int(index)] : current) Mbps")
         .accessibilityIdentifier("自定义码率")
         .accessibilityAdjustableAction { direction in
