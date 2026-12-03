@@ -48,6 +48,7 @@ const (
 	organizationWebhookSchemaVersion         = 29
 	organizationAccessSchemaVersion          = 31
 	sessionNotesSchemaVersion                = 37
+	supportBookingSchemaVersion              = 38
 	integrationSchemaVersion                 = 39
 	passkeySchemaVersion                     = 40
 )
@@ -248,6 +249,14 @@ func revokeRestoredOrganizationCredentials(ctx context.Context, name string, ver
 				WHERE helpdesk_ticket<>'' AND closed_at IS NULL;`)
 		if err != nil || version < organizationWebhookSchemaVersion {
 			return err
+		}
+		if version >= supportBookingSchemaVersion {
+			if _, err := tx.ExecContext(ctx, `UPDATE support_bookings AS b SET state='released',
+				ended_at=MIN(b.ends_at,a.ended_at),revision=revision+1
+				FROM helpdesk_attempts a WHERE b.id=a.booking AND b.state='claimed'
+				AND a.state='revoked' AND a.ended_at IS NOT NULL`); err != nil {
+				return err
+			}
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE organization_webhooks SET revoked_at=unixepoch(),signing_key=NULL
             WHERE revoked_at IS NULL`)
