@@ -50,12 +50,20 @@ struct MobileAssistanceView: View {
                                     .autocorrectionDisabled()
                                     .onSubmit(claim)
                                 Button("领取邀请", action: claim).disabled(trimmedCode.isEmpty)
-                                Button("共享此设备屏幕") { showBroadcastShare = true }
-                                Button("现场摄像协助") { showFieldCamera = true }
                                 Button("生成邀请") {
                                     inputCode = ""
                                     assistance.start(code: nil)
                                 }
+                            } header: {
+                                Text("协助他人")
+                            }
+                            Section {
+                                Button("共享此设备屏幕") { showBroadcastShare = true }
+                                Button("现场摄像协助") { showFieldCamera = true }
+                            } header: {
+                                Text("请求协助")
+                            } footer: {
+                                Text("屏幕共享仅供观看，每次需在系统广播面板确认。企业受管协助当前不可用。")
                             }
                         }
                     }

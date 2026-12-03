@@ -5,6 +5,7 @@ import local.quietdesk.mobile.R;
 
 import android.app.Activity;
 import android.content.Context;
+import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -26,6 +27,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import local.quietdesk.mobile.MobileUi;
 import local.quietdesk.mobile.core.NativeBridge;
+import local.quietdesk.mobile.host.HostSharingActivity;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -109,6 +111,11 @@ public final class AssistanceActivity extends Activity implements TouchInputCont
         Button create = ui.button("生成邀请", false);
         create.setOnClickListener(v -> start(null));
         actions.addView(create);
+        Button share = ui.button(getString(R.string.assist_share_personal), false);
+        share.setOnClickListener(v -> startActivity(new Intent(this, HostSharingActivity.class)
+                .putExtra(HostSharingActivity.EXTRA_PERSONAL_ASSISTANCE, true)));
+        actions.addView(share);
+        actions.addView(ui.text(getString(R.string.assist_managed_unavailable), 14, ui.muted, false));
         form.addView(actions);
         root.addView(form, new LinearLayout.LayoutParams(-1, 0, 1));
 

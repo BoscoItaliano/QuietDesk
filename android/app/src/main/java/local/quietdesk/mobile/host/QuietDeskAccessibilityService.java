@@ -2,12 +2,14 @@ package local.quietdesk.mobile.host;
 
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.GestureDescription;
+import android.app.KeyguardManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.graphics.Path;
 import android.graphics.Rect;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.provider.Settings;
 import android.text.TextUtils;
@@ -21,10 +23,9 @@ import org.json.JSONObject;
 /**
  * Rootless control injection service for Android Host Mode (`M-WP8`).
  *
- * <p>Strictly triple-gated: gestures, global actions, and focused text input execute ONLY while
- * (1) this AccessibilityService is actively bound by the OS, (2) {@link HostCaptureService} is
- * actively sharing the screen, and (3) the user has enabled "允许远端控制". Never reads or uploads
- * screen node hierarchies in the background.
+ * <p>Gestures, global actions, and focused text input require a bound Accessibility service,
+ * an active host session with local control enabled, and an interactive display with no keyguard.
+ * Focused node lookup occurs only on demand for authorized text input.
  */
 public final class QuietDeskAccessibilityService extends AccessibilityService {
     private static final AtomicReference<QuietDeskAccessibilityService> ACTIVE =
@@ -101,6 +102,11 @@ public final class QuietDeskAccessibilityService extends AccessibilityService {
         if (svc == null
                 || !HostCaptureService.isSharingActive()
                 || !HostCaptureService.isRemoteControlAllowed()) {
+            return;
+        }
+        if (svc.getSystemService(KeyguardManager.class).isKeyguardLocked()
+                || !svc.getSystemService(PowerManager.class).isInteractive()) {
+            svc.resetPointerState();
             return;
         }
         String type = ev.optString("event", "");
