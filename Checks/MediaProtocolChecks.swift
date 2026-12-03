@@ -551,6 +551,78 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
                     "Repeated complete frame prolonged the decoder deadline")
     }
 
+    run("Late receipts can settle the live sender generation before its expiry callback") {
+        let time = MediaCheckClock()
+        let limits = MediaBufferLimits(completedFrameTimeToLive: 5)
+        let cache = try MediaRetransmissionCache(stream: stream, limits: limits, clock: { time.now })
+        let receiver = try MediaFrameReassembler(stream: stream, limits: limits, clock: { time.now })
+        let first = try frame(1, idr: true, sequence: 101)
+        _ = try cache.insert(first, deadline: 1)
+        _ = try receiver.receive(first)
+        let previous = feedback(receiver.decoded(first.header, success: true), .decoded)[0]
+        _ = cache.handle(previous, estimatedRoundTrip: 0.01)
+
+        let second = try frame(2, sequence: 102)
+        let third = try frame(3, sequence: 103)
+        _ = try cache.insert(second, deadline: 0.2)
+        _ = try cache.insert(third, deadline: 0.2)
+        let outOfOrder = try receiver.receive(third)
+        try require(ready(outOfOrder).isEmpty, "Frame 3 crossed a missing reference")
+        let completeSecond = try receiver.receive(second)
+        let decodedSecond = receiver.decoded(second.header, success: true)
+        let decodedThird = receiver.decoded(third.header, success: true)
+
+        time.now = 0.201
+        for complete in [outOfOrder, completeSecond] {
+            let receipt = feedback(complete, .reassembled)[0]
+            try require(cache.handle(receipt, estimatedRoundTrip: 0.01).isEmpty, "Complete receipt lost to the delivery deadline")
+        }
+        try require(cache.expire().isEmpty && cache.pendingFrameCount == 2,
+                    "Full receipt either expired the chain or returned decode credit")
+
+        let fourth = try frame(4, sequence: 104)
+        _ = try cache.insert(fourth, deadline: 0.4)
+        _ = try receiver.receive(fourth)
+        let decodedFourth = receiver.decoded(fourth.header, success: true)
+        time.now = 0.401
+        let settled = cache.handle(feedback(decodedFourth, .decoded)[0], estimatedRoundTrip: 0.01)
+        let decodedCredits = settled.compactMap { event -> UInt32? in
+            if case .terminal(_, let sequence, .decoded) = event { return sequence }
+            return nil
+        }
+        try require(decodedCredits == [102, 103, 104] && !cache.requiresRecovery,
+                    "Late cumulative decode failed to settle already presented frames")
+        for decoded in [decodedThird, decodedSecond] {
+            try require(cache.handle(feedback(decoded, .decoded)[0], estimatedRoundTrip: 0.01).isEmpty,
+                        "Out-of-order decode settled credit twice")
+        }
+    }
+
+    run("Obsolete feedback leaves the timeout and missing IDR barrier with the live generation") {
+        let time = MediaCheckClock()
+        let cache = try MediaRetransmissionCache(stream: stream, clock: { time.now })
+        let initial = try frame(1, idr: true)
+        _ = try cache.insert(initial, deadline: 1)
+        let previous = try MediaFeedback(kind: .decoded, header: initial.header)
+        _ = cache.handle(previous, estimatedRoundTrip: 0.01)
+        _ = try cache.insert(frame(2), deadline: 0.2)
+        time.now = 0.201
+        try require(cache.handle(previous, estimatedRoundTrip: 0.01).isEmpty,
+                    "An obsolete decode callback expired a newer frame")
+
+        _ = cache.replaceStream(nextStream)
+        let missingIDR = try frame(1, idr: true, sequence: 201, stream: nextStream)
+        _ = try cache.insert(missingIDR, deadline: 1)
+        time.now = 1.001
+        try require(cache.handle(previous, estimatedRoundTrip: 0.01).isEmpty,
+                    "Delayed feedback crossed the stream generation")
+        let expired = cache.expire()
+        try require(expired.contains { if case .recoveryRequired(let header) = $0 { return header == missingIDR.header }; return false },
+                    "An unreceived IDR failed to request recovery")
+        try require(cache.handle(MediaFeedback(kind: .decoded, header: missingIDR.header), estimatedRoundTrip: 0.01).isEmpty
+                    && cache.requiresRecovery, "Late receipt revived an invalidated generation")
+    }
+
     run("Media IDR assembly and initial gap have a separate finite recovery budget") {
         let time = MediaCheckClock()
         let receiver = try MediaFrameReassembler(stream: stream, clock: { time.now })
