@@ -374,3 +374,6 @@
 "高清\n8M" = "High\n8M";
 "鼠标指针" = "Trackpad";
 "连接在线 · 画面未更新" = "Connected · Screen not updating";
+"编辑中继节点" = "Edit relay node";
+"关闭远端对讲声音" = "Mute remote talkback";
+"播放远端对讲声音" = "Play remote talkback";

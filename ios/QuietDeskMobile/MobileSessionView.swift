@@ -407,7 +407,7 @@ struct MobileSessionContainerView: View {
                         Image(systemName: session.pushToTalk.listening ? "speaker.wave.2" : "speaker.slash")
                             .frame(width: 44, height: 44)
                     }
-                    .accessibilityLabel(session.pushToTalk.listening ? "关闭远端对讲声音" : "播放远端对讲声音")
+                    .accessibilityLabel(QuietDeskText.text(session.pushToTalk.listening ? "关闭远端对讲声音" : "播放远端对讲声音"))
                 }
                 if canTalk {
                     MobileTalkButton(talk: session.pushToTalk)

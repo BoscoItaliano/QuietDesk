@@ -43,6 +43,15 @@ struct MobileRelaySettingsSheet: View {
                                             .foregroundStyle(.secondary)
                                     }
                                     Spacer()
+                                    if node.accountRelayID == nil {
+                                        Button {
+                                            edit(node)
+                                        } label: {
+                                            Label(QuietDeskText.text("编辑中继节点"), systemImage: "pencil")
+                                                .labelStyle(.iconOnly)
+                                        }
+                                        .buttonStyle(.bordered)
+                                    }
                                     Button {
                                         runInspect(node)
                                     } label: {
@@ -74,11 +83,7 @@ struct MobileRelaySettingsSheet: View {
                                 }
                             }
                             .contentShape(Rectangle())
-                            .onTapGesture {
-                                guard node.accountRelayID == nil else { return }
-                                editingNode = node
-                                showingAddSheet = true
-                            }
+                            .onTapGesture { edit(node) }
                             .swipeActions(edge: .trailing) {
                                 if node.accountRelayID == nil {
                                     Button(role: .destructive) {
@@ -135,6 +140,12 @@ struct MobileRelaySettingsSheet: View {
 
     private func reloadNodes() {
         nodes = relayStore.nodes()
+    }
+
+    private func edit(_ node: MobileRelayNodeRecord) {
+        guard node.accountRelayID == nil else { return }
+        editingNode = node
+        showingAddSheet = true
     }
 
     private func runInspect(_ node: MobileRelayNodeRecord) {
