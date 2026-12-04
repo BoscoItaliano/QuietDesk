@@ -241,6 +241,7 @@ fn dimensions(size: SizeInt32) -> Result<(usize, usize)> {
 }
 
 pub(super) struct WindowCapture {
+    item: GraphicsCaptureItem,
     session: GraphicsCaptureSession,
     pool: Direct3D11CaptureFramePool,
     device: ID3D11Device,
@@ -282,8 +283,13 @@ impl WindowCapture {
         let context = context.ok_or_else(lost_window)?;
         let dxgi = device.cast::<IDXGIDevice>().map_err(&prepare)?;
         let winrt: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }.and_then(|device| device.cast()).map_err(&prepare)?;
+        Self::start_session(target.item.clone(), size, device, context, winrt)
+    }
+
+    fn start_session(item: GraphicsCaptureItem, size: SizeInt32, device: ID3D11Device, context: ID3D11DeviceContext, winrt: IDirect3DDevice) -> Result<Self> {
+        let prepare = failed("启动 Windows 窗口采集");
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&winrt, BGRA, 2, size).map_err(&prepare)?;
-        let session = pool.CreateCaptureSession(&target.item).map_err(&prepare)?;
+        let session = pool.CreateCaptureSession(&item).map_err(&prepare)?;
         match session.SetIncludeSecondaryWindows(false) {
             Ok(()) => {}
             Err(error) if error.code() == E_NOINTERFACE => {} // Older WGC only captures the item.
@@ -298,7 +304,7 @@ impl WindowCapture {
                 Ok(())
             }))
             .map_err(&prepare)?;
-        let capture = Self { session, pool, device, context, winrt, arrived, frame_token, size, staging: None };
+        let capture = Self { item, session, pool, device, context, winrt, arrived, frame_token, size, staging: None };
         capture.session.StartCapture().map_err(prepare)?;
         Ok(capture)
     }
@@ -325,9 +331,10 @@ impl WindowCapture {
         let (width, height) = dimensions(size)?;
         if size != self.size {
             frame.Close().map_err(&read)?;
-            self.pool.Recreate(&self.winrt, BGRA, 2, size).map_err(read)?;
-            self.size = size;
-            self.staging = None;
+            drop(frame);
+            // A recreated WGC pool can still return an old-size texture for a static resized window.
+            // Start a fresh pool and session for the same capture item with the existing D3D device.
+            *self = Self::start_session(self.item.clone(), size, self.device.clone(), self.context.clone(), self.winrt.clone())?;
             return Ok(WindowFrame::Resized);
         }
         let access = frame.Surface().and_then(|surface| surface.cast::<IDirect3DDxgiInterfaceAccess>()).map_err(&read)?;
@@ -490,13 +497,13 @@ mod tests {
         let target = SelectedWindow::bind(choice).unwrap();
         let mut capture = WindowCapture::open(&target).unwrap();
         let mut pixels = Vec::new();
-        let mut wait_for_picture = |previous_width| {
+        let mut wait_for_picture = |width_matches: &dyn Fn(usize) -> bool| {
             let limit = Instant::now() + Duration::from_secs(5);
             loop {
                 assert!(Instant::now() < limit, "the selected WGC source supplied no fixture frame at the new size");
                 pump_messages();
                 if let WindowFrame::Pixels((width, height)) = capture.grab(&mut pixels).unwrap()
-                    && width > previous_width
+                    && width_matches(width)
                 {
                     assert!(pixels.as_chunks::<4>().0.iter().all(|pixel| pixel[..3] != [217, 31, 4]));
                     for (x, y) in [(width / 4, height / 2), (3 * width / 4, height / 2)] {
@@ -508,9 +515,11 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
-        let initial_width = wait_for_picture(0);
+        let initial_width = wait_for_picture(&|_| true);
         unsafe { SetWindowPos(selected_fixture.0, None, 0, 0, 340, 180, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) }.unwrap();
-        wait_for_picture(initial_width);
+        wait_for_picture(&|width| width > initial_width);
+        unsafe { SetWindowPos(selected_fixture.0, None, 0, 0, 280, 180, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) }.unwrap();
+        wait_for_picture(&|width| width == initial_width);
         drop(selected_fixture);
         assert!(target.check().is_err(), "the closed source must end the session");
     }
