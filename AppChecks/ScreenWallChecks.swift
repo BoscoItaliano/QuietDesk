@@ -160,6 +160,14 @@ struct ScreenWallChecks {
         }
         print("PASS organization watermark survived H.264 encoding and tile decoding")
 
+        guard let lastFrame = tiles[0].lastFrame,
+              !tiles[0].isFrameStale(at: lastFrame.addingTimeInterval(4)),
+              tiles[0].isFrameStale(at: lastFrame.addingTimeInterval(5)),
+              tiles[0].image != nil, tiles[0].endStatus == nil else {
+            throw CheckFailure("Picture freshness changed the image or ended a live connection")
+        }
+        print("PASS a live tile with no recent frames retains its image and reports it as stale")
+
         let rejected = ScreenWallTile(title: "Refused Mac", machineID: UUID(), session: DeskModel(mode: .viewer, services: services, screenWallViewer: true),
                                      launchWall: {}, launchControl: {})
         let termination = try SessionTermination(.ended).message()
@@ -179,6 +187,9 @@ struct ScreenWallChecks {
         }
         guard tiles[0].image == nil, tiles[0].lastFrame != nil, tiles[2].image != nil else {
             throw CheckFailure("Revocation disturbed another tile or erased its last-update timestamp")
+        }
+        guard !tiles[0].isFrameStale(at: Date.distantFuture) else {
+            throw CheckFailure("A cleared tile was still reported as stale")
         }
         tiles[2].invalidateImage()
         tiles[2].receive(video, peer: peers[2], expectedRelayID: nil, resume: {}) { _ in }

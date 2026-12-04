@@ -48,6 +48,11 @@ final class ScreenWallTile: ObservableObject, Identifiable {
         decoder = nil
     }
 
+    func isFrameStale(at date: Date) -> Bool {
+        guard image != nil, let lastFrame else { return false }
+        return date.timeIntervalSince(lastFrame) >= 5
+    }
+
     func receive(_ message: Message, peer: Peer, expectedRelayID: UUID?, resume: @escaping () -> Void,
                  onHello: (Hello) -> Void) {
         do {

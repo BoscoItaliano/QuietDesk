@@ -149,10 +149,12 @@ private struct ScreenWallCard: View {
     @ObservedObject var session: DeskModel
     let remove: () -> Void
 
-    private var status: String {
+    private func status(at date: Date) -> String {
         if let end = tile.endStatus { return end }
         if let error = session.connectionError { return error }
-        if tile.image != nil { return "在线 · 仅观看" }
+        if tile.image != nil {
+            return tile.isFrameStale(at: date) ? QuietDeskText.text("连接在线 · 画面未更新") : "在线 · 仅观看"
+        }
         if session.connected { return "已同意 · 等待画面" }
         return session.status
     }
@@ -171,7 +173,9 @@ private struct ScreenWallCard: View {
             .clipShape(.rect(cornerRadius: 6))
             .accessibilityLabel(tile.image == nil ? "无画面" : "远端缩略画面")
             Text(tile.hostName ?? tile.title).font(.headline).lineLimit(1)
-            Text(status).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                Text(status(at: context.date)).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             if let lastFrame = tile.lastFrame {
                 Text("最后更新 \(lastFrame.formatted(date: .abbreviated, time: .standard))")
                     .font(.caption).foregroundStyle(.secondary)
