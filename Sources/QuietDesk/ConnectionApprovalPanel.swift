@@ -92,6 +92,7 @@ final class ConnectionApprovalPanel: NSObject, NSWindowDelegate {
             self.dismiss()
             decision(allowed)
         })
+        panel.setContentSize(NSSize(width: 460, height: prompt.height + 60))
         panel.center()
     }
 
