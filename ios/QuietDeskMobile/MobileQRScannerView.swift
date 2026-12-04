@@ -30,6 +30,12 @@ struct MobileQRScannerSheet: View {
     @State private var selectedPhoto: PhotosPickerItem?
     @State private var photoError: String?
     @State private var delivered = false
+    @State private var presented = false
+
+    private struct PhotoScan: Equatable {
+        let item: PhotosPickerItem?
+        let active: Bool
+    }
 
     var body: some View {
         NavigationStack {
@@ -43,7 +49,7 @@ struct MobileQRScannerSheet: View {
 
                     ZStack {
                         CameraQRPreview(
-                            active: scenePhase == .active,
+                            active: presented && scenePhase == .active,
                             onCode: deliver,
                             onStatusMessage: { cameraMessage = $0 }
                         )
@@ -86,12 +92,15 @@ struct MobileQRScannerSheet: View {
                         Label("从相册选择二维码", systemImage: "photo.on.rectangle")
                     }
                     .buttonStyle(MobileActionStyle())
-                    .task(id: selectedPhoto) {
-                        guard let selectedPhoto else { return }
+                    .task(id: PhotoScan(item: selectedPhoto, active: presented && scenePhase == .active)) {
+                        guard presented, scenePhase == .active, let selectedPhoto else { return }
                         await scanPhotoItem(selectedPhoto)
                     }
 
-                    Button("改用手动输入", action: onManualEntry)
+                    Button("改用手动输入") {
+                        presented = false
+                        onManualEntry()
+                    }
                         .font(.subheadline.weight(.semibold))
                         .frame(maxWidth: .infinity, minHeight: 44)
 
@@ -109,16 +118,22 @@ struct MobileQRScannerSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button("取消") {
+                        presented = false
+                        dismiss()
+                    }
                 }
             }
         }
         .preferredColorScheme(.dark)
+        .onAppear { presented = true }
+        .onDisappear { presented = false }
     }
 
     @discardableResult
     private func deliver(_ text: String) -> Bool {
-        guard !delivered, let result = MobileScannedCode.parse(text, accountOnly: accountOnly) else { return false }
+        guard presented, scenePhase == .active, !delivered,
+              let result = MobileScannedCode.parse(text, accountOnly: accountOnly) else { return false }
         delivered = true
         onDetected(result)
         return true
@@ -126,25 +141,39 @@ struct MobileQRScannerSheet: View {
 
     @MainActor
     private func scanPhotoItem(_ item: PhotosPickerItem) async {
+        func isCurrent() -> Bool {
+            !Task.isCancelled && presented && scenePhase == .active && !delivered && selectedPhoto == item
+        }
         photoError = nil
-        guard let data = try? await item.loadTransferable(type: Data.self),
-              let uiImage = UIImage(data: data),
-              let cgImage = uiImage.cgImage else {
-            if !Task.isCancelled { photoError = "无法读取所选图片" }
+        guard let data = try? await item.loadTransferable(type: Data.self) else {
+            if isCurrent() { photoError = "无法读取所选图片" }
             return
         }
-        guard !Task.isCancelled else { return }
-        let request = VNDetectBarcodesRequest()
-        request.symbologies = [.qr]
+        guard isCurrent() else { return }
+        let worker = Task.detached(priority: .userInitiated) { () throws -> [String]? in
+            try Task.checkCancellation()
+            guard let image = UIImage(data: data)?.cgImage else { return nil }
+            let request = VNDetectBarcodesRequest()
+            request.symbologies = [.qr]
+            try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+            return request.results?.compactMap(\.payloadStringValue) ?? []
+        }
         do {
-            try VNImageRequestHandler(cgImage: cgImage, options: [:]).perform([request])
-            for observation in request.results ?? [] {
-                if let raw = observation.payloadStringValue, deliver(raw) { return }
+            let codes = try await withTaskCancellationHandler {
+                try await worker.value
+            } onCancel: {
+                worker.cancel()
             }
+            guard isCurrent() else { return }
+            guard let codes else {
+                photoError = "无法读取所选图片"
+                return
+            }
+            for raw in codes where deliver(raw) { return }
             photoError = accountOnly ? "未在图片中识别到有效的 QuietDesk 登录二维码"
                                      : "未在图片中识别到有效的 QuietDesk 二维码"
         } catch {
-            photoError = "离线识别失败：\(error.localizedDescription)"
+            if isCurrent() { photoError = "离线识别失败：\(error.localizedDescription)" }
         }
     }
 }
@@ -164,6 +193,7 @@ struct CameraQRPreview: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ controller: ScannerViewController, context: Context) {
+        controller.onCode = onCode
         controller.setSceneActive(active)
     }
 }
@@ -282,7 +312,7 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
         didOutput metadataObjects: [AVMetadataObject],
         from connection: AVCaptureConnection
     ) {
-        guard !delivered else { return }
+        guard sceneActive && presented && !delivered else { return }
         for obj in metadataObjects {
             guard let readable = obj as? AVMetadataMachineReadableCodeObject,
                   readable.type == .qr,
