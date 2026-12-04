@@ -758,6 +758,7 @@ code, .mono {
 .record-panel .has-actions, .record-panel .audit-table { min-width: 590px; }
 .record-panel .relay-table { min-width: 740px; }
 .record-panel .entity-cell > div { min-width: 94px; }
+.device-account-column { min-width: 135px; }
 
 .section-jumps.settings-jumps {
   padding: 8px 10px;
