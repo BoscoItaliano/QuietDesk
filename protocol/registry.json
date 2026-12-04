@@ -1130,6 +1130,14 @@
       "direction": "both",
       "requires": "remoteAudioV1 and native system capture and render layout negotiation",
       "example": "README.md"
+    },
+    {
+      "id": 24,
+      "swift": "unattendedTerminal",
+      "rust": null,
+      "direction": "both",
+      "requires": "interactiveTerminal and a host-configured grant for an authenticated device",
+      "example": "README.md"
     }
   ],
   "fixtures": "fixtures/rwp-01",

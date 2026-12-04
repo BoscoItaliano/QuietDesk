@@ -3041,6 +3041,28 @@ final class DeskModel: ObservableObject, Identifiable {
         activeIncomingFileTransfers = 0
     }
 
+    private nonisolated static func unattendedFiles(for identity: AccountHostChannelIdentity,
+                                                    snapshot: AccountStateSnapshot?) -> @Sendable () -> FileTransferHost.UnattendedAccess {
+        guard let snapshot, snapshot.phase == .loggedIn,
+              let device = identity.unattendedDevice(server: snapshot.server.url, localAccount: snapshot.account?.id) else {
+            return { .unconfigured }
+        }
+        return {
+            do {
+                guard let grant = try KeyStore.unattendedGrants.load(device), grant.restrictFiles else { return .unconfigured }
+                guard grant.isCurrent(), ScreenLockState.isUnlockedOnConsole, let folder = grant.folder else { return .denied }
+                return .granted(directory: folder.path, read: folder.read, write: folder.write) {
+                    KeyStore.unattendedGrants.permits(grant.id, for: device) && ScreenLockState.isUnlockedOnConsole
+                }
+            } catch { return .denied }
+        }
+    }
+
+    func unattendedGrantsChanged() {
+        fileTransferIngress.host?.refreshUnattendedAccess()
+        for owner in inboundSessions { owner.hostSession.terminal.accessChanged() }
+    }
+
     private func desktopListenerReady() {
         guard let port = listener?.port else { return }
         services.tailnet.setSharing(port: port.rawValue)
@@ -3405,6 +3427,7 @@ final class DeskModel: ObservableObject, Identifiable {
         let files = fileTransferIngress
         let access = services.account.managedHostAccess
         let credentials = accountHost.credentials
+        let accountState = services.account.snapshot
         candidate.onUnsecuredReady = { connection in connection.cancel() }
         candidate.onReady = { [weak self, weak candidate] in
             admission.authenticated(id)
@@ -3419,7 +3442,9 @@ final class DeskModel: ObservableObject, Identifiable {
             }
             switch MediaSecureTransport.negotiatedRole(on: connection) {
             case .fileTransfer:
-                if let host = files.host { host.accept(candidate) }
+                if let host = files.host {
+                    host.accept(candidate, unattendedAccess: Self.unattendedFiles(for: identity, snapshot: accountState))
+                }
                 else { candidate.close("独立文件传输服务未开启") }
             case .portMapping where mapping != nil:
                 mapping?.accept(candidate, accountCredentialID: identity.account?.credential.id)
@@ -3451,6 +3476,7 @@ final class DeskModel: ObservableObject, Identifiable {
         let access = services.account.managedHostAccess
         let credentials = accountHost.credentials
         let reservation = AccountHostHandshakeReservation(gate: admission, id: id)
+        let accountState = services.account.snapshot
         let immediateInputs = HostImmediateInputQueue()
         let activeInputGate = HostInputGate()
         let inputQueue = hostInputQueue
@@ -3512,7 +3538,9 @@ final class DeskModel: ObservableObject, Identifiable {
             }
             if role == .fileTransfer {
                 admission.authenticated(id)
-                if let host = files.host, identity.permitsStandalone { host.accept(candidate) }
+                if let host = files.host, identity.permitsStandalone {
+                    host.accept(candidate, unattendedAccess: Self.unattendedFiles(for: identity, snapshot: accountState))
+                }
                 else { candidate.close("此连接无法使用独立文件传输") }
                 DispatchQueue.main.async { self?.pending.removeValue(forKey: id) }
                 return
@@ -3750,6 +3778,13 @@ final class DeskModel: ObservableObject, Identifiable {
                         return owner.connected && host.canControl
                     }, mayRequest: { [weak owner] in
                         owner?.hostApprovalBlocksInput == false && ScreenLockState.isUnlockedOnConsole
+                    }, unattendedApproval: { [weak root] in
+                        guard let root, !root.managedMac.recoveryEnabled,
+                              let state = root.services.account.snapshot, state.phase == .loggedIn,
+                              let device = identity.unattendedDevice(server: state.server.url, localAccount: state.account?.id),
+                              let grant = try? KeyStore.unattendedGrants.load(device), grant.isCurrent(),
+                              let port = grant.terminalPort else { return nil }
+                        return (port, { KeyStore.unattendedGrants.permits(grant.id, for: device) && ScreenLockState.isUnlockedOnConsole })
                     }, activity: { started in
                         DiagnosticLog.shared.recordTerminalActivity(started: started, role: .host)
                     }) { [weak candidate] message in candidate?.send(message) }

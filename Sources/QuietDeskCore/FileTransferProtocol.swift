@@ -86,7 +86,7 @@ public enum FileTransferAccessScope: Sendable {
 }
 
 public enum FileTransferControl: Codable, Equatable, Sendable {
-    case hello(clientVersion: Int, clientName: String, deviceID: UUID?, distribution: Bool? = nil, checksums: Bool? = nil)
+    case hello(clientVersion: Int, clientName: String, deviceID: UUID?, distribution: Bool? = nil, checksums: Bool? = nil, unattendedV1: Bool? = nil)
     case welcome(serverVersion: Int, hostName: String, platform: String, scopeTitle: String, distribution: Bool? = nil, checksums: Bool? = nil)
     case requestDistribution(requestID: UUID, destination: String?, itemCount: Int)
     case distributionApproved(requestID: UUID, destination: String)

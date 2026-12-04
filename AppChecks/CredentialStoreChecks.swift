@@ -78,6 +78,24 @@ private struct CredentialStoreChecks {
         }
 
         var passed = 0, failed = 0
+        run("unattended grants survive restart and are device-scoped, expiring and revocable") { folder in
+            let device = UnattendedGrant.Device(server: "https://one.example", account: UUID(), peer: UUID())
+            let other = UnattendedGrant.Device(server: "https://two.example", account: device.account, peer: device.peer)
+            let expiry = Date().addingTimeInterval(60)
+            let store = UnattendedGrantStore(directory: folder)
+            let scope = UnattendedGrant.Folder(path: "/Users/fixture/shared", read: true, write: false)
+            try store.save(device, folder: scope, terminalPort: 22, expiresAt: expiry)
+            let reopened = UnattendedGrantStore(directory: folder)
+            let grant = try reopened.load(device)
+            try require(grant?.folder == scope && grant?.terminalPort == 22, "Grant was not persisted")
+            try require(try reopened.load(other) == nil, "Grant crossed its server scope")
+            try require(reopened.permits(grant!.id, for: device) && !reopened.permits(grant!.id, for: device, at: expiry),
+                        "Grant did not expire")
+            try reopened.save(device, folder: nil, terminalPort: nil, expiresAt: nil)
+            try require(!reopened.permits(grant!.id, for: device), "Revocation left the active grant valid")
+            try require(try UnattendedGrantStore(directory: folder).load(device)?.restrictFiles == true,
+                        "A revoked scope returned to unrestricted file access")
+        }
         run("mobile relay key and metadata commit together") { folder in
             struct LegacySettings: Encodable { let nodes: [MobileRelayNodeRecord] }
 

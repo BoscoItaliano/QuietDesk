@@ -25,6 +25,7 @@ public enum SessionCapability: UInt16, CaseIterable, Sendable {
     case presentation = 21
     case sessionMicrophone = 22
     case surroundSystemAudio = 23
+    case unattendedTerminal = 24
 }
 
 private let maximumCapabilityOfferBytes = 128

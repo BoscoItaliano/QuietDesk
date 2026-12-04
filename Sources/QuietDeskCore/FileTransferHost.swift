@@ -54,6 +54,11 @@ public struct FileDistributionRequest: Identifiable, Sendable {
 
 /// Admits only peers with the standalone ALPN. Policy and pairing admission are owned by the listener.
 public final class FileTransferHost: @unchecked Sendable {
+    public enum UnattendedAccess: Sendable {
+        case unconfigured, denied
+        case granted(directory: String, read: Bool, write: Bool, valid: @Sendable () -> Bool)
+    }
+
     private struct UploadRequest: Equatable {
         let directory: String
         let path: String
@@ -75,8 +80,17 @@ public final class FileTransferHost: @unchecked Sendable {
         var upload: (id: UUID, request: UploadRequest, partial: TransferPartial)?
         var download: TransferFileSender?
         var lastInactiveID: UUID?
+        let unattendedAccess: @Sendable () -> UnattendedAccess
+        var scopedFiles: FileTransferFileSystem?
+        var scopedDirectory: String?
+        var readAllowed = true
+        var writeAllowed = true
+        var unattendedValid: (@Sendable () -> Bool)?
 
-        init(_ peer: Peer) { self.peer = peer }
+        init(_ peer: Peer, unattendedAccess: @escaping @Sendable () -> UnattendedAccess) {
+            self.peer = peer
+            self.unattendedAccess = unattendedAccess
+        }
     }
 
     private let queue = DispatchQueue(label: "quietdesk.files.host", qos: .utility)
@@ -114,12 +128,12 @@ public final class FileTransferHost: @unchecked Sendable {
     }
 
     /// Call synchronously within the admitted peer's onReady.
-    public func accept(_ peer: Peer) {
+    public func accept(_ peer: Peer, unattendedAccess: @escaping @Sendable () -> UnattendedAccess = { .unconfigured }) {
         guard peer.prepareForFileTransfer() else {
             peer.close("未协商独立文件传输通道")
             return
         }
-        let session = Session(peer)
+        let session = Session(peer, unattendedAccess: unattendedAccess)
         let id = session.id
         peer.onMessage = nil
         peer.onMessageHandled = { [weak self, weak session] message, done in
@@ -142,6 +156,21 @@ public final class FileTransferHost: @unchecked Sendable {
                 guard let session, !session.welcomed else { return }
                 self?.remove(id, reason: "文件传输握手超时")
             }
+        }
+    }
+
+    public func refreshUnattendedAccess() {
+        queue.async { [self] in
+            let invalid = sessions.values.filter { $0.unattendedValid?() == false }.map(\.id)
+            for id in invalid { remove(id, reason: "无人值守授权已结束") }
+        }
+    }
+
+    private func monitorUnattendedAccess(_ session: Session) {
+        queue.asyncAfter(deadline: .now() + 1) { [weak self, weak session] in
+            guard let self, let session, sessions[session.id] === session, !isStopped else { return }
+            if session.unattendedValid?() == true { monitorUnattendedAccess(session) }
+            else { remove(session.id, reason: "无人值守授权已结束") }
         }
     }
 
@@ -175,6 +204,7 @@ public final class FileTransferHost: @unchecked Sendable {
 
     private func receive(_ message: Message, session: Session, processed: @escaping () -> Void) throws -> Bool {
         if session.revoking { return true }
+        guard session.unattendedValid?() != false else { throw DeskError.invalid("无人值守授权已结束") }
         if message.kind == .fileData, session.welcomed {
             let frame = try FileTransferDataFrame.read(message)
             if let upload = session.upload, upload.id == frame.transferID {
@@ -189,11 +219,32 @@ public final class FileTransferHost: @unchecked Sendable {
         }
         let control = try FileTransferControl.read(message, fromClient: true)
         guard session.welcomed else {
-            guard case let .hello(version, name, _, distribution, checksums) = control, version == FileTransferControl.version,
+            guard case let .hello(version, name, _, distribution, checksums, unattendedV1) = control, version == FileTransferControl.version,
                   name.utf8.count <= 512 else {
                 let response = try FileTransferControl.rejected(reason: "文件传输协议版本不兼容").message()
                 session.peer.send(response) { [weak session] _ in session?.peer.close("文件传输握手失败") }
                 return false
+            }
+            switch session.unattendedAccess() {
+            case .unconfigured: break
+            case .denied:
+                guard distribution == true, unattendedV1 != true else {
+                    throw DeskError.invalid("此设备未获当前的无人值守文件授权")
+                }
+            case .granted(let directory, let read, let write, let valid):
+                if unattendedV1 == true {
+                    guard valid(), read || write else { throw DeskError.invalid("无人值守授权已结束") }
+                    let path = try files.checkedDirectoryPath(directory)
+                    session.scopedDirectory = path
+                    session.scopedFiles = FileTransferFileSystem(scope: .directoryOnly(URL(fileURLWithPath: path)),
+                                                                 availableCapacity: availableCapacity)
+                    session.readAllowed = read
+                    session.writeAllowed = write
+                    session.unattendedValid = valid
+                    monitorUnattendedAccess(session)
+                } else if distribution != true {
+                    throw DeskError.invalid("此设备需要新版文件传输客户端")
+                }
             }
             session.welcomed = true
             session.distribution = distribution == true
@@ -208,8 +259,8 @@ public final class FileTransferHost: @unchecked Sendable {
             let platform = "iOS"
             #endif
             try send(.welcome(serverVersion: FileTransferControl.version, hostName: hostName, platform: platform,
-                              scopeTitle: scope.title,
-                              distribution: session.distribution && approveDistribution != nil ? true : nil,
+                              scopeTitle: session.scopedDirectory ?? scope.title,
+                              distribution: session.distribution && (session.scopedFiles != nil || approveDistribution != nil) ? true : nil,
                               checksums: session.checksums ? true : nil), to: session)
             return true
         }
@@ -226,10 +277,34 @@ public final class FileTransferHost: @unchecked Sendable {
             default: throw DeskError.invalid("分发授权仅允许接收文件及清理未完成传输")
             }
             files = approved
-        } else { files = self.files }
+        } else { files = session.scopedFiles ?? self.files }
+        switch control {
+        case .listDirectory(_, let path) where path.isEmpty:
+            break
+        case .statTree(let id, _):
+            if !session.readAllowed {
+                try send(.operationFailed(requestID: id, message: "此设备未获文件读取授权"), to: session)
+                return true
+            }
+        case .downloadBegin, .downloadAck:
+            guard session.readAllowed else { throw DeskError.invalid("此设备未获文件读取授权") }
+        case .createDirectory, .ensureDirectory, .uploadBegin, .uploadFinish, .discardUpload:
+            guard session.writeAllowed else { throw DeskError.invalid("此设备未获文件写入授权") }
+        default: break
+        }
         switch control {
         case let .listDirectory(id, path):
             try operation(id, in: session) {
+                if !session.readAllowed, !path.isEmpty {
+                    guard let root = session.scopedDirectory, path == root else {
+                        throw DeskError.invalid("此设备未获文件读取授权")
+                    }
+                    _ = try files.checkedDirectoryPath(root)
+                    try send(.directoryListing(requestID: id, path: root,
+                        displayName: (root as NSString).lastPathComponent, parentPath: "",
+                        isVirtualRoot: false, entries: [], truncated: false), to: session)
+                    return
+                }
                 let listing = try files.listDirectory(path)
                 try send(.directoryListing(requestID: id, path: listing.path, displayName: listing.displayName,
                     parentPath: listing.parentPath, isVirtualRoot: listing.isVirtualRoot,
@@ -316,8 +391,17 @@ public final class FileTransferHost: @unchecked Sendable {
     }
 
     private func requestDistribution(_ id: UUID, destination: String?, count: Int, in session: Session) throws {
-        guard session.distribution, session.distributionRequest == nil, let approveDistribution,
+        guard session.distribution, session.distributionRequest == nil, session.approvedFiles == nil,
               (1...1_000).contains(count) else { throw DeskError.invalid("分发批准请求无效") }
+        if let scoped = session.scopedFiles, let root = session.scopedDirectory {
+            guard session.writeAllowed else { throw DeskError.invalid("此设备未获文件写入授权") }
+            let path = try scoped.checkedDirectoryPath(destination ?? root)
+            try send(.distributionApproved(requestID: id, destination: path), to: session)
+            session.approvedFiles = FileTransferFileSystem(scope: .directoryOnly(URL(fileURLWithPath: path)),
+                                                            availableCapacity: availableCapacity)
+            return
+        }
+        guard let approveDistribution else { throw DeskError.invalid("分发批准请求无效") }
         let requested = try destination.map(files.checkedDirectoryPath)
         // A local identifier keeps requests from different peers independent.
         let request = FileDistributionRequest(id: UUID(), clientName: session.clientName, destination: requested, itemCount: count)
@@ -346,6 +430,7 @@ public final class FileTransferHost: @unchecked Sendable {
     private func beginUpload(_ id: UUID, request: UploadRequest, resume: Bool,
                              files: FileTransferFileSystem, in session: Session) throws {
         try requireIdle(session)
+        if session.scopedFiles != nil { _ = try files.checkedDirectoryPath(request.directory) }
         if let prior = completed[id] {
             guard resume, prior.request == request else { throw DeskError.invalid("上传任务标识已使用") }
             try send(.transferCompleted(transferID: id, finalPath: prior.path, bytes: request.size), to: session)
@@ -364,6 +449,7 @@ public final class FileTransferHost: @unchecked Sendable {
     }
 
     private func pump(_ sender: TransferFileSender, in session: Session) throws {
+        guard session.unattendedValid?() != false else { throw DeskError.invalid("无人值守授权已结束") }
         if sender.fullyAcknowledged {
             try sender.source.verifyUnchanged()
             stopDownload(sender, in: session)
@@ -377,6 +463,7 @@ public final class FileTransferHost: @unchecked Sendable {
                     guard let self, let session, let sender, session.download === sender, !self.isStopped else { return }
                     sender.pacingPending = false
                     do {
+                        guard session.unattendedValid?() != false else { throw DeskError.invalid("无人值守授权已结束") }
                         try self.transfer(sender.id, in: session) {
                             session.peer.send(try sender.nextMessage(maximumBytes: chunk))
                             try self.pump(sender, in: session)
@@ -411,6 +498,7 @@ public final class FileTransferHost: @unchecked Sendable {
             pageBytes += bytes
         }
         bounds.append(start..<manifest.entries.count)
+        guard session.unattendedValid?() != false else { throw DeskError.invalid("无人值守授权已结束") }
         if bounds.count == 1 {
             let frame = try FileTransferControl.treeManifest(requestID: requestID, rootName: manifest.rootName,
                                                              entries: manifest.entries).message()
@@ -423,6 +511,10 @@ public final class FileTransferHost: @unchecked Sendable {
     private func sendManifestPage(_ manifest: FileTreeManifest, ranges: [Range<Int>], index: Int, requestID: UUID,
                                   to session: Session, processed: @escaping () -> Void) {
         guard sessions[session.id] === session, !isStopped else { return }
+        guard session.unattendedValid?() != false else {
+            remove(session.id, reason: "无人值守授权已结束")
+            return
+        }
         let final = index == ranges.count - 1
         do {
             let frame = try FileTransferControl.treeManifestPage(requestID: requestID, rootName: manifest.rootName,
@@ -440,6 +532,7 @@ public final class FileTransferHost: @unchecked Sendable {
     }
 
     private func send(_ control: FileTransferControl, to session: Session) throws {
+        guard session.unattendedValid?() != false else { throw DeskError.invalid("无人值守授权已结束") }
         session.peer.send(try control.message())
     }
 

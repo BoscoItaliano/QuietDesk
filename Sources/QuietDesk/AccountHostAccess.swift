@@ -108,6 +108,14 @@ enum AccountHostChannelIdentity {
         }
     }
 
+    func unattendedDevice(server: String, localAccount: UUID?) -> UnattendedGrant.Device? {
+        guard permitsStandalone, !server.isEmpty, let entry = account, entry.mode == .account,
+              entry.peer.sameAccount, let localAccount,
+              entry.peer.accountID == nil || entry.peer.accountID == localAccount else { return nil }
+        // Account-mode host exchanges establish sameAccount from the verified certificate and directory membership.
+        return .init(server: server, account: localAccount, peer: entry.peer.uuid)
+    }
+
     static func authenticate(_ connection: NWConnection, peer: Peer, connectionID: UUID,
                              credentials: AccountCredentialTable, managed: ManagedHostAccess,
                              approved: ApprovedConnectionStore? = nil) -> Self? {

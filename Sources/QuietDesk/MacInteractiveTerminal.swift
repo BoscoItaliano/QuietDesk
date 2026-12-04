@@ -50,6 +50,9 @@ final class MacInteractiveTerminal: ObservableObject {
     private var send: (Message) -> Void = { _ in }
     private var allowed: () -> Bool = { false }
     private var mayRequest: () -> Bool = { false }
+    private var unattendedApproval: () -> (UInt16, () -> Bool)? = { nil }
+    private var unattendedValid: (() -> Bool)?
+    private var unattendedMonitor: Task<Void, Never>?
     private var activity: (Bool) -> Void = { _ in }
     private var id: UUID?
     private var listener: NWListener?
@@ -80,12 +83,15 @@ final class MacInteractiveTerminal: ObservableObject {
 
     func register(in extensions: AppleSessionExtensions, allowed: @escaping () -> Bool,
                   mayRequest: @escaping () -> Bool = { true },
+                  unattendedApproval: @escaping () -> (UInt16, () -> Bool)? = { nil },
                   activity: @escaping (Bool) -> Void, send: @escaping (Message) -> Void) {
         self.extensions = extensions
         self.allowed = allowed
         self.mayRequest = mayRequest
+        self.unattendedApproval = unattendedApproval
         self.activity = activity
         self.send = send
+        extensions.registerOutbound(.unattendedTerminal)
         extensions.register(.terminalSession, requiring: .interactiveTerminal,
                             consent: { .init(hostAllows: true, viewerAllows: true) },
                             onEnd: { [weak self] in self?.sessionEnded() }) { [weak self] message in
@@ -96,6 +102,7 @@ final class MacInteractiveTerminal: ObservableObject {
     func accessChanged() {
         available = extensions?.capabilities?.negotiated.contains(.interactiveTerminal) == true && allowed()
         if !available { finish(.unavailable) }
+        else if unattendedValid?() == false { finish(.revoked) }
     }
 
     func request() {
@@ -138,11 +145,26 @@ final class MacInteractiveTerminal: ObservableObject {
             guard id == nil, allowed(), mayRequest() else { send(.end(.denied), id: frame.id); return }
             id = frame.id
             requestedAt = SessionClock.uptime
+            if extensions?.capabilities?.negotiated.contains(.unattendedTerminal) == true,
+               let (port, valid) = unattendedApproval(), valid() {
+                unattendedValid = valid
+                state = .requested
+                approve(port: port, duration: .five)
+                unattendedMonitor = Task { [weak self] in
+                    while !Task.isCancelled {
+                        do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                        guard let self else { return }
+                        self.accessChanged()
+                    }
+                }
+                return
+            }
             update(.requested)
             expire(after: 60, reason: .denied)
             return
         }
         guard id == frame.id else { return }
+        guard unattendedValid?() != false else { finish(.revoked); return }
         switch frame.operation {
         case .approve(let minutes) where !host && state == .requested:
             guard Duration(rawValue: minutes) != nil else { finish(.failed); return }
@@ -225,6 +247,7 @@ final class MacInteractiveTerminal: ObservableObject {
         connection.stateUpdateHandler = { [weak self] state in
             Task { @MainActor in
                 guard let self, self.id == id else { return }
+                guard self.unattendedValid?() != false else { self.finish(.revoked); return }
                 switch state {
                 case .ready where self.state == .connecting:
                     if self.host {
@@ -249,6 +272,7 @@ final class MacInteractiveTerminal: ObservableObject {
         socket?.receive(minimumIncompleteLength: 1, maximumLength: Self.chunkSize) { [weak self] data, _, ended, error in
             Task { @MainActor in
                 guard let self, self.id == id else { return }
+                guard self.unattendedValid?() != false else { self.finish(.revoked); return }
                 if let data, !data.isEmpty {
                     self.awaitingAck = true
                     self.send(.data(data), id: id)
@@ -283,6 +307,9 @@ final class MacInteractiveTerminal: ObservableObject {
     private func finish(_ reason: End, notifyPeer: Bool = true) {
         guard let id else { return }
         self.id = nil
+        unattendedMonitor?.cancel()
+        unattendedMonitor = nil
+        unattendedValid = nil
         deadline?.cancel()
         connectDeadline?.cancel()
         closeListener()

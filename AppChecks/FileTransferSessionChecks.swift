@@ -27,6 +27,7 @@ struct FileTransferSessionChecks {
     static func run() async throws {
         try await checkBrowserSelection()
         let fixture = URL(fileURLWithPath: CommandLine.arguments[1]).resolvingSymlinksInPath()
+        try await checkUnattendedAccess(fixture)
         let local = fixture.appendingPathComponent("local")
         let remote = fixture.appendingPathComponent("remote")
         let documents = local.appendingPathComponent("Documents")
@@ -515,8 +516,61 @@ struct FileTransferSessionChecks {
         throw DeskError.invalid(reason)
     }
 
-    static func makeListener(_ key: PairingKey, ingress: FileTransferHostIngress,
-                             ready: NotificationFlag, accepted: NotificationFlag) throws -> NWListener {
+    @MainActor
+    private static func checkUnattendedAccess(_ fixture: URL) async throws {
+        let scoped = fixture.appendingPathComponent("granted")
+        try FileManager.default.createDirectory(at: scoped, withIntermediateDirectories: true)
+        let key = try PairingKey.generate()
+        let ingress = FileTransferHostIngress()
+        let disconnected = NotificationFlag()
+        let revoked = NotificationFlag()
+        let prompted = NotificationFlag()
+        let host = FileTransferHost(scope: .directoryOnly(fixture), approveDistribution: { _, respond in
+            prompted.set()
+            respond(nil)
+        })
+        ingress.replace(with: host)
+        let ready = NotificationFlag()
+        let listener = try makeListener(key, ingress: ingress, ready: ready, accepted: NotificationFlag()) {
+            .granted(directory: scoped.path, read: false, write: true, valid: { !revoked.value })
+        }
+        defer { listener.cancel(); ingress.replace(with: nil) }
+        try await until("Unattended file listener did not start") { ready.value }
+        let port = listener.port!.rawValue
+        let client = try FileTransferClient(host: "127.0.0.1", port: port, key: key, distribution: true,
+                                            onDisconnect: { _ in disconnected.set() })
+        _ = try await client.connect()
+        let destination = try await client.requestDistribution(destination: nil, itemCount: 1)
+        try require(destination == scoped.path && !prompted.value, "Write grant did not auto-approve in its directory")
+        try await client.ensureDirectory(parentPath: scoped.path, name: "created")
+        do {
+            try await client.ensureDirectory(parentPath: fixture.path, name: "outside")
+            throw DeskError.invalid("write escaped its grant")
+        } catch {
+            try require(!FileManager.default.fileExists(atPath: fixture.appendingPathComponent("outside").path),
+                        "Write escaped its grant")
+        }
+        let browser = try FileTransferClient(host: "127.0.0.1", port: port, key: key)
+        _ = try await browser.connect()
+        let roots = try await browser.listDirectory("")
+        try require(roots.entries.map(\.path) == [scoped.path], "Browser exposed directories outside its grant")
+        let destinationListing = try await browser.listDirectory(scoped.path)
+        try require(destinationListing.path == scoped.path && destinationListing.entries.isEmpty,
+                    "Write-only grant should allow selecting the upload destination without listing its contents")
+        var readTree = false
+        do { _ = try await browser.statTree(scoped.path); readTree = true } catch {}
+        try require(!readTree, "Write-only grant allowed reading the folder tree")
+        let rootsAfterDenial = try await browser.listDirectory("")
+        try require(rootsAfterDenial.entries == roots.entries, "Read denial closed the write-only browser")
+        revoked.set()
+        ingress.host?.refreshUnattendedAccess()
+        try await until("Revocation did not disconnect the unattended file session") { disconnected.value }
+        print("PASS Scoped unattended file write, read denial, and revocation")
+    }
+
+    static func makeListener(_ key: PairingKey, ingress: FileTransferHostIngress, ready: NotificationFlag,
+                             accepted: NotificationFlag,
+                             unattendedAccess: @escaping @Sendable () -> FileTransferHost.UnattendedAccess = { .unconfigured }) throws -> NWListener {
         let parameters = try ConnectionApproval.serverParameters(legacyKey: key, lookup: { _ in nil })
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         let listener = try NWListener(using: parameters)
@@ -525,7 +579,7 @@ struct FileTransferSessionChecks {
             accepted.set()
             let peer = Peer(connection: connection, handshakeTimeout: 5, heartbeatInterval: 1)
             peer.onReady = {
-                if let host = ingress.host { host.accept(peer) }
+                if let host = ingress.host { host.accept(peer, unattendedAccess: unattendedAccess) }
                 else { peer.close("独立文件传输未开启") }
             }
             peer.onClose = { [peer] _ in peer.onReady = nil }

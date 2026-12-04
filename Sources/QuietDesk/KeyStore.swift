@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Darwin
 import QuietDeskCore
@@ -9,6 +10,7 @@ enum KeyStore {
     // Other secrets live in their own file: older versions reject a pairing-code file holding anything else.
     private static let secrets = LocalCredentialStore(directory: directory, filename: "session-secrets.json", holdsPairingCodes: false)
     static let approvedConnections = ApprovedConnectionStore(directory: directory)
+    static let unattendedGrants = UnattendedGrantStore(directory: directory)
 
     static func load(account: String = "host") throws -> PairingKey? {
         try store.load(account: account)
@@ -25,6 +27,74 @@ enum KeyStore {
     static func loadSecret(account: String) throws -> String? { try secrets.loadSecret(account: account) }
     static func saveSecret(_ value: String, account: String) throws { try secrets.saveSecret(value, account: account) }
     static func removeSecret(account: String) throws { try secrets.remove(account: account) }
+}
+
+struct UnattendedGrant: Codable, Equatable, Sendable {
+    struct Folder: Codable, Equatable, Sendable {
+        let path: String
+        let read: Bool
+        let write: Bool
+    }
+
+    struct Device: Codable, Equatable, Hashable, Sendable {
+        let server: String
+        let account: UUID
+        let peer: UUID
+
+        fileprivate var storageKey: String { SHA256.hash(data: Data("\(account)/\(peer)/\(server)".utf8)).map { String(format: "%02x", $0) }.joined() }
+    }
+
+    let id: UUID
+    let folder: Folder?
+    let terminalPort: UInt16?
+    let expiresAt: Date?
+    let restrictFiles: Bool
+
+    func isCurrent(at now: Date = Date()) -> Bool { expiresAt.map { now < $0 } ?? true }
+}
+
+final class UnattendedGrantStore: @unchecked Sendable {
+    private let storage: LocalCredentialStore
+    private let lock = NSLock()
+    private var cache: [UnattendedGrant.Device: UnattendedGrant] = [:]
+    private var loaded: Set<UnattendedGrant.Device> = []
+
+    init(directory: URL) {
+        storage = LocalCredentialStore(directory: directory, filename: "unattended-grants.json", holdsPairingCodes: false)
+    }
+
+    func load(_ device: UnattendedGrant.Device) throws -> UnattendedGrant? {
+        try lock.withLock {
+            if loaded.contains(device) { return cache[device] }
+            let value = try storage.loadSecret(account: device.storageKey)
+            let grant = try value.map { try JSONDecoder().decode(UnattendedGrant.self, from: Data($0.utf8)) }
+            cache[device] = grant
+            loaded.insert(device)
+            return grant
+        }
+    }
+
+    func save(_ device: UnattendedGrant.Device, folder: UnattendedGrant.Folder?, terminalPort: UInt16?, expiresAt: Date?) throws {
+        guard folder.map({ $0.path.hasPrefix("/") && $0.path != "/" && ($0.read || $0.write) }) ?? true,
+              terminalPort != 0, expiresAt.map({ $0 > Date() }) ?? true else {
+            throw DeskError.invalid("无人值守授权配置无效")
+        }
+        try lock.withLock {
+            let previousValue = try storage.loadSecret(account: device.storageKey)
+            let previous = try previousValue.map { try JSONDecoder().decode(UnattendedGrant.self, from: Data($0.utf8)) }
+            let grant = UnattendedGrant(id: UUID(), folder: folder, terminalPort: terminalPort, expiresAt: expiresAt,
+                                        restrictFiles: folder != nil || previous?.restrictFiles == true)
+            let encoded = try JSONEncoder().encode(grant)
+            try storage.saveSecret(String(decoding: encoded, as: UTF8.self), account: device.storageKey)
+            cache[device] = grant
+            loaded.insert(device)
+        }
+    }
+
+    func permits(_ id: UUID, for device: UnattendedGrant.Device, at now: Date = Date()) -> Bool {
+        guard let grant = try? load(device) else { return false }
+        return grant.id == id && grant.isCurrent(at: now)
+    }
 }
 
 struct ApprovedConnectionDevice: Identifiable, Codable, Equatable, Sendable {

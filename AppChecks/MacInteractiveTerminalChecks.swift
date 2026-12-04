@@ -28,6 +28,18 @@ struct MacInteractiveTerminalChecks {
         viewing.viewer.request()
         try await wait("host denies view-only access") { viewing.viewer.state == .ended(.denied) }
         try require(!viewing.host.hasSession && viewing.viewer.socketPath == nil, "View-only request opened a bridge")
+        var valid = true
+        let unattended = try Session(unattendedApproval: { (port, { valid }) })
+        unattended.viewer.request()
+        try require(unattended.host.state == .approved, "The eligible request still required approval")
+        valid = false
+        unattended.host.accessChanged()
+        try require(unattended.viewer.state == .ended(.revoked) && !unattended.host.hasSession,
+                    "Revocation did not close the unattended terminal session")
+        let locked = try Session(mayRequest: false, unattendedApproval: { (port, { true }) })
+        locked.viewer.request()
+        try require(locked.viewer.state == .ended(.denied), "Unattended approval bypassed the request gate")
+        print("unattended terminal approval, revocation and locked-console gate passed")
 
         let modes = ["normal", "unknown-key", "revoked", "host-disconnected", "viewer-closed", "expired"]
         for mode in modes {
@@ -109,12 +121,14 @@ struct MacInteractiveTerminalChecks {
         let viewer = MacInteractiveTerminal(host: false)
         var deliveryEnabled = true
         init(registerHost: Bool = true, allowed: Bool = true, fastExpiry: Bool = false,
+             mayRequest: Bool = true, unattendedApproval: @escaping () -> (UInt16, () -> Bool)? = { nil },
              diagnostics: DiagnosticLog? = nil) throws {
             host = MacInteractiveTerminal(host: true, sleepUntilExpiry: { seconds in
                 try await Task.sleep(for: .seconds(fastExpiry && seconds == 300 ? 3 : seconds))
             })
             if registerHost {
-                host.register(in: hostExtensions, allowed: { allowed }, activity: {
+                host.register(in: hostExtensions, allowed: { allowed }, mayRequest: { mayRequest },
+                              unattendedApproval: unattendedApproval, activity: {
                     diagnostics?.recordTerminalActivity(started: $0, role: .host)
                 }) {
                     [weak self] in self?.toViewer($0)

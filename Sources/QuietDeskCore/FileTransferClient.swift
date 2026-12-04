@@ -118,7 +118,7 @@ public actor FileTransferClient {
         if let remote { return remote }
         guard opening == nil else { throw DeskError.invalid("文件传输连接正在建立") }
         let hello = try FileTransferControl.hello(clientVersion: FileTransferControl.version, clientName: name, deviceID: deviceID,
-                                                  distribution: distribution ? true : nil, checksums: true).message()
+                                                  distribution: distribution ? true : nil, checksums: true, unattendedV1: true).message()
         return try await withCheckedThrowingContinuation { continuation in
             opening = continuation
             peer.onReady = { [weak peer] in
