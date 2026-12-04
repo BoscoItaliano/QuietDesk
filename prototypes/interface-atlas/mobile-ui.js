@@ -10,7 +10,7 @@
   const pages = window.DESIGN_MAP.filter(x => x.platform === platform);
   const byView = Object.fromEntries(pages.map(x => [x.view,x]));
   const state = {
-    deviceFilter:'已保存', search:'', device:'Studio Mac', removed:false, approval:'waiting', viewer:false,
+    deviceFilter:'已保存', search:'', device:'Studio Mac', removed:false, tabletRole:android?'local':'remote', homeMethod:'设备 ID', targetID:'318 406 725', approval:'waiting', viewer:false,
     assist:'idle', share:'idle', host:'idle', hostViewer:false, camera:'idle', chat:false, messages:[], record:'idle', notes:'allowed',
     noteText:'', seenNote:false, filePath:false, fileJob:'', mode:'屏幕触控', scope:'账号控制面', proxy:{},
     path:'局域网直连', book:'conflict', mapping:'idle', folderFile:'', scan:'idle', wake:'idle', group:'设计工作室',
@@ -38,7 +38,7 @@
   };
   const esc = value => String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   const icon = name => '<span class="m-glyph" aria-hidden="true"><svg viewBox="0 0 24 24">'+(paths[name] || paths.arrow)+'</svg></span>';
-  const brand = '<span class="m-dotmark" aria-hidden="true"><b></b><b></b><b></b><b></b></span>';
+  const brand = '<span class="m-wordmark">Quiet<strong>Desk</strong></span>';
   const link = (id,title,primary=false) => '<a class="'+(primary?'m-primary':'m-button')+'" href="#'+id+'">'+title+'</a>';
   const btn = (label,action,primary=false,disabled=false) => '<button type="button" class="'+(primary?'m-primary':'m-button')+'" data-act="'+action+'" '+(disabled?'disabled':'')+'>'+esc(label)+'</button>';
   const buttons = (...items) => '<div class="m-actions">'+items.join('')+'</div>';
@@ -52,22 +52,70 @@
   const select = (label,id,options) => '<label class="m-field">'+label+'<select id="'+id+'">'+options.map(t=>'<option>'+esc(t)+'</option>').join('')+'</select></label>';
   const toggle = (label,id,defaultValue=false) => '<label class="m-switch">'+label+'<input data-toggle="'+id+'" type="checkbox" '+((state.sampleSettings[id] ?? defaultValue)?'checked':'')+'></label>';
   const code = t => '<span class="m-code">'+esc(t)+'</span>';
-  const quick = (id,label,i) => '<a href="#'+id+'">'+icon(i)+esc(label)+'</a>';
   const navrow = (id,desc,ic) => row(id,byView[id].title,desc || '',ic);
   const rows = ids => ids.map(id=>navrow(id,'',names[byView[id].group])).join('');
   const choices = (values,selected,action) => '<div class="m-tabs">'+values.map((v,i)=>'<button type="button" data-act="'+action+'-'+i+'" aria-pressed="'+(v===selected)+'">'+esc(v)+'</button>').join('')+'</div>';
-  const deviceNames = ['Studio Mac','剪辑工作站','实验室电脑'];
+  const catalog = [
+    {name:'Studio Mac',os:'macOS',address:'studio.local',type:'desktop',group:'设计工作室'},
+    {name:'剪辑工作站',os:'Windows',address:'edit.local',type:'device',group:'后期制作'},
+    {name:'实验室电脑',os:'Linux',address:'lab.local',type:'desktop',group:'测试'}
+  ];
+  const deviceNames = catalog.map(d=>d.name);
   const screenOf = () => byView[location.hash.slice(1)] || byView.home;
-  const hero = () => '<a class="m-device-hero" href="#device" data-device="Studio Mac"><img src="mobile-studio.jpg" alt=""><span class="m-mini">MACOS · 局域网</span><b>Studio Mac</b><small>设计工作室　↗</small></a>';
-  const remote = () => '<div class="m-remote" aria-label="合成的远端 macOS 桌面"><div class="m-remotebar"><strong>访达</strong>　文件　编辑　显示<span>09:41</span></div><div class="m-finder"><header><i></i><i></i><i></i><strong>工作室文件</strong></header><div class="m-findercontent"><small>个人收藏<br>▸ 工作室<br>▸ 文稿</small><div><b>项目资料</b><p>▱　装配说明.pdf</p><p>▱　工位参考图.png</p></div></div></div><span class="m-remote-mode">'+ (state.viewer?'仅观看':'已授权控制 · 示例')+'</span></div>';
-  const deviceRow = (name,desc) => '<a class="m-oneline" href="#device" data-device="'+esc(name)+'">'+icon('device')+'<span><strong>'+esc(name)+'</strong><small>'+esc(desc)+'</small></span><span class="m-arrow">›</span></a>';
-  const picker = (id,options) => '<select aria-label="选择设计场景" id="'+id+'">'+Object.entries(names).map(([g])=>'<optgroup label="'+g+'">'+pages.filter(p=>p.group===g).map(p=>'<option value="'+p.view+'" '+(p.view===screenOf().view?'selected':'')+'>'+p.title+'</option>').join('')+'</optgroup>').join('')+'</select>';
-  function home(){
-    if(android) return '<div class="m-home-columns"><div><a class="m-idhero" href="#id-connect"><span class="m-mini">账号连接</span><b>通过设备 ID 连接</b><span class="m-idghost">318 · 406 · 725</span><small>输入设备 ID　↗</small></a><div class="m-quick">'+quick('scan','扫描邀请','scan')+quick('manual','输入地址','plus')+quick('devices','已保存','device')+'</div>'+section('本机共享')+row('host',state.host==='active'?'共享中 · 合成示例':'屏幕共享已关闭','从本机确认屏幕范围与控制权限','share')+'</div><div>'+section('最近设备','devices','所有设备')+deviceRow('Studio Mac','macOS · 工作室')+deviceRow('剪辑工作站','Windows · 已保存')+section('协助')+navrow('assist','一次性协助码与现场摄像','assist')+'</div></div>';
-    return '<div class="m-home-columns"><div>'+hero()+'<div class="m-quick">'+quick('id-connect','设备 ID','id')+quick('scan','扫描邀请','scan')+quick('manual','手动添加','plus')+'</div></div><div>'+
-      section('最近设备','devices','全部设备')+deviceRow('剪辑工作站','Windows · 已保存')+deviceRow('实验室电脑','Linux · 已保存')+
-      section(android?'本机':'账号')+(android?row('host','共享此设备','检查屏幕与控制权限','share'):row('account','我的工作空间','账号设备、地址簿和线路','user'))+'</div></div>';
+  const selectedDevice = () => catalog.find(d=>d.name===state.device) || {name:state.device,os:'已保存设备',address:'studio.local',type:'device',group:'本机记录'};
+  const remote = (viewOnly=state.viewer) => '<div class="m-remote" aria-label="远程画面示例"><div class="m-remotebar"><strong>访达</strong><span>工作室 / 项目资料</span></div><div class="m-finder"><header>项目资料</header><div class="m-findercontent"><small>个人收藏<br>工作室<br>文稿</small><div><p>'+icon('folder')+' 装配说明.pdf</p><p>'+icon('folder')+' 工位参考图.png</p></div></div></div><span class="m-remote-mode">'+ (viewOnly?'仅观看':'已授权控制 · 示例')+'</span></div>';
+  const deviceRow = (name,desc) => '<a class="m-oneline" href="#device" data-device="'+esc(name)+'">'+icon('device')+'<span><strong>'+esc(name)+'</strong><small>'+esc(desc)+'</small></span><span class="m-arrow">→</span></a>';
+  const picker = id => '<select aria-label="选择设计场景" id="'+id+'">'+Object.keys(names).map(g=>'<optgroup label="'+g+'">'+pages.filter(p=>p.group===g).map(p=>'<option value="'+p.view+'" '+(p.view===screenOf().view?'selected':'')+'>'+p.title+'</option>').join('')+'</optgroup>').join('')+'</select>';
+  function schematic(device,local=false){
+    const shape=local?'phone':device.os==='macOS'?'mini':device.os==='Windows'?'tower':'screen';
+    return '<figure class="m-schematic '+shape+'" aria-label="'+esc(device.name)+' 设备类型示意"><div class="m-dots"></div><span class="m-hardware">'+
+      '<i class="m-hardware-screen"></i><i class="m-hardware-rear"></i><i class="m-hardware-base"></i></span>'+
+      '<figcaption>'+esc(device.os)+'</figcaption></figure>';
   }
+  function savedRows(){
+    return catalog.filter(d=>d.name!==state.removed).map(d=>deviceRow(d.name,d.os+' · '+d.address)).join('');
+  }
+  function connectPanel(){
+    const local=android&&state.homeMethod==='共享本机';
+    const methods=android?['设备 ID','地址','共享本机']:['设备 ID','地址'];
+    let form;
+    if(local){
+      form=kv('屏幕采集',state.host==='active'?'本次共享中':'等待系统确认')+
+        kv('辅助功能输入',state.access?'服务已连接（示例）':'服务未连接')+buttons(link('host','管理本机共享',true));
+    }else if(state.homeMethod==='地址'){
+      form=field('目标主机','home-address','IP 地址或主机名','text',selectedDevice().address)+buttons(btn('填写配对信息','home-address',true),link('scan','扫描邀请'));
+    }else{
+      form='<label class="m-field">远端设备 ID<input id="home-id" type="text" inputmode="numeric" autocomplete="off" value="'+esc(state.targetID)+'"></label>'+buttons(btn('填写验证信息','home-id',true),link('scan','扫描邀请'));
+    }
+    return '<section class="m-connect">'+section('新建连接')+choices(methods,state.homeMethod,'home-method')+'<div class="m-connect-body">'+form+'</div></section>';
+  }
+  function compactHome(){
+    return '<div class="m-homegrid"><div>'+connectPanel()+
+      '<section class="m-own">'+section(android?'本机访问':'本机广播')+(android?row('host',state.host==='active'?'正在屏幕共享':'共享此 Android','系统录屏与键鼠权限','share'):row('share','共享 iPhone 屏幕','ReplayKit · 现场同意后仅观看','share'))+'</section></div>'+
+      '<section class="m-records">'+section('已保存设备','devices','设备目录')+savedRows()+section('其他连接方式')+
+      row('assist','临时协助','使用一次性协助码','assist')+'</section></div>';
+  }
+  function hardwareRecord(){
+    const d=selectedDevice();
+    return '<section class="m-record-overview"><div class="m-record-title"><p>'+esc(d.group)+'</p><h2>'+esc(d.name)+'</h2><span>'+esc(d.os)+' · 已保存</span></div>'+schematic(d)+'</section>'+
+      '<div class="m-detail-grid"><div>'+section('连接资料')+kv('主机地址',esc(d.address))+kv('端口','5908')+kv('资料来源','本机记录')+'</div><div>'+section('操作')+
+      buttons(btn('请求连接','pair',true),link('manual','编辑记录'),btn('发送局域网唤醒','wol'),btn('移除记录','remove-device'))+'</div></div>';
+  }
+  function libraryPane(){
+    const listing=catalog.filter(d=>d.name!==state.removed);
+    const local=android?'<div class="m-directory-title"><h2>主机</h2>'+icon('share')+'</div><button type="button" class="m-directory-item" data-role="local" aria-pressed="'+(state.tabletRole==='local')+'">'+icon('share')+'<span><strong>这台平板</strong><small>Android · 本机共享</small></span></button>':'';
+    return '<aside class="m-directory">'+local+'<div class="m-directory-title"><h2>已保存设备</h2>'+icon('device')+'</div>'+listing.map(d=>'<button type="button" class="m-directory-item" data-choose="'+esc(d.name)+'" aria-pressed="'+(state.tabletRole==='remote'&&d.name===state.device)+'">'+icon(d.type)+'<span><strong>'+esc(d.name)+'</strong><small>'+d.os+' · '+esc(d.group)+'</small></span></button>').join('')+
+      '<div class="m-directory-links">'+row('devices','查找设备','搜索附近与账号设备','globe')+row('id-connect','通过设备 ID 连接','','id')+row('scan','扫描邀请','','scan')+'</div></aside>';
+  }
+  function tabletHome(){
+    if(android && state.tabletRole==='local'){
+      const device={os:'Android',name:'本机平板'};
+      return '<div class="m-tablet-dir">'+libraryPane()+'<div class="m-directory-detail"><section class="m-record-overview"><div class="m-record-title"><p>本机主机</p><h2>屏幕共享</h2><span>'+(state.host==='active'?'本次共享进行中':'当前共享已关闭')+'</span></div>'+schematic(device,true)+'</section><div class="m-detail-grid"><div>'+section('系统授权')+kv('屏幕采集',state.host==='active'?'本次已确认':'待系统录屏确认')+kv('无障碍输入',state.access?'服务已连接（样例）':'未连接')+'</div><div>'+section('本机操作')+buttons(btn(state.host==='active'?'停止本次共享':'请求系统录屏',state.host==='active'?'host-stop':'host-prompt',true),link('host','共享设置'),link('visitors','来访与名单'))+'</div></div><div class="m-own">'+row('id-connect','作为控制端连接远端','使用设备 ID 请求连接','id')+'</div></div></div>';
+    }
+    return '<div class="m-tablet-dir">'+libraryPane()+'<div class="m-directory-detail">'+hardwareRecord()+
+      '<section class="m-own">'+(android?row('host','共享这台 Android 平板','系统录屏与无障碍输入授权','share'):row('share','共享这台 iPad 的屏幕','ReplayKit · 仅观看','share'))+'</section></div></div>';
+  }
+  function home(){return tablet?tabletHome():compactHome();}
   function devices(){
     let list = state.deviceFilter==='附近'?['Studio Mac']:state.deviceFilter==='账号'?['Studio Mac','剪辑工作站']:deviceNames;
     if(state.removed) list=list.filter(x=>x!==state.removed);
@@ -76,9 +124,9 @@
   }
   const content = {
     home,devices,
-    device:()=>code(state.device)+kv('主机','studio.local')+kv('端口','5908')+kv('记录来源','本机保存')+buttons(btn('开始连接','pair',true),link('manual','编辑记录'),btn('发送局域网唤醒','wol'),btn('移除记录','remove-device'))+info('局域网唤醒需要已记录的网卡信息。请求发出后，设备上线才可连接。'),
-    'id-connect':()=>wrap(field('设备 ID','device-id','9 位数字','text','318 406 725'),field('验证码或固定密码','id-secret','同账号可留空','password'))+info(state.login==='signed'?'示例账号已登录。本账号设备可直接请求，其他账号按对端策略验证。':'请先登录账号，再通过设备 ID 发起请求。')+buttons(btn('请求连接','id-request',true,state.login!=='signed'),link('login','账号登录')),
-    manual:()=>wrap(field('设备备注','manual-name','例如工作室','text',state.device),field('主机地址','manual-host','IP 地址或主机名','text','studio.local'),field('端口','manual-port','5908','number','5908'),field('配对码','manual-code','可选','password'),select('连接方式','manual-method',['直连','自动','自建中继']))+buttons(btn('保存并请求连接','manual-request',true),link('scan','从邀请填入')),
+    device:()=>hardwareRecord()+help('网络唤醒需要已记录的网卡信息。设备上线后可请求连接。'),
+    'id-connect':()=>wrap(field('设备 ID','device-id','9 位数字','text',state.targetID),field('验证码或固定密码','id-secret','同账号可留空','password'))+info(state.login==='signed'?'示例账号已登录。本账号设备可直接请求，其他账号按对端策略验证。':'请先登录账号，再通过设备 ID 发起请求。')+buttons(btn('请求连接','id-request',true,state.login!=='signed'),link('login','账号登录')),
+    manual:()=>wrap(field('设备备注','manual-name','例如工作室','text',state.device),field('主机地址','manual-host','IP 地址或主机名','text',state.homeAddress||selectedDevice().address),field('端口','manual-port','5908','number','5908'),field('配对码','manual-code','可选','password'),select('连接方式','manual-method',['直连','自动','自建中继']))+buttons(btn('保存并请求连接','manual-request',true),link('scan','从邀请填入')),
     scan:()=>'<div class="m-scan">'+icon('scan')+'<small>离线取景框示意</small></div>'+buttons(btn('预览识别邀请','scan-demo',true),btn('查看相机拒绝状态','scan-deny'))+(state.scan==='denied'?info('相机权限未开启。可粘贴邀请或手动填写连接。'):'')+wrap(field('邀请链接或内容','invite','请使用演示邀请'))+buttons(btn('预览邀请内容','parse-invite'),link('manual','手动填写')),
     approval:()=>state.approval==='denied'?info('对方已拒绝本次请求。')+buttons(btn('重新请求','pair',true),link('home','返回')):state.approval==='compare'?section('双方核对校验号')+code('483 · 261')+help('与对方屏幕显示的数字核对，确认匹配后继续。')+buttons(btn('校验号一致','match',true),btn('不一致，取消','cancel-pair')):section('等待对方确认')+kv('目标',esc(state.device))+kv('当前状态','请求已发出 · 示例')+buttons(btn('预览对端允许','compare',true),btn('预览对端拒绝','deny-pair'),btn('取消请求','cancel-pair')),
     session:()=>'<div class="m-session-columns"><div>'+remote()+buttons(btn(state.viewer?'恢复已授权控制':'切换为仅观看','view-mode'),btn('旋转预览','rotate'),btn('结束会话','end-session'))+'</div><div>'+section('会话工具')+rows(['input','display','grants','clipboard','chat','capture','collab','privacy','route'])+'</div></div>',
@@ -102,7 +150,7 @@
     notes:()=>info('接收方在普通设备 ID 会话中单独授权，成功结束后可向指定设备投递一条留言。最多保留 7 天。')+kv('目标设备','Studio Mac · 318 406 725')+
       (state.notes==='allowed'?wrap(field('留言内容','note','输入本次会话的演示留言'))+buttons(btn('投递到此设备','note-send',true),btn('撤销授权','note-revoke')):state.notes==='pending'?kv('状态','等待指定设备手动打开')+buttons(btn('预览接收方手动打开','note-open',true),btn('取消留言','note-revoke')):state.notes==='read'?info(esc(state.noteText))+buttons(btn('删除双方服务器记录','note-revoke')):info('此会话留言已撤销或记录已删除。')),
     assist:()=>section('协助他人')+wrap(field('一次性协助码','assist-code','16 位协助码'))+buttons(btn('领取示例邀请','assist-claim',true),btn('生成示例邀请','assist-create'))+
-      (state.assist==='waiting'?info('等待受助方在现场确认范围。')+code('DEMO 72AJ 8KPM XY48')+buttons(btn('预览允许观看','assist-view'),btn('预览已获键鼠控制','assist-control'),btn('取消邀请','assist-end')):['view','control'].includes(state.assist)?remote()+info(state.assist==='view'?'技术员仅观看。输入能力取决于受助设备与现场授权。':'已获受助方现场键鼠授权。')+buttons(...(state.assist==='control'?[btn('预览远程键盘','assist-key')]:[]),btn('结束临时协助','assist-end')):'')+section('请求协助')+(android?buttons(btn('共享本机屏幕 · 现场确认','personal-assist')):navrow('share','ReplayKit · 仅观看','share'))+navrow('camera','使用后置镜头协作','camera'),
+      (state.assist==='waiting'?info('等待受助方在现场确认范围。')+code('DEMO 72AJ 8KPM XY48')+buttons(btn('预览允许观看','assist-view'),btn('预览已获键鼠控制','assist-control'),btn('取消邀请','assist-end')):['view','control'].includes(state.assist)?remote(state.assist==='view')+info(state.assist==='view'?'技术员仅观看。输入能力取决于受助设备与现场授权。':'已获受助方现场键鼠授权。')+buttons(...(state.assist==='control'?[btn('预览远程键盘','assist-key')]:[]),btn('结束临时协助','assist-end')):'')+section('请求协助')+(android?buttons(btn('共享本机屏幕 · 现场确认','personal-assist')):navrow('share','ReplayKit · 仅观看','share'))+navrow('camera','使用后置镜头协作','camera'),
     share:()=>section('通过系统广播共享屏幕')+kv('接收方','技术员 · 林舟')+kv('共享范围','本机屏幕 · 仅观看')+
       (state.share==='idle'?wrap(field('协助码','share-code','输入或扫描技术员的协助码'))+buttons(btn('预览收到邀请','share-invite',true),btn('生成协助码','share-create')):state.share==='invite'?info('确认技术员身份后，授权本次仅观看。')+buttons(btn('同意仅观看','share-arm',true),btn('拒绝','share-stop')):state.share==='armed'?info('已同意邀请。下一步需要在系统广播面板亲自确认。')+buttons(btn('预览系统广播面板','share-panel',true),btn('结束共享','share-stop')):info('示例广播进行中。可从控制中心或系统录屏指示停止。')+buttons(btn('结束广播','share-stop',true))),
     host:()=>kv('共享服务',state.host==='active'?'屏幕共享中 · 示例':'未共享')+kv('远端控制',state.access?'已连接无障碍服务 · 模拟':'无障碍服务未连接')+buttons(btn(state.host==='active'?'停止屏幕共享':'请求系统录屏',state.host==='active'?'host-stop':'host-prompt',true),btn('检查控制权限','accessibility'))+toggle('下次共享时允许播放捕获的系统声音','host-audio')+section('来访与连接')+navrow('host-policy','验证码、固定密码与受信设备','lock')+navrow('visitors','黑白名单和访问历史','user')+
@@ -121,36 +169,25 @@
     diagnostic:()=>section('脱敏报告预览')+kv('客户端',client)+kv('采集状态','离线示例')+kv('路径事件','网络切换 · 超时')+kv('会话标识','已脱敏')+buttons(btn('预览导出报告','export',true),btn('取消导出','cancel-export')),
     update:()=>kv('当前客户端',client)+kv('更新源','签名更新清单')+toggle('空闲时每日检查','update-auto')+buttons(btn('预览检查更新','update-check',true))+info(android?'Android 更新可查看包信息，确认后进入系统安装流程。':'iOS 更新可查看签名清单和最低系统要求，并跳转下载 IPA。安装由用户完成。')
   });
-  const heading = {
-    home:android?'连接工作台':'我的工作台',devices:'设备',device:'设备资料',session:'远程桌面'
-  };
-  const intros = {
-    iphone:'单手找到工作室的设备，核对请求，再进入远程画面。',
-    ipad:'设备、远程画面与操作面板在横向工作空间中并排展开。',
-    android:'连接工作室设备，也可以从本机发起屏幕共享。',
-    'android-tablet':'在横向工作区查看远程画面、授权和本机共享状态。'
-  };
-  function sceneIndex(view) {
-    return '<nav class="m-scene-nav" aria-label="设计场景">'+Object.keys(names).map(g=>'<details '+(byView[view].group===g?'open':'')+'><summary>'+g+'</summary><div class="m-links">'+pages.filter(p=>p.group===g).map(p=>'<a href="#'+p.view+'" '+(view===p.view?'aria-current="page"':'')+'>'+p.title+'</a>').join('')+'</div></details>').join('')+'</nav>';
-  }
-  function navItem(id,label,symbol,isCurrent){
-    return '<a href="#'+id+'" '+(isCurrent?'aria-current="page"':'')+'>'+icon(symbol)+'<span>'+label+'</span></a>';
+  const heading = {home:platform==='android-tablet'?'设备工作区':tablet?'设备目录':android?'连接与共享':'连接设备',devices:'设备目录',device:'设备资料',session:'远程桌面'};
+  function navItem(id,label,symbol,current){
+    return '<a href="#'+id+'" '+(current?'aria-current="page"':'')+'>'+icon(symbol)+'<span>'+label+'</span></a>';
   }
   function render() {
     const p=screenOf(), v=p.view;
-    const dockItems = [['home','连接','link'],['devices','设备','device'],...(android?[['host','共享','share']]:[]),['settings','设置','sliders']];
-    const rail = [['home','连接工作台','link'],['devices','设备','device'],['session','远程桌面','desktop'],['assist','临时协助','assist'],...(android?[['host','本机共享','share']]:[]),['account','账号空间','user'],['settings','设置','sliders']];
-    const boardTitle = client==='Android 手机'?'Android':client;
+    const navItems=[['home','设备','device','设备'],['session','会话','desktop','会话'],['assist','协助','assist','协助'],['account','账号','user','账号'],['settings','设置','sliders','设置']];
+    const nav=navItems.map(([id,label,symbol,group])=>navItem(id,label,symbol,p.group===group)).join('');
     const parent = groupLanding[p.group]===v?'home':groupLanding[p.group];
-    root.innerHTML='<div class="m-board"><aside class="m-aside"><div class="m-overline"><i class="m-line-icon"></i>QuietDesk Mobile</div><h1>'+boardTitle+'</h1><p class="m-intro">'+intros[platform]+'</p>'+sceneIndex(v)+'</aside><div>'+
-      (tablet?'<div class="m-tablet-chooser"><b>'+client+' 工作空间</b><label for="tablet-scenes">设计场景</label>'+picker('tablet-scenes')+'</div>':'')+
-      '<div class="m-stage"><div class="m-frame"><div class="m-status"><span>09:41</span><i></i><span>▴ ▰</span></div><div class="m-device-body"><div class="m-apphead">'+brand+' QuietDesk <span class="m-mini">合成数据 · '+client+'</span><button type="button" class="m-all-scenes" data-act="all-scenes" aria-label="选择任意设计场景">☷</button></div><div class="m-workspace">'+
-      (tablet?'<nav class="m-native-rail" aria-label="工作区导航"><span class="m-mini">工作空间</span>'+rail.map(([id,label,sym])=>navItem(id,label,sym,id===v)).join('')+'</nav>':'')+
-      '<article id="'+v+'" class="m-screen"><div class="m-pagehead"><div><h2>'+(heading[v]||p.title)+'</h2>'+(v==='home'?'<p>继续访问工作室中的设备</p>':'')+'</div>'+
-      (v==='home'?'':('<a class="m-back" href="#'+parent+'">‹ 返回</a>'))+'</div><div id="mobile-content">'+content[v]()+'</div><div class="m-live" role="status" aria-live="polite"></div></article></div>'+
-      '<nav class="m-dock" aria-label="应用导航">'+dockItems.map(([id,label,sym])=>navItem(id,label,sym,id===v)).join('')+'</nav><div class="m-gesture"></div></div></div></div></div></div>'+
-      '<dialog id="mobile-dialog" class="m-dialog"><div class="m-dialog-head"><span class="m-mini">交互示例</span><button type="button" class="m-back" data-act="close-dialog" aria-label="关闭弹窗">×</button></div><div id="mobile-dialog-body"></div></dialog>';
-    document.title = (heading[v]||p.title)+' · '+client+' · QuietDesk';
+    const title=heading[v]||p.title;
+    const headerAction=v==='home'?link('manual','添加设备'):v==='session'?link('grants','会话授权'):'';
+    root.innerHTML='<header class="m-apphead"><a href="#home" aria-label="QuietDesk 移动工作区">'+brand+'</a><span class="m-platform">'+client+'</span><nav class="m-topnav" aria-label="工作区导航">'+nav+'</nav><button type="button" class="m-all-scenes" data-act="all-scenes" aria-label="选择任意设计场景">'+icon('sliders')+'<span>功能目录</span></button></header>'+
+      '<article id="'+v+'" class="m-screen '+(v==='home'?'is-home':'')+'"><header class="m-pagehead"><div class="m-heading-copy">'+
+      (v==='home'?'<span class="m-path">个人工作空间</span>':'<a class="m-back" href="#'+parent+'">← '+(heading[parent]||byView[parent].title)+'</a>')+
+      '<h1>'+title+'</h1></div>'+headerAction+'</header>'+
+      '<div id="mobile-content">'+content[v]()+'</div><div class="m-live" role="status" aria-live="polite"></div></article>'+
+      '<nav class="m-dock" aria-label="应用导航">'+nav+'</nav>'+
+      '<dialog id="mobile-dialog" class="m-dialog"><div class="m-dialog-head"><span>'+client+'</span><button type="button" class="m-close" data-act="close-dialog" aria-label="关闭弹窗">×</button></div><div id="mobile-dialog-body"></div></dialog>';
+    document.title=title+' · '+client+' · QuietDesk';
   }
   const el=id=>document.getElementById(id);
   const input=id=>el(id)?.value.trim()||'';
@@ -169,6 +206,8 @@
     dialog('服务器证书核对',kv('服务器',esc(input('origin')||'studio.example'))+code('SHA-256 · 示例 78C4…9ADE')+help('本页演示人工核对后的操作。'),[btn('核对后模拟登录','login-ok',true),btn('取消','close-dialog')]);
   }
   const actions = {
+    'home-id':()=>{state.targetID=input('home-id');go('id-connect');},
+    'home-address':()=>{state.homeAddress=input('home-address');go('manual');},
     'all-scenes':()=>dialog('选择设计场景',picker('dialog-scenes'),[btn('打开场景','choose-scene',true)]),
     'choose-scene':()=>{const id=input('dialog-scenes');close();go(id);},
     'close-dialog':close,
@@ -181,7 +220,7 @@
     'parse-invite':()=>input('invite')?actions['scan-demo']():message('请先填写演示邀请，或选择预览识别邀请。'),
     'scan-deny':()=>set('scan','denied'),wol:()=>message('已演示发送唤醒请求，等待目标上线。'),
     'remove-device':()=>confirm('从已保存设备移除？','此演示只移除当前设计稿中的连接记录。','device-removed','移除记录'),
-    'device-removed':()=>{state.removed=state.device;go('devices');},
+    'device-removed':()=>{state.removed=state.device;state.device=catalog.find(d=>d.name!==state.removed).name;go('devices');},
     'view-mode':()=>set('viewer',!state.viewer),
     rotate:()=>{const node=root.querySelector('.m-remote');node.classList.toggle('wide-preview');node.style.aspectRatio=node.classList.contains('wide-preview')?'3 / 2':'16 / 9';message('已切换画面比例示意。');},
     'end-session':()=>confirm('结束与此设备的连接？','结束后回到设备列表。','ended','结束会话'),ended:()=>go('devices'),
@@ -273,11 +312,14 @@
     'update-release':()=>explain('发布信息','实际客户端核对版本与签名后展示发布说明，以及该平台相应的下载或安装入口。')
   };
   root.addEventListener('click',event=>{
-    const target=event.target.closest('[data-act],[data-device],[data-key]');
+    const target=event.target.closest('[data-act],[data-device],[data-key],[data-choose],[data-role]');
     if(!target)return;
-    if(target.dataset.device){state.device=target.dataset.device;return;}
+    if(target.dataset.role){set('tabletRole',target.dataset.role);return;}
+    if(target.dataset.choose){state.tabletRole='remote';set('device',target.dataset.choose);return;}
+    if(target.dataset.device){state.device=target.dataset.device;if(screenOf().view==='device')render();return;}
     if(target.dataset.key){message('演示按键 '+target.dataset.key);return;}
     const act=target.dataset.act;
+    if(act.startsWith('home-method-')) return set('homeMethod',target.textContent);
     if(act.startsWith('filter-')) return set('deviceFilter',['已保存','附近','账号'][Number(act.slice(-1))]);
     if(act.startsWith('input-mode-')) return set('mode',['屏幕触控','鼠标指针'][Number(act.slice(-1))]);
     if(act.startsWith('proxy-scope-')) return set('scope',['账号控制面','应用中继','设备直连'][Number(act.slice(-1))]);
@@ -291,7 +333,6 @@
     }
   });
   root.addEventListener('change',event=>{
-    if(event.target.id==='tablet-scenes') go(event.target.value);
     if(event.target.dataset.toggle) state.sampleSettings[event.target.dataset.toggle]=event.target.checked;
   });
   window.addEventListener('hashchange',render);

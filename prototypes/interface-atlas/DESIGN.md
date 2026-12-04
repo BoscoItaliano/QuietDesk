@@ -1,42 +1,33 @@
-# QuietDesk interface atlas
+# QuietDesk interface design — IBM reference
 
-Open `index.html` from a file browser to review the platform library. Open `coverage.html` to search user-visible capabilities, jump to a screen or form, and identify the repository source that owns it. Run `python3 prototypes/interface-atlas/export.py` from the repository root to produce individually portable HTML pages and the review ZIP in `outputs/`. Each page carries its images, styles and scripts. Gallery navigation between pages requires the files to be together.
+The only visual specification for this revision is the IBM DESIGN.md published by GetDesign. Its public preview provides the source of comparison for typography, buttons, inputs, tabs and responsive grid behavior. The local design comparison page links the source and QuietDesk screens side by side. [GetDesign specification](https://getdesign.md/ibm/design-md) · [GetDesign component preview](https://getdesign.md/design-md/ibm/preview) · [Published design file](https://github.com/VoltAgent/awesome-design-md/blob/main/design-md/ibm/DESIGN.md)
 
-## Visual directions
+The SHA-256 of the retrieved design file used for the revision was `46f6fd65b5e7524fed1133b9b3c0dd619f9a0f145fbb2b87f3675c701a88f3bd`.
 
-The reference material is GetDesign’s public analysis. The names, artwork, layouts and product control groupings in this atlas belong to the QuietDesk proposal.
+## Review surfaces
 
-| Direction | Application | GetDesign reference |
-| --- | --- | --- |
-| Paper studio | Paper and sage surfaces, forest-green actions, editorial titles, generous spacing and a photographic desktop. Subordinate device IDs, statuses and transport names use a compact secondary style. | [Oura](https://getdesign.md/oura/design-md) |
-| Blueprint console | Blue actions, light-gray work surfaces, stricter corners and a denser rhythm emphasize forms and comparisons. | [IBM](https://getdesign.md/ibm/design-md) |
-| Night workspace | Ink-gray surfaces, fine separators, light text and a pale-green focus color keep the remote image prominent. | [Raycast](https://getdesign.md/raycast/design-md) |
+Open `index.html` for the fifteen product entries, `coverage.html` to jump to a specific operation and its source owner, or `reference.html` to compare a prototype with the public design reference.
 
-Share the visual vocabulary and state terminology across clients. Preserve each platform’s navigation, available roles and consent model. The selector belongs to the design review interface. Gallery thumbnails show the paper direction.
-
-## Interaction model
-
-| Entry | Primary workspace and boundaries |
+| Surface | Application of the design |
 | --- | --- |
-| macOS | Device workbench, viewer window, host controls, file center, account, routes and diagnostics. Only the dedicated host approval flow enables an incoming capability. Viewer inactivity, reconnect and managed lock hide or suspend input as appropriate. |
-| Windows | Native workbench, outbound and inbound sessions, file and network tools, ordinary versus managed deployment. Guest assistance has a separate entry. |
-| Linux | Viewer and persistent host controls reflect X11 or Wayland and portal availability. Shell-owned account and pairing actions retain their command-line context. |
-| iPhone and iPad | A compact destination stack and a tablet sidebar share device semantics. Receiving a screen broadcast is a viewing flow. Starting an iOS broadcast still involves the system ReplayKit action. |
-| Android phone and tablet | Session controls follow touch geometry and orientation. Host capture requires MediaProjection and sending input has a separate accessibility requirement. |
-| Web | Personal, organization and platform users enter distinct workspaces. Trusted-browser pairing, read-only large-screen viewing and the loopback test fixture each have a separate entry. |
-| Temporary assistance | The technician and guest have separate responsibilities. The local guest reviews the identity and scope. Single-window sessions remain view-only. |
-| Services and helpers | Account kernel, managed services, tailnet, relay, media protocol and the update helper contribute states or capabilities to the corresponding client or console. The index points to the visible feature owner. |
+| Desktop clients | Device rows, a connection form and session actions establish the operating workflow. The Linux desktop exposes its sharing backend and shell entry points. |
+| Mobile clients | The phone starts inside the product. Tablet layouts place device selection alongside the selected device or connection form. The Android host distinguishes capture from input permission. |
+| Web workspaces | People, devices, approvals and service desk work sit in role-specific object tables. A focusable search field and the active tab establish the working context. |
+| Browser and TV | Pairing and fingerprint review precede the remote canvas. The large-screen viewing flow supports remote-control focus navigation. |
+| Assistance | Host identity, sharing scope and termination stay visible at the relevant approval stage. Each platform keeps its own window selection and permission rules. |
 
-All identities, files, approval events, plots, network states and session frames in the previews are local fixtures. A reset or reload can restore a sample. No connection, system credential, clipboard, recording or account service is needed. Some secondary forms illustrate a review step and its response. The searchable entries describe screens and related operations.
+The shared layer contains a single set of reference colors. Neutral white and gray surfaces carry content. Blue-60 is the main action color. Controls have square edges with gray dividers. The gallery adapts from 16 columns to eight and then four. Product screens apply the spacing to their own task and form widths. Synthetic account, device, session, authorization and transport states remain visibly identified as review data.
+
+## Typography and export
+
+The Latin text uses IBM Plex Sans Light, Regular and SemiBold distributed by IBM. The browser resolves Chinese glyphs through the system CJK sans-serif fallback. The WOFF2 files are stored in `fonts/` with the SIL Open Font License. [IBM Plex](https://github.com/IBM/plex/tree/master/packages/plex-sans/fonts/complete/woff2)
+
+Run `python3 prototypes/interface-atlas/export.py` to build independent HTML files and their ZIP under `outputs/`. Fonts, their license, pictures, styles and scripts are embedded in each review file as needed. Navigation to another design uses its sibling HTML. Only explicit reference links leave the local package.
 
 ## Artwork
 
-The built-in ImageGen tool generated the studio photograph in `media/studio.webp` and the remote wallpaper in `media/paper.webp`. The gallery previews are captures of the local HTML pages.
+The catalog illustration is in `media/connection-mesh.webp`. It was produced with built-in ImageGen. Platform thumbnails are captures of the local interfaces.
 
-**Studio photograph prompt**
+**ImageGen prompt**
 
-A premium editorial product photograph, landscape 3:2. Architectural tabletop still life of a thin silver open laptop in foreground left-center, a black-framed desktop display on an aluminum stand behind to the right, and a small vertical smartphone on a minimal cradle at front right. Screens show the same tranquil abstract macro photograph of ridgelines made of sculpted folded olive-green, forest-green and pale chartreuse paper, no text or icons or UI. Soft sage-grey seamless studio, stone tabletop and two offset rectangular pale sandstone risers, diagonal afternoon sunlight casting architectural shadows. Shot on medium format, calm art direction for a Swiss design magazine, three-quarter front angle looking slightly down. Beautiful subtle brushed metal and stone texture, restrained and photoreal, all devices fully inside composition, clean silhouettes. No branding, no watermarks, no text, no people, no cables, no plants.
-
-**Remote wallpaper prompt**
-
-A full bleed abstract editorial desktop wallpaper, horizontal landscape 16:9. Macro studio photograph of a tactile sculpture of broad overlapping matte paper ribbons, sage olive green, warm parchment, deep forest green and softly lit celery yellow. Five sweeping ridges sweeping diagonally upwards from lower left to upper right, photographed grazing the edge of the paper so the layers resemble minimalist hills and cast beautifully subtle elongated shadows. Small surface fibers in thick art paper, a soft studio ambient glow. The entire composition is the abstract paper artwork. No text, no device, no monitor, no typography, no symbols, no logos.
+> A pristine editorial technology illustration for a design-system product catalog, high-end IBM engineering visual language. Landscape 4:3 composition on perfectly flat very pale ice-blue background. A large precision-drafted isometric pair of thin rectangular devices: a desktop monitor on its elegant small pedestal at back left, a smaller upright smartphone on the right foreground. Between them a taut flowing, broad coherent blue wire mesh surface, as if a single remote screen is passing between the two displays. Cloisonné-like intricate curved blue grid artwork inside the monitor, cleanly aligned with the flowing mesh. Sophisticated monochrome blueprint illustration made entirely from uniform hairline ink strokes in cobalt blue #0f62fe, occasional darker blue occluded edges, subtle very pale-blue screen fills, flat high-key field. Apparatus fills the frame, fully visible at the edges, pleasant technical beauty, no typography, no numbers, no interface, no branding, no arrows, no logos, no gradients in the background, no sparkle, no shadows, no cones or floating decorative objects. Crisp fine drafting, coherent perspective and ample clear margin, print quality.

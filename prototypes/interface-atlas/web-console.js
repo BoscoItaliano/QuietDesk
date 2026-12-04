@@ -3,54 +3,54 @@
   const platform = document.body.dataset.workspace;
   const pages = window.WEB_ATLAS[platform];
   const spaces = {
-    'web-admin':['平台管理','Infrastructure','运行总览','超级管理员'],
-    'web-portal':['个人门户','Personal workspace','我的工作台','lin · 个人账号'],
-    'web-org':['组织服务台','Service desk','服务台','North Studio · 组织']
+    'web-admin':['平台管理','超级管理员'],
+    'web-portal':['个人门户','lin · 个人账号'],
+    'web-org':['组织服务台','North Studio · 组织']
   };
-  const [name,english,,role] = spaces[platform];
+  const [name,role] = spaces[platform];
   const esc = str => String(str ?? '').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
   const groups = Array.from(new Set(pages.map(p=>p.group)));
   const receipts = new Map();
   const filters = new Map();
   const rows = new Map(pages.filter(p=>p.data).map(p=>[p.id,p.data.rows.map(r=>[...r])]));
-  const localLink = (id,label) => '<a href="#'+id+'" class="w-link">'+label+' <span aria-hidden="true">↗</span></a>';
-  const mainTools = {
-    'web-admin':[['networks','公共网络'],['relays','平台中继'],['devices','登记设备'],['traffic','流量用量']],
-    'web-portal':[['enroll','登记新设备'],['browser','浏览器设备目录'],['security','账号安全'],['lines','个人线路']],
-    'web-org':[['ticket','查看工单'],['booking','排班与预约'],['access','委派与审批'],['integrations','外部集成']]
-  };
-  const symbols = {'工作区':'◉','基础设施':'⌘','账号与设备':'◫','治理':'≡','个人空间':'◫','连接线路':'⌁','身份':'◉','服务工作':'◫','成员与资产':'◇','访问与审计':'≡'};
-  function navbar(current) {
-    return '<aside class="w-nav"><header class="w-brand"><i class="qa-mark" aria-hidden="true"></i><div>QuietDesk<small>'+name+'</small></div></header><nav aria-label="工作区功能">'+groups.map(group=>'<div class="w-navgroup"><b>'+group+'</b>'+pages.filter(p=>p.group===group).map(p=>'<a href="#'+p.id+'" '+(current.id===p.id?'aria-current="page"':'')+'><i aria-hidden="true">'+symbols[group]+'</i>'+p.title+'</a>').join('')+'</div>').join('')+'</nav><footer><span class="w-avatar">'+(platform==='web-portal'?'L':'Q')+'</span>'+role+'</footer></aside>';
+  const toolLink = (id,label) => '<a class="w-link" href="#'+id+'">'+label+' <span aria-hidden="true">→</span></a>';
+  function navigation(p) {
+    const all = groups.map(group=>{
+      const selected = group===p.group;
+      return '<details class="w-navsection" '+(selected?'open':'')+'><summary>'+group+'</summary><div>'+pages.filter(item=>item.group===group).map(item=>'<a href="#'+item.id+'" '+(item.id===p.id?'aria-current="page"':'')+'>'+item.title+'</a>').join('')+'</div></details>';
+    }).join('');
+    return '<aside class="w-nav" id="product-nav" aria-label="'+name+'导航"><div class="w-nav-title">'+name+'</div>'+all+'</aside>';
   }
-  function diagram() {
-    return '<div class="w-diagram" aria-label="账号服务与 Headscale、中继的逻辑关系示意"><div class="w-gridplane"></div><div class="w-path path-1"></div><div class="w-path path-2"></div><a class="diagram-node node-a" href="#accounts"><i>Q</i><span>账号服务</span><small>CONTROL PLANE</small></a><a class="diagram-node node-b" href="#networks"><i>⌘</i><span>Headscale</span><small>PUBLIC NETWORK</small></a><a class="diagram-node node-c" href="#relays"><i>↔</i><span>TLS 中继</span><small>RELAY NODE</small></a></div>';
+  function productBar() {
+    const cross = platform==='web-portal'?'<a href="web-org.html">组织服务台</a>':'<a href="web-portal.html">个人门户</a>';
+    return '<header class="w-productbar"><button class="w-menu" aria-controls="product-nav" aria-expanded="false" aria-label="显示功能导航">☰</button><a class="w-wordmark" href="#'+pages[0].id+'">Quiet<span>Desk</span></a><span class="w-product-name">'+name+'</span><div class="w-account-menu">'+cross+'<details><summary>'+role+' <span aria-hidden="true">⌄</span></summary><a href="web-portal.html#signin">退出登录</a></details></div></header>';
   }
-  function stats(items) {
-    return '<dl class="w-stats">'+items.map(([label,value])=>'<div><dt>'+label+'</dt><dd>'+value+'</dd></div>').join('')+'</dl>';
-  }
-  function hero(p) {
-    if (p.id==='overview' && platform==='web-admin') {
-      return '<section class="w-topology"><div class="w-hero-title"><div><small>NETWORK TOPOLOGY</small><h2>网络拓扑</h2></div>'+localLink('networks','管理实例')+'</div>'+diagram()+'<div class="w-caption"><span class="w-tick">●</span> 控制平面与转发节点的逻辑关系 <span>示例部署</span></div></section>'+
-        stats([['登记设备','04'],['在线设备','02'],['今日登录','06'],['今日 ID 会话 / 失败','03 / 01']])+
-        tableHTML('健康与维护',['资源','范围','最近检查','处理情况'],[['公共网络','East / 01','08:40 UTC','健康'],['平台中继','Relay West','—','待自检'],['数据清理','账号服务','08:00 UTC','已完成'],['平台中继用量','UTC 今日','节点已上报','128 MiB']]);
-    }
-    if (p.id==='overview') {
-      return '<section class="w-feature"><div><small>MY DEVICES</small><h2>Studio Mac</h2><p><i class="w-dot"></i> 名下设备 · macOS</p>'+localLink('devices','管理我的设备')+'</div><div class="w-device-art" aria-hidden="true"><div class="w-monitor"><div></div></div><div class="w-handset"></div></div></section>'+
-        stats([['名下设备','02'],['当前在线','01'],['平台中继 · UTC 今日','128 MiB']])+
-        tableHTML('我的连接资源',['资源','归属','当前情况'],[['公共网络','East / 01','可用'],['个人组网','研究室','凭据已配置'],['浏览器入口','Studio Mac','等待签发票据']]);
-    }
-    if (p.id==='helpdesk') {
-      return '<section class="w-feature w-dispatch"><div><small>NORTH STUDIO</small><h2>今日待跟进</h2><p>显示器连接 · 解决期限 10:00</p>'+localLink('ticket','打开工单 QD-08')+'</div><div class="w-dispatch-art" aria-hidden="true"><div>QD / 08</div><div>10:00</div><span>●</span></div></section>';
-    }
-    return '';
-  }
-  function tableHTML(title,head,body,links) {
-    return '<section class="w-records"><header><h2>'+title+'</h2><label class="w-search"><span aria-hidden="true">⌕</span><input type="search" aria-label="筛选当前示例记录" placeholder="筛选当前记录"></label></header><div class="w-tablewrap"><table><thead><tr>'+head.map(h=>'<th scope="col">'+esc(h)+'</th>').join('')+'</tr></thead><tbody>'+body.map(row=>'<tr>'+row.map((value,i)=>'<td>'+(i===0 && links ? '<a href="#ticket">'+esc(value)+'</a>' : esc(value))+'</td>').join('')+'</tr>').join('')+'</tbody></table></div><p class="w-empty" hidden>没有符合条件的示例记录。</p></section>';
+  const metric=(label,value,foot)=>'<div><dt>'+label+'</dt><dd>'+value+'</dd><span>'+foot+'</span></div>';
+  function tableHTML(title,head,body,links=false,actions='') {
+    return '<section class="w-records"><header><h2>'+title+'</h2>'+actions+'</header><div class="w-tabletools"><label class="w-search"><span aria-hidden="true"></span><input type="search" aria-label="筛选'+title+'" placeholder="搜索当前记录"></label></div><div class="w-tablewrap" tabindex="0" aria-label="'+title+'"><table><thead><tr>'+head.map(h=>'<th scope="col">'+esc(h)+'</th>').join('')+'</tr></thead><tbody>'+body.map(row=>'<tr>'+row.map((value,i)=>'<td>'+(i===0&&links?'<a href="#ticket">'+esc(value)+'</a>':esc(value))+'</td>').join('')+'</tr>').join('')+'</tbody></table></div><p class="w-empty" '+(body.length?'hidden':'')+'>没有符合条件的记录。</p></section>';
   }
   function operations(p) {
     if (!p.actions.length) return '';
-    return '<section class="w-actions"><h2>可用操作</h2><div>'+p.actions.map(op=>'<a href="#'+p.id+'--'+op.id+'"><span>'+esc(op.name)+'</span><i aria-hidden="true">↗</i></a>').join('')+'</div></section>';
+    return '<section class="w-actions"><h2>操作</h2><div>'+p.actions.map(op=>'<a href="#'+p.id+'--'+op.id+'">'+esc(op.name)+' <span aria-hidden="true">→</span></a>').join('')+'</div></section>';
+  }
+  function topology() {
+    return '<section class="w-topology"><header><h2>节点关系</h2><p>账号控制面与两类网络服务</p></header><div class="w-lines"><a class="w-parent" href="#accounts"><i aria-hidden="true"></i><b>QuietDesk</b><small>账号服务</small></a><div class="w-branches"><a href="#networks"><i aria-hidden="true"></i><b>Headscale</b><small>公共网络</small></a><a href="#relays"><i aria-hidden="true"></i><b>TLS Relay</b><small>平台中继</small></a></div></div></section>';
+  }
+  let resourceTab='networks',ticketTab='全部';
+  function adminHome() {
+    const data=pages.find(p=>p.id===resourceTab);
+    return '<dl class="w-metrics">'+metric('登记设备','4','所有账号')+metric('在线设备','2','最近心跳')+metric('今日登录','6','UTC 当日')+metric('今日 ID 会话','3','其中 1 次失败')+'</dl><div class="w-workgrid"><div class="w-object-panel"><div class="w-tabs" aria-label="资源类型">'+[['networks','公共网络'],['relays','平台中继'],['devices','终端设备']].map(([id,t])=>'<button type="button" data-resource="'+id+'" aria-pressed="'+(id===resourceTab)+'">'+t+'</button>').join('')+'</div>'+tableHTML(data.title,data.data.head,rows.get(data.id),false,toolLink(data.id,'管理'+data.title))+'</div>'+topology()+'</div>';
+  }
+  function personalHome() {
+    const deviceRows=rows.get('devices'),registered=deviceRows.filter(r=>!['待批准','已拒绝'].includes(r[2]));
+    const pending=deviceRows.filter(r=>r[2]==='待批准');
+    return '<div class="w-portal-grid"><section class="w-device-list"><header><h2>我的设备</h2>'+toolLink('devices','设备管理')+'</header>'+registered.map(r=>'<a class="w-device" href="#devices"><i aria-hidden="true" class="'+(r[1]==='macOS'?'w-desktop-icon':'w-tablet-icon')+'"></i><div><strong>'+esc(r[0])+'</strong><small>'+esc(r[1])+'</small></div><span class="w-status"><i class="'+(r[2]==='在线'?'online':'')+'"></i>'+esc(r[2])+'</span><span class="w-arrow">→</span></a>').join('')+'</section><section class="w-pending"><small>登录审批</small><h2>'+pending.length+' 个待确认请求</h2><p>'+ (pending.length?'核对 '+esc(pending[0][0])+' 的设备信息与来源。':'当前没有等待审批的设备。')+'</p>'+toolLink(pending.length?'devices--approve':'devices',pending.length?'复核新设备':'查看设备')+'</section></div><div class="w-resource-links">'+[['browser','浏览器设备目录','核对可信浏览器与短时票据。'],['lines','个人线路','查看组网方式与线路状态。'],['security','账号安全','管理验证方式和账号访问。']].map(([id,t,desc])=>'<a href="#'+id+'"><h2>'+t+'</h2><p>'+desc+'</p><span>→</span></a>').join('')+'</div>';
+  }
+  function orgHome(p) {
+    const queue=rows.get('helpdesk');
+    const chosen=queue.filter(r=>ticketTab==='全部'||(ticketTab==='待分配'?r[1]==='待分配':r[3]===ticketTab));
+    const shifts=rows.get('booking');
+    return '<div class="w-org-grid"><div><div class="w-tabs" aria-label="工单范围">'+['全部','进行中','待分配','已关闭'].map(t=>'<button type="button" data-ticket="'+t+'" aria-pressed="'+(ticketTab===t)+'">'+t+'</button>').join('')+'</div>'+tableHTML('工单队列',p.data.head,chosen,true,toolLink('helpdesk--filter','日期与时区'))+'</div><section class="w-shifts"><header><h2>班次与席位</h2><p>按设备查看可预约时段</p></header>'+shifts.map(s=>'<a href="#booking"><small>'+s[1]+'</small><strong>'+s[0]+'</strong><span>'+s[2]+' 个席位 · '+s[3]+'</span></a>').join('')+toolLink('booking','打开排班')+'</section></div>';
   }
   function inputHTML(f,i) {
     if (typeof f==='string') f={label:f};
@@ -99,9 +99,9 @@
   }
   function publicScreen(p,op) {
     const isLogin=p.id==='signin';
-    const front=isLogin?'<form id="public-login" class="s-sheet"><h2>进入个人空间</h2><label>用户名或已验证邮箱<input autocomplete="off" required placeholder="lin（演示）"></label><label>演示密码<input autocomplete="off" type="password" required></label><label>动态码或恢复码（可选）<input autocomplete="off"></label><button class="w-primary">登录演示账号</button><a class="w-link" href="#public-sso">使用企业身份 →</a></form>':'<section class="s-sheet"><h2>企业身份提供方</h2><p>目录登录与浏览器转向由组织配置决定。</p>'+localLink('public-sso--provider','选择提供方')+localLink('signin','返回密码登录')+'</section>';
+    const front=isLogin?'<form id="public-login" class="s-sheet"><h2>进入个人空间</h2><label>用户名或已验证邮箱<input autocomplete="off" required placeholder="lin（演示）"></label><label>演示密码<input autocomplete="off" type="password" required></label><label>动态码或恢复码（可选）<input autocomplete="off"></label><button class="w-primary">登录演示账号</button><a class="w-link" href="#public-sso">使用企业身份 →</a></form>':'<section class="s-sheet"><h2>企业身份提供方</h2><p>目录登录与浏览器转向由组织配置决定。</p>'+toolLink('public-sso--provider','选择提供方')+toolLink('signin','返回密码登录')+'</section>';
     const receipt=receipts.get(p.id);
-    app.innerHTML='<main class="s-wrap"><header class="s-toolbar"><div class="s-brand"><i class="qa-mark" aria-hidden="true"></i>QuietDesk<span>账号服务</span></div></header><div class="s-title"><h1>'+p.title+'</h1></div><div class="s-pair"><section class="s-identity"><small>ACCOUNT ACCESS</small><div class="s-identity-shape" aria-hidden="true"><i></i><b></b></div><h2>'+ (isLogin?'欢迎登录 QuietDesk':'连接组织身份')+'</h2><p>'+p.detail+'</p></section>'+front+'</div>'+(receipt?'<aside class="w-receipt" role="status"><b>'+esc(receipt[0])+'</b><span>'+esc(receipt[1])+'</span></aside>':'')+operations(p)+'</main>';
+    app.innerHTML='<main class="s-wrap"><header class="s-toolbar"><a href="#signin" class="w-wordmark">Quiet<span>Desk</span></a><span>账号服务</span></header><div class="w-login-grid"><div><p class="w-crumb">账号服务 &nbsp; / &nbsp; 身份验证</p><h1>'+p.title+'</h1><p>'+p.detail+'</p></div>'+front+'</div>'+(receipt?'<aside class="w-receipt" role="status"><b>'+esc(receipt[0])+'</b><span>'+esc(receipt[1])+'</span></aside>':'')+operations(p)+'</main>';
     const form=app.querySelector('#public-login');
     if(form)form.onsubmit=e=>{e.preventDefault();location.hash='overview';};
     if(op)formDialog(p,op);
@@ -113,18 +113,18 @@
     const op=p.actions.find(x=>x.id===opId);
     if(platform==='web-portal' && ['signin','public-sso'].includes(p.id)){publicScreen(p,op);return;}
     const receipt=receipts.get(p.id);
-    const nextWorkspace=platform==='web-portal'?'<a class="w-cross" href="web-org.html">进入组织服务台 ↗</a>':'<a class="w-cross" href="web-portal.html">个人门户 ↗</a>';
-    const cross='<div class="w-context">'+nextWorkspace+'<a href="web-portal.html#signin">退出登录</a></div>';
-    app.innerHTML='<div class="w-shell">'+navbar(p)+'<main class="w-main"><div class="w-bread"><button class="w-menu" aria-expanded="false">☰ 功能</button><span>'+name+'　/　'+p.group+'</span>'+cross+'</div><div class="w-head"><div><small>'+english.toUpperCase()+'</small><h1>'+p.title+'</h1><p>'+p.detail+'</p></div></div>'+
-      (receipt?'<aside role="status" class="w-receipt"><b>演示回执 · '+esc(receipt[0])+'</b><span>'+esc(receipt[1])+'</span></aside>':'')+hero(p)+
-      (p.data?tableHTML(p.id==='helpdesk'?'工单队列':'示例记录',p.data.head,filters.get(p.id)||rows.get(p.id),p.id==='helpdesk'):'')+operations(p)+
-      (p.id==='accounts'?'<p>'+localLink('account-usage','查看 lin 的中继用量流水')+'</p>':'')+
-      (p.id==='browser'?'<p>'+localLinkExternal('web-viewer.html','打开可信控制器设计稿')+'</p>':'')+
-      ((p.id==='overview'||p.id==='helpdesk')?'<div class="w-shortcuts">'+mainTools[platform].map(([id,t])=>localLink(id,t)).join('')+'</div>':'')+
-      '</main></div>';
+    const home=p===pages[0];
+    const pageAction=home?({'web-admin':['accounts--create','创建账号'],'web-portal':['enroll','登记新设备'],'web-org':['helpdesk--create','新建工单']})[platform]:null;
+    const head='<header class="w-pagehead"><div><p class="w-crumb">'+name+' &nbsp; / &nbsp; '+p.group+'</p><h1>'+p.title+'</h1><p>'+p.detail+'</p></div>'+(pageAction?'<a class="w-primary" href="#'+pageAction[0]+'">'+pageAction[1]+' <span>＋</span></a>':'')+'</header>';
+    const body=home?(platform==='web-admin'?adminHome():platform==='web-org'?orgHome(p):personalHome()):(p.data?tableHTML(p.title,p.data.head,filters.get(p.id)||rows.get(p.id)):'')+operations(p);
+    app.innerHTML=productBar()+'<div class="w-shell">'+navigation(p)+'<main class="w-main">'+head+(receipt?'<aside role="status" class="w-receipt"><b>'+esc(receipt[0])+'</b><span>'+esc(receipt[1])+'</span></aside>':'')+body+
+      (p.id==='accounts'?'<p>'+toolLink('account-usage','查看 lin 的中继用量流水')+'</p>':'')+
+      (p.id==='browser'?'<p>'+localLinkExternal('web-viewer.html','打开可信控制器')+'</p>':'')+'</main></div>';
     const menu=app.querySelector('.w-menu');
-    menu.onclick=()=>{const shown=app.classList.toggle('nav-open');menu.setAttribute('aria-expanded',String(shown));};
     app.classList.remove('nav-open');
+    menu.onclick=()=>{const shown=app.classList.toggle('nav-open');menu.setAttribute('aria-expanded',String(shown));};
+    app.querySelectorAll('[data-resource]').forEach(btn=>btn.onclick=()=>{resourceTab=btn.dataset.resource;render();app.querySelector('[data-resource="'+resourceTab+'"]').focus();});
+    app.querySelectorAll('[data-ticket]').forEach(btn=>btn.onclick=()=>{ticketTab=btn.dataset.ticket;render();app.querySelector('[data-ticket="'+ticketTab+'"]').focus();});
     app.querySelectorAll('.w-search input').forEach(f=>f.oninput=()=>{const block=f.closest('.w-records');const tr=Array.from(block.querySelectorAll('tbody tr'));tr.forEach(row=>row.hidden=!row.textContent.toLowerCase().includes(f.value.toLowerCase()));block.querySelector('.w-empty').hidden=tr.some(row=>!row.hidden);});
     if(op) formDialog(p,op);
   }

@@ -10,7 +10,7 @@ SOURCE = Path(__file__).resolve().parent
 OUTPUT = SOURCE.parents[1] / "outputs" / "quietdesk-interface-atlas"
 styles = re.compile(r'<link\b[^>]*\brel="stylesheet"[^>]*\bhref="([^"]+)"[^>]*>', re.I)
 scripts = re.compile(r'<script\b[^>]*\bsrc="([^"]+)"[^>]*>\s*</script>', re.I)
-asset_refs = re.compile(r'(?<![\w/.-])(?:media/)?[\w-]+\.(?:webp|png|jpg)\b')
+asset_refs = re.compile(r'(?<![\w/.-])(?:(?:media|fonts)/)?[\w-]+\.(?:webp|png|jpg|woff2)\b')
 
 
 def data_url(path):
@@ -33,13 +33,16 @@ def build(page):
     markup = embed_assets(markup)
     markup = styles.sub(lambda m: "<style>\n" + embed_assets((SOURCE / m[1]).read_text()) + "\n</style>", markup)
     blocks = []
-    if page.name == "index.html":
+    if page.name in {"index.html", "reference.html"}:
         previews = {path.stem: data_url(path) for path in sorted((SOURCE / "media").glob("*.webp"))
-                    if (SOURCE / (path.stem + ".html")).is_file()}
+                    if (SOURCE / (path.stem + ".html")).is_file()
+                    and (page.name == "index.html" or path.stem in {"macos", "iphone", "web-admin"})}
         blocks.append("window.ATLAS_PREVIEWS=" + json.dumps(previews) + ";")
     for script in local_scripts:
         code = embed_assets((SOURCE / script).read_text())
         blocks.append(code.replace("</script", r"<\/script"))
+    license_text = (SOURCE / "fonts" / "OFL.txt").read_text()
+    markup = markup.replace("</head>", '<script type="text/plain" id="font-license">\n' + license_text + '</script>\n</head>')
     return markup.replace("</body>", "<script>\n" + "\n;\n".join(blocks) + "\n</script>\n</body>")
 
 

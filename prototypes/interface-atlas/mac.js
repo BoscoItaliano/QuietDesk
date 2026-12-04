@@ -17,13 +17,22 @@
   const input=(label,value,attr='')=>field(label,'<input value="'+value+'" '+attr+'>');
   const hint=(text='')=>'<div role="status" class="mac-status">'+esc(text)+'</div>';
   const buttons=(...s)=>'<div class="mac-actions">'+s.join('')+'</div>';
-  function head(item,extra='') {return '<div class="mac-head"><div><div class="mac-k">MacOS &nbsp; / &nbsp; '+sections[item.section][1]+'</div><h1>'+item.title+'</h1></div>'+extra+'</div>'}
+  function head(item) {
+    return '<header class="mac-head"><div class="mac-k">QuietDesk / '+sections[item.section][0]+'</div><h1>'+item.title+'</h1></header>';
+  }
   const info=items=>'<dl class="mac-metric">'+items.map(([k,v])=>'<div><dt>'+k+'</dt><dd>'+v+'</dd></div>').join('')+'</dl>';
+  const deviceSamples=[
+    {name:'工作室 Mac mini',os:'macOS',address:'studio.local',entry:'records'},
+    {name:'排版工作站',os:'Windows',address:'192.0.2.18',entry:'records'}
+  ];
   function devices() {
-    return '<div class="mac-grid"><section class="mac-feature"><span class="mac-k">最近使用</span><div><h2>工作室 Mac mini</h2><p>macOS &nbsp; / &nbsp; studio.local</p>'+buttons(link('connect','连接设备 →',true),link('transfer','文件传输'))+'</div></section>'+
-      panel('连接到设备',select('连接方式',['设备 ID','地址连接','粘贴邀请','外部协议'])+'<label class="mac-label">连接目标<input data-home-target placeholder="输入设备 ID 或地址" autocomplete="off"></label>'+button('home-connect','填写连接信息 →',true))+'</div>'+
-      '<div class="mac-split mac-lower">'+panel('我的设备',row('records','▣','工作室 Mac mini','已保存 · macOS','已收藏')+row('records','▤','排版工作站','已保存 · Windows','详情')+row('discovery','⌁','发现附近设备','Bonjour 局域网发现'))+
-      panel('本机与会话',row('sharing','⇡','共享此 Mac','屏幕录制与键鼠权限分开确认')+row('viewer','◉','远程桌面样例','查看工具栏、断线和控制状态')+row('wall','▦','屏幕墙','逐台查看已获批准的画面'))+'</div>';
+    const table='<table class="mac-file mac-devices"><thead><tr><th>设备名称</th><th>操作系统</th><th>连接地址</th><th>记录</th></tr></thead><tbody>'+deviceSamples.map(d=>'<tr><td><a href="#'+d.entry+'">'+d.name+'</a></td><td>'+d.os+'</td><td>'+d.address+'</td><td>已保存</td></tr>').join('')+'</tbody></table>';
+    return '<div class="mac-home"><section class="mac-connect-card"><h2>发起连接</h2>'+select('连接方式',['设备 ID','地址连接','粘贴邀请','外部协议'])+'<label class="mac-label">连接目标<input data-home-target placeholder="设备 ID、地址或邀请内容" autocomplete="off"></label>'+button('home-connect','继续连接　→',true)+'</section>'+
+      '<section class="mac-recent"><div class="mac-device-drawing" role="img" aria-label="保存的桌面电脑"><i></i><b></b><span></span></div><div class="mac-recent-copy"><div class="mac-k">最近使用的设备</div><h2>工作室 Mac mini</h2><p class="mac-address">studio.local</p>'+buttons(link('connect','连接资料　→'),link('transfer','文件传输　→'))+'</div></section></div>'+
+      '<section class="mac-registry"><div class="mac-band-title"><h2>设备目录</h2>'+link('discovery','发现附近设备　→')+'</div>'+table+'</section><nav class="mac-shortcuts" aria-label="工作区操作">'+row('sharing','⇡','共享此 Mac','检查共享与系统权限')+row('viewer','▣','远程桌面','查看演示会话')+row('wall','▦','屏幕墙','逐台核对观看授权')+'</nav>';
+  }
+  function remoteDocument(){
+    return '<div class="mac-document"><div class="mac-documentbar">预览　/　版式校样.pdf</div><div class="mac-documentpage"><small>图稿校对</small><strong>版式校样</strong><div class="mac-proofbars" aria-hidden="true"><i></i><i></i><i></i><i></i></div><span>页面 1 / 1</span></div></div>';
   }
   function connect() {
     const m=state.method;
@@ -40,7 +49,7 @@
   function viewer(){
     const hidden=['重连中','组织会话已锁定','已断开'].includes(state.session);
     const buttonsForState=state.session==='已断开'?link('connect','重新连接',true):state.session==='正在控制'?button('release','释放控制',true):hidden?link('recovery','查看恢复步骤',true):button('request-control','申请键鼠控制',true);
-    return '<section class="mac-panel"><div class="mac-k">'+esc(state.device)+' &nbsp; / &nbsp; 远端画面样例</div><div class="mac-screen '+(hidden?'hidden-screen':'')+'"><span class="screen-id">'+esc(state.session)+'</span></div>'+buttons(buttonsForState,state.session==='等待主机批准'?button('allow-control','模拟主机批准'):'',link('quality','画质'),link('display','显示器'),link('chat','聊天与截图'),button('disconnect','断开'))+'</section><div class="mac-split mac-lower">'+panel('状态样例',buttons(button('view-only','仅观看'),button('retry','重连中'),button('locked','组织空闲锁定')))+panel('当前通道',info([['输入归属',state.session==='正在控制'?'本机控制':'输入已暂停'],['释放快捷键','⌃ ⌥ Esc']]))+'</div>';
+    return '<section class="mac-panel"><div class="mac-k">'+esc(state.device)+' &nbsp; / &nbsp; 远端画面样例</div><div class="mac-screen '+(hidden?'hidden-screen':'')+'">'+(hidden?'':remoteDocument())+'<span class="screen-id">'+esc(state.session)+'</span></div>'+buttons(buttonsForState,state.session==='等待主机批准'?button('allow-control','模拟主机批准'):'',link('quality','画质'),link('display','显示器'),link('chat','聊天与截图'),button('disconnect','断开'))+'</section><div class="mac-split mac-lower">'+panel('状态样例',buttons(button('view-only','仅观看'),button('retry','重连中'),button('locked','组织空闲锁定')))+panel('当前通道',info([['输入归属',state.session==='正在控制'?'本机控制':'输入已暂停'],['释放快捷键','⌃ ⌥ Esc']]))+'</div>';
   }
   function sharing(){
     return '<div class="mac-grid">'+panel('本机身份','<div class="mac-key">工作室 MacBook</div><div class="mac-readout">482 710 365</div>'+info([['桌面共享',state.sharing?'已开启（样例）':'已关闭'],['屏幕录制','已生效（样例）'],['辅助功能','等待重新检测']])+buttons(button('share',state.sharing?'停止演示共享':'开启演示共享',true),link('permissions','权限指引')))+panel('访问范围',row('incoming','◎','来访审批','个人、组织、屏幕墙和演示')+row('browser','▣','浏览器邀请','核对可信来源与指纹')+row('trust','⌘','配对码与信任','二维码、旧码和已信任设备')+row('hostfiles','▱','共享文件夹','设置目录范围'))+'</div>';
@@ -56,7 +65,7 @@
     panel('诊断档案',row('traffic','⌁','连接诊断报告','分路径流量与分段画质')+row('lines','◎','账号线路','公共节点和个人线路')+row('proxy','⇄','出站代理','范围、协议和必经策略'))+'</div>';
   }
   function wall(){
-    return '<div class="mac-split">'+panel('工作室 Mac mini','<div class="wall-preview" aria-label="已批准的样例画面"></div><p>已现场批准 · 仅观看</p>'+link('viewer','打开会话'))+panel('排版工作站','<div class="wall-preview off">'+(state.wall?'请求已送达':'等待现场同意')+'</div><p>批准前隐藏缩略图。</p>'+button('wall','重新请求'))+'</div>';
+    return '<div class="mac-split">'+panel('工作室 Mac mini','<div class="wall-preview" aria-label="已批准的样例画面"><span>预览　/　版式校样.pdf</span></div><p>已现场批准 · 仅观看</p>'+link('viewer','打开会话'))+panel('排版工作站','<div class="wall-preview off">'+(state.wall?'请求已送达':'等待现场同意')+'</div><p>批准前隐藏缩略图。</p>'+button('wall','重新请求'))+'</div>';
   }
   function presentation(){
     const active=state.room==='演示中',full=state.seats>=4;
@@ -105,8 +114,12 @@
     const item=views[route],group=item.section;
     nav.innerHTML=Object.entries(sections).map(([k,[t]])=>'<a href="#'+first[k]+'" '+(k===group?'aria-current="page"':'')+'><i>'+symbols[k]+'</i>'+t+'</a>').join('');
     const tabs='<nav class="mac-tabs" aria-label="功能面板">'+Object.entries(views).filter(([,v])=>v.section===group).map(([k,v])=>'<a class="mac-taglink" href="#'+k+'" '+(route===k?'aria-current="page"':'')+'>'+v.title+'</a>').join('')+'</nav>';
-    const primary=route==='devices'?link('connect','＋ 新建连接',true):'';
-    scene.innerHTML=head(item,primary)+(route==='devices'?'':tabs)+(custom[route]?custom[route]():generic(item))+(route==='devices'?'<div class="mac-lower">'+tabs+'</div>':'');
+    const panelContent=custom[route]?custom[route]():generic(item);
+    if(route==='devices') {
+      scene.innerHTML=head(item)+panelContent+'<div class="mac-more"><h2>更多设备操作</h2>'+tabs+'</div>';
+    } else {
+      scene.innerHTML=head(item)+'<div class="mac-workspace">'+tabs+'<div class="mac-content">'+panelContent+'</div></div>';
+    }
     scene.querySelectorAll('[data-field]').forEach(el=>{const key=el.dataset.field;if(saved.has(key)){if(el.type==='checkbox')el.checked=saved.get(key);else el.value=saved.get(key)}});
     document.title=item.title+' · macOS · QuietDesk';
   }
