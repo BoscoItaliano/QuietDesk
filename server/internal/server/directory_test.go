@@ -115,6 +115,7 @@ func TestPresenceDirectoryAndRevisionFollowOnlineTransitions(t *testing.T) {
 		Sharing: true, Port: 5908, UDP: true, AccountDirect: true, LAN: []string{"192.168.20.5"}, AppVersion: "0.8.0",
 		Caps: []string{"host", "viewer"}, Lines: []wire.PresenceLine{{Line: "platform", IP: "100.64.0.20", State: "running"}},
 		Relay: &wire.RelayPresence{Node: "r1", Online: true}, IDConnect: &wire.IDConnectPresence{Accept: true, Confirm: true},
+		PublicDirect: &wire.PublicDirectEndpoint{IP: "2001:4860:0000::1", Port: 15908},
 	}
 	first := signed[wire.PresenceResponse](t, host, http.MethodPost, "/presence", payload, http.StatusOK)
 	if !first.OK || first.Rev != initial.Rev+1 || first.Interval != 30 {
@@ -125,6 +126,9 @@ func TestPresenceDirectoryAndRevisionFollowOnlineTransitions(t *testing.T) {
 	cursor = response.Cursor
 	dir := signed[wire.DirectoryResponse](t, viewer, http.MethodGet, "/devices", nil, http.StatusOK)
 	remote := directoryMember(t, dir, host.Device.UUID)
+	if remote.PublicDirect == nil || *remote.PublicDirect != (wire.PublicDirectEndpoint{IP: "2001:4860::1", Port: 15908}) {
+		t.Fatalf("missing or noncanonical public endpoint: %+v", remote.PublicDirect)
+	}
 	if len(dir.Devices) != 2 || !remote.Online || remote.Sharing == nil || !*remote.Sharing || remote.Port != 5908 ||
 		len(remote.LAN) != 1 || remote.LAN[0] != "192.168.20.5" || len(remote.Lines) != 1 ||
 		remote.Lines[0].IP != "100.64.0.19" || remote.Relay == nil || !remote.Relay.Online || remote.IDConnect == nil || !remote.IDConnect.Accept {
@@ -146,7 +150,7 @@ func TestPresenceDirectoryAndRevisionFollowOnlineTransitions(t *testing.T) {
 	}
 	setLineOwner(account.ID, assignedInstance)
 	foreign := signed[wire.DirectoryResponse](t, outsider, http.MethodGet, "/devices", nil, http.StatusOK)
-	if len(foreign.Devices) != 1 || foreign.Devices[0].UUID != outsider.Device.UUID || len(foreign.Devices[0].LAN) != 0 {
+	if len(foreign.Devices) != 1 || foreign.Devices[0].UUID != outsider.Device.UUID || len(foreign.Devices[0].LAN) != 0 || foreign.Devices[0].PublicDirect != nil {
 		t.Fatal("another account could see presence data")
 	}
 
@@ -154,6 +158,11 @@ func TestPresenceDirectoryAndRevisionFollowOnlineTransitions(t *testing.T) {
 	invalid := payload
 	invalid.LAN = []string{"224.0.0.1"}
 	fail(t, host, http.MethodPost, "/presence", invalid, wire.CodeBadRequest)
+	invalid = payload
+	for _, ip := range []string{"localhost", "127.0.0.1", "192.168.1.4", "100.64.0.1", "169.254.169.254", "::ffff:127.0.0.1"} {
+		invalid.PublicDirect = &wire.PublicDirectEndpoint{IP: ip, Port: 15908}
+		fail(t, host, http.MethodPost, "/presence", invalid, wire.CodeBadRequest)
+	}
 	stable := signed[wire.PresenceResponse](t, host, http.MethodPost, "/presence", payload, http.StatusOK)
 	if stable.Rev != first.Rev {
 		t.Fatal("identical heartbeat bumped availability revision")
@@ -166,6 +175,15 @@ func TestPresenceDirectoryAndRevisionFollowOnlineTransitions(t *testing.T) {
 		t.Fatal("changed report did not advance the revision")
 	}
 	cursor = response.Cursor
+	payload.PublicDirect = nil
+	moved = signed[wire.PresenceResponse](t, host, http.MethodPost, "/presence", payload, http.StatusOK)
+	response = signed[wire.EventsResponse](t, viewer, http.MethodGet, eventPath(cursor, 0), nil, http.StatusOK)
+	assertDirectoryEvent(t, response, moved.Rev)
+	cursor = response.Cursor
+	dir = signed[wire.DirectoryResponse](t, viewer, http.MethodGet, "/devices", nil, http.StatusOK)
+	if directoryMember(t, dir, host.Device.UUID).PublicDirect != nil {
+		t.Fatal("withdrawn public endpoint remained visible")
+	}
 	if err := f.service.Presence.Sweep(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +204,7 @@ func TestPresenceDirectoryAndRevisionFollowOnlineTransitions(t *testing.T) {
 	dir = signed[wire.DirectoryResponse](t, viewer, http.MethodGet, "/devices", nil, http.StatusOK)
 	remote = directoryMember(t, dir, host.Device.UUID)
 	if remote.Online || remote.LastSeen != seen || remote.Sharing != nil || remote.UDP != nil || remote.AccountDirect != nil ||
-		len(remote.LAN) != 0 || len(remote.Lines) != 0 || remote.Relay != nil || remote.IDConnect != nil {
+		len(remote.LAN) != 0 || len(remote.Lines) != 0 || remote.Relay != nil || remote.IDConnect != nil || remote.PublicDirect != nil {
 		t.Fatal("offline directory exposed volatile values")
 	}
 

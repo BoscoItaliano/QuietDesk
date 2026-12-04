@@ -44,3 +44,28 @@ func TestRouteBatchesDeferNetworkWorkUntilFallback(t *testing.T) {
 		t.Fatalf("relay fallback error %v, lookups %d, tickets %d", err, node.lookups.Load(), f.viewerTickets.Load())
 	}
 }
+
+func TestPublicDirectRequiresBothServerAndCallerSupport(t *testing.T) {
+	for _, server := range []bool{false, true} {
+		for _, client := range []bool{false, true} {
+			k, _ := lineTestKernel(t, lineFixtureOptions{publicDirect: server})
+			waitLineCheck(t, "directory", func() bool { return len(k.Snapshot().Devices) == 2 })
+			plan, err := k.RouteBatchWithPublicDirect(t.Context(), routePeer, true, "preferred", client)
+			if err != nil {
+				t.Fatal(err)
+			}
+			found := 0
+			for _, route := range plan.Routes {
+				if route.Kind == "publicDirect" {
+					found++
+					if route.Host != "93.184.216.34" || route.Port != 15908 {
+						t.Fatalf("wrong direct route: %+v", route)
+					}
+				}
+			}
+			if (found == 1) != (server && client) {
+				t.Fatalf("server=%t client=%t gave %d public routes", server, client, found)
+			}
+		}
+	}
+}

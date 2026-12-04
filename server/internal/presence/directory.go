@@ -207,6 +207,7 @@ func updateOnline(device *wire.DirectoryDevice, state wire.PresenceRequest) {
 	device.Port = state.Port
 	device.UDP = &state.UDP
 	device.AccountDirect = &state.AccountDirect
+	device.PublicDirect = state.PublicDirect
 	device.LAN = state.LAN
 	device.Relay = state.Relay
 	if state.IDConnect != nil {

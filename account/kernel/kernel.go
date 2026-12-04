@@ -426,6 +426,13 @@ func (k *Kernel) SetHost(host HostStatus) error {
 	}
 	host.LAN = slices.Clone(host.LAN)
 	host.LANPrefixes = slices.Clone(host.LANPrefixes)
+	if host.PublicDirect != nil {
+		endpoint, valid := host.PublicDirect.Canonical()
+		if !valid {
+			return ErrInvalid
+		}
+		host.PublicDirect = &endpoint
+	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if k.closed {

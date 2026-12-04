@@ -122,11 +122,12 @@ type SettingsPatch struct {
 }
 
 type HostStatus struct {
-	Sharing     bool           `json:"sharing"`
-	Port        int            `json:"port"`
-	UDP         bool           `json:"udp"`
-	LAN         []string       `json:"lan"`
-	LANPrefixes []netip.Prefix `json:"lanPrefixes,omitempty"`
+	Sharing      bool                       `json:"sharing"`
+	Port         int                        `json:"port"`
+	UDP          bool                       `json:"udp"`
+	LAN          []string                   `json:"lan"`
+	LANPrefixes  []netip.Prefix             `json:"lanPrefixes,omitempty"`
+	PublicDirect *wire.PublicDirectEndpoint `json:"publicDirect,omitempty"`
 }
 
 type ServerSnapshot struct {

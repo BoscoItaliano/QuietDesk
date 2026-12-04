@@ -421,17 +421,18 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 		return ok{true}, k.DismissNotice(params.ID)
 	case "account.host.set":
 		var params struct {
-			Sharing     *bool          `json:"sharing"`
-			Port        *int           `json:"port"`
-			UDP         *bool          `json:"udp"`
-			LAN         *[]string      `json:"lan"`
-			LANPrefixes []netip.Prefix `json:"lanPrefixes"`
+			Sharing      *bool                      `json:"sharing"`
+			Port         *int                       `json:"port"`
+			UDP          *bool                      `json:"udp"`
+			LAN          *[]string                  `json:"lan"`
+			LANPrefixes  []netip.Prefix             `json:"lanPrefixes"`
+			PublicDirect *wire.PublicDirectEndpoint `json:"publicDirect"`
 		}
 		if err := read(request.Params, &params); err != nil || params.Sharing == nil || params.Port == nil ||
 			params.UDP == nil || params.LAN == nil {
 			return nil, kernel.ErrInvalid
 		}
-		return ok{true}, k.SetHost(kernel.HostStatus{Sharing: *params.Sharing, Port: *params.Port, UDP: *params.UDP, LAN: *params.LAN, LANPrefixes: params.LANPrefixes})
+		return ok{true}, k.SetHost(kernel.HostStatus{Sharing: *params.Sharing, Port: *params.Port, UDP: *params.UDP, LAN: *params.LAN, LANPrefixes: params.LANPrefixes, PublicDirect: params.PublicDirect})
 	case "account.line.login":
 		var params struct {
 			Line string `json:"line"`
@@ -460,10 +461,11 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 		return k.SetPublicNetworkMode(params.Mode, params.FixedNodeID)
 	case "account.routes":
 		var params struct {
-			UUID        string `json:"uuid"`
-			NID         *int   `json:"nid"`
-			TicketRelay bool   `json:"ticketRelay"`
-			Stage       string `json:"stage"`
+			UUID         string `json:"uuid"`
+			NID          *int   `json:"nid"`
+			TicketRelay  bool   `json:"ticketRelay"`
+			Stage        string `json:"stage"`
+			PublicDirect bool   `json:"publicDirect"`
 		}
 		if err := read(request.Params, &params); err != nil {
 			return nil, err
@@ -474,7 +476,7 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 		if params.NID != nil {
 			return k.InitialRouteBatchByNID(ctx, *params.NID, params.TicketRelay, params.Stage)
 		}
-		return k.RouteBatch(ctx, params.UUID, params.TicketRelay, params.Stage)
+		return k.RouteBatchWithPublicDirect(ctx, params.UUID, params.TicketRelay, params.Stage, params.PublicDirect)
 	case "account.line.open":
 		var params struct {
 			Line    string `json:"line"`

@@ -150,6 +150,9 @@ func (k *Kernel) watchPresence(active session) {
 			payload.NativeDeviceID = k.metadata.NativeDeviceID
 		}
 		payload.AccountDirect = k.directAllowedLocked()
+		if k.state.Info.Features.PublicDirect && h.Sharing && payload.AccountDirect {
+			payload.PublicDirect = h.PublicDirect
+		}
 		if k.state.Info.Features.IDConnect {
 			settings := k.state.idSettings()
 			payload.IDConnect = &wire.IDConnectPresence{Accept: k.codeConnectionAllowedLocked(settings) &&

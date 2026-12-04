@@ -42,6 +42,10 @@ func (k *Kernel) RoutesWithTicket(ctx context.Context, uuid string, ticketRelay 
 
 // An empty stage preserves the full plan for callers that do not request batches.
 func (k *Kernel) RouteBatch(ctx context.Context, uuid string, ticketRelay bool, stage string) (RoutePlan, error) {
+	return k.RouteBatchWithPublicDirect(ctx, uuid, ticketRelay, stage, false)
+}
+
+func (k *Kernel) RouteBatchWithPublicDirect(ctx context.Context, uuid string, ticketRelay bool, stage string, publicDirect bool) (RoutePlan, error) {
 	if !wire.ValidDeviceUUID(uuid) || (stage != "" && stage != "preferred" && stage != "lines" && stage != "relay") {
 		return RoutePlan{}, ErrInvalid
 	}
@@ -54,6 +58,7 @@ func (k *Kernel) RouteBatch(ctx context.Context, uuid string, ticketRelay bool, 
 	generation := k.lineEpoch
 	target, ok := k.routeTargetLocked(uuid)
 	useRelay := ticketRelay && k.state.Info.Features.PlatformRelay && target.Relay != nil && target.Relay.Online
+	publicDirect = publicDirect && k.state.Info.Features.PublicDirect && (stage == "" || stage == "preferred")
 	hostStatus := k.host
 	pubNet, hasPubNet := k.effectivePublicNetworkLocked()
 	localLatency := make(map[string]int, len(k.lineLatencies))
@@ -97,6 +102,11 @@ func (k *Kernel) RouteBatch(ctx context.Context, uuid string, ticketRelay bool, 
 		// Older mobile helpers may expose only addresses when OS interface enumeration is restricted.
 		legacy := prefixes == nil && len(hostStatus.LAN) > 0
 		result.Routes = lanRoutes(target.LAN, target.Port, prefixes, legacy)
+		if publicDirect && target.PublicDirect != nil {
+			if endpoint, valid := target.PublicDirect.Canonical(); valid {
+				result.Routes = append(result.Routes, Route{Kind: "publicDirect", Host: endpoint.IP, Port: endpoint.Port})
+			}
+		}
 	}
 	tryLines := k.nodes != nil && len(local) > 0 && len(target.Lines) > 0 && stage != "relay"
 	if tryLines && stage == "preferred" && len(result.Routes) > 0 {
@@ -157,6 +167,8 @@ func (k *Kernel) RouteBatch(ctx context.Context, uuid string, ticketRelay bool, 
 	current, stillListed := k.routeTargetLocked(uuid)
 	if !k.sessionCurrentLocked(active) || !k.maintenanceAllowed() || k.loggingOut || k.phase != LoggedIn || generation != k.lineEpoch ||
 		!stillListed || peerStatus(current) != "connectable" || current.Port != target.Port || !slices.Equal(current.LAN, target.LAN) || !sameDirectoryLineEndpoints(current.Lines, target.Lines) ||
+		publicDirect && (current.PublicDirect == nil) != (target.PublicDirect == nil) ||
+		publicDirect && current.PublicDirect != nil && target.PublicDirect != nil && *current.PublicDirect != *target.PublicDirect ||
 		useRelay && (current.Relay == nil || !current.Relay.Online || current.Relay.Node != target.Relay.Node) {
 		return RoutePlan{}, noRoute("线路状态已变化，请重试")
 	}

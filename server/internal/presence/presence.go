@@ -64,6 +64,17 @@ func normalize(request wire.PresenceRequest) (wire.PresenceRequest, error) {
 	if request.Relay != nil && !wire.ValidRelayNodeID(request.Relay.Node) {
 		return wire.PresenceRequest{}, bad
 	}
+	if request.PublicDirect != nil {
+		endpoint, valid := request.PublicDirect.Canonical()
+		if !valid {
+			return wire.PresenceRequest{}, bad
+		}
+		if request.Sharing && request.AccountDirect {
+			request.PublicDirect = &endpoint
+		} else {
+			request.PublicDirect = nil
+		}
+	}
 	lan := make([]string, 0, len(request.LAN))
 	for _, raw := range request.LAN {
 		ip, err := netip.ParseAddr(raw)
@@ -157,7 +168,8 @@ func presenceChanged(before, next wire.PresenceRequest) bool {
 	if before.NativeDeviceID != next.NativeDeviceID || before.Sharing != next.Sharing || before.Port != next.Port ||
 		before.UDP != next.UDP || before.AccountDirect != next.AccountDirect || before.AppVersion != next.AppVersion ||
 		!slices.Equal(before.LAN, next.LAN) || !slices.Equal(before.Caps, next.Caps) ||
-		!reflect.DeepEqual(before.Relay, next.Relay) || !reflect.DeepEqual(before.IDConnect, next.IDConnect) {
+		!reflect.DeepEqual(before.Relay, next.Relay) || !reflect.DeepEqual(before.IDConnect, next.IDConnect) ||
+		!reflect.DeepEqual(before.PublicDirect, next.PublicDirect) {
 		return true
 	}
 	if len(before.Lines) != len(next.Lines) {

@@ -46,6 +46,7 @@ type ServerFeatures struct {
 	PublicNodeSelection bool  `json:"publicNodeSelection,omitempty"`
 	PublicDERPUsage     bool  `json:"publicDERPUsage,omitempty"`
 	DeviceRecordID      bool  `json:"deviceRecordID,omitempty"`
+	PublicDirect        bool  `json:"publicDirect,omitempty"`
 	RelayConfigs        bool  `json:"relayConfigs,omitempty"`
 	Reports             bool  `json:"reports,omitempty"`
 	MailConfigured      *bool `json:"mailConfigured,omitempty"`
@@ -225,6 +226,7 @@ type DirectoryDevice struct {
 	Port           int                     `json:"port,omitempty"`
 	UDP            *bool                   `json:"udp,omitempty"`
 	AccountDirect  *bool                   `json:"accountDirect,omitempty"`
+	PublicDirect   *PublicDirectEndpoint   `json:"publicDirect,omitempty"`
 	LAN            []string                `json:"lan,omitzero"`
 	Lines          []DirectoryLine         `json:"lines,omitzero"`
 	Relay          *RelayPresence          `json:"relay,omitempty"`
@@ -246,17 +248,18 @@ type RenameDeviceRequest struct {
 }
 
 type PresenceRequest struct {
-	NativeDeviceID string             `json:"nativeDeviceID,omitempty"`
-	Sharing        bool               `json:"sharing"`
-	Port           int                `json:"port"`
-	UDP            bool               `json:"udp"`
-	AccountDirect  bool               `json:"accountDirect"`
-	LAN            []string           `json:"lan"`
-	Lines          []PresenceLine     `json:"lines"`
-	Relay          *RelayPresence     `json:"relay,omitempty"`
-	IDConnect      *IDConnectPresence `json:"idConnect,omitempty"`
-	AppVersion     string             `json:"appVersion"`
-	Caps           []string           `json:"caps"`
+	NativeDeviceID string                `json:"nativeDeviceID,omitempty"`
+	Sharing        bool                  `json:"sharing"`
+	Port           int                   `json:"port"`
+	UDP            bool                  `json:"udp"`
+	AccountDirect  bool                  `json:"accountDirect"`
+	PublicDirect   *PublicDirectEndpoint `json:"publicDirect,omitempty"`
+	LAN            []string              `json:"lan"`
+	Lines          []PresenceLine        `json:"lines"`
+	Relay          *RelayPresence        `json:"relay,omitempty"`
+	IDConnect      *IDConnectPresence    `json:"idConnect,omitempty"`
+	AppVersion     string                `json:"appVersion"`
+	Caps           []string              `json:"caps"`
 }
 
 type PresenceLine struct {
