@@ -2,6 +2,7 @@ package kernel_test
 
 import (
 	"net/netip"
+	"reflect"
 	"sync/atomic"
 	"testing"
 
@@ -65,6 +66,10 @@ func TestPublicDirectRequiresBothServerAndCallerSupport(t *testing.T) {
 			}
 			if (found == 1) != (server && client) {
 				t.Fatalf("server=%t client=%t gave %d public routes", server, client, found)
+			}
+			byID, err := k.InitialRouteBatchByNIDWithPublicDirect(t.Context(), plan.Target.NID, true, "preferred", client)
+			if err != nil || !reflect.DeepEqual(byID, plan) {
+				t.Fatalf("same-account numeric ID plan = %+v, error %v, want %+v", byID, err, plan)
 			}
 		}
 	}

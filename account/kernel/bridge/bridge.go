@@ -474,7 +474,7 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 			return nil, kernel.ErrInvalid
 		}
 		if params.NID != nil {
-			return k.InitialRouteBatchByNID(ctx, *params.NID, params.TicketRelay, params.Stage)
+			return k.InitialRouteBatchByNIDWithPublicDirect(ctx, *params.NID, params.TicketRelay, params.Stage, params.PublicDirect)
 		}
 		return k.RouteBatchWithPublicDirect(ctx, params.UUID, params.TicketRelay, params.Stage, params.PublicDirect)
 	case "account.line.open":

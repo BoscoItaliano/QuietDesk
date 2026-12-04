@@ -18,6 +18,10 @@ func (k *Kernel) RoutesByNID(ctx context.Context, nid int, ticketRelay bool) (Ro
 }
 
 func (k *Kernel) InitialRouteBatchByNID(ctx context.Context, nid int, ticketRelay bool, stage string) (RoutePlan, error) {
+	return k.InitialRouteBatchByNIDWithPublicDirect(ctx, nid, ticketRelay, stage, false)
+}
+
+func (k *Kernel) InitialRouteBatchByNIDWithPublicDirect(ctx context.Context, nid int, ticketRelay bool, stage string, publicDirect bool) (RoutePlan, error) {
 	if !wire.ValidNID(nid) || (stage != "" && stage != "preferred") {
 		return RoutePlan{}, ErrInvalid
 	}
@@ -33,7 +37,7 @@ func (k *Kernel) InitialRouteBatchByNID(ctx context.Context, nid int, ticketRela
 	for _, peer := range k.state.Directory.Devices {
 		if peer.NID == nid {
 			k.mu.Unlock()
-			return k.RouteBatch(ctx, peer.UUID, ticketRelay, stage)
+			return k.RouteBatchWithPublicDirect(ctx, peer.UUID, ticketRelay, stage, publicDirect)
 		}
 	}
 	var preferredLine string
