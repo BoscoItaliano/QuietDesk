@@ -657,6 +657,7 @@ final class RemoteCanvas: NSView {
     private var moveGeneration = UUID()
     private var dragGeneration = UUID()
     private(set) var isFlushingPointerMoves = false
+    private var needsReliableHover = false
     private var activeScroll: RemoteInput?
     private var activeMagnify: RemoteInput?
     private var activeRotate: RemoteInput?
@@ -1041,6 +1042,7 @@ final class RemoteCanvas: NSView {
         observers.append(NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification,
             object: window, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
+                    self?.needsReliableHover = true
                     self?.reconcileSystemShortcutCapture()
                     self?.reconcileRelativeMouseCapture()
                     self?.refreshPointerPresentationOnActivation()
@@ -1483,6 +1485,7 @@ final class RemoteCanvas: NSView {
     }
 
     func releaseControl() {
+        needsReliableHover = true
         collaboration?.endPen()
         disengageRelativeMouseCapture()
         cancelPointerMoves()
@@ -1759,7 +1762,11 @@ final class RemoteCanvas: NSView {
             } else { activeScroll = nil }
         }
         if kind == .move {
-            if let ready = movePacer.offer(input, now: SessionClock.now) { onInput?(ready) }
+            if needsReliableHover {
+                needsReliableHover = false
+                movePacer.cancel()
+                emitFlushedPointer(movePacer.offer(input, now: SessionClock.now))
+            } else if let ready = movePacer.offer(input, now: SessionClock.now) { onInput?(ready) }
             schedulePointerMove()
         } else if kind == .drag {
             if let pendingButton = dragPacer.pendingButton, pendingButton != input.button {

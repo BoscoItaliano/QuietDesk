@@ -311,14 +311,14 @@ private struct RemoteCanvasChecks {
             canvas.onInput = { input in
                 if input.kind == .down && window.firstResponder === canvas { events.append("down") }
                 if input.kind == .up { events.append("up") }
-                if input.kind == .move { events.append("move") }
+                if input.kind == .move { events.append(canvas.isFlushingPointerMoves ? "reliable move" : "move") }
             }
             canvas.mouseDown(with: inside)
             canvas.mouseUp(with: try mouse(.leftMouseUp, point: CGPoint(x: 200, y: 150)))
             try require(events == ["focus", "down", "up"], "Activating click was not delivered once and in order: \(events)")
             canvas.releaseControl()
             canvas.mouseMoved(with: try mouse(.mouseMoved, point: CGPoint(x: 201, y: 150)))
-            try require(events.last == "move", "The first hover move was delayed or required a second click")
+            try require(events.last == "reliable move", "The first hover must use the reliable channel immediately")
         }
 
         run("RWP32 mixed-DPI layout and same-size streams keep separate presented previews") {
