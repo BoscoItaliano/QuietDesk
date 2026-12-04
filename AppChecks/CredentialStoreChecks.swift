@@ -394,6 +394,79 @@ private struct CredentialStoreChecks {
                         "Connection metadata gained secret or unexpected fields")
         }
 
+        run("Mobile records keep the previous credentials until the new metadata commits") { folder in
+            let directory = folder.appendingPathComponent("devices"), moved = folder.appendingPathComponent("backup")
+            let file = directory.appendingPathComponent("devices.json")
+            let id = UUID(), identity = UUID()
+            let original = try JSONSerialization.data(withJSONObject: [
+                "viewerDeviceID": identity.uuidString, "tcpOnlyRecordIDs": [id.uuidString],
+                "records": [["id": id.uuidString, "address": "legacy.local", "port": 5900, "name": "Legacy", "lastConnected": 0]]
+            ])
+            let fm = FileManager.default
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            try original.write(to: file)
+            let secrets = InMemoryMobileSecretStore()
+            let old = try testKey(), replacement = try testKey("B")
+            try secrets.savePairingCode(old.code, for: id)
+            let store = MobileDeviceStore(directory: directory, secrets: secrets)
+            try require(store.localIdentity.id == identity && store.isTCPOnly(id) && store.loadPairingCode(for: id) == old.code,
+                        "The legacy metadata or credential did not load")
+
+            func blockWrites(_ body: () throws -> Void) throws {
+                try fm.moveItem(at: directory, to: moved)
+                try Data().write(to: directory)
+                defer {
+                    try? fm.removeItem(at: directory)
+                    try? fm.moveItem(at: moved, to: directory)
+                }
+                try body()
+            }
+            func expectWriteFailure(_ body: () throws -> Void) throws {
+                do { try body() } catch is CocoaError { return }
+                throw CredentialCheckFailure("A write to a blocked path succeeded")
+            }
+            try blockWrites {
+                try expectWriteFailure { try store.upsert(id: id, address: "other.local", port: 5901, name: "Other", code: replacement.code) }
+                try expectWriteFailure { try store.remove(id) }
+            }
+            try require(try Data(contentsOf: file) == original && store.records().first?.name == "Legacy" &&
+                        store.loadPairingCode(for: id) == old.code, "Failed writes changed the record or its pairing code")
+            _ = try store.upsert(id: id, address: "legacy.local", port: 5900, name: "Renamed", code: replacement.code)
+            let reopened = MobileDeviceStore(directory: directory, secrets: secrets)
+            try require(reopened.localIdentity.id == identity && reopened.records().first?.name == "Renamed" &&
+                        reopened.loadPairingCode(for: id) == replacement.code && secrets.loadPairingCode(for: id) == nil,
+                        "Restart did not resolve the new code or the old code was not retired")
+            _ = try reopened.upsert(id: id, address: "legacy.local", port: 5900, name: "", code: "")
+            let grant = ApprovedConnectionCredential(id: UUID(), key: old)
+            try reopened.saveApprovedConnection(grant, for: id)
+            try blockWrites {
+                try expectWriteFailure { try reopened.upsert(id: id, address: "other.local", port: 5901, name: "", code: "") }
+                try expectWriteFailure { try reopened.upsert(id: id, address: "legacy.local", port: 5900, name: "", code: replacement.code) }
+            }
+            let restored = MobileDeviceStore(directory: directory, secrets: secrets)
+            try require(restored.records().first?.address == "legacy.local" && restored.loadApprovedConnection(for: id)?.id == grant.id &&
+                        restored.loadPairingCode(for: id) == nil, "Failed writes retired the valid approval or activated a new code")
+        }
+
+        run("Mobile records preserve corrupted metadata and keep a first-launch identity across restarts") { folder in
+            let directory = folder.appendingPathComponent("devices")
+            let secrets = InMemoryMobileSecretStore()
+            let first = MobileDeviceStore(directory: directory, secrets: secrets)
+            let restarted = MobileDeviceStore(directory: directory, secrets: secrets)
+            try require(first.loadError == nil && restarted.loadError == nil && first.localIdentity.id == restarted.localIdentity.id,
+                        "A first-launch identity did not survive reopening the store")
+            let file = directory.appendingPathComponent("devices.json")
+            let invalid = Data("{bad".utf8)
+            try invalid.write(to: file)
+            let blocked = MobileDeviceStore(directory: directory, secrets: secrets)
+            guard let error = blocked.loadError, error is DecodingError else { throw CredentialCheckFailure("Corruption was not reported") }
+            do {
+                try blocked.upsert(address: "legacy.local", port: 5900, name: "New", code: testKey().code)
+                throw CredentialCheckFailure("A damaged store accepted a write")
+            } catch is DecodingError {}
+            try require(try Data(contentsOf: file) == invalid, "Reading or attempting to update a damaged store overwrote it")
+        }
+
         run("Session secrets live in their own private file and leave the pairing-code file readable by older versions") { folder in
             let codes = LocalCredentialStore(directory: folder)
             let secrets = LocalCredentialStore(directory: folder, filename: "session-secrets.json", holdsPairingCodes: false)

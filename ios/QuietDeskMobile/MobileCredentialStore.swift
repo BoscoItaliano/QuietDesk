@@ -261,25 +261,39 @@ public final class MobileDeviceStore: @unchecked Sendable {
         var records: [ConnectionRecord]
         var tcpOnlyRecordIDs: Set<UUID>
         var approvalRecordIDs: Set<UUID>?
+        var pairingSlots: [UUID: UUID]?
+        var approvalSlots: [UUID: UUID]?
+
+        func pairingSlot(_ id: UUID) -> UUID { pairingSlots?[id] ?? id }
+        func approvalSlot(_ id: UUID) -> UUID { approvalSlots?[id] ?? id }
     }
 
     private let fileURL: URL
-    public let secrets: MobileSecretStoring
+    private let secrets: MobileSecretStoring
+    let loadError: Error?
     private let lock = NSLock()
     private var state: StoredEnvelope
 
     public init(directory: URL? = nil, secrets: MobileSecretStoring = KeychainMobileSecretStore()) {
         let baseDir = directory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("QuietDeskMobile", isDirectory: true)
-        try? FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
         self.fileURL = baseDir.appendingPathComponent("devices.json")
         self.secrets = secrets
-        if let raw = try? Data(contentsOf: fileURL),
-           let decoded = try? JSONDecoder().decode(StoredEnvelope.self, from: raw) {
-            self.state = decoded
-        } else {
-            self.state = StoredEnvelope(viewerDeviceID: UUID(), records: [], tcpOnlyRecordIDs: [])
-            persistLocked()
+        let empty = StoredEnvelope(viewerDeviceID: UUID(), records: [], tcpOnlyRecordIDs: [])
+        do {
+            let state: StoredEnvelope
+            do {
+                state = try JSONDecoder().decode(StoredEnvelope.self, from: Data(contentsOf: fileURL))
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                try FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+                try Self.persist(empty, to: fileURL)
+                state = empty
+            }
+            self.state = state
+            self.loadError = nil
+        } catch {
+            self.state = empty
+            self.loadError = error
         }
     }
 
@@ -307,12 +321,34 @@ public final class MobileDeviceStore: @unchecked Sendable {
         lock.withLock { state.approvalRecordIDs?.contains(id) == true }
     }
 
+    public func loadPairingCode(for id: UUID) -> String? {
+        lock.withLock {
+            guard state.records.contains(where: { $0.id == id }) else { return nil }
+            return secrets.loadPairingCode(for: state.pairingSlot(id))
+        }
+    }
+
+    public func loadApprovedConnection(for id: UUID) -> ApprovedConnectionCredential? {
+        lock.withLock {
+            guard state.approvalRecordIDs?.contains(id) == true else { return nil }
+            return secrets.loadApprovedConnection(for: state.approvalSlot(id))
+        }
+    }
+
+    public func loadIDApproval(for id: UUID) -> MobileIDApproval? {
+        lock.withLock {
+            guard state.records.contains(where: { $0.id == id && AccountAddress.hasPrefix($0.address) }) else { return nil }
+            return secrets.loadIDApproval(for: state.approvalSlot(id))
+        }
+    }
+
     public func saveApprovedConnection(_ credential: ApprovedConnectionCredential, for recordID: UUID) throws {
         try lock.withLock {
+            if let loadError { throw loadError }
             guard state.approvalRecordIDs?.contains(recordID) == true else {
                 throw DeskError.invalid("连接记录已更改，请重新发起连接")
             }
-            try secrets.saveApprovedConnection(credential, for: recordID)
+            try secrets.saveApprovedConnection(credential, for: state.approvalSlot(recordID))
         }
     }
 
@@ -329,7 +365,9 @@ public final class MobileDeviceStore: @unchecked Sendable {
         deviceID: UUID? = nil,
         wakeOnLAN: WakeOnLANConfiguration? = nil,
         resetApproval: Bool = false,
-        accountRelayID: String? = nil
+        accountRelayID: String? = nil,
+        idApproval: MobileIDApproval? = nil,
+        replaceIDApproval: Bool = false
     ) throws -> ConnectionRecord {
         let trimmedAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
         let accountAddress = try AccountAddress.parsed(trimmedAddress)
@@ -343,6 +381,7 @@ public final class MobileDeviceStore: @unchecked Sendable {
         let key = accountAddress != nil || normalizedCode.isEmpty ? nil : try PairingKey(code: normalizedCode)
 
         return try lock.withLock {
+            if let loadError { throw loadError }
             let existingIndex = state.records.firstIndex { rec in
                 if let id { return rec.id == id }
                 if accountAddress == nil, let deviceID, rec.deviceID == deviceID { return true }
@@ -352,14 +391,38 @@ public final class MobileDeviceStore: @unchecked Sendable {
                     && rec.port == effectivePort
             }
             let recordID = existingIndex.map { state.records[$0].id } ?? id ?? UUID()
+            var next = state
+            let oldPairingSlot = state.pairingSlot(recordID)
+            let oldApprovalSlot = state.approvalSlot(recordID)
+            var stagedPairing: UUID?
+            var stagedIDApproval: UUID?
+            var retirePairing = false
+            var retireApproval = false
             if accountAddress != nil {
-                state.approvalRecordIDs?.remove(recordID)
+                next.approvalRecordIDs?.remove(recordID)
+                if replaceIDApproval {
+                    let slot = UUID()
+                    if let idApproval {
+                        try secrets.saveIDApproval(idApproval, for: slot)
+                        stagedIDApproval = slot
+                    }
+                    next.approvalSlots = next.approvalSlots ?? [:]
+                    next.approvalSlots?[recordID] = slot
+                    retireApproval = true
+                }
             } else if let key {
-                try secrets.savePairingCode(key.code, for: recordID)
-                secrets.deleteApprovedConnection(for: recordID)
-                state.approvalRecordIDs?.remove(recordID)
+                let slot = UUID()
+                try secrets.savePairingCode(key.code, for: slot)
+                stagedPairing = slot
+                next.pairingSlots = next.pairingSlots ?? [:]
+                next.pairingSlots?[recordID] = slot
+                next.approvalRecordIDs?.remove(recordID)
+                retirePairing = true
+                retireApproval = true
             } else {
-                secrets.deletePairingCode(for: recordID)
+                next.pairingSlots = next.pairingSlots ?? [:]
+                next.pairingSlots?[recordID] = UUID()
+                retirePairing = true
                 let destinationChanged = existingIndex.map { index in
                     let current = state.records[index]
                     return current.address.caseInsensitiveCompare(normalizedAddress) != .orderedSame
@@ -368,11 +431,16 @@ public final class MobileDeviceStore: @unchecked Sendable {
                         || current.relay?.deviceID != relay?.deviceID
                 } ?? false
                 if resetApproval || destinationChanged {
-                    secrets.deleteApprovedConnection(for: recordID)
+                    retireApproval = true
                 }
-                if state.approvalRecordIDs == nil { state.approvalRecordIDs = [] }
-                state.approvalRecordIDs?.insert(recordID)
+                if next.approvalRecordIDs == nil { next.approvalRecordIDs = [] }
+                next.approvalRecordIDs?.insert(recordID)
             }
+            if retireApproval && !replaceIDApproval {
+                next.approvalSlots = next.approvalSlots ?? [:]
+                next.approvalSlots?[recordID] = UUID()
+            }
+            let record: ConnectionRecord
             if let existingIndex {
                 var updated = state.records[existingIndex]
                 updated.address = normalizedAddress
@@ -385,16 +453,13 @@ public final class MobileDeviceStore: @unchecked Sendable {
                 updated.accountRelayID = existingScope ?? accountRelayID
                 if let deviceID { updated.deviceID = deviceID }
                 if let wakeOnLAN { updated.wakeOnLAN = wakeOnLAN }
-                state.records[existingIndex] = updated
-                if tcpOnly { state.tcpOnlyRecordIDs.insert(updated.id) }
-                else { state.tcpOnlyRecordIDs.remove(updated.id) }
-                persistLocked()
-                return updated
+                next.records[existingIndex] = updated
+                record = updated
             } else {
                 let fallbackTitle = normalizedAddress.isEmpty
                     ? (relay.map { "中继设备 \($0.deviceID.uuidString.prefix(8))" } ?? "远程桌面")
                     : normalizedAddress
-                let record = ConnectionRecord(
+                record = ConnectionRecord(
                     id: recordID,
                     address: normalizedAddress,
                     port: effectivePort,
@@ -406,22 +471,33 @@ public final class MobileDeviceStore: @unchecked Sendable {
                     wakeOnLAN: wakeOnLAN,
                     accountRelayID: accountRelayID
                 )
-                state.records.insert(record, at: 0)
-                if tcpOnly { state.tcpOnlyRecordIDs.insert(record.id) }
-                persistLocked()
-                return record
+                next.records.insert(record, at: 0)
             }
+            if tcpOnly { next.tcpOnlyRecordIDs.insert(recordID) }
+            else { next.tcpOnlyRecordIDs.remove(recordID) }
+            do {
+                try commitLocked(next)
+            } catch {
+                if let stagedPairing { secrets.deletePairingCode(for: stagedPairing) }
+                if let stagedIDApproval { secrets.deleteApprovedConnection(for: stagedIDApproval) }
+                throw error
+            }
+            if retirePairing { secrets.deletePairingCode(for: oldPairingSlot) }
+            if retireApproval { secrets.deleteApprovedConnection(for: oldApprovalSlot) }
+            return record
         }
     }
 
-    public func updateDiscoveredEndpoint(recordID: UUID, deviceID: UUID, address: String, port: UInt16) -> ConnectionRecord? {
-        lock.withLock {
+    public func updateDiscoveredEndpoint(recordID: UUID, deviceID: UUID, address: String, port: UInt16) throws -> ConnectionRecord? {
+        try lock.withLock {
+            if let loadError { throw loadError }
             guard !address.isEmpty, port > 0,
                   let index = state.records.firstIndex(where: { $0.id == recordID && $0.deviceID == deviceID }) else { return nil }
-            state.records[index].address = address
-            state.records[index].port = port
-            persistLocked()
-            return state.records[index]
+            var next = state
+            next.records[index].address = address
+            next.records[index].port = port
+            try commitLocked(next)
+            return next.records[index]
         }
     }
 
@@ -431,35 +507,47 @@ public final class MobileDeviceStore: @unchecked Sendable {
         remoteDeviceID: UUID?,
         remoteRelayDeviceID: UUID? = nil,
         remoteRelayNodeDigests: [String]? = nil
-    ) {
-        lock.withLock {
+    ) throws {
+        try lock.withLock {
+            if let loadError { throw loadError }
             guard let idx = state.records.firstIndex(where: { $0.id == recordID }) else { return }
-            if !remoteName.isEmpty { state.records[idx].name = remoteName }
-            if let remoteDeviceID { state.records[idx].deviceID = remoteDeviceID }
-            if let remoteRelayDeviceID { state.records[idx].knownRelayDeviceID = remoteRelayDeviceID }
-            if let remoteRelayNodeDigests { state.records[idx].hostRelayNodeDigests = remoteRelayNodeDigests }
-            state.records[idx].lastConnected = Date()
-            persistLocked()
+            var next = state
+            if !remoteName.isEmpty { next.records[idx].name = remoteName }
+            if let remoteDeviceID { next.records[idx].deviceID = remoteDeviceID }
+            if let remoteRelayDeviceID { next.records[idx].knownRelayDeviceID = remoteRelayDeviceID }
+            if let remoteRelayNodeDigests { next.records[idx].hostRelayNodeDigests = remoteRelayNodeDigests }
+            next.records[idx].lastConnected = Date()
+            try commitLocked(next)
         }
     }
 
-    public func remove(_ id: UUID) {
-        lock.withLock {
-            state.records.removeAll { $0.id == id }
-            state.tcpOnlyRecordIDs.remove(id)
-            state.approvalRecordIDs?.remove(id)
-            persistLocked()
+    public func remove(_ id: UUID) throws {
+        try lock.withLock {
+            if let loadError { throw loadError }
+            var next = state
+            next.records.removeAll { $0.id == id }
+            next.tcpOnlyRecordIDs.remove(id)
+            next.approvalRecordIDs?.remove(id)
+            next.pairingSlots?.removeValue(forKey: id)
+            next.approvalSlots?.removeValue(forKey: id)
+            let pairingSlot = state.pairingSlot(id), approvalSlot = state.approvalSlot(id)
+            try commitLocked(next)
+            secrets.deletePairingCode(for: pairingSlot)
+            secrets.deleteApprovedConnection(for: approvalSlot)
         }
-        secrets.deletePairingCode(for: id)
-        secrets.deleteApprovedConnection(for: id)
     }
 
-    private func persistLocked() {
-        guard let encoded = try? JSONEncoder().encode(state) else { return }
+    private func commitLocked(_ next: StoredEnvelope) throws {
+        try Self.persist(next, to: fileURL)
+        state = next
+    }
+
+    private static func persist(_ state: StoredEnvelope, to fileURL: URL) throws {
+        let encoded = try JSONEncoder().encode(state)
         #if os(iOS)
-        try? encoded.write(to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        try encoded.write(to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         #else
-        try? encoded.write(to: fileURL, options: [.atomic])
+        try encoded.write(to: fileURL, options: [.atomic])
         #endif
     }
 }

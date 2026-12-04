@@ -54,6 +54,7 @@ final class MobileHomeViewModel: ObservableObject {
         self.updater = MobileUpdateManager()
         self.scanner = BonjourLANScanner(excludedDeviceID: store.localIdentity.id)
         self.savedRecords = store.records()
+        self.alertMessage = store.loadError?.localizedDescription
         self.relayNodes = relayStore.nodes()
         accountRelayObservation = account.$snapshot.sink { [weak self] snapshot in
             self?.applyAccountRelays(snapshot)
@@ -102,8 +103,8 @@ final class MobileHomeViewModel: ObservableObject {
         }
         let key: PairingKey?
         if store.usesConnectionApproval(record.id) {
-            key = store.secrets.loadApprovedConnection(for: record.id)?.pairingKey
-        } else if let code = store.secrets.loadPairingCode(for: record.id), let manualKey = try? PairingKey(code: code) {
+            key = store.loadApprovedConnection(for: record.id)?.pairingKey
+        } else if let code = store.loadPairingCode(for: record.id), let manualKey = try? PairingKey(code: code) {
             key = manualKey
         } else {
             alertMessage = "未找到该设备的配对码，请编辑连接并重新填入配对码或扫码导入"
@@ -277,8 +278,12 @@ final class MobileHomeViewModel: ObservableObject {
     }
 
     func deleteRecord(_ record: ConnectionRecord) {
-        store.remove(record.id)
-        reload()
+        do {
+            try store.remove(record.id)
+            reload()
+        } catch {
+            alertMessage = error.localizedDescription
+        }
     }
 
     func sendWakeOnLAN(_ record: ConnectionRecord) {

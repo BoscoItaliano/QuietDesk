@@ -160,7 +160,7 @@ public final class MobilePortMappingManager: ObservableObject {
             startAccountRule(rule, device: device.uuid)
             return
         }
-        guard let code = deviceStore.secrets.loadPairingCode(for: record.id),
+        guard let code = deviceStore.loadPairingCode(for: record.id),
               let key = try? PairingKey(code: code) else {
             states[id] = .failed("缺少该设备的配对码，请先在设备列表中填写配对码")
             return

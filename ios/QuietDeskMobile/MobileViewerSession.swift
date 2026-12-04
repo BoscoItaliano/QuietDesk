@@ -1207,7 +1207,7 @@ public final class MobileViewerSession: ObservableObject {
         usingRelayTransport = false
         sessionPairingKey = nil
         mediaPathLabel = "正在建立账号连接…"
-        let approval = secret == nil ? (target.recordID ?? savedIDRecordID).flatMap { store?.secrets.loadIDApproval(for: $0) } : nil
+        let approval = secret == nil ? (target.recordID ?? savedIDRecordID).flatMap { store?.loadIDApproval(for: $0) } : nil
         let waitForHost: @Sendable () async -> Void = { @MainActor [weak self] in
             guard let self, self.attemptGeneration == generation else { return }
             self.awaitingIDConfirmation = true
@@ -1320,17 +1320,17 @@ public final class MobileViewerSession: ObservableObject {
         }
         try account?.validate(route)
         let existing = target?.recordID.flatMap { id in store.records().first { $0.id == id && $0.address == idAddress.canonicalAddress } }
+        let approval: MobileIDApproval?
+        if route.offer != nil && route.credential.persistent {
+            let credential = ApprovedConnectionCredential(id: route.credential.id, key: route.credential.pairingKey)
+            approval = MobileIDApproval(membership: route.membership, target: route.target, credential: credential)
+        } else {
+            approval = nil
+        }
         let record = try store.upsert(id: existing?.id, address: idAddress.canonicalAddress, port: 5908,
                                       name: existing?.name ?? hostName, code: "",
                                       tcpOnly: existing.map { store.isTCPOnly($0.id) } ?? false,
-                                      deviceID: route.target.uuid)
-        if route.offer != nil && route.credential.persistent {
-            let credential = ApprovedConnectionCredential(id: route.credential.id, key: route.credential.pairingKey)
-            let approval = MobileIDApproval(membership: route.membership, target: route.target, credential: credential)
-            try store.secrets.saveIDApproval(approval, for: record.id)
-        } else if store.secrets.loadIDApproval(for: record.id) != nil {
-            store.secrets.deleteApprovedConnection(for: record.id)
-        }
+                                      deviceID: route.target.uuid, idApproval: approval, replaceIDApproval: true)
         savedIDRecordID = record.id
     }
 
@@ -1624,13 +1624,17 @@ public final class MobileViewerSession: ObservableObject {
                 updateIdleTimer()
 
                 if let recordID = target.recordID {
-                    store?.updateConfirmedHost(
-                        recordID: recordID,
-                        remoteName: hello.name,
-                        remoteDeviceID: activeAccountRoute?.target.uuid ?? hello.deviceID,
-                        remoteRelayDeviceID: hello.relayDeviceID,
-                        remoteRelayNodeDigests: hello.relayNodeDigests
-                    )
+                    do {
+                        try store?.updateConfirmedHost(
+                            recordID: recordID,
+                            remoteName: hello.name,
+                            remoteDeviceID: activeAccountRoute?.target.uuid ?? hello.deviceID,
+                            remoteRelayDeviceID: hello.relayDeviceID,
+                            remoteRelayNodeDigests: hello.relayNodeDigests
+                        )
+                    } catch {
+                        lastDesktopActionError = error.localizedDescription
+                    }
                 }
                 if teamDevice == nil, activeAccountRoute?.offer == nil, hello.deviceIdentityExchange == true, let identity = store?.localIdentity {
                     peer.send(try Wire.json(.deviceIdentity, identity))
@@ -2222,7 +2226,7 @@ public final class MobileViewerSession: ObservableObject {
             phase = .ended(reason: hostEndReason)
             return
         }
-        if idRoute, (target?.recordID ?? savedIDRecordID).flatMap({ store?.secrets.loadIDApproval(for: $0) }) == nil {
+        if idRoute, (target?.recordID ?? savedIDRecordID).flatMap({ store?.loadIDApproval(for: $0) }) == nil {
             needsIDCode = true
             phase = .ended(reason: reason)
             return

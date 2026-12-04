@@ -1396,21 +1396,21 @@ private struct MobileInteropChecks {
             try store.saveApprovedConnection(grant, for: saved.id)
             let restored = MobileDeviceStore(directory: directory, secrets: secrets)
             try require(restored.usesConnectionApproval(saved.id), "Authorization preference was not restored")
-            try require(restored.secrets.loadApprovedConnection(for: saved.id)?.id == grant.id, "Authorization credential was not retained")
-            try require(restored.secrets.loadPairingCode(for: saved.id) == nil, "Approved credential appeared as a manual code")
+            try require(restored.loadApprovedConnection(for: saved.id)?.id == grant.id, "Authorization credential was not retained")
+            try require(restored.loadPairingCode(for: saved.id) == nil, "Approved credential appeared as a manual code")
 
             _ = try restored.upsert(id: saved.id, address: saved.address, port: saved.port, name: "新名称", code: "")
-            try require(restored.secrets.loadApprovedConnection(for: saved.id)?.id == grant.id, "Renaming the device cleared its approval")
+            try require(restored.loadApprovedConnection(for: saved.id)?.id == grant.id, "Renaming the device cleared its approval")
             _ = try restored.upsert(id: saved.id, address: saved.address, port: saved.port + 1, name: saved.name, code: "")
-            try require(restored.secrets.loadApprovedConnection(for: saved.id) == nil, "An approved credential was retained for a changed destination")
+            try require(restored.loadApprovedConnection(for: saved.id) == nil, "An approved credential was retained for a changed destination")
             try restored.saveApprovedConnection(grant, for: saved.id)
             _ = try restored.upsert(id: saved.id, address: saved.address, port: saved.port + 1, name: saved.name, code: "", resetApproval: true)
-            try require(restored.secrets.loadApprovedConnection(for: saved.id) == nil, "Explicit reauthorization did not clear the old grant")
+            try require(restored.loadApprovedConnection(for: saved.id) == nil, "Explicit reauthorization did not clear the old grant")
             try restored.saveApprovedConnection(grant, for: saved.id)
 
             _ = try restored.upsert(id: saved.id, address: saved.address, port: saved.port, name: saved.name, code: key.code)
             try require(!restored.usesConnectionApproval(saved.id), "An explicitly supplied code did not replace approval mode")
-            try require(restored.secrets.loadApprovedConnection(for: saved.id) == nil, "Replaced approval credential remained active")
+            try require(restored.loadApprovedConnection(for: saved.id) == nil, "Replaced approval credential remained active")
         }
 
         checkCase("iOS MobileCoreProbeSession authenticates TLS-PSK, commits DTLS media and hardware-decodes frames") {
@@ -1521,7 +1521,7 @@ private struct MobileInteropChecks {
             let boundPort = host!.port
 
             let saved = try store.upsert(address: "127.0.0.1", port: boundPort, name: "初始备注", code: key.code)
-            try require(store.secrets.loadPairingCode(for: saved.id) == key.code, "Secret store round-trip failed")
+            try require(store.loadPairingCode(for: saved.id) == key.code, "Secret store round-trip failed")
 
             let viewer = MainActor.assumeIsolated { MobileViewerSession(store: store) }
             defer { MainActor.assumeIsolated { viewer.disconnect() } }
@@ -3320,7 +3320,7 @@ private func checkMobileIDFlow(dylibPath: String) async throws {
                 "ID desktop did not authenticate in desktop scope over the negotiated relay")
     try require(first.canSaveIDConnection && store.records().isEmpty, "ID record was saved before explicit action")
     try first.saveIDConnection()
-    guard let record = store.records().first, let persistent = store.secrets.loadIDApproval(for: record.id),
+    guard let record = store.records().first, let persistent = store.loadIDApproval(for: record.id),
           let session = admission.sessions.get().last else { throw MobileCheckFailure("The confirmed ID credential was not retained") }
     try require(record.address == address.canonicalAddress && record.deviceID == host.device.uuid &&
                 secrets.loadPairingCode(for: record.id) == nil && secrets.loadApprovedConnection(for: record.id) == nil &&
@@ -3360,7 +3360,7 @@ private func checkMobileIDFlow(dylibPath: String) async throws {
         }
         return nil
     }
-    try require(store.secrets.loadIDApproval(for: record.id)?.credential.id == persistent.credential.id,
+    try require(store.loadIDApproval(for: record.id)?.credential.id == persistent.credential.id,
                 "A failed dial silently modified the saved credential")
     print("PASS iOS a rejected stored credential returns to explicit code entry")
 

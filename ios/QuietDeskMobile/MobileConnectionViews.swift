@@ -732,14 +732,14 @@ struct MobileRootView: View {
             name: record.displayName,
             address: record.address,
             port: String(record.port),
-            code: viewModel.store.secrets.loadPairingCode(for: record.id) ?? "",
+            code: viewModel.store.loadPairingCode(for: record.id) ?? "",
             tcpOnly: viewModel.store.isTCPOnly(record.id),
             wolMAC: record.wakeOnLAN?.macAddress.formatted ?? "",
             deviceID: record.deviceID,
             relayStrategy: record.relay?.strategy ?? .direct,
             relayEndpointAddress: record.relay?.endpoint.address ?? "",
             relayDeviceIDText: (record.relay?.deviceID ?? record.knownRelayDeviceID ?? record.deviceID)?.uuidString ?? "",
-            hasApprovedConnection: viewModel.store.secrets.loadApprovedConnection(for: record.id) != nil
+            hasApprovedConnection: viewModel.store.loadApprovedConnection(for: record.id) != nil
         ))
     }
 
@@ -753,16 +753,18 @@ struct MobileRootView: View {
             ))
             return
         }
-        if existing.address != host.host || existing.port != host.port,
-           let deviceID = host.deviceID,
-           let updated = viewModel.store.updateDiscoveredEndpoint(
-               recordID: existing.id,
-               deviceID: deviceID,
-               address: host.host,
-               port: host.port
-           ) {
-            existing = updated
-            viewModel.reload()
+        if existing.address != host.host || existing.port != host.port, let deviceID = host.deviceID {
+            do {
+                if let updated = try viewModel.store.updateDiscoveredEndpoint(
+                    recordID: existing.id, deviceID: deviceID, address: host.host, port: host.port
+                ) {
+                    existing = updated
+                    viewModel.reload()
+                }
+            } catch {
+                viewModel.alertMessage = error.localizedDescription
+                return
+            }
         }
         viewModel.connectSaved(existing)
     }
