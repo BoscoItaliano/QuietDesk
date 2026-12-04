@@ -20,6 +20,24 @@ func TestDockerNodeEnrollment(t *testing.T) {
 	root := phaseBrowser(f, phaseAccount(t, f, "docker-root", "superadmin"))
 	admin := phaseBrowser(f, phaseAccount(t, f, "docker-auditor", "admin"))
 	anonymous := newBrowser(f)
+	if strings.Contains(admin.get("/admin/relays", http.StatusOK).body, "data-node-enrollment") {
+		t.Fatal("read-only operator received the relay enrollment form")
+	}
+	for _, page := range []string{"/admin/networks", "/admin/relays"} {
+		if !strings.Contains(root.get(page, http.StatusOK).body, "data-node-enrollment") {
+			t.Fatal("missing Docker enrollment form on " + page)
+		}
+	}
+	installer := anonymous.get("/node-enrollment/install.sh", http.StatusOK)
+	if !strings.HasPrefix(installer.body, "#!/bin/sh\n") || !strings.Contains(installer.body, "wait_healthy") {
+		t.Fatal("Docker installer not served")
+	}
+	if cfg := anonymous.get("/node-enrollment/headscale-config", http.StatusOK); !strings.Contains(cfg.body, "mode: database") {
+		t.Fatal("Headscale database policy config not served")
+	}
+	if keys := anonymous.get("/node-enrollment/relay-keys", http.StatusOK); keys.body == "" {
+		t.Fatal("relay signing keys not served")
+	}
 	const relayMint = "/admin/node-enrollment/relay"
 	const redeem = "/node-enrollment/redeem"
 	address, pin, _ := startPlatformRelayFixture(t, f, "rdocker")
@@ -34,12 +52,17 @@ func TestDockerNodeEnrollment(t *testing.T) {
 		values.Set("csrf", hidden(t, root.get(page, http.StatusOK).body, "csrf"))
 		reply := root.post(path, values, http.StatusOK)
 		var result struct {
-			Ticket, Origin string
-			ExpiresAt      int64
+			Ticket, Origin, Command string
+			ExpiresAt               int64
 		}
 		if reply.header.Get("Cache-Control") != "no-store" || json.Unmarshal([]byte(reply.body), &result) != nil ||
 			result.Ticket == "" || result.Origin != "https://trusted.example:8443" || result.ExpiresAt != f.now.Load()+900 {
 			t.Fatal("mint did not bind a private short-lived ticket to the trusted origin")
+		}
+		if strings.ContainsAny(result.Command, "\r\n") ||
+			!strings.Contains(result.Command, "'https://trusted.example:8443/node-enrollment/install.sh'") ||
+			!strings.Contains(result.Command, "'"+result.Ticket+"' | sh ") {
+			t.Fatal("installer command is not one line or references the request origin")
 		}
 		return result.Ticket
 	}

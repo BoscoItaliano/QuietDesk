@@ -98,6 +98,36 @@ for (const button of document.querySelectorAll("[data-copy]")) {
   });
 }
 
+for (const form of document.querySelectorAll("[data-node-enrollment]")) {
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    const button = form.querySelector('button[type="submit"]');
+    const status = form.querySelector("[data-enrollment-status]");
+    const result = form.querySelector("[data-enrollment-result]");
+    const command = form.querySelector("[data-enrollment-command]");
+    button.disabled = true;
+    result.hidden = true;
+    command.value = "";
+    status.textContent = "";
+    try {
+      const reply = await fetch(form.getAttribute("action"), {
+        method: "POST",
+        body: new URLSearchParams(new FormData(form)),
+        redirect: "error",
+      });
+      if (!reply.ok) throw new Error("enrollment");
+      const data = await reply.json();
+      command.value = data.command;
+      result.hidden = false;
+      status.textContent = "安装命令已生成。";
+    } catch {
+      status.textContent = "无法生成命令。请检查字段、管理员会话和已配置的 HTTPS 管理地址。";
+    } finally {
+      button.disabled = false;
+    }
+  });
+}
+
 const upgradeRoot = document.querySelector("[data-upgrade-root]");
 if (upgradeRoot && upgradeRoot.dataset.busy === "true") {
   const initialVersion = upgradeRoot.dataset.localVersion || "";

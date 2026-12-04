@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"quietdesk/account/wire"
+	"quietdesk/server/deploy"
 	"quietdesk/server/internal/audit"
 	"quietdesk/server/internal/auth"
 	"quietdesk/server/internal/config"
@@ -96,7 +98,52 @@ func (w *Web) mintNodeEnrollment(response http.ResponseWriter, request *http.Req
 		return
 	}
 	response.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(response).Encode(map[string]any{"ticket": token, "origin": origin, "expiresAt": expires})
+	_ = json.NewEncoder(response).Encode(map[string]any{"ticket": token, "origin": origin, "expiresAt": expires,
+		"command": item.command(origin, token, w.Relay.ServerID)})
+}
+
+func (item nodeEnrollment) command(origin, token, issuer string) string {
+	quote := func(arg string) string { return "'" + strings.ReplaceAll(arg, "'", "'\\''") + "'" }
+	args := []string{item.Kind, origin, item.Address}
+	if item.Kind == "relay" {
+		endpoint, _ := url.Parse(item.Address)
+		args = append(args, item.ID, issuer, endpoint.Hostname(), endpoint.Port())
+	}
+	for i := range args {
+		args[i] = quote(args[i])
+	}
+	return `(set +x; umask 077; f=$(mktemp) && trap 'rm -f "$f"' 0 && curl -q -fsS --proto '=https' --tlsv1.2 --max-time 30 -o "$f" ` +
+		quote(origin+"/node-enrollment/install.sh") + ` && printf '%s\n' ` + quote(token) + ` | sh "$f" ` + strings.Join(args, " ") + ")"
+}
+
+func (w *Web) nodeInstaller(response http.ResponseWriter, _ *http.Request) {
+	nodeAsset(response, deploy.NodeInstaller)
+}
+
+func (w *Web) nodeHeadscaleConfig(response http.ResponseWriter, _ *http.Request) {
+	nodeAsset(response, deploy.HeadscaleConfig)
+}
+
+func (w *Web) nodeRelayKeys(response http.ResponseWriter, request *http.Request) {
+	if w.PublicLimit != nil && w.PublicLimit(request) != nil {
+		http.Error(response, "Too many requests", http.StatusTooManyRequests)
+		return
+	}
+	keys, err := w.Relay.TicketKeys(request.Context())
+	if err != nil || len(keys) == 0 {
+		http.Error(response, "Relay public keys are unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	var content strings.Builder
+	for _, key := range keys {
+		fmt.Fprintf(&content, "%s %s\n", key.KID, key.Pub)
+	}
+	nodeAsset(response, content.String())
+}
+
+func nodeAsset(response http.ResponseWriter, content string) {
+	response.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	_, _ = response.Write([]byte(content))
 }
 
 func (w *Web) claimNodeEnrollment(ctx context.Context, request *http.Request, digest []byte, kind string) (nodeEnrollment, error) {

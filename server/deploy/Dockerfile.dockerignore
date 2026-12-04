@@ -21,6 +21,10 @@
 !server/web/**
 !server/deploy/
 !server/deploy/provision.sh
+!server/deploy/node_assets.go
+!server/deploy/enroll-node.sh
+!server/deploy/headscale/
+!server/deploy/headscale/config.yaml
 **/.env*
 **/*.pem
 **/*.key

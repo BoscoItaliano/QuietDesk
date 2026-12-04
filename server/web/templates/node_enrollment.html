@@ -1,0 +1,33 @@
+{{define "headscale-docker-enrollment"}}
+<section class="panel">
+<div class="panel-head"><div><h2>Docker 一键安装 Headscale</h2><p class="panel-sub">提前将所填 HTTPS 地址反向代理到节点的 127.0.0.1:8080，放行 UDP 3478。账号服务须能通过此地址访问 Headscale 管理 API。</p></div></div>
+<form method="post" action="/admin/node-enrollment/headscale" class="form-grid cols-2" data-node-enrollment>
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<label>节点名称<input name="name" maxlength="64" required></label>
+<label>Headscale HTTPS 地址<input name="address" type="url" maxlength="512" placeholder="https://headscale.example.com" required></label>
+{{template "node-enrollment-command" "headscale"}}
+</form></section>
+{{end}}
+
+{{define "relay-docker-enrollment"}}
+<section class="panel">
+<div class="panel-head"><div><h2>Docker 一键安装 Relay</h2><p class="panel-sub">填入节点可达的 IP 和端口，放行对应的 TCP 和 UDP。节点使用自动生成并固定指纹的证书，仅接受平台票据。</p></div></div>
+<form method="post" action="/admin/node-enrollment/relay" class="form-grid" data-node-enrollment>
+<input type="hidden" name="csrf" value="{{.CSRF}}">
+<label>节点标识<input name="id" pattern="r[a-z0-9]{1,15}" placeholder="r1" required></label>
+<label>节点名称<input name="name" maxlength="64" required></label>
+<label>TLS 地址<input name="address" maxlength="512" placeholder="tls://203.0.113.10:7443" required></label>
+{{template "node-enrollment-command" "relay"}}
+</form></section>
+{{end}}
+
+{{define "node-enrollment-command"}}
+<div class="form-actions"><p class="foot-note">票据 15 分钟内仅可使用一次。请在 Linux Docker 主机的私密 root 终端中运行，不要保留命令历史或分享此命令。节点通过服务端健康检查后才会启用。</p><button type="submit">生成安装命令</button></div>
+<p class="span-all" role="status" data-enrollment-status></p>
+<div class="span-all" data-enrollment-result hidden>
+<label for="{{.}}-install-command">单行安装命令</label>
+<textarea class="copy-source" id="{{.}}-install-command" data-enrollment-command readonly rows="2" wrap="off"></textarea>
+<div class="action-row"><button type="button" class="secondary btn-sm" data-copy="{{.}}-install-command">复制安装命令</button><small class="badge badge-neutral copy-status" role="status"></small></div>
+<p class="foot-note">卸载：先在此页停用或排空并删除节点，再在宿主机删除 <code>quietdesk-enrolled-{{.}}{{if eq . "relay"}}-节点标识{{end}}</code> 容器。Docker 卷默认保留。</p>
+</div>
+{{end}}

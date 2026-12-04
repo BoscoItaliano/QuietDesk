@@ -5,6 +5,7 @@
 {{define "relay-badge"}}<span class="badge status-dot {{if eq .State "ready"}}badge-ok{{else if eq .State "disabled"}}badge-neutral{{else if or (eq .State "unchecked") (eq .State "stale")}}badge-warn{{else}}badge-danger{{end}}">{{template "relay-state" .}}</span>{{end}}
 
 {{define "relays"}}{{$d:=.Data}}
+{{if $d.Super}}{{template "relay-docker-enrollment" .}}{{end}}
 {{if $d.UsageKey}}<section class="panel"><div class="panel-head"><h2>{{$d.UsageNode}} 的用量密钥</h2></div>
 <p>此密钥只显示一次。请保存到节点的私有用量密钥文件。</p>
 <label for="relay-usage-key">用量密钥</label>

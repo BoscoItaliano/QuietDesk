@@ -100,6 +100,7 @@
 <button class="secondary" name="action" value="disable">停用账号</button>{{end}}
 <button class="danger" name="action" value="delete" data-confirm="删除账号、关联设备及其拥有的组织？">删除账号</button></form></section></div>{{end}}
 {{define "networks"}}{{$d:=.Data}}
+{{template "headscale-docker-enrollment" .}}
 {{if $d.Instances}}<section class="panel">
 <div class="panel-head">
   <div><h2>节点调度模式</h2><p class="panel-sub">支持接入多个自建 Headscale 节点；自动模式按主控与被控双端实测延迟自动选最优节点，固定模式指定使用单个节点</p></div>
