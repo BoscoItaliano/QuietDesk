@@ -295,6 +295,8 @@ func Mount(mux *http.ServeMux, dependencies Dependencies, lifecycle context.Cont
 	w.protect(mux, "GET /admin/relays", "admin", w.relays)
 	w.protect(mux, "GET /admin/traffic", "admin", w.traffic)
 	w.protect(mux, "POST /admin/relays", "superadmin", w.relays)
+	w.protect(mux, "POST /admin/node-enrollment/{kind}", "superadmin", w.mintNodeEnrollment)
+	mux.Handle("POST /node-enrollment/redeem", security(http.HandlerFunc(w.redeemNodeEnrollment)))
 	w.protect(mux, "GET /admin/sessions", "admin", w.adminSessions)
 	w.protect(mux, "POST /admin/sessions", "admin", w.adminSessions)
 	w.protect(mux, "GET /admin/invites", "admin", w.invites)

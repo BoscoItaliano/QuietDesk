@@ -28,6 +28,26 @@ import (
 var errProbe = errors.New("relay info probe failed")
 var ErrInvalidNode = errors.New("invalid relay node configuration")
 
+// Enroll probes an unpublished candidate and inserts it without replacing existing nodes.
+func (s *Service) Enroll(ctx context.Context, node Node) error {
+	node, err := normalize(node)
+	if err != nil || node.CertSHA256 == nil {
+		return ErrInvalidNode
+	}
+	health, err := s.probe(ctx, node)
+	if err != nil {
+		return err
+	}
+	health.CheckedAt = s.Ring.Clock.Now().Unix()
+	raw, err := json.Marshal(health)
+	if err != nil {
+		return err
+	}
+	_, err = s.DB.ExecContext(ctx, `INSERT INTO relay_nodes(id,name,address,region,cert_sha256,enabled,health_json)
+		VALUES(?,?,?,?,?,1,?)`, node.ID, node.Name, node.Address, node.Region, node.CertSHA256, string(raw))
+	return err
+}
+
 func verifyPinnedLeaf(leaf *x509.Certificate, pin []byte, host string, now time.Time) error {
 	actual := sha256.Sum256(leaf.Raw)
 	if subtle.ConstantTimeCompare(actual[:], pin) != 1 {
