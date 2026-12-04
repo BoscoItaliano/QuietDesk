@@ -122,7 +122,7 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     // M-WP3 interactive input, cursor & peripheral state
-    @Published public var touchMode: MobileTouchMode = .trackpad {
+    @Published public var touchMode: MobileTouchMode = .directTouch {
         didSet {
             if touchMode != oldValue, let button = isDraggingButton {
                 setMouseDown(false, button: button)

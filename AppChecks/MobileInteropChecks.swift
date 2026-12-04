@@ -1683,6 +1683,8 @@ private struct MobileInteropChecks {
 
             let viewer = MainActor.assumeIsolated { MobileViewerSession() }
             defer { MainActor.assumeIsolated { viewer.disconnect() } }
+            try require(MainActor.assumeIsolated { viewer.touchMode == .directTouch },
+                        "A new viewer did not default to screen touch")
 
             try require(MobileKeyMap.macKeyCode(for: .keyC) == 0x08 && MobileKeyMap.macKeyCode(for: .F5) == 0x60,
                         "GCKeyCode mapping mismatch")
