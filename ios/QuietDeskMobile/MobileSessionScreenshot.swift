@@ -43,14 +43,19 @@ struct MobileSessionScreenshot: Identifiable, @unchecked Sendable {
             var coordinationError: NSError?
             var result: Result<String, Error>?
             NSFileCoordinator().coordinate(writingItemAt: url, options: [], error: &coordinationError) { destination in
-                result = DispatchQueue.main.sync {
-                    Result {
-                        guard currentContext() == context else {
-                            throw DeskError.invalid("会话、画面或截图授权已变化，请重新截取。")
-                        }
-                        try png.write(to: destination, options: .atomic)
-                        return filename
+                result = Result {
+                    guard DispatchQueue.main.sync(execute: { currentContext() == context }) else {
+                        throw DeskError.invalid("会话、画面或截图授权已变化，请重新截取。")
                     }
+                    let staged = destination.deletingLastPathComponent()
+                        .appendingPathComponent(".quietdesk-screenshot-" + UUID().uuidString)
+                    defer { try? FileManager.default.removeItem(at: staged) }
+                    try png.write(to: staged, options: .withoutOverwriting)
+                    guard DispatchQueue.main.sync(execute: { currentContext() == context }) else {
+                        throw DeskError.invalid("会话、画面或截图授权已变化，请重新截取。")
+                    }
+                    try FileManager.default.moveItem(at: staged, to: destination)
+                    return filename
                 }
             }
             if let coordinationError { throw coordinationError }

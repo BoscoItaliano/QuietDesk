@@ -9734,21 +9734,26 @@ final class DeskModel: ObservableObject, Identifiable {
                 return
             }
             self.snapshotQueue.async {
-                let png = snapshot.pngData()
+                let failure: String?
+                do {
+                    if let png = snapshot.pngData() {
+                        try RemoteFrameSnapshot.writePNG(png, to: url) {
+                            self.mainWindow === window && self.screenshotSessionVisible && self.viewerSession === session
+                                && self.generation == connection && self.remoteSelectedDisplayID == display
+                                && session.tools.snapshot == permission
+                        }
+                        failure = nil
+                    } else {
+                        failure = "远端画面无法转换为 PNG。"
+                    }
+                } catch let error as CocoaError where error.code == .userCancelled {
+                    failure = "会话或截图授权已变化，请重新截取。"
+                } catch {
+                    failure = error.localizedDescription
+                }
                 DispatchQueue.main.async {
                     self.screenshotSavePending = false
-                    guard self.mainWindow === window else { return }
-                    guard self.screenshotSessionVisible, self.viewerSession === session, self.generation == connection,
-                          self.remoteSelectedDisplayID == display, session.tools.snapshot == permission else {
-                        self.reportScreenshotFailure("会话或截图授权已变化，请重新截取。", in: window)
-                        return
-                    }
-                    guard let png else {
-                        self.reportScreenshotFailure("远端画面无法转换为 PNG。", in: window)
-                        return
-                    }
-                    do { try png.write(to: url, options: .atomic) }
-                    catch { self.reportScreenshotFailure(error.localizedDescription, in: window) }
+                    if self.mainWindow === window, let failure { self.reportScreenshotFailure(failure, in: window) }
                 }
             }
         }

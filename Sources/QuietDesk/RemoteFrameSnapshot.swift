@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import IOSurface
 import VideoToolbox
 
@@ -30,6 +31,24 @@ struct RemoteFrameSnapshot: @unchecked Sendable {
     func pngData() -> Data? {
         guard let image = image() else { return nil }
         return NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+    }
+
+    static func writePNG(_ png: Data, to url: URL, authorize: @MainActor @Sendable () -> Bool) throws {
+        guard DispatchQueue.main.sync(execute: authorize) else { throw CocoaError(.userCancelled) }
+        let staged = url.deletingLastPathComponent().appendingPathComponent(".quietdesk-screenshot-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: staged) }
+        try png.write(to: staged, options: .withoutOverwriting)
+        guard DispatchQueue.main.sync(execute: authorize) else {
+            throw CocoaError(.userCancelled)
+        }
+        try staged.withUnsafeFileSystemRepresentation { source in
+            try url.withUnsafeFileSystemRepresentation { destination in
+                guard let source, let destination else { throw POSIXError(.EINVAL) }
+                guard Darwin.rename(source, destination) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            }
+        }
     }
 }
 

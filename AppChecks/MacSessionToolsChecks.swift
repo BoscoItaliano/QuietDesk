@@ -7,7 +7,7 @@ struct MacSessionToolsChecks {
     struct Failure: Error { let detail: String }
 
     @MainActor
-    static func main() throws {
+    static func main() async throws {
         let hostExtensions = AppleSessionExtensions()
         let viewerExtensions = AppleSessionExtensions()
         let binding = SessionPermissionBinding(actorID: "fixture-viewer", targetID: "fixture-host")
@@ -45,7 +45,7 @@ struct MacSessionToolsChecks {
         host.setPermissions([.view, .chat, .systemSummary], screenshotEligible: false)
         try deliverToViewer()
         try check(!viewer.allows(.screenshot), "Policy change left screenshot authorized")
-        try checkPreparedScreenshots()
+        try await checkPreparedScreenshots()
         try viewer.setChatConsent(true)
         try deliverToHost()
         do {
@@ -84,7 +84,8 @@ struct MacSessionToolsChecks {
         print("Mac host and shared Apple viewer tools: legacy, session binding, bilateral chat, requested summary, withdrawal and teardown")
     }
 
-    private static func checkPreparedScreenshots() throws {
+    @MainActor
+    private static func checkPreparedScreenshots() async throws {
         func frame() throws -> CVPixelBuffer {
             var image: CVPixelBuffer?
             let attributes = [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary
@@ -119,6 +120,25 @@ struct MacSessionToolsChecks {
             try png.write(to: output.appendingPathComponent("invalid.png"), options: .atomic)
             throw Failure(detail: "Invalid destination reported as a successful write")
         } catch is CocoaError {}
+        var authorizationChecks = 0
+        do {
+            try await Task.detached {
+                try RemoteFrameSnapshot.writePNG(Data([1]), to: output) {
+                    authorizationChecks += 1
+                    return authorizationChecks == 1
+                }
+            }.value
+            throw Failure(detail: "Screenshot published after authorization was revoked")
+        } catch let error as CocoaError where error.code == .userCancelled {}
+        let afterRevocation = try Data(contentsOf: output)
+        try check(afterRevocation == png && authorizationChecks == 2, "Final authorization did not protect destination")
+        let files = try FileManager.default.contentsOfDirectory(atPath: path.path)
+        try check(files == ["sample.png"], "Revoked screenshot left a staged file")
+        try await Task.detached {
+            try RemoteFrameSnapshot.writePNG(Data([2]), to: output) { true }
+        }.value
+        let afterSave = try Data(contentsOf: output)
+        try check(afterSave == Data([2]), "Authorized screenshot did not replace destination")
         print("Screenshot consent, policy withdrawal, session isolation, exact and stale frame selection, PNG storage and failure")
     }
 
