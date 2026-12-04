@@ -173,12 +173,14 @@ struct FileTransferSessionChecks {
         mappingSession.navigate(.remote, to: remote.path)
         try await until("Mapping path did not open") { mappingSession.remote.path == remote.path && !mappingSession.remote.busy }
         mappingSession.saveMapping()
+        try await mappingManager.flushHistory()
         let relaunchedMappings = FileTransferManager(historyURL: mappingHistory)
         try require(relaunchedMappings.mapping(for: mappedTarget, folder: documents) == remote.path, "Mapping was lost across launch")
         var unrelated = mappedTarget
         unrelated.recoveryOwner = "test-account-b"
         try require(relaunchedMappings.mapping(for: unrelated, folder: documents) == nil, "Mapping leaked across accounts")
         mappingSession.clearMapping()
+        try await mappingManager.flushHistory()
         try require(FileTransferManager(historyURL: mappingHistory).mapping(for: mappedTarget, folder: documents) == nil,
                     "Removed mapping reappeared across launch")
         print("PASS file-transfer queue, scoped mapping, gated file-only host, opaque relay fallback and reconnect")
@@ -298,6 +300,13 @@ struct FileTransferSessionChecks {
         let names = try FileManager.default.contentsOfDirectory(atPath: resumedFolder.path)
         try require(names.contains { $0.hasSuffix(".qdpart") } && !names.contains(resumeSource.lastPathComponent),
                     "Revocation failed to retain only the partial")
+        try await manager.flushHistory()
+        let progressJSON = try String(contentsOf: historyURL, encoding: .utf8)
+        let manifests = historyURL.appendingPathExtension("manifests")
+        try require(progressJSON.contains("\"manifestID\"") && !progressJSON.contains("\"hashes\"") &&
+                    !progressJSON.contains("\"entries\""), "Progress still embeds the verified manifest")
+        let sidecars = try FileManager.default.contentsOfDirectory(at: manifests, includingPropertiesForKeys: nil)
+        try require(!sidecars.isEmpty, "No verified manifest was persisted with the progress reference")
         let launch = Process()
         launch.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
         launch.arguments = ["--review-history", historyURL.path]

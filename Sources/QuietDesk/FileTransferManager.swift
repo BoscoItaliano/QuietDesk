@@ -57,7 +57,7 @@ struct FileTransferBrowserState {
     }
 }
 
-struct FileTransferTaskItem: Identifiable, Codable {
+struct FileTransferTaskItem: Identifiable, Codable, Sendable {
     enum Direction: Codable { case upload, download }
     enum State: Equatable, Codable {
         case queued, preparing, transferring, paused, interrupted, completed, failed(String), cancelled
@@ -98,14 +98,50 @@ struct FileTransferTaskItem: Identifiable, Codable {
     var cancelling = false
 }
 
-struct FileTransferHistoryEntry: Codable, Identifiable {
-    struct Checkpoint: Codable {
+struct FileTransferHistoryEntry: Codable, Identifiable, Sendable {
+    struct Manifest: Codable, Sendable {
         let rootName: String
         let entries: [FileTreeManifestEntry]
-        var hashes: [String: Data]?
+        let hashes: [String: Data]?
+    }
+
+    struct Checkpoint: Codable, Sendable {
+        var manifestID: UUID?
         var cursor: Int
         var stepID: UUID?
         var relativePath: String?
+
+        var manifest: Manifest?
+        private var rootName: String?
+        private var entries: [FileTreeManifestEntry]?
+        private var hashes: [String: Data]?
+
+        private enum CodingKeys: String, CodingKey {
+            case manifestID, cursor, stepID, relativePath, rootName, entries, hashes
+        }
+
+        init(manifestID: UUID, manifest: Manifest, cursor: Int, stepID: UUID?, relativePath: String?) {
+            self.manifestID = manifestID
+            self.manifest = manifest
+            self.cursor = cursor
+            self.stepID = stepID
+            self.relativePath = relativePath
+        }
+
+        mutating func loadManifest(from directory: URL) throws {
+            if let manifestID {
+                manifest = try JSONDecoder().decode(Manifest.self,
+                    from: Data(contentsOf: directory.appendingPathComponent(manifestID.uuidString)))
+            } else if let rootName, let entries {
+                manifest = Manifest(rootName: rootName, entries: entries, hashes: hashes)
+                manifestID = UUID()
+                self.rootName = nil
+                self.entries = nil
+                hashes = nil
+            } else {
+                throw DeskError.invalid("文件传输清单无效")
+            }
+        }
     }
 
     let id: UUID
@@ -128,22 +164,79 @@ struct FileTransferHistoryEntry: Codable, Identifiable {
     }
 }
 
+private final class FileTransferHistoryWriter: @unchecked Sendable {
+    let queue = DispatchQueue(label: "QuietDesk.FileTransferHistory", qos: .utility)
+    let url: URL
+    let manifests: URL
+    private var persistedManifests: Set<UUID> = []
+
+    init(url: URL) {
+        self.url = url
+        manifests = url.appendingPathExtension("manifests")
+    }
+
+    func load() throws -> [FileTransferHistoryEntry] {
+        var records = try JSONDecoder().decode([FileTransferHistoryEntry].self, from: Data(contentsOf: url))
+        for index in records.indices {
+            for id in Array(records[index].checkpoints.keys) {
+                try records[index].checkpoints[id]?.loadManifest(from: manifests)
+            }
+        }
+        persistedManifests = Set(((try? FileManager.default.contentsOfDirectory(atPath: manifests.path)) ?? []).compactMap {
+            UUID(uuidString: $0)
+        })
+        return records
+    }
+
+    func write(_ records: [FileTransferHistoryEntry]) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        var retained: Set<UUID> = []
+        let encoder = JSONEncoder()
+        for record in records {
+            for checkpoint in record.checkpoints.values {
+                guard let id = checkpoint.manifestID, let manifest = checkpoint.manifest else {
+                    throw DeskError.invalid("文件传输清单无效")
+                }
+                retained.insert(id)
+                if !persistedManifests.contains(id) {
+                    try FileManager.default.createDirectory(at: manifests, withIntermediateDirectories: true,
+                        attributes: [.posixPermissions: 0o700])
+                    try encoder.encode(manifest).write(to: manifests.appendingPathComponent(id.uuidString), options: .atomic)
+                    persistedManifests.insert(id)
+                }
+            }
+        }
+        try encoder.encode(records).write(to: url, options: .atomic)
+        for id in persistedManifests.subtracting(retained) {
+            do {
+                try FileManager.default.removeItem(at: manifests.appendingPathComponent(id.uuidString))
+                persistedManifests.remove(id)
+            } catch {}
+        }
+    }
+}
+
 @MainActor
 final class FileTransferManager: ObservableObject {
     @Published private(set) var sessions: [FileTransferWindowSession] = []
     @Published private(set) var history: [FileTransferHistoryEntry] = []
     @Published private(set) var historyError: String?
-    private let historyURL: URL?
+    private let writer: FileTransferHistoryWriter?
     private var saved: [FileTransferHistoryEntry] = []
     private var historyReadable = true
+    private var pendingWrite: Task<Void, Never>?
+    private var revision = 0
+    private var persistedRevision = 0
     private var observations: [UUID: AnyCancellable] = [:]
 
-    init() { historyURL = nil }
+    init() { writer = nil }
 
     init(historyURL: URL) {
-        self.historyURL = historyURL
+        let writer = FileTransferHistoryWriter(url: historyURL)
+        self.writer = writer
         do {
-            saved = try JSONDecoder().decode([FileTransferHistoryEntry].self, from: Data(contentsOf: historyURL))
+            saved = try writer.load()
             for index in saved.indices { saved[index].interrupt() }
             history = saved
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
@@ -154,19 +247,39 @@ final class FileTransferManager: ObservableObject {
     }
 
     private func store(_ records: [FileTransferHistoryEntry]) throws {
-        if let historyURL {
-            guard historyReadable else { throw DeskError.invalid("无法读取文件传输历史") }
-            do {
-                try FileManager.default.createDirectory(at: historyURL.deletingLastPathComponent(),
-                    withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-                try JSONEncoder().encode(records).write(to: historyURL, options: .atomic)
-            } catch {
-                historyError = "无法保存文件传输历史"
-                throw DeskError.invalid("无法保存文件传输历史")
+        guard historyReadable else { throw DeskError.invalid("无法读取文件传输历史") }
+        saved = records
+        revision += 1
+        history = saved.filter { record in !sessions.contains { $0.id == record.id } }
+        if pendingWrite == nil, writer != nil {
+            pendingWrite = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+                self?.pendingWrite = nil
+                try? await self?.flushHistory()
             }
         }
-        saved = records
-        history = saved.filter { record in !sessions.contains { $0.id == record.id } }
+    }
+
+    func flushHistory() async throws {
+        guard let writer else { return }
+        guard historyReadable else { throw DeskError.invalid("无法读取文件传输历史") }
+        pendingWrite?.cancel()
+        pendingWrite = nil
+        guard revision != persistedRevision else { return }
+        let writingRevision = revision
+        let snapshot = saved
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                writer.queue.async { continuation.resume(with: Result { try writer.write(snapshot) }) }
+            }
+            if writingRevision >= persistedRevision {
+                persistedRevision = writingRevision
+                historyError = nil
+            }
+        } catch {
+            if writingRevision > persistedRevision { historyError = "无法保存文件传输历史" }
+            throw DeskError.invalid("无法保存文件传输历史")
+        }
     }
 
     func removeHistory(_ id: UUID) {
@@ -222,10 +335,10 @@ final class FileTransferManager: ObservableObject {
                                                     localScope: .directoryOnly(folder),
                                                     distribution: .init(destination: destination))
             observe(session)
-            session.enqueueDistribution(sources, prepare: historyURL != nil && target.recoveryIdentity != nil)
+            session.enqueueDistribution(sources, prepare: writer != nil && target.recoveryIdentity != nil)
             return session
         }
-        let persistent = jobs.filter { historyURL != nil && $0.target.recoveryIdentity != nil }
+        let persistent = jobs.filter { writer != nil && $0.target.recoveryIdentity != nil }
         if !persistent.isEmpty {
             let files = FileTransferFileSystem(scope: .directoryOnly(folder))
             Task {
@@ -243,7 +356,7 @@ final class FileTransferManager: ObservableObject {
 
     private func observe(_ session: FileTransferWindowSession) {
         session.saveHistory = { [weak self] record in
-            guard let self, self.historyURL != nil, let record else { return }
+            guard let self, self.writer != nil, let record else { return }
             var next = self.saved.filter { $0.id != record.id }
             if !record.distribution, record.folder != nil {
                 for index in next.indices where !next[index].distribution && next[index].target == record.target
@@ -258,6 +371,7 @@ final class FileTransferManager: ObservableObject {
             next.removeAll { $0.tasks.isEmpty && $0.mapping == nil }
             try self.store(next)
         }
+        session.flushHistory = { [weak self] in try await self?.flushHistory() }
         observations[session.id] = session.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
         sessions.append(session)
     }
@@ -283,6 +397,16 @@ final class FileTransferManager: ObservableObject {
     }
 
     func shutdown() {
+        pendingWrite?.cancel()
+        pendingWrite = nil
+        if let writer, historyReadable, revision != persistedRevision {
+            let snapshot = saved
+            do {
+                try writer.queue.sync { try writer.write(snapshot) }
+                persistedRevision = revision
+            }
+            catch { historyError = "无法保存文件传输历史" }
+        }
         for session in sessions { session.shutdown() }
         sessions.removeAll()
         observations.removeAll()
@@ -308,6 +432,7 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
     private enum Navigation { case push, back, refresh }
     private enum Intent { case pause, cancel }
     private final class Work {
+        var manifestID = UUID()
         let manifest: FileTreeManifest
         var hashes: [String: Data]?
         var cursor = 0
@@ -347,6 +472,7 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
     private var work: [UUID: Work] = [:]
     private var intents: [UUID: Intent] = [:]
     var saveHistory: ((FileTransferHistoryEntry?) throws -> Void)?
+    var flushHistory: (() async throws -> Void)?
     private var recoveryStarts: Set<UUID> = []
     private var recoveryChecks: Set<UUID> = []
     private var navigationIDs: [FileTransferPane: UUID] = [:]
@@ -379,8 +505,9 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
     private func checkpoint() throws {
         guard let targetID = target.recoveryIdentity else { return }
         let plans = work.mapValues { plan in
-            FileTransferHistoryEntry.Checkpoint(rootName: plan.manifest.rootName, entries: plan.manifest.entries,
-                hashes: plan.hashes, cursor: plan.cursor, stepID: plan.stepID, relativePath: plan.relativePath)
+            FileTransferHistoryEntry.Checkpoint(manifestID: plan.manifestID,
+                manifest: .init(rootName: plan.manifest.rootName, entries: plan.manifest.entries, hashes: plan.hashes),
+                cursor: plan.cursor, stepID: plan.stepID, relativePath: plan.relativePath)
         }
         var snapshots = tasks
         for index in snapshots.indices {
@@ -426,10 +553,12 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
             mappedRemotePath = entry.mapping
             connection = .disconnected("已中断 · 待复核")
             for (id, saved) in entry.checkpoints {
-                guard let manifest = try? FileTreeManifest(rootName: saved.rootName, entries: saved.entries),
+                guard let payload = saved.manifest, let manifestID = saved.manifestID,
+                      let manifest = try? FileTreeManifest(rootName: payload.rootName, entries: payload.entries),
                       (0...manifest.entries.count).contains(saved.cursor) else { continue }
                 let plan = Work(manifest)
-                plan.hashes = saved.hashes
+                plan.manifestID = manifestID
+                plan.hashes = payload.hashes
                 plan.cursor = saved.cursor
                 plan.committed = manifest.entries.prefix(saved.cursor).reduce(0) { $0 + $1.size }
                 plan.stepID = saved.stepID
@@ -596,6 +725,8 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
                         tasks[index].destinationPath = path
                     }
                     try checkpoint()
+                    try await flushHistory?()
+                    guard attempt === current else { return }
                     connection = .connected(remote, route: current.tailnet?.label ?? current.candidate.label)
                     beginWork()
                     return
@@ -1004,6 +1135,8 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
             }
             if intents[id] == .cancel { return }
             if plan.cursor == plan.manifest.entries.count {
+                try await flushHistory?()
+                if intents[id] == .cancel { return }
                 work[id] = nil
                 complete(item)
             } else { edit(id) { $0.state = .paused; $0.speedBytesPerSecond = 0 } }
@@ -1045,6 +1178,11 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
         plan.relativePath = relative
         plan.lastProgress = nil
         try checkpoint()
+        if target.recoveryIdentity != nil { try await flushHistory?() }
+        guard connectedClient === client else {
+            throw FileTransferClientError.disconnected("文件传输已断开", mayTryAlternateRoute: true)
+        }
+        guard intents[item.id] == nil else { throw CancellationError() }
         let progress: @Sendable (FileTransferProgress) -> Void = { [weak self] progress in
             Task { @MainActor in self?.recordProgress(progress, id: item.id, step: step) }
         }
