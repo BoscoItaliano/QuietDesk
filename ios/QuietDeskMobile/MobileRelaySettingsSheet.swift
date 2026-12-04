@@ -3,6 +3,30 @@ import QuietDeskCore
 import SwiftUI
 
 struct MobileRelaySettingsSheet: View {
+    private enum EditorRoute: Identifiable {
+        case add
+        case edit(MobileRelayNodeRecord)
+
+        enum ID: Hashable {
+            case add
+            case edit(String)
+        }
+
+        var id: ID {
+            switch self {
+            case .add: .add
+            case .edit(let node): .edit(node.id)
+            }
+        }
+
+        var existingNode: MobileRelayNodeRecord? {
+            switch self {
+            case .add: nil
+            case .edit(let node): node
+            }
+        }
+    }
+
     @Environment(\.dismiss) private var dismiss
     let relayStore: MobileRelayStore
     let currentNodes: [MobileRelayNodeRecord]?
@@ -15,8 +39,7 @@ struct MobileRelaySettingsSheet: View {
     }
 
     @State private var nodes: [MobileRelayNodeRecord] = []
-    @State private var showingAddSheet = false
-    @State private var editingNode: MobileRelayNodeRecord?
+    @State private var editorRoute: EditorRoute?
     @State private var probeStatusByNode: [String: String] = [:]
     @State private var probingNodeID: String?
 
@@ -115,8 +138,7 @@ struct MobileRelaySettingsSheet: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        editingNode = nil
-                        showingAddSheet = true
+                        editorRoute = .add
                     } label: {
                         Label("添加节点", systemImage: "plus")
                     }
@@ -126,10 +148,10 @@ struct MobileRelaySettingsSheet: View {
                 reloadNodes()
             }
             .onChange(of: currentNodes) { _, _ in reloadNodes() }
-            .sheet(isPresented: $showingAddSheet) {
+            .sheet(item: $editorRoute) { route in
                 MobileRelayNodeEditorSheet(
                     relayStore: relayStore,
-                    existing: editingNode
+                    existing: route.existingNode
                 ) {
                     reloadNodes()
                     onChanged()
@@ -144,8 +166,7 @@ struct MobileRelaySettingsSheet: View {
 
     private func edit(_ node: MobileRelayNodeRecord) {
         guard node.accountRelayID == nil else { return }
-        editingNode = node
-        showingAddSheet = true
+        editorRoute = .edit(node)
     }
 
     private func runInspect(_ node: MobileRelayNodeRecord) {
@@ -178,15 +199,30 @@ private struct MobileRelayNodeEditorSheet: View {
     let existing: MobileRelayNodeRecord?
     let onSaved: () -> Void
 
-    @State private var nameText: String = ""
-    @State private var addressText: String = ""
-    @State private var accessKeyText: String = ""
-    @State private var peerAssist: RelayPeerAssistMode = .automatic
-    @State private var usePinnedCertificate: Bool = false
-    @State private var pinnedCertPEMOrBase64: String = ""
+    @State private var nameText: String
+    @State private var addressText: String
+    @State private var accessKeyText: String
+    @State private var peerAssist: RelayPeerAssistMode
+    @State private var usePinnedCertificate: Bool
+    @State private var pinnedCertPEMOrBase64: String
     @State private var probedCert: RelayNodeCertificate?
     @State private var isProbingCert = false
     @State private var errorMessage: String?
+
+    init(relayStore: MobileRelayStore, existing: MobileRelayNodeRecord?, onSaved: @escaping () -> Void) {
+        self.relayStore = relayStore
+        self.existing = existing
+        self.onSaved = onSaved
+        _nameText = State(initialValue: existing?.customName ?? "")
+        _addressText = State(initialValue: existing?.endpoint.address ?? "")
+        _accessKeyText = State(initialValue: existing.flatMap { relayStore.loadAccessKeyHex(for: $0.endpoint) } ?? "")
+        _peerAssist = State(initialValue: existing?.peerAssist ?? .automatic)
+        let der = existing?.pinnedCertificateDER
+        let cert = der.flatMap { try? RelayNodeCertificate(data: $0) }
+        _usePinnedCertificate = State(initialValue: cert != nil)
+        _probedCert = State(initialValue: cert)
+        _pinnedCertPEMOrBase64 = State(initialValue: cert == nil ? "" : der?.base64EncodedString() ?? "")
+    }
 
     var body: some View {
         NavigationStack {
@@ -270,19 +306,6 @@ private struct MobileRelayNodeEditorSheet: View {
                         saveNode()
                     }
                     .fontWeight(.semibold)
-                }
-            }
-            .onAppear {
-                if let existing {
-                    nameText = existing.customName
-                    addressText = existing.endpoint.address
-                    accessKeyText = relayStore.loadAccessKeyHex(for: existing.endpoint) ?? ""
-                    peerAssist = existing.peerAssist
-                    if let der = existing.pinnedCertificateDER, let cert = try? RelayNodeCertificate(data: der) {
-                        usePinnedCertificate = true
-                        probedCert = cert
-                        pinnedCertPEMOrBase64 = der.base64EncodedString()
-                    }
                 }
             }
         }
