@@ -630,7 +630,7 @@ struct MobileOperationsPanel: View {
                 SessionDivider()
                 SessionRow(title: "往返延迟", value: String(format: "%.0f ms", rtt))
             }
-            if session.decodedFrameCount > 0 {
+            if session.hasDecodedVideo {
                 SessionDivider()
                 SessionRow(title: "视频", value: "\(session.videoWidth) × \(session.videoHeight) · \(session.appliedCodec.displayName)")
             }

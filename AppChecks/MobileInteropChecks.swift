@@ -1263,6 +1263,18 @@ private func checkMacToolsFromMobileViewer() throws {
     try waitUntil("real iOS viewer decodes the synthetic Mac stream and binds permissions") {
         viewer.phase == .connected && viewer.decodedFrameCount >= 4 && viewer.sessionTools.hasChat
     }
+    try require(viewer.hasDecodedVideo && viewer.videoWidth == 320 && viewer.videoHeight == 240,
+                "The first decoded frame did not expose the video format")
+    var sizePublications = 0
+    let observedWidth = viewer.$videoWidth.dropFirst().sink { _ in sizePublications += 1 }
+    let observedHeight = viewer.$videoHeight.dropFirst().sink { _ in sizePublications += 1 }
+    let baselineFrames = viewer.decodedFrameCount
+    try withExtendedLifetime((observedWidth, observedHeight)) {
+        try waitUntil("TLS loopback delivers more frames at the same size") {
+            viewer.decodedFrameCount >= baselineFrames + 3
+        }
+        try require(sizePublications == 0, "Unchanged TLS frame size was published")
+    }
     try viewer.sessionTools.setChatConsent(true)
     try fixture.tools.setChatConsent(true)
     try waitUntil("both tool models receive consent") {

@@ -114,7 +114,9 @@ public final class MobileViewerSession: ObservableObject {
     @Published public private(set) var appliedCodec: VideoCodec = .h264
     @Published public private(set) var mediaPathLabel: String = "直连协商中"
     @Published public private(set) var roundTripMilliseconds: Double?
-    @Published public private(set) var decodedFrameCount: Int = 0
+    public private(set) var decodedFrameCount: Int = 0
+    @Published private(set) var hasDecodedVideo = false
+    private var diagnosticVideo: (width: Int, height: Int, codec: VideoCodec)?
     @Published public private(set) var isPaused: Bool = false {
         didSet { if isPaused != oldValue { screenshotEpoch &+= 1 } }
     }
@@ -391,13 +393,22 @@ public final class MobileViewerSession: ObservableObject {
 
     var usesWindowsKeyboard: Bool { hostPlatform == "windows" }
 
-    private func recordDiagnosticFrame(_ codec: VideoCodec) {
+    private func didDecodeVideo(width: Int, height: Int, codec: VideoCodec) {
+        let sizeChanged = videoWidth != width || videoHeight != height
+        if videoWidth != width { videoWidth = width }
+        if videoHeight != height { videoHeight = height }
+        if sizeChanged && (collaboration.canvas != 0 || presentedFrame != nil) { refreshCollaboration() }
         if appliedCodec != codec && (appliedCodec == .av1 || codec == .av1) { appliedCodec = codec }
         decodedFrameCount += 1
-        if decodedFrameCount == 1 { diagnosticExport?.firstFrame() }
+        if decodedFrameCount == 1 {
+            hasDecodedVideo = true
+            diagnosticExport?.firstFrame()
+        }
+        if let prior = diagnosticVideo, prior.width == width, prior.height == height, prior.codec == codec { return }
+        diagnosticVideo = (width, height, codec)
         diagnosticExport?.update {
-            $0.width = videoWidth
-            $0.height = videoHeight
+            $0.width = width
+            $0.height = height
             $0.codec = codec
         }
     }
@@ -425,6 +436,8 @@ public final class MobileViewerSession: ObservableObject {
         self.hostName = target.displayTitle
         self.backoff.reset()
         self.decodedFrameCount = 0
+        if hasDecodedVideo { hasDecodedVideo = false }
+        diagnosticVideo = nil
         self.isPaused = false
         self.hostEndReason = nil
         self.hostUpdateRestartStartedAt = nil
@@ -1601,6 +1614,7 @@ public final class MobileViewerSession: ObservableObject {
                 hostPlatform = hello.hostPlatform
                 supportsClipboardSync = hello.clipboardSync == true
                 diagnosticExport?.connected(hello: hello)
+                diagnosticVideo = nil
                 diagnosticExport?.update {
                     $0.routeSelectionReason = accountRouteSelectionReason
                     $0.controlRoute = activeAccountRoute?.diagnosticControlRoute ?? (activeTailnetBridge != nil ? .tailnet : usingRelayTransport ? .relay : .direct)
@@ -1830,10 +1844,7 @@ public final class MobileViewerSession: ObservableObject {
                                 ack(true)
                                 Task { @MainActor [weak self] in
                                     guard let self, self.attemptGeneration == generation else { return }
-                                    self.videoWidth = w
-                                    self.videoHeight = h
-                                    if self.collaboration.canvas != 0 || self.presentedFrame != nil { self.refreshCollaboration() }
-                                    self.recordDiagnosticFrame(frame.packet.codec)
+                                    self.didDecodeVideo(width: w, height: h, codec: frame.packet.codec)
                                     self.sessionTools.record(frame.packet, stream: frame.header.stream,
                                                              frameID: frame.header.frameID, receivedAt: receivedAt)
                                 }
@@ -2050,10 +2061,7 @@ public final class MobileViewerSession: ObservableObject {
                         }
                         Task { @MainActor [weak self] in
                             guard let self, self.attemptGeneration == generation else { return }
-                            self.videoWidth = w
-                            self.videoHeight = h
-                            if self.collaboration.canvas != 0 || self.presentedFrame != nil { self.refreshCollaboration() }
-                            self.recordDiagnosticFrame(packet.codec)
+                            self.didDecodeVideo(width: w, height: h, codec: packet.codec)
                             self.sessionTools.record(packet, receivedAt: receivedAt)
                         }
                     } else if case .failure(let error) = result {
@@ -2176,6 +2184,7 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     private func handlePeerClosed(reason: String, peerRetryable: Bool) {
+        defer { updateIdleTimer() }
         if let connectedSince = connectedAtUptime, SessionClock.uptime - connectedSince >= 30 {
             backoff.reset()
         }
@@ -2191,7 +2200,6 @@ public final class MobileViewerSession: ObservableObject {
         let reusedAccountCredential = !idRoute && activeAccountRoute?.reusedCredential == true
         let usesAccountRouteSelection = activeAccountRoute?.desktop != nil
         teardownActiveTransport(result: hostEndedExplicitly ? "ok" : "failed", reason: reason)
-        updateIdleTimer()
 
         if !hadEstablishedSession, reusedAccountCredential, !usesAccountRouteSelection, let id = accountTargetID {
             account?.invalidateCredential(for: id)
