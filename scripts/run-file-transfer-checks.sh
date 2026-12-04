@@ -12,7 +12,7 @@ swift_build=(swift build --jobs "${QUIETDESK_SWIFT_JOBS:-2}" --scratch-path "$ch
 bin="$("${swift_build[@]}" --show-bin-path)"
 swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" -I "$bin/Modules" \
     -module-cache-path "$CLANG_MODULE_CACHE_PATH" "$bin"/QuietDeskCore.build/*.swift.o \
-    Sources/QuietDesk/FileTransferManager.swift Sources/QuietDesk/FileTransferHostIngress.swift \
+    Sources/QuietDesk/FileTransferManager.swift Sources/QuietDesk/FileTransferHostIngress.swift Sources/QuietDesk/FileTransferView.swift \
     Sources/QuietDesk/PortMappingManager.swift Sources/QuietDesk/PortMappingApprovalPanel.swift Sources/QuietDesk/DeskTheme.swift \
     AppChecks/RelayOpaqueProxy.swift AppChecks/FileTransferSessionChecks.swift -o "$bin/FileTransferSessionChecks"
 fixture="$(mktemp -d "$check_root/file-transfer.XXXXXX")"

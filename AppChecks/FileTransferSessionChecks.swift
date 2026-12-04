@@ -26,6 +26,7 @@ struct FileTransferSessionChecks {
 
     @MainActor
     static func run() async throws {
+        try checkDateColumn()
         try await checkBrowserSelection()
         let fixture = URL(fileURLWithPath: CommandLine.arguments[1]).resolvingSymlinksInPath()
         try await checkUnattendedAccess(fixture)
@@ -190,6 +191,17 @@ struct FileTransferSessionChecks {
                     "Removed mapping reappeared across launch")
         print("PASS file-transfer queue, scoped mapping, gated file-only host, opaque relay fallback and reconnect")
         try await checkDistribution(key: key, port: port, ingress: ingress, local: local, remote: remote, traffic: traffic)
+    }
+
+    private static func checkDateColumn() throws {
+        let date = Calendar(identifier: .gregorian).date(from: DateComponents(year: 2026, month: 12, day: 4, hour: 12))!
+        for (identifier, expected) in [("zh-Hans", "2026/12/04"), ("en-US", "12/04/2026"), ("en-GB", "04/12/2026")] {
+            let locale = Locale(identifier: identifier)
+            try require(fileTransferDate(date.timeIntervalSince1970, locale: locale) == expected,
+                        "The date column is not compact or does not respect \(identifier) date order")
+            try require(fileTransferDate(nil, locale: locale) == "--", "An unknown date should remain a dash")
+        }
+        print("PASS Compact file transfer dates follow the pane locale and preserve missing dates")
     }
 
     @MainActor

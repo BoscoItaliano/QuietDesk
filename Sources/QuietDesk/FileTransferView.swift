@@ -119,6 +119,7 @@ private struct FileBrowserPane: View {
 
     @ObservedObject var session: FileTransferWindowSession
     let pane: FileTransferPane
+    @Environment(\.locale) private var locale
     @State private var prompt: Prompt?
     @State private var text = ""
     @State private var dropTargeted = false
@@ -304,7 +305,9 @@ private struct FileBrowserPane: View {
                 Text(entry.name).lineLimit(1).truncationMode(.middle)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Text(formatDate(entry.modifiedAt)).frame(width: 90, alignment: .leading)
+            Text(fileTransferDate(entry.modifiedAt, locale: locale))
+                .lineLimit(1)
+                .frame(width: 90, alignment: .leading)
             Text(entry.typeLabel).lineLimit(1).frame(width: 65, alignment: .leading)
             Text(entry.kind == .file ? fileBytes(entry.size) : "--")
                 .lineLimit(1).frame(width: 58, alignment: .trailing)
@@ -565,15 +568,10 @@ struct FileTransferQueueView: View {
     }
 }
 
-private let transferDateFormatter: DateFormatter = {
-    let formatter = DateFormatter()
-    formatter.dateFormat = "yyyy年MM月dd日"
-    return formatter
-}()
-
-private func formatDate(_ seconds: Double?) -> String {
+func fileTransferDate(_ seconds: Double?, locale: Locale) -> String {
     guard let seconds, abs(seconds) <= 253_402_300_799 else { return "--" }
-    return transferDateFormatter.string(from: Date(timeIntervalSince1970: seconds))
+    return Date(timeIntervalSince1970: seconds).formatted(
+        .dateTime.year().month(.twoDigits).day(.twoDigits).locale(locale))
 }
 
 private func fileBytes(_ bytes: UInt64) -> String {
