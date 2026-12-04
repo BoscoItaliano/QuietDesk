@@ -79,7 +79,9 @@ run("Workspace device labels are available in Simplified Chinese and English") {
         ("未开启共享", "Not sharing"),
         ("仅主控设备", "Viewer-only device"),
         ("更多工具", "More tools"),
-        ("端口映射", "Port mapping")
+        ("端口映射", "Port mapping"),
+        ("登录 QuietDesk 账号", "Sign in to QuietDesk"),
+        ("临时协助", "Temporary assistance")
     ]
     for (key, english) in labels {
         try check(QuietDeskText.text(key, locale: Locale(identifier: "zh_CN")) == key, "Missing Chinese \(key)")

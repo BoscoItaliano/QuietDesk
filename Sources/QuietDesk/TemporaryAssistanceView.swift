@@ -323,14 +323,24 @@ struct TemporaryAssistanceView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("临时协助").font(.title2.weight(.semibold))
+            HStack(spacing: 10) {
+                DeskWorkspaceGlyph(symbol: "questionmark.circle", size: 40)
+                DeskSettingsPageHeading(title: QuietDeskText.text("临时协助"))
+            }
             if !viewer.running {
-                TextField("求助者提供的协助码", text: $code)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit(claim)
-                HStack {
-                    Button("领取邀请", action: claim).disabled(claimCode.isEmpty)
-                    Button("生成邀请") { code = ""; viewer.start(code: nil) }
+                DeskSurfaceCard(padding: 14) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        TextField("求助者提供的协助码", text: $code)
+                            .deskInputBox()
+                            .onSubmit(claim)
+                        HStack {
+                            Button("领取邀请", action: claim)
+                                .buttonStyle(DeskButtonStyle(.primary))
+                                .disabled(claimCode.isEmpty)
+                            Button("生成邀请") { code = ""; viewer.start(code: nil) }
+                                .buttonStyle(DeskButtonStyle(.secondary))
+                        }
+                    }
                 }
             }
             if let code = viewer.invitationCode {
@@ -356,6 +366,7 @@ struct TemporaryAssistanceView: View {
         }
         .padding(24)
         .frame(minWidth: 430)
+        .deskSurface()
         .onDisappear { viewer.finish("已关闭临时协助") }
         .onChange(of: account.snapshot?.account?.id) { _, _ in viewer.finish("账号已更改") }
         .onChange(of: account.snapshot?.server.url) { _, _ in viewer.finish("账号服务器已更改") }

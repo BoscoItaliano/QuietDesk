@@ -1,3 +1,5 @@
+"登录 QuietDesk 账号" = "Sign in to QuietDesk";
+"临时协助" = "Temporary assistance";
 "%@后第 %lld 次重连" = "Reconnect attempt %2$lld in %1$@";
 "%@版本 %lld · %@" = "%1$@ version %2$lld · %3$@";
 "%@：%@" = "%1$@: %2$@";

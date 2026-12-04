@@ -71,28 +71,24 @@ struct SharingView: View {
                     switch page {
                     case .sharing:
                         sharingStatus
-                        presentationControls
-                        if model.presentationRoom == nil {
-                            BrowserHostView(blocked: locked, account: model.services.account)
-                        }
                         DeskSettingsColumns(minimumColumnWidth: 340) {
                             connectionInformation
                         } trailing: {
                             permissionHealth
                         }
+                        AccountSharingSettings(account: model.services.account, model: model, hasManualCode: !model.hostCode.isEmpty)
+                        UnattendedSharingSettings(account: model.services.account, model: model)
+                        AccountIDSharingSettings(account: model.services.account)
+                        ManagedHostRecoverySettings(account: model.services.account)
+                        if locked { sharingLockedNoticeGroup }
                         DeskSettingsColumns(minimumColumnWidth: 340) {
-                            VStack(alignment: .leading, spacing: 18) {
-                                pairingManagement
-                                approvedConnections
-                            }
+                            pairingManagement
                         } trailing: {
-                            VStack(alignment: .leading, spacing: 18) {
-                                ManagedHostRecoverySettings(account: model.services.account)
-                                AccountSharingSettings(account: model.services.account, model: model, hasManualCode: !model.hostCode.isEmpty)
-                                UnattendedSharingSettings(account: model.services.account, model: model)
-                                AccountIDSharingSettings(account: model.services.account)
-                                if locked { sharingLockedNoticeGroup }
-                            }
+                            approvedConnections
+                        }
+                        presentationControls
+                        if model.presentationRoom == nil {
+                            BrowserHostView(blocked: locked, account: model.services.account)
                         }
                     case .quality:
                         if listenerSettingsLocked {
@@ -1377,17 +1373,19 @@ private struct AccountPublicDirectSettings: View {
                 .font(.caption)
                 .foregroundStyle(DeskPalette.secondary)
             HStack {
-                TextField(QuietDeskText.text("公网 IP"), text: $ip)
-                TextField(QuietDeskText.text("公网端口"), text: $port).frame(width: 94)
+                TextField(QuietDeskText.text("公网 IP"), text: $ip).deskInputBox()
+                TextField(QuietDeskText.text("公网端口"), text: $port).deskInputBox().frame(width: 94)
                 Button(QuietDeskText.text("发布")) {
                     if let endpoint { model.setAccountPublicEndpoint(endpoint) }
                 }
+                .buttonStyle(DeskButtonStyle(.primary))
                 .disabled(endpoint == nil || endpoint == model.accountPublicEndpoint)
                 Button(QuietDeskText.text("停止发布")) {
                     model.setAccountPublicEndpoint(nil)
                     ip = ""
                     port = ""
                 }
+                .buttonStyle(DeskButtonStyle(.secondary))
                 .disabled(model.accountPublicEndpoint == nil)
             }
         }

@@ -41,7 +41,8 @@ struct AccountView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack {
-                    Text("账号")
+                    DeskWorkspaceGlyph(symbol: "person.crop.circle", size: 40)
+                    Text(QuietDeskText.text(model.isLoggedIn ? "账号" : "登录 QuietDesk 账号"))
                         .font(.system(size: 24, weight: .semibold))
                         .accessibilityAddTraits(.isHeader)
                     Spacer()
@@ -81,8 +82,8 @@ struct AccountView: View {
                 }
             }
             .padding(24)
-            .frame(maxWidth: 780)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: model.isLoggedIn ? 780 : 540)
+            .frame(maxWidth: .infinity, alignment: model.isLoggedIn ? .leading : .center)
         }
         .deskSurface()
         .onAppear {

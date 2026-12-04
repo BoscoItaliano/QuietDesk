@@ -129,18 +129,62 @@ struct DeskSettingsPageTabs<Tab: Hashable, Content: View>: View {
     @Binding var selection: Tab
     var badge: (Tab) -> (text: String, tint: Color)? = { _ in nil }
     var canSelect: (Tab) -> Bool = { _ in true }
+    var prefersSidebar = false
     @ViewBuilder let content: () -> Content
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            DeskUnderlineTabs(tabs: tabs, selection: $selection, badge: badge, canSelect: canSelect)
-                .padding(.horizontal, 22)
-                .padding(.top, 4)
-
-            content()
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        GeometryReader { geometry in
+            let showSidebar = prefersSidebar && geometry.size.width >= 740
+            HStack(spacing: 0) {
+                if showSidebar {
+                    sidebar
+                    Divider()
+                }
+                VStack(alignment: .leading, spacing: 0) {
+                    if !showSidebar {
+                        DeskUnderlineTabs(tabs: tabs, selection: $selection, badge: badge, canSelect: canSelect)
+                            .padding(.horizontal, 22)
+                            .padding(.top, 4)
+                    }
+                    content()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                }
+            }
         }
         .background(DeskPalette.canvasBackground)
+    }
+
+    private var sidebar: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(tabs, id: \.id) { tab in
+                    let selected = selection == tab.id
+                    Button {
+                        selection = tab.id
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(tab.title)
+                                .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                            if let notice = badge(tab.id) {
+                                Text(notice.text).font(.caption2).foregroundStyle(notice.tint)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 7)
+                        .padding(.horizontal, 9)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(selected ? DeskPalette.accent : DeskPalette.ink)
+                    .background(selected ? DeskPalette.selection : .clear, in: RoundedRectangle(cornerRadius: 7))
+                    .disabled(!canSelect(tab.id))
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+            .padding(10)
+        }
+        .frame(width: 142)
+        .background(DeskPalette.cardBackground)
     }
 }
 
@@ -306,7 +350,8 @@ struct NetworkWorkspaceView: View {
                     return ("待确认请求", DeskPalette.amber)
                 }
                 return nil
-            }
+            },
+            prefersSidebar: true
         ) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
@@ -699,7 +744,8 @@ struct PreferencesWorkspaceView: View {
                     return ("有新版本", DeskPalette.accent)
                 }
                 return nil
-            }
+            },
+            prefersSidebar: true
         ) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {

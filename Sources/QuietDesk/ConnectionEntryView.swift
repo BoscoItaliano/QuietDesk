@@ -1265,14 +1265,16 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                     .padding(.bottom, 16)
                 switch connectionMode {
                 case .address:
-                    VStack(alignment: .leading, spacing: 14) {
-                        connectionFields
-                        HStack {
-                            connectionTools
-                            Spacer(minLength: 0)
-                            Button(action: openOptions) { Label(QuietDeskText.text("连接选项"), systemImage: "slider.horizontal.3") }
-                                .buttonStyle(DeskButtonStyle(.secondary, compact: true))
-                                .disabled(locked)
+                    DeskSurfaceCard(padding: 14, cornerRadius: 12) {
+                        VStack(alignment: .leading, spacing: 14) {
+                            connectionFields
+                            HStack {
+                                connectionTools
+                                Spacer(minLength: 0)
+                                Button(action: openOptions) { Label(QuietDeskText.text("连接选项"), systemImage: "slider.horizontal.3") }
+                                    .buttonStyle(DeskButtonStyle(.secondary, compact: true))
+                                    .disabled(locked)
+                            }
                         }
                     }
                     .padding(.horizontal, 24)
@@ -1300,7 +1302,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
             }
         }
         .frame(width: showOptions ? 762 : 560)
-        .background(DeskPalette.cardBackground)
+        .background(DeskPalette.canvasBackground)
         .onChange(of: draft.address) { _, text in adoptInvitation(text) }
         .onChange(of: draft.code) { _, text in adoptInvitation(text) }
     }

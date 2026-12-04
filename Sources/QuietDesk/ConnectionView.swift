@@ -425,15 +425,15 @@ private struct IDConnectSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("通过设备 ID 连接")
-                .font(.system(size: 20, weight: .bold))
-                .accessibilityAddTraits(.isHeader)
-                .padding(24)
+            HStack(spacing: 10) {
+                DeskWorkspaceGlyph(symbol: "person.text.rectangle", size: 36)
+                DeskSettingsPageHeading(title: QuietDeskText.text("通过设备 ID 连接"))
+            }
+            .padding(24)
             IDConnectForm(account: account, draft: $draft, locked: false, startViewOnly: startViewOnly,
                           close: { dismiss() }, connect: connect)
         }
         .frame(width: 560)
-        .background(DeskPalette.cardBackground)
         .deskSurface()
         .onDisappear { draft.secret = "" }
     }
@@ -456,33 +456,8 @@ private struct IDConnectForm: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 11) {
-                VStack(alignment: .leading, spacing: 6) {
-                    fieldLabel("对方设备 ID")
-                    TextField("9 位设备 ID", text: $draft.address)
-                        .accessibilityLabel("对方设备 ID")
-                        .font(.system(size: 13, design: .monospaced))
-                        .focused($focusedField, equals: .address)
-                        .deskInputBox(focused: focusedField == .address)
-                }
-                if requiresProof {
-                    VStack(alignment: .leading, spacing: 6) {
-                        fieldLabel("验证码或固定密码")
-                        SecureField("由被控端提供", text: $draft.secret)
-                            .accessibilityLabel("验证码或固定密码")
-                            .font(.system(size: 13, design: .monospaced))
-                            .focused($focusedField, equals: .secret)
-                            .deskInputBox(focused: focusedField == .secret)
-                    }
-                    Text("对方可能需要在设备上确认你的请求。")
-                        .font(.system(size: 12))
-                        .foregroundStyle(DeskPalette.secondary)
-                }
-                Toggle("连接成功后保存设备", isOn: $draft.save)
-                    .toggleStyle(.checkbox)
-                if let failure = draft.failure {
-                    DeskCalloutBox(message: failure, symbol: "exclamationmark.circle", tone: .danger)
-                }
+            DeskSurfaceCard(padding: 14, cornerRadius: 12) {
+                fields
             }
             .padding(.horizontal, 24)
             .padding(.bottom, 16)
@@ -508,6 +483,37 @@ private struct IDConnectForm: View {
             .background(DeskPalette.insetBackground)
         }
         .onAppear { focusedField = target != nil && requiresProof ? .secret : .address }
+    }
+
+    private var fields: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            VStack(alignment: .leading, spacing: 6) {
+                fieldLabel("对方设备 ID")
+                TextField("9 位设备 ID", text: $draft.address)
+                    .accessibilityLabel("对方设备 ID")
+                    .font(.system(size: 13, design: .monospaced))
+                    .focused($focusedField, equals: .address)
+                    .deskInputBox(focused: focusedField == .address)
+            }
+            if requiresProof {
+                VStack(alignment: .leading, spacing: 6) {
+                    fieldLabel("验证码或固定密码")
+                    SecureField("由被控端提供", text: $draft.secret)
+                        .accessibilityLabel("验证码或固定密码")
+                        .font(.system(size: 13, design: .monospaced))
+                        .focused($focusedField, equals: .secret)
+                        .deskInputBox(focused: focusedField == .secret)
+                }
+                Text("对方可能需要在设备上确认你的请求。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(DeskPalette.secondary)
+            }
+            Toggle("连接成功后保存设备", isOn: $draft.save)
+                .toggleStyle(.checkbox)
+            if let failure = draft.failure {
+                DeskCalloutBox(message: failure, symbol: "exclamationmark.circle", tone: .danger)
+            }
+        }
     }
 
     private func fieldLabel(_ label: String) -> some View {
