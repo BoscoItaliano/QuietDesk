@@ -26,6 +26,7 @@ swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
     -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
     "${core_objects[@]}" Sources/QuietDesk/AppDataLocation.swift Sources/QuietDesk/KeyStore.swift \
     Sources/QuietDesk/{AccountKernelProcess,AccountModel,ManagedHostAccess}.swift \
+    Sources/QuietDesk/{FileTransferManager,PortMappingManager,PortMappingApprovalPanel,DeskTheme}.swift \
     AppChecks/AccountKernelChecks.swift -o "$build_directory/AccountKernelChecks"
 
 swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
@@ -118,10 +119,13 @@ with tempfile.TemporaryDirectory(prefix="fixture.", dir=root) as temporary:
             host_work.mkdir(mode=0o700)
             subprocess.run([host_checks, root / "QuietDeskTailnet", host_work, origin, "fixture-account", "fixture-outsider"],
                            text=True, input=password+"\n"+outside_password+"\n", check=True, timeout=125)
-            desk_work = work / "desk-host-fixture"
-            desk_work.mkdir(mode=0o700)
-            subprocess.run([desk_host_checks, root / "QuietDeskTailnet", desk_work, origin, "fixture-account"],
-                           text=True, input=password+"\n", check=True, timeout=65)
+            if os.environ.get("QUIETDESK_ACCOUNT_HEADLESS") == "1":
+                print("SKIP DeskModel host fixture (may prompt for Local Network access)")
+            else:
+                desk_work = work / "desk-host-fixture"
+                desk_work.mkdir(mode=0o700)
+                subprocess.run([desk_host_checks, root / "QuietDeskTailnet", desk_work, origin, "fixture-account"],
+                               text=True, input=password+"\n", check=True, timeout=65)
         finally:
             if process.poll() is None:
                 process.terminate()
@@ -180,6 +184,11 @@ with tempfile.TemporaryDirectory(prefix="macos-id.", dir=root) as temporary:
     if fixture.returncode:
         raise RuntimeError("native ID fixture did not stop cleanly")
 PYTHON
+
+if [[ "${QUIETDESK_ACCOUNT_HEADLESS:-0}" == 1 ]]; then
+    echo "SKIP DeskModel relay sync and real Headscale viewer fixtures (headless mode)"
+    exit 0
+fi
 
 relay_check_bundle="$check_root/AccountRelaySyncAppChecks.app"
 mkdir -p "$relay_check_bundle/Contents/MacOS"
