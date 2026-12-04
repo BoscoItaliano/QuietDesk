@@ -305,6 +305,11 @@ private struct RemoteCanvasChecks {
             window.modalSheet = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
             try require(!canvas.acceptsFirstMouse(for: inside), "The canvas claimed a click behind a sheet")
             window.modalSheet = nil
+            let collaboration = MacCollaboration()
+            canvas.collaboration = collaboration
+            canvas.setAnnotationDrawing(true)
+            try require(!canvas.acceptsFirstMouse(for: inside), "Annotation drawing claimed an activation click")
+            canvas.setAnnotationDrawing(false)
             window.makeFirstResponder(nil)
             var events: [String] = []
             canvas.onFocus = { if $0 { events.append("focus") } }

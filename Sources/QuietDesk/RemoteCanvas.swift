@@ -1043,7 +1043,7 @@ final class RemoteCanvas: NSView {
                 MainActor.assumeIsolated {
                     self?.reconcileSystemShortcutCapture()
                     self?.reconcileRelativeMouseCapture()
-                    self?.refreshPointerPresentationOnActivation()
+                    self?.updateCursorPresentation()
                 }
             })
         observers.append(NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification,
@@ -1059,7 +1059,7 @@ final class RemoteCanvas: NSView {
                 MainActor.assumeIsolated {
                     self?.reconcileSystemShortcutCapture()
                     self?.reconcileRelativeMouseCapture()
-                    self?.refreshPointerPresentationOnActivation()
+                    self?.updateCursorPresentation()
                 }
             })
         for name in [NSWindow.didEnterFullScreenNotification, NSWindow.didExitFullScreenNotification] {
@@ -1151,17 +1151,6 @@ final class RemoteCanvas: NSView {
                                        width: image.size.width, height: image.size.height)
         remoteCursorView.isHidden = false
         CATransaction.commit()
-    }
-
-    private func refreshPointerPresentationOnActivation() {
-        if let window, window.isKeyWindow {
-            let location = window.mouseLocationOutsideOfEventStream
-            let content = window.contentView
-            let target = content?.hitTest(content?.superview?.convert(location, from: nil) ?? location)
-            localPointerInside = isRelativeMouseCaptured || (target === self &&
-                pictureRect.contains(convert(location, from: nil)))
-        }
-        updateCursorPresentation()
     }
 
     func setPointerFrameRate(_ framesPerSecond: Int) {
