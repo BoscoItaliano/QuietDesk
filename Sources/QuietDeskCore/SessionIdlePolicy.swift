@@ -105,6 +105,7 @@ public struct SessionPauseTransmission: Sendable {
     public private(set) var pending: SessionPauseRequest?
     public private(set) var freshFrameToken: UUID?
     public var inputSuspended: Bool { desiredPaused || appliedPaused || pending != nil || freshFrameToken != nil }
+    public var isResuming: Bool { !desiredPaused && inputSuspended }
 
     public init(paused: Bool = false) { desiredPaused = paused }
 

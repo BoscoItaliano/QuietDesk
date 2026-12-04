@@ -94,7 +94,9 @@ func runSessionIdleChecks() {
         var state = SessionPauseTransmission()
         state.choose(paused: true)
         guard let pause = state.nextRequest() else { throw CheckFailure("Pause request missing") }
+        try check(!state.isResuming, "In-flight pause was displayed as a recovery")
         state.choose(paused: false)
+        try check(state.isResuming, "A wake queued behind a pause did not show recovery")
         try check(state.nextRequest() == nil && state.inputSuspended, "Wake bypassed pending pause")
         try check(!state.receive(SessionPauseResult(id: UUID(), paused: false)), "Unrelated reply resolved pause")
         try check(state.receive(SessionPauseResult(id: pause.id, paused: true)), "Pause acknowledgement rejected")
@@ -102,8 +104,10 @@ func runSessionIdleChecks() {
         try check(!wake.paused && wake.id != pause.id, "Wake retained old request identity")
         try check(state.receive(SessionPauseResult(id: wake.id, paused: false)) && state.inputSuspended, "Resume reply allowed input before new frame")
         guard let token = state.freshFrameToken else { throw CheckFailure("Fresh-frame barrier missing") }
+        try check(state.isResuming, "Recovery hint disappeared before the new frame")
         try check(!state.decodedFreshFrame(token: UUID()) && state.inputSuspended, "Old decode completed a newer resume")
         try check(state.decodedFreshFrame(token: token) && !state.inputSuspended, "New decoded keyframe failed to release input")
+        try check(!state.isResuming, "Recovery hint stayed visible after the new frame")
         try check(!state.receive(SessionPauseResult(id: pause.id, paused: true)), "Late duplicate pause reply was accepted")
     }
     run("Pause failures preserve actual host state and a second pause invalidates an old decode token") {

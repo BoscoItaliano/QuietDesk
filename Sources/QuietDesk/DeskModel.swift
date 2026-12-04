@@ -578,6 +578,7 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published private(set) var sessionPaused = false
     @Published private(set) var sessionPauseWorking = false
     @Published private(set) var sessionPauseStatus = ""
+    var sessionResumingFromIdle: Bool { mode == .viewer && pauseTransmission.isResuming }
     @Published private(set) var managedIdleLocked = false
     @Published private(set) var managedIdleAwaitingFrame = false
     var managedIdleCanvasCovered: Bool { managedIdleLocked || managedIdleAwaitingFrame }

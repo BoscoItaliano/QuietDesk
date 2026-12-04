@@ -1052,10 +1052,10 @@ struct DeskView: View {
             } else if model.connected && model.sessionInputSuspended {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 10) {
-                        Image(systemName: model.sessionPauseWorking ? "arrow.triangle.2.circlepath" : "pause.circle")
+                        Image(systemName: model.sessionResumingFromIdle ? "arrow.triangle.2.circlepath" : "pause.circle")
                             .font(.system(size: 18, weight: .medium))
                             .foregroundStyle(DeskPalette.secondary)
-                        Text(model.sessionPauseWorking ? "画面恢复中" : "空闲暂停")
+                        Text(QuietDeskText.text(model.sessionResumingFromIdle ? "正在恢复连接画面…" : "空闲暂停"))
                             .font(.system(size: 18, weight: .semibold))
                     }
                     Text(model.sessionPauseStatus.isEmpty ? "窗口离开前台已满 10 分钟，已暂停画面与自动剪贴板。" : model.sessionPauseStatus)
@@ -1606,7 +1606,9 @@ struct DeskView: View {
     private var sessionStatusHeadline: String {
         if model.relativeMouseCaptured { return "相对鼠标锁定" }
         if model.connected {
-            if model.sessionInputSuspended { return model.sessionPauseWorking ? "画面恢复中" : "空闲暂停" }
+            if model.sessionInputSuspended {
+                return QuietDeskText.text(model.sessionResumingFromIdle ? "正在恢复连接画面…" : "空闲暂停")
+            }
             if model.controlling { return "控制中" }
             return model.effectiveViewerCanControl ? "已释放控制" : "仅观看"
         }
