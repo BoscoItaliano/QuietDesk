@@ -26,6 +26,25 @@ private func permissions(_ url: URL) throws -> Int {
     (try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? NSNumber)?.intValue ?? -1
 }
 
+private final class RelaySecretsFixture: MobileRelaySecretStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private let rejected: Data
+    private var items: [String: Data] = [:]
+
+    init(rejected: Data) { self.rejected = rejected }
+
+    var count: Int { lock.withLock { items.count } }
+
+    func saveAccessKey(_ data: Data, for account: String) throws {
+        guard data != rejected else { throw DeskError.invalid("Injected relay key write failure") }
+        lock.withLock { items[account] = data }
+    }
+
+    func loadAccessKey(for account: String) -> Data? { lock.withLock { items[account] } }
+
+    func deleteAccessKey(for account: String) { lock.withLock { items[account] = nil } }
+}
+
 private func launchWorker(_ arguments: [String]) throws -> Process {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
@@ -58,6 +77,46 @@ private struct CredentialStoreChecks {
         }
 
         var passed = 0, failed = 0
+        run("mobile relay key and metadata commit together") { folder in
+            struct LegacySettings: Encodable { let nodes: [MobileRelayNodeRecord] }
+
+            let endpoint = try RelayEndpoint(address: "relay.example:5909")
+            let old = try testKey("A"), new = try testKey("B"), rejected = try testKey("C")
+            let settings = folder.appendingPathComponent("relay_nodes.json")
+            let oldNode = MobileRelayNodeRecord(endpoint: endpoint, customName: "Old relay")
+            let secrets = RelaySecretsFixture(rejected: rejected.data)
+            try secrets.saveAccessKey(old.data, for: endpoint.credentialAccount)
+            try JSONEncoder().encode(LegacySettings(nodes: [oldNode])).write(to: settings)
+            let store = MobileRelayStore(directory: folder, secrets: secrets)
+            try require(store.loadAccessKeyData(for: endpoint) == old.data, "Legacy relay key was not read")
+
+            try expectFailure { _ = try store.upsert(endpoint: endpoint, customName: "Rejected", accessKeyHex: rejected.code) }
+            try require(store.nodes() == [oldNode] && store.loadAccessKeyData(for: endpoint) == old.data,
+                        "Failed Keychain write replaced the old configuration")
+
+            let backup = folder.appendingPathComponent("relay_nodes.backup")
+            try FileManager.default.moveItem(at: settings, to: backup)
+            try FileManager.default.createDirectory(at: settings, withIntermediateDirectories: false)
+            try require((try? store.upsert(endpoint: endpoint, customName: "Failed", accessKeyHex: new.code)) == nil,
+                        "Settings failure was not reported")
+            try require(secrets.count == 1 && store.nodes() == [oldNode] && store.loadAccessKeyData(for: endpoint) == old.data,
+                        "Failed settings write left a staged key or replaced the old configuration")
+            try require((try? store.remove(endpoint)) == nil && store.nodes() == [oldNode] && secrets.count == 1,
+                        "Failed removal changed the existing configuration")
+            try FileManager.default.removeItem(at: settings)
+            try FileManager.default.moveItem(at: backup, to: settings)
+
+            let replacement = try store.upsert(endpoint: endpoint, customName: "New relay", accessKeyHex: new.code)
+            let reopened = MobileRelayStore(directory: folder, secrets: secrets)
+            try require(reopened.nodes() == [replacement] && reopened.loadAccessKeyData(for: endpoint) == new.data,
+                        "Reopened settings did not use the committed key")
+            try require(secrets.count == 1 && secrets.loadAccessKey(for: endpoint.credentialAccount) == nil,
+                        "Committed settings did not retire the old key")
+            try reopened.remove(endpoint)
+            try require(MobileRelayStore(directory: folder, secrets: secrets).nodes().isEmpty && secrets.count == 0,
+                        "Successful removal retained the manual node or key")
+        }
+
         func run(_ name: String, _ body: (URL) throws -> Void) {
             do {
                 guard let resolved = realpath(FileManager.default.temporaryDirectory.path, nil) else {

@@ -26,12 +26,15 @@ public final class KeychainMobileRelaySecretStore: MobileRelaySecretStoring, @un
             kSecAttrService: service,
             kSecAttrAccount: account
         ]
-        SecItemDelete(baseQuery as CFDictionary)
-
-        var insert = baseQuery
-        insert[kSecValueData] = keyData
-        insert[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        let status = SecItemAdd(insert as CFDictionary, nil)
+        let update = [kSecValueData: keyData] as CFDictionary
+        var status = SecItemUpdate(baseQuery as CFDictionary, update)
+        if status == errSecItemNotFound {
+            var insert = baseQuery
+            insert[kSecValueData] = keyData
+            insert[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            status = SecItemAdd(insert as CFDictionary, nil)
+            if status == errSecDuplicateItem { status = SecItemUpdate(baseQuery as CFDictionary, update) }
+        }
         guard status == errSecSuccess else {
             throw DeskError.system("无法保存中继密钥到安全存储", status)
         }
@@ -127,6 +130,12 @@ public struct MobileRelayNodeRecord: Codable, Equatable, Identifiable, Sendable 
 public final class MobileRelayStore: @unchecked Sendable {
     private struct Envelope: Codable {
         var nodes: [MobileRelayNodeRecord]
+        var keyVersions: [String: UUID]?
+
+        func keyAccount(for endpoint: RelayEndpoint) -> String {
+            let account = endpoint.credentialAccount
+            return keyVersions?[account].map { account + "." + $0.uuidString } ?? account
+        }
     }
 
     private let fileURL: URL
@@ -149,8 +158,9 @@ public final class MobileRelayStore: @unchecked Sendable {
            let decoded = try? JSONDecoder().decode(Envelope.self, from: raw) {
             self.state = decoded
         } else {
-            self.state = Envelope(nodes: [])
-            persistLocked()
+            let empty = Envelope(nodes: [])
+            self.state = empty
+            try? persist(empty)
         }
     }
 
@@ -189,14 +199,16 @@ public final class MobileRelayStore: @unchecked Sendable {
     }
 
     public func credentials(for endpoint: RelayEndpoint, requiring accountRelayID: String? = nil) throws -> RelayConfiguredCredentials? {
-        let (manual, synced) = lock.withLock {
-            (state.nodes.first { $0.endpoint == endpoint }, accountNodes.first { $0.record.endpoint == endpoint })
+        let (manual, synced, key) = lock.withLock {
+            let manual = state.nodes.first { $0.endpoint == endpoint }
+            let synced = accountNodes.first { $0.record.endpoint == endpoint }
+            return (manual, synced, manual == nil ? nil : secrets.loadAccessKey(for: state.keyAccount(for: endpoint)))
         }
         if let accountRelayID, synced?.record.accountRelayID != accountRelayID {
             throw DeskError.invalid("来自账号的中继节点已不可用")
         }
         if manual == nil, let synced { return synced.credentials }
-        guard let key = secrets.loadAccessKey(for: endpoint.credentialAccount) else { return nil }
+        guard let key else { return nil }
         let cert = try manual?.pinnedCertificateDER.map { try RelayNodeCertificate(data: $0) }
         try cert?.validate(for: endpoint)
         return RelayConfiguredCredentials(accessKey: key, certificate: cert)
@@ -237,24 +249,42 @@ public final class MobileRelayStore: @unchecked Sendable {
             pinnedCertificateDER: pinnedCertificate?.der,
             peerAssist: peerAssist
         )
-        lock.withLock {
-            if let idx = state.nodes.firstIndex(where: { $0.endpoint == endpoint }) {
-                state.nodes[idx] = record
+        try lock.withLock {
+            var next = state
+            let oldAccount = state.keyAccount(for: endpoint)
+            if let idx = next.nodes.firstIndex(where: { $0.endpoint == endpoint }) {
+                next.nodes[idx] = record
             } else {
-                state.nodes.append(record)
+                next.nodes.append(record)
             }
-            persistLocked()
+            var versions = next.keyVersions ?? [:]
+            versions[endpoint.credentialAccount] = UUID()
+            next.keyVersions = versions
+            let newAccount = next.keyAccount(for: endpoint)
+            do {
+                try secrets.saveAccessKey(keyData, for: newAccount)
+                try persist(next)
+            } catch {
+                secrets.deleteAccessKey(for: newAccount)
+                throw error
+            }
+            state = next
+            secrets.deleteAccessKey(for: oldAccount)
         }
-        try secrets.saveAccessKey(keyData, for: endpoint.credentialAccount)
         return record
     }
 
-    public func remove(_ endpoint: RelayEndpoint) {
-        lock.withLock {
-            state.nodes.removeAll { $0.endpoint == endpoint }
-            persistLocked()
+    public func remove(_ endpoint: RelayEndpoint) throws {
+        try lock.withLock {
+            guard state.nodes.contains(where: { $0.endpoint == endpoint }) else { return }
+            var next = state
+            next.nodes.removeAll { $0.endpoint == endpoint }
+            next.keyVersions?[endpoint.credentialAccount] = nil
+            try persist(next)
+            let oldAccount = state.keyAccount(for: endpoint)
+            state = next
+            secrets.deleteAccessKey(for: oldAccount)
         }
-        secrets.deleteAccessKey(for: endpoint.credentialAccount)
     }
 
     public static func probeCertificate(endpoint: RelayEndpoint) async throws -> RelayNodeCertificate {
@@ -296,12 +326,12 @@ public final class MobileRelayStore: @unchecked Sendable {
         return (measurement, info)
     }
 
-    private func persistLocked() {
-        guard let encoded = try? JSONEncoder().encode(state) else { return }
+    private func persist(_ envelope: Envelope) throws {
+        let encoded = try JSONEncoder().encode(envelope)
         #if os(iOS)
-        try? encoded.write(to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        try encoded.write(to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         #else
-        try? encoded.write(to: fileURL, options: [.atomic])
+        try encoded.write(to: fileURL, options: [.atomic])
         #endif
     }
 }

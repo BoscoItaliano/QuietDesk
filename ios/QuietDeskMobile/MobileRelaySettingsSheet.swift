@@ -82,9 +82,13 @@ struct MobileRelaySettingsSheet: View {
                             .swipeActions(edge: .trailing) {
                                 if node.accountRelayID == nil {
                                     Button(role: .destructive) {
-                                        relayStore.remove(node.endpoint)
-                                        reloadNodes()
-                                        onChanged()
+                                        do {
+                                            try relayStore.remove(node.endpoint)
+                                            reloadNodes()
+                                            onChanged()
+                                        } catch {
+                                            probeStatusByNode[node.id] = error.localizedDescription
+                                        }
                                     } label: {
                                         Label("删除", systemImage: "trash")
                                     }

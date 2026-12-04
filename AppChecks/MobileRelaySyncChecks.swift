@@ -54,7 +54,7 @@ func checkMobileRelaySync(rustLibrary: String, tailnetLibrary: String) async thr
     guard editedRecord.accountRelayID == reference else {
         throw RelaySyncCheckFailure("Editing a same-address record removed the account relay scope")
     }
-    store.remove(endpoint)
+    try store.remove(endpoint)
     let persisted = try String(contentsOf: directory.appendingPathComponent("settings/relay_nodes.json"), encoding: .utf8)
     guard !persisted.contains(synced.accessKey), !persisted.contains(reference),
           memory.loadAccessKey(for: endpoint.credentialAccount) == nil else {

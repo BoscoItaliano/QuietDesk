@@ -54,12 +54,15 @@ public final class KeychainMobileSecretStore: MobileSecretStoring, @unchecked Se
             kSecAttrService: service,
             kSecAttrAccount: account
         ]
-        SecItemDelete(baseQuery as CFDictionary)
-
-        var insert = baseQuery
-        insert[kSecValueData] = data
-        insert[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        let status = SecItemAdd(insert as CFDictionary, nil)
+        let update = [kSecValueData: data] as CFDictionary
+        var status = SecItemUpdate(baseQuery as CFDictionary, update)
+        if status == errSecItemNotFound {
+            var insert = baseQuery
+            insert[kSecValueData] = data
+            insert[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            status = SecItemAdd(insert as CFDictionary, nil)
+            if status == errSecDuplicateItem { status = SecItemUpdate(baseQuery as CFDictionary, update) }
+        }
         guard status == errSecSuccess else {
             throw DeskError.system("无法保存配对码到系统安全存储", status)
         }
