@@ -124,7 +124,7 @@ a.brand {
   display: flex;
   flex-direction: column;
   padding: clamp(24px, 4vw, 52px);
-  background: radial-gradient(ellipse at 65% 64%, #3e78aa, #204b74 80%);
+  background: radial-gradient(ellipse at 65% 64%, #356c9d, #204b74 80%);
   color: #f1f8ff;
   border: 1px solid #fff9;
   border-radius: 26px;
