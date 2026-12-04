@@ -17,10 +17,10 @@ struct MobilePointerAids: View {
                     }
                 } else {
                     Button { expanded = true } label: {
-                        Image(systemName: "computermouse.fill").font(.system(size: 24))
-                            .frame(width: 40, height: 40)
+                        Image(systemName: "computermouse.fill").font(.system(size: 20))
+                            .frame(width: 34, height: 34)
                             .background(MobilePalette.Session.launcher, in: Circle())
-                            .frame(width: 48, height: 48)
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
                     }
                     .buttonStyle(.plain).accessibilityLabel("展开虚拟鼠标")
                     .accessibilityIdentifier("expandVirtualMouse")
@@ -69,19 +69,44 @@ private struct MobileVirtualMouse: View {
     let mapping: MobileStageMapping
     let size: CGSize
     let close: () -> Void
-    @State private var corner = CGPoint.zero
+    @AppStorage("mobile.virtualMouse.anchorX") private var anchorX = 1.0
+    @AppStorage("mobile.virtualMouse.anchorY") private var anchorY = 0.5
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dragOrigin: CGPoint?
+    @State private var transientCorner: CGPoint?
+    @State private var movingBody = false
     @State private var button: Int?
+    @State private var wheelPressed = false
+    @State private var wheelDisplacement: CGFloat = 0
+    @State private var leftTapRegion = false
     @State private var wheelTask: Task<Void, Never>?
     @GestureState private var touching = false
-    private let width: CGFloat = 124
-    private let height: CGFloat = 138
+    private let width: CGFloat = 100
+    private let height: CGFloat = 112
+    private let margin: CGFloat = 8
+
+    private var range: CGSize {
+        CGSize(width: max(0, size.width - width - 2 * margin),
+               height: max(0, size.height - height - 2 * margin))
+    }
+
+    private var corner: CGPoint {
+        clamp(transientCorner ?? CGPoint(x: margin + range.width * anchorX,
+                                        y: margin + range.height * anchorY))
+    }
+
+    private func clamp(_ point: CGPoint) -> CGPoint {
+        CGPoint(x: min(margin + range.width, max(margin, point.x)),
+                y: min(margin + range.height, max(margin, point.y)))
+    }
 
     var body: some View {
         ZStack(alignment: .topLeading) {
             mouse
                 .frame(width: width, height: height)
-                .contentShape(Rectangle())
+                .scaleEffect(!reduceMotion && (movingBody || button != nil) ? 1.045 : 1)
+                .shadow(color: .black.opacity(movingBody ? 0.45 : 0.18), radius: movingBody ? 10 : 3, y: movingBody ? 5 : 1)
+                .contentShape(RoundedRectangle(cornerRadius: 36))
                 .gesture(drag)
                 .position(x: corner.x + width / 2, y: corner.y + height / 2)
                 .accessibilityLabel("虚拟鼠标")
@@ -92,17 +117,17 @@ private struct MobileVirtualMouse: View {
                 .accessibilityAction(named: Text("滚轮向上")) { session.sendScroll(deltaX: 0, deltaY: 48) }
                 .accessibilityAction(named: Text("滚轮向下")) { session.sendScroll(deltaX: 0, deltaY: -48) }
             Button { release(); close() } label: {
-                Image(systemName: "xmark").font(.system(size: 22, weight: .medium))
+                Image(systemName: "xmark").font(.system(size: 16, weight: .medium))
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("收起虚拟鼠标")
-            .position(x: corner.x + width - 11, y: corner.y - 11)
+            .position(x: min(size.width - 22, corner.x + width + 4),
+                      y: max(22, corner.y - 10))
         }
         .coordinateSpace(name: "virtualMouseStage")
-        .onAppear { resetPosition() }
-        .onChange(of: size) { _, _ in resetPosition() }
+        .onChange(of: size) { _, _ in release() }
         .onChange(of: touching) { _, active in if !active { release() } }
         .onDisappear { release() }
     }
@@ -110,9 +135,16 @@ private struct MobileVirtualMouse: View {
     private var mouse: some View {
         Canvas { context, _ in
             let rect = CGRect(x: 1, y: 1, width: width - 2, height: height - 2)
-            let shape = UnevenRoundedRectangle(topLeadingRadius: 46, bottomLeadingRadius: 54,
-                                               bottomTrailingRadius: 54, topTrailingRadius: 46).path(in: rect)
+            let shape = UnevenRoundedRectangle(topLeadingRadius: 36, bottomLeadingRadius: 42,
+                                               bottomTrailingRadius: 42, topTrailingRadius: 36).path(in: rect)
             context.fill(shape, with: .color(MobilePalette.Session.mouseFill))
+            if let button, button != 2 {
+                var highlight = context
+                highlight.clip(to: shape)
+                highlight.fill(Path(CGRect(x: button == 0 ? 0 : width / 2, y: 0,
+                                           width: width / 2, height: height * 0.56)),
+                               with: .color(MobilePalette.Session.accent.opacity(0.52)))
+            }
             context.stroke(shape, with: .color(MobilePalette.Session.mouseLine), lineWidth: 2)
             var divider = Path()
             divider.move(to: CGPoint(x: 1, y: height * 0.56))
@@ -120,14 +152,16 @@ private struct MobileVirtualMouse: View {
             divider.move(to: CGPoint(x: width / 2, y: 1))
             divider.addLine(to: CGPoint(x: width / 2, y: height * 0.56))
             context.stroke(divider, with: .color(MobilePalette.Session.mouseLine), lineWidth: 2)
-            for box in [CGRect(x: width / 2 - 15, y: 6, width: 30, height: 40),
-                        CGRect(x: width / 2 - 15, y: height * 0.56 - 15, width: 30, height: 30)] {
+            let wheelOffset = reduceMotion ? 0 : min(6, max(-6, wheelDisplacement / 4))
+            for (index, box) in [CGRect(x: width / 2 - 13, y: 6 + wheelOffset, width: 26, height: 33),
+                                 CGRect(x: width / 2 - 12, y: height * 0.56 - 12, width: 24, height: 24)].enumerated() {
                 let path = Path(roundedRect: box, cornerRadius: 8)
-                context.fill(path, with: .color(MobilePalette.Session.mouseFill))
+                let active = index == 0 ? wheelPressed : button == 2 || movingBody
+                context.fill(path, with: .color(active ? MobilePalette.Session.wheelThumb : MobilePalette.Session.mouseFill))
                 context.stroke(path, with: .color(MobilePalette.Session.mouseLine), lineWidth: 2)
             }
-            triangle(&context, y: 18, up: true)
-            triangle(&context, y: 34, up: false)
+            triangle(&context, y: 16 + wheelOffset, up: true)
+            triangle(&context, y: 29 + wheelOffset, up: false)
             var lines = Path()
             for y in [height * 0.56 - 5, height * 0.56, height * 0.56 + 5] {
                 lines.move(to: CGPoint(x: width / 2 - 6, y: y))
@@ -143,7 +177,8 @@ private struct MobileVirtualMouse: View {
         path.addLine(to: CGPoint(x: width / 2 - 5, y: y + (up ? 3 : -3)))
         path.addLine(to: CGPoint(x: width / 2 + 5, y: y + (up ? 3 : -3)))
         path.closeSubpath()
-        context.fill(path, with: .color(MobilePalette.Session.mouseLine))
+        let active = up ? wheelDisplacement < -4 : wheelDisplacement > 4
+        context.fill(path, with: .color(active ? MobilePalette.Session.accent : MobilePalette.Session.mouseLine))
     }
 
     private var drag: some Gesture {
@@ -154,9 +189,9 @@ private struct MobileVirtualMouse: View {
                     dragOrigin = corner
                     let x = value.startLocation.x - corner.x
                     let y = value.startLocation.y - corner.y
-                    if abs(x - width / 2) < 15 && y >= 6 && y < 46 {
-                        beginWheel(y < 26 ? 48 : -48)
-                    } else if abs(x - width / 2) < 15 && abs(y - height * 0.56) < 15 {
+                    if abs(x - width / 2) < 16 && y < 43 {
+                        wheelPressed = true
+                    } else if abs(x - width / 2) < 13 && abs(y - height * 0.56) < 12 {
                         button = 2
                         session.setMouseDown(true, button: 2)
                     } else if y < height * 0.56 {
@@ -165,21 +200,43 @@ private struct MobileVirtualMouse: View {
                     }
                     return
                 }
-                guard value.translation != .zero, wheelTask == nil, button != 2, let origin = dragOrigin else { return }
-                let target = CGPoint(x: origin.x + value.translation.width, y: origin.y + value.translation.height)
-                let point = mapping.move(target, dragging: button != nil)
-                corner = CGPoint(x: max(0, min(size.width - 36, point.x)),
-                                 y: max(0, min(size.height - 36, point.y)))
+                if wheelPressed {
+                    let distance = hypot(value.translation.width, value.translation.height)
+                    if distance > 5 { leftTapRegion = true }
+                    wheelDisplacement = min(32, max(-32, value.translation.height))
+                    if abs(wheelDisplacement) > 4 && wheelTask == nil { beginWheel() }
+                    return
+                }
+                guard button != 2, let origin = dragOrigin else { return }
+                if button == nil {
+                    guard movingBody || hypot(value.translation.width, value.translation.height) > 5 else { return }
+                    movingBody = true
+                }
+                let target = clamp(CGPoint(x: origin.x + value.translation.width, y: origin.y + value.translation.height))
+                transientCorner = target
+                _ = mapping.move(target, dragging: button != nil)
             }
-            .onEnded { _ in release() }
+            .onEnded { value in
+                if wheelPressed && !leftTapRegion
+                    && hypot(value.translation.width, value.translation.height) <= 5 {
+                    let y = value.startLocation.y - (dragOrigin?.y ?? corner.y)
+                    session.sendScroll(deltaX: 0, deltaY: y < 22 ? 48 : -48)
+                }
+                if let point = transientCorner {
+                    if range.width > 0 { anchorX = (point.x - margin) / range.width }
+                    if range.height > 0 { anchorY = (point.y - margin) / range.height }
+                }
+                release()
+            }
     }
 
-    private func beginWheel(_ delta: Double) {
-        session.sendScroll(deltaX: 0, deltaY: delta)
+    private func beginWheel() {
         wheelTask = Task { @MainActor in
             while !Task.isCancelled {
+                if abs(wheelDisplacement) > 4 {
+                    session.sendScroll(deltaX: 0, deltaY: -Double(wheelDisplacement) * 2)
+                }
                 try? await Task.sleep(for: .milliseconds(90))
-                if !Task.isCancelled { session.sendScroll(deltaX: 0, deltaY: delta) }
             }
         }
     }
@@ -190,15 +247,11 @@ private struct MobileVirtualMouse: View {
         if let button { session.setMouseDown(false, button: button) }
         button = nil
         dragOrigin = nil
-    }
-
-    private func resetPosition() {
-        corner = CGPoint(x: max(0, size.width - width - 8), y: max(0, (size.height - height) / 2))
-        DispatchQueue.main.async {
-            let point = mapping.move(corner, dragging: false)
-            corner = CGPoint(x: max(0, min(size.width - 36, point.x)),
-                             y: max(0, min(size.height - 36, point.y)))
-        }
+        transientCorner = nil
+        movingBody = false
+        wheelPressed = false
+        wheelDisplacement = 0
+        leftTapRegion = false
     }
 }
 
