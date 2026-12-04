@@ -12,40 +12,30 @@
 <body>
 {{if not .Session}}
 <div class="auth-shell">
-  <aside class="auth-showcase" aria-label="产品特性概览">
+  <aside class="auth-showcase" aria-label="QuietDesk">
     <header class="mast auth-mast">
       <a class="brand" href="/">
         <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="19" height="13" rx="3"/><path d="M8 21h8m-4-4.5V21m-3-10.5 2 2 4-4"/></svg></span>
-        <span class="brand-copy"><strong>QuietDesk</strong><small>CONTROL PLANE</small></span>
+        <span class="brand-copy"><strong>QuietDesk</strong><small>账号服务</small></span>
       </a>
     </header>
     <div class="showcase-body">
-      <span class="showcase-pill">Zero-Trust Remote Infrastructure</span>
-      <h2 class="showcase-title">安全、可控、低延迟的跨设备协作控制平面</h2>
-      <p class="showcase-desc">统一编排身份认证、Headscale 组网隔离、TLS 票据中继与全链路安全审计，为团队远程接入提供可验证的安全基线。</p>
-      <div class="showcase-features">
-        <div class="showcase-item">
-          <span class="showcase-icon" aria-hidden="true"><svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2.5 4 5v4.6c0 4 2.5 6.8 6 7.9 3.5-1.1 6-3.9 6-7.9V5l-6-2.5Z"/><path d="m7.5 10 1.8 1.8 3.4-3.6"/></svg></span>
-          <div><strong>端到端身份与两步验证</strong><small>支持强制 TOTP、恢复码、新设备准入审批与工作量证明防刷保护</small></div>
-        </div>
-        <div class="showcase-item">
-          <span class="showcase-icon" aria-hidden="true"><svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="4.5" r="2"/><circle cx="4.5" cy="14.5" r="2"/><circle cx="15.5" cy="14.5" r="2"/><path d="M10 6.5v3.5m0 0-4 3m4-3 4 3"/></svg></span>
-          <div><strong>公共与私有线路弹性调度</strong><small>多实例 Headscale 容量均衡、自动临时互通授权及自托管中继协同</small></div>
-        </div>
-        <div class="showcase-item">
-          <span class="showcase-icon" aria-hidden="true"><svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 5.5h13v9h-13z"/><path d="M6.5 9h7M6.5 11.8h4.5"/></svg></span>
-          <div><strong>细粒度配额与合规审计</strong><small>按账号管控带宽与日流量上限，关键管理操作与会话生命周期全程留痕</small></div>
-        </div>
-      </div>
+      <p class="showcase-kicker">QUIETDESK / CONTROL PLANE</p>
+      <h2 class="showcase-title">统一管理<br>远程连接。</h2>
+      <p class="showcase-desc">从设备资产、公共网络到平台中继，在同一控制台查看状态与审计记录。</p>
+      <svg class="showcase-art" viewBox="0 0 540 330" fill="none" stroke="currentColor" aria-hidden="true" focusable="false">
+        <circle cx="270" cy="168" r="72" opacity=".42"/><circle cx="270" cy="168" r="102" opacity=".28"/><circle cx="270" cy="168" r="132" opacity=".14"/>
+        <path d="M94 86l176 82 162-111M270 168l144 90m-144-90L104 270M94 86l10 184m328-213-18 201" stroke-dasharray="5 7" opacity=".65"/>
+        <g fill="#28618e"><circle cx="94" cy="86" r="15"/><circle cx="432" cy="57" r="15"/><circle cx="414" cy="258" r="15"/><circle cx="104" cy="270" r="15"/><rect x="230" y="128" width="80" height="80" rx="22"/></g>
+        <g fill="currentColor" stroke="none"><circle cx="94" cy="86" r="4"/><circle cx="432" cy="57" r="4"/><circle cx="414" cy="258" r="4"/><circle cx="104" cy="270" r="4"/></g>
+        <g stroke-width="3" stroke-linecap="round"><rect x="249" y="149" width="42" height="28" rx="6"/><path d="m269 169 20 19m-32-31h20"/></g>
+      </svg>
     </div>
-    <footer class="showcase-foot">
-      <span>TLS 加密传输</span><span>·</span><span>严格 CSP 隔离</span><span>·</span><span>细粒度审计追溯</span>
-    </footer>
   </aside>
   <div class="auth-stage">
     <main class="narrow auth-main">
       <div class="auth-header">
-        <span class="eyebrow">QuietDesk Account Service</span>
+        <span class="eyebrow">QuietDesk · 账号服务</span>
         <h1>{{.Title}}</h1>
         <p class="page-lead">{{pageLead .View false .Title}}</p>
       </div>

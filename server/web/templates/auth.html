@@ -39,7 +39,7 @@
 <button class="btn-lg">{{if eq $f.Mode "setup"}}创建超级管理员{{else if eq $f.Mode "register"}}注册账号{{else if eq $f.Mode "verify"}}验证邮箱{{else if eq $f.Mode "forgot"}}发送验证码{{else if eq $f.Mode "reset"}}重置密码{{else}}安全登录{{end}}</button>
 </form>
 {{with $f.Providers}}
-<form method="post" action="/oidc/start" class="panel fields">
+<form method="post" action="/oidc/start" class="panel fields auth-enterprise">
   <input type="hidden" name="csrf" value="{{$.CSRF}}">
   <label>企业身份提供方<select name="provider">{{range .}}<option value="{{.ID}}">{{.Name}}</option>{{end}}</select></label>
   <button>企业登录</button>
