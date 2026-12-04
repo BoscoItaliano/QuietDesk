@@ -16,7 +16,9 @@ struct FileTransferTarget {
 
 enum FileTransferPane: String, CaseIterable, Codable { case local, remote }
 
-struct FileTransferRowDrag: Codable {
+struct FileTransferRowDrag {
+    static let typeIdentifier = "com.quietdesk.file-center-rows"
+
     let session: UUID
     let pane: FileTransferPane
     let directory: String
@@ -550,6 +552,7 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
     @Published private(set) var tasks: [FileTransferTaskItem] = []
     @Published private(set) var mappedRemotePath: String?
     @Published private(set) var finderDropErrors: [FileTransferPane: String] = [:]
+    private var pendingRowDrag: (token: Data, rows: FileTransferRowDrag)?
 
     var localFolder: URL? {
         if case .directoryOnly(let folder) = localScope { return folder }
@@ -989,6 +992,26 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
         let state = browser(pane)
         return .init(session: id, pane: pane, directory: state.path,
                      paths: state.selectedPaths.contains(entry.path) ? state.selectedPaths : [entry.path])
+    }
+
+    func rowDragProvider(_ pane: FileTransferPane, entry: FileBrowserEntry) -> NSItemProvider {
+        let provider = NSItemProvider()
+        guard let rows = makeRowDrag(pane, entry: entry) else { return provider }
+        let token = Data(UUID().uuidString.utf8)
+        pendingRowDrag = (token, rows)
+        provider.registerDataRepresentation(forTypeIdentifier: FileTransferRowDrag.typeIdentifier, visibility: .all) { complete in
+            complete(token, nil)
+            return nil
+        }
+        return provider
+    }
+
+    @discardableResult
+    func dropRowToken(_ token: Data, into pane: FileTransferPane, at directory: String) -> Bool {
+        guard let pendingRowDrag, pendingRowDrag.token == token,
+              dropRows(pendingRowDrag.rows, into: pane, at: directory) else { return false }
+        self.pendingRowDrag = nil
+        return true
     }
 
     func canDrop(into pane: FileTransferPane, at directory: String, finder: Bool) -> Bool {

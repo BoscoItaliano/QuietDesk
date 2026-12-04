@@ -225,7 +225,11 @@ struct FileTransferSessionChecks {
         try require(!session.dropRows(download, into: .local, at: local.path), "Stale destination accepted a row drop")
         let foreign = FileTransferRowDrag(session: UUID(), pane: .remote, directory: remote.path, paths: [entry.path])
         try require(!session.dropRows(foreign, into: .local, at: documents.path), "Foreign session row drop was accepted")
-        try require(session.dropRows(download, into: .local, at: documents.path), "Remote row drop was rejected")
+        let downloadToken = try await rowToken(session.rowDragProvider(.remote, entry: entry))
+        try require(!String(decoding: downloadToken, as: UTF8.self).contains(entry.path), "The drag token exposed a source path")
+        try require(!session.dropRowToken(Data("unknown".utf8), into: .local, at: documents.path), "Unknown drag token was accepted")
+        try require(session.dropRowToken(downloadToken, into: .local, at: documents.path), "Remote row drop was rejected")
+        try require(!session.dropRowToken(downloadToken, into: .local, at: documents.path), "Reused drag token was accepted")
         try await until("Row drop download did not complete") { session.tasks.first?.state == .completed }
         try require(try Data(contentsOf: documents.appendingPathComponent("Finder File (2).txt")) == marker,
                     "Row drop download did not preserve the existing file")
@@ -236,13 +240,25 @@ struct FileTransferSessionChecks {
         try require(uploadEntries.count == 2, "Local upload selection is missing rows")
         session.select(.local, path: uploadEntries[0].path)
         session.toggle(.local, path: uploadEntries[1].path)
-        let upload = session.makeRowDrag(.local, entry: uploadEntries[0])!
-        try require(session.dropRows(upload, into: .remote, at: remote.path), "Local row drop was rejected")
+        let uploadToken = try await rowToken(session.rowDragProvider(.local, entry: uploadEntries[0]))
+        try require(session.dropRowToken(uploadToken, into: .remote, at: remote.path), "Local row drop was rejected")
         try await until("Multi-row drop upload did not complete") {
             session.tasks.count == 2 && session.tasks.allSatisfy { $0.state == .completed }
         }
         session.clearFinished()
         print("PASS Finder file and folder drops, scoped destinations, and multi-row uploads and downloads")
+    }
+
+    private static func rowToken(_ provider: NSItemProvider) async throws -> Data {
+        let type = FileTransferRowDrag.typeIdentifier
+        try require(provider.hasItemConformingToTypeIdentifier(type), "Provider did not advertise the internal row type")
+        let data: Data? = await withCheckedContinuation { continuation in
+            provider.loadDataRepresentation(forTypeIdentifier: type) { data, _ in
+                continuation.resume(returning: data)
+            }
+        }
+        try require(data != nil, "Internal row type did not provide a drop token")
+        return data ?? Data()
     }
 
     @MainActor

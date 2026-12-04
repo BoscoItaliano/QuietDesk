@@ -110,7 +110,6 @@ struct FileTransferView: View {
 }
 
 private struct FileBrowserPane: View {
-    private static let rowDragType = "com.quietdesk.file-center-rows"
     private enum Prompt: String, Identifiable {
         case path, folder
         var id: String { rawValue }
@@ -154,8 +153,9 @@ private struct FileBrowserPane: View {
             .clipShape(RoundedRectangle(cornerRadius: 10))
         }
         .frame(minWidth: 365, maxWidth: .infinity, maxHeight: .infinity)
+        .background(DeskPalette.cardBackground, in: RoundedRectangle(cornerRadius: 10))
         .contentShape(Rectangle())
-        .onDrop(of: [Self.rowDragType, UTType.fileURL.identifier], isTargeted: $dropTargeted, perform: acceptDrop)
+        .onDrop(of: [FileTransferRowDrag.typeIdentifier, UTType.fileURL.identifier], isTargeted: $dropTargeted, perform: acceptDrop)
         .overlay {
             if dropTargeted && session.canDrop(into: pane, at: state.path, finder: true) {
                 RoundedRectangle(cornerRadius: 10).strokeBorder(DeskPalette.accent, lineWidth: 2)
@@ -167,11 +167,11 @@ private struct FileBrowserPane: View {
 
     private func acceptDrop(_ providers: [NSItemProvider]) -> Bool {
         let directory = state.path
-        if let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(Self.rowDragType) }) {
+        if let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(FileTransferRowDrag.typeIdentifier) }) {
             guard session.canDrop(into: pane, at: directory, finder: false) else { return false }
-            provider.loadDataRepresentation(forTypeIdentifier: Self.rowDragType) { data, _ in
-                guard let data, let drag = try? JSONDecoder().decode(FileTransferRowDrag.self, from: data) else { return }
-                Task { @MainActor in session.dropRows(drag, into: pane, at: directory) }
+            provider.loadDataRepresentation(forTypeIdentifier: FileTransferRowDrag.typeIdentifier) { data, _ in
+                guard let data else { return }
+                Task { @MainActor in session.dropRowToken(data, into: pane, at: directory) }
             }
             return true
         }
@@ -326,17 +326,7 @@ private struct FileBrowserPane: View {
             if entry.kind == .volume {
                 row(entry)
             } else {
-                row(entry).onDrag {
-                    let provider = NSItemProvider()
-                    if let drag = session.makeRowDrag(pane, entry: entry),
-                       let data = try? JSONEncoder().encode(drag) {
-                        provider.registerDataRepresentation(forTypeIdentifier: Self.rowDragType, visibility: .ownProcess) { completion in
-                            completion(data, nil)
-                            return nil
-                        }
-                    }
-                    return provider
-                }
+                row(entry).onDrag { session.rowDragProvider(pane, entry: entry) }
             }
         }
         .font(.system(size: 11.5))
