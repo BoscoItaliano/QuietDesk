@@ -1,6 +1,6 @@
 # Session peripherals
 
-The native macOS desktop app advertises both capabilities. The native Windows viewer also advertises PDF receipt and support for jobs from the Mac one-time queue on personal sessions. These capabilities use the authenticated desktop control connection and negotiated session permissions. Organization and desktop-only scoped sessions omit them. Older peers continue their existing session.
+On a personal Mac desktop session with a manual pairing code or a full-scope account credential, the host can offer its selected camera or send a PDF to print. The native Windows viewer also advertises PDF receipt and support for jobs from the Mac one-time queue on personal sessions. These capabilities use the authenticated desktop control connection and negotiated session permissions. Organization and desktop-only scoped sessions omit them. Older peers continue their existing session.
 
 ## Camera
 
@@ -12,6 +12,13 @@ to five frames per second. The track contains video only. Each start uses a
 different UUID. `stopped` may come from either peer, and `failed` closes a
 failed track. With no progress for four seconds either side ends the track.
 
+A separate field-assistance session can send the selected rear camera from
+iOS or Android to a Mac technician. The phone user starts the camera share
+locally and can freeze the frame for annotation. Voice uses separate consent.
+[Apple mobile sender](../ios/QuietDeskMobile/MobileFieldCamera.swift) ·
+[Android sender](../android/rust-jni/src/field_camera.rs) ·
+[Mac receiver](../Sources/QuietDesk/FieldCameraViewer.swift)
+
 ## PDF printing
 
 Capability 13 uses JSON control message 66 (`action`, `id`, optional
@@ -22,7 +29,7 @@ transfer instance uses the existing file offer, approval, file I/O, counters
 and acknowledgements. It has no system pasteboard binding. In flight, the same
 authenticated session must still grant `filesToViewer`. Admission restricts
 each job to a single regular PDF, at most 64 MiB, with a name of at most 120
-UTF-8 bytes. The receiver validates the offered basename before receiving the
+UTF-8 bytes. The Windows viewer additionally limits the preview to 256 pages. The receiver validates the offered basename before receiving the
 file and binds the file entry to that exact name. A session accepts one job at
 a time and the viewer app has one system print sheet at a time.
 

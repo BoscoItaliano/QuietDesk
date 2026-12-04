@@ -6,7 +6,7 @@
 
 服务在 TLS 1.2 或更高版本上收发信令。节点用证书证明身份，内层桌面配对密钥与节点接入密钥独立。使用 CA 信任时校验证书链和目标地址。自签名路径先不带接入凭据地探测叶证书，显示叶证书 DER 的 SHA-256 指纹供配置者核对和固定。后续连接将固定叶证书用于该节点的独立信任配置，检查有效期和 TLS 服务用途，按配置域名或 IP 做证书名称校验，最终核对对端叶证书的 DER。部署证书时应把实际使用的 DNS 名称或 IP 写进对应类型的 SAN。更换叶证书时重新核对指纹，再更新该节点的固定项。
 
-macOS/iOS 使用 `SecTrust`，Rust 使用 OpenSSL 的 DNS/IP 校验和信任库。探测只取候选证书，不等于其身份已经可信。Swift 见 [RelayNodeCertificate.swift](../Sources/QuietDeskCore/RelayNodeCertificate.swift) 和 [RelayTLSChannel.swift](../Sources/QuietDeskCore/RelayTLSChannel.swift)。Go 帧和节点实现见 [protocol.go](../relay/protocol.go) 和 [server.go](../relay/server.go)。
+macOS/iOS 使用 `SecTrust`。Rust 的固定证书与指纹模式用 OpenSSL 校验叶证书和目标地址。Windows 的系统信任模式使用 Windows 证书链和 SSL 策略，IP 地址还单独比对叶证书中的 IP。其他 Rust 平台的系统信任模式使用 OpenSSL 的系统信任路径。[Windows 系统信任实现](../windows/core/src/relay/windows_trust.rs)探测只取候选证书，不等于其身份已经可信。Swift 见 [RelayNodeCertificate.swift](../Sources/QuietDeskCore/RelayNodeCertificate.swift) 和 [RelayTLSChannel.swift](../Sources/QuietDeskCore/RelayTLSChannel.swift)。Go 帧和节点实现见 [protocol.go](../relay/protocol.go) 和 [server.go](../relay/server.go)。
 
 ## 信令与注册
 
@@ -30,6 +30,7 @@ v1 帧使用 4 字节网络序 JSON 长度加 1–8192 字节 JSON。JSON 带 `v
 - `host` 票据可为其持票设备发起 `register` 和 `accept`。`register` 仍携带 32 字节 `ownerKey`，票据设备的登记仅保存在内存。接管电路仍需本次注册令牌。
 - `viewer` 票据只能对签发时指定的目标设备发起 `connect` 和 `datagram`。两种票据都可请求 `info`，在线状态只对票据中的持票设备或目标设备返回。
 - 同时启用两种鉴权时，接入码与票据使用各自的在线登记。票据请求寻址到账号设备，接入码请求寻址到自托管设备。
+- 账号服务可在票据认证的 `info` 请求中询问 `rate1` 和 `usage1`。节点仅回报请求过的能力，启用用量上报后才回报 `usage1`。同一主控票据的多个 TCP 电路和 UDP 租约共用限速计量，两个方向分别限速。节点按 UTC 日累计实际转发的 TCP 和 UDP 字节，再向账号服务上报带 `usageID` 的用量。[节点计量](../relay/meter.go)
 - 每次建立连接或租约时检查票据到期时间。已建立的登记、电路和数据报租约继续使用自身的保活与超时规则。验证码模式通过中继电路传输 `QDAX1`，临时验证码或固定密码在两端的加密载荷内。桌面控制使用通过握手取得的凭据建立新的加密连接。
 
 ## QDR1 与重放控制

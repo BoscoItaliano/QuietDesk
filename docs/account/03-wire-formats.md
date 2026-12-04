@@ -199,6 +199,7 @@ V2 = AES-256-GCM.Seal(key = kV, nonce = 12 个零字节, aad = th1, plaintext)
 | `sig` | 是 | `Ed25519.Sign(主控端设备私钥, "QDAX1 viewer\n" \|\| th1)` 的 b64u |
 | `secret` | 验证码模式 | 用户输入的验证码或固定密码 |
 | `sid` | 验证码模式 | 账号服务下发的会话 ID |
+| `organizationToken` | 组织模式 | 账号服务为一次组织桌面授权签发的令牌。主控端核对目标证书和签名后随加密的 V2 发送。被控端凭已验证的主控账号和设备向服务端认领。 |
 
 **`H2`**
 

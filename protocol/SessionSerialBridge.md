@@ -5,8 +5,11 @@ reads one selected serial port and the viewer writes to one selected serial
 port. Both endpoints use an already available serial driver and 115200 baud,
 8 data bits, no parity, one stop bit and no flow control. Both must grant
 this specific operation in person. The regular negotiated desktop input
-permission must also remain active. Managed recovery, organization,
-screen-wall and desktop-only scoped sessions do not offer this feature.
+permission must also remain active. Start from a personally paired session
+using a pairing code or a full-scope account credential. Managed recovery,
+organization, presentation, screen-wall and desktop-only scoped sessions omit
+the serial bridge. The host checks the unlocked console, desktop pause,
+privacy curtain and built-in display dimming before forwarding.
 
 In the host's **本机共享** view, open the inbound session's **串口转发…**.
 Select a port and choose **批准读取并发送请求**. In the viewer's live

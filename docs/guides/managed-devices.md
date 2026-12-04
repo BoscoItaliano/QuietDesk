@@ -4,7 +4,7 @@
 
 ## 登记受管 Mac
 
-1. 管理员将带 Developer ID Application 签名的 QuietDesk 安装到 `/Applications/QuietDesk.app`。服务资源和可执行文件必须由 root 拥有，且仅允许管理员修改。
+1. 管理员将带 Developer ID Application 签名的 QuietDesk 安装到 `/Applications/QuietDesk.app`。应用包、服务辅助程序、启动配置及程序检查的各级目录均须由 root 拥有，组和其他用户不可写。登记时应用还会校验嵌套代码及所有架构的签名。
 2. 所有者在 QuietDesk 登录账号，打开共享设置中的「受管 Mac → 账号机器绑定」，复制本机设备 UUID。
 3. 本机管理员运行以下命令。将 `HTTPS_ORIGIN`、`DEVICE_UUID` 替换为实际账号服务地址和刚复制的 UUID。部署要求固定证书时，可在命令末尾提供已核实的 HTTPS 叶证书 SHA-256 指纹。
 

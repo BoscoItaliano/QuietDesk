@@ -7,10 +7,12 @@ consent, mute and stop are independent of playback and push-to-talk.
 
 - On the viewer, identify the intended input and its `object.serial` with
   `pw-dump`. Run `quietdesk view --microphone-source SERIAL address HOST PORT`
-  and supply the pairing code on stdin. Check the serial again after an
-  input reconnect or PipeWire restart.
+  and supply the pairing code on stdin. The same option can precede `invite`
+  (invitation on stdin) or `account UUID` (signed-in account device).
+  Check the serial again after an input reconnect or PipeWire restart.
 - On the host, run `quietdesk share --session-microphone [IP:PORT]` and
-  approve the screen-sharing request.
+  approve the screen-sharing request. Supplying only `--session-microphone`
+  uses the Linux sharing default of `0.0.0.0:9999`.
 - The viewer presses **Ctrl+Alt+Shift+7** to request microphone sharing.
   The host chooses **Allow microphone** in the sharing panel. The host
   selects **QuietDesk Session Microphone** as the input in the receiving

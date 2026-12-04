@@ -2,7 +2,7 @@
 
 ## 用 API 发起协助请求
 
-组织管理员在「我的组织 → 产品集成」复制受管设备 ID，选择所需权限并签发限时凭据。密钥只显示一次，应保存在集成后端。通过 HTTPS 在 `Authorization: Bearer <secret>` 请求头传入密钥。下表路径相对于 `/api/v1/integrations/organizations/{organizationId}/devices/{deviceId}`，组织和设备 ID 使用小写 UUID。
+组织所有者或管理员用本地账号登录后，在「我的组织 → 产品集成」复制受管设备 ID，选择所需权限并签发限时凭据。密钥只显示一次，应保存在集成后端。通过 HTTPS 在 `Authorization: Bearer <secret>` 请求头传入密钥。下表路径相对于 `/api/v1/integrations/organizations/{organizationId}/devices/{deviceId}`，组织和设备 ID 使用小写 UUID。
 
 | 操作 | 方法及路径 | 权限 | 请求或结果 |
 | --- | --- | --- | --- |
@@ -11,7 +11,7 @@
 | 查询请求 | `GET /assistance/{id}` | `assist:read` | 返回请求状态及到期时间 |
 | 撤销请求 | `DELETE /assistance/{id}` | `assist:revoke` | 返回 `revoked` 状态 |
 
-网络重试时复用同一幂等键和原因。设备保管人在组织控制台批准或拒绝待处理请求。批准后如需远控，由双方在原生 QuietDesk 中发起并完成会话授权。查询和撤销使用创建请求的同一份凭据。凭据有效期为 1 至 60 分钟，请求随凭据到期。
+网络重试时复用同一幂等键和原因。设备保管人在组织控制台批准或拒绝待处理请求。批准后如需远控，由双方在原生 QuietDesk 中发起并完成会话授权。查询和撤销使用创建请求的同一份凭据。凭据有效期为 1 至 60 分钟，请求随凭据到期。每个组织最多有 10 个尚未到期的令牌，已撤销的令牌在原到期时间前仍占名额。
 
 仓库提供 Python 标准库客户端及只接受回环服务器地址的示例。在隔离部署中创建测试组织、分配受管设备并签发临时凭据后，从仓库根目录运行。设置 `ORIGIN` 为回环服务地址，`ORG`、`DEVICE` 为对应 UUID，`MUTATION` 为新 UUID，`REQUEST` 为创建成功后返回的 ID。示例会提示输入密钥。[客户端与示例](../../examples/integration-v1/)
 

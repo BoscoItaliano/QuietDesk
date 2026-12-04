@@ -23,7 +23,7 @@ Keep at least one local superadmin with working password, TOTP if required by po
 ]
 ```
 
-A missing configuration variable or an empty array disables enterprise login. A malformed local configuration prevents startup and reports a sanitized configuration error. Identity-provider discovery is deferred until login or linking, so a provider outage does not block startup or local login. Keep provider IDs stable and use a distinct entry per issuer and organization. Update the secret file and restart to rotate the client secret. New sign-in attempts retrieve the current public signing keys from the provider.
+Unsetting `QUIETDESK_SERVER_OIDC_CONFIG_FILE` or supplying an empty array disables OIDC login. SAML and LDAP providers are loaded from their own configuration files. A malformed local configuration prevents startup and reports a sanitized configuration error. Identity-provider discovery is deferred until login or linking, so a provider outage does not block startup or local login. Keep provider IDs stable and use a distinct entry per issuer and organization. Update the secret file and restart to rotate the client secret. New sign-in attempts retrieve the current public signing keys from the provider.
 
 ## Linking and authentication
 

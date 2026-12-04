@@ -5,8 +5,8 @@
 ## 配置
 
 1. 设置 HTTPS 账号服务。若由反向代理终止 TLS，由受信任的代理覆盖写入唯一的 `X-Forwarded-Proto: https`，限制后端直连并禁止请求体进入代理日志。
-2. 配置只读目录查询账号，允许其读取用户子树的 `uid`、`entryUUID`，以及登录组的 `member` 匹配。用户条目须匹配 `objectClass=person`，组为 `groupOfNames`。登录组配置为完整 DN，匹配任意一个直接成员即可。服务随后用用户 DN 及用户输入的密码建立绑定。目录密码不得作为本地 QuietDesk 密码。
-3. 将目录 CA 的 PEM 文件、权限为 `0600` 的查询账号密码文件及下列 JSON 挂载到服务端。通过 `QUIETDESK_SERVER_LDAP_CONFIG_FILE` 提供 JSON 路径并重启账号服务。TLS 需要匹配服务器名称和证书有效期。
+2. 配置只读目录查询账号，允许其读取用户子树的 `uid`、`entryUUID`，以及登录组的 `member` 匹配。用户条目须匹配 `objectClass=person`，组为 `groupOfNames`。登录组填写 1 至 16 个完整 DN，用户直接属于其中任一组即可。服务随后用用户 DN 及用户输入的密码建立绑定。目录密码不得作为本地 QuietDesk 密码。
+3. 将目录 CA 的 PEM 文件、权限为 `0600` 的查询账号密码文件及下列 JSON 挂载到服务端。通过 `QUIETDESK_SERVER_LDAP_CONFIG_FILE` 提供 JSON 路径并重启账号服务。客户端使用所配 CA 验证服务器证书和主机名，最低 TLS 版本为 1.2。省略端口时使用 636。
 
 ```json
 [

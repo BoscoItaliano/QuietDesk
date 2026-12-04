@@ -4,7 +4,7 @@ Use an existing Intune, domain Group Policy, or macOS MDM assignment for devices
 
 ## Windows
 
-1. Build the architecture-specific **Managed Setup** with the existing Authenticode flags in `scripts/package-windows-installer.py`. The signed managed executable, service, machine worker and Setup are required. Use the same expected publisher as the existing managed installation. Record the Setup SHA-256 and the four-part Windows file version.
+1. Build the architecture-specific **Managed Setup** with the existing Authenticode flags in `scripts/package-windows-installer.py`. The release workflow builds managed installers when a Windows signing runner is configured. Select the matching signed asset from that release, or follow the [managed signing procedure](../../../docs/windows-managed-installation.md#build-and-verify). Use the same expected publisher as the existing managed installation. Record the Setup SHA-256 and the four-part Windows file version.
 2. For Intune, wrap the managed Setup and [install-windows.ps1](install-windows.ps1) as a Win32 application using Microsoft's Content Prep Tool. Use **System** install behavior and target matching x64 or ARM64 devices. Example install command (substitute the assigned metadata):
 
    ```powershell
@@ -18,7 +18,7 @@ Use an existing Intune, domain Group Policy, or macOS MDM assignment for devices
 
 ## macOS
 
-1. Build the existing Universal Developer ID Application bundle. Verify the signed app and nested helpers according to RWP-16. Wrap the bundle on a signing machine using the same Apple team and its **Developer ID Installer** identity.
+1. Build the existing Universal Developer ID Application bundle. Verify the Developer ID Application signature on the app and its nested code. The package builder checks the team ID and both architectures of the main executable, QuietDeskManagedMac and QuietDeskTailnet. Wrap the bundle on a signing machine using the same Apple team and its **Developer ID Installer** identity.
 
    ```sh
    ./server/deploy/enterprise/build-macos-pkg.sh \
@@ -34,7 +34,7 @@ Use an existing Intune, domain Group Policy, or macOS MDM assignment for devices
 
 ## Join the organization
 
-1. Verify the targeted machine's bound ID and binding version using the existing [managed-machine identity workflow](../../../docs/guides/managed-devices.md). The owning device has to be active. If setting up a new machine, complete the existing reservation, signed proof and owner's confirmation first. The machine's QuietDesk account is already an active member of the organization.
+1. Verify the targeted machine's bound ID and binding version using the [managed Mac guide](../../../docs/guides/managed-devices.md) or [Windows enrollment guide](../../../docs/windows-managed-installation.md#enable-a-machine-identity). The owning device has to be active. If setting up a new machine, complete the existing reservation, signed proof and owner's confirmation first. The machine's QuietDesk account is already an active member of the organization.
 2. As an organization owner or administrator, open **组织 → 设备入组**. Copy the target group ID from **设备组** and the custodian's member ID from **成员**. Set the intended device count (1–1000) and lifetime (1–1440 minutes). Start with one approved machine and issue new short-lived invites for the next groups after checking both OS and server receipts. The same invite may be shared only with the intended batch and custodian. The server keeps a digest and displays the secret on the issue response.
 3. Through an existing authenticated device-scoped secret distribution channel, assemble the following JSON for each machine using its actual detected install version/build. The values below are placeholders. The helper signs the request with its existing machine credential for the account server configured during local provisioning. The install version is reported by the administrator's inventory check, alongside the proof of possession of the machine key.
 

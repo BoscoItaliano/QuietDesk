@@ -4,7 +4,7 @@ The service uses the following Go modules. The versioned module sources contain 
 
 | Module | Pinned version | License |
 | --- | --- | --- |
-| [golang.org/x/crypto](https://go.googlesource.com/crypto/+/refs/tags/v0.55.0/LICENSE) | v0.55.0 | BSD-3-Clause |
+| [golang.org/x/crypto](https://go.googlesource.com/crypto/+/refs/tags/v0.57.0/LICENSE) | v0.57.0 | BSD-3-Clause |
 | [golang.org/x/time](https://go.googlesource.com/time/+/refs/tags/v0.15.0/LICENSE) | v0.15.0 | BSD-3-Clause |
 | [modernc.org/sqlite](https://pkg.go.dev/modernc.org/sqlite@v1.59.0?tab=licenses) | v1.59.0 | BSD-3-Clause. Upstream SQLite is in the public domain. |
 | [github.com/dustin/go-humanize](https://github.com/dustin/go-humanize/blob/v1.0.1/LICENSE) | v1.0.1 | MIT |
@@ -12,7 +12,7 @@ The service uses the following Go modules. The versioned module sources contain 
 | [github.com/mattn/go-isatty](https://github.com/mattn/go-isatty/blob/v0.0.24/LICENSE) | v0.0.24 | MIT |
 | [github.com/ncruces/go-strftime](https://github.com/ncruces/go-strftime/blob/v1.0.0/LICENSE) | v1.0.0 | MIT |
 | [github.com/remyoudompheng/bigfft](https://github.com/remyoudompheng/bigfft/blob/24d4a6f8daec/LICENSE) | v0.0.0-20230129092748-24d4a6f8daec | BSD-3-Clause |
-| [golang.org/x/sys](https://go.googlesource.com/sys/+/refs/tags/v0.47.0/LICENSE) | v0.47.0 | BSD-3-Clause |
+| [golang.org/x/sys](https://go.googlesource.com/sys/+/refs/tags/v0.48.0/LICENSE) | v0.48.0 | BSD-3-Clause |
 | [modernc.org/libc](https://pkg.go.dev/modernc.org/libc@v1.75.7?tab=licenses) | v1.75.7 | BSD-3-Clause |
 | [modernc.org/mathutil](https://pkg.go.dev/modernc.org/mathutil@v1.7.1?tab=licenses) | v1.7.1 | BSD-3-Clause |
 | [modernc.org/memory](https://pkg.go.dev/modernc.org/memory@v1.12.1?tab=licenses) | v1.12.1 | BSD-3-Clause |
@@ -28,6 +28,17 @@ The service uses the following Go modules. The versioned module sources contain 
 | [github.com/scim2/filter-parser/v2](https://github.com/scim2/filter-parser/blob/v2.3.1/LICENSE) | v2.3.1 | MIT |
 | [github.com/q-uint/parser](https://github.com/q-uint/parser/blob/v0.3.1/LICENSE) | v0.3.1 | Apache-2.0 |
 | [rsc.io/qr](https://pkg.go.dev/rsc.io/qr@v0.2.0?tab=licenses) | v0.2.0 | BSD-3-Clause |
+| [github.com/coreos/go-oidc/v3](https://pkg.go.dev/github.com/coreos/go-oidc/v3@v3.21.0?tab=licenses) | v3.21.0 | Apache-2.0 |
+| [golang.org/x/oauth2](https://pkg.go.dev/golang.org/x/oauth2@v0.36.0?tab=licenses) | v0.36.0 | BSD-3-Clause |
+| [github.com/fxamacker/cbor/v2](https://pkg.go.dev/github.com/fxamacker/cbor/v2@v2.9.4?tab=licenses) | v2.9.4 | MIT |
+| [github.com/go-jose/go-jose/v4](https://pkg.go.dev/github.com/go-jose/go-jose/v4@v4.1.4?tab=licenses) | v4.1.4 | Apache-2.0 |
+| [github.com/go-webauthn/webauthn](https://pkg.go.dev/github.com/go-webauthn/webauthn@v0.18.2?tab=licenses) | v0.18.2 | BSD-3-Clause |
+| [github.com/go-viper/mapstructure/v2](https://pkg.go.dev/github.com/go-viper/mapstructure/v2@v2.5.0?tab=licenses) | v2.5.0 | MIT |
+| [github.com/go-webauthn/x](https://pkg.go.dev/github.com/go-webauthn/x@v0.3.1?tab=licenses) | v0.3.1 | BSD-3-Clause |
+| [github.com/google/go-tpm](https://pkg.go.dev/github.com/google/go-tpm@v0.9.8?tab=licenses) | v0.9.8 | Apache-2.0 |
+| [github.com/philhofer/fwd](https://pkg.go.dev/github.com/philhofer/fwd@v1.2.0?tab=licenses) | v1.2.0 | MIT |
+| [github.com/tinylib/msgp](https://pkg.go.dev/github.com/tinylib/msgp@v1.6.4?tab=licenses) | v1.6.4 | MIT. Portions carry Go Authors notices. |
+| [github.com/x448/float16](https://pkg.go.dev/github.com/x448/float16@v0.8.4?tab=licenses) | v0.8.4 | MIT |
 
 The account service also uses the Go standard library. Its license and compiled-in third-party notices ship with the corresponding [Go source](https://go.dev/src/go/).
 

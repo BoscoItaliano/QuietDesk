@@ -42,8 +42,9 @@ fresh registration after release.
   XUSB controllers. Under More, **手柄转发** is enabled by default when the
   session grants input and the focused window owns it. It can be disabled
   for that window. Unsupported sessions show **手柄转发（当前会话不可用）**.
-- The shipping Windows host has no supported, release-signed virtual
-  controller provider. No virtual driver is installed or bundled. Microsoft
+- The shipping Windows host omits capability 15 from its session offer.
+  Its virtual controller provider is available only in the core test fixture.
+  The Windows installer includes no virtual gamepad driver. Microsoft
   applies kernel-driver signing requirements to virtual drivers. XInput and
   Windows.Gaming.Input read physical controller state and set vibration.
   Publishing controller state to another game requires a virtual device provider.

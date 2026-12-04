@@ -1,6 +1,6 @@
 # QuietDesk 账号服务部署
 
-账号服务管理登录、设备目录和公共网络。桌面、输入、剪贴板和文件通过 QuietDesk 的连接传输。账号服务只承担认证和控制面操作。
+账号服务管理登录、设备目录和公共网络。桌面、输入、剪贴板和文件通过 QuietDesk 的连接传输。账号服务承担认证、授权、信令和管理操作。普通设备 ID 会话若另行启用会后留言，留言正文由账号服务暂存并交给指定设备。[会后留言与隐私](../docs/security.md#会话截图与会后留言)
 
 ## 准备服务器
 
@@ -13,7 +13,7 @@
 
 ### 方式一：使用 GitHub 预构建镜像（推荐，无需 Go 环境与完整源码）
 
-仓库合并至 `main` 分支或在 GitHub Actions 运行 **Publish account server image** 工作流后，会自动构建并推送 `linux/amd64` 与 `linux/arm64` 双架构镜像至 `ghcr.io/nxiaok/quietdesk-server:latest`（同时附带 `:<版本号>` 与 `:v<版本号>` 标签）。
+`main` 的发布工作流选中账号服务目标并通过服务检查后，会构建 `linux/amd64` 与 `linux/arm64` 镜像。也可从 `main` 手动运行 **Publish account server image**。镜像以提交 SHA 发布并通过检测后，工作流才更新 `ghcr.io/nxiaok/quietdesk-server` 的 `latest`、`main`、`<版本号>` 和 `v<版本号>` 标签。
 
 目标服务器只需保留 `server/deploy/` 目录（`deploy.sh`、`compose.image.yaml`、`compose.env.example` 与 `headscale/config.yaml`），复制 `compose.env.example` 为 `.env` 或设置环境变量后执行：
 
@@ -35,7 +35,7 @@ export QUIETDESK_HEADSCALE_PUBLIC_URL=https://mesh.example.com
 ./server/deploy/deploy.sh /path/to/desk-fullchain.pem /path/to/desk-privkey.pem
 ```
 
-脚本准备账号镜像，以 UID 65532 初始化账号数据及权限为 `0600` 的主密钥，同时启动无外网隔离的 `quietdesk-updater` 软升级守护容器。Headscale 就绪后，脚本会通过进程管道装载 API Key，将公共线路设置为显式账号隔离，并等待服务健康。新实例默认可分配 100 个账号、最多 1,000 个节点，可在后台调整。首次部署后打开脚本输出的 `/setup` 地址，创建超级管理员。在「公共网络」页面可以查看实例状态及运行自检。
+脚本准备账号镜像，以 UID 65532 初始化账号数据及权限为 `0600` 的主密钥，并启动 `quietdesk-updater` 软升级容器。升级容器使用 `network_mode: none`，通过挂载的 Docker socket 请求宿主 Docker 引擎拉取镜像和替换账号服务容器。Headscale 就绪后，脚本会通过进程管道装载 API Key，将公共线路设置为显式账号隔离，并等待服务健康。新实例默认可分配 100 个账号、最多 1,000 个节点，可在后台调整。首次部署后打开脚本输出的 `/setup` 地址，创建超级管理员。在「公共网络」页面可以查看实例状态及运行自检。
 
 部署脚本可重复执行。相同实例继续使用数据卷内的主密钥、服务身份和 Headscale API Key。将更新后的账号证书链和私钥传给同一脚本即可更新证书。首次引入服务前，建议在反向代理中限制 `/setup`，创建管理员后再开放普通登录入口。
 
@@ -143,7 +143,7 @@ docker compose start headscale quietdesk-server
 
 升级支持两种方式：
 
-1. **Web 管理后台一键软升级（推荐）**：超级管理员进入「管理后台 → 系统升级」，点击「检查 GitHub 新镜像」对比本地运行容器与 `ghcr.io` 最新发布的镜像摘要。当存在新版本镜像时，点击「立即软升级」即可由本地 `quietdesk-updater` 侧车按固定 `sha256` 摘要拉取镜像、平滑替换容器并记录 `admin.system.upgrade` 审计日志。切换期间保留原容器快照与数据卷，若新容器未通过 `/healthz` 数据库与签名密钥健康检查，守护进程会自动销毁异常容器并回滚至原容器；升级完成后管理员登录态无缝保持。
+1. **Web 管理后台一键软升级（推荐）**：超级管理员进入「管理后台 → 系统升级」，点击「检查 GitHub 新镜像」对比本地运行容器与 `ghcr.io` 最新发布的镜像摘要。当存在新版本镜像时，点击「立即软升级」即可由本地 `quietdesk-updater` 侧车按固定 `sha256` 摘要拉取镜像、平滑替换容器并记录 `admin.system.upgrade` 审计日志。切换时保留停止的旧容器，并让新容器使用原数据卷。若创建、启动或健康检查失败，守护进程会尝试重新启动旧容器。容器回滚不会还原数据库迁移，升级前应保存与旧版本匹配的数据快照。
 2. **命令行脚本升级**：预构建部署执行 `./server/deploy/deploy.sh --pull /path/to/fullchain.pem /path/to/privkey.pem`，源码部署在新版本源码目录运行原部署命令。
 
 账号数据库迁移由程序在打开数据目录时执行，迁移前会在同一目录保留带时间戳的 SQLite 备份。涉及跨数据库结构的旧版本回退时，使用带有恢复时令牌失效功能的当前版本 `restore` 命令安装对应的升级前账号快照，再启动兼容该架构版本的旧服务。Headscale 数据是否需要回退取决于对应版本及部署状态。
@@ -157,9 +157,9 @@ quietdesk-server backup --out /path/to/account-backup.db
 quietdesk-server restore --in /path/to/account-backup.db
 ```
 
-服务可在备份期间运行。恢复前，停止使用目标数据目录的账号服务并准备该备份对应的主密钥。恢复命令在临时副本中校验快照并撤销其中的组织管理令牌（`audit:read` 和 `audit:export`），随后替换目标数据库。原始备份字节、快照中的账号、业务数据和历史审计均保留。普通服务重启仍沿用既有令牌有效期和撤销状态。恢复中断或出错后保持服务停止，可从同一备份重试，无需逐个撤销令牌或清理上次中断的临时副本。
+服务可在备份期间运行。恢复前，停止使用目标数据目录的账号服务并准备该备份对应的主密钥。恢复命令在临时副本中校验快照并撤销其中的组织管理令牌（`audit:read` 和 `audit:export`），随后替换目标数据库。原始备份文件保持原样。对含相应数据表的快照，恢复还会清除组织集成密钥、通行密钥及挑战，关闭会后留言并清空正文，撤销 Webhook 订阅及部分组织会话授权。组织事件归档也会被清除。普通服务重启仍沿用既有令牌有效期和撤销状态。恢复中断或出错后保持服务停止，可从同一备份重试，无需逐个撤销令牌或清理上次中断的临时副本。
 
-恢复成功后先在隔离环境启动。对照恢复点之后的记录重新处理账号及组织权限、成员、组、设备分配与策略的实际变更。单项策略回退按原流程从历史配置发布新版本。核实权限后，由仍有相应权限的组织所有者或管理员登录「组织 → 审计与管理令牌」，按所需范围和有效期重新签发并安全替换调用端凭据。验证旧令牌被拒绝及新令牌可用后，再开放入口。完整恢复还需要分别保存并还原主密钥、账号 TLS 文件、Headscale 数据和可选中继数据。
+恢复成功后先在隔离环境启动。对照恢复点之后的记录重新处理账号及组织权限、成员、组、设备分配与策略的实际变更。单项策略回退按原流程从历史配置发布新版本。核实权限后，由仍有相应权限的组织所有者或管理员登录「组织 → 审计与管理令牌」，按所需范围和有效期重新签发并安全替换调用端凭据。重新登记需要的通行密钥，为集成签发新密钥，并按需重新建立 Webhook 订阅。恢复期间隔离出站网络并核对待发送邮件，验证新凭据及租户范围后再开放入口。[冷备切换与恢复](deploy/enterprise/recovery.md)完整恢复还需要分别保存并还原主密钥、账号 TLS 文件、Headscale 数据和可选中继数据。
 
 在 Compose 中可向账号数据卷写入快照。将快照另外保存到受保护的位置。恢复示例假定已将备份放回账号数据卷。
 
@@ -245,6 +245,10 @@ docker compose exec -T quietdesk-server quietdesk-server keys list
 - [组织和成员](../docs/account/12-organizations.md) · [设备访问授权](../docs/account/13-organization-grants.md) · [会话策略](../docs/account/14-organization-session-policy.md)
 - [审计与通知](../docs/account/15-organization-audit.md) · [Webhook 订阅](../docs/account/17-organization-webhooks.md)
 - [SCIM 目录同步](../docs/account/18-scim-provisioning.md) · [OIDC](../docs/guides/enterprise-oidc.md) · [SAML](../docs/account/19-saml-login.md) · [LDAP](../docs/account/20-ldap-login.md)
+
+## 服务台工单与预约
+
+组织成员可从「我的组织」进入「组织服务台」。在「排班与预约」分配可预约设备后，管理员可从开放工单安排预约，技术员在预约列表认领席位。认领成功后仍需由参与者在临时协助流程中确认连接。排班页分别统计已确认会话的工时和设备席位占用时间。[服务台界面](web/templates/helpdesk.html) · [排班与预约界面](web/templates/booking.html)
 
 ## 组织事件归档
 

@@ -1,6 +1,6 @@
 # RWP-33 collaboration v1
 
-IDs and limits are registered in [registry.json](registry.json). All five messages travel on the authenticated, reliable control connection. An endpoint advertises each capability only after its platform handlers can commit and release that feature. Hello stays unchanged. A legacy Hello or a missing capability intersection leaves the extension disabled.
+IDs and limits are registered in [registry.json](registry.json). The five base messages (59–63) and later extensions described below travel on the authenticated, reliable control connection. An endpoint advertises each capability only after its platform handlers can commit and release that feature. Hello stays unchanged. A legacy Hello or a missing capability intersection leaves the extension disabled.
 
 ## Admission and ownership
 
@@ -38,15 +38,16 @@ Each direction has its own authorization, epoch counter, encoder/decoder and jit
 
 On physical release, microphone authorization withdrawal, OS interruption, or session end, the sender stops capture immediately, drops queued microphone frames, and sends stop while the channel is available. The receiver clears queued audio on stop, revoke, watchdog expiry, and teardown. A new grant or restored device requires a fresh press. These checks use monotonic receiver time. There is no synchronized capture clock in v1, so the sender must drop delayed media before enqueue and avoid transport backlog.
 
-## Platform handoff and verification
+## Native endpoints
 
-- RWP-34 routes annotation to the SwiftUI/AppKit canvas and voice to separate AVAudio capture and playback. Use native pen injection only with verified platform support.
-- RWP-35 routes accepted snapshots through the Win32 canvas and native injection owner. The Rust core is also shared by the Android JNI layer. A platform advertises only lanes it has wired.
-- RWP-36 maps annotation, iPad Pencil and native touches through the active SwiftUI/UIKit stage. iOS 17.4 or later uses the display renderer to match the displayed pixel buffer to its media stream. Earlier versions retain legacy mouse mapping and can negotiate independent voice. iOS broadcast hosts do not offer surface or voice lanes.
+| Endpoint | Available collaboration paths |
+| --- | --- |
+| macOS desktop | The host and viewer register directional voice. On macOS 14.4 and later both register annotation and participant pointers, and a viewer can send tablet pen input to a capable host. [Mac session bindings](../Sources/QuietDesk/MacCollaboration.swift) |
+| Windows desktop | The interactive viewer and eligible sharing host offer annotation, pen, touch and both voice directions. Host input also depends on the effective control grant and native injection support. [Viewer](../windows/app/src/win/app.rs) · [Host](../windows/app/src/win/pipeline.rs) |
+| iOS / iPadOS | The desktop viewer can negotiate voice. On iOS 17.4 and later it binds annotation and touch to the presented frame, with pen input on iPad. The ReplayKit screen-sharing extension offers a separate viewing session. [Mobile viewer](../ios/QuietDeskMobile/MobileViewerSession.swift) |
+| Android | The collaboration-enabled desktop viewer offers annotation, pen, touch and incoming voice. Its outgoing voice offer depends on microphone availability. Ordinary Android screen sharing uses its own host capability set. [Viewer](../android/rust-jni/src/lib.rs) · [Host](../android/rust-jni/src/host_bridge.rs) |
 
-Run `bash scripts/run-collaboration-protocol-checks.sh` on macOS with the Rust toolchain specified in `windows/Cargo.toml`. The harness consumes committed samples and independently emits fresh frames in both languages. The checks exercise protocol effects with synthetic actors, normalized coordinates and a fixed Opus silence packet. They require no microphone, system input, app session or user data. Platform-specific hardware and transport acceptance belong to the downstream cards.
-
-Rollback is a revert of the RWP-33 contract commit before any platform advertises the IDs. Once an endpoint ships a handler, disable that endpoint's capability offer first and keep these wire ID reservations.
+Run `bash scripts/run-collaboration-protocol-checks.sh` on macOS with the [pinned Rust toolchain](../windows/rust-toolchain.toml). The harness exchanges Swift and Rust fixtures using synthetic actors, normalized coordinates and Opus silence. Native pen input, microphone hardware and session UI require separate platform checks.
 
 ## Participant pointers
 

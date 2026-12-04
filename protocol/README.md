@@ -11,7 +11,10 @@ unrecognized by Rust.
 `control` means TLS desktop control, either with `quietdesk-control/1` or
 with the legacy no-ALPN fallback. The TLS auxiliary channels are
 `quietdesk-media/1`, `quietdesk-bulk/1`, `quietdesk-mapping/1` and
-`quietdesk-files/1`. Media datagrams use a separately bound DTLS path with
+`quietdesk-files/1`. A screen-wall thumbnail uses a dedicated TLS role,
+`quietdesk-screen-wall/1`. The Mac host accepts frame acknowledgements
+on that connection and keeps it out of the interactive control path.
+Media datagrams use a separately bound DTLS path with
 their own record kinds and length ceiling. Keep those record kinds distinct
 from this framed message namespace. Approval, relay signaling and account
 requests also have separate framing.
@@ -69,7 +72,10 @@ and subsequent revisions. The JSON object contains `sessionID` (UUID),
 `revision` (positive UInt64, strictly increasing within the session), and
 `grants` (UInt32). Bits 0–9 are view, input, clipboard to host, clipboard to
 viewer, files to host, files to viewer, recording, chat, system summary, and
-power. Unknown bits convey no permission to an implementation without the
+power. Bits 10–15 are annotation, pen, touch, talk to host, talk to viewer,
+and screenshot. A viewer saving an authorized screenshot needs the current
+view and screenshot grants. Recording has its own grant and consent exchange.
+Unknown bits convey no permission to an implementation without the
 corresponding operation. A viewer drops old revisions and refuses a different
 session ID on the same connection. Reconnect creates a fresh mirror.
 
@@ -226,6 +232,19 @@ connection compatibility.
 
 ### Collaboration (RWP-33)
 
-[Collaboration v1](Collaboration.md) defines annotation, independent microphone
-directions, pen and touch. The Swift and Rust fixtures exercise the registered
-messages without enabling these lanes in production endpoint offers.
+[Collaboration v1](Collaboration.md) covers annotation, directional voice,
+pen, touch, participant pointers, control handoff and reverse sharing. The
+native endpoints offer the subset their role and platform can handle. The
+registered IDs and the cross-language fixtures are shared by those endpoints.
+
+### Other session capabilities
+
+| IDs | Feature and implementation reference |
+| --- | --- |
+| 12, 13, 19 | [Host camera, PDF transfer for printing and one-time print queue](SessionPeripherals.md) |
+| 14 | [Interactive terminal between two Macs](InteractiveTerminal.md) |
+| 15 | [Gamepad state and vibration](SessionGamepads.md) |
+| 20 | [Serial bridge between two Macs](SessionSerialBridge.md) |
+| 21 | [Read-only presentation membership and raised hands](Presentation.md) |
+| 22 | [Linux session microphone](SessionMicrophone.md) |
+| 23 | [Windows system-audio surround](#windows-system-audio-surround) |

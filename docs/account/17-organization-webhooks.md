@@ -4,7 +4,7 @@ An organization owner or administrator can open **审计与管理令牌** → **
 
 | Scope | Events |
 | --- | --- |
-| `audit:export` | The organization governance, grant, policy, machine enrollment, and offline audit events listed in migration [029](../../server/internal/store/migrations/029_organization_webhooks.sql). |
+| `audit:export` | The organization governance, grant, policy, machine enrollment, and offline audit events listed in [migration 029](../../server/internal/store/migrations/029_organization_webhooks.sql). Enabled managed-device health monitoring also emits disk-pressure, disk-recovery and agent online/offline events. [Health delivery trigger](../../server/internal/store/migrations/032_managed_health.sql) |
 | `helpdesk:signal` | One signal for each committed helpdesk ticket creation. A repeated helpdesk mutation produces one audit row and one delivery per subscription. |
 
 Each JSON envelope contains `version` (currently 1), `id`, `auditId`, `organizationId`, `scope`, `action`, `outcome`, and `at` (Unix seconds). The envelope omits actor and resource identifiers, ticket fields and IDs, session content, credentials, and audit details. SIEM consumers can join a delivery to the organization's authorized audit CSV using `auditId`, then compare action, outcome, and timestamp.
@@ -23,4 +23,4 @@ Copy the signing key when creating or rotating the subscription. It is displayed
 
 Revoking a subscription, removing or demoting its creating administrator, or disabling the creator account stops future claims and cancels its queued work. An HTTP attempt already claimed can still reach the destination. Stop accepting its key on the receiver when revoking access there. Ordinary server restarts preserve queues and expired attempts can be reclaimed. A database restore revokes every subscription and clears its signing material in the staged database. Reconcile memberships, audit cursors, and prior deliveries in isolation before creating new subscriptions. Restored subscriptions stay revoked and new subscriptions start with new audit events.
 
-For a binary rollback to a release supporting schema 028, stop the server and restore the verified automatic pre-upgrade snapshot with the corresponding master key. A schema 028 binary rejects a schema 029 database. The pre-upgrade snapshot predates all writes made after the upgrade. Check organization authorization again after restore and reissue required management credentials.
+For a binary downgrade, stop the server and restore a verified snapshot compatible with the target binary using the corresponding master key. The pre-upgrade snapshot predates all writes made after the upgrade. Check organization authorization again after restore and reissue required management credentials.

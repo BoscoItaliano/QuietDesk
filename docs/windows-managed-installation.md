@@ -53,7 +53,7 @@ Build both native payloads on the usual macOS Windows cross-build host.
 ./scripts/build-windows.sh all --with-managed-service
 ```
 
-Transfer the two portable archives and the `managed-input/{x64,arm64}/` directory under the Windows build machine's distribution directory. Use the same version and build as the cross-build. Run Inno Setup 6.5 or later and Windows SDK SignTool on a Windows signing machine with the intended code-signing certificate in the current user's certificate store and its key accessible to SignTool. The existing Windows release flow continues to produce ordinary packages.
+Transfer the two portable archives and the `managed-input/{x64,arm64}/` directory under the Windows build machine's distribution directory. Use the same version and build as the cross-build. Run Inno Setup 6.5 or later and Windows SDK SignTool on a Windows signing machine with the intended code-signing certificate in the current user's certificate store and its key accessible to SignTool. For a managed-only build, use the flags below. When a Windows signing runner is configured, the release workflow builds the ordinary and managed installers with the same publisher using `--signtool`, `--signer`, `--timestamp-url` and `--with-managed`. It also supplies the assistance bundle with `--assist-dir`. A run without that runner produces the ordinary installer and portable ZIP.
 
 ```powershell
 python scripts/package-windows-installer.py --dist-dir outputs/windows `

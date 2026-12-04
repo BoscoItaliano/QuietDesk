@@ -11,7 +11,7 @@ sudo apt install build-essential cmake perl pkg-config python3 dpkg-dev libsdl2-
 ./scripts/build-linux-client.sh amd64
 ```
 
-Select `arm64` on an arm64 build host. The package depends on the distro's SDL2 and FFmpeg shared libraries. It also declares the EGL and OpenGL ES loaders used by the Wayland renderer and Zenity for SDL dialogs on Wayland. Build against the intended distribution's library ABI. Set `QUIETDESK_LINUX_CLI_ONLY=1` to build the RWP-55-style CLI package with the appropriate Rust Linux musl target and matching C toolchain.
+Select `arm64` on an arm64 build host. The package depends on the distro's SDL2 and FFmpeg shared libraries. It also declares the EGL and OpenGL ES loaders used by the Wayland renderer and Zenity for SDL dialogs on Wayland. Build against the intended distribution's library ABI. For account sign-in and LAN pairing checks only, set `QUIETDESK_LINUX_CLI_ONLY=1` and use the matching Rust Linux musl target and C toolchain. The desktop viewer and sharing panel are included in the default desktop build.
 
 The package and its SHA-256 checksum go into `outputs/linux-client/`. Use `SOURCE_DATE_EPOCH` to set a fixed package timestamp. The default is the source commit timestamp, or zero when building from an archive without Git metadata. Byte-for-byte comparison also depends on the compiler versions, dependency cache paths, and build directory. The package builder normalizes archive ownership and timestamps.
 
@@ -70,6 +70,8 @@ The title bar reports the current SDL video backend, the active decoder once a p
 | Ctrl+Alt+Shift+4 | Review and approve sending local clipboard text |
 | Ctrl+Alt+Shift+5 | Request remote clipboard text, then review and approve replacing the local clipboard |
 | Ctrl+Alt+Shift+6 | Select the system default or a named audio output |
+| Ctrl+Alt+Shift+7 | Request or stop sharing the selected PipeWire microphone when both endpoints have enabled session microphone support |
+| Ctrl+Alt+Shift+8 | Mute or unmute the active session microphone |
 
 Actual-pixel mode centers the image and crops it when the window is smaller. The viewer forwards focused keyboard and pointer input while the host allows control. System shortcuts that the compositor consumes stay local. Audio starts off and requires compatible host capture and a working local output. Clipboard transfers require explicit confirmation. Retryable disconnects reconnect while the window is attended. Closing the window cancels the session and its retries. A deliberate remote termination ends the session.
 
@@ -79,7 +81,7 @@ Launch **Share this desktop** from the QuietDesk application menu or run `quietd
 
 The panel stays above other windows when the window manager honors that preference. **Switch to view only** releases the viewer's held keys and buttons. **Stop sharing**, closing the panel, or minimizing it ends the session. Lock, logout, and loss of the active login end sharing and require a new pairing code and approval. A code expires after five minutes and the local approval prompt expires after one minute.
 
-On X11, sharing requires an active local session with a matching display registered in systemd-logind. The primary X11 screen is shared as a single canvas, including all monitors on that root window. The host encodes compatibility H.264 with the distribution's FFmpeg/libx264. Keyboard and mouse require XTEST on a standard evdev X11 layout. Service and login-screen hosting, audio, and clipboard sharing are unavailable. Viewers that support live display updates can renegotiate the canvas after a resize. Older viewers may require a new connection and local approval.
+On X11, sharing requires an active local session with a matching display registered in systemd-logind. The primary X11 screen is shared as a single canvas, including all monitors on that root window. The host encodes compatibility H.264 with the distribution's FFmpeg/libx264. Keyboard and mouse require XTEST on a standard evdev X11 layout. Start sharing from an active user desktop. The X11 host supplies video and optional input. System audio playback and clipboard transfer are available on the Linux viewer when its peer provides them. Viewers that support live display updates can renegotiate the canvas after a resize. Older viewers may require a new connection and local approval.
 
 On Wayland, QuietDesk opens the desktop's system chooser after the local viewer approval. **Allow view only** requests a single monitor or window through ScreenCast. **Allow view and control** is available when the portal advertises monitor capture, keyboard and pointer. It opens a combined RemoteDesktop request for one monitor, and enables input only when the portal grants both devices and reports a usable logical size. The desktop controls which sources and devices its dialog offers. Closing the QuietDesk panel cancels a pending selection.
 
@@ -97,4 +99,4 @@ Run the software-decode and paired TCP loopback checks using the synthetic frame
 cargo test --manifest-path windows/Cargo.toml --locked -p quietdesk-linux --features desktop
 ```
 
-For opt-in Linux-to-Linux PipeWire microphone routing, see [Session microphone](../protocol/SessionMicrophone.md).
+For Linux-to-Linux microphone routing, start the host with `quietdesk share --session-microphone`. On the viewer, find the desired PipeWire input’s `object.serial` with `pw-dump`, then use `quietdesk view --microphone-source SERIAL address HOST PORT`. Press Ctrl+Alt+Shift+7 in the viewer and approve the request on the host. Select **QuietDesk Session Microphone** as the input in the receiving application. [Session microphone](../protocol/SessionMicrophone.md)

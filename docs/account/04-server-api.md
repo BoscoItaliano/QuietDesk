@@ -6,7 +6,7 @@
 
 ## 1. 约定
 
-- 基础路径 `/api/v1`。请求体与响应体均为 JSON，`Content-Type: application/json`。请求体上限 64 KiB。
+- 基础路径 `/api/v1`。请求体与响应体均为 JSON，`Content-Type: application/json`。普通设备签名请求体上限为 64 KiB。中继节点用量上报使用独立的节点认证和 128 KiB 上限，见第 7 节。
 - 鉴权分三类：
   - **公开**：无需签名。
   - **引导**：按 [03 § 4](03-wire-formats.md#4-请求签名) 的引导规则，用请求体里的设备公钥验签。
@@ -37,7 +37,7 @@
 ```
 
 - `registration` 取 `closed`、`invite`、`open`。
-- The optional `features.mailConfigured` reports whether the server has a usable mail configuration for registration and password recovery. A missing value means the server did not report the state. It contains no SMTP settings and does not probe mail delivery.
+- 按 `features` 中的可选字段启用对应入口，例如 `addressBook`、`organizations`、`sessionNotes`。旧服务器可以省略这些字段。可选的 `mailConfigured` 表示服务已配置邮件发送参数，实际送达仍取决于邮件服务。
 - `minClient` 为空串表示不限制。客户端版本低于要求时，登录返回 `client_too_old`。
 
 - 可选 `policy.idConnect` 为 `{"minCodeStyle":"alnum6","allowManual":false,"allowFixedPassword":true,"minFixedPassword":12}`。形态强度由低至高为 `digits6`、`alnum6`、`alnum8`。固定密码最短长度为 8 至 64 个 Unicode 码点。对象缺省时，最低形态为 `digits6`，允许手动更新和固定密码，最短长度为 8。对象存在时须提供合法的形态和长度，缺省的允许开关视为关闭。
@@ -105,6 +105,8 @@
 初次等待响应的 `approval` 包含 `pollToken`、Unix 秒 `expiresAt` 与轮询间隔 `interval`。后续待处理轮询返回 HTTP 202 和 `{"status":"pending"}`。轮询绑定发起登记所用的设备签名。拒绝返回 `denied`，过期、消费或失效返回 `expired`。非当前账号的申请与未知申请统一返回 `not_found`。
 
 ## 4. 设备、目录与在线状态
+
+兼容 Linux 的客户端可在 `GET /devices` 和 `GET /events` 的查询串加入 `linuxDevices=1`，并把完整查询串纳入设备签名。省略该值时，服务器会从目录过滤 Linux 设备，并从事件页过滤携带 Linux 平台的新设备和待审批事件。继续使用响应游标翻页。
 
 | 接口 | 鉴权 | 请求 | 响应 |
 | --- | --- | --- | --- |
@@ -292,6 +294,16 @@
 - IP 黑名单覆盖公开账号接口、设备引导接口和网页认证入口。命中返回常规 `rate_limited`，重试提示按入口的普通限流配置生成。现有设备接口仍用原有设备签名和限流。域名黑名单对公开注册按规范化后的完整邮箱域名匹配，提示更换邮箱。
 - 封禁设备时撤销原登记。已撤销凭据调用已登记接口返回 `device_revoked`，相关 UUID 或公钥重新登记时返回 `account_disabled`。
 - 纪律性账号封禁发布 `account.signedOut`，`reason` 为 `account_banned`。在途已签名事件请求可以收到终止事件，后续使用已撤销设备凭据的请求仍按 `device_revoked` 拒绝。封禁到期后允许重新认证。
+
+### 个人地址簿和会后留言
+
+| 设备签名接口 | 用法 |
+| --- | --- |
+| `POST /address-book/pull` | 提交 `scope`（含 `serverID`、`accountID`）和 `after`。按 `cursor` 与 `more` 读取后续页，处理删除项及服务端的 `reset`。 |
+| `POST /address-book/write` | 提交 `scope`、`mutationID`、设备或分组的 `ref`、`baseVersion`，以及 `value` 或删除标记。收到 `conflict` 时核对当前版本，重试同一次写入可沿用原请求。 |
+| `POST /sessions/notes` | 使用 `action`。列表只传 `list`，其他操作同时传 `session`。被控端在活动会话中 `allow`，主控端在成功结束后以 `send` 提交一次 `body`。被控端 `open` 后看到正文。双方可用 `cancel` 撤销未打开的授权或留言，或用 `delete` 删除已打开的留言。 |
+
+留言绑定普通设备 ID 会话中的账号、设备和登记状态，有效期从授权起七天。正文为非空 UTF-8 文本，去除首尾空白后最多 2,048 字节。[地址簿数据类型](../../account/wire/address_book.go) · [留言数据类型](../../account/wire/session_notes.go)
 
 ## 9. 错误码
 

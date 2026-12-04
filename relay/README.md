@@ -1,6 +1,6 @@
 # QuietDesk 自托管中继节点部署
 
-QuietDesk 中继是独立的 Linux 服务。它让不能直接互访的设备通过同一个节点建立远控连接。Mac 和 Android 可以作为共享端，Mac、iOS / iPadOS 和 Android 可以作为主控端。Windows 应用可用内置 Tailscale / Headscale 跨网连接。
+QuietDesk 中继是独立的 Linux 服务。它让不能直接互访的设备通过同一个节点建立远控连接。Mac 和 Android 可以登记到自托管节点并作为共享端，也可作为主控端。Windows 可通过账号同步的节点进行主控或被控连接，还可手动填写节点进行一次主控连接。iOS / iPadOS 可在普通设备记录中选择节点连接共享端。
 
 ## 准备服务器
 
@@ -32,7 +32,7 @@ sudo sh quietdesk-relay.sh install --ip 203.0.113.10
 | `sudo sh quietdesk-relay.sh info` | 在终端显示服务地址、节点接入码、证书 SHA-256 指纹及状态 |
 | `sudo sh quietdesk-relay.sh upgrade` | 备份身份数据，再升级镜像并验证服务健康。新镜像启动失败时尝试回退 |
 | `sudo sh quietdesk-relay.sh rollback` | 回到最近一次升级前保留的镜像 |
-| `sudo sh quietdesk-relay.sh uninstall` | 移除服务，保留原证书、接入码、登记和备份，后续安装可复用 |
+| `sudo sh quietdesk-relay.sh uninstall` | 移除服务，默认保留原证书、接入码、登记和备份。交互式卸载会另行询问是否清除这些数据 |
 
 `uninstall --purge` 会永久删除节点身份、登记和备份。仅在明确退役节点时按交互提示确认。安装或升级后，从可信渠道向使用者提供节点地址、接入码和完整证书指纹。接入码只应出现在管理员自己的私有终端与交付渠道。
 
@@ -82,7 +82,7 @@ umask 077
 test -e access.key || openssl rand -hex 32 > access.key
 ```
 
-要直接前台运行，以服务账户执行以下命令。使用 systemd 时可把包内模板安装到 `/etc/systemd/system/quietdesk-relay.service`，按实际端口和路径调整 `ExecStart`，再执行 `sudo systemctl daemon-reload` 和 `sudo systemctl enable --now quietdesk-relay`。两种方式择一运行。直接启动时请显式指定端口，程序本身的默认监听端口为 `443`，与容器和模板的 `7443` 不同。
+要直接前台运行，以服务账户执行以下命令。使用 systemd 时可把包内模板安装到 `/etc/systemd/system/quietdesk-relay.service`，按实际端口和路径调整 `ExecStart`，再执行 `sudo systemctl daemon-reload` 和 `sudo systemctl enable --now quietdesk-relay`。正式监听前，可在相同命令上加 `--check-config`，用服务账户校验证书、密钥和节点配置。两种启动方式择一运行。直接启动时请显式指定端口，程序本身的默认监听端口为 `443`，与容器和模板的 `7443` 不同。
 
 ```sh
 /opt/quietdesk-relay/quietdesk-relay \
@@ -160,7 +160,7 @@ systemd 部署可用 `systemctl status quietdesk-relay` 和 `journalctl -u quiet
 
 1. 在 Mac 的「网络与线路 → 自托管中继」或移动端「设置 → 自建中继节点」添加 `tls://服务器地址:端口` 并输入接入码。IPv6 地址写成 `tls://[IPv6地址]:端口`。
 2. IP / 自签节点需要固定其公开叶证书。客户端探测后，将完整 SHA-256 指纹与管理员核对，也可在支持的客户端导入公开叶证书。公共 CA 域名节点可用系统信任。更新已固定的证书后需在客户端重新核对并更新。
-3. 开启 Mac 或 Android 共享，让它登记到同一节点，取得其「中继设备标识」。主控端新建连接，选择此节点和中继策略，填入该设备标识和 QuietDesk 桌面配对码，或在受支持的桌面被控端走审批。节点接入码、设备标识和桌面配对是三项不同信息。
+3. 开启 Mac 或 Android 共享，让它登记到同一节点，取得其「中继设备标识」。Windows 被控端须先在账号网页添加节点，在 Windows「账号中继」开启被控登记并设置本机配对码，再启动共享。Windows 主控可在「新建连接 → 手动中继…」单次填写节点，也可使用账号同步节点。主控端新建连接，选择此节点和中继策略，填入该设备标识和 QuietDesk 桌面配对码，或在受支持的桌面被控端走审批。节点接入码、设备标识和桌面配对是三项不同信息。
 4. 检查会话线路。控制流经节点，UDP 媒体可通过节点，也可在双方同意且验证通过后直连。需要保持媒体也从节点转发时，关掉 UDP 打洞。
 
 节点处理服务鉴权与转发，可见连接元数据。桌面内容、声音、按键和文件由客户端端到端加密。接入码和证书私钥属于节点敏感数据，设备登记和备份也需用同等的访问范围保管。
@@ -171,4 +171,4 @@ systemd 部署可用 `systemctl status quietdesk-relay` 和 `journalctl -u quiet
 - 管理脚本按默认目录备份，并保留升级前的镜像。手工 Compose 部署可使用已保留的镜像摘要重新部署。独立程序部署可在停止服务后换回已备份的二进制，再核对原状态格式能否由该版本读取。
 - 续期证书后，重新运行带证书路径的部署命令，或替换独立服务的证书文件并重启。确认 SAN、有效期和新 SHA-256 指纹，将其与使用固定证书的客户端逐一核对。
 - 使用 `docker compose down` 可停止并移除容器、保留数据卷。避免把 `down -v`、删除卷或清空登记用于排障。状态不兼容时根据版本说明迁移或从备份恢复。
-- `--max-connections` 和 `--max-devices` 是节点资源边界。`--max-devices` 分别限制接入码的归属登记和票据的在线登记。达到上限后节点会拒绝新的相应操作。可在确认主机资源后调整上限。
+- `--max-connections` 默认限制 1024 个连接，`--max-devices` 默认为 4096。`--max-devices` 分别限制接入码的归属登记和票据的在线登记。达到上限后节点会拒绝新的相应操作。可在确认主机资源后调整上限。

@@ -1,14 +1,16 @@
 # Read-only presentation
 
-A macOS host starts a presentation explicitly and chooses a display. The host
-admits up to four authenticated desktop connections and confirms each one
-locally before starting its capture. The corresponding connections have no
+On an idle Mac in personal mode with managed recovery disabled, open
+**本机共享 → 发起演示** and choose a display. The host can admit up to four
+authenticated desktop viewers. Each join requires confirmation on the
+unlocked host within 20 seconds. A screen-wall connection, a device-ID
+session or an organization grant cannot join the room. The corresponding connections have no
 input holder. Regular desktop sharing keeps its existing three-seat policy.
 
 The optional Hello boolean `presentationV1` identifies the read-only
 presentation to viewers before media starts. Viewers without presentation
 support can receive the read-only video using their existing desktop route.
-The host only exchanges message 76 after negotiating capability 21.
+The native Mac viewer can raise or lower its hand. Both ends must negotiate capability 21 to exchange message 76.
 
 Message 76 carries a JSON `PresentationSignal` of up to 128 bytes:
 
