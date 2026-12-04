@@ -270,13 +270,55 @@ private struct RemoteCanvasChecks {
     @MainActor
     static func main() {
         _ = NSApplication.shared
-        NSApp.setActivationPolicy(.accessory)
+        let activationOnly = CommandLine.arguments.contains("--activation-only")
+        if !activationOnly { NSApp.setActivationPolicy(.accessory) }
         var passed = 0, failed = 0
         func run(_ name: String, _ body: () throws -> Void) {
+            if activationOnly && !name.hasPrefix("Activation click ") { return }
             if CommandLine.arguments.contains("--display-windows") && !name.hasPrefix("RWP32 ") { return }
             if CommandLine.arguments.contains("--managed-idle") && !name.hasPrefix("Managed idle ") { return }
             do { try body(); passed += 1; print("PASS \(name)") }
             catch { failed += 1; print("FAIL \(name): \(error)") }
+        }
+
+        run("Activation click reaches an unfocused canvas with focus before down and unpaced hover after release") {
+            final class ActivationCheckWindow: NSWindow {
+                var modalSheet: NSWindow?
+                override var attachedSheet: NSWindow? { modalSheet }
+            }
+            let frame = NSRect(x: 0, y: 0, width: 400, height: 300)
+            let window = ActivationCheckWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            let canvas = RemoteCanvas(frame: frame)
+            window.contentView = canvas
+            canvas.remoteSize = CGSize(width: 400, height: 100)
+            let inside = try mouse(.leftMouseDown, point: CGPoint(x: 200, y: 150))
+            let margin = try mouse(.leftMouseDown, point: CGPoint(x: 200, y: 10))
+            try require(!canvas.acceptsFirstMouse(for: inside), "A view-only canvas claimed the activation click")
+            canvas.canControl = true
+            try require(canvas.acceptsFirstMouse(for: inside) && !canvas.acceptsFirstMouse(for: margin),
+                        "Activation hit-testing did not match the displayed picture")
+            canvas.pointerInputSuspended = true
+            try require(!canvas.acceptsFirstMouse(for: inside), "Suspended input claimed the activation click")
+            canvas.pointerInputSuspended = false
+            window.modalSheet = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
+            try require(!canvas.acceptsFirstMouse(for: inside), "The canvas claimed a click behind a sheet")
+            window.modalSheet = nil
+            window.makeFirstResponder(nil)
+            var events: [String] = []
+            canvas.onFocus = { if $0 { events.append("focus") } }
+            canvas.onInput = { input in
+                if input.kind == .down && window.firstResponder === canvas { events.append("down") }
+                if input.kind == .up { events.append("up") }
+                if input.kind == .move { events.append("move") }
+            }
+            canvas.mouseDown(with: inside)
+            canvas.mouseUp(with: try mouse(.leftMouseUp, point: CGPoint(x: 200, y: 150)))
+            try require(events == ["focus", "down", "up"], "Activating click was not delivered once and in order: \(events)")
+            canvas.releaseControl()
+            canvas.mouseMoved(with: try mouse(.mouseMoved, point: CGPoint(x: 201, y: 150)))
+            try require(events.last == "move", "The first hover move was delayed or required a second click")
         }
 
         run("RWP32 mixed-DPI layout and same-size streams keep separate presented previews") {

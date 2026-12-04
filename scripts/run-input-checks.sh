@@ -11,7 +11,7 @@ swift_build=(swift build --jobs 2 --scratch-path "$check_root" --disable-sandbox
 "${swift_build[@]}" --target QuietDeskCore
 build_directory="$("${swift_build[@]}" --show-bin-path)"
 core_objects=("$build_directory"/QuietDeskCore.build/*.swift.o)
-if [[ "${1:-}" != "--display-windows" && "${1:-}" != "--managed-idle" ]]; then
+if [[ "${1:-}" != "--display-windows" && "${1:-}" != "--managed-idle" && "${1:-}" != "--activation-only" ]]; then
     swiftc -j 2 -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
         -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
         "${core_objects[@]}" Sources/QuietDesk/Capture.swift Sources/QuietDesk/OrganizationWatermark.swift Sources/QuietDesk/CaptureLifecycle.swift Sources/QuietDesk/InputSources.swift Sources/QuietDesk/InputSourceContext.swift AppChecks/InputInjectorChecks.swift \

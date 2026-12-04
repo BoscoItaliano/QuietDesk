@@ -795,6 +795,12 @@ final class RemoteCanvas: NSView {
     override var acceptsFirstResponder: Bool { canControl }
     override var isFlipped: Bool { true }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        guard let event, canControl, !pointerInputSuspended, !annotationDrawing,
+              window?.attachedSheet == nil else { return false }
+        return pictureRect.contains(convert(event.locationInWindow, from: nil))
+    }
+
     override convenience init(frame frameRect: NSRect) {
         self.init(frame: frameRect, videoLayer: AVSampleBufferDisplayLayer())
     }
@@ -1037,7 +1043,7 @@ final class RemoteCanvas: NSView {
                 MainActor.assumeIsolated {
                     self?.reconcileSystemShortcutCapture()
                     self?.reconcileRelativeMouseCapture()
-                    self?.updateCursorPresentation()
+                    self?.refreshPointerPresentationOnActivation()
                 }
             })
         observers.append(NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification,
@@ -1053,7 +1059,7 @@ final class RemoteCanvas: NSView {
                 MainActor.assumeIsolated {
                     self?.reconcileSystemShortcutCapture()
                     self?.reconcileRelativeMouseCapture()
-                    self?.updateCursorPresentation()
+                    self?.refreshPointerPresentationOnActivation()
                 }
             })
         for name in [NSWindow.didEnterFullScreenNotification, NSWindow.didExitFullScreenNotification] {
@@ -1145,6 +1151,17 @@ final class RemoteCanvas: NSView {
                                        width: image.size.width, height: image.size.height)
         remoteCursorView.isHidden = false
         CATransaction.commit()
+    }
+
+    private func refreshPointerPresentationOnActivation() {
+        if let window, window.isKeyWindow {
+            let location = window.mouseLocationOutsideOfEventStream
+            let content = window.contentView
+            let target = content?.hitTest(content?.superview?.convert(location, from: nil) ?? location)
+            localPointerInside = isRelativeMouseCaptured || (target === self &&
+                pictureRect.contains(convert(location, from: nil)))
+        }
+        updateCursorPresentation()
     }
 
     func setPointerFrameRate(_ framesPerSecond: Int) {
@@ -1662,7 +1679,7 @@ final class RemoteCanvas: NSView {
     private var pictureRect: CGRect { pictureRect(for: bounds) }
 
     private func pointer(_ event: NSEvent, _ kind: RemoteInput.Kind) {
-        guard canControl, !pointerInputSuspended, !annotationDrawing else { return }
+        guard canControl, !pointerInputSuspended, !annotationDrawing, window?.attachedSheet == nil else { return }
         if kind == .move {
             flushDragPacerOnly()
         } else if kind == .drag {
@@ -1809,15 +1826,14 @@ final class RemoteCanvas: NSView {
 
     override func mouseDown(with event: NSEvent) {
         pressedPen = nil
+        guard window?.attachedSheet == nil else { return }
         if annotationDrawing {
             annotationGesture = true
             annotationPrevious = nil
             annotationPointer(event)
             return
         }
-        guard canControl, isRelativeMouseCaptured || pictureRect.contains(convert(event.locationInWindow, from: nil)) else { return }
-        let wasFocused = window?.firstResponder === self
-        if !wasFocused { window?.makeFirstResponder(self) }
+        guard let tookFocus = focusForPointerDown(event) else { return }
         if !pointerInputSuspended, !isRelativeMouseCaptured, window?.isKeyWindow == true,
            event.subtype == .tabletPoint, penDevices.contains(event.deviceID), let point = penPoint(event),
            collaboration?.beginPen(point) == true {
@@ -1826,7 +1842,7 @@ final class RemoteCanvas: NSView {
             return
         }
         pointer(event, .down)
-        if !wasFocused { reconcileRelativeMouseCapture() }
+        if tookFocus { reconcileRelativeMouseCapture() }
     }
     override func mouseUp(with event: NSEvent) {
         if pressedPen != nil {
@@ -1842,17 +1858,25 @@ final class RemoteCanvas: NSView {
         pointer(event, .up)
     }
     override func rightMouseDown(with event: NSEvent) {
-        let wasFocused = window?.firstResponder === self
-        if !wasFocused { window?.makeFirstResponder(self) }
-        pointer(event, .down)
-        if !wasFocused { reconcileRelativeMouseCapture() }
+        forwardPointerDown(event)
     }
     override func rightMouseUp(with event: NSEvent) { pointer(event, .up) }
     override func otherMouseDown(with event: NSEvent) {
-        let wasFocused = window?.firstResponder === self
-        if !wasFocused { window?.makeFirstResponder(self) }
+        forwardPointerDown(event)
+    }
+
+    private func forwardPointerDown(_ event: NSEvent) {
+        guard let tookFocus = focusForPointerDown(event) else { return }
         pointer(event, .down)
-        if !wasFocused { reconcileRelativeMouseCapture() }
+        if tookFocus { reconcileRelativeMouseCapture() }
+    }
+
+    private func focusForPointerDown(_ event: NSEvent) -> Bool? {
+        guard canControl, !annotationDrawing, window?.attachedSheet == nil,
+              isRelativeMouseCaptured || pictureRect.contains(convert(event.locationInWindow, from: nil)) else { return nil }
+        guard let window, window.firstResponder !== self else { return false }
+        guard window.makeFirstResponder(self), window.firstResponder === self else { return nil }
+        return true
     }
     override func otherMouseUp(with event: NSEvent) { pointer(event, .up) }
     override func mouseDragged(with event: NSEvent) {
