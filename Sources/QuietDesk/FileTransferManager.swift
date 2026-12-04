@@ -24,7 +24,9 @@ struct FileTransferBrowserState {
     var listing: FileDirectoryListing?
     var quickLocations: [FileBrowserEntry] = []
     var history: [String] = []
-    var selectedPaths: Set<String> = []
+    private(set) var selectedPaths: Set<String> = []
+    private var selectionAnchor: String?
+    private var entriesByPath: [String: FileBrowserEntry] = [:]
     var sort = Sort.name
     var ascending = true
     var busy = false
@@ -36,8 +38,62 @@ struct FileTransferBrowserState {
     var canGoUp: Bool { listing?.parentPath != nil }
     var canGoBack: Bool { !history.isEmpty }
 
+    struct Rows: Sendable {
+        let ordered: [FileBrowserEntry]
+        let byPath: [String: FileBrowserEntry]
+
+        init(_ entries: [FileBrowserEntry], sort: Sort, ascending: Bool) {
+            ordered = FileTransferBrowserState.ordered(entries, sort: sort, ascending: ascending)
+            byPath = Dictionary(entries.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+        }
+    }
+
+    mutating func apply(_ listing: FileDirectoryListing, rows: Rows) {
+        if path == listing.path {
+            selectedPaths = selectedPaths.filter { rows.byPath[$0] != nil }
+            if let selectionAnchor, rows.byPath[selectionAnchor] == nil { self.selectionAnchor = nil }
+        } else {
+            selectedPaths.removeAll()
+            selectionAnchor = nil
+        }
+        self.listing = listing
+        sortedEntries = rows.ordered
+        entriesByPath = rows.byPath
+    }
+
+    mutating func select(_ path: String, extending: Bool, toggling: Bool) {
+        guard entriesByPath[path] != nil else { return }
+        if extending, let selectionAnchor,
+           let start = sortedEntries.firstIndex(where: { $0.path == selectionAnchor }),
+           let end = sortedEntries.firstIndex(where: { $0.path == path }) {
+            let range = sortedEntries[min(start, end)...max(start, end)].map(\.path)
+            if toggling { selectedPaths.formUnion(range) }
+            else { selectedPaths = Set(range) }
+        } else {
+            if toggling {
+                if !selectedPaths.insert(path).inserted { selectedPaths.remove(path) }
+            } else {
+                selectedPaths = [path]
+            }
+            selectionAnchor = path
+        }
+    }
+
+    mutating func selectAll(_ selected: Bool) {
+        selectedPaths = selected ? Set(entriesByPath.keys) : []
+        selectionAnchor = nil
+    }
+
+    var hasSelectedTransferableEntry: Bool {
+        selectedPaths.contains { entriesByPath[$0]?.kind != .volume }
+    }
+
     mutating func sortEntries() {
-        sortedEntries = entries.sorted { lhs, rhs in
+        sortedEntries = Self.ordered(entries, sort: sort, ascending: ascending)
+    }
+
+    private static func ordered(_ entries: [FileBrowserEntry], sort: Sort, ascending: Bool) -> [FileBrowserEntry] {
+        entries.sorted { lhs, rhs in
             if (lhs.kind == .file) != (rhs.kind == .file) { return lhs.kind != .file }
             let order: ComparisonResult
             switch sort {
@@ -844,14 +900,15 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
                 listing = try await client.listDirectory(path)
             }
             guard navigationIDs[pane] == request else { return false }
+            let (sort, ascending) = (browser(pane).sort, browser(pane).ascending)
+            let rows = await Task.detached(priority: .userInitiated) {
+                FileTransferBrowserState.Rows(listing.entries, sort: sort, ascending: ascending)
+            }.value
+            guard navigationIDs[pane] == request else { return false }
             mutateBrowser(pane) { state in
                 if mode == .push, state.path != listing.path { state.history.append(state.path) }
                 if mode == .back, !state.history.isEmpty { state.history.removeLast() }
-                if state.path == listing.path {
-                    state.selectedPaths.formIntersection(listing.entries.map(\.path))
-                } else { state.selectedPaths.removeAll() }
-                state.listing = listing
-                state.sortEntries()
+                state.apply(listing, rows: rows)
                 state.busy = false
             }
             return true
@@ -880,16 +937,19 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
     }
 
     func toggle(_ pane: FileTransferPane, path: String) {
-        mutateBrowser(pane) {
-            if !$0.selectedPaths.insert(path).inserted { $0.selectedPaths.remove(path) }
-        }
+        select(pane, path: path, toggling: true)
+    }
+
+    func select(_ pane: FileTransferPane, path: String, extending: Bool = false, toggling: Bool = false) {
+        mutateBrowser(pane) { $0.select(path, extending: extending, toggling: toggling) }
     }
 
     func selectAll(_ pane: FileTransferPane, selected: Bool) {
-        mutateBrowser(pane) { $0.selectedPaths = selected ? Set($0.entries.map(\.path)) : [] }
+        mutateBrowser(pane) { $0.selectAll(selected) }
     }
 
     func sort(_ pane: FileTransferPane, by column: FileTransferBrowserState.Sort) {
+        guard !browser(pane).busy else { return }
         mutateBrowser(pane) {
             if $0.sort == column { $0.ascending.toggle() }
             else { $0.sort = column; $0.ascending = true }
@@ -901,8 +961,7 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
         let other = browser(pane == .local ? .remote : .local)
         guard connection.ready, !other.busy, !other.path.isEmpty else { return false }
         if let entry { return entry.kind != .volume }
-        let state = browser(pane)
-        return state.entries.contains { $0.kind != .volume && state.selectedPaths.contains($0.path) }
+        return browser(pane).hasSelectedTransferableEntry
     }
 
     func enqueue(from pane: FileTransferPane, entry: FileBrowserEntry? = nil) {

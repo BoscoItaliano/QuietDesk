@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import Network
-import QuietDeskCore
+@testable import QuietDeskCore
 
 @main
 struct FileTransferSessionChecks {
@@ -25,6 +25,7 @@ struct FileTransferSessionChecks {
 
     @MainActor
     static func run() async throws {
+        try await checkBrowserSelection()
         let fixture = URL(fileURLWithPath: CommandLine.arguments[1]).resolvingSymlinksInPath()
         let local = fixture.appendingPathComponent("local")
         let remote = fixture.appendingPathComponent("remote")
@@ -185,6 +186,38 @@ struct FileTransferSessionChecks {
                     "Removed mapping reappeared across launch")
         print("PASS file-transfer queue, scoped mapping, gated file-only host, opaque relay fallback and reconnect")
         try await checkDistribution(key: key, port: port, ingress: ingress, local: local, remote: remote, traffic: traffic)
+    }
+
+    @MainActor
+    private static func checkBrowserSelection() async throws {
+        let entries = (0..<10_000).reversed().map { index in
+            FileBrowserEntry(name: "Item \(index)", path: "/fixture/\(index)", kind: .file, typeLabel: "File")
+        }
+        let listing = FileDirectoryListing(path: "/fixture", displayName: "fixture", parentPath: "/",
+                                           isVirtualRoot: false, entries: entries, truncated: false)
+        let clock = ContinuousClock()
+        var state = FileTransferBrowserState()
+        let baselineStart = clock.now
+        let baseline = FileTransferBrowserState.Rows(entries, sort: .name, ascending: true)
+        let baselineElapsed = baselineStart.duration(to: clock.now)
+        let rows = await Task.detached { FileTransferBrowserState.Rows(entries, sort: .name, ascending: true) }.value
+        try require(rows.ordered == baseline.ordered, "Background row preparation changed order")
+        let applyStart = clock.now
+        state.apply(listing, rows: rows)
+        let applyElapsed = applyStart.duration(to: clock.now)
+        let clickStart = clock.now
+        state.select("/fixture/0", extending: false, toggling: false)
+        try require(state.hasSelectedTransferableEntry, "Click did not enable transfer")
+        let clickElapsed = clickStart.duration(to: clock.now)
+        state.select("/fixture/2", extending: true, toggling: false)
+        try require(state.selectedPaths == ["/fixture/0", "/fixture/1", "/fixture/2"], "Shift did not select the displayed range")
+        state.select("/fixture/1", extending: false, toggling: true)
+        try require(state.selectedPaths == ["/fixture/0", "/fixture/2"], "Command did not toggle one path")
+        state.apply(listing, rows: rows)
+        try require(state.selectedPaths == ["/fixture/0", "/fixture/2"], "Refresh lost existing selections")
+        state.select("/fixture/5", extending: false, toggling: false)
+        try require(state.selectedPaths == ["/fixture/5"], "Plain click did not replace the selection")
+        print("PASS file browser selection (10000 rows): main-thread row preparation \(baselineElapsed); applying prepared rows \(applyElapsed); single selection and Send validation \(clickElapsed)")
     }
 
     @MainActor

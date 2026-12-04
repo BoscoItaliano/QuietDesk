@@ -64,7 +64,7 @@ struct FileTransferView: View {
         let help = !session.connection.ready ? "请先连接远端"
             : target.path.isEmpty ? "请先打开接收侧的文件夹"
             : session.canSend(pane) ? (pane == .local ? "发送到远端当前文件夹" : "发送到本机当前文件夹")
-            : "请先勾选要发送的文件或文件夹"
+            : "请先选择要发送的文件或文件夹"
         return Button { session.enqueue(from: pane) } label: {
             HStack(spacing: 6) {
                 if pane == .remote { Image(systemName: "arrow.left") }
@@ -226,7 +226,7 @@ private struct FileBrowserPane: View {
         ScrollView {
             LazyVStack(spacing: 0) {
                 ForEach(state.sortedEntries) { entry in
-                    row(entry)
+                    selectableRow(entry)
                 }
             }
             .padding(.vertical, 3)
@@ -245,9 +245,7 @@ private struct FileBrowserPane: View {
     }
 
     private func row(_ entry: FileBrowserEntry) -> some View {
-        let selected = state.selectedPaths.contains(entry.path)
-        return HStack(spacing: 7) {
-            checkbox("选择 " + entry.name, selected: selected) { _ in session.toggle(pane, path: entry.path) }
+        HStack(spacing: 7) {
             HStack(spacing: 6) {
                 Image(systemName: symbol(entry))
                     .foregroundStyle(entry.kind == .file ? DeskPalette.secondary : DeskPalette.accent)
@@ -260,12 +258,29 @@ private struct FileBrowserPane: View {
             Text(entry.kind == .file ? fileBytes(entry.size) : "--")
                 .lineLimit(1).frame(width: 58, alignment: .trailing)
         }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            let flags = NSEvent.modifierFlags
+            session.select(pane, path: entry.path, extending: flags.contains(.shift), toggling: flags.contains(.command))
+        }
+        .simultaneousGesture(TapGesture(count: 2).onEnded {
+            if entry.kind != .file, NSEvent.modifierFlags.intersection([.command, .shift]).isEmpty {
+                session.navigate(pane, to: entry.path)
+            }
+        })
+    }
+
+    private func selectableRow(_ entry: FileBrowserEntry) -> some View {
+        let selected = state.selectedPaths.contains(entry.path)
+        return HStack(spacing: 7) {
+            checkbox("选择 " + entry.name, selected: selected) { _ in session.toggle(pane, path: entry.path) }
+            row(entry)
+        }
         .font(.system(size: 11.5))
         .padding(.horizontal, 9)
         .frame(height: 29)
         .background(selected ? DeskPalette.selection : .clear)
         .contentShape(Rectangle())
-        .onTapGesture(count: 2) { if entry.kind != .file { session.navigate(pane, to: entry.path) } }
         .contextMenu {
             Button(pane == .local ? "发送至对端" : "下载至本机") { session.enqueue(from: pane, entry: entry) }
                 .disabled(!session.canSend(pane, entry: entry))
@@ -297,6 +312,7 @@ private struct FileBrowserPane: View {
             }
         }
         .buttonStyle(.plain)
+        .disabled(state.busy)
         .accessibilityValue(state.sort == column ? (state.ascending ? "升序" : "降序") : "")
     }
 
