@@ -16,6 +16,7 @@ struct ConnectionView: View {
     var openRelayWorkspace: (() -> Void)? = nil
     var openPortMappingWorkspace: ((ConnectionRecord?) -> Void)? = nil
     let selectedRecord: ConnectionRecord?
+    let selectedAccountDeviceID: UUID?
     let selectRecord: ((ConnectionRecord) -> Void)?
     @Binding var showNewConnection: Bool
     @Binding var openRecordRequest: UUID?
@@ -42,6 +43,7 @@ struct ConnectionView: View {
         openRelayWorkspace: (() -> Void)? = nil,
         openPortMappingWorkspace: ((ConnectionRecord?) -> Void)? = nil,
         selectedRecord: ConnectionRecord? = nil,
+        selectedAccountDeviceID: UUID? = nil,
         selectRecord: ((ConnectionRecord) -> Void)? = nil,
         showNewConnection: Binding<Bool> = .constant(false),
         openRecordRequest: Binding<UUID?> = .constant(nil),
@@ -60,6 +62,7 @@ struct ConnectionView: View {
         self.openRelayWorkspace = openRelayWorkspace
         self.openPortMappingWorkspace = openPortMappingWorkspace
         self.selectedRecord = selectedRecord
+        self.selectedAccountDeviceID = selectedAccountDeviceID
         self.selectRecord = selectRecord
         self._showNewConnection = showNewConnection
         self._openRecordRequest = openRecordRequest
@@ -273,7 +276,8 @@ struct ConnectionView: View {
                     },
                     allPeers: account.snapshot?.devices ?? devices,
                     wakeControls: account.snapshot?.phase == .loggedIn && account.snapshot?.server.features.wakeRelay == true
-                        ? .init(wake: account.wake, bridge: account.bridge) : nil
+                        ? .init(wake: account.wake, bridge: account.bridge) : nil,
+                    selectedPeer: devices.first { $0.id == selectedAccountDeviceID }
                 )
             },
             openIDConnect: { idConnectEntry = IDConnectEntry(nid: nil) },

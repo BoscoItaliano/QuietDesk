@@ -71,6 +71,22 @@ run("Unattended grant localization follows the view language") {
     }
 }
 
+run("Workspace device labels are available in Simplified Chinese and English") {
+    let labels = [
+        ("我的设备 · 个人空间", "My devices · Personal"),
+        ("进入桌面", "Open desktop"),
+        ("离线 · 最后在线 %@", "Offline · Last seen %@"),
+        ("未开启共享", "Not sharing"),
+        ("仅主控设备", "Viewer-only device"),
+        ("更多工具", "More tools"),
+        ("端口映射", "Port mapping")
+    ]
+    for (key, english) in labels {
+        try check(QuietDeskText.text(key, locale: Locale(identifier: "zh_CN")) == key, "Missing Chinese \(key)")
+        try check(QuietDeskText.text(key, locale: Locale(identifier: "en_US")) == english, "Missing English \(key)")
+    }
+}
+
 run("256-bit pairing key generation, round trip and strict validation") {
     let first = try PairingKey.generate()
     let second = try PairingKey.generate()

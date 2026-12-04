@@ -271,7 +271,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
     @FocusState private var invitationFocused: Bool
 
     private enum Sheet: Equatable {
-        case connection, credentials(title: String, endpoint: String), discovery, records, sessions, readiness
+        case connection, credentials(title: String, endpoint: String), discovery, records, sessions, readiness, deviceTools
     }
 
     private enum ConnectionMode: CaseIterable, Identifiable {
@@ -587,19 +587,11 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
 
         return VStack(alignment: .leading, spacing: 14) {
             deviceHero(record, live: live, session: session)
+            deviceQuickActions(record, session: session)
             if showOptions {
                 deviceOptions(record)
             } else {
-                ViewThatFits(in: .horizontal) {
-                    HStack(alignment: .top, spacing: 14) {
-                        deviceOverview(record, live: live).frame(minWidth: 235)
-                        deviceTools(record, session: session).frame(minWidth: 235)
-                    }
-                    VStack(alignment: .leading, spacing: 14) {
-                        deviceOverview(record, live: live)
-                        deviceTools(record, session: session)
-                    }
-                }
+                deviceOverview(record, live: live)
             }
         }
     }
@@ -676,22 +668,53 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                 }
             } else {
                 Button { connectSavedDevice(record) } label: {
-                    Label("连接设备", systemImage: "arrow.up.right")
+                    Label(QuietDeskText.text("进入桌面"), systemImage: "arrow.right")
                 }
                 .buttonStyle(DeskDeviceHeroButtonStyle(.primary))
                 .disabled(locked)
-                Button { connectSavedDevice(record, startViewOnly: true) } label: {
-                    Label(QuietDeskText.text("仅观看"), systemImage: "eye")
-                }
-                .buttonStyle(DeskDeviceHeroButtonStyle(.secondary))
-                .disabled(locked)
-                .help("以仅观看模式打开本次远程会话")
             }
             deviceActions(record, live: live)
                 .disabled(locked)
         }
     }
 
+    private func deviceQuickActions(_ record: ConnectionRecord, session: ActiveRemoteSessionSummary?) -> some View {
+        DeskSurfaceCard(padding: 10, cornerRadius: 12) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { deviceQuickActionButtons(record, session: session) }
+                VStack(alignment: .leading, spacing: 6) { deviceQuickActionButtons(record, session: session) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder
+    private func deviceQuickActionButtons(_ record: ConnectionRecord, session: ActiveRemoteSessionSummary?) -> some View {
+        if openFileTransferRecord != nil, allowsStandaloneForRecord(record) {
+            Button { requestFileTransfer(record) } label: { Label(QuietDeskText.text("文件传输"), systemImage: "folder") }
+                .buttonStyle(DeskButtonStyle(.secondary))
+                .disabled(locked)
+        } else {
+            Button(action: openReceivedFiles) { Label(QuietDeskText.text("文件接收"), systemImage: "folder") }
+                .buttonStyle(DeskButtonStyle(.secondary))
+                .disabled(locked)
+        }
+        if session == nil {
+            Button { connectSavedDevice(record, startViewOnly: true) } label: {
+                Label(QuietDeskText.text("仅观看"), systemImage: "eye")
+            }
+            .buttonStyle(DeskButtonStyle(.secondary))
+            .disabled(locked)
+            .help("以仅观看模式打开本次远程会话")
+        }
+        if allowsStandaloneForRecord(record) {
+            Button { openPortMappingRecord(record) } label: { Label(QuietDeskText.text("端口映射"), systemImage: "arrow.left.arrow.right") }
+                .buttonStyle(DeskButtonStyle(.secondary))
+                .disabled(locked)
+        }
+        Button { sheet = .deviceTools } label: { Label(QuietDeskText.text("更多工具"), systemImage: "square.grid.2x2") }
+            .buttonStyle(DeskButtonStyle(.quiet))
+    }
     private func deviceOptions(_ record: ConnectionRecord) -> some View {
         DeskSurfaceCard(padding: 16, cornerRadius: 13) {
             VStack(alignment: .leading, spacing: 10) {
@@ -750,23 +773,31 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                 deviceCardTitle("设备工具", symbol: "slider.horizontal.3")
                     .padding(.bottom, 8)
                 if openFileTransferRecord != nil, allowsStandaloneForRecord(record) {
-                    deviceTool("文件传输", symbol: "folder") { requestFileTransfer(record) }
+                    deviceTool("文件传输", symbol: "folder") {
+                        dismissSheet { requestFileTransfer(record) }
+                    }
                         .disabled(locked)
                 } else {
                     deviceTool("文件接收", symbol: "folder", action: openReceivedFiles)
                         .disabled(locked)
                 }
-                deviceTool("连接选项", symbol: "slider.horizontal.3", action: openOptions)
+                deviceTool("连接选项", symbol: "slider.horizontal.3") {
+                    dismissSheet(then: openOptions)
+                }
                     .disabled(locked)
                 if let session {
-                    deviceTool("打开独立窗口", symbol: "macwindow") { focusSession(session.id) }
+                    deviceTool("打开独立窗口", symbol: "macwindow") {
+                        dismissSheet { focusSession(session.id) }
+                    }
                 } else {
-                    deviceTool("测试线路", symbol: "chart.bar.xaxis") { benchmarkRecord(record) }
+                    deviceTool("测试线路", symbol: "chart.bar.xaxis") {
+                        dismissSheet { benchmarkRecord(record) }
+                    }
                         .disabled(locked)
                 }
                 if allowsStandaloneForRecord(record) {
                     deviceTool("端口映射", symbol: "point.3.connected.trianglepath.dotted") {
-                        openPortMappingRecord(record)
+                        dismissSheet { openPortMappingRecord(record) }
                     }
                     .disabled(locked)
                 }
@@ -1181,6 +1212,21 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
             sessionsSheet
         case .readiness:
             readinessSheet
+        case .deviceTools:
+            if let selectedRecord {
+                VStack(alignment: .leading, spacing: 14) {
+                    sheetHeading(QuietDeskText.text("更多工具"), detail: ConnectionEntryPresentation.title(selectedRecord))
+                    deviceTools(selectedRecord, session: sessionForRecord(selectedRecord))
+                    HStack {
+                        Spacer()
+                        Button(QuietDeskText.text("关闭"), action: dismissSheet)
+                            .buttonStyle(DeskButtonStyle(.secondary))
+                            .keyboardShortcut(.cancelAction)
+                    }
+                }
+                .padding(24)
+                .frame(width: 480)
+            }
         case nil:
             EmptyView()
         }

@@ -435,6 +435,7 @@ struct DeskView: View {
     @State private var preferredMappingDeviceID: UUID?
     @State private var inlineBenchmarkRecord: ConnectionRecord?
     @State private var workspaceDeviceID: UUID?
+    @State private var workspaceAccountDeviceID: UUID?
     @State private var workspaceDeviceListInitialized = false
     @State private var showNewConnection = false
     @State private var openDeviceRequest: UUID?
@@ -649,6 +650,7 @@ struct DeskView: View {
         .onAppear {
             if !isDedicatedSessionWindow {
                 models.requestFileTransferCredentials = { id in
+                    workspaceAccountDeviceID = nil
                     workspaceDeviceID = id
                     models.workspaceSection = .connect
                     openFileTransferRequest = id
@@ -1255,7 +1257,10 @@ struct DeskView: View {
                         host: models.host,
                         portMappings: models.viewer.portMappings,
                         updates: updates,
+                        account: models.services.account,
+                        accountBook: models.services.account.addressBook,
                         workspaceDeviceID: $workspaceDeviceID,
+                        workspaceAccountDeviceID: $workspaceAccountDeviceID,
                         roleLocked: roleLocked,
                         toggleSidebar: {
                             withAnimation(.snappy(duration: 0.18)) {
@@ -1267,6 +1272,7 @@ struct DeskView: View {
                             showNewConnection = true
                         },
                         openDevice: { id in
+                            workspaceAccountDeviceID = nil
                             workspaceDeviceID = id
                             models.workspaceSection = .connect
                             openDeviceRequest = id
@@ -1317,12 +1323,11 @@ struct DeskView: View {
         }
     }
 
-    @ViewBuilder
     private func workspaceTopBar(sidebarVisible: Bool, canExpandSidebar: Bool) -> some View {
-        if !sidebarVisible {
+        VStack(spacing: 0) {
             HStack(spacing: 10) {
                 HStack(spacing: 8) {
-                    if canExpandSidebar {
+                    if !sidebarVisible && canExpandSidebar {
                         Button {
                             withAnimation(.snappy(duration: 0.18)) {
                                 sidebarCollapsed = false
@@ -1335,23 +1340,35 @@ struct DeskView: View {
                         .help("展开侧边栏")
                         .accessibilityLabel("展开侧边栏")
                     }
-                    Text("QuietDesk")
+                    Text(sidebarVisible ? workspaceTitle : "QuietDesk")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(DeskPalette.ink)
+                        .lineLimit(1)
                 }
                 .padding(.leading, 16)
 
                 Spacer(minLength: 0)
 
+                Button {
+                    models.workspaceSection = .account
+                } label: {
+                    Image(systemName: "person.crop.circle")
+                }
+                .buttonStyle(DeskButtonStyle(.quiet, compact: true))
+                .accessibilityLabel(QuietDeskText.text("账号"))
+                .disabled(roleLocked && models.workspaceSection != .account)
+
                 Menu {
                     ForEach(models.viewer.connections) { record in
                         Button(ConnectionEntryPresentation.title(record)) {
+                            workspaceAccountDeviceID = nil
                             workspaceDeviceID = record.id
                             models.workspaceSection = .connect
                         }
                     }
                     if !models.viewer.connections.isEmpty { Divider() }
                     Button("全部设备") {
+                        workspaceAccountDeviceID = nil
                         workspaceDeviceID = nil
                         models.workspaceSection = .connect
                     }
@@ -1365,11 +1382,21 @@ struct DeskView: View {
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
+                .disabled(sidebarVisible && roleLocked)
                 .padding(.trailing, 16)
             }
             .frame(height: 44)
+            .background(DeskPalette.cardBackground)
             Divider()
         }
+    }
+
+    private var workspaceTitle: String {
+        if models.workspaceSection == .connect,
+           let record = models.viewer.connections.first(where: { $0.id == workspaceDeviceID }) {
+            return ConnectionEntryPresentation.title(record)
+        }
+        return QuietDeskText.text(models.workspaceSection.title)
     }
 
     private var workspaceShowsStatus: Bool {
@@ -1403,7 +1430,11 @@ struct DeskView: View {
                     models.workspaceSection = .network
                 },
                 selectedRecord: models.viewer.connections.first { $0.id == workspaceDeviceID },
-                selectRecord: { workspaceDeviceID = $0.id },
+                selectedAccountDeviceID: workspaceAccountDeviceID,
+                selectRecord: {
+                    workspaceAccountDeviceID = nil
+                    workspaceDeviceID = $0.id
+                },
                 showNewConnection: $showNewConnection,
                 openRecordRequest: $openDeviceRequest,
                 fileTransferRecordRequest: $openFileTransferRequest
@@ -1579,6 +1610,7 @@ struct DeskView: View {
                 Spacer(minLength: 8)
                 if !models.viewerSessions.isEmpty {
                     Button {
+                        workspaceAccountDeviceID = nil
                         workspaceDeviceID = nil
                         models.workspaceSection = .connect
                     } label: {
@@ -1821,7 +1853,10 @@ private struct DeskWorkspaceSidebar: View {
     @ObservedObject var host: DeskModel
     @ObservedObject var portMappings: PortMappingManager
     @ObservedObject var updates: UpdateController
+    @ObservedObject var account: AccountModel
+    @ObservedObject var accountBook: AccountAddressBook
     @Binding var workspaceDeviceID: UUID?
+    @Binding var workspaceAccountDeviceID: UUID?
     let roleLocked: Bool
     let toggleSidebar: () -> Void
     let newConnection: () -> Void
@@ -1833,6 +1868,7 @@ private struct DeskWorkspaceSidebar: View {
     @State private var recordToRemove: ConnectionRecord?
     @State private var deviceSearch = ""
     @State private var favoritesOnly = false
+    @State private var accountDevicesExpanded = true
 
     private var isFiltering: Bool { favoritesOnly || !deviceSearch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
 
@@ -1842,6 +1878,7 @@ private struct DeskWorkspaceSidebar: View {
             get: { models.workspaceSection == .connect ? workspaceDeviceID : nil },
             set: { id in
                 guard let id else { return }
+                workspaceAccountDeviceID = nil
                 workspaceDeviceID = id
                 models.workspaceSection = .connect
             }
@@ -1880,8 +1917,16 @@ private struct DeskWorkspaceSidebar: View {
             .frame(height: 42)
             .padding(.horizontal, 12)
 
+            accountDeviceTree
+            if !models.arrangedConnections.isEmpty {
+                sidebarDeviceRecords
+            } else {
+                Spacer(minLength: 0)
+            }
+
             VStack(spacing: 2) {
-                navigationRow(.connect, selected: models.workspaceSection == .connect) {
+                navigationRow(.connect, selected: models.workspaceSection == .connect && workspaceDeviceID == nil && workspaceAccountDeviceID == nil) {
+                    workspaceAccountDeviceID = nil
                     workspaceDeviceID = nil
                     models.workspaceSection = .connect
                 }
@@ -1911,15 +1956,6 @@ private struct DeskWorkspaceSidebar: View {
             .padding(.horizontal, 10)
             .padding(.top, 8)
 
-            Divider()
-                .padding(.horizontal, 12)
-                .padding(.vertical, 11)
-            if !models.arrangedConnections.isEmpty {
-                sidebarDeviceRecords
-            } else {
-                Spacer(minLength: 0)
-            }
-
             VStack(spacing: 6) {
                 Rectangle().fill(DeskPalette.hairline).frame(height: 1)
                 sharingMenu
@@ -1930,6 +1966,52 @@ private struct DeskWorkspaceSidebar: View {
         }
         .background(DeskPalette.sidebarBackground)
         .modifier(RecordRemovalAlert(record: $recordToRemove, active: true, remove: viewer.removeConnection))
+    }
+
+    @ViewBuilder
+    private var accountDeviceTree: some View {
+        if let snapshot = account.snapshot, [.loggedIn, .suspended].contains(snapshot.phase) {
+            let peers = accountBook.ordered(snapshot.devices.filter { !$0.isSelf })
+            DisclosureGroup(isExpanded: $accountDevicesExpanded) {
+                if !peers.isEmpty {
+                    ScrollView {
+                        VStack(spacing: 2) {
+                            ForEach(peers) { peer in
+                                let selected = models.workspaceSection == .connect && workspaceAccountDeviceID == peer.id
+                                Button {
+                                    workspaceDeviceID = nil
+                                    workspaceAccountDeviceID = peer.id
+                                    models.workspaceSection = .connect
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Circle()
+                                            .fill(peer.online ? DeskPalette.emerald : DeskPalette.muted)
+                                            .frame(width: 6, height: 6)
+                                            .accessibilityHidden(true)
+                                        rowLabel(accountBook.title(peer), symbol: AccountDeviceSection.deviceSymbol(peer.platform), selected: selected)
+                                    }
+                                }
+                                .buttonStyle(DeskSidebarRowStyle(selected: selected))
+                                .disabled(roleLocked)
+                                .accessibilityValue(QuietDeskText.text(peer.status.title))
+                                .accessibilityAddTraits(selected ? .isSelected : [])
+                            }
+                        }
+                    }
+                    .frame(height: CGFloat(min(peers.count, 4)) * 34)
+                }
+            } label: {
+                Text(QuietDeskText.text("我的设备 · 个人空间"))
+                    .font(.system(size: 11.5, weight: .semibold))
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 10)
+            .onChange(of: peers.map(\.id), initial: true) { _, ids in
+                if let workspaceAccountDeviceID, !ids.contains(workspaceAccountDeviceID) {
+                    self.workspaceAccountDeviceID = nil
+                }
+            }
+        }
     }
 
     @ViewBuilder

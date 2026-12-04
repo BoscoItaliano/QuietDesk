@@ -14,6 +14,7 @@ struct AccountDeviceSection: View {
     var teamDirectory: AccountTeamDirectory?
     var allPeers: [AccountPeerState] = []
     var wakeControls: WakeControls?
+    var selectedPeer: AccountPeerState?
 
     struct WakeControls {
         let wake: AccountWake
@@ -22,7 +23,28 @@ struct AccountDeviceSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("我的设备 · 个人空间").font(.system(size: 17, weight: .semibold)).accessibilityAddTraits(.isHeader)
+            if let selectedPeer {
+                deviceHero(selectedPeer)
+            } else {
+                directory
+            }
+        }
+        .sheet(item: $editor) { ref in
+            NavigationStack { AccountBookEditor(book: book, ref: ref, title: "地址簿资料") }
+        }
+        .sheet(item: $wakeDevice) { peer in
+            if let wakeControls {
+                NavigationStack {
+                    AccountWakeView(wake: wakeControls.wake, peer: peer, peers: allPeers, bridge: wakeControls.bridge)
+                }
+            }
+        }
+        .onChange(of: book.generation) { _, _ in editor = nil }
+    }
+
+    private var directory: some View {
+        Group {
+            Text(QuietDeskText.text("我的设备 · 个人空间")).font(.system(size: 17, weight: .semibold)).accessibilityAddTraits(.isHeader)
             if devices.isEmpty {
                 Text("此账号下暂无其他设备").font(.system(size: 13)).foregroundStyle(DeskPalette.secondary)
             }
@@ -34,7 +56,7 @@ struct AccountDeviceSection: View {
                 HStack(spacing: 12) {
                     Button { openAccountDevice(peer) } label: {
                         HStack(spacing: 12) {
-                            Image(systemName: accountDeviceSymbol(peer.platform)).frame(width: 24)
+                            Image(systemName: Self.deviceSymbol(peer.platform)).frame(width: 24)
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(book.title(peer)).font(.system(size: 13, weight: .semibold))
                                 Text(accountDeviceStatus(peer)).font(.system(size: 12)).foregroundStyle(DeskPalette.secondary)
@@ -78,20 +100,67 @@ struct AccountDeviceSection: View {
             }
             teamDirectory
         }
-        .sheet(item: $editor) { ref in
-            NavigationStack { AccountBookEditor(book: book, ref: ref, title: "地址簿资料") }
-        }
-        .sheet(item: $wakeDevice) { peer in
-            if let wakeControls {
-                NavigationStack {
-                    AccountWakeView(wake: wakeControls.wake, peer: peer, peers: allPeers, bridge: wakeControls.bridge)
+    }
+
+    private func deviceHero(_ peer: AccountPeerState) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 12) {
+                Label(QuietDeskText.text(peer.status.title), systemImage: Self.deviceSymbol(peer.platform))
+                    .font(.system(size: 12, weight: .semibold))
+                Text(book.title(peer))
+                    .font(.system(size: 34, weight: .bold))
+                    .accessibilityAddTraits(.isHeader)
+                Text(accountDeviceStatus(peer))
+                    .font(.system(size: 13))
+                if let details = book.details(peer) {
+                    Text(details).font(.footnote)
+                }
+                Button { openAccountDevice(peer) } label: {
+                    Label(QuietDeskText.text("进入桌面"), systemImage: "arrow.right")
+                }
+                .buttonStyle(DeskDeviceHeroButtonStyle(.primary))
+                .disabled(locked || peer.status != .connectable)
+            }
+            .padding(22)
+            .frame(maxWidth: .infinity, minHeight: 230, alignment: .leading)
+            .foregroundStyle(peer.status == .offline ? DeskPalette.ink : .white)
+            .background {
+                if peer.status == .offline {
+                    DeskPalette.insetBackground
+                } else {
+                    DeskDeviceHeroArtwork()
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 14))
+
+            DeskSurfaceCard(padding: 10, cornerRadius: 12) {
+                HStack(spacing: 8) {
+                    Button(QuietDeskText.text("文件传输"), systemImage: "folder") { openFileTransfer(peer) }
+                        .buttonStyle(DeskButtonStyle(.secondary))
+                        .disabled(locked || peer.status != .connectable)
+                    if wakeControls != nil {
+                        Button(QuietDeskText.text(peer.status == .offline ? "唤醒" : "站点")) { wakeDevice = peer }
+                            .buttonStyle(DeskButtonStyle(.secondary))
+                    }
+                    Menu {
+                        if let openPortMapping {
+                            Button(QuietDeskText.text("配置 TCP 端口映射…")) { openPortMapping(peer) }
+                                .disabled(peer.status != .connectable)
+                        }
+                        Button(QuietDeskText.text("打开接收文件目录"), action: openReceivedFiles)
+                    } label: {
+                        Label(QuietDeskText.text("更多工具"), systemImage: "square.grid.2x2")
+                    }
+                    .fixedSize()
+                    .disabled(locked)
+                    if book.available { AccountBookDeviceMenu(peer: peer) { editor = $0 } }
+                    Spacer(minLength: 0)
                 }
             }
         }
-        .onChange(of: book.generation) { _, _ in editor = nil }
     }
 
-    private func accountDeviceSymbol(_ platform: String) -> String {
+    static func deviceSymbol(_ platform: String) -> String {
         switch platform {
         case "ios": return "ipad"
         case "android": return "iphone"
@@ -101,9 +170,9 @@ struct AccountDeviceSection: View {
     }
 
     private func accountDeviceStatus(_ peer: AccountPeerState) -> String {
-        guard peer.status == .offline, peer.lastSeen > 0 else { return peer.status.title }
+        guard peer.status == .offline, peer.lastSeen > 0 else { return QuietDeskText.text(peer.status.title) }
         let last = Date(timeIntervalSince1970: Double(peer.lastSeen))
-        return "离线 · 最后在线 \(last.formatted(date: .abbreviated, time: .shortened))"
+        return QuietDeskText.format("离线 · 最后在线 %@", last.formatted(date: .abbreviated, time: .shortened))
     }
 
 }
