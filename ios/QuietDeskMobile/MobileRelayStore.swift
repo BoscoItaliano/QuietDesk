@@ -199,19 +199,20 @@ public final class MobileRelayStore: @unchecked Sendable {
     }
 
     public func credentials(for endpoint: RelayEndpoint, requiring accountRelayID: String? = nil) throws -> RelayConfiguredCredentials? {
-        let (manual, synced, key) = lock.withLock {
-            let manual = state.nodes.first { $0.endpoint == endpoint }
+        try lock.withLock {
             let synced = accountNodes.first { $0.record.endpoint == endpoint }
-            return (manual, synced, manual == nil ? nil : secrets.loadAccessKey(for: state.keyAccount(for: endpoint)))
+            if let accountRelayID {
+                guard let synced, synced.record.accountRelayID == accountRelayID else {
+                    throw DeskError.invalid("来自账号的中继节点已不可用")
+                }
+                return synced.credentials
+            }
+            guard let manual = state.nodes.first(where: { $0.endpoint == endpoint }) else { return synced?.credentials }
+            guard let key = secrets.loadAccessKey(for: state.keyAccount(for: endpoint)) else { return nil }
+            let cert = try manual.pinnedCertificateDER.map { try RelayNodeCertificate(data: $0) }
+            try cert?.validate(for: endpoint)
+            return RelayConfiguredCredentials(accessKey: key, certificate: cert)
         }
-        if let accountRelayID, synced?.record.accountRelayID != accountRelayID {
-            throw DeskError.invalid("来自账号的中继节点已不可用")
-        }
-        if manual == nil, let synced { return synced.credentials }
-        guard let key else { return nil }
-        let cert = try manual?.pinnedCertificateDER.map { try RelayNodeCertificate(data: $0) }
-        try cert?.validate(for: endpoint)
-        return RelayConfiguredCredentials(accessKey: key, certificate: cert)
     }
 
     public func loadAccessKeyData(for endpoint: RelayEndpoint) -> Data? {

@@ -2224,19 +2224,18 @@ final class DeskModel: ObservableObject, Identifiable {
 
     func relayCredentials(for endpoint: RelayEndpoint, requiring accountRelayID: String? = nil) throws -> RelayConfiguredCredentials? {
         let synced = syncedRelayNodes.first { (try? $0.endpoint()) == endpoint }
-        if let accountRelayID,
-           synced.flatMap({ relayAccountScope?.reference(to: $0.id) }) != accountRelayID {
-            throw DeskError.invalid("来自账号的中继节点已不可用")
+        if let accountRelayID {
+            guard let synced, let relayAccountScope,
+                  relayAccountScope.reference(to: synced.id) == accountRelayID else {
+                throw DeskError.invalid("来自账号的中继节点已不可用")
+            }
+            return try synced.credentials(scopedTo: relayAccountScope)
         }
         if !manualRelayNodes.contains(endpoint.address), let synced, let relayAccountScope {
             return try synced.credentials(scopedTo: relayAccountScope)
         }
-        guard let access = try KeyStore.load(account: endpoint.credentialAccount) else {
-            if accountRelayID != nil { throw RelayServiceError.unauthorized }
-            return nil
-        }
-        return RelayConfiguredCredentials(accessKey: access.data, certificate: try relayCertificate(for: endpoint),
-                                          accountRelayID: accountRelayID)
+        guard let access = try KeyStore.load(account: endpoint.credentialAccount) else { return nil }
+        return RelayConfiguredCredentials(accessKey: access.data, certificate: try relayCertificate(for: endpoint))
     }
 
     private func applyAccountRelayConfiguration(_ snapshot: AccountStateSnapshot?) {

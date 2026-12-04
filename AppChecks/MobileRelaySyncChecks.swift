@@ -61,9 +61,20 @@ func checkMobileRelaySync(rustLibrary: String, tailnetLibrary: String) async thr
     _ = try store.upsert(endpoint: endpoint, accessKeyHex: manual.code)
     guard store.nodes().filter({ $0.endpoint == endpoint }).count == 1,
           store.node(for: endpoint)?.accountRelayID == nil, store.node(for: backup)?.accountRelayID != nil,
-          try store.credentials(for: endpoint)?.accessKey == manual.data else {
+          let unbound = try store.credentials(for: endpoint), unbound.accessKey == manual.data,
+          unbound.leafPin == nil, unbound.accountRelayID == nil else {
         throw RelaySyncCheckFailure("The manual mobile relay did not take precedence")
     }
+    guard let bound = try store.credentials(for: endpoint, requiring: reference),
+          bound.accessKey == credentials.accessKey, bound.leafPin == credentials.leafPin,
+          bound.accountRelayID == reference else {
+        throw RelaySyncCheckFailure("The bound mobile relay did not retain its account key and TLS pin")
+    }
+    try await verifySyncedRelayEcho(endpoint: endpoint, credentials: bound)
+    do {
+        _ = try store.credentials(for: endpoint, requiring: reference + "-invalid")
+        throw RelaySyncCheckFailure("A mismatched account reference fell back to the manual relay")
+    } catch is DeskError {}
     let deviceStore = MobileDeviceStore(directory: directory.appendingPathComponent("records"), secrets: InMemoryMobileSecretStore())
     let pairing = try PairingKey.generate()
     let relay = try RelayConnectionInfo(endpoint: endpoint, deviceID: UUID(), strategy: .relay)

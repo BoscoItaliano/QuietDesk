@@ -1041,7 +1041,7 @@ public final class MobileViewerSession: ObservableObject {
         }
         let hasDirectEndpoint = !trimmedHost.isEmpty && target.port > 0
         let shouldDialViaRelay: Bool = {
-            guard let relay = target.relay, target.relayAccessKey != nil else { return false }
+            guard let relay = target.relay, target.accountRelayID != nil || target.relayAccessKey != nil else { return false }
             switch relay.strategy {
             case .direct:
                 return false
@@ -1052,7 +1052,7 @@ public final class MobileViewerSession: ObservableObject {
             }
         }()
 
-        if shouldDialViaRelay, let relay = target.relay, let accessKey = target.relayAccessKey {
+        if shouldDialViaRelay, let relay = target.relay {
             usingRelayTransport = true
             mediaPathLabel = OutboundProxyRouting.required(.relay) ? "正在通过中继代理接通…" : "正在通过中继接通…"
             do {
@@ -1063,6 +1063,7 @@ public final class MobileViewerSession: ObservableObject {
                     }
                     current = found
                 } else {
+                    guard let accessKey = target.relayAccessKey else { throw RelayServiceError.unauthorized }
                     current = RelayConfiguredCredentials(accessKey: accessKey, certificate: target.relayCertificate,
                                                         leafPin: target.relayLeafPin)
                 }
@@ -1122,7 +1123,7 @@ public final class MobileViewerSession: ObservableObject {
         }
 
         usingRelayTransport = false
-        let directTimeout = (target.relay?.strategy == .automatic && target.relayAccessKey != nil)
+        let directTimeout = (target.relay?.strategy == .automatic && (target.accountRelayID != nil || target.relayAccessKey != nil))
             ? min(3.5, target.handshakeTimeout)
             : target.handshakeTimeout
 
@@ -2196,7 +2197,7 @@ public final class MobileViewerSession: ObservableObject {
         let failedDirectAutomaticAttempt = !hadEstablishedSession
             && !usingRelayTransport
             && target?.relay?.strategy == .automatic
-            && target?.relayAccessKey != nil
+            && (target?.accountRelayID != nil || target?.relayAccessKey != nil)
             && (directProxy == nil || OutboundProxyRouting.required(.relay))
         let retainMandatoryRelay = usingRelayTransport && target?.relay?.strategy == .automatic
             && OutboundProxyRouting.required(.relay) && !OutboundProxyRouting.required(.direct)
