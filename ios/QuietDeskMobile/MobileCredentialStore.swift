@@ -227,25 +227,43 @@ enum MobileAccountStorageKey {
         var fetch = query
         fetch[kSecReturnData] = true
         fetch[kSecMatchLimit] = kSecMatchLimitOne
-        var value: CFTypeRef?
-        let status = SecItemCopyMatching(fetch as CFDictionary, &value)
-        if status == errSecSuccess, let data = value as? Data, data.count == 32 {
-            return data
+        return try loadOrCreate(read: {
+            var value: CFTypeRef?
+            let status = SecItemCopyMatching(fetch as CFDictionary, &value)
+            return (status, value as? Data)
+        }, add: { key in
+            var entry = query
+            entry[kSecValueData] = key
+            entry[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            return SecItemAdd(entry as CFDictionary, nil)
+        })
+    }
+
+    static func loadOrCreate(read: () -> (OSStatus, Data?), add: (Data) -> OSStatus) throws -> Data {
+        func existing(_ status: OSStatus, _ data: Data?) throws -> Data {
+            switch status {
+            case errSecSuccess:
+                guard let data, data.count == 32 else {
+                    throw DeskError.invalid("账号存储密钥无效")
+                }
+                return data
+            case errSecInteractionNotAllowed, errSecNotAvailable:
+                throw DeskError.system("请先解锁设备以读取账号存储密钥", status)
+            default:
+                throw DeskError.system("无法读取账号存储密钥", status)
+            }
         }
-        if status == errSecInteractionNotAllowed || status == errSecNotAvailable {
-            throw DeskError.system("请先解锁设备以读取账号存储密钥", status)
-        }
+        let (status, data) = read()
+        guard status == errSecItemNotFound else { return try existing(status, data) }
         var key = Data(count: 32)
         let random = key.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, $0.count, $0.baseAddress!) }
         guard random == errSecSuccess else {
             throw DeskError.system("无法生成账号存储密钥", random)
         }
-        var saved = SecItemUpdate(query as CFDictionary, [kSecValueData: key] as CFDictionary)
-        if saved == errSecItemNotFound {
-            var entry = query
-            entry[kSecValueData] = key
-            entry[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            saved = SecItemAdd(entry as CFDictionary, nil)
+        let saved = add(key)
+        if saved == errSecDuplicateItem {
+            let (status, data) = read()
+            return try existing(status, data)
         }
         guard saved == errSecSuccess else {
             throw DeskError.system("无法保存账号存储密钥", saved)

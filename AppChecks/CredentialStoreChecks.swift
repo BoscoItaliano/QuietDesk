@@ -1,6 +1,7 @@
 import Foundation
 import Darwin
 import QuietDeskCore
+import Security
 
 private struct CredentialCheckFailure: Error, CustomStringConvertible {
     let description: String
@@ -502,6 +503,38 @@ private struct CredentialStoreChecks {
             try require(try store.credential(for: firstID) == nil, "Another store reader retained revoked trust")
             try require(try store.credential(for: secondID)?.data == secondKey.data, "Revocation affected another device")
             try require(try pairingCodes.load()?.code == testKey().code, "Approval or revocation changed the manually shared code")
+        }
+
+        run("Mobile account storage only creates missing keys and reads the winner of a duplicate add") { _ in
+            let stored = Data(repeating: 1, count: 32)
+            var reads = 0, adds = 0
+            let loaded = try MobileAccountStorageKey.loadOrCreate(read: {
+                reads += 1
+                return reads == 1 ? (errSecItemNotFound, nil) : (errSecSuccess, stored)
+            }, add: { _ in
+                adds += 1
+                return errSecDuplicateItem
+            })
+            try require(reads == 2 && adds == 1 && loaded == stored, "A concurrent creator's key was not used")
+            var created: Data?
+            let generated = try MobileAccountStorageKey.loadOrCreate(read: { (errSecItemNotFound, nil) }, add: {
+                created = $0
+                return errSecSuccess
+            })
+            try require(created == generated && generated.count == 32, "The newly stored key was not used")
+        }
+
+        run("Mobile account storage never replaces a key on failed reads or malformed data") { _ in
+            var adds = 0
+            for status in [errSecInteractionNotAllowed, errSecNotAvailable, errSecAuthFailed, errSecSuccess] {
+                try expectFailure {
+                    _ = try MobileAccountStorageKey.loadOrCreate(read: { (status, Data(count: 31)) }, add: { _ in
+                        adds += 1
+                        return errSecSuccess
+                    })
+                }
+            }
+            try require(adds == 0, "A failed key read attempted to add a new key")
         }
 
         print("\(passed) credential and re-entry checks passed, \(failed) failed")
