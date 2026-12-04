@@ -154,6 +154,7 @@ final class SyntheticMacHost {
     let state: SharedBox<State>
     let allowedMappingTargets = SharedBox<Set<PortMappingTarget>?> (nil)
     let accountCredentials = SharedBox<[UUID: PairingKey]>([:])
+    let advertisedDeviceID = SharedBox<UUID?>(nil)
     private let idAdmission: MobileIDHostAdmission?
     private let accountBridge: (any AccountKernelBridge)?
     private var portMappingHost: PortMappingHost!
@@ -360,7 +361,7 @@ final class SyntheticMacHost {
                     liveSettings: true,
                     controlStatusUpdates: true,
                     extendedVideoSettings: true,
-                    deviceID: self.hostDeviceID,
+                    deviceID: self.advertisedDeviceID.get() ?? self.hostDeviceID,
                     deviceIdentityExchange: true,
                     highRefreshVideoSettings: true,
                     sessionEffects: true,
@@ -2999,16 +3000,19 @@ private func checkMobileAccountFlow(dylibPath: String) async throws {
             let appVersion = "0.8.0"
             let osVersion = "14"
             let caps = ["host", "viewer", "qdax1", "scope-full1"]
+            let nativeDeviceID: String
         }
         let storageKey: Data
         let defaultServer = ""
         let foreground = true
-        let device = Device()
+        let device: Device
     }
     struct Ack: Decodable {}
     struct Sharing: Encodable { let sharing = true; let port: UInt16; let udp = false; let lan: [String] }
 
-    let _: Ack = try await hostKernel.call("account.start", params: Start(storageKey: try PairingKey.generate().data))
+    let nativeDeviceID = UUID()
+    let _: Ack = try await hostKernel.call("account.start", params: Start(storageKey: try PairingKey.generate().data,
+        device: .init(nativeDeviceID: nativeDeviceID.uuidString.lowercased())))
     let pin: MobileAccountManager.ServerProbe = try await hostKernel.call("account.server.set", params: ["url": server])
     try require(pin.needsPin && pin.fingerprint == fingerprint, "Synthetic account TLS did not ask for the actual fingerprint")
     let acceptedPin: MobileAccountManager.ServerProbe = try await hostKernel.call("account.server.set",
@@ -3029,7 +3033,7 @@ private func checkMobileAccountFlow(dylibPath: String) async throws {
 
     let address = try mobileAccountFixtureLANAddress()
     let mac = try SyntheticMacHost(key: PairingKey.generate(), packets: encodeSyntheticFrames(),
-                                   hostDeviceID: host.device.uuid, localHost: NWEndpoint.Host(address), accountBridge: hostKernel)
+                                   hostDeviceID: nativeDeviceID, localHost: NWEndpoint.Host(address), accountBridge: hostKernel)
     defer { mac.stop() }
     let _: Ack = try await hostKernel.call("account.host.set", params: Sharing(port: mac.port, lan: [address]))
     let link: MobileAccountManager.IssuedLink = try await hostKernel.call("account.enroll.createLink", params: ["unused": ""])
@@ -3046,7 +3050,9 @@ private func checkMobileAccountFlow(dylibPath: String) async throws {
     let viewerState: AccountStateSnapshot = try await awaitAccountCondition("iOS account link and live directory") {
         if let error = account.snapshot?.login.error { throw error }
         guard let state = account.snapshot, state.phase == .loggedIn,
-              state.devices.contains(where: { $0.uuid == host.device.uuid && $0.status == .connectable }) else { return nil }
+              state.devices.contains(where: {
+                  $0.uuid == host.device.uuid && $0.nativeDeviceID == nativeDeviceID && $0.status == .connectable
+              }) else { return nil }
         return state
     }
     let enrollmentElapsed = enrollmentStarted.duration(to: .now)
@@ -3056,15 +3062,33 @@ private func checkMobileAccountFlow(dylibPath: String) async throws {
     let store = MobileDeviceStore(directory: directory, secrets: InMemoryMobileSecretStore())
     let viewer = MobileViewerSession(store: store, enableHardwareAudioOutput: false, account: account)
     defer { viewer.disconnect() }
-    viewer.start(.init(displayTitle: host.device.name,
-                       host: try AccountAddress(nid: host.device.nid).canonicalAddress,
-                       port: 5908, key: nil, udpEnabled: false, autoReconnect: true, accountDeviceID: host.device.uuid))
+    let desktopTarget = MobileViewerSession.Target(displayTitle: host.device.name,
+        host: try AccountAddress(nid: host.device.nid).canonicalAddress,
+        port: 5908, key: nil, udpEnabled: false, autoReconnect: true, accountDeviceID: host.device.uuid)
+    mac.advertisedDeviceID.update { $0 = viewerState.device.uuid }
+    viewer.start(desktopTarget)
+    try await awaitAccountCondition("an authenticated host advertising another device UUID is rejected") {
+        if case .ended(let reason) = viewer.phase {
+            try require(reason == "对端返回的设备身份无效", "The unexpected UUID was rejected for the wrong reason: \(reason)")
+            return true
+        }
+        try require(viewer.phase != .connected, "Connected after the host advertised another device's UUID")
+        return nil
+    }
+    viewer.disconnect()
+    try await awaitAccountCondition("identity rejection closed the desktop") {
+        mac.state.get().peer == nil ? true : nil
+    }
+    print("PASS iOS same-account desktop rejects a different device's UUID")
+    mac.advertisedDeviceID.update { $0 = nil }
+    viewer.start(desktopTarget)
     try await awaitAccountCondition("account desktop and H.264") {
         if case .ended(let reason) = viewer.phase { throw MobileCheckFailure(reason) }
         return viewer.phase == .connected && viewer.decodedFrameCount >= 3 ? true : nil
     }
     try require(viewer.accountLineLabel == "局域网直连" && mac.accountCredentials.get().values.contains(where: { $0.scope == .full }),
                 "Account route or granted credential did not reach the desktop connection")
+    print("PASS iOS same-account desktop accepts the registered native Mac UUID distinct from its account UUID")
 
     let originalFrames = viewer.decodedFrameCount
     mac.accountCredentials.update { $0.removeAll() }

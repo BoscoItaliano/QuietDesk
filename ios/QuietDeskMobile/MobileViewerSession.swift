@@ -1555,6 +1555,13 @@ public final class MobileViewerSession: ObservableObject {
         }
     }
 
+    private func matchesAccountNativeDeviceID(_ id: UUID, route: MobileAccountRoute) -> Bool {
+        guard let snapshot = account?.snapshot, MobileAccountMembership(snapshot) == route.membership else { return false }
+        return snapshot.devices.contains {
+            $0.uuid == route.target.uuid && $0.nid == route.target.nid && $0.nativeDeviceID == id
+        }
+    }
+
     private func handleControlMessage(_ message: Message, peer: Peer, target: Target, generation: UInt64,
                                       validatedIDHello: Hello? = nil) {
         if mediaSession?.receive(message) == true { return }
@@ -1595,7 +1602,8 @@ public final class MobileViewerSession: ObservableObject {
                     }
                 }
                 if let route = activeAccountRoute, route.desktop != nil,
-                   let deviceID = hello.deviceID, deviceID != route.target.uuid {
+                   let deviceID = hello.deviceID, deviceID != route.target.uuid,
+                   !matchesAccountNativeDeviceID(deviceID, route: route) {
                     throw DeskError.invalid("对端返回的设备身份无效")
                 }
                 var outboundTools: Set<SessionCapability> = hello.liveSettings == true ? [.qualityPreset] : []
