@@ -62,12 +62,12 @@
 </div>
 {{else}}
 {{$adminShell := and .IsAdmin (not .Session.SetupOnly) (ne .Session.Account.Role "user")}}
-<div class="console-shell">
+<div class="console-shell{{if $adminShell}} admin-shell{{end}}">
   <aside class="rail" aria-label="侧边主导航">
     <div class="rail-head">
       <a class="brand" href="/">
         <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="19" height="13" rx="3"/><path d="M8 21h8m-4-4.5V21m-3-10.5 2 2 4-4"/></svg></span>
-        <span class="brand-copy"><strong>QuietDesk</strong><small>{{if $adminShell}}ADMIN CONSOLE{{else}}WORKSPACE{{end}}</small></span>
+        <span class="brand-copy"><strong>QuietDesk</strong><small>{{if $adminShell}}管理控制台{{else}}个人空间{{end}}</small></span>
       </a>
       {{if and (not .Session.SetupOnly) (ne .Session.Account.Role "user")}}
       <div class="mode-switch" role="navigation" aria-label="工作区切换">
@@ -152,9 +152,10 @@
       {{end}}
     </header>
 
-    <main class="workspace-main">
+    <main class="workspace-main" id="workspace">
       <div class="page-hero">
         <div class="page-hero-copy"{{with .ContentLanguage}} lang="{{.}}"{{end}}>
+          {{if $adminShell}}<div class="eyebrow">{{if or (eq .View "overview") (eq .View "accounts") (eq .View "account") (eq .View "devices")}}概览与资产{{else if or (eq .View "relays") (eq .View "networks") (eq .View "traffic") (eq .View "sessions")}}网络与调度{{else}}安全与治理{{end}}</div>{{end}}
           <h1>{{.Title}}</h1>
           {{with pageLead .View $adminShell .Title}}<p class="page-lead">{{.}}</p>{{end}}
         </div>
