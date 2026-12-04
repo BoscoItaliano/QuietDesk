@@ -1647,6 +1647,22 @@ private struct MobileInteropChecks {
             }
         }
 
+        checkCase("iOS touch takeover suppresses a pinch and releases only a previously pressed button") {
+            var gate = MobileTouchPointerGate()
+            gate.beginSequence()
+            try require(!gate.takeOver(), "Pure pinch emitted a release without a prior down")
+            try require(!gate.allowsSingleFinger && !gate.beginButton(),
+                        "Pending tap or drag could dispatch after the second finger landed")
+            try require(!gate.endButton(), "Lifting a pinch emitted an unmatched up")
+            try require(!gate.allowsSingleFinger, "Ending a pinch re-enabled its remaining finger")
+            gate.beginSequence()
+            try require(gate.allowsSingleFinger && gate.beginButton(), "New single-finger gesture stayed blocked")
+            try require(gate.takeOver(), "Late pinch failed to release an already pressed button")
+            try require(!gate.beginButton() && !gate.endButton(), "Late pinch could restart or release a drag twice")
+            gate.beginSequence()
+            try require(gate.beginButton() && gate.endButton(), "A normal drag did not preserve its down/up pair")
+        }
+
         checkCase("iOS MobileViewerSession + MobileInputMapper negotiates CursorShape, sticky shortcuts, relative mouse and Chinese typeTextV1") {
             let host = try SyntheticMacHost(key: key, packets: packets)
             defer { host.stop() }

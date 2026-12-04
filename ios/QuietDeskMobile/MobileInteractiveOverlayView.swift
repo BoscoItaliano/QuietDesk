@@ -93,6 +93,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
     private var pinchBaseScale: CGFloat = 1.0
     private var pinchAnchor = CGPoint.zero
     private var twoFingerRoute: TwoFingerRoute?
+    private var touchPointerGate = MobileTouchPointerGate()
     private var lastPanPoint: CGPoint = .zero
     private var lastPanTimestamp: TimeInterval = 0
     private var lastTwoFingerMidpoint: CGPoint = .zero
@@ -191,13 +192,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
         discardImeText()
         collaborationSurface.cancelContacts()
         finishTwoFingerGesture(cancelled: true)
-        if oneFingerPanMode == .directTouch || longPressMode != nil {
-            session.setMouseDown(false, button: 0)
-        }
-        oneFingerPanMode = nil
-        longPressMode = nil
-        draggingLabel.isHidden = true
-        lastTap = nil
+        cancelSingleFinger(release: touchPointerGate.endButton())
     }
 
     deinit {
@@ -221,6 +216,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
             finishTwoFingerGesture(cancelled: true)
         }
         if previousTouchMode != session.touchMode || !session.effectiveCanControl {
+            _ = touchPointerGate.endButton()
             oneFingerPanMode = nil
             longPressMode = nil
             draggingLabel.isHidden = true
@@ -440,6 +436,16 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
         oneFingerPan.maximumNumberOfTouches = 1
 
         let twoFingerMotion = MobileTwoFingerMotion(target: self, action: #selector(handleTwoFingerMotion(_:)))
+        twoFingerMotion.onFirstContact = { [weak self] in self?.touchPointerGate.beginSequence() }
+        twoFingerMotion.onTakeover = { [weak self] in
+            guard let self else { return }
+            let release = self.touchPointerGate.takeOver()
+            self.cancelSingleFinger(release: release)
+        }
+        twoFingerMotion.onMotionFinished = { [weak self] cancelled in
+            self?.finishTwoFingerGesture(cancelled: cancelled)
+        }
+        singleTap.require(toFail: twoFingerMotion)
         twoFingerTap.require(toFail: twoFingerMotion)
 
         let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
@@ -454,7 +460,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
     }
 
     @objc private func handleSingleTap(_ gr: UITapGestureRecognizer) {
-        guard gr.state == .ended, session.effectiveCanControl else { return }
+        guard gr.state == .ended, touchPointerGate.allowsSingleFinger, session.effectiveCanControl else { return }
         let location = gr.location(in: view)
         if session.supportsRelativeMouse && GCMouse.current != nil && !pointerLocked {
             pointerLocked = true
@@ -471,6 +477,14 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
             session.click(button: 0, clicks: tapCount(at: location), normX: nx, normY: ny)
         }
         updateCursorOverlayPosition()
+    }
+
+    private func cancelSingleFinger(release: Bool) {
+        oneFingerPanMode = nil
+        longPressMode = nil
+        draggingLabel.isHidden = true
+        lastTap = nil
+        if release { session.setMouseDown(false, button: 0) }
     }
 
     private func tapCount(at location: CGPoint) -> Int {
@@ -505,14 +519,14 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
         let now = CACurrentMediaTime()
         switch gr.state {
         case .began:
-            guard session.effectiveCanControl else { return }
+            guard touchPointerGate.allowsSingleFinger, session.effectiveCanControl else { return }
             lastTap = nil
             lastPanPoint = loc
             lastPanTimestamp = now
             if session.touchMode == .directTouch {
                 let translation = gr.translation(in: view)
                 let start = CGPoint(x: loc.x - translation.x, y: loc.y - translation.y)
-                guard let (nx, ny) = normalizedPoint(for: start) else { return }
+                guard let (nx, ny) = normalizedPoint(for: start), touchPointerGate.beginButton() else { return }
                 session.setMouseDown(true, button: 0, normX: nx, normY: ny)
             }
             oneFingerPanMode = session.touchMode
@@ -531,7 +545,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
             }
             updateCursorOverlayPosition()
         case .ended, .cancelled, .failed:
-            if oneFingerPanMode == .directTouch {
+            if oneFingerPanMode == .directTouch, touchPointerGate.endButton() {
                 session.setMouseDown(false, button: 0)
             }
             oneFingerPanMode = nil
@@ -544,16 +558,17 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
         let loc = gr.location(in: view)
         switch gr.state {
         case .began:
-            guard session.effectiveCanControl else { return }
+            guard touchPointerGate.allowsSingleFinger, session.effectiveCanControl else { return }
             lastTap = nil
             lastPanPoint = loc
             lastPanTimestamp = CACurrentMediaTime()
             switch session.touchMode {
             case .trackpad:
+                guard touchPointerGate.beginButton() else { return }
                 session.setMouseDown(true, button: 0)
                 draggingLabel.isHidden = false
             case .directTouch:
-                guard let (nx, ny) = normalizedPoint(for: loc) else { return }
+                guard let (nx, ny) = normalizedPoint(for: loc), touchPointerGate.beginButton() else { return }
                 session.setMouseDown(true, button: 0, normX: nx, normY: ny)
             }
             longPressMode = session.touchMode
@@ -579,7 +594,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate {
             if longPressMode != nil {
                 longPressMode = nil
                 draggingLabel.isHidden = true
-                session.setMouseDown(false, button: 0)
+                if touchPointerGate.endButton() { session.setMouseDown(false, button: 0) }
             }
         default:
             break
@@ -810,29 +825,38 @@ private final class MobileTwoFingerMotion: UIGestureRecognizer {
     enum Intent { case zoom, pan }
 
     private var contacts: [UITouch] = []
+    private var motionFinished = false
     private var initialSpan: CGFloat = 0
     private(set) var intent: Intent?
     private(set) var initialMidpoint = CGPoint.zero
     private(set) var midpoint = CGPoint.zero
     private(set) var scale: CGFloat = 1
+    var onFirstContact: (() -> Void)?
+    var onTakeover: (() -> Void)?
+    var onMotionFinished: ((Bool) -> Void)?
+
+    override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool { false }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        let previousCount = contacts.count
         contacts.append(contentsOf: touches)
+        if previousCount == 0 { onFirstContact?() }
+        if previousCount < 2, contacts.count >= 2 { onTakeover?() }
         switch contacts.count {
-        case 2:
+        case 2 where !motionFinished:
             let positions = fingerPositions()
             initialSpan = max(positions.span, 1)
             initialMidpoint = positions.midpoint
             midpoint = positions.midpoint
         case 3...:
-            state = intent == nil ? .failed : .cancelled
+            finishMotion(cancelled: true)
         default:
             break
         }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
-        guard contacts.count == 2 else { return }
+        guard contacts.count == 2, !motionFinished else { return }
         let positions = fingerPositions()
         midpoint = positions.midpoint
         scale = positions.span / initialSpan
@@ -849,16 +873,31 @@ private final class MobileTwoFingerMotion: UIGestureRecognizer {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
-        state = intent == nil ? .failed : .ended
+        endContacts(touches, cancelled: false)
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
-        state = intent == nil ? .failed : .cancelled
+        endContacts(touches, cancelled: true)
+    }
+
+    private func endContacts(_ touches: Set<UITouch>, cancelled: Bool) {
+        contacts.removeAll { touches.contains($0) }
+        finishMotion(cancelled: cancelled)
+        if contacts.isEmpty {
+            state = intent == nil ? .failed : (cancelled ? .cancelled : .ended)
+        }
+    }
+
+    private func finishMotion(cancelled: Bool) {
+        guard !motionFinished else { return }
+        motionFinished = true
+        if intent != nil { onMotionFinished?(cancelled) }
     }
 
     override func reset() {
         super.reset()
         contacts.removeAll()
+        motionFinished = false
         intent = nil
         scale = 1
     }

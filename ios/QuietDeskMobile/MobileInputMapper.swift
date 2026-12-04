@@ -19,6 +19,32 @@ public enum MobileTouchMode: String, CaseIterable, Equatable, Sendable {
     }
 }
 
+struct MobileTouchPointerGate {
+    private(set) var allowsSingleFinger = true
+    private var buttonIsDown = false
+
+    mutating func beginSequence() {
+        allowsSingleFinger = true
+    }
+
+    mutating func beginButton() -> Bool {
+        guard allowsSingleFinger, !buttonIsDown else { return false }
+        buttonIsDown = true
+        return true
+    }
+
+    mutating func takeOver() -> Bool {
+        allowsSingleFinger = false
+        return endButton()
+    }
+
+    mutating func endButton() -> Bool {
+        let release = buttonIsDown
+        buttonIsDown = false
+        return release
+    }
+}
+
 public enum StickyModifierState: Equatable, Sendable {
     case off
     case oneShot
