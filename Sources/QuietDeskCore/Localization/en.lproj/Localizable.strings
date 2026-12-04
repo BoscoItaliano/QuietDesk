@@ -390,6 +390,7 @@
 "关闭远端对讲声音" = "Mute remote talkback";
 "播放远端对讲声音" = "Play remote talkback";
 "无人值守授权" = "Unattended access";
+"授权设备" = "Authorized device";
 "仅对已验证的同账号设备生效。首次设置时可在此集中授权。不会开启系统远程登录，也不会绕过系统权限或锁屏。" = "Set up file and terminal permissions here for verified devices on this account. This does not enable Remote Login or bypass system permissions or the lock screen.";
 "选择设备" = "Choose a device";
 "选择授权目录…" = "Choose permitted folder…";

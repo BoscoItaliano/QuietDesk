@@ -43,6 +43,34 @@ func run(_ name: String, _ body: () throws -> Void) {
     catch { checkTotals.update { $0.failures += 1 }; print("FAIL \(name): \(error)") }
 }
 
+run("Unattended grant localization follows the view language") {
+    let chinese = Locale(identifier: "zh_CN")
+    let english = Locale(identifier: "en_US")
+    let labels = [
+        ("无人值守授权", "Unattended access"),
+        ("授权设备", "Authorized device"),
+        ("选择设备", "Choose a device"),
+        ("选择授权目录…", "Choose permitted folder…"),
+        ("允许读取目录", "Allow reading the folder"),
+        ("允许写入目录", "Allow writing to the folder"),
+        ("允许终端连接", "Allow terminal access"),
+        ("本机 SSH 端口", "Local SSH port"),
+        ("设置到期时间", "Set an expiration"),
+        ("到期时间", "Expires"),
+        ("此授权已到期", "This grant has expired"),
+        ("保存授权", "Save grant"),
+        ("撤销授权", "Revoke grant"),
+        ("已撤销无人值守授权", "Unattended access revoked"),
+        ("已保存无人值守授权", "Unattended access saved"),
+        ("取消", "Cancel"),
+        ("开启共享", "Start sharing"),
+    ]
+    for (key, translation) in labels {
+        try check(QuietDeskText.text(key, locale: chinese) == key, "Simplified Chinese fell through for \(key)")
+        try check(QuietDeskText.text(key, locale: english) == translation, "English translation missing for \(key)")
+    }
+}
+
 run("256-bit pairing key generation, round trip and strict validation") {
     let first = try PairingKey.generate()
     let second = try PairingKey.generate()

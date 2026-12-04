@@ -38,6 +38,7 @@ struct SharingView: View {
     @State private var showPairingSafety = false
     @AppStorage("unattendedSharingSetupCompleted") private var unattendedSetupCompleted = false
     @State private var showUnattendedSetup = false
+    @Environment(\.locale) private var locale
     @State private var deviceToRevoke: ApprovedConnectionDevice?
     @State private var showEncodingDetails = false
     @State private var showBackgroundDetails = false
@@ -159,9 +160,9 @@ struct SharingView: View {
                     UnattendedSharingSettings(account: model.services.account, model: model)
                 }
                 HStack {
-                    Button(QuietDeskText.text("取消"), role: .cancel) { showUnattendedSetup = false }
+                    Button(QuietDeskText.text("取消", locale: locale), role: .cancel) { showUnattendedSetup = false }
                     Spacer()
-                    Button(QuietDeskText.text("开启共享")) {
+                    Button(QuietDeskText.text("开启共享", locale: locale)) {
                         unattendedSetupCompleted = true
                         showUnattendedSetup = false
                         model.startHosting()
@@ -1202,6 +1203,7 @@ private struct SharingAutoUpdateToggleRow: View {
 private struct UnattendedSharingSettings: View {
     @ObservedObject var account: AccountModel
     @ObservedObject var model: DeskModel
+    @Environment(\.locale) private var locale
     @State private var selection: UUID?
     @State private var folder: URL?
     @State private var read = false
@@ -1226,40 +1228,44 @@ private struct UnattendedSharingSettings: View {
 
     var body: some View {
         if let state {
-            DeskSettingsGroup(title: "无人值守授权") {
-                Text(QuietDeskText.text("仅对已验证的同账号设备生效。首次设置时可在此集中授权。不会开启系统远程登录，也不会绕过系统权限或锁屏。"))
+            DeskSettingsGroup(title: text("无人值守授权")) {
+                Text(text("仅对已验证的同账号设备生效。首次设置时可在此集中授权。不会开启系统远程登录，也不会绕过系统权限或锁屏。"))
                     .font(.caption)
                     .foregroundStyle(DeskPalette.secondary)
-                Picker(QuietDeskText.text("设备"), selection: $selection) {
-                    Text(QuietDeskText.text("选择设备")).tag(UUID?.none)
+                Picker(text("授权设备"), selection: $selection) {
+                    Text(text("选择设备")).tag(UUID?.none)
                     ForEach(state.devices.filter { !$0.isSelf }) { peer in
                         Text("\(peer.name) · \(peer.nid)").tag(Optional(peer.uuid))
                     }
                 }
                 if device != nil {
-                    Button(QuietDeskText.text("选择授权目录…"), action: pickFolder)
+                    Button(text("选择授权目录…"), action: pickFolder)
                     if let folder { Text(folder.path).font(.caption).textSelection(.enabled) }
-                    Toggle(QuietDeskText.text("允许读取目录"), isOn: $read)
-                    Toggle(QuietDeskText.text("允许写入目录"), isOn: $write)
-                    Toggle(QuietDeskText.text("允许终端连接"), isOn: $terminal)
-                    if terminal { TextField(QuietDeskText.text("本机 SSH 端口"), text: $port) }
-                    Toggle(QuietDeskText.text("设置到期时间"), isOn: $expiring)
-                    if expiring { DatePicker(QuietDeskText.text("到期时间"), selection: $expiresAt) }
+                    Toggle(text("允许读取目录"), isOn: $read)
+                    Toggle(text("允许写入目录"), isOn: $write)
+                    Toggle(text("允许终端连接"), isOn: $terminal)
+                    if terminal { TextField(text("本机 SSH 端口"), text: $port) }
+                    Toggle(text("设置到期时间"), isOn: $expiring)
+                    if expiring { DatePicker(text("到期时间"), selection: $expiresAt) }
                     if let existing, !existing.isCurrent() {
-                        Text(QuietDeskText.text("此授权已到期")).font(.caption)
+                        Text(text("此授权已到期")).font(.caption)
                     }
                     HStack {
-                        Button(QuietDeskText.text("保存授权")) { save(revoke: false) }
+                        Button(text("保存授权")) { save(revoke: false) }
                             .disabled(!(read || write || terminal) || ((read || write) && folder == nil)
                                       || (terminal && (UInt16(port) ?? 0) == 0) || (expiring && expiresAt <= Date()))
-                        Button(QuietDeskText.text("撤销授权"), role: .destructive) { save(revoke: true) }
+                        Button(text("撤销授权"), role: .destructive) { save(revoke: true) }
                             .disabled(existing?.folder == nil && existing?.terminalPort == nil)
                     }
                 }
-                if let notice { Text(notice).font(.caption) }
+                if let notice { Text(text(notice)).font(.caption) }
             }
             .onChange(of: device, initial: true) { _, _ in reload() }
         }
+    }
+
+    private func text(_ key: String) -> String {
+        QuietDeskText.text(key, locale: locale)
     }
 
     private func pickFolder() {
@@ -1296,8 +1302,8 @@ private struct UnattendedSharingSettings: View {
                                               expiresAt: !revoke && expiring ? expiresAt : nil)
             model.unattendedGrantsChanged()
             reload()
-            notice = QuietDeskText.text(revoke ? "已撤销无人值守授权" : "已保存无人值守授权")
-        } catch { notice = QuietDeskText.text(error.localizedDescription) }
+            notice = revoke ? "已撤销无人值守授权" : "已保存无人值守授权"
+        } catch { notice = error.localizedDescription }
     }
 }
 

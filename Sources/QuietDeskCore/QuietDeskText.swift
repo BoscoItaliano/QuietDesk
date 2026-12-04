@@ -20,6 +20,17 @@ public enum QuietDeskText {
         bundle.localizedString(forKey: key, value: key, table: nil)
     }
 
+    public static func text(_ key: String, locale: Locale) -> String {
+        let resources = bundle
+        let preferences = [locale.identifier.replacingOccurrences(of: "_", with: "-")]
+        guard let language = Bundle.preferredLocalizations(from: resources.localizations, forPreferences: preferences).first,
+              let url = resources.url(forResource: language, withExtension: "lproj"),
+              let localization = Bundle(url: url) else {
+            return resources.localizedString(forKey: key, value: key, table: nil)
+        }
+        return localization.localizedString(forKey: key, value: key, table: nil)
+    }
+
     public static func format(_ key: String, _ arguments: CVarArg...) -> String {
         String(format: text(key), locale: .current, arguments: arguments)
     }
