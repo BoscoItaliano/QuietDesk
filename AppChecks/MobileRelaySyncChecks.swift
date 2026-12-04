@@ -26,21 +26,41 @@ func checkMobileRelaySync(rustLibrary: String, tailnetLibrary: String) async thr
         store.replaceAccountNodes(snapshot?.relayConfigs ?? [], scope: RelayAccountScope(snapshot))
         return snapshot
     }
-    let synced = try await waitForRelaySync("the iOS account relay snapshot") {
-        try await refreshStore()?.relayConfigs?.first
+    let primary = try RelayEndpoint(address: fixture.manifest.endpoint)
+    let backup = try RelayEndpoint(address: fixture.manifest.alternative)
+    let snapshot: AccountStateSnapshot = try await waitForRelaySync("the primary and backup iOS account relays") {
+        guard let snapshot = try await refreshStore(), let configs = snapshot.relayConfigs,
+              configs.contains(where: { $0.address == primary.address }),
+              configs.contains(where: { $0.address == backup.address }) else { return nil }
+        return snapshot
     }
-    let endpoint = try synced.endpoint()
-    guard endpoint.address == fixture.manifest.endpoint, let record = store.nodes().first,
-          record.displayTitle.contains("来自账号"), let reference = record.accountRelayID,
-          let credentials = try store.credentials(for: endpoint, requiring: reference),
-          credentials.leafPin != nil, memory.loadAccessKey(for: endpoint.credentialAccount) == nil else {
-        throw RelaySyncCheckFailure("The mobile account node did not retain its read-only scope and TLS pin")
+    func checkAccountNode(for endpoint: RelayEndpoint, in snapshot: AccountStateSnapshot,
+                          expectedPin: String? = nil) async throws -> RelayConfiguredCredentials {
+        guard let config = snapshot.relayConfigs?.first(where: { $0.address == endpoint.address }),
+              let scope = RelayAccountScope(snapshot), let record = store.node(for: endpoint),
+              record.displayTitle.contains("来自账号"),
+              record.accountRelayID == scope.reference(to: config.id),
+              let credentials = try store.credentials(for: endpoint, requiring: record.accountRelayID),
+              credentials.accountRelayID == record.accountRelayID,
+              let pin = try RelayLeafPin(sha256: expectedPin ?? config.certSHA256),
+              credentials.leafPin == pin, credentials.accessKey == (try PairingKey(code: config.accessKey)).data,
+              memory.loadAccessKey(for: endpoint.credentialAccount) == nil else {
+            throw RelaySyncCheckFailure("The mobile account node at \(endpoint.address) did not retain its scope, key and TLS pin")
+        }
+        try await verifySyncedRelayEcho(endpoint: endpoint, credentials: credentials)
+        return credentials
     }
-    try await verifySyncedRelayEcho(endpoint: endpoint, credentials: credentials)
+    let endpoint = primary
+    let credentials = try await checkAccountNode(for: endpoint, in: snapshot, expectedPin: fixture.manifest.certSHA256)
+    _ = try await checkAccountNode(for: backup, in: snapshot)
+    guard let reference = credentials.accountRelayID else {
+        throw RelaySyncCheckFailure("The primary relay is missing its account reference")
+    }
 
     let manual = try PairingKey.generate()
     _ = try store.upsert(endpoint: endpoint, accessKeyHex: manual.code)
-    guard store.nodes().count == 1, store.nodes().first?.accountRelayID == nil,
+    guard store.nodes().filter({ $0.endpoint == endpoint }).count == 1,
+          store.node(for: endpoint)?.accountRelayID == nil, store.node(for: backup)?.accountRelayID != nil,
           try store.credentials(for: endpoint)?.accessKey == manual.data else {
         throw RelaySyncCheckFailure("The manual mobile relay did not take precedence")
     }
@@ -56,7 +76,8 @@ func checkMobileRelaySync(rustLibrary: String, tailnetLibrary: String) async thr
     }
     try store.remove(endpoint)
     let persisted = try String(contentsOf: directory.appendingPathComponent("settings/relay_nodes.json"), encoding: .utf8)
-    guard !persisted.contains(synced.accessKey), !persisted.contains(reference),
+    guard let configs = snapshot.relayConfigs, let scope = RelayAccountScope(snapshot),
+          configs.allSatisfy({ !persisted.contains($0.accessKey) && !persisted.contains(scope.reference(to: $0.id)) }),
           memory.loadAccessKey(for: endpoint.credentialAccount) == nil else {
         throw RelaySyncCheckFailure("A synced relay entered mobile persistent settings")
     }
@@ -83,7 +104,9 @@ func checkMobileRelaySync(rustLibrary: String, tailnetLibrary: String) async thr
 
     try fixture.removeNode()
     _ = try await waitForRelaySync("the iOS removal notification") {
-        (try await refreshStore()?.relayConfigs)?.isEmpty != false && store.nodes().isEmpty ? true : nil
+        let configs = try await refreshStore()?.relayConfigs ?? []
+        return !configs.contains(where: { $0.address == primary.address })
+            && store.node(for: primary) == nil && store.node(for: backup)?.accountRelayID != nil ? true : nil
     }
     do {
         _ = try store.credentials(for: endpoint, requiring: reference)
@@ -100,7 +123,14 @@ func checkMobileRelaySync(rustLibrary: String, tailnetLibrary: String) async thr
     }
 
     try fixture.restoreNode()
-    _ = try await waitForRelaySync("iOS receiving the restored relay") { try await refreshStore()?.relayConfigs?.first }
+    let restored: AccountStateSnapshot = try await waitForRelaySync("iOS receiving the restored primary relay") {
+        guard let snapshot = try await refreshStore(),
+              snapshot.relayConfigs?.contains(where: { $0.address == primary.address }) == true,
+              store.node(for: primary)?.accountRelayID != nil,
+              store.node(for: backup)?.accountRelayID != nil else { return nil }
+        return snapshot
+    }
+    _ = try await checkAccountNode(for: primary, in: restored, expectedPin: fixture.manifest.certSHA256)
     try await account.logout()
     _ = try await refreshStore()
     guard store.nodes().isEmpty, account.snapshot?.phase == .loggedOut else {

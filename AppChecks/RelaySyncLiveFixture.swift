@@ -16,6 +16,7 @@ final class RelaySyncLiveFixture {
         let username: String
         let endpoint: String
         let certSHA256: String
+        let alternative: String
     }
 
     private struct Ack: Decodable {
