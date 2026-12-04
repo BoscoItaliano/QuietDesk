@@ -85,7 +85,7 @@ struct SharingView: View {
                         } trailing: {
                             VStack(alignment: .leading, spacing: 18) {
                                 ManagedHostRecoverySettings(account: model.services.account)
-                                AccountSharingSettings(account: model.services.account, hasManualCode: !model.hostCode.isEmpty)
+                                AccountSharingSettings(account: model.services.account, model: model, hasManualCode: !model.hostCode.isEmpty)
                                 AccountIDSharingSettings(account: model.services.account)
                                 if locked { sharingLockedNoticeGroup }
                             }
@@ -1175,6 +1175,7 @@ private struct SharingAutoUpdateToggleRow: View {
 
 private struct AccountSharingSettings: View {
     @ObservedObject var account: AccountModel
+    @ObservedObject var model: DeskModel
     let hasManualCode: Bool
 
     var body: some View {
@@ -1200,6 +1201,11 @@ private struct AccountSharingSettings: View {
                     )).labelsHidden()
                     .disabled(!state.settings.accountDirect)
                 }
+                if state.server.features.publicDirect == true {
+                    Divider()
+                    AccountPublicDirectSettings(model: model)
+                        .disabled(state.phase != .loggedIn || !state.settings.accountDirect)
+                }
                 if !hasManualCode {
                     Divider()
                     Text("仅本账号设备和已信任设备可以连接。如需让其他设备用配对码连接，请先设置配对码。")
@@ -1216,6 +1222,45 @@ private struct AccountSharingSettings: View {
                 }
             }
             .disabled(account.busy || state.phase == .suspended)
+        }
+    }
+}
+
+private struct AccountPublicDirectSettings: View {
+    @ObservedObject var model: DeskModel
+    @State private var ip = ""
+    @State private var port = ""
+
+    private var endpoint: AccountPublicDirectEndpoint? {
+        guard let port = UInt16(port) else { return nil }
+        return AccountPublicDirectEndpoint(ip: ip.trimmingCharacters(in: .whitespacesAndNewlines), port: port)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(QuietDeskText.text("公网直连")).font(.headline)
+            Text(QuietDeskText.text("可选：仅向本账号设备发布已有的公网 IP 和端口，不会自动开启路由器端口。"))
+                .font(.caption)
+                .foregroundStyle(DeskPalette.secondary)
+            HStack {
+                TextField(QuietDeskText.text("公网 IP"), text: $ip)
+                TextField(QuietDeskText.text("公网端口"), text: $port).frame(width: 94)
+                Button(QuietDeskText.text("发布")) {
+                    if let endpoint { model.setAccountPublicEndpoint(endpoint) }
+                }
+                .disabled(endpoint == nil || endpoint == model.accountPublicEndpoint)
+                Button(QuietDeskText.text("停止发布")) {
+                    model.setAccountPublicEndpoint(nil)
+                    ip = ""
+                    port = ""
+                }
+                .disabled(model.accountPublicEndpoint == nil)
+            }
+        }
+        .padding(.vertical, 8)
+        .onAppear {
+            ip = model.accountPublicEndpoint?.ip ?? ""
+            port = model.accountPublicEndpoint.map { String($0.port) } ?? ""
         }
     }
 }

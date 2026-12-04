@@ -67,6 +67,7 @@ struct AccountHostPublication: Encodable, Equatable, Sendable {
     let port: UInt16
     let udp: Bool
     let lan: [String]
+    var publicDirect: AccountPublicDirectEndpoint?
 }
 
 actor AccountKernelProcess: AccountKernelBridge {

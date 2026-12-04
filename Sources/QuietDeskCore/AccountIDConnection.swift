@@ -89,10 +89,11 @@ public enum AccountIDConnection {
     }
 
     public static func routes(for address: AccountAddress, through bridge: any AccountKernelBridge,
-                              staged: Bool = false) async throws -> AccountRoutePlan {
+                              staged: Bool = false, publicDirect: Bool = false) async throws -> AccountRoutePlan {
         // Capture the offer even if the caller cancels, so its grants can be released.
         let opening = Task.detached {
-            try await bridge.call("account.routes", params: Target(nid: address.nid, stage: staged ? .preferred : nil), as: AccountRoutePlan.self)
+            try await bridge.call("account.routes", params: Target(nid: address.nid, stage: staged ? .preferred : nil,
+                                                                  publicDirect: publicDirect ? true : nil), as: AccountRoutePlan.self)
         }
         let plan = try await opening.value
         if Task.isCancelled || plan.target.nid != address.nid {
@@ -104,8 +105,9 @@ public enum AccountIDConnection {
     }
 
     public static func routes(for uuid: UUID, through bridge: any AccountKernelBridge,
-                              stage: AccountRoutePlan.Stage? = nil) async throws -> AccountRoutePlan {
-        try await bridge.call("account.routes", params: Target(uuid: uuid.uuidString.lowercased(), stage: stage))
+                              stage: AccountRoutePlan.Stage? = nil, publicDirect: Bool = false) async throws -> AccountRoutePlan {
+        try await bridge.call("account.routes", params: Target(uuid: uuid.uuidString.lowercased(), stage: stage,
+                                                              publicDirect: publicDirect ? true : nil))
     }
 
     public static func begin(_ session: String, role: Role, route: Route, through bridge: any AccountKernelBridge) async throws {
@@ -208,6 +210,7 @@ public enum AccountIDConnection {
         var uuid: String?
         var nid: Int?
         var stage: AccountRoutePlan.Stage?
+        var publicDirect: Bool?
         let ticketRelay = true
     }
     private struct TicketTarget: Encodable {

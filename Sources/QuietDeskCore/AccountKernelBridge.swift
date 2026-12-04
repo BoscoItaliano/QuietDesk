@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 /// Sends one complete kernel JSON request and receives the response with the same identifier.
 public protocol AccountKernelBridge: Sendable {
@@ -103,6 +104,45 @@ public struct AccountRouteTarget: Codable, Equatable, Sendable {
     }
 }
 
+public enum AccountConnectionPath: Sendable, Equatable {
+    case direct, relay
+
+    public var title: String { QuietDeskText.text(self == .direct ? "直连" : "中转") }
+
+    public func summary(video: AccountConnectionPath?) -> String {
+        guard let video, video != self else { return title }
+        return QuietDeskText.format("控制：%@ · 视频：%@", title, video.title)
+    }
+}
+
+public struct AccountPublicDirectEndpoint: Encodable, Equatable, Sendable {
+    public let ip: String
+    public let port: UInt16
+
+    public init?(ip: String, port: UInt16) {
+        guard port > 0, !ip.contains("%") else { return nil }
+        if let address = IPv4Address(ip) {
+            let bytes = Array(address.rawValue)
+            let (a, b, c) = (bytes[0], bytes[1], bytes[2])
+            guard a != 0, a != 10, a != 127, a < 224,
+                  !(a == 100 && (64...127).contains(b)),
+                  !(a == 169 && b == 254), !(a == 172 && (16...31).contains(b)),
+                  !(a == 192 && (b == 168 || (b == 0 && [0, 2].contains(c)) || (b == 88 && c == 99))),
+                  !(a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100))),
+                  !(a == 203 && b == 0 && c == 113) else { return nil }
+            self.ip = address.debugDescription
+        } else if let address = IPv6Address(ip) {
+            let bytes = Array(address.rawValue)
+            guard bytes[0] & 0xe0 == 0x20,
+                  !(bytes[0] == 0x20 && (bytes[1] == 0x02 ||
+                    (bytes[1] == 0x01 && (bytes[2] < 2 || (bytes[2] == 0x0d && bytes[3] == 0xb8))))),
+                  !(bytes[0] == 0x3f && bytes[1] == 0xff && bytes[2] < 0x10) else { return nil }
+            self.ip = address.debugDescription
+        } else { return nil }
+        self.port = port
+    }
+}
+
 public struct AccountRoutePlan: Codable, Equatable, Sendable {
     public enum Stage: String, Codable, Sendable { case preferred, lines, relay }
 
@@ -113,7 +153,7 @@ public struct AccountRoutePlan: Codable, Equatable, Sendable {
     public let nextStage: Stage?
 
     public struct Route: Codable, Hashable, Sendable {
-        public enum Kind: String, Codable, Sendable { case lan, line, relay }
+        public enum Kind: String, Codable, Sendable { case lan, publicDirect, line, relay }
         public let kind: Kind
         public let host: String?
         public let line: String?
@@ -121,6 +161,8 @@ public struct AccountRoutePlan: Codable, Equatable, Sendable {
         public let port: UInt16
         public let relay: AccountRelayRoute?
         public let udp: Bool?
+
+        public var usesDirectSocket: Bool { kind == .lan || kind == .publicDirect }
 
         private enum CodingKeys: String, CodingKey { case kind, host, line, ip, port, udp }
 

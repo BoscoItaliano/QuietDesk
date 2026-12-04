@@ -94,20 +94,23 @@ struct AccountRouteRunner {
     let bridge: any AccountKernelBridge
 
     func connect(_ target: AccountLaunchTarget, cached: Cache?, secret: String? = nil, trusted: TrustedIDHost? = nil,
-                 peerAssist: RelayPeerAssistMode = .off, requireProxy: Bool = false,
+                 peerAssist: RelayPeerAssistMode = .off, requireProxy: Bool = false, allowPublicDirect: Bool = true,
                  onMandatoryProxyAttempt: (() -> Void)? = nil,
                  onAwaitingHostResult: (@Sendable () async -> Void)? = nil) async throws -> Resolved {
         if target.teamDevice == nil && target.peer == nil && (secret?.isEmpty ?? true) && trusted == nil {
             throw AccountKernelError(code: "id_code_required", message: "请输入对方的验证码或固定密码。")
         }
         let plan: AccountRoutePlan
+        let probePublicDirect = allowPublicDirect && !requireProxy && !OutboundProxyRouting.required(.direct)
         if let device = target.teamDevice {
             plan = try await device.routes(through: bridge)
             guard plan.mode == .organization else { throw invalidRoute }
         } else if let peer = target.peer, !target.discoversByID {
-            plan = try await AccountIDConnection.routes(for: peer.uuid, through: bridge, stage: .preferred)
+            plan = try await AccountIDConnection.routes(for: peer.uuid, through: bridge, stage: .preferred,
+                                                        publicDirect: probePublicDirect)
         }
-        else { plan = try await AccountIDConnection.routes(for: AccountAddress(nid: target.nid), through: bridge, staged: true) }
+        else { plan = try await AccountIDConnection.routes(for: AccountAddress(nid: target.nid), through: bridge, staged: true,
+                                                            publicDirect: probePublicDirect) }
         let exchangeTarget: AccountExchangeTarget?
         let session = plan.session
         var succeeded = false
@@ -169,6 +172,7 @@ struct AccountRouteRunner {
                 continue
             }
             let proxied = Self.requiresProxy(route)
+            if route.kind == .publicDirect && (plan.mode != .account || !probePublicDirect || proxied) { continue }
             if requiresProxy, !proxied { continue }
             requiresProxy = proxied
             attempted += 1
@@ -184,7 +188,7 @@ struct AccountRouteRunner {
                 continue
             }
             do {
-                if let cached = reusable, cached.route == route, cached.valid {
+                if let cached = reusable, cached.route == route, cached.valid, route.kind != .publicDirect {
                     try Task.checkCancellation()
                     succeeded = true
                     return Resolved(lease: lease, cache: cached, reusedCredential: true,
@@ -198,8 +202,9 @@ struct AccountRouteRunner {
                                     selectionReason: attempted > 1 ? .routeFallback : .accountPlan)
                 }
                 let socket = try await readyConnection(host: lease.host, port: lease.port,
-                    direct: route.kind == .lan, timeout: route.kind == .lan && !proxied ? .milliseconds(1500) : .seconds(5))
+                    direct: route.usesDirectSocket, timeout: route.usesDirectSocket && !proxied ? .milliseconds(1500) : .seconds(5))
                 let outcome = try await AccountExchange.request(connection: socket, bridge: bridge, target: exchangeTarget,
+                    publicDirectProbe: route.kind == .publicDirect,
                     onAwaitingHostResult: plan.mode == .account ? nil : onAwaitingHostResult)
                 switch outcome {
                 case .approved(let credential, let host):
@@ -228,15 +233,24 @@ struct AccountRouteRunner {
                 }
                 let relayFailure = lease.relay?.setupFailure
                 lease.close()
+                if route.kind == .publicDirect {
+                    try Task.checkCancellation()
+                    continue
+                }
                 if !failure.allowsAlternateRoute { throw failure }
                 noteFailure(relayFailure ?? failure)
                 if relayFailure == nil, failure.closedAfterPrefix { closedAfterPrefix += 1 }
             } catch let refusal as AccountKernelError where refusal.code != "no_route" {
                 lease.close()
+                if route.kind == .publicDirect && refusal.code == "handshake" {
+                    try Task.checkCancellation()
+                    continue
+                }
                 throw refusal
             } catch {
                 lease.close()
                 try Task.checkCancellation()
+                if route.kind == .publicDirect { continue }
                 noteFailure(error)
             }
         }
@@ -259,6 +273,10 @@ struct AccountRouteRunner {
         case .lan:
             guard session == nil, let host = route.host, !host.isEmpty, route.port > 0 else { throw invalidRoute }
             return AccountRouteLease(host: host, port: route.port, route: route, bridge: bridge)
+        case .publicDirect:
+            guard session == nil, let host = route.host,
+                  let endpoint = AccountPublicDirectEndpoint(ip: host, port: route.port) else { throw invalidRoute }
+            return AccountRouteLease(host: endpoint.ip, port: endpoint.port, route: route, bridge: bridge)
         case .line:
             guard let id = route.line, let ip = route.ip, !id.isEmpty, !ip.isEmpty, route.port > 0 else { throw invalidRoute }
             let bridge = bridge
@@ -289,7 +307,7 @@ struct AccountRouteRunner {
 
     static func requiresProxy(_ route: AccountRoutePlan.Route) -> Bool {
         switch route.kind {
-        case .lan: return OutboundProxyRouting.required(.direct)
+        case .lan, .publicDirect: return OutboundProxyRouting.required(.direct)
         case .relay: return OutboundProxyRouting.required(.relay)
         case .line: return false
         }
@@ -297,6 +315,7 @@ struct AccountRouteRunner {
 
     static func label(_ route: AccountRoutePlan.Route, path: String? = nil, lines: [AccountLineState] = []) -> String {
         if route.kind == .lan { return "局域网直连" }
+        if route.kind == .publicDirect { return QuietDeskText.text("公网直连") }
         if route.kind == .relay { return "平台中继" }
         let name = lines.first(where: { $0.id == route.line })?.name
         let title = name ?? (AccountLinePresentation.isPlatformLineID(route.line) ? "公共网络" : "个人线路")

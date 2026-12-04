@@ -16,6 +16,7 @@ public final class MobileAccountRoute: @unchecked Sendable {
     let relayBridge: RelayViewerBridge?
     let udpEnabled: Bool?
     let isDirect: Bool
+    let kind: AccountRoutePlan.Route.Kind
     let offer: MobileIDOffer?
     let membership: MobileAccountMembership
     let desktop: DesktopSelection?
@@ -47,7 +48,8 @@ public final class MobileAccountRoute: @unchecked Sendable {
         self.reusedCredential = reusedCredential
         self.relayBridge = relayBridge
         udpEnabled = candidate.udp
-        isDirect = candidate.kind == .lan
+        isDirect = candidate.usesDirectSocket
+        kind = candidate.kind
         self.offer = offer
         self.membership = membership
         self.desktop = desktop
@@ -86,7 +88,20 @@ public final class MobileAccountRoute: @unchecked Sendable {
 
     public var auditRoute: String {
         if relayBridge != nil { return "relay" }
+        if kind == .publicDirect { return kind.rawValue }
         return lineID.map { "line:\($0)" } ?? "lan"
+    }
+
+    func linePath(through bridge: any AccountKernelBridge) async -> AccountConnectionPath? {
+        guard kind == .line else { return nil }
+        struct Port: Encodable { let localPort: UInt16 }
+        struct Path: Decodable { let path: String? }
+        let result: Path? = try? await bridge.call("account.line.path", params: Port(localPort: endpoint.port))
+        switch result?.path {
+        case "p2p": return .direct
+        case "derp": return .relay
+        default: return nil
+        }
     }
 }
 
@@ -230,7 +245,8 @@ final class MobileAccountRouteExecutor {
         }
         let plan: AccountRoutePlan
         do {
-            plan = try await AccountIDConnection.routes(for: device, through: bridge)
+            plan = try await AccountIDConnection.routes(for: device, through: bridge,
+                publicDirect: !requireProxy && !OutboundProxyRouting.required(.direct))
         } catch let failure as AccountKernelError where failure.code == "no_route" {
             let name = bridge.snapshot?.devices.first(where: { $0.uuid == device })?.name ?? "设备"
             throw AccountKernelError(code: failure.code, message: "无法连接「\(name)」：\(failure.message)")
@@ -262,7 +278,8 @@ final class MobileAccountRouteExecutor {
         guard let bridge else { throw DeskError.invalid("账号内核尚未启动") }
         let startedEpoch = epoch
         let prior = bridge.snapshot?.revocationCutoffs
-        let plan = try await AccountIDConnection.routes(for: address, through: bridge)
+        let plan = try await AccountIDConnection.routes(for: address, through: bridge,
+            publicDirect: !requireProxy && !OutboundProxyRouting.required(.direct))
         let offer = plan.session.map { MobileIDOffer(id: $0, bridge: bridge) }
         do {
             guard MobileAccountMembership(bridge.snapshot) == membership else { throw CancellationError() }
@@ -298,7 +315,7 @@ final class MobileAccountRouteExecutor {
 
     private static func proxyScope(_ route: AccountRoutePlan.Route) -> OutboundProxyRouting.Scope? {
         switch route.kind {
-        case .lan: .direct
+        case .lan, .publicDirect: .direct
         case .relay: .relay
         case .line: nil
         }
@@ -416,7 +433,10 @@ final class MobileAccountRouteExecutor {
             try Task.checkCancellation()
             guard MobileAccountMembership(bridge.snapshot) == membership else { throw CancellationError() }
             let candidate = routes[index]
-            if offer != nil && candidate.kind == .lan { continue }
+            if offer != nil && candidate.usesDirectSocket { continue }
+            if candidate.kind == .publicDirect {
+                guard case .account = authentication, !Self.isProxied(candidate) else { continue }
+            }
             if let relay = candidate.relay {
                 switch authentication {
                 case .account(let identity, _) where relay.deviceID != identity.uuid:
@@ -467,6 +487,12 @@ final class MobileAccountRouteExecutor {
                     }
                     endpoint = .init(host: host, port: candidate.port)
                     lease = {}
+                case .publicDirect:
+                    guard let host = candidate.host, let address = AccountPublicDirectEndpoint(ip: host, port: candidate.port) else {
+                        throw DeskError.invalid("账号线路地址无效")
+                    }
+                    endpoint = .init(host: address.ip, port: address.port)
+                    lease = {}
                 case .line:
                     guard let id = candidate.line, let ip = candidate.ip, !ip.isEmpty, candidate.port != 0 else {
                         throw DeskError.invalid("账号线路地址无效")
@@ -506,6 +532,7 @@ final class MobileAccountRouteExecutor {
                 var title: String
                 switch candidate.kind {
                 case .lan: title = "局域网直连"
+                case .publicDirect: title = QuietDeskText.text("公网直连")
                 case .line: title = bridge.snapshot?.lines.first(where: { $0.id == candidate.line })?.name ?? "账号线路"
                 case .relay: title = "平台中继线路"
                 }
@@ -553,7 +580,7 @@ final class MobileAccountRouteExecutor {
                 let exchange: AccountExchangeTarget
                 switch authentication {
                 case .account(let identity, let reuse):
-                    if reuse, let cached = cache[identity.uuid], cached.account == membership.accountID,
+                    if reuse, candidate.kind != .publicDirect, let cached = cache[identity.uuid], cached.account == membership.accountID,
                        desktop == nil || cached.route == candidate,
                        Double(cached.credential.exp) > Date().timeIntervalSince1970 {
                         return selected(identity, cached.credential, reused: true)
@@ -588,21 +615,27 @@ final class MobileAccountRouteExecutor {
 
                 let connection: NWConnection
                 do {
-                    connection = try await readyConnection(endpoint, direct: candidate.kind == .lan)
+                    connection = try await readyConnection(endpoint, direct: candidate.usesDirectSocket)
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
-                    try noteFailure(error)
                     lease()
+                    if candidate.kind == .publicDirect { continue }
+                    try noteFailure(error)
                     continue
                 }
                 let result = try await AccountExchange.request(connection: connection, bridge: bridge, target: exchange,
+                                                               publicDirectProbe: candidate.kind == .publicDirect,
                                                                onAwaitingHostResult: onAwaitingHostResult)
                 switch result {
                 case .approved(let credential, let peer):
                     switch authentication {
                     case .account(let identity, _):
                         guard peer.uuid == identity.uuid, peer.nid == identity.nid, credential.scope == .full else {
+                            if candidate.kind == .publicDirect {
+                                lease()
+                                continue
+                            }
                             throw DeskError.invalid("对端返回的账号权限无效")
                         }
                     case .organization(let device, let identity):
@@ -630,6 +663,10 @@ final class MobileAccountRouteExecutor {
             } catch let error as AccountExchangeFailure {
                 let relayFailure = relay?.setupFailure
                 lease()
+                if candidate.kind == .publicDirect {
+                    try Task.checkCancellation()
+                    continue
+                }
                 if case .organization = authentication, !error.sentPrefix, error.underlyingError is AccountKernelError {
                     throw error.underlyingError
                 }

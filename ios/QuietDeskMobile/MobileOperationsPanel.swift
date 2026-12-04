@@ -603,6 +603,10 @@ struct MobileOperationsPanel: View {
             SessionRow(title: "状态", value: session.isPaused ? "已暂停" : "已连接")
             SessionDivider()
             SessionRow(title: "线路", value: session.accountLineLabel ?? session.mediaPathLabel)
+            if let path = session.accountConnectionPathSummary {
+                SessionDivider()
+                SessionRow(title: QuietDeskText.text("连接方式"), value: path)
+            }
             if let reason = session.accountRouteSelectionLabel {
                 SessionDivider()
                 SessionRow(title: "线路选择", value: reason)

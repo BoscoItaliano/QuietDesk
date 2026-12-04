@@ -222,6 +222,31 @@ public final class MobileViewerSession: ObservableObject {
     private var accountObservation: AnyCancellable?
     private var accountTask: Task<Void, Never>?
     private var activeAccountRoute: MobileAccountRoute?
+    private var nextAccountLinePathProbe: TimeInterval = 0
+    @Published private var accountLinePath: AccountConnectionPath?
+
+    var accountConnectionPathSummary: String? {
+        guard let route = activeAccountRoute else { return nil }
+        switch route.kind {
+        case .lan, .publicDirect: return AccountConnectionPath.direct.title
+        case .line: return accountLinePath?.title
+        case .relay:
+            if mediaPathLabel.hasPrefix("打洞直连") { return AccountConnectionPath.relay.summary(video: .direct) }
+            return AccountConnectionPath.relay.title
+        }
+    }
+
+    private func refreshAccountLinePath() {
+        let now = SessionClock.uptime
+        guard let route = activeAccountRoute, route.kind == .line, let account,
+              now >= nextAccountLinePathProbe else { return }
+        nextAccountLinePathProbe = now + 5
+        Task { [weak self] in
+            let path = await route.linePath(through: account)
+            guard let self, activeAccountRoute === route else { return }
+            if accountLinePath != path { accountLinePath = path }
+        }
+    }
     private var accountSessionStartedAt: Int64?
     private var teamDevice: AccountTeamDevice?
     private var sessionMembership: MobileAccountMembership?
@@ -1261,6 +1286,13 @@ public final class MobileViewerSession: ObservableObject {
                 self.sessionPairingKey = route.credential.pairingKey
                 self.relayBridge = route.relayBridge
                 self.usingRelayTransport = route.relayBridge != nil
+                route.relayBridge?.onPeerPath = { [weak self] state in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.attemptGeneration == generation else { return }
+                        self.relayPeerPathState = state
+                        self.refreshRelayPathLabel()
+                    }
+                }
                 route.relayBridge?.onDatagramFailure = { [weak self] _ in
                     Task { @MainActor [weak self] in
                         guard let self, self.attemptGeneration == generation else { return }
@@ -1418,6 +1450,7 @@ public final class MobileViewerSession: ObservableObject {
                     guard let self, self.attemptGeneration == generation else { return }
                     if self.connectedAtUptime != nil { self.activeAccountRoute?.desktop?.record(.roundTrip(ms)) }
                     self.roundTripMilliseconds = ms
+                    self.refreshAccountLinePath()
                     self.diagnosticExport?.update { $0.roundTripMilliseconds = ms }
                 }
             }
@@ -2134,6 +2167,11 @@ public final class MobileViewerSession: ObservableObject {
         guard let route = activeAccountRoute, let desktop = route.desktop, let target, !hostEndedExplicitly else { return false }
         let established = connectedAtUptime != nil
         let setupFailure = (proxyFailure as (any Error)?) ?? route.relayBridge?.setupFailure
+        if route.kind == .publicDirect && !established && !isBackgrounded, let alternate = route.takeAlternate() {
+            desktop.record(.failed)
+            reopenAccountAfterFailure(alternate, reason: reason)
+            return true
+        }
         if !authenticated, (securityFailure || handshakeTimedOut), setupFailure == nil,
            let refresh = desktop.refreshCredential, !isBackgrounded {
             account?.invalidateCredential(for: route.target.uuid)
@@ -2352,6 +2390,8 @@ public final class MobileViewerSession: ObservableObject {
         let accountRoute = activeAccountRoute
         activeAccountRoute = nil
         accountLineLabel = nil
+        accountLinePath = nil
+        nextAccountLinePathProbe = 0
         accountRouteSelectionReason = nil
         if let accountRoute, accountRoute.offer == nil, let started = accountSessionStartedAt, let account {
             let report = MobileAccountSessionReport(peer: accountRoute.target.uuid.uuidString.lowercased(),

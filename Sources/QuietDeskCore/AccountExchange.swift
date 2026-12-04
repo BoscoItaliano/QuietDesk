@@ -52,8 +52,11 @@ public enum AccountExchange {
     /// Uses an already-ready plaintext TCP connection and closes it when the exchange ends.
     public static func request(connection: NWConnection, bridge: any AccountKernelBridge,
                                target: AccountExchangeTarget,
+                               publicDirectProbe: Bool = false,
                                onAwaitingHostResult: (@Sendable () async -> Void)? = nil) async throws -> AccountExchangeResult {
-        try await request(connection: connection, bridge: bridge, target: target, deadlines: Deadlines(),
+        var deadlines = Deadlines()
+        if publicDirectProbe { deadlines.hostFirstFrame = .milliseconds(1500) }
+        return try await request(connection: connection, bridge: bridge, target: target, deadlines: deadlines,
                           onAwaitingHostResult: onAwaitingHostResult)
     }
 

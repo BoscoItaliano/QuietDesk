@@ -72,6 +72,19 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published var hostPort = UserDefaults.standard.string(forKey: "listenPort") ?? "5908" {
         didSet { UserDefaults.standard.set(hostPort, forKey: "listenPort") }
     }
+    @Published private(set) var accountPublicEndpoint: AccountPublicDirectEndpoint? = {
+        let defaults = UserDefaults.standard
+        guard let ip = defaults.string(forKey: "accountPublicDirectIP"),
+              let port = UInt16(exactly: defaults.integer(forKey: "accountPublicDirectPort")) else { return nil }
+        return AccountPublicDirectEndpoint(ip: ip, port: port)
+    }()
+
+    func setAccountPublicEndpoint(_ endpoint: AccountPublicDirectEndpoint?) {
+        accountPublicEndpoint = endpoint
+        UserDefaults.standard.set(endpoint?.ip, forKey: "accountPublicDirectIP")
+        UserDefaults.standard.set(endpoint.map { Int($0.port) }, forKey: "accountPublicDirectPort")
+        publishAccountHost()
+    }
     /// The default quality of new sessions the owner chose; nil leaves it to `StreamSettings.automaticDefault`
     /// and to viewers on a local network, which are told so.
     @Published private(set) var chosenSettings: StreamSettings?
@@ -1263,8 +1276,10 @@ final class DeskModel: ObservableObject, Identifiable {
         var subscription: AnyCancellable?
         var startedAt: Date?
         var lastPathProbe: ContinuousClock.Instant?
+        var linePath: String?
         var reusedCredential = false
         var requiresProxy = false
+        var allowsPublicDirect = true
         var serviceSession: String?
         var secret: String?
         var label = ""
@@ -2715,7 +2730,8 @@ final class DeskModel: ObservableObject, Identifiable {
         let port = activeHostListenerPort
         let udp = port.map { hostDatagramListener?.port?.rawValue == $0 } ?? false
         services.account.publishHost(AccountHostPublication(sharing: port != nil, port: port ?? 0,
-                                                            udp: udp, lan: hostAccountAddresses))
+                                                            udp: udp, lan: hostAccountAddresses,
+                                                            publicDirect: port == nil ? nil : accountPublicEndpoint))
         reconcilePlatformRelay(services.account.snapshot)
     }
 
@@ -5244,6 +5260,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 let resolved = try await runner.connect(requested, cached: reuseCredential ? attempt.cache : nil,
                     secret: secret, trusted: trusted, peerAssist: screenWallTile == nil ? effectiveRelayPeerAssist : .off,
                     requireProxy: attempt.requiresProxy,
+                    allowPublicDirect: attempt.allowsPublicDirect,
                     onMandatoryProxyAttempt: { [weak attempt] in attempt?.requiresProxy = true },
                     onAwaitingHostResult: { [weak self, weak attempt] in
                         await self?.waitingForIDResult(attempt, generation: token)
@@ -5261,6 +5278,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 attempt.lease = resolved.lease
                 attempt.requiresProxy = AccountRouteRunner.requiresProxy(resolved.lease.route)
                 attempt.lastPathProbe = nil
+                attempt.linePath = nil
                 attempt.cache = resolved.cache
                 attempt.serviceSession = resolved.session
                 attempt.reusedCredential = resolved.reusedCredential
@@ -6503,8 +6521,13 @@ final class DeskModel: ObservableObject, Identifiable {
                 if let account = self.accountAttempt {
                     let rejectedCache = !wasConnected && account.reusedCredential && viewer?.helloReceived != true
                     let crossAccount = account.serviceSession != nil
+                    let failedPublicDirect = !wasConnected && viewer?.helloReceived != true && account.lease?.route.kind == .publicDirect
                     self.clearSession()
-                    if rejectedCache && crossAccount && relayError == nil {
+                    if failedPublicDirect {
+                        account.allowsPublicDirect = false
+                        account.cache = nil
+                        self.beginAccountConnection(account, reuseCredential: false)
+                    } else if rejectedCache && crossAccount && relayError == nil {
                         account.cache = nil
                         let message = "原有信任无法建立连接，请重新输入对方的验证码。"
                         let nid = account.destination.nid
@@ -6971,12 +6994,33 @@ final class DeskModel: ObservableObject, Identifiable {
             guard let self, let attempt, let lease else { return }
             let path = await runner.actualPath(for: lease)
             guard accountAttempt === attempt, attempt.lease === lease, attempt.lastPathProbe == now else { return }
+            attempt.linePath = path
             connectionDiagnostics?.setTailnetPath(peerPath: path == "p2p" ? "direct" : path, relay: nil)
             let label = AccountRouteRunner.label(lease.route, path: path, lines: services.account.snapshot?.lines ?? [])
             guard attempt.label != label else { return }
             attempt.label = label
             controlTransportStatus = label + " 控制"
         }
+    }
+
+    var accountConnectionPathSummary: String? {
+        guard let attempt = accountAttempt, let kind = attempt.lease?.route.kind else { return nil }
+        let control: AccountConnectionPath
+        switch kind {
+        case .lan, .publicDirect: control = .direct
+        case .relay: control = .relay
+        case .line:
+            switch attempt.linePath {
+            case "p2p": control = .direct
+            case "derp": control = .relay
+            default: return nil
+            }
+        }
+        if mediaRouteValue == "中继 UDP 视频" {
+            if case .direct = peerPathState { return control.summary(video: .direct) }
+            return control.summary(video: .relay)
+        }
+        return control.summary(video: nil)
     }
 
     private func rememberTailnetRoute(recordID: UUID, host: String, port: UInt16, bridge: EmbeddedTailnet.Bridge) {

@@ -1,6 +1,15 @@
 "%@后第 %lld 次重连" = "Reconnect attempt %2$lld in %1$@";
 "%@版本 %lld · %@" = "%1$@ version %2$lld · %3$@";
 "%@：%@" = "%1$@: %2$@";
+"公网直连" = "Public direct";
+"公网 IP" = "Public IP address";
+"公网端口" = "Public port";
+"可选：仅向本账号设备发布已有的公网 IP 和端口，不会自动开启路由器端口。" = "Optional: share an existing public IP and port only with devices on this account. Router ports are not opened automatically.";
+"发布" = "Publish";
+"停止发布" = "Stop publishing";
+"直连" = "Direct";
+"中转" = "Relayed";
+"控制：%@ · 视频：%@" = "Control: %1$@ · Video: %2$@";
 "%lld 帧" = "%lld fps";
 "64 位十六进制" = "64 hexadecimal digits";
 "HEVC 4:4:4 真彩" = "HEVC 4:4:4 color";

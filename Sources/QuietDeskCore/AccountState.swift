@@ -44,11 +44,12 @@ public struct AccountServerFeatures: Codable, Equatable, Sendable {
     public let sessionNotes: Bool?
     public let wakeRelay: Bool?
     public let browserHost: Bool?
+    public let publicDirect: Bool?
 
     public init(platformNetwork: Bool = false, platformRelay: Bool = false, idConnect: Bool = false,
                 personalLines: Bool = false, publicNodeSelection: Bool? = nil, reports: Bool? = nil,
                 mailConfigured: Bool? = nil, temporaryAssist: Bool? = nil, browserHost: Bool? = nil,
-                addressBook: Bool? = nil, wakeRelay: Bool? = nil, sessionNotes: Bool? = nil) {
+                addressBook: Bool? = nil, wakeRelay: Bool? = nil, sessionNotes: Bool? = nil, publicDirect: Bool? = nil) {
         self.platformNetwork = platformNetwork
         self.platformRelay = platformRelay
         self.idConnect = idConnect
@@ -61,6 +62,7 @@ public struct AccountServerFeatures: Codable, Equatable, Sendable {
         self.sessionNotes = sessionNotes
         self.wakeRelay = wakeRelay
         self.browserHost = browserHost
+        self.publicDirect = publicDirect
     }
 }
 

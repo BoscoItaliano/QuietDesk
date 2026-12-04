@@ -1382,6 +1382,19 @@ private struct MobileInteropChecks {
             }
         }
 
+        checkCase("Public direct account routes accept only public IP literals and a nonzero port") {
+            for host in ["localhost", "127.0.0.1", "169.254.169.254", "100.64.0.1", "192.168.0.1",
+                         "::1", "::ffff:127.0.0.1", "fe80::1%en0", "2001:db8::1"] {
+                try require(AccountPublicDirectEndpoint(ip: host, port: 5908) == nil, "Unsafe public endpoint accepted: \(host)")
+            }
+            try require(AccountPublicDirectEndpoint(ip: "93.184.216.34", port: 0) == nil, "Zero public port accepted")
+            let data = Data(#"{"kind":"publicDirect","host":"2001:4860::1","port":15908}"#.utf8)
+            let route = try JSONDecoder().decode(AccountRoutePlan.Route.self, from: data)
+            try require(route.kind == .publicDirect && route.usesDirectSocket && route.port == 15908 &&
+                route.host.flatMap { AccountPublicDirectEndpoint(ip: $0, port: route.port) } != nil,
+                "A negotiated public route did not decode as a usable direct socket")
+        }
+
         checkCase("iOS records keep approved credentials separate from the optional pairing code") {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: directory) }
