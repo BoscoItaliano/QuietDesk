@@ -499,7 +499,6 @@ struct DeskView: View {
                     remoteContent
                     if !immersive {
                         statusBar
-                            .environment(\.colorScheme, .dark)
                     }
                 }
             } else {
@@ -740,11 +739,13 @@ struct DeskView: View {
         .padding(.horizontal, 8)
         .frame(maxWidth: .infinity)
         .frame(height: 50)
-        .background(Color(red: 0.067, green: 0.078, blue: 0.14))
-        .environment(\.colorScheme, .dark)
+        .background(DeskPalette.canvasBackground)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(DeskPalette.hairline).frame(height: 1).allowsHitTesting(false)
+        }
         .tint(DeskPalette.accent)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("远程会话工具栏")
+        .accessibilityLabel(QuietDeskText.text("远程会话工具栏"))
     }
 
     private func openDisplayOverview(stitched: Bool) {
@@ -937,12 +938,6 @@ struct DeskView: View {
     private var sessionMoreMenu: some View {
         Menu {
             Button {
-                openSessionEffects()
-            } label: {
-                Label(QuietDeskText.text("被控端隐私与安全…"), systemImage: "lock.shield")
-            }
-
-            Button {
                 models.openFileTransfer(for: model)
             } label: {
                 Label(QuietDeskText.text("打开文件传输…"), systemImage: "arrow.left.arrow.right.square")
@@ -953,6 +948,14 @@ struct DeskView: View {
                 openPortMapping()
             } label: {
                 Label(QuietDeskText.text("TCP 端口映射…"), systemImage: "point.3.connected.trianglepath.dotted")
+            }
+
+            Divider()
+
+            Button {
+                openSessionEffects()
+            } label: {
+                Label(QuietDeskText.text("被控端隐私与安全…"), systemImage: "lock.shield")
             }
 
             Button {
@@ -1631,7 +1634,7 @@ struct DeskView: View {
         .foregroundStyle(DeskPalette.muted)
         .padding(.horizontal, sessionLayout ? 16 : 24)
         .frame(height: sessionLayout ? 38 : 30)
-        .background(sessionLayout ? DeskPalette.insetBackground : DeskPalette.canvasBackground)
+        .background(sessionLayout ? DeskPalette.cardBackground : DeskPalette.canvasBackground)
         .help(sessionLayout ? "⌃⌥Esc 释放键鼠 · ⌃⌘F 全屏 · ⌃⌘S 远端截图 · Esc 发送到远端" : "")
     }
 
@@ -1714,8 +1717,12 @@ struct DeskView: View {
                 Text("已连接 \(Text(since, style: .timer))").help("本次连接已持续的时间；断线自动重连后重新计时")
             }
             if !model.videoQualitySummary.isEmpty { Text(model.videoQualitySummary).help(model.videoQualityHelp) }
-            if let path = model.accountConnectionPathSummary { Text(path) }
-            Text(model.mediaTransportStatus)
+            LabeledContent(QuietDeskText.text("连接线路")) {
+                Text(model.accountConnectionPathSummary ?? QuietDeskText.text(model.controlTransportStatus))
+            }
+            LabeledContent(QuietDeskText.text("视频传输")) {
+                Text(model.mediaTransportStatus)
+            }
             if !model.mediaLoss.isEmpty {
                 Text(model.mediaLoss).help("约 5 秒内 UDP 视频分片未按时到达（需补传或最终缺失）的比例；TCP 视频由系统重传，不显示")
             }
@@ -1799,19 +1806,26 @@ private struct SessionMetricsPopover<Content: View>: View {
         Button {
             isPresented.toggle()
         } label: {
-            Image(systemName: "ellipsis.circle")
+            Image(systemName: "info.circle")
         }
         .buttonStyle(DeskButtonStyle(.quiet))
-        .accessibilityLabel("会话指标")
-        .help("查看全部会话指标")
+        .accessibilityLabel(QuietDeskText.text("连接信息"))
+        .help(QuietDeskText.text("连接信息"))
         .popover(isPresented: $isPresented, arrowEdge: .bottom) {
-            VStack(alignment: .leading, spacing: 7, content: content)
-                .font(.system(size: 12))
-                .monospacedDigit()
-                .textSelection(.enabled)
-                .padding(15)
-                .foregroundStyle(DeskPalette.ink)
-                .background(DeskPalette.cardBackground)
+            VStack(alignment: .leading, spacing: 10) {
+                Label(QuietDeskText.text("连接信息"), systemImage: "info.circle")
+                    .font(.system(size: 14, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Divider()
+                content()
+            }
+            .font(.system(size: 12))
+            .monospacedDigit()
+            .textSelection(.enabled)
+            .padding(15)
+            .frame(width: 310, alignment: .leading)
+            .foregroundStyle(DeskPalette.ink)
+            .background(DeskPalette.cardBackground)
         }
     }
 }

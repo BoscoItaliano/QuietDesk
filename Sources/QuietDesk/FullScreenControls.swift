@@ -113,6 +113,7 @@ struct FullScreenToolbarButton: View {
     let title: String
     let symbol: String
     var destructive = false
+    var selected = false
     var iconOnly = false
     let action: () -> Void
     @Environment(\.isEnabled) private var isEnabled
@@ -129,10 +130,10 @@ struct FullScreenToolbarButton: View {
                 }
             }
                 .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(destructive ? DeskPalette.coral : DeskPalette.ink)
+                .foregroundStyle(destructive ? DeskPalette.coral : selected ? DeskPalette.accent : DeskPalette.ink)
                 .padding(.horizontal, 9)
                 .frame(height: 28)
-                .background(hovering && isEnabled ? DeskPalette.insetBackground : Color.clear,
+                .background(selected ? DeskPalette.selection : hovering && isEnabled ? DeskPalette.insetBackground : Color.clear,
                             in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 .contentShape(Rectangle())
                 .opacity(isEnabled ? 1 : 0.46)
@@ -165,7 +166,7 @@ struct FullScreenToolbarPinButton: View {
     var body: some View {
         FullScreenToolbarButton(
             title: pinned ? QuietDeskText.text("自动隐藏全屏工具条") : QuietDeskText.text("置顶全屏工具条"),
-            symbol: pinned ? "pin.fill" : "pin", iconOnly: true
+            symbol: pinned ? "pin.fill" : "pin", selected: pinned, iconOnly: true
         ) { pinned.toggle() }
     }
 }
