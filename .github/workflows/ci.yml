@@ -159,6 +159,8 @@ jobs:
         run: go version
       - name: Run project checks
         run: ./scripts/run-all-checks.sh
+      - name: Build iOS Simulator application
+        run: ./scripts/build-ios.sh simulator
       - name: Generate temporary update signing key
         run: |
           swift build --product QuietDeskUpdateTool
