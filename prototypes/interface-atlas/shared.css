@@ -1,0 +1,25 @@
+:root{
+  color-scheme:light;
+  --paper:#f6f6f0;--panel:#fffefa;--ink:#202a24;--muted:#56645c;--line:#cdd2c6;
+  --accent:#28583e;--accent-ink:#fff;--soft:#e6ecdf;--subtle:#eff1e9;--strong:#173c2b;
+  --display:"Iowan Old Style","Palatino Linotype","Songti SC","STSong",Georgia,serif;
+  --sans:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  --mono:"IBM Plex Mono","SFMono-Regular",Consolas,monospace;
+  --corner:14px;--gap:22px;font-family:var(--sans);background:var(--paper);color:var(--ink)
+}
+:root[data-theme=grid]{--paper:#edf2f8;--panel:#fff;--ink:#102239;--muted:#4c6077;--line:#bbc9da;--accent:#034dc1;--accent-ink:white;--soft:#dae8fc;--subtle:#e9eff8;--strong:#043987;--display:var(--sans);--corner:2px;--gap:14px}
+:root[data-theme=night]{color-scheme:dark;--paper:#121519;--panel:#1c2025;--ink:#f3f4f1;--muted:#b6bdb7;--line:#41494c;--accent:#b8edc8;--accent-ink:#10251a;--soft:#2b3831;--subtle:#252c2a;--strong:#c5f5d2;--display:var(--sans);--corner:8px;--gap:16px}
+*{box-sizing:border-box}
+body{margin:0}a{color:inherit}button,input,select,textarea{font:inherit}button,a,select{touch-action:manipulation}button{cursor:pointer}button:disabled{cursor:not-allowed}
+:focus-visible{outline:3px solid var(--accent);outline-offset:3px}::selection{background:var(--soft);color:var(--ink)}
+#review-bar{position:relative;z-index:9;display:flex;align-items:center;gap:12px;min-height:46px;padding:6px clamp(14px,3vw,46px);background:var(--panel);color:var(--ink);border-bottom:1px solid var(--line);font:12px/1.3 var(--sans);letter-spacing:0}
+#review-bar a{text-decoration:none;color:inherit}#review-bar .qa-home{display:inline-flex;align-items:center;gap:9px;font-weight:650}
+.qa-mark{position:relative;display:inline-block;width:22px;height:20px;color:var(--accent);flex:none}
+.qa-mark:before,.qa-mark:after{content:"";position:absolute;width:14px;height:10px;border:2px solid currentColor;border-radius:3px;background:var(--panel)}
+.qa-mark:before{top:1px;left:0}.qa-mark:after{right:0;bottom:1px}
+#review-bar .qa-platform{padding-left:12px;border-left:1px solid var(--line);font-weight:600}
+#review-bar .qa-tools{margin-left:auto;display:flex;align-items:center;gap:14px}
+#review-bar .qa-sample{color:var(--muted);font-size:11px}
+.qa-theme{color:var(--ink);background:var(--subtle);border:1px solid var(--line);border-radius:5px;padding:5px;max-width:110px;font:12px var(--sans)}
+#review-bar a:hover{text-decoration:underline}
+@media(max-width:600px){#review-bar{gap:7px;padding:6px 10px}#review-bar .qa-platform{padding-left:7px}#review-bar .qa-tools{gap:7px}#review-bar .qa-sample{font-size:0}#review-bar .qa-sample:after{content:"演示";font-size:10px}#review-bar .qa-index{display:none}}
