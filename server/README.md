@@ -197,7 +197,7 @@ quietdesk-server keys rewrap --new-master-key-file /path/to/new-master.key
 
 ### 容量规划和监控
 
-根据同类部署的实测分位数、请求错误率、进程内存、处理器占用和数据库增长规划单机负载。公共网络使用独立的账号与节点上限，迁移预留也占账号容量。达到 80% 的实例可先停止新分配，再按进度完成迁移。每次提高上限后检查目录同步、策略写入和临时互通授权的时延。[容量测试方法](e2e/README.md#公共网络容量测试)
+根据同类部署的实测分位数、请求错误率、进程内存、处理器占用和数据库增长规划单机负载。公共网络使用独立的账号与节点上限，迁移预留也占账号容量。达到 80% 的实例可先停止新分配，再按进度完成迁移。每次提高上限后检查目录同步、策略写入和临时互通授权的时延。从源码复测公共网络容量时，运行 `./scripts/run-account-headscale-checks.sh --capacity`。[容量检查脚本](../scripts/run-account-headscale-checks.sh)
 
 用 `qd_http_requests_total` 和 `qd_http_errors_total` 对比同一注册路由的请求量与错误比例。搭配 `qd_devices_online`、`qd_event_long_polls`、`qd_sessions_active` 和 `qd_headscale_grants_active` 查找活跃连接的变化。`qd_headscale_policy_writes_total` 与 `qd_headscale_policy_write_seconds_total` 可计算区间内策略写入的平均耗时。实例或中继健康指标长期为 0 时，查看管理后台的具体原因。单机 CPU、RSS、SQLite 与数据卷空间由宿主机监控。
 
