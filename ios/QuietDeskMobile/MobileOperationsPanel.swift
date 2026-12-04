@@ -41,11 +41,11 @@ struct MobileOperationsPanel: View {
     @State private var chatDraft = ""
     @State private var unlockPrompt = false
     @State private var unlockPassword = ""
-    @ScaledMetric(relativeTo: .body) private var headingSize: CGFloat = 18
-    @ScaledMetric(relativeTo: .body) private var sectionSize: CGFloat = 16
-    @ScaledMetric(relativeTo: .subheadline) private var detailSize: CGFloat = 15
+    @ScaledMetric(relativeTo: .body) private var headingSize: CGFloat = 16
+    @ScaledMetric(relativeTo: .body) private var sectionSize: CGFloat = 14
+    @ScaledMetric(relativeTo: .subheadline) private var detailSize: CGFloat = 13
     @ScaledMetric(relativeTo: .caption) private var statusSize: CGFloat = 12
-    @ScaledMetric(relativeTo: .footnote) private var captionSize: CGFloat = 14
+    @ScaledMetric(relativeTo: .footnote) private var captionSize: CGFloat = 12
     private let bitrates = [1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 40, 50, 60]
     private let presets = [4, 8, 15, 30]
     private let rates = [15, 30, 60, 120]
@@ -68,7 +68,7 @@ struct MobileOperationsPanel: View {
             if page != .root {
                 HStack {
                     Button { page = page.parent } label: {
-                        Image(systemName: "chevron.left").frame(width: 48, height: 48)
+                        Image(systemName: "chevron.left").frame(width: 44, height: 44)
                     }
                     .buttonStyle(.plain).accessibilityLabel(QuietDeskText.text("返回"))
                         .keyboardShortcut(.cancelAction)
@@ -76,11 +76,11 @@ struct MobileOperationsPanel: View {
                         .accessibilityAddTraits(.isHeader)
                         .accessibilityFocused($pageHeadingFocused)
                         .frame(maxWidth: .infinity)
-                    Color.clear.frame(width: 48, height: 48).accessibilityHidden(true)
+                    Color.clear.frame(width: 44, height: 44).accessibilityHidden(true)
                 }
             }
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 10) {
                     switch page {
                     case .root: root
                     case .display: display
@@ -96,7 +96,7 @@ struct MobileOperationsPanel: View {
                     case .recording: recording
                     }
                 }
-                .padding(.horizontal, 19)
+                .padding(.horizontal, 14)
                 .padding(.bottom, 14)
                 .frame(maxWidth: 560)
                 .frame(maxWidth: .infinity)
@@ -141,10 +141,10 @@ struct MobileOperationsPanel: View {
     }
 
     private var root: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 10) {
             Button { page = .details } label: {
                 HStack(spacing: 12) {
-                    Image(systemName: "display").font(.system(size: 22)).accessibilityHidden(true)
+                    Image(systemName: "display").font(.system(size: 18)).accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(title).font(.system(size: detailSize, weight: .semibold)).fixedSize(horizontal: false, vertical: true)
                         Text(status).font(.system(size: statusSize)).foregroundStyle(MobilePalette.Session.secondary).fixedSize(horizontal: false, vertical: true)
@@ -152,7 +152,7 @@ struct MobileOperationsPanel: View {
                     Spacer()
                     Image(systemName: "chevron.right").foregroundStyle(MobilePalette.Session.chevron).accessibilityHidden(true)
                 }
-                .frame(minHeight: 52).contentShape(Rectangle())
+                .frame(minHeight: 44).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(QuietDeskText.format("%@：%@", QuietDeskText.text("连接详情"), title))
@@ -178,10 +178,10 @@ struct MobileOperationsPanel: View {
                     }
                     SessionTile(title: "全屏", symbol: "arrow.up.left.and.arrow.down.right", action: onFullscreen)
                 }
-                .padding(.trailing, 19)
+                .padding(.trailing, 14)
             }
             .scrollIndicators(.hidden)
-            .padding(.trailing, -19)
+            .padding(.trailing, -14)
             Text(QuietDeskText.text("操作")).font(.system(size: sectionSize)).foregroundStyle(MobilePalette.Session.secondary)
             if session.effectiveCanControl {
                 SessionCard {
@@ -222,7 +222,7 @@ struct MobileOperationsPanel: View {
     }
 
     private var display: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 10) {
             if session.hostSupportsLiveSettings {
                 section("帧率与画面")
                 SessionCard {
@@ -245,7 +245,7 @@ struct MobileOperationsPanel: View {
                             Text("\(draggingBitrate ? bitrates[Int(sliderIndex)] : session.appliedSettings.megabits) Mbps")
                                 .font(.system(size: captionSize))
                         }
-                        .padding(.horizontal, 14).frame(height: 56)
+                        .padding(.horizontal, 14).frame(minHeight: 44)
                     } else {
                         SessionSegments(labels: ["流畅\n4M", "高清\n8M", "超清\n15M", "原画\n30M"],
                                         selected: presets.firstIndex(of: session.appliedSettings.megabits) ?? -1,
@@ -298,7 +298,7 @@ struct MobileOperationsPanel: View {
     }
 
     private var resolution: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 10) {
             section("画面最长边（像素）")
             SessionCard {
                 ForEach(edges.indices, id: \.self) { index in
@@ -353,7 +353,7 @@ struct MobileOperationsPanel: View {
     }
 
     private var security: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 10) {
             if session.supportsSessionEffects {
                 SessionCard {
                     SessionSwitchRow(title: "被控端静音", value: effect(.muted))
@@ -386,7 +386,7 @@ struct MobileOperationsPanel: View {
     }
 
     private var more: some View {
-        VStack(spacing: 14) {
+        VStack(spacing: 10) {
             SessionCard {
                 if session.supportsClipboardSync {
                     SessionRow(title: "剪贴板与文件", chevron: true) { page = .clipboard }
@@ -439,7 +439,7 @@ struct MobileOperationsPanel: View {
             ("接收剪贴板", .clipboardToViewer), ("发送文件", .filesToHost), ("接收文件", .filesToViewer),
             ("录制画面", .recording), ("聊天", .chat), ("系统摘要", .systemSummary), ("电源操作", .power)
         ]
-        return VStack(alignment: .leading, spacing: 14) {
+        return VStack(alignment: .leading, spacing: 10) {
             section("远端授权")
             SessionCard {
                 ForEach(rows.indices, id: \.self) { index in
@@ -453,7 +453,7 @@ struct MobileOperationsPanel: View {
 
     private var chat: some View {
         let tools = session.sessionTools
-        return VStack(alignment: .leading, spacing: 14) {
+        return VStack(alignment: .leading, spacing: 10) {
             if tools.allows(.chat) {
                 SessionCard {
                     SessionSwitchRow(title: "同意会话聊天", value: Binding(
@@ -493,7 +493,7 @@ struct MobileOperationsPanel: View {
 
     private var summary: some View {
         let tools = session.sessionTools
-        return VStack(alignment: .leading, spacing: 14) {
+        return VStack(alignment: .leading, spacing: 10) {
             if tools.allows(.systemSummary) {
                 SessionCard {
                     SessionRow(title: tools.summaryPending ? "正在请求…" : "获取系统摘要") {
@@ -533,7 +533,7 @@ struct MobileOperationsPanel: View {
 
     private var recording: some View {
         let tools = session.sessionTools
-        return VStack(alignment: .leading, spacing: 14) {
+        return VStack(alignment: .leading, spacing: 10) {
             SessionCard {
                 SessionRow(title: "录制内容", value: "远端视频")
                 if let status = tools.recordingState.label {

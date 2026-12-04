@@ -13,8 +13,8 @@ struct SessionCard<Content: View>: View {
 }
 
 struct SessionRow: View {
-    @ScaledMetric(relativeTo: .body) private var labelSize: CGFloat = 17
-    @ScaledMetric(relativeTo: .footnote) private var valueSize: CGFloat = 14
+    @ScaledMetric(relativeTo: .body) private var labelSize: CGFloat = 15
+    @ScaledMetric(relativeTo: .footnote) private var valueSize: CGFloat = 12
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let title: String
     var symbol: String? = nil
@@ -36,8 +36,8 @@ struct SessionRow: View {
     private var content: some View {
         HStack(spacing: 16) {
             if let symbol {
-                Image(systemName: symbol).font(.system(size: 24))
-                    .frame(width: 24).accessibilityHidden(true)
+                Image(systemName: symbol).font(.system(size: 19))
+                    .frame(width: 20).accessibilityHidden(true)
             }
             let layout = dynamicTypeSize.isAccessibilitySize
                 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
@@ -58,8 +58,8 @@ struct SessionRow: View {
                     .accessibilityHidden(true)
             }
         }
-        .padding(.horizontal, 20)
-        .frame(minHeight: 56)
+        .padding(.horizontal, 14)
+        .frame(minHeight: 44)
         .contentShape(Rectangle())
     }
 }
@@ -73,7 +73,7 @@ struct SessionDivider: View {
 }
 
 struct SessionTile: View {
-    @ScaledMetric(relativeTo: .footnote) private var labelSize: CGFloat = 14
+    @ScaledMetric(relativeTo: .footnote) private var labelSize: CGFloat = 12
     let title: String
     let symbol: String
     var selected = false
@@ -82,14 +82,14 @@ struct SessionTile: View {
     var body: some View {
         Button(action: action) {
             VStack(spacing: 6) {
-                Image(systemName: symbol).font(.system(size: 27)).accessibilityHidden(true)
+                Image(systemName: symbol).font(.system(size: 21)).accessibilityHidden(true)
                 Text(QuietDeskText.text(title)).font(.system(size: labelSize))
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(8)
-            .frame(width: max(88, labelSize * 5))
-            .frame(minHeight: 88)
+            .frame(width: max(72, labelSize * 5))
+            .frame(minHeight: 70)
             .background(selected ? MobilePalette.Session.accent : MobilePalette.Session.card,
                         in: RoundedRectangle(cornerRadius: 12))
         }
@@ -100,8 +100,8 @@ struct SessionTile: View {
 }
 
 struct SessionSegments: View {
-    @ScaledMetric(relativeTo: .body) private var labelSize: CGFloat = 17
-    @ScaledMetric(relativeTo: .footnote) private var detailSize: CGFloat = 13
+    @ScaledMetric(relativeTo: .body) private var labelSize: CGFloat = 15
+    @ScaledMetric(relativeTo: .footnote) private var detailSize: CGFloat = 11
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let labels: [String]
     let selected: Int
@@ -144,7 +144,7 @@ struct SessionSegments: View {
 }
 
 struct SessionSwitchRow: View {
-    @ScaledMetric(relativeTo: .body) private var labelSize: CGFloat = 17
+    @ScaledMetric(relativeTo: .body) private var labelSize: CGFloat = 15
     let title: String
     @Binding var value: Bool
 
@@ -156,13 +156,13 @@ struct SessionSwitchRow: View {
         .toggleStyle(.switch)
         .tint(MobilePalette.Session.accent)
         .accessibilityIdentifier(title)
-        .padding(.horizontal, 20)
-        .frame(minHeight: 56)
+        .padding(.horizontal, 14)
+        .frame(minHeight: 44)
     }
 }
 
 struct SessionRadioRow: View {
-    @ScaledMetric(relativeTo: .body) private var labelSize: CGFloat = 17
+    @ScaledMetric(relativeTo: .body) private var labelSize: CGFloat = 15
     let title: String
     let selected: Bool
     let action: () -> Void
@@ -177,8 +177,8 @@ struct SessionRadioRow: View {
                 .frame(width: 22, height: 22).accessibilityHidden(true)
                 Text(QuietDeskText.text(title)).font(.system(size: labelSize)).frame(maxWidth: .infinity, alignment: .leading)
             }
-            .padding(.horizontal, 20)
-            .frame(minHeight: 56)
+            .padding(.horizontal, 14)
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

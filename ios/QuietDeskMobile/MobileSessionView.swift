@@ -40,7 +40,7 @@ struct MobileSessionContainerView: View {
     @State private var messageColor = MobilePalette.Session.label
     @State private var messageTask: Task<Void, Never>?
     @ScaledMetric(relativeTo: .body) private var tabSize: CGFloat = 17
-    @ScaledMetric(relativeTo: .footnote) private var toolbarLabelSize: CGFloat = 13
+    @ScaledMetric(relativeTo: .footnote) private var toolbarLabelSize: CGFloat = 11
     @ScaledMetric(relativeTo: .body) private var statusTitleSize: CGFloat = 18
     @ScaledMetric(relativeTo: .footnote) private var statusMessageSize: CGFloat = 14
 
@@ -330,7 +330,7 @@ struct MobileSessionContainerView: View {
                         onMessage: { showMessage($0, seconds: 5) },
                         onScreenshot: session.screenshotContext != nil && savingScreenshotID == nil ? prepareScreenshot : nil
                     )
-                    .frame(width: landscape ? min(420, max(320, window.width * 0.34)) : nil,
+                    .frame(width: landscape ? min(390, max(290, window.width * 0.34)) : nil,
                            height: landscape ? nil : max(300, window.height * 0.36))
                     .frame(maxWidth: .infinity, maxHeight: .infinity,
                            alignment: landscape ? .trailing : .bottom)
@@ -528,7 +528,7 @@ struct MobileSessionContainerView: View {
             if dynamicTypeSize.isAccessibilitySize {
                 ScrollView(.horizontal) { portraitToolbarItems }
             } else {
-                portraitToolbarItems.frame(height: 70)
+                portraitToolbarItems.frame(height: 56)
             }
         }
         .background(MobilePalette.Session.bg.ignoresSafeArea(edges: .bottom))
@@ -552,7 +552,7 @@ struct MobileSessionContainerView: View {
                 landscapeToolbarItems
             }
         }
-        .frame(width: dynamicTypeSize.isAccessibilitySize ? 126 : 84).frame(maxHeight: .infinity)
+        .frame(width: dynamicTypeSize.isAccessibilitySize ? 126 : 68).frame(maxHeight: .infinity)
         .background(MobilePalette.Session.bg.ignoresSafeArea(edges: .trailing))
     }
 
@@ -592,8 +592,8 @@ struct MobileSessionContainerView: View {
     private func toolbarButton(_ title: String, symbol: String, selected: Bool = false,
                                action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            VStack(spacing: 4) {
-                Image(systemName: symbol).font(.system(size: 26)).accessibilityHidden(true)
+            VStack(spacing: 3) {
+                Image(systemName: symbol).font(.system(size: 21)).accessibilityHidden(true)
                 Text(QuietDeskText.text(title)).font(.system(size: toolbarLabelSize)).multilineTextAlignment(.center)
                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
             }
