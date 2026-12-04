@@ -4408,6 +4408,11 @@ final class DeskModel: ObservableObject, Identifiable {
         return desktopSessions(forMachine: group).contains { $0.currentMappingRecordID == recordID }
     }
 
+    func portMappingRecord(for peer: AccountPeerState) -> ConnectionRecord? {
+        let address = "qd:\(peer.nid)"
+        return portMappingMachineGroups().lazy.flatMap(\.routes).first { $0.address == address }
+    }
+
     func portMappingMachineGroups() -> [RemoteMachineGroup] {
         let accountRecords: [ConnectionRecord]
         if let state = services.account.snapshot, state.phase == .loggedIn {

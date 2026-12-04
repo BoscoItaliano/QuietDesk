@@ -9,6 +9,8 @@ struct AccountDeviceSection: View {
     let locked: Bool
     let openAccountDevice: (AccountPeerState) -> Void
     let openFileTransfer: (AccountPeerState) -> Void
+    let openReceivedFiles: () -> Void
+    let openPortMapping: ((AccountPeerState) -> Void)?
     var teamDirectory: AccountTeamDirectory?
     var allPeers: [AccountPeerState] = []
     var wakeControls: WakeControls?
@@ -56,6 +58,18 @@ struct AccountDeviceSection: View {
                             .buttonStyle(DeskButtonStyle(.secondary))
                             .accessibilityLabel("\(peer.name)的唤醒与站点")
                     }
+                    Menu {
+                        if let openPortMapping {
+                            Button("配置 TCP 端口映射…") { openPortMapping(peer) }
+                                .disabled(peer.status != .connectable)
+                        }
+                        Button(QuietDeskText.text("打开接收文件目录"), action: openReceivedFiles)
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .fixedSize()
+                    .accessibilityLabel(QuietDeskText.text("设备工具"))
+                    .disabled(locked)
                     if book.available { AccountBookDeviceMenu(peer: peer) { editor = $0 } }
                 }
                 .padding(11)

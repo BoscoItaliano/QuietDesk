@@ -3,6 +3,8 @@ import SwiftUI
 struct SystemClientConnectionView: View {
     let dismiss: () -> Void
     @Binding var opening: Bool
+    var mappedPort: UInt16? = nil
+    var mappingIsActive: (() -> Bool)? = nil
 
     @State private var service: SystemClientService = .rdp
     @State private var host = ""
@@ -22,14 +24,22 @@ struct SystemClientConnectionView: View {
                 HStack(alignment: .top, spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("域名或 IP").font(.caption)
-                        TextField("host.example.com", text: $host)
-                            .accessibilityLabel("域名或 IP")
-                            .focused($addressFocused)
+                        if mappedPort != nil {
+                            Text(verbatim: "127.0.0.1").textSelection(.enabled)
+                        } else {
+                            TextField("host.example.com", text: $host)
+                                .accessibilityLabel("域名或 IP")
+                                .focused($addressFocused)
+                        }
                     }
                     VStack(alignment: .leading, spacing: 4) {
                         Text("端口（可选）").font(.caption)
-                        TextField(String(service.defaultPort), text: $port)
-                            .accessibilityLabel("端口（可选）")
+                        if let mappedPort {
+                            Text(String(mappedPort)).textSelection(.enabled)
+                        } else {
+                            TextField(String(service.defaultPort), text: $port)
+                                .accessibilityLabel("端口（可选）")
+                        }
                     }
                     .frame(width: 108)
                 }
@@ -59,7 +69,7 @@ struct SystemClientConnectionView: View {
                 Button(opening ? "正在打开…" : "打开客户端", action: openClient)
                     .buttonStyle(DeskButtonStyle(.primary))
                     .keyboardShortcut(.defaultAction)
-                    .disabled(opening || host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(opening || (mappedPort == nil && host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
             }
             .padding(.horizontal, 24)
             .padding(.vertical, 12)
@@ -74,7 +84,12 @@ struct SystemClientConnectionView: View {
 
     private func openClient() {
         do {
-            let target = try SystemClientTarget(service: service, host: host, port: port, user: user)
+            guard mappingIsActive?() != false else {
+                failure = "端口映射已停止，请重新启用后再打开客户端。"
+                return
+            }
+            let target = try SystemClientTarget(service: service, host: mappedPort == nil ? host : "127.0.0.1",
+                                                port: mappedPort.map(String.init) ?? port, user: user)
             opening = true
             failure = nil
             Task { @MainActor in

@@ -142,7 +142,11 @@ struct AccountDeskHostChecks {
                     throw DeskHostCheckError("No standalone account file client was available")
                 }
                 try await checkFileBytes(client, root: fixtureRoot)
-                try await checkMappedTCP(port: port.rawValue, credential: credential, manager: services.portMappings)
+                guard let mappingRecord = viewerModel.portMappingRecord(for: device) else {
+                    throw DeskHostCheckError("The account device menu could not resolve its standalone mapping record")
+                }
+                try await checkMappedTCP(port: port.rawValue, credential: credential, manager: services.portMappings,
+                                         viewer: viewerModel, record: mappingRecord)
             }
 
             let deadline = ContinuousClock.now + .seconds(10)
@@ -190,7 +194,8 @@ struct AccountDeskHostChecks {
     }
 
     @MainActor
-    private static func checkMappedTCP(port: UInt16, credential: AccountSessionCredential, manager: PortMappingManager) async throws {
+    private static func checkMappedTCP(port: UInt16, credential: AccountSessionCredential, manager: PortMappingManager,
+                                       viewer: DeskModel, record: ConnectionRecord) async throws {
         let queue = DispatchQueue(label: "quietdesk.wp20.mapping-target")
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
@@ -242,6 +247,18 @@ struct AccountDeskHostChecks {
         guard rejection == PortMappingControl.Rejection.denied.explanation else {
             throw DeskHostCheckError("The actual DeskModel did not preserve the mapping target denial")
         }
+        let rule = PortMappingRule(id: UUID(), deviceID: record.id, name: "Account standalone mapping",
+                                   localPort: 0, target: target, scope: .independent)
+        defer { viewer.portMappings.stop(rule.id) }
+        try viewer.startPortMapping(rule)
+        try await wait("The directory account rule did not reach the real host authorization gate") {
+            manager.pendingTargets.contains(target)
+        }
+        manager.decide(target, allow: false)
+        try await wait("The directory account rule did not respect the real host's denial") {
+            viewer.portMappings.states[rule.id] == .failed(PortMappingControl.Rejection.denied.explanation)
+        }
+        print("PASS Account directory standalone mapping reaches the host without a desktop session and enforces target approval")
 
         // The app requires a physical approval to permit a new target. This loopback
         // fixture authorizes its own synthetic target at the same protocol boundary.

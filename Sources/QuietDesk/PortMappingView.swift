@@ -29,6 +29,8 @@ struct PortMappingView<DeviceProfile: View>: View {
     @State private var sheetFilter: ScopeFilter?
     @State private var editor: MappingEditorSelection?
     @State private var deleting: PortMappingRule?
+    @State private var externalClientRule: PortMappingRule?
+    @State private var openingExternalClient = false
     @State private var error: String?
 
     init(
@@ -86,6 +88,20 @@ struct PortMappingView<DeviceProfile: View>: View {
                     }
                 }
             )
+        }
+        .sheet(item: $externalClientRule) { rule in
+            if case .listening(let port, _) = manager.states[rule.id] {
+                SystemClientConnectionView(dismiss: { externalClientRule = nil },
+                                           opening: $openingExternalClient, mappedPort: port) {
+                    if case .listening(let currentPort, _) = manager.states[rule.id] { return currentPort == port }
+                    return false
+                }
+                .padding(.top, 16)
+                .frame(width: 450)
+            } else {
+                Button(QuietDeskText.text("关闭")) { externalClientRule = nil }
+                    .padding()
+            }
         }
         .confirmationDialog("删除「\(deleting?.name ?? "")」？",
             isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
@@ -493,6 +509,9 @@ struct PortMappingView<DeviceProfile: View>: View {
             .controlSize(.small)
 
             Menu {
+                if case .listening = manager.states[rule.id] {
+                    Button("打开外部客户端…") { externalClientRule = rule }
+                }
                 if let editorGroup {
                     Button("编辑规则…") { beginEditor(for: editorGroup, allowsMachineSelection: allowsMachineSelection, rule: rule) }
                     Divider()

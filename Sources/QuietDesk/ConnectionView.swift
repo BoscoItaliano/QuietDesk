@@ -255,6 +255,16 @@ struct ConnectionView: View {
                     devices: devices, book: account.addressBook, locked: locked || account.snapshot?.phase != .loggedIn,
                     openAccountDevice: { peer in _ = performAttempt { models.connectAccountDevice(peer) != nil } },
                     openFileTransfer: models.openFileTransfer,
+                    openReceivedFiles: {
+                        model.canvas.releaseControl()
+                        model.openReceivedFiles()
+                    },
+                    openPortMapping: openPortMappingWorkspace.map { open in
+                        { peer in
+                            guard let record = model.portMappingRecord(for: peer) else { return }
+                            open(record)
+                        }
+                    },
                     teamDirectory: AccountTeamScope(account.snapshot).map { scope in
                         AccountTeamDirectory(bridge: account.bridge, scope: scope, disabled: locked, allowsHostEnrollment: true,
                                              currentScope: { AccountTeamScope(account.snapshot) }) { device in
