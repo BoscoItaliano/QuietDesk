@@ -6,6 +6,10 @@
 "远程会话工具栏" = "Remote session toolbar";
 "直连控制" = "Direct control";
 "中继控制" = "Relayed control";
+"传输列表" = "Transfer queue";
+"外部客户端" = "External client";
+"交互式终端" = "Interactive terminal";
+"屏幕墙" = "Screen wall";
 "%@后第 %lld 次重连" = "Reconnect attempt %2$lld in %1$@";
 "%@版本 %lld · %@" = "%1$@ version %2$lld · %3$@";
 "%@：%@" = "%1$@: %2$@";

@@ -1,4 +1,5 @@
 import AppKit
+import QuietDeskCore
 import SwiftUI
 
 @MainActor
@@ -11,18 +12,24 @@ final class MacInteractiveTerminalPanel: NSObject, NSWindowDelegate {
          confirmLocal: @escaping () -> Bool = { false }) {
         self.terminal = terminal
         super.init()
-        panel.title = "QuietDesk · 交互式终端"
+        panel.title = "QuietDesk · " + QuietDeskText.text("交互式终端")
         panel.isReleasedWhenClosed = false
         panel.isRestorable = false
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         panel.level = .floating
         panel.delegate = self
-        panel.contentViewController = NSHostingController(rootView: Group {
-            if let hostName {
-                TerminalHostControls(terminal: terminal, sessionName: hostName, confirmLocal: confirmLocal)
-            } else {
-                TerminalViewerControls(terminal: terminal)
+        panel.contentViewController = NSHostingController(rootView: VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                DeskWorkspaceGlyph(symbol: "terminal")
+                DeskSettingsPageHeading(title: QuietDeskText.text("交互式终端"))
+            }
+            DeskSurfaceCard(padding: 14, cornerRadius: 12) {
+                if let hostName {
+                    TerminalHostControls(terminal: terminal, sessionName: hostName, confirmLocal: confirmLocal)
+                } else {
+                    TerminalViewerControls(terminal: terminal)
+                }
             }
         }
         .padding(20)
@@ -70,10 +77,12 @@ private struct TerminalHostControls: View {
                 HStack {
                     Spacer()
                     Button("拒绝") { terminal.close() }
+                        .buttonStyle(DeskButtonStyle(.secondary))
                     Button("允许一次") {
                         guard confirmLocal(), let value = UInt16(port) else { return }
                         terminal.approve(port: value, duration: duration)
                     }
+                    .buttonStyle(DeskButtonStyle(.primary))
                     .disabled((UInt16(port) ?? 0) == 0)
                 }
             } else {
@@ -104,9 +113,11 @@ private struct TerminalViewerControls: View {
                 } else {
                     LabeledContent("被控 Mac 的系统账号") {
                         TextField("账号短名称", text: $user).accessibilityLabel("被控 Mac 的系统账号")
+                            .deskInputBox()
                     }
                     LabeledContent("SSH 主机密钥别名") {
                         TextField("例如 office-mac", text: $alias).accessibilityLabel("SSH 主机密钥别名")
+                            .deskInputBox()
                     }
                     if let command = terminal.sshCommand(user: user, alias: alias) {
                         Text("在系统终端运行下方命令。首次连接时，请向设备所有者核对主机密钥指纹。")
@@ -135,8 +146,10 @@ private struct TerminalViewerControls: View {
                 Spacer()
                 if terminal.hasSession {
                     Button(terminal.state == .requested ? "取消请求" : "断开终端") { terminal.close() }
+                        .buttonStyle(DeskButtonStyle(.secondary))
                 } else {
                     Button("请求终端授权") { terminal.request() }
+                        .buttonStyle(DeskButtonStyle(.primary))
                         .disabled(!terminal.available)
                 }
             }

@@ -155,9 +155,12 @@ final class ConnectionApprovalPanel: NSObject, NSWindowDelegate {
         }
 
         @ViewBuilder private var promptBody: some View {
-            Text(QuietDeskText.text("允许这台设备远程连接？"))
-                .font(.title2.weight(.semibold))
-                .accessibilityAddTraits(.isHeader)
+            HStack(spacing: 10) {
+                DeskWorkspaceGlyph(symbol: "lock.shield", size: 40)
+                Text(QuietDeskText.text("允许这台设备远程连接？"))
+                    .font(.title2.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+            }
             switch prompt {
             case .manual(let name, let number):
                 Text(QuietDeskText.format("请求设备  %@", name))
@@ -169,6 +172,10 @@ final class ConnectionApprovalPanel: NSObject, NSWindowDelegate {
                 Text(number)
                     .font(.system(size: 27, weight: .semibold, design: .monospaced))
                     .textSelection(.enabled)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .foregroundStyle(DeskPalette.accent)
+                    .background(DeskPalette.selection, in: RoundedRectangle(cornerRadius: 8))
                 Text(QuietDeskText.text("同意后，此设备可在共享开启时直接连接。可在「本机共享」撤销信任。"))
                     .foregroundStyle(DeskPalette.secondary)
                     .fixedSize(horizontal: false, vertical: true)

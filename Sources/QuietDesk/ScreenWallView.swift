@@ -76,14 +76,19 @@ struct ScreenWallView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("屏幕墙").font(.title2.bold()).accessibilityAddTraits(.isHeader)
-                    Text("\(wall.tiles.count)/\(ScreenWallStream.maximumDevices) 台 · 每台 480 px / 2 fps · 合计 \(wall.tiles.count) Mbps / \(wall.tiles.count * ScreenWallStream.settings.framesPerSecond) fps")
-                        .font(.caption).foregroundStyle(.secondary)
+                HStack(spacing: 10) {
+                    DeskWorkspaceGlyph(symbol: "rectangle.grid.2x2", size: 40)
+                    DeskSettingsPageHeading(
+                        title: QuietDeskText.text("屏幕墙"),
+                        detail: "\(wall.tiles.count)/\(ScreenWallStream.maximumDevices) 台 · 每台 480 px / 2 fps · 合计 \(wall.tiles.count) Mbps / \(wall.tiles.count * ScreenWallStream.settings.framesPerSecond) fps"
+                    )
                 }
                 Spacer()
                 Button(showsDirectory ? "隐藏设备" : "添加设备", systemImage: "plus") { showsDirectory.toggle() }
-                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
+                    .buttonStyle(DeskButtonStyle(.secondary))
+                Button("关闭") { dismiss() }
+                    .buttonStyle(DeskButtonStyle(.quiet))
+                    .keyboardShortcut(.cancelAction)
             }
             Divider()
             HStack(alignment: .top, spacing: 14) {
@@ -195,7 +200,8 @@ private struct ScreenWallCard: View {
             }
         }
         .padding(8)
-        .background(.quaternary.opacity(0.4), in: .rect(cornerRadius: 9))
+        .background(DeskPalette.cardBackground, in: .rect(cornerRadius: 9))
+        .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(DeskPalette.hairline).allowsHitTesting(false) }
     }
 }
 

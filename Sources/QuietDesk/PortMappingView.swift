@@ -149,7 +149,10 @@ struct PortMappingView<DeviceProfile: View>: View {
     }
 
     private var pageHeading: some View {
-        DeskSettingsPageHeading(title: "TCP 端口映射")
+        HStack(spacing: 10) {
+            DeskWorkspaceGlyph(symbol: "point.3.connected.trianglepath.dotted")
+            DeskSettingsPageHeading(title: QuietDeskText.text("TCP 端口映射"))
+        }
     }
 
     private func mappingActions(groups: [RemoteMachineGroup], selected: RemoteMachineGroup?, filter: ScopeFilter) -> some View {

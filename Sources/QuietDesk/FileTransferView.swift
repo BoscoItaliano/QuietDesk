@@ -8,7 +8,9 @@ struct FileTransferView: View {
 
     var body: some View {
         VStack(spacing: 12) {
-            header
+            DeskSurfaceCard(padding: 12, cornerRadius: 12) {
+                header
+            }
             if session.localFolder != nil { mapping }
             HSplitView {
                 FileBrowserPane(session: session, pane: .local)
@@ -431,7 +433,9 @@ struct FileTransferQueueView: View {
         DeskSurfaceCard(padding: 0) {
             VStack(spacing: 0) {
                 HStack(spacing: 7) {
-                    Text("传输列表").font(.system(size: 14, weight: .semibold))
+                    Label(QuietDeskText.text("传输列表"), systemImage: "list.bullet.rectangle")
+                        .font(.system(size: 14, weight: .semibold))
+                        .accessibilityAddTraits(.isHeader)
                     Text("\(session.tasks.count) 个任务").font(.caption).foregroundStyle(DeskPalette.secondary)
                     Spacer()
                     action("全部开始", "play", enabled: session.tasks.contains { $0.state.canStart || $0.state == .queued },
