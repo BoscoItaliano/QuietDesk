@@ -21,10 +21,16 @@ public enum MobileTouchMode: String, CaseIterable, Equatable, Sendable {
 
 struct MobileTouchPointerGate {
     private(set) var allowsSingleFinger = true
+    private(set) var allowsTwoFingerTap = true
     private var buttonIsDown = false
 
     mutating func beginSequence() {
         allowsSingleFinger = true
+        allowsTwoFingerTap = true
+    }
+
+    mutating func rejectTwoFingerTap() {
+        allowsTwoFingerTap = false
     }
 
     mutating func beginButton() -> Bool {
@@ -42,6 +48,22 @@ struct MobileTouchPointerGate {
         let release = buttonIsDown
         buttonIsDown = false
         return release
+    }
+}
+
+struct MobileTouchTapHistory {
+    private var last: (position: CGPoint, time: TimeInterval, count: Int)?
+
+    mutating func reset() { last = nil }
+
+    mutating func register(at location: CGPoint, time: TimeInterval) -> Int {
+        var count = 1
+        if let last, (0...0.28).contains(time - last.time),
+           hypot(location.x - last.position.x, location.y - last.position.y) <= 12 {
+            count = min(3, last.count + 1)
+        }
+        last = (location, time, count)
+        return count
     }
 }
 

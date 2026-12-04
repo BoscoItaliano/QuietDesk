@@ -1673,8 +1673,21 @@ private struct MobileInteropChecks {
             try require(gate.allowsSingleFinger && gate.beginButton(), "New single-finger gesture stayed blocked")
             try require(gate.takeOver(), "Late pinch failed to release an already pressed button")
             try require(!gate.beginButton() && !gate.endButton(), "Late pinch could restart or release a drag twice")
+            gate.rejectTwoFingerTap()
+            try require(!gate.allowsTwoFingerTap, "Extra contact did not fence off a right click")
             gate.beginSequence()
-            try require(gate.beginButton() && gate.endButton(), "A normal drag did not preserve its down/up pair")
+            try require(gate.allowsTwoFingerTap && gate.beginButton() && gate.endButton(),
+                        "New contact did not restore tap and drag")
+        }
+
+        checkCase("iOS touch tap history counts only nearby, quick repeat taps") {
+            var history = MobileTouchTapHistory()
+            try require(history.register(at: .zero, time: 1) == 1, "Initial tap was not single")
+            try require(history.register(at: CGPoint(x: 5, y: 5), time: 1.2) == 2, "Deliberate double tap was lost")
+            try require(history.register(at: CGPoint(x: 20, y: 5), time: 1.3) == 1, "Distant touch became a double click")
+            try require(history.register(at: CGPoint(x: 20, y: 5), time: 1.6) == 1, "Slow touch became a double click")
+            history.reset()
+            try require(history.register(at: CGPoint(x: 20, y: 5), time: 1.7) == 1, "Reset did not clear click history")
         }
 
         checkCase("iOS MobileViewerSession + MobileInputMapper negotiates CursorShape, sticky shortcuts, relative mouse and Chinese typeTextV1") {
