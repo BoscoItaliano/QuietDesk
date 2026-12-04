@@ -36,6 +36,8 @@ struct SharingView: View {
     @State private var showQRCodeSheet = false
     @State private var showPermissionTroubleshooting = false
     @State private var showPairingSafety = false
+    @AppStorage("unattendedSharingSetupCompleted") private var unattendedSetupCompleted = false
+    @State private var showUnattendedSetup = false
     @State private var deviceToRevoke: ApprovedConnectionDevice?
     @State private var showEncodingDetails = false
     @State private var showBackgroundDetails = false
@@ -86,6 +88,7 @@ struct SharingView: View {
                             VStack(alignment: .leading, spacing: 18) {
                                 ManagedHostRecoverySettings(account: model.services.account)
                                 AccountSharingSettings(account: model.services.account, model: model, hasManualCode: !model.hostCode.isEmpty)
+                                UnattendedSharingSettings(account: model.services.account, model: model)
                                 AccountIDSharingSettings(account: model.services.account)
                                 if locked { sharingLockedNoticeGroup }
                             }
@@ -149,6 +152,25 @@ struct SharingView: View {
             ) {
                 showQRCodeSheet = false
             }
+        }
+        .sheet(isPresented: $showUnattendedSetup) {
+            VStack(alignment: .leading, spacing: 16) {
+                ScrollView {
+                    UnattendedSharingSettings(account: model.services.account, model: model)
+                }
+                HStack {
+                    Button(QuietDeskText.text("取消"), role: .cancel) { showUnattendedSetup = false }
+                    Spacer()
+                    Button(QuietDeskText.text("开启共享")) {
+                        unattendedSetupCompleted = true
+                        showUnattendedSetup = false
+                        model.startHosting()
+                    }
+                    .buttonStyle(DeskButtonStyle(.primary))
+                }
+            }
+            .padding(20)
+            .frame(width: 490, height: 460)
         }
         .sheet(isPresented: $showRelaySettings) {
             RelaySettingsView(
@@ -353,7 +375,11 @@ struct SharingView: View {
                     .buttonStyle(DeskButtonStyle(.danger))
             } else if model.presentationRoom == nil {
                 Button {
-                    model.startHosting()
+                    if !unattendedSetupCompleted, model.services.account.snapshot?.phase == .loggedIn {
+                        showUnattendedSetup = true
+                    } else {
+                        model.startHosting()
+                    }
                 } label: {
                     Label("开启共享", systemImage: "square.and.arrow.up")
                 }
@@ -1170,6 +1196,108 @@ private struct SharingAutoUpdateToggleRow: View {
             ))
             .labelsHidden()
         }
+    }
+}
+
+private struct UnattendedSharingSettings: View {
+    @ObservedObject var account: AccountModel
+    @ObservedObject var model: DeskModel
+    @State private var selection: UUID?
+    @State private var folder: URL?
+    @State private var read = false
+    @State private var write = false
+    @State private var terminal = false
+    @State private var port = "22"
+    @State private var expiring = false
+    @State private var expiresAt = Date().addingTimeInterval(86400)
+    @State private var notice: String?
+    @State private var existing: UnattendedGrant?
+
+    private var state: AccountStateSnapshot? {
+        guard let state = account.snapshot, state.phase == .loggedIn else { return nil }
+        return state
+    }
+
+    private var device: UnattendedGrant.Device? {
+        guard let state, let profile = state.account, let selection,
+              state.devices.contains(where: { $0.uuid == selection && !$0.isSelf }) else { return nil }
+        return .init(server: state.server.url, account: profile.id, peer: selection)
+    }
+
+    var body: some View {
+        if let state {
+            DeskSettingsGroup(title: "无人值守授权") {
+                Text(QuietDeskText.text("仅对已验证的同账号设备生效。首次设置时可在此集中授权。不会开启系统远程登录，也不会绕过系统权限或锁屏。"))
+                    .font(.caption)
+                    .foregroundStyle(DeskPalette.secondary)
+                Picker(QuietDeskText.text("设备"), selection: $selection) {
+                    Text(QuietDeskText.text("选择设备")).tag(UUID?.none)
+                    ForEach(state.devices.filter { !$0.isSelf }) { peer in
+                        Text("\(peer.name) · \(peer.nid)").tag(Optional(peer.uuid))
+                    }
+                }
+                if device != nil {
+                    Button(QuietDeskText.text("选择授权目录…"), action: pickFolder)
+                    if let folder { Text(folder.path).font(.caption).textSelection(.enabled) }
+                    Toggle(QuietDeskText.text("允许读取目录"), isOn: $read)
+                    Toggle(QuietDeskText.text("允许写入目录"), isOn: $write)
+                    Toggle(QuietDeskText.text("允许终端连接"), isOn: $terminal)
+                    if terminal { TextField(QuietDeskText.text("本机 SSH 端口"), text: $port) }
+                    Toggle(QuietDeskText.text("设置到期时间"), isOn: $expiring)
+                    if expiring { DatePicker(QuietDeskText.text("到期时间"), selection: $expiresAt) }
+                    if let existing, !existing.isCurrent() {
+                        Text(QuietDeskText.text("此授权已到期")).font(.caption)
+                    }
+                    HStack {
+                        Button(QuietDeskText.text("保存授权")) { save(revoke: false) }
+                            .disabled(!(read || write || terminal) || ((read || write) && folder == nil)
+                                      || (terminal && (UInt16(port) ?? 0) == 0) || (expiring && expiresAt <= Date()))
+                        Button(QuietDeskText.text("撤销授权"), role: .destructive) { save(revoke: true) }
+                            .disabled(existing?.folder == nil && existing?.terminalPort == nil)
+                    }
+                }
+                if let notice { Text(notice).font(.caption) }
+            }
+            .onChange(of: device, initial: true) { _, _ in reload() }
+        }
+    }
+
+    private func pickFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK { folder = panel.url?.resolvingSymlinksInPath() }
+    }
+
+    private func reload() {
+        existing = nil
+        notice = nil
+        if let device {
+            do { existing = try KeyStore.unattendedGrants.load(device) }
+            catch { notice = error.localizedDescription }
+        }
+        folder = existing?.folder.map { URL(fileURLWithPath: $0.path, isDirectory: true) }
+        read = existing?.folder?.read == true
+        write = existing?.folder?.write == true
+        terminal = existing?.terminalPort != nil
+        port = String(existing?.terminalPort ?? 22)
+        expiring = existing?.expiresAt != nil
+        expiresAt = existing?.expiresAt ?? Date().addingTimeInterval(86400)
+    }
+
+    private func save(revoke: Bool) {
+        guard let device else { return }
+        let directory = !revoke && (read || write) ? folder.map {
+            UnattendedGrant.Folder(path: $0.path, read: read, write: write)
+        } : nil
+        do {
+            try KeyStore.unattendedGrants.save(device, folder: directory, terminalPort: !revoke && terminal ? UInt16(port) : nil,
+                                              expiresAt: !revoke && expiring ? expiresAt : nil)
+            model.unattendedGrantsChanged()
+            reload()
+            notice = QuietDeskText.text(revoke ? "已撤销无人值守授权" : "已保存无人值守授权")
+        } catch { notice = QuietDeskText.text(error.localizedDescription) }
     }
 }
 
