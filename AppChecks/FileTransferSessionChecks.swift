@@ -1,3 +1,4 @@
+import AppKit
 import CryptoKit
 import Foundation
 import Network
@@ -249,6 +250,7 @@ struct FileTransferSessionChecks {
         print("PASS Finder file and folder drops, scoped destinations, and multi-row uploads and downloads")
     }
 
+    @MainActor
     private static func rowToken(_ provider: NSItemProvider) async throws -> Data {
         let type = FileTransferRowDrag.typeIdentifier
         try require(provider.hasItemConformingToTypeIdentifier(type), "Provider did not advertise the internal row type")
@@ -258,7 +260,20 @@ struct FileTransferSessionChecks {
             }
         }
         try require(data != nil, "Internal row type did not provide a drop token")
-        return data ?? Data()
+        guard let data else { return Data() }
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let item = NSPasteboardItem()
+        let rowType = NSPasteboard.PasteboardType(type)
+        try require(item.setData(data, forType: rowType) && pasteboard.writeObjects([item]),
+                    "Could not write the row token to the pasteboard")
+        try require(pasteboard.availableType(from: [.fileURL, rowType]) == rowType,
+                    "AppKit drag pasteboard did not advertise the row type")
+        try require(pasteboard.availableType(from: [.fileURL, .string]) == nil,
+                    "Internal row drag advertised a Finder URL or plain text")
+        let bytes = pasteboard.data(forType: rowType)
+        try require(bytes == data, "AppKit drag pasteboard did not round-trip the row token")
+        return bytes ?? Data()
     }
 
     @MainActor

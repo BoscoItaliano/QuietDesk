@@ -74,6 +74,14 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleIdentifier</key><string>local.quietdesk.app</string>
   <key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
   <key>CFBundleLocalizations</key><array><string>zh-Hans</string><string>en</string></array>
+  <key>UTExportedTypeDeclarations</key>
+  <array>
+    <dict>
+      <key>UTTypeIdentifier</key><string>com.quietdesk.file-center-rows</string>
+      <key>UTTypeDescription</key><string>QuietDesk File Center Row Token</string>
+      <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+    </dict>
+  </array>
   <key>CFBundleName</key><string>QuietDesk</string>
   <key>CFBundleDisplayName</key><string>QuietDesk</string>
   <key>CFBundleExecutable</key><string>QuietDesk</string>
