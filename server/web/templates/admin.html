@@ -120,7 +120,8 @@
 <div class="check-row span-all"><label class="checkbox">
 <input type="checkbox" name="allowClientOverride"{{if $d.AllowClientOverride}} checked{{end}}>允许客户端在「账号线路」中单独切换自动 / 固定节点</label></div>
 <div class="form-actions"><span class="foot-note">保存后将实时推送至在线客户端；关闭客户端自选后所有设备统一遵循此模式。</span><button name="action" value="routing">保存调度模式</button></div></form></section>{{end}}
-<div class="table-wrap">
+<section class="panel record-panel"><div class="panel-head"><div><h2>公共组网实例</h2><p class="panel-sub">查看账号分配、节点容量与健康。</p></div><a class="btn-secondary btn-sm" href="/admin/networks#edit-network">接入 Headscale</a></div>
+<div class="table-wrap inset-table" tabindex="0" role="region" aria-label="公共组网实例">
 <table class="networks-table has-actions">
 <thead>
 <tr>
@@ -152,7 +153,7 @@
 <input type="hidden" name="node" value="{{.ID}}">
 <button class="danger btn-sm" name="action" value="orphan" data-confirm="清理此孤儿节点？">清理</button></form></td></tr>{{end}}{{else}}
 <tr>
-<td colspan="4" class="empty-cell">尚未接入 Headscale</td></tr>{{end}}</tbody></table></div>
+<td colspan="4" class="empty-cell">尚未接入 Headscale</td></tr>{{end}}</tbody></table></div></section>
 {{template "network-migrations" .}}
 <section class="panel" id="edit-network">
 <div class="panel-head"><div><h2>{{if $d.Form.ID}}编辑实例{{else}}接入 Headscale{{end}}</h2><p class="panel-sub">登记 Headscale 控制面地址、管理 API Key、容量阈值与访问控制隔离模式</p></div></div>

@@ -790,6 +790,47 @@ code, .mono {
   outline-offset: -2px;
 }
 
+.install-launch, .dialog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.install-launch { background: linear-gradient(115deg, var(--bg-selection), var(--bg-card) 64%); }
+.install-launch > button, .dialog-header > button { flex: none; }
+
+.enrollment-dialog {
+  inset: 0;
+  width: min(40rem, calc(100% - 24px));
+  max-height: calc(100dvh - 24px);
+  padding: clamp(16px, 3vw, 26px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  color: var(--ink);
+  background: var(--bg-card);
+  border: 1px solid #fff;
+  border-radius: 22px;
+  box-shadow: var(--shadow-elevated);
+}
+
+.enrollment-dialog::backdrop { background: #17314c77; }
+.dialog-header h2 { font-size: clamp(18px, 3vw, 23px); }
+.enrollment-dialog > .panel-sub { margin: 12px 0 18px; }
+.enrollment-dialog [data-enrollment-status]:empty { display: none; }
+.enrollment-dialog [data-enrollment-result] {
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-ctrl);
+  background: var(--bg-subtle);
+}
+.enrollment-dialog .copy-source {
+  min-width: 0;
+  background: #183755;
+  color: #f2f8ff;
+}
+.enrollment-dialog [data-enrollment-result] > .foot-note { margin: 10px 0 0; }
+
 .danger-panel {
   border-color: #fecdd3;
 }

@@ -98,6 +98,13 @@ for (const button of document.querySelectorAll("[data-copy]")) {
   });
 }
 
+for (const button of document.querySelectorAll("[data-open-enrollment]")) {
+  const dialog = document.getElementById(button.dataset.openEnrollment);
+  if (!(dialog instanceof HTMLDialogElement)) continue;
+  button.addEventListener("click", () => dialog.showModal());
+  dialog.querySelector("[data-close-enrollment]").addEventListener("click", () => dialog.close());
+}
+
 for (const form of document.querySelectorAll("[data-node-enrollment]")) {
   form.addEventListener("submit", async event => {
     event.preventDefault();

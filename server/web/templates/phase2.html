@@ -22,7 +22,8 @@
 <textarea class="copy-source" id="ticket-keys" readonly rows="2">{{$d.KeyFile}}</textarea>
 <div class="form-actions"><span class="foot-note">部署至中继节点的 <code>--ticket-key-file</code> 路径。</span><div class="action-row"><button class="secondary btn-sm" type="button" data-copy="ticket-keys">复制公钥</button><small class="badge badge-neutral copy-status" role="status"></small></div></div>
 {{else}}<p>暂无可用的票据公钥。</p>{{end}}</section>
-<div class="table-wrap"><table class="relay-table{{if $d.Super}} has-actions{{end}}"><thead><tr><th>节点</th><th>健康、版本与能力</th><th>启动参数</th>{{if $d.Super}}<th class="col-actions">操作</th>{{end}}</tr></thead>
+<section class="panel record-panel"><div class="panel-head"><div><h2>中继节点</h2><p class="panel-sub">查看 TLS 接入、健康与票据能力。</p></div>{{if $d.Super}}<a class="btn-secondary btn-sm" href="/admin/relays#edit-relay">新增中继</a>{{end}}</div>
+<div class="table-wrap inset-table" tabindex="0" role="region" aria-label="中继节点"><table class="relay-table{{if $d.Super}} has-actions{{end}}"><thead><tr><th>节点</th><th>健康、版本与能力</th><th>启动参数</th>{{if $d.Super}}<th class="col-actions">操作</th>{{end}}</tr></thead>
 <tbody>{{range $d.Rows}}<tr>
 <td><strong>{{.Name}}</strong><small>{{.ID}}{{if .Region}} · {{.Region}}{{end}}</small><small class="mono">{{.Address}}</small>{{if .CertSHA256}}<small>已固定证书指纹</small>{{end}}</td>
 <td>{{template "relay-badge" .}}{{if .Health.Version}}<small>版本 {{.Health.Version}}</small>{{end}}
@@ -37,7 +38,7 @@
 {{if not .UsageConfigured}}<button class="secondary btn-sm" name="action" value="provision-usage">生成用量密钥</button>{{end}}
 {{if .Enabled}}<button class="secondary btn-sm" name="action" value="check">自检</button><button class="secondary btn-sm" name="action" value="disable">停用</button>{{else}}<button class="btn-sm" name="action" value="enable">启用</button>{{end}}
 <button class="danger btn-sm" name="action" value="delete" data-confirm="删除此平台中继节点？">删除</button></form></td>{{end}}
-</tr>{{else}}<tr><td colspan="{{if $d.Super}}4{{else}}3{{end}}" class="empty-cell">尚未登记中继节点</td></tr>{{end}}</tbody></table></div>
+</tr>{{else}}<tr><td colspan="{{if $d.Super}}4{{else}}3{{end}}" class="empty-cell">尚未登记中继节点</td></tr>{{end}}</tbody></table></div></section>
 {{if $d.Super}}<section class="panel" id="edit-relay">
 <div class="panel-head"><div><h2>{{if $d.Editing}}编辑中继{{else}}新增中继{{end}}</h2><p class="panel-sub">注册平台 TLS 中继接入端点与可选叶证书指纹固定策略</p></div></div>
 <form method="post" class="form-grid"><input type="hidden" name="csrf" value="{{.CSRF}}">
@@ -51,14 +52,15 @@
 {{end}}
 
 {{define "sessions"}}{{$d:=.Data}}
-{{if $d.Admin}}<form method="get" class="filters session-filters joined-toolbar">
+{{if $d.Admin}}<form method="get" class="filters session-filters">
 <label>账号 ID 或用户名<input name="account" value="{{$d.Account}}" maxlength="128" placeholder="用户名或账号 UUID"></label>
 <label>设备 ID<input name="device" value="{{$d.Device}}" placeholder="9 位设备 ID"></label>
 <label>自（UTC）<input name="from" type="date" value="{{$d.From}}"></label>
 <label>至（UTC）<input name="to" type="date" value="{{$d.To}}"></label>
 <label>结果<select name="result"><option value="">全部结果</option>{{range $d.Results}}<option value="{{.Value}}"{{if eq .Value $d.Result}} selected{{end}}>{{.Label}}</option>{{end}}</select></label>
 <div class="filter-actions"><button>查询</button></div></form>{{end}}
-<div class="table-wrap{{if $d.Admin}} joined-table{{end}}"><table{{if $d.Admin}} class="has-actions"{{end}}><thead><tr>{{if $d.Admin}}<th>主控</th><th>被控</th>{{else}}<th>本方角色</th><th>对端设备 ID</th>{{end}}
+{{if $d.Admin}}<section class="panel record-panel"><div class="panel-head"><h2>会话记录</h2></div>{{end}}
+<div class="table-wrap{{if $d.Admin}} inset-table{{end}}" tabindex="0" role="region" aria-label="会话记录"><table{{if $d.Admin}} class="has-actions"{{end}}><thead><tr>{{if $d.Admin}}<th>主控</th><th>被控</th>{{else}}<th>本方角色</th><th>对端设备 ID</th>{{end}}
 <th>申请时间</th><th>线路</th><th>时长</th><th>状态</th><th>结果</th>{{if $d.Admin}}<th class="col-actions">操作</th>{{end}}</tr></thead>
 <tbody>{{range $d.Rows}}<tr>{{if $d.Admin}}<td><strong>{{.Viewer}}</strong><small class="mono">{{nid .ViewerNID}}</small></td><td><strong>{{.Host}}</strong><small class="mono">{{nid .HostNID}}</small></td>{{else}}
 <td>{{.Direction}}</td><td class="mono">{{nid .CounterpartNID}}</td>{{end}}
@@ -68,6 +70,6 @@
 <td>{{if .Result}}<span class="badge {{if eq .Result "成功"}}badge-ok{{else if eq .Result "管理员结束"}}badge-neutral{{else if eq .Result "超时"}}badge-warn{{else}}badge-danger{{end}}">{{.Result}}</span>{{else}}—{{end}}</td>{{if $d.Admin}}<td class="col-actions">{{if .CanEnd}}<form method="post" class="inline justify-end">
 <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
 <button class="danger btn-sm" name="action" value="end" data-confirm="结束此会话并撤销其临时互通授权？">结束会话</button></form>{{end}}</td>{{end}}
-</tr>{{else}}<tr><td colspan="{{if $d.Admin}}8{{else}}7{{end}}" class="empty-cell">没有匹配的连接记录</td></tr>{{end}}</tbody></table></div>
+</tr>{{else}}<tr><td colspan="{{if $d.Admin}}8{{else}}7{{end}}" class="empty-cell">没有匹配的连接记录</td></tr>{{end}}</tbody></table></div>{{if $d.Admin}}</section>{{end}}
 {{if $d.More}}<p class="muted">仅显示前 250 条记录。</p>{{end}}
 {{end}}
