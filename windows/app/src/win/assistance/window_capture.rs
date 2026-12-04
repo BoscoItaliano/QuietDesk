@@ -8,7 +8,7 @@ use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::*;
 use windows::Graphics::DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat};
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{E_NOINTERFACE, E_POINTER, HWND, LPARAM};
+use windows::Win32::Foundation::{E_NOINTERFACE, E_POINTER, HWND, LPARAM, S_OK};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
@@ -313,7 +313,8 @@ impl WindowCapture {
         for _ in 0..2 {
             match self.pool.TryGetNextFrame() {
                 Ok(frame) => newest = Some(frame),
-                Err(error) if error.code() == E_POINTER => break,
+                // windows-rs projects a successful null frame from an empty pool as Error::empty() (S_OK).
+                Err(error) if matches!(error.code(), S_OK | E_POINTER) => break,
                 Err(error) => return Err(read(error)),
             }
         }
@@ -489,20 +490,27 @@ mod tests {
         let target = SelectedWindow::bind(choice).unwrap();
         let mut capture = WindowCapture::open(&target).unwrap();
         let mut pixels = Vec::new();
-        let limit = Instant::now() + Duration::from_secs(5);
-        loop {
-            assert!(Instant::now() < limit, "the selected WGC source supplied no fixture frame");
-            pump_messages();
-            if let WindowFrame::Pixels((width, height)) = capture.grab(&mut pixels).unwrap() {
-                assert!(pixels.as_chunks::<4>().0.iter().all(|pixel| pixel[..3] != [217, 31, 4]));
-                for (x, y) in [(width / 4, height / 2), (3 * width / 4, height / 2)] {
-                    let index = (y * width + x) * 4;
-                    assert_eq!(&pixels[index..index + 3], &[9, 71, 213]);
+        let mut wait_for_picture = |previous_width| {
+            let limit = Instant::now() + Duration::from_secs(5);
+            loop {
+                assert!(Instant::now() < limit, "the selected WGC source supplied no fixture frame at the new size");
+                pump_messages();
+                if let WindowFrame::Pixels((width, height)) = capture.grab(&mut pixels).unwrap()
+                    && width > previous_width
+                {
+                    assert!(pixels.as_chunks::<4>().0.iter().all(|pixel| pixel[..3] != [217, 31, 4]));
+                    for (x, y) in [(width / 4, height / 2), (3 * width / 4, height / 2)] {
+                        let index = (y * width + x) * 4;
+                        assert_eq!(&pixels[index..index + 3], &[9, 71, 213]);
+                    }
+                    return width;
                 }
-                break;
+                std::thread::sleep(Duration::from_millis(10));
             }
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        };
+        let initial_width = wait_for_picture(0);
+        unsafe { SetWindowPos(selected_fixture.0, None, 0, 0, 340, 180, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) }.unwrap();
+        wait_for_picture(initial_width);
         drop(selected_fixture);
         assert!(target.check().is_err(), "the closed source must end the session");
     }
