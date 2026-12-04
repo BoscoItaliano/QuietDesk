@@ -1,6 +1,6 @@
 # QuietDesk 开发与验证
 
-在仓库根目录运行以下命令。macOS 14+ 使用 SwiftUI/AppKit。Windows 10/11 使用 Rust 与 Win32。iOS/iPadOS 17+ 使用 SwiftUI/UIKit，复用 Swift 协议核心。Android 10+（API 29）使用原生 Java View，通过 JNI 复用 Rust 协议核心。四端分别构建，互通检查使用同一套桌面线格式。开发约束与历史验证分别见 [AGENTS.md](../AGENTS.md) 和 [构建与检查记录](../BUILD-AND-CHECKS.md)。
+在仓库根目录运行以下命令。macOS 14+ 使用 SwiftUI/AppKit。Windows 10/11 使用 Rust 与 Win32。iOS/iPadOS 17+ 使用 SwiftUI/UIKit，复用 Swift 协议核心。Android 10+（API 29）使用原生 Java View，通过 JNI 复用 Rust 协议核心。四端分别构建，互通检查使用同一套桌面线格式。开发约束见 [AGENTS.md](../AGENTS.md)。
 
 ## 环境与代码入口
 
@@ -47,7 +47,7 @@ python3 scripts/package-app.py
 - [build-windows.sh](../scripts/build-windows.sh) 接受 `all`、`x64`、`arm64` 与 `--build-only`。目标分别为 `x86_64-pc-windows-gnullvm` 与 `aarch64-pc-windows-gnullvm`。[windows-toolchain.sh](../scripts/windows-toolchain.sh) 在仓库根目录通过 `source` 加载，校验固定的 llvm-mingw 下载并配置各目标链接器，调用 [windows-cmake.sh](../scripts/windows-cmake.sh) 与 [windows-openssl-arm64.sh](../scripts/windows-openssl-arm64.sh)。交叉 Clippy 可在同一 shell 加载工具链后，从 `windows/` 运行 `cargo clippy --locked --target x86_64-pc-windows-gnullvm -p quietdesk-app -- -D warnings`，ARM64 改用对应目标。
 - 打包模式检查 PE32+ GUI 与机器架构，通过对应 `objdump` 核对 DLL 导入白名单，验证本架构 ZIP，输出 `QuietDesk-<版本>-Windows-x64.zip` 和 `QuietDesk-<版本>-Windows-arm64.zip` 及校验清单。默认输出 `outputs/windows/`，可用 `QUIETDESK_WINDOWS_DIST_DIR` 和 `QUIETDESK_WINDOWS_TARGET_DIR` 隔离输出与 Cargo 缓存。`--build-only` 只编译。
 - [run-windows-interop-checks.sh](../scripts/run-windows-interop-checks.sh) 在 macOS 上运行原生 Rust 与 Swift 的双向回环。传 `--rust-only` 可只运行前置 Rust 检查及 probe 构建。[run-windows-wine-checks.sh](../scripts/run-windows-wine-checks.sh) 需要 Docker，运行 x64 Win32 程序、隔离剪贴板、虚拟音频、GDI/GStreamer 桌面与会话。Wine 结果只覆盖该运行环境。
-- 在具有 Inno Setup 6 的 Windows 上，从便携 ZIP 生成两架构的 `*-Setup.exe`，例如 `python scripts/package-windows-installer.py --dist-dir outputs/windows --arch all`。可用 `--version`、`--build` 和 `--iscc` 明确指定版本与编译器。脚本、[安装器](../windows/installer/QuietDesk.iss) 和 [CI](../.github/workflows/ci.yml) 覆盖生成、校验与 Windows runner 上的 x64 静默安装/卸载。ARM64 包需要 ARM64 Windows 实机验收。设备和功能验收见 [Windows 实施状态](windows-plan.md)。
+- 在具有 Inno Setup 6 的 Windows 上，从便携 ZIP 生成两架构的 `*-Setup.exe`，例如 `python scripts/package-windows-installer.py --dist-dir outputs/windows --arch all`。可用 `--version`、`--build` 和 `--iscc` 明确指定版本与编译器。脚本、[安装器](../windows/installer/QuietDesk.iss) 和 [CI](../.github/workflows/ci.yml) 覆盖生成、校验与 Windows runner 上的 x64 静默安装/卸载。ARM64 包需要 ARM64 Windows 实机验收。受管版的安装、升级和服务验证步骤见 [Windows 受管安装](windows-managed-installation.md)。
 
 ## iOS / iPadOS
 
@@ -69,7 +69,7 @@ python3 scripts/package-app.py
 
 [build-android.sh](../scripts/build-android.sh) 接受 `all`、`arm64`、`x86_64`。默认 `all` 输出 arm64-v8a 专用包和含 arm64-v8a、x86_64 的 universal 包到 `outputs/android/`，可用 `QUIETDESK_ANDROID_WORK_DIR` 和 `QUIETDESK_ANDROID_DIST_DIR` 隔离。APK 压缩 `.so` 以符合应用内更新的 64 MiB 上限，Android 在安装时解压原生库。原生库使用 16 KB ELF 页对齐，打包后执行 `zipalign -c -P 16 4` 与 `apksigner verify --print-certs`。设备上加载原生库需要 16 KB 页设备或对应测试环境验证。
 
-本地开发默认用工作目录内的开发密钥。配置发布签名时使用仓库外密钥库和 `QUIETDESK_ANDROID_KEYSTORE`、`QUIETDESK_ANDROID_KEYSTORE_PASS`、`QUIETDESK_ANDROID_KEY_ALIAS`，可用 `QUIETDESK_ANDROID_SIGNING_CERT_SHA256` 固定预期签名者。跨版本升级需要同包名与系统接受的签名身份。设备运行与升级边界见 [移动端实施状态](mobile-plan.md)。
+本地开发默认用工作目录内的开发密钥。配置发布签名时使用仓库外密钥库和 `QUIETDESK_ANDROID_KEYSTORE`、`QUIETDESK_ANDROID_KEYSTORE_PASS`、`QUIETDESK_ANDROID_KEY_ALIAS`，可用 `QUIETDESK_ANDROID_SIGNING_CERT_SHA256` 固定预期签名者。跨版本升级需要同包名与系统接受的签名身份。安装和升级步骤见[移动端使用指南](mobile.md)。
 
 ## Go 中继和内置网络节点
 
@@ -92,7 +92,7 @@ go -C tailnet test -mod=readonly -tags ts_omit_logtail ./...
 
 ## 账号服务与四端内核
 
-[server/](../server) 包含 Go HTTPS 服务、SQLite 模式、管理后台和隔离部署夹具。[account/wire](../account/wire) 定义共用线格式，[account/kernel](../account/kernel) 实现登录、目录、账号线路和 QDAX。桌面使用 `QuietDeskTailnet --account` 子进程。移动端在现有 Go 动态库或静态库中调用 `qd_account_*`。构建设置 `QUIETDESK_ACCOUNT_SERVER` 可填写默认 HTTPS 地址，空值保留首次配置流程。 [账号设计](account/README.md) · [部署和打包](../server/README.md)
+[server/](../server) 包含 Go HTTPS 服务、SQLite 模式、管理后台和隔离部署夹具。[account/wire](../account/wire) 定义共用线格式，[account/kernel](../account/kernel) 实现登录、目录、账号线路和 QDAX。桌面使用 `QuietDeskTailnet --account` 子进程。移动端在现有 Go 动态库或静态库中调用 `qd_account_*`。构建设置 `QUIETDESK_ACCOUNT_SERVER` 可填写默认 HTTPS 地址，空值保留首次配置流程。 [账号线格式](account/03-wire-formats.md) · [服务 API](account/04-server-api.md) · [部署和打包](../server/README.md)
 
 ```sh
 ./scripts/build-server.sh
@@ -106,11 +106,13 @@ python3 scripts/check-server-docker.py
 
 Headscale 检查使用固定版本，默认按发行校验值核验下载。已有核验过的本地二进制可通过 `QUIETDESK_HEADSCALE_BIN` 指定。互通检查使用短期测试账号、独立数据目录与回环服务。正式环境的权限、存储、部署和公网线路另行验收。
 
-### 阶段四验收与运维构建
+### 运维构建与检查
 
 - Headscale 有默认 API 检查及 `--connectivity`、`--grants`、`--personal`、`--migrate` 四个模式。默认检查单独运行，四种模式可以在一次命令里组合。中继客户端另有 `--ticket` 和 `--build-only`，真实票据和旧接入码场景均纳入回归。
 - 发布源码的版本与构建号应在干净检出中核对。账号服务构建后运行 `python3 scripts/package-server.py outputs/server`，再校验 Linux 两种架构的清单与 SHA-256。检查服务器与中继的 Docker 部署时使用独立项目名和数据卷。
-- 压测运行在隔离服务和专用数据库中。复测保留命令、运行时、配置、端到端延迟与过程日志，在输出记录中区分真实 Headscale、假节点和四端原生夹具。容量数字、证据与真机范围见[容量记录](account/10-capacity.md)和[最终核对](account/11-final-verification.md)。
+- 压测运行在隔离服务和专用数据库中。复测保留命令、运行时、配置、端到端延迟与过程日志，在输出记录中区分真实 Headscale、假节点和四端原生夹具。
+
+企业部署可按需配置[组织与设备](account/12-organizations.md)、[OIDC 网页登录](guides/enterprise-oidc.md)和[外部系统集成](guides/integrations.md)。
 
 ## 更新签名与发布
 
@@ -148,4 +150,4 @@ python3 scripts/check-update-tool.py \
 | 独立运行 | `scripts/run-connection-approval-checks.sh` 构建 Swift 审批专项，使用临时凭据和回环。 `scripts/run-mobile-interop-checks.sh` 构建并运行 Swift、Rust JNI 与 Go 的 macOS 测试夹具，接受 `--build-only` 或 `--run-only`。Windows 互通与 Wine 也在全量脚本之外。 |
 | 工具与依赖 | `python3 -m unittest discover -s scripts/tests -p 'test_*.py' -v`。 `python3 scripts/check-cargo-lock-age.py` 检查 `windows/Cargo.lock` 中注册表版本的默认七天冷却期，需要访问注册表元数据。 `scripts/check-update-tool.py`、`scripts/check-relay-docker.py` 和 `scripts/check-cert-pin.sh` 的用法见上文。 |
 
-涉及网络、权限、硬件媒体、安装和升级的交付记录要写明系统、架构、连接方向、包与提交。按实际运行环境记录静态检查、合成测试、本机回环、Wine、虚拟机、模拟器或物理真机。最新留档与待验项目见 [构建与检查记录](../BUILD-AND-CHECKS.md)。
+涉及网络、权限、硬件媒体、安装和升级的交付记录要写明系统、架构、连接方向、包与提交。按实际运行环境记录静态检查、合成测试、本机回环、Wine、虚拟机、模拟器或物理真机。

@@ -50,16 +50,3 @@ terms, or a separate approved vendor deployment. WASAPI loopback captures
 existing render audio and does not create an input device.
 [Microsoft WASAPI loopback](https://learn.microsoft.com/en-us/windows/win32/coreaudio/loopback-recording)
 · [Microsoft driver signing](https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/code-signing-reqs)
-
-## QuietDesk integration
-
-RWP-33 already uses independent reverse voice audio with Opus and a playout
-epoch in `Sources/QuietDeskCore/RemoteAudio.swift` and
-`windows/core/src/audio_session.rs`. The Windows playback worker in
-`windows/app/src/win/audio.rs` renders to the default console endpoint. Its
-microphone worker uses the default communications capture device. Production
-mapping needs its own selected source ID, separate consent and lease, and an
-explicit destination endpoint sink fed by decoded PCM. Invalidation must stop
-and flush that sink rather than reopen a default endpoint, and rejoining must
-require new approval. The existing push-to-talk endpoint and permissions
-continue to serve voice chat.

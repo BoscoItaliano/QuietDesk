@@ -83,7 +83,7 @@ Windows 被控端支持模拟键入（`typeTextV1`）。iOS / iPadOS 与 Android
 ## 画面与声音
 
 - **视频。** 支持 H.264，主控和被控界面中的画质档位最高为 60 fps。主控可调画质档位，被控可设置编码上限。可用时优先 GPU 采集、转换和硬件编码，硬件或 Desktop Duplication 不可用时可回退到其他采集路径或软件编码。实际帧率由显示器、编码器、画面变化和线路决定。
-- **线路。** 先用 TLS 建立控制会话，再验证加密 UDP，支持时使用纠错和有限补传。UDP 不通可自动使用独立 TCP 视频，必要时在控制连接上传媒体。当前路线、帧率、延迟和分辨率看会话状态。[UDP / TCP 传输](udp-tcp-transport.md)
+- **线路。** 先用 TLS 建立控制会话，再验证加密 UDP，支持时使用纠错和有限补传。UDP 不通可自动使用独立 TCP 视频，必要时在控制连接上传媒体。当前路线、帧率、延迟和分辨率看会话状态。[线路质量与诊断](performance-diagnostics.md)
 - **声音与暂停。** 工具栏的声音开关可让支持的主机发送 48 kHz 双声道 Opus 系统声音。Windows 默认输出设备改变时检查播放端和采集端。窗口最小化或持续在后台时可能暂停画面。恢复窗口后等新首帧再操作。
 
 ## 剪贴板与文件
@@ -116,8 +116,8 @@ Windows 被控端支持模拟键入（`typeTextV1`）。iOS / iPadOS 与 Android
 | 文件未出现在目录 | 检查接收确认与会话提示。Mac 目录优先在 Finder 内粘贴，Windows 可检查接收缓存 |
 | 更新失败 | 核对架构，检查当前用户写入权限及是否仍有活动远控 |
 
-日志位于 `%LOCALAPPDATA%\QuietDesk\logs\quietdesk*.log`，按大小轮转。设置与受 DPAPI 保护的保存凭据位于 `%APPDATA%\QuietDesk\settings.json`。报障时描述两端版本、线路、权限和现象，发送截图或日志前检查敏感信息。[开发和互通检查](development.md) · [构建与验证记录](../BUILD-AND-CHECKS.md)
+日志位于 `%LOCALAPPDATA%\QuietDesk\logs\quietdesk*.log`，按大小轮转。设置与受 DPAPI 保护的保存凭据位于 `%APPDATA%\QuietDesk\settings.json`。报障时描述两端版本、线路、权限和现象，发送截图或日志前检查敏感信息。[开发和互通检查](development.md)
 
 ## 检查
 
-仓库的 [Windows 互通检查](../scripts/run-windows-interop-checks.sh) 覆盖 Windows 与 macOS 的回环建连及协议行为。[Wine 冒烟检查](../scripts/run-windows-wine-checks.sh) 在虚拟桌面上运行 Windows 可执行文件。实际 Windows 设备的显卡采集、系统硬件编解码、多显示器 DPI、实体键鼠和系统权限仍需以该设备上的结果为准。[开发与验证范围](development.md) · [构建记录](../BUILD-AND-CHECKS.md)
+仓库的 [Windows 互通检查](../scripts/run-windows-interop-checks.sh) 覆盖 Windows 与 macOS 的回环建连及协议行为。[Wine 冒烟检查](../scripts/run-windows-wine-checks.sh) 在虚拟桌面上运行 Windows 可执行文件。实际 Windows 设备的显卡采集、系统硬件编解码、多显示器 DPI、实体键鼠和系统权限仍需以该设备上的结果为准。[开发与验证范围](development.md)

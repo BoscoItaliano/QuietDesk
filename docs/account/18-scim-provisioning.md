@@ -4,7 +4,7 @@
 
 ## 配置
 
-1. 按 [企业 OIDC 配置](../agent-plan/enterprise-oidc.md) 设置组织对应的 OIDC 提供方。SCIM 的 User `externalId` 必须是该提供方为同一客户端发给 QuietDesk 的稳定 `sub`，注意 pairwise subject 的客户端范围。邮箱和用户名仅作目录属性。
+1. 设置组织对应的 OIDC 提供方。SCIM 的 User `externalId` 必须是该提供方为同一客户端发给 QuietDesk 的稳定 `sub`，注意 pairwise subject 的客户端范围。邮箱和用户名仅作目录属性。[企业 OIDC 配置](../guides/enterprise-oidc.md)
 2. 为每个组织单独生成 32 字节随机值并编码为 64 个十六进制字符。将该值作为供应方的 Bearer 凭据，对这 64 个字符计算 SHA-256（处理时不附加换行）。只把十六进制摘要写进配置。配置文件设为 `0600`，通过 `QUIETDESK_SERVER_SCIM_CONFIG_FILE` 提供路径，变更后重启账号服务。容器部署可通过覆盖文件只读挂载并传入该变量。
 
    ```json

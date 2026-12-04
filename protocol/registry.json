@@ -1129,7 +1129,7 @@
       "rust": "SurroundSystemAudio",
       "direction": "both",
       "requires": "remoteAudioV1 and native system capture and render layout negotiation",
-      "example": "../docs/agent-plan/rwp-90-media-presets.md"
+      "example": "README.md"
     }
   ],
   "fixtures": "fixtures/rwp-01",

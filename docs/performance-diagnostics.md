@@ -58,4 +58,4 @@ python3 -m unittest discover -s scripts/tests -p test_performance_report.py -v
 
 固定画面与设置做同一路线的重复对照。视频体读取变慢时看 `sendQueue`、`pendingSendBytes`、RTT、丢片和目标码率。随后比较 `encode`、`decode` 和 `decodeToDisplay`。同一观察可能包含几段重叠时间，两端单调时钟无共同原点，不能直接相减或把摘要串接成屏幕到屏幕延迟。实际可见延迟需独立观测，例如录下输入事件和屏幕响应。
 
-[构建与检查记录](../BUILD-AND-CHECKS.md) 含日志、合成视频和弱网回环检查。真实长尾、局域网与公网对照、物理设备上屏和诊断开销须结合本机测量。辅助资料见 [TCP 确认策略](transport-latency-fix.md) 与 [局域网视频突发](lan-video-bursts.md)。
+排查快速滚动或切换窗口的延迟时，固定两端显示设置、画质和动态内容，对照关键帧大小（`keyframeBytes`）、发送积压（`pendingSendBytes`）与接收侧组帧、解码时间。再用「仅使用 TCP」新建同一线路的会话，记录实际选用的独立视频或兼容控制连接，对照 `receiveBody`、`videoAck` 和 TCP 重传字节数。

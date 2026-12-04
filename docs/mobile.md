@@ -2,7 +2,7 @@
 
 [返回首页](../README.md) · [完整使用指南](usage.md) · [Windows 指南](windows.md) · [安全与隐私](security.md)
 
-QuietDesk 可以用手机或平板控制 Mac、Windows 或正在共享的 Android 设备。iOS / iPadOS 是控制端，Android 同时可免 Root 共享屏幕和接收操作。先更新需要连接的两端，具体的会话入口由被控端协商出的能力决定。
+QuietDesk 可以用手机或平板控制 Mac、Windows 或正在共享的 Android 设备。iOS / iPadOS 可作主控端，也可在临时协助中授权他人观看本机屏幕。Android 可免 Root 共享屏幕和接收操作。先更新需要连接的两端，具体的会话入口由被控端协商出的能力决定。
 
 ## 安装
 
@@ -13,7 +13,7 @@ QuietDesk 可以用手机或平板控制 Mac、Windows 或正在共享的 Androi
 
 首次安装从 [GitHub Releases](https://github.com/nXiaoK/QuietDesk/releases) 下载，校验值在同一版的 `SHA256SUMS-<版本>-iOS.txt` 或 `SHA256SUMS-<版本>-Android.txt`。
 
-- **iPhone 与 iPad。** IPA 按无签名发布构建，无需付费开发者账号专属权限。Apple Personal Team 签名的描述文件 7 天到期，按安装工具提示续签。按 TrollStore 公布的系统范围，能同时满足 QuietDesk 最低版本要求的是 iOS / iPadOS 17.0。覆盖安装尽量沿用相同的签名方式、标识与团队，以便继续访问原应用数据和钥匙串项。[Apple 个人账号说明](https://developer.apple.com/help/account/basics/about-your-developer-account) · [TrollStore 支持范围](https://github.com/opa334/TrollStore)
+- **iPhone 与 iPad。** IPA 按无签名方式发布。使用系统屏幕广播时，主应用和广播扩展的签名及描述文件均需允许同一 App Group。Apple Personal Team 签名的描述文件 7 天到期，按安装工具提示续签。按 TrollStore 公布的系统范围，能同时满足 QuietDesk 最低版本要求的是 iOS / iPadOS 17.0。覆盖安装尽量沿用相同的签名方式、标识与团队，以便继续访问原应用数据和钥匙串项。[Apple 个人账号说明](https://developer.apple.com/help/account/basics/about-your-developer-account) · [TrollStore 支持范围](https://github.com/opa334/TrollStore)
 - **Android。** 系统提示时，只对你用于打开 APK 的来源应用授予安装权限。后续覆盖安装须使用与当前安装匹配的应用签名。首次扫码需相机权限。作为主控连接局域网时，按系统提示允许本地网络访问；iOS 可在系统设置中的 QuietDesk 页面检查这一项。
 
 ## 添加设备和连接
@@ -95,6 +95,12 @@ Android「连接信息」只在本机共享运行、且嵌入式组网节点已�
 同账号的独立文件传输可从「我的设备」打开。选择已共享的设备，浏览远端文件夹后上传或下载。iOS / iPadOS 和 Android 读取用户从系统文件选择器选中的本地文件。Windows 和 Android 作被控端时，只向独立文件通道公开各自的接收目录。
 
 在 iOS / iPadOS 上，已完成的接收文件可在「文件 → 我的 iPhone／iPad → QuietDesk → QuietDeskTransfers → ReceivedFiles」查看。Android 将文件放到应用专属的 `ReceivedFiles` 目录，接收状态在会话中显示。要在其他应用中使用远端文字或图片，先在面板取回并按提示复制或共享。[桌面剪贴板行为](usage.md#剪贴板文件和模拟键入)
+
+## iPhone 与 iPad 共享屏幕
+
+1. 登录支持临时协助的账号服务，进入「临时协助 → 请求协助 → 共享此设备屏幕」。生成协助码交给你信任的技术员，或领取技术员提供的邀请。
+2. 核对显示的技术员身份，点「同意仅观看」。打开系统广播面板，确认开始 QuietDesk 广播。切换到其他应用后，广播会继续共享屏幕，受保护内容可能被系统遮挡。
+3. 通过系统录屏指示或控制中心停止广播，也可以回到 QuietDesk 点「结束共享」。
 
 ## Android 共享本机
 

@@ -89,7 +89,7 @@ server {
 
 账号服务可直接提供 TLS。已创建管理员且账号端口专用时，可用实际公网监听地址和端口重新部署。使用账号反向代理时，将外部域名的 HTTPS 路由转发到内部 TLS 服务 `quietdesk-server:8443`，并验证上游证书及域名。首次部署可对 `/setup` 单独设置管理网段限制。二者共用一个公网地址时，可用独立域名分流。使用源码程序的 `--behind-proxy` 模式时，在回环或私有 IP 上监听，并以 `--trusted-proxy` 配置可信代理网段。
 
-代理访问日志应使用固定路由名或省略请求路径、查询串及来源页。重点核对包含一次性登录凭据的链接入口。保持请求体、Cookie、授权头和设备签名头在代理日志记录之外。账号服务自身的请求日志使用注册路由模板。[日志复查](../docs/account/11-final-verification.md#日志输出复查)
+代理访问日志应使用固定路由名或省略请求路径、查询串及来源页。重点核对包含一次性登录凭据的链接入口。保持请求体、Cookie、授权头和设备签名头在代理日志记录之外。账号服务自身的请求日志使用注册路由模板。
 
 ## 可选平台中继
 
@@ -121,7 +121,7 @@ server {
 
 - 控制地址使用 HTTPS 443 或 1024–65535 端口。服务校验域名解析出的每个地址，并向校验过的具体 IP 拨号，同时按原主机名校验证书。允许名单只调整 IP 范围限制。
 - 服务禁止重定向，连接与读取的预算各为 10 秒，响应体上限为 1 MiB。官方 Tailscale 托管签发使用固定的 `api.tailscale.com`，个人 Headscale 允许名单只作用于个人 Headscale 的托管 API 请求。
-- 共享密钥和仅同步地址由设备使用配置的控制地址入网。交互登录使用与控制地址相同的协议、主机名和端口。公共 Headscale 实例继续在「公共网络」页面独立配置管理地址与设备控制地址。[个人 Headscale 的控制与登录地址](../docs/tailscale.md#个人-headscale-的控制与登录地址) · [服务端出站规则](../docs/account/08-security.md#5-服务端出站请求)
+- 共享密钥和仅同步地址由设备使用配置的控制地址入网。交互登录使用与控制地址相同的协议、主机名和端口。公共 Headscale 实例继续在「公共网络」页面独立配置管理地址与设备控制地址。[个人 Headscale 的控制与登录地址](../docs/tailscale.md#个人-headscale-的控制与登录地址)
 
 ## 升级、备份和恢复
 
@@ -197,7 +197,7 @@ quietdesk-server keys rewrap --new-master-key-file /path/to/new-master.key
 
 ### 容量规划和监控
 
-根据同类部署的实测分位数、请求错误率、进程内存、处理器占用和数据库增长规划单机负载。公共网络使用独立的账号与节点上限，迁移预留也占账号容量。达到 80% 的实例可先停止新分配，再按进度完成迁移。每次提高上限后检查目录同步、策略写入和临时互通授权的时延。[阶段四容量记录](../docs/account/10-capacity.md)
+根据同类部署的实测分位数、请求错误率、进程内存、处理器占用和数据库增长规划单机负载。公共网络使用独立的账号与节点上限，迁移预留也占账号容量。达到 80% 的实例可先停止新分配，再按进度完成迁移。每次提高上限后检查目录同步、策略写入和临时互通授权的时延。[容量测试方法](e2e/README.md#公共网络容量测试)
 
 用 `qd_http_requests_total` 和 `qd_http_errors_total` 对比同一注册路由的请求量与错误比例。搭配 `qd_devices_online`、`qd_event_long_polls`、`qd_sessions_active` 和 `qd_headscale_grants_active` 查找活跃连接的变化。`qd_headscale_policy_writes_total` 与 `qd_headscale_policy_write_seconds_total` 可计算区间内策略写入的平均耗时。实例或中继健康指标长期为 0 时，查看管理后台的具体原因。单机 CPU、RSS、SQLite 与数据卷空间由宿主机监控。
 
@@ -211,7 +211,7 @@ quietdesk-server keys rewrap --new-master-key-file /path/to/new-master.key
 
 1. 到「管理后台 → 滥用」查看举报队列、过去一小时触发验证失败的目标和已自动暂停的账号。核对举报目标、分类与时间，结合会话和审计记录判断来访情况。
 2. 按部署规则选择标记处理、忽略、封禁设备或封禁账号。账号封禁可指定 UTC 到期时间。状态、处置与变更以审计和设备重新连接结果为准。误判时可解除封禁，已撤销的登记需重新登录。
-3. IP 黑名单支持精确地址和 CIDR，配置前核对可信代理传入的真实来源以及共享出口影响。邮箱域名黑名单匹配完整域名，作用于公开注册。调整工作量证明或举报上限在超级管理员的「服务设置」完成。[安全复查](../docs/account/11-final-verification.md#安全复查)
+3. IP 黑名单支持精确地址和 CIDR，配置前核对可信代理传入的真实来源以及共享出口影响。邮箱域名黑名单匹配完整域名，作用于公开注册。调整工作量证明或举报上限在超级管理员的「服务设置」完成。
 
 ## 轮换密钥
 
@@ -239,6 +239,12 @@ docker compose exec -T quietdesk-server quietdesk-server keys list
 ## 独立 Linux 程序
 
 `./scripts/build-server.sh` 在 `outputs/server/` 生成 Linux amd64 和 arm64 二进制，默认采用仓库版本。再运行 `python3 scripts/package-server.py outputs/server` 可生成两种架构的发行归档及 Server 校验表。归档自带独立运行说明、systemd 单元和设置示例。[独立 Linux 部署](deploy/linux/README.md)
+
+## 组织管理与企业登录
+
+- [组织和成员](../docs/account/12-organizations.md) · [设备访问授权](../docs/account/13-organization-grants.md) · [会话策略](../docs/account/14-organization-session-policy.md)
+- [审计与通知](../docs/account/15-organization-audit.md) · [Webhook 订阅](../docs/account/17-organization-webhooks.md)
+- [SCIM 目录同步](../docs/account/18-scim-provisioning.md) · [OIDC](../docs/guides/enterprise-oidc.md) · [SAML](../docs/account/19-saml-login.md) · [LDAP](../docs/account/20-ldap-login.md)
 
 ## 组织事件归档
 

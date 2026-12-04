@@ -66,7 +66,7 @@ unconfirmed. Reopen the queue and submit again only after checking the viewer
 queue. The viewer's queue acknowledgement does not certify paper output.
 
 The queue uses the macOS-supplied CUPS tools and adds no signed helper or print
-driver. The QuietDesk app still follows RWP-16 distribution signing. The Windows viewer receives the existing protocol, previews PDF pages in memory and submits approved jobs through the native Windows print dialog and spooler. Windows host intake needs clean-VM validation of the inbox IPP class driver and its supported formats before it can be enabled. [Windows operation and acceptance](../docs/agent-plan/rwp76-windows-print-receive.md). A vendor driver would have its own
+driver. The QuietDesk app still follows RWP-16 distribution signing. The Windows viewer receives the existing protocol, previews PDF pages in memory and submits approved jobs through the native Windows print dialog and spooler. Windows host intake needs clean-VM validation of the inbox IPP class driver and its supported formats before it can be enabled. [Windows printing guide](../docs/guides/desktop-tools.md#在-windows-打印-mac-发来的-pdf). A vendor driver would have its own
 hardware and Microsoft signing acceptance. [Microsoft print platform guidance](https://learn.microsoft.com/en-us/windows-hardware/drivers/print/point-and-print-with-driver-packages)
 
 ## Reproduction and remaining acceptance

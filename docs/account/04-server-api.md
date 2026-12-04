@@ -1,8 +1,8 @@
-# 04 账号服务接口
+# 账号服务设备 API
 
-[返回索引](README.md) · [线格式](03-wire-formats.md) · [服务端设计](05-server-design.md) · [内核](06-kernel.md)
+[账号使用指南](../account.md) · [线格式](03-wire-formats.md) · [部署与管理](../../server/README.md)
 
-本文规定账号服务对设备开放的 HTTP 接口。数据结构定义在 `account/wire`，账号服务与账号内核共用。管理后台与个人中心是服务端渲染的网页，不在本文范围，见 [05-server-design.md § 9](05-server-design.md#9-管理后台与个人中心)。
+以下接口用于设备登录、目录、线路和会话。账号服务与账号内核共用请求和响应类型。组织操作另有设备签名接口。[数据类型](../../account/wire) · [组织 API](12-organizations.md#device-signed-api)
 
 ## 1. 约定
 
@@ -18,7 +18,6 @@
 ```
 
 - 所有接口都可能返回 [§ 9](#9-错误码) 的通用错误。各接口只列出特有错误。
-- 标注"阶段二""阶段三"的接口在对应阶段之前返回 404。
 
 ## 2. 服务信息与工作量证明
 
@@ -41,7 +40,7 @@
 - The optional `features.mailConfigured` reports whether the server has a usable mail configuration for registration and password recovery. A missing value means the server did not report the state. It contains no SMTP settings and does not probe mail delivery.
 - `minClient` 为空串表示不限制。客户端版本低于要求时，登录返回 `client_too_old`。
 
-- 阶段四可选 `policy.idConnect` 为 `{"minCodeStyle":"alnum6","allowManual":false,"allowFixedPassword":true,"minFixedPassword":12}`。形态强度由低至高为 `digits6`、`alnum6`、`alnum8`。固定密码最短长度为 8 至 64 个 Unicode 码点。对象缺省时，最低形态为 `digits6`，允许手动更新和固定密码，最短长度为 8。对象存在时须提供合法的形态和长度，缺省的允许开关视为关闭。
+- 可选 `policy.idConnect` 为 `{"minCodeStyle":"alnum6","allowManual":false,"allowFixedPassword":true,"minFixedPassword":12}`。形态强度由低至高为 `digits6`、`alnum6`、`alnum8`。固定密码最短长度为 8 至 64 个 Unicode 码点。对象缺省时，最低形态为 `digits6`，允许手动更新和固定密码，最短长度为 8。对象存在时须提供合法的形态和长度，缺省的允许开关视为关闭。
 - 仅超级管理员可在服务设置更改这项策略。更新提交时向存在活动设备的账号发布 `policy.changed`。客户端重新读取服务信息，按内核规范应用限制。
 
 ### `POST /api/v1/pow/challenge`（公开）
@@ -91,7 +90,7 @@
 
 注册、邮箱验证、找回密码、两步验证的开启都在网页完成，不提供设备接口。
 
-### 新设备批准与两步验证策略（阶段四）
+### 新设备批准与两步验证策略
 
 要求开启两步验证的账号若尚未完成初始化，设备登录、链接入网和批准后的设备码登记返回 `totp_setup_required`。错误不会签发设备证书。网页登录后可进入个人中心的两步验证设置。现有认证成功的设备继续按原有续证和撤销规则。
 
@@ -151,7 +150,7 @@
 
 - 设备每 `interval` 秒上报一次，状态变化时立即上报。`lan` 最多 4 项，只含单播地址。
 - 上报内容与上次不同，或设备由离线变在线时，目录版本号加一并推送 `directory.changed`。
-- `relay` 与 `idConnect` 在阶段二之前省略。
+- `relay` 与 `idConnect` 是可选字段。
 
 **会话记录**
 
@@ -185,8 +184,8 @@
 | `policy.changed` | 全部在线设备 | 空对象 | 重新拉取服务信息 |
 | `notice.newDevice` | 账号下其他设备 | `{"uuid", "name", "platform", "at"}` | 放入通知列表 |
 | `notice.deviceApproval` | 账号下其他活动设备 | `{"id","name","platform","createdAt","expiresAt"}` | 待批准提示，网页可处理申请 |
-| `session.incoming`（阶段二） | 被控设备 | 见 [§ 7](#7-会话牵线与中继票据阶段二) | 记录来访事件 |
-| `session.ended`（阶段二） | 会话双方 | `{"session", "reason"}` | 结束对应会话的心跳 |
+| `session.incoming` | 被控设备 | 见 [§ 7](#7-会话牵线与中继票据) | 记录来访事件 |
+| `session.ended` | 会话双方 | `{"session", "reason"}` | 结束对应会话的心跳 |
 
 ## 6. 线路
 
@@ -214,7 +213,7 @@
 - `/lines/{id}/node` 在节点上线或地址变化时调用。公共网络会向 Headscale 核实主机名为 `hostname` 的节点属于该账号且地址一致，核实失败时 `verified` 为假，目录里不出现该地址。
 - 个人线路接受本人设备签名上报的单播地址，用 `verified: false` 标记。地址仅在设备在线且线路可用时进入同账号目录，任何跨账号临时互通均继续使用已核实的公共线路。
 
-## 7. 会话牵线与中继票据（阶段二）
+## 7. 会话牵线与中继票据
 
 | 接口 | 鉴权 | 请求 | 响应 | 特有错误 |
 | --- | --- | --- | --- | --- |
@@ -222,7 +221,7 @@
 | `POST /sessions/{id}/heartbeat` | 设备 | `{"state": "active", "route": "relay"}` | `{"ok": true, "ttl": 90}` | `not_found` |
 | `POST /sessions/{id}/end` | 设备 | `{"result", "seconds"}` | `{"ok": true}` | `not_found` |
 | `POST /relay/tickets` | 设备 | 见下 | `{"node", "endpoint", "certSHA256", "deviceID", "ticket", "exp"}` | `relay_unavailable`、`not_allowed`、`not_found` |
-| `POST /relay/usage` | 节点用量 HMAC | [03 § 12.4](03-wire-formats.md#124-中继限速与用量上报阶段四) 的累计上报 | `{"ok": true}` | `bad_signature`、`replay`、`bad_request` |
+| `POST /relay/usage` | 节点用量 HMAC | [03 § 12.4](03-wire-formats.md#124-中继限速与用量上报) 的累计上报 | `{"ok": true}` | `bad_signature`、`replay`、`bad_request` |
 
 **申请会话**
 
@@ -254,7 +253,7 @@
 
 - 主控与被控两端在握手通过后各自每 30 秒发一次心跳。`state` 取 `connecting`、`active`。
 - 心跳的 `route` 取会话已获发的 `line` 或 `relay`，`line:platform` 等同于 `line`。
-- `result` 取 `ok`、`bad_secret`、`denied`、`locked`、`failed`、`timeout`。被控端在握手失败时也要上报，用于 [08 § 4](08-security.md#4-滥用防护) 的计数。
+- `result` 取 `ok`、`bad_secret`、`denied`、`locked`、`failed`、`timeout`。被控端在握手失败时也要上报，服务端据此统计失败次数。[锁定与发起限制](../account.md#锁定与发起限制)
 - 会话结束时账号服务撤销临时互通授权，并向另一端推送 `session.ended`。
 - 服务端把主控提交的 `bad_secret` 记为 `failed`。主控先结束一个仍有效的会话时，被控端可以在原截止时间前补报一次 `bad_secret`。补报只记滥用计数与审计，已结束的会话及其授权保持结束。
 
@@ -279,14 +278,14 @@
 | `GET /enroll/device-code/{userCode}` | 设备 | 无 | `{"device": {"name", "platform", "model", "ip", "createdAt"}}` | 查看待确认的设备，错误 `not_found` |
 | `POST /enroll/device-code/{userCode}/approve` | 设备 | `{"approve": true}` | `{"ok": true}` | 同意或拒绝 |
 | `POST /web/link` | 设备 | 空对象 | `{"url", "expiresAt"}` | 一次性网页登录链接，60 秒内有效 |
-| `GET /relay-configs`（阶段三） | 设备 | 无 | `{"rev", "nodes": [{"id", "name", "address", "accessKey", "certSHA256"}]}` | 账号同步的自托管中继节点 |
-| `POST /reports`（阶段四） | 设备 | `{"targetNID"或"session", "reason", "note"?}` | `{"id"}` | 举报本设备有证据的会话对端 |
+| `GET /relay-configs` | 设备 | 无 | `{"rev", "nodes": [{"id", "name", "address", "accessKey", "certSHA256"}]}` | 账号同步的自托管中继节点 |
+| `POST /reports` | 设备 | `{"targetNID"或"session", "reason", "note"?}` | `{"id"}` | 举报本设备有证据的会话对端 |
 
 - 支持同步的服务在 `/server/info` 可选功能中声明 `features.relayConfigs: true`。缺少该能力时客户端保留手动节点设置。
 - `/relay-configs` 仅返回已签名设备所属账号的节点。账号的 `personalLines` 权限关闭时返回空数组。节点与权限变化使用同一个 `lines.changed` 订阅信号。
 - `id` 为 `rc_` 加 16 字节随机值的无填充 Base64URL。服务返回标准化的 `tls://` 地址和 64 位小写十六进制接入码。可选的 `certSHA256` 为 64 位小写十六进制叶证书摘要，缺少时使用系统信任。响应带 `Cache-Control: no-store`。
 
-### 8.1 举报与滥用控制（阶段四）
+### 8.1 举报与滥用控制
 
 - `features.reports: true` 表示支持举报。请求恰好提供一个 `targetNID`（数字设备 ID）或 `session`（会话 ID）。`reason` 取 `spam`、`harassment`、`fraud`、`other`，可选 `note` 最长 500 个 Unicode 字符。返回的 `id` 是举报 UUID。
 - 账号和请求签名设备必须是会话一方，并且会话已经开始，或者存在该会话向主机签发的定向来访事件。只准备或已丢弃的会话不构成证据。设备 ID 形式按该记录解析实际对端。未知和无权访问使用同一个 `not_found`。
@@ -332,9 +331,9 @@
 | 邮件验证码 | 每个规范化邮箱每小时 5 封。找回密码申请另按来源 IP 每分钟 10 次 |
 | 设备码 | 申请按每 IP、每签名公钥各每小时 20 次，批准按每个已认证账号每小时 20 次 |
 | 设备接口 | 每设备每分钟 600 次 |
-| 申请会话（阶段二） | 每账号每小时 20 次；每账号对同一目标每小时 6 次；每账号并发 3 个 |
-| ID 连接来源（阶段二） | 每设备每小时 20 次；每来源 IP 每小时 120 次。设备限额随设备 UUID 保留，来源 IP 使用可信代理策略 |
+| 申请会话 | 每账号每小时 20 次；每账号对同一目标每小时 6 次；每账号并发 3 个 |
+| ID 连接来源 | 每设备每小时 20 次；每来源 IP 每小时 120 次。设备限额随设备 UUID 保留，来源 IP 使用可信代理策略 |
 | 入网密钥 | 每设备每线路每小时 12 次 |
-| 举报（阶段四） | 每账号滚动 24 小时 10 条已接受的举报 |
+| 举报 | 每账号滚动 24 小时 10 条已接受的举报 |
 
 注册身份额度使用与登记相同的用户名、邮箱规范化规则，在工作量证明通过后、查询账号或邮箱是否存在前合并检查。注册三个维度共用注册限流设置。找回密码来源额度使用登录来源限流设置，且与登录分别计数。设备码三个维度共用设备码限流设置，分别计数。

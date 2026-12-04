@@ -65,4 +65,4 @@ In the account portal, you can enable two-step verification, approve new devices
 
 - [Full user guide](docs/usage.md) · [Windows](docs/windows.md) · [iOS / iPadOS and Android](docs/mobile.md)
 - [Accounts and device IDs](docs/account.md) · [Tailscale / Headscale](docs/tailscale.md) · [Platform and self-hosted relays](docs/relay.md) · [Node deployment](relay/README.md) · [Security and privacy](docs/security.md)
-- [Development](docs/development.md) · [Build and verification log](BUILD-AND-CHECKS.md) · [MIT license](LICENSE)
+- [Development](docs/development.md) · [MIT license](LICENSE)

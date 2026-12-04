@@ -176,6 +176,22 @@ tag has no effect on those values. The existing result 19 is authoritative
 for what actually applied. Keep saved custom values in local settings and
 omit the tag when sending a custom selection or talking to a legacy peer.
 
+### Windows system-audio surround
+
+Capability 23 allows desktop audio control message 38 to carry a `speakerMask`.
+The viewer offers its active WASAPI layout and the host confirms the mask after
+opening a matching capture stream. The supported masks are `0x0003` for stereo,
+`0x003f` for 5.1 with rear surrounds and `0x063f` for 7.1. Older peers and
+mismatched endpoints use the existing 48 kHz stereo stream.
+
+The accepted epoch binds the mask to audio frame 39 or DTLS record kind 9.
+Surround frames use header version 2 with six or eight channels and Opus
+mapping family 1. Stereo and separately authorized push-to-talk keep version 1.
+On endpoint loss, a disabled status can carry `retryStereoEpoch` matching the
+active surround epoch. The viewer can then open a fresh stereo subscription.
+The [Rust session tests](../windows/core/tests/loopback.rs) exercise recovery
+and compatibility with older peers.
+
 ### Power action results
 
 Capability 6 allows optional `powerOutcome` on desktop action result 36.

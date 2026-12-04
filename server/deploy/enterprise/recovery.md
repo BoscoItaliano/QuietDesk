@@ -51,7 +51,7 @@ Expand Headscale through the account console. Add a healthy instance with a diff
 
 ## Capacity health and rehearsal
 
-Scrape authenticated `/metrics` from the private management network. Track per-route request and error deltas, online devices, active sessions and event long polls. Pair them with CPU, RSS, disk free space, SQLite plus WAL growth, and backup duration. Compare Headscale grants and policy write latency against account/node limits. The console warns at 80% of an instance allocation limit. Probe Headscale and relay availability separately. A healthy `/healthz` response only checks the database and signing keys. [Historical capacity measurements](../../../docs/account/10-capacity.md) describe their specific configurations and workload.
+Scrape authenticated `/metrics` from the private management network. Track per-route request and error deltas, online devices, active sessions and event long polls. Pair them with CPU, RSS, disk free space, SQLite plus WAL growth, and backup duration. Compare Headscale grants and policy write latency against account/node limits. The console warns at 80% of an instance allocation limit. Probe Headscale and relay availability separately. A healthy `/healthz` response only checks the database and signing keys.
 
 Run the synthetic recovery and Headscale allocation drills from the repository root:
 

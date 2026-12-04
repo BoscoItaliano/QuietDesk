@@ -65,4 +65,4 @@ QuietDesk 是原生跨平台远程桌面。用 Mac、Windows、iPhone、iPad 或
 
 - [完整使用指南](docs/usage.md) · [Windows](docs/windows.md) · [iOS / iPadOS 与 Android](docs/mobile.md)
 - [账号与设备 ID](docs/account.md) · [Tailscale / Headscale](docs/tailscale.md) · [平台与自托管中继](docs/relay.md) · [节点部署](relay/README.md) · [安全与隐私](docs/security.md)
-- [开发文档](docs/development.md) · [构建与验证记录](BUILD-AND-CHECKS.md) · [MIT 许可证](LICENSE)
+- [开发文档](docs/development.md) · [MIT 许可证](LICENSE)
