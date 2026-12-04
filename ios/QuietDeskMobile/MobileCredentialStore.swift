@@ -376,6 +376,7 @@ public final class MobileDeviceStore: @unchecked Sendable {
         address: String,
         port: UInt16,
         name: String,
+        customName: String? = nil,
         code: String,
         tcpOnly: Bool = false,
         videoSettings: StreamSettings? = nil,
@@ -458,12 +459,14 @@ public final class MobileDeviceStore: @unchecked Sendable {
                 next.approvalSlots = next.approvalSlots ?? [:]
                 next.approvalSlots?[recordID] = UUID()
             }
+            let alias = customName?.trimmingCharacters(in: .whitespacesAndNewlines)
             let record: ConnectionRecord
             if let existingIndex {
                 var updated = state.records[existingIndex]
                 updated.address = normalizedAddress
                 updated.port = effectivePort
                 if !name.isEmpty { updated.name = name }
+                if let alias { updated.customName = alias.isEmpty ? nil : alias }
                 updated.lastConnected = Date()
                 if let videoSettings { updated.videoSettings = videoSettings }
                 let existingScope = relay != nil && updated.relay?.endpoint == relay?.endpoint ? updated.accountRelayID : nil
@@ -477,7 +480,7 @@ public final class MobileDeviceStore: @unchecked Sendable {
                 let fallbackTitle = normalizedAddress.isEmpty
                     ? (relay.map { "中继设备 \($0.deviceID.uuidString.prefix(8))" } ?? "远程桌面")
                     : normalizedAddress
-                record = ConnectionRecord(
+                var created = ConnectionRecord(
                     id: recordID,
                     address: normalizedAddress,
                     port: effectivePort,
@@ -489,7 +492,9 @@ public final class MobileDeviceStore: @unchecked Sendable {
                     wakeOnLAN: wakeOnLAN,
                     accountRelayID: accountRelayID
                 )
-                next.records.insert(record, at: 0)
+                if let alias, !alias.isEmpty { created.customName = alias }
+                next.records.insert(created, at: 0)
+                record = created
             }
             if tcpOnly { next.tcpOnlyRecordIDs.insert(recordID) }
             else { next.tcpOnlyRecordIDs.remove(recordID) }

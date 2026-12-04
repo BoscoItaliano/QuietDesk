@@ -1514,13 +1514,15 @@ private struct MobileInteropChecks {
                 .appendingPathComponent("quietdesk-mwp2-\(UUID().uuidString)", isDirectory: true)
             defer { try? FileManager.default.removeItem(at: tmpDir) }
 
-            let store = MobileDeviceStore(directory: tmpDir, secrets: InMemoryMobileSecretStore())
+            let secrets = InMemoryMobileSecretStore()
+            let store = MobileDeviceStore(directory: tmpDir, secrets: secrets)
             let hostDeviceID = UUID()
             var host: SyntheticMacHost? = try SyntheticMacHost(key: key, packets: packets, hostDeviceID: hostDeviceID)
             defer { host?.stop() }
             let boundPort = host!.port
 
-            let saved = try store.upsert(address: "127.0.0.1", port: boundPort, name: "初始备注", code: key.code)
+            let saved = try store.upsert(address: "127.0.0.1", port: boundPort, name: "初始备注",
+                                         customName: "QA Renamed", code: key.code)
             try require(store.loadPairingCode(for: saved.id) == key.code, "Secret store round-trip failed")
 
             let viewer = MainActor.assumeIsolated { MobileViewerSession(store: store) }
@@ -1568,6 +1570,10 @@ private struct MobileInteropChecks {
             try waitUntil("MobileViewerSession reconnects and decodes fresh frames") {
                 MainActor.assumeIsolated { viewer.phase == .connected && viewer.decodedFrameCount >= baselineFrames + 3 }
             }
+            let restored = MobileDeviceStore(directory: tmpDir, secrets: secrets).records().first
+            try require(restored?.name == MainActor.assumeIsolated { viewer.hostName } && restored?.name != "QA Renamed" &&
+                        restored?.customName == "QA Renamed" && restored?.displayName == "QA Renamed",
+                        "Reconnecting with a different host name did not retain the saved device alias")
         }
 
         checkCase("Android JNI offline QR luminance decoder scans Swift-encoded ConnectionInvitation QR images and reconnects via retryNow") {

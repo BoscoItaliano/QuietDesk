@@ -203,6 +203,7 @@ final class MobileHomeViewModel: ObservableObject {
     func saveAndConnect(
         editingID: UUID?,
         name: String,
+        customName: String?,
         address: String,
         portText: String,
         code: String,
@@ -221,7 +222,7 @@ final class MobileHomeViewModel: ObservableObject {
                 throw DeskError.invalid("请先登录账号，并确认此设备在本账号目录中")
             }
             let saved = try store.upsert(id: editingID, address: accountAddress.canonicalAddress, port: 5908,
-                                         name: name.isEmpty ? peer.name : name, code: "", tcpOnly: tcpOnly,
+                                         name: peer.name, customName: customName, code: "", tcpOnly: tcpOnly,
                                          deviceID: peer.uuid)
             reload()
             connectAccount(peer, record: saved)
@@ -265,6 +266,7 @@ final class MobileHomeViewModel: ObservableObject {
             address: trimmedAddress,
             port: parsedPort,
             name: name,
+            customName: customName,
             code: code,
             tcpOnly: tcpOnly,
             relay: relayInfo,

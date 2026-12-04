@@ -616,6 +616,7 @@ struct MobileRootView: View {
                 try viewModel.saveAndConnect(
                     editingID: draft.editingID,
                     name: draft.name,
+                    customName: draft.customName,
                     address: draft.address,
                     portText: draft.port,
                     code: draft.code,
@@ -729,7 +730,8 @@ struct MobileRootView: View {
     private func edit(_ record: ConnectionRecord) {
         openEditor(ConnectionEditorDraft(
             editingID: record.id,
-            name: record.displayName,
+            name: record.name,
+            customName: record.customName,
             address: record.address,
             port: String(record.port),
             code: viewModel.store.loadPairingCode(for: record.id) ?? "",
@@ -796,6 +798,7 @@ private struct ScanCardMark: View {
 private struct ConnectionEditorDraft {
     var editingID: UUID?
     var name = ""
+    var customName: String?
     var address = ""
     var port = "5908"
     var code = ""
@@ -910,7 +913,8 @@ private struct ConnectionEditorSheet: View {
                     }
 
                     MobileField(label: LocalizedStringKey(QuietDeskText.text("设备名称（选填）"))) {
-                        TextField(QuietDeskText.text("例如：办公室电脑"), text: $draft.name)
+                        TextField(draft.name.isEmpty ? QuietDeskText.text("例如：办公室电脑") : draft.name,
+                                  text: Binding(get: { draft.customName ?? "" }, set: { draft.customName = $0 }))
                             .accessibilityLabel(QuietDeskText.text("设备名称（选填）"))
                     }
                     if draft.relayStrategy != .relay {
