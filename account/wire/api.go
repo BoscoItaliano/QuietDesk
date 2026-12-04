@@ -313,6 +313,8 @@ func (r SessionAuditRequest) ValidRoute() bool {
 		return true
 	case "line":
 		return r.Role == "host"
+	case "publicDirect":
+		return r.Role == "viewer"
 	default:
 		line, labeled := strings.CutPrefix(r.Route, "line:")
 		return labeled && ValidLineID(line)

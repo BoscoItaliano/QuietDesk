@@ -217,13 +217,16 @@ func TestPresenceDirectoryAndRevisionFollowOnlineTransitions(t *testing.T) {
 	forwarded.Role = "host"
 	forwarded.Peer = viewer.Device.UUID
 	signed[map[string]bool](t, host, http.MethodPost, "/audit/sessions", forwarded, http.StatusOK)
+	direct := report
+	direct.Route = "publicDirect"
+	signed[map[string]bool](t, viewer, http.MethodPost, "/audit/sessions", direct, http.StatusOK)
 
 	spoofed := report
 	spoofed.Peer = outsider.Device.UUID
 	fail(t, viewer, http.MethodPost, "/audit/sessions", spoofed, wire.CodeNotFound)
 	var audits int
 	if err := f.db.QueryRow(`SELECT count(*) FROM audit WHERE action='session.report' AND actor_id=? AND target=?`,
-		viewer.Device.UUID, host.Device.UUID).Scan(&audits); err != nil || audits != 1 {
+		viewer.Device.UUID, host.Device.UUID).Scan(&audits); err != nil || audits != 2 {
 		t.Fatalf("session audit count %d, %v", audits, err)
 	}
 }
