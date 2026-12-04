@@ -168,8 +168,7 @@ impl AccountState {
     }
 
     fn peer_cutoff(&self, owner: (Uuid, u64), peer: Uuid) -> Option<i64> {
-        (self.owner() == Some(owner) && self.lists(peer))
-            .then(|| self.revocation_cutoff(peer))
+        (self.owner() == Some(owner) && self.lists(peer)).then(|| self.revocation_cutoff(peer))
     }
 
     pub fn signed_in(&self) -> bool {

@@ -57,8 +57,9 @@ impl IDSession {
     }
 
     pub fn note_scope(&self) -> Option<Value> {
-        self.directory_epoch
-            .map(|epoch| json!({"session": self.id, "account": self.owner.0, "directoryEpoch": epoch}))
+        self.directory_epoch.map(
+            |epoch| json!({"session": self.id, "account": self.owner.0, "directoryEpoch": epoch}),
+        )
     }
 
     fn valid(&self) -> bool {

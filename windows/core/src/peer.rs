@@ -497,7 +497,9 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), async {
             assert_eq!(next_message(&mut incoming).await.unwrap(), camera);
             assert_eq!(next_message(&mut incoming).await.unwrap(), stop);
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
