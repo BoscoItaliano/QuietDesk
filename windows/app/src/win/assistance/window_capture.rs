@@ -382,9 +382,10 @@ impl WindowCapture {
 
 impl Drop for WindowCapture {
     fn drop(&mut self) {
-        let _ = self.session.Close();
+        // Closing the session with a live frame pool can block when the captured window disappears.
         let _ = self.pool.RemoveFrameArrived(self.frame_token);
         let _ = self.pool.Close();
+        let _ = self.session.Close();
     }
 }
 
@@ -489,38 +490,56 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires an isolated interactive Windows compositor and shows two synthetic windows"]
+    #[ignore = "requires an isolated Windows compositor with two synthetic fixture windows"]
     fn physical_wgc_excludes_a_separately_colored_overlapping_window() {
-        let selected_fixture = Fixture::show(w!("QuietDeskFixtureNotes"), w!("Synthetic guest notes"), 0x0947D5, 60, 280);
-        let _overlay = Fixture::show(w!("QuietDeskFixtureOverlay"), w!("Synthetic private overlay"), 0xD91F04, 200, 200);
-        let choice = choices_for_app(HWND::default(), None).0.into_iter().find(|candidate| candidate.hwnd() == selected_fixture.0).unwrap();
-        let target = SelectedWindow::bind(choice).unwrap();
-        let mut capture = WindowCapture::open(&target).unwrap();
-        let mut pixels = Vec::new();
-        let mut wait_for_picture = |width_matches: &dyn Fn(usize) -> bool| {
-            let limit = Instant::now() + Duration::from_secs(5);
-            loop {
-                assert!(Instant::now() < limit, "the selected WGC source supplied no fixture frame at the new size");
-                pump_messages();
-                if let WindowFrame::Pixels((width, height)) = capture.grab(&mut pixels).unwrap()
-                    && width_matches(width)
-                {
-                    assert!(pixels.as_chunks::<4>().0.iter().all(|pixel| pixel[..3] != [217, 31, 4]));
-                    for (x, y) in [(width / 4, height / 2), (3 * width / 4, height / 2)] {
-                        let index = (y * width + x) * 4;
-                        assert_eq!(&pixels[index..index + 3], &[9, 71, 213]);
-                    }
-                    return width;
+        std::thread::scope(|threads| {
+            let (ready, window) = std::sync::mpsc::channel();
+            let (close, closing) = std::sync::mpsc::channel::<()>();
+            let owner = threads.spawn(move || {
+                let selected = Fixture::show(w!("QuietDeskFixtureNotes"), w!("Synthetic guest notes"), 0x0947D5, 60, 280);
+                let _overlay = Fixture::show(w!("QuietDeskFixtureOverlay"), w!("Synthetic private overlay"), 0xD91F04, 200, 200);
+                ready.send(selected.0.0 as usize).unwrap();
+                while matches!(closing.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                    pump_messages();
+                    std::thread::sleep(Duration::from_millis(5));
                 }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        };
-        let initial_width = wait_for_picture(&|_| true);
-        unsafe { SetWindowPos(selected_fixture.0, None, 0, 0, 340, 180, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) }.unwrap();
-        wait_for_picture(&|width| width > initial_width);
-        unsafe { SetWindowPos(selected_fixture.0, None, 0, 0, 280, 180, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE) }.unwrap();
-        wait_for_picture(&|width| width == initial_width);
-        drop(selected_fixture);
-        assert!(target.check().is_err(), "the closed source must end the session");
+            });
+            let hwnd = HWND(window.recv().unwrap() as *mut _);
+            let choice = choices_for_app(HWND::default(), None).0.into_iter().find(|candidate| candidate.hwnd() == hwnd).unwrap();
+            let target = SelectedWindow::bind(choice).unwrap();
+            let mut capture = WindowCapture::open(&target).unwrap();
+            let mut pixels = Vec::new();
+            let mut wait_for_picture = |width_matches: &dyn Fn(usize) -> bool| {
+                let limit = Instant::now() + Duration::from_secs(5);
+                loop {
+                    assert!(Instant::now() < limit, "the selected WGC source supplied no fixture frame at the new size");
+                    if let WindowFrame::Pixels((width, height)) = capture.grab(&mut pixels).unwrap()
+                        && width_matches(width)
+                    {
+                        assert!(pixels.as_chunks::<4>().0.iter().all(|pixel| pixel[..3] != [217, 31, 4]));
+                        for (x, y) in [(width / 4, height / 2), (3 * width / 4, height / 2)] {
+                            let index = (y * width + x) * 4;
+                            assert_eq!(&pixels[index..index + 3], &[9, 71, 213]);
+                        }
+                        return width;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            };
+            let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+            let initial_width = wait_for_picture(&|_| true);
+            unsafe { SetWindowPos(hwnd, None, 0, 0, 340, 180, flags) }.unwrap();
+            wait_for_picture(&|width| width > initial_width);
+            unsafe { SetWindowPos(hwnd, None, 0, 0, 280, 180, flags) }.unwrap();
+            wait_for_picture(&|width| width == initial_width);
+            assert!(unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE) }.as_bool());
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+            runtime.block_on(async { tokio::time::timeout(Duration::from_secs(2), target.interrupted()).await }).unwrap();
+            drop(close);
+            owner.join().unwrap();
+            assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
+            assert!(target.check().is_err(), "the closed source must end the session");
+            drop(capture);
+        });
     }
 }
