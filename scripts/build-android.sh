@@ -2,6 +2,22 @@
 # Cross-compiles the Rust JNI core (arm64-v8a & x86_64) and packages/signs QuietDesk Android APKs
 # using the local Android SDK build-tools (aapt2, javac, d8, zipalign 16KB, apksigner) with zero Maven dependencies.
 # Usage: ./scripts/build-android.sh [all|arm64|x86_64]
+verify_apk_signature() {
+    local signer_tool="$1" apk="$2" expected="$3" verification actual
+    verification="$("$signer_tool" verify --print-certs "$apk")" || return 1
+    [[ -n "$expected" ]] || return 0
+
+    # Build Tools 37 prefixes the signing scheme (e.g. "V3.0 Signer:").
+    actual="$(awk '/^(Signer #[0-9]+|V[0-9]+(\.[0-9]+)? Signer:) certificate SHA-256 digest: [[:xdigit:]]+$/ {
+        print tolower($NF)
+    }' <<< "$verification")"
+    if [[ "$actual" != "$expected" ]]; then
+        echo "APK 签名证书 SHA-256 指纹与配置不匹配：$(basename "$apk")" >&2
+        return 1
+    fi
+}
+
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -161,16 +177,19 @@ if [[ -z "${QUIETDESK_ANDROID_KEYSTORE:-}" && ! -f "$keystore_path" ]]; then
         -dname "CN=QuietDesk Local Build, O=QuietDesk" >/dev/null 2>&1
 fi
 
+signed_stage="$(mktemp -d "$output/.signed-apks.XXXXXX")"
+trap 'rm -rf "$signed_stage"' EXIT
+
 package_apk() {
     local variant_name="$1"
     shift
     local abis=("$@")
     local raw_apk="$work_root/unsigned-$variant_name.apk"
     local aligned_apk="$work_root/aligned-$variant_name.apk"
-    local final_apk="$output/QuietDesk-$version-Android-$variant_name.apk"
+    local final_apk="$signed_stage/QuietDesk-$version-Android-$variant_name.apk"
     local stage="$work_root/apk-stage-$variant_name"
 
-    rm -rf "$stage" "$raw_apk" "$aligned_apk" "$final_apk"
+    rm -rf "$stage" "$raw_apk" "$aligned_apk"
     mkdir -p "$stage/META-INF"
     cp "$work_root/base-resources.apk" "$raw_apk"
     cp "$dex_dir/classes.dex" "$stage/classes.dex"
@@ -195,16 +214,7 @@ package_apk() {
         --out "$final_apk" \
         "$aligned_apk"
     "$zipalign" -c -P 16 4 "$final_apk"
-    local verification
-    verification="$("$apksigner" verify --print-certs "$final_apk")"
-    if [[ -n "$expected_signer" ]]; then
-        local actual_signer
-        actual_signer="$(sed -n -E 's/^Signer #[0-9]+ certificate SHA-256 digest: ([0-9a-fA-F]{64})$/\1/p' <<< "$verification" | tr '[:upper:]' '[:lower:]')"
-        if [[ "$actual_signer" != "$expected_signer" ]]; then
-            echo "APK 签名证书 SHA-256 指纹与配置不匹配：$variant_name" >&2
-            exit 1
-        fi
-    fi
+    verify_apk_signature "$apksigner" "$final_apk" "$expected_signer"
 }
 
 if [[ "$arch_mode" == "all" ]]; then
@@ -215,6 +225,15 @@ elif [[ "$arch_mode" == "arm64" ]]; then
 else
     package_apk "x86_64" "x86_64"
 fi
+for apk in "$signed_stage"/*.apk; do
+    name="${apk##*/}"
+    if [[ -f "$apk.idsig" ]]; then
+        mv -f "$apk.idsig" "$output/$name.idsig"
+    else
+        rm -f "$output/$name.idsig"
+    fi
+    mv -f "$apk" "$output/$name"
+done
 
 (
     cd "$output"
