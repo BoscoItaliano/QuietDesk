@@ -145,6 +145,8 @@ struct FileTransferSessionChecks {
         session.clearFinished()
         try require(session.tasks.isEmpty, "Clear finished did not remove cancelled work")
 
+        try await checkDrops(session, local: local, documents: documents, remote: remote)
+
         ingress.replace(with: nil)
         try await until("Disabling file hosting did not close admitted sessions") { !session.connection.ready }
         ingress.replace(with: FileTransferHost(scope: .directoryOnly(remote), hostName: "恢复后", traffic: traffic))
@@ -186,6 +188,60 @@ struct FileTransferSessionChecks {
                     "Removed mapping reappeared across launch")
         print("PASS file-transfer queue, scoped mapping, gated file-only host, opaque relay fallback and reconnect")
         try await checkDistribution(key: key, port: port, ingress: ingress, local: local, remote: remote, traffic: traffic)
+    }
+
+    @MainActor
+    private static func checkDrops(_ session: FileTransferWindowSession, local: URL, documents: URL, remote: URL) async throws {
+        let finderFolder = local.appendingPathComponent("Finder Folder")
+        let finderFile = local.appendingPathComponent("Finder File.txt")
+        let marker = Data("Finder drop".utf8)
+        try FileManager.default.createDirectory(at: finderFolder.appendingPathComponent("empty"), withIntermediateDirectories: true)
+        try marker.write(to: finderFolder.appendingPathComponent("marker"))
+        try marker.write(to: finderFile)
+        let urls = [finderFile, finderFolder]
+        await session.dropFinderFiles(urls, into: .local, at: documents.path)
+        try require(try Data(contentsOf: documents.appendingPathComponent("Finder File.txt")) == marker,
+                    "Finder file was not copied into the local directory")
+        try require(FileManager.default.fileExists(atPath: documents.appendingPathComponent("Finder Folder/empty").path),
+                    "Finder folder did not retain an empty subdirectory")
+        try require(session.tasks.isEmpty, "Local Finder copy enqueued a remote transfer")
+        await session.dropFinderFiles(urls, into: .remote, at: remote.path)
+        try await until("Finder upload did not complete") {
+            session.tasks.count == 2 && session.tasks.allSatisfy { $0.state == .completed }
+        }
+        try require(try Data(contentsOf: remote.appendingPathComponent("Finder Folder/marker")) == marker,
+                    "Remote Finder folder upload contained incorrect bytes")
+        try require(try Data(contentsOf: remote.appendingPathComponent("Finder File.txt")) == marker,
+                    "Remote Finder file upload contained incorrect bytes")
+        session.clearFinished()
+
+        try await until("Drop destination was not refreshed") {
+            !session.remote.busy && session.remote.entries.contains { $0.name == "Finder File.txt" }
+        }
+        let entry = session.remote.entries.first { $0.name == "Finder File.txt" }!
+        let download = session.makeRowDrag(.remote, entry: entry)!
+        try require(!session.dropRows(download, into: .remote, at: remote.path), "Same-pane row drop was accepted")
+        try require(!session.dropRows(download, into: .local, at: local.path), "Stale destination accepted a row drop")
+        let foreign = FileTransferRowDrag(session: UUID(), pane: .remote, directory: remote.path, paths: [entry.path])
+        try require(!session.dropRows(foreign, into: .local, at: documents.path), "Foreign session row drop was accepted")
+        try require(session.dropRows(download, into: .local, at: documents.path), "Remote row drop was rejected")
+        try await until("Row drop download did not complete") { session.tasks.first?.state == .completed }
+        try require(try Data(contentsOf: documents.appendingPathComponent("Finder File (2).txt")) == marker,
+                    "Row drop download did not preserve the existing file")
+        session.clearFinished()
+
+        try await until("Local pane did not finish refreshing") { !session.local.busy }
+        let uploadEntries = session.local.entries.filter { ["Finder Folder", "Finder File.txt"].contains($0.name) }
+        try require(uploadEntries.count == 2, "Local upload selection is missing rows")
+        session.select(.local, path: uploadEntries[0].path)
+        session.toggle(.local, path: uploadEntries[1].path)
+        let upload = session.makeRowDrag(.local, entry: uploadEntries[0])!
+        try require(session.dropRows(upload, into: .remote, at: remote.path), "Local row drop was rejected")
+        try await until("Multi-row drop upload did not complete") {
+            session.tasks.count == 2 && session.tasks.allSatisfy { $0.state == .completed }
+        }
+        session.clearFinished()
+        print("PASS Finder file and folder drops, scoped destinations, and multi-row uploads and downloads")
     }
 
     @MainActor

@@ -143,6 +143,59 @@ public struct FileTransferFileSystem: Sendable {
         guard faccessat(directory.fd, ".", W_OK, 0) == 0 else { throw transferSystemError("无法写入接收文件夹") }
     }
 
+    public func browserEntry(at path: String) throws -> FileBrowserEntry {
+        let (parent, name, normalized) = try openParent(path)
+        let info = try Self.info(at: parent.fd, name: name)
+        guard let kind = Self.kind(info) else { throw DeskError.invalid("只支持普通文件和文件夹") }
+        return Self.entry(name: name, path: normalized, info: info, kind: kind)
+    }
+
+    public func copyFromFinder(_ sourcePath: String, to directory: String) throws {
+        let sourceFiles = FileTransferFileSystem(scope: .userAndVolumes)
+        let source = try sourceFiles.browserEntry(at: sourcePath)
+        let destination = try openDirectory(directory).0
+        let manifest = try sourceFiles.statTree(source.path)
+        let root: String
+        if source.kind == .directory {
+            guard destination != source.path, !destination.hasPrefix(source.path + "/") else {
+                throw DeskError.invalid("不能将文件夹复制到自身或子文件夹")
+            }
+            root = try createDirectory(parentPath: destination, name: source.name).path
+        } else {
+            root = destination
+        }
+        for entry in manifest.entries {
+            if entry.isDirectory {
+                if !entry.relativePath.isEmpty {
+                    let path = try FileTransferPath.appending(root, relativePath: entry.relativePath)
+                    _ = try createDirectory(parentPath: (path as NSString).deletingLastPathComponent,
+                                            name: (path as NSString).lastPathComponent)
+                }
+                continue
+            }
+            let path = entry.relativePath.isEmpty ? source.path
+                : try FileTransferPath.appending(source.path, relativePath: entry.relativePath)
+            let file = try sourceFiles.openRead(path)
+            let id = UUID()
+            let partial = try openPartial(id: id, directory: root,
+                relativePath: entry.relativePath.isEmpty ? source.name : entry.relativePath,
+                bytes: file.size, modifiedAt: file.modifiedAt, resume: false, overwrite: false)
+            do {
+                var offset: UInt64 = 0
+                while offset < file.size {
+                    let data = try file.read(offset: offset, count: Int(min(file.size - offset, UInt64(FileTransferDataFrame.maximumChunkBytes))))
+                    try partial.write(.init(transferID: id, offset: offset, bytes: data))
+                    offset += UInt64(data.count)
+                }
+                try file.verifyUnchanged()
+                _ = try partial.finish()
+            } catch {
+                try? partial.stop(delete: true)
+                throw error
+            }
+        }
+    }
+
     public func recoveryFingerprint(_ path: String) throws -> (FileTreeManifest, [String: Data]) {
         let manifest = try statTree(path)
         var hashes: [String: Data] = [:]

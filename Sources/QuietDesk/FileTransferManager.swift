@@ -14,7 +14,14 @@ struct FileTransferTarget {
     }
 }
 
-enum FileTransferPane: CaseIterable { case local, remote }
+enum FileTransferPane: String, CaseIterable, Codable { case local, remote }
+
+struct FileTransferRowDrag: Codable {
+    let session: UUID
+    let pane: FileTransferPane
+    let directory: String
+    let paths: Set<String>
+}
 
 struct FileTransferBrowserState {
     enum Sort: String, CaseIterable {
@@ -85,7 +92,10 @@ struct FileTransferBrowserState {
     }
 
     var hasSelectedTransferableEntry: Bool {
-        selectedPaths.contains { entriesByPath[$0]?.kind != .volume }
+        selectedPaths.contains { path in
+            guard let entry = entriesByPath[path] else { return false }
+            return entry.kind != .volume
+        }
     }
 
     mutating func sortEntries() {
@@ -539,6 +549,7 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
     @Published private(set) var remote = FileTransferBrowserState()
     @Published private(set) var tasks: [FileTransferTaskItem] = []
     @Published private(set) var mappedRemotePath: String?
+    @Published private(set) var finderDropErrors: [FileTransferPane: String] = [:]
 
     var localFolder: URL? {
         if case .directoryOnly(let folder) = localScope { return folder }
@@ -889,6 +900,7 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
     private func navigate(_ pane: FileTransferPane, to path: String, mode: Navigation) async -> Bool {
         let request = UUID()
         navigationIDs[pane] = request
+        if finderDropErrors[pane] != nil { finderDropErrors[pane] = nil }
         mutateBrowser(pane) { $0.busy = true; $0.error = nil }
         do {
             let listing: FileDirectoryListing
@@ -969,15 +981,76 @@ final class FileTransferWindowSession: ObservableObject, Identifiable {
         let state = browser(pane)
         let chosen = entry.map { [$0] } ?? state.sortedEntries.filter { state.selectedPaths.contains($0.path) }
         let destination = browser(pane == .local ? .remote : .local).path
-        for entry in chosen where entry.kind != .volume {
-            let name = state.path.isEmpty ? (entry.path as NSString).lastPathComponent : entry.name
-            guard let path = try? FileTransferPath.appending(destination, relativePath: name) else { continue }
-            tasks.append(.init(direction: pane == .local ? .upload : .download, name: name,
-                               isDirectory: entry.kind == .directory, sourcePath: entry.path,
-                               destinationDirectory: destination, destinationPath: path, totalBytes: entry.size, sourceModifiedAt: entry.modifiedAt))
+        queue(chosen, from: pane, virtualRoot: state.path.isEmpty, to: destination)
+    }
+
+    func makeRowDrag(_ pane: FileTransferPane, entry: FileBrowserEntry) -> FileTransferRowDrag? {
+        guard entry.kind != .volume else { return nil }
+        let state = browser(pane)
+        return .init(session: id, pane: pane, directory: state.path,
+                     paths: state.selectedPaths.contains(entry.path) ? state.selectedPaths : [entry.path])
+    }
+
+    func canDrop(into pane: FileTransferPane, at directory: String, finder: Bool) -> Bool {
+        let state = browser(pane)
+        return !directory.isEmpty && state.path == directory && !state.busy && state.error == nil &&
+            (connection.ready || (finder && pane == .local))
+    }
+
+    @discardableResult
+    func dropRows(_ drag: FileTransferRowDrag, into pane: FileTransferPane, at directory: String) -> Bool {
+        guard drag.session == id, drag.pane != pane,
+              canDrop(into: pane, at: directory, finder: false) else { return false }
+        let source = browser(drag.pane)
+        guard source.path == drag.directory, !source.busy, source.error == nil else { return false }
+        let chosen = source.sortedEntries.filter { drag.paths.contains($0.path) && $0.kind != .volume }
+        return queue(chosen, from: drag.pane, virtualRoot: source.path.isEmpty, to: directory)
+    }
+
+    func dropFinderFiles(_ urls: [URL], into pane: FileTransferPane, at directory: String) async {
+        guard canDrop(into: pane, at: directory, finder: true) else { return }
+        if finderDropErrors[pane] != nil { finderDropErrors[pane] = nil }
+        let files = files
+        let result = await Task.detached(priority: .userInitiated) {
+            var seen: Set<String> = []
+            var entries: [FileBrowserEntry] = []
+            var error: String?
+            for url in urls where url.isFileURL && (url.host == nil || url.host == "" || url.host == "localhost") {
+                let path = url.standardizedFileURL.path
+                guard seen.insert(path).inserted else { continue }
+                do {
+                    if pane == .local { try files.copyFromFinder(path, to: directory) }
+                    else { entries.append(try files.browserEntry(at: path)) }
+                } catch let failure {
+                    if error == nil { error = failure.localizedDescription }
+                }
+            }
+            return (entries, error)
+        }.value
+        guard browser(pane).path == directory else { return }
+        if pane == .local {
+            if !browser(pane).busy { _ = await navigate(.local, to: directory, mode: .refresh) }
+        } else if canDrop(into: pane, at: directory, finder: true) {
+            queue(result.0, from: .local, virtualRoot: false, to: directory)
         }
+        if let error = result.1, browser(pane).path == directory { finderDropErrors[pane] = error }
+    }
+
+    @discardableResult
+    private func queue(_ entries: [FileBrowserEntry], from pane: FileTransferPane, virtualRoot: Bool, to destination: String) -> Bool {
+        let items: [FileTransferTaskItem] = entries.compactMap { entry in
+            guard entry.kind != .volume else { return nil }
+            let name = virtualRoot ? (entry.path as NSString).lastPathComponent : entry.name
+            guard let path = try? FileTransferPath.appending(destination, relativePath: name) else { return nil }
+            return .init(direction: pane == .local ? .upload : .download, name: name,
+                         isDirectory: entry.kind == .directory, sourcePath: entry.path,
+                         destinationDirectory: destination, destinationPath: path, totalBytes: entry.size, sourceModifiedAt: entry.modifiedAt)
+        }
+        guard !items.isEmpty else { return false }
+        tasks.append(contentsOf: items)
         try? checkpoint()
         beginWork()
+        return true
     }
 
     func startAll() {

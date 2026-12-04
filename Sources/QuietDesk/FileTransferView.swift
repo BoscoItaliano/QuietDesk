@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 import QuietDeskCore
 
 struct FileTransferView: View {
@@ -109,6 +110,7 @@ struct FileTransferView: View {
 }
 
 private struct FileBrowserPane: View {
+    private static let rowDragType = "com.quietdesk.file-center-rows"
     private enum Prompt: String, Identifiable {
         case path, folder
         var id: String { rawValue }
@@ -118,6 +120,7 @@ private struct FileBrowserPane: View {
     let pane: FileTransferPane
     @State private var prompt: Prompt?
     @State private var text = ""
+    @State private var dropTargeted = false
     @FocusState private var inputFocused: Bool
 
     private var state: FileTransferBrowserState { session.browser(pane) }
@@ -132,6 +135,13 @@ private struct FileBrowserPane: View {
                 Divider()
                 columns
                 Divider()
+                if let error = session.finderDropErrors[pane] {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(DeskPalette.coral)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8)
+                }
                 fileRows
                 if state.listing?.truncated == true {
                     Text("目录项目过多，当前仅显示部分内容")
@@ -144,7 +154,46 @@ private struct FileBrowserPane: View {
             .clipShape(RoundedRectangle(cornerRadius: 10))
         }
         .frame(minWidth: 365, maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .onDrop(of: [Self.rowDragType, UTType.fileURL.identifier], isTargeted: $dropTargeted, perform: acceptDrop)
+        .overlay {
+            if dropTargeted && session.canDrop(into: pane, at: state.path, finder: true) {
+                RoundedRectangle(cornerRadius: 10).strokeBorder(DeskPalette.accent, lineWidth: 2)
+                    .allowsHitTesting(false)
+            }
+        }
         .sheet(item: $prompt) { action in editor(action) }
+    }
+
+    private func acceptDrop(_ providers: [NSItemProvider]) -> Bool {
+        let directory = state.path
+        if let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(Self.rowDragType) }) {
+            guard session.canDrop(into: pane, at: directory, finder: false) else { return false }
+            provider.loadDataRepresentation(forTypeIdentifier: Self.rowDragType) { data, _ in
+                guard let data, let drag = try? JSONDecoder().decode(FileTransferRowDrag.self, from: data) else { return }
+                Task { @MainActor in session.dropRows(drag, into: pane, at: directory) }
+            }
+            return true
+        }
+        let fileType = UTType.fileURL.identifier
+        let files = providers.filter { $0.hasItemConformingToTypeIdentifier(fileType) }
+        guard !files.isEmpty, session.canDrop(into: pane, at: directory, finder: true) else { return false }
+        let loads = files.map { provider in
+            AsyncStream<URL> { stream in
+                provider.loadDataRepresentation(forTypeIdentifier: fileType) { data, _ in
+                    if let data, let url = URL(dataRepresentation: data, relativeTo: nil) { stream.yield(url) }
+                    stream.finish()
+                }
+            }
+        }
+        Task {
+            var urls: [URL] = []
+            for load in loads {
+                for await url in load { urls.append(url) }
+            }
+            await session.dropFinderFiles(urls, into: pane, at: directory)
+        }
+        return true
     }
 
     private var navigation: some View {
@@ -274,7 +323,21 @@ private struct FileBrowserPane: View {
         let selected = state.selectedPaths.contains(entry.path)
         return HStack(spacing: 7) {
             checkbox("选择 " + entry.name, selected: selected) { _ in session.toggle(pane, path: entry.path) }
-            row(entry)
+            if entry.kind == .volume {
+                row(entry)
+            } else {
+                row(entry).onDrag {
+                    let provider = NSItemProvider()
+                    if let drag = session.makeRowDrag(pane, entry: entry),
+                       let data = try? JSONEncoder().encode(drag) {
+                        provider.registerDataRepresentation(forTypeIdentifier: Self.rowDragType, visibility: .ownProcess) { completion in
+                            completion(data, nil)
+                            return nil
+                        }
+                    }
+                    return provider
+                }
+            }
         }
         .font(.system(size: 11.5))
         .padding(.horizontal, 9)
