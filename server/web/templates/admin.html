@@ -3,11 +3,12 @@
 {{define "network-badge"}}<span class="badge status-dot {{if not .Enabled}}badge-neutral{{else if or (ge .Health.Failures 3) .Health.PolicyFailed}}badge-danger{{else if eq .Health.CheckedAt 0}}badge-warn{{else}}badge-ok{{end}}">{{if not .Enabled}}已停用{{else if or (ge .Health.Failures 3) .Health.PolicyFailed}}异常{{else if eq .Health.CheckedAt 0}}待检查{{else}}正常{{if .Health.Version}} {{.Health.Version}}{{end}}{{end}}</span>{{end}}
 
 {{define "accounts"}}{{$d := .Data}}
-<form method="get" class="filters account-filters joined-toolbar">
+<form method="get" class="filters account-filters">
 <label>用户名、名称或邮箱
 <input name="q" value="{{$d.Query}}" placeholder="搜索账号用户名、显示名称或邮箱…"></label>
 <div class="filter-actions"><button>查询</button>{{if $d.Query}}<a class="btn-secondary" href="/admin/accounts">重置</a>{{end}}</div></form>
-<div class="table-wrap joined-table">
+<section class="panel record-panel" aria-labelledby="registered-accounts"><div class="panel-head"><h2 id="registered-accounts">账号列表</h2></div>
+<div class="table-wrap inset-table" tabindex="0" role="region" aria-label="账号列表">
 <table class="has-actions">
 <thead>
 <tr>
@@ -26,7 +27,7 @@
 <td class="mono">{{.Devices}}</td>
 <td class="col-actions">{{if .Manageable}}<a class="btn-secondary btn-sm" href="/admin/accounts/{{.ID}}">管理</a>{{end}}</td></tr>{{else}}
 <tr>
-<td colspan="6" class="empty-cell">没有匹配的账号</td></tr>{{end}}</tbody></table></div>
+<td colspan="6" class="empty-cell">没有匹配的账号</td></tr>{{end}}</tbody></table></div></section>
 <section class="panel">
 <div class="panel-head"><div><h2>创建账号</h2><p class="panel-sub">手动开通新成员或管理员账号并下发初始登录密码</p></div></div>
 <form method="post" class="form-grid">

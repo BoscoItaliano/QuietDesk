@@ -770,6 +770,26 @@ code, .mono {
   line-height: 1.45;
 }
 
+.section-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.record-panel > .panel-head { margin-bottom: 0; }
+.record-panel > .inset-table {
+  margin: 0 -20px -20px;
+  max-width: none;
+  border: none;
+  border-radius: 0 0 var(--radius-card) var(--radius-card);
+}
+.record-panel > .inset-table:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
 .danger-panel {
   border-color: #fecdd3;
 }
@@ -800,6 +820,7 @@ code, .mono {
 
 .kpi-grid {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr));
+  align-items: stretch;
 }
 
 @media (min-width: 1120px) {
@@ -813,8 +834,9 @@ code, .mono {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   grid-template-areas:
-    "title icon"
-    "metric icon"
+    "icon icon"
+    "title title"
+    "metric metric"
     "sub sub";
   align-items: center;
   gap: 4px 10px;
@@ -825,7 +847,7 @@ code, .mono {
   font-size: 12.5px;
   font-weight: 600;
   color: var(--muted);
-  margin: 0;
+  margin: 4px 0 0;
 }
 
 .kpi-card .metric {
@@ -859,14 +881,9 @@ code, .mono {
 
 .kpi-sub {
   grid-area: sub;
-  margin-top: 8px;
-  padding-top: 8px;
-  border-top: 1px solid var(--line-soft);
+  margin-top: 4px;
   font-size: 11.5px;
   color: var(--muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .kpi-alert {
@@ -893,7 +910,7 @@ code, .mono {
 .health-tile {
   padding: 12px 14px;
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: 12px;
   background: var(--bg-subtle);
 }
 
@@ -1377,7 +1394,7 @@ td, th {
 }
 
 th {
-  background: #f8fafc;
+  background: var(--bg-inset);
   border-bottom: 1px solid var(--line);
   color: var(--muted);
   font-size: 12px;
@@ -1449,15 +1466,15 @@ tbody tr:last-child td {
 }
 
 .entity-device {
-  border-radius: 8px;
-  background: #f1f5f9;
-  border-color: #e2e8f0;
-  color: #475569;
+  border-radius: 9px;
+  background: var(--bg-selection);
+  border-color: var(--line);
+  color: var(--accent);
 }
 
 .account-summary {
-  padding: 16px 20px;
-  background: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%);
+  padding: 20px;
+  background: linear-gradient(115deg, var(--bg-selection), var(--bg-card) 68%);
 }
 
 .cap-line {
