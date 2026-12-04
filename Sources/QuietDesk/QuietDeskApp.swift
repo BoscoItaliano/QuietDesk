@@ -421,6 +421,7 @@ struct DeskView: View {
     @State private var showFullScreenMenu = false
     @State private var showEndSessionConfirmation = false
     @StateObject private var fullScreenToolbar = FullScreenToolbarController()
+    @AppStorage("fullScreenToolbarPinned") private var fullScreenToolbarPinned = false
     @State private var showTrafficStatistics = false
     @State private var showDisplayOverview = false
     @State private var stitchDisplays = false
@@ -1007,6 +1008,7 @@ struct DeskView: View {
     }
 
     private var fullScreenToolbarBottom: CGFloat { FullScreenToolbarReveal.toolbarTop + FullScreenToolbarReveal.toolbarHeight }
+    private var fullScreenToolbarVisible: Bool { fullScreenToolbar.isVisible(pinned: fullScreenToolbarPinned) }
     /// The picture whose top edge brings the full-screen toolbar, while there is one.
     private var fullScreenToolbarCanvas: ObjectIdentifier? {
         immersive && model.fullScreenToolbarEnabled ? ObjectIdentifier(model.canvas) : nil
@@ -1151,7 +1153,7 @@ struct DeskView: View {
                     sessionNotice(notice, symbol: model.remoteTypingWorking ? "keyboard.badge.ellipsis" : "keyboard")
                 }
             }
-            .padding(.top, immersive ? (fullScreenToolbar.revealed ? fullScreenToolbarBottom + 12 : 44) : 16).allowsHitTesting(false)
+            .padding(.top, immersive ? (fullScreenToolbarVisible ? fullScreenToolbarBottom + 12 : 44) : 16).allowsHitTesting(false)
         }
         .overlay(alignment: .bottomLeading) {
             VStack(alignment: .leading, spacing: 8) {
@@ -1163,13 +1165,14 @@ struct DeskView: View {
             .padding(12)
         }
         .overlay(alignment: .top) {
-            if immersive && fullScreenToolbar.revealed {
+            if immersive && fullScreenToolbarVisible {
                 FullScreenToolbar(reduceTransparency: reduceTransparency) {
                     sessionScreenAndSpacesMenu.fullScreenToolbarMenu()
                     if model.supportsLiveSettings {
                         sessionQualityMenu.fullScreenToolbarMenu()
                     }
                     if model.viewerInPresentation { presentationHandButton }
+                    FullScreenToolbarPinButton(pinned: $fullScreenToolbarPinned)
                     FullScreenToolbarDivider()
                     FullScreenToolbarButton(title: SessionToolAction.fullScreen.title(fullScreen: true),
                                             symbol: SessionToolAction.fullScreen.symbol(fullScreen: true)) {
@@ -1183,7 +1186,7 @@ struct DeskView: View {
                 .transition(.opacity)
             }
         }
-        .animation(.easeOut(duration: 0.14), value: fullScreenToolbar.revealed)
+        .animation(.easeOut(duration: 0.14), value: fullScreenToolbarVisible)
         .overlay(alignment: .topTrailing) {
             if showClipboardActivity {
                 clipboardActivity.padding(.top, 16).padding(.trailing, immersive ? 76 : 16)

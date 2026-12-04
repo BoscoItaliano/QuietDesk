@@ -236,6 +236,7 @@ private final class OffscreenInteraction<Content: View> {
 /// The remote picture with the full-screen toolbar over it, laid out the way the session window does.
 private struct ToolbarRoutingFixture: View {
     @ObservedObject var controller: FullScreenToolbarController
+    @State private var pinned = false
     let canvas: RemoteCanvas
     let size: CGSize
     let leaveFullScreen: () -> Void
@@ -245,11 +246,12 @@ private struct ToolbarRoutingFixture: View {
     var body: some View {
         CanvasView(canvas: canvas)
             .overlay(alignment: .top) {
-                if controller.revealed {
+                if controller.isVisible(pinned: pinned) {
                     FullScreenToolbar(reduceTransparency: false) {
                         FullScreenToolbarButton(title: "退出全屏", symbol: "arrow.down.right.and.arrow.up.left", action: leaveFullScreen)
                         FullScreenToolbarDivider()
                         FullScreenToolbarButton(title: "断开", symbol: "stop.circle", destructive: true, action: {})
+                        FullScreenToolbarPinButton(pinned: $pinned)
                     }
                     .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }, action: measured)
                     .padding(.top, FullScreenToolbarReveal.toolbarTop)
@@ -2079,7 +2081,14 @@ private struct RemoteCanvasChecks {
                     let above = try click(x: bar.midX, fromTop: 1)
                     try require(beside == pressed && below == pressed && above == pressed && exits == 1,
                                 "The toolbar kept clicks around it from the remote picture: \(beside), \(below), \(above)")
+                    let pin = try click(x: bar.maxX - 20, fromTop: bar.midY)
+                    try require(pin.isEmpty, "Pinning the toolbar leaked input to the remote picture")
                     controller.stop()
+                    interaction.settle()
+                    let pinnedRim = try click(x: bar.minX + 3, fromTop: bar.midY)
+                    try require(pinnedRim.isEmpty, "The pinned toolbar no longer intercepted clicks")
+                    let unpin = try click(x: bar.maxX - 20, fromTop: bar.midY)
+                    try require(unpin.isEmpty, "Unpinning the toolbar leaked input to the remote picture")
                     interaction.settle()
                     let afterwards = try click(x: bar.midX, fromTop: bar.midY)
                     try require(!controller.revealed && afterwards == pressed,

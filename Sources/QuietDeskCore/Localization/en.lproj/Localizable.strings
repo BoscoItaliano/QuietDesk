@@ -28,6 +28,8 @@
 "从邀请填入" = "Fill from invitation";
 "会话授权" = "Session permissions";
 "会话设置" = "Session settings";
+"置顶全屏工具条" = "Pin full-screen toolbar";
+"自动隐藏全屏工具条" = "Auto-hide full-screen toolbar";
 "使用流量时，预估消耗：约 %@/分钟" = "Estimated mobile data use: %@ per minute";
 "例如：办公室电脑" = "e.g. Office computer";
 "保存图片到本机剪贴板" = "Copy image to local clipboard";

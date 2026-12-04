@@ -159,6 +159,17 @@ struct FullScreenToolbarDivider: View {
     }
 }
 
+struct FullScreenToolbarPinButton: View {
+    @Binding var pinned: Bool
+
+    var body: some View {
+        FullScreenToolbarButton(
+            title: pinned ? QuietDeskText.text("自动隐藏全屏工具条") : QuietDeskText.text("置顶全屏工具条"),
+            symbol: pinned ? "pin.fill" : "pin", iconOnly: true
+        ) { pinned.toggle() }
+    }
+}
+
 extension View {
     /// Styles a `Menu` as an item of the full-screen toolbar.
     func fullScreenToolbarMenu() -> some View {
@@ -176,6 +187,8 @@ final class FullScreenToolbarController: ObservableObject {
     private var reveal = FullScreenToolbarReveal()
     private var timer: Timer?
     private weak var canvas: RemoteCanvas?
+
+    func isVisible(pinned: Bool) -> Bool { pinned || revealed }
 
     /// Samples against the picture `canvas` fills. The timer runs in the default run loop mode only, so the
     /// toolbar stays as it is while one of its menus is open.
