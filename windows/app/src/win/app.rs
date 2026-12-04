@@ -6,12 +6,12 @@ use super::account_host::GrantOrigin;
 use super::account_relay::PlatformRelay;
 use super::account_synced_relay::HostRelay;
 pub use super::account_synced_relay::verify_relay_sync;
-pub use super::route_history::Reason as DiagnosticRouteSelection;
 use super::approved_connections::ApprovedConnections;
 use super::codec::{MediaFoundation, Picture, VideoDecoder};
 use super::desktop_session::DesktopLease;
 pub use super::diagnostic_export::ControlRoute as DiagnosticControlRoute;
 use super::pipeline::WindowsHost;
+pub use super::route_history::Reason as DiagnosticRouteSelection;
 use super::session_effects::EndLock;
 pub use super::tailnet::{TailnetRoute, ViewerTarget};
 use super::util::Com;
@@ -70,11 +70,16 @@ struct HostPolicy {
 
 async fn fetch_host_policy(account: super::account::Account, epoch: u64) -> Option<HostPolicy> {
     use quietdesk_core::account::AccountBridge;
-    tokio::time::timeout(LEASE, tokio::task::spawn_blocking(move || {
-        let reply = account.request("account.organization.hostAccess", serde_json::json!({"directoryEpoch":epoch})).ok()?;
-        serde_json::from_value(reply).ok()
-    }))
-    .await.ok()?.ok()?
+    tokio::time::timeout(
+        LEASE,
+        tokio::task::spawn_blocking(move || {
+            let reply = account.request("account.organization.hostAccess", serde_json::json!({"directoryEpoch":epoch})).ok()?;
+            serde_json::from_value(reply).ok()
+        }),
+    )
+    .await
+    .ok()?
+    .ok()?
 }
 
 fn apply_host_policy(access: &mut Access<Instant>, identity: &PolicyIdentity, policy: HostPolicy, started: Instant) -> Option<&'static str> {
@@ -2051,7 +2056,8 @@ mod display_tests {
             pdf_print: false,
         };
         let displays = vec![RemoteDisplayInfo::new(8, "左", 1920, 1080, true), RemoteDisplayInfo::new(9, "右", 1920, 1080, false)];
-        let selection = |id, revision| ViewerEvent::Displays { canvas: None, displays: displays.clone(), selected: Some(id), pending: None, error: None, revision };
+        let selection =
+            |id, revision| ViewerEvent::Displays { canvas: None, displays: displays.clone(), selected: Some(id), pending: None, error: None, revision };
         let packet = |sequence| VideoPacket::h264(sequence, EncodedFrame { codec: VideoCodec::H264, vps: vec![], sps: vec![], pps: vec![], avcc: vec![] });
         let first = MediaStreamId { session_id: Default::default(), transport_epoch: 1, codec_epoch: 1 };
         viewer.media_receiving(Some(first));

@@ -790,7 +790,12 @@ impl ViewerPlatform for BridgeViewerPlatform {
 
     fn event(&mut self, event: ViewerEvent) {
         if self.collaboration {
-            self.shared.shared.lock().unwrap().screenshot.observe(&event);
+            self.shared
+                .shared
+                .lock()
+                .unwrap()
+                .screenshot
+                .observe(&event);
         }
         let serialized = match event {
             ViewerEvent::Annotation { .. }
@@ -1761,7 +1766,8 @@ fn start_viewer_internal(config_json: &str) -> u64 {
     let account_approved = cfg.account_approved.map(Arc::new);
     let allow_udp = cfg.allow_udp;
     let session_ref = bridge;
-    let account_routes = account_target.map(|nid| (nid, Arc::new(account_viewer::ViewerRoutes::new(nid))));
+    let account_routes =
+        account_target.map(|nid| (nid, Arc::new(account_viewer::ViewerRoutes::new(nid))));
 
     RUNTIME.spawn(async move {
         let status_ref = session_ref.clone();
