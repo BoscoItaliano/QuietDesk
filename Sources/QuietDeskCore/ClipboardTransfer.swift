@@ -1293,6 +1293,9 @@ public final class ClipboardTransfer {
             if value.type == "files", value.count > Self.maximumFileEntries {
                 throw DeskError.invalid("文件数量超过 200000 项，请先压缩后再复制")
             }
+            if value.type == "files", value.bytes > UInt64(Int64.max) {
+                throw DeskError.invalid("剪贴板传输信息无效")
+            }
             try ClipboardAutomaticLimits.validate(type: value.type, bytes: value.bytes)
         }
         catch {

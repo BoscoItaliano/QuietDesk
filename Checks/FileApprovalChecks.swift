@@ -603,6 +603,30 @@ func runFileApprovalChecks() {
         }
     }
 
+    run("Only representable file sizes can reach approval") {
+        try withCheckFolder { folder in
+            let receiver = ClipboardTransfer(storage: folder, requireFileApproval: true)
+            defer { receiver.stop() }
+            let event = DispatchSemaphore(value: 0)
+            let offers = Box<[UInt64]>([])
+            let messages = Box<[MessageKind]>([])
+            receiver.onFileOffer = { offer in
+                if let offer { offers.update { $0.append(offer.bytes) }; event.signal() }
+            }
+            receiver.onSend = { message in messages.update { $0.append(message.kind) }; event.signal() }
+            let origin = UUID()
+            for (index, size) in [UInt64(Int64.max) + 1, UInt64(Int64.max)].enumerated() {
+                let begin: [String: Any] = ["revision": ["counter": index + 1, "origin": origin.uuidString],
+                    "sequence": 0, "type": "files", "count": 1, "bytes": NSNumber(value: size)]
+                receiver.receive(Message(.clipboardBegin, try JSONSerialization.data(withJSONObject: begin)))
+                try wait(event, "File offer neither cancelled nor reached approval")
+                try check(messages.read() == [.clipboardCancel], "Out-of-range file offer was not cancelled")
+                try check(offers.read() == (index == 0 ? [] : [UInt64(Int64.max)]),
+                          "File offer approval did not respect the representable size boundary")
+            }
+        }
+    }
+
     run("File preview names cannot outnumber the confirmed roots") {
         try withCheckFolder { folder in
             let receiver = ClipboardTransfer(storage: folder, requireFileApproval: true)

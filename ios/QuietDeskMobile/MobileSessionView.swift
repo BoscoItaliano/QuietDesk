@@ -123,7 +123,7 @@ struct MobileSessionContainerView: View {
             Button(QuietDeskText.text("拒绝"), role: .cancel) { session.respondToFileOffer(accept: false) }
         } message: { offer in
             let names = ListFormatter.localizedString(byJoining: Array(offer.names.prefix(3)))
-            let size = Int64(offer.bytes).formatted(.byteCount(style: .file))
+            let size = Int64(clamping: offer.bytes).formatted(.byteCount(style: .file))
             Text(QuietDeskText.format("远端请求发送 %@（共 %@）：%@",
                                      QuietDeskText.count(offer.count, key: "%lld 项"), size, names))
         }
