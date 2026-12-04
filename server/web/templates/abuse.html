@@ -2,6 +2,8 @@
 {{define "report-status"}}{{if eq . "pending"}}待处理{{else if eq . "handled"}}已处理{{else}}已忽略{{end}}{{end}}
 {{define "report-status-badge"}}<span class="badge status-dot {{if eq . "pending"}}badge-warn{{else if eq . "handled"}}badge-ok{{else}}badge-neutral{{end}}">{{template "report-status" .}}</span>{{end}}
 {{define "abuse"}}{{$d := .Data}}
+<nav class="section-jumps settings-jumps" aria-label="滥用管理章节"><a href="#sec-bans">封禁与拦截</a><a href="#sec-reports">举报队列</a><a href="#sec-signals">风险信号</a></nav>
+<div class="section-heading" id="sec-bans"><h2>封禁与拦截</h2></div>
 <div class="abuse-grid">
 <section class="panel">
 <div class="panel-head"><div><h2>账号封禁</h2><p class="panel-sub">按账号 UUID 执行临时或永久封禁并吊销活跃连接</p></div></div>
@@ -63,7 +65,7 @@
 </section>
 
 </div>
-<section class="panel">
+<section class="panel" id="sec-reports">
 <div class="panel-head"><div><h2>举报队列</h2><p class="panel-sub">审理受控端上报的异常连接举报并联动执行封禁处置</p></div></div>
 {{with $d.Selected}}
 <div class="callout report-workbench">
@@ -84,6 +86,7 @@
 {{else}}<p class="empty-hint">暂无举报。</p>{{end}}
 </section>
 
+<div class="section-heading" id="sec-signals"><h2>风险信号</h2></div>
 <div class="abuse-grid">
 <section class="panel"><div class="panel-head"><div><h2>验证失败目标</h2><p class="panel-sub">过去 1 小时被多账号高频试探验证码的目标设备</p></div></div>
 {{if $d.Flags}}<div class="table-wrap inset-table"><table><thead><tr><th>设备</th><th>过去一小时触发的账号数</th></tr></thead><tbody>

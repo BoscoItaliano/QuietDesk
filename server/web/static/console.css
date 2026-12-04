@@ -789,6 +789,17 @@ code, .mono {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
+.record-panel .has-actions, .record-panel .audit-table { min-width: 590px; }
+.record-panel .relay-table { min-width: 740px; }
+.record-panel .entity-cell > div { min-width: 94px; }
+
+.settings-jumps {
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-card);
+}
 
 .install-launch, .dialog-header {
   display: flex;
@@ -1244,7 +1255,7 @@ input, select, textarea {
 }
 
 input::placeholder, textarea::placeholder {
-  color: #94a3b8;
+  color: var(--muted);
 }
 
 input:hover, select:hover, textarea:hover {
@@ -1860,6 +1871,10 @@ dd {
   gap: 18px;
 }
 
+.upgrade-heading { margin-bottom: -7px; }
+.upgrade-kpi-grid { align-items: stretch; }
+.upgrade-kpi-grid .panel { margin-bottom: 0; }
+
 .upgrade-kpi-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1962,8 +1977,8 @@ dd {
 }
 
 .compare-card.compare-highlight {
-  border-color: rgba(37, 99, 235, 0.38);
-  background: linear-gradient(180deg, #eff6ff 0%, #f8fafc 100%);
+  border-color: #b9d5ed;
+  background: linear-gradient(180deg, var(--bg-selection), var(--bg-subtle));
 }
 
 .compare-head {
