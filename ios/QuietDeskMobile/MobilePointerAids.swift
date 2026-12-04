@@ -214,7 +214,7 @@ private struct MobileVirtualMouse: View {
                 }
                 let target = clamp(CGPoint(x: origin.x + value.translation.width, y: origin.y + value.translation.height))
                 transientCorner = target
-                _ = mapping.move(target, dragging: button != nil)
+                if button != nil { _ = mapping.move(target, dragging: true) }
             }
             .onEnded { value in
                 if wheelPressed && !leftTapRegion
