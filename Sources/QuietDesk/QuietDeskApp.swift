@@ -422,6 +422,7 @@ struct DeskView: View {
     @State private var showEndSessionConfirmation = false
     @StateObject private var fullScreenToolbar = FullScreenToolbarController()
     @AppStorage("fullScreenToolbarPinned") private var fullScreenToolbarPinned = false
+    @AppStorage("fullScreenToolbarPosition") private var fullScreenToolbarPosition = 0.5
     @State private var showTrafficStatistics = false
     @State private var showDisplayOverview = false
     @State private var stitchDisplays = false
@@ -1012,7 +1013,9 @@ struct DeskView: View {
         model.resumeControlAfterLocalUI()
     }
 
-    private var fullScreenToolbarBottom: CGFloat { FullScreenToolbarReveal.toolbarTop + FullScreenToolbarReveal.toolbarHeight }
+    private var fullScreenToolbarBottom: CGFloat {
+        (fullScreenToolbarPinned ? 0 : FullScreenToolbarReveal.toolbarTop) + FullScreenToolbarReveal.toolbarHeight
+    }
     private var fullScreenToolbarVisible: Bool { fullScreenToolbar.isVisible(pinned: fullScreenToolbarPinned) }
     /// The picture whose top edge brings the full-screen toolbar, while there is one.
     private var fullScreenToolbarCanvas: ObjectIdentifier? {
@@ -1171,12 +1174,25 @@ struct DeskView: View {
         }
         .overlay(alignment: .top) {
             if immersive && fullScreenToolbarVisible {
-                FullScreenToolbar(reduceTransparency: reduceTransparency) {
+                FullScreenToolbarDock(pinned: fullScreenToolbarPinned, reduceTransparency: reduceTransparency,
+                                      position: $fullScreenToolbarPosition) {
                     sessionScreenAndSpacesMenu.fullScreenToolbarMenu()
                     if model.supportsLiveSettings {
                         sessionQualityMenu.fullScreenToolbarMenu()
                     }
                     if model.viewerInPresentation { presentationHandButton }
+                    if model.connected, model.supportsDesktopActions, model.effectiveViewerCanControl {
+                        FullScreenToolbarDivider()
+                        ForEach(RemoteDesktopAction.inlineOrder, id: \.self) { action in
+                            if model.viewerPermits(action.requiredSessionPermissions) {
+                                FullScreenToolbarButton(title: QuietDeskText.text(action.compactTitle),
+                                                        symbol: action.toolbarSymbol, iconOnly: true) {
+                                    model.sendDesktopAction(action)
+                                }
+                                .disabled(model.desktopActionUnavailableReason != nil)
+                            }
+                        }
+                    }
                     FullScreenToolbarPinButton(pinned: $fullScreenToolbarPinned)
                     FullScreenToolbarDivider()
                     FullScreenToolbarButton(title: SessionToolAction.fullScreen.title(fullScreen: true),
@@ -1187,7 +1203,6 @@ struct DeskView: View {
                                             symbol: SessionToolAction.endSession.symbol(), destructive: true,
                                             action: endCurrentSessionAction)
                 }
-                .padding(.top, FullScreenToolbarReveal.toolbarTop)
                 .transition(.opacity)
             }
         }

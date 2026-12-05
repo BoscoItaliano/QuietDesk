@@ -65,31 +65,82 @@ struct FullScreenControlsButton: View {
     }
 }
 
-/// The session toolbar full screen shows while the pointer rests at the top edge: a floating bar below the
-/// place where macOS shows the menu bar. Its whole shape takes clicks, so a near miss between two items
-/// does not land on the remote picture.
 struct FullScreenToolbar<Content: View>: View {
     let reduceTransparency: Bool
+    var pinned = false
     @ViewBuilder let content: Content
 
     var body: some View {
+        let shape = UnevenRoundedRectangle(topLeadingRadius: pinned ? 0 : 11, bottomLeadingRadius: 11,
+                                           bottomTrailingRadius: 11, topTrailingRadius: pinned ? 0 : 11)
         HStack(spacing: 2) { content }
             .padding(.horizontal, 6)
             .frame(height: FullScreenToolbarReveal.toolbarHeight)
             .background {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                shape
                     .fill(DeskPalette.cardBackground)
                     .shadow(color: reduceTransparency ? .clear : .black.opacity(0.28), radius: 14, y: 5)
+                    .contentShape(shape)
+                    .onTapGesture {}
             }
             .overlay {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(DeskPalette.hairline, lineWidth: 1)
+                shape.strokeBorder(DeskPalette.hairline, lineWidth: 1)
+                    .allowsHitTesting(false)
             }
-            .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-            .onTapGesture {}
             .fixedSize()
             .accessibilityElement(children: .contain)
             .accessibilityLabel(QuietDeskText.text("全屏工具条"))
+    }
+}
+
+struct FullScreenToolbarDock<Content: View>: View {
+    let pinned: Bool
+    let reduceTransparency: Bool
+    @Binding var position: Double
+    var measured: ((CGRect) -> Void)? = nil
+    @ViewBuilder let content: Content
+    @State private var barWidth: CGFloat = 0
+    @GestureState private var translation: CGFloat = 0
+
+    var body: some View {
+        GeometryReader { geometry in
+            let travel = max(0, geometry.size.width - barWidth)
+            let start = CGFloat(position.isFinite ? min(1, max(0, position)) : 0.5) * travel
+            FullScreenToolbar(reduceTransparency: reduceTransparency, pinned: pinned) {
+                if pinned { handle(travel: travel, start: start) }
+                content
+            }
+            .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { barWidth = $0 }
+            .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { measured?($0) }
+            .padding(.leading, pinned ? min(travel, max(0, start + translation)) : 0)
+            .padding(.top, pinned ? 0 : FullScreenToolbarReveal.toolbarTop)
+            .frame(maxWidth: .infinity, alignment: pinned ? .topLeading : .top)
+        }
+    }
+
+    private func handle(travel: CGFloat, start: CGFloat) -> some View {
+        let title = QuietDeskText.text("左右拖动全屏工具条")
+        return Image(systemName: "line.3.horizontal")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(DeskPalette.secondary)
+            .frame(width: 24, height: FullScreenToolbarReveal.toolbarHeight)
+            .contentShape(Rectangle())
+            .highPriorityGesture(DragGesture(minimumDistance: 4, coordinateSpace: .global)
+                .updating($translation) { value, translation, _ in translation = value.translation.width }
+                .onEnded { value in
+                    guard travel > 0 else { return }
+                    position = Double(min(1, max(0, (start + value.translation.width) / travel)))
+                })
+            .help(title)
+            .accessibilityLabel(title)
+            .accessibilityAdjustableAction { direction in
+                let step = direction == .increment ? 0.1 : -0.1
+                position = min(1, max(0, (position.isFinite ? position : 0.5) + step))
+            }
+            .contextMenu {
+                Button(QuietDeskText.text("恢复居中位置")) { position = 0.5 }
+                    .disabled(position == 0.5)
+            }
     }
 }
 
