@@ -87,7 +87,6 @@ async fn play(
 }
 
 fn periods(device: &Device) -> Result<usize> {
-    usize::try_from(unsafe { qd_audio_periods(device.0) }).map_err(|_| {
-        DeskError::platform("声音设备已停止。请重新选择输出并开启远端声音。")
-    })
+    usize::try_from(unsafe { qd_audio_periods(device.0) })
+        .map_err(|_| DeskError::platform("声音设备已停止。请重新选择输出并开启远端声音。"))
 }

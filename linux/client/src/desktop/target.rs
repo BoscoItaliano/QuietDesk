@@ -84,21 +84,16 @@ impl Target {
 
     async fn account(&self, id: Uuid, bridge: &Arc<Bridge>) -> Result<Connection> {
         let plan = request(bridge.clone(), "account.routes", json!({"uuid": id})).await?;
-        let RoutePlan::Account { target, routes } = serde_json::from_value(plan)
-            .map_err(|_| DeskError::invalid("无效的同账号连接线路"))?
+        let RoutePlan::Account { target, routes } =
+            serde_json::from_value(plan).map_err(|_| DeskError::invalid("无效的同账号连接线路"))?
         else {
-            return Err(DeskError::invalid(
-                "此设备需要通过其他方式认证",
-            ));
+            return Err(DeskError::invalid("此设备需要通过其他方式认证"));
         };
         if target.uuid != id {
-            return Err(DeskError::invalid(
-                "账号线路指向其他设备",
-            ));
+            return Err(DeskError::invalid("账号线路指向其他设备"));
         }
 
-        let mut failure =
-            DeskError::invalid("没有可用的同账号局域网或内置组网线路");
+        let mut failure = DeskError::invalid("没有可用的同账号局域网或内置组网线路");
         for route in routes {
             let (address, line) = match route {
                 AccountRoute::Lan { host, port } => (SocketAddr::new(host, port), None),
@@ -212,9 +207,7 @@ impl LineLease {
             .as_u64()
             .and_then(|port| u16::try_from(port).ok())
             .filter(|port| *port != 0)
-            .ok_or_else(|| {
-                DeskError::invalid("账号辅助进程返回的回环端口无效")
-            })?;
+            .ok_or_else(|| DeskError::invalid("账号辅助进程返回的回环端口无效"))?;
         Ok(Self { bridge, port })
     }
 }

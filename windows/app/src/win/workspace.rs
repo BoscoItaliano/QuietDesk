@@ -425,7 +425,10 @@ impl Workspace {
         )?;
         add(
             Area::Header,
-            &[(Label(FontRole::Small, Surface::Card, TextTone::Muted), BREADCRUMB, Devices.crumb(), 0, 10, -77, 20), (Button, ABOUT, L::about.text(), -74, 4, 74, 26)],
+            &[
+                (Label(FontRole::Small, Surface::Card, TextTone::Muted), BREADCRUMB, Devices.crumb(), 0, 10, -77, 20),
+                (Button, ABOUT, L::about.text(), -74, 4, 74, 26),
+            ],
         )?;
         add(
             Area::Page(Devices),

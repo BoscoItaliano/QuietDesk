@@ -39,8 +39,8 @@ impl Decoder {
                 StreamSettings::MAXIMUM_PIXELS as i64,
             )
         };
-        let handle = NonNull::new(handle)
-            .ok_or_else(|| DeskError::platform("无法初始化视频解码"))?;
+        let handle =
+            NonNull::new(handle).ok_or_else(|| DeskError::platform("无法初始化视频解码"))?;
         Ok(Self { handle, codec })
     }
 
@@ -60,9 +60,7 @@ impl Decoder {
         let status =
             unsafe { qd_decoder_send(handle, bytes.as_ptr(), length, i64::from(sequence)) };
         if status < 0 {
-            return Err(DeskError::platform(format!(
-                "无法解码视频帧（{status}）"
-            )));
+            return Err(DeskError::platform(format!("无法解码视频帧（{status}）")));
         }
         loop {
             let mut picture = Picture {

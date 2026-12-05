@@ -145,9 +145,7 @@ pub fn run(args: &[&str]) -> crate::Result<()> {
         audio_backend.as_deref(),
     );
     let _ = commands.send(ViewerCommand::Disconnect.into());
-    worker
-        .join()
-        .map_err(|_| "会话任务意外停止")?;
+    worker.join().map_err(|_| "会话任务意外停止")?;
     result?;
     Ok(())
 }
@@ -215,7 +213,9 @@ async fn session(
 
 fn retry_status(retry: RetryStatus) -> String {
     match retry {
-        RetryStatus::Waiting { attempt, reason, .. } => {
+        RetryStatus::Waiting {
+            attempt, reason, ..
+        } => {
             format!("正在重连（第 {attempt} 次） · {reason}")
         }
         RetryStatus::Connecting { attempt } => format!("正在连接（第 {attempt} 次）"),
@@ -224,9 +224,7 @@ fn retry_status(retry: RetryStatus) -> String {
 }
 
 fn prompt() -> crate::Result<Destination> {
-    println!(
-        "QuietDesk\n  1  地址与配对码\n  2  配对邀请\n  3  我的账号设备"
-    );
+    println!("QuietDesk\n  1  地址与配对码\n  2  配对邀请\n  3  我的账号设备");
     match line("连接方式：")?.as_str() {
         "1" => {
             let host = line("地址：")?;
@@ -234,16 +232,11 @@ fn prompt() -> crate::Result<Destination> {
             let code = hidden_line("配对码：", 256)?;
             Ok(Destination::paired(&host, port, PairingKey::parse(&code)?)?)
         }
-        "2" => Ok(Destination::invitation(&hidden_line(
-            "配对邀请: ",
-            512,
-        )?)?),
+        "2" => Ok(Destination::invitation(&hidden_line("配对邀请: ", 512)?)?),
         "3" => {
             let snapshot = crate::account::Bridge::open()?.request("account.state", json!({}))?;
             if snapshot["phase"] != "loggedIn" {
-                return Err(
-                    "请先通过 quietdesk account login 登录，再选择设备。".into(),
-                );
+                return Err("请先通过 quietdesk account login 登录，再选择设备。".into());
             }
             if let Some(devices) = snapshot["devices"].as_array() {
                 for device in devices {
@@ -374,7 +367,11 @@ impl Window {
                 } else {
                     "仅观看"
                 };
-                let zoom = if actual { "实际像素" } else { "适应窗口" };
+                let zoom = if actual {
+                    "实际像素"
+                } else {
+                    "适应窗口"
+                };
                 let audio = if view.audio_pending {
                     "等待远端声音"
                 } else if view.audio_enabled {
@@ -389,18 +386,28 @@ impl Window {
                 let capabilities = i32::from(view.connected && view.remote_audio)
                     | (i32::from(view.connected && view.clipboard_sync) << 1)
                     | (i32::from(view.connected && !microphone.is_empty()) << 2)
-                    | (i32::from(view.connected && matches!(microphone_status, MicStatus::Live | MicStatus::Muted)) << 3);
+                    | (i32::from(
+                        view.connected
+                            && matches!(microphone_status, MicStatus::Live | MicStatus::Muted),
+                    ) << 3);
                 let heading = if view.connected {
                     format!("{} · {access}", clean(&view.host, 60))
                 } else {
                     "远程桌面".into()
                 };
                 let status = if view.connected {
-                    [backend, video, audio, zoom, microphone, &clean(&view.status, 160)]
-                        .into_iter()
-                        .filter(|part| !part.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" · ")
+                    [
+                        backend,
+                        video,
+                        audio,
+                        zoom,
+                        microphone,
+                        &clean(&view.status, 160),
+                    ]
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ")
                 } else {
                     clean(&view.status, 200)
                 };
@@ -449,7 +456,9 @@ impl Window {
             if dirty {
                 let heading = CString::new(toolbar.0.as_str()).expect("heading filtered for NUL");
                 let status = CString::new(toolbar.1.as_str()).expect("status filtered for NUL");
-                if unsafe { qd_window_draw(handle, heading.as_ptr(), status.as_ptr(), toolbar.2) } < 0 {
+                if unsafe { qd_window_draw(handle, heading.as_ptr(), status.as_ptr(), toolbar.2) }
+                    < 0
+                {
                     return Err(error());
                 }
                 dirty = false;
@@ -620,9 +629,7 @@ impl Window {
                 }
                 let text = owned_string(unsafe { qd_clipboard_read() }).ok_or_else(error)?;
                 if text.is_empty() || text.len() > MAXIMUM_CLIPBOARD_BYTES {
-                    return Err(DeskError::invalid(
-                        "剪贴板文本必须为 1 字节至 1 MiB",
-                    ));
+                    return Err(DeskError::invalid("剪贴板文本必须为 1 字节至 1 MiB"));
                 }
                 let view = shared.lock().unwrap();
                 if active(&view) {
@@ -645,11 +652,18 @@ impl Window {
                     text
                 };
                 if let Some(text) = text
-                    && self.dialog("接收剪贴板文本", "是否用收到的远端文本替换本机剪贴板？", Some("复制文本"))?
+                    && self.dialog(
+                        "接收剪贴板文本",
+                        "是否用收到的远端文本替换本机剪贴板？",
+                        Some("复制文本"),
+                    )?
                 {
-                    let text = CString::new(text).map_err(|_| DeskError::invalid("远端剪贴板文本含有空字符"))?;
+                    let text = CString::new(text)
+                        .map_err(|_| DeskError::invalid("远端剪贴板文本含有空字符"))?;
                     let view = shared.lock().unwrap();
-                    if active(&view) && unsafe { qd_clipboard_write(text.as_ptr()) } < 0 { return Err(error()); }
+                    if active(&view) && unsafe { qd_clipboard_write(text.as_ptr()) } < 0 {
+                        return Err(error());
+                    }
                 }
             }
             6 => {

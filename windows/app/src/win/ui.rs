@@ -462,9 +462,13 @@ impl Main {
             let notes = manifest.notes.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(L::no_update_notes.text());
             let (version, build, published) = (&manifest.version, manifest.build, &manifest.published_at);
             let body = if english() {
-                format!("New version: {version} (Build {build})\nPublished: {published}\n\n{notes}\n\nChoose Yes to open the GitHub release, No to skip this version, or Cancel to close.")
+                format!(
+                    "New version: {version} (Build {build})\nPublished: {published}\n\n{notes}\n\nChoose Yes to open the GitHub release, No to skip this version, or Cancel to close."
+                )
             } else {
-                format!("新版本：{version}（Build {build}）\n发布时间：{published}\n\n{notes}\n\n点击“是”在浏览器查看 GitHub Release，“否”跳过此版本自动提醒，“取消”关闭窗口。")
+                format!(
+                    "新版本：{version}（Build {build}）\n发布时间：{published}\n\n{notes}\n\n点击“是”在浏览器查看 GitHub Release，“否”跳过此版本自动提醒，“取消”关闭窗口。"
+                )
             };
             self.modal_prompt_open.store(true, Ordering::Release);
             let choice =
@@ -490,9 +494,13 @@ impl Main {
         let build = self.updater.config.current_build;
         let arch = self.updater.config.arch.map_or("unknown", |a| a.as_str());
         let summary = if english() {
-            format!("Current version: {version} (Build {build} · {arch})\nUpdates are verified with an embedded Ed25519 public key and SHA-256.\nWhen automatic installation is enabled, QuietDesk downloads, installs, and restarts only when no remote control session is active. Sharing resumes after restart if it was already on.")
+            format!(
+                "Current version: {version} (Build {build} · {arch})\nUpdates are verified with an embedded Ed25519 public key and SHA-256.\nWhen automatic installation is enabled, QuietDesk downloads, installs, and restarts only when no remote control session is active. Sharing resumes after restart if it was already on."
+            )
         } else {
-            format!("当前版本：{version}（Build {build} · {arch}）\n更新校验：内置 Ed25519 公钥验签 + SHA-256 完整性校验\n自动更新规则：开启“非远程控制空闲时自动下载并安装”后，仅在未控制其他电脑且未被其他电脑控制时后台下载、替换并自动重启（原已开启的本机共享会在重启后自动恢复）。")
+            format!(
+                "当前版本：{version}（Build {build} · {arch}）\n更新校验：内置 Ed25519 公钥验签 + SHA-256 完整性校验\n自动更新规则：开启“非远程控制空闲时自动下载并安装”后，仅在未控制其他电脑且未被其他电脑控制时后台下载、替换并自动重启（原已开启的本机共享会在重启后自动恢复）。"
+            )
         };
         self.modal_prompt_open.store(true, Ordering::Release);
         unsafe {
@@ -3191,7 +3199,8 @@ impl Main {
             (ABOUT, BN_CLICKED) => {
                 let version = &self.updater.config.current_version;
                 let build = self.updater.config.current_build;
-                let description = if english() { format!("QuietDesk\nVersion {version} (Build {build})") } else { format!("QuietDesk\n版本 {version}（Build {build}）") };
+                let description =
+                    if english() { format!("QuietDesk\nVersion {version} (Build {build})") } else { format!("QuietDesk\n版本 {version}（Build {build}）") };
                 self.modal_prompt_open.store(true, Ordering::Release);
                 unsafe { MessageBoxW(Some(self.window), PCWSTR(wide(&description).as_ptr()), L::about_title.wide(), MB_OK | MB_ICONINFORMATION) };
                 self.modal_prompt_open.store(false, Ordering::Release);

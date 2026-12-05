@@ -67,11 +67,7 @@ impl Bridge {
         DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
         let metadata = fs::symlink_metadata(&dir)?;
         if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
-            return Err(format!(
-                "账号状态目录必须为私有目录（0700）：{}",
-                dir.display()
-            )
-            .into());
+            return Err(format!("账号状态目录必须为私有目录（0700）：{}", dir.display()).into());
         }
 
         let lock = File::open(&dir)?;
@@ -92,12 +88,7 @@ impl Bridge {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .map_err(|error| {
-                format!(
-                    "无法启动账号辅助进程 {}：{error}",
-                    helper.display()
-                )
-            })?;
+            .map_err(|error| format!("无法启动账号辅助进程 {}：{error}", helper.display()))?;
         let channel = Channel {
             writer: child.stdin.take(),
             reader: BufReader::new(child.stdout.take().expect("account helper stdout is piped")),

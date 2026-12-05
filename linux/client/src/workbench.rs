@@ -59,6 +59,9 @@ mod tests {
             {"uuid": id, "name": "设备\t名称\n"},
             {"uuid": "invalid", "name": "ignored"}
         ]});
-        assert_eq!(device_rows(&snapshot).collect::<Vec<_>>(), [(id, "设备名称".into())]);
+        assert_eq!(
+            device_rows(&snapshot).collect::<Vec<_>>(),
+            [(id, "设备名称".into())]
+        );
     }
 }

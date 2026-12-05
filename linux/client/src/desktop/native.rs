@@ -48,11 +48,7 @@ unsafe extern "C" {
         capabilities: c_int,
     ) -> c_int;
     pub fn qd_window_clear(window: *mut c_void);
-    pub fn qd_window_poll(
-        window: *mut c_void,
-        event: *mut Event,
-        capabilities: c_int,
-    ) -> c_int;
+    pub fn qd_window_poll(window: *mut c_void, event: *mut Event, capabilities: c_int) -> c_int;
     #[cfg(test)]
     pub fn qd_toolbar_action_at(width: c_int, x: c_int, y: c_int, capabilities: c_int) -> c_int;
     pub fn qd_dialog(

@@ -87,9 +87,7 @@ impl Panel {
         let label = match status {
             MicStatus::Unavailable => "",
             MicStatus::Ready => "会话麦克风已关闭",
-            MicStatus::Pending => {
-                "主控端请求共享麦克风给本机应用。请确认后再批准。"
-            }
+            MicStatus::Pending => "主控端请求共享麦克风给本机应用。请确认后再批准。",
             MicStatus::Starting => "正在开启 QuietDesk Session Microphone",
             MicStatus::Live => {
                 "会话麦克风已开启。请在本机应用中选择 QuietDesk Session Microphone 作为输入。"
@@ -221,10 +219,7 @@ async fn share(
     };
     panel.show(
         2,
-        &format!(
-            "已通过配对的主控端 {} 请求观看此桌面。",
-            viewer.ip()
-        ),
+        &format!("已通过配对的主控端 {} 请求观看此桌面。", viewer.ip()),
         can_control,
     );
     let decision = time::timeout(Duration::from_secs(60), action(panel, &status))
@@ -395,11 +390,7 @@ async fn share(
         retiring_peer.abort();
     }
     if panel.poll() != 5 && status().is_none() {
-        panel.show(
-            5,
-            "连接已结束。请重新打开面板开始共享。",
-            false,
-        );
+        panel.show(5, "连接已结束。请重新打开面板开始共享。", false);
         let _ = action(panel, &status).await;
     }
     eprintln!("QuietDesk 共享已结束：{reason}");

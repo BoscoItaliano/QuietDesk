@@ -56,9 +56,7 @@ impl Status {
             Self::Muted => "麦克风已静音 · Ctrl+Alt+Shift+8 恢复 · Ctrl+Alt+Shift+7 停止",
             Self::Stopped => "麦克风已停止 · Ctrl+Alt+Shift+7 再次请求",
             Self::Failed => "PipeWire 麦克风不可用 · Ctrl+Alt+Shift+7 重试",
-            Self::SourceBusy => {
-                "其他 QuietDesk 会话正在使用麦克风 · Ctrl+Alt+Shift+7 重试"
-            }
+            Self::SourceBusy => "其他 QuietDesk 会话正在使用麦克风 · Ctrl+Alt+Shift+7 重试",
         }
     }
 }
