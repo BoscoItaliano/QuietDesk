@@ -1239,6 +1239,9 @@ private struct UnattendedSharingSettings: View {
                     if expiring { DatePicker(text("到期时间"), selection: $expiresAt) }
                     if let existing {
                         Text(text(existing.isCurrent() ? "已启用无人值守密码" : "此授权已到期")).font(.caption)
+                        if existing.isCurrent() {
+                            Text(text("本账号设备输入一次密码后，后续连接不再询问；更新密码或撤销授权后需重新输入。")).font(.caption).foregroundStyle(.secondary)
+                        }
                     }
                     HStack {
                         Button(text(existing == nil ? "启用无人值守" : "更新无人值守密码")) { save(revoke: false) }

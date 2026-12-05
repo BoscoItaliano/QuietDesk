@@ -11,6 +11,10 @@ final class UnattendedPassword {
         let salt: Data
         let verifier: Data
         let expiresAt: Date?
+        /// Account devices that already entered this password; a new password starts with none.
+        var remembered: [UUID]?
+
+        func remembers(_ peer: UUID) -> Bool { remembered?.contains(peer) == true }
 
         func isCurrent(at now: Date = Date()) -> Bool {
             expiresAt.map { $0 > now } ?? true
@@ -47,7 +51,20 @@ final class UnattendedPassword {
         guard salt.withUnsafeMutableBytes({ SecRandomCopyBytes(kSecRandomDefault, $0.count, $0.baseAddress!) }) == errSecSuccess else {
             throw Self.storageError
         }
-        let policy = Policy(salt: salt, verifier: try Self.derive(pin, salt: salt), expiresAt: expiresAt)
+        try store(Policy(salt: salt, verifier: try Self.derive(pin, salt: salt), expiresAt: expiresAt), for: owner)
+    }
+
+    /// Lets `peer` reconnect without the password for as long as this password stays set.
+    func remember(_ peer: UUID, policy: Policy, for owner: AccountInstallationBinding) throws {
+        guard var stored = try load(owner), stored.salt == policy.salt, stored.verifier == policy.verifier,
+              !stored.remembers(peer) else { return }
+        stored.remembered = Array(((stored.remembered ?? []) + [peer]).suffix(Self.rememberedLimit))
+        try store(stored, for: owner)
+    }
+
+    static let rememberedLimit = 64
+
+    private func store(_ policy: Policy, for owner: AccountInstallationBinding) throws {
         let query = try key(owner)
         let value: [String: Any] = [kSecValueData as String: try JSONEncoder().encode(policy)]
         var status = SecItemUpdate(query as CFDictionary, value as CFDictionary)
@@ -70,7 +87,10 @@ final class UnattendedPassword {
             let recent = attempts.filter { $0 > cutoff }
             return recent.isEmpty ? nil : recent
         }
-        if allFailures.count >= 12 || (failures[peer]?.count ?? 0) >= 5 { return "unattended_pin_locked" }
+        if (failures[peer]?.count ?? 0) >= 5 { return "unattended_pin_locked" }
+        // A device that already proved the password is not guessing, so other devices' failures do not lock it out.
+        if pin.isEmpty, policy.remembers(peer) { return nil }
+        if allFailures.count >= 12 { return "unattended_pin_locked" }
         if pin.isEmpty { return "unattended_pin_required" }
         if Self.valid(pin), try Self.matches(pin, policy: policy) { return nil }
         allFailures.append(now)

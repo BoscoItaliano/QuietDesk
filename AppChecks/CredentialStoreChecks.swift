@@ -105,7 +105,22 @@ private struct CredentialStoreChecks {
                         "Correct password bypassed the lock")
             try require(try store.verify(pin, peer: UUID(), policy: policy, now: start) == nil,
                         "Correct password from another peer was denied")
+            let known = UUID()
+            var remembering = policy
+            remembering.remembered = [known]
+            try require(try store.verify("", peer: known, policy: remembering, now: start) == nil,
+                        "A device that already entered the password was asked again")
+            try require(try store.verify("", peer: UUID(), policy: remembering, now: start) == "unattended_pin_required",
+                        "A device that never entered the password was let in")
+            try require(try store.verify("", peer: known, policy: policy, now: start) == "unattended_pin_required",
+                        "A new password kept the devices remembered for the old one")
+            try require(try store.verify("", peer: known, policy: remembering, now: expiry) == "denied",
+                        "A remembered device outlived the password expiry")
+            let old = try JSONDecoder().decode(UnattendedPassword.Policy.self, from: JSONEncoder().encode(policy))
+            try require(old.remembered == nil && !old.remembers(known), "A policy stored by an older version did not decode")
             for _ in 0..<7 { _ = try store.verify(wrong, peer: UUID(), policy: policy, now: start) }
+            try require(try store.verify("", peer: known, policy: remembering, now: start) == nil,
+                        "Other devices' failures locked out a remembered device")
             try require(try store.verify(pin, peer: UUID(), policy: policy, now: start) == "unattended_pin_locked",
                         "Switching peer IDs bypassed the global lock")
             try require(try store.verify(pin, peer: peer, policy: policy, now: start.addingTimeInterval(300)) == nil,

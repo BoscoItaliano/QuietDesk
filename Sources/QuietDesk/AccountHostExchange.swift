@@ -77,6 +77,7 @@ final class AccountHostExchange {
                         if reason == "denied" { return .deny }
                         return .rejectUnattended(reason)
                     }
+                    if !pin.isEmpty, let owner { try? UnattendedPassword.shared.remember(decision.peer.uuid, policy: policy, for: owner) }
                     unattended = true
                     unattendedExpiry = policy.expiresAt
                     choice = .allow
