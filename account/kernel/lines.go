@@ -36,6 +36,8 @@ const (
 	NodeProblemDisconnected = "disconnected"
 )
 
+const lineDisconnectedMessage = "线路连接中断，正在自动重连"
+
 // lineRecoveryDelays spaces the rebind attempts of a running line that reports itself disconnected.
 var lineRecoveryDelays = []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second, lineInterval}
 
@@ -811,7 +813,7 @@ func (k *Kernel) setNodeStatus(pass linePass, r *lineRuntime, status NodeStatus)
 		r.failures = 0
 		if status.Problem == NodeProblemDisconnected {
 			r.disconnected++
-			view.Message = "线路连接中断，正在自动重连"
+			view.Message = lineDisconnectedMessage
 		} else {
 			r.disconnected = 0
 		}

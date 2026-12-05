@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"quietdesk/account/kernel"
 	"quietdesk/account/kernel/nodetest"
@@ -72,5 +73,32 @@ func TestPublicDirectRequiresBothServerAndCallerSupport(t *testing.T) {
 				t.Fatalf("same-account numeric ID plan = %+v, error %v, want %+v", byID, err, plan)
 			}
 		}
+	}
+}
+
+func TestLineBatchWaitsForALineThatLostItsConnection(t *testing.T) {
+	k, f := lineTestKernel(t, lineFixtureOptions{})
+	waitLineCheck(t, "directory and running node", func() bool { return len(k.Snapshot().Devices) == 2 && lineState(k) == "running" })
+	peer := netip.MustParseAddr("100.64.0.51")
+
+	started := time.Now()
+	plan, err := k.RouteBatch(t.Context(), routePeer, false, "lines")
+	if err != nil || len(plan.Routes) != 0 || time.Since(started) > time.Second {
+		t.Fatalf("healthy line without the peer: plan %+v, error %v after %v", plan, err, time.Since(started))
+	}
+
+	f.nodes.SetStatus("platform", kernel.NodeStatus{State: "Running", IP: "100.64.0.92", Problem: kernel.NodeProblemDisconnected})
+	waitLineCheck(t, "line reports the lost connection", func() bool { return k.Snapshot().Lines[0].Message != "" })
+	go func() {
+		time.Sleep(400 * time.Millisecond)
+		f.nodes.SetPeer(peer, true)
+	}()
+	started = time.Now()
+	plan, err = k.RouteBatch(t.Context(), routePeer, false, "lines")
+	if err != nil || len(plan.Routes) != 1 || plan.Routes[0].Kind != "line" || plan.Routes[0].IP != peer.String() {
+		t.Fatalf("recovering line: plan %+v, error %v", plan, err)
+	}
+	if waited := time.Since(started); waited < 300*time.Millisecond || waited > 5*time.Second {
+		t.Fatalf("waited %v for the line", waited)
 	}
 }

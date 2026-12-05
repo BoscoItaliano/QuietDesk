@@ -641,7 +641,9 @@ struct MobileSessionContainerView: View {
                     : (attempt <= 1 ? QuietDeskText.text("正在建立加密连接") : QuietDeskText.count(attempt, key: "正在尝试第 %lld 次连接")),
                 message: session.comparisonCode.map { QuietDeskText.format("校验号 %@\n请与被控端核对。号码一致时，双方分别确认。", $0) }
                     ?? (session.awaitingIDConfirmation ? QuietDeskText.text("请对方在被控设备上确认连接。")
-                        : session.requestingConnectionApproval ? QuietDeskText.text("正在向被控设备发起授权请求。") : QuietDeskText.text("正在等待远端设备响应。")),
+                        : session.requestingConnectionApproval ? QuietDeskText.text("正在向被控设备发起授权请求。")
+                        : session.accountLinesReconnecting ? QuietDeskText.text("正在重连账号线路…")
+                        : QuietDeskText.text("正在等待远端设备响应。")),
                 progress: true
             ) {
                 if session.comparisonCode != nil && !session.comparisonConfirmed {

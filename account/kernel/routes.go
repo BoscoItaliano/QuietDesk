@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/netip"
 	"slices"
+	"strings"
+	"time"
 
 	"quietdesk/account/wire"
 )
@@ -45,7 +47,102 @@ func (k *Kernel) RouteBatch(ctx context.Context, uuid string, ticketRelay bool, 
 	return k.RouteBatchWithPublicDirect(ctx, uuid, ticketRelay, stage, false)
 }
 
+// lineReconnectWait bounds how long a connection waits for account lines that are still coming up.
+var lineReconnectWait = 10 * time.Second
+
 func (k *Kernel) RouteBatchWithPublicDirect(ctx context.Context, uuid string, ticketRelay bool, stage string, publicDirect bool) (RoutePlan, error) {
+	if !wire.ValidDeviceUUID(uuid) || (stage != "" && stage != "preferred" && stage != "lines" && stage != "relay") {
+		return RoutePlan{}, ErrInvalid
+	}
+	switch stage {
+	case "lines":
+		k.awaitPendingLines(ctx, uuid)
+	case "":
+		// A caller that takes every route at once waits only when nothing direct or already connected can carry it.
+		if plan, err := k.routeBatch(ctx, uuid, false, "preferred", publicDirect); err != nil || len(plan.Routes) == 0 {
+			k.awaitPendingLines(ctx, uuid)
+		}
+	}
+	return k.routeBatch(ctx, uuid, ticketRelay, stage, publicDirect)
+}
+
+// awaitPendingLines gives the lines shared with the target a moment to connect. The target is online
+// according to the server, so a line that is still starting or has lost its connection is rechecked at
+// once and waited for, instead of being left out of the route plan.
+func (k *Kernel) awaitPendingLines(ctx context.Context, uuid string) {
+	type endpoint struct {
+		line string
+		ip   netip.Addr
+	}
+	deadline := time.Now().Add(lineReconnectWait)
+	kicked := false
+	for {
+		k.mu.Lock()
+		target, ok := k.routeTargetLocked(uuid)
+		if !ok || peerStatus(target) != "connectable" || k.nodes == nil || k.closed || k.phase != LoggedIn || k.loggingOut || !k.maintenanceAllowed() {
+			k.mu.Unlock()
+			return
+		}
+		var ready []endpoint
+		pending, broken := false, false
+		for _, line := range k.state.Lines {
+			if k.state.DisabledLines[line.ID] {
+				continue
+			}
+			for _, peer := range target.Lines {
+				if peer.Line != line.ID {
+					continue
+				}
+				state, message := "", ""
+				for _, view := range k.lineViews {
+					if view.ID == line.ID {
+						state, message = view.State, view.Message
+					}
+				}
+				switch state {
+				case "running":
+					if ip, err := netip.ParseAddr(peer.IP); err == nil {
+						ready = append(ready, endpoint{line.ID, ip})
+					}
+					if message == lineDisconnectedMessage {
+						pending, broken = true, true
+					}
+				case "error":
+					pending, broken = true, true
+				case "", "starting", "needsLogin":
+					pending = true
+				}
+				break
+			}
+		}
+		if broken && !kicked {
+			kicked = true
+			k.lineNetworkChanged, k.lineRefresh = true, true
+			k.invalidateLinesLocked()
+			k.notifyLocked()
+		}
+		k.mu.Unlock()
+		if !pending {
+			return
+		}
+		for _, candidate := range ready {
+			if k.linePeerOnline(candidate.line, candidate.ip) {
+				return
+			}
+		}
+		wait := time.Until(deadline)
+		if wait <= 0 {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(min(wait, 250*time.Millisecond)):
+		}
+	}
+}
+
+func (k *Kernel) routeBatch(ctx context.Context, uuid string, ticketRelay bool, stage string, publicDirect bool) (RoutePlan, error) {
 	if !wire.ValidDeviceUUID(uuid) || (stage != "" && stage != "preferred" && stage != "lines" && stage != "relay") {
 		return RoutePlan{}, ErrInvalid
 	}
@@ -177,7 +274,7 @@ func (k *Kernel) RouteBatchWithPublicDirect(ctx context.Context, uuid string, ti
 			return RoutePlan{}, relayQuota
 		}
 		if stage != "lines" && stage != "relay" {
-			return RoutePlan{}, noRoute("双方没有共同的可用线路")
+			return RoutePlan{}, noRoute(k.lineProblemsLocked(current))
 		}
 		result.Routes = []Route{}
 	}
@@ -200,6 +297,32 @@ func lanRoutes(addresses []string, port int, prefixes []netip.Prefix, allowUnver
 	}
 	routes := append(v4, v6...)
 	return routes[:min(3, len(routes))]
+}
+
+// lineProblemsLocked says why each line shared with the target could not carry the connection.
+func (k *Kernel) lineProblemsLocked(target wire.DirectoryDevice) string {
+	var problems []string
+	for _, line := range k.state.Lines {
+		if k.state.DisabledLines[line.ID] || !slices.ContainsFunc(target.Lines, func(peer wire.DirectoryLine) bool { return peer.Line == line.ID }) {
+			continue
+		}
+		problem := "正在启动账号线路"
+		for _, view := range k.lineViews {
+			if view.ID != line.ID {
+				continue
+			}
+			if view.State == "running" && view.Message == "" {
+				problem = "线路已连接，但在线路中找不到对方"
+			} else if view.Message != "" {
+				problem = view.Message
+			}
+		}
+		problems = append(problems, line.Name+"："+problem)
+	}
+	if len(problems) == 0 {
+		return "双方没有共同的可用线路"
+	}
+	return "没有可用线路（" + strings.Join(problems, "；") + "）"
 }
 
 func (k *Kernel) routeTargetLocked(uuid string) (wire.DirectoryDevice, bool) {

@@ -503,6 +503,13 @@ public final class MobileViewerSession: ObservableObject {
         dialAttempt(attemptNumber: max(1, backoff.attempt))
     }
 
+    /// True while an account connection is being set up and an enabled account line is not connected yet.
+    public var accountLinesReconnecting: Bool {
+        guard idAddress != nil || target?.accountDeviceID != nil, let lines = account?.snapshot?.lines else { return false }
+        return lines.contains { $0.enabled && ($0.state == .starting || $0.state == .needsLogin || $0.state == .error
+            || ($0.state == .running && !$0.message.isEmpty)) }
+    }
+
     /// A sentence about the host lock that the session view shows once, such as the state found after an unconfirmed lock.
     @Published public private(set) var lockReport: String?
     private var exitLock: (id: UUID, report: (String?) -> Void, timeout: Task<Void, Never>)?
