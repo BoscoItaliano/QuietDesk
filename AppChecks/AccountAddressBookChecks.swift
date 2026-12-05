@@ -124,6 +124,10 @@ struct AccountAddressBookChecks {
                        generation: restored.generation)
         try await until { restored.pendingCount == 0 }
         precondition(restored.ordered([second, first]).map(\.uuid) == [first.uuid, second.uuid])
+        let live = AccountPeerState(uuid: UUID(), nid: 3, name: "Workshop", platform: "macos", online: true, status: .notSharing)
+        let connectable = AccountPeerState(uuid: UUID(), nid: 4, name: "Workshop", platform: "macos", online: true, status: .connectable)
+        precondition(restored.ordered([second, live, first, connectable]).map(\.uuid) ==
+                     [live.uuid, connectable.uuid, first.uuid, second.uuid])
         restored.sync()
         try await until { await fixture.cursors().count >= 5 }
         let cursors = await fixture.cursors()

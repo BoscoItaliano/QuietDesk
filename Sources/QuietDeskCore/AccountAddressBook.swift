@@ -184,7 +184,9 @@ public final class AccountAddressBook: ObservableObject {
                 others.append(peer)
             }
         }
-        return pinned + others
+        let ordered = pinned + others
+        return ordered.filter { $0.online || $0.status == .connectable }
+             + ordered.filter { !$0.online && $0.status != .connectable }
     }
 
     var groups: [AccountBookEntry] {

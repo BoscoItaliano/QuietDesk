@@ -2017,11 +2017,12 @@ private struct DeskWorkspaceSidebar: View {
                                             .fill(peer.online ? DeskPalette.emerald : DeskPalette.muted)
                                             .frame(width: 6, height: 6)
                                             .accessibilityHidden(true)
-                                        rowLabel(accountBook.title(peer), symbol: AccountDeviceSection.deviceSymbol(peer.platform), selected: selected)
+                                        rowLabel(accountBook.title(peer), symbol: AccountDeviceSection.deviceSymbol(peer.platform), selected: selected, truncation: .middle)
                                     }
                                 }
                                 .buttonStyle(DeskSidebarRowStyle(selected: selected))
                                 .disabled(roleLocked)
+                                .help("\(accountBook.title(peer)) · \(peer.nid)")
                                 .accessibilityValue(QuietDeskText.text(peer.status.title))
                                 .accessibilityAddTraits(selected ? .isSelected : [])
                             }
@@ -2201,7 +2202,7 @@ private struct DeskWorkspaceSidebar: View {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
-    private func rowLabel(_ title: String, symbol: String, selected: Bool) -> some View {
+    private func rowLabel(_ title: String, symbol: String, selected: Bool, truncation: Text.TruncationMode = .tail) -> some View {
         HStack(spacing: 9) {
             Image(systemName: symbol)
                 .font(.system(size: 13))
@@ -2210,6 +2211,7 @@ private struct DeskWorkspaceSidebar: View {
             Text(title)
                 .font(.system(size: 13, weight: selected ? .semibold : .regular))
                 .lineLimit(1)
+                .truncationMode(truncation)
             Spacer(minLength: 0)
         }
     }

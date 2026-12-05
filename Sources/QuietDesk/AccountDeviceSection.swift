@@ -59,6 +59,8 @@ struct AccountDeviceSection: View {
                             Image(systemName: Self.deviceSymbol(peer.platform)).frame(width: 24)
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(book.title(peer)).font(.system(size: 13, weight: .semibold))
+                                    .lineLimit(1).truncationMode(.middle)
+                                    .help("\(book.title(peer)) · \(peer.nid)")
                                 Text(accountDeviceStatus(peer)).font(.system(size: 12)).foregroundStyle(DeskPalette.secondary)
                                 if let details = book.details(peer) {
                                     Text(details).font(.footnote).foregroundStyle(DeskPalette.secondary)
@@ -71,28 +73,35 @@ struct AccountDeviceSection: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(locked || peer.status != .connectable)
-                    Button("文件传输") { openFileTransfer(peer) }
-                        .buttonStyle(DeskButtonStyle(.secondary))
-                        .accessibilityLabel("与\(peer.name)传输文件")
-                        .disabled(locked || peer.status != .connectable)
-                    if wakeControls != nil {
-                        Button(peer.status == .offline ? "唤醒" : "站点") { wakeDevice = peer }
+                    if peer.status == .offline, wakeControls != nil {
+                        Button("唤醒") { wakeDevice = peer }
                             .buttonStyle(DeskButtonStyle(.secondary))
                             .accessibilityLabel("\(peer.name)的唤醒与站点")
                     }
                     Menu {
+                        Button("文件传输") { openFileTransfer(peer) }
+                            .disabled(locked || peer.status != .connectable)
+                        if wakeControls != nil, peer.status != .offline {
+                            Button("站点") { wakeDevice = peer }
+                        }
                         if let openPortMapping {
                             Button("配置 TCP 端口映射…") { openPortMapping(peer) }
-                                .disabled(peer.status != .connectable)
+                                .disabled(locked || peer.status != .connectable)
                         }
                         Button(QuietDeskText.text("打开接收文件目录"), action: openReceivedFiles)
+                            .disabled(locked)
+                        if book.available {
+                            Divider()
+                            Button("编辑设备资料") { editor = peer.bookReference }
+                            if let machine = peer.managedMachine {
+                                Button("编辑受管机器资料") { editor = .init(.machine, machine.id) }
+                            }
+                        }
                     } label: {
                         Image(systemName: "ellipsis.circle")
                     }
                     .fixedSize()
                     .accessibilityLabel(QuietDeskText.text("设备工具"))
-                    .disabled(locked)
-                    if book.available { AccountBookDeviceMenu(peer: peer) { editor = $0 } }
                 }
                 .padding(11)
                 .background(DeskPalette.cardBackground, in: RoundedRectangle(cornerRadius: 8))

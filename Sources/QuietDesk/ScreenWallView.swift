@@ -96,11 +96,12 @@ struct ScreenWallView: View {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 12) {
                             Text("个人设备").font(.headline).accessibilityAddTraits(.isHeader)
-                            ForEach((account.snapshot?.devices ?? []).filter { !$0.isSelf }) { peer in
+                            ForEach(account.addressBook.ordered((account.snapshot?.devices ?? []).filter { !$0.isSelf })) { peer in
                                 HStack {
                                     VStack(alignment: .leading) {
                                         Text(peer.name).lineLimit(2)
-                                        Text(peer.online ? "在线" : "离线").font(.caption).foregroundStyle(.secondary)
+                                        Text("\(QuietDeskText.text(peer.online ? "在线" : "离线")) · \(peer.nid)")
+                                            .font(.caption).foregroundStyle(.secondary)
                                     }
                                     Spacer()
                                     Button("添加") { wall.add(peer, models: models) }
