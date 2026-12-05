@@ -53,6 +53,13 @@
 "输入方式" = "Input mode";
 "置顶全屏工具条" = "Pin full-screen toolbar";
 "左右拖动全屏工具条" = "Drag the full-screen toolbar left or right";
+"省流" = "Data Saver";
+"清晰办公" = "Office";
+"高刷流畅" = "High Refresh";
+"原画" = "Original";
+"设计渐变" = "Gradient";
+"展开画质详情" = "Show video quality details";
+"收起画质详情" = "Hide video quality details";
 "自动隐藏全屏工具条" = "Auto-hide full-screen toolbar";
 "正在恢复连接画面…" = "Restoring the remote display…";
 "使用流量时，预估消耗：约 %@/分钟" = "Estimated mobile data use: %@ per minute";

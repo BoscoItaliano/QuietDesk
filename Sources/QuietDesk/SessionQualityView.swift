@@ -233,6 +233,7 @@ struct SessionQualityView: View {
     let compact: Bool
     @State private var showFineTuning = false
     @State private var showHelpPopover = false
+    @State private var showReceipt = false
 
     private var activePresetTitle: String? {
         guard let state = presentation.applied else { return nil }
@@ -279,7 +280,7 @@ struct SessionQualityView: View {
 
                 if let state = presentation.applied {
                     HStack(spacing: 6) {
-                        Text(activePresetTitle ?? state.settings.summary)
+                        Text(compact ? state.settings.summary : activePresetTitle ?? state.settings.summary)
                             .fontWeight(.semibold)
                             .foregroundStyle(DeskPalette.emerald)
                         Circle()
@@ -290,9 +291,23 @@ struct SessionQualityView: View {
                     .font(.system(size: 12))
                     .help("\(state.settings.summary) · \(state.width)×\(state.height) · \(appliedCodec == .hevc ? (appliedChroma == .yuv444 ? "HEVC 4:4:4" : "HEVC 4:2:0") : appliedCodec.displayName)")
                 }
+                if compact, receipt != nil {
+                    Button {
+                        showReceipt.toggle()
+                    } label: {
+                        Image(systemName: showReceipt ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(DeskPalette.secondary)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(QuietDeskText.text(showReceipt ? "收起画质详情" : "展开画质详情"))
+                    .help(QuietDeskText.text(showReceipt ? "收起画质详情" : "展开画质详情"))
+                }
             }
 
-            if let receipt {
+            if let receipt, !compact || showReceipt {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(receipt.video)
                     Text(receipt.rate)
@@ -306,7 +321,8 @@ struct SessionQualityView: View {
                 .fixedSize(horizontal: false, vertical: true)
             }
 
-            VStack(spacing: 2) {
+            let presetLayout = compact ? AnyLayout(HStackLayout(spacing: 2)) : AnyLayout(VStackLayout(spacing: 2))
+            presetLayout {
                 ForEach(SessionQualityPreset.allCases, id: \.self) { preset in
                     let resolved = presetSettings?(preset)
                         ?? preset.resolvedSettings(longestEdges: longestEdges, frameRates: frameRates, bitRates: bitRates)
@@ -322,19 +338,21 @@ struct SessionQualityView: View {
                         }
                     } label: {
                         HStack {
-                            Text(preset.title)
+                            Text(QuietDeskText.text(preset.title))
                                 .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
-                                .foregroundStyle(DeskPalette.ink)
-                            Spacer(minLength: 6)
-                            if isSelected {
+                                .foregroundStyle(compact && isSelected ? DeskPalette.accent : DeskPalette.ink)
+                                .lineLimit(compact ? 1 : nil)
+                                .fixedSize(horizontal: compact, vertical: false)
+                            if !compact { Spacer(minLength: 6) }
+                            if isSelected && !compact {
                                 Image(systemName: "checkmark")
                                     .font(.system(size: 11, weight: .semibold))
                                     .foregroundStyle(DeskPalette.accent)
                                     .accessibilityHidden(true)
                             }
                         }
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 28)
+                        .padding(.horizontal, compact ? 5 : 10)
+                        .frame(maxWidth: .infinity, minHeight: 28)
                         .background(
                             isSelected ? DeskPalette.accent.opacity(0.11) : Color.clear,
                             in: RoundedRectangle(cornerRadius: 7, style: .continuous)
@@ -343,9 +361,11 @@ struct SessionQualityView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
-                    .help("\(preset.title)：\(resolved.summary)\(supportsTrueColor && preset.prefersTrueColor ? " · 4:4:4 真彩" : "")")
+                    .help("\(QuietDeskText.text(preset.title))：\(resolved.summary)\(supportsTrueColor && preset.prefersTrueColor ? " · 4:4:4 真彩" : "")")
                 }
             }
+            .padding(compact ? 3 : 0)
+            .background(compact ? DeskPalette.subtleFill : .clear, in: RoundedRectangle(cornerRadius: 9))
             .disabled(presentation.availability != .ready)
             .opacity(presentation.availability == .ready ? 1 : 0.56)
 

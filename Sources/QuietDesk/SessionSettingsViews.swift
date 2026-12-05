@@ -467,7 +467,26 @@ private struct ConnectionOptionsSections: View {
             }
             .padding(.bottom, 2)
 
-            Divider()
+            if compact {
+                displayToggles
+                    .padding(.horizontal, 10)
+                    .background(DeskPalette.subtleFill, in: RoundedRectangle(cornerRadius: 8))
+                    .padding(.top, 6)
+            } else {
+                Divider()
+                displayToggles
+            }
+
+            if !inline {
+                scopeNote(showsSessionControls
+                          ? "画质随此连接保存。远端显示器只在本次会话有效，其余对所有连接生效。"
+                          : "对所有连接生效。")
+            }
+        }
+    }
+
+    private var displayToggles: some View {
+        VStack(alignment: .leading, spacing: 0) {
             compactToggleRow(
                 "窗口贴合画面比例",
                 detail: model.canvasScalingMode == .fitWindow ? "连接后和拖动窗口边缘后，窗口取远端画面的形状" : "“原始比例 1:1”下不调整窗口",
@@ -488,12 +507,6 @@ private struct ConnectionOptionsSections: View {
             if model.showFullScreenStatistics {
                 FullScreenStatusSettings(model: model)
                     .padding(.bottom, 8)
-            }
-
-            if !inline {
-                scopeNote(showsSessionControls
-                          ? "画质随此连接保存。远端显示器只在本次会话有效，其余对所有连接生效。"
-                          : "对所有连接生效。")
             }
         }
     }
@@ -692,7 +705,7 @@ private struct ConnectionOptionsSections: View {
                 .labelsHidden()
                 .disabled(disabled)
         }
-        .padding(.vertical, 8.5)
+        .padding(.vertical, compact ? 6 : 8.5)
     }
 }
 
