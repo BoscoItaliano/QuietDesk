@@ -152,6 +152,9 @@ final class HostSession {
     var effectsTask: Task<Void, Never>?
     var pauseTask: Task<Void, Never>?
     var paused = false
+    /// The controller paused picture and sound but keeps steering this Mac with its keyboard and pointer.
+    var pausedKeepsInput = false
+    var pauseBlocksInput: Bool { paused && !pausedKeepsInput }
     var deviceIdentityAdvertised = false
     var remoteDeviceID: UUID?
     var accountConnection: AccountHostSession?
@@ -206,7 +209,7 @@ final class HostSession {
             guard !snapshot.closed else { return }
             let ready = ready && peer != nil
             snapshot.sessionReady = ready
-            snapshot.canInject = ready && canControl && !paused && pauseTask == nil && displayTask == nil && !approvalBlocksInput
+            snapshot.canInject = ready && canControl && !pauseBlocksInput && pauseTask == nil && displayTask == nil && !approvalBlocksInput
             snapshot.desktopActionRunning = desktopActionTask != nil
             snapshot.permissions = tools?.gate
             snapshot.injector = injector

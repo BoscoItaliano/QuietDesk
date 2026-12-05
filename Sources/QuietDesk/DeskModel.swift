@@ -541,6 +541,17 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published private(set) var supportsTrackpadGestures = false
     @Published private(set) var relativeMouseEnabled = false
     @Published private(set) var relativeMouseCaptured = false
+    @Published private(set) var supportsInputOnly = false
+    /// The remote picture and sound are off and this Mac's keyboard and pointer steer the host directly.
+    @Published private(set) var inputOnlyActive = false
+    private var inputOnlyRestoresRelativeMouse = false
+    private var inputOnlyExitKeyAt: TimeInterval?
+    /// Offered on the local network in full screen only: the user watches the host's own display instead of a picture.
+    var inputOnlyAvailable: Bool {
+        mode == .viewer && connected && supportsInputOnly && supportsRelativeMouse && supportsSessionPause
+            && isFullScreen && localNetworkQuality && effectiveViewerCanControl && !viewerViewOnlyLock
+            && !managedIdleLocked && !idlePolicy.isPaused
+    }
     @Published private(set) var hostAllowsRemoteControl = UserDefaults.standard.object(forKey: "hostAllowsRemoteControl") as? Bool ?? true
     @Published private(set) var viewerViewOnlyLock = UserDefaults.standard.bool(forKey: "viewerViewOnlyLock")
     private var viewerViewOnlyLockedForLaunch = false
@@ -1586,6 +1597,7 @@ final class DeskModel: ObservableObject, Identifiable {
         canvas.onFullScreen = { [weak self] enabled in
             guard let self, self.isFullScreen != enabled else { return }
             self.isFullScreen = enabled
+            self.reconcileInputOnly()
         }
         canvas.onSystemShortcutStatus = { [weak self] message, running in
             guard let self else { return }
@@ -4089,7 +4101,8 @@ final class DeskModel: ObservableObject, Identifiable {
                             restartSystemV1: true, shutDownSystemV1: true,
                             hostPlatform: "macos",
                             organizationWatermark: host.organizationPolicy?.requireWatermark == true ? true : nil,
-                            main10EncodeColorV1: streamer.allowsMain10PQ ? .main10PQ : nil)
+                            main10EncodeColorV1: streamer.allowsMain10PQ ? .main10PQ : nil,
+                            inputOnlyV1: roomID == nil ? true : nil)
                         announcement.presentationV1 = roomID == nil ? nil : true
                         let hello = try announcement.announceCapabilities()
                         self.refreshHostToolPermissions()
@@ -5528,6 +5541,7 @@ final class DeskModel: ObservableObject, Identifiable {
             DispatchQueue.main.async {
                 guard let self, let viewer, self.viewerSession === viewer else { return }
                 self.localNetworkQuality = local
+                self.reconcileInputOnly()
                 viewer.mediaQuality?.setLocalNetwork(local, now: SessionClock.now)
                 self.automaticQualityNote = ""
             }
@@ -5839,6 +5853,43 @@ final class DeskModel: ObservableObject, Identifiable {
         relativeMouseEnabled = targetValue
         canvas.relativeMouseEnabled = targetValue
         if !targetValue { relativeMouseCaptured = false }
+    }
+
+    func setInputOnlyEnabled(_ enabled: Bool) {
+        guard mode == .viewer, enabled != pauseTransmission.inputOnly else { return }
+        if enabled {
+            guard inputOnlyAvailable, !pauseTransmission.inputSuspended else { return }
+            inputOnlyRestoresRelativeMouse = !relativeMouseEnabled
+            setRelativeMouseEnabled(true)
+            pauseTransmission.choose(paused: true, keepInput: true)
+            sessionPauseStatus = ""
+            sendNextSessionPause()
+            publishSessionPause()
+            mainWindow?.makeFirstResponder(canvas)
+            canvas.reconcileRelativeMouseCapture()
+        } else {
+            resumeIdleTransmission()
+        }
+    }
+
+    /// Leaves input-only control as soon as one of its conditions is gone, so the picture comes back.
+    private func reconcileInputOnly() {
+        guard mode == .viewer, pauseTransmission.inputOnly else { return }
+        if !inputOnlyAvailable || !sessionWindowFocused { setInputOnlyEnabled(false) }
+    }
+
+    /// Two quick presses of the right Command key leave input-only control without leaving full screen.
+    private func observeInputOnlyExitKey(_ event: NSEvent) {
+        guard pauseTransmission.inputOnly else { inputOnlyExitKeyAt = nil; return }
+        guard event.type == .flagsChanged, event.keyCode == 54 else {
+            if event.type == .keyDown || event.type == .flagsChanged { inputOnlyExitKeyAt = nil }
+            return
+        }
+        guard event.modifierFlags.contains(.command) else { return }
+        if let last = inputOnlyExitKeyAt, event.timestamp - last < 0.45 {
+            inputOnlyExitKeyAt = nil
+            setInputOnlyEnabled(false)
+        } else { inputOnlyExitKeyAt = event.timestamp }
     }
 
     func setRemoteAudioEnabled(_ enabled: Bool) {
@@ -8020,6 +8071,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 remoteAudioStatus = ""
             }
             supportsRelativeMouse = hello.relativeMouseV1 == true
+            supportsInputOnly = hello.inputOnlyV1 == true
             supportsTrackpadGestures = hello.trackpadGesturesV1 == true
             canvas.supportsRelativeMouse = supportsRelativeMouse
             canvas.forwardsTrackpadGestures = supportsTrackpadGestures
@@ -8060,7 +8112,9 @@ final class DeskModel: ObservableObject, Identifiable {
                 if oldRequest?.paused == idlePolicy.isPaused {
                     idlePolicy.synchronize(paused: result.paused, now: SessionClock.now)
                 }
-            } else { sessionPauseStatus = result.paused ? "空闲暂停 · 加密会话仍保持" : "正在等待恢复后的新画面…" }
+            } else {
+                sessionPauseStatus = pauseTransmission.inputOnly ? "" : result.paused ? "空闲暂停 · 加密会话仍保持" : "正在等待恢复后的新画面…"
+            }
             publishSessionPause()
             sendNextSessionPause()
             if !managedIdleLocked, let token = pauseTransmission.freshFrameToken { scheduleFreshFrameTimeout(token, peer: peer) }
@@ -9205,6 +9259,7 @@ final class DeskModel: ObservableObject, Identifiable {
               let window = event.window, belongsToSessionWindow(window) else { return event }
         let wasSuspended = sessionInputSuspended || desktopActionWorking
         let windowWasFocused = sessionWindowFocused
+        observeInputOnlyExitKey(event)
         recordSessionActivity()
         let kind: RemoteInput.Kind
         switch event.type {
@@ -9254,6 +9309,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 attended: self.sessionWindowAttended, suppressWake: self.suppressIdleFocusWake)
             self.suppressIdleFocusWake = false
             if resumed { self.resumeIdleTransmission() }
+            self.reconcileInputOnly()
         }
     }
 
@@ -9281,7 +9337,14 @@ final class DeskModel: ObservableObject, Identifiable {
     private func publishSessionPause() {
         if mode == .viewer {
             connectionDiagnostics?.setPaused(pauseTransmission.appliedPaused)
-            sessionPaused = idlePolicy.isPaused || pauseTransmission.desiredPaused || pauseTransmission.appliedPaused
+            let inputOnly = connected && pauseTransmission.inputOnly
+            sessionPaused = idlePolicy.isPaused
+                || (!inputOnly && (pauseTransmission.desiredPaused || pauseTransmission.appliedPaused))
+            if inputOnlyActive != inputOnly {
+                inputOnlyActive = inputOnly
+                if !inputOnly, inputOnlyRestoresRelativeMouse { setRelativeMouseEnabled(false) }
+                if !inputOnly { inputOnlyRestoresRelativeMouse = false }
+            }
             sessionPauseWorking = pauseTransmission.pending != nil || pauseTransmission.freshFrameToken != nil
             viewerSerialBridge.accessChanged()
         } else {
@@ -9293,7 +9356,7 @@ final class DeskModel: ObservableObject, Identifiable {
             accessibility: localAccessibility, inputMonitoring: localInputMonitoring)
         canvas.usesCapsLockActions = capsLockRunning && capsLockEnabled && supportsInputActions && effectiveViewerCanControl && !sessionInputSuspended && !desktopActionWorking
         canvas.pointerInputSuspended = sessionInputSuspended || desktopActionWorking
-        if mode == .viewer { viewerSession.audioPlayer?.setPaused(sessionInputSuspended) }
+        if mode == .viewer { viewerSession.audioPlayer?.setPaused(sessionInputSuspended || inputOnlyActive) }
         refreshClipboardFocus()
     }
 
@@ -9301,7 +9364,7 @@ final class DeskModel: ObservableObject, Identifiable {
         guard mode == .viewer, connected, supportsSessionPause, !managedIdleLocked, let peer,
               let request = pauseTransmission.nextRequest() else { return }
         publishSessionPause()
-        canvas.releaseControl()
+        if request.keepInput != true { canvas.releaseControl() }
         do { peer.send(try Wire.json(.sessionPauseRequest, request)) }
         catch { peer.close(error.localizedDescription); return }
         viewerSession.pauseRequestTimeout?.cancel()
@@ -9361,6 +9424,8 @@ final class DeskModel: ObservableObject, Identifiable {
             var failure: String?
             do { host.paused = try await streamer.setSessionPaused(request.paused) }
             catch { failure = error.localizedDescription }
+            if failure == nil || !host.paused { host.pausedKeepsInput = host.paused && request.keepInput == true }
+            host.injector?.setRelativePointerSpansDisplays(host.pausedKeepsInput)
             self.syncHostInputGate(host)
             guard self.generation == token, self.peer === peer, self.hostSession === host, host.streamer === streamer, !Task.isCancelled else { return }
             if host.cursorSubscribed {
@@ -9377,7 +9442,8 @@ final class DeskModel: ObservableObject, Identifiable {
                 }
                 if let message = failure { failure = "\(message)；保持已确认的光标模式" }
             }
-            self.sessionPauseStatus = failure ?? (host.paused ? "控制端空闲暂停，保留加密会话" : "画面传输已恢复")
+            self.sessionPauseStatus = failure ?? (host.pausedKeepsInput ? "控制端已关闭画面，仅用键盘和鼠标控制"
+                : host.paused ? "控制端空闲暂停，保留加密会话" : "画面传输已恢复")
             DiagnosticLog.shared.record(host.paused ? .sessionPaused : .sessionResumed, role: .host,
                 state: failure == nil ? .succeeded : .failed)
             if let reply = try? Wire.json(.sessionPauseResult, SessionPauseResult(id: request.id, paused: host.paused, error: failure)) {
@@ -9870,7 +9936,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private var automaticClipboardSendingAllowed: Bool {
-        guard !sessionInputSuspended, !hostSession.paused, hostSession.pauseTask == nil else { return false }
+        guard !sessionInputSuspended, !hostSession.pauseBlocksInput, hostSession.pauseTask == nil else { return false }
         return mode == .viewer ? NSApp.isActive : remoteReceivesAutomaticClipboard
     }
 
@@ -9880,7 +9946,7 @@ final class DeskModel: ObservableObject, Identifiable {
     /// 主控端只在 QuietDesk 位于前台且焦点不在远程画面时接收对端的自动更新；
     /// 刚离开远程画面时保留一小段交接时间，让远端最后一次复制仍能带回本机，之后后台不再被对端改写剪贴板。
     private var clipboardReceivesAutomaticUpdates: Bool {
-        guard !sessionInputSuspended, !hostSession.paused else { return false }
+        guard !sessionInputSuspended, !hostSession.pauseBlocksInput else { return false }
         return mode == .viewer ? !controlling && (NSApp.isActive || clipboardHandoffTask != nil) : true
     }
 
@@ -10563,6 +10629,9 @@ final class DeskModel: ObservableObject, Identifiable {
         remoteAudioWorking = false
         remoteAudioStatus = ""
         supportsRelativeMouse = false
+        supportsInputOnly = false
+        inputOnlyActive = false
+        inputOnlyRestoresRelativeMouse = false
         supportsTrackpadGestures = false
         relativeMouseEnabled = false
         relativeMouseCaptured = false

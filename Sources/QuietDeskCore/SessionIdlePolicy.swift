@@ -102,23 +102,31 @@ public struct IdleAutoPausePresentation: Equatable, Sendable {
 public struct SessionPauseTransmission: Sendable {
     public private(set) var desiredPaused: Bool
     public private(set) var appliedPaused = false
+    /// The pause stops picture and sound only; keyboard and pointer input keep reaching the host.
+    public private(set) var keepsInput = false
+    public private(set) var appliedKeepsInput = false
     public private(set) var pending: SessionPauseRequest?
     public private(set) var freshFrameToken: UUID?
-    public var inputSuspended: Bool { desiredPaused || appliedPaused || pending != nil || freshFrameToken != nil }
+    public var inputOnly: Bool { desiredPaused && keepsInput }
+    public var inputSuspended: Bool {
+        !inputOnly && (desiredPaused || appliedPaused || pending != nil || freshFrameToken != nil)
+    }
     public var isResuming: Bool { !desiredPaused && inputSuspended }
 
     public init(paused: Bool = false) { desiredPaused = paused }
 
-    public mutating func choose(paused: Bool) {
+    public mutating func choose(paused: Bool, keepInput: Bool = false) {
         desiredPaused = paused
+        keepsInput = paused && keepInput
         if paused { freshFrameToken = nil }
     }
 
     public mutating func requireFreshFrame() { freshFrameToken = UUID() }
 
     public mutating func nextRequest() -> SessionPauseRequest? {
-        guard pending == nil, desiredPaused != appliedPaused else { return nil }
-        let request = SessionPauseRequest(paused: desiredPaused)
+        guard pending == nil,
+              desiredPaused != appliedPaused || (desiredPaused && keepsInput != appliedKeepsInput) else { return nil }
+        let request = SessionPauseRequest(paused: desiredPaused, keepInput: keepsInput ? true : nil)
         pending = request
         return request
     }
@@ -126,7 +134,15 @@ public struct SessionPauseTransmission: Sendable {
     public mutating func receive(_ result: SessionPauseResult) -> Bool {
         guard let pending, pending.id == result.id else { return false }
         appliedPaused = result.paused
-        if result.error != nil, desiredPaused == pending.paused { desiredPaused = result.paused }
+        if result.error != nil {
+            if desiredPaused == pending.paused { desiredPaused = result.paused }
+            // A failed request leaves the host in its earlier state, which never keeps input unless confirmed.
+            if pending.keepInput == true { keepsInput = false }
+        } else {
+            appliedKeepsInput = result.paused && pending.keepInput == true
+        }
+        if !result.paused { appliedKeepsInput = false }
+        if !desiredPaused { keepsInput = false }
         freshFrameToken = !desiredPaused && !result.paused && !pending.paused && result.error == nil ? UUID() : nil
         self.pending = nil
         return true
@@ -175,7 +191,11 @@ public struct SessionWakeInputGate: Sendable {
 public struct SessionPauseRequest: Codable, Sendable {
     public let id: UUID
     public let paused: Bool
-    public init(id: UUID = UUID(), paused: Bool) { self.id = id; self.paused = paused }
+    /// Optional, sent only to hosts that advertise `inputOnlyV1`: pause picture and sound but keep accepting input.
+    public let keepInput: Bool?
+    public init(id: UUID = UUID(), paused: Bool, keepInput: Bool? = nil) {
+        self.id = id; self.paused = paused; self.keepInput = keepInput
+    }
 }
 
 public struct SessionPauseResult: Codable, Sendable {

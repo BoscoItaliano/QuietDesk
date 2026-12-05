@@ -922,6 +922,18 @@ struct DeskView: View {
                 .disabled(!model.connected || !model.effectiveViewerCanControl)
             }
 
+            if model.supportsInputOnly, model.isFullScreen {
+                Button {
+                    model.setInputOnlyEnabled(!model.inputOnlyActive)
+                } label: {
+                    Label(
+                        model.inputOnlyActive ? "恢复远程画面" : "关闭远程画面 · 仅键鼠控制（内网）",
+                        systemImage: model.inputOnlyActive ? "display" : "keyboard"
+                    )
+                }
+                .disabled(!model.inputOnlyActive && !model.inputOnlyAvailable)
+            }
+
             Divider()
 
             Button {
@@ -1057,6 +1069,26 @@ struct DeskView: View {
                 .frame(maxWidth: 420)
                 .foregroundStyle(DeskPalette.ink)
                 .background(DeskPalette.cardBackground, in: RoundedRectangle(cornerRadius: 12))
+            } else if model.inputOnlyActive {
+                ZStack {
+                    Color.black
+                    VStack(spacing: 10) {
+                        Image(systemName: "keyboard")
+                            .font(.system(size: 28, weight: .medium))
+                        Text("仅键鼠控制")
+                            .font(.system(size: 18, weight: .semibold))
+                        Text("远程画面与声音已关闭，这台 Mac 的键盘和鼠标正在直接控制对方电脑，请看对方的显示屏操作。")
+                            .font(.system(size: 13))
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text("连按两次右 ⌘ 恢复画面，⌃⌘F 退出全屏。")
+                            .font(.caption)
+                    }
+                    .foregroundStyle(.white.opacity(0.55))
+                    .frame(maxWidth: 420)
+                }
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
             } else if model.connected && model.sessionInputSuspended {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 10) {

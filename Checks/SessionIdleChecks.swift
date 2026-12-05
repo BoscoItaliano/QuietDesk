@@ -45,6 +45,34 @@ func runSessionIdleChecks() {
         let decoded = try Wire.readJSON(SessionPauseRequest.self, Wire.json(.ping, request).payload)
         try check(decoded.id == request.id && decoded.paused, "Pause request changed on wire")
     }
+    run("An input-only pause keeps input flowing, is confirmed by the host and resumes with a fresh frame") {
+        var pause = SessionPauseTransmission()
+        pause.choose(paused: true, keepInput: true)
+        guard let request = pause.nextRequest() else { throw CheckFailure("No input-only request") }
+        try check(request.paused && request.keepInput == true && pause.inputOnly && !pause.inputSuspended,
+                  "Input-only pause suspended input")
+        let wire = try Wire.readJSON(SessionPauseRequest.self, Wire.json(.ping, request).payload)
+        try check(wire.keepInput == true, "keepInput changed on wire")
+        let legacy = try JSONDecoder().decode(SessionPauseRequest.self,
+            from: Data(#"{"id":"\#(request.id.uuidString)","paused":true}"#.utf8))
+        try check(legacy.keepInput == nil, "A request without keepInput did not keep the old behaviour")
+        try check(pause.receive(SessionPauseResult(id: request.id, paused: true)) && pause.appliedKeepsInput
+                  && pause.nextRequest() == nil, "Confirmed input-only pause asked again")
+        pause.choose(paused: true)
+        guard let idle = pause.nextRequest() else { throw CheckFailure("An idle pause did not replace input-only control") }
+        try check(idle.keepInput == nil && pause.inputSuspended, "Idle pause kept input")
+        _ = pause.receive(SessionPauseResult(id: idle.id, paused: true))
+        pause.choose(paused: false)
+        guard let resume = pause.nextRequest() else { throw CheckFailure("No resume request") }
+        try check(pause.receive(SessionPauseResult(id: resume.id, paused: false)) && pause.freshFrameToken != nil
+                  && pause.inputSuspended && !pause.inputOnly, "Resume did not wait for a fresh frame")
+
+        var failed = SessionPauseTransmission()
+        failed.choose(paused: true, keepInput: true)
+        guard let rejected = failed.nextRequest() else { throw CheckFailure("No request") }
+        _ = failed.receive(SessionPauseResult(id: rejected.id, paused: false, error: "busy"))
+        try check(!failed.inputOnly && !failed.desiredPaused && !failed.inputSuspended, "A rejected input-only pause stayed on")
+    }
     run("A focused, visible session window never pauses, however long it goes without input") {
         var policy = SessionIdlePolicy(now: 0)
         try check(!policy.attentionChanged(now: 0, attended: true), "Initial attention reported a resume")

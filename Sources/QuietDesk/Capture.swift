@@ -2334,6 +2334,7 @@ final class InputInjector: @unchecked Sendable {
         private var highestPointerSequence: UInt64 = 0
         private var lastPoint = CGPoint.zero
         private var hasKnownPoint = false
+        private var relativePointerSpansDisplays = false
         private var pointerRemainderX: Double = 0
         private var pointerRemainderY: Double = 0
         private var inputFlags: CGEventFlags = []
@@ -2370,6 +2371,22 @@ final class InputInjector: @unchecked Sendable {
 
         func currentBounds() -> CGRect {
             lock.withLock { bounds }
+        }
+
+        func setRelativePointerSpansDisplays(_ spans: Bool) {
+            lock.withLock { relativePointerSpansDisplays = spans }
+        }
+
+        /// A relative move stays on the shared display, or anywhere on the desktop while the controller steers without a picture.
+        private func clampRelative(_ point: CGPoint, from base: CGPoint) -> CGPoint {
+            guard relativePointerSpansDisplays else { return clampToBounds(point) }
+            var count: UInt32 = 0
+            var displays = [CGDirectDisplayID](repeating: 0, count: 16)
+            guard CGGetActiveDisplayList(16, &displays, &count) == .success, count > 0 else { return clampToBounds(point) }
+            let frames = displays.prefix(Int(count)).map { CGDisplayBounds($0) }
+            if frames.contains(where: { $0.contains(point) }) { return point }
+            guard let frame = frames.first(where: { $0.contains(base) }) else { return clampToBounds(point) }
+            return CGPoint(x: min(frame.maxX - 1, max(frame.minX, point.x)), y: min(frame.maxY - 1, max(frame.minY, point.y)))
         }
 
         func updateBounds(_ next: CGRect) {
@@ -2445,15 +2462,15 @@ final class InputInjector: @unchecked Sendable {
                 if input.relativeMouse == true {
                     let basePoint: CGPoint
                     if hasKnownPoint {
-                        basePoint = clampToBounds(lastPoint)
+                        basePoint = clampRelative(lastPoint, from: lastPoint)
                     } else if let current = pointerLocation() {
-                        basePoint = clampToBounds(current)
+                        basePoint = clampRelative(current, from: current)
                     } else {
                         basePoint = absolutePoint
                     }
                     if input.kind == .move || input.kind == .drag {
-                        point = clampToBounds(CGPoint(x: basePoint.x + (input.pointerDeltaX ?? 0),
-                                                      y: basePoint.y + (input.pointerDeltaY ?? 0)))
+                        point = clampRelative(CGPoint(x: basePoint.x + (input.pointerDeltaX ?? 0),
+                                                      y: basePoint.y + (input.pointerDeltaY ?? 0)), from: basePoint)
                     } else {
                         point = basePoint
                     }
@@ -2850,6 +2867,10 @@ final class InputInjector: @unchecked Sendable {
 
     nonisolated func updateBounds(_ next: CGRect) {
         engine.updateBounds(next)
+    }
+
+    nonisolated func setRelativePointerSpansDisplays(_ spans: Bool) {
+        engine.setRelativePointerSpansDisplays(spans)
     }
 
     func receive(_ input: RemoteInput, validated: Bool = false) async throws -> InputFeedback? {
