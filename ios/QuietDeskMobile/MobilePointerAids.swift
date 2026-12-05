@@ -127,6 +127,7 @@ private struct MobileVirtualMouse: View {
                       y: max(22, corner.y - 10))
         }
         .coordinateSpace(name: "virtualMouseStage")
+        .onAppear { _ = mapping.move(corner, dragging: false) }
         .onChange(of: size) { _, _ in release() }
         .onChange(of: touching) { _, active in if !active { release() } }
         .onDisappear { release() }
@@ -214,7 +215,7 @@ private struct MobileVirtualMouse: View {
                 }
                 let target = clamp(CGPoint(x: origin.x + value.translation.width, y: origin.y + value.translation.height))
                 transientCorner = target
-                if button != nil { _ = mapping.move(target, dragging: true) }
+                _ = mapping.move(target, dragging: button != nil)
             }
             .onEnded { value in
                 if wheelPressed && !leftTapRegion
