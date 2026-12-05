@@ -84,7 +84,18 @@ func (w *Web) networks(response http.ResponseWriter, request *http.Request, sess
 				}
 			}
 		case "check":
-			_, err = w.Lines.CheckInstance(ctx, id)
+			var checked lines.Instance
+			checked, err = w.Lines.CheckInstance(ctx, id)
+			switch {
+			case err != nil && !errors.Is(err, sql.ErrNoRows):
+				reason := nodeEnrollmentFailure("headscale", err)
+				w.Logger.Warn("Headscale self-check failed", "reason", reason)
+				err = badInput("Headscale 自检未通过：" + reason)
+			case err == nil && checked.APIKeyExpiresAt != nil && *checked.APIKeyExpiresAt <= w.Clock.Now().Unix():
+				err = badInput("Headscale 管理密钥已达到后台登记的到期时间，请轮换密钥并核对到期日期。")
+			case err == nil && checked.Health.PolicyFailed:
+				err = badInput("Headscale 管理 API 可访问，但策略同步仍有异常。请核对实例的数据库策略模式及现有策略。")
+			}
 		case "delete":
 			err = w.Lines.DeleteInstance(ctx, id)
 		case "orphan":

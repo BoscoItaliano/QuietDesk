@@ -39,6 +39,7 @@ var (
 	ErrUnsupportedVersion = errors.New("需要 Headscale v0.29.8 或更新版本")
 	ErrInstanceInUse      = errors.New("实例仍有分配或待清理资源")
 	ErrManagementOrigin   = errors.New("该控制地址或管理地址已登记")
+	ErrManagementKey      = errors.New("无法解密 Headscale 管理密钥")
 )
 
 type Health struct {
@@ -189,7 +190,7 @@ func instanceAAD(id string) []byte { return []byte("headscale:" + id) }
 func (s *Service) client(item storedInstance) (headscale.Client, error) {
 	key, err := s.cipher.Open(item.sealedKey, instanceAAD(item.ID))
 	if err != nil {
-		return headscale.Client{}, err
+		return headscale.Client{}, ErrManagementKey
 	}
 	defer clear(key)
 	return headscale.New(item.origin(), string(key)), nil

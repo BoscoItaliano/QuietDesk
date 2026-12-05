@@ -247,6 +247,8 @@ func nodeEnrollmentFailure(kind string, err error) string {
 		return "headscale_requires_database_policy"
 	case errors.Is(err, lines.ErrUnsupportedVersion):
 		return "headscale_unsupported_version"
+	case errors.Is(err, lines.ErrManagementKey):
+		return "headscale_management_key_unreadable"
 	case errors.As(err, &status):
 		switch status.Operation {
 		case "/version":

@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"quietdesk/server/internal/config"
+	"quietdesk/server/internal/lines"
+	"quietdesk/server/internal/testheadscale"
 )
 
 func TestDockerNodeEnrollment(t *testing.T) {
@@ -120,5 +122,38 @@ func TestDockerNodeEnrollment(t *testing.T) {
 	}
 	if strings.Contains(rejected.body+auditPage.body+f.logs.output(), tlsTicket) {
 		t.Fatal("ticket appeared in enrollment diagnostics")
+	}
+}
+
+func TestExistingHeadscaleSelfCheckReportsFailureAndRecovers(t *testing.T) {
+	f := newFixture(t, false)
+	root := phaseBrowser(f, phaseAccount(t, f, "existing-headscale-root", "superadmin"))
+	head := testheadscale.New()
+	t.Cleanup(head.Close)
+	item, err := f.service.Lines.UpsertInstance(t.Context(), lines.InstanceConfig{Instance: lines.Instance{
+		Name: "Existing Headscale", ControlURL: "https://control.example.test", ManagementURL: head.URL,
+		MaxAccounts: 8, MaxNodes: 8, Enabled: true}, APIKey: testheadscale.APIKey}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func() string {
+		const page = "/admin/networks"
+		return root.post(page, url.Values{"id": {item.ID}, "action": {"check"},
+			"csrf": {hidden(t, root.get(page, http.StatusOK).body, "csrf")}}, http.StatusOK).body
+	}
+	head.Unhealthy(true)
+	if body := check(); !strings.Contains(body, "headscale_version_http_503") ||
+		strings.Contains(body, testheadscale.APIKey) {
+		t.Fatal("self-check did not show a safe failure reason for the existing instance")
+	}
+	head.Unhealthy(false)
+	if body := check(); !strings.Contains(body, "网络操作已完成") {
+		t.Fatal("self-check did not recover using the existing management URL and key")
+	}
+	if _, err := f.db.ExecContext(t.Context(), "UPDATE hs_instances SET api_key_expires_at=? WHERE id=?", f.now.Load()-1, item.ID); err != nil {
+		t.Fatal(err)
+	}
+	if body := check(); !strings.Contains(body, "管理密钥已达到后台登记的到期时间") {
+		t.Fatal("self-check did not report the registered expiration")
 	}
 }
