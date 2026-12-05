@@ -500,40 +500,49 @@ struct SharingView: View {
                 FileDistributionApprovalsView(host: model)
                 Divider()
             }
-            Toggle("允许配对设备使用独立文件传输", isOn: $model.hostFileTransferEnabled)
-            Divider()
-            Toggle(isOn: Binding(get: { model.fileTransferHosting }, set: model.setFileTransferHosting)) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("关闭桌面共享时仍接受文件传输")
-                    Text(model.fileTransferHostingStatus)
-                        .font(.system(size: 12))
-                        .foregroundStyle(DeskPalette.secondary)
-                }
+            DeskSettingsRow(title: "允许配对设备使用独立文件传输") {
+                Toggle("允许配对设备使用独立文件传输", isOn: $model.hostFileTransferEnabled)
+                    .labelsHidden()
             }
-            .disabled(!model.hostFileTransferEnabled)
-            Text("无需屏幕录制或辅助功能权限。")
-                .font(.system(size: 12))
-                .foregroundStyle(DeskPalette.secondary)
             Divider()
-            Picker("远端可访问范围", selection: $model.hostFileTransferRestrictedToReceivedFiles) {
-                Text("本机个人目录与磁盘卷").tag(false)
-                Text("仅限接收文件目录").tag(true)
+            DeskSettingsRow(title: "关闭桌面共享时仍接受文件传输",
+                            detail: model.fileTransferHostingStatus + "\n" + QuietDeskText.text("无需屏幕录制或辅助功能权限。")) {
+                Toggle("关闭桌面共享时仍接受文件传输",
+                       isOn: Binding(get: { model.fileTransferHosting }, set: model.setFileTransferHosting))
+                    .labelsHidden()
+                    .disabled(!model.hostFileTransferEnabled)
             }
-            .disabled(!model.hostFileTransferEnabled || model.fileTransferSharedFolder != nil)
-            HStack {
-                Button("选择共享文件夹…") {
-                    Task { @MainActor in
-                        if let folder = await chooseFileTransferFolder() { model.setFileTransferSharedFolder(folder) }
-                    }
+            Divider()
+            DeskSettingsRow(title: "远端可访问范围") {
+                Picker("远端可访问范围", selection: $model.hostFileTransferRestrictedToReceivedFiles) {
+                    Text("本机个人目录与磁盘卷").tag(false)
+                    Text("仅限接收文件目录").tag(true)
                 }
+                .labelsHidden()
+                .disabled(!model.hostFileTransferEnabled || model.fileTransferSharedFolder != nil)
+            }
+            Divider()
+            VStack(alignment: .leading, spacing: 7) {
                 if let folder = model.fileTransferSharedFolder {
-                    Text(folder.path).lineLimit(1).truncationMode(.middle).help(folder.path)
-                    Button("移除文件夹授权") {
-                        model.hostFileTransferEnabled = false
-                        model.setFileTransferSharedFolder(nil)
+                    Text(folder.path).font(.caption).foregroundStyle(DeskPalette.secondary)
+                        .lineLimit(1).truncationMode(.middle).help(folder.path)
+                }
+                HStack {
+                    Button("选择共享文件夹…") {
+                        Task { @MainActor in
+                            if let folder = await chooseFileTransferFolder() { model.setFileTransferSharedFolder(folder) }
+                        }
+                    }
+                    if model.fileTransferSharedFolder != nil {
+                        Button("移除文件夹授权") {
+                            model.hostFileTransferEnabled = false
+                            model.setFileTransferSharedFolder(nil)
+                        }
                     }
                 }
+                .buttonStyle(DeskButtonStyle(.secondary))
             }
+            .padding(.vertical, 9)
         }
     }
 
@@ -1224,37 +1233,45 @@ private struct UnattendedSharingSettings: View {
 
     var body: some View {
         if let state {
-            DeskSettingsGroup(title: text("无人值守授权")) {
-                Text(text("仅对已验证的同账号设备生效。首次设置时可在此集中授权。不会开启系统远程登录，也不会绕过系统权限或锁屏。"))
-                    .font(.caption)
-                    .foregroundStyle(DeskPalette.secondary)
-                Picker(text("授权设备"), selection: $selection) {
-                    Text(text("选择设备")).tag(UUID?.none)
-                    ForEach(state.devices.filter { !$0.isSelf }) { peer in
-                        Text("\(peer.name) · \(peer.nid)").tag(Optional(peer.uuid))
+            DeskSettingsGroup(title: "") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(text("无人值守授权")).font(.headline).accessibilityAddTraits(.isHeader)
+                    Text(text("仅对已验证的同账号设备生效。首次设置时可在此集中授权。不会开启系统远程登录，也不会绕过系统权限或锁屏。"))
+                        .font(.caption)
+                        .foregroundStyle(DeskPalette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    DeskSettingsRow(title: text("授权设备")) {
+                        Picker(text("授权设备"), selection: $selection) {
+                            Text(text("选择设备")).tag(UUID?.none)
+                            ForEach(state.devices.filter { !$0.isSelf }) { peer in
+                                Text("\(peer.name) · \(peer.nid)").tag(Optional(peer.uuid))
+                            }
+                        }
+                        .labelsHidden()
                     }
+                    if device != nil {
+                        Button(text("选择授权目录…"), action: pickFolder)
+                        if let folder { Text(folder.path).font(.caption).textSelection(.enabled) }
+                        Toggle(text("允许读取目录"), isOn: $read)
+                        Toggle(text("允许写入目录"), isOn: $write)
+                        Toggle(text("允许终端连接"), isOn: $terminal)
+                        if terminal { TextField(text("本机 SSH 端口"), text: $port) }
+                        Toggle(text("设置到期时间"), isOn: $expiring)
+                        if expiring { DatePicker(text("到期时间"), selection: $expiresAt) }
+                        if let existing, !existing.isCurrent() {
+                            Text(text("此授权已到期")).font(.caption)
+                        }
+                        HStack {
+                            Button(text("保存授权")) { save(revoke: false) }
+                                .disabled(!(read || write || terminal) || ((read || write) && folder == nil)
+                                          || (terminal && (UInt16(port) ?? 0) == 0) || (expiring && expiresAt <= Date()))
+                            Button(text("撤销授权"), role: .destructive) { save(revoke: true) }
+                                .disabled(existing?.folder == nil && existing?.terminalPort == nil)
+                        }
+                    }
+                    if let notice { Text(text(notice)).font(.caption) }
                 }
-                if device != nil {
-                    Button(text("选择授权目录…"), action: pickFolder)
-                    if let folder { Text(folder.path).font(.caption).textSelection(.enabled) }
-                    Toggle(text("允许读取目录"), isOn: $read)
-                    Toggle(text("允许写入目录"), isOn: $write)
-                    Toggle(text("允许终端连接"), isOn: $terminal)
-                    if terminal { TextField(text("本机 SSH 端口"), text: $port) }
-                    Toggle(text("设置到期时间"), isOn: $expiring)
-                    if expiring { DatePicker(text("到期时间"), selection: $expiresAt) }
-                    if let existing, !existing.isCurrent() {
-                        Text(text("此授权已到期")).font(.caption)
-                    }
-                    HStack {
-                        Button(text("保存授权")) { save(revoke: false) }
-                            .disabled(!(read || write || terminal) || ((read || write) && folder == nil)
-                                      || (terminal && (UInt16(port) ?? 0) == 0) || (expiring && expiresAt <= Date()))
-                        Button(text("撤销授权"), role: .destructive) { save(revoke: true) }
-                            .disabled(existing?.folder == nil && existing?.terminalPort == nil)
-                    }
-                }
-                if let notice { Text(text(notice)).font(.caption) }
+                .padding(.vertical, 12)
             }
             .onChange(of: device, initial: true) { _, _ in reload() }
         }
