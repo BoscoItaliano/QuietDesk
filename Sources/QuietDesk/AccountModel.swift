@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Network
 import QuietDeskCore
 
 @MainActor
@@ -70,6 +71,9 @@ final class AccountModel: ObservableObject {
     private let preferences: UserDefaults
     private let remembersConfiguration: Bool
     private let openAccountURL: (URL) -> Bool
+    private let pathMonitor = NWPathMonitor()
+    private var networkSignature: String?
+    private var networkTask: Task<Void, Never>?
     private var foreground = true
     private var pollTask: Task<Void, Never>?
     private var hostUpdateTask: Task<Void, Never>?
@@ -110,6 +114,27 @@ final class AccountModel: ObservableObject {
             managedHostBinding = binding
             managedHostBound = true
             setManagedHostMode(.blocked)
+        }
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let signature = "\(path.status) \(path.availableInterfaces.map(\.name))"
+            Task { @MainActor [weak self] in self?.networkPathChanged(signature) }
+        }
+        pathMonitor.start(queue: DispatchQueue(label: "quietdesk.account.network"))
+    }
+
+    deinit { pathMonitor.cancel() }
+
+    /// 默认网络变化（换 Wi‑Fi、插拔网线、断网恢复）后通知内核立即重查账号线路，不等下一轮定时检查。
+    private func networkPathChanged(_ signature: String) {
+        let first = networkSignature == nil
+        guard networkSignature != signature else { return }
+        networkSignature = signature
+        guard !first else { return }
+        networkTask?.cancel()
+        networkTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            guard let self, self.active else { return }
+            let _: Acknowledgement? = try? await self.bridge.call("account.networkChanged", params: Empty())
         }
     }
 

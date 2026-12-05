@@ -472,3 +472,44 @@ func TestAccountRoutesKeepLocalCandidatesWhenRelayQuotaIsExhausted(t *testing.T)
 		t.Fatalf("local candidates were lost with exhausted relay quota: %+v, %v", plan, err)
 	}
 }
+
+func TestNetworkChangeRebindsNodesWithoutWaitingForTheInterval(t *testing.T) {
+	k, f := lineTestKernel(t, lineFixtureOptions{})
+	waitLineCheck(t, "line running", func() bool { return lineState(k) == "running" })
+	if err := k.NetworkChanged(); err != nil {
+		t.Fatal(err)
+	}
+	waitLineCheck(t, "network change reaches the node controller without a clock advance", func() bool {
+		return slices.ContainsFunc(f.nodes.Calls(), func(call nodetest.Call) bool { return call.Operation == "networkChanged" })
+	})
+	if lineState(k) != "running" {
+		t.Fatal("a network change must not stop a running line")
+	}
+}
+
+func TestDisconnectedRunningLineRebindsAndRecoversWithoutRestart(t *testing.T) {
+	k, f := lineTestKernel(t, lineFixtureOptions{})
+	waitLineCheck(t, "line running", func() bool { return lineState(k) == "running" })
+	restarts := func(f *lineFixture) (n int) {
+		for _, call := range f.nodes.Calls() {
+			if call.Operation != "share" && call.Operation != "networkChanged" {
+				n++
+			}
+		}
+		return n
+	}
+	before := restarts(f)
+	f.nodes.SetStatus("platform", kernel.NodeStatus{State: "Running", IP: "100.64.0.92", Problem: kernel.NodeProblemDisconnected})
+	waitLineCheck(t, "disconnected line asks the node to rebind", func() bool {
+		line := k.Snapshot().Lines[0]
+		return called(f, "networkChanged", nil) && line.State == "running" && line.Message != ""
+	})
+	f.nodes.SetStatus("platform", kernel.NodeStatus{State: "Running", IP: "100.64.0.92"})
+	if err := k.NetworkChanged(); err != nil {
+		t.Fatal(err)
+	}
+	waitLineCheck(t, "line reports healthy again", func() bool { return k.Snapshot().Lines[0].Message == "" })
+	if restarts(f) != before {
+		t.Fatal("recovery restarted the node")
+	}
+}

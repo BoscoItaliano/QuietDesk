@@ -14,20 +14,44 @@ import (
 )
 
 func (c *Controller) nodeProblem(line *entry) string {
+	state := c.nodeHealth(line)
+	if state == nil {
+		return ""
+	}
+	return classifyProblem(state, line.config.ControlURL)
+}
+
+// nodeDisconnected reports a running node whose control connection or DERP connections are all down.
+// The client raises these warnings only after its own grace period, so a brief flap is not reported.
+func (c *Controller) nodeDisconnected(line *entry) bool {
+	state := c.nodeHealth(line)
+	return state != nil && isDisconnected(state)
+}
+
+func isDisconnected(state *health.State) bool {
+	for _, code := range []health.WarnableCode{tsconst.HealthWarnableNotInMapPoll, tsconst.HealthWarnableNoDERPConnection} {
+		if _, ok := state.Warnings[code]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Controller) nodeHealth(line *entry) *health.State {
 	ctx, cancel := context.WithTimeout(c.lifetime, time.Second)
 	defer cancel()
 	// The pinned LocalBackend emits an initial notification only when another
 	// initial bit is also set. Request the state so health arrives in that snapshot.
 	watcher, err := line.helper.Local.WatchIPNBus(ctx, ipn.NotifyInitialState|ipn.NotifyInitialHealthState)
 	if err != nil {
-		return ""
+		return nil
 	}
 	defer watcher.Close()
 	status, err := watcher.Next()
-	if err != nil || status.Health == nil {
-		return ""
+	if err != nil {
+		return nil
 	}
-	return classifyProblem(status.Health, line.config.ControlURL)
+	return status.Health
 }
 
 func classifyProblem(state *health.State, controlURL string) string {

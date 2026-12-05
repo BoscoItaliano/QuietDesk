@@ -64,6 +64,7 @@ public final class AccountManager implements Application.ActivityLifecycleCallba
     private long hostGeneration = -1;
     private final Runnable poll = this::pollState;
     private final Runnable suspend = this::refreshForeground;
+    private final Runnable networkChanged = this::notifyNetworkChanged;
 
     public static synchronized AccountManager get(Context context) {
         if (instance == null) instance = new AccountManager((Application) context.getApplicationContext());
@@ -74,6 +75,32 @@ public final class AccountManager implements Application.ActivityLifecycleCallba
         app = application;
         preferences = app.getSharedPreferences("quietdesk_account", Context.MODE_PRIVATE);
         app.registerActivityLifecycleCallbacks(this);
+        ConnectivityManager manager = app.getSystemService(ConnectivityManager.class);
+        if (manager != null) {
+            try {
+                manager.registerDefaultNetworkCallback(new ConnectivityManager.NetworkCallback() {
+                    @Override public void onAvailable(Network network) { scheduleNetworkChanged(); }
+                    @Override public void onLost(Network network) { scheduleNetworkChanged(); }
+                    @Override public void onLinkPropertiesChanged(Network network, LinkProperties properties) { scheduleNetworkChanged(); }
+                });
+            } catch (RuntimeException ignored) { }
+        }
+    }
+
+    // 默认网络变化（Wi‑Fi/蜂窝切换、断网恢复）后通知内核立即重查账号线路，不等下一轮定时检查。
+    private void scheduleNetworkChanged() {
+        main.removeCallbacks(networkChanged);
+        main.postDelayed(networkChanged, 1000);
+    }
+
+    private void notifyNetworkChanged() {
+        if (!ready || !foreground) return;
+        long generation = instanceGeneration.get();
+        lifecycle.execute(() -> {
+            try {
+                if (generation == instanceGeneration.get()) request("account.networkChanged", new JSONObject());
+            } catch (Exception ignored) { }
+        });
     }
 
     public JSONObject state() { return state; }

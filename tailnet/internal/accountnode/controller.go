@@ -132,6 +132,25 @@ func (c *Controller) request(line *entry, req node.Request) (node.Response, erro
 	return line.helper.HandleContext(ctx, req)
 }
 
+// NetworkChanged tells every running node that the default network changed, so it
+// rebinds its sockets and reconnects to the control server and DERP without waiting for timeouts.
+func (c *Controller) NetworkChanged() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, line := range c.lines {
+		if line.helper == nil {
+			continue
+		}
+		if monitor, ok := line.helper.Server.Sys().NetMon.GetOK(); ok {
+			monitor.InjectEvent()
+		}
+		ctx, cancel := context.WithTimeout(c.lifetime, time.Second)
+		_ = line.helper.Local.DebugAction(ctx, "rebind")
+		_ = line.helper.Local.DebugAction(ctx, "restun")
+		cancel()
+	}
+}
+
 func (c *Controller) running(id string) (*entry, error) {
 	line := c.lines[id]
 	if line == nil || line.helper == nil {
@@ -215,6 +234,8 @@ func (c *Controller) Status(id string) (kernel.NodeStatus, error) {
 	if line.config.Kind != "platform" && result.AuthURL == "" &&
 		(result.State == "NeedsLogin" || result.State == "Starting") {
 		result.Problem = c.nodeProblem(line)
+	} else if result.State == "Running" && c.nodeDisconnected(line) {
+		result.Problem = kernel.NodeProblemDisconnected
 	}
 	return result, nil
 }

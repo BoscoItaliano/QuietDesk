@@ -41,3 +41,14 @@ func TestNodeProblemUsesHTTPStatusInsteadOfRegistrationResponseText(t *testing.T
 		t.Fatalf("HTTP 503 reported as %q", problem)
 	}
 }
+
+func TestRunningNodeIsDisconnectedOnlyWithoutControlOrDERP(t *testing.T) {
+	state := &health.State{Warnings: map[health.WarnableCode]health.UnhealthyState{tsconst.HealthWarnableLoginState: {}}}
+	if isDisconnected(state) || isDisconnected(&health.State{}) {
+		t.Fatal("an unrelated warning marked the node disconnected")
+	}
+	state.Warnings[tsconst.HealthWarnableNotInMapPoll] = health.UnhealthyState{}
+	if !isDisconnected(state) {
+		t.Fatal("a lost control connection was missed")
+	}
+}

@@ -59,6 +59,13 @@ func (n *Controller) Fail(operation string, err error) {
 	n.failures[operation] = err
 }
 
+// NetworkChanged records that the kernel asked the running nodes to rebind.
+func (n *Controller) NetworkChanged() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.calls = append(n.calls, Call{Operation: "networkChanged"})
+}
+
 func (n *Controller) record(call Call) error {
 	n.calls = append(n.calls, call)
 	return n.failures[call.Operation]

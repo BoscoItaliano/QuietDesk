@@ -62,23 +62,24 @@ type Kernel struct {
 
 	requireOutboundProxy bool
 
-	generation     uint64
-	work           context.Context
-	cancelWork     context.CancelFunc
-	stopMaint      context.CancelFunc
-	wakePresence   chan struct{}
-	nodes          *lineNodes
-	localPrefixes  func() []netip.Prefix
-	probeLatency   func(ctx context.Context, line wire.Line) (int, bool)
-	lineEpoch      uint64
-	cancelLinePass context.CancelFunc
-	lineRefresh    bool
-	lineLogins     map[string]lineLoginRequest
-	lineViews      []LineSnapshot
-	lineRoutes     []wire.Line
-	linePresence   []wire.PresenceLine
-	lineLatencies  map[string]lineLatencyState
-	changed        chan struct{}
+	generation         uint64
+	work               context.Context
+	cancelWork         context.CancelFunc
+	stopMaint          context.CancelFunc
+	wakePresence       chan struct{}
+	nodes              *lineNodes
+	localPrefixes      func() []netip.Prefix
+	probeLatency       func(ctx context.Context, line wire.Line) (int, bool)
+	lineEpoch          uint64
+	cancelLinePass     context.CancelFunc
+	lineRefresh        bool
+	lineNetworkChanged bool
+	lineLogins         map[string]lineLoginRequest
+	lineViews          []LineSnapshot
+	lineRoutes         []wire.Line
+	linePresence       []wire.PresenceLine
+	lineLatencies      map[string]lineLatencyState
+	changed            chan struct{}
 }
 
 func Open(options Options) (*Kernel, error) {

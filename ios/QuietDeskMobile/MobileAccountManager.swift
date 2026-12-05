@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Network
 import QuietDeskCore
 #if os(iOS)
 import QuietDeskTailnet
@@ -177,6 +178,9 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
     private var startTask: Task<Void, any Error>?
     private var pollTask: Task<Void, Never>?
     private var foregroundTask: Task<Void, Never>?
+    private let pathMonitor = NWPathMonitor()
+    private var networkSignature: String?
+    private var networkTask: Task<Void, Never>?
     private var foreground = true
     private var appliedForeground: Bool?
     private let transport: MobileAccountTransport
@@ -218,9 +222,30 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
         self.addressBook = AccountAddressBook(defaults: defaults ?? UserDefaults(suiteName: directory.path) ?? .standard)
         self.device = device
         self.loadKey = loadKey
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            let signature = "\(path.status) \(path.availableInterfaces.map(\.name))"
+            Task { @MainActor [weak self] in self?.networkPathChanged(signature) }
+        }
+        pathMonitor.start(queue: DispatchQueue(label: "quietdesk.account.network"))
+    }
+
+    /// 默认网络变化（Wi‑Fi/蜂窝切换、断网恢复）后通知内核立即重查账号线路，不等下一轮定时检查。
+    private func networkPathChanged(_ signature: String) {
+        let first = networkSignature == nil
+        guard networkSignature != signature else { return }
+        networkSignature = signature
+        guard !first else { return }
+        networkTask?.cancel()
+        networkTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            guard let self, self.appliedForeground == true else { return }
+            try? await self.checked("account.networkChanged", params: [String: Bool]())
+        }
     }
 
     deinit {
+        pathMonitor.cancel()
+        networkTask?.cancel()
         startTask?.cancel()
         pollTask?.cancel()
         foregroundTask?.cancel()

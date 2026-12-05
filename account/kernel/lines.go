@@ -32,7 +32,12 @@ type NodeStatus struct {
 const (
 	NodeProblemInvalidKey         = "invalidKey"
 	NodeProblemControlUnavailable = "controlUnavailable"
+	// NodeProblemDisconnected marks an enrolled, running node that has lost the control server or every DERP node.
+	NodeProblemDisconnected = "disconnected"
 )
+
+// lineRecoveryDelays spaces the rebind attempts of a running line that reports itself disconnected.
+var lineRecoveryDelays = []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second, lineInterval}
 
 type NodeController interface {
 	Ensure(LineConfig) error
@@ -48,7 +53,15 @@ type NodeController interface {
 	StopAll() error
 }
 
+// networkChangeHandler is implemented by controllers that can rebind running nodes to a new network.
+type networkChangeHandler interface {
+	NetworkChanged()
+}
+
 const lineInterval = 15 * time.Second
+
+// lineSettlingPasses bounds the one-second checks made while a line is starting or joining.
+const lineSettlingPasses = 30
 
 var enrollmentDelays = [...]time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute}
 var errLine = Error{"line", "账号线路暂时不可用"}
@@ -93,6 +106,7 @@ type lineRuntime struct {
 	running            bool
 	registeredIP       string
 	failures           int
+	disconnected       int
 	nextEnrollment     time.Time
 	view               LineSnapshot
 	interactiveStarted bool
@@ -121,6 +135,7 @@ type linePass struct {
 	host             HostStatus
 	epoch            uint64
 	refresh          bool
+	networkChanged   bool
 	stop             context.CancelFunc
 }
 
@@ -157,6 +172,7 @@ func (k *Kernel) linePassLocked() linePass {
 		pass.active, pass.stop = k.sessionLocked(ctx), stop
 		pass.host = k.host
 		pass.refresh = k.lineRefresh
+		pass.networkChanged, k.lineNetworkChanged = k.lineNetworkChanged, false
 	}
 	return pass
 }
@@ -207,6 +223,7 @@ func (k *Kernel) watchLines() {
 	var previousOwner lineOwner
 	var fetchAt time.Time
 	activePreviously := false
+	settlingPasses := 0
 	defer k.nodes.stopAll()
 	for {
 		k.mu.Lock()
@@ -262,6 +279,16 @@ func (k *Kernel) watchLines() {
 		}
 		if isActive {
 			activePreviously = true
+			if pass.networkChanged {
+				// The sockets of the old network are gone; let every running node rebind and retry at once.
+				if handler, ok := k.nodes.controller.(networkChangeHandler); ok {
+					_ = k.nodes.call(func(NodeController) error { handler.NetworkChanged(); return nil })
+				}
+				for _, r := range runtime {
+					r.failures, r.disconnected, r.nextEnrollment = 0, 0, time.Time{}
+				}
+				settlingPasses = 0
+			}
 			if pass.refresh || !k.clock.Now().Before(fetchAt) {
 				fetchAt = k.clock.Now().Add(lineInterval)
 				if lines, policy, err := k.fetchLines(pass.active); err == nil {
@@ -283,11 +310,37 @@ func (k *Kernel) watchLines() {
 			k.publishLineUpdate(pass, pausedLines(pass, false))
 		}
 		next := lineInterval
+		settling := false
 		for _, r := range runtime {
 			if r.interactiveStarted && r.view.State == "needsLogin" && r.view.AuthURL == "" {
 				next = time.Second
 				break
 			}
+			// A line that is still coming up is checked again shortly, so a cold start does not wait a full interval per step.
+			if isActive && r.failures == 0 && (r.view.State == "starting" || r.view.State == "needsLogin" && r.line.Enrollment != "interactive" ||
+				r.view.State == "running" && r.registeredIP != r.view.IP) {
+				settling = true
+			}
+		}
+		// A running line that lost its servers is told to rebind and is rechecked with a growing delay;
+		// the node stays up, so its address and sessions over a still-working path survive.
+		recovering := 0
+		for _, r := range runtime {
+			if isActive && r.running {
+				recovering = max(recovering, r.disconnected)
+			}
+		}
+		if recovering > 0 {
+			if handler, ok := k.nodes.controller.(networkChangeHandler); ok {
+				_ = k.nodes.call(func(NodeController) error { handler.NetworkChanged(); return nil })
+			}
+			next = min(next, lineRecoveryDelays[min(recovering, len(lineRecoveryDelays))-1])
+		}
+		if !settling {
+			settlingPasses = 0
+		} else if settlingPasses < lineSettlingPasses {
+			settlingPasses++
+			next = time.Second
 		}
 		select {
 		case <-k.ctx.Done():
@@ -756,6 +809,12 @@ func (k *Kernel) setNodeStatus(pass linePass, r *lineRuntime, status NodeStatus)
 		r.running = true
 		view.State, view.IP, view.Peers = "running", ip.Unmap().String(), max(0, status.Peers)
 		r.failures = 0
+		if status.Problem == NodeProblemDisconnected {
+			r.disconnected++
+			view.Message = "线路连接中断，正在自动重连"
+		} else {
+			r.disconnected = 0
+		}
 		if r.registeredIP != view.IP && k.linePassCurrent(pass) {
 			var response wire.LineNodeResponse
 			err := k.deviceRequest(pass.active.ctx, pass.active, http.MethodPost, "/lines/"+r.line.ID+"/node",
@@ -817,6 +876,23 @@ func (k *Kernel) resetLineStateLocked() error {
 	clear(k.lineLogins)
 	if k.nodes != nil {
 		return k.nodes.stopAll()
+	}
+	return nil
+}
+
+// NetworkChanged is called by the platform when the default network changes or returns.
+// It rechecks every account line immediately instead of waiting for the next interval.
+func (k *Kernel) NetworkChanged() error {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.closed {
+		return ErrInternal
+	}
+	if k.nodes != nil {
+		k.lineNetworkChanged = true
+		k.lineRefresh = true
+		k.invalidateLinesLocked()
+		k.notifyLocked()
 	}
 	return nil
 }

@@ -213,6 +213,8 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 			return nil, kernel.ErrInvalid
 		}
 		return ok{true}, k.SetForeground(*params.Foreground)
+	case "account.networkChanged":
+		return ok{true}, k.NetworkChanged()
 	case "account.server.set":
 		var params struct {
 			URL         string `json:"url"`
