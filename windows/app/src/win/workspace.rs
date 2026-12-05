@@ -83,10 +83,10 @@ pub(super) const TAILSCALE_LOGOUT: usize = 1313;
 pub(super) const TAILSCALE_ADDRESS: usize = 1314;
 
 pub(super) const FRAME_STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 | WS_CLIPCHILDREN.0);
-const SIDEBAR_WIDTH: i32 = 176;
+const SIDEBAR_WIDTH: i32 = 192;
 const PAGE_MARGIN: i32 = 22;
 const INSPECTOR_WIDTH: i32 = 244;
-const FORM_RAIL_WIDTH: i32 = 158;
+const FORM_RAIL_WIDTH: i32 = 194;
 const COLUMN_GAP: i32 = 13;
 
 pub(super) const APP_LANGUAGE: usize = 1370;
@@ -425,20 +425,20 @@ impl Workspace {
         )?;
         add(
             Area::Header,
-            &[(Label(FontRole::Small, Surface::Card, TextTone::Muted), BREADCRUMB, Devices.crumb(), 0, 10, -39, 20), (Button, ABOUT, L::about.text(), -36, 4, 36, 26)],
+            &[(Label(FontRole::Small, Surface::Card, TextTone::Muted), BREADCRUMB, Devices.crumb(), 0, 10, -77, 20), (Button, ABOUT, L::about.text(), -74, 4, 74, 26)],
         )?;
         add(
             Area::Page(Devices),
             &[
-                (title, 0, L::all_devices.text(), 0, 54, -225, 36),
+                (title, 0, L::all_devices.text(), 0, 54, -292, 36),
                 (subtitle, DEVICES_COUNT, L::empty_records.text(), 0, 95, 0, 22),
-                (Button, CONTINUE_CONNECTION, L::continue_editing.text(), -218, 59, 101, 32),
-                (Button, NEW_CONNECTION_PAGE, L::new_connection.text(), -109, 59, 109, 32),
+                (Button, CONTINUE_CONNECTION, L::continue_editing.text(), -285, 59, 133, 32),
+                (Button, NEW_CONNECTION_PAGE, L::new_connection.text(), -144, 59, 144, 32),
                 (entry, SEARCH_DEVICES, "", 0, 128, -169, 32),
                 (Button, RECENT_SCOPE, L::recent_devices.text(), -161, 128, 78, 32),
                 (Button, ALL_SCOPE, L::all_records.text(), -79, 128, 79, 32),
-                (Button, MANAGE_RECORDS, L::manage_records.text(), 0, -56, 91, 31),
-                (small, ID_OPEN_REASON, L::sign_in_required.text(), 100, -50, -304, 22),
+                (Button, MANAGE_RECORDS, L::manage_records.text(), 0, -56, 134, 31),
+                (small, ID_OPEN_REASON, L::sign_in_required.text(), 143, -50, -304, 22),
                 (Button, ID_OPEN, L::connect_id.text(), -302, -56, 162, 31),
             ],
         )?;
@@ -511,7 +511,7 @@ impl Workspace {
             &[
                 (label, EMPTY_DEVICES, L::empty_filtered_records.text(), 16, 203, -16, 24),
                 (Table, DEVICE_TABLE, "", 0, 175, 0, -69),
-                (Button, OPEN_DEVICE, L::open_selected_device.text(), -126, -56, 126, 31),
+                (Button, OPEN_DEVICE, L::open_selected_device.text(), -164, -56, 164, 31),
             ],
         )?;
         add(
@@ -573,8 +573,8 @@ impl Workspace {
                 (title, DEVICE_HEADING, L::new_connection.text(), 0, 54, 0, 36),
                 (subtitle, DEVICE_DETAIL, L::connection_hint.text(), 0, 94, 0, 22),
                 (Button, NEW_OPTIONS, L::connection_options.text(), 14, -67, 104, 31),
-                (Button, SYSTEM_CLIENT, L::external_protocol.text(), 126, -67, 120, 31),
-                (Button, CANCEL_CONNECTION, L::cancel.text(), -170, -67, 57, 31),
+                (Button, SYSTEM_CLIENT, L::external_protocol.text(), 126, -67, 152, 31),
+                (Button, CANCEL_CONNECTION, L::cancel.text(), -192, -67, 79, 31),
                 (Button, CONNECT, L::connect.text(), -104, -67, 89, 31),
             ],
         )?;
@@ -640,8 +640,8 @@ impl Workspace {
             &[
                 (Button, TAB_SHARING, L::sharing.text(), 0, 40, 102, 33),
                 (Button, TAB_HOST_QUALITY, L::host_quality.text(), 105, 40, 102, 33),
-                (Button, TAB_BACKGROUND, L::background_transfer.text(), 210, 40, 110, 33),
-                (Button, TAB_ID_SHARING, L::device_id_code.text(), 324, 40, 139, 33),
+                (Button, TAB_BACKGROUND, L::background_transfer.text(), 210, 40, 172, 33),
+                (Button, TAB_ID_SHARING, L::device_id_code.text(), 386, 40, 146, 33),
             ],
         )?;
         add(
@@ -649,9 +649,9 @@ impl Workspace {
             &[
                 (title, 0, L::sharing.text(), 0, 88, 0, 36),
                 (subtitle, 0, L::sharing_hint.text(), 0, 129, 0, 23),
-                (label, HOST_STATUS, L::not_sharing.text(), 14, 164, -134, 24),
-                (Check, HOST_LOCK_NEXT, L::lock_after.text(), 14, 188, -134, 39),
-                (Button, SHARE, L::start_share.text(), -116, 170, 101, 31),
+                (label, HOST_STATUS, L::not_sharing.text(), 14, 164, -152, 24),
+                (Check, HOST_LOCK_NEXT, L::lock_after.text(), 14, 188, -152, 39),
+                (Button, SHARE, L::start_share.text(), -134, 170, 119, 31),
             ],
         )?;
         add(
@@ -661,10 +661,10 @@ impl Workspace {
                 (label, 0, L::listen_port.text(), 14, 274, -14, 21),
                 (port_entry, HOST_PORT, &port, 14, 298, 86, 29),
                 (label, 0, L::local_code.text(), 14, 343, -14, 21),
-                (host_code, HOST_CODE, "", 14, 367, -70, 29),
-                (Button, HOST_SHOW_CODE, L::show.text(), -62, 367, 48, 29),
+                (host_code, HOST_CODE, "", 14, 367, -83, 29),
+                (Button, HOST_SHOW_CODE, L::show.text(), -75, 367, 61, 29),
                 (Button, HOST_CODE_INFO, L::security_info.text(), 14, 408, 72, 29),
-                (Button, HOST_QR_CODE, L::qr.text(), 93, 408, 95, 29),
+                (Button, HOST_QR_CODE, L::qr.text(), 93, 408, 124, 29),
             ],
         )?;
         add(
@@ -673,10 +673,10 @@ impl Workspace {
                 (section, 0, L::permissions.text(), 14, 238, -14, 24),
                 (Check, ALLOW_CONTROL, L::allow_control.text(), 14, 265, -14, 36),
                 (multiline, 0, L::allow_control_help.text(), 15, 301, -14, 35),
-                (Button, HOST_SESSION_TOOLS, L::session_tools.text(), 117, 338, 83, 26),
-                (Button, AUTHORIZED_DEVICES, L::authorized.text(), 14, 338, 95, 26),
-                (Button, COPY_CODE, L::copy_code.text(), 14, 367, 95, 29),
-                (Button, NEW_CODE, L::regenerate.text(), 116, 367, 83, 29),
+                (Button, HOST_SESSION_TOOLS, L::session_tools.text(), 140, 338, 116, 26),
+                (Button, AUTHORIZED_DEVICES, L::authorized.text(), 14, 338, 118, 26),
+                (Button, COPY_CODE, L::copy_code.text(), 14, 367, 118, 29),
+                (Button, NEW_CODE, L::regenerate.text(), 140, 367, 116, 29),
                 (multiline, SHARING_TAILNET, "", 14, 402, -14, 40),
             ],
         )?;
@@ -796,10 +796,10 @@ impl Workspace {
         add(
             Area::SettingsTabs,
             &[
-                (Button, TAB_KEYBOARD, L::keyboard.text(), 0, 40, 119, 33),
-                (Button, TAB_DEFAULTS, L::connection_defaults.text(), 121, 40, 111, 33),
-                (Button, TAB_PRIVACY, L::privacy.text(), 234, 40, 100, 33),
-                (Button, TAB_UPDATES, L::software_updates.text(), 336, 40, 99, 33),
+                (Button, TAB_KEYBOARD, L::keyboard.text(), 0, 40, 157, 33),
+                (Button, TAB_DEFAULTS, L::connection_defaults.text(), 159, 40, 175, 33),
+                (Button, TAB_PRIVACY, L::privacy.text(), 336, 40, 78, 33),
+                (Button, TAB_UPDATES, L::software_updates.text(), 416, 40, 165, 33),
             ],
         )?;
         add(
@@ -885,9 +885,9 @@ impl Workspace {
             &[
                 (title, 0, L::software_updates.text(), 0, 88, 0, 36),
                 (subtitle, 0, L::update_overview.text(), 0, 129, 0, 23),
-                (section, 0, concat!("QuietDesk ", env!("QUIETDESK_VERSION")), 14, 177, -223, 24),
-                (Button, UPDATE_NOTES, L::update_notes.text(), -219, 173, 86, 33),
-                (Button, UPDATE_ACTION, if managed_install { L::refresh_status.text() } else { L::update_check.text() }, -125, 173, 111, 33),
+                (section, 0, concat!("QuietDesk ", env!("QUIETDESK_VERSION")), 14, 177, -312, 24),
+                (Button, UPDATE_NOTES, L::update_notes.text(), -307, 173, 117, 33),
+                (Button, UPDATE_ACTION, if managed_install { L::refresh_status.text() } else { L::update_check.text() }, -182, 173, 168, 33),
                 (label, UPDATE_STATUS, update_status, 14, 219, -14, 24),
             ],
         )?;
@@ -1188,7 +1188,7 @@ impl Workspace {
     }
 
     pub(super) fn min_size(&self, info: &mut MINMAXINFO) {
-        let frame = window_frame(self.dpi.get(), 760, 492);
+        let frame = window_frame(self.dpi.get(), 832, 492);
         info.ptMinTrackSize = POINT { x: frame.right - frame.left, y: frame.bottom - frame.top };
     }
 
@@ -1506,6 +1506,17 @@ impl Workspace {
 #[cfg(test)]
 mod localization_checks {
     use super::*;
+
+    #[test]
+    fn connection_rail_and_sidebar_allow_space_for_navigation_labels() {
+        for dpi in [96, 192] {
+            let theme = Theme::new(dpi);
+            let (left, _) = Workspace::columns(&theme, theme.scale(576), Page::Connection);
+            let (_, sidebar) = Workspace::area_geometry(Area::Sidebar, &theme, theme.scale(832));
+            assert!(left - theme.scale(20 + 43) >= theme.scale(125));
+            assert!(sidebar - theme.scale(24 + 43) >= theme.scale(125));
+        }
+    }
 
     #[test]
     fn explicit_language_reaches_native_core_controls() {
