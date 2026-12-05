@@ -528,7 +528,7 @@ struct MobileSessionContainerView: View {
             if dynamicTypeSize.isAccessibilitySize {
                 ScrollView(.horizontal) { portraitToolbarItems }
             } else {
-                portraitToolbarItems.frame(height: 56)
+                portraitToolbarItems.frame(height: 54)
             }
         }
         .background(MobilePalette.Session.bg.ignoresSafeArea(edges: .bottom))
@@ -593,7 +593,7 @@ struct MobileSessionContainerView: View {
                                action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(spacing: 3) {
-                Image(systemName: symbol).font(.system(size: 21)).accessibilityHidden(true)
+                Image(systemName: symbol).font(.system(size: 20)).accessibilityHidden(true)
                 Text(QuietDeskText.text(title)).font(.system(size: toolbarLabelSize)).multilineTextAlignment(.center)
                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
             }

@@ -213,18 +213,8 @@ struct MobileRootView: View {
 
     private var connectionPage: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 19) {
+            VStack(alignment: .leading, spacing: 12) {
                 MobilePageTitle(title: LocalizedStringKey(QuietDeskText.text("连接设备")))
-                MobileAccountDevicesSection(account: account, onTeamConnect: viewModel.connectTeamDevice) { viewModel.connectAccount($0) }
-                Button { show(.idConnection(nil, recordID: nil)) } label: {
-                    MobileEntryRow(title: QuietDeskText.text("通过设备 ID 连接"),
-                                   subtitle: account.snapshot?.phase == .loggedIn ? nil : QuietDeskText.text("请先登录账号"),
-                                   symbol: "number", available: account.snapshot?.phase == .loggedIn,
-                                   accessory: account.snapshot?.phase == .loggedIn ? "chevron.right" : "")
-                }
-                .buttonStyle(.plain)
-                .disabled(account.snapshot?.phase != .loggedIn)
-                .accessibilityIdentifier("mobile.idConnection")
                 VStack(spacing: 9) {
                     Button { show(.scanner) } label: { scanCard }
                         .buttonStyle(.plain)
@@ -241,6 +231,17 @@ struct MobileRootView: View {
                     }
                     .buttonStyle(MobileActionStyle())
                 }
+                Button { show(.idConnection(nil, recordID: nil)) } label: {
+                    MobileEntryRow(title: QuietDeskText.text("通过设备 ID 连接"),
+                                   subtitle: account.snapshot?.phase == .loggedIn ? nil : QuietDeskText.text("请先登录账号"),
+                                   symbol: "number", available: account.snapshot?.phase == .loggedIn,
+                                   accessory: account.snapshot?.phase == .loggedIn ? "chevron.right" : "")
+                        .mobileCard(radius: 14)
+                }
+                .buttonStyle(.plain)
+                .disabled(account.snapshot?.phase != .loggedIn)
+                .accessibilityIdentifier("mobile.idConnection")
+                MobileAccountDevicesSection(account: account, onTeamConnect: viewModel.connectTeamDevice) { viewModel.connectAccount($0) }
 
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
@@ -271,7 +272,7 @@ struct MobileRootView: View {
                     if viewModel.savedRecords.isEmpty {
                         MobileEmptyState(
                             title: LocalizedStringKey(QuietDeskText.text("还没有保存的设备")),
-                            message: LocalizedStringKey(QuietDeskText.text("完成首次配对后，可在这里一键连接。")),
+                            message: LocalizedStringKey(QuietDeskText.text("从上方扫码、粘贴邀请或手动输入。")),
                             symbol: "desktopcomputer"
                         )
                     } else if !homeRecords.isEmpty {
@@ -310,40 +311,31 @@ struct MobileRootView: View {
     }
 
     private var scanCard: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Text(QuietDeskText.text("扫码连接")).font(.title2.weight(.bold))
-            Text(QuietDeskText.text("在电脑端打开连接二维码")).font(.caption)
-            Image(systemName: "arrow.right")
-                .font(.subheadline.weight(.medium))
-                .padding(.top, 3)
-                .accessibilityHidden(true)
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(QuietDeskText.text("扫码连接")).font(.title2.weight(.bold))
+                Text(QuietDeskText.text("在电脑端打开连接二维码")).font(.footnote)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if !dynamicTypeSize.isAccessibilitySize { ScanCardMark().accessibilityHidden(true) }
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 16)
         .padding(.vertical, 18)
         .frame(
-            minHeight: 144,
+            minHeight: 116,
             alignment: .leading
         )
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(alignment: .trailing) {
             LinearGradient(
-                colors: [Color(red: 0.10, green: 0.27, blue: 0.72), MobilePalette.action, Color(red: 0.21, green: 0.41, blue: 0.90)],
+                colors: [Color(red: 0.14, green: 0.29, blue: 0.62), Color(red: 0.21, green: 0.40, blue: 0.74)],
                 startPoint: .leading,
                 endPoint: .trailing
             )
         }
-        .overlay(alignment: .trailing) {
-            if !dynamicTypeSize.isAccessibilitySize {
-                ScanCardMark()
-                    .frame(width: 132)
-                    .padding(.trailing, 10)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
 
     private var devicesPage: some View {
@@ -355,7 +347,7 @@ struct MobileRootView: View {
                         Image(systemName: "magnifyingglass")
                             .foregroundStyle(MobilePalette.muted)
                             .accessibilityHidden(true)
-                        TextField("搜索名称或地址", text: $viewModel.searchText)
+                        TextField(QuietDeskText.text("搜索设备名称或地址"), text: $viewModel.searchText)
                             .font(.body)
                             .foregroundStyle(MobilePalette.ink)
                             .textInputAutocapitalization(.never)
@@ -376,12 +368,11 @@ struct MobileRootView: View {
                     .frame(minHeight: 49)
                     .mobileCard(radius: 13)
 
-                    Picker("设备来源", selection: $filter) {
-                        ForEach(DeviceFilter.allCases, id: \.self) { item in
-                            Text(item.title).tag(item)
-                        }
+                    if dynamicTypeSize.isAccessibilitySize {
+                        deviceSourcePicker.pickerStyle(.menu)
+                    } else {
+                        deviceSourcePicker.pickerStyle(.segmented)
                     }
-                    .pickerStyle(.segmented)
                 }
             }
             .listRowInsets(EdgeInsets(top: 10, leading: 0, bottom: 0, trailing: 0))
@@ -406,6 +397,14 @@ struct MobileRootView: View {
         .scrollDismissesKeyboard(.interactively)
         .frame(maxWidth: 610)
         .frame(maxWidth: .infinity)
+    }
+
+    private var deviceSourcePicker: some View {
+        Picker(QuietDeskText.text("设备来源"), selection: $filter) {
+            ForEach(DeviceFilter.allCases, id: \.self) { item in
+                Text(item.title).tag(item)
+            }
+        }
     }
 
     @ViewBuilder
@@ -510,7 +509,8 @@ struct MobileRootView: View {
             VStack(alignment: .leading, spacing: 19) {
                 MobilePageTitle(title: LocalizedStringKey(QuietDeskText.text("设置")))
                 VStack(alignment: .leading, spacing: 8) {
-                    sectionTitle("网络")
+                    sectionTitle(LocalizedStringKey(QuietDeskText.text("网络")))
+                        .padding(.leading, 4)
                     VStack(spacing: 0) {
                         if AccountLinePresentation.showsLines(account.snapshot) {
                             settingsRow("账号线路", symbol: "point.3.connected.trianglepath.dotted", item: .accountLines)
@@ -547,7 +547,8 @@ struct MobileRootView: View {
                     .mobileCard()
                 }
                 VStack(alignment: .leading, spacing: 8) {
-                    sectionTitle("应用")
+                    sectionTitle(LocalizedStringKey(QuietDeskText.text("应用")))
+                        .padding(.leading, 4)
                     VStack(spacing: 0) {
                         settingsRow("账号", symbol: "person.crop.circle", item: .account(nil))
                         Rectangle().fill(MobilePalette.line).frame(height: 1)
@@ -573,7 +574,7 @@ struct MobileRootView: View {
 
     private func settingsRow(_ title: String, subtitle: String? = nil, symbol: String, item: Sheet) -> some View {
         Button { show(item) } label: {
-            MobileEntryRow(title: title, subtitle: subtitle, symbol: symbol)
+            MobileEntryRow(title: QuietDeskText.text(title), subtitle: subtitle.map { QuietDeskText.text($0) }, symbol: symbol)
         }
         .buttonStyle(.plain)
     }
@@ -582,7 +583,7 @@ struct MobileRootView: View {
         let nearby = viewModel.discoveredHosts.contains { host in
             BonjourDiscovery.matchingRecord(for: host, in: viewModel.savedRecords)?.id == record.id
         }
-        var details = [nearby ? "局域网已发现" : "已保存"]
+        var details = [String]()
         if !compact {
             if !record.address.isEmpty {
                 let rawAddress = record.address
@@ -597,6 +598,7 @@ struct MobileRootView: View {
                 details.append(relay.endpoint.address)
             }
         }
+        if nearby || details.isEmpty { details.append(QuietDeskText.text(nearby ? "局域网已发现" : "已保存")) }
         if let relay = record.relay { details.append(relay.strategy.title) }
         if viewModel.store.isTCPOnly(record.id) { details.append("仅 TCP") }
         return MobileEntryRow(
@@ -774,24 +776,11 @@ struct MobileRootView: View {
 
 private struct ScanCardMark: View {
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 36)
-                .strokeBorder(.white.opacity(0.24), lineWidth: 1)
-                .frame(width: 166, height: 166)
-                .rotationEffect(.degrees(-24))
-            RoundedRectangle(cornerRadius: 31)
-                .strokeBorder(.white.opacity(0.29), lineWidth: 1)
-                .frame(width: 127, height: 127)
-                .rotationEffect(.degrees(-24))
-            Image(systemName: "qrcode.viewfinder")
-                .font(.system(size: 38, weight: .medium))
-                .foregroundStyle(.white)
-                .frame(width: 76, height: 76)
-                .background(.white.opacity(0.13), in: RoundedRectangle(cornerRadius: 22))
-                .overlay { RoundedRectangle(cornerRadius: 22).strokeBorder(.white.opacity(0.40), lineWidth: 1) }
-                .rotationEffect(.degrees(-9))
-                .shadow(color: .black.opacity(0.13), radius: 8, y: 7)
-        }
+        Image(systemName: "qrcode.viewfinder")
+            .font(.system(size: 33, weight: .medium))
+            .frame(width: 64, height: 64)
+            .background(.white.opacity(0.13), in: RoundedRectangle(cornerRadius: 20))
+            .overlay { RoundedRectangle(cornerRadius: 20).strokeBorder(.white.opacity(0.40), lineWidth: 1) }
     }
 }
 
@@ -934,7 +923,7 @@ private struct ConnectionEditorSheet: View {
                                         .keyboardType(.numberPad)
                                         .accessibilityLabel(QuietDeskText.text("端口"))
                                 }
-                                .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : 100)
+                                .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : 88)
                             }
                         }
                     }

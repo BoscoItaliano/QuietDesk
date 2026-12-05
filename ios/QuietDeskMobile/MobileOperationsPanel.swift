@@ -158,6 +158,7 @@ struct MobileOperationsPanel: View {
             .accessibilityLabel(QuietDeskText.format("%@：%@", QuietDeskText.text("连接详情"), title))
             .accessibilityValue(status)
             .accessibilityIdentifier("连接详情")
+            section("快捷操作")
             ScrollView(.horizontal) {
                 HStack(spacing: 9) {
                     SessionTile(title: "退出远控", symbol: "rectangle.portrait.and.arrow.right", action: onDisconnect)
@@ -182,8 +183,8 @@ struct MobileOperationsPanel: View {
             }
             .scrollIndicators(.hidden)
             .padding(.trailing, -14)
-            Text(QuietDeskText.text("操作")).font(.system(size: sectionSize)).foregroundStyle(MobilePalette.Session.secondary)
             if session.effectiveCanControl {
+                section("输入方式")
                 SessionCard {
                     SessionSegments(labels: ["屏幕触控", "鼠标指针"], selected: session.touchMode == .directTouch ? 0 : 1) {
                         session.touchMode = $0 == 0 ? .directTouch : .trackpad
@@ -196,6 +197,7 @@ struct MobileOperationsPanel: View {
                     }
                 }
             }
+            section("会话设置")
             SessionCard {
                 if session.hostSupportsLiveSettings || !session.displays.isEmpty {
                     SessionRow(title: "显示", symbol: "display", chevron: true) { page = .display }
