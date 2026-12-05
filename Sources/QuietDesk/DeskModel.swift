@@ -8921,7 +8921,7 @@ final class DeskModel: ObservableObject, Identifiable {
             rejection = "被控端当前不允许接收键盘输入"
         } else if hostApprovalBlocksInput {
             rejection = hostApprovalBlockReason
-        } else if host.paused || host.pauseTask != nil {
+        } else if host.pauseBlocksInput || host.pauseTask != nil {
             rejection = "远端画面暂停或恢复中，请稍候"
         } else if host.unlockTask != nil {
             rejection = "远端正在解锁，请稍候"
@@ -9424,7 +9424,7 @@ final class DeskModel: ObservableObject, Identifiable {
             var failure: String?
             do { host.paused = try await streamer.setSessionPaused(request.paused) }
             catch { failure = error.localizedDescription }
-            if failure == nil || !host.paused { host.pausedKeepsInput = host.paused && request.keepInput == true }
+            if failure == nil || !host.paused { host.pausedKeepsInput = host.paused && request.keepInput == true && host.presentationID == nil }
             host.injector?.setRelativePointerSpansDisplays(host.pausedKeepsInput)
             self.syncHostInputGate(host)
             guard self.generation == token, self.peer === peer, self.hostSession === host, host.streamer === streamer, !Task.isCancelled else { return }
