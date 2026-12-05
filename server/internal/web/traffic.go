@@ -28,11 +28,17 @@ func (a trafficAmount) Display() string {
 
 type trafficRow struct {
 	ID, Name, Kind string
-	Relay, Public  trafficAmount
+	// Direct is peer-to-peer traffic of public lines; it never crosses a relay or DERP node.
+	Relay, Public, Direct trafficAmount
 }
 
 func (r trafficRow) Total() trafficAmount {
 	return trafficAmount{relay.SumUsage(r.Relay.Bytes, r.Public.Bytes), r.Relay.Reported || r.Public.Reported}
+}
+
+// Carried adds the direct traffic to what the relays and DERP nodes forwarded.
+func (r trafficRow) Carried() trafficAmount {
+	return trafficAmount{relay.SumUsage(r.Total().Bytes, r.Direct.Bytes), r.Total().Reported || r.Direct.Reported}
 }
 
 type trafficPage struct {
@@ -45,12 +51,12 @@ type trafficPage struct {
 // Include registered nodes with no observations as well as usage from removed nodes.
 const trafficRecords = `WITH nodes(kind,id,name) AS (
 	SELECT 'relay',id,name FROM relay_nodes UNION ALL SELECT 'public',id,name FROM hs_instances
-), traffic(kind,node,account,bytes,udp) AS (
-	SELECT 'relay',node,account,tcp,udp FROM relay_usage_daily WHERE day BETWEEN ?1 AND ?2
-	UNION ALL SELECT 'public',node,account,bytes,0 FROM public_derp_usage_daily WHERE day BETWEEN ?1 AND ?2
-	UNION ALL SELECT kind,id,NULL,NULL,0 FROM nodes WHERE ?3='node' AND ?4=''
+), traffic(kind,node,account,bytes,udp,direct) AS (
+	SELECT 'relay',node,account,tcp,udp,0 FROM relay_usage_daily WHERE day BETWEEN ?1 AND ?2
+	UNION ALL SELECT 'public',node,account,bytes,0,direct FROM public_derp_usage_daily WHERE day BETWEEN ?1 AND ?2
+	UNION ALL SELECT kind,id,NULL,NULL,0,0 FROM nodes WHERE ?3='node' AND ?4=''
 )
-SELECT t.kind,t.node,coalesce(n.name,t.node),coalesce(t.account,''),coalesce(a.username,'已注销账号'),t.bytes,t.udp
+SELECT t.kind,t.node,coalesce(n.name,t.node),coalesce(t.account,''),coalesce(a.username,'已注销账号'),t.bytes,t.udp,t.direct
 FROM traffic t LEFT JOIN accounts a ON t.account=a.id LEFT JOIN nodes n ON t.node=n.id AND t.kind=n.kind
 WHERE (?4='' OR instr(lower(a.username||' '||a.id),lower(?4))>0)
 AND (?5='' OR instr(lower(t.node||' '||coalesce(n.name,'')),lower(?5))>0)
@@ -82,8 +88,8 @@ func (w *Web) traffic(response http.ResponseWriter, request *http.Request, sessi
 	for rows.Next() {
 		var kind, nodeID, nodeName, accountID, username string
 		var amount sql.NullInt64
-		var udp int64
-		if err := rows.Scan(&kind, &nodeID, &nodeName, &accountID, &username, &amount, &udp); err != nil {
+		var udp, direct int64
+		if err := rows.Scan(&kind, &nodeID, &nodeName, &accountID, &username, &amount, &udp, &direct); err != nil {
 			w.fail(response, request, session, err)
 			return
 		}
@@ -104,6 +110,10 @@ func (w *Web) traffic(response http.ResponseWriter, request *http.Request, sessi
 			}
 			counter.Bytes = relay.SumUsage(counter.Bytes, relay.SumUsage(amount.Int64, udp))
 			counter.Reported = true
+			if kind == "public" {
+				row.Direct.Bytes = relay.SumUsage(row.Direct.Bytes, direct)
+				row.Direct.Reported = true
+			}
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -111,7 +121,7 @@ func (w *Web) traffic(response http.ResponseWriter, request *http.Request, sessi
 		return
 	}
 	slices.SortFunc(data.Rows, func(a, b *trafficRow) int {
-		return cmp.Or(cmp.Compare(b.Total().Bytes, a.Total().Bytes), cmp.Compare(a.Name, b.Name),
+		return cmp.Or(cmp.Compare(b.Carried().Bytes, a.Carried().Bytes), cmp.Compare(a.Name, b.Name),
 			cmp.Compare(a.ID, b.ID), cmp.Compare(a.Kind, b.Kind))
 	})
 	data.paginate(query)

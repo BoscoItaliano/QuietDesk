@@ -10,6 +10,10 @@ import (
 	"quietdesk/account/wire"
 )
 
+type publicDirectCounter interface {
+	PublicDirectCounter(context.Context, string) (int64, error)
+}
+
 type publicDERPCounter interface {
 	PublicDERPCounter(context.Context, string) (boot, origin string, total int64, err error)
 }
@@ -18,6 +22,8 @@ type publicDERPCounter interface {
 type derpCursor struct {
 	Boot                 string
 	Total, Day, DayBytes int64
+	// Direct counters are absent in state written before direct egress was reported.
+	DirectTotal, DirectDayBytes int64 `json:",omitempty"`
 }
 
 type derpReport struct {
@@ -30,23 +36,28 @@ type publicUsage struct {
 	Pending []derpReport
 }
 
-func (u *publicUsage) observe(line, boot, origin string, total, day int64) bool {
+// observe records the cumulative DERP and direct egress of one boot. A direct value below the
+// last one, including -1 for a controller that cannot read it, leaves the direct counter unchanged.
+func (u *publicUsage) observe(line, boot, origin string, total, direct, day int64) bool {
 	last, exists := u.Cursors[line]
 	newBoot := !exists || last.Boot != boot
 	if newBoot {
 		last = derpCursor{Boot: boot}
 	}
-	if total < last.Total || !newBoot && day <= last.Day && total == last.Total {
+	direct = max(direct, last.DirectTotal)
+	if total < last.Total || !newBoot && day <= last.Day && total == last.Total && direct == last.DirectTotal {
 		return false
 	}
 	if day > last.Day {
-		last.Day, last.DayBytes = day, 0
+		last.Day, last.DayBytes, last.DirectDayBytes = day, 0, 0
 	}
 	last.DayBytes += total - last.Total
 	last.Total = total
+	last.DirectDayBytes += direct - last.DirectTotal
+	last.DirectTotal = direct
 	u.Cursors[line] = last
 	report := derpReport{Line: line, PublicDERPUsageRequest: wire.PublicDERPUsageRequest{
-		Boot: boot, ControlURL: origin, Day: last.Day, Bytes: last.DayBytes,
+		Boot: boot, ControlURL: origin, Day: last.Day, Bytes: last.DayBytes, Direct: last.DirectDayBytes,
 	}}
 	for i, r := range u.Pending {
 		if r.Line == line && r.Boot == boot && r.Day == last.Day {
@@ -83,13 +94,19 @@ func (k *Kernel) samplePublicUsage(ctx context.Context, lineID string) {
 	defer cancel()
 	type sample struct {
 		line, boot, origin string
-		total              int64
+		total, direct      int64
 	}
 	var samples []sample
 	for _, line := range lines {
 		boot, origin, total, err := reader.PublicDERPCounter(ctx, line.ID)
 		if err == nil && origin == line.ControlURL && total >= 0 {
-			samples = append(samples, sample{line.ID, boot, origin, total})
+			direct := int64(-1)
+			if reader, ok := reader.(publicDirectCounter); ok {
+				if n, err := reader.PublicDirectCounter(ctx, line.ID); err == nil {
+					direct = n
+				}
+			}
+			samples = append(samples, sample{line.ID, boot, origin, total, direct})
 		}
 		if ctx.Err() != nil {
 			break
@@ -111,7 +128,7 @@ func (k *Kernel) samplePublicUsage(ctx context.Context, lineID string) {
 	day := active.client.now().Unix() / 86400
 	changed := false
 	for _, s := range samples {
-		if usage.observe(s.line, s.boot, s.origin, s.total, day) {
+		if usage.observe(s.line, s.boot, s.origin, s.total, s.direct, day) {
 			changed = true
 		}
 	}

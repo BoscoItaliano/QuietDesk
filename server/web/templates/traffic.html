@@ -6,12 +6,12 @@
 <label>节点<input name="node" value="{{$d.Node}}" placeholder="节点名称或 ID"></label>
 <div class="filter-actions"><button>查询</button></div></form>
 <section class="panel record-panel"><div class="panel-head"><h2>上报流量</h2></div><div class="table-wrap inset-table" tabindex="0" role="region" aria-label="上报流量"><table class="traffic-table"><thead>
-{{if eq $d.Group "account"}}<tr><th scope="col">用户</th><th scope="col">平台中继</th><th scope="col">公共节点 DERP</th><th scope="col">已上报合计</th></tr>
-{{else}}<tr><th scope="col">节点</th><th scope="col">来源</th><th scope="col">已上报流量</th></tr>{{end}}
+{{if eq $d.Group "account"}}<tr><th scope="col">用户</th><th scope="col">平台中继</th><th scope="col">公共节点 DERP</th><th scope="col">公共线路直连</th><th scope="col">已上报合计</th></tr>
+{{else}}<tr><th scope="col">节点</th><th scope="col">来源</th><th scope="col">经节点转发</th><th scope="col">直连</th><th scope="col">已上报合计</th></tr>{{end}}
 </thead><tbody>{{range $d.Rows}}<tr><th scope="row">{{.Name}}{{if .ID}}<small class="mono">{{.ID}}</small>{{end}}</th>
-{{if eq $d.Group "account"}}<td>{{template "traffic-amount" .Relay}}</td><td>{{template "traffic-amount" .Public}}</td>{{else}}<td>{{if eq .Kind "relay"}}平台中继{{else}}公共节点 DERP{{end}}</td>{{end}}
-<td>{{template "traffic-amount" .Total}}</td></tr>{{else}}<tr><td class="empty-cell" colspan="{{if eq $d.Group "account"}}4{{else}}3{{end}}">此范围内暂无匹配记录</td></tr>{{end}}</tbody></table></div></section>
+{{if eq $d.Group "account"}}<td>{{template "traffic-amount" .Relay}}</td><td>{{template "traffic-amount" .Public}}</td><td>{{template "traffic-amount" .Direct}}</td>{{else}}<td>{{if eq .Kind "relay"}}平台中继{{else}}公共节点 DERP{{end}}</td><td>{{template "traffic-amount" .Total}}</td><td>{{if eq .Kind "relay"}}不适用{{else}}{{template "traffic-amount" .Direct}}{{end}}</td>{{end}}
+<td>{{template "traffic-amount" .Carried}}</td></tr>{{else}}<tr><td class="empty-cell" colspan="5">此范围内暂无匹配记录</td></tr>{{end}}</tbody></table></div></section>
 {{if gt $d.Pages 1}}<nav class="action-row" aria-label="统计分页">{{if $d.Previous}}<a class="btn-secondary btn-sm" href="{{$d.Previous}}">上一页</a>{{end}}<span>第 {{$d.Page}} / {{$d.Pages}} 页</span>{{if $d.Next}}<a class="btn-secondary btn-sm" href="{{$d.Next}}">下一页</a>{{end}}</nav>{{end}}
-<p class="foot-note">平台中继按主控票据归属，统计节点上报的双向转发字节。公共节点按发送设备及其所属公共线路归属，统计支持用量上报的设备经 DERP 发送的字节。两项独立计量，每个方向各计一次。{{if and (ne .Session.Account.Role "superadmin") (or (eq $d.Group "account") $d.Account)}}当前只显示可管理用户和匿名历史用量。{{end}}</p>
+<p class="foot-note">平台中继按主控票据归属，统计节点上报的双向转发字节。公共节点按发送设备及其所属公共线路归属，统计支持用量上报的设备经 DERP 发送的字节。两项独立计量，每个方向各计一次。公共线路直连是设备之间点对点发送的字节，不经过任何节点，由发送设备上报；连接走直连时 DERP 一栏为 0 属正常。{{if and (ne .Session.Account.Role "superadmin") (or (eq $d.Group "account") $d.Account)}}当前只显示可管理用户和匿名历史用量。{{end}}</p>
 {{end}}
 {{define "traffic-amount"}}<span{{if .Reported}} title="{{.Bytes}} 字节"{{end}}>{{.Display}}</span>{{end}}

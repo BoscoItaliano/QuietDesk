@@ -48,13 +48,20 @@ func TestPublicDERPUsageAndTrafficConsole(t *testing.T) {
 	report.Bytes = 11
 	signed[wire.OKResponse](t, device, http.MethodPost, multi+"/usage", report, http.StatusOK)
 	assertScalar(t, f, "SELECT sum(bytes) FROM public_derp_usage_daily", 148)
+	// A direct session reports no DERP bytes; its peer-to-peer egress is kept apart and never lowered by an older client.
+	report.Day, report.Bytes, report.Direct = day, 7, 4096
+	signed[wire.OKResponse](t, device, http.MethodPost, multi+"/usage", report, http.StatusOK)
+	report.Direct = 0
+	signed[wire.OKResponse](t, device, http.MethodPost, multi+"/usage", report, http.StatusOK)
+	assertScalar(t, f, "SELECT sum(bytes) FROM public_derp_usage_daily", 148)
+	assertScalar(t, f, "SELECT sum(direct) FROM public_derp_usage_daily", 4096)
 	assertScalar(t, f, "SELECT count(*) FROM relay_usage_daily", 0)
 	if _, err := f.db.Exec(`INSERT INTO relay_usage_daily(node,account,day,tcp,udp,seconds) VALUES('rarchived',?,?,10,20,2)`,
 		login.Account.ID, day); err != nil {
 		t.Fatal(err)
 	}
 	view := admin.get("/admin/traffic?days=1&account=traffic-member", http.StatusOK).body
-	for _, expected := range []string{"traffic-member", "137 字节", "30 字节", "167 字节"} {
+	for _, expected := range []string{"traffic-member", "137 字节", "30 字节", "4096 字节", "4263 字节"} {
 		if !strings.Contains(view, expected) {
 			t.Fatalf("missing %q in today's combined account traffic", expected)
 		}

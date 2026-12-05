@@ -273,10 +273,13 @@ type PresenceLine struct {
 const PublicDERPUsageDays = 30
 
 // PublicDERPUsageRequest reports cumulative DERP egress for one tsnet boot and UTC day.
+// Direct is the cumulative peer-to-peer egress of the same boot and day; older clients omit it
+// and older servers ignore it.
 type PublicDERPUsageRequest struct {
 	Boot       string `json:"boot"`
 	Day        int64  `json:"day"`
 	Bytes      int64  `json:"bytes"`
+	Direct     int64  `json:"direct,omitempty"`
 	ControlURL string `json:"controlURL"`
 }
 

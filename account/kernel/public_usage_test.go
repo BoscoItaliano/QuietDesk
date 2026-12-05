@@ -132,14 +132,30 @@ func TestPublicUsagePersistsSignedDailyCountersAcrossOfflineRestart(t *testing.T
 func TestPublicUsageDayWithoutNewEgressIsReportedOnce(t *testing.T) {
 	usage := publicUsage{Cursors: make(map[string]derpCursor)}
 	const origin = "https://node.example.test"
-	usage.observe("platform", fixturePeer, origin, 80, 1000)
+	usage.observe("platform", fixturePeer, origin, 80, -1, 1000)
 	usage.Pending = nil
-	usage.observe("platform", fixturePeer, origin, 80, 1001)
+	usage.observe("platform", fixturePeer, origin, 80, -1, 1001)
 	if len(usage.Pending) != 1 || usage.Pending[0].Bytes != 0 || usage.Pending[0].Day != 1001 {
 		t.Fatalf("missing observed zero: %+v", usage.Pending)
 	}
 	usage.Pending = nil
-	if usage.observe("platform", fixturePeer, origin, 80, 1001) || len(usage.Pending) != 0 {
+	if usage.observe("platform", fixturePeer, origin, 80, -1, 1001) || len(usage.Pending) != 0 {
 		t.Fatal("requeued the same acknowledged zero sample")
+	}
+}
+
+func TestPublicUsageReportsDirectEgressBesideDERP(t *testing.T) {
+	usage := publicUsage{Cursors: make(map[string]derpCursor)}
+	const origin = "https://node.example.test"
+	usage.observe("platform", fixturePeer, origin, 0, 500, 1000)
+	if !usage.observe("platform", fixturePeer, origin, 0, 900, 1000) {
+		t.Fatal("direct egress alone did not produce a report")
+	}
+	if len(usage.Pending) != 1 || usage.Pending[0].Bytes != 0 || usage.Pending[0].Direct != 900 {
+		t.Fatalf("direct egress missing: %+v", usage.Pending)
+	}
+	usage.observe("platform", fixturePeer, origin, 10, 1000, 1001)
+	if last := usage.Pending[len(usage.Pending)-1]; last.Day != 1001 || last.Bytes != 10 || last.Direct != 100 {
+		t.Fatalf("next day did not subtract the earlier direct egress: %+v", last)
 	}
 }
