@@ -785,10 +785,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
         dockTools = new LinearLayout(this);
         dockTools.setGravity(Gravity.CENTER);
-        overviewBtn = dockButton("展示所有窗口", R.drawable.qd_session_overview, v -> sendDesktopAction("missionControl"));
-        showDesktopBtn = dockButton("显示桌面", R.drawable.qd_session_desktop, v -> sendDesktopAction("showDesktop"));
-        keyboardBtn = dockButton("键盘", R.drawable.qd_session_keyboard, v -> toggleKeyboardPanel());
-        operationsBtn = dockButton("操作", R.drawable.qd_session_tools, v -> toggleOperations());
+        overviewBtn = dockButton(getString(R.string.toolbar_windows), R.drawable.qd_session_overview, v -> sendDesktopAction("missionControl"));
+        showDesktopBtn = dockButton(getString(R.string.toolbar_desktop), R.drawable.qd_session_desktop, v -> sendDesktopAction("showDesktop"));
+        keyboardBtn = dockButton(getString(R.string.toolbar_keyboard), R.drawable.qd_session_keyboard, v -> toggleKeyboardPanel());
+        operationsBtn = dockButton(getString(R.string.toolbar_operations), R.drawable.qd_session_tools, v -> toggleOperations());
         bottomToolbar.addView(dockTools);
 
         dockBox = new FrameLayout(this) {
@@ -823,7 +823,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 : new LinearLayout.LayoutParams(-1, 0, 1f));
         dockBox.setLayoutParams(landscape
                 ? new LinearLayout.LayoutParams(dp(84), -1)
-                : new LinearLayout.LayoutParams(-1, dp(70)));
+                : new LinearLayout.LayoutParams(-1, dp(configuration.fontScale > 1.3f ? 80 : 58)));
         dockTools.setOrientation(landscape ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
         dockTools.removeAllViews();
         LinearLayout[] orderedTools = landscape
@@ -1228,11 +1228,14 @@ public final class SessionActivity extends Activity implements TouchInputControl
         item.setOnClickListener(onClick);
         item.setBackground(SessionWidgets.shape(this, SessionPalette.BG, 6));
         item.addView(SessionWidgets.icon(this, icon, SessionPalette.TOOLBAR_ITEM),
-                new LinearLayout.LayoutParams(dp(26), dp(26)));
-        TextView text = SessionWidgets.text(this, label, 13, SessionPalette.TOOLBAR_ITEM, false);
+                new LinearLayout.LayoutParams(dp(21), dp(21)));
+        TextView text = SessionWidgets.text(this, label, 11, SessionPalette.TOOLBAR_ITEM, false);
         text.setGravity(Gravity.CENTER);
+        text.setMaxLines(2);
+        text.setEllipsize(TextUtils.TruncateAt.END);
+        text.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
-        params.topMargin = dp(4);
+        params.topMargin = dp(3);
         item.addView(text, params);
         return item;
     }
@@ -2545,11 +2548,12 @@ public final class SessionActivity extends Activity implements TouchInputControl
         operationsContent.addView(identity, new LinearLayout.LayoutParams(-1, dp(52)));
         updatePanelStatus();
 
+        addSection(getString(R.string.panel_quick_actions));
         HorizontalScrollView tileScroll = new HorizontalScrollView(this);
         tileScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout tiles = new LinearLayout(this);
         addTile(tiles, getString(R.string.end_remote), R.drawable.qd_session_exit, false, this::requestDisconnect);
-        addTile(tiles, "旋转屏幕", R.drawable.qd_session_rotate, false, this::rotateSession);
+        addTile(tiles, getString(R.string.panel_rotate), R.drawable.qd_session_rotate, false, this::rotateSession);
         if (collaboration.canDraw()) {
             addTile(tiles, "标注", R.drawable.qd_session_tools, collaboration.isDrawing(), () -> {
                 boolean enabled = !collaboration.isDrawing();
@@ -2562,7 +2566,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         if (supportsRemoteAudio) addTile(tiles, "系统声音", R.drawable.qd_session_audio, sessionAudio.wantsSystem(), this::toggleRemoteAudio);
         if (voiceAllowed("talkToViewer")) addTile(tiles, "接收语音", R.drawable.qd_session_audio, sessionAudio.isListening(), this::togglePeerVoice);
         if (hostCanControl) addTile(tiles, getString(R.string.view_only_label), R.drawable.qd_session_eye, viewOnly, this::toggleViewOnly);
-        addTile(tiles, "全屏", R.drawable.qd_session_fullscreen, false, () -> setToolsExpanded(false));
+        addTile(tiles, getString(R.string.panel_fullscreen), R.drawable.qd_session_fullscreen, false, () -> setToolsExpanded(false));
         tileScroll.addView(tiles);
         LinearLayout.LayoutParams stripParams = new LinearLayout.LayoutParams(-1, -2);
         stripParams.rightMargin = -dp(19);
@@ -2575,8 +2579,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 || supportsClipboardSync || (control && (supportsInputActions || supportsDesktopActions))
                 || touchController.getZoomScale() > 1.02f;
         boolean system = control && allows("power") && (supportsLockScreenAction || supportsRestartSystem || supportsShutDownSystem);
-        if (control || display || security || more || system) addSection("操作");
         if (control) {
+            addSection(getString(R.string.panel_input_mode));
             LinearLayout game = SessionWidgets.card(this);
             game.addView(SessionWidgets.switchRow(this, "游戏触屏键位", gameKeysEnabled, enabled -> {
                 gameKeysEnabled = enabled;
@@ -2592,7 +2596,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
             addBlock(game);
             LinearLayout card = SessionWidgets.card(this);
             boolean direct = touchController.getTouchMode() == TouchInputController.MODE_DIRECT_TOUCH;
-            LinearLayout segments = SessionWidgets.segments(this, new String[] {"屏幕触控", "鼠标指针"}, direct ? 0 : 1, index -> {
+            LinearLayout segments = SessionWidgets.segments(this, new String[] {
+                    getString(R.string.panel_direct_touch), getString(R.string.panel_pointer)}, direct ? 0 : 1, index -> {
                 int mode = index == 0 ? TouchInputController.MODE_DIRECT_TOUCH : TouchInputController.MODE_TRACKPAD;
                 if (mode != touchController.getTouchMode()) {
                     virtualMouse.cancel();
@@ -2603,10 +2608,11 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     refreshOperationsPage(true);
                 }
             });
-            LinearLayout.LayoutParams segmentParams = new LinearLayout.LayoutParams(-1, dp(46));
+            segments.setMinimumHeight(dp(54));
+            LinearLayout.LayoutParams segmentParams = new LinearLayout.LayoutParams(-1, -2);
             segmentParams.setMargins(dp(7), dp(7), dp(7), 0);
             card.addView(segments, segmentParams);
-            card.addView(SessionWidgets.switchRow(this, direct ? "虚拟鼠标" : "显示鼠标按键",
+            card.addView(SessionWidgets.switchRow(this, getString(direct ? R.string.panel_virtual_mouse : R.string.panel_mouse_buttons),
                     direct ? showVirtualMouse : showPointerButtons, checked -> {
                         if (direct) {
                             showVirtualMouse = checked;
@@ -2615,16 +2621,17 @@ public final class SessionActivity extends Activity implements TouchInputControl
                             showPointerButtons = checked;
                         }
                         updateMouseControls();
-                    }), new LinearLayout.LayoutParams(-1, dp(56)));
+                    }));
             addBlock(card);
         }
+        if (display || security || more || system) addSection(getString(R.string.panel_session_settings));
         if (display || security || more) {
             LinearLayout nav = SessionWidgets.card(this);
-            if (display) SessionWidgets.addRow(nav, SessionWidgets.row(this, R.drawable.qd_session_monitor, "显示", null, true,
+            if (display) SessionWidgets.addRow(nav, SessionWidgets.row(this, R.drawable.qd_session_monitor, getString(R.string.panel_display), null, true,
                     () -> openOperationsPage(OperationsPage.DISPLAY)));
-            if (security) SessionWidgets.addRow(nav, SessionWidgets.row(this, R.drawable.qd_session_security, "安全", null, true,
+            if (security) SessionWidgets.addRow(nav, SessionWidgets.row(this, R.drawable.qd_session_security, getString(R.string.panel_security), null, true,
                     () -> openOperationsPage(OperationsPage.SECURITY)));
-            if (more) SessionWidgets.addRow(nav, SessionWidgets.row(this, R.drawable.qd_session_more, "更多", null, true,
+            if (more) SessionWidgets.addRow(nav, SessionWidgets.row(this, R.drawable.qd_session_more, getString(R.string.panel_more), null, true,
                     () -> openOperationsPage(OperationsPage.MORE)));
             addBlock(nav);
         }
@@ -2638,8 +2645,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     private void addTile(LinearLayout tiles, String label, int icon, boolean selected, Runnable action) {
         LinearLayout tile = SessionWidgets.tile(this, label, icon, selected, action);
-        tile.setMinimumHeight(dp(88));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(88), -2);
+        tile.setMinimumHeight(dp(72));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(80), -2);
         if (tiles.getChildCount() != 0) lp.leftMargin = dp(9);
         tiles.addView(tile, lp);
     }

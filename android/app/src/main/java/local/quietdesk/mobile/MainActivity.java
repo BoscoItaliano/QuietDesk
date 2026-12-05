@@ -290,7 +290,7 @@ public final class MainActivity extends Activity {
 
     private void buildConnectPage(LinearLayout content) {
         addSpaced(content, pageHeading(getString(R.string.connect_device)), 10);
-        addSpaced(content, scanBanner(), 17);
+        addSpaced(content, scanBanner(), 12);
 
         LinearLayout alternatives = ui.horizontal();
         LinearLayout paste = smallAction(Icon.CLIPBOARD, getString(R.string.paste_invite));
@@ -304,7 +304,10 @@ public final class MainActivity extends Activity {
         alternatives.addView(manual, new LinearLayout.LayoutParams(0, WRAP, 1f));
         addSpaced(content, alternatives, 10);
 
-        idConnectEntry = inlineButton(getString(R.string.connect_id), Icon.CHEVRON);
+        idConnectEntry = ui.button(getString(R.string.connect_id), false);
+        idConnectEntry.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+        idConnectEntry.setCompoundDrawablesRelativeWithIntrinsicBounds(
+                null, null, ui.icon(Icon.CHEVRON, 16, ui.brand), null);
         idConnectEntry.setOnClickListener(view -> showIDConnect(0, null));
         addSpaced(content, idConnectEntry, 8);
         idConnectReason = ui.text("", 12, ui.muted, false);
@@ -315,7 +318,7 @@ public final class MainActivity extends Activity {
         Button seeAll = inlineButton(getString(R.string.all_devices), Icon.CHEVRON);
         seeAll.setOnClickListener(view -> selectPage(DEVICES));
         title.addView(seeAll, new LinearLayout.LayoutParams(WRAP, WRAP));
-        addSpaced(content, title, 19);
+        addSpaced(content, title, 12);
 
         deviceSection = ui.vertical();
         content.addView(deviceSection);
@@ -323,11 +326,11 @@ public final class MainActivity extends Activity {
 
     private View scanBanner() {
         FrameLayout banner = new FrameLayout(this);
-        banner.setMinimumHeight(dp(144));
+        banner.setMinimumHeight(dp(116));
         banner.setBackground(new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
-                new int[]{0xFF1A45B9, 0xFF285CDB, 0xFF3568E5}));
+                new int[]{0xFF234B9D, 0xFF3565BD}));
         GradientDrawable blue = (GradientDrawable) banner.getBackground();
-        blue.setCornerRadius(dp(22));
+        blue.setCornerRadius(dp(20));
         banner.setClipToOutline(true);
         banner.setForeground(new android.graphics.drawable.RippleDrawable(
                 ColorStateList.valueOf(0x35FFFFFF), null, ui.background(Color.WHITE, 22, Color.TRANSPARENT)));
@@ -335,20 +338,17 @@ public final class MainActivity extends Activity {
         if (getResources().getConfiguration().fontScale <= 1.3f) {
             View illustration = new ScanIllustration();
             illustration.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-            banner.addView(illustration, new FrameLayout.LayoutParams(dp(148), dp(144), Gravity.END | Gravity.CENTER_VERTICAL));
+            FrameLayout.LayoutParams mark = new FrameLayout.LayoutParams(dp(64), dp(64), Gravity.END | Gravity.CENTER_VERTICAL);
+            mark.setMarginEnd(dp(16));
+            banner.addView(illustration, mark);
         }
 
         LinearLayout labels = ui.vertical();
         labels.setGravity(Gravity.CENTER_VERTICAL);
-        int endReserve = getResources().getConfiguration().fontScale > 1.3f ? 16
-                : Math.min(136, Math.max(72, getResources().getConfiguration().screenWidthDp - 227));
-        labels.setPaddingRelative(dp(16), dp(18), dp(endReserve), dp(18));
-        labels.addView(ui.text(getString(R.string.scan_connect), 24, Color.WHITE, true), new LinearLayout.LayoutParams(MATCH, WRAP));
+        int endReserve = getResources().getConfiguration().fontScale > 1.3f ? 16 : 92;
+        labels.setPaddingRelative(dp(16), dp(16), dp(endReserve), dp(16));
+        labels.addView(ui.text(getString(R.string.scan_connect), 22, Color.WHITE, true), new LinearLayout.LayoutParams(MATCH, WRAP));
         addSpaced(labels, ui.text(getString(R.string.show_qr), 12, 0xFFF0F5FF, false), 6);
-        ImageView arrow = ui.iconView(Icon.ARROW, 22, Color.WHITE);
-        LinearLayout.LayoutParams arrowParams = new LinearLayout.LayoutParams(dp(22), dp(22));
-        arrowParams.topMargin = dp(10);
-        labels.addView(arrow, arrowParams);
         banner.addView(labels, new FrameLayout.LayoutParams(MATCH, WRAP, Gravity.CENTER_VERTICAL));
 
         makeButton(banner, getString(R.string.scan_accessible));
@@ -357,16 +357,17 @@ public final class MainActivity extends Activity {
     }
 
     private void buildDevicesPage(LinearLayout content) {
-        devicesHeading = pageHeading("我的设备");
+        devicesHeading = pageHeading(getString(R.string.devices));
         addSpaced(content, devicesHeading, 10);
         accountSection = ui.vertical();
         accountSection.setVisibility(View.GONE);
         content.addView(accountSection);
         LinearLayout search = ui.horizontal();
+        search.setMinimumHeight(dp(48));
         search.setBackground(ui.background(ui.surface, 13, ui.line));
         search.setPaddingRelative(dp(12), 0, dp(9), 0);
         search.addView(ui.iconView(Icon.SEARCH, 19, ui.muted), new LinearLayout.LayoutParams(dp(22), dp(24)));
-        EditText query = ui.input("搜索名称或地址", searchQuery, InputType.TYPE_CLASS_TEXT);
+        EditText query = ui.input(getString(R.string.search_devices), searchQuery, InputType.TYPE_CLASS_TEXT);
         query.setBackground(null);
         query.setPaddingRelative(dp(7), dp(9), 0, dp(9));
         query.addTextChangedListener(onTextChanged(() -> {
@@ -379,8 +380,8 @@ public final class MainActivity extends Activity {
         LinearLayout filter = ui.horizontal();
         filter.setBackground(ui.background(ui.tint, 13, Color.TRANSPARENT));
         filter.setPadding(dp(3), dp(3), dp(3), dp(3));
-        Button saved = filterButton("已保存", !showNearby);
-        Button nearby = filterButton("附近设备", showNearby);
+        Button saved = filterButton(getString(R.string.saved_devices), !showNearby);
+        Button nearby = filterButton(getString(R.string.nearby_devices), showNearby);
         filter.addView(saved, new LinearLayout.LayoutParams(0, WRAP, 1f));
         filter.addView(nearby, new LinearLayout.LayoutParams(0, WRAP, 1f));
         saved.setOnClickListener(view -> changeSource(false, saved, nearby));
@@ -413,36 +414,36 @@ public final class MainActivity extends Activity {
 
     private void buildSettingsPage(LinearLayout content) {
         addSpaced(content, pageHeading(getString(R.string.settings)), 10);
-        addSpaced(content, sectionTitle("网络"), 19);
+        addSpaced(content, sectionTitle(getString(R.string.network_settings)), 16);
 
         LinearLayout network = group();
-        addRow(network, detailRow(Icon.NETWORK, "Tailscale / Headscale", "登录状态与组网设备",
+        addRow(network, detailRow(Icon.NETWORK, "Tailscale / Headscale", getString(R.string.settings_tailnet_hint),
                 ui.muted, Icon.CHEVRON, v -> NetworkTunnelDialogs.showTailnetDialog(this,
                     peer -> showConnectionEditor(null, peer, peer, 5908, "", false, "", "", "direct", "", ""))));
-        addRow(network, detailRow(Icon.SERVER, "自建中继节点", "节点、证书与连接策略",
+        addRow(network, detailRow(Icon.SERVER, getString(R.string.settings_relay), getString(R.string.settings_relay_hint),
                 ui.muted, Icon.CHEVRON, v -> showRelayNodesManagerDialog()));
-        addRow(network, detailRow(Icon.NETWORK, "出站代理", "账号、中继与设备直连",
+        addRow(network, detailRow(Icon.NETWORK, getString(R.string.settings_proxy), getString(R.string.settings_proxy_hint),
                 ui.muted, Icon.CHEVRON, v -> local.quietdesk.mobile.storage.OutboundProxySettings.show(this)));
-        addRow(network, detailRow(Icon.MAPPING, "TCP 端口映射", "管理本地到远端的 TCP 映射",
+        addRow(network, detailRow(Icon.MAPPING, getString(R.string.settings_mapping), getString(R.string.settings_mapping_hint),
                 ui.muted, Icon.CHEVRON, v -> NetworkTunnelDialogs.showPortMappingDialog(this, store)));
         addSpaced(content, network, 8);
 
         LinearLayout lines = group();
-        addRow(lines, detailRow(Icon.NETWORK, "账号线路", null, ui.muted, Icon.CHEVRON,
+        addRow(lines, detailRow(Icon.NETWORK, getString(R.string.settings_account_routes), null, ui.muted, Icon.CHEVRON,
                 v -> AccountLinesDialog.show(this)));
         accountLineSettings = lines;
         lines.setVisibility(AccountManager.get(this).signedIn() ? View.VISIBLE : View.GONE);
         addSpaced(content, lines, 8);
 
-        addSpaced(content, sectionTitle(getString(R.string.application)), 22);
+        addSpaced(content, sectionTitle(getString(R.string.application)), 18);
         LinearLayout app = group();
-        addRow(app, detailRow(null, getString(R.string.language), null, ui.muted, Icon.CHEVRON,
+        addRow(app, detailRow(Icon.SETTINGS, getString(R.string.language), null, ui.muted, Icon.CHEVRON,
                 v -> showLanguageOptions()));
-        addRow(app, detailRow(Icon.MONITOR, "账号", null, ui.muted, Icon.CHEVRON,
+        addRow(app, detailRow(Icon.MONITOR, getString(R.string.settings_account), null, ui.muted, Icon.CHEVRON,
                 v -> startActivity(new Intent(this, AccountActivity.class))));
-        addRow(app, detailRow(Icon.UPDATE, "检查更新", null,
+        addRow(app, detailRow(Icon.UPDATE, getString(R.string.settings_update), null,
                 ui.muted, Icon.CHEVRON, v -> AndroidUpdater.showUpdateDialog(this)));
-        addRow(app, detailRow(Icon.MONITOR, "匿名诊断报告", null, ui.muted, Icon.CHEVRON,
+        addRow(app, detailRow(Icon.HELP, getString(R.string.settings_diagnostics), null, ui.muted, Icon.CHEVRON,
                 v -> diagnosticExport.preview(this)));
         addSpaced(content, app, 8);
     }
@@ -512,7 +513,7 @@ public final class MainActivity extends Activity {
             for (DeviceRecord record : records.subList(0, Math.min(records.size(), 2))) {
                 addRow(rows, savedRow(record, false, discoveredRecordIds.contains(record.id)));
             }
-            showRows(rows, Icon.MONITOR, "还没有保存的设备", "完成首次配对后，可在这里一键连接。");
+            showRows(rows, Icon.MONITOR, getString(R.string.home_devices_empty), getString(R.string.home_devices_empty_hint));
         } else if (showNearby) {
             for (LanDiscovery.DiscoveredHost host : discoveredHosts) {
                 if (!matches(query, host.serviceName, host.host)) continue;
@@ -739,7 +740,8 @@ public final class MainActivity extends Activity {
         LinearLayout.LayoutParams mark = new LinearLayout.LayoutParams(dp(18), dp(18));
         mark.setMarginEnd(dp(6));
         action.addView(ui.iconView(icon, 18, ui.brand), mark);
-        action.addView(ui.text(title, 14, ui.text, true), new LinearLayout.LayoutParams(WRAP, WRAP));
+        TextView label = ui.text(title, 14, ui.text, true);
+        action.addView(label, new LinearLayout.LayoutParams(WRAP, WRAP));
         makeButton(action, title);
         return action;
     }
@@ -764,6 +766,7 @@ public final class MainActivity extends Activity {
 
     private TextView sectionTitle(String value) {
         TextView title = ui.text(value, 17, ui.text, true);
+        title.setPaddingRelative(dp(4), 0, 0, 0);
         title.setAccessibilityHeading(true);
         return title;
     }
@@ -822,22 +825,15 @@ public final class MainActivity extends Activity {
         protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
             canvas.save();
-            canvas.translate(getWidth() * .57f, getHeight() * .5f);
+            canvas.translate(getWidth() * .5f, getHeight() * .5f);
             canvas.scale(getResources().getDisplayMetrics().density, getResources().getDisplayMetrics().density);
-            canvas.rotate(-23);
-            paint.setColor(0x45FFFFFF);
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(1);
-            canvas.drawRoundRect(-86, -86, 86, 86, 36, 36, paint);
-            canvas.drawRoundRect(-65, -65, 65, 65, 28, 28, paint);
-            canvas.rotate(14);
             paint.setStyle(Paint.Style.FILL);
             paint.setColor(0x30F0F5FF);
-            canvas.drawRoundRect(-38, -38, 38, 38, 20, 20, paint);
+            canvas.drawRoundRect(-31, -31, 31, 31, 19, 19, paint);
             paint.setStyle(Paint.Style.STROKE);
             paint.setColor(0x77FFFFFF);
-            canvas.drawRoundRect(-38, -38, 38, 38, 20, 20, paint);
-            mark.setBounds(-21, -21, 21, 21);
+            canvas.drawRoundRect(-31, -31, 31, 31, 19, 19, paint);
+            mark.setBounds(-17, -17, 17, 17);
             mark.draw(canvas);
             canvas.restore();
         }
@@ -1118,13 +1114,20 @@ public final class MainActivity extends Activity {
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         EditText port = ui.input("5908", String.valueOf(initialPort > 0 ? initialPort : 5908), InputType.TYPE_CLASS_NUMBER);
 
-        LinearLayout target = ui.horizontal();
+        boolean stackAddress = getResources().getConfiguration().fontScale > 1.3f;
+        LinearLayout target = stackAddress ? ui.vertical() : ui.horizontal();
         target.setGravity(Gravity.TOP);
-        LinearLayout.LayoutParams addressWidth = new LinearLayout.LayoutParams(0, WRAP, 1f);
-        addressWidth.setMarginEnd(dp(8));
-        target.addView(field(getString(R.string.host_address), address), addressWidth);
+        View addressField = field(getString(R.string.host_address), address);
         View portField = field(getString(R.string.port), port);
-        target.addView(portField, new LinearLayout.LayoutParams(dp(92), WRAP));
+        if (stackAddress) {
+            target.addView(addressField, new LinearLayout.LayoutParams(MATCH, WRAP));
+            addSpaced(target, portField, 8);
+        } else {
+            LinearLayout.LayoutParams addressWidth = new LinearLayout.LayoutParams(0, WRAP, 1f);
+            addressWidth.setMarginEnd(dp(8));
+            target.addView(addressField, addressWidth);
+            target.addView(portField, new LinearLayout.LayoutParams(dp(84), WRAP));
+        }
         addSpaced(form, target, 12);
 
         EditText code = ui.input(getString(R.string.code_hint), orEmpty(initialCode),
