@@ -1356,8 +1356,8 @@ private struct AccountPublicDirectSettings: View {
     private var publicationHint: String {
         if let unavailableReason { return unavailableReason }
         switch draft {
-        case .missingIP: return "请输入公网 IPv4 或 IPv6 地址。"
-        case .invalidIP: return "请输入有效的公网 IPv4 或 IPv6 地址；不支持域名或内网地址。"
+        case .missingIP: return "请输入公网 IP 地址或域名。"
+        case .invalidIP: return "请输入有效的公网 IPv4、IPv6 地址或域名；不支持内网地址。"
         case .missingPort: return "请输入公网端口（1–65535）。"
         case .invalidPort: return "公网端口必须是 1–65535 之间的整数。"
         case .valid(let endpoint):
@@ -1384,11 +1384,11 @@ private struct AccountPublicDirectSettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(QuietDeskText.text("公网直连")).font(.headline)
-            Text(QuietDeskText.text("可选：仅向本账号设备发布已有的公网 IP 和端口，不会自动开启路由器端口。"))
+            Text(QuietDeskText.text("可选：仅向本账号设备发布已有的公网 IP 或域名和端口，不会自动开启路由器端口。"))
                 .font(.caption)
                 .foregroundStyle(DeskPalette.secondary)
             HStack {
-                TextField(QuietDeskText.text("公网 IP"), text: $ip)
+                TextField(QuietDeskText.text("公网 IP 或域名"), text: $ip)
                     .focused($focused, equals: .ip)
                     .onSubmit { focused = .port }
                     .deskInputBox(focused: focused == .ip)

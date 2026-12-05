@@ -1383,11 +1383,23 @@ private struct MobileInteropChecks {
             }
         }
 
-        checkCase("Public direct account routes accept only public IP literals and a nonzero port") {
+        checkCase("Public direct account routes accept public IP literals or domain names and a nonzero port") {
             for host in ["localhost", "127.0.0.1", "169.254.169.254", "100.64.0.1", "192.168.0.1",
-                         "::1", "::ffff:127.0.0.1", "fe80::1%en0", "2001:db8::1"] {
+                         "::1", "::ffff:127.0.0.1", "fe80::1%en0", "2001:db8::1",
+                         "127.1", "0x7f.0.0.1", "nas", "nas.local", "router.lan", "-a.example.com", "a..example.com",
+                         "example.com.", "exa mple.com", "例子.com", "host/path.com", "user@example.com"] {
                 try require(AccountPublicDirectEndpoint(ip: host, port: 5908) == nil, "Unsafe public endpoint accepted: \(host)")
             }
+            try require(AccountPublicDirectEndpoint(ip: "Home.Example-DDNS.net", port: 5908)?.ip == "home.example-ddns.net",
+                        "A domain name was refused or kept its case")
+            let literal = AccountPublicDirectEndpoint(ip: "93.184.216.34", port: 5908)!
+            let resolved = DispatchSemaphore(value: 0)
+            let box = ResolvedEndpointBox()
+            Task.detached { box.literal = await literal.resolved(); box.unresolvable = await AccountPublicDirectEndpoint(ip: "missing.invalid", port: 5908)?.resolved(); resolved.signal() }
+            resolved.wait()
+            try require(box.literal == literal && box.unresolvable == nil, "Resolution changed a literal or accepted a name without a public address")
+            try require(AccountPublicDirectEndpoint.Draft(ip: " desk.example.com ", port: "15908")
+                        == .valid(AccountPublicDirectEndpoint(ip: "desk.example.com", port: 15908)!), "A domain draft was not accepted")
             try require(AccountPublicDirectEndpoint(ip: "93.184.216.34", port: 0) == nil, "Zero public port accepted")
             let data = Data(#"{"kind":"publicDirect","host":"2001:4860::1","port":15908}"#.utf8)
             let route = try JSONDecoder().decode(AccountRoutePlan.Route.self, from: data)
@@ -3482,4 +3494,9 @@ private func checkMobileIDFlow(dylibPath: String) async throws {
     let locked = try await hostState()
     try require((locked.idConnect?.lockedUntil ?? 0) > Int64(Date().timeIntervalSince1970), "Five host-verified failures did not lock the host")
     print("PASS iOS presents five authenticated wrong-code results and a real sixth-attempt lockout")
+}
+
+private final class ResolvedEndpointBox: @unchecked Sendable {
+    var literal: AccountPublicDirectEndpoint?
+    var unresolvable: AccountPublicDirectEndpoint?
 }

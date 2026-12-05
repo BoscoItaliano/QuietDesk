@@ -1,7 +1,11 @@
 package wire
 
-import "net/netip"
+import (
+	"net/netip"
+	"strings"
+)
 
+// PublicDirectEndpoint is a public address or a domain name that the viewer resolves when it connects.
 type PublicDirectEndpoint struct {
 	IP   string `json:"ip"`
 	Port int    `json:"port"`
@@ -25,6 +29,12 @@ var reservedPublicDirectPrefixes = []netip.Prefix{
 
 func (p PublicDirectEndpoint) Canonical() (PublicDirectEndpoint, bool) {
 	ip, err := netip.ParseAddr(p.IP)
+	if err != nil && !strings.Contains(p.IP, ":") {
+		if host, valid := publicDirectDomain(p.IP); valid && p.Port >= 1 && p.Port <= 65535 {
+			return PublicDirectEndpoint{IP: host, Port: p.Port}, true
+		}
+		return PublicDirectEndpoint{}, false
+	}
 	if err != nil || ip.Zone() != "" || ip.Is4In6() || !ip.IsGlobalUnicast() || ip.IsPrivate() ||
 		p.Port < 1 || p.Port > 65535 || ip.Is6() && !netip.MustParsePrefix("2000::/3").Contains(ip) {
 		return PublicDirectEndpoint{}, false
@@ -35,4 +45,32 @@ func (p PublicDirectEndpoint) Canonical() (PublicDirectEndpoint, bool) {
 		}
 	}
 	return PublicDirectEndpoint{IP: ip.String(), Port: p.Port}, true
+}
+
+// publicDirectDomain accepts a fully qualified ASCII name; names that only resolve locally are refused.
+func publicDirectDomain(raw string) (string, bool) {
+	host := strings.ToLower(raw)
+	if len(host) < 4 || len(host) > 253 {
+		return "", false
+	}
+	labels := strings.Split(host, ".")
+	last := labels[len(labels)-1]
+	if len(labels) < 2 || last == "local" || last == "localhost" || last == "internal" || last == "lan" || last == "home" {
+		return "", false
+	}
+	for _, label := range labels {
+		if len(label) < 1 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return "", false
+		}
+		for _, c := range []byte(label) {
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+				return "", false
+			}
+		}
+	}
+	// A numeric last label is an address in another notation, not a name.
+	if strings.Trim(last, "0123456789") == "" {
+		return "", false
+	}
+	return host, true
 }

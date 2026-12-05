@@ -134,6 +134,44 @@ public struct AccountPublicDirectEndpoint: Encodable, Equatable, Sendable {
         }
     }
 
+    /// The endpoint to dial: a literal as is, a name as the first public address it resolves to.
+    /// A name that resolves only to private or reserved addresses is refused, as a literal would be.
+    public func resolved() async -> AccountPublicDirectEndpoint? {
+        guard Self.domain(ip) != nil else { return self }
+        let name = ip, port = port
+        return await Task.detached { () -> AccountPublicDirectEndpoint? in
+            var hints = addrinfo()
+            hints.ai_socktype = SOCK_STREAM
+            var list: UnsafeMutablePointer<addrinfo>?
+            guard getaddrinfo(name, nil, &hints, &list) == 0 else { return nil }
+            defer { freeaddrinfo(list) }
+            var entry = list
+            while let info = entry {
+                var text = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                if getnameinfo(info.pointee.ai_addr, info.pointee.ai_addrlen, &text, socklen_t(text.count), nil, 0, NI_NUMERICHOST) == 0,
+                   let address = AccountPublicDirectEndpoint(ip: String(cString: text), port: port), Self.domain(address.ip) == nil {
+                    return address
+                }
+                entry = info.pointee.ai_next
+            }
+            return nil
+        }.value
+    }
+
+    /// A fully qualified ASCII name, resolved by the viewer when it connects; names that only resolve locally are refused.
+    static func domain(_ raw: String) -> String? {
+        let host = raw.lowercased()
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard (4...253).contains(host.utf8.count), labels.count >= 2, let last = labels.last,
+              !["local", "localhost", "internal", "lan", "home"].contains(String(last)),
+              !last.utf8.allSatisfy({ (48...57).contains($0) }),
+              labels.allSatisfy({ label in
+                  (1...63).contains(label.utf8.count) && label.utf8.first != 45 && label.utf8.last != 45
+                      && label.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }
+              }) else { return nil }
+        return host
+    }
+
     public init?(ip: String, port: UInt16) {
         guard port > 0, !ip.contains("%") else { return nil }
         if let address = IPv4Address(ip) {
@@ -153,6 +191,8 @@ public struct AccountPublicDirectEndpoint: Encodable, Equatable, Sendable {
                     (bytes[1] == 0x01 && (bytes[2] < 2 || (bytes[2] == 0x0d && bytes[3] == 0xb8))))),
                   !(bytes[0] == 0x3f && bytes[1] == 0xff && bytes[2] < 0x10) else { return nil }
             self.ip = address.debugDescription
+        } else if let name = Self.domain(ip) {
+            self.ip = name
         } else { return nil }
         self.port = port
     }

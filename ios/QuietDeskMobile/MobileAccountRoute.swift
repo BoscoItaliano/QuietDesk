@@ -488,7 +488,7 @@ final class MobileAccountRouteExecutor {
                     endpoint = .init(host: host, port: candidate.port)
                     lease = {}
                 case .publicDirect:
-                    guard let host = candidate.host, let address = AccountPublicDirectEndpoint(ip: host, port: candidate.port) else {
+                    guard let host = candidate.host, let address = await AccountPublicDirectEndpoint(ip: host, port: candidate.port)?.resolved() else {
                         throw DeskError.invalid("账号线路地址无效")
                     }
                     endpoint = .init(host: address.ip, port: address.port)

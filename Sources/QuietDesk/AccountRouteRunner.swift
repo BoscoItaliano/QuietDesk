@@ -307,7 +307,7 @@ struct AccountRouteRunner {
             return AccountRouteLease(host: host, port: route.port, route: route, bridge: bridge)
         case .publicDirect:
             guard session == nil, let host = route.host,
-                  let endpoint = AccountPublicDirectEndpoint(ip: host, port: route.port) else { throw invalidRoute }
+                  let endpoint = await AccountPublicDirectEndpoint(ip: host, port: route.port)?.resolved() else { throw invalidRoute }
             return AccountRouteLease(host: endpoint.ip, port: endpoint.port, route: route, bridge: bridge)
         case .line:
             guard let id = route.line, let ip = route.ip, !id.isEmpty, !ip.isEmpty, route.port > 0 else { throw invalidRoute }
