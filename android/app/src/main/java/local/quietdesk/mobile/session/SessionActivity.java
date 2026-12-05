@@ -291,6 +291,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private boolean effectPrivacy;
     private boolean effectLockOnDisconnect;
     private boolean effectDimBuiltIn;
+    private SessionEffectsMemory effectsMemory;
     private String remoteClipboardKind = "";
     private String relayPathStatus = "";
     private ConnectivityManager.NetworkCallback networkCallback;
@@ -414,6 +415,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
             record = new DeviceRecord("", getIntent().getStringExtra(EXTRA_ACCOUNT_NAME), "qd:" + nid, 5908, "",
                     false, 1920, 60, 12, "", "direct", "", "", 0);
         }
+        if (record != null) effectsMemory = new SessionEffectsMemory(this, record.id.isEmpty() ? record.address : record.id);
         String pairingCode = accountViewer || record == null || record.requestApproval ? null : store.secrets.loadPairingCode(record.id);
         if (record == null || (!accountViewer && !record.requestApproval && pairingCode == null)) {
             finish();
@@ -2112,6 +2114,13 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         }
                         updateSessionChrome();
                         if (!accountViewer) store.updateConfirmedHost(record.id, remoteName, remoteId);
+                        int rememberedEffects = effectsMemory == null ? 0 : effectsMemory.connectionState();
+                        if (supportsSessionEffects && rememberedEffects != 0) {
+                            postEffects((rememberedEffects & SessionEffectsMemory.MUTED) != 0,
+                                    (rememberedEffects & SessionEffectsMemory.PRIVACY) != 0,
+                                    (rememberedEffects & SessionEffectsMemory.LOCK) != 0 && supportsSessionLock,
+                                    (rememberedEffects & SessionEffectsMemory.DIM) != 0 && supportsDisplayDimming && builtInDisplayDimmable);
+                        }
                         applyAspectFitLayout();
                         updatePanelStatus();
                         refreshOperationsPage(true);
@@ -2223,6 +2232,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         effectPrivacy = ev.optBoolean("privacy", false);
                         effectLockOnDisconnect = ev.optBoolean("lockOnDisconnect", false);
                         effectDimBuiltIn = ev.optBoolean("dimBuiltInDisplay", false);
+                        if (effectsMemory != null) {
+                            effectsMemory.confirmed(SessionEffectsMemory.flags(effectMuted, effectPrivacy, effectLockOnDisconnect, effectDimBuiltIn));
+                        }
                         String err = ev.isNull("error") ? null : ev.optString("error", null);
                         if (err != null && !err.isEmpty()) {
                             Toast.makeText(this, "主机模式提示：" + err, Toast.LENGTH_SHORT).show();
@@ -2812,6 +2824,14 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void sendEffects(boolean muted, boolean privacy, boolean lock, boolean dim) {
+        if (effectsMemory != null) {
+            effectsMemory.requested(SessionEffectsMemory.flags(effectMuted, effectPrivacy, effectLockOnDisconnect, effectDimBuiltIn),
+                    SessionEffectsMemory.flags(muted, privacy, lock, dim));
+        }
+        postEffects(muted, privacy, lock, dim);
+    }
+
+    private void postEffects(boolean muted, boolean privacy, boolean lock, boolean dim) {
         try {
             JSONObject cmd = new JSONObject();
             cmd.put("op", "sessionEffects");

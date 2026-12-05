@@ -258,7 +258,15 @@ public final class MobileViewerSession: ObservableObject {
     private let audioPlayer: MobileAudioPlayer
     private let clipboardBaseDirectory: URL?
     private var clipboardCoordinator: MobileClipboardCoordinator?
-    private var effectsMemory = SessionEffectsMemory()
+    private var effectsMemory = SessionEffectsMemory() {
+        didSet {
+            guard effectsMemory.remembered != oldValue.remembered, let key = effectsMemoryKey else { return }
+            if effectsMemory.connectionState == nil { UserDefaults.standard.removeObject(forKey: key) }
+            else if let data = try? JSONEncoder().encode(effectsMemory.remembered) { UserDefaults.standard.set(data, forKey: key) }
+        }
+    }
+    /// Effects are remembered per controlled device, so one computer's privacy screen does not follow to another.
+    private var effectsMemoryKey: String? { gameKeyProfileID.map { "rememberedSessionEffects." + $0 } }
     private var pendingAudioRequestID: UUID?
     private var pendingDisplayRequestID: UUID?
     private var screenshotEpoch: UInt64 = 0
@@ -458,6 +466,9 @@ public final class MobileViewerSession: ObservableObject {
         idSecret = secret
         self.target = target
         self.sessionPairingKey = target.key
+        let savedEffects = effectsMemoryKey.flatMap { UserDefaults.standard.data(forKey: $0) }
+            .flatMap { try? JSONDecoder().decode(SessionEffectsState.self, from: $0) }
+        effectsMemory = SessionEffectsMemory(remembered: savedEffects ?? SessionEffectsState())
         self.hostName = target.displayTitle
         self.backoff.reset()
         self.decodedFrameCount = 0
