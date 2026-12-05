@@ -88,7 +88,7 @@ pub fn run(args: &[&str]) -> crate::Result<()> {
         _ => (None, args),
     };
     let destination = match args {
-        [] => prompt()?,
+        ["--terminal-menu"] => prompt()?,
         ["address", host, port] => {
             let code = crate::secret(&mut crate::secret_input()?, 256)?;
             Destination::paired(host, port.parse()?, PairingKey::parse(&code)?)?

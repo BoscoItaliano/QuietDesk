@@ -64,6 +64,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH="$architecture" go -C tailnet build -p 2 -mod=re
     -ldflags '-s -w -buildid=' -o "$package/usr/lib/quietdesk/quietdesk-account-bridge" .
 
 depends=ca-certificates
+recommends=
 description='Command-line account sign-in and authenticated LAN pairing check.'
 if [[ "${QUIETDESK_LINUX_CLI_ONLY:-0}" != 1 ]]; then
     install -D -m 0644 linux/quietdesk.desktop "$package/usr/share/applications/quietdesk.desktop"
@@ -82,6 +83,7 @@ SHLIBS
     shlib_depends="$(cd "$stage" && dpkg-shlibdeps -O -e "$package/usr/bin/quietdesk")"
     # SDL loads EGL and GLES at runtime for the Wayland renderer.
     depends="$depends, zenity, libegl1, libgles2, gstreamer1.0-pipewire, gstreamer1.0-plugins-base, ${shlib_depends#shlibs:Depends=}"
+    recommends=$'\nRecommends: fonts-noto-cjk'
     description='Remote desktop viewer, attended desktop sharing, and account sign-in.'
 fi
 
@@ -94,7 +96,7 @@ Architecture: $architecture
 Section: net
 Priority: optional
 Maintainer: QuietDesk
-Depends: $depends
+Depends: $depends$recommends
 Description: QuietDesk native Linux client
  $description
 CONTROL

@@ -5,6 +5,8 @@ mod desktop;
 mod session_microphone;
 #[cfg(feature = "desktop")]
 mod share;
+#[cfg(feature = "desktop")]
+mod workbench;
 
 use quietdesk_core::{PairingKey, account::AccountBridge, messages::Hello, tls, viewer};
 use serde::Deserialize;
@@ -141,11 +143,15 @@ fn login(bridge: &account::Bridge, username: &str, password: String, totp: Strin
 
 fn run(args: &[&str]) -> Result<()> {
     match args {
-        [] | ["--help"] | ["-h"] => {
+        #[cfg(feature = "desktop")]
+        [] | ["workbench"] => workbench::open()?,
+        #[cfg(not(feature = "desktop"))]
+        [] => run(&["--help"])?,
+        ["--help"] | ["-h"] => {
             println!("{USAGE}");
             #[cfg(feature = "desktop")]
             println!(
-                "\n  quietdesk view [--microphone-source PIPEWIRE_SERIAL] [address HOST PORT | invite | account UUID]\n\n  quietdesk share [--session-microphone] [IP:PORT]\n\nAddress and invite read their pairing secret from stdin."
+                "\n  quietdesk [workbench]\n  quietdesk view --terminal-menu\n  quietdesk view [--microphone-source PIPEWIRE_SERIAL] [address HOST PORT | invite | account UUID]\n\n  quietdesk share [--session-microphone] [IP:PORT]\n\nAddress and invite read their pairing secret from stdin."
             );
         }
         ["--version"] => {
@@ -156,7 +162,11 @@ fn run(args: &[&str]) -> Result<()> {
         #[cfg(feature = "desktop")]
         ["share", args @ ..] => share::run(args)?,
         #[cfg(feature = "desktop")]
+        ["view"] => workbench::open()?,
+        #[cfg(feature = "desktop")]
         ["view", args @ ..] => desktop::run(args)?,
+        #[cfg(feature = "desktop")]
+        ["workbench-account-state"] => workbench::account_state()?,
         #[cfg(not(feature = "desktop"))]
         ["view" | "share", ..] => {
             return Err("This build contains the CLI only. Install the desktop package.".into());

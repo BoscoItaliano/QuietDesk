@@ -50,7 +50,7 @@ The LAN probe authenticates with the existing TLS pairing protocol, validates th
 
 ### Open a remote desktop
 
-Open **QuietDesk** from the system launcher or run `quietdesk view`. Pick an address and pairing code, paste a `quietdesk://...#...` pairing invitation, or choose a same-account device by UUID. The first two entries can also read secrets from standard input.
+Open **QuietDesk** from the system launcher, or run `quietdesk` or `quietdesk view` in your desktop session. The GTK workbench has device, connection, sharing, network diagnostics, account and settings pages. Open a device from the signed-in account, or start a new connection with an address and code or a pairing invitation. Use `quietdesk view --terminal-menu` for the original interactive terminal prompt. Address and invitation commands can also read secrets from standard input.
 
 ```sh
 quietdesk view address 192.168.1.10 9999 < pairing-code.txt

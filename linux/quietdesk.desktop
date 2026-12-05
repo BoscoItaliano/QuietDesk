@@ -2,8 +2,8 @@
 Type=Application
 Name=QuietDesk
 Comment=Connect to a remote desktop
-Exec=quietdesk view
-Terminal=true
+Exec=quietdesk workbench
+Terminal=false
 Categories=Network;RemoteAccess;
 Actions=Share;
 

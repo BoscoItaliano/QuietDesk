@@ -34,6 +34,7 @@ fn main() {
             .files([
                 "src/native/session_microphone.c",
                 "src/native/window.c",
+                "src/native/workbench.c",
                 "src/native/decoder.c",
                 "src/native/x11_host.c",
                 "src/native/share_panel.c",
