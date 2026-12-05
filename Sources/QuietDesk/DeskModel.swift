@@ -5233,9 +5233,15 @@ final class DeskModel: ObservableObject, Identifiable {
         connectionError = nil
         let target = launch.target
         let preferenceID: UUID?
+        let accountPreference: AccountVideoPreference?
         switch launch.destination {
-        case .legacy(let legacy): preferenceID = legacy.recordID
-        case .account(let account): preferenceID = account.recordID
+        case .legacy(let legacy):
+            preferenceID = legacy.recordID
+            accountPreference = nil
+        case .account(let account):
+            preferenceID = account.recordID
+            accountPreference = screenWallViewer || screenWallTile != nil
+                ? nil : account.videoPreferenceKey.flatMap { AccountVideoPreferenceStore.load(forKey: $0) }
         }
         let record = preferenceID.flatMap { id in connections.first { $0.id == id } }
         let preference = record ?? target.flatMap { target in
@@ -5254,10 +5260,11 @@ final class DeskModel: ObservableObject, Identifiable {
         reconnectDeferredForIdle = false
         freshFrameRequiredOnReconnect = false
         clipboardHandledChange = nil
-        let saved = preference?.videoSettings
+        let saved = accountPreference?.videoSettings ?? preference?.videoSettings
         viewerQualityPolicy = ViewerQualityPolicy(preferred: saved.flatMap { (try? $0.validateControlValues()) != nil ? $0 : nil })
-        savedVideoPreset = preference?.videoPresetID.flatMap(SessionQualityPreset.init(rawValue:))
-        savedChromaPreference = preference?.chromaSubsampling
+        let savedPresetID = accountPreference != nil ? accountPreference?.videoPresetID : preference?.videoPresetID
+        savedVideoPreset = savedPresetID.flatMap(SessionQualityPreset.init(rawValue:))
+        savedChromaPreference = accountPreference != nil ? accountPreference?.chromaSubsampling : preference?.chromaSubsampling
         savedTarget = false
         retryBackoff.reset()
         generation = UUID()
@@ -8035,8 +8042,17 @@ final class DeskModel: ObservableObject, Identifiable {
                     let cautiousStart = (supportsAdaptiveVideo || hello.initialStreamNegotiationV1 == true) && defaultMaxMegabits != nil
                     // Such a start is also where the size the pair's codecs sustained last time applies; local
                     // links keep the chosen size. Route benchmarks neither read nor update it.
-                    let sustained = cautiousStart && activeRouteBenchmarkOverride == nil
-                        ? currentRecordID.flatMap { id in connections.first { $0.id == id }?.sustainedVideoSize } : nil
+                    let sustained: SustainedVideoSize?
+                    if cautiousStart, activeRouteBenchmarkOverride == nil {
+                        if let key = accountAttempt?.destination.videoPreferenceKey,
+                           let savedAccount = AccountVideoPreferenceStore.load(forKey: key) {
+                            sustained = savedAccount.sustainedVideoSize
+                        } else {
+                            sustained = currentRecordID.flatMap { id in connections.first { $0.id == id }?.sustainedVideoSize }
+                        }
+                    } else {
+                        sustained = nil
+                    }
                     try configureViewerMedia(peer: peer, settings: state.settings, hostDefault: hostDefault, preferred: preferred,
                                              relayRouting: hello.relayTransportV1 == true && target?.relay != nil, sustained: sustained)
                     // A reconnect soon after a session on this route starts from the bitrate that session settled at.
@@ -9242,8 +9258,27 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func saveVideoPreference(_ settings: StreamSettings) {
-        guard activeRouteBenchmarkOverride == nil, let target,
-              let record = ConnectionStore.matching(connections, address: target.address, port: target.port, preferredID: target.recordID, relay: target.relay),
+        guard activeRouteBenchmarkOverride == nil, !screenWallViewer, screenWallTile == nil, let target else { return }
+        if let key = accountAttempt?.destination.videoPreferenceKey, viewerSession.didChooseVideoManually {
+            let existing = AccountVideoPreferenceStore.load(forKey: key)
+            let next = AccountVideoPreference(
+                videoSettings: settings,
+                videoPresetID: savedVideoPreset?.rawValue,
+                chromaSubsampling: savedChromaPreference,
+                sustainedVideoSize: nil
+            )
+            if existing?.videoSettings != next.videoSettings
+                || existing?.videoPresetID != next.videoPresetID
+                || existing?.chromaSubsampling != next.chromaSubsampling
+                || existing?.sustainedVideoSize != nil {
+                do {
+                    try AccountVideoPreferenceStore.save(next, forKey: key)
+                } catch {
+                    videoSettingsStatus = "画质已生效，但保存记录失败：\(error.localizedDescription)"
+                }
+            }
+        }
+        guard let record = ConnectionStore.matching(connections, address: target.address, port: target.port, preferredID: target.recordID, relay: target.relay),
               let index = connections.firstIndex(where: { $0.id == record.id }),
               viewerSession.didChooseVideoManually || record.videoPresetID == nil,
               connections[index].videoSettings != settings
@@ -9264,8 +9299,12 @@ final class DeskModel: ObservableObject, Identifiable {
     /// Keeps the size the codecs sustained with the connection record, where the next session starts. Only a
     /// session whose video ran off the local network adapts to its codecs, so only it has something to say.
     private func saveSustainedVideoSize() {
-        guard activeRouteBenchmarkOverride == nil, viewerSession.mediaCommitted,
-              let quality = viewerSession.mediaQuality, !quality.isLocalNetwork, let id = currentRecordID,
+        guard activeRouteBenchmarkOverride == nil, !screenWallViewer, screenWallTile == nil, viewerSession.mediaCommitted,
+              let quality = viewerSession.mediaQuality, !quality.isLocalNetwork else { return }
+        if let key = accountAttempt?.destination.videoPreferenceKey {
+            AccountVideoPreferenceStore.updateSustainedVideoSize(quality.sustainedSize, forKey: key)
+        }
+        guard let id = currentRecordID,
               let index = connections.firstIndex(where: { $0.id == id }),
               connections[index].sustainedVideoSize != quality.sustainedSize else { return }
         connections[index].sustainedVideoSize = quality.sustainedSize

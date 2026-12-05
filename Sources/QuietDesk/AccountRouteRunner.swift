@@ -18,6 +18,18 @@ struct AccountLaunchTarget: Sendable {
     var identity: RemoteSessionTargetIdentity {
         .init(recordID: peer?.uuid ?? recordID, address: address)
     }
+    var videoPreferenceKey: String? {
+        if let teamDevice {
+            return AccountVideoPreferenceStore.organizationKey(
+                serverURL: serverURL, accountID: accountID,
+                organizationID: teamDevice.organizationId, machineID: teamDevice.machineId)
+        }
+        if let peer {
+            return AccountVideoPreferenceStore.personalKey(
+                serverURL: serverURL, accountID: accountID, deviceID: peer.uuid)
+        }
+        return nil
+    }
 
     func matches(_ snapshot: AccountStateSnapshot?) -> Bool {
         if let teamDevice { return teamDevice.scope == AccountTeamScope(snapshot) }

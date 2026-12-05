@@ -543,6 +543,130 @@ func runLiveSettingsChecks() {
                   "Legacy relay target lost the relay starting bitrate cap")
     }
 
+    run("Account device video preferences persist per device without affecting other accounts or records") {
+        let suite = "test.quietdesk.account-video-preferences." + UUID().uuidString
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            throw CheckFailure("Could not create isolated UserDefaults suite")
+        }
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let accountA = UUID(), accountB = UUID()
+        let device1 = UUID(), device2 = UUID()
+        let org1 = UUID(), machine1 = UUID()
+        let keyA1 = AccountVideoPreferenceStore.personalKey(serverURL: "https://Desk.Example.com/", accountID: accountA, deviceID: device1)
+        let keyA1Normalized = AccountVideoPreferenceStore.personalKey(serverURL: " https://desk.example.com ", accountID: accountA, deviceID: device1)
+        let keyA2 = AccountVideoPreferenceStore.personalKey(serverURL: "https://desk.example.com", accountID: accountA, deviceID: device2)
+        let keyB1 = AccountVideoPreferenceStore.personalKey(serverURL: "https://desk.example.com", accountID: accountB, deviceID: device1)
+        let keyOtherServer = AccountVideoPreferenceStore.personalKey(serverURL: "https://other.example.com", accountID: accountA, deviceID: device1)
+        let keyTeam = AccountVideoPreferenceStore.organizationKey(serverURL: "https://desk.example.com", accountID: accountA, organizationID: org1, machineID: machine1)
+        try check(keyA1 == keyA1Normalized, "Server URL normalization produced different preference keys")
+        try check(Set([keyA1, keyA2, keyB1, keyOtherServer, keyTeam]).count == 5, "Distinct account devices collided on preference key")
+
+        let highRefresh = StreamSettings(longestEdge: 2560, framesPerSecond: 120, megabits: 30)
+        let original = StreamSettings(longestEdge: StreamSettings.nativeLongestEdge, framesPerSecond: 60, megabits: 60)
+        let sustained = SustainedVideoSize(longestEdge: 1920, aspect: 9.0 / 16.0, leftTrueColor: true)!
+
+        // Updating sustained size before a manual choice must not invent a saved preference.
+        AccountVideoPreferenceStore.updateSustainedVideoSize(sustained, forKey: keyA1, in: defaults)
+        try check(AccountVideoPreferenceStore.load(forKey: keyA1, from: defaults) == nil,
+                  "Sustained video size created a preference for a device with no manual choice")
+
+        // Save scenario preset on device 1 and original + 4:4:4 on device 2.
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        try AccountVideoPreferenceStore.save(
+            AccountVideoPreference(videoSettings: highRefresh, videoPresetID: "highRefresh", chromaSubsampling: .yuv420),
+            forKey: keyA1, in: defaults, now: t0)
+        try AccountVideoPreferenceStore.save(
+            AccountVideoPreference(videoSettings: original, videoPresetID: nil, chromaSubsampling: .yuv444),
+            forKey: keyA2, in: defaults, now: t0.addingTimeInterval(1))
+        try AccountVideoPreferenceStore.save(
+            AccountVideoPreference(videoSettings: medium, videoPresetID: "clearOffice", chromaSubsampling: .yuv444),
+            forKey: keyTeam, in: defaults, now: t0.addingTimeInterval(2))
+
+        let loadedA1 = AccountVideoPreferenceStore.load(forKey: keyA1Normalized, from: defaults)
+        let loadedA2 = AccountVideoPreferenceStore.load(forKey: keyA2, from: defaults)
+        let loadedTeam = AccountVideoPreferenceStore.load(forKey: keyTeam, from: defaults)
+        try check(loadedA1?.videoSettings == highRefresh && loadedA1?.videoPresetID == "highRefresh" && loadedA1?.chromaSubsampling == .yuv420,
+                  "Personal device 1 preference did not round-trip")
+        try check(loadedA2?.videoSettings == original && loadedA2?.videoPresetID == nil && loadedA2?.chromaSubsampling == .yuv444,
+                  "Personal device 2 preference did not round-trip")
+        try check(loadedTeam?.videoSettings == medium && loadedTeam?.videoPresetID == "clearOffice" && loadedTeam?.chromaSubsampling == .yuv444,
+                  "Team device preference did not round-trip")
+        try check(AccountVideoPreferenceStore.load(forKey: keyB1, from: defaults) == nil
+                  && AccountVideoPreferenceStore.load(forKey: keyOtherServer, from: defaults) == nil,
+                  "Saved preference leaked across accounts or servers")
+
+        // Sustained size attaches to an existing manual choice and clears on a newer manual choice.
+        AccountVideoPreferenceStore.updateSustainedVideoSize(sustained, forKey: keyA1, in: defaults)
+        try check(AccountVideoPreferenceStore.load(forKey: keyA1, from: defaults)?.sustainedVideoSize == sustained,
+                  "Sustained size did not persist on existing account device preference")
+        try AccountVideoPreferenceStore.save(
+            AccountVideoPreference(videoSettings: original, videoPresetID: nil, chromaSubsampling: .yuv444, sustainedVideoSize: nil),
+            forKey: keyA1, in: defaults, now: t0.addingTimeInterval(3))
+        let updatedA1 = AccountVideoPreferenceStore.load(forKey: keyA1, from: defaults)
+        try check(updatedA1?.videoSettings == original && updatedA1?.videoPresetID == nil
+                  && updatedA1?.chromaSubsampling == .yuv444 && updatedA1?.sustainedVideoSize == nil,
+                  "Newer manual choice failed to replace preset or clear sustained size")
+
+        // Reconnect policy restores the saved account preference rather than falling back to automatic defaults.
+        var reconnectPolicy = ViewerQualityPolicy(preferred: updatedA1?.videoSettings)
+        let restored = reconnectPolicy.settingsForConnection(
+            hostDefault: StreamSettings.automaticLocalDefault, defaultIsAutomatic: true,
+            supportsExtended: true, supportsHighRefresh: true, supportsHigherFrameRate: true)
+        try check(restored == original && reconnectPolicy.maySaveCurrentChoice,
+                  "Reconnect did not restore saved account device quality")
+
+        // Invalid StreamSettings cannot be saved and does not disturb valid entries.
+        try rejects("Saved invalid stream settings") {
+            try AccountVideoPreferenceStore.save(
+                AccountVideoPreference(videoSettings: StreamSettings(longestEdge: 9999, framesPerSecond: 37, megabits: 999)),
+                forKey: keyB1, in: defaults)
+        }
+        try check(AccountVideoPreferenceStore.load(forKey: keyB1, from: defaults) == nil
+                  && AccountVideoPreferenceStore.load(forKey: keyA2, from: defaults)?.videoSettings == original,
+                  "Rejected save altered stored account preferences")
+
+        // Corrupt entry or unknown optional enum value does not wipe valid entries for other devices.
+        let mixedJSON = """
+        {
+          "\(keyA1)": {"videoSettings":{"longestEdge":1920,"framesPerSecond":60,"megabits":12},"chromaSubsampling":"future999","videoPresetID":123},
+          "\(keyB1)": {"videoSettings":{"longestEdge":9999,"framesPerSecond":37,"megabits":999}},
+          "\(keyA2)": {"videoSettings":{"longestEdge":8192,"framesPerSecond":60,"megabits":60},"chromaSubsampling":"yuv444"}
+        }
+        """
+        defaults.set(Data(mixedJSON.utf8), forKey: AccountVideoPreferenceStore.storageKey)
+        let recoveredA1 = AccountVideoPreferenceStore.load(forKey: keyA1, from: defaults)
+        try check(recoveredA1?.videoSettings == StreamSettings.automaticLocalDefault
+                  && recoveredA1?.chromaSubsampling == nil && recoveredA1?.videoPresetID == nil,
+                  "Unknown optional fields hid valid account device videoSettings")
+        try check(AccountVideoPreferenceStore.load(forKey: keyB1, from: defaults) == nil,
+                  "Invalid videoSettings entry was accepted from storage")
+        try check(AccountVideoPreferenceStore.load(forKey: keyA2, from: defaults)?.videoSettings == original
+                  && AccountVideoPreferenceStore.load(forKey: keyA2, from: defaults)?.chromaSubsampling == .yuv444,
+                  "One corrupt entry wiped valid preferences for other devices")
+
+        // Store stays bounded by evicting oldest entries.
+        defaults.removeObject(forKey: AccountVideoPreferenceStore.storageKey)
+        let total = AccountVideoPreferenceStore.maximumEntries + 5
+        var keys: [String] = []
+        for idx in 0..<total {
+            let key = AccountVideoPreferenceStore.personalKey(serverURL: "https://desk.example.com", accountID: accountA, deviceID: UUID())
+            keys.append(key)
+            try AccountVideoPreferenceStore.save(
+                AccountVideoPreference(videoSettings: StreamSettings.automaticLocalDefault),
+                forKey: key, in: defaults, now: t0.addingTimeInterval(Double(idx)))
+        }
+        for idx in 0..<5 {
+            try check(AccountVideoPreferenceStore.load(forKey: keys[idx], from: defaults) == nil,
+                      "Oldest entry \(idx) was not evicted past maximumEntries")
+        }
+        try check(AccountVideoPreferenceStore.load(forKey: keys.last!, from: defaults)?.videoSettings == StreamSettings.automaticLocalDefault,
+                  "Newest entry was evicted")
+        AccountVideoPreferenceStore.remove(forKey: keys.last!, in: defaults)
+        try check(AccountVideoPreferenceStore.load(forKey: keys.last!, from: defaults) == nil,
+                  "Removed entry remained stored")
+    }
+
     run("Rapid quality edits coalesce while only one request is in flight") {
         var session = try VideoTuningSession(applied: initial)
         try session.choose(low)
