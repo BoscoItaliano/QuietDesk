@@ -1025,6 +1025,7 @@ impl DisplayModeControl {
 pub struct WindowsHost {
     commands: Sender<Command>,
     buttons: inject::MouseButtons,
+    pointer_spans_desktop: bool,
     gestures: GestureHost,
     input_display: Arc<Mutex<Option<Display>>>,
     input_suspended: Arc<Mutex<bool>>,
@@ -1088,6 +1089,7 @@ impl WindowsHost {
         Self {
             commands,
             buttons: inject::MouseButtons::default(),
+            pointer_spans_desktop: false,
             gestures: GestureHost::new(),
             input_display,
             input_suspended: Arc::default(),
@@ -1293,6 +1295,14 @@ impl HostPlatform for WindowsHost {
         true
     }
 
+    fn supports_input_only(&self) -> bool {
+        true
+    }
+
+    fn set_pointer_spans_desktop(&mut self, spans: bool) {
+        self.pointer_spans_desktop = spans;
+    }
+
     fn supports_display_windows(&self) -> bool {
         true
     }
@@ -1444,7 +1454,8 @@ impl HostPlatform for WindowsHost {
             self.buttons.release_all();
             return false;
         }
-        inject::inject(operations, self.input_bounds(), &mut self.buttons, &mut self.gestures)
+        let bounds = self.input_bounds().map(|shared| if self.pointer_spans_desktop { inject::virtual_desktop() } else { shared });
+        inject::inject(operations, bounds, &mut self.buttons, &mut self.gestures)
     }
 
     fn release_input(&mut self, operations: &[InjectOp]) {

@@ -110,6 +110,9 @@ pub struct Hello {
     pub physical_file_paste_v1: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relative_mouse_v1: Option<bool>,
+    /// A pause may keep keyboard and pointer input while picture and sound stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_only_v1: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trackpad_gestures_v1: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -403,6 +406,9 @@ pub struct StreamSettingsResult {
 pub struct SessionPauseRequest {
     pub id: Uuid,
     pub paused: bool,
+    /// Sent only to hosts that advertise `inputOnlyV1`: pause picture and sound but keep accepting input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_input: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1041,6 +1047,7 @@ mod tests {
             remote_audio_v1: None,
             physical_file_paste_v1: None,
             relative_mouse_v1: None,
+            input_only_v1: None,
             trackpad_gestures_v1: None,
             live_settings: Some(true),
             control_status_updates: None,

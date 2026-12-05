@@ -448,6 +448,11 @@ pub trait HostPlatform {
     fn supports_relative_mouse(&self) -> bool {
         false
     }
+    /// Relative movement may leave the shared display while the controller steers without a picture.
+    fn supports_input_only(&self) -> bool {
+        false
+    }
+    fn set_pointer_spans_desktop(&mut self, _spans: bool) {}
     fn supports_trackpad_gestures(&self) -> bool {
         false
     }
@@ -635,6 +640,7 @@ struct HostSession<'a, P: HostPlatform> {
     gamepads: Option<HostDevices>,
     input_actions: bool,
     relative_mouse: bool,
+    input_only: bool,
     trackpad_gestures: bool,
     input_action: Option<PendingInputAction>,
     queued_input: VecDeque<(RemoteInput, bool)>,
@@ -667,6 +673,8 @@ struct HostSession<'a, P: HostPlatform> {
     delivery: DeliverySamples,
     sequence: u32,
     paused: bool,
+    /// The controller paused picture and sound but keeps steering this computer.
+    paused_keeps_input: bool,
     control_subscribed: bool,
     termination_subscribed: bool,
     lock_on_disconnect: bool,
@@ -765,6 +773,7 @@ async fn run_session<P: HostPlatform>(
     let translator = HostInputTranslator::new(options.modifiers);
     let input_actions = assist.is_none() && platform.supports_input_actions();
     let relative_mouse = assist.is_none() && platform.supports_relative_mouse();
+    let input_only = relative_mouse && platform.supports_input_only();
     let trackpad_gestures = assist.is_none() && platform.supports_trackpad_gestures();
     let clipboard = if assist.is_none() { platform.open_clipboard(options.clipboard) } else { None };
     let gamepads = if assist.is_none() && !connections.deny_control { platform.open_gamepads().map(HostDevices::new) } else { None };
@@ -804,6 +813,7 @@ async fn run_session<P: HostPlatform>(
         translator,
         input_actions,
         relative_mouse,
+        input_only,
         trackpad_gestures,
         input_action: None,
         queued_input: VecDeque::new(),
@@ -835,6 +845,7 @@ async fn run_session<P: HostPlatform>(
         delivery: DeliverySamples::default(),
         sequence: 0,
         paused: false,
+        paused_keeps_input: false,
         control_subscribed: false,
         termination_subscribed: false,
         lock_on_disconnect: false,
@@ -1069,6 +1080,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
             remote_audio_v1: self.supports_audio.then_some(true),
             physical_file_paste_v1: self.clipboard.is_some().then_some(true),
             relative_mouse_v1: self.relative_mouse.then_some(true),
+            input_only_v1: self.input_only.then_some(true),
             trackpad_gestures_v1: self.trackpad_gestures.then_some(true),
             live_settings: Some(true),
             control_status_updates: Some(true),
@@ -1937,6 +1949,10 @@ impl<P: HostPlatform> HostSession<'_, P> {
         self.keyboard_needs_click = true;
     }
 
+    fn pause_blocks_input(&self) -> bool {
+        self.paused && !self.paused_keeps_input
+    }
+
     fn gamepad_canvas_available(&mut self) -> bool {
         self.options.allow_control && !self.paused && self.state.is_some() && !self.canvas_transition && self.check_canvas()
     }
@@ -1981,7 +1997,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
             return Err(DeskError::invalid("交互数据报只能携带有序移动或拖动"));
         }
         if !self.options.allow_control
-            || self.paused
+            || self.pause_blocks_input()
             || self.state.is_none()
             || self.canvas_transition
             || (input.relative_mouse == Some(true) && !self.relative_mouse)
@@ -2364,6 +2380,8 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 let error = match self.platform.set_paused(request.paused).await {
                     Ok(()) => {
                         self.paused = request.paused;
+                        self.paused_keeps_input = self.paused && self.input_only && self.options.allow_control && request.keep_input == Some(true);
+                        self.platform.set_pointer_spans_desktop(self.paused_keeps_input);
                         self.audio.pause(self.paused);
                         self.datagrams.pause(self.paused);
                         if let Some(clipboard) = &self.clipboard {
@@ -2412,7 +2430,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 req.validate()?;
                 let reply = if req.cancel {
                     TypeTextResult { id: req.id, typed_count: 0, cancelled: true, error: None }
-                } else if !self.options.allow_control || self.paused || self.state.is_none() || self.canvas_transition || !self.check_canvas() {
+                } else if !self.options.allow_control || self.pause_blocks_input() || self.state.is_none() || self.canvas_transition || !self.check_canvas() {
                     TypeTextResult { id: req.id, typed_count: 0, cancelled: false, error: Some("当前未允许远端控制或会话已暂停".into()) }
                 } else {
                     match self.platform.type_text(&req.text, req.submit_return) {

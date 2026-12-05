@@ -34,6 +34,8 @@ struct HostLog {
     injected: Vec<InjectOp>,
     clipboard: Option<String>,
     paused: bool,
+    supports_input_only: bool,
+    spans_desktop: bool,
     stopped: bool,
     refuse: Option<StreamSettings>,
     static_desktop: bool,
@@ -177,6 +179,18 @@ impl HostPlatform for FakeHost {
 
     fn supports_trackpad_gestures(&self) -> bool {
         self.log.lock().unwrap().supports_gestures
+    }
+
+    fn supports_relative_mouse(&self) -> bool {
+        self.log.lock().unwrap().supports_input_only
+    }
+
+    fn supports_input_only(&self) -> bool {
+        self.log.lock().unwrap().supports_input_only
+    }
+
+    fn set_pointer_spans_desktop(&mut self, spans: bool) {
+        self.log.lock().unwrap().spans_desktop = spans;
     }
 
     fn gesture_check_at(&self) -> Option<tokio::time::Instant> {
@@ -1414,6 +1428,69 @@ async fn only_a_capable_host_starts_gestures_and_cancels_its_contacts_on_release
     }
 }
 
+async fn pause_confirmed(messages: &mut mpsc::Receiver<PeerEvent>, id: uuid::Uuid, paused: bool) {
+    loop {
+        let message = next_message(messages).await;
+        if message.kind == MessageKind::SessionPauseResult {
+            let result: quietdesk_core::messages::SessionPauseResult = message.read_json().unwrap();
+            assert_eq!((result.id, result.paused, result.error), (id, paused, None));
+            return;
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_input_only_pause_keeps_input_on_a_capable_host_and_an_ordinary_pause_blocks_it() {
+    use quietdesk_core::messages::{Hello, SessionPauseRequest};
+    for supported in [false, true] {
+        let (left, right) = tokio::io::duplex(64 * 1024);
+        let (host, incoming) = peer::spawn(left, PeerConfig::default());
+        let (viewer, mut messages) = peer::spawn(right, PeerConfig::default());
+        let log = Arc::new(Mutex::new(HostLog { supports_input_only: supported, ..Default::default() }));
+        let mut platform = FakeHost { log: log.clone(), sink: Arc::default() };
+        let (commands, queue) = mpsc::unbounded_channel();
+        let exchange = async {
+            let hello: Hello = next_message(&mut messages).await.read_json().unwrap();
+            assert_eq!(hello.input_only_v1, supported.then_some(true));
+            until("capture starts", || !log.lock().unwrap().configured.is_empty()).await;
+            let pause = |paused, keep_input| {
+                let request = SessionPauseRequest { id: uuid::Uuid::new_v4(), paused, keep_input };
+                viewer.send(&Message::json(MessageKind::SessionPauseRequest, &request).unwrap()).unwrap();
+                request.id
+            };
+            let mut moved = RemoteInput::new(InputKind::Move);
+            (moved.x, moved.y) = (0.25, 0.75);
+            let op = InjectOp::Move { x: 0.25, y: 0.75 };
+
+            let id = pause(true, Some(true));
+            pause_confirmed(&mut messages, id, true).await;
+            assert!(log.lock().unwrap().paused);
+            assert_eq!(log.lock().unwrap().spans_desktop, supported);
+            viewer.send(&Message::json(MessageKind::Input, &moved).unwrap()).unwrap();
+            viewer.send(&Message::new(MessageKind::Clipboard, b"first".to_vec())).unwrap();
+            until("the host passed the input", || log.lock().unwrap().clipboard.as_deref() == Some("first")).await;
+            assert_eq!(log.lock().unwrap().injected.contains(&op), supported);
+
+            let id = pause(true, None);
+            pause_confirmed(&mut messages, id, true).await;
+            assert!(!log.lock().unwrap().spans_desktop);
+            log.lock().unwrap().injected.clear();
+            viewer.send(&Message::json(MessageKind::Input, &moved).unwrap()).unwrap();
+            viewer.send(&Message::new(MessageKind::Clipboard, b"second".to_vec())).unwrap();
+            until("the host passed the blocked input", || log.lock().unwrap().clipboard.as_deref() == Some("second")).await;
+            assert!(!log.lock().unwrap().injected.contains(&op));
+
+            let id = pause(false, Some(true));
+            pause_confirmed(&mut messages, id, false).await;
+            assert!(!log.lock().unwrap().paused && !log.lock().unwrap().spans_desktop);
+            commands.send(HostCommand::End).unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(host::run(host, incoming, &mut platform, host_options(), queue, |_| {}), exchange) })
+            .await
+            .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn an_unadvertised_relative_mouse_cannot_click_the_absolute_placeholder() {
     use quietdesk_core::messages::Hello;
@@ -1955,7 +2032,7 @@ async fn audio_encoded_before_a_pause_cannot_escape_after_the_same_epoch_resumes
         let pcm = [0.0; INTERLEAVED_SAMPLES];
         let old_packet = encoder.encode(&pcm).unwrap();
         for paused in [true, false] {
-            let request = SessionPauseRequest { id: uuid::Uuid::new_v4(), paused };
+            let request = SessionPauseRequest { id: uuid::Uuid::new_v4(), paused, keep_input: None };
             viewer.send(&Message::json(MessageKind::SessionPauseRequest, &request).unwrap()).unwrap();
             let result: SessionPauseResult = next_message(&mut messages).await.read_json().unwrap();
             assert_eq!((result.id, result.paused, result.error), (request.id, paused, None));

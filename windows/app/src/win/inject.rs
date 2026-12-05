@@ -394,6 +394,14 @@ fn normalized_pixel(pixel: i32, min: i32, end: i32, origin: i32, extent: i32) ->
     Some(center.clamp(low, high - 1) as i32)
 }
 
+/// Every monitor: a pointer steered without a picture may cross to any of them.
+pub(super) fn virtual_desktop() -> RECT {
+    unsafe {
+        let (left, top) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
+        RECT { left, top, right: left + GetSystemMetrics(SM_CXVIRTUALSCREEN), bottom: top + GetSystemMetrics(SM_CYVIRTUALSCREEN) }
+    }
+}
+
 fn cursor_clip() -> Option<RECT> {
     let mut clip = RECT::default();
     unsafe {

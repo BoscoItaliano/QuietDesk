@@ -1925,7 +1925,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     let notice = self.tools.stop_recording(self.peer);
                     self.report_recording(notice)?;
                 }
-                let request = SessionPauseRequest { id: Uuid::new_v4(), paused };
+                let request = SessionPauseRequest { id: Uuid::new_v4(), paused, keep_input: None };
                 self.cancel_input_replies(false)?;
                 self.pending_pause = Some(request.id);
                 self.peer.send(&Message::json(MessageKind::SessionPauseRequest, &request)?)
