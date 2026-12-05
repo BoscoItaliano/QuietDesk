@@ -8,6 +8,7 @@ struct BrowserHostView: View {
     let blocked: Bool
     @ObservedObject var account: AccountModel
     @State private var accountSignaling = false
+    @State private var configuring = false
     @StateObject private var session = BrowserHostSession()
     @State private var configuration = BrowserHostConfiguration()
     @State private var upstreamPort = ""
@@ -19,6 +20,19 @@ struct BrowserHostView: View {
     @State private var injector: InputInjector?
 
     @State private var drafts: [String: String] = [:]
+
+    private var invitationBlocker: String? {
+        if account.managedHostAccess.mode != .personal { return ManagedHostMode.reason }
+        if blocked { return "请先停止本机共享，再创建浏览器邀请。" }
+        if configuration.origin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "请填写可信网页来源（HTTPS，例如 https://control.example.com）。"
+        }
+        if accountSignaling {
+            if account.snapshot?.phase != .loggedIn { return "请先在 QuietDesk 登录账户。" }
+            if account.snapshot?.server.features.browserHost != true { return "当前账户服务未提供浏览器接入。" }
+        }
+        return nil
+    }
 
     var body: some View {
         DeskSurfaceCard(padding: 14) {
@@ -76,17 +90,21 @@ struct BrowserHostView: View {
                     }
                     collaborationControls
                 } else {
-                    DisclosureGroup("配置并创建一次性邀请") {
+                    Button {
+                        configuring.toggle()
+                    } label: {
+                        Label(QuietDeskText.text("配置并创建一次性邀请"),
+                              systemImage: configuring ? "chevron.down" : "chevron.right")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityValue(QuietDeskText.text(configuring ? "已展开" : "已收起"))
+                    if configuring {
                         VStack(alignment: .leading, spacing: 8) {
                             TextField("可信网页来源（HTTPS）", text: $configuration.origin)
                             Toggle("通过账户服务转发信令", isOn: $accountSignaling)
-                            if accountSignaling {
-                                if account.snapshot?.phase != .loggedIn {
-                                    Text("请先在 QuietDesk 登录账户。")
-                                } else if account.snapshot?.server.features.browserHost != true {
-                                    Text("当前账户服务未提供浏览器接入。")
-                                }
-                            } else {
+                            if !accountSignaling {
                                 TextField("信令代理地址（可选）", text: $configuration.signal)
                                 TextField("本机信令端口（代理部署时填写）", text: $upstreamPort)
                             }
@@ -95,11 +113,14 @@ struct BrowserHostView: View {
                                 TextField("TURN 用户名", text: $configuration.user)
                                 SecureField("TURN 密码", text: $configuration.pass)
                             }
-                            Button("创建邀请", action: start).disabled(blocked || account.managedHostMode != .personal || configuration.origin.isEmpty ||
-                                (accountSignaling && (account.snapshot?.phase != .loggedIn ||
-                                    account.snapshot?.server.features.browserHost != true)))
+                            Button("创建邀请", action: start).disabled(invitationBlocker != nil)
                         }
                         .textFieldStyle(.roundedBorder)
+                    }
+                    if let invitationBlocker {
+                        Text(QuietDeskText.text(invitationBlocker))
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
                     }
                 }
                 if !session.status.isEmpty { Text(session.status).foregroundStyle(.secondary) }
@@ -198,7 +219,7 @@ struct BrowserHostView: View {
     }
 
     private func start() {
-        guard account.managedHostAccess.mode == .personal else { return }
+        guard invitationBlocker == nil else { return }
         session.onStop = {
             audioError = ""
             drafts.removeAll()
@@ -224,6 +245,8 @@ struct BrowserHostView: View {
             }
         }
         var cfg = configuration
+        cfg.origin = cfg.origin.trimmingCharacters(in: .whitespacesAndNewlines)
+        cfg.signal = cfg.signal.trimmingCharacters(in: .whitespacesAndNewlines)
         cfg.port = upstreamPort.isEmpty ? 0 : (Int(upstreamPort) ?? -1)
         var rendezvous: BrowserHostRendezvous?
         if accountSignaling, let snapshot = account.snapshot {

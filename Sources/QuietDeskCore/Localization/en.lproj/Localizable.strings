@@ -35,6 +35,13 @@
 "%@版本 %lld · %@" = "%1$@ version %2$lld · %3$@";
 "%@：%@" = "%1$@: %2$@";
 "公网直连" = "Public direct";
+"配置并创建一次性邀请" = "Configure and create a one-time invitation";
+"请先停止本机共享，再创建浏览器邀请。" = "Stop sharing this Mac before creating a browser invitation.";
+"请填写可信网页来源（HTTPS，例如 https://control.example.com）。" = "Enter the trusted HTTPS web origin (for example, https://control.example.com).";
+"请先在 QuietDesk 登录账户。" = "Sign in to your QuietDesk account first.";
+"当前账户服务未提供浏览器接入。" = "The current account server does not support browser access.";
+"已展开" = "Expanded";
+"已收起" = "Collapsed";
 "公网 IP" = "Public IP address";
 "公网端口" = "Public port";
 "账号暂不可用，恢复后可发布。" = "Your account is temporarily unavailable. You can publish when access is restored.";
