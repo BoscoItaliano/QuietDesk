@@ -108,7 +108,7 @@ OTHER_EVENTS = set((
     "applicationStarted applicationStopped connectionStarted connectionReady connectionClosed connectionFailed "
     "connectionMetrics reconnectScheduled inputFailed hostStarted hostStopped captureStarted captureStopped "
     "captureFailed startupTimedOut streamConfigured displayChanged sessionPaused sessionResumed sessionEffectsChanged "
-    "screenLock privacyCurtain sessionUnlock displayDim terminalStarted terminalStopped "
+    "screenLock privacyCurtain sessionUnlock displayDim terminalStarted terminalStopped unattendedAuthentication "
     "clipboardOffered clipboardOfferReceived clipboardAccepted clipboardRejected clipboardCompleted "
     "clipboardFailed clipboardEchoSuppressed permissionChanged exportRequested "
     "exportCompleted exportFailed counters performanceDiagnosticsChanged "
