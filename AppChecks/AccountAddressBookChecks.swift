@@ -128,6 +128,13 @@ struct AccountAddressBookChecks {
         let connectable = AccountPeerState(uuid: UUID(), nid: 4, name: "Workshop", platform: "macos", online: true, status: .connectable)
         precondition(restored.ordered([second, live, first, connectable]).map(\.uuid) ==
                      [live.uuid, connectable.uuid, first.uuid, second.uuid])
+        let routeReady = AccountPeerState(uuid: UUID(), nid: 5, name: "Workshop", platform: "macos",
+                                          online: false, status: .connectable)
+        let local = AccountPeerState(uuid: UUID(), nid: 6, name: "Workshop", platform: "macos",
+                                      isSelf: true, online: true, status: .connectable)
+        precondition(restored.sidebarPeers([local, second, live, first, routeReady, connectable]).map(\.uuid) ==
+                     [live.uuid, routeReady.uuid, connectable.uuid])
+        precondition(restored.sidebarPeers([local, second, first]).isEmpty)
         restored.sync()
         try await until { await fixture.cursors().count >= 5 }
         let cursors = await fixture.cursors()

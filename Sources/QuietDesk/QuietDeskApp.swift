@@ -1946,12 +1946,13 @@ private struct DeskWorkspaceSidebar: View {
             .frame(height: 42)
             .padding(.horizontal, 12)
 
-            accountDeviceTree
-            if !models.arrangedConnections.isEmpty {
-                sidebarDeviceRecords
-            } else {
-                Spacer(minLength: 0)
+            VStack(spacing: 0) {
+                accountDeviceTree
+                if !models.arrangedConnections.isEmpty {
+                    sidebarDeviceRecords
+                }
             }
+            .frame(maxHeight: .infinity, alignment: .top)
 
             VStack(spacing: 2) {
                 navigationRow(.connect, selected: models.workspaceSection == .connect && workspaceDeviceID == nil && workspaceAccountDeviceID == nil) {
@@ -2000,9 +2001,14 @@ private struct DeskWorkspaceSidebar: View {
     @ViewBuilder
     private var accountDeviceTree: some View {
         if let snapshot = account.snapshot, [.loggedIn, .suspended].contains(snapshot.phase) {
-            let peers = accountBook.ordered(snapshot.devices.filter { !$0.isSelf })
+            let peers = accountBook.sidebarPeers(snapshot.devices)
             DisclosureGroup(isExpanded: $accountDevicesExpanded) {
-                if !peers.isEmpty {
+                if peers.isEmpty {
+                    Text(QuietDeskText.text("没有在线设备"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(DeskPalette.muted)
+                        .padding(.vertical, 8)
+                } else {
                     ScrollView {
                         VStack(spacing: 2) {
                             ForEach(peers) { peer in
@@ -2028,7 +2034,7 @@ private struct DeskWorkspaceSidebar: View {
                             }
                         }
                     }
-                    .frame(height: CGFloat(min(peers.count, 4)) * 34)
+                    .frame(maxHeight: .infinity)
                 }
             } label: {
                 Text(QuietDeskText.text("我的设备 · 个人空间"))
@@ -2036,7 +2042,7 @@ private struct DeskWorkspaceSidebar: View {
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 10)
-            .onChange(of: peers.map(\.id), initial: true) { _, ids in
+            .onChange(of: snapshot.devices.filter { !$0.isSelf }.map(\.id), initial: true) { _, ids in
                 if let workspaceAccountDeviceID, !ids.contains(workspaceAccountDeviceID) {
                     self.workspaceAccountDeviceID = nil
                 }

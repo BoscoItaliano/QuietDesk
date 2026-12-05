@@ -173,6 +173,10 @@ public final class AccountAddressBook: ObservableObject {
         return details.isEmpty ? nil : details.joined(separator: " · ")
     }
 
+    public func sidebarPeers(_ peers: [AccountPeerState]) -> [AccountPeerState] {
+        ordered(peers.filter { !$0.isSelf && ($0.online || $0.status == .connectable) })
+    }
+
     public func ordered(_ peers: [AccountPeerState]) -> [AccountPeerState] {
         var pinned: [AccountPeerState] = []
         var others: [AccountPeerState] = []
