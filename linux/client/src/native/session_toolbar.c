@@ -21,15 +21,15 @@ typedef struct {
 } ToolbarButton;
 
 static const ToolbarButton buttons[] = {
-    {"Fit / Actual", 2, 0},
-    {"Remote audio", 3, TOOLBAR_AUDIO},
-    {"Audio output", 6, TOOLBAR_AUDIO},
-    {"Send text", 4, TOOLBAR_CLIPBOARD},
-    {"Get text", 5, TOOLBAR_CLIPBOARD},
-    {"Microphone", 7, TOOLBAR_MICROPHONE},
-    {"Mute mic", 8, TOOLBAR_MIC_MUTE},
-    {"Shortcuts", 1, 0},
-    {"Disconnect", 9, 0},
+    {"显示比例", 2, 0},
+    {"远端声音", 3, TOOLBAR_AUDIO},
+    {"声音输出", 6, TOOLBAR_AUDIO},
+    {"发送文本", 4, TOOLBAR_CLIPBOARD},
+    {"获取文本", 5, TOOLBAR_CLIPBOARD},
+    {"会话麦克风", 7, TOOLBAR_MICROPHONE},
+    {"切换静音", 8, TOOLBAR_MIC_MUTE},
+    {"快捷键", 1, 0},
+    {"断开连接", 9, 0},
 };
 
 int qd_toolbar_height(void) { return TOOLBAR_HEIGHT; }
@@ -93,7 +93,7 @@ int qd_toolbar_draw(SDL_Renderer *renderer, int width, int height, int output_wi
     cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, output_width, pixels);
     if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
         cairo_surface_destroy(surface);
-        return SDL_SetError("Cannot allocate session toolbar");
+        return SDL_SetError("无法分配会话工具栏所需内存");
     }
     cairo_t *cr = cairo_create(surface);
     cairo_scale(cr, (double)output_width / width, (double)pixels / TOOLBAR_HEIGHT);

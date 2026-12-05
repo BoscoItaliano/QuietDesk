@@ -256,7 +256,7 @@ int qd_window_poll(Window *window, Event *event, int capabilities) {
 
 int qd_dialog(Window *window, const char *title, const char *message, const char *action) {
     SDL_MessageBoxButtonData buttons[] = {
-        {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, action ? "Cancel" : "Close"},
+        {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, action ? "取消" : "关闭"},
         {0, 1, action},
     };
     SDL_MessageBoxData box = {SDL_MESSAGEBOX_INFORMATION, window->window, title, message,
@@ -286,8 +286,8 @@ char *qd_audio_choose(Window *window, int *selected) {
     int offset = 0;
     while (1) {
         SDL_MessageBoxButtonData buttons[8] = {
-            {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Cancel"},
-            {0, 1, "System default"},
+            {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "取消"},
+            {0, 1, "系统默认"},
         };
         char *names[5] = {0};
         int count = 2;
@@ -299,9 +299,9 @@ char *qd_audio_choose(Window *window, int *selected) {
             }
         }
         int button_count = count;
-        if (offset < devices) buttons[button_count++] = (SDL_MessageBoxButtonData){0, 8, "More outputs"};
-        SDL_MessageBoxData box = {SDL_MESSAGEBOX_INFORMATION, window->window, "Audio output",
-                                  "Choose where to play remote audio.", button_count, buttons, NULL};
+        if (offset < devices) buttons[button_count++] = (SDL_MessageBoxButtonData){0, 8, "更多输出"};
+        SDL_MessageBoxData box = {SDL_MESSAGEBOX_INFORMATION, window->window, "声音输出",
+                                  "请选择播放远端声音的设备。", button_count, buttons, NULL};
         *selected = 0;
         if (SDL_ShowMessageBox(&box, selected) < 0) *selected = -1;
         char *choice = NULL;

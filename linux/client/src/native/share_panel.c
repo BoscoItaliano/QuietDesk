@@ -47,12 +47,12 @@ static GtkWidget *button(Panel *panel, GtkWidget *box, const char *label, int ac
 }
 
 void qd_panel_state(Panel *panel, int state, const char *details, int can_control) {
-    const char *titles[] = {"Share this desktop", "Waiting for a viewer",
-        "Approve screen sharing?", "Sharing screen · View only", "Sharing screen · Keyboard and mouse enabled",
-        "Sharing stopped", "Waiting for desktop permission"};
+    const char *titles[] = {"共享本机桌面", "正在等待主控端",
+        "允许共享屏幕？", "正在共享 · 仅观看", "正在共享 · 可控制键鼠",
+        "共享已停止", "正在等待系统授权"};
     gtk_label_set_text(GTK_LABEL(panel->title), titles[state]);
     gtk_label_set_text(GTK_LABEL(panel->details), details);
-    const char *end_labels[] = {"Close", "Stop waiting", "Deny", "Stop sharing", "Stop sharing", "Close", "Cancel"};
+    const char *end_labels[] = {"关闭", "停止等待", "拒绝", "停止共享", "停止共享", "关闭", "取消"};
     gtk_button_set_label(GTK_BUTTON(panel->end), end_labels[state]);
     gtk_widget_set_visible(panel->start, state == 0);
     gtk_widget_set_visible(panel->view, state == 2);
@@ -65,7 +65,7 @@ void qd_panel_microphone(Panel *panel, const char *label, int approve, int stop_
     gtk_widget_set_visible(panel->mic_label, *label != '\0');
     gtk_widget_set_visible(panel->mic_allow, approve);
     gtk_widget_set_visible(panel->mic_buttons, approve || stop_mic);
-    gtk_button_set_label(GTK_BUTTON(panel->mic_stop), approve ? "Decline microphone" : "Stop microphone");
+    gtk_button_set_label(GTK_BUTTON(panel->mic_stop), approve ? "拒绝麦克风" : "停止麦克风");
     gtk_widget_set_visible(panel->mic_stop, stop_mic);
 }
 
@@ -80,7 +80,7 @@ Panel *qd_panel_open(int wayland) {
     Panel *panel = calloc(1, sizeof(*panel));
     if (!panel) return NULL;
     panel->window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-    gtk_window_set_title(GTK_WINDOW(panel->window), "QuietDesk Screen Sharing");
+    gtk_window_set_title(GTK_WINDOW(panel->window), "QuietDesk 本机共享");
     gtk_window_set_keep_above(GTK_WINDOW(panel->window), TRUE);
     gtk_window_stick(GTK_WINDOW(panel->window));
     gtk_window_set_default_size(GTK_WINDOW(panel->window), 540, -1);
@@ -101,23 +101,23 @@ Panel *qd_panel_open(int wayland) {
     gtk_box_pack_start(GTK_BOX(layout), panel->details, FALSE, FALSE, 0);
     GtkWidget *buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_box_pack_start(GTK_BOX(layout), buttons, FALSE, FALSE, 0);
-    panel->end = button(panel, buttons, "Close", 5);
+    panel->end = button(panel, buttons, "关闭", 5);
     gtk_style_context_add_class(gtk_widget_get_style_context(panel->end), "destructive-action");
-    panel->start = button(panel, buttons, "Start sharing", 1);
-    panel->view = button(panel, buttons, "Allow view only", 2);
-    panel->control = button(panel, buttons, "Allow view and control", 3);
-    panel->downgrade = button(panel, buttons, "Switch to view only", 4);
+    panel->start = button(panel, buttons, "开启共享", 1);
+    panel->view = button(panel, buttons, "允许仅观看", 2);
+    panel->control = button(panel, buttons, "允许观看与控制", 3);
+    panel->downgrade = button(panel, buttons, "切换为仅观看", 4);
     panel->mic_label = gtk_label_new(NULL);
     gtk_label_set_xalign(GTK_LABEL(panel->mic_label), 0);
     gtk_label_set_line_wrap(GTK_LABEL(panel->mic_label), TRUE);
     gtk_box_pack_start(GTK_BOX(layout), panel->mic_label, FALSE, FALSE, 0);
     panel->mic_buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_box_pack_start(GTK_BOX(layout), panel->mic_buttons, FALSE, FALSE, 0);
-    panel->mic_allow = button(panel, panel->mic_buttons, "Allow microphone", 6);
-    panel->mic_stop = button(panel, panel->mic_buttons, "Stop microphone", 7);
+    panel->mic_allow = button(panel, panel->mic_buttons, "允许麦克风", 6);
+    panel->mic_stop = button(panel, panel->mic_buttons, "停止麦克风", 7);
     gtk_widget_show_all(layout);
     qd_panel_microphone(panel, "", 0, 0);
-    qd_panel_state(panel, 0, "Start to generate a one-time pairing code. You will approve the viewer separately.", 0);
+    qd_panel_state(panel, 0, "开启共享后将生成一次性配对码。主控端连接时仍需单独批准。", 0);
     gtk_widget_show(panel->window);
     return panel;
 }

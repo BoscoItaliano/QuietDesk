@@ -52,14 +52,14 @@ fn secret(input: &mut impl BufRead, limit: u64) -> Result<String> {
         }
     }
     if value.len() as u64 > limit {
-        return Err("Secret is too long".into());
+        return Err("输入的密钥过长".into());
     }
     Ok(value)
 }
 
 fn secret_input() -> Result<io::StdinLock<'static>> {
     if io::stdin().is_terminal() {
-        return Err("Supply the secret on stdin from a pipe. See quietdesk --help.".into());
+        return Err("请通过标准输入传入密钥。请参阅 quietdesk --help。".into());
     }
     Ok(io::stdin().lock())
 }
@@ -67,7 +67,7 @@ fn secret_input() -> Result<io::StdinLock<'static>> {
 fn lan_probe(host: &str, port: &str) -> Result<()> {
     let port = port.parse::<u16>()?;
     if port == 0 {
-        return Err("Port must be between 1 and 65535".into());
+        return Err("端口必须为 1 至 65535".into());
     }
     let code = secret(&mut secret_input()?, 256)?;
     let key = PairingKey::parse(&code)?;
@@ -112,7 +112,7 @@ fn login(bridge: &account::Bridge, username: &str, password: String, totp: Strin
         let state: LoginState = serde_json::from_value(snapshot)?;
         match state.phase.as_str() {
             "loggedIn" => {
-                println!("Signed in");
+                println!("已登录");
                 return Ok(());
             }
             "loggedOut" => {
@@ -120,14 +120,14 @@ fn login(bridge: &account::Bridge, username: &str, password: String, totp: Strin
                     .login
                     .error
                     .map_or_else(
-                        || "Sign-in was cancelled".into(),
+                        || "已取消登录".into(),
                         |error| format!("{}: {}", error.code, error.message),
                     )
                     .into());
             }
             _ if state.login.stage != "waitingApproval" && Instant::now() >= deadline => {
                 bridge.request("account.login.cancel", json!({}))?;
-                return Err("Sign-in timed out".into());
+                return Err("登录超时".into());
             }
             _ => {}
         }
@@ -169,7 +169,7 @@ fn run(args: &[&str]) -> Result<()> {
         ["workbench-account-state"] => workbench::account_state()?,
         #[cfg(not(feature = "desktop"))]
         ["view" | "share", ..] => {
-            return Err("This build contains the CLI only. Install the desktop package.".into());
+            return Err("此版本仅包含命令行工具。请安装桌面版。".into());
         }
         ["account", "server", url] | ["account", "server", url, _] => {
             let fingerprint = args.get(3).unwrap_or(&"");
@@ -179,8 +179,8 @@ fn run(args: &[&str]) -> Result<()> {
             )?;
             if response["needsPin"] == true {
                 return Err(format!(
-                    "Verify the server certificate SHA-256 independently, then repeat with the confirmed value. Presented fingerprint {}",
-                    response["fingerprint"].as_str().ok_or("Missing certificate fingerprint")?,
+                    "请独立核验服务器证书的 SHA-256 指纹，再使用已确认的指纹重试。服务器提供的指纹：{}",
+                    response["fingerprint"].as_str().ok_or("缺少证书指纹")?,
                 ).into());
             }
             println!(
@@ -208,9 +208,9 @@ fn run(args: &[&str]) -> Result<()> {
         }
         ["account", "logout"] => {
             account::Bridge::open()?.request("account.logout", json!({}))?;
-            println!("Signed out");
+            println!("已退出账号");
         }
-        _ => return Err("Invalid command. See quietdesk --help.".into()),
+        _ => return Err("无效命令。请参阅 quietdesk --help。".into()),
     }
     Ok(())
 }

@@ -30,17 +30,17 @@ use tokio::sync::{mpsc, watch};
 
 use target::{Destination, Target};
 
-const HELP: &str = "Ctrl+Alt+Shift+1   Show this help
-Ctrl+Alt+Shift+2   Toggle Fit / Actual pixels
-Ctrl+Alt+Shift+3   Toggle remote audio
-Ctrl+Alt+Shift+4   Approve sending local clipboard text
-Ctrl+Alt+Shift+5   Request remote text / approve copying received text
-Ctrl+Alt+Shift+6   Choose audio output
-Ctrl+Alt+Shift+7   Request or stop session microphone (if configured)
-Ctrl+Alt+Shift+8   Mute or resume session microphone
+const HELP: &str = "Ctrl+Alt+Shift+1   查看快捷键
+Ctrl+Alt+Shift+2   切换适应窗口／实际像素
+Ctrl+Alt+Shift+3   切换远端声音
+Ctrl+Alt+Shift+4   确认发送本机剪贴板文本
+Ctrl+Alt+Shift+5   请求远端文本／确认复制收到的文本
+Ctrl+Alt+Shift+6   选择声音输出
+Ctrl+Alt+Shift+7   请求或停止会话麦克风（如已配置）
+Ctrl+Alt+Shift+8   静音或恢复会话麦克风
 
-Mouse and keys are sent while the picture is focused and the host allows control.
-Close this window to disconnect and stop automatic retries.";
+仅当远程画面获得焦点且对方允许控制时转发键鼠。
+关闭会话窗口会断开连接并停止自动重试。";
 
 struct View {
     generation: u64,
@@ -83,7 +83,7 @@ pub fn run(args: &[&str]) -> crate::Result<()> {
         ["--microphone-source", serial, rest @ ..] => {
             let serial = serial.parse::<u64>()?;
             if serial == 0 {
-                return Err("Select a nonzero PipeWire source object.serial".into());
+                return Err("请选择非零的 PipeWire 输入源 object.serial".into());
             }
             (Some(CString::new(serial.to_string())?), rest)
         }
@@ -97,17 +97,17 @@ pub fn run(args: &[&str]) -> crate::Result<()> {
         }
         ["invite"] => Destination::invitation(&crate::secret(&mut crate::secret_input()?, 512)?)?,
         ["account", id] => Destination::Account(id.parse()?),
-        _ => return Err("Invalid connection command. See quietdesk --help.".into()),
+        _ => return Err("无效的连接命令。请参阅 quietdesk --help。".into()),
     };
     if unsafe { qd_decoder_available(0) } == 0 {
-        return Err("The installed FFmpeg cannot decode H.264".into());
+        return Err("当前安装的 FFmpeg 无法解码 H.264".into());
     }
     let window = Window::open()?;
     let video_backend = c_string(unsafe { qd_backend() }).unwrap_or_else(|| "unknown".into());
     let audio_backend = c_string(unsafe { qd_audio_backend() });
     let (output, selection) = watch::channel(None);
     let selection = audio_backend.as_ref().map(|_| selection);
-    let state = Arc::new(Mutex::new(View::new(0, "Connecting".into())));
+    let state = Arc::new(Mutex::new(View::new(0, "正在连接".into())));
     let (commands, controls) = mpsc::unbounded_channel();
     let worker = thread::Builder::new()
         .name("quietdesk-session".into())
@@ -131,8 +131,8 @@ pub fn run(args: &[&str]) -> crate::Result<()> {
                     });
                 let mut view = state.lock().unwrap();
                 let status = match result {
-                    Ok(end) => format!("Disconnected · {}", end.reason),
-                    Err(error) => format!("Disconnected · {error}"),
+                    Ok(end) => format!("已断开连接 · {}", end.reason),
+                    Err(error) => format!("已断开连接 · {error}"),
                 };
                 *view = View::new(view.generation, status);
             }
@@ -147,7 +147,7 @@ pub fn run(args: &[&str]) -> crate::Result<()> {
     let _ = commands.send(ViewerCommand::Disconnect.into());
     worker
         .join()
-        .map_err(|_| "Session worker stopped unexpectedly")?;
+        .map_err(|_| "会话任务意外停止")?;
     result?;
     Ok(())
 }
@@ -170,15 +170,7 @@ async fn session(
         true,
         controls,
         |retry| {
-            let status = match retry {
-                RetryStatus::Waiting {
-                    attempt, reason, ..
-                } => format!("Reconnecting (attempt {attempt}) · {reason}"),
-                RetryStatus::Connecting { attempt } => format!("Connecting (attempt {attempt})"),
-                RetryStatus::Deferred { reason } => {
-                    format!("Reconnect when window is focused · {reason}")
-                }
-            };
+            let status = retry_status(retry);
             let mut view = state.lock().unwrap();
             *view = View::new(view.generation, status);
         },
@@ -210,7 +202,7 @@ async fn session(
                 drop(platform);
                 {
                     let mut view = state.lock().unwrap();
-                    *view = View::new(view.generation, "Disconnected".into());
+                    *view = View::new(view.generation, "已断开连接".into());
                 }
                 peer.finished().await;
                 end
@@ -221,26 +213,36 @@ async fn session(
     Ok(end)
 }
 
+fn retry_status(retry: RetryStatus) -> String {
+    match retry {
+        RetryStatus::Waiting { attempt, reason, .. } => {
+            format!("正在重连（第 {attempt} 次） · {reason}")
+        }
+        RetryStatus::Connecting { attempt } => format!("正在连接（第 {attempt} 次）"),
+        RetryStatus::Deferred { reason } => format!("窗口获得焦点后重连 · {reason}"),
+    }
+}
+
 fn prompt() -> crate::Result<Destination> {
     println!(
-        "QuietDesk\n  1  Address and pairing code\n  2  Pairing invitation\n  3  My account device"
+        "QuietDesk\n  1  地址与配对码\n  2  配对邀请\n  3  我的账号设备"
     );
-    match line("Connection method: ")?.as_str() {
+    match line("连接方式：")?.as_str() {
         "1" => {
-            let host = line("Host: ")?;
-            let port = line("Port: ")?.parse()?;
-            let code = hidden_line("Pairing code: ", 256)?;
+            let host = line("地址：")?;
+            let port = line("端口：")?.parse()?;
+            let code = hidden_line("配对码：", 256)?;
             Ok(Destination::paired(&host, port, PairingKey::parse(&code)?)?)
         }
         "2" => Ok(Destination::invitation(&hidden_line(
-            "Pairing invitation: ",
+            "配对邀请: ",
             512,
         )?)?),
         "3" => {
             let snapshot = crate::account::Bridge::open()?.request("account.state", json!({}))?;
             if snapshot["phase"] != "loggedIn" {
                 return Err(
-                    "Sign in with quietdesk account login before selecting a device.".into(),
+                    "请先通过 quietdesk account login 登录，再选择设备。".into(),
                 );
             }
             if let Some(devices) = snapshot["devices"].as_array() {
@@ -256,9 +258,9 @@ fn prompt() -> crate::Result<Destination> {
                     }
                 }
             }
-            Ok(Destination::Account(line("Device UUID: ")?.parse()?))
+            Ok(Destination::Account(line("设备 UUID：")?.parse()?))
         }
-        _ => Err("Choose 1, 2, or 3.".into()),
+        _ => Err("请选择 1、2 或 3。".into()),
     }
 }
 
@@ -289,7 +291,7 @@ fn hidden_line(prompt: &str, limit: u64) -> crate::Result<String> {
         .stdin(Stdio::inherit())
         .output()?;
     if !saved.status.success() {
-        return Err("Cannot read terminal settings".into());
+        return Err("无法读取终端设置".into());
     }
     let restore = Restore(String::from_utf8(saved.stdout)?.trim().into());
     // In the short no-echo prompt, Ctrl+C produces a byte instead of terminating before restoration.
@@ -298,7 +300,7 @@ fn hidden_line(prompt: &str, limit: u64) -> crate::Result<String> {
         .status()?
         .success()
     {
-        return Err("Cannot hide terminal input".into());
+        return Err("无法隐藏终端输入".into());
     }
     let value = crate::secret(&mut io::stdin().lock(), limit);
     drop(restore);
@@ -366,21 +368,21 @@ impl Window {
                 let video = view
                     .frame
                     .as_ref()
-                    .map_or("Awaiting video", |frame| frame.decoder);
+                    .map_or("等待首帧", |frame| frame.decoder);
                 let access = if view.can_control {
-                    "Control"
+                    "可控制"
                 } else {
-                    "View only"
+                    "仅观看"
                 };
-                let zoom = if actual { "Actual pixels" } else { "Fit" };
+                let zoom = if actual { "实际像素" } else { "适应窗口" };
                 let audio = if view.audio_pending {
-                    "Audio pending"
+                    "等待远端声音"
                 } else if view.audio_enabled {
-                    audio.unwrap_or("Audio")
+                    audio.unwrap_or("远端声音已开启")
                 } else if view.remote_audio {
-                    "Audio off"
+                    "远端声音已关闭"
                 } else {
-                    "Audio unavailable"
+                    "远端声音不可用"
                 };
                 let microphone_status = view.microphone.lock().unwrap().status;
                 let microphone = microphone_status.viewer_label();
@@ -391,7 +393,7 @@ impl Window {
                 let heading = if view.connected {
                     format!("{} · {access}", clean(&view.host, 60))
                 } else {
-                    "Remote desktop".into()
+                    "远程桌面".into()
                 };
                 let status = if view.connected {
                     [backend, video, audio, zoom, microphone, &clean(&view.status, 160)]
@@ -489,7 +491,7 @@ impl Window {
                         match event.code {
                             1 => {
                                 let details = format!("{}\n{}\n\n{HELP}", toolbar.0, toolbar.1);
-                                if let Err(error) = self.dialog("QuietDesk controls", &details, None) {
+                                if let Err(error) = self.dialog("会话快捷键", &details, None) {
                                     shared.lock().unwrap().status = error.to_string();
                                 }
                             }
@@ -606,9 +608,9 @@ impl Window {
                     }
                 }
                 if !self.dialog(
-                    "Send clipboard text",
-                    "Read the local clipboard and send its text to this remote session?",
-                    Some("Send text"),
+                    "发送剪贴板文本",
+                    "是否读取本机剪贴板并将文本发送到此远程会话？",
+                    Some("发送文本"),
                 )? {
                     return Ok(());
                 }
@@ -619,7 +621,7 @@ impl Window {
                 let text = owned_string(unsafe { qd_clipboard_read() }).ok_or_else(error)?;
                 if text.is_empty() || text.len() > MAXIMUM_CLIPBOARD_BYTES {
                     return Err(DeskError::invalid(
-                        "Clipboard must contain between 1 byte and 1 MiB of text",
+                        "剪贴板文本必须为 1 字节至 1 MiB",
                     ));
                 }
                 let view = shared.lock().unwrap();
@@ -635,7 +637,7 @@ impl Window {
                     }
                     let text = view.clipboard.take();
                     if text.is_none() {
-                        view.status = "Requesting clipboard text".into();
+                        view.status = "正在请求远端剪贴板文本".into();
                         send(ViewerCommand::RequestClipboard);
                     } else {
                         view.status.clear();
@@ -643,9 +645,9 @@ impl Window {
                     text
                 };
                 if let Some(text) = text
-                    && self.dialog("Receive clipboard text", "Replace your local clipboard with the text received from this remote session?", Some("Copy text"))?
+                    && self.dialog("接收剪贴板文本", "是否用收到的远端文本替换本机剪贴板？", Some("复制文本"))?
                 {
-                    let text = CString::new(text).map_err(|_| DeskError::invalid("Remote clipboard text contains a NUL character"))?;
+                    let text = CString::new(text).map_err(|_| DeskError::invalid("远端剪贴板文本含有空字符"))?;
                     let view = shared.lock().unwrap();
                     if active(&view) && unsafe { qd_clipboard_write(text.as_ptr()) } < 0 { return Err(error()); }
                 }

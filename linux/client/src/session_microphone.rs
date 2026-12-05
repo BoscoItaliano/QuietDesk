@@ -49,15 +49,15 @@ impl Status {
     pub fn viewer_label(self) -> &'static str {
         match self {
             Self::Unavailable => "",
-            Self::Ready => "Mic off · Ctrl+Alt+Shift+7 to request",
-            Self::Pending => "Mic awaiting remote approval · Ctrl+Alt+Shift+7 to cancel",
-            Self::Starting => "Mic starting · Ctrl+Alt+Shift+7 to stop",
-            Self::Live => "Mic sending · Ctrl+Alt+Shift+8 to mute · Ctrl+Alt+Shift+7 to stop",
-            Self::Muted => "Mic muted · Ctrl+Alt+Shift+8 to resume · Ctrl+Alt+Shift+7 to stop",
-            Self::Stopped => "Mic stopped · Ctrl+Alt+Shift+7 to request again",
-            Self::Failed => "PipeWire mic unavailable · Ctrl+Alt+Shift+7 to retry",
+            Self::Ready => "会话麦克风已关闭 · Ctrl+Alt+Shift+7 请求开启",
+            Self::Pending => "正在等待对方批准麦克风 · Ctrl+Alt+Shift+7 取消",
+            Self::Starting => "正在开启麦克风 · Ctrl+Alt+Shift+7 停止",
+            Self::Live => "正在发送麦克风声音 · Ctrl+Alt+Shift+8 静音 · Ctrl+Alt+Shift+7 停止",
+            Self::Muted => "麦克风已静音 · Ctrl+Alt+Shift+8 恢复 · Ctrl+Alt+Shift+7 停止",
+            Self::Stopped => "麦克风已停止 · Ctrl+Alt+Shift+7 再次请求",
+            Self::Failed => "PipeWire 麦克风不可用 · Ctrl+Alt+Shift+7 重试",
             Self::SourceBusy => {
-                "Mic source in use by another QuietDesk session · Ctrl+Alt+Shift+7 to retry"
+                "其他 QuietDesk 会话正在使用麦克风 · Ctrl+Alt+Shift+7 重试"
             }
         }
     }

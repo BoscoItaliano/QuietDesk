@@ -44,11 +44,11 @@ impl Channel {
             .take(8 * 1024 * 1024)
             .read_until(b'\n', &mut response)?;
         if response.last() != Some(&b'\n') {
-            return Err("Account helper closed the channel or sent an oversized response".into());
+            return Err("账号辅助进程已关闭通道或其响应过大".into());
         }
         let reply: Reply = serde_json::from_slice(&response)?;
         if reply.id != id {
-            return Err("Account helper response ID did not match".into());
+            return Err("账号辅助进程返回的响应 ID 不匹配".into());
         }
         Ok(reply)
     }
@@ -68,7 +68,7 @@ impl Bridge {
         let metadata = fs::symlink_metadata(&dir)?;
         if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
             return Err(format!(
-                "Account state directory must be private (0700): {}",
+                "账号状态目录必须为私有目录（0700）：{}",
                 dir.display()
             )
             .into());
@@ -76,14 +76,14 @@ impl Bridge {
 
         let lock = File::open(&dir)?;
         lock.try_lock().map_err(|error| {
-            format!("Cannot lock account state (close other QuietDesk commands): {error}")
+            format!("无法锁定账号状态（请关闭其他 QuietDesk 账号相关操作）：{error}")
         })?;
         let key = storage_key(&dir)?;
 
         let exe = env::current_exe()?;
         let helper = exe
             .parent()
-            .ok_or("Missing executable directory")?
+            .ok_or("没有找到可执行文件所在目录")?
             .join("../lib/quietdesk/quietdesk-account-bridge");
         let mut child = Command::new(&helper)
             .arg("--account")
@@ -94,7 +94,7 @@ impl Bridge {
             .spawn()
             .map_err(|error| {
                 format!(
-                    "Unable to start account helper at {}: {error}",
+                    "无法启动账号辅助进程 {}：{error}",
                     helper.display()
                 )
             })?;
@@ -148,7 +148,7 @@ impl AccountBridge for Bridge {
         }
         reply
             .result
-            .ok_or_else(|| transport("Account helper response had no result".into()))
+            .ok_or_else(|| transport("账号辅助进程的响应缺少结果".into()))
     }
 }
 
@@ -162,7 +162,7 @@ fn state_directory() -> Result<PathBuf> {
     let home = env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
-        .ok_or("Set HOME or an absolute XDG_STATE_HOME to store account state")?;
+        .ok_or("请设置 HOME 或绝对路径的 XDG_STATE_HOME 以保存账号状态")?;
     Ok(home.join(".local/state/quietdesk"))
 }
 
@@ -175,13 +175,13 @@ fn storage_key(dir: &Path) -> Result<[u8; 32]> {
                 || metadata.permissions().mode() & 0o077 != 0
                 || metadata.len() != 32
             {
-                return Err("Account storage key must be a private 32-byte file".into());
+                return Err("账号存储密钥必须是 32 字节的私有文件".into());
             }
             File::open(path)?.read_exact(&mut key)?;
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             if dir.join("kernel").exists() {
-                return Err("Account storage key is missing for existing state".into());
+                return Err("找不到现有账号状态的存储密钥".into());
             }
             openssl::rand::rand_bytes(&mut key)?;
             let temporary = dir.join("account.key.tmp");

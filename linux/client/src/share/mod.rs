@@ -38,7 +38,7 @@ impl Login {
     fn open(wayland: bool) -> Result<Self> {
         NonNull::new(unsafe { qd_login_open(i32::from(wayland)) })
             .map(Self)
-            .ok_or_else(|| "Sharing requires an unlocked, active local graphical login".into())
+            .ok_or_else(|| "共享需要已解锁且处于活动状态的本地图形登录".into())
     }
 
     fn status(&self) -> Option<DesktopWait> {
@@ -64,7 +64,7 @@ impl Panel {
     fn open(wayland: bool) -> Result<Self> {
         NonNull::new(unsafe { qd_panel_open(i32::from(wayland)) })
             .map(Self)
-            .ok_or_else(|| "Could not open the local sharing panel".into())
+            .ok_or_else(|| "无法打开本机共享面板".into())
     }
 
     fn poll(&self) -> i32 {
@@ -86,18 +86,18 @@ impl Panel {
     fn microphone(&self, status: MicStatus) {
         let label = match status {
             MicStatus::Unavailable => "",
-            MicStatus::Ready => "Session microphone off",
+            MicStatus::Ready => "会话麦克风已关闭",
             MicStatus::Pending => {
-                "Viewer requests a microphone for local apps. Approve only if you want to make this audio available."
+                "主控端请求共享麦克风给本机应用。请确认后再批准。"
             }
-            MicStatus::Starting => "Starting the QuietDesk Session Microphone",
+            MicStatus::Starting => "正在开启 QuietDesk Session Microphone",
             MicStatus::Live => {
-                "Session microphone enabled. Select QuietDesk Session Microphone as the input in your app."
+                "会话麦克风已开启。请在本机应用中选择 QuietDesk Session Microphone 作为输入。"
             }
-            MicStatus::Muted => "Session microphone muted by the sender",
-            MicStatus::Stopped => "Session microphone stopped",
-            MicStatus::Failed => "PipeWire session microphone stopped",
-            MicStatus::SourceBusy => "Microphone source in use by another QuietDesk session",
+            MicStatus::Muted => "主控端已将会话麦克风静音",
+            MicStatus::Stopped => "会话麦克风已停止",
+            MicStatus::Failed => "PipeWire 会话麦克风已停止",
+            MicStatus::SourceBusy => "其他 QuietDesk 会话正在使用此麦克风",
         };
         let label = CString::new(label).unwrap();
         unsafe {
@@ -122,7 +122,7 @@ async fn action(panel: &Panel, status: &impl Fn() -> Option<DesktopWait>) -> Res
     loop {
         if time::Instant::now() >= session_check {
             if status().is_some() {
-                return Err("The current desktop login is no longer available".into());
+                return Err("当前本地图形会话已不可用".into());
             }
             session_check = time::Instant::now() + CHECK_SESSION;
         }
@@ -142,7 +142,7 @@ pub fn run(args: &[&str]) -> Result<()> {
     let bind = match args {
         [] => None,
         [bind] => Some(*bind),
-        _ => return Err("Invalid share command. See quietdesk --help.".into()),
+        _ => return Err("无效的共享命令。请参阅 quietdesk --help。".into()),
     };
     let address: SocketAddr = bind.unwrap_or("0.0.0.0:9999").parse()?;
     let wayland = std::env::var_os("XDG_SESSION_TYPE").is_some_and(|value| value == "wayland")
@@ -202,7 +202,7 @@ async fn share(
     panel.show(
         1,
         &format!(
-            "Port {}\nOne-time pairing code\n{}",
+            "端口 {}\n一次性配对码\n{}",
             listener.local_addr()?.port(),
             key.code()
         ),
@@ -212,7 +212,7 @@ async fn share(
         biased;
         action = action(panel, &status) => { action?; return Ok(()); }
         result = time::timeout(Duration::from_secs(300), authenticated_connection(listener, key)) =>
-            result.map_err(|_| "The pairing code expired")??,
+            result.map_err(|_| "配对码已过期")??,
     };
 
     let can_control = match &source {
@@ -222,27 +222,27 @@ async fn share(
     panel.show(
         2,
         &format!(
-            "Paired viewer at {} requests to see this desktop.",
+            "已通过配对的主控端 {} 请求观看此桌面。",
             viewer.ip()
         ),
         can_control,
     );
     let decision = time::timeout(Duration::from_secs(60), action(panel, &status))
         .await
-        .map_err(|_| "The approval request expired")??;
+        .map_err(|_| "共享批准请求已过期")??;
     let allow_control = match decision {
         2 => false,
         3 if can_control => true,
         _ => return Ok(()),
     };
     if status().is_some() {
-        return Err("The current desktop login is no longer available".into());
+        return Err("当前本地图形会话已不可用".into());
     }
 
     let allow_control = if let Some(portal) = portal {
         panel.show(
             6,
-            "Choose what to share in the desktop dialog. Close this panel to cancel.",
+            "请在系统对话框中选择共享内容。关闭此面板即可取消。",
             false,
         );
         portal.start(allow_control);
@@ -261,7 +261,7 @@ async fn share(
             }
         })
         .await
-        .map_err(|_| "Screen selection or PipeWire startup timed out")??;
+        .map_err(|_| "选择屏幕或启动 PipeWire 超时")??;
         if !ready {
             return Ok(());
         }
@@ -298,7 +298,7 @@ async fn share(
         preferred_display: None,
     };
     let detail = format!(
-        "Viewer at {}. Closing or minimizing this panel stops sharing.",
+        "主控端地址：{}。关闭或最小化此面板会停止共享。",
         viewer.ip()
     );
     panel.show(if allow_control { 4 } else { 3 }, &detail, false);
@@ -397,11 +397,11 @@ async fn share(
     if panel.poll() != 5 && status().is_none() {
         panel.show(
             5,
-            "The connection ended. Open a new panel to start sharing again.",
+            "连接已结束。请重新打开面板开始共享。",
             false,
         );
         let _ = action(panel, &status).await;
     }
-    eprintln!("QuietDesk sharing ended: {reason}");
+    eprintln!("QuietDesk 共享已结束：{reason}");
     Ok(())
 }

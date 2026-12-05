@@ -52,6 +52,8 @@ The LAN probe authenticates with the existing TLS pairing protocol, validates th
 
 Open **QuietDesk** from the system launcher, or run `quietdesk` or `quietdesk view` in your desktop session. The GTK workbench has device, connection, sharing, network diagnostics, account and settings pages. Open a device from the signed-in account, or start a new connection with an address and code or a pairing invitation. Use `quietdesk view --terminal-menu` for the original interactive terminal prompt. Address and invitation commands can also read secrets from standard input.
 
+The current Linux interface uses Simplified Chinese, following the macOS app's default. Install a CJK font such as the package's recommended `fonts-noto-cjk` if characters do not render.
+
 ```sh
 quietdesk view address 192.168.1.10 9999 < pairing-code.txt
 quietdesk view invite < pairing-invitation.txt

@@ -40,7 +40,7 @@ impl Decoder {
             )
         };
         let handle = NonNull::new(handle)
-            .ok_or_else(|| DeskError::platform("Unable to initialize video decoding"))?;
+            .ok_or_else(|| DeskError::platform("无法初始化视频解码"))?;
         Ok(Self { handle, codec })
     }
 
@@ -56,12 +56,12 @@ impl Decoder {
     ) -> Result<()> {
         let handle = self.handle.as_ptr();
         let length =
-            i32::try_from(bytes.len()).map_err(|_| DeskError::invalid("Video packet too large"))?;
+            i32::try_from(bytes.len()).map_err(|_| DeskError::invalid("视频数据包过大"))?;
         let status =
             unsafe { qd_decoder_send(handle, bytes.as_ptr(), length, i64::from(sequence)) };
         if status < 0 {
             return Err(DeskError::platform(format!(
-                "Decoder rejected the frame ({status})"
+                "无法解码视频帧（{status}）"
             )));
         }
         loop {
@@ -84,10 +84,10 @@ impl Decoder {
                     let decoder = match (self.codec, picture.hardware != 0) {
                         (VideoCodec::H264, true) => "H.264 · VA-API",
                         (VideoCodec::Hevc, true) => "HEVC · VA-API",
-                        (VideoCodec::H264, false) => "H.264 · software",
-                        (VideoCodec::Hevc, false) => "HEVC · software",
+                        (VideoCodec::H264, false) => "H.264 · 软件解码",
+                        (VideoCodec::Hevc, false) => "HEVC · 软件解码",
                         (VideoCodec::Av1 | VideoCodec::Unknown, _) => {
-                            return Err(DeskError::invalid("Unknown video codec"));
+                            return Err(DeskError::invalid("未知的视频编码"));
                         }
                     };
                     output(
@@ -103,7 +103,7 @@ impl Decoder {
                 }
                 _ => {
                     return Err(DeskError::platform(format!(
-                        "Decoder could not produce usable pixels ({status})"
+                        "解码器未能生成可用的画面（{status}）"
                     )));
                 }
             }
@@ -248,7 +248,7 @@ impl ViewerPlatform for Platform {
         let output = self
             .audio_output
             .clone()
-            .ok_or_else(|| DeskError::platform("System audio is unavailable"))?;
+            .ok_or_else(|| DeskError::platform("系统声音不可用"))?;
         Ok(playback::start(epoch, paused, output))
     }
 
@@ -299,7 +299,7 @@ impl ViewerPlatform for Platform {
             ViewerEvent::Control(can_control) => view.can_control = can_control,
             ViewerEvent::ClipboardText(text) => {
                 view.clipboard = Some(text);
-                view.status = "Remote text received · approve with Ctrl+Alt+Shift+5".into();
+                view.status = "已收到远端文本 · 通过工具栏或 Ctrl+Alt+Shift+5 确认复制".into();
             }
             ViewerEvent::ClipboardStatus(status) => view.status = status,
             ViewerEvent::Audio {

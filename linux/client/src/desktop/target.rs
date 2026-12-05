@@ -34,7 +34,7 @@ impl Destination {
 
     pub fn invitation(text: &str) -> Result<Self> {
         let invite = ConnectionInvitation::parse(text)
-            .ok_or_else(|| DeskError::invalid("Invalid QuietDesk pairing invitation"))?;
+            .ok_or_else(|| DeskError::invalid("无效的 QuietDesk 配对邀请"))?;
         Self::paired(
             &invite.address,
             invite.port,
@@ -85,20 +85,20 @@ impl Target {
     async fn account(&self, id: Uuid, bridge: &Arc<Bridge>) -> Result<Connection> {
         let plan = request(bridge.clone(), "account.routes", json!({"uuid": id})).await?;
         let RoutePlan::Account { target, routes } = serde_json::from_value(plan)
-            .map_err(|_| DeskError::invalid("Invalid account route plan"))?
+            .map_err(|_| DeskError::invalid("无效的同账号连接线路"))?
         else {
             return Err(DeskError::invalid(
-                "This destination requires a separate authentication flow",
+                "此设备需要通过其他方式认证",
             ));
         };
         if target.uuid != id {
             return Err(DeskError::invalid(
-                "Account route referred to another device",
+                "账号线路指向其他设备",
             ));
         }
 
         let mut failure =
-            DeskError::invalid("No supported account LAN or embedded-line route is available");
+            DeskError::invalid("没有可用的同账号局域网或内置组网线路");
         for route in routes {
             let (address, line) = match route {
                 AccountRoute::Lan { host, port } => (SocketAddr::new(host, port), None),
@@ -132,7 +132,7 @@ impl Target {
                         continue;
                     }
                     Err(_) => {
-                        failure = DeskError::Network("Account route timed out".into());
+                        failure = DeskError::Network("账号线路连接超时".into());
                         continue;
                     }
                 };
@@ -147,7 +147,7 @@ impl Target {
                     credential
                 }
                 Ok(ExchangeResult::Approved { .. }) => {
-                    return Err(DeskError::invalid("Invalid account session credential"));
+                    return Err(DeskError::invalid("无效的同账号会话凭据"));
                 }
                 Ok(ExchangeResult::Rejected(error)) => {
                     return Err(DeskError::invalid(error.message));
@@ -213,7 +213,7 @@ impl LineLease {
             .and_then(|port| u16::try_from(port).ok())
             .filter(|port| *port != 0)
             .ok_or_else(|| {
-                DeskError::invalid("Account helper supplied an invalid loopback port")
+                DeskError::invalid("账号辅助进程返回的回环端口无效")
             })?;
         Ok(Self { bridge, port })
     }

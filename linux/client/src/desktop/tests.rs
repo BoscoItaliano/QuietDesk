@@ -8,6 +8,13 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
 #[test]
+fn reconnect_status_matches_shared_chinese_connection_errors() {
+    let error = DeskError::from(io::Error::from(io::ErrorKind::ConnectionRefused));
+    let status = retry_status(RetryStatus::Deferred { reason: error.to_string() });
+    assert!(status.starts_with("窗口获得焦点后重连 · 对方拒绝连接"));
+}
+
+#[test]
 fn toolbar_routes_only_enabled_local_buttons() {
     unsafe {
         assert_eq!(qd_toolbar_action_at(1120, 20, 80, 0), 2);
