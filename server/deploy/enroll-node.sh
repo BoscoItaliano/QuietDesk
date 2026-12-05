@@ -57,10 +57,36 @@ wait_healthy() {
         else
             [ "$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$project")" = healthy ] && return 0
         fi
-        [ "$attempt" -lt 90 ] || fail 'Docker health check did not pass.'
+        if [ "$attempt" -ge 90 ]; then
+            docker inspect -f 'Container status: {{.State.Status}} (exit code {{.State.ExitCode}})' "$project" >&2 || true
+            fail "Docker health check did not pass. Check container logs locally: docker logs --tail 50 $project"
+        fi
         sleep 2
         attempt=$((attempt + 1))
     done
+}
+
+wait_headscale_https() {
+    version_url="${address%/}/version"
+    printf 'Checking Headscale HTTPS at %s before redeeming the ticket.\n' "$version_url"
+    for attempt in 1 2 3 4 5 6; do
+        if status="$(https --no-fail --max-time 5 -o /dev/null -w '%{http_code}' "$version_url")"; then
+            [ "$status" = 200 ] && return 0
+        else
+            status='transport error'
+        fi
+        case "$status" in
+            000|429|5??|'transport error') [ "$attempt" -lt 6 ] || break; sleep 2 ;;
+            *) break ;;
+        esac
+    done
+    case "$status" in
+        'transport error') ;;
+        *) status="HTTP $status" ;;
+    esac
+    printf 'Headscale HTTPS check failed: GET %s (%s).\n' "$version_url" "$status" >&2
+    printf '%s\n' 'UDP 3478 is needed for STUN but is separate from this HTTPS check.' >&2
+    fail 'The container passed its local health check. Check DNS, HTTPS certificate, and reverse proxy routing to 127.0.0.1:8080. The installer did not redeem the ticket; retry the same command before the ticket expires.'
 }
 
 if [ -f "$root/enrolled" ]; then
@@ -109,6 +135,7 @@ fi
 
 wait_healthy
 if [ "$kind" = headscale ]; then
+    wait_headscale_https
     if [ ! -s "$root/headscale.key" ]; then
         docker exec "$project" /ko-app/headscale apikeys create --expiration 90d >"$work/api-key" 2>/dev/null ||
             fail 'Could not create a Headscale management key.'
@@ -121,10 +148,18 @@ else
     credential="$work/pin"
 fi
 
-if ! status="$(https --data-urlencode "ticket@$work/ticket" --data-urlencode "kind=$kind" \
-    --data-urlencode "credential@$credential" -o /dev/null -w '%{http_code}' "$origin/node-enrollment/redeem")" ||
-    [ "$status" != 204 ]; then
-    fail 'Enrollment was not confirmed. Check the admin node list and health before generating a new ticket.'
+redeem_url="$origin/node-enrollment/redeem"
+if status="$(https --no-fail --data-urlencode "ticket@$work/ticket" --data-urlencode "kind=$kind" \
+    --data-urlencode "credential@$credential" -o /dev/null -w '%{http_code}' "$redeem_url")"; then
+    if [ "$status" != 204 ]; then
+        printf 'Enrollment confirmation failed: POST %s (HTTP %s).\n' "$redeem_url" "$status" >&2
+        if [ "$kind" = headscale ] && [ "$status" = 502 ]; then
+            printf '%s\n' 'Check the admin reverse proxy and the account server access to the Headscale HTTPS management API, database policy mode, and existing registrations.' >&2
+        fi
+        fail 'Check the admin node list and audit log before generating a new ticket. The ticket may already have been consumed.'
+    fi
+else
+    fail "Enrollment confirmation failed: POST $redeem_url (transport error). Check the admin node list and audit log before generating a new ticket; the request may already have been processed."
 fi
 touch "$root/enrolled"
 rm -f "$root/headscale.key"
