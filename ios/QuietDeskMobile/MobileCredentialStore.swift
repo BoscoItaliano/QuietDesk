@@ -574,3 +574,35 @@ public final class MobileDeviceStore: @unchecked Sendable {
         #endif
     }
 }
+
+/// The lock screen password of one controlled computer, kept for automatic unlocking.
+/// It stays in this device's Keychain and is removed when automatic unlocking is switched off.
+enum MobileUnlockPasswordStore {
+    private static func query(_ device: String) -> [CFString: Any] {
+        [kSecClass: kSecClassGenericPassword, kSecAttrService: "local.quietdesk.mobile.remote-unlock", kSecAttrAccount: device]
+    }
+
+    static func save(_ password: String, for device: String) throws {
+        try SessionUnlockRequest.validate(password)
+        let update = [kSecValueData: Data(password.utf8)] as CFDictionary
+        var status = SecItemUpdate(query(device) as CFDictionary, update)
+        if status == errSecItemNotFound {
+            var insert = query(device)
+            insert[kSecValueData] = Data(password.utf8)
+            insert[kSecAttrAccessible] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+            status = SecItemAdd(insert as CFDictionary, nil)
+        }
+        guard status == errSecSuccess else { throw DeskError.system("无法保存锁屏密码到系统安全存储", status) }
+    }
+
+    static func load(for device: String) -> String? {
+        var request = query(device)
+        request[kSecReturnData] = true
+        request[kSecMatchLimit] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(request as CFDictionary, &result) == errSecSuccess, let data = result as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func remove(for device: String) { SecItemDelete(query(device) as CFDictionary) }
+}

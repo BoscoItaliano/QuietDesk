@@ -292,6 +292,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private boolean effectLockOnDisconnect;
     private boolean effectDimBuiltIn;
     private SessionEffectsMemory effectsMemory;
+    private String deviceMemoryKey;
+    private boolean savedUnlockPending;
     private String remoteClipboardKind = "";
     private String relayPathStatus = "";
     private ConnectivityManager.NetworkCallback networkCallback;
@@ -415,7 +417,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
             record = new DeviceRecord("", getIntent().getStringExtra(EXTRA_ACCOUNT_NAME), "qd:" + nid, 5908, "",
                     false, 1920, 60, 12, "", "direct", "", "", 0);
         }
-        if (record != null) effectsMemory = new SessionEffectsMemory(this, record.id.isEmpty() ? record.address : record.id);
+        if (record != null) {
+            deviceMemoryKey = record.id.isEmpty() ? record.address : record.id;
+            effectsMemory = new SessionEffectsMemory(this, deviceMemoryKey);
+        }
         String pairingCode = accountViewer || record == null || record.requestApproval ? null : store.secrets.loadPairingCode(record.id);
         if (record == null || (!accountViewer && !record.requestApproval && pairingCode == null)) {
             finish();
@@ -2125,6 +2130,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         updatePanelStatus();
                         refreshOperationsPage(true);
                         centerOverlay.setVisibility(View.GONE);
+                        offerSavedUnlock();
                         break;
                     }
                     case "control": {
@@ -2248,9 +2254,12 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         if ("unlocked".equals(outcome) || "notLocked".equals(outcome)) {
                             remoteScreenLocked = false;
                             Toast.makeText(this, "远端屏幕已解锁", Toast.LENGTH_SHORT).show();
+                        } else if (savedUnlockPending) {
+                            Toast.makeText(this, "保存的锁屏密码未能解锁，请在“安全”中重新设置自动解锁", Toast.LENGTH_LONG).show();
                         } else if (err != null && !err.isEmpty()) {
                             Toast.makeText(this, "解锁未完成：" + err, Toast.LENGTH_SHORT).show();
                         }
+                        savedUnlockPending = false;
                         refreshOperationsPage(true);
                         break;
                     }
@@ -2819,6 +2828,20 @@ public final class SessionActivity extends Activity implements TouchInputControl
         LinearLayout actions = SessionWidgets.card(this);
         if (supportsSessionUnlock && hostCanControl) SessionWidgets.addRow(actions,
                 SessionWidgets.row(this, 0, "远端锁屏密码解锁", remoteScreenLocked ? "已锁屏" : null, true, this::showRemoteUnlockDialog));
+        if (supportsSessionUnlock && hostCanControl && deviceMemoryKey != null) {
+            boolean saved = store.secrets.loadUnlockPassword(deviceMemoryKey) != null;
+            SessionWidgets.addRow(actions, SessionWidgets.switchRow(this, "自动解锁", saved, enabled -> {
+                if (enabled) {
+                    showAutoUnlockDialog();
+                } else {
+                    store.secrets.deleteUnlockPassword(deviceMemoryKey);
+                    refreshOperationsPage(true);
+                }
+            }));
+            if (saved) SessionWidgets.addRow(actions, SessionWidgets.switchRow(this, "不询问直接解锁",
+                    store.secrets.unlocksWithoutAsking(deviceMemoryKey),
+                    direct -> store.secrets.setUnlocksWithoutAsking(deviceMemoryKey, direct)));
+        }
         if (canInjectControl()) SessionWidgets.addRow(actions, SessionWidgets.row(this, 0, "键入密码", null, true, this::showSecurePasswordDialog));
         if (actions.getChildCount() > 0) addBlock(actions);
     }
@@ -3045,6 +3068,66 @@ public final class SessionActivity extends Activity implements TouchInputControl
         return false;
     }
 
+    private void sendUnlock(String password, boolean saved) {
+        try {
+            JSONObject cmd = new JSONObject();
+            cmd.put("op", "unlockSession");
+            cmd.put("password", password);
+            savedUnlockPending = saved;
+            NativeBridge.viewerCommand(sessionHandle, cmd.toString());
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** On a connection that finds the computer locked, unlocks with the saved password or asks first. */
+    private void offerSavedUnlock() {
+        if (!remoteScreenLocked || !supportsSessionUnlock || !hostCanControl || deviceMemoryKey == null) return;
+        String password = store.secrets.loadUnlockPassword(deviceMemoryKey);
+        if (password == null) return;
+        if (store.secrets.unlocksWithoutAsking(deviceMemoryKey)) {
+            sendUnlock(password, true);
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("远端电脑已锁屏")
+                .setMessage("是否使用保存的锁屏密码解锁？")
+                .setPositiveButton("解锁", (d, w) -> {
+                    String current = store.secrets.loadUnlockPassword(deviceMemoryKey);
+                    if (current != null) sendUnlock(current, true);
+                })
+                .setNegativeButton(getString(R.string.cancel), null)
+                .show();
+    }
+
+    private void showAutoUnlockDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(18);
+        box.setPadding(pad, dp(12), pad, dp(4));
+        final EditText input = new EditText(this);
+        input.setHint("输入远端系统登录密码");
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        input.setSingleLine(true);
+        box.addView(input);
+        new AlertDialog.Builder(this)
+                .setTitle("自动解锁")
+                .setMessage("密码加密保存在本机，关闭自动解锁即删除。连接到锁屏的电脑时会询问是否解锁。")
+                .setView(box)
+                .setPositiveButton("保存", (d, w) -> {
+                    String password = input.getText().toString();
+                    input.setText("");
+                    if (!password.isEmpty()) {
+                        try {
+                            store.secrets.saveUnlockPassword(deviceMemoryKey, password, false);
+                        } catch (Exception error) {
+                            Toast.makeText(this, "无法保存锁屏密码", Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                })
+                .setOnDismissListener(d -> refreshOperationsPage(true))
+                .show();
+    }
+
     private void showRemoteUnlockDialog() {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -3063,15 +3146,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 .setPositiveButton("解锁", (d, w) -> {
                     String pwd = pwdInput.getText().toString();
                     pwdInput.setText("");
-                    if (!pwd.isEmpty()) {
-                        try {
-                            JSONObject cmd = new JSONObject();
-                            cmd.put("op", "unlockSession");
-                            cmd.put("password", pwd);
-                            NativeBridge.viewerCommand(sessionHandle, cmd.toString());
-                        } catch (Exception ignored) {
-                        }
-                    }
+                    if (!pwd.isEmpty()) sendUnlock(pwd, false);
                 })
                 .setNegativeButton(getString(R.string.cancel), null)
                 .show();

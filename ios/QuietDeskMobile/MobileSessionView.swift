@@ -158,8 +158,15 @@ struct MobileSessionContainerView: View {
             if let result {
                 let fallback = result.outcome == .unlocked ? "远端已成功解锁" :
                     (result.outcome == .notLocked ? "远端当前未处于锁屏状态" : "远端解锁失败")
-                showMessage(result.error ?? fallback, seconds: 5)
+                showMessage(session.savedUnlockPasswordRejected ? "保存的锁屏密码未能解锁，请在“安全”中重新设置自动解锁"
+                            : result.error ?? fallback, seconds: 5)
             }
+        }
+        .alert(QuietDeskText.text("远端电脑已锁屏"), isPresented: $session.autoUnlockOffered) {
+            Button(QuietDeskText.text("取消"), role: .cancel) {}
+            Button(QuietDeskText.text("解锁")) { session.unlockWithSavedPassword() }
+        } message: {
+            Text(QuietDeskText.text("是否使用保存的锁屏密码解锁？"))
         }
         .onChange(of: session.pushToTalk.error) { _, error in
             if let error { showMessage(error, seconds: 5) }

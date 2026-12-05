@@ -130,6 +130,29 @@ public final class SecureCredentialStore {
         }
     }
 
+    /** Keeps one controlled computer's lock screen password for automatic unlocking; {@code direct} skips the question. */
+    public void saveUnlockPassword(String device, String password, boolean direct) throws Exception {
+        if (!prefs.edit().putString("unlock_" + device, encrypt(password)).putBoolean("unlock_direct_" + device, direct).commit()) {
+            throw new IllegalStateException("无法保存锁屏密码");
+        }
+    }
+
+    public String loadUnlockPassword(String device) {
+        return decrypt(prefs.getString("unlock_" + device, null));
+    }
+
+    public boolean unlocksWithoutAsking(String device) {
+        return prefs.getBoolean("unlock_direct_" + device, false);
+    }
+
+    public void setUnlocksWithoutAsking(String device, boolean direct) {
+        prefs.edit().putBoolean("unlock_direct_" + device, direct).apply();
+    }
+
+    public void deleteUnlockPassword(String device) {
+        prefs.edit().remove("unlock_" + device).remove("unlock_direct_" + device).apply();
+    }
+
     public void deletePairingCode(String recordId) {
         prefs.edit().remove("code_" + recordId).apply();
     }

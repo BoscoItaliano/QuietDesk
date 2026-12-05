@@ -40,6 +40,7 @@ struct MobileOperationsPanel: View {
     @State private var recordingExportStatus: String?
     @State private var chatDraft = ""
     @State private var unlockPrompt = false
+    @State private var autoUnlockPrompt = false
     @State private var unlockPassword = ""
     @ScaledMetric(relativeTo: .body) private var headingSize: CGFloat = 16
     @ScaledMetric(relativeTo: .body) private var sectionSize: CGFloat = 14
@@ -137,6 +138,22 @@ struct MobileOperationsPanel: View {
                 }
             }
             .disabled(unlockPassword.isEmpty)
+        }
+        .alert(QuietDeskText.text("自动解锁"), isPresented: $autoUnlockPrompt) {
+            SecureField(QuietDeskText.text("输入被控电脑锁屏密码"), text: $unlockPassword)
+            Button(QuietDeskText.text("取消"), role: .cancel) { unlockPassword = "" }
+            Button(QuietDeskText.text("保存")) {
+                do {
+                    try session.enableAutoUnlock(password: unlockPassword, direct: false)
+                    onMessage(QuietDeskText.text("已保存锁屏密码，连接到锁屏的电脑时会询问是否解锁"))
+                } catch {
+                    onMessage(error.localizedDescription)
+                }
+                unlockPassword = ""
+            }
+            .disabled(unlockPassword.isEmpty)
+        } message: {
+            Text(QuietDeskText.text("密码只保存在本机钥匙串中，关闭自动解锁即删除。"))
         }
     }
 
@@ -376,6 +393,18 @@ struct MobileOperationsPanel: View {
                     if hasUnlockRow {
                         SessionRow(title: "远端锁屏密码解锁", value: session.remoteScreenLocked ? "已锁屏" : nil, chevron: true) {
                             unlockPrompt = true
+                        }
+                        SessionDivider()
+                        SessionSwitchRow(title: "自动解锁", value: Binding {
+                            session.autoUnlock != .off
+                        } set: { enabled in
+                            if enabled { autoUnlockPrompt = true } else { session.disableAutoUnlock() }
+                        })
+                        if session.autoUnlock != .off {
+                            SessionDivider()
+                            SessionSwitchRow(title: "不询问直接解锁", value: Binding {
+                                session.autoUnlock == .direct
+                            } set: { session.setAutoUnlockDirect($0) })
                         }
                         if session.effectiveCanControl { SessionDivider() }
                     }

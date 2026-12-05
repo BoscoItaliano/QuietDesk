@@ -168,6 +168,15 @@ public final class MobileViewerSession: ObservableObject {
     @Published public private(set) var supportsSessionUnlock: Bool = false
     @Published public private(set) var remoteScreenLocked: Bool = false
     @Published public private(set) var lastUnlockResult: SessionUnlockResult?
+    public enum AutoUnlock: String, Sendable { case off, ask, direct }
+    /// Whether a saved lock screen password unlocks this computer when a connection finds it locked.
+    @Published public private(set) var autoUnlock: AutoUnlock = .off
+    /// True while the user is being asked whether to unlock with the saved password.
+    @Published public var autoUnlockOffered = false
+    /// True when the last failed unlock used the saved password, which is then probably out of date.
+    @Published public private(set) var savedUnlockPasswordRejected = false
+    private var autoUnlockRequestID: UUID?
+    private var autoUnlockKey: String? { gameKeyProfileID.map { "autoUnlock." + $0 } }
     @Published public private(set) var supportsDesktopActions: Bool = false
     @Published public private(set) var supportsShowDesktop: Bool = false
     @Published public private(set) var supportsLockScreenAction: Bool = false
@@ -469,6 +478,9 @@ public final class MobileViewerSession: ObservableObject {
         let savedEffects = effectsMemoryKey.flatMap { UserDefaults.standard.data(forKey: $0) }
             .flatMap { try? JSONDecoder().decode(SessionEffectsState.self, from: $0) }
         effectsMemory = SessionEffectsMemory(remembered: savedEffects ?? SessionEffectsState())
+        autoUnlock = autoUnlockKey.flatMap { UserDefaults.standard.string(forKey: $0) }.flatMap(AutoUnlock.init) ?? .off
+        if autoUnlock != .off, gameKeyProfileID.flatMap(MobileUnlockPasswordStore.load) == nil { autoUnlock = .off }
+        autoUnlockOffered = false
         self.hostName = target.displayTitle
         self.backoff.reset()
         self.decodedFrameCount = 0
@@ -854,11 +866,51 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     public func unlockRemoteScreen(password: String) throws {
+        try sendUnlock(password: password, saved: false)
+    }
+
+    private func sendUnlock(password: String, saved: Bool) throws {
         guard phase == .connected, supportsSessionUnlock, canControl, let peer = controlPeer else {
             throw DeskError.invalid("当前连接不支持远端锁屏解锁或尚未开放控制权限")
         }
         let req = try SessionUnlockRequest(password: password)
+        autoUnlockRequestID = saved ? req.id : nil
         peer.send(try Wire.json(.sessionUnlockRequest, req))
+    }
+
+    /// Saves `password` for this computer and switches automatic unlocking on; `direct` skips the question.
+    public func enableAutoUnlock(password: String, direct: Bool) throws {
+        guard let device = gameKeyProfileID, let key = autoUnlockKey else { throw DeskError.invalid("此连接无法保存锁屏密码") }
+        try MobileUnlockPasswordStore.save(password, for: device)
+        autoUnlock = direct ? .direct : .ask
+        UserDefaults.standard.set(autoUnlock.rawValue, forKey: key)
+        savedUnlockPasswordRejected = false
+    }
+
+    /// Keeps the saved password and changes only whether the user is asked first.
+    public func setAutoUnlockDirect(_ direct: Bool) {
+        guard autoUnlock != .off, let key = autoUnlockKey else { return }
+        autoUnlock = direct ? .direct : .ask
+        UserDefaults.standard.set(autoUnlock.rawValue, forKey: key)
+    }
+
+    public func disableAutoUnlock() {
+        if let device = gameKeyProfileID { MobileUnlockPasswordStore.remove(for: device) }
+        if let key = autoUnlockKey { UserDefaults.standard.removeObject(forKey: key) }
+        autoUnlock = .off
+        autoUnlockOffered = false
+    }
+
+    /// Types the saved password on the locked computer.
+    public func unlockWithSavedPassword() {
+        autoUnlockOffered = false
+        guard let password = gameKeyProfileID.flatMap(MobileUnlockPasswordStore.load) else { return }
+        try? sendUnlock(password: password, saved: true)
+    }
+
+    private func offerAutoUnlockIfLocked() {
+        guard remoteScreenLocked, supportsSessionUnlock, canControl, autoUnlock != .off else { return }
+        if autoUnlock == .direct { unlockWithSavedPassword() } else { autoUnlockOffered = true }
     }
 
     public func supportsDesktopAction(_ action: RemoteDesktopAction) -> Bool {
@@ -1715,6 +1767,7 @@ public final class MobileViewerSession: ObservableObject {
                 if hello.sessionEffects == true, let remembered = effectsMemory.connectionState {
                     peer.send(try Wire.json(.sessionEffectsRequest, SessionEffectsRequest(state: remembered)))
                 }
+                offerAutoUnlockIfLocked()
 
                 if hello.clipboardSync == true {
                     let clip = MobileClipboardCoordinator(baseDirectory: clipboardBaseDirectory) { [weak peer] msg in
@@ -2028,6 +2081,8 @@ public final class MobileViewerSession: ObservableObject {
             case .sessionUnlockResult:
                 guard supportsSessionUnlock else { return }
                 let res = try Wire.readJSON(SessionUnlockResult.self, message.payload)
+                savedUnlockPasswordRejected = res.outcome == .failed && res.id == autoUnlockRequestID
+                autoUnlockRequestID = nil
                 lastUnlockResult = res
                 if res.outcome == .unlocked || res.outcome == .notLocked {
                     remoteScreenLocked = false
