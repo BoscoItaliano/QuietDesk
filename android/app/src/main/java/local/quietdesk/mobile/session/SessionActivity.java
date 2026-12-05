@@ -294,6 +294,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private SessionEffectsMemory effectsMemory;
     private String deviceMemoryKey;
     private boolean savedUnlockPending;
+    private Runnable exitLockTimeout;
     private String remoteClipboardKind = "";
     private String relayPathStatus = "";
     private ConnectivityManager.NetworkCallback networkCallback;
@@ -718,6 +719,39 @@ public final class SessionActivity extends Activity implements TouchInputControl
         });
     }
 
+    /**
+     * Leaves the session and says whether the host locked, when "lock on disconnect" is on. The host locks by
+     * itself after the connection is gone, so the lock is asked for and acknowledged before leaving.
+     */
+    private void finishReportingLock() {
+        if (exitLockTimeout != null) return;
+        if (!connected || !supportsSessionLock || !effectLockOnDisconnect) {
+            finish();
+            return;
+        }
+        if (!sendDesktopAction("lockScreen")) {
+            finishWithLockReport("已断开。被控端会在断开后自行锁屏，但此连接无法确认结果；下次连接时会显示它是否处于锁屏。", false);
+            return;
+        }
+        exitLockTimeout = () -> finishWithLockReport("已断开。未收到被控端的锁屏回执，无法确认是否已锁屏；下次连接时会显示它是否处于锁屏。", false);
+        uiHandler.postDelayed(exitLockTimeout, 2000);
+    }
+
+    private void finishWithLockReport(String message, boolean confirmed) {
+        if (exitLockTimeout != null) uiHandler.removeCallbacks(exitLockTimeout);
+        exitLockTimeout = null;
+        if (confirmed) setLockUnconfirmed(false);
+        Toast.makeText(getApplicationContext(), message, Toast.LENGTH_LONG).show();
+        finish();
+    }
+
+    private void setLockUnconfirmed(boolean unconfirmed) {
+        if (deviceMemoryKey == null) return;
+        android.content.SharedPreferences preferences = getSharedPreferences("quietdesk_session_effects", Context.MODE_PRIVATE);
+        if (unconfirmed) preferences.edit().putBoolean("lock_unconfirmed_" + deviceMemoryKey, true).apply();
+        else preferences.edit().remove("lock_unconfirmed_" + deviceMemoryKey).apply();
+    }
+
     private void requestDisconnect() {
         if (!connected) {
             finish();
@@ -727,7 +761,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 .setTitle(getString(R.string.disconnect_prompt))
                 .setMessage(getString(R.string.disconnect_detail, currentHostName()))
                 .setNegativeButton(getString(R.string.cancel), null)
-                .setPositiveButton(getString(R.string.disconnect), (dialog, which) -> finish())
+                .setPositiveButton(getString(R.string.disconnect), (dialog, which) -> finishReportingLock())
                 .show();
     }
 
@@ -2130,6 +2164,12 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         updatePanelStatus();
                         refreshOperationsPage(true);
                         centerOverlay.setVisibility(View.GONE);
+                        if (deviceMemoryKey != null && getSharedPreferences("quietdesk_session_effects", Context.MODE_PRIVATE)
+                                .getBoolean("lock_unconfirmed_" + deviceMemoryKey, false)) {
+                            setLockUnconfirmed(false);
+                            showTransientMessage(remoteScreenLocked ? "上次断开后的自动锁屏已生效：被控端处于锁屏状态。"
+                                    : "上次断开后被控端当前未处于锁屏状态，自动锁屏可能没有生效。", SessionPalette.LABEL, 6000);
+                        }
                         offerSavedUnlock();
                         break;
                     }
@@ -2238,6 +2278,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         effectPrivacy = ev.optBoolean("privacy", false);
                         effectLockOnDisconnect = ev.optBoolean("lockOnDisconnect", false);
                         effectDimBuiltIn = ev.optBoolean("dimBuiltInDisplay", false);
+                        setLockUnconfirmed(effectLockOnDisconnect);
                         if (effectsMemory != null) {
                             effectsMemory.confirmed(SessionEffectsMemory.flags(effectMuted, effectPrivacy, effectLockOnDisconnect, effectDimBuiltIn));
                         }
@@ -2265,6 +2306,11 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     }
                     case "desktopAction": {
                         String err = ev.isNull("error") ? null : ev.optString("error", null);
+                        if (exitLockTimeout != null) {
+                            if (err == null || err.isEmpty()) finishWithLockReport("已断开，被控端已锁屏。", true);
+                            else finishWithLockReport("已断开，但锁屏指令未成功：" + err + "。被控端仍会在断开后自行锁屏，下次连接时会显示它是否处于锁屏。", false);
+                            break;
+                        }
                         String outcome = ev.optString("powerOutcome", "");
                         String message = switch (outcome) {
                             case "submitted" -> "远端系统已接受操作请求";
@@ -2390,6 +2436,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     }
                     case "ended": {
                         diagnosticReport.end(!ev.optBoolean("localStop") && !ev.optBoolean("hostEnded"));
+                        if (connected && supportsSessionLock && effectLockOnDisconnect && !ev.optBoolean("localStop")) {
+                            Toast.makeText(this, "连接已中断，无法确认锁屏结果；重新连接后会显示被控端是否处于锁屏。", Toast.LENGTH_LONG).show();
+                        }
                         clearDisconnectedSessionUi();
                         boolean canRetry = ev.optBoolean("retryable", false)
                                 && !ev.optBoolean("localStop", false) && !ev.optBoolean("hostEnded", false);

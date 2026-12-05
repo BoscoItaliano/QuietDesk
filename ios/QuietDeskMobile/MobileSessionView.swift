@@ -162,6 +162,9 @@ struct MobileSessionContainerView: View {
                             : result.error ?? fallback, seconds: 5)
             }
         }
+        .onChange(of: session.lockReport) { _, report in
+            if let report { showMessage(report, seconds: 6) }
+        }
         .alert(QuietDeskText.text("远端电脑已锁屏"), isPresented: $session.autoUnlockOffered) {
             Button(QuietDeskText.text("取消"), role: .cancel) {}
             Button(QuietDeskText.text("解锁")) { session.unlockWithSavedPassword() }

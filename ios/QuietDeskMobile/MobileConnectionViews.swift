@@ -698,10 +698,13 @@ struct MobileRootView: View {
     }
 
     private func closeSession() {
-        viewModel.activeSession?.disconnect()
+        let session = viewModel.activeSession
         viewModel.activeSession = nil
         showingSession = false
         viewModel.reload()
+        session?.disconnectReportingLock { [viewModel] report in
+            if let report { viewModel.alertMessage = report }
+        }
     }
 
     private func openEditor(_ draft: ConnectionEditorDraft = ConnectionEditorDraft()) {

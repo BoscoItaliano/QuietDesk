@@ -503,6 +503,46 @@ public final class MobileViewerSession: ObservableObject {
         dialAttempt(attemptNumber: max(1, backoff.attempt))
     }
 
+    /// A sentence about the host lock that the session view shows once, such as the state found after an unconfirmed lock.
+    @Published public private(set) var lockReport: String?
+    private var exitLock: (id: UUID, report: (String?) -> Void, timeout: Task<Void, Never>)?
+    /// Set while "lock on disconnect" is on and no disconnect has confirmed the lock yet.
+    private var lockUnconfirmedKey: String? { gameKeyProfileID.map { "lockOnDisconnectUnconfirmed." + $0 } }
+
+    /// Disconnects and tells `report` whether the host locked, when "lock on disconnect" is on; nil when it is off.
+    /// The host locks by itself after the connection is gone, so the lock is asked for and acknowledged first.
+    public func disconnectReportingLock(_ report: @escaping (String?) -> Void) {
+        guard exitLock == nil else { return }
+        guard phase == .connected, supportsSessionLock, sessionEffects.lockOnDisconnect else {
+            disconnect()
+            report(nil)
+            return
+        }
+        let request = DesktopActionRequest(action: .lockScreen)
+        guard effectiveCanControl, supportsDesktopAction(.lockScreen), let peer = controlPeer,
+              let message = try? Wire.json(.desktopActionRequest, request) else {
+            disconnect()
+            report("已断开。被控端会在断开后自行锁屏，但此连接无法确认结果；下次连接时会显示它是否处于锁屏。")
+            return
+        }
+        let timeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled else { return }
+            self?.finishExitLock(id: request.id, "已断开。未收到被控端的锁屏回执，无法确认是否已锁屏；下次连接时会显示它是否处于锁屏。")
+        }
+        exitLock = (request.id, report, timeout)
+        peer.send(message)
+    }
+
+    private func finishExitLock(id: UUID, _ message: String, confirmed: Bool = false) {
+        guard let pending = exitLock, pending.id == id else { return }
+        exitLock = nil
+        pending.timeout.cancel()
+        if confirmed, let key = lockUnconfirmedKey { UserDefaults.standard.removeObject(forKey: key) }
+        disconnect()
+        pending.report(message)
+    }
+
     public func disconnect() {
         diagnosticEndingLocally = true
         stopInternal(reason: "已断开连接", resetTarget: true)
@@ -1767,6 +1807,11 @@ public final class MobileViewerSession: ObservableObject {
                 if hello.sessionEffects == true, let remembered = effectsMemory.connectionState {
                     peer.send(try Wire.json(.sessionEffectsRequest, SessionEffectsRequest(state: remembered)))
                 }
+                if let key = lockUnconfirmedKey, UserDefaults.standard.bool(forKey: key) {
+                    UserDefaults.standard.removeObject(forKey: key)
+                    lockReport = hello.screenLocked == true ? "上次断开后的自动锁屏已生效：被控端处于锁屏状态。"
+                        : "上次断开后被控端当前未处于锁屏状态，自动锁屏可能没有生效。"
+                }
                 offerAutoUnlockIfLocked()
 
                 if hello.clipboardSync == true {
@@ -2077,6 +2122,10 @@ public final class MobileViewerSession: ObservableObject {
                 let res = try Wire.readJSON(SessionEffectsResult.self, message.payload)
                 effectsMemory.confirmed(res)
                 sessionEffects = res.state
+                if let key = lockUnconfirmedKey {
+                    if res.state.lockOnDisconnect { UserDefaults.standard.set(true, forKey: key) }
+                    else { UserDefaults.standard.removeObject(forKey: key) }
+                }
 
             case .sessionUnlockResult:
                 guard supportsSessionUnlock else { return }
@@ -2091,6 +2140,14 @@ public final class MobileViewerSession: ObservableObject {
             case .desktopActionResult:
                 guard supportsDesktopActions else { return }
                 let res = try Wire.readJSON(DesktopActionResult.self, message.payload)
+                if let pending = exitLock, pending.id == res.id {
+                    if let error = res.error {
+                        finishExitLock(id: res.id, "已断开，但锁屏指令未成功：\(error)。被控端仍会在断开后自行锁屏，下次连接时会显示它是否处于锁屏。")
+                    } else {
+                        finishExitLock(id: res.id, "已断开，被控端已锁屏。", confirmed: true)
+                    }
+                    return
+                }
                 lastDesktopActionError = res.error
 
             case .cursorControl:
@@ -2498,6 +2555,9 @@ public final class MobileViewerSession: ObservableObject {
         pendingAudioRequestID = nil
         pendingDisplayRequestID = nil
         effectsMemory.cancel()
+        if !diagnosticEndingLocally, supportsSessionLock, sessionEffects.lockOnDisconnect {
+            lockReport = "连接已中断，无法确认锁屏结果；重新连接后会显示被控端是否处于锁屏。"
+        }
         audioPlayer.stop()
         remoteAudioEnabled = false
         remoteAudioPending = false
