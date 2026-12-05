@@ -348,11 +348,13 @@ struct AccountView: View {
     }
 
     private func peerDescription(_ peer: AccountPeerState) -> String {
+        let identity = (try? AccountAddress(nid: peer.nid))?.displayName ?? peer.uuid.uuidString
+        let deviceID = QuietDeskText.text("设备 ID") + " " + identity
         if peer.status == .offline && peer.lastSeen > 0 {
             let date = Date(timeIntervalSince1970: Double(peer.lastSeen))
-            return "\(platformTitle(peer.platform)) · 离线 · 最后在线 \(date.formatted(date: .abbreviated, time: .shortened))"
+            return "\(platformTitle(peer.platform)) · 离线 · 最后在线 \(date.formatted(date: .abbreviated, time: .shortened)) · \(deviceID)"
         }
-        return "\(platformTitle(peer.platform)) · \(peer.status.title)"
+        return "\(platformTitle(peer.platform)) · \(peer.status.title) · \(deviceID)"
     }
 
     private func platformTitle(_ platform: String) -> String {

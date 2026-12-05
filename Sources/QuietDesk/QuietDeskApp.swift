@@ -1367,15 +1367,6 @@ struct DeskView: View {
 
                 Spacer(minLength: 0)
 
-                Button {
-                    models.workspaceSection = .account
-                } label: {
-                    Image(systemName: "person.crop.circle")
-                }
-                .buttonStyle(DeskButtonStyle(.quiet, compact: true))
-                .accessibilityLabel(QuietDeskText.text("账号"))
-                .disabled(roleLocked && models.workspaceSection != .account)
-
                 Menu {
                     ForEach(models.viewer.connections) { record in
                         Button(ConnectionEntryPresentation.title(record)) {
