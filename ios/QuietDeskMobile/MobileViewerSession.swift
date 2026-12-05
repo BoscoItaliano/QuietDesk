@@ -1418,7 +1418,11 @@ public final class MobileViewerSession: ObservableObject {
                 self.accountTask = nil
                 self.awaitingIDConfirmation = false
                 let kernelError = error as? AccountKernelError
-                if self.accountSessionPreviouslyEstablished && kernelError?.code == "network" {
+                let awaitingHostUpdate = self.hostUpdateRestartStartedAt.map {
+                    HostUpdateRestartNotice.reconnectDelay(startedAt: $0, now: SessionClock.uptime) != nil
+                } ?? false
+                if (self.accountSessionPreviouslyEstablished && kernelError?.code == "network")
+                    || (awaitingHostUpdate && HostUpdateRestartNotice.shouldRetryAccountSetupError(error)) {
                     self.scheduleReconnect(reason: error.localizedDescription, hadEstablishedSession: true, peerRetryable: true)
                 } else {
                     if error is MobileIDCodeRequired || kernelError?.code == "bad_secret" {
@@ -2213,6 +2217,9 @@ public final class MobileViewerSession: ObservableObject {
             case .hostUpdateRestart:
                 _ = try HostUpdateRestartNotice.read(message.payload)
                 hostUpdateRestartStartedAt = SessionClock.uptime
+                if let id = accountTargetID {
+                    account?.invalidateCredential(for: id)
+                }
 
             case .video:
                 let receivedAt = SessionClock.uptime
@@ -2412,6 +2419,9 @@ public final class MobileViewerSession: ObservableObject {
             forceRelayNextAttempt = true
             dialAttempt(attemptNumber: max(1, backoff.attempt))
             return
+        }
+        if hostUpdateRestartStartedAt != nil, let id = accountTargetID {
+            account?.invalidateCredential(for: id)
         }
         forceRelayNextAttempt = retainMandatoryRelay
         scheduleReconnect(reason: reason, hadEstablishedSession: hadEstablishedSession, peerRetryable: peerRetryable)

@@ -1,4 +1,5 @@
 import Foundation
+import Network
 
 /// A host advertises this optional extension in Hello; only a subscribed viewer receives an ending notice.
 public struct SessionTermination: Codable, Equatable, Sendable {
@@ -59,6 +60,37 @@ public struct HostUpdateRestartNotice: Codable, Equatable, Sendable {
         let elapsed = now - startedAt
         guard elapsed.isFinite, elapsed < maximumWaitSeconds else { return nil }
         return min(maximumWaitSeconds - elapsed, elapsed < 60 ? fastReconnectInterval : 5)
+    }
+
+    /// Account route and handshake setup errors that remain transient while the host updates and relaunches.
+    /// Authentication, authorization, quota and proxy configuration failures stay terminal.
+    public static func shouldRetryAccountSetupError(_ error: any Error) -> Bool {
+        if let exchange = error as? AccountExchangeFailure {
+            if let kernel = exchange.underlyingError as? AccountKernelError {
+                return shouldRetryAccountKernelError(kernel)
+            }
+            if let proxy = exchange.underlyingError as? OutboundProxy.Failure { return proxy.retryable }
+            if let service = exchange.underlyingError as? RelayServiceError { return service.retryable }
+            if let transport = exchange.underlyingError as? RelayTransportError { return transport.retryable }
+            return true
+        }
+        if let kernel = error as? AccountKernelError {
+            return shouldRetryAccountKernelError(kernel)
+        }
+        if let proxy = error as? OutboundProxy.Failure { return proxy.retryable }
+        if let service = error as? RelayServiceError { return service.retryable }
+        if let transport = error as? RelayTransportError { return transport.retryable }
+        if error is NWError { return true }
+        return false
+    }
+
+    private static func shouldRetryAccountKernelError(_ error: AccountKernelError) -> Bool {
+        switch error.code {
+        case "no_route", "network", "unsupported", "offline", "timeout", "unavailable":
+            return true
+        default:
+            return false
+        }
     }
 
     public func message() throws -> Message {

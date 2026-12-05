@@ -5285,7 +5285,8 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func beginAccountConnection(_ attempt: AccountViewerAttempt, reuseCredential: Bool = true) {
-        guard attempt.destination.matches(services.account.snapshot), peer == nil, !systemSleeping else { return }
+        guard attempt.destination.matches(services.account.snapshot), peer == nil, !systemSleeping,
+              !expireHostUpdateWaitIfNeeded() else { return }
         attempt.work?.cancel()
         attempt.lease?.close()
         let runner = AccountRouteRunner(bridge: services.account.bridge)
@@ -5299,14 +5300,16 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         active = true
         working = true
-        status = reconnecting ? "正在重新连接账号设备…" : "正在选择账号线路…"
+        status = viewerSession.awaitingHostUpdate?.status ?? (reconnecting ? "正在重新连接账号设备…" : "正在选择账号线路…")
         if activity == nil {
             activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "账号桌面连接")
         }
+        // A host that is updating and restarting drops its in-memory account credentials; always renegotiate QDAX.
+        let allowCachedCredential = reuseCredential && viewerSession.awaitingHostUpdate == nil
         attempt.work = Task { [weak self, weak attempt] in
             guard let self, let attempt else { return }
             do {
-                let resolved = try await runner.connect(requested, cached: reuseCredential ? attempt.cache : nil,
+                let resolved = try await runner.connect(requested, cached: allowCachedCredential ? attempt.cache : nil,
                     secret: secret, trusted: trusted, peerAssist: screenWallTile == nil ? effectiveRelayPeerAssist : .off,
                     requireProxy: attempt.requiresProxy,
                     allowPublicDirect: attempt.allowsPublicDirect,
@@ -5315,8 +5318,24 @@ final class DeskModel: ObservableObject, Identifiable {
                         await self?.waitingForIDResult(attempt, generation: token)
                     })
                 guard !Task.isCancelled, generation == token, accountAttempt === attempt,
-                      requested.matches(services.account.snapshot),
-                      resolved.session.map({ self.services.account.snapshot?.endedSessions?.contains($0) != true }) ?? true else {
+                      requested.matches(services.account.snapshot) else {
+                    resolved.lease.close()
+                    if let session = resolved.session {
+                        let bridge = services.account.bridge
+                        Task.detached { try? await AccountIDConnection.end(session, result: .failed, through: bridge) }
+                    }
+                    return
+                }
+                if let session = resolved.session, self.services.account.snapshot?.endedSessions?.contains(session) == true {
+                    resolved.lease.close()
+                    let bridge = services.account.bridge
+                    Task.detached { try? await AccountIDConnection.end(session, result: .failed, through: bridge) }
+                    let message = "账号会话已结束"
+                    stop(reason: message)
+                    connectionError = message
+                    return
+                }
+                if expireHostUpdateWaitIfNeeded() {
                     resolved.lease.close()
                     if let session = resolved.session {
                         let bridge = services.account.bridge
@@ -5348,6 +5367,12 @@ final class DeskModel: ObservableObject, Identifiable {
                 return
             } catch {
                 guard generation == token, accountAttempt === attempt else { return }
+                if expireHostUpdateWaitIfNeeded() { return }
+                if let update = viewerSession.awaitingHostUpdate, target != nil,
+                   HostUpdateRestartNotice.shouldRetryAccountSetupError(error) {
+                    scheduleReconnect(update.status)
+                    return
+                }
                 if reconnecting, (error as? AccountKernelError)?.code == "no_route", effectiveAutoReconnect, target != nil {
                     scheduleReconnect(error.localizedDescription)
                     return
@@ -6583,9 +6608,28 @@ final class DeskModel: ObservableObject, Identifiable {
                     return
                 }
                 if let update = self.viewerSession.awaitingHostUpdate {
+                    let wasConnected = self.connected
+                    if let account = self.accountAttempt {
+                        let rejectedCache = !wasConnected && account.reusedCredential && viewer?.helloReceived != true
+                        let crossAccount = account.serviceSession != nil
+                        let failedPublicDirect = !wasConnected && viewer?.helloReceived != true && account.lease?.route.kind == .publicDirect
+                        // A restarting host drops its in-memory account credentials; never keep retrying a stale cache.
+                        account.cache = nil
+                        if failedPublicDirect {
+                            self.clearSession()
+                            account.allowsPublicDirect = false
+                            self.beginAccountConnection(account, reuseCredential: false)
+                            return
+                        }
+                        if rejectedCache && !crossAccount {
+                            self.clearSession()
+                            self.scheduleReconnect(update.status)
+                            return
+                        }
+                    }
                     // Port refusal while the host relaunches is a network failure even if ordinary
                     // automatic reconnect would stop. Keep authentication and protocol errors terminal.
-                    if self.connected || retryable || (relayError == nil && mayTryAlternate) {
+                    if wasConnected || retryable || (relayError == nil && mayTryAlternate) {
                         self.clearSession()
                         self.scheduleReconnect(update.status)
                     } else {
@@ -6717,6 +6761,8 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func beginHostUpdateWait(_ notice: HostUpdateRestartNotice) {
         guard viewerSession.awaitingHostUpdate == nil else { return }
+        // In-memory account session credentials on the host will not survive its restart.
+        accountAttempt?.cache = nil
         let update = ViewerSession.HostUpdateWait(version: notice.targetVersion, startedAt: SessionClock.now)
         viewerSession.awaitingHostUpdate = update
         retryBackoff.reset()

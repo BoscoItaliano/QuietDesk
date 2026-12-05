@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
-import QuietDeskCore
+import Network
+@testable import QuietDeskCore
 
 func runUpdateManifestChecks() {
     run("Signed update manifests authenticate original payload bytes before parsing") {
@@ -264,6 +265,65 @@ func runUpdateManifestChecks() {
         try check(delay(178) == 2, "A retry extended beyond the restart deadline")
         try check(delay(180) == nil && delay(181) == nil && delay(.infinity) == nil,
                   "An expired restart still allowed automatic reconnect")
+    }
+
+    run("Host update restart retries transient account setup errors and keeps auth or policy failures terminal") {
+        let retryable: [any Error] = [
+            AccountKernelError(code: "no_route", message: "对方设备已离线"),
+            AccountKernelError(code: "network", message: "线路连接超时"),
+            AccountKernelError(code: "unsupported", message: "对端版本不支持账号直连"),
+            AccountKernelError(code: "offline", message: "offline"),
+            AccountKernelError(code: "timeout", message: "timeout"),
+            AccountKernelError(code: "unavailable", message: "unavailable"),
+            AccountExchangeFailure(stage: .afterHostReply, sentPrefix: true, underlyingError: DeskError.invalid("账号握手连接已中断")),
+            AccountExchangeFailure(stage: .beforeHostReply, sentPrefix: true, underlyingError: NWError.posix(.ECONNRESET)),
+            AccountExchangeFailure(stage: .beforeHostReply, sentPrefix: false, underlyingError: AccountKernelError(code: "no_route", message: "offline")),
+            RelayServiceError.offline,
+            RelayServiceError.timeout,
+            RelayServiceError.busy,
+            RelayServiceError.capacity,
+            RelayServiceError.expired,
+            RelayTransportError.network,
+            RelayTransportError.timeout,
+            OutboundProxy.Failure.connection,
+            NWError.posix(.ECONNREFUSED),
+        ]
+        for error in retryable {
+            try check(HostUpdateRestartNotice.shouldRetryAccountSetupError(error),
+                      "Transient restart error was treated as terminal: \(error)")
+        }
+
+        let terminal: [any Error] = [
+            AccountKernelError(code: "id_code_required", message: "请输入对方的验证码或固定密码。"),
+            AccountKernelError(code: "denied", message: "对方拒绝了账号连接"),
+            AccountKernelError(code: "not_allowed", message: "对方未允许此类连接。"),
+            AccountKernelError(code: "locked", message: "对方已暂时锁定"),
+            AccountKernelError(code: "unattended_pin_locked", message: "无人值守尝试过多"),
+            AccountKernelError(code: "quota_exceeded", message: "配额不足"),
+            AccountKernelError(code: "handshake", message: "验签失败"),
+            AccountKernelError(code: "no_session", message: "连接已过期"),
+            AccountKernelError(code: "untrusted", message: "本机登录状态异常"),
+            AccountKernelError(code: "bad_secret", message: "验证码不正确"),
+            AccountExchangeFailure(stage: .invalidHostReply, sentPrefix: true, underlyingError: AccountKernelError(code: "handshake", message: "验签失败")),
+            AccountExchangeFailure(stage: .beforeHostReply, sentPrefix: false, underlyingError: AccountKernelError(code: "denied", message: "denied")),
+            AccountExchangeFailure(stage: .beforeHostReply, sentPrefix: false, underlyingError: OutboundProxy.Failure.authentication),
+            RelayServiceError.unauthorized,
+            RelayServiceError.ownerMismatch,
+            RelayServiceError.invalid,
+            RelayTransportError.certificate,
+            RelayTransportError.ticketRejected,
+            RelayTransportError.ticketUnsupported,
+            RelayTransportError.cancelled,
+            OutboundProxy.Failure.authentication,
+            OutboundProxy.Failure.authentication407,
+            OutboundProxy.Failure.configuration,
+            OutboundProxy.Failure.invalidTarget,
+            DeskError.invalid("非预期协议错误"),
+        ]
+        for error in terminal {
+            try check(!HostUpdateRestartNotice.shouldRetryAccountSetupError(error),
+                      "Terminal account error was retried during host update restart: \(error)")
+        }
     }
 
     run("Automatic update installation proceeds when idle or waiting for sharing, and defers during remote control") {
