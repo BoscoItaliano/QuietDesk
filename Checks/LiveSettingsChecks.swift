@@ -480,6 +480,69 @@ func runLiveSettingsChecks() {
                   "A host with a chosen default sent the flag")
     }
 
+    run("Account LAN routes use the local default without the WAN starting bitrate cap") {
+        let offered = StreamSettings.automaticDefault
+        let local = StreamSettings.automaticLocalDefault
+        for address in ["qd:463101703", "organization:00000000-0000-0000-0000-000000000001/00000000-0000-0000-0000-000000000002"] {
+            let lanLocal = MediaQualityPolicy.isLikelyLocalRoute(address: address, usesRelayControl: false, accountRouteKind: .lan)
+            let lanCap = MediaQualityPolicy.defaultStartingMegabits(address: address, usesRelayControl: false, accountRouteKind: .lan)
+            try check(lanLocal && lanCap == nil, "Account LAN route for \(address) did not classify as local without WAN cap")
+            let lanCeiling = ViewerQualityPolicy.defaultCeiling(
+                offered: offered, leftToViewer: true, localPath: lanLocal,
+                supportsExtended: true, supportsHighRefresh: true)
+            try check(lanCeiling == local, "Account LAN route did not get the 60 fps / 12 Mbps local default")
+            var policy = ViewerQualityPolicy()
+            let chosen = policy.settingsForConnection(hostDefault: lanCeiling, defaultIsAutomatic: true,
+                                                      supportsExtended: true, supportsHighRefresh: true,
+                                                      supportsHigherFrameRate: true)
+            try check(chosen == local && !policy.maySaveCurrentChoice,
+                      "Account LAN automatic default changed or would be saved as a manual choice")
+            let older = ViewerQualityPolicy.defaultCeiling(
+                offered: offered, leftToViewer: true, localPath: lanLocal,
+                supportsExtended: true, supportsHighRefresh: false)
+            try check(older == local.extendedCompatible, "Account LAN route exceeded an older host's capabilities")
+            let ownerChoice = StreamSettings(longestEdge: 1920, framesPerSecond: 15, megabits: 3)
+            try check(ViewerQualityPolicy.defaultCeiling(
+                offered: ownerChoice, leftToViewer: false, localPath: lanLocal,
+                supportsExtended: true, supportsHighRefresh: true) == ownerChoice,
+                "Account LAN route replaced an explicit host default")
+        }
+        try check(!MediaQualityPolicy.isLikelyLocalRoute(address: "qd:463101703", usesRelayControl: false, usesProxy: true, accountRouteKind: .lan)
+                  && MediaQualityPolicy.defaultStartingMegabits(address: "qd:463101703", usesRelayControl: false, usesProxy: true, accountRouteKind: .lan) == MediaQualityPolicy.wanDirectStartingMegabits,
+                  "Proxied account LAN route bypassed the WAN starting bitrate cap")
+        for kind in [AccountRoutePlan.Route.Kind.publicDirect, .line] {
+            for address in ["qd:463101703", "127.0.0.1"] {
+                let isLocal = MediaQualityPolicy.isLikelyLocalRoute(address: address, usesRelayControl: false, accountRouteKind: kind)
+                let cap = MediaQualityPolicy.defaultStartingMegabits(address: address, usesRelayControl: false, accountRouteKind: kind)
+                try check(!isLocal && cap == MediaQualityPolicy.wanDirectStartingMegabits,
+                          "Account \(kind.rawValue) route for \(address) was treated as local")
+                let ceiling = ViewerQualityPolicy.defaultCeiling(
+                    offered: offered, leftToViewer: true, localPath: isLocal,
+                    supportsExtended: true, supportsHighRefresh: true)
+                try check(ceiling == offered, "Account \(kind.rawValue) route did not keep the wide-area default")
+            }
+        }
+        for relayed in [true, false] {
+            try check(!MediaQualityPolicy.isLikelyLocalRoute(address: "qd:463101703", usesRelayControl: relayed, accountRouteKind: .relay)
+                      && MediaQualityPolicy.defaultStartingMegabits(address: "qd:463101703", usesRelayControl: relayed, accountRouteKind: .relay) == MediaQualityPolicy.relayStartingMegabits,
+                      "Account relay route lost the relay starting bitrate cap")
+        }
+        try check(MediaQualityPolicy.isLikelyLocalRoute(address: "192.168.10.184", usesRelayControl: false)
+                  && MediaQualityPolicy.defaultStartingMegabits(address: "192.168.10.184", usesRelayControl: false) == nil,
+                  "Legacy LAN target regressed")
+        try check(!MediaQualityPolicy.isLikelyLocalRoute(address: "192.168.10.184", usesRelayControl: false, usesProxy: true)
+                  && MediaQualityPolicy.defaultStartingMegabits(address: "192.168.10.184", usesRelayControl: false, usesProxy: true) == MediaQualityPolicy.wanDirectStartingMegabits,
+                  "Proxied legacy LAN target bypassed WAN starting bitrate cap")
+        for remote in ["203.0.113.10", "tailnet:100.64.0.1", "qd:463101703"] {
+            try check(!MediaQualityPolicy.isLikelyLocalRoute(address: remote, usesRelayControl: false)
+                      && MediaQualityPolicy.defaultStartingMegabits(address: remote, usesRelayControl: false) == MediaQualityPolicy.wanDirectStartingMegabits,
+                      "Non-local target \(remote) without an account route was treated as local")
+        }
+        try check(!MediaQualityPolicy.isLikelyLocalRoute(address: "192.168.10.184", usesRelayControl: true)
+                  && MediaQualityPolicy.defaultStartingMegabits(address: "192.168.10.184", usesRelayControl: true) == MediaQualityPolicy.relayStartingMegabits,
+                  "Legacy relay target lost the relay starting bitrate cap")
+    }
+
     run("Rapid quality edits coalesce while only one request is in flight") {
         var session = try VideoTuningSession(applied: initial)
         try session.choose(low)

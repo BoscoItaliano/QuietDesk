@@ -678,6 +678,21 @@ public struct MediaQualityPolicy: Sendable {
         }
         return false
     }
+
+    public static func isLikelyLocalRoute(address: String?, usesRelayControl: Bool, usesProxy: Bool = false,
+                                          accountRouteKind: AccountRoutePlan.Route.Kind? = nil) -> Bool {
+        guard !usesRelayControl, !usesProxy else { return false }
+        if let accountRouteKind { return accountRouteKind == .lan }
+        guard let address else { return false }
+        return isLikelyLocalHost(address)
+    }
+
+    public static func defaultStartingMegabits(address: String?, usesRelayControl: Bool, usesProxy: Bool = false,
+                                               accountRouteKind: AccountRoutePlan.Route.Kind? = nil) -> Int? {
+        if usesRelayControl || accountRouteKind == .relay { return relayStartingMegabits }
+        return isLikelyLocalRoute(address: address, usesRelayControl: false, usesProxy: usesProxy,
+                                  accountRouteKind: accountRouteKind) ? nil : wanDirectStartingMegabits
+    }
     // Below this many bits per pixel and frame, screen text smears; lower the frame rate or size instead.
     public static let minimumBitsPerPixel = 0.02
     // Raising the frame rate or size needs room for twice that floor at the new level.

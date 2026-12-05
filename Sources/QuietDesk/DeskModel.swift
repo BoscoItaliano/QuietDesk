@@ -8028,13 +8028,10 @@ final class DeskModel: ObservableObject, Identifiable {
                     viewerQualityPolicy.chooseManually(savePreference: viewerQualityPolicy.maySaveCurrentChoice)
                     // Start non-LAN and relayed sessions from a conservative bitrate so the initial keyframe
                     // and refinement burst cannot overflow unknown WAN uplinks; healthy paths climb quickly.
-                    let defaultMaxMegabits: Int? = if viewerSession.usesRelayControl {
-                        MediaQualityPolicy.relayStartingMegabits
-                    } else if let address = target?.address, !MediaQualityPolicy.isLikelyLocalHost(address) {
-                        MediaQualityPolicy.wanDirectStartingMegabits
-                    } else {
-                        nil
-                    }
+                    let defaultMaxMegabits = MediaQualityPolicy.defaultStartingMegabits(
+                        address: target?.address, usesRelayControl: viewerSession.usesRelayControl,
+                        usesProxy: viewerSession.directProxy != nil,
+                        accountRouteKind: accountAttempt?.lease?.route.kind)
                     let cautiousStart = (supportsAdaptiveVideo || hello.initialStreamNegotiationV1 == true) && defaultMaxMegabits != nil
                     // Such a start is also where the size the pair's codecs sustained last time applies; local
                     // links keep the chosen size. Route benchmarks neither read nor update it.
@@ -9224,11 +9221,13 @@ final class DeskModel: ObservableObject, Identifiable {
         }
     }
 
-    /// Whether this session dialled the host directly at an address that looks local. Relayed and public
-    /// paths are not, nor is the 100.64.0.0/10 range that overlay networks use.
+    /// Whether this session dialled the host directly over a local path. Account sessions use their resolved
+    /// route kind (only unproxied `.lan` is local); relayed, proxied, public and overlay paths are not.
     private var viewerDialledLocally: Bool {
-        guard !viewerSession.usesRelayControl, let address = target?.address else { return false }
-        return MediaQualityPolicy.isLikelyLocalHost(address)
+        MediaQualityPolicy.isLikelyLocalRoute(
+            address: target?.address, usesRelayControl: viewerSession.usesRelayControl,
+            usesProxy: viewerSession.directProxy != nil,
+            accountRouteKind: accountAttempt?.lease?.route.kind)
     }
 
     /// Identifies the video route of the current target for `startingBitrates`: a relayed session and a
