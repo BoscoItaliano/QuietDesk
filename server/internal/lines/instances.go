@@ -35,6 +35,7 @@ const (
 
 var (
 	ErrPolicyConfirmation = errors.New("确认覆盖现有 Headscale 策略后才能接入")
+	ErrPolicyMode         = errors.New("Headscale 需使用数据库策略模式")
 	ErrUnsupportedVersion = errors.New("需要 Headscale v0.29.8 或更新版本")
 	ErrInstanceInUse      = errors.New("实例仍有分配或待清理资源")
 	ErrManagementOrigin   = errors.New("该控制地址或管理地址已登记")
@@ -283,7 +284,7 @@ func (s *Service) UpsertInstance(ctx context.Context, cfg InstanceConfig, confir
 	}
 	if readErr == nil {
 		if current.UpdatedAt == nil {
-			return Instance{}, errors.New("Headscale 需使用数据库策略模式")
+			return Instance{}, ErrPolicyMode
 		}
 		if (old.origin() != cfg.origin() || !old.ownsPolicy(policyHash(current.Text))) && !confirmReplacePolicy {
 			return Instance{}, ErrPolicyConfirmation

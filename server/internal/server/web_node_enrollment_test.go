@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -87,6 +88,27 @@ func TestDockerNodeEnrollment(t *testing.T) {
 		url.Values{"name": {"Docker Headscale"}, "address": {"https://headscale.example"}})
 	claim(headscaleTicket, "headscale", "invalid key", http.StatusBadGateway)
 	claim(headscaleTicket, "headscale", "invalid key", http.StatusForbidden)
+
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unexpected authenticated request", http.StatusUnauthorized)
+	}))
+	defer upstream.Close()
+	const key = "test-secret-management-key"
+	tlsTicket := ticket("/admin/node-enrollment/headscale", "/admin/networks",
+		url.Values{"name": {"TLS Headscale"}, "address": {upstream.URL}})
+	rejected := anonymous.post(redeem, url.Values{"ticket": {tlsTicket}, "kind": {"headscale"}, "credential": {key}}, http.StatusBadGateway)
+	const reason = "headscale_tls_unknown_ca"
+	if rejected.header.Get("X-QuietDesk-Enrollment-Reason") != reason || !strings.Contains(rejected.body, reason) {
+		t.Fatal("redeem did not report the account server's certificate trust failure")
+	}
+	auditPage := admin.get("/admin/audit?q=node.enrollment.result", http.StatusOK)
+	if !strings.Contains(auditPage.body, reason) || !strings.Contains(f.logs.output(), reason) {
+		t.Fatal("enrollment reason was not visible in admin audit and server logs")
+	}
+	if strings.Contains(rejected.body+auditPage.body+f.logs.output(), key) {
+		t.Fatal("management key appeared in enrollment diagnostics")
+	}
+	claim(tlsTicket, "headscale", key, http.StatusForbidden)
 	var count int
 	if err := f.db.QueryRowContext(t.Context(), "SELECT count(*) FROM audit WHERE action IN ('node.enrollment.mint','node.enrollment.redeem','node.enrollment.result') AND target='rdocker'").Scan(&count); err != nil || count != 7 {
 		t.Fatal("mint, consume and outcome audit entries missing")
@@ -95,5 +117,8 @@ func TestDockerNodeEnrollment(t *testing.T) {
 		if strings.Contains(f.logs.output(), secret) {
 			t.Fatal("enrollment ticket appeared in logs")
 		}
+	}
+	if strings.Contains(rejected.body+auditPage.body+f.logs.output(), tlsTicket) {
+		t.Fatal("ticket appeared in enrollment diagnostics")
 	}
 }

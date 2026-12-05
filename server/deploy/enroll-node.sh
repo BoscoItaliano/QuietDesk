@@ -150,9 +150,22 @@ fi
 
 redeem_url="$origin/node-enrollment/redeem"
 if status="$(https --no-fail --data-urlencode "ticket@$work/ticket" --data-urlencode "kind=$kind" \
-    --data-urlencode "credential@$credential" -o /dev/null -w '%{http_code}' "$redeem_url")"; then
+    --data-urlencode "credential@$credential" -D "$work/redeem-headers" -o /dev/null -w '%{http_code}' "$redeem_url")"; then
     if [ "$status" != 204 ]; then
         printf 'Enrollment confirmation failed: POST %s (HTTP %s).\n' "$redeem_url" "$status" >&2
+        if [ "$status" = 502 ]; then
+            reason="$(awk '
+                /^HTTP\// { reason = "" }
+                tolower($1) == "x-quietdesk-enrollment-reason:" && NF == 2 {
+                    sub(/\r$/, "", $2)
+                    if ($2 ~ /^(headscale|relay)_[a-z0-9_]+$/ && length($2) <= 80) reason = $2
+                }
+                END { print reason }
+            ' "$work/redeem-headers")"
+            if [ -n "$reason" ]; then
+                printf 'QuietDesk enrollment reason: %s\n' "$reason" >&2
+            fi
+        fi
         if [ "$kind" = headscale ] && [ "$status" = 502 ]; then
             printf '%s\n' 'Check the admin reverse proxy and the account server access to the Headscale HTTPS management API, database policy mode, and existing registrations.' >&2
         fi

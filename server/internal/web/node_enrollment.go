@@ -2,10 +2,12 @@ package web
 
 import (
 	"context"
+	"crypto/x509"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -18,6 +20,8 @@ import (
 	"quietdesk/server/internal/audit"
 	"quietdesk/server/internal/auth"
 	"quietdesk/server/internal/config"
+	"quietdesk/server/internal/headscale"
+	"quietdesk/server/internal/lines"
 	"quietdesk/server/internal/relay"
 	"quietdesk/server/internal/store"
 )
@@ -199,18 +203,71 @@ func (w *Web) redeemNodeEnrollment(response http.ResponseWriter, request *http.R
 		err = w.Relay.Enroll(ctx, relay.Node{ID: item.ID, Name: item.Name, Address: item.Address, CertSHA256: &credential})
 	}
 	outcome := "success"
+	var detail map[string]any
+	var reason string
 	if err != nil {
 		outcome = "failed"
+		reason = nodeEnrollmentFailure(item.Kind, err)
+		detail = map[string]any{"reason": reason}
+		w.Logger.Warn("node enrollment failed", "kind", item.Kind, "reason", reason)
 	}
 	auditCtx, stopAudit := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer stopAudit()
 	if auditErr := w.audit.Write(auditCtx, w.DB, audit.Entry{ActorKind: "admin", ActorID: item.Issuer,
-		Action: "node.enrollment.result", Target: item.ID, IP: w.ClientIP(request), Outcome: outcome}); auditErr != nil {
+		Action: "node.enrollment.result", Target: item.ID, IP: w.ClientIP(request), Outcome: outcome, Detail: detail}); auditErr != nil {
 		w.Logger.Error("cannot record node enrollment outcome")
 	}
 	if err != nil {
-		http.Error(response, "Node did not pass enrollment; check connectivity, health and existing registration", http.StatusBadGateway)
+		response.Header().Set("X-QuietDesk-Enrollment-Reason", reason)
+		http.Error(response, "Node did not pass enrollment: "+reason, http.StatusBadGateway)
 		return
 	}
 	response.WriteHeader(http.StatusNoContent)
+}
+
+func nodeEnrollmentFailure(kind string, err error) string {
+	if kind == "relay" {
+		if errors.Is(err, relay.ErrInvalidNode) {
+			return "relay_configuration_invalid"
+		}
+		return "relay_probe_or_registration_failed"
+	}
+	var status *headscale.ResponseError
+	var unknownCA x509.UnknownAuthorityError
+	var hostname x509.HostnameError
+	var certificate x509.CertificateInvalidError
+	var transport *url.Error
+	var network net.Error
+	switch {
+	case errors.Is(err, lines.ErrManagementOrigin):
+		return "headscale_already_registered"
+	case errors.Is(err, lines.ErrPolicyConfirmation):
+		return "headscale_existing_policy_requires_confirmation"
+	case errors.Is(err, lines.ErrPolicyMode):
+		return "headscale_requires_database_policy"
+	case errors.Is(err, lines.ErrUnsupportedVersion):
+		return "headscale_unsupported_version"
+	case errors.As(err, &status):
+		switch status.Operation {
+		case "/version":
+			return fmt.Sprintf("headscale_version_http_%d", status.Status)
+		case "/api/v1/node":
+			return fmt.Sprintf("headscale_node_api_http_%d", status.Status)
+		case "/api/v1/policy":
+			return fmt.Sprintf("headscale_policy_api_http_%d", status.Status)
+		}
+		return "headscale_unexpected_http_response"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &network) && network.Timeout():
+		return "headscale_timeout"
+	case errors.As(err, &unknownCA):
+		return "headscale_tls_unknown_ca"
+	case errors.As(err, &hostname):
+		return "headscale_tls_name_mismatch"
+	case errors.As(err, &certificate):
+		return "headscale_tls_invalid_certificate"
+	case errors.As(err, &transport):
+		return "headscale_connection_failed"
+	default:
+		return "headscale_registration_failed"
+	}
 }
