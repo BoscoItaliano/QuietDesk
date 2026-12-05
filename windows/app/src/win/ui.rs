@@ -7,7 +7,7 @@ use super::account_lines::{
 };
 use super::account_synced_relay::{self, Reference as RelayReference};
 use super::account_ui::*;
-use super::localization::Message as L;
+use super::localization::{Message as L, english};
 use quietdesk_core::account::{DeviceId, SessionId, account_address, parse_account_address};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -459,14 +459,16 @@ impl Main {
             return;
         }
         if let Some(manifest) = self.updater.manifest.clone() {
-            let notes = manifest.notes.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("（无详细更新说明）");
-            let body = format!(
-                "新版本：{}（Build {}）\n发布时间：{}\n\n{}\n\n点击“是”在浏览器查看 GitHub Release，“否”跳过此版本自动提醒，“取消”关闭窗口。",
-                manifest.version, manifest.build, manifest.published_at, notes
-            );
+            let notes = manifest.notes.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(L::no_update_notes.text());
+            let (version, build, published) = (&manifest.version, manifest.build, &manifest.published_at);
+            let body = if english() {
+                format!("New version: {version} (Build {build})\nPublished: {published}\n\n{notes}\n\nChoose Yes to open the GitHub release, No to skip this version, or Cancel to close.")
+            } else {
+                format!("新版本：{version}（Build {build}）\n发布时间：{published}\n\n{notes}\n\n点击“是”在浏览器查看 GitHub Release，“否”跳过此版本自动提醒，“取消”关闭窗口。")
+            };
             self.modal_prompt_open.store(true, Ordering::Release);
             let choice =
-                unsafe { MessageBoxW(Some(self.window), PCWSTR(wide(&body).as_ptr()), w!("QuietDesk 更新说明"), MB_YESNOCANCEL | MB_ICONINFORMATION) };
+                unsafe { MessageBoxW(Some(self.window), PCWSTR(wide(&body).as_ptr()), L::update_notes_title.wide(), MB_YESNOCANCEL | MB_ICONINFORMATION) };
             self.modal_prompt_open.store(false, Ordering::Release);
             if choice == IDYES {
                 if let Err(err) = super::update::open_verified_release_url(&manifest.release_notes_url) {
@@ -477,20 +479,24 @@ impl Main {
                 self.save();
                 self.updater.manifest = None;
                 self.updater.state = super::update::UpdaterState::Idle;
-                self.updater.status_text = format!("已跳过该版本 · 当前版本 {}", self.updater.config.current_version);
+                let version = &self.updater.config.current_version;
+                self.updater.status_text =
+                    if english() { format!("Version skipped · Current version {version}") } else { format!("已跳过该版本 · 当前版本 {version}") };
                 self.refresh_update_controls();
             }
             return;
         }
-        let summary = format!(
-            "当前版本：{}（Build {} · {}）\n更新校验：内置 Ed25519 公钥验签 + SHA-256 完整性校验\n自动更新规则：开启“非远程控制空闲时自动下载并安装”后，仅在未控制其他电脑且未被其他电脑控制时后台下载、替换并自动重启（原已开启的本机共享会在重启后自动恢复）。",
-            self.updater.config.current_version,
-            self.updater.config.current_build,
-            self.updater.config.arch.map_or("unknown", |a| a.as_str())
-        );
+        let version = &self.updater.config.current_version;
+        let build = self.updater.config.current_build;
+        let arch = self.updater.config.arch.map_or("unknown", |a| a.as_str());
+        let summary = if english() {
+            format!("Current version: {version} (Build {build} · {arch})\nUpdates are verified with an embedded Ed25519 public key and SHA-256.\nWhen automatic installation is enabled, QuietDesk downloads, installs, and restarts only when no remote control session is active. Sharing resumes after restart if it was already on.")
+        } else {
+            format!("当前版本：{version}（Build {build} · {arch}）\n更新校验：内置 Ed25519 公钥验签 + SHA-256 完整性校验\n自动更新规则：开启“非远程控制空闲时自动下载并安装”后，仅在未控制其他电脑且未被其他电脑控制时后台下载、替换并自动重启（原已开启的本机共享会在重启后自动恢复）。")
+        };
         self.modal_prompt_open.store(true, Ordering::Release);
         unsafe {
-            MessageBoxW(Some(self.window), PCWSTR(wide(&summary).as_ptr()), w!("QuietDesk 软件更新说明"), MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(Some(self.window), PCWSTR(wide(&summary).as_ptr()), L::update_notes_title.wide(), MB_OK | MB_ICONINFORMATION);
         }
         self.modal_prompt_open.store(false, Ordering::Release);
     }
@@ -678,9 +684,14 @@ impl Main {
         device_table::select(table, selected_row);
         self.table_records.replace(rows.iter().map(|(index, ..)| *index).collect());
         self.workspace.show_devices(rows.len(), total);
-        self.set_text(DEVICES_COUNT, &format!("{} 条本机连接记录 · 显示 {} 条", total, rows.len()));
-        self.set_text(RECENT_SCOPE, &format!("最近 {} 台", total.min(3)));
-        self.set_text(ALL_SCOPE, &format!("全部 {total} 台"));
+        let (count, recent, all) = if english() {
+            (format!("{total} saved · {} shown", rows.len()), format!("Recent ({})", total.min(3)), format!("All ({total})"))
+        } else {
+            (format!("{total} 条本机连接记录 · 显示 {} 条", rows.len()), format!("最近 {} 台", total.min(3)), format!("全部 {total} 台"))
+        };
+        self.set_text(DEVICES_COUNT, &count);
+        self.set_text(RECENT_SCOPE, &recent);
+        self.set_text(ALL_SCOPE, &all);
         self.set_record_actions_enabled(selected_row.is_some());
     }
 
@@ -2206,7 +2217,7 @@ impl Main {
         } else if self.host_activity.connected() {
             L::controlled.text()
         } else {
-            "本机共享已开启"
+            L::sharing_on.text()
         };
         self.workspace.set_sharing_active(active);
         self.set_text(SHARING_SUMMARY, text);
@@ -2225,14 +2236,14 @@ impl Main {
         let mask = if code.is_some() && !self.host_code_visible { '●' as usize } else { 0 };
         self.message(HOST_CODE, EM_SETPASSWORDCHAR, mask, 0);
         let placeholder = if self.settings.host_code.is_some() {
-            "配对码无法读取"
+            L::code_unreadable.text()
         } else if self.account.get().and_then(|a| a.snapshot()).is_some_and(|state| state.phase == Phase::LoggedIn) {
-            "待配置"
+            L::code_pending.text()
         } else {
-            "首次开始共享时生成"
+            L::first_share_code.text()
         };
         self.set_text(HOST_CODE, code.as_deref().unwrap_or(placeholder));
-        self.set_text(HOST_SHOW_CODE, if self.host_code_visible { "隐藏" } else { "显示" });
+        self.set_text(HOST_SHOW_CODE, if self.host_code_visible { L::hide.text() } else { L::show.text() });
         unsafe {
             let _ = EnableWindow(self.item(HOST_SHOW_CODE), code.is_some());
             let _ = EnableWindow(self.item(COPY_CODE), code.is_some());
@@ -3178,13 +3189,11 @@ impl Main {
             (PRIVACY_SHARING, BN_CLICKED) => self.workspace.select(Page::Sharing),
             (APP_LANGUAGE, BN_CLICKED) => self.choose_language(),
             (ABOUT, BN_CLICKED) => {
-                let description = format!(
-                    "QuietDesk
-版本 {}（Build {}）",
-                    self.updater.config.current_version, self.updater.config.current_build
-                );
+                let version = &self.updater.config.current_version;
+                let build = self.updater.config.current_build;
+                let description = if english() { format!("QuietDesk\nVersion {version} (Build {build})") } else { format!("QuietDesk\n版本 {version}（Build {build}）") };
                 self.modal_prompt_open.store(true, Ordering::Release);
-                unsafe { MessageBoxW(Some(self.window), PCWSTR(wide(&description).as_ptr()), w!("关于 QuietDesk"), MB_OK | MB_ICONINFORMATION) };
+                unsafe { MessageBoxW(Some(self.window), PCWSTR(wide(&description).as_ptr()), L::about_title.wide(), MB_OK | MB_ICONINFORMATION) };
                 self.modal_prompt_open.store(false, Ordering::Release);
             }
             (NAV_DEVICES, BN_CLICKED) => {

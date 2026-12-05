@@ -204,24 +204,24 @@ impl Page {
 
     fn crumb(self) -> &'static str {
         match self {
-            Self::Devices => "设备记录  /  全部设备",
-            Self::ManageRecords => "设备记录  /  管理记录",
-            Self::Detail => "设备记录  /  设备详情",
-            Self::Connection => "设备记录  /  连接设置",
-            Self::DraftDisplay | Self::DraftTransport => "设备记录  /  连接选项",
+            Self::Devices => L::devices_crumb.text(),
+            Self::ManageRecords => L::manage_crumb.text(),
+            Self::Detail => L::detail_crumb.text(),
+            Self::Connection => L::connection_crumb.text(),
+            Self::DraftDisplay | Self::DraftTransport => L::options_crumb.text(),
             Self::Sharing => L::sharing.text(),
-            Self::HostQuality => "本机共享  /  默认画质",
-            Self::Background => "本机共享  /  后台与传输",
-            Self::Keyboard => "设置  /  键盘与快捷键",
-            Self::Defaults => "设置  /  连接默认项",
-            Self::Privacy => "设置  /  隐私偏好",
-            Self::Updates => "设置  /  软件更新",
-            Self::Tailscale => "网络与线路  /  Tailscale",
-            Self::AccountLines => "网络与线路  /  账号线路",
-            Self::Account => "账号",
-            Self::IdConnect => "设备记录  /  通过设备 ID 连接",
-            Self::IdSharing => "本机共享  /  设备 ID 与验证码",
-            Self::IdSecurity => "本机共享  /  来访与名单",
+            Self::HostQuality => L::quality_crumb.text(),
+            Self::Background => L::transfer_crumb.text(),
+            Self::Keyboard => L::keyboard_crumb.text(),
+            Self::Defaults => L::defaults_crumb.text(),
+            Self::Privacy => L::privacy_crumb.text(),
+            Self::Updates => L::updates_crumb.text(),
+            Self::Tailscale => L::tailscale_crumb.text(),
+            Self::AccountLines => L::lines_crumb.text(),
+            Self::Account => L::account.text(),
+            Self::IdConnect => L::id_connect_crumb.text(),
+            Self::IdSharing => L::id_sharing_crumb.text(),
+            Self::IdSecurity => L::id_security_crumb.text(),
         }
     }
 }
@@ -414,31 +414,31 @@ impl Workspace {
                 (Button, NEW_CONNECTION, L::new_connection.text(), 12, 56, -12, 34),
                 (Button, NAV_DEVICES, L::all_devices.text(), 8, 109, -8, 33),
                 (Button, NAV_SHARING, L::sharing.text(), 8, 145, -8, 33),
-                (Button, NAV_NETWORK, "网络与线路", 8, 181, -8, 33),
+                (Button, NAV_NETWORK, L::network.text(), 8, 181, -8, 33),
                 (Button, NAV_SETTINGS, L::settings.text(), 8, 217, -8, 33),
-                (Button, NAV_ACCOUNT, "账号", 8, 253, -8, 33),
+                (Button, NAV_ACCOUNT, L::account.text(), 8, 253, -8, 33),
                 (sidebar_hint, 0, L::recent_devices.text(), 16, 311, -12, 20),
-                (sidebar_hint, EMPTY_RECENT, "暂无已保存的设备", 16, 347, -12, 22),
+                (sidebar_hint, EMPTY_RECENT, L::no_saved_devices.text(), 16, 347, -12, 22),
                 (List, RECENT, "", 8, 337, -8, 104),
                 (sidebar_hint, SHARING_SUMMARY, L::share_inactive.text(), 28, -28, -12, 20),
             ],
         )?;
         add(
             Area::Header,
-            &[(Label(FontRole::Small, Surface::Card, TextTone::Muted), BREADCRUMB, Devices.crumb(), 0, 10, -39, 20), (Button, ABOUT, "关于", -36, 4, 36, 26)],
+            &[(Label(FontRole::Small, Surface::Card, TextTone::Muted), BREADCRUMB, Devices.crumb(), 0, 10, -39, 20), (Button, ABOUT, L::about.text(), -36, 4, 36, 26)],
         )?;
         add(
             Area::Page(Devices),
             &[
                 (title, 0, L::all_devices.text(), 0, 54, -225, 36),
-                (subtitle, DEVICES_COUNT, "暂无本机连接记录", 0, 95, 0, 22),
-                (Button, CONTINUE_CONNECTION, "继续编辑", -218, 59, 101, 32),
+                (subtitle, DEVICES_COUNT, L::empty_records.text(), 0, 95, 0, 22),
+                (Button, CONTINUE_CONNECTION, L::continue_editing.text(), -218, 59, 101, 32),
                 (Button, NEW_CONNECTION_PAGE, L::new_connection.text(), -109, 59, 109, 32),
                 (entry, SEARCH_DEVICES, "", 0, 128, -169, 32),
                 (Button, RECENT_SCOPE, L::recent_devices.text(), -161, 128, 78, 32),
-                (Button, ALL_SCOPE, "全部记录", -79, 128, 79, 32),
-                (Button, MANAGE_RECORDS, "管理记录", 0, -56, 91, 31),
-                (small, ID_OPEN_REASON, "需登录账号", 100, -50, -304, 22),
+                (Button, ALL_SCOPE, L::all_records.text(), -79, 128, 79, 32),
+                (Button, MANAGE_RECORDS, L::manage_records.text(), 0, -56, 91, 31),
+                (small, ID_OPEN_REASON, L::sign_in_required.text(), 100, -50, -304, 22),
                 (Button, ID_OPEN, L::connect_id.text(), -302, -56, 162, 31),
             ],
         )?;
@@ -509,9 +509,9 @@ impl Workspace {
         add(
             Area::DeviceList,
             &[
-                (label, EMPTY_DEVICES, "暂无匹配的连接记录", 16, 203, -16, 24),
+                (label, EMPTY_DEVICES, L::empty_filtered_records.text(), 16, 203, -16, 24),
                 (Table, DEVICE_TABLE, "", 0, 175, 0, -69),
-                (Button, OPEN_DEVICE, "打开选中设备", -126, -56, 126, 31),
+                (Button, OPEN_DEVICE, L::open_selected_device.text(), -126, -56, 126, 31),
             ],
         )?;
         add(
@@ -573,7 +573,7 @@ impl Workspace {
                 (title, DEVICE_HEADING, L::new_connection.text(), 0, 54, 0, 36),
                 (subtitle, DEVICE_DETAIL, L::connection_hint.text(), 0, 94, 0, 22),
                 (Button, NEW_OPTIONS, L::connection_options.text(), 14, -67, 104, 31),
-                (Button, SYSTEM_CLIENT, "外部协议连接…", 126, -67, 120, 31),
+                (Button, SYSTEM_CLIENT, L::external_protocol.text(), 126, -67, 120, 31),
                 (Button, CANCEL_CONNECTION, L::cancel.text(), -170, -67, 57, 31),
                 (Button, CONNECT, L::connect.text(), -104, -67, 89, 31),
             ],
@@ -585,9 +585,9 @@ impl Workspace {
                 (Button, DIRECT_MODE, L::direct.text(), 10, 182, -10, 37),
                 (Button, TAILNET_MODE, "Tailscale", 10, 227, -10, 37),
                 (Button, SYNCED_RELAY_MODE, L::account_relay.text(), 10, 272, -10, 37),
-                (Button, MANUAL_RELAY, "手动中继…", 10, 314, -10, 32),
-                (Button, LAN_DISCOVER, "发现局域网设备…", 10, 350, -10, 32),
-                (Button, LAN_WAKE, "局域网唤醒…", 10, 386, -10, 32),
+                (Button, MANUAL_RELAY, L::manual_relay.text(), 10, 314, -10, 32),
+                (Button, LAN_DISCOVER, L::lan_discover.text(), 10, 350, -10, 32),
+                (Button, LAN_WAKE, L::lan_wake.text(), 10, 386, -10, 32),
             ],
         )?;
         add(
@@ -600,7 +600,7 @@ impl Workspace {
                 (port_entry, PORT, &port, -96, 217, 80, 31),
                 (label, ACCOUNT_PAIRING_LABEL, L::pairing_code.text(), 14, 272, -14, 20),
                 (code_entry, CODE, "", 14, 296, -14, 31),
-                (small, CONNECTION_ROUTE_HINT, "两种内置网络均可自动识别。", 14, 345, -14, 22),
+                (small, CONNECTION_ROUTE_HINT, L::builtin_network_hint.text(), 14, 345, -14, 22),
             ],
         )?;
         add(
@@ -639,9 +639,9 @@ impl Workspace {
             Area::SharingTabs,
             &[
                 (Button, TAB_SHARING, L::sharing.text(), 0, 40, 102, 33),
-                (Button, TAB_HOST_QUALITY, "默认画质", 105, 40, 102, 33),
-                (Button, TAB_BACKGROUND, "后台与传输", 210, 40, 110, 33),
-                (Button, TAB_ID_SHARING, "设备 ID 与验证码", 324, 40, 139, 33),
+                (Button, TAB_HOST_QUALITY, L::host_quality.text(), 105, 40, 102, 33),
+                (Button, TAB_BACKGROUND, L::background_transfer.text(), 210, 40, 110, 33),
+                (Button, TAB_ID_SHARING, L::device_id_code.text(), 324, 40, 139, 33),
             ],
         )?;
         add(
@@ -796,10 +796,10 @@ impl Workspace {
         add(
             Area::SettingsTabs,
             &[
-                (Button, TAB_KEYBOARD, "键盘与快捷键", 0, 40, 119, 33),
-                (Button, TAB_DEFAULTS, "连接默认项", 121, 40, 111, 33),
+                (Button, TAB_KEYBOARD, L::keyboard.text(), 0, 40, 119, 33),
+                (Button, TAB_DEFAULTS, L::connection_defaults.text(), 121, 40, 111, 33),
                 (Button, TAB_PRIVACY, L::privacy.text(), 234, 40, 100, 33),
-                (Button, TAB_UPDATES, "软件更新", 336, 40, 99, 33),
+                (Button, TAB_UPDATES, L::software_updates.text(), 336, 40, 99, 33),
             ],
         )?;
         add(
@@ -883,11 +883,11 @@ impl Workspace {
         add(
             Area::Page(Updates),
             &[
-                (title, 0, "软件更新", 0, 88, 0, 36),
-                (subtitle, 0, "查看已安装版本、更新状态和安装策略。", 0, 129, 0, 23),
+                (title, 0, L::software_updates.text(), 0, 88, 0, 36),
+                (subtitle, 0, L::update_overview.text(), 0, 129, 0, 23),
                 (section, 0, concat!("QuietDesk ", env!("QUIETDESK_VERSION")), 14, 177, -223, 24),
-                (Button, UPDATE_NOTES, "更新说明", -219, 173, 86, 33),
-                (Button, UPDATE_ACTION, if managed_install { "刷新状态" } else { "检查更新" }, -125, 173, 111, 33),
+                (Button, UPDATE_NOTES, L::update_notes.text(), -219, 173, 86, 33),
+                (Button, UPDATE_ACTION, if managed_install { L::refresh_status.text() } else { L::update_check.text() }, -125, 173, 111, 33),
                 (label, UPDATE_STATUS, update_status, 14, 219, -14, 24),
             ],
         )?;
@@ -914,9 +914,9 @@ impl Workspace {
             add(
                 Area::Page(Updates),
                 &[
-                    (section, 0, "更新策略", 14, 278, -14, 24),
-                    (Check, AUTO_CHECK_UPDATES, "自动检查更新（每天一次）", 14, 314, -14, 26),
-                    (Check, AUTO_INSTALL_UPDATES, "非远程控制空闲时自动下载并安装", 14, 354, -14, 26),
+                    (section, 0, L::update_policy.text(), 14, 278, -14, 24),
+                    (Check, AUTO_CHECK_UPDATES, L::update_auto_check.text(), 14, 314, -14, 26),
+                    (Check, AUTO_INSTALL_UPDATES, L::update_auto_install.text(), 14, 354, -14, 26),
                 ],
             )?;
         }
@@ -1510,9 +1510,9 @@ mod localization_checks {
     #[test]
     fn explicit_language_reaches_native_core_controls() {
         let Ok(locale) = std::env::var("QUIETDESK_LOCALE_FIXTURE") else { return };
-        let (connect, share, control) = match locale.as_str() {
-            "en" => ("Connect", "Start sharing", "Allow keyboard and mouse control"),
-            "zh-CN" => ("连接", "开始共享", "允许控制端操作键盘和鼠标"),
+        let (connect, share, control, network, update, notes) = match locale.as_str() {
+            "en" => ("Connect", "Start sharing", "Allow keyboard and mouse control", "Networks", "Check for updates", "Release notes"),
+            "zh-CN" => ("连接", "开始共享", "允许控制端操作键盘和鼠标", "网络与线路", "检查更新", "更新说明"),
             _ => panic!("unknown fixture language"),
         };
         super::super::localization::initialize(&locale);
@@ -1535,7 +1535,14 @@ mod localization_checks {
         }
         .unwrap();
         let workspace = Workspace::new(parent, 192, 5908, "", false).unwrap();
-        for (page, id, expected) in [(Page::Connection, CONNECT, connect), (Page::Sharing, SHARE, share), (Page::Sharing, ALLOW_CONTROL, control)] {
+        for (page, id, expected) in [
+            (Page::Connection, CONNECT, connect),
+            (Page::Sharing, SHARE, share),
+            (Page::Sharing, ALLOW_CONTROL, control),
+            (Page::Devices, NAV_NETWORK, network),
+            (Page::Updates, UPDATE_ACTION, update),
+            (Page::Updates, UPDATE_NOTES, notes),
+        ] {
             workspace.select(page);
             let child = unsafe { GetDlgItem(Some(parent), id as i32) }.unwrap();
             let mut text = [0; 128];

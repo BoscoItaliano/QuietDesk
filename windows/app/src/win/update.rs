@@ -3,6 +3,7 @@
 //! downloads and SHA-256-verifies the matching x64/arm64 package, and performs atomic
 //! replacement (or silent Inno Setup upgrade) once active remote sessions have ended.
 
+use super::localization::{Message as L, english};
 use super::util::{from_wide, wide};
 use quietdesk_core::update::{
     ExtractedPortableUpdate, MAX_ARCHIVE_BYTES, MAX_ENVELOPE_BYTES, PRODUCTION_APP_ID, ParsedHttpUrl, Sha256Digest, TargetArch, UpdateArchive,
@@ -999,7 +1000,13 @@ impl WindowUpdater {
     pub fn new() -> Self {
         let config = UpdateConfig::compiled();
         let status_text = if config.enabled() {
-            format!("当前版本 {}（Build {}）", config.current_version, config.current_build)
+            if english() {
+                format!("Current version {} (Build {})", config.current_version, config.current_build)
+            } else {
+                format!("当前版本 {}（Build {}）", config.current_version, config.current_build)
+            }
+        } else if english() {
+            format!("Current version {} · No update source configured", config.current_version)
         } else {
             format!("当前版本 {} · 未配置更新源", config.current_version)
         };
@@ -1033,25 +1040,25 @@ impl WindowUpdater {
 
     pub fn action_button_label(&self, has_host_connection: bool) -> &'static str {
         match self.state {
-            UpdaterState::Checking | UpdaterState::Downloading | UpdaterState::Verifying => "取消",
-            UpdaterState::Installing => "正在更新…",
+            UpdaterState::Checking | UpdaterState::Downloading | UpdaterState::Verifying => L::cancel.text(),
+            UpdaterState::Installing => L::updating.text(),
             UpdaterState::Ready => {
                 if self.prepared.as_ref().is_some_and(PreparedUpdate::requires_elevation) {
-                    "授权安装"
+                    L::authorize_install.text()
                 } else {
-                    "安装并重启"
+                    L::install_restart.text()
                 }
             }
             UpdaterState::Available => {
                 if self.manual_release_url.is_some() {
-                    "前往下载"
+                    L::download_page.text()
                 } else if has_host_connection {
-                    "先下载更新"
+                    L::download_update.text()
                 } else {
-                    "立即更新"
+                    L::update_now.text()
                 }
             }
-            UpdaterState::Idle | UpdaterState::UpToDate | UpdaterState::Failed => "检查更新",
+            UpdaterState::Idle | UpdaterState::UpToDate | UpdaterState::Failed => L::update_check.text(),
         }
     }
 
@@ -1079,7 +1086,7 @@ impl WindowUpdater {
             }
             self.current_download_automatic = false;
             self.state = UpdaterState::Available;
-            self.status_text = "检测到远程连接，已暂停后台下载，会话结束后自动继续".into();
+            self.status_text = L::update_paused.text().into();
         }
     }
 
@@ -1099,7 +1106,7 @@ impl WindowUpdater {
             prepared.discard();
         }
         self.state = if self.manifest.is_some() || self.manual_release_url.is_some() { UpdaterState::Available } else { UpdaterState::Idle };
-        self.status_text = "已取消当前更新操作".into();
+        self.status_text = L::update_cancelled.text().into();
     }
 
     pub fn shutdown(&mut self) {
@@ -1126,7 +1133,7 @@ impl WindowUpdater {
         self.cancel_flag = Some(cancel.clone());
         self.state = UpdaterState::Checking;
         self.completion_notice = None;
-        self.status_text = "正在检查更新…".into();
+        self.status_text = L::update_checking.text().into();
 
         let config = self.config.clone();
         let events = self.events.clone();
@@ -1150,7 +1157,7 @@ impl WindowUpdater {
         }
         let Ok(exe) = std::env::current_exe() else {
             self.state = UpdaterState::Failed;
-            self.status_text = "无法定位当前程序路径".into();
+            self.status_text = L::update_missing_exe.text().into();
             return;
         };
         if !automatic {
@@ -1163,8 +1170,13 @@ impl WindowUpdater {
         self.received_bytes = 0;
         self.total_bytes = 0;
         self.state = UpdaterState::Downloading;
-        self.status_text =
-            if automatic { format!("正在后台下载更新 {}…", manifest.version) } else { format!("正在下载更新 {}…", manifest.version) };
+        let version = &manifest.version;
+        self.status_text = match (english(), automatic) {
+            (true, true) => format!("Downloading update {version} in the background…"),
+            (true, false) => format!("Downloading update {version}…"),
+            (false, true) => format!("正在后台下载更新 {version}…"),
+            (false, false) => format!("正在下载更新 {version}…"),
+        };
 
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel_flag = Some(cancel.clone());
@@ -1219,7 +1231,7 @@ impl WindowUpdater {
                 return Ok(false);
             }
         } else if ctx.has_host_connection {
-            let msg = "这台电脑正被远程控制，请先停止共享或等待对方断开后再安装更新";
+            let msg = L::update_host_blocked.text();
             self.status_text = msg.into();
             return Err(msg.into());
         }
@@ -1232,10 +1244,12 @@ impl WindowUpdater {
             return self.defer_install_for_host(automatic);
         }
         self.state = UpdaterState::Installing;
-        self.status_text = if automatic {
-            format!("正在自动安装 {}，QuietDesk 即将重新启动…", prepared.version)
-        } else {
-            format!("正在安装 {}，QuietDesk 即将重新启动…", prepared.version)
+        let version = &prepared.version;
+        self.status_text = match (english(), automatic) {
+            (true, true) => format!("Automatically installing {version}. QuietDesk will restart…"),
+            (true, false) => format!("Installing {version}. QuietDesk will restart…"),
+            (false, true) => format!("正在自动安装 {version}，QuietDesk 即将重新启动…"),
+            (false, false) => format!("正在安装 {version}，QuietDesk 即将重新启动…"),
         };
         let cancel = AtomicBool::new(false);
         match launch_detached_installer(prepared, &exe, &updates_directory(), launch_options, &cancel) {
@@ -1264,7 +1278,7 @@ impl WindowUpdater {
 
     fn defer_install_for_host(&mut self, automatic: bool) -> Result<bool, String> {
         self.state = UpdaterState::Ready;
-        self.status_text = "检测到活动被控会话，安装更新已推迟".into();
+        self.status_text = L::update_install_deferred.text().into();
         if automatic { Ok(false) } else { Err(self.status_text.clone()) }
     }
 
@@ -1284,7 +1298,7 @@ impl WindowUpdater {
                         self.manifest = None;
                         self.manual_release_url = Some(release_notes_url);
                         self.state = UpdaterState::Available;
-                        self.status_text = "新版本需要前往 GitHub 手动下载升级".into();
+                        self.status_text = L::update_manual.text().into();
                     }
                     Ok(VerificationResult::Supported(manifest)) => {
                         if !manual {
@@ -1298,14 +1312,22 @@ impl WindowUpdater {
                                 if !policy::should_offer(&manifest.version, settings.skipped_update_version.as_deref(), manual) {
                                     self.manifest = None;
                                     self.state = UpdaterState::Idle;
-                                    self.status_text = format!("当前版本 {}（已跳过 {}）", self.config.current_version, manifest.version);
+                                    self.status_text = if english() {
+                                        format!("Current version {} (skipped {})", self.config.current_version, manifest.version)
+                                    } else {
+                                        format!("当前版本 {}（已跳过 {}）", self.config.current_version, manifest.version)
+                                    };
                                 } else {
                                     if self.manifest.as_ref().map(|m| &m.version) != Some(&manifest.version) {
                                         self.auto_download_failures = 0;
                                         self.auto_download_retry_after = None;
                                     }
                                     let size_mb = manifest.package_for(arch).map(|p| p.portable.size as f64 / (1024.0 * 1024.0)).unwrap_or(0.0);
-                                    self.status_text = format!("发现新版本 {}（约 {:.1} MB）", manifest.version, size_mb);
+                                    self.status_text = if english() {
+                                        format!("Update {} is available (about {:.1} MB)", manifest.version, size_mb)
+                                    } else {
+                                        format!("发现新版本 {}（约 {:.1} MB）", manifest.version, size_mb)
+                                    };
                                     self.manual_release_url = None;
                                     self.manifest = Some(manifest);
                                     self.state = UpdaterState::Available;
@@ -1315,11 +1337,15 @@ impl WindowUpdater {
                                 self.manifest = None;
                                 self.manual_release_url = None;
                                 self.state = UpdaterState::UpToDate;
-                                self.status_text = format!("已是最新版本（{}）", self.config.current_version);
+                                self.status_text = if english() {
+                                    format!("You are up to date ({})", self.config.current_version)
+                                } else {
+                                    format!("已是最新版本（{}）", self.config.current_version)
+                                };
                             }
                             Ok(UpdateAvailability::InconsistentBuild) | Err(_) => {
                                 self.state = UpdaterState::Failed;
-                                self.status_text = "更新版本与构建号校验不一致，请稍后重试".into();
+                                self.status_text = L::update_version_mismatch.text().into();
                             }
                         }
                     }
@@ -1339,13 +1365,18 @@ impl WindowUpdater {
                     self.total_bytes = total;
                     let pct = if total > 0 { (received as f64 / total as f64 * 100.0).round() as u32 } else { 0 };
                     let ver = self.manifest.as_ref().map_or("", |m| m.version.as_str());
-                    self.status_text = format!("正在下载 {ver}… {pct}%（{:.1} / {:.1} MB）", received as f64 / 1_048_576.0, total as f64 / 1_048_576.0);
+                    let (received_mb, total_mb) = (received as f64 / 1_048_576.0, total as f64 / 1_048_576.0);
+                    self.status_text = if english() {
+                        format!("Downloading {ver}… {pct}% ({received_mb:.1} / {total_mb:.1} MB)")
+                    } else {
+                        format!("正在下载 {ver}… {pct}%（{received_mb:.1} / {total_mb:.1} MB）")
+                    };
                 }
             }
             WorkerEvent::Verifying => {
                 if self.state == UpdaterState::Downloading {
                     self.state = UpdaterState::Verifying;
-                    self.status_text = "正在校验签名包与程序完整性…".into();
+                    self.status_text = L::update_verifying.text().into();
                 }
             }
             WorkerEvent::StageFinished { automatic, outcome } => {
@@ -1359,10 +1390,11 @@ impl WindowUpdater {
                         self.state = UpdaterState::Ready;
                         self.auto_download_failures = 0;
                         self.auto_download_retry_after = None;
-                        self.status_text = if elevated {
-                            format!("更新 {version} 已校验就绪，点击“授权安装”完成升级")
-                        } else {
-                            format!("更新 {version} 已校验就绪，可安装并重启")
+                        self.status_text = match (english(), elevated) {
+                            (true, true) => format!("Update {version} verified. Choose Authorize install to proceed."),
+                            (true, false) => format!("Update {version} verified and ready to install."),
+                            (false, true) => format!("更新 {version} 已校验就绪，点击“授权安装”完成升级"),
+                            (false, false) => format!("更新 {version} 已校验就绪，可安装并重启"),
                         };
                         if self.pending_immediate_install_version.as_deref() == Some(version.as_str()) {
                             self.pending_immediate_install_version = None;
