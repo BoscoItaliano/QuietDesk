@@ -189,17 +189,20 @@ private struct AccountExchangeChecks {
 
         typealias Draft = AccountPublicDirectEndpoint.Draft
         try require(Draft(ip: "", port: "") == .missingIP, "Missing address did not produce a useful hint")
-        try require(Draft(ip: "192.168.1.1", port: "5908") == .invalidIP &&
-                    Draft(ip: "example.com", port: "5908") == .invalidIP, "Non-public IP was accepted")
-        try require(Draft(ip: "8.8.8.8", port: " ") == .missingPort, "Missing port did not produce a useful hint")
+        for invalid in ["192.168.1.1", "localhost", "nas.local", "example.com:5908"] {
+            try require(Draft(ip: invalid, port: "5908") == .invalidIP, "Non-public address or invalid domain was accepted: \(invalid)")
+        }
+        try require(Draft(ip: "8.8.8.8", port: " ") == .missingPort &&
+                    Draft(ip: "example.com", port: " ") == .missingPort, "Missing port did not produce a useful hint")
         for invalid in ["0", "65536", "5.5", "+5908"] {
             try require(Draft(ip: "8.8.8.8", port: invalid) == .invalidPort, "Invalid port was accepted")
         }
-        for address in ["8.8.8.8", "2606:4700:4700::1111"] {
-            let endpoint = AccountPublicDirectEndpoint(ip: address, port: 5908)!
-            try require(Draft(ip: " \(address) ", port: " 5908 ") == .valid(endpoint), "Public IP draft did not validate")
+        for (address, expected) in [("8.8.8.8", "8.8.8.8"), ("2606:4700:4700::1111", "2606:4700:4700::1111"), ("Example.COM", "example.com")] {
+            let endpoint = AccountPublicDirectEndpoint(ip: expected, port: 5908)!
+            try require(endpoint.ip == expected && Draft(ip: " \(address) ", port: " 5908 ") == .valid(endpoint),
+                        "Public address or domain draft did not validate")
         }
-        print("PASS Public IPv4/IPv6 publication draft validation")
+        print("PASS Public IPv4/IPv6 and domain publication draft validation")
 
         try await checkExchange(allow: true)
         try await checkExchange(allow: false)
