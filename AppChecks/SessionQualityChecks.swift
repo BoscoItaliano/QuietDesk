@@ -208,6 +208,26 @@ private struct SessionQualityChecks {
             try check(tuning.applied == lower && tuning.appliedCodec == .h264 && tuning.nextRequest() == nil,
                       "The lower reply was lost or the unavailable format was requested again")
         }
+        run("Mac viewer sends PQ only for a selected Design Gradient preset") {
+            let caps = SessionPresetCapabilities(longestEdges: StreamSettings.longestEdges,
+                frameRates: StreamSettings.frameRates, bitRates: StreamSettings.bitRates,
+                hevc: true, hevc444: false, main10PQ: true)
+            var tuning = try VideoTuningSession(applied: initial)
+            tuning.chooseCodec(.hevc)
+            tuning.applyPresetFormat(nil)
+            guard let startup = tuning.initialConfirmationRequest() else { throw CheckFailure("Missing initial request") }
+            try check(startup.codec == .hevc && startup.main10DecodeColorV1 == nil,
+                      "Startup requested PQ for a Mac with no selected preset")
+            _ = try tuning.receive(.init(id: startup.id, state: initial, codec: .hevc))
+            tuning.applyPresetFormat(caps.plan(for: .designGradient))
+            guard let design = tuning.nextRequest() else { throw CheckFailure("Missing Design Gradient request") }
+            try check(design.main10DecodeColorV1 == .main10PQ, "An explicit gradient selection lost HDR")
+            _ = try tuning.receive(.init(id: design.id, state: initial, codec: .hevc))
+            tuning.applyPresetFormat(nil)
+            guard let original = tuning.nextRequest() else { throw CheckFailure("Missing SDR format request") }
+            try check(original.codec == .hevc && original.main10DecodeColorV1 == nil,
+                      "Original inherited HDR on a Mac without HEVC 4:4:4")
+        }
         run("Receipt distinguishes tone mapping, missing format, stereo and revoked view") {
             var tuning = try VideoTuningSession(applied: initial)
             tuning.chooseCodec(.hevc)

@@ -81,6 +81,13 @@ struct SessionPresetPlan: Equatable {
     let acceptsMain10PQ: Bool
 }
 
+extension VideoTuningSession {
+    mutating func applyPresetFormat(_ plan: SessionPresetPlan?) {
+        if let plan { chooseCodec(plan.codec) }
+        acceptMain10PQ(plan?.acceptsMain10PQ == true)
+    }
+}
+
 struct SessionPresetCapabilities {
     let longestEdges: [Int]
     let frameRates: [Int]

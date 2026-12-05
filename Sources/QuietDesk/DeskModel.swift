@@ -7893,9 +7893,6 @@ final class DeskModel: ObservableObject, Identifiable {
                     videoTuning?.chooseCodec(.av1)
                 }
                 // HEVC needs the host's hardware encoder and this Mac's hardware decoder; either missing keeps H.264.
-                if hello.main10EncodeColorV1 == .main10PQ && VideoDecoder.hardwareMain10PQAvailable {
-                    videoTuning?.acceptMain10PQ(true)
-                }
                 if hevcSupported && videoTuning?.desiredCodec != .av1 {
                     videoTuning?.chooseCodec(.hevc)
                     if supportsHEVC444Video {
@@ -7917,10 +7914,10 @@ final class DeskModel: ObservableObject, Identifiable {
                         }
                     }
                 }
-                if let plan = viewerSession.selectedPresetPlan {
-                    videoTuning?.chooseCodec(plan.codec)
+                let plan = viewerSession.selectedPresetPlan
+                videoTuning?.applyPresetFormat(plan)
+                if let plan {
                     videoTuning?.chooseChromaSubsampling(plan.chroma)
-                    videoTuning?.acceptMain10PQ(plan.acceptsMain10PQ)
                 }
                 videoSettingsStatus = "当前生效：\(state.settings.summary)"
                 if hello.mediaTransportV1 == true {
@@ -8359,10 +8356,7 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         do { try tuning.choose(settings) }
         catch { videoSettingsStatus = error.localizedDescription; return }
-        if let plan {
-            tuning.chooseCodec(plan.codec)
-            tuning.acceptMain10PQ(plan.acceptsMain10PQ)
-        }
+        tuning.applyPresetFormat(plan)
         // Choosing again also brings back the 4:4:4 that compute pressure gave up.
         let chroma = chroma ?? (viewerSession.mediaQuality?.leftTrueColor == true ? .yuv444 : nil)
         if let chroma, supportsHEVC444Video {
