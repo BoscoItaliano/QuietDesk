@@ -1235,6 +1235,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private var remoteReceivesAutomaticClipboard = true
     private var remoteClipboardFocusAware = false
     private var lastClipboardReceivePreference: Bool?
+    private var clipboardHandoffTask: Task<Void, Never>?
     private var clipboardFilePrompt: ClipboardFilePrompt?
     private var clipboardSession: UUID?
     /// 控制端自动重连前剪贴板已处理到的版本；手动断开或关闭同步后清空。
@@ -1536,6 +1537,7 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         canvas.onFocus = { [weak self] focused in
             guard let self else { return }
+            if self.controlling, !focused { self.beginClipboardHandoff() } else if focused { self.endClipboardHandoff() }
             self.controlling = focused
             // The picture has the keyboard again, by the hand-back or a click; nothing is left to hand back.
             if focused { self.controlResumption.cancel() }
@@ -9875,9 +9877,31 @@ final class DeskModel: ObservableObject, Identifiable {
     /// 远程画面获得焦点时，控制端剪贴板的新变化不算在控制端复制。
     private var clipboardControlsRemote: Bool { mode == .viewer && controlling }
 
+    /// 主控端只在 QuietDesk 位于前台且焦点不在远程画面时接收对端的自动更新；
+    /// 刚离开远程画面时保留一小段交接时间，让远端最后一次复制仍能带回本机，之后后台不再被对端改写剪贴板。
+    private var clipboardReceivesAutomaticUpdates: Bool {
+        guard !sessionInputSuspended, !hostSession.paused else { return false }
+        return mode == .viewer ? !controlling && (NSApp.isActive || clipboardHandoffTask != nil) : true
+    }
+
+    private func beginClipboardHandoff() {
+        clipboardHandoffTask?.cancel()
+        clipboardHandoffTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(1500))
+            guard let self, !Task.isCancelled else { return }
+            self.clipboardHandoffTask = nil
+            self.refreshClipboardFocus()
+        }
+    }
+
+    private func endClipboardHandoff() {
+        clipboardHandoffTask?.cancel()
+        clipboardHandoffTask = nil
+    }
+
     private func sendClipboardPreference(to peer: Peer) throws {
         let enabled = activeRouteBenchmarkOverride == nil && clipboardEnabled && usesInboundClipboard && hostClipboardPolicy.hasAllowedContent
-        let receives = enabled && !sessionInputSuspended && !hostSession.paused && (mode == .viewer ? !controlling : true)
+        let receives = enabled && clipboardReceivesAutomaticUpdates
         peer.send(try Wire.json(.clipboardSettings, ClipboardPreference(enabled: enabled,
             session: clipboardSession, receivesAutomaticUpdates: receives, physicalFilePasteV1: remotePhysicalFilePaste ? true : nil,
             fileRootNamesV1: remotePhysicalFilePaste ? true : nil)))
@@ -9887,7 +9911,8 @@ final class DeskModel: ObservableObject, Identifiable {
     func refreshClipboardFocus() {
         clipboardSync?.setAutomaticSendingAllowed(automaticClipboardSendingAllowed)
         clipboardSync?.setControllingRemote(clipboardControlsRemote)
-        let receives = !sessionInputSuspended && !hostSession.paused && (mode == .viewer ? !controlling : true)
+        let receives = clipboardReceivesAutomaticUpdates
+        clipboardSync?.setAutomaticReceivingAllowed(receives || mode != .viewer || controlling)
         guard mode == .viewer, connected, supportsClipboard, let peer,
               lastClipboardReceivePreference != receives else { return }
         do { try sendClipboardPreference(to: peer) }
@@ -10109,10 +10134,11 @@ final class DeskModel: ObservableObject, Identifiable {
             // Idle time counts only while the session window is unfocused or cannot be seen, so every change
             // to focus, visibility, screen lock or display sleep re-reads it.
             let changed: @Sendable (Notification) -> Void = { [weak self] _ in
-                MainActor.assumeIsolated { self?.sessionAttentionChanged() }
+                MainActor.assumeIsolated { self?.sessionAttentionChanged(); self?.refreshClipboardFocus() }
             }
             sessionFocusObservers = [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
-                                     NSApplication.didHideNotification, NSApplication.didUnhideNotification].map { name in
+                                     NSApplication.didHideNotification, NSApplication.didUnhideNotification,
+                                     NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification].map { name in
                 NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main, using: changed)
             } + [NSWindow.didChangeOcclusionStateNotification, NSWindow.didMiniaturizeNotification,
                  NSWindow.didDeminiaturizeNotification].map { name in
@@ -10623,6 +10649,7 @@ final class DeskModel: ObservableObject, Identifiable {
         remoteProvidesFileRootNames = false
         remoteReceivesAutomaticClipboard = true
         remoteClipboardFocusAware = false
+        endClipboardHandoff()
         lastClipboardReceivePreference = nil
         clipboardSession = nil
         if mode == .host { services.refreshDesktopActiveOnPortMappings() }

@@ -171,8 +171,9 @@ private final class LazyClipboardItemProvider: NSObject, NSPasteboardItemDataPro
     func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
         let resolve: @MainActor () -> ClipboardPayload? = {
             if !self.didFetch {
-                self.didFetch = true
+                // 拉取失败不缓存，下一次粘贴可以重试。
                 self.cachedPayload = self.fetch?()
+                self.didFetch = self.cachedPayload != nil
             }
             return self.cachedPayload
         }
@@ -519,6 +520,7 @@ final class ClipboardSync {
     private var localOnDemandCopy: LocalOnDemandCopy?
     private var trackedRemoteManifest: TrackedRemoteManifest?
     private var allowsAutomaticSending: Bool
+    private var allowsAutomaticReceiving = true
     private var controllingRemote: Bool
     private let pasteboard: ClipboardPasteboard
     private let transfer: ClipboardTransfer
@@ -760,6 +762,9 @@ final class ClipboardSync {
         guard running else { return }
         transfer.cancelFileReception(id: id)
     }
+
+    /// 主控端在后台时不让对端的复制改写本机剪贴板；已安装的按需内容保留，仍可粘贴。
+    func setAutomaticReceivingAllowed(_ allowed: Bool) { allowsAutomaticReceiving = allowed }
 
     func setAutomaticSendingAllowed(_ allowed: Bool) {
         allowsAutomaticSending = allowed
@@ -1422,7 +1427,7 @@ final class ClipboardSync {
     }
 
     private func handleRemoteManifest(_ manifest: ClipboardManifest) {
-        guard running, allowsOnDemandClipboard else { return }
+        guard running, allowsOnDemandClipboard, allowsAutomaticReceiving else { return }
         if !allowsDecoupledFileTransfer, receivingFileChange != nil {
             return
         }

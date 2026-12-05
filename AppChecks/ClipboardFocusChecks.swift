@@ -339,6 +339,23 @@ private struct ClipboardFocusChecks {
                         "Missing names displaced the local clipboard or triggered a file request")
         }
 
+        run("A controller in the background keeps its own clipboard when the peer copies") { folder in
+            let board = MemoryPasteboard()
+            board.copy(.text(Data("local copy".utf8)))
+            let sync = ClipboardSync(session: UUID(), allowsFileSending: true, allowsAutomaticSending: false,
+                                     allowsOnDemandClipboard: true, pasteboard: board, storage: folder) { _ in }
+            defer { sync.stop() }
+            let origin = UUID()
+            sync.setAutomaticReceivingAllowed(false)
+            sync.receive(try Wire.json(.clipboardManifest,
+                ClipboardManifest(revision: ClipboardRevision(counter: 1, origin: origin), kind: .text)))
+            try require(board.copiedText == "local copy" && !board.hasLazyItem, "A background controller had its clipboard replaced")
+            sync.setAutomaticReceivingAllowed(true)
+            sync.receive(try Wire.json(.clipboardManifest,
+                ClipboardManifest(revision: ClipboardRevision(counter: 2, origin: origin), kind: .text)))
+            try eventually("A foreground controller did not take the peer's copy") { board.hasLazyItem }
+        }
+
         run("A Mac that cannot watch Finder still offers the copied files and requests them when they are read") { folder in
             let board = MemoryPasteboard()
             board.copy(.text(Data("an earlier local copy".utf8)))
