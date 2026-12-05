@@ -922,18 +922,6 @@ struct DeskView: View {
                 .disabled(!model.connected || !model.effectiveViewerCanControl)
             }
 
-            if model.supportsInputOnly, model.isFullScreen {
-                Button {
-                    model.setInputOnlyEnabled(!model.inputOnlyActive)
-                } label: {
-                    Label(
-                        model.inputOnlyActive ? "恢复远程画面" : "关闭远程画面 · 仅键鼠控制（内网）",
-                        systemImage: model.inputOnlyActive ? "display" : "keyboard"
-                    )
-                }
-                .disabled(!model.inputOnlyActive && !model.inputOnlyAvailable)
-            }
-
             Divider()
 
             Button {
@@ -1075,13 +1063,13 @@ struct DeskView: View {
                     VStack(spacing: 10) {
                         Image(systemName: "keyboard")
                             .font(.system(size: 28, weight: .medium))
-                        Text("仅键鼠控制")
+                        Text(QuietDeskText.text("仅键鼠控制"))
                             .font(.system(size: 18, weight: .semibold))
-                        Text("远程画面与声音已关闭，这台 Mac 的键盘和鼠标正在直接控制对方电脑，请看对方的显示屏操作。")
+                        Text(QuietDeskText.text("远程画面与声音已关闭，这台 Mac 的键盘和鼠标正在直接控制对方电脑，请看对方的显示屏操作。"))
                             .font(.system(size: 13))
                             .multilineTextAlignment(.center)
                             .fixedSize(horizontal: false, vertical: true)
-                        Text("连按两次右 ⌘ 恢复画面，⌃⌘F 退出全屏。")
+                        Text(QuietDeskText.text("连按两次右 ⌘ 恢复画面，⌃⌘F 退出全屏。"))
                             .font(.caption)
                     }
                     .foregroundStyle(.white.opacity(0.55))
@@ -1207,12 +1195,22 @@ struct DeskView: View {
         .overlay(alignment: .top) {
             if immersive && fullScreenToolbarVisible {
                 FullScreenToolbarDock(pinned: fullScreenToolbarPinned, reduceTransparency: reduceTransparency,
-                                      position: $fullScreenToolbarPosition) {
+                                      position: $fullScreenToolbarPosition, measured: { fullScreenToolbar.toolbarWidth = $0.width }) {
                     sessionScreenAndSpacesMenu.fullScreenToolbarMenu()
                     if model.supportsLiveSettings {
                         sessionQualityMenu.fullScreenToolbarMenu()
                     }
                     if model.viewerInPresentation { presentationHandButton }
+                    else if model.supportsInputOnly {
+                        FullScreenToolbarButton(
+                            title: QuietDeskText.text("仅键鼠控制"), symbol: "keyboard", selected: model.inputOnlyActive,
+                            help: QuietDeskText.text(model.inputOnlyActive ? "恢复远程画面"
+                                : model.inputOnlyUnavailableReason ?? "关闭远程画面 · 仅键鼠控制（内网）")
+                        ) {
+                            model.setInputOnlyEnabled(!model.inputOnlyActive)
+                        }
+                        .disabled(!model.inputOnlyActive && !model.inputOnlyAvailable)
+                    }
                     if model.connected, model.supportsDesktopActions, model.effectiveViewerCanControl {
                         FullScreenToolbarDivider()
                         ForEach(RemoteDesktopAction.inlineOrder, id: \.self) { action in

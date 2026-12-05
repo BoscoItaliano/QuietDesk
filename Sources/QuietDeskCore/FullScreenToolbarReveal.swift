@@ -28,6 +28,7 @@ public struct FullScreenToolbarReveal: Sendable {
     static let edgeHalfWidth: CGFloat = 180
     static let keepDepth: CGFloat = toolbarTop + toolbarHeight + 18
     static let keepHalfWidth: CGFloat = 330
+    static let keepSideMargin: CGFloat = 18
 
     public private(set) var revealed = false
     private var restingSince: TimeInterval?
@@ -36,11 +37,13 @@ public struct FullScreenToolbarReveal: Sendable {
     public init() {}
 
     /// `x` and `fromTop` are in points from the top-left corner of the full-screen picture; a negative
-    /// `fromTop` is above it.
-    public static func zone(x: CGFloat, fromTop: CGFloat, containerWidth: CGFloat) -> Zone {
+    /// `fromTop` is above it. `toolbarWidth` is the width the centred toolbar was laid out at, when known:
+    /// one wider than the usual space around it keeps a margin beside its own ends.
+    public static func zone(x: CGFloat, fromTop: CGFloat, containerWidth: CGFloat, toolbarWidth: CGFloat = 0) -> Zone {
         guard x.isFinite, fromTop.isFinite, containerWidth.isFinite, containerWidth > 0, fromTop >= -edgeReach else { return .elsewhere }
         let offset = abs(x - containerWidth / 2)
         if fromTop <= edgeDepth, offset <= edgeHalfWidth { return .edge }
+        let keepHalfWidth = toolbarWidth.isFinite ? max(Self.keepHalfWidth, toolbarWidth / 2 + keepSideMargin) : Self.keepHalfWidth
         if fromTop <= keepDepth, offset <= keepHalfWidth { return .toolbar }
         return .elsewhere
     }

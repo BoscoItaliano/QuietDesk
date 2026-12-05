@@ -166,6 +166,7 @@ struct FullScreenToolbarButton: View {
     var destructive = false
     var selected = false
     var iconOnly = false
+    var help: String? = nil
     let action: () -> Void
     @Environment(\.isEnabled) private var isEnabled
     @FocusState private var keyboardFocused: Bool
@@ -197,7 +198,7 @@ struct FullScreenToolbarButton: View {
         }
         .onHover { hovering = $0 }
         .accessibilityLabel(title)
-        .help(title)
+        .help(help ?? title)
     }
 }
 
@@ -239,6 +240,7 @@ final class FullScreenToolbarController: ObservableObject {
     private var reveal = FullScreenToolbarReveal()
     private var timer: Timer?
     private weak var canvas: RemoteCanvas?
+    var toolbarWidth: CGFloat = 0
 
     func isVisible(pinned: Bool) -> Bool { pinned || revealed }
 
@@ -269,7 +271,7 @@ final class FullScreenToolbarController: ObservableObject {
         if let canvas, let window = canvas.window, NSApp.isActive, window.isKeyWindow, !canvas.isRelativeMouseCaptured {
             // The canvas is flipped: y grows downwards from its top edge.
             let point = canvas.convert(window.mouseLocationOutsideOfEventStream, from: nil)
-            zone = FullScreenToolbarReveal.zone(x: point.x, fromTop: point.y, containerWidth: canvas.bounds.width)
+            zone = FullScreenToolbarReveal.zone(x: point.x, fromTop: point.y, containerWidth: canvas.bounds.width, toolbarWidth: toolbarWidth)
         }
         sample(zone, buttonPressed: NSEvent.pressedMouseButtons != 0, now: SessionClock.uptime)
     }

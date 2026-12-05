@@ -97,6 +97,23 @@ run("Workspace device labels are available in Simplified Chinese and English") {
     }
 }
 
+run("Input-only control labels are available in Simplified Chinese and English") {
+    let labels = [
+        ("仅键鼠控制", "Input-only control"),
+        ("恢复远程画面", "Restore remote picture"),
+        ("关闭远程画面 · 仅键鼠控制（内网）", "Turn off remote picture · Input-only control (LAN)"),
+        ("仅键鼠控制需要局域网直连", "Input-only control needs a direct local network connection"),
+        ("仅键鼠控制需要键鼠控制权限", "Input-only control needs keyboard and mouse control"),
+        ("仅键鼠控制暂不可用", "Input-only control is not available right now"),
+        ("远程画面与声音已关闭，这台 Mac 的键盘和鼠标正在直接控制对方电脑，请看对方的显示屏操作。", "The remote picture and sound are off. This Mac's keyboard and mouse now control the other computer directly, so watch its own display."),
+        ("连按两次右 ⌘ 恢复画面，⌃⌘F 退出全屏。", "Press the right ⌘ twice to restore the picture, or ⌃⌘F to exit full screen.")
+    ]
+    for (key, english) in labels {
+        try check(QuietDeskText.text(key, locale: Locale(identifier: "zh_CN")) == key, "Missing Chinese \(key)")
+        try check(QuietDeskText.text(key, locale: Locale(identifier: "en_US")) == english, "Missing English \(key)")
+    }
+}
+
 run("256-bit pairing key generation, round trip and strict validation") {
     let first = try PairingKey.generate()
     let second = try PairingKey.generate()

@@ -521,3 +521,11 @@
 "当前被控端不支持" = "Not supported by this host";
 "非笔记本、合盖或无可调内屏时不可用" = "Unavailable on desktops, closed lids, or non-dimmable built-in displays";
 "关闭笔记本内建屏幕背光，锁屏与调度中心同样防窥" = "Turns off the laptop built-in backlight, keeping lock screens and Mission Control private too";
+"仅键鼠控制" = "Input-only control";
+"恢复远程画面" = "Restore remote picture";
+"关闭远程画面 · 仅键鼠控制（内网）" = "Turn off remote picture · Input-only control (LAN)";
+"仅键鼠控制需要局域网直连" = "Input-only control needs a direct local network connection";
+"仅键鼠控制需要键鼠控制权限" = "Input-only control needs keyboard and mouse control";
+"仅键鼠控制暂不可用" = "Input-only control is not available right now";
+"远程画面与声音已关闭，这台 Mac 的键盘和鼠标正在直接控制对方电脑，请看对方的显示屏操作。" = "The remote picture and sound are off. This Mac's keyboard and mouse now control the other computer directly, so watch its own display.";
+"连按两次右 ⌘ 恢复画面，⌃⌘F 退出全屏。" = "Press the right ⌘ twice to restore the picture, or ⌃⌘F to exit full screen.";

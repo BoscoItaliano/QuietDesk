@@ -552,6 +552,12 @@ final class DeskModel: ObservableObject, Identifiable {
             && isFullScreen && localNetworkQuality && effectiveViewerCanControl && !viewerViewOnlyLock
             && !managedIdleLocked && !idlePolicy.isPaused
     }
+    var inputOnlyUnavailableReason: String? {
+        if inputOnlyAvailable { return nil }
+        if !localNetworkQuality { return "仅键鼠控制需要局域网直连" }
+        if !effectiveViewerCanControl { return "仅键鼠控制需要键鼠控制权限" }
+        return "仅键鼠控制暂不可用"
+    }
     @Published private(set) var hostAllowsRemoteControl = UserDefaults.standard.object(forKey: "hostAllowsRemoteControl") as? Bool ?? true
     @Published private(set) var viewerViewOnlyLock = UserDefaults.standard.bool(forKey: "viewerViewOnlyLock")
     private var viewerViewOnlyLockedForLaunch = false

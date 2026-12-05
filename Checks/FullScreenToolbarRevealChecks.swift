@@ -59,4 +59,26 @@ func runFullScreenToolbarRevealChecks() {
         try check(!reveal.sample(.edge, buttonPressed: false, now: .nan) && !reveal.sample(.edge, buttonPressed: false, now: 400)
                   && !reveal.sample(.edge, buttonPressed: false, now: .infinity) && !reveal.revealed, "An unusable clock brought the toolbar")
     }
+
+    run("A full-screen toolbar wider than the space kept around it stays while the pointer is over its ends") {
+        let width: CGFloat = 1728
+        let centre = width / 2
+        // Unmeasured, narrow or unusable widths keep the space as it was.
+        for toolbar in [CGFloat(0), 560, 624, -40, .nan, .infinity] {
+            try check(Reveal.zone(x: centre + 330, fromTop: 70, containerWidth: width, toolbarWidth: toolbar) == .toolbar
+                      && Reveal.zone(x: centre - 331, fromTop: 70, containerWidth: width, toolbarWidth: toolbar) == .elsewhere,
+                      "A toolbar of width \(toolbar) changed the space that keeps it")
+        }
+        // 700 pt reach 350 pt from the centre; the ends and 18 pt beside them keep the toolbar.
+        try check(Reveal.zone(x: centre + 350, fromTop: 70, containerWidth: width, toolbarWidth: 700) == .toolbar
+                  && Reveal.zone(x: centre - 350, fromTop: 70, containerWidth: width, toolbarWidth: 700) == .toolbar
+                  && Reveal.zone(x: centre + 368, fromTop: 70, containerWidth: width, toolbarWidth: 700) == .toolbar
+                  && Reveal.zone(x: centre + 369, fromTop: 70, containerWidth: width, toolbarWidth: 700) == .elsewhere,
+                  "The ends of a wide toolbar did not keep it")
+        // Neither the edge that brings the toolbar nor the depth below it grows with it.
+        try check(Reveal.zone(x: centre + 180, fromTop: 0, containerWidth: width, toolbarWidth: 900) == .edge
+                  && Reveal.zone(x: centre + 181, fromTop: 0, containerWidth: width, toolbarWidth: 900) == .toolbar
+                  && Reveal.zone(x: centre, fromTop: 111, containerWidth: width, toolbarWidth: 900) == .elsewhere,
+                  "A wide toolbar widened the edge or deepened the space below it")
+    }
 }
