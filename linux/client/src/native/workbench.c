@@ -3,7 +3,7 @@
 
 typedef struct {
     const char *exe;
-    GtkWidget *window, *pages, *nav, *devices, *account_state, *connect_method, *connect_fields;
+    GtkWidget *window, *pages, *nav, *devices, *sidebar_devices, *account_state, *connect_method, *connect_fields;
     GtkWidget *host, *port, *code, *invite, *server, *pin, *user, *password, *totp;
     GtkWidget *probe_host, *probe_port, *probe_code, *listen, *mic, *software;
     GtkWidget *feedback;
@@ -64,28 +64,30 @@ static GtkWidget *button(const char *title, const char *style, GCallback callbac
     return widget;
 }
 
-static void render_devices(Workbench *bench, const char *out) {
+static void render_devices(Workbench *bench, GtkWidget *list, const char *out) {
     g_auto(GStrv) lines = g_strsplit(out, "\n", -1);
     gboolean signed_in = g_strcmp0(lines[0], "logged-in") == 0;
-    feedback(bench->account_state, signed_in ? "已登录" : "未登录");
-    GList *children = gtk_container_get_children(GTK_CONTAINER(bench->devices));
+    GList *children = gtk_container_get_children(GTK_CONTAINER(list));
     g_list_free_full(children, (GDestroyNotify)gtk_widget_destroy);
     gboolean has_devices = FALSE;
     if (signed_in) {
         for (char **line = lines + 1; *line; ++line) {
             char *tab = strchr(*line, '\t');
             if (!tab) continue;
-            *tab = 0;
-            GtkWidget *row = button(tab[1] ? tab + 1 : *line, NULL, G_CALLBACK(click_connect_device), bench);
-            g_object_set_data_full(G_OBJECT(row), "device", g_strdup(*line), g_free);
+            char *id = g_strndup(*line, tab - *line);
+            GtkWidget *row = button(tab[1] ? tab + 1 : id, NULL, G_CALLBACK(click_connect_device), bench);
+            g_object_set_data_full(G_OBJECT(row), "device", id, g_free);
+            GtkLabel *name = GTK_LABEL(gtk_bin_get_child(GTK_BIN(row)));
+            gtk_label_set_max_width_chars(name, 25);
+            gtk_label_set_ellipsize(name, PANGO_ELLIPSIZE_END);
             gtk_widget_set_halign(row, GTK_ALIGN_START);
-            pack(bench->devices, row);
+            pack(list, row);
             has_devices = TRUE;
         }
     }
     if (!has_devices)
-        pack(bench->devices, label(signed_in ? "暂无同账号设备" : "登录 QuietDesk 后可查看同账号设备。", "muted"));
-    gtk_widget_show_all(bench->devices);
+        pack(list, label(signed_in ? "暂无同账号设备" : "登录后可查看同账号设备。", "muted"));
+    gtk_widget_show_all(list);
 }
 
 static void complete(GObject *object, GAsyncResult *result, gpointer data) {
@@ -104,7 +106,12 @@ static void complete(GObject *object, GAsyncResult *result, gpointer data) {
     } else if (!g_subprocess_get_successful(G_SUBPROCESS(object))) {
         notice(bench, err && *err ? g_strstrip(err) : "操作未完成。");
     } else {
-        if (job->snapshot) render_devices(bench, out ? out : "");
+        if (job->snapshot) {
+            const char *state = out ? out : "";
+            feedback(bench->account_state, g_str_has_prefix(state, "logged-in\n") ? "已登录" : "未登录");
+            render_devices(bench, bench->devices, state);
+            render_devices(bench, bench->sidebar_devices, state);
+        }
         else notice(bench, job->success ? job->success : out ? g_strstrip(out) : "");
         if (job->refresh) refresh(bench);
     }
@@ -127,8 +134,12 @@ static void launch(Workbench *bench, const char *const *argv, const char *input,
     g_autoptr(GError) error = NULL;
     g_autoptr(GSubprocessLauncher) launcher = g_subprocess_launcher_new(
         G_SUBPROCESS_FLAGS_STDIN_PIPE | G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE);
-    if (job.viewer && gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(bench->software)))
-        g_subprocess_launcher_setenv(launcher, "QUIETDESK_SOFTWARE_DECODE", "1", TRUE);
+    if (job.viewer) {
+        if (gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(bench->software)))
+            g_subprocess_launcher_setenv(launcher, "QUIETDESK_SOFTWARE_DECODE", "1", TRUE);
+        else
+            g_subprocess_launcher_unsetenv(launcher, "QUIETDESK_SOFTWARE_DECODE");
+    }
     g_autoptr(GSubprocess) process = g_subprocess_launcher_spawnv(launcher, argv, &error);
     if (!process) {
         notice(bench, error->message);
@@ -415,6 +426,13 @@ int qd_workbench(const char *executable, const char *version) {
         g_object_set_data(G_OBJECT(row), "page", (gpointer)names[index]);
         gtk_container_add(GTK_CONTAINER(bench.nav), row);
     }
+    pack(sidebar, gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+    pack(sidebar, label("我的设备", "card-title"));
+    GtkWidget *device_scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(device_scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    bench.sidebar_devices = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_container_add(GTK_CONTAINER(device_scroll), bench.sidebar_devices);
+    gtk_box_pack_start(GTK_BOX(sidebar), device_scroll, TRUE, TRUE, 0);
 
     GtkWidget *body = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_box_pack_start(GTK_BOX(shell), body, TRUE, TRUE, 0);
