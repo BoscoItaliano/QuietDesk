@@ -571,17 +571,18 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 		return k.OrganizationCredentialIdleStatus(ctx, params.Credential, params.IdleChallenge), nil
 	case "qdax.viewer.start":
 		var params struct {
-			Mode    string `json:"mode"`
-			UUID    string `json:"uuid"`
-			NID     int    `json:"nid"`
-			Secret  string `json:"secret"`
-			Session string `json:"session"`
+			UnattendedPIN *string `json:"unattendedPIN"`
+			Mode          string  `json:"mode"`
+			UUID          string  `json:"uuid"`
+			NID           int     `json:"nid"`
+			Secret        string  `json:"secret"`
+			Session       string  `json:"session"`
 		}
 		if err := read(request.Params, &params); err != nil {
 			return nil, err
 		}
 		if params.Mode == "code" {
-			if params.UUID != "" {
+			if params.UUID != "" || params.UnattendedPIN != nil {
 				return nil, kernel.ErrInvalid
 			}
 			return k.ViewerStartID(params.NID, params.Secret, params.Session)
@@ -589,7 +590,7 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 		if params.NID != 0 || params.Secret != "" || params.Session != "" {
 			return nil, kernel.ErrInvalid
 		}
-		return k.ViewerStart(params.Mode, params.UUID)
+		return k.ViewerStartWithPIN(params.Mode, params.UUID, params.UnattendedPIN)
 	case "session.begin":
 		var params struct {
 			Session string `json:"session"`
@@ -677,6 +678,7 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 		return k.HostStep(ctx, params.Session, frame)
 	case "qdax.host.finish":
 		var params struct {
+			Rejection  wire.ExchangeReason        `json:"rejection"`
 			Session    string                     `json:"session"`
 			Allow      *bool                      `json:"allow"`
 			Credential *kernel.ExchangeCredential `json:"cred"`
@@ -687,7 +689,7 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 		if params.Credential != nil {
 			defer clear(params.Credential.Key)
 		}
-		return k.HostFinishContext(ctx, params.Session, *params.Allow, params.Credential)
+		return k.HostFinishWithRejection(ctx, params.Session, *params.Allow, params.Credential, params.Rejection)
 	case "qdax.cancel":
 		var params struct {
 			Session string `json:"session"`

@@ -201,11 +201,12 @@ func VerifyViewerProof(key ed25519.PublicKey, th1 Transcript, signature string) 
 }
 
 type ViewerProof struct {
-	Certificate       string `json:"cert"`
-	Signature         string `json:"sig"`
-	Secret            string `json:"secret,omitempty"`
-	SessionID         string `json:"sid,omitempty"`
-	OrganizationToken string `json:"organizationToken,omitempty"`
+	Certificate       string  `json:"cert"`
+	Signature         string  `json:"sig"`
+	Secret            string  `json:"secret,omitempty"`
+	SessionID         string  `json:"sid,omitempty"`
+	OrganizationToken string  `json:"organizationToken,omitempty"`
+	UnattendedPIN     *string `json:"unattendedPIN,omitempty"`
 }
 
 func SealV2(key [32]byte, th1 Transcript, proof ViewerProof) ([]byte, error) {
@@ -260,6 +261,9 @@ const (
 	ExchangeBadSecret   ExchangeReason = "bad_secret"
 	ExchangeDenied      ExchangeReason = "denied"
 	ExchangeInternal    ExchangeReason = "internal"
+	ExchangePINRequired ExchangeReason = "unattended_pin_required"
+	ExchangePINInvalid  ExchangeReason = "unattended_pin_invalid"
+	ExchangePINLocked   ExchangeReason = "unattended_pin_locked"
 )
 
 func (reason ExchangeReason) Message() string {
@@ -280,6 +284,12 @@ func (reason ExchangeReason) Message() string {
 		return "对方拒绝了连接"
 	case ExchangeInternal:
 		return "对方暂时无法处理"
+	case ExchangePINRequired:
+		return "请输入无人值守安全密码"
+	case ExchangePINInvalid:
+		return "无人值守安全密码不正确"
+	case ExchangePINLocked:
+		return "尝试次数过多，请稍后再试"
 	default:
 		return ""
 	}

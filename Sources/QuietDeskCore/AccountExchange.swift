@@ -10,6 +10,7 @@ public enum AccountExchangeTarget: Sendable {
 public enum AccountExchangeAuthorization: Sendable {
     case allow(AccountSessionCredential)
     case deny
+    case rejectUnattended(String)
 }
 
 public enum AccountHostExchangeResult: Equatable, Sendable {
@@ -53,15 +54,17 @@ public enum AccountExchange {
     public static func request(connection: NWConnection, bridge: any AccountKernelBridge,
                                target: AccountExchangeTarget,
                                publicDirectProbe: Bool = false,
+                               unattendedPIN: String? = nil,
                                onAwaitingHostResult: (@Sendable () async -> Void)? = nil) async throws -> AccountExchangeResult {
         var deadlines = Deadlines()
         if publicDirectProbe { deadlines.hostFirstFrame = .milliseconds(1500) }
-        return try await request(connection: connection, bridge: bridge, target: target, deadlines: deadlines,
+        return try await request(connection: connection, bridge: bridge, target: target, deadlines: deadlines, unattendedPIN: unattendedPIN,
                           onAwaitingHostResult: onAwaitingHostResult)
     }
 
     static func request(connection: NWConnection, bridge: any AccountKernelBridge, target: AccountExchangeTarget,
                         deadlines: Deadlines,
+                        unattendedPIN: String? = nil,
                         onAwaitingHostResult: (@Sendable () async -> Void)? = nil) async throws -> AccountExchangeResult {
         let wire = TCPByteStream(connection)
         defer { connection.cancel() }
@@ -73,7 +76,7 @@ public enum AccountExchange {
                 switch target {
                 case .account(let id):
                     start = try await bridge.call("qdax.viewer.start", params: ViewerTarget(
-                        mode: .account, uuid: id.uuidString.lowercased()))
+                        mode: .account, uuid: id.uuidString.lowercased(), unattendedPIN: unattendedPIN))
                 case .organization(let id, let machine, let audience, let directoryEpoch):
                     start = try await bridge.call("qdax.viewer.organization", params: OrganizationTarget(
                         organizationId: id.uuidString.lowercased(), machineId: machine.uuidString.lowercased(), expectedAudience: audience?.uuidString.lowercased(), directoryEpoch: directoryEpoch))
@@ -163,20 +166,24 @@ public enum AccountExchange {
             try Task.checkCancellation()
             guard !second.done, let decision = second.decision else { throw invalidBridgeStep }
             let authorization: AccountExchangeAuthorization
-            switch decision.action {
-            case .approve: authorization = await decideWithStart(decision, startedAt)
-            case .confirm: authorization = await confirm(for: deadlines.confirmation) { await decideWithStart(decision, startedAt) }
+            if decision.action == .confirm || decision.mode == .account {
+                authorization = await confirm(for: deadlines.confirmation) { await decideWithStart(decision, startedAt) }
+            } else {
+                authorization = await decideWithStart(decision, startedAt)
             }
             try Task.checkCancellation()
             let params: HostFinish
             let result: AccountHostExchangeResult
             switch authorization {
             case .allow(let credential):
-                params = HostFinish(session: start.session, allow: true, cred: credential)
+                params = HostFinish(session: start.session, allow: true, cred: credential, rejection: nil)
                 result = .approved(credential, decision.peer)
             case .deny:
-                params = HostFinish(session: start.session, allow: false, cred: nil)
+                params = HostFinish(session: start.session, allow: false, cred: nil, rejection: nil)
                 result = .rejected(AccountExchangeRejection(reason: "denied"))
+            case .rejectUnattended(let reason):
+                params = HostFinish(session: start.session, allow: false, cred: nil, rejection: reason)
+                result = .rejected(AccountExchangeRejection(reason: reason))
             }
             let finish: HostStep = try await bridge.call("qdax.host.finish", params: params)
             guard finish.done, let h2 = finish.send else { throw invalidBridgeStep }
@@ -265,6 +272,7 @@ public enum AccountExchange {
     private struct ViewerTarget: Encodable {
         let mode: AccountExchangeMode
         let uuid: String
+        let unattendedPIN: String?
     }
     private struct OrganizationTarget: Encodable {
         let organizationId: String
@@ -304,5 +312,6 @@ public enum AccountExchange {
         let session: String
         let allow: Bool
         let cred: AccountSessionCredential?
+        let rejection: String?
     }
 }

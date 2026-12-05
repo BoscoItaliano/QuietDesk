@@ -1209,71 +1209,48 @@ private struct UnattendedSharingSettings: View {
     @ObservedObject var account: AccountModel
     @ObservedObject var model: DeskModel
     @Environment(\.locale) private var locale
-    @State private var selection: UUID?
-    @State private var folder: URL?
-    @State private var read = false
-    @State private var write = false
-    @State private var terminal = false
-    @State private var port = "22"
+    @State private var pin = ""
+    @State private var confirmation = ""
     @State private var expiring = false
     @State private var expiresAt = Date().addingTimeInterval(86400)
     @State private var notice: String?
-    @State private var existing: UnattendedGrant?
+    @State private var existing: UnattendedPassword.Policy?
 
-    private var state: AccountStateSnapshot? {
-        guard let state = account.snapshot, state.phase == .loggedIn else { return nil }
-        return state
-    }
-
-    private var device: UnattendedGrant.Device? {
-        guard let state, let profile = state.account, let selection,
-              state.devices.contains(where: { $0.uuid == selection && !$0.isSelf }) else { return nil }
-        return .init(server: state.server.url, account: profile.id, peer: selection)
+    private var owner: AccountInstallationBinding? {
+        AccountInstallationBinding(snapshot: account.snapshot)
     }
 
     var body: some View {
-        if let state {
+        if owner != nil {
             DeskSettingsGroup(title: "") {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(text("无人值守授权")).font(.headline).accessibilityAddTraits(.isHeader)
-                    Text(text("仅对已验证的同账号设备生效。首次设置时可在此集中授权。不会开启系统远程登录，也不会绕过系统权限或锁屏。"))
+                    Text(text("已验证的同账号设备输入密码后可控制桌面、读写共享文件并连接本机 SSH。不改变文件共享范围，不开启系统远程登录，不绕过系统权限或锁屏。"))
                         .font(.caption)
                         .foregroundStyle(DeskPalette.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                    DeskSettingsRow(title: text("授权设备")) {
-                        Picker(text("授权设备"), selection: $selection) {
-                            Text(text("选择设备")).tag(UUID?.none)
-                            ForEach(state.devices.filter { !$0.isSelf }) { peer in
-                                Text("\(peer.name) · \(peer.nid)").tag(Optional(peer.uuid))
-                            }
-                        }
-                        .labelsHidden()
+                    DeskSettingsRow(title: text("六位安全密码")) {
+                        SecureField(text("六位安全密码"), text: $pin)
                     }
-                    if device != nil {
-                        Button(text("选择授权目录…"), action: pickFolder)
-                        if let folder { Text(folder.path).font(.caption).textSelection(.enabled) }
-                        Toggle(text("允许读取目录"), isOn: $read)
-                        Toggle(text("允许写入目录"), isOn: $write)
-                        Toggle(text("允许终端连接"), isOn: $terminal)
-                        if terminal { TextField(text("本机 SSH 端口"), text: $port) }
-                        Toggle(text("设置到期时间"), isOn: $expiring)
-                        if expiring { DatePicker(text("到期时间"), selection: $expiresAt) }
-                        if let existing, !existing.isCurrent() {
-                            Text(text("此授权已到期")).font(.caption)
-                        }
-                        HStack {
-                            Button(text("保存授权")) { save(revoke: false) }
-                                .disabled(!(read || write || terminal) || ((read || write) && folder == nil)
-                                          || (terminal && (UInt16(port) ?? 0) == 0) || (expiring && expiresAt <= Date()))
-                            Button(text("撤销授权"), role: .destructive) { save(revoke: true) }
-                                .disabled(existing?.folder == nil && existing?.terminalPort == nil)
-                        }
+                    DeskSettingsRow(title: text("确认安全密码")) {
+                        SecureField(text("确认安全密码"), text: $confirmation)
+                    }
+                    Toggle(text("设置到期时间"), isOn: $expiring)
+                    if expiring { DatePicker(text("到期时间"), selection: $expiresAt) }
+                    if let existing {
+                        Text(text(existing.isCurrent() ? "已启用无人值守密码" : "此授权已到期")).font(.caption)
+                    }
+                    HStack {
+                        Button(text(existing == nil ? "启用无人值守" : "更新无人值守密码")) { save(revoke: false) }
+                            .disabled(!UnattendedPassword.valid(pin) || pin != confirmation || (expiring && expiresAt <= Date()))
+                        Button(text("撤销授权"), role: .destructive) { save(revoke: true) }
+                            .disabled(existing == nil)
                     }
                     if let notice { Text(text(notice)).font(.caption) }
                 }
                 .padding(.vertical, 12)
             }
-            .onChange(of: device, initial: true) { _, _ in reload() }
+            .onChange(of: owner, initial: true) { _, _ in reload() }
         }
     }
 
@@ -1281,39 +1258,29 @@ private struct UnattendedSharingSettings: View {
         QuietDeskText.text(key, locale: locale)
     }
 
-    private func pickFolder() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK { folder = panel.url?.resolvingSymlinksInPath() }
-    }
-
     private func reload() {
         existing = nil
         notice = nil
-        if let device {
-            do { existing = try KeyStore.unattendedGrants.load(device) }
+        pin = ""
+        confirmation = ""
+        if let owner {
+            do { existing = try UnattendedPassword.shared.load(owner) }
             catch { notice = error.localizedDescription }
         }
-        folder = existing?.folder.map { URL(fileURLWithPath: $0.path, isDirectory: true) }
-        read = existing?.folder?.read == true
-        write = existing?.folder?.write == true
-        terminal = existing?.terminalPort != nil
-        port = String(existing?.terminalPort ?? 22)
         expiring = existing?.expiresAt != nil
         expiresAt = existing?.expiresAt ?? Date().addingTimeInterval(86400)
     }
 
     private func save(revoke: Bool) {
-        guard let device else { return }
-        let directory = !revoke && (read || write) ? folder.map {
-            UnattendedGrant.Folder(path: $0.path, read: read, write: write)
-        } : nil
+        guard let owner else { return }
         do {
-            try KeyStore.unattendedGrants.save(device, folder: directory, terminalPort: !revoke && terminal ? UInt16(port) : nil,
-                                              expiresAt: !revoke && expiring ? expiresAt : nil)
-            model.unattendedGrantsChanged()
+            if revoke {
+                try UnattendedPassword.shared.remove(owner)
+            } else {
+                guard pin == confirmation else { return }
+                try UnattendedPassword.shared.save(pin, expiresAt: expiring ? expiresAt : nil, for: owner)
+            }
+            model.unattendedPasswordChanged(enabled: !revoke)
             reload()
             notice = revoke ? "已撤销无人值守授权" : "已保存无人值守授权"
         } catch { notice = error.localizedDescription }

@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"slices"
@@ -199,6 +200,70 @@ func TestAccountExchangeAcrossMemoryPipe(t *testing.T) {
 	if expected.err != nil || cred == nil || cred.ID != expected.credential.ID || !bytes.Equal(cred.Key, expected.credential.Key) ||
 		cred.Scope != wire.ScopeFull || cred.ExpiresAt != f.clock.Now().Add(time.Hour).Unix() {
 		t.Fatalf("credential or lifetime differs across exchange: %v", expected.err)
+	}
+}
+
+func TestUnattendedPINExchange(t *testing.T) {
+	for _, scenario := range []string{"legacy", "required", "invalid", "locked", "approved"} {
+		t.Run(scenario, func(t *testing.T) {
+			f := newExchangeFixture(t)
+			viewer, host := f.kernel(t, fixtureAccount, time.Hour), f.kernel(t, fixtureAccount, time.Hour)
+			var pin *string
+			if scenario != "legacy" {
+				value := ""
+				if scenario != "required" {
+					value = fmt.Sprintf("%06d", 42)
+				}
+				pin = &value
+			}
+			start, err := viewer.ViewerStartWithPIN("account", host.Snapshot().Device.UUID, pin)
+			if err != nil {
+				t.Fatal(err)
+			}
+			listen, err := host.HostStart()
+			if err != nil {
+				t.Fatal(err)
+			}
+			h1, err := host.HostStep(t.Context(), listen.Session, start.Send)
+			if err != nil {
+				t.Fatal(err)
+			}
+			v2, err := viewer.ViewerStep(t.Context(), start.Session, h1.Send)
+			if err != nil {
+				t.Fatal(err)
+			}
+			decision, err := host.HostStep(t.Context(), listen.Session, v2.Send)
+			if err != nil || decision.Decision == nil || !decision.Decision.Peer.SameAccount ||
+				(pin == nil) != (decision.Decision.UnattendedPIN == nil) ||
+				pin != nil && *decision.Decision.UnattendedPIN != *pin {
+				t.Fatal("Invalid same-account PIN decision")
+			}
+			reason := map[string]wire.ExchangeReason{
+				"required": wire.ExchangePINRequired,
+				"invalid":  wire.ExchangePINInvalid,
+				"locked":   wire.ExchangePINLocked,
+			}[scenario]
+			var h2 ExchangeStep
+			switch scenario {
+			case "legacy":
+				h2, err = host.HostFinish(listen.Session, false, nil)
+				reason = wire.ExchangeDenied
+			case "approved":
+				credential := newCredential(t, decision.Decision)
+				h2, err = host.HostFinish(listen.Session, true, &credential)
+			default:
+				h2, err = host.HostFinishWithRejection(t.Context(), listen.Session, false, nil, reason)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := viewer.ViewerStep(t.Context(), start.Session, h2.Send)
+			if err != nil || !result.Done || result.Result == nil ||
+				result.Result.OK != (scenario == "approved") || result.Result.Reason != reason ||
+				scenario == "approved" && (result.Result.Credential == nil || result.Result.Credential.Scope != wire.ScopeFull) {
+				t.Fatal("Invalid authenticated PIN outcome")
+			}
+		})
 	}
 }
 

@@ -56,6 +56,7 @@ private func launchWorker(_ arguments: [String]) throws -> Process {
 
 @main
 private struct CredentialStoreChecks {
+    @MainActor
     static func main() throws {
         if CommandLine.arguments.count > 2 {
             let store = LocalCredentialStore(directory: URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true))
@@ -78,6 +79,40 @@ private struct CredentialStoreChecks {
         }
 
         var passed = 0, failed = 0
+        run("unattended password validates six digits, uses a salted verifier, expires and locks out") { _ in
+            let pin = String(format: "%06d", 42)
+            let wrong = String(repeating: "9", count: 6)
+            try require(UnattendedPassword.valid(pin) && !UnattendedPassword.valid("１２３４５６"), "Invalid digit validation")
+            let salt = Data(repeating: 1, count: 32)
+            let verifier = try UnattendedPassword.derive(pin, salt: salt)
+            try require(try UnattendedPassword.derive(pin, salt: Data(repeating: 2, count: 32)) != verifier,
+                        "Verifier did not depend on the salt")
+            let start = Date()
+            let expiry = start.addingTimeInterval(600)
+            let policy = UnattendedPassword.Policy(salt: salt, verifier: verifier, expiresAt: expiry)
+            let store = UnattendedPassword()
+            let peer = UUID()
+            try require(policy.isCurrent(at: start) && !policy.isCurrent(at: expiry), "Expiry boundary was not enforced")
+            try require(try store.verify("", peer: peer, policy: policy, now: start) == "unattended_pin_required",
+                        "Capability probe did not request the password")
+            for _ in 0..<4 {
+                try require(try store.verify(wrong, peer: peer, policy: policy, now: start) == "unattended_pin_invalid",
+                            "Incorrect password was not rejected")
+            }
+            try require(try store.verify(wrong, peer: peer, policy: policy, now: start) == "unattended_pin_locked",
+                        "Incorrect password did not lock the peer")
+            try require(try store.verify(pin, peer: peer, policy: policy, now: start) == "unattended_pin_locked",
+                        "Correct password bypassed the lock")
+            try require(try store.verify(pin, peer: UUID(), policy: policy, now: start) == nil,
+                        "Correct password from another peer was denied")
+            for _ in 0..<7 { _ = try store.verify(wrong, peer: UUID(), policy: policy, now: start) }
+            try require(try store.verify(pin, peer: UUID(), policy: policy, now: start) == "unattended_pin_locked",
+                        "Switching peer IDs bypassed the global lock")
+            try require(try store.verify(pin, peer: peer, policy: policy, now: start.addingTimeInterval(300)) == nil,
+                        "Lockout did not expire")
+            try require(try store.verify(pin, peer: peer, policy: policy, now: expiry) == "denied",
+                        "Expired policy still accepted the correct password")
+        }
         run("unattended grants survive restart and are device-scoped, expiring and revocable") { folder in
             let device = UnattendedGrant.Device(server: "https://one.example", account: UUID(), peer: UUID())
             let other = UnattendedGrant.Device(server: "https://two.example", account: device.account, peer: device.peer)

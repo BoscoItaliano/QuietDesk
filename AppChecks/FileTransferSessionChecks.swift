@@ -30,6 +30,7 @@ struct FileTransferSessionChecks {
         try await checkBrowserSelection()
         let fixture = URL(fileURLWithPath: CommandLine.arguments[1]).resolvingSymlinksInPath()
         try await checkUnattendedAccess(fixture)
+        try await checkPasswordAuthorizedAccess(fixture)
         let local = fixture.appendingPathComponent("local")
         let remote = fixture.appendingPathComponent("remote")
         let documents = local.appendingPathComponent("Documents")
@@ -609,6 +610,34 @@ struct FileTransferSessionChecks {
         ingress.host?.refreshUnattendedAccess()
         try await until("Revocation did not disconnect the unattended file session") { disconnected.value }
         print("PASS Scoped unattended file write, read denial, and revocation")
+    }
+
+    private static func checkPasswordAuthorizedAccess(_ fixture: URL) async throws {
+        let key = try PairingKey.generate()
+        let ingress = FileTransferHostIngress()
+        let revoked = NotificationFlag()
+        let disconnected = NotificationFlag()
+        ingress.replace(with: FileTransferHost(scope: .directoryOnly(fixture)))
+        let ready = NotificationFlag()
+        let listener = try makeListener(key, ingress: ingress, ready: ready, accepted: NotificationFlag()) {
+            .session(valid: { !revoked.value })
+        }
+        defer { listener.cancel(); ingress.replace(with: nil) }
+        try await until("Password-authorized file listener did not start") { ready.value }
+        let port = listener.port!.rawValue
+        let browser = try FileTransferClient(host: "127.0.0.1", port: port, key: key, onDisconnect: { _ in disconnected.set() })
+        let distribution = try FileTransferClient(host: "127.0.0.1", port: port, key: key, distribution: true)
+        _ = try await browser.connect()
+        _ = try await distribution.connect()
+        let destination = try await distribution.requestDistribution(destination: nil, itemCount: 1)
+        try require(destination == fixture.path, "Password-authorized distribution required additional approval or changed the root")
+        try await distribution.ensureDirectory(parentPath: destination, name: "password-authorized")
+        let listing = try await browser.listDirectory(fixture.path)
+        try require(listing.entries.contains { $0.name == "password-authorized" }, "The same authorization did not allow file reads")
+        revoked.set()
+        ingress.host?.refreshUnattendedAccess()
+        try await until("Revocation did not disconnect the password-authorized file session") { disconnected.value }
+        print("PASS Password-authorized standalone file read, write, distribution and revocation")
     }
 
     static func makeListener(_ key: PairingKey, ingress: FileTransferHostIngress, ready: NotificationFlag,

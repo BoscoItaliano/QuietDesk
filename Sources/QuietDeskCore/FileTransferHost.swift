@@ -56,6 +56,7 @@ public struct FileDistributionRequest: Identifiable, Sendable {
 public final class FileTransferHost: @unchecked Sendable {
     public enum UnattendedAccess: Sendable {
         case unconfigured, denied
+        case session(valid: @Sendable () -> Bool)
         case granted(directory: String, read: Bool, write: Bool, valid: @Sendable () -> Bool)
     }
 
@@ -227,6 +228,10 @@ public final class FileTransferHost: @unchecked Sendable {
             }
             switch session.unattendedAccess() {
             case .unconfigured: break
+            case .session(let valid):
+                guard valid() else { throw DeskError.invalid("无人值守授权已结束") }
+                session.unattendedValid = valid
+                monitorUnattendedAccess(session)
             case .denied:
                 guard distribution == true, unattendedV1 != true else {
                     throw DeskError.invalid("此设备未获当前的无人值守文件授权")
@@ -260,7 +265,7 @@ public final class FileTransferHost: @unchecked Sendable {
             #endif
             try send(.welcome(serverVersion: FileTransferControl.version, hostName: hostName, platform: platform,
                               scopeTitle: session.scopedDirectory ?? scope.title,
-                              distribution: session.distribution && (session.scopedFiles != nil || approveDistribution != nil) ? true : nil,
+                              distribution: session.distribution && (session.unattendedValid != nil || approveDistribution != nil) ? true : nil,
                               checksums: session.checksums ? true : nil), to: session)
             return true
         }
@@ -393,9 +398,17 @@ public final class FileTransferHost: @unchecked Sendable {
     private func requestDistribution(_ id: UUID, destination: String?, count: Int, in session: Session) throws {
         guard session.distribution, session.distributionRequest == nil, session.approvedFiles == nil,
               (1...1_000).contains(count) else { throw DeskError.invalid("分发批准请求无效") }
-        if let scoped = session.scopedFiles, let root = session.scopedDirectory {
+        if session.unattendedValid != nil {
             guard session.writeAllowed else { throw DeskError.invalid("此设备未获文件写入授权") }
-            let path = try scoped.checkedDirectoryPath(destination ?? root)
+            let root: String
+            if let scopedDirectory = session.scopedDirectory {
+                root = scopedDirectory
+            } else if case .directoryOnly(let folder) = scope {
+                root = folder.path
+            } else {
+                root = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Downloads").path
+            }
+            let path = try (session.scopedFiles ?? files).checkedDirectoryPath(destination ?? root)
             try send(.distributionApproved(requestID: id, destination: path), to: session)
             session.approvedFiles = FileTransferFileSystem(scope: .directoryOnly(URL(fileURLWithPath: path)),
                                                             availableCapacity: availableCapacity)

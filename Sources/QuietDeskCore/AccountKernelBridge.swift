@@ -288,6 +288,7 @@ public struct AccountExchangeDecision: Codable, Equatable, Sendable {
     public let peer: Peer
     public let policy: OrganizationSessionPolicy?
     public let organizationGrantId: UUID?
+    public let unattendedPIN: String?
 }
 
 public struct AccountExchangeRejection: Codable, Equatable, Sendable {

@@ -9,6 +9,7 @@ final class DiagnosticLog: @unchecked Sendable {
         case hostStarted, hostStopped, captureStarted, captureStopped, captureFailed, startupTimedOut
         case streamConfigured, displayChanged, sessionPaused, sessionResumed, sessionEffectsChanged, screenLock, privacyCurtain, sessionUnlock
         case displayDim, terminalStarted, terminalStopped
+        case unattendedAuthentication
         case clipboardOffered, clipboardOfferReceived, clipboardAccepted, clipboardRejected
         case clipboardCompleted, clipboardFailed, clipboardEchoSuppressed
         case permissionChanged, exportRequested, exportCompleted, exportFailed, counters

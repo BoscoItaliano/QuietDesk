@@ -1,3 +1,16 @@
+"已验证的同账号设备输入密码后可控制桌面、读写共享文件并连接本机 SSH。不改变文件共享范围，不开启系统远程登录，不绕过系统权限或锁屏。" = "Verified devices on your account can use the password to control the desktop, read and write shared files, and connect to local SSH. This does not change the file sharing scope, enable Remote Login, or bypass system permissions or the lock screen.";
+"六位安全密码" = "Six-digit security password";
+"确认安全密码" = "Confirm security password";
+"已启用无人值守密码" = "Unattended password is enabled";
+"启用无人值守" = "Enable unattended access";
+"更新无人值守密码" = "Update unattended password";
+"输入无人值守安全密码" = "Enter the unattended security password";
+"无人值守安全密码不正确" = "Incorrect unattended security password";
+"已取消无人值守连接" = "Unattended connection cancelled";
+"无人值守尝试过多，请稍后再试" = "Too many unattended connection attempts. Try again in a few minutes.";
+"请输入六位安全密码" = "Enter a six-digit security password";
+"请输入六位安全密码和有效的到期时间" = "Enter a six-digit security password and a valid expiry date";
+"无法访问无人值守钥匙串设置" = "Could not access unattended settings in Keychain";
 "登录 QuietDesk 账号" = "Sign in to QuietDesk";
 "临时协助" = "Temporary assistance";
 "连接信息" = "Connection information";

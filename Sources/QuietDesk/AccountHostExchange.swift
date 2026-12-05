@@ -11,14 +11,17 @@ final class AccountHostExchange {
     private let credentials: AccountCredentialTable
     private let approvals: ApprovedConnectionStore?
     private let owner: AccountInstallationBinding?
+    private let permitsUnattended: Bool
     private var issued: AccountCredentialTable.Entry?
     private var issuedTrust: UUID?
     private var issuanceFailure: (any Error)?
 
-    init(credentials: AccountCredentialTable, approvals: ApprovedConnectionStore? = nil, owner: AccountInstallationBinding? = nil) {
+    init(credentials: AccountCredentialTable, approvals: ApprovedConnectionStore? = nil, owner: AccountInstallationBinding? = nil,
+         permitsUnattended: Bool = false) {
         self.credentials = credentials
         self.approvals = approvals
         self.owner = owner
+        self.permitsUnattended = permitsUnattended
     }
 
     func serve(on connection: NWConnection, firstByte: UInt8, bridge: any AccountKernelBridge,
@@ -58,7 +61,43 @@ final class AccountHostExchange {
                         permits: @MainActor (AccountExchangeDecision) -> Bool,
                         confirm: @MainActor (AccountExchangeDecision) async -> AccountHostApproval) async -> AccountExchangeAuthorization {
         guard permits(decision) else { return .deny }
-        let choice = decision.action == .confirm ? await confirm(decision) : .allow
+        let choice: AccountHostApproval
+        var unattended = false
+        var unattendedExpiry: Date?
+        do {
+            let policy = try owner.flatMap { owner in
+                decision.mode == .account && decision.peer.sameAccount && permitsUnattended
+                    ? try UnattendedPassword.shared.load(owner) : nil
+            }
+            if let policy {
+                if let pin = decision.unattendedPIN, policy.isCurrent() {
+                    guard ScreenLockState.isUnlockedOnConsole else { return .deny }
+                    if let reason = try UnattendedPassword.shared.verify(pin, peer: decision.peer.uuid, policy: policy) {
+                        if !pin.isEmpty { DiagnosticLog.shared.record(.unattendedAuthentication, role: .host, state: .rejected) }
+                        if reason == "denied" { return .deny }
+                        return .rejectUnattended(reason)
+                    }
+                    unattended = true
+                    unattendedExpiry = policy.expiresAt
+                    choice = .allow
+                } else if decision.unattendedPIN?.isEmpty == false {
+                    return .deny
+                } else {
+                    choice = await confirm(decision)
+                }
+            } else if decision.unattendedPIN?.isEmpty == false {
+                return .deny
+            } else {
+                let hadLegacyGrant = try owner.map { owner in
+                    guard decision.mode == .account, permitsUnattended else { return false }
+                    return try KeyStore.unattendedGrants.load(.init(server: owner.serverURL, account: owner.account,
+                                                                  peer: decision.peer.uuid)) != nil
+                } ?? false
+                choice = decision.action == .confirm || hadLegacyGrant ? await confirm(decision) : .allow
+            }
+        } catch {
+            return .deny
+        }
         guard choice != .deny, !Task.isCancelled, permits(decision) else { return .deny }
         do {
             if choice == .trust {
@@ -85,7 +124,9 @@ final class AccountHostExchange {
             } else {
                 reportEnd = nil
             }
-            guard let entry = try credentials.register(decision, startedAt: startedAt, reportEnd: reportEnd) else { return .deny }
+            guard let entry = try credentials.register(decision, startedAt: startedAt, reportEnd: reportEnd,
+                                                       unattended: unattended, unattendedExpiry: unattendedExpiry) else { return .deny }
+            if unattended { DiagnosticLog.shared.record(.unattendedAuthentication, role: .host, state: .accepted) }
             issued = entry
             return .allow(entry.credential)
         } catch {

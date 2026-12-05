@@ -9,6 +9,7 @@ final class AccountCredentialTable: @unchecked Sendable {
         let mode: AccountExchangeDecision.Mode
         let deadline: ContinuousClock.Instant
         let policy: OrganizationSessionPolicy?
+        let unattended: Bool
     }
 
     private struct Stored {
@@ -36,16 +37,23 @@ final class AccountCredentialTable: @unchecked Sendable {
 
     func register(_ decision: AccountExchangeDecision, startedAt: ContinuousClock.Instant,
                   existing credential: AccountSessionCredential? = nil,
-                  reportEnd: (@Sendable () -> Void)? = nil) throws -> Entry? {
+                  reportEnd: (@Sendable () -> Void)? = nil,
+                  unattended: Bool = false, unattendedExpiry: Date? = nil) throws -> Entry? {
         guard let lifetime = decision.expiresInMs, (1...Self.maximumLifetimeMS).contains(lifetime) else {
             throw DeskError.invalid("账号内核未返回有效的会话凭据期限")
         }
-        let deadline = startedAt.advanced(by: .milliseconds(lifetime))
+        let sessionDeadline = startedAt.advanced(by: .milliseconds(lifetime))
+        let deadline: ContinuousClock.Instant
+        if let unattendedExpiry {
+            deadline = min(sessionDeadline, ContinuousClock.now.advanced(by: .seconds(unattendedExpiry.timeIntervalSinceNow)))
+        } else {
+            deadline = sessionDeadline
+        }
         let credential = try credential ?? AccountSessionCredential(id: UUID(), key: PairingKey.generate().data, scope: decision.scope,
                                                                     exp: decision.exp, persistent: false)
         guard credential.scope == decision.scope else { return nil }
         let entry = Entry(credential: credential, peer: decision.peer, session: decision.session, mode: decision.mode,
-                          deadline: deadline, policy: decision.policy)
+                          deadline: deadline, policy: decision.policy, unattended: unattended)
         return lock.withLock {
             guard deadline > ContinuousClock.now, storage.count < Self.maximumCredentials else { return nil }
             let id = credential.id
@@ -143,6 +151,10 @@ final class AccountCredentialTable: @unchecked Sendable {
 
     func removeMode(_ mode: AccountExchangeDecision.Mode, reason: String) {
         removeEntries(reason: reason) { $0.mode == mode }
+    }
+
+    func removeUnattended() {
+        removeEntries(reason: "无人值守授权已结束") { $0.unattended }
     }
 
     func removeAll(reason: String) {

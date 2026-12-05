@@ -60,6 +60,7 @@ type ExchangePeer struct {
 }
 
 type ExchangeDecision struct {
+	UnattendedPIN       *string                         `json:"unattendedPIN,omitempty"`
 	OrganizationGrantID string                          `json:"organizationGrantId,omitempty"`
 	Policy              *wire.OrganizationSessionPolicy `json:"policy,omitempty"`
 	Mode                string                          `json:"mode"`
@@ -112,6 +113,7 @@ type exchangeSession struct {
 	decisionExpiry     int64
 	busy               bool
 	confirmRequired    bool
+	unattendedCapable  bool
 	organizationGrant  organizationHostGrant
 	organizationExpiry int64
 }
@@ -238,8 +240,17 @@ func (k *Kernel) finishClaimedExchangeLocked(s *exchangeSession, result wire.Ses
 }
 
 func (k *Kernel) ViewerStart(mode, uuid string) (ExchangeStart, error) {
+	return k.ViewerStartWithPIN(mode, uuid, nil)
+}
+
+func (k *Kernel) ViewerStartWithPIN(mode, uuid string, pin *string) (ExchangeStart, error) {
 	if mode != "account" || !wire.ValidDeviceUUID(uuid) {
 		return ExchangeStart{}, ErrInvalid
+	}
+	if pin != nil && *pin != "" {
+		if len(*pin) != 6 || strings.IndexFunc(*pin, func(c rune) bool { return c < '0' || c > '9' }) >= 0 {
+			return ExchangeStart{}, ErrInvalid
+		}
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -249,7 +260,12 @@ func (k *Kernel) ViewerStart(mode, uuid string) (ExchangeStart, error) {
 	if uuid == k.state.Identity.UUID {
 		return ExchangeStart{}, ErrInvalid
 	}
-	return k.startViewerLocked(wire.ExchangeAccount, uuid, "", nil)
+	start, err := k.startViewerLocked(wire.ExchangeAccount, uuid, "", nil)
+	if err == nil && pin != nil {
+		s := k.exchanges[start.Session]
+		s.unattendedCapable, s.secret = true, []byte(*pin)
+	}
+	return start, err
 }
 
 func (k *Kernel) ViewerStartID(nid int, secret, sessionID string) (ExchangeStart, error) {
@@ -411,6 +427,9 @@ func (k *Kernel) ViewerStep(ctx context.Context, id string, frame []byte) (Excha
 		proof.SessionID, proof.Secret = s.sessionID, string(s.secret)
 	} else if s.mode == wire.ExchangeOrganization {
 		proof.OrganizationToken = string(s.secret)
+	} else if s.unattendedCapable {
+		pin := string(s.secret)
+		proof.UnattendedPIN = &pin
 	}
 	v2, err := wire.SealV2(s.keys.Viewer, th1, proof)
 	clear(s.keys.Viewer[:])
@@ -519,9 +538,10 @@ func (k *Kernel) HostStep(ctx context.Context, id string, frame []byte) (Exchang
 	}
 	s.phase, s.peer, s.decisionExpiry = hostWaitDecision, peer, scopeEnd
 	s.confirmRequired = k.state.Settings.ConfirmAccountDirect
+	s.unattendedCapable = proof.UnattendedPIN != nil
 	k.exchanges[id], keep = s, true
 	return ExchangeStep{Decision: &ExchangeDecision{
-		Mode: "account", Action: action, Scope: wire.ScopeFull, ExpiresAt: scopeEnd, ExpiresInMS: expiresInMS,
+		Mode: "account", Action: action, Scope: wire.ScopeFull, ExpiresAt: scopeEnd, ExpiresInMS: expiresInMS, UnattendedPIN: proof.UnattendedPIN,
 		Peer: ExchangePeer{ExchangeTarget: targetFromCert(peer), Account: k.state.Account.DisplayName, SameAccount: true},
 	}}, nil
 }
@@ -709,6 +729,10 @@ func (k *Kernel) HostFinish(id string, allow bool, cred *ExchangeCredential) (Ex
 }
 
 func (k *Kernel) HostFinishContext(ctx context.Context, id string, allow bool, cred *ExchangeCredential) (ExchangeStep, error) {
+	return k.HostFinishWithRejection(ctx, id, allow, cred, "")
+}
+
+func (k *Kernel) HostFinishWithRejection(ctx context.Context, id string, allow bool, cred *ExchangeCredential, reason wire.ExchangeReason) (ExchangeStep, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	now, err := k.localExchangeLocked()
@@ -720,6 +744,17 @@ func (k *Kernel) HostFinishContext(ctx context.Context, id string, allow bool, c
 		return ExchangeStep{}, err
 	}
 	defer k.endExchangeStepLocked(id, s, false)
+	if reason != "" {
+		if allow || cred != nil || s.mode != wire.ExchangeAccount || !s.unattendedCapable {
+			return ExchangeStep{}, ErrInvalid
+		}
+		switch reason {
+		case wire.ExchangePINRequired, wire.ExchangePINInvalid, wire.ExchangePINLocked:
+			return encryptedRejection(s, reason)
+		default:
+			return ExchangeStep{}, ErrInvalid
+		}
+	}
 	if !allow {
 		if cred != nil {
 			return ExchangeStep{}, ErrInvalid

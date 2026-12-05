@@ -97,6 +97,37 @@ struct AccountRouteRunner {
                  peerAssist: RelayPeerAssistMode = .off, requireProxy: Bool = false, allowPublicDirect: Bool = true,
                  onMandatoryProxyAttempt: (() -> Void)? = nil,
                  onAwaitingHostResult: (@Sendable () async -> Void)? = nil) async throws -> Resolved {
+        var pin = ""
+        var mandatoryProxy = requireProxy
+        while true {
+            do {
+                return try await connect(target, cached: pin.isEmpty ? cached : nil, secret: secret, trusted: trusted,
+                    peerAssist: peerAssist, requireProxy: mandatoryProxy, allowPublicDirect: allowPublicDirect,
+                    onMandatoryProxyAttempt: {
+                        mandatoryProxy = true
+                        onMandatoryProxyAttempt?()
+                    }, onAwaitingHostResult: onAwaitingHostResult, unattendedPIN: pin)
+            } catch let error as AccountKernelError {
+                try Task.checkCancellation()
+                switch error.code {
+                case "unattended_pin_required", "unattended_pin_invalid":
+                    guard let entered = await UnattendedPasswordPrompt.request(device: target.name, incorrect: error.code == "unattended_pin_invalid") else {
+                        throw AccountKernelError(code: "denied", message: QuietDeskText.text("已取消无人值守连接"))
+                    }
+                    pin = entered
+                case "unattended_pin_locked":
+                    await UnattendedPasswordPrompt.showLockout(device: target.name)
+                    throw AccountKernelError(code: error.code, message: QuietDeskText.text("无人值守尝试过多，请稍后再试"))
+                default: throw error
+                }
+            }
+        }
+    }
+
+    private func connect(_ target: AccountLaunchTarget, cached: Cache?, secret: String?, trusted: TrustedIDHost?,
+                         peerAssist: RelayPeerAssistMode, requireProxy: Bool, allowPublicDirect: Bool,
+                         onMandatoryProxyAttempt: (() -> Void)?,
+                         onAwaitingHostResult: (@Sendable () async -> Void)?, unattendedPIN: String) async throws -> Resolved {
         if target.teamDevice == nil && target.peer == nil && (secret?.isEmpty ?? true) && trusted == nil {
             throw AccountKernelError(code: "id_code_required", message: "请输入对方的验证码或固定密码。")
         }
@@ -205,6 +236,7 @@ struct AccountRouteRunner {
                     direct: route.usesDirectSocket, timeout: route.usesDirectSocket && !proxied ? .milliseconds(1500) : .seconds(5))
                 let outcome = try await AccountExchange.request(connection: socket, bridge: bridge, target: exchangeTarget,
                     publicDirectProbe: route.kind == .publicDirect,
+                    unattendedPIN: plan.mode == .account ? unattendedPIN : nil,
                     onAwaitingHostResult: plan.mode == .account ? nil : onAwaitingHostResult)
                 switch outcome {
                 case .approved(let credential, let host):
