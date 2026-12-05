@@ -98,6 +98,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
     private var lastPanTimestamp: TimeInterval = 0
     private var lastTwoFingerMidpoint: CGPoint = .zero
     private var oneFingerPanMode: MobileTouchMode?
+    private var oneFingerDirectRoute: TwoFingerRoute?
     private var longPressMode: MobileTouchMode?
     private var previousTouchMode: MobileTouchMode?
     private var previousLandscape: Bool?
@@ -218,6 +219,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
         }
         if previousTouchMode != session.touchMode || !session.effectiveCanControl || !gesturesEnabled {
             _ = touchPointerGate.endButton()
+            finishOneFingerDirectRoute(cancelled: true)
             oneFingerPanMode = nil
             longPressMode = nil
             draggingLabel.isHidden = true
@@ -493,6 +495,7 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
     }
 
     private func cancelSingleFinger(release: Bool) {
+        finishOneFingerDirectRoute(cancelled: true)
         oneFingerPanMode = nil
         longPressMode = nil
         draggingLabel.isHidden = true
@@ -518,43 +521,55 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
         updateCursorOverlayPosition()
     }
 
+    /// 屏幕触控下单指滑动只调整显示：画面已放大时平移显示区域，否则滚动远端内容；拖动由长按后移动完成。
     @objc private func handleOneFingerPan(_ gr: UIPanGestureRecognizer) {
         let loc = gr.location(in: view)
         let now = CACurrentMediaTime()
         switch gr.state {
         case .began:
-            guard touchPointerGate.allowsSingleFinger, session.effectiveCanControl else { return }
+            guard touchPointerGate.allowsSingleFinger else { return }
+            let zoomed = session.touchMode == .directTouch && currentZoomScale > 1.05
+            guard zoomed || session.effectiveCanControl else { return }
             tapHistory.reset()
             lastPanPoint = loc
             lastPanTimestamp = now
             if session.touchMode == .directTouch {
-                let translation = gr.translation(in: view)
-                let start = CGPoint(x: loc.x - translation.x, y: loc.y - translation.y)
-                guard let (nx, ny) = normalizedPoint(for: start), touchPointerGate.beginButton() else { return }
-                session.setMouseDown(true, button: 0, normX: nx, normY: ny)
+                oneFingerDirectRoute = zoomed ? .viewportPan : .remoteScroll
+                if !zoomed { session.sendScroll(deltaX: 0, deltaY: 0, phase: .began) }
             }
             oneFingerPanMode = session.touchMode
         case .changed:
             guard let oneFingerPanMode else { return }
             let dt = max(0.004, now - lastPanTimestamp)
-            let dx = Double(loc.x - lastPanPoint.x) / Double(currentZoomScale)
-            let dy = Double(loc.y - lastPanPoint.y) / Double(currentZoomScale)
+            let rawX = loc.x - lastPanPoint.x
+            let rawY = loc.y - lastPanPoint.y
             lastPanPoint = loc
             lastPanTimestamp = now
 
             if oneFingerPanMode == .trackpad {
-                session.moveTrackpad(dxPoints: dx, dyPoints: dy, dtSeconds: dt, dragging: false)
-            } else if let (nx, ny) = normalizedPoint(for: loc, clamp: true) {
-                session.moveDirectTouch(normX: nx, normY: ny, dragging: true)
+                session.moveTrackpad(dxPoints: Double(rawX) / Double(currentZoomScale),
+                                     dyPoints: Double(rawY) / Double(currentZoomScale), dtSeconds: dt, dragging: false)
+                updateCursorOverlayPosition()
+            } else if oneFingerDirectRoute == .viewportPan {
+                panOffset.x += rawX
+                panOffset.y += rawY
+                applyZoomTransform(animated: false)
+            } else if oneFingerDirectRoute == .remoteScroll {
+                session.sendScroll(deltaX: Double(rawX) * 1.6, deltaY: Double(rawY) * 1.6, phase: .changed)
             }
-            updateCursorOverlayPosition()
         case .ended, .cancelled, .failed:
-            if oneFingerPanMode == .directTouch, touchPointerGate.endButton() {
-                session.setMouseDown(false, button: 0)
-            }
+            finishOneFingerDirectRoute(cancelled: gr.state != .ended)
             oneFingerPanMode = nil
         default:
             break
+        }
+    }
+
+    private func finishOneFingerDirectRoute(cancelled: Bool) {
+        let route = oneFingerDirectRoute
+        oneFingerDirectRoute = nil
+        if route == .remoteScroll {
+            session.sendScroll(deltaX: 0, deltaY: 0, phase: cancelled ? .cancelled : .ended)
         }
     }
 

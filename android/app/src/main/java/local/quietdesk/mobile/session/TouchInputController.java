@@ -59,7 +59,7 @@ public final class TouchInputController {
     private float downY;
     private boolean touchActive;
     private boolean suppressSingleFinger;
-    private boolean directDragStartedInside;
+    private boolean singleFingerScrolling;
     private boolean directMouseExpanded;
     private boolean physicalMouseActive;
     private boolean moved;
@@ -206,6 +206,7 @@ public final class TouchInputController {
     public void cancelInteractions() {
         cancelTapRecognition();
         finishMultiTouch(true);
+        finishSingleFingerScroll(true);
         endDrag();
         touchActive = false;
         if (mouseButtonsMask != 0) {
@@ -239,11 +240,10 @@ public final class TouchInputController {
             moved = false;
             lastTouchX = downX = event.getX();
             lastTouchY = downY = event.getY();
-            directDragStartedInside = touchMode == MODE_DIRECT_TOUCH
-                    && callback.canInjectControl() && placeCursor(downX, downY, true);
         } else if (action == MotionEvent.ACTION_POINTER_DOWN) {
             cancelTapRecognition();
             endDrag();
+            finishSingleFingerScroll(true);
             if (event.getPointerCount() == 2 && !suppressSingleFinger) {
                 startMultiTouch(event);
             } else {
@@ -253,7 +253,7 @@ public final class TouchInputController {
         } else if (action == MotionEvent.ACTION_MOVE) {
             if (event.getPointerCount() == 2) {
                 moveMultiTouch(event);
-            } else if (!suppressSingleFinger && callback.canInjectControl()) {
+            } else if (!suppressSingleFinger) {
                 moveSingleFinger(event);
             }
         } else if (action == MotionEvent.ACTION_POINTER_UP && event.getPointerCount() == 2) {
@@ -263,6 +263,7 @@ public final class TouchInputController {
             touchActive = false;
             finishMultiTouch(action == MotionEvent.ACTION_CANCEL);
             endDrag();
+            finishSingleFingerScroll(action == MotionEvent.ACTION_CANCEL);
         }
 
         if (!suppressSingleFinger) {
@@ -309,17 +310,38 @@ public final class TouchInputController {
         lastTouchY = y;
 
         if (touchMode == MODE_TRACKPAD) {
+            if (!callback.canInjectControl()) {
+                return;
+            }
             double nx = dx / Math.max(1, cursorView.getWidth());
             double ny = dy / Math.max(1, cursorView.getHeight());
             cursorView.setCursorPosition(cursorView.getNormX() + nx, cursorView.getNormY() + ny);
             sendPointerMotion(longPressDragging, nx * callback.remoteWidth(), ny * callback.remoteHeight(), false);
-        } else if (directDragStartedInside) {
-            if (!longPressDragging) {
-                placeCursor(downX, downY, false);
-                beginDrag();
+        } else if (longPressDragging) {
+            if (callback.canInjectControl()) {
+                placeCursor(x, y, false);
+                sendPointerMotion(true, 0, 0, false);
             }
-            placeCursor(x, y, false);
-            sendPointerMotion(true, 0, 0, false);
+        } else if (zoomScale > 1.01f) {
+            // 屏幕触控下单指滑动只调整显示：画面已放大时平移显示区域，否则滚动远端内容；拖动由长按后移动完成。
+            panOffsetX += dx * zoomScale;
+            panOffsetY += dy * zoomScale;
+            applyZoomTransform();
+        } else if (callback.canInjectControl()) {
+            if (!singleFingerScrolling) {
+                singleFingerScrolling = true;
+                sendScroll(0, 0, 1);
+            }
+            sendScroll(dx * 1.6, dy * 1.6, 2);
+        }
+    }
+
+    private void finishSingleFingerScroll(boolean cancelled) {
+        if (singleFingerScrolling) {
+            singleFingerScrolling = false;
+            if (callback.canInjectControl()) {
+                sendScroll(0, 0, cancelled ? 8 : 4);
+            }
         }
     }
 
