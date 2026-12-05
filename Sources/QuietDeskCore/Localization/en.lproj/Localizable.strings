@@ -517,3 +517,7 @@
 "上次断开后的自动锁屏已生效：被控端处于锁屏状态。" = "The lock after the last disconnect took effect: the remote computer is locked.";
 "上次断开后被控端当前未处于锁屏状态，自动锁屏可能没有生效。" = "The remote computer is not locked after the last disconnect; the automatic lock may not have taken effect.";
 "连接已中断，无法确认锁屏结果；重新连接后会显示被控端是否处于锁屏。" = "The connection dropped, so the lock is unconfirmed; reconnecting shows whether the remote computer is locked.";
+"笔记本内建屏幕亮度归零" = "Dim laptop built-in display to zero";
+"当前被控端不支持" = "Not supported by this host";
+"非笔记本、合盖或无可调内屏时不可用" = "Unavailable on desktops, closed lids, or non-dimmable built-in displays";
+"关闭笔记本内建屏幕背光，锁屏与调度中心同样防窥" = "Turns off the laptop built-in backlight, keeping lock screens and Mission Control private too";

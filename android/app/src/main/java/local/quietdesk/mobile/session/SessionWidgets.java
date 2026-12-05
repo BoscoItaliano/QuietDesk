@@ -123,16 +123,44 @@ final class SessionWidgets {
     }
 
     static LinearLayout switchRow(Context context, String label, boolean checked, java.util.function.Consumer<Boolean> change) {
-        LinearLayout row = row(context, 0, label, null, false, null);
+        return switchRow(context, label, null, checked, true, change);
+    }
+
+    static LinearLayout switchRow(Context context, String label, String subtitle, boolean checked, boolean enabled,
+                                  java.util.function.Consumer<Boolean> change) {
+        LinearLayout row = new LinearLayout(context);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        int vertical = subtitle == null || subtitle.isEmpty() ? 0 : dp(context, 10);
+        row.setPadding(dp(context, 20), vertical, dp(context, 20), vertical);
+        row.setMinimumHeight(dp(context, 56));
+        LinearLayout textColumn = column(context);
+        textColumn.addView(text(context, label, 17, enabled ? SessionPalette.LABEL : SessionPalette.SECONDARY, false));
+        if (subtitle != null && !subtitle.isEmpty()) {
+            TextView subView = text(context, subtitle, 12, SessionPalette.SECONDARY, false);
+            LinearLayout.LayoutParams subParams = new LinearLayout.LayoutParams(-1, -2);
+            subParams.topMargin = dp(context, 2);
+            textColumn.addView(subView, subParams);
+        }
+        LinearLayout.LayoutParams textParams = new LinearLayout.LayoutParams(0, -2, 1);
+        textParams.rightMargin = dp(context, 12);
+        row.addView(textColumn, textParams);
         SessionSwitch toggle = new SessionSwitch(context);
         toggle.setContentDescription(label);
         toggle.setChecked(checked);
-        toggle.setOnClickListener(v -> {
-            toggle.toggle();
-            change.accept(toggle.isChecked());
-        });
+        toggle.setEnabled(enabled);
+        toggle.setAlpha(enabled ? 1f : 0.45f);
+        if (enabled) {
+            toggle.setOnClickListener(v -> {
+                toggle.toggle();
+                change.accept(toggle.isChecked());
+            });
+            row.setOnClickListener(v -> toggle.performClick());
+            row.setFocusable(true);
+        } else {
+            row.setEnabled(false);
+            row.setClickable(false);
+        }
         row.addView(toggle, new LinearLayout.LayoutParams(dp(context, 48), dp(context, 48)));
-        row.setOnClickListener(v -> toggle.performClick());
         return row;
     }
 
@@ -161,6 +189,7 @@ final class SessionWidgets {
             info.setClassName("android.widget.Switch");
             info.setCheckable(true);
             info.setChecked(checked);
+            info.setEnabled(isEnabled());
         }
 
         @Override protected void onDraw(Canvas canvas) {

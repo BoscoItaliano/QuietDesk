@@ -177,6 +177,9 @@ struct MobileSessionContainerView: View {
         .onChange(of: session.remoteAudioError) { _, error in
             if let error { showMessage(error, seconds: 5) }
         }
+        .onChange(of: session.sessionEffectsError) { _, error in
+            if let error, !error.isEmpty { showMessage(error, seconds: 5) }
+        }
         .onDisappear {
             releaseGameKeys()
             messageTask?.cancel()

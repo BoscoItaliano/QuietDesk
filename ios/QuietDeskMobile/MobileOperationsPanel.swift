@@ -371,6 +371,18 @@ struct MobileOperationsPanel: View {
         }
     }
 
+    private var canToggleDimBuiltInDisplay: Bool {
+        (session.supportsDisplayDimming && session.builtInDisplayDimmable) || session.sessionEffects.dimBuiltInDisplay
+    }
+
+    private var dimBuiltInSubtitle: String {
+        if !session.supportsDisplayDimming { return "当前被控端不支持" }
+        if !session.builtInDisplayDimmable && !session.sessionEffects.dimBuiltInDisplay {
+            return "非笔记本、合盖或无可调内屏时不可用"
+        }
+        return "关闭笔记本内建屏幕背光，锁屏与调度中心同样防窥"
+    }
+
     private var security: some View {
         VStack(spacing: 10) {
             if session.supportsSessionEffects {
@@ -378,13 +390,16 @@ struct MobileOperationsPanel: View {
                     SessionSwitchRow(title: "被控端静音", value: effect(.muted))
                     SessionDivider()
                     SessionSwitchRow(title: "隐私黑屏", value: effect(.privacy))
+                    SessionDivider()
+                    SessionSwitchRow(
+                        title: "笔记本内建屏幕亮度归零",
+                        subtitle: dimBuiltInSubtitle,
+                        value: effect(.dim),
+                        disabled: !canToggleDimBuiltInDisplay
+                    )
                     if session.supportsSessionLock {
                         SessionDivider()
                         SessionSwitchRow(title: "断开后自动锁屏", value: effect(.lock))
-                    }
-                    if session.supportsDisplayDimming && session.builtInDisplayDimmable {
-                        SessionDivider()
-                        SessionSwitchRow(title: "调暗内建屏幕", value: effect(.dim))
                     }
                 }
             }

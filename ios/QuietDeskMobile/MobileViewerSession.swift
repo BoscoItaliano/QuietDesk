@@ -165,6 +165,7 @@ public final class MobileViewerSession: ObservableObject {
     @Published public private(set) var supportsDisplayDimming: Bool = false
     @Published public private(set) var builtInDisplayDimmable: Bool = false
     @Published public private(set) var sessionEffects = SessionEffectsState()
+    @Published public private(set) var sessionEffectsError: String?
     @Published public private(set) var supportsSessionUnlock: Bool = false
     @Published public private(set) var remoteScreenLocked: Bool = false
     @Published public private(set) var lastUnlockResult: SessionUnlockResult?
@@ -899,6 +900,7 @@ public final class MobileViewerSession: ObservableObject {
 
     public func setSessionEffects(_ next: SessionEffectsState) {
         guard phase == .connected, supportsSessionEffects, let peer = controlPeer else { return }
+        sessionEffectsError = nil
         let sanitized = SessionEffectsState(
             muted: next.muted,
             privacy: next.privacy,
@@ -1759,6 +1761,8 @@ public final class MobileViewerSession: ObservableObject {
                 supportsSessionLock = hello.sessionLockV1 == true
                 supportsDisplayDimming = hello.displayDimmingV1 == true
                 builtInDisplayDimmable = hello.builtInDisplayDimmable == true
+                sessionEffects = SessionEffectsState()
+                sessionEffectsError = nil
                 supportsSessionUnlock = hello.sessionUnlockV1 == true
                 remoteScreenLocked = hello.screenLocked == true
                 supportsDesktopActions = hello.desktopActionsV1 == true
@@ -1816,7 +1820,15 @@ public final class MobileViewerSession: ObservableObject {
                     peer.send(try DisplayControl.subscribe(presentationBinding: needsPresentedFrameBinding).message())
                 }
                 if hello.sessionEffects == true, let remembered = effectsMemory.connectionState {
-                    peer.send(try Wire.json(.sessionEffectsRequest, SessionEffectsRequest(state: remembered)))
+                    let supported = SessionEffectsState(
+                        muted: remembered.muted,
+                        privacy: remembered.privacy,
+                        lockOnDisconnect: remembered.lockOnDisconnect && supportsSessionLock,
+                        dimBuiltInDisplay: remembered.dimBuiltInDisplay && supportsDisplayDimming && builtInDisplayDimmable
+                    )
+                    if supported != SessionEffectsState() {
+                        peer.send(try Wire.json(.sessionEffectsRequest, SessionEffectsRequest(state: supported)))
+                    }
                 }
                 if let key = lockUnconfirmedKey, UserDefaults.standard.bool(forKey: key) {
                     UserDefaults.standard.removeObject(forKey: key)
@@ -2133,6 +2145,7 @@ public final class MobileViewerSession: ObservableObject {
                 let res = try Wire.readJSON(SessionEffectsResult.self, message.payload)
                 effectsMemory.confirmed(res)
                 sessionEffects = res.state
+                sessionEffectsError = res.error
                 if let key = lockUnconfirmedKey {
                     if res.state.lockOnDisconnect { UserDefaults.standard.set(true, forKey: key) }
                     else { UserDefaults.standard.removeObject(forKey: key) }
@@ -2575,6 +2588,8 @@ public final class MobileViewerSession: ObservableObject {
         if !diagnosticEndingLocally, supportsSessionLock, sessionEffects.lockOnDisconnect {
             lockReport = "连接已中断，无法确认锁屏结果；重新连接后会显示被控端是否处于锁屏。"
         }
+        sessionEffects = SessionEffectsState()
+        sessionEffectsError = nil
         audioPlayer.stop()
         remoteAudioEnabled = false
         remoteAudioPending = false

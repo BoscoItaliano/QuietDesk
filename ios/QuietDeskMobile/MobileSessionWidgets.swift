@@ -145,18 +145,32 @@ struct SessionSegments: View {
 
 struct SessionSwitchRow: View {
     @ScaledMetric(relativeTo: .body) private var labelSize: CGFloat = 15
+    @ScaledMetric(relativeTo: .footnote) private var subtitleSize: CGFloat = 12
     let title: String
+    var subtitle: String? = nil
     @Binding var value: Bool
+    var disabled = false
 
     var body: some View {
         Toggle(isOn: $value) {
-            Text(QuietDeskText.text(title)).font(.system(size: labelSize))
-                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(QuietDeskText.text(title)).font(.system(size: labelSize))
+                    .foregroundStyle(disabled ? MobilePalette.Session.secondary : MobilePalette.Session.label)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let subtitle {
+                    Text(QuietDeskText.text(subtitle)).font(.system(size: subtitleSize))
+                        .foregroundStyle(MobilePalette.Session.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
         .toggleStyle(.switch)
         .tint(MobilePalette.Session.accent)
+        .disabled(disabled)
+        .opacity(disabled ? 0.65 : 1)
         .accessibilityIdentifier(title)
         .padding(.horizontal, 14)
+        .padding(.vertical, subtitle == nil ? 0 : 8)
         .frame(minHeight: 44)
     }
 }

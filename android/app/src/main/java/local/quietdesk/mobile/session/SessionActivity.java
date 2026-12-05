@@ -2127,6 +2127,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         supportsSessionLock = ev.optBoolean("sessionLock", false);
                         supportsDisplayDimming = ev.optBoolean("displayDimming", false);
                         builtInDisplayDimmable = ev.optBoolean("builtInDisplayDimmable", false);
+                        effectMuted = false;
+                        effectPrivacy = false;
+                        effectLockOnDisconnect = false;
+                        effectDimBuiltIn = false;
                         supportsSessionUnlock = ev.optBoolean("sessionUnlock", false);
                         remoteScreenLocked = ev.optBoolean("screenLocked", false);
                         supportsDesktopActions = ev.optBoolean("desktopActions", false);
@@ -2155,10 +2159,13 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         if (!accountViewer) store.updateConfirmedHost(record.id, remoteName, remoteId);
                         int rememberedEffects = effectsMemory == null ? 0 : effectsMemory.connectionState();
                         if (supportsSessionEffects && rememberedEffects != 0) {
-                            postEffects((rememberedEffects & SessionEffectsMemory.MUTED) != 0,
-                                    (rememberedEffects & SessionEffectsMemory.PRIVACY) != 0,
-                                    (rememberedEffects & SessionEffectsMemory.LOCK) != 0 && supportsSessionLock,
-                                    (rememberedEffects & SessionEffectsMemory.DIM) != 0 && supportsDisplayDimming && builtInDisplayDimmable);
+                            boolean muted = (rememberedEffects & SessionEffectsMemory.MUTED) != 0;
+                            boolean privacy = (rememberedEffects & SessionEffectsMemory.PRIVACY) != 0;
+                            boolean lock = (rememberedEffects & SessionEffectsMemory.LOCK) != 0 && supportsSessionLock;
+                            boolean dim = (rememberedEffects & SessionEffectsMemory.DIM) != 0 && supportsDisplayDimming && builtInDisplayDimmable;
+                            if (muted || privacy || lock || dim) {
+                                postEffects(muted, privacy, lock, dim);
+                            }
                         }
                         applyAspectFitLayout();
                         updatePanelStatus();
@@ -2867,11 +2874,17 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     value -> sendEffects(value, effectPrivacy, effectLockOnDisconnect, effectDimBuiltIn)));
             SessionWidgets.addRow(effects, SessionWidgets.switchRow(this, "隐私黑屏", effectPrivacy,
                     value -> sendEffects(effectMuted, value, effectLockOnDisconnect, effectDimBuiltIn)));
+            boolean canToggleDim = (supportsDisplayDimming && builtInDisplayDimmable) || effectDimBuiltIn;
+            String dimSubtitle = !supportsDisplayDimming
+                    ? "当前被控端不支持"
+                    : (!builtInDisplayDimmable && !effectDimBuiltIn
+                            ? "非笔记本、合盖或无可调内屏时不可用"
+                            : "关闭笔记本内建屏幕背光，锁屏与调度中心同样防窥");
+            SessionWidgets.addRow(effects, SessionWidgets.switchRow(this, "笔记本内建屏幕亮度归零", dimSubtitle,
+                    effectDimBuiltIn, canToggleDim,
+                    value -> sendEffects(effectMuted, effectPrivacy, effectLockOnDisconnect, value)), true);
             if (supportsSessionLock) SessionWidgets.addRow(effects, SessionWidgets.switchRow(this, "断开后自动锁屏", effectLockOnDisconnect,
                     value -> sendEffects(effectMuted, effectPrivacy, value, effectDimBuiltIn)));
-            if (supportsDisplayDimming && builtInDisplayDimmable) SessionWidgets.addRow(effects,
-                    SessionWidgets.switchRow(this, "调暗内建屏幕", effectDimBuiltIn,
-                            value -> sendEffects(effectMuted, effectPrivacy, effectLockOnDisconnect, value)));
             addBlock(effects);
         }
         LinearLayout actions = SessionWidgets.card(this);
@@ -2896,11 +2909,13 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void sendEffects(boolean muted, boolean privacy, boolean lock, boolean dim) {
+        boolean allowedLock = supportsSessionLock && lock;
+        boolean allowedDim = supportsDisplayDimming && builtInDisplayDimmable && dim;
         if (effectsMemory != null) {
             effectsMemory.requested(SessionEffectsMemory.flags(effectMuted, effectPrivacy, effectLockOnDisconnect, effectDimBuiltIn),
-                    SessionEffectsMemory.flags(muted, privacy, lock, dim));
+                    SessionEffectsMemory.flags(muted, privacy, allowedLock, allowedDim));
         }
-        postEffects(muted, privacy, lock, dim);
+        postEffects(muted, privacy, allowedLock, allowedDim);
     }
 
     private void postEffects(boolean muted, boolean privacy, boolean lock, boolean dim) {
