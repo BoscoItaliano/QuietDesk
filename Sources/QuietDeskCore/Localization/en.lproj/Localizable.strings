@@ -10,6 +10,14 @@
 "外部客户端" = "External client";
 "交互式终端" = "Interactive terminal";
 "屏幕墙" = "Screen wall";
+"等待对方同意观看…" = "Waiting for the host to approve viewing…";
+"对方暂时无法批准观看，请确认共享已开启且屏幕已解锁" = "The host can’t approve viewing right now. Check that sharing is on and the screen is unlocked.";
+"对方未同意观看请求，或请求已超时" = "The host declined the viewing request, or it timed out.";
+"屏幕墙授权已失效，请重新请求" = "Screen wall approval is no longer valid. Request access again.";
+"对方无法采集或编码屏幕，请检查共享显示器和屏幕录制权限" = "The host couldn’t capture or encode the screen. Check its shared display and Screen Recording permission.";
+"对方画面超出屏幕墙的单帧大小限制" = "The host sent a frame larger than the screen wall limit.";
+"对方未同意观看或授权已失效" = "The host didn’t approve viewing, or approval is no longer valid.";
+"对方已停止共享" = "The host stopped sharing.";
 "%@后第 %lld 次重连" = "Reconnect attempt %2$lld in %1$@";
 "%@版本 %lld · %@" = "%1$@ version %2$lld · %3$@";
 "%@：%@" = "%1$@: %2$@";

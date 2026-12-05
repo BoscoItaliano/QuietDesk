@@ -175,6 +175,17 @@ struct ScreenWallChecks {
         guard rejected.image == nil, rejected.lastFrame == nil, rejected.endStatus != nil else {
             throw CheckFailure("Refusal displayed a frame")
         }
+        rejected.receive(try SessionTermination(.ended, screenWallFailure: .captureUnavailable).message(),
+                         peer: peers[0], expectedRelayID: nil, resume: {}) { _ in }
+        guard rejected.endStatus == QuietDeskText.text("对方无法采集或编码屏幕，请检查共享显示器和屏幕录制权限"),
+              rejected.image == nil else {
+            throw CheckFailure("Capture failure was hidden behind a generic termination")
+        }
+        let future = try SessionTermination.read(Data(#"{"operation":"ended","wallFailure":"future"}"#.utf8))
+        guard future.operation == .ended, future.screenWallFailure == nil else {
+            throw CheckFailure("Unknown failure code did not use the legacy fallback")
+        }
+        print("PASS screen-wall failure reason, legacy refusal and future-code fallback")
         guard let revokeAddress = sockets[0].currentPath?.localEndpoint, let revokeHost = hosts[revokeAddress],
               let failedAddress = sockets[1].currentPath?.localEndpoint, let failedHost = hosts[failedAddress] else {
             throw CheckFailure("Could not resolve the two synthetic host sockets")

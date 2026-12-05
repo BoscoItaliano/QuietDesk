@@ -95,11 +95,19 @@ final class ScreenWallTile: ObservableObject, Identifiable {
                     }
                 }
             case .sessionTermination:
-                guard try SessionTermination.read(message.payload).operation == .ended else {
+                let notice = try SessionTermination.read(message.payload)
+                guard notice.operation == .ended else {
                     throw DeskError.invalid("屏幕墙结束消息无效")
                 }
-                let reason = decoder == nil ? "对方未同意观看或授权已失效" : "对方已停止共享"
-                end(reason)
+                let reason = switch notice.screenWallFailure {
+                case .approvalUnavailable: "对方暂时无法批准观看，请确认共享已开启且屏幕已解锁"
+                case .approvalNotGranted: "对方未同意观看请求，或请求已超时"
+                case .approvalExpired: "屏幕墙授权已失效，请重新请求"
+                case .captureUnavailable: "对方无法采集或编码屏幕，请检查共享显示器和屏幕录制权限"
+                case .frameTooLarge: "对方画面超出屏幕墙的单帧大小限制"
+                case nil: decoder == nil ? "对方未同意观看或授权已失效" : "对方已停止共享"
+                }
+                end(QuietDeskText.text(reason))
                 resume()
             default:
                 throw DeskError.invalid("屏幕墙收到不支持的消息")

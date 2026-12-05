@@ -3,8 +3,13 @@ import Foundation
 /// A host advertises this optional extension in Hello; only a subscribed viewer receives an ending notice.
 public struct SessionTermination: Codable, Equatable, Sendable {
     public enum Operation: String, Codable, Sendable { case subscribe, ended }
+    public enum ScreenWallFailure: String, Sendable {
+        case approvalUnavailable, approvalNotGranted, approvalExpired, captureUnavailable, frameTooLarge
+    }
     public let operation: Operation
     private let desktop: String?
+    private let wallFailure: String?
+    public var screenWallFailure: ScreenWallFailure? { wallFailure.flatMap(ScreenWallFailure.init(rawValue:)) }
     public var endReason: String {
         switch desktop {
         case "locked": "等待现场用户解锁被控端后重新连接"
@@ -21,9 +26,10 @@ public struct SessionTermination: Codable, Equatable, Sendable {
     public let supportsUpdateRestart: Bool?
     public static let hostEndedReason = "被控端已结束本次连接"
 
-    public init(_ operation: Operation, supportsUpdateRestart: Bool? = nil) {
+    public init(_ operation: Operation, supportsUpdateRestart: Bool? = nil, screenWallFailure: ScreenWallFailure? = nil) {
         self.operation = operation
         self.desktop = nil
+        self.wallFailure = screenWallFailure?.rawValue
         self.supportsUpdateRestart = supportsUpdateRestart
     }
 
@@ -70,8 +76,9 @@ public struct HostUpdateRestartNotice: Codable, Equatable, Sendable {
 extension Peer {
     /// Resources are revoked by the caller first. Delivery is best effort and cannot keep the old peer alive
     /// indefinitely behind a stalled video/send queue; neither completion path refers to the next session.
-    public func closeAfterSessionTermination(notify: Bool, timeout: TimeInterval = 0.5) {
-        guard notify, let message = try? SessionTermination(.ended).message() else {
+    public func closeAfterSessionTermination(notify: Bool, timeout: TimeInterval = 0.5,
+                                             screenWallFailure: SessionTermination.ScreenWallFailure? = nil) {
+        guard notify, let message = try? SessionTermination(.ended, screenWallFailure: screenWallFailure).message() else {
             close(SessionTermination.hostEndedReason)
             return
         }

@@ -3632,14 +3632,18 @@ final class DeskModel: ObservableObject, Identifiable {
                     }
                     guard let account = identity.account, account.session == nil,
                           account.mode == .account || account.mode == .organization,
-                          await root.requestScreenWallApproval(id: id, generation: token, account: account) else {
-                        candidate.closeAfterSessionTermination(notify: true)
+                          root.mayRequestAccountApproval, !root.inboundApprovalPending else {
+                        candidate.closeAfterSessionTermination(notify: true, screenWallFailure: .approvalUnavailable)
+                        return
+                    }
+                    guard await root.requestScreenWallApproval(id: id, generation: token, account: account) else {
+                        candidate.closeAfterSessionTermination(notify: true, screenWallFailure: .approvalNotGranted)
                         return
                     }
                     guard root.pending[id] === candidate, root.generation == token,
                           root.canAdmitDesktop(), root.mayRequestAccountApproval,
                           !activeInputGate.snapshot().closed else {
-                        candidate.close("屏幕墙授权已失效", retryable: false)
+                        candidate.closeAfterSessionTermination(notify: true, screenWallFailure: .approvalExpired)
                         return
                     }
                 }
@@ -4337,7 +4341,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 let content = try await Self.loadShareableContent()
                 guard self.hostSession === host, !host.inputGate.snapshot().closed,
                       ScreenLockState.isUnlockedOnConsole else {
-                    candidate.close("本机共享已结束", retryable: false)
+                    candidate.closeAfterSessionTermination(notify: true, screenWallFailure: .approvalExpired)
                     return
                 }
                 let (display, snapshot) = try self.selectShareableDisplay(content.displays)
@@ -4353,12 +4357,15 @@ final class DeskModel: ObservableObject, Identifiable {
                     do {
                         let payload = try packet.encode()
                         guard payload.count <= ScreenWallStream.maximumPacketBytes else {
-                            throw DeskError.invalid("画面超出屏幕墙流量预算")
+                            candidate.closeAfterSessionTermination(notify: true, screenWallFailure: .frameTooLarge)
+                            return
                         }
                         candidate.send(Message(.video, payload))
-                    } catch { candidate.close(error.localizedDescription, retryable: false) }
+                    } catch { candidate.closeAfterSessionTermination(notify: true, screenWallFailure: .captureUnavailable) }
                 }
-                streamer.onError = { [weak candidate] in candidate?.close($0, retryable: false) }
+                streamer.onError = { [weak candidate] _ in
+                    candidate?.closeAfterSessionTermination(notify: true, screenWallFailure: .captureUnavailable)
+                }
                 streamer.onUserStop = { [weak candidate] in candidate?.closeAfterSessionTermination(notify: true) }
                 candidate.setVideoPacing(ScreenWallStream.pacing)
                 let hello = Hello(name: Host.current().localizedName ?? "Mac", width: plan.width, height: plan.height,
@@ -4370,7 +4377,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 guard self.hostSession === host else { return }
                 self.connected = true
                 self.status = "正在共享屏幕墙 · 仅观看"
-            } catch { candidate.close(error.localizedDescription, retryable: false) }
+            } catch { candidate.closeAfterSessionTermination(notify: true, screenWallFailure: .captureUnavailable) }
         }
     }
 
@@ -6426,7 +6433,6 @@ final class DeskModel: ObservableObject, Identifiable {
                         candidate.close("对方版本不支持屏幕墙", retryable: false)
                         return
                     }
-                    self.status = "等待对方同意观看…"
                 }
                 viewer.helloDeadline.arm { [weak self, weak candidate, weak viewer] in
                     guard let self, let candidate, let viewer, self.peer === candidate,
@@ -6464,7 +6470,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 self.connectionDiagnostics?.confirmSelection(selection)
                 let proxy = viaRelay ? (try? OutboundProxyRouting.proxy(.relay)) : directProxy
                 if let proxy { self.controlTransportStatus += " · " + proxy.kind.title }
-                self.status = viewer.awaitingHostUpdate?.status
+                self.status = self.screenWallTile != nil ? QuietDeskText.text("等待对方同意观看…") : viewer.awaitingHostUpdate?.status
                     ?? (viaRelay ? "中继连接已端到端加密，等待画面…" : "连接已加密，等待画面…")
             }
         }
