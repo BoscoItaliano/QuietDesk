@@ -2126,7 +2126,7 @@ impl Main {
     }
 
     fn show_qr_code(&mut self) {
-        let Ok(port) = self.text(HOST_PORT).parse::<u16>().ok().filter(|&p| p > 0).ok_or(()) else {
+        let Some(port) = share_qr_port(&self.text(HOST_PORT), &self.account_share) else {
             return self.alert("共享监听端口应为 1 到 65535 的整数");
         };
         let Some(key) = self.host_key() else { return };
@@ -2475,6 +2475,7 @@ impl Main {
             self.tailnet.share(None);
             self.account_share = ShareState::default();
             self.account.share(self.account_share.clone());
+            self.set_text(HOST_PORT, &self.settings.port.to_string());
             self.active_display = None;
             self.refresh_displays();
             self.set_text(SHARE, L::start_share.text());
@@ -2633,6 +2634,7 @@ impl Main {
                 self.tailnet.share(Some(listener));
                 self.account_share = ShareState { sharing: true, port, udp: false, lan: local_addresses() };
                 self.account.share(self.account_share.clone());
+                self.set_text(HOST_PORT, &port.to_string());
                 self.set_text(HOST_STATUS, &format!("等待连接 · 端口 {port}（首次共享时请在防火墙提示中允许访问）"));
             }
             HostNotice::MediaSocket(active, socket) => {
@@ -2644,6 +2646,7 @@ impl Main {
                 self.tailnet.share(None);
                 self.account_share = ShareState::default();
                 self.account.share(self.account_share.clone());
+                self.set_text(HOST_PORT, &self.settings.port.to_string());
                 self.sharing = None;
                 self.end_lock = None;
                 self.set_text(SHARE, L::start_share.text());
@@ -4130,9 +4133,22 @@ fn workspace_enter(window: HWND, message: &MSG) -> bool {
     true
 }
 
+fn share_qr_port(configured: &str, share: &ShareState) -> Option<u16> {
+    let port = if share.sharing { share.port } else { configured.parse().ok()? };
+    (port != 0).then_some(port)
+}
+
 #[cfg(test)]
 mod tailnet_tests {
     use super::*;
+
+    #[test]
+    fn sharing_qr_uses_the_bound_port_instead_of_the_configured_ephemeral_port() {
+        assert_eq!(share_qr_port("5908", &ShareState::default()), Some(5908));
+        assert_eq!(share_qr_port("0", &ShareState::default()), None);
+        let listening = ShareState { sharing: true, port: 50804, ..ShareState::default() };
+        assert_eq!(share_qr_port("0", &listening), Some(50804));
+    }
 
     #[test]
     fn draft_route_preferences_are_scoped_to_the_entered_ip() {
