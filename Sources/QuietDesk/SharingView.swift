@@ -1294,6 +1294,7 @@ private struct AccountSharingSettings: View {
 
     var body: some View {
         if let state = account.snapshot, state.phase == .loggedIn || state.phase == .suspended {
+            let unavailable = state.phase == .suspended || account.busy
             DeskSettingsGroup(title: "账号直连") {
                 Text("登录后，本账号的其他设备可以直接远程此设备，无需配对码。此设备需已开启共享。")
                     .font(.caption)
@@ -1306,6 +1307,7 @@ private struct AccountSharingSettings: View {
                         get: { state.settings.accountDirect },
                         set: { account.updateSettings(accountDirect: $0) }
                     )).labelsHidden()
+                        .disabled(unavailable)
                 }
                 Divider()
                 DeskSettingsRow(title: "每次连接仍需本机确认") {
@@ -1313,12 +1315,14 @@ private struct AccountSharingSettings: View {
                         get: { state.settings.confirmAccountDirect },
                         set: { account.updateSettings(confirmAccountDirect: $0) }
                     )).labelsHidden()
-                    .disabled(!state.settings.accountDirect)
+                    .disabled(unavailable || !state.settings.accountDirect)
                 }
                 if state.server.features.publicDirect == true {
                     Divider()
-                    AccountPublicDirectSettings(model: model)
-                        .disabled(state.phase != .loggedIn || !state.settings.accountDirect)
+                    AccountPublicDirectSettings(model: model, unavailableReason:
+                        state.phase != .loggedIn ? "账号暂不可用，恢复后可发布。"
+                        : !state.settings.accountDirect ? "请先允许本账号设备直接连接。"
+                        : account.busy ? "账号操作进行中，请稍后发布。" : nil)
                 }
                 if !hasManualCode {
                     Divider()
@@ -1335,19 +1339,46 @@ private struct AccountSharingSettings: View {
                         .padding(.bottom, 8)
                 }
             }
-            .disabled(account.busy || state.phase == .suspended)
         }
     }
 }
 
 private struct AccountPublicDirectSettings: View {
     @ObservedObject var model: DeskModel
+    let unavailableReason: String?
+    private enum Field: Hashable { case ip, port }
+    @FocusState private var focused: Field?
     @State private var ip = ""
     @State private var port = ""
 
-    private var endpoint: AccountPublicDirectEndpoint? {
-        guard let port = UInt16(port) else { return nil }
-        return AccountPublicDirectEndpoint(ip: ip.trimmingCharacters(in: .whitespacesAndNewlines), port: port)
+    private var draft: AccountPublicDirectEndpoint.Draft { .init(ip: ip, port: port) }
+
+    private var publicationHint: String {
+        if let unavailableReason { return unavailableReason }
+        switch draft {
+        case .missingIP: return "请输入公网 IPv4 或 IPv6 地址。"
+        case .invalidIP: return "请输入有效的公网 IPv4 或 IPv6 地址；不支持域名或内网地址。"
+        case .missingPort: return "请输入公网端口（1–65535）。"
+        case .invalidPort: return "公网端口必须是 1–65535 之间的整数。"
+        case .valid(let endpoint):
+            if endpoint == model.accountPublicEndpoint {
+                return model.activeHostListenerPort == nil ? "配置已保存，开启本机共享后发布。" : "公网地址和端口已保存。"
+            }
+            return model.activeHostListenerPort == nil ? "可先保存配置，开启本机共享后发布。" : "可以发布公网地址和端口。"
+        }
+    }
+
+    private var canPublish: Bool {
+        guard unavailableReason == nil, case .valid(let endpoint) = draft else { return false }
+        return endpoint != model.accountPublicEndpoint
+    }
+
+    private func publish() {
+        guard canPublish, case .valid(let endpoint) = draft else { return }
+        model.setAccountPublicEndpoint(endpoint)
+        ip = endpoint.ip
+        port = String(endpoint.port)
+        focused = nil
     }
 
     var body: some View {
@@ -1357,21 +1388,33 @@ private struct AccountPublicDirectSettings: View {
                 .font(.caption)
                 .foregroundStyle(DeskPalette.secondary)
             HStack {
-                TextField(QuietDeskText.text("公网 IP"), text: $ip).deskInputBox()
-                TextField(QuietDeskText.text("公网端口"), text: $port).deskInputBox().frame(width: 94)
-                Button(QuietDeskText.text("发布")) {
-                    if let endpoint { model.setAccountPublicEndpoint(endpoint) }
-                }
+                TextField(QuietDeskText.text("公网 IP"), text: $ip)
+                    .focused($focused, equals: .ip)
+                    .onSubmit { focused = .port }
+                    .deskInputBox(focused: focused == .ip)
+                    .contentShape(Rectangle())
+                    .simultaneousGesture(TapGesture().onEnded { focused = .ip })
+                TextField(QuietDeskText.text("公网端口"), text: $port)
+                    .focused($focused, equals: .port)
+                    .onSubmit(publish)
+                    .deskInputBox(focused: focused == .port)
+                    .contentShape(Rectangle())
+                    .simultaneousGesture(TapGesture().onEnded { focused = .port })
+                    .frame(width: 94)
+                Button(QuietDeskText.text("发布"), action: publish)
                 .buttonStyle(DeskButtonStyle(.primary))
-                .disabled(endpoint == nil || endpoint == model.accountPublicEndpoint)
+                .disabled(!canPublish)
                 Button(QuietDeskText.text("停止发布")) {
                     model.setAccountPublicEndpoint(nil)
                     ip = ""
                     port = ""
                 }
                 .buttonStyle(DeskButtonStyle(.secondary))
-                .disabled(model.accountPublicEndpoint == nil)
+                .disabled(unavailableReason != nil || model.accountPublicEndpoint == nil)
             }
+            Text(QuietDeskText.text(publicationHint))
+                .font(.caption)
+                .foregroundStyle(DeskPalette.secondary)
         }
         .padding(.vertical, 8)
         .onAppear {

@@ -119,6 +119,21 @@ public struct AccountPublicDirectEndpoint: Encodable, Equatable, Sendable {
     public let ip: String
     public let port: UInt16
 
+    public enum Draft: Equatable, Sendable {
+        case missingIP, invalidIP, missingPort, invalidPort, valid(AccountPublicDirectEndpoint)
+
+        public init(ip: String, port: String) {
+            let address = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+            let port = port.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !address.isEmpty else { self = .missingIP; return }
+            guard AccountPublicDirectEndpoint(ip: address, port: 1) != nil else { self = .invalidIP; return }
+            guard !port.isEmpty else { self = .missingPort; return }
+            guard port.utf8.allSatisfy({ (48...57).contains($0) }), let number = UInt16(port),
+                  let endpoint = AccountPublicDirectEndpoint(ip: address, port: number) else { self = .invalidPort; return }
+            self = .valid(endpoint)
+        }
+    }
+
     public init?(ip: String, port: UInt16) {
         guard port > 0, !ip.contains("%") else { return nil }
         if let address = IPv4Address(ip) {
