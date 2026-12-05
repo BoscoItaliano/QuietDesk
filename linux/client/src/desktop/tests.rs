@@ -7,6 +7,17 @@ use quietdesk_core::wire::{Message, MessageKind, read_message};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
+#[test]
+fn toolbar_routes_only_enabled_local_buttons() {
+    unsafe {
+        assert_eq!(qd_toolbar_action_at(1120, 20, 80, 0), 2);
+        assert_eq!(qd_toolbar_action_at(1120, 150, 80, 0), 0);
+        assert_eq!(qd_toolbar_action_at(1120, 150, 80, 1), 3);
+        assert_eq!(qd_toolbar_action_at(1120, 1060, 80, 0), 9);
+        assert_eq!(qd_toolbar_action_at(1120, 1060, 130, 0), 0);
+    }
+}
+
 fn red_picture(sequence: u32) -> VideoPacket {
     // Synthetic 32x24 red frame, libx264 Annex B with SEI removed.
     let bytes = [

@@ -50,6 +50,7 @@ struct View {
     status: String,
     frame: Option<Arc<Frame>>,
     clipboard: Option<String>,
+    clipboard_sync: bool,
     remote_audio: bool,
     audio_enabled: bool,
     audio_pending: bool,
@@ -66,6 +67,7 @@ impl View {
             host: String::new(),
             frame: None,
             clipboard: None,
+            clipboard_sync: false,
             remote_audio: false,
             audio_enabled: false,
             audio_pending: false,
@@ -351,7 +353,7 @@ impl Window {
             },
         );
         let mut seen_generation = 0;
-        let mut last_title = String::new();
+        let mut toolbar = (String::new(), String::new(), 0);
         let mut installed: Option<Arc<Frame>> = None;
         let mut focused = false;
         let mut had_control = false;
@@ -359,7 +361,7 @@ impl Window {
         let mut actual = false;
 
         'window: loop {
-            let (generation, connected, can_control, frame, title, microphone_shortcuts) = {
+            let (generation, connected, can_control, frame, next_toolbar) = {
                 let view = shared.lock().unwrap();
                 let video = view
                     .frame
@@ -380,18 +382,23 @@ impl Window {
                 } else {
                     "Audio unavailable"
                 };
-                let microphone = view.microphone.lock().unwrap().status.viewer_label();
+                let microphone_status = view.microphone.lock().unwrap().status;
+                let microphone = microphone_status.viewer_label();
+                let capabilities = i32::from(view.connected && view.remote_audio)
+                    | (i32::from(view.connected && view.clipboard_sync) << 1)
+                    | (i32::from(view.connected && !microphone.is_empty()) << 2)
+                    | (i32::from(view.connected && matches!(microphone_status, MicStatus::Live | MicStatus::Muted)) << 3);
+                let heading = if view.connected {
+                    format!("{} · {access}", clean(&view.host, 60))
+                } else {
+                    "Remote desktop".into()
+                };
                 let status = if view.connected {
-                    let microphone_note = if microphone.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" | {microphone}")
-                    };
-                    format!(
-                        "{} | {access} | {video} | {audio} | {zoom} | {}{microphone_note}",
-                        clean(&view.host, 60),
-                        clean(&view.status, 160)
-                    )
+                    [backend, video, audio, zoom, microphone, &clean(&view.status, 160)]
+                        .into_iter()
+                        .filter(|part| !part.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · ")
                 } else {
                     clean(&view.status, 200)
                 };
@@ -400,14 +407,12 @@ impl Window {
                     view.connected,
                     view.can_control,
                     view.frame.clone(),
-                    format!("QuietDesk [{backend}] | {status} | Ctrl+Alt+Shift+1 for help"),
-                    !microphone.is_empty(),
+                    (heading, status, capabilities),
                 )
             };
-            if title != last_title {
-                let c_title = CString::new(title.as_str()).expect("title filtered for NUL");
-                unsafe { qd_title(handle, c_title.as_ptr()) };
-                last_title = title;
+            if toolbar != next_toolbar {
+                toolbar = next_toolbar;
+                dirty = true;
             }
             if generation != seen_generation || (had_control && !can_control) {
                 input.release_all();
@@ -440,7 +445,9 @@ impl Window {
                 (None, None) => {}
             }
             if dirty {
-                if unsafe { qd_window_draw(handle) } < 0 {
+                let heading = CString::new(toolbar.0.as_str()).expect("heading filtered for NUL");
+                let status = CString::new(toolbar.1.as_str()).expect("status filtered for NUL");
+                if unsafe { qd_window_draw(handle, heading.as_ptr(), status.as_ptr(), toolbar.2) } < 0 {
                     return Err(error());
                 }
                 dirty = false;
@@ -449,9 +456,7 @@ impl Window {
             let mut event = Event::default();
             let mut pending_move = None;
             for _ in 0..256 {
-                if unsafe { qd_window_poll(handle, &mut event, i32::from(microphone_shortcuts)) }
-                    == 0
-                {
+                if unsafe { qd_window_poll(handle, &mut event, toolbar.2) } == 0 {
                     break;
                 }
                 let (x, y) = (event.nx, event.ny);
@@ -483,7 +488,8 @@ impl Window {
                         send(ViewerCommand::ReleaseInput);
                         match event.code {
                             1 => {
-                                if let Err(error) = self.dialog("QuietDesk controls", HELP, None) {
+                                let details = format!("{}\n{}\n\n{HELP}", toolbar.0, toolbar.1);
+                                if let Err(error) = self.dialog("QuietDesk controls", &details, None) {
                                     shared.lock().unwrap().status = error.to_string();
                                 }
                             }
@@ -492,6 +498,7 @@ impl Window {
                                 actual = !actual;
                                 dirty = true;
                             }
+                            9 => break 'window,
                             _ if connected => {
                                 if let Err(error) =
                                     self.action(event.code, shared, generation, output, &send)
@@ -592,6 +599,12 @@ impl Window {
                 }
             }
             4 => {
+                {
+                    let view = shared.lock().unwrap();
+                    if !active(&view) || !view.clipboard_sync {
+                        return Ok(());
+                    }
+                }
                 if !self.dialog(
                     "Send clipboard text",
                     "Read the local clipboard and send its text to this remote session?",
@@ -617,7 +630,7 @@ impl Window {
             5 => {
                 let text = {
                     let mut view = shared.lock().unwrap();
-                    if !active(&view) {
+                    if !active(&view) || !view.clipboard_sync {
                         return Ok(());
                     }
                     let text = view.clipboard.take();

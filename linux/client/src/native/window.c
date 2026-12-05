@@ -1,6 +1,11 @@
 #include <SDL.h>
 #include <stdlib.h>
 
+int qd_toolbar_height(void);
+int qd_toolbar_action_at(int width, int x, int y, int capabilities);
+int qd_toolbar_draw(SDL_Renderer *renderer, int width, int height, int output_width, int output_height,
+                    const char *heading, const char *status, int capabilities);
+
 typedef struct {
     SDL_Window *window;
     SDL_Renderer *renderer;
@@ -41,9 +46,12 @@ Window *qd_window_new(void) {
         SDL_OutOfMemory();
         return NULL;
     }
-    window->window = SDL_CreateWindow("QuietDesk | Connecting | Ctrl+Alt+Shift+1 for help",
+    window->window = SDL_CreateWindow("QuietDesk",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1120, 720, flags);
-    if (window->window) window->renderer = SDL_CreateRenderer(window->window, renderer, 0);
+    if (window->window) {
+        SDL_SetWindowMinimumSize(window->window, 850, 300);
+        window->renderer = SDL_CreateRenderer(window->window, renderer, 0);
+    }
     if (!window->renderer) {
         if (window->window) SDL_DestroyWindow(window->window);
         free(window);
@@ -61,16 +69,23 @@ void qd_window_free(Window *window) {
 
 const char *qd_error(void) { return SDL_GetError(); }
 const char *qd_backend(void) { return SDL_GetCurrentVideoDriver(); }
-void qd_title(Window *window, const char *title) { SDL_SetWindowTitle(window->window, title); }
 void qd_zoom(Window *window) { window->actual_pixels = !window->actual_pixels; }
 
+static int toolbar_pixels(Window *window, int output_height) {
+    int height;
+    SDL_GetWindowSize(window->window, NULL, &height);
+    return height > 0 ? qd_toolbar_height() * output_height / height : 0;
+}
+
 static SDL_Rect viewport(Window *window, int width, int height) {
+    int top = toolbar_pixels(window, height);
+    height -= top;
     if (!window->texture || width <= 0 || height <= 0) return (SDL_Rect){0};
     double scale = SDL_min((double)width / window->width, (double)height / window->height);
     if (window->actual_pixels) scale = 1.0;
     int w = SDL_max(1, (int)(window->width * scale));
     int h = SDL_max(1, (int)(window->height * scale));
-    return (SDL_Rect){(width - w) / 2, (height - h) / 2, w, h};
+    return (SDL_Rect){(width - w) / 2, top + (height - h) / 2, w, h};
 }
 
 int qd_window_upload(Window *window, const unsigned char *pixels, int width, int height, int stride) {
@@ -85,13 +100,17 @@ int qd_window_upload(Window *window, const unsigned char *pixels, int width, int
     return SDL_UpdateTexture(window->texture, NULL, pixels, stride);
 }
 
-int qd_window_draw(Window *window) {
+int qd_window_draw(Window *window, const char *heading, const char *status, int capabilities) {
     int width, height;
     if (SDL_GetRendererOutputSize(window->renderer, &width, &height) < 0) return -1;
     SDL_Rect rect = viewport(window, width, height);
     SDL_SetRenderDrawColor(window->renderer, 17, 20, 26, 255);
     if (SDL_RenderClear(window->renderer) < 0) return -1;
     if (window->texture && SDL_RenderCopy(window->renderer, window->texture, NULL, &rect) < 0) return -1;
+    int logical_width, logical_height;
+    SDL_GetWindowSize(window->window, &logical_width, &logical_height);
+    if (qd_toolbar_draw(window->renderer, logical_width, logical_height, width, height,
+                        heading, status, capabilities) < 0) return -1;
     SDL_RenderPresent(window->renderer);
     return 0;
 }
@@ -112,7 +131,8 @@ static void pointer(Window *window, Event *event, int x, int y) {
     event->y = y;
     event->nx = (x * ((double)output_w / logical_w) - rect.x) / rect.w;
     event->ny = (y * ((double)output_h / logical_h) - rect.y) / rect.h;
-    event->inside = event->nx >= 0 && event->nx < 1 && event->ny >= 0 && event->ny < 1;
+    event->inside = y >= qd_toolbar_height() && event->nx >= 0 && event->nx < 1 &&
+                    event->ny >= 0 && event->ny < 1;
 }
 
 // SDL identifies USB positions. The shared input translator expects PC set-1 positions.
@@ -153,7 +173,7 @@ static const int pc_scans[SDL_NUM_SCANCODES] = {
     [SDL_SCANCODE_RALT]=EXT(0x38),[SDL_SCANCODE_RGUI]=EXT(0x5c),
 };
 
-int qd_window_poll(Window *window, Event *event, int microphone_shortcuts) {
+int qd_window_poll(Window *window, Event *event, int capabilities) {
     SDL_Event input;
     while (SDL_PollEvent(&input)) {
         *event = (Event){0};
@@ -177,7 +197,7 @@ int qd_window_poll(Window *window, Event *event, int microphone_shortcuts) {
         case SDL_KEYUP: {
             SDL_Keysym key = input.key.keysym;
             if ((key.mod & KMOD_CTRL) && (key.mod & KMOD_ALT) && (key.mod & KMOD_SHIFT) &&
-                key.scancode >= SDL_SCANCODE_1 && key.scancode <= (microphone_shortcuts ? SDL_SCANCODE_8 : SDL_SCANCODE_6)) {
+                key.scancode >= SDL_SCANCODE_1 && key.scancode <= ((capabilities & 4) ? SDL_SCANCODE_8 : SDL_SCANCODE_6)) {
                 if (input.type == SDL_KEYDOWN && !input.key.repeat) {
                     event->kind = 7;
                     event->code = key.scancode - SDL_SCANCODE_1 + 1;
@@ -199,6 +219,15 @@ int qd_window_poll(Window *window, Event *event, int microphone_shortcuts) {
             break;
         case SDL_MOUSEBUTTONDOWN:
         case SDL_MOUSEBUTTONUP:
+            if (input.type == SDL_MOUSEBUTTONDOWN && input.button.y < qd_toolbar_height()) {
+                if (input.button.button == SDL_BUTTON_LEFT) {
+                    int width;
+                    SDL_GetWindowSize(window->window, &width, NULL);
+                    event->code = qd_toolbar_action_at(width, input.button.x, input.button.y, capabilities);
+                    if (event->code) event->kind = 7;
+                }
+                break;
+            }
             switch (input.button.button) {
             case SDL_BUTTON_LEFT: event->code = 0; break;
             case SDL_BUTTON_RIGHT: event->code = 1; break;

@@ -33,7 +33,6 @@ unsafe extern "C" {
     pub fn qd_window_free(window: *mut c_void);
     pub fn qd_error() -> *const c_char;
     pub fn qd_backend() -> *const c_char;
-    pub fn qd_title(window: *mut c_void, title: *const c_char);
     pub fn qd_zoom(window: *mut c_void);
     pub fn qd_window_upload(
         window: *mut c_void,
@@ -42,13 +41,20 @@ unsafe extern "C" {
         h: c_int,
         stride: c_int,
     ) -> c_int;
-    pub fn qd_window_draw(window: *mut c_void) -> c_int;
+    pub fn qd_window_draw(
+        window: *mut c_void,
+        heading: *const c_char,
+        status: *const c_char,
+        capabilities: c_int,
+    ) -> c_int;
     pub fn qd_window_clear(window: *mut c_void);
     pub fn qd_window_poll(
         window: *mut c_void,
         event: *mut Event,
-        microphone_shortcuts: c_int,
+        capabilities: c_int,
     ) -> c_int;
+    #[cfg(test)]
+    pub fn qd_toolbar_action_at(width: c_int, x: c_int, y: c_int, capabilities: c_int) -> c_int;
     pub fn qd_dialog(
         window: *mut c_void,
         title: *const c_char,
