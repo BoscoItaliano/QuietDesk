@@ -11,6 +11,7 @@ use quietdesk_core::messages::StreamSettings;
 pub use quietdesk_core::tailnet::{TailnetSource, parse_tailnet_address};
 use quietdesk_core::tls::CredentialScope;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -197,6 +198,8 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub outbound_proxies: std::collections::BTreeMap<String, String>,
     pub connections: Vec<Connection>,
+    #[serde(skip)]
+    saved_snapshot: RefCell<Option<serde_json::Value>>,
 }
 
 impl Default for Settings {
@@ -227,6 +230,7 @@ impl Default for Settings {
             synced_relay_enabled: false,
             outbound_proxies: Default::default(),
             connections: Vec::new(),
+            saved_snapshot: RefCell::default(),
         }
     }
 }
@@ -307,13 +311,19 @@ impl Settings {
 
     /// The stored settings; a missing file gives the defaults, an unreadable one is kept and reported.
     pub fn load() -> Self {
-        match std::fs::read_to_string(Self::path()) {
+        Self::load_from(&Self::path())
+    }
+
+    fn load_from(path: &Path) -> Self {
+        let settings = match std::fs::read_to_string(path) {
             Ok(text) => serde_json::from_str(&text).unwrap_or_else(|error| {
                 log::error!("settings.json could not be read and is left untouched until settings change: {error}");
                 Self::default()
             }),
             Err(_) => Self::default(),
-        }
+        };
+        settings.saved_snapshot.replace(serde_json::to_value(&settings).ok());
+        settings
     }
 
     pub fn save(&self) -> Result<()> {
@@ -325,9 +335,36 @@ impl Settings {
             if let Some(directory) = path.parent() {
                 std::fs::create_dir_all(directory)?;
             }
+            let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path.with_extension("json.lock"))?;
+            lock.lock()?;
+            let current = serde_json::to_value(self)?;
+            let snapshot = self.saved_snapshot.borrow();
+            let mut persisted = match std::fs::read(path) {
+                Ok(bytes) => serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&bytes).ok(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            if let (Some(persisted), Some(previous), Some(current)) =
+                (persisted.as_mut(), snapshot.as_ref().and_then(serde_json::Value::as_object), current.as_object())
+            {
+                for (key, value) in current {
+                    if previous.get(key) != Some(value) {
+                        persisted.insert(key.clone(), value.clone());
+                    }
+                }
+                for key in previous.keys().filter(|key| !current.contains_key(*key)) {
+                    persisted.remove(key);
+                }
+            } else {
+                persisted = None;
+            }
+            drop(snapshot);
             let temporary = path.with_extension("json.new");
-            std::fs::write(&temporary, serde_json::to_vec_pretty(self)?)?;
-            std::fs::rename(&temporary, path)
+            let document = persisted.map_or_else(|| serde_json::to_vec_pretty(&current), |value| serde_json::to_vec_pretty(&value))?;
+            std::fs::write(&temporary, document)?;
+            std::fs::rename(&temporary, path)?;
+            self.saved_snapshot.replace(Some(current));
+            Ok(())
         };
         write().map_err(|error| DeskError::platform(format!("无法保存设置：{error}")))
     }
@@ -517,6 +554,51 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn stale_settings_saves_preserve_other_instances_changes() {
+        let directory = TemporaryDirectory::new();
+        let path = directory.0.join("settings.json");
+        std::fs::write(&path, br#"{"autoCheckUpdates":false,"language":"en","futureSetting":123}"#).unwrap();
+        let mut first = Settings::load_from(&path);
+        let mut second = Settings::load_from(&path);
+        second.allow_control = false;
+        second.language.clear();
+        second.save_to(&path).unwrap();
+        first.auto_check_updates = true;
+        first.save_to(&path).unwrap();
+        first.clipboard = false;
+        first.save_to(&path).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["allowControl"], false);
+        assert_eq!(saved["autoCheckUpdates"], true);
+        assert_eq!(saved["clipboard"], false);
+        assert!(!saved.as_object().unwrap().contains_key("language"));
+        assert_eq!(saved["futureSetting"], 123);
+    }
+
+    #[test]
+    fn simultaneous_first_saves_merge_distinct_settings() {
+        let directory = TemporaryDirectory::new();
+        let path = directory.0.join("settings.json");
+        let mut first = Settings::load_from(&path);
+        let mut second = Settings::load_from(&path);
+        first.allow_control = false;
+        second.auto_check_updates = false;
+        let start = std::sync::Barrier::new(2);
+        let (start, path) = (&start, &path);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                start.wait();
+                first.save_to(path).unwrap();
+            });
+            start.wait();
+            second.save_to(path).unwrap();
+        });
+        let saved = Settings::load_from(path);
+        assert!(!saved.allow_control);
+        assert!(!saved.auto_check_updates);
     }
 
     #[test]
