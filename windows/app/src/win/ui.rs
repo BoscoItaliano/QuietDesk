@@ -2382,8 +2382,8 @@ impl Main {
         (source, control_url): (Option<TailnetSource>, Option<&str>),
         previous: Option<Connection>,
     ) {
-        if address.is_empty() || port == 0 {
-            return self.alert(L::address_required.text());
+        if let Err(message) = validate_direct_endpoint(&address, port) {
+            return self.alert(message.text());
         }
         let target = ViewerTarget::parse(&address, port, source, control_url, Some(self.tailnet.router()));
         self.open_manual_viewer(target, port, code, None, previous);
@@ -4133,6 +4133,16 @@ fn workspace_enter(window: HWND, message: &MSG) -> bool {
     true
 }
 
+fn validate_direct_endpoint(address: &str, port: u16) -> Result<(), L> {
+    if port == 0 {
+        Err(L::port_invalid)
+    } else if address.is_empty() {
+        Err(L::address_required)
+    } else {
+        Ok(())
+    }
+}
+
 fn share_qr_port(configured: &str, share: &ShareState) -> Option<u16> {
     let port = if share.sharing { share.port } else { configured.parse().ok()? };
     (port != 0).then_some(port)
@@ -4141,6 +4151,13 @@ fn share_qr_port(configured: &str, share: &ShareState) -> Option<u16> {
 #[cfg(test)]
 mod tailnet_tests {
     use super::*;
+
+    #[test]
+    fn direct_connection_reports_zero_port_as_out_of_range() {
+        assert!(matches!(validate_direct_endpoint("127.0.0.1", 0), Err(L::port_invalid)));
+        assert!(matches!(validate_direct_endpoint("", 5908), Err(L::address_required)));
+        assert!(validate_direct_endpoint("127.0.0.1", 5908).is_ok());
+    }
 
     #[test]
     fn sharing_qr_uses_the_bound_port_instead_of_the_configured_ephemeral_port() {
