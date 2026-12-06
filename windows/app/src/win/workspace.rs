@@ -1435,7 +1435,7 @@ impl Workspace {
             self.theme.borrow().draw_policy_choice(&item, &label);
             return true;
         }
-        if item.CtlType == ODT_LISTBOX && item.CtlID as usize == RECENT {
+        if item.CtlType == ODT_LISTBOX && matches!(item.CtlID as usize, RECENT | ACCOUNT_MINE | ACCOUNT_DEVICES) {
             let label = if item.itemID == u32::MAX {
                 String::new()
             } else {
