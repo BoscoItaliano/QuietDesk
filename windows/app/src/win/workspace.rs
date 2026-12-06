@@ -794,7 +794,7 @@ impl Workspace {
                 (title, 0, "账号线路", 0, 87, 112, 36),
                 (Combo, LINE_PUBLIC_MODE, "", 118, 94, -150, 220),
                 (Button, LINE_WEB, "管理个人线路", -137, 93, 130, 32),
-                (small, LINE_PAGE_STATUS, "", 0, 457, -150, 23),
+                (Label(FontRole::Small, Surface::Canvas, TextTone::Muted), LINE_PAGE_STATUS, "", 4, 457, -150, 23),
                 (Button, LINE_PREV, "上一页", -140, 454, 66, 26),
                 (Button, LINE_NEXT, "下一页", -68, 454, 66, 26),
             ],
@@ -805,13 +805,13 @@ impl Workspace {
             add(
                 Area::AccountLine(row),
                 &[
-                    (section, id(Field::Name), "", 14, y + 7, -183, 24),
-                    (small, id(Field::Status), "", 14, y + 34, -183, 20),
-                    (multiline, id(Field::Detail), "", 14, y + 54, -183, 47),
-                    (Check, id(Field::Toggle), "本机启用", -170, y + 7, 154, 27),
-                    (Button, id(Field::Copy), "复制地址", -170, y + 40, 72, 27),
-                    (Button, id(Field::Login), "网页登录", -90, y + 40, 75, 27),
-                    (Button, id(Field::Dismiss), "关闭提醒", -90, y + 71, 75, 27),
+                    (section, id(Field::Name), "", 14, y + 7, -195, 24),
+                    (small, id(Field::Status), "", 14, y + 34, -195, 20),
+                    (multiline, id(Field::Detail), "", 14, y + 54, -195, 47),
+                    (Check, id(Field::Toggle), "本机启用", -184, y + 7, 170, 27),
+                    (Button, id(Field::Copy), "复制地址", -184, y + 40, 82, 27),
+                    (Button, id(Field::Login), "网页登录", -96, y + 40, 82, 27),
+                    (Button, id(Field::Dismiss), "关闭提醒", -96, y + 71, 82, 27),
                 ],
             )?;
         }
