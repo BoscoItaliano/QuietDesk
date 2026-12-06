@@ -133,3 +133,14 @@ void qd_panel_free(Panel *panel) {
     gtk_widget_destroy(panel->window);
     free(panel);
 }
+
+// These run on the thread that polls the panel, which owns the GTK main context.
+char *qd_panel_clipboard_read(void) {
+    return gtk_clipboard_wait_for_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD));
+}
+
+void qd_panel_clipboard_write(const char *text) {
+    gtk_clipboard_set_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD), text, -1);
+}
+
+void qd_panel_string_free(char *text) { g_free(text); }

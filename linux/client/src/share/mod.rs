@@ -322,7 +322,7 @@ async fn session(
         name,
         device_id: None,
         allow_control,
-        clipboard: false,
+        clipboard: portal.is_none(),
         preferred: StreamSettings::new(1280, 15, 3),
         limit: StreamSettings::new(1920, 30, 8),
         modifiers: Default::default(),

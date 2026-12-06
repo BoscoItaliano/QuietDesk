@@ -11,7 +11,7 @@ use quietdesk_core::{
 };
 use std::{
     collections::BTreeSet,
-    ffi::{CStr, c_void},
+    ffi::{CStr, CString, c_void},
     num::NonZeroU32,
     ptr::{self, NonNull},
     sync::{
@@ -225,6 +225,12 @@ impl Platform {
             paused: false,
             microphone: None,
         }
+    }
+
+    /// Text clipboard access follows the keyboard and mouse permission of an X11 session. The
+    /// sharing panel owns GTK on the thread that also runs the host session.
+    fn shares_clipboard(&self) -> bool {
+        matches!(self.source, Source::X11(_)) && self.input_allowed.load(Ordering::Acquire)
     }
 
     fn press(&mut self, kind: u8, detail: u8, down: bool) -> bool {
@@ -555,11 +561,26 @@ impl HostPlatform for Platform {
     }
 
     fn clipboard_text(&mut self) -> Option<String> {
-        None
+        if !self.shares_clipboard() {
+            return None;
+        }
+        let text = NonNull::new(unsafe { qd_panel_clipboard_read() })?;
+        let copy = unsafe { CStr::from_ptr(text.as_ptr()) }
+            .to_str()
+            .ok()
+            .map(str::to_owned);
+        unsafe { qd_panel_string_free(text.as_ptr()) };
+        copy
     }
 
-    fn set_clipboard_text(&mut self, _text: &str) -> Result<()> {
-        Err(DeskError::platform("Clipboard sharing is unavailable"))
+    fn set_clipboard_text(&mut self, text: &str) -> Result<()> {
+        if !self.shares_clipboard() {
+            return Err(DeskError::platform("Clipboard sharing is unavailable"));
+        }
+        let text = CString::new(text)
+            .map_err(|_| DeskError::invalid("Clipboard text contains a NUL character"))?;
+        unsafe { qd_panel_clipboard_write(text.as_ptr()) };
+        Ok(())
     }
 
     fn stop(&mut self) {
