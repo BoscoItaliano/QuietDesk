@@ -384,6 +384,16 @@ impl Chrome {
         unsafe {
             match id {
                 MENU_CAPS_ACTIONS | MENU_AUTO_CLIPBOARD => self.settings.set_item(id, enabled, selected),
+                MENU_SEND_CLIPBOARD | MENU_REQUEST_CLIPBOARD => {
+                    let title = match (id, enabled) {
+                        (MENU_SEND_CLIPBOARD, true) => w!("发送本机剪贴板文字"),
+                        (MENU_SEND_CLIPBOARD, false) => w!("发送本机剪贴板文字（对方未开放）"),
+                        (_, true) => w!("获取远端剪贴板文字"),
+                        (_, false) => w!("获取远端剪贴板文字（对方未开放）"),
+                    };
+                    let _ = ModifyMenuW(self.clipboard.0, id as u32, MF_BYCOMMAND | MF_STRING, id, title);
+                    self.clipboard.set_item(id, enabled, selected);
+                }
                 MENU_GAMEPAD => {
                     let title = if enabled { w!("手柄转发") } else { w!("手柄转发（当前会话不可用）") };
                     let _ = ModifyMenuW(self.more.0, id as u32, MF_BYCOMMAND | MF_STRING, id, title);

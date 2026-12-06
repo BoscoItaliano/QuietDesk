@@ -17,6 +17,9 @@ unsafe extern "C" {
     pub fn qd_panel_free(panel: *mut c_void);
     pub fn qd_panel_poll(panel: *mut c_void) -> i32;
     pub fn qd_panel_state(panel: *mut c_void, state: i32, details: *const c_char, control: i32);
+    pub fn qd_panel_clipboard_read() -> *mut c_char;
+    pub fn qd_panel_clipboard_write(text: *const c_char);
+    pub fn qd_panel_string_free(text: *mut c_char);
     pub fn qd_screen_open() -> *mut c_void;
     pub fn qd_screen_free(screen: *mut c_void);
     pub fn qd_screen_size(screen: *mut c_void) -> u32;

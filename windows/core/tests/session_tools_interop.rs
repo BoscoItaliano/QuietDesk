@@ -281,6 +281,11 @@ async fn exchange(android_host: bool) {
         viewer_command(SessionToolCommand::Summary);
         wait_tool(&mut viewer_events, |event| *event == SessionToolEvent::Summary(Err(SessionSummaryFailure::Denied))).await;
 
+        set_grant(Permission::SCREENSHOT, true, HostToolCommand::AllowScreenshot(true));
+        wait_tool(&mut viewer_events, permission(Permission::SCREENSHOT, true)).await;
+        set_grant(Permission::SCREENSHOT, false, HostToolCommand::AllowScreenshot(false));
+        wait_tool(&mut viewer_events, permission(Permission::SCREENSHOT, false)).await;
+
         if let Some((_, gate)) = &android {
             gate.set_grant(Permission::CHAT, true);
         }

@@ -409,6 +409,85 @@ fn the_account_confirmation_and_remote_input_cannot_overlap() {
     assert!(activity.start_session().is_some());
 }
 
+/// Connections that have not authenticated yet. A full queue gives up its oldest handshake instead of refusing the
+/// newest, so sockets that never speak cannot keep a paired viewer out.
+struct Handshakes<T> {
+    tasks: JoinSet<Result<T>>,
+    order: VecDeque<(tokio::task::Id, tokio::task::AbortHandle)>,
+}
+
+impl<T> Default for Handshakes<T> {
+    fn default() -> Self {
+        Self { tasks: JoinSet::new(), order: VecDeque::new() }
+    }
+}
+
+impl<T: Send + 'static> Handshakes<T> {
+    const LIMIT: usize = 32;
+    const DEADLINE: Duration = Duration::from_secs(20);
+
+    fn admit(&mut self, opening: impl Future<Output = Result<T>> + Send + 'static) {
+        while self.order.len() >= Self::LIMIT {
+            if let Some((_, oldest)) = self.order.pop_front() {
+                oldest.abort();
+            }
+        }
+        let handle = self.tasks.spawn(async move {
+            tokio::time::timeout(Self::DEADLINE, opening).await.unwrap_or_else(|_| Err(DeskError::Network("连接未在限定时间内完成配对握手".into())))
+        });
+        self.order.push_back((handle.id(), handle));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tasks.is_empty()
+    }
+
+    fn abort_all(&mut self) {
+        self.order.clear();
+        self.tasks.abort_all();
+    }
+
+    async fn join_next(&mut self) -> Option<Result<T>> {
+        let (id, result) = match self.tasks.join_next_with_id().await? {
+            Ok((id, result)) => (id, result),
+            Err(error) => (error.id(), Err(DeskError::Network("配对握手已被新的连接替换".into()))),
+        };
+        self.order.retain(|(pending, _)| *pending != id);
+        Some(result)
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn idle_unauthenticated_connections_do_not_keep_a_viewer_out() {
+    use tokio::io::AsyncWriteExt;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut waiting = Handshakes::default();
+    let mut idle = Vec::new();
+    for _ in 0..Handshakes::<Incoming>::LIMIT * 2 {
+        idle.push(TcpStream::connect(address).await.unwrap());
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        waiting.admit(async move { pairing_approval::classify(&mut tcp).await });
+    }
+    let mut viewer = TcpStream::connect(address).await.unwrap();
+    viewer.write_all(&[0x16]).await.unwrap();
+    let (mut tcp, _) = listener.accept().await.unwrap();
+    waiting.admit(async move { pairing_approval::classify(&mut tcp).await });
+    let classified = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(Ok(incoming)) = waiting.join_next().await {
+                break incoming;
+            }
+        }
+    })
+    .await
+    .expect("the viewer must be served while idle sockets are still open");
+    assert_eq!(classified, Incoming::Legacy);
+    assert!(waiting.order.len() < Handshakes::<Incoming>::LIMIT);
+    drop(idle);
+}
+
 async fn accept_host(listener: &TcpListener, synced_relay: Option<&HostRelay>) -> std::io::Result<(TcpStream, bool)> {
     if let Some(relay) = synced_relay {
         tokio::select! {
@@ -543,7 +622,7 @@ pub(super) async fn serve_host_with_account(
     let mut next_approval = Instant::now();
     let mut account_exchanges = JoinSet::new();
     let shared_capture = super::pipeline::SharedCaptures::default();
-    let mut waiting = JoinSet::new();
+    let mut waiting = Handshakes::default();
     let mut approvals = JoinSet::new();
     let mut sessions = JoinSet::new();
     let mut viewers: BTreeMap<Uuid, ActiveViewer> = BTreeMap::new();
@@ -617,10 +696,10 @@ pub(super) async fn serve_host_with_account(
                 }
             }
             accepted = accept_host(&listener, synced_relay.as_ref()), if !stopping => {
-                if let Ok((tcp, via_sync)) = accepted && waiting.len() < 4 {
+                if let Ok((tcp, via_sync)) = accepted {
                     let opening = open_host_connection(tcp, acceptor.clone(), approved.clone(), host_name.clone(), account.clone(), via_sync);
                     let desktop = DesktopLease::acquire();
-                    waiting.spawn(async move { opening.await.map(|opening| (opening, via_sync, desktop)) });
+                    waiting.admit(async move { opening.await.map(|opening| (opening, via_sync, desktop)) });
                 }
             }
             secured = waiting.join_next(), if !waiting.is_empty() && !stopping => {
@@ -631,23 +710,23 @@ pub(super) async fn serve_host_with_account(
                     continue;
                 }
                 let (stream, grant, via_sync, desktop) = match secured {
-                    Some(Ok(Ok((HostOpening::Control { stream, grant }, via_sync, desktop)))) => (stream, grant, via_sync, desktop),
-                    Some(Ok(Ok((HostOpening::Approval { pending, address, store }, _, desktop)))) => {
+                    Some(Ok((HostOpening::Control { stream, grant }, via_sync, desktop))) => (stream, grant, via_sync, desktop),
+                    Some(Ok((HostOpening::Approval { pending, address, store }, _, desktop))) => {
                         if desktop.check().is_ok() && viewers.is_empty() && approvals.is_empty() && Instant::now() >= next_approval {
                             next_approval = Instant::now() + Duration::from_secs(5);
                             approvals.spawn(settle_approval(*pending, address, store, desktop, notify.clone()));
                         }
                         continue;
                     }
-                    Some(Ok(Ok((HostOpening::AccountExchange(tcp), _, desktop)))) => {
+                    Some(Ok((HostOpening::AccountExchange(tcp), _, desktop))) => {
                         start_account_exchange(&mut account_exchanges, tcp, account.clone(), approved.clone(), managed.then_some(desktop), notify.clone());
                         continue;
                     }
-                    Some(Ok(Ok((HostOpening::Standalone(role, id, stream), false, _)))) => {
+                    Some(Ok((HostOpening::Standalone(role, id, stream), false, _))) => {
                         serve_standalone(standalone.as_mut().expect("sharing is active"), role, id, stream, account.clone(), input_suspended.clone(), notify.clone());
                         continue;
                     }
-                    Some(Ok(Ok((HostOpening::Auxiliary(credential, candidate), via_sync, _)))) => {
+                    Some(Ok((HostOpening::Auxiliary(credential, candidate), via_sync, _))) => {
                         let source = candidate.source();
                         let registration = source.and_then(|source| {
                             if via_sync { synced_relay.as_ref()?.registration_for(source) } else { platform_relay.as_ref()?.registration_for(source) }
@@ -665,7 +744,7 @@ pub(super) async fn serve_host_with_account(
                         }
                         continue;
                     }
-                    Some(Ok(Err(error))) => {
+                    Some(Err(error)) => {
                         log::info!("a connection did not complete the pairing handshake: {error}");
                         continue;
                     }

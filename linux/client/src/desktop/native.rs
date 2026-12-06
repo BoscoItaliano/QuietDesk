@@ -2,7 +2,6 @@ use quietdesk_core::error::DeskError;
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 
 #[repr(C)]
-#[derive(Default)]
 pub struct Event {
     pub kind: c_int,
     pub code: c_int,
@@ -16,6 +15,7 @@ pub struct Event {
     pub ny: f64,
     pub dx: f64,
     pub dy: f64,
+    pub text: [c_char; 32],
 }
 
 #[repr(C)]

@@ -13,7 +13,7 @@ use quietdesk_core::account::AccountBridge;
 use quietdesk_core::error::{DeskError, Result as CoreResult};
 use quietdesk_core::input::{DoubleClick, PcKeyEvent, ViewerInputTranslator};
 use quietdesk_core::keymap::PcModifierMapping;
-use quietdesk_core::messages::StreamSettings;
+use quietdesk_core::messages::{StreamSettings, TypeTextRequest};
 use quietdesk_core::peer::{self, PeerConfig};
 use quietdesk_core::reliability::{self, RetryStatus, ViewerControl};
 use quietdesk_core::viewer::{ViewerCommand, ViewerEnd};
@@ -50,8 +50,8 @@ struct View {
     status: String,
     frame: Option<Arc<Frame>>,
     clipboard: Option<String>,
-    clipboard_sync: bool,
     remote_audio: bool,
+    type_text: bool,
     audio_enabled: bool,
     audio_pending: bool,
     microphone: MicPanel,
@@ -67,8 +67,8 @@ impl View {
             host: String::new(),
             frame: None,
             clipboard: None,
-            clipboard_sync: false,
             remote_audio: false,
+            type_text: false,
             audio_enabled: false,
             audio_pending: false,
             microphone: Default::default(),
@@ -384,7 +384,7 @@ impl Window {
                 let microphone_status = view.microphone.lock().unwrap().status;
                 let microphone = microphone_status.viewer_label();
                 let capabilities = i32::from(view.connected && view.remote_audio)
-                    | (i32::from(view.connected && view.clipboard_sync) << 1)
+                    | (i32::from(view.connected) << 1)
                     | (i32::from(view.connected && !microphone.is_empty()) << 2)
                     | (i32::from(
                         view.connected
@@ -464,8 +464,9 @@ impl Window {
                 dirty = false;
             }
 
-            let mut event = Event::default();
+            let mut event: Event = unsafe { std::mem::zeroed() };
             let mut pending_move = None;
+            let mut composed = String::new();
             for _ in 0..256 {
                 if unsafe { qd_window_poll(handle, &mut event, toolbar.2) } == 0 {
                     break;
@@ -531,6 +532,10 @@ impl Window {
                         unsafe { qd_window_clear(handle) };
                         dirty = true;
                     }
+                    11 => {
+                        let text = unsafe { CStr::from_ptr(event.text.as_ptr()) };
+                        composed.push_str(&text.to_string_lossy());
+                    }
                     _ if focused && can_control && frame.is_some() => {
                         let view = shared.lock().unwrap();
                         if view.generation != generation || !view.can_control {
@@ -581,6 +586,19 @@ impl Window {
                     _ => {}
                 }
             }
+            // Hosts without simulated typing keep the old behaviour: composed text is not sent.
+            // Text the request would refuse, such as an emoji joined by U+200D, is dropped here
+            // because a refused request ends the whole session.
+            let composed = composed.replace("\r\n", "\n").replace('\r', "\n");
+            if TypeTextRequest::validate_text(&composed).is_ok() && focused && frame.is_some() {
+                let view = shared.lock().unwrap();
+                if view.generation == generation && view.can_control && view.type_text {
+                    send(ViewerCommand::TypeText {
+                        text: composed,
+                        submit_return: false,
+                    });
+                }
+            }
             if let Some(movement) = pending_move {
                 let view = shared.lock().unwrap();
                 if view.generation == generation && view.can_control {
@@ -612,7 +630,7 @@ impl Window {
             4 => {
                 {
                     let view = shared.lock().unwrap();
-                    if !active(&view) || !view.clipboard_sync {
+                    if !active(&view) {
                         return Ok(());
                     }
                 }
@@ -639,7 +657,7 @@ impl Window {
             5 => {
                 let text = {
                     let mut view = shared.lock().unwrap();
-                    if !active(&view) || !view.clipboard_sync {
+                    if !active(&view) {
                         return Ok(());
                     }
                     let text = view.clipboard.take();

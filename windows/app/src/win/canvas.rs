@@ -436,6 +436,9 @@ struct Canvas {
     supports_quality: bool,
     quality_pending: bool,
     confirmed_quality: Option<StreamSettings>,
+    /// The quality picked from the menu until the host answers it.
+    chosen_quality: Option<StreamSettings>,
+    quality_limited: Option<String>,
     audio_layout: AudioLayout,
     supports_pause: bool,
     supports_clipboard: bool,
@@ -677,6 +680,8 @@ fn open_window(
             supports_quality: false,
             quality_pending: false,
             confirmed_quality: None,
+            chosen_quality: None,
+            quality_limited: None,
             audio_layout: AudioLayout::Stereo,
             supports_pause: false,
             supports_clipboard: false,
@@ -930,6 +935,12 @@ fn retry_title(status: &RetryStatus, now: Instant) -> String {
     }
 }
 
+/// What to tell the user when the host confirmed less than the menu entry asked for.
+fn limited_quality(chosen: StreamSettings, confirmed: StreamSettings) -> Option<String> {
+    let lower = confirmed.longest_edge < chosen.longest_edge || confirmed.frames_per_second < chosen.frames_per_second || confirmed.megabits < chosen.megabits;
+    lower.then(|| format!("对端上限生效 · 实际画质 {}", confirmed.summary()))
+}
+
 impl Canvas {
     fn surface_target(&self) -> Option<(u32, MediaStreamId)> {
         let (generation, stream) = self.annotation_canvas?;
@@ -1173,6 +1184,11 @@ impl Canvas {
     }
 
     fn choose_quality(&mut self, command: ViewerCommand) {
+        self.quality_limited = None;
+        self.chosen_quality = match &command {
+            ViewerCommand::Quality(settings) | ViewerCommand::QualityPreset(settings, _) => Some(*settings),
+            _ => None,
+        };
         let command = if self.professional_quality && self.current_generation() {
             self.quality_pending = true;
             self.set_status("正在等待对端确认画质…");
@@ -1233,12 +1249,19 @@ impl Canvas {
         self.tools.as_ref().filter(|route| route.active())
     }
 
+    /// A host that sends no permissions takes clipboard text as older versions do.
+    fn clipboard_permitted(&self, direction: SessionPermission) -> bool {
+        self.extension_tools.snapshot.is_none_or(|snapshot| snapshot.permissions().contains(direction))
+    }
+
     fn update_input_menu(&self) {
         for (id, supported, selected) in [
             (MENU_CAPS_ACTIONS, self.supports_input_actions, self.caps_forwarding),
             (MENU_GAMEPAD, self.gamepad_access.is_some(), self.gamepad_enabled),
             (MENU_RELATIVE_MOUSE, self.relative_supported, self.relative_enabled),
             (MENU_AUTO_CLIPBOARD, self.supports_clipboard, self.mailbox.clipboard_enabled.load(Ordering::Relaxed)),
+            (MENU_SEND_CLIPBOARD, self.clipboard_permitted(SessionPermission::CLIPBOARD_TO_HOST), false),
+            (MENU_REQUEST_CLIPBOARD, self.clipboard_permitted(SessionPermission::CLIPBOARD_TO_VIEWER), false),
             (MENU_REMOTE_AUDIO, self.supports_audio && !self.audio_pending, self.audio_playing),
             (MENU_REQUEST_CONTROL, self.handoff_available && !self.handoff_requested && (!self.can_control || self.handoff_withdrawn), false),
             (MENU_WITHDRAW_CONTROL, self.handoff_available && (self.handoff_requested || (self.can_control && !self.handoff_withdrawn)), false),
@@ -1970,7 +1993,12 @@ impl Canvas {
                 self.chrome.set_stream(stream);
                 match error {
                     Some(error) => self.set_status(&format!("画质调整失败：{error}")),
-                    None => self.set_status(&stream.settings.summary()),
+                    None => {
+                        // The host's ceiling can leave less than the menu entry names.
+                        self.quality_limited = self.chosen_quality.take().and_then(|chosen| limited_quality(chosen, stream.settings));
+                        let status = self.quality_limited.clone().unwrap_or_else(|| stream.settings.summary());
+                        self.set_status(&status);
+                    }
                 }
             }
             ViewerEvent::Displays { displays, selected, pending, error, revision, .. } => unsafe {
@@ -2055,6 +2083,7 @@ impl Canvas {
                 {
                     unsafe { self.release() };
                 }
+                self.update_input_menu();
                 self.chrome.set_recording_indicator(self.extension_tools.recording_indicator(true));
                 unsafe {
                     self.layout_chrome();
@@ -2414,7 +2443,9 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                                 if applied {
                                     let message = scenario
                                         .and_then(|selected| PROFESSIONAL_QUALITY.iter().find(|&&(_, item)| item == selected))
-                                        .map_or_else(|| "画质设置已确认".into(), |(title, _)| format!("已选择{title} · 实际格式见画质菜单"));
+                                        .map(|(title, _)| format!("已选择{title} · 实际格式见画质菜单"))
+                                        .or_else(|| canvas.quality_limited.take())
+                                        .unwrap_or_else(|| "画质设置已确认".into());
                                     canvas.set_status(&message);
                                 } else {
                                     canvas.set_status("画质切换失败 · 预设偏好已保留");

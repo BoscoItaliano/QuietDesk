@@ -11,7 +11,7 @@ use quietdesk_core::{
 };
 use std::{
     collections::BTreeSet,
-    ffi::{CStr, c_void},
+    ffi::{CStr, CString, c_void},
     num::NonZeroU32,
     ptr::{self, NonNull},
     sync::{
@@ -205,6 +205,8 @@ pub struct Platform {
     pub(super) microphone: Option<Microphone>,
 }
 
+const IDLE_INTERVAL: Duration = Duration::from_millis(66);
+
 impl Platform {
     pub fn new(
         source: Source,
@@ -223,6 +225,12 @@ impl Platform {
             paused: false,
             microphone: None,
         }
+    }
+
+    /// Text clipboard access follows the keyboard and mouse permission of an X11 session. The
+    /// sharing panel owns GTK on the thread that also runs the host session.
+    fn shares_clipboard(&self) -> bool {
+        matches!(self.source, Source::X11(_)) && self.input_allowed.load(Ordering::Acquire)
     }
 
     fn press(&mut self, kind: u8, detail: u8, down: bool) -> bool {
@@ -419,6 +427,9 @@ impl HostPlatform for Platform {
             };
             let mut assembler = H264FrameAssembler::default();
             let interval = Duration::from_secs_f64(1.0 / settings.frames_per_second as f64);
+            // After a second without changes the screen is polled less often until it changes.
+            let idle_after = settings.frames_per_second;
+            let mut unchanged = 0;
             while !worker.stop.load(Ordering::Acquire) && desktop.borrow().is_none() {
                 let started = Instant::now();
                 if !worker.paused.load(Ordering::Acquire) && frames.has_credit() {
@@ -444,6 +455,7 @@ impl HostPlatform for Platform {
                         }
                         return;
                     }
+                    unchanged = if len > 0 { 0 } else { unchanged + 1 };
                     if len > 0 {
                         let bytes = unsafe { std::slice::from_raw_parts(bytes, len as usize) };
                         let Ok(Some(frame)) = assembler.assemble(bytes) else {
@@ -462,6 +474,11 @@ impl HostPlatform for Platform {
                         worker.key.store(true, Ordering::Release);
                     }
                 }
+                let interval = if portal.is_none() && unchanged > idle_after {
+                    interval.max(IDLE_INTERVAL)
+                } else {
+                    interval
+                };
                 std::thread::sleep(interval.saturating_sub(started.elapsed()));
             }
         });
@@ -544,11 +561,26 @@ impl HostPlatform for Platform {
     }
 
     fn clipboard_text(&mut self) -> Option<String> {
-        None
+        if !self.shares_clipboard() {
+            return None;
+        }
+        let text = NonNull::new(unsafe { qd_panel_clipboard_read() })?;
+        let copy = unsafe { CStr::from_ptr(text.as_ptr()) }
+            .to_str()
+            .ok()
+            .map(str::to_owned);
+        unsafe { qd_panel_string_free(text.as_ptr()) };
+        copy
     }
 
-    fn set_clipboard_text(&mut self, _text: &str) -> Result<()> {
-        Err(DeskError::platform("Clipboard sharing is unavailable"))
+    fn set_clipboard_text(&mut self, text: &str) -> Result<()> {
+        if !self.shares_clipboard() {
+            return Err(DeskError::platform("Clipboard sharing is unavailable"));
+        }
+        let text = CString::new(text)
+            .map_err(|_| DeskError::invalid("Clipboard text contains a NUL character"))?;
+        unsafe { qd_panel_clipboard_write(text.as_ptr()) };
+        Ok(())
     }
 
     fn stop(&mut self) {

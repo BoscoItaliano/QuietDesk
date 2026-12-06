@@ -180,7 +180,9 @@ fn start_relay(directory: &FixtureDir, identity: &Identity, signer: Option<&PKey
         assert!(reply.is_empty(), "Go relay listener address missing");
         let mut error = String::new();
         child.0.stderr.take().unwrap().read_to_string(&mut error).unwrap();
-        assert!(error.contains("address already in use"), "Go relay exited without opening its listener");
+        // Windows words a taken port differently.
+        let taken = error.contains("address already in use") || error.contains("Only one usage of each socket address");
+        assert!(taken, "Go relay exited without opening its listener: {error}");
     }
     panic!("could not bind the Go relay's paired TCP and UDP ports");
 }

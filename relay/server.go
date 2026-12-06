@@ -62,6 +62,7 @@ type Server struct {
 	ticketTCPIdle   time.Duration
 	mu              sync.RWMutex
 	persistMu       sync.Mutex
+	storageFault    string
 	hosts           map[string]*host
 	ticketHosts     map[string]*host
 	owners          map[string]string
@@ -572,7 +573,13 @@ func (s *Server) addAccessHost(h *host, ownerKey []byte) (string, bool) {
 		delete(s.pendingOwners, h.id)
 		if persistErr != nil {
 			code = "storage"
+			// Reported once per distinct cause: every registration would otherwise repeat it.
+			if cause := persistErr.Error(); cause != s.storageFault {
+				s.storageFault = cause
+				fmt.Fprintln(os.Stderr, "Relay cannot save device registrations:", cause)
+			}
 		} else {
+			s.storageFault = ""
 			s.owners[h.id] = digest
 			if s.closed {
 				s.mu.Unlock()
