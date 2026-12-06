@@ -54,15 +54,15 @@ final class UnattendedPassword {
             guard policy.salt.count == 32, policy.verifier.count == 32 else { throw Self.storageError }
             return policy
         }
-        guard readsLegacyKeychain, !document.revoked.contains(name), let policy = legacyPolicy(owner) else { return nil }
+        guard readsLegacyKeychain, !document.revoked.contains(name), let policy = try legacyPolicy(owner) else { return nil }
         try? store(policy, for: owner)
         return policy
     }
 
-    /// A password saved by an earlier version. Never asks the user: an item the keychain will not hand over
-    /// silently counts as not set, and the owner sets a new password when sharing starts.
-    private func legacyPolicy(_ owner: AccountInstallationBinding) -> Policy? {
-        guard var query = try? key(owner) else { return nil }
+    /// A password saved by an earlier version. Never asks the user. An item the keychain will not hand over
+    /// silently is an error, not a missing password: connections are refused until the owner sets a new one.
+    private func legacyPolicy(_ owner: AccountInstallationBinding) throws -> Policy? {
+        var query = try key(owner)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
@@ -72,9 +72,10 @@ final class UnattendedPassword {
         SecKeychainSetUserInteractionAllowed(false)
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if restored { SecKeychainSetUserInteractionAllowed(interactive.boolValue) }
+        if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess, let data = result as? Data,
               let policy = try? JSONDecoder().decode(Policy.self, from: data),
-              policy.salt.count == 32, policy.verifier.count == 32 else { return nil }
+              policy.salt.count == 32, policy.verifier.count == 32 else { throw Self.storageError }
         return policy
     }
 
