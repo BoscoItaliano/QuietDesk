@@ -50,6 +50,7 @@ pub(super) enum NavigationIcon {
     Network,
     Options,
     Ready,
+    Account,
     Phone,
 }
 
@@ -655,6 +656,10 @@ impl Theme {
                     rect(5, 1, 10, 6);
                     rect(0, 10, 5, 15);
                     rect(10, 10, 15, 15);
+                }
+                NavigationIcon::Account => {
+                    let _ = Ellipse(dc, at_x(4), at_y(0), at_x(11), at_y(7));
+                    line(&[point(1, 14), point(1, 12), point(4, 9), point(10, 9), point(13, 12), point(13, 14)]);
                 }
                 NavigationIcon::Phone => {
                     let _ = RoundRect(dc, at_x(3), at_y(0), at_x(12), at_y(15), self.scale(3), self.scale(3));

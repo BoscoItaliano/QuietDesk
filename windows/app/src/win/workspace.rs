@@ -964,8 +964,19 @@ impl Workspace {
         };
         workspace.update_fonts();
         workspace.set_label(BREADCRUMB, Connection.crumb());
-        if let Ok(search) = unsafe { GetDlgItem(Some(window), SEARCH_DEVICES as i32) } {
-            unsafe { SendMessageW(search, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(w!("搜索设备名、地址或设备 ID").as_ptr() as isize))) };
+        for (id, hint) in [
+            (SEARCH_DEVICES, "搜索设备名、地址或设备 ID"),
+            (ACCOUNT_SERVER, "https://desk.example.com"),
+            (ACCOUNT_USERNAME, "用户名或邮箱"),
+            (ACCOUNT_PASSWORD, "密码"),
+            (ACCOUNT_TOTP, "验证码"),
+            (ACCOUNT_LINK, "粘贴 quietdesk://enroll 登录链接"),
+            (ACCOUNT_DEVICE_NAME, "选中设备的新名称"),
+            (ACCOUNT_CODE, "新设备显示的设备码"),
+        ] {
+            if let Ok(edit) = unsafe { GetDlgItem(Some(window), id as i32) } {
+                unsafe { SendMessageW(edit, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(wide(hint).as_ptr() as isize))) };
+            }
         }
         workspace.layout();
         Ok(workspace)
@@ -1522,7 +1533,7 @@ impl Workspace {
             NAV_DEVICES => nav(matches!(page, Page::Devices | Page::ManageRecords | Page::IdConnect), Some(NavigationIcon::Devices)),
             NAV_SHARING => nav(page.is_sharing(), Some(NavigationIcon::Sharing)),
             NAV_NETWORK => nav(page.is_network(), Some(NavigationIcon::Network)),
-            NAV_ACCOUNT => nav(page == Page::Account, None),
+            NAV_ACCOUNT => nav(page == Page::Account, Some(NavigationIcon::Account)),
             NAV_SETTINGS => nav(page.is_settings(), Some(NavigationIcon::Settings)),
             DIRECT_MODE => nav(self.connection_mode.get() == ConnectionMode::Direct, Some(NavigationIcon::Devices)),
             TAILNET_MODE => nav(self.tailscale_mode(), Some(NavigationIcon::Network)),
