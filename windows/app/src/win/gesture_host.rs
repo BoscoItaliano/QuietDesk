@@ -2,6 +2,7 @@
 
 use super::inject::{contains, display_point};
 use quietdesk_core::messages::{ScrollPhase, TrackpadGesture};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tokio::time::Instant;
 use windows::Win32::Foundation::{ERROR_NOT_READY, GetLastError, HWND, POINT, RECT};
@@ -22,9 +23,23 @@ struct TouchDevice {
     destroy: Destroy,
 }
 
+/// The touch device left by the availability probe or by an ended session. Some Windows builds keep a kernel
+/// object for every device ever created, so sessions hand one device on instead of creating their own.
+static SPARE_TOUCH: Mutex<Option<TouchDevice>> = Mutex::new(None);
+static TOUCH_AVAILABLE: OnceLock<bool> = OnceLock::new();
+
 impl TouchDevice {
     fn open() -> Option<Self> {
-        Self::open_type(PT_TOUCH, 2)
+        SPARE_TOUCH.lock().unwrap().take().or_else(|| Self::open_type(PT_TOUCH, 2))
+    }
+
+    fn available() -> bool {
+        *TOUCH_AVAILABLE.get_or_init(|| {
+            let device = Self::open_type(PT_TOUCH, 2);
+            let available = device.is_some();
+            *SPARE_TOUCH.lock().unwrap() = device;
+            available
+        })
     }
 
     fn open_type(kind: POINTER_INPUT_TYPE, count: u32) -> Option<Self> {
@@ -216,11 +231,11 @@ pub(super) struct GestureHost {
 
 impl GestureHost {
     pub(super) fn new() -> Self {
-        Self { device: TouchDevice::open(), session: None }
+        Self { device: None, session: None }
     }
 
     pub(super) fn available(&self) -> bool {
-        self.device.is_some()
+        TouchDevice::available()
     }
 
     pub(super) fn check_at(&self) -> Option<Instant> {
@@ -350,6 +365,12 @@ impl GestureHost {
 impl Drop for GestureHost {
     fn drop(&mut self) {
         self.cancel();
+        // A device whose contacts were retired cleanly serves the next session.
+        if cfg!(not(test))
+            && let Some(device) = self.device.take()
+        {
+            SPARE_TOUCH.lock().unwrap().get_or_insert(device);
+        }
     }
 }
 
@@ -466,7 +487,7 @@ mod tests {
         let mut recorder = Recorder { reject_release: true, ..Default::default() };
         let mut host = GestureHost { device: Some(mock_device(&mut recorder)), session: Some(session_with_contact()) };
         assert!(!host.cancel());
-        assert!(recorder.destroyed && !host.available());
+        assert!(recorder.destroyed && host.device.is_none());
     }
 
     #[test]
