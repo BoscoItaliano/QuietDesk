@@ -204,7 +204,9 @@ public struct StreamSettings: Codable, Equatable, Sendable {
     /// about the bits per frame of the earlier 15 fps default, for a path nobody has measured yet.
     public static let automaticDefault = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: 5)
     /// What a viewer uses instead of `automaticDefault` when it dialled such a host at a local address.
-    public static let automaticLocalDefault = StreamSettings(longestEdge: 1920, framesPerSecond: 60, megabits: 12)
+    /// The encoder's rate limit and the send pacer both follow this bitrate, so it has to cover full-screen
+    /// motion such as a film at 1080p60; a local link has the room.
+    public static let automaticLocalDefault = StreamSettings(longestEdge: 1920, framesPerSecond: 60, megabits: 30)
     public var longestEdge: Int
     public var framesPerSecond: Int
     public var megabits: Int

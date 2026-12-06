@@ -191,6 +191,18 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published private(set) var trafficHistoryStatus = "按网址/IP＋端口累计；旧版按设备统计单独保留。"
     @Published private(set) var mediaTransportStatus = "TCP 兼容模式"
     @Published private(set) var supportsMediaTransport = false
+    /// Speed of the relative mouse, also used by input-only control. Applies to every connection.
+    @Published var relativeMouseSensitivity = RelativeMouseSensitivity.stored() {
+        didSet {
+            let value = RelativeMouseSensitivity.clamped(relativeMouseSensitivity)
+            guard value == relativeMouseSensitivity else { relativeMouseSensitivity = value; return }
+            UserDefaults.standard.set(value, forKey: RelativeMouseSensitivity.defaultsKey)
+            canvas.relativeMouseSensitivity = value
+            NotificationCenter.default.post(name: Self.relativeMouseSensitivityChanged, object: self)
+        }
+    }
+    private static let relativeMouseSensitivityChanged = Notification.Name("QuietDesk.relativeMouseSensitivityChanged")
+    private var relativeMouseSensitivityObservation: AnyCancellable?
     @Published private(set) var supportsIndependentCursor = false
     @Published private(set) var cursorStatus = "视频光标"
     @Published var lowLatencyCursorEnabled = UserDefaults.standard.object(forKey: "lowLatencyCursorEnabled") as? Bool ?? true {
@@ -1560,6 +1572,14 @@ final class DeskModel: ObservableObject, Identifiable {
             if focused { self.controlResumption.cancel() }
             self.refreshClipboardFocus()
         }
+        canvas.relativeMouseSensitivity = relativeMouseSensitivity
+        // Every open session has its own model; the setting is one for all of them.
+        relativeMouseSensitivityObservation = NotificationCenter.default.publisher(for: Self.relativeMouseSensitivityChanged)
+            .sink { [weak self] note in
+                guard let self, let other = note.object as? DeskModel, other !== self,
+                      self.relativeMouseSensitivity != other.relativeMouseSensitivity else { return }
+                self.relativeMouseSensitivity = other.relativeMouseSensitivity
+            }
         canvas.onRelativeMouseCaptureChanged = { [weak self] captured in
             self?.relativeMouseCaptured = captured
         }
@@ -3065,6 +3085,13 @@ final class DeskModel: ObservableObject, Identifiable {
                                                     credentials: AccountCredentialTable) -> @Sendable () -> FileTransferHost.UnattendedAccess {
         guard let entry = identity.account, entry.unattended else { return { .unconfigured } }
         return { .session(valid: { credentials.isCurrent(entry.credential.id) && ScreenLockState.isUnlockedOnConsole }) }
+    }
+
+    /// Sharing from a signed-in Mac needs the six-digit password, so same-account devices never wait for someone here.
+    var needsUnattendedPassword: Bool {
+        guard services.account.snapshot?.phase == .loggedIn,
+              let owner = AccountInstallationBinding(snapshot: services.account.snapshot) else { return false }
+        return (try? UnattendedPassword.shared.load(owner))?.isCurrent() != true
     }
 
     func unattendedPasswordChanged(enabled: Bool) {
@@ -9432,6 +9459,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 || (!inputOnly && (pauseTransmission.desiredPaused || pauseTransmission.appliedPaused))
             if inputOnlyActive != inputOnly {
                 inputOnlyActive = inputOnly
+                canvas.relativeMouseIgnoresPictureScale = inputOnly
                 if !inputOnly, inputOnlyRestoresRelativeMouse { setRelativeMouseEnabled(false) }
                 if !inputOnly { inputOnlyRestoresRelativeMouse = false }
             }
@@ -10721,6 +10749,7 @@ final class DeskModel: ObservableObject, Identifiable {
         supportsRelativeMouse = false
         supportsInputOnly = false
         inputOnlyActive = false
+        canvas.relativeMouseIgnoresPictureScale = false
         inputOnlyRestoresRelativeMouse = false
         supportsTrackpadGestures = false
         relativeMouseEnabled = false

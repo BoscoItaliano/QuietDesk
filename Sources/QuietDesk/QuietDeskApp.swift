@@ -2263,7 +2263,9 @@ private struct DeskWorkspaceSidebar: View {
                 Button(QuietDeskText.text("断开控制端"), role: .destructive) { host.disconnectController() }
             } else {
                 Button(host.active || host.working ? QuietDeskText.text("停止共享") : QuietDeskText.text("开启共享")) {
-                    if host.active || host.working { host.stop() } else { host.startHosting() }
+                    if host.active || host.working { host.stop() }
+                    else if host.needsUnattendedPassword { models.workspaceSection = .sharing }
+                    else { host.startHosting() }
                 }
             }
         } label: {
@@ -2427,7 +2429,13 @@ private struct TrayView: View {
             Button(QuietDeskText.text("断开控制端")) { host.disconnectController() }
         }
         Button(host.active || host.working ? "停止本机共享" : "开启本机共享") {
-            if host.active || host.working { host.stop() } else { host.startHosting() }
+            if host.active || host.working { host.stop() }
+            else if host.needsUnattendedPassword {
+                // The password is set on the sharing page, which then starts sharing.
+                models.workspaceSection = .sharing
+                openWindow(id: "main")
+                NSApp.activate(ignoringOtherApps: true)
+            } else { host.startHosting() }
         }
 
         if !models.viewerSessions.isEmpty {

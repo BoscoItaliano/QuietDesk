@@ -4,6 +4,7 @@ import Darwin
 import QuietDeskCore
 
 enum KeyStore {
+    static var credentialsDirectory: URL { directory }
     private static let directory = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/\(AppDataLocation.folderName())/Credentials", isDirectory: true)
     private static let store = LocalCredentialStore(directory: directory)
