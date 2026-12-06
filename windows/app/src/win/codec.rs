@@ -22,6 +22,12 @@ pub struct MediaFoundation;
 impl MediaFoundation {
     pub fn start() -> Result<Self> {
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.map_err(failed("启动 Media Foundation"))?;
+        // Stopping the platform after every session leaves some of its work queue handles behind, so the
+        // first start holds a reference of its own and later sessions only add to it.
+        static KEPT: std::sync::Once = std::sync::Once::new();
+        KEPT.call_once(|| {
+            let _ = unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) };
+        });
         Ok(Self)
     }
 }
