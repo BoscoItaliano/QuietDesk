@@ -707,40 +707,40 @@ impl Workspace {
             Area::Page(IdSharing),
             &[
                 (title, 0, "设备 ID 与验证码", 0, 88, 0, 36),
-                (section, 0, "本机设备 ID", 14, 143, 128, 22),
-                (code_label, ID_HOST_NID, "", 14, 170, 158, 24),
-                (Button, ID_COPY_NID, "复制 ID", 181, 166, 82, 30),
-                (Button, ID_MANAGE_LISTS, "来访与名单", 272, 166, 105, 30),
-                (Button, ID_POLICY_INFO, "查看策略", 386, 166, 85, 30),
-                (section, 0, "临时验证码", 14, 204, 128, 22),
-                (code_label, ID_HOST_CODE, "", 14, 230, 128, 22),
-                (Button, ID_TOGGLE_CODE, L::show.text(), 151, 226, 60, 30),
-                (Button, ID_COPY_CODE, "复制", 217, 226, 60, 30),
-                (Button, ID_REFRESH, "刷新", 283, 226, 60, 30),
-                (small, ID_HOST_STATUS, "", 14, 260, -14, 21),
+                (label, 0, "本机设备 ID", 14, 146, -312, 20),
+                (code_label, ID_HOST_NID, "", 14, 166, -312, 24),
+                (Button, ID_COPY_NID, "复制 ID", -304, 152, 86, 30),
+                (Button, ID_MANAGE_LISTS, "来访与名单", -212, 152, 105, 30),
+                (Button, ID_POLICY_INFO, "查看策略", -101, 152, 87, 30),
+                (label, 0, "临时验证码", 14, 206, -224, 20),
+                (code_label, ID_HOST_CODE, "", 14, 226, -224, 24),
+                (Button, ID_TOGGLE_CODE, L::show.text(), -216, 212, 64, 30),
+                (Button, ID_COPY_CODE, "复制", -146, 212, 63, 30),
+                (Button, ID_REFRESH, "刷新", -77, 212, 63, 30),
+                (small, ID_HOST_STATUS, "", 14, 259, -14, 21),
             ],
         )?;
         add(
             Area::Left(IdSharing),
             &[
-                (label, 0, "谁可以连接本机", 14, 298, -14, 20),
-                (Combo, ID_PERMISSION, "", 14, 321, -14, 150),
-                (label, 0, "验证方式", 14, 353, -14, 20),
-                (Kind::PolicyCombo, ID_VERIFY, "", 14, 374, -14, 122),
-                (small, ID_FIXED_STATUS, "固定密码未设置", 14, 407, -14, 20),
-                (code_entry, ID_FIXED, "", 14, 429, -170, 28),
-                (Button, ID_SET_FIXED, L::settings.text(), -162, 429, 71, 28),
-                (Button, ID_CLEAR_FIXED, "清除", -85, 429, 71, 28),
+                (label, 0, "谁可以连接本机", 14, 304, -14, 20),
+                (Combo, ID_PERMISSION, "", 14, 327, -14, 150),
+                (label, 0, "验证方式", 14, 359, -14, 20),
+                (Kind::PolicyCombo, ID_VERIFY, "", 14, 380, -14, 122),
+                (small, ID_FIXED_STATUS, "固定密码未设置", 14, 413, -14, 20),
+                (code_entry, ID_FIXED, "", 14, 435, -170, 28),
+                (Button, ID_SET_FIXED, L::settings.text(), -162, 435, 71, 28),
+                (Button, ID_CLEAR_FIXED, "清除", -85, 435, 71, 28),
             ],
         )?;
         add(
             Area::Right(IdSharing),
             &[
-                (label, 0, "临时验证码形态", 14, 298, -14, 20),
-                (Kind::PolicyCombo, ID_STYLE, "", 14, 321, -14, 122),
-                (label, 0, "临时验证码更新", 14, 353, -14, 20),
-                (Kind::PolicyCombo, ID_ROTATE, "", 14, 374, -14, 150),
-                (Check, ID_LOCK_AFTER, "非同账号会话结束后自动锁屏", 14, 428, -14, 28),
+                (label, 0, "临时验证码形态", 14, 304, -14, 20),
+                (Kind::PolicyCombo, ID_STYLE, "", 14, 327, -14, 122),
+                (label, 0, "临时验证码更新", 14, 359, -14, 20),
+                (Kind::PolicyCombo, ID_ROTATE, "", 14, 380, -14, 150),
+                (Check, ID_LOCK_AFTER, "非同账号会话结束后自动锁屏", 14, 434, -14, 28),
             ],
         )?;
         add(
@@ -748,8 +748,8 @@ impl Workspace {
             &[
                 (title, 0, "来访与名单", 0, 88, -112, 36),
                 (Button, ID_LIST_BACK, "返回设置", -103, 92, 99, 27),
-                (label, 0, "生效模式", 14, 143, 72, 24),
-                (Combo, ID_LIST_MODE, "", 93, 138, 166, 135),
+                (value, 0, "生效模式", 14, 142, -200, 24),
+                (Combo, ID_LIST_MODE, "", -190, 139, -14, 135),
                 (Combo, ID_ROSTER_GROUP, "", 14, 177, 162, 125),
                 (Button, ID_LIST_REFRESH, "刷新", -93, 174, 79, 26),
                 (Kind::RosterList, ID_ROSTER, "", 14, 209, -14, 119),
@@ -986,6 +986,7 @@ impl Workspace {
             (ACCOUNT_LINK, "粘贴 quietdesk://enroll 登录链接"),
             (ACCOUNT_DEVICE_NAME, "选中设备的新名称"),
             (ACCOUNT_CODE, "新设备显示的设备码"),
+            (ID_TARGET, "九位设备 ID"),
         ] {
             if let Ok(edit) = unsafe { GetDlgItem(Some(window), id as i32) } {
                 unsafe { SendMessageW(edit, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(wide(hint).as_ptr() as isize))) };
@@ -1509,10 +1510,15 @@ impl Workspace {
                 }
             }
             Page::IdConnect => full(132, 370),
-            Page::IdSecurity => full(132, 462),
+            Page::IdSecurity => {
+                full(132, 462);
+                rule(170);
+            }
             Page::IdSharing => {
-                full(137, 288);
-                columns(291, 472);
+                full(137, 287);
+                rule(196);
+                rule(252);
+                columns(297, 478);
             }
             Page::Account if signed_in => {
                 full(146, 192);
