@@ -92,6 +92,11 @@ pub(super) fn color_for_target(color: COLORREF) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r: (color.0 & 255) as f32 / 255.0, g: ((color.0 >> 8) & 255) as f32 / 255.0, b: ((color.0 >> 16) & 255) as f32 / 255.0, a: 1.0 }
 }
 
+fn connected_label(seconds: u64) -> String {
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 { format!("已连接 {hours}:{minutes:02}:{seconds:02}") } else { format!("已连接 {minutes}:{seconds:02}") }
+}
+
 pub(super) struct Popup(pub(super) HMENU);
 
 impl Popup {
@@ -186,6 +191,8 @@ pub(super) struct Chrome {
     recording: Option<&'static str>,
     resolution: String,
     latency: Option<String>,
+    frame_rate: Option<String>,
+    connected_for: Option<String>,
     tailnet_route: Option<String>,
     quality: Rc<Popup>,
     input: Rc<Popup>,
@@ -265,6 +272,8 @@ impl Chrome {
                 recording: None,
                 resolution: String::new(),
                 latency: None,
+                frame_rate: None,
+                connected_for: None,
                 tailnet_route: None,
                 quality: Rc::new(quality),
                 input,
@@ -356,7 +365,7 @@ impl Chrome {
             }
             self.groups.set(groups);
             let footer_y = self.viewport(client, full_screen).bottom + px(1) + px(STATUS_HEIGHT - 30) / 2;
-            let metrics_width = (client.right / 2).min(px(440));
+            let metrics_width = (client.right * 11 / 20).min(px(540));
             let status_flags = if self.recording.is_some() { SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW } else { flags };
             let _ = SetWindowPos(self.status, None, inset, footer_y, (client.right - metrics_width - 2 * inset).max(0), px(28), status_flags);
             let _ = SetWindowPos(self.metrics, None, client.right - metrics_width, footer_y, (metrics_width - inset).max(0), px(28), flags);
@@ -574,6 +583,16 @@ impl Chrome {
         }
     }
 
+    /// The measured frame rate and time connected, or `None` to stop showing them.
+    pub(super) fn set_session_metrics(&mut self, metrics: Option<(u32, std::time::Duration)>) {
+        let (frame_rate, connected_for) = metrics.map(|(rate, connected)| (format!("{rate} fps"), connected_label(connected.as_secs()))).unzip();
+        if frame_rate != self.frame_rate || connected_for != self.connected_for {
+            self.frame_rate = frame_rate;
+            self.connected_for = connected_for;
+            self.update_metrics_text();
+        }
+    }
+
     pub(super) fn set_tailnet_route(&mut self, route: Option<String>) {
         self.tailnet_route = route;
         self.update_metrics_text();
@@ -598,7 +617,9 @@ impl Chrome {
         let values = [
             self.tailnet_route.as_deref(),
             Some(self.resolution.as_str()).filter(|value| !value.is_empty()),
+            self.frame_rate.as_deref(),
             self.latency.as_deref(),
+            self.connected_for.as_deref(),
             self.mode.needs_release_hint().then_some("Ctrl+Alt+Esc 释放"),
         ];
         let text = wide(&values.into_iter().flatten().collect::<Vec<_>>().join("   ·   "));
@@ -628,6 +649,13 @@ mod tests {
             MapWindowPoints(None, Some(parent), std::slice::from_raw_parts_mut(&mut rect as *mut RECT as *mut POINT, 2));
         }
         rect
+    }
+
+    #[test]
+    fn the_time_connected_reads_as_a_clock() {
+        assert_eq!(connected_label(0), "已连接 0:00");
+        assert_eq!(connected_label(754), "已连接 12:34");
+        assert_eq!(connected_label(3_723), "已连接 1:02:03");
     }
 
     #[test]
