@@ -7426,6 +7426,7 @@ final class DeskModel: ObservableObject, Identifiable {
             host.tools?.stopRecording()
             return
         }
+        if case .authorized = notice { host.streamer?.requestKeyFrame() }
         let panel = host.recordingNoticePanel ?? RecordingNoticePanel()
         host.recordingNoticePanel = panel
         panel.show(notice, sessionName: host.inboundLabel, decide: { [weak tools = host.tools] ticket, allow in
