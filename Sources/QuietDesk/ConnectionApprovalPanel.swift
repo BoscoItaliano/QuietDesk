@@ -106,6 +106,7 @@ final class ConnectionApprovalPanel: NSObject, NSWindowDelegate {
         guard let presentedAt, let event = NSApp.currentEvent,
               event.timestamp >= presentedAt, let source = event.cgEvent,
               source.getIntegerValueField(.eventSourceUnixProcessID) != Int64(ProcessInfo.processInfo.processIdentifier)
+                  || RemoteOperatorTrust.active
         else { return false }
         return [.leftMouseDown, .leftMouseUp, .keyDown, .keyUp].contains(event.type)
     }
