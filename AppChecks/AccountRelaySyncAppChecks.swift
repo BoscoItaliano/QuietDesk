@@ -40,16 +40,21 @@ struct AccountRelaySyncAppChecks {
         let _: Ack = try await bridge.call("account.login.password",
             params: ["username": fixture.manifest.username, "password": fixture.password])
         account.activate()
-        let config = try await waitForRelaySync("a read-only account node in the macOS model") {
-            model.accountRelayNodes.first
+        let endpoint = try RelayEndpoint(address: fixture.manifest.endpoint)
+        let backup = try RelayEndpoint(address: fixture.manifest.alternative)
+        func node(_ endpoint: RelayEndpoint, in model: DeskModel) -> AccountRelayConfig? {
+            model.accountRelayNodes.first { (try? $0.endpoint()) == endpoint }
         }
+        let config = try await waitForRelaySync("the primary and backup account nodes in the macOS model") {
+            node(backup, in: model) == nil ? nil : node(endpoint, in: model)
+        }
+        let plannedNodes = model.accountRelayNodes
         let plannedRevision = services.relayRouteRevision
         let sessionModel = DeskModel(mode: .viewer, services: services)
-        guard sessionModel.accountRelayNodes == [config], services.relayRouteRevision == plannedRevision else {
+        guard sessionModel.accountRelayNodes == plannedNodes, services.relayRouteRevision == plannedRevision else {
             throw RelaySyncCheckFailure("Creating a session window invalidated a route with the same configuration")
         }
-        let endpoint = try config.endpoint()
-        guard endpoint.address == fixture.manifest.endpoint, model.relayNodes == [endpoint.address],
+        guard Set(model.relayNodes) == [endpoint.address, backup.address], model.relayNodes.count == 2,
               model.manualRelayNodes.isEmpty,
               let credentials = try model.relayCredentials(for: endpoint), let reference = credentials.accountRelayID,
               credentials.leafPin != nil else { throw RelaySyncCheckFailure("The account relay was not published as a pinned read-only choice") }
@@ -61,7 +66,8 @@ struct AccountRelaySyncAppChecks {
         duplicate["relayNodes"] = [endpoint.address]
         defaults.setVolatileDomain(duplicate, forName: UserDefaults.argumentDomain)
         model.reloadRelayConfiguration()
-        guard model.relayNodes == [endpoint.address], model.manualRelayNodes == [endpoint.address], model.accountRelayNodes.isEmpty else {
+        guard model.relayNodes == [endpoint.address, backup.address], model.manualRelayNodes == [endpoint.address],
+              node(endpoint, in: model) == nil, node(backup, in: model) != nil else {
             throw RelaySyncCheckFailure("A same-address manual setting did not take precedence")
         }
         defaults.setVolatileDomain(originalArguments, forName: UserDefaults.argumentDomain)
@@ -69,7 +75,10 @@ struct AccountRelaySyncAppChecks {
 
         try fixture.removeNode()
         _ = try await waitForRelaySync("the removed relay disappearing from the macOS model") {
-            model.accountRelayNodes.isEmpty && sessionModel.accountRelayNodes.isEmpty ? true : nil
+            node(endpoint, in: model) == nil && node(endpoint, in: sessionModel) == nil ? true : nil
+        }
+        guard node(backup, in: model) != nil, node(backup, in: sessionModel) != nil else {
+            throw RelaySyncCheckFailure("Removing one account relay also removed the backup relay")
         }
         guard services.relayRouteRevision != plannedRevision else {
             throw RelaySyncCheckFailure("Removing an account relay left an existing window's route plan current")
@@ -80,7 +89,7 @@ struct AccountRelaySyncAppChecks {
             throw RelaySyncCheckFailure("A saved reference still used the deleted account node")
         } catch is DeskError {}
         try fixture.restoreNode()
-        _ = try await waitForRelaySync("the restored relay appearing") { model.accountRelayNodes.first }
+        _ = try await waitForRelaySync("the restored relay appearing") { node(endpoint, in: model) }
         account.logout()
         _ = try await waitForRelaySync("logout clearing all account relay choices") {
             account.snapshot?.phase == .loggedOut && model.accountRelayNodes.isEmpty ? true : nil
