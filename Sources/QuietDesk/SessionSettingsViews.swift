@@ -795,7 +795,8 @@ private struct SessionToolGroup<Content: View>: View {
     }
 }
 
-/// The label on the left and the switch at the right edge, so the switches of a card line up.
+/// The label on the left and the switch at the right edge, so the switches of a card line up. A click
+/// anywhere on the row flips the switch, as a click on a checkbox label does.
 private struct SessionToolToggleStyle: ToggleStyle {
     func makeBody(configuration: Configuration) -> some View {
         HStack(spacing: 8) {
@@ -805,6 +806,8 @@ private struct SessionToolToggleStyle: ToggleStyle {
                 .labelsHidden()
                 .toggleStyle(.switch)
         }
+        .contentShape(Rectangle())
+        .onTapGesture { configuration.isOn.toggle() }
     }
 }
 
