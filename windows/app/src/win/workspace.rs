@@ -651,13 +651,13 @@ impl Workspace {
         add(
             Area::Page(DraftDisplay),
             &[
-                (section, 0, "画质与输入设置", 14, 191, -14, 24),
-                (label, 0, "默认请求画质", 14, 232, -14, 21),
-                (Combo, DRAFT_QUALITY, "", 14, 258, -14, 240),
-                (small, 0, "修饰键映射可在设置的键盘与快捷键页面调整。", 14, 313, -14, 23),
+                (group, 0, "画质与输入设置", 4, 174, -4, 20),
+                (value, 0, "默认请求画质", 14, 209, -288, 22),
+                (Combo, DRAFT_QUALITY, "", -274, 207, -14, 240),
+                (group, 0, "修饰键映射可在设置的键盘与快捷键页面调整。", 4, 250, -4, 20),
             ],
         )?;
-        add(Area::Page(DraftTransport), &[(section, 0, "远程连接", 14, 191, -14, 24), (Check, DRAFT_RECONNECT, "断线后自动重连", 14, 232, -14, 27)])?;
+        add(Area::Page(DraftTransport), &[(group, 0, "远程连接", 4, 174, -4, 20), (Check, DRAFT_RECONNECT, "断线后自动重连", 14, 207, -14, 27)])?;
         add(
             Area::SharingTabs,
             &[
@@ -1460,7 +1460,7 @@ impl Workspace {
                 }
                 box_at(Area::Page(page), client.bottom - theme.scale(79), client.bottom - theme.scale(23));
             }
-            Page::DraftDisplay | Page::DraftTransport => full(175, 349),
+            Page::DraftDisplay | Page::DraftTransport => full(198, 242),
             Page::Sharing => {
                 full(156, 222);
                 theme.sharing_indicator(dc, left + theme.scale(15), theme.scale(177), self.sharing_active.get());
