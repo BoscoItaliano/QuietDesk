@@ -6,7 +6,7 @@ use super::localization::Message as L;
 
 use super::device_table;
 use super::util::{from_wide, wide};
-use super::workspace_style::{ButtonKind, FontRole, NavigationIcon, Surface, TextTone, Theme};
+use super::workspace_style::{ButtonKind, DeviceRow, FontRole, NavigationIcon, Surface, TextTone, Theme};
 use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HDC, InvalidateRect, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_INVALIDATE, RedrawWindow};
@@ -88,6 +88,11 @@ const PAGE_MARGIN: i32 = 22;
 const INSPECTOR_WIDTH: i32 = 244;
 const FORM_RAIL_WIDTH: i32 = 194;
 const COLUMN_GAP: i32 = 13;
+const ACCOUNT_MINE_EMPTY: usize = 1695;
+const ACCOUNT_DEVICES_EMPTY: usize = 1696;
+/// Height of the account device card on the devices page, which pushes the saved records down.
+const ACCOUNT_DEVICES_SHIFT: i32 = 150;
+const DEVICE_ROW_HEIGHT: i32 = 46;
 
 pub(super) const APP_LANGUAGE: usize = 1370;
 pub(super) const OUTBOUND_PROXY: usize = 1369;
@@ -276,6 +281,7 @@ enum Kind {
     Button,
     Check,
     List,
+    DeviceList,
     RosterList,
     Table,
     Combo,
@@ -311,6 +317,11 @@ impl Kind {
             Self::Button => (w!("BUTTON"), tab | BS_OWNERDRAW as u32, WINDOW_EX_STYLE(0)),
             Self::Check => (w!("BUTTON"), tab | (BS_AUTOCHECKBOX | BS_MULTILINE) as u32, WINDOW_EX_STYLE(0)),
             Self::List => (
+                w!("LISTBOX"),
+                tab | WS_VSCROLL.0 | LBS_NOTIFY as u32 | LBS_OWNERDRAWFIXED as u32 | LBS_HASSTRINGS as u32 | LBS_NOINTEGRALHEIGHT as u32,
+                WINDOW_EX_STYLE(0),
+            ),
+            Self::DeviceList => (
                 w!("LISTBOX"),
                 tab | WS_VSCROLL.0 | LBS_NOTIFY as u32 | LBS_OWNERDRAWFIXED as u32 | LBS_HASSTRINGS as u32 | LBS_NOINTEGRALHEIGHT as u32,
                 WINDOW_EX_STYLE(0),
@@ -362,6 +373,7 @@ pub(super) struct Workspace {
     account_lines: Cell<[Visibility; LINE_ROWS]>,
     account_lines_public_mode: Cell<bool>,
     account_lines_paging: Cell<bool>,
+    account_rows: RefCell<[Vec<DeviceRow>; 2]>,
     controls: Vec<Control>,
 }
 
@@ -448,12 +460,13 @@ impl Workspace {
         add(
             Area::AccountDevices,
             &[
-                (section, 0, "我的设备 · 个人空间", 0, 126, -111, 22),
-                (Button, ACCOUNT_TEAM, "团队设备", -101, 116, 101, 30),
-                (List, ACCOUNT_MINE, "", 0, 152, -111, 103),
-                (Button, ACCOUNT_CONNECT, "连接账号设备", -101, 152, 101, 30),
-                (Button, ACCOUNT_BOOK_EDIT, "设备操作", -101, 187, 101, 30),
-                (Button, ACCOUNT_BOOK_GROUPS, "地址簿与分组", -101, 222, 101, 30),
+                (section, 0, "我的设备 · 个人空间", 14, 131, -156, 22),
+                (Button, ACCOUNT_TEAM, "团队设备", -142, 128, 128, 28),
+                (small, ACCOUNT_MINE_EMPTY, "此账号下暂无其他设备。其他设备登录同一账号后会显示在这里。", 14, 164, -156, 22),
+                (DeviceList, ACCOUNT_MINE, "", 6, 164, -150, 92),
+                (Button, ACCOUNT_CONNECT, "连接账号设备", -142, 160, 128, 30),
+                (Button, ACCOUNT_BOOK_EDIT, "设备操作", -142, 194, 128, 30),
+                (Button, ACCOUNT_BOOK_GROUPS, "地址簿与分组", -142, 228, 128, 30),
             ],
         )?;
         add(
@@ -463,46 +476,48 @@ impl Workspace {
         add(
             Area::AccountOut,
             &[
-                (label, 0, "账号服务器 HTTPS 地址", 0, 147, -108, 22),
-                (entry, ACCOUNT_SERVER, "", 0, 170, -112, 28),
-                (Button, ACCOUNT_PROBE, "检查服务器", -102, 170, 102, 28),
-                (readonly, ACCOUNT_FINGERPRINT, "", 0, 204, -112, 28),
-                (Button, ACCOUNT_PIN, "确认指纹", -102, 204, 102, 28),
-                (label, 0, "账号", 0, 241, 142, 20),
-                (label, 0, "密码", 151, 241, 160, 20),
-                (label, 0, "两步验证码（如需）", 322, 241, 142, 20),
-                (entry, ACCOUNT_USERNAME, "", 0, 263, 142, 28),
-                (code_entry, ACCOUNT_PASSWORD, "", 151, 263, 160, 28),
-                (entry, ACCOUNT_TOTP, "", 322, 263, 121, 28),
-                (Button, ACCOUNT_LOGIN, "登录", 452, 263, 82, 28),
-                (label, 0, "登录链接", 0, 305, -112, 20),
-                (entry, ACCOUNT_LINK, "", 0, 328, -112, 28),
-                (Button, ACCOUNT_LINK_LOGIN, "链接登录", -102, 328, 102, 28),
-                (Button, ACCOUNT_CODE_LOGIN, "用设备码登录", 0, 374, 121, 28),
-                (Button, ACCOUNT_CANCEL_LOGIN, "取消登录", 130, 374, 82, 28),
-                (MultilineLabel(FontRole::Small, Surface::Canvas, TextTone::Secondary), ACCOUNT_CODE_STATUS, "", 0, 414, 0, 44),
-                (Button, ACCOUNT_REGISTER, "注册账号", 0, 466, 92, 28),
-                (Button, ACCOUNT_RESET, "忘记密码", 103, 466, 92, 28),
-                (MultilineLabel(FontRole::Small, Surface::Canvas, TextTone::Secondary), ACCOUNT_MAIL_STATUS, "", 206, 466, -206, 44),
+                (section, 0, "账号服务器 HTTPS 地址", 14, 150, -14, 22),
+                (entry, ACCOUNT_SERVER, "", 14, 176, -126, 28),
+                (Button, ACCOUNT_PROBE, "检查服务器", -116, 176, 102, 28),
+                (readonly, ACCOUNT_FINGERPRINT, "", 14, 208, -126, 28),
+                (Button, ACCOUNT_PIN, "确认指纹", -116, 208, 102, 28),
+                (section, 0, "登录方式", 14, 259, -14, 22),
+                (label, 0, "账号", 14, 285, 142, 20),
+                (label, 0, "密码", 165, 285, 160, 20),
+                (label, 0, "两步验证码（如需）", 336, 285, 122, 20),
+                (entry, ACCOUNT_USERNAME, "", 14, 306, 142, 28),
+                (code_entry, ACCOUNT_PASSWORD, "", 165, 306, 160, 28),
+                (entry, ACCOUNT_TOTP, "", 336, 306, 121, 28),
+                (Button, ACCOUNT_LOGIN, "登录", 466, 306, 82, 28),
+                (label, 0, "登录链接", 14, 340, -126, 20),
+                (entry, ACCOUNT_LINK, "", 14, 361, -126, 28),
+                (Button, ACCOUNT_LINK_LOGIN, "链接登录", -116, 361, 102, 28),
+                (Button, ACCOUNT_CODE_LOGIN, "用设备码登录", 14, 397, 121, 28),
+                (Button, ACCOUNT_CANCEL_LOGIN, "取消登录", 144, 397, 82, 28),
+                (multiline, ACCOUNT_CODE_STATUS, "", 236, 395, -14, 32),
+                (Button, ACCOUNT_REGISTER, "注册账号", 0, 442, 92, 28),
+                (Button, ACCOUNT_RESET, "忘记密码", 103, 442, 92, 28),
+                (MultilineLabel(FontRole::Small, Surface::Canvas, TextTone::Secondary), ACCOUNT_MAIL_STATUS, "", 206, 442, 0, 44),
             ],
         )?;
         add(
             Area::AccountIn,
             &[
-                (section, 0, "账号设备", 0, 144, -112, 25),
-                (Button, ACCOUNT_NOTES, "会后留言", -102, 142, 102, 28),
-                (List, ACCOUNT_DEVICES, "", 0, 173, 0, 141),
-                (entry, ACCOUNT_DEVICE_NAME, "", 0, 323, -219, 28),
-                (Button, ACCOUNT_RENAME, "设备改名", -210, 323, 96, 28),
-                (Button, ACCOUNT_REMOVE, "移除设备…", -106, 323, 106, 28),
-                (section, 0, "添加设备", 0, 365, 0, 24),
-                (Button, ACCOUNT_ENROLL, "登录链接二维码", 0, 393, 138, 28),
-                (entry, ACCOUNT_CODE, "", 147, 393, 179, 28),
-                (Button, ACCOUNT_LOOKUP, "核对设备码", 335, 393, 101, 28),
-                (Button, ACCOUNT_WEB, "网页管理", 0, 449, 105, 28),
-                (Button, ACCOUNT_LOGOUT, "退出登录…", 115, 449, 104, 28),
-                (Button, ACCOUNT_FILES, "文件中心", 230, 449, 98, 28),
-                (Button, ACCOUNT_MAPPING, "TCP 端口映射", 339, 449, 121, 28),
+                (section, 0, "账号设备", 14, 207, -14, 22),
+                (Button, ACCOUNT_NOTES, "会后留言", 466, 155, 100, 28),
+                (small, ACCOUNT_DEVICES_EMPTY, "暂无已登记设备", 14, 240, -14, 22),
+                (DeviceList, ACCOUNT_DEVICES, "", 6, 232, -6, -146),
+                (entry, ACCOUNT_DEVICE_NAME, "", 14, -138, -230, 28),
+                (Button, ACCOUNT_RENAME, "设备改名", -220, -138, 98, 28),
+                (Button, ACCOUNT_REMOVE, "移除设备…", -114, -138, 100, 28),
+                (section, 0, "添加设备", 14, -85, -14, 22),
+                (Button, ACCOUNT_ENROLL, "登录链接二维码", 14, -57, 138, 28),
+                (entry, ACCOUNT_CODE, "", 160, -57, 180, 28),
+                (Button, ACCOUNT_LOOKUP, "核对设备码", 348, -57, 102, 28),
+                (Button, ACCOUNT_WEB, "网页管理", 14, 155, 100, 28),
+                (Button, ACCOUNT_LOGOUT, "退出登录…", 122, 155, 100, 28),
+                (Button, ACCOUNT_FILES, "文件中心", 230, 155, 100, 28),
+                (Button, ACCOUNT_MAPPING, "TCP 端口映射", 338, 155, 120, 28),
             ],
         )?;
         add(
@@ -944,12 +959,24 @@ impl Workspace {
             account_lines: Cell::new([Visibility::default(); LINE_ROWS]),
             account_lines_public_mode: Cell::new(false),
             account_lines_paging: Cell::new(false),
+            account_rows: RefCell::default(),
             controls,
         };
         workspace.update_fonts();
         workspace.set_label(BREADCRUMB, Connection.crumb());
-        if let Ok(search) = unsafe { GetDlgItem(Some(window), SEARCH_DEVICES as i32) } {
-            unsafe { SendMessageW(search, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(w!("搜索设备名、地址或设备 ID").as_ptr() as isize))) };
+        for (id, hint) in [
+            (SEARCH_DEVICES, "搜索设备名、地址或设备 ID"),
+            (ACCOUNT_SERVER, "https://desk.example.com"),
+            (ACCOUNT_USERNAME, "用户名或邮箱"),
+            (ACCOUNT_PASSWORD, "密码"),
+            (ACCOUNT_TOTP, "验证码"),
+            (ACCOUNT_LINK, "粘贴 quietdesk://enroll 登录链接"),
+            (ACCOUNT_DEVICE_NAME, "选中设备的新名称"),
+            (ACCOUNT_CODE, "新设备显示的设备码"),
+        ] {
+            if let Ok(edit) = unsafe { GetDlgItem(Some(window), id as i32) } {
+                unsafe { SendMessageW(edit, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(wide(hint).as_ptr() as isize))) };
+            }
         }
         workspace.layout();
         Ok(workspace)
@@ -1149,12 +1176,25 @@ impl Workspace {
         }
     }
 
+    /// Rows the account lists draw, in list order; `list` is `ACCOUNT_MINE` or `ACCOUNT_DEVICES`.
+    pub(super) fn set_account_rows(&self, list: usize, rows: Vec<DeviceRow>) {
+        let index = usize::from(list == ACCOUNT_DEVICES);
+        let was_empty = self.account_rows.borrow()[index].is_empty();
+        let empty = rows.is_empty();
+        self.account_rows.borrow_mut()[index] = rows;
+        if was_empty != empty {
+            self.layout();
+        } else if let Ok(control) = unsafe { GetDlgItem(Some(self.window), list as i32) } {
+            let _ = unsafe { InvalidateRect(Some(control), None, false) };
+        }
+    }
+
     fn update_fonts(&self) {
         for control in &self.controls {
             let font = self.theme.borrow().font(control.kind.font());
             unsafe { SendMessageW(control.window, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1))) };
-            if matches!(control.kind, Kind::List) {
-                let height = self.theme.borrow().scale(34);
+            if matches!(control.kind, Kind::List | Kind::DeviceList) {
+                let height = self.theme.borrow().scale(if matches!(control.kind, Kind::List) { 34 } else { DEVICE_ROW_HEIGHT });
                 unsafe { SendMessageW(control.window, LB_SETITEMHEIGHT, Some(WPARAM(0)), Some(LPARAM(height as isize))) };
             }
             if matches!(control.kind, Kind::PolicyCombo) {
@@ -1260,6 +1300,10 @@ impl Workspace {
                     DEVICE_TABLE | OPEN_DEVICE => self.device_count.get() != 0,
                     EMPTY_RECENT => self.record_count.get() == 0,
                     EMPTY_DEVICES => self.device_count.get() == 0,
+                    ACCOUNT_MINE => !self.account_rows.borrow()[0].is_empty(),
+                    ACCOUNT_MINE_EMPTY => self.account_rows.borrow()[0].is_empty(),
+                    ACCOUNT_DEVICES => !self.account_rows.borrow()[1].is_empty(),
+                    ACCOUNT_DEVICES_EMPTY => self.account_rows.borrow()[1].is_empty(),
                     CONTINUE_CONNECTION => self.draft_available.get(),
                     TAB_ID_SHARING | TAB_ACCOUNT_LINES | SYNCED_RELAY_MODE | OPEN_SYNCED_RELAY => signed_in,
                     LINE_PUBLIC_MODE => signed_in && self.account_lines_public_mode.get(),
@@ -1276,7 +1320,7 @@ impl Workspace {
                 let (left, extent) = Self::area_geometry(control.area, &theme, client.right);
                 let (x, mut y, width, height) = control.bounds;
                 if signed_in && page == Page::Devices && y >= 128 && matches!(control.area, Area::Page(Page::Devices) | Area::DeviceList) {
-                    y += 137;
+                    y += ACCOUNT_DEVICES_SHIFT;
                 }
                 let x = if x < 0 { extent + theme.scale(x) } else { theme.scale(x) };
                 let y = if control.id == PREVIEW_CAPTION {
@@ -1297,8 +1341,14 @@ impl Workspace {
                 let height = if height <= 0 { client.bottom + theme.scale(height) - y } else { theme.scale(height) };
                 (left + x, y, width.max(0), height.max(0))
             };
+            let hidden = unsafe { GetWindowLongPtrW(control.window, GWL_STYLE) } as u32 & WS_VISIBLE.0 == 0;
             unsafe {
                 let _ = SetWindowPos(control.window, None, x, y, width, height, SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
+            }
+            if hidden && matches!(control.kind, Kind::DeviceList) {
+                // A list filled while hidden has no height yet, so bring its selection (or first row) back to the top.
+                let selected = unsafe { SendMessageW(control.window, LB_GETCURSEL, None, None) }.0.max(0) as usize;
+                unsafe { SendMessageW(control.window, LB_SETTOPINDEX, Some(WPARAM(selected)), None) };
             }
             if matches!(control.kind, Kind::Table) {
                 device_table::resize(control.window, width, self.dpi.get());
@@ -1347,8 +1397,13 @@ impl Workspace {
                 box_at(area, theme.scale(top), theme.scale(bottom));
             }
         };
+        let signed_in = self.account_signed_in.get();
+        let records = if signed_in && page == Page::Devices { ACCOUNT_DEVICES_SHIFT } else { 0 };
+        if records != 0 {
+            full(122, 268);
+        }
         match page {
-            Page::Devices | Page::ManageRecords if self.device_count.get() == 0 => full(175, 248),
+            Page::Devices | Page::ManageRecords if self.device_count.get() == 0 => full(175 + records, 248 + records),
             Page::Devices | Page::ManageRecords => {}
             Page::Detail => {
                 for area in [Area::Left(page), Area::Right(page)] {
@@ -1397,7 +1452,15 @@ impl Workspace {
                 full(137, 288);
                 columns(291, 472);
             }
-            Page::Account => {}
+            Page::Account if signed_in => {
+                full(146, 192);
+                box_at(Area::Page(page), theme.scale(200), client.bottom - theme.scale(100));
+                box_at(Area::Page(page), client.bottom - theme.scale(93), client.bottom - theme.scale(14));
+            }
+            Page::Account => {
+                full(142, 246);
+                full(252, 434);
+            }
         }
         unsafe {
             let _ = EndPaint(self.window, &paint);
@@ -1408,6 +1471,7 @@ impl Workspace {
         let (surface, tone) = match self.controls.iter().find(|control| control.window == window).map(|control| control.kind) {
             Some(Kind::Label(_, surface, tone) | Kind::CenterLabel(_, surface, tone) | Kind::MultilineLabel(_, surface, tone)) => (surface, tone),
             Some(Kind::List) => (Surface::Sidebar, TextTone::Ink),
+            Some(Kind::DeviceList) => (Surface::Card, TextTone::Ink),
             Some(Kind::Edit { read_only: true, .. }) => (Surface::Inset, TextTone::Ink),
             _ => (Surface::Card, TextTone::Ink),
         };
@@ -1435,7 +1499,7 @@ impl Workspace {
             self.theme.borrow().draw_policy_choice(&item, &label);
             return true;
         }
-        if item.CtlType == ODT_LISTBOX && item.CtlID as usize == RECENT {
+        if item.CtlType == ODT_LISTBOX && matches!(item.CtlID as usize, RECENT | ACCOUNT_MINE | ACCOUNT_DEVICES) {
             let label = if item.itemID == u32::MAX {
                 String::new()
             } else {
@@ -1448,7 +1512,17 @@ impl Workspace {
                 unsafe { SendMessageW(item.hwndItem, LB_GETTEXT, Some(index), Some(LPARAM(buffer.as_mut_ptr() as isize))) };
                 from_wide(&buffer[..length as usize])
             };
-            self.theme.borrow().draw_device(item, &label);
+            let list = match item.CtlID as usize {
+                ACCOUNT_MINE => Some(0),
+                ACCOUNT_DEVICES => Some(1),
+                _ => None,
+            };
+            let rows = self.account_rows.borrow();
+            match list.and_then(|list| rows[list].get(item.itemID as usize)) {
+                Some(row) => self.theme.borrow().draw_device_row(item, row),
+                None if list.is_some() => self.theme.borrow().fill(item.hDC, &item.rcItem, Surface::Card),
+                None => self.theme.borrow().draw_device(item, &label),
+            }
             return true;
         }
 
@@ -1459,7 +1533,7 @@ impl Workspace {
             NAV_DEVICES => nav(matches!(page, Page::Devices | Page::ManageRecords | Page::IdConnect), Some(NavigationIcon::Devices)),
             NAV_SHARING => nav(page.is_sharing(), Some(NavigationIcon::Sharing)),
             NAV_NETWORK => nav(page.is_network(), Some(NavigationIcon::Network)),
-            NAV_ACCOUNT => nav(page == Page::Account, None),
+            NAV_ACCOUNT => nav(page == Page::Account, Some(NavigationIcon::Account)),
             NAV_SETTINGS => nav(page.is_settings(), Some(NavigationIcon::Settings)),
             DIRECT_MODE => nav(self.connection_mode.get() == ConnectionMode::Direct, Some(NavigationIcon::Devices)),
             TAILNET_MODE => nav(self.tailscale_mode(), Some(NavigationIcon::Network)),
@@ -1498,6 +1572,7 @@ impl Workspace {
             | ACCOUNT_RENAME | ACCOUNT_REMOVE | ACCOUNT_ENROLL | ACCOUNT_LOOKUP | ACCOUNT_WEB | ACCOUNT_LOGOUT | ACCOUNT_REGISTER | ACCOUNT_RESET
             | ACCOUNT_FILES | ACCOUNT_MAPPING | ACCOUNT_NOTES | ID_OPEN | ID_CANCEL | ID_COPY_NID | ID_TOGGLE_CODE | ID_COPY_CODE | ID_REFRESH
             | ID_SET_FIXED | ID_CLEAR_FIXED | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_VISIT_REPORT => ButtonKind::Secondary,
+            ACCOUNT_TEAM | ACCOUNT_BOOK_EDIT | ACCOUNT_BOOK_GROUPS => ButtonKind::Secondary,
             MACHINE_DISABLE | MACHINE_RESERVE | MACHINE_DEVICE | MACHINE_LOOKUP | MACHINE_CONFIRM | MACHINE_REVOKE => ButtonKind::Secondary,
             _ => return false,
         };
@@ -1518,6 +1593,57 @@ mod localization_checks {
             let (_, sidebar) = Workspace::area_geometry(Area::Sidebar, &theme, theme.scale(832));
             assert!(left - theme.scale(20 + 43) >= theme.scale(125));
             assert!(sidebar - theme.scale(24 + 43) >= theme.scale(125));
+        }
+    }
+
+    #[test]
+    fn account_cards_keep_their_controls_apart_at_the_smallest_window() {
+        for dpi in [96, 144, 192] {
+            let frame = window_frame(dpi, 832, 492);
+            let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
+            let parent = unsafe {
+                CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("QuietDesk layout fixture"), FRAME_STYLE, 0, 0, width, height, None, None, None, None)
+            }
+            .unwrap();
+            let workspace = Workspace::new(parent, dpi, 5908, "", false).unwrap();
+            let client = workspace.client_rect();
+            let row = DeviceRow { name: "Fixture".into(), ..Default::default() };
+            for (signed_in, rows, page) in
+                [(false, 0, Page::Account), (true, 0, Page::Account), (true, 3, Page::Account), (true, 0, Page::Devices), (true, 3, Page::Devices)]
+            {
+                workspace.show_account(signed_in);
+                for list in [ACCOUNT_MINE, ACCOUNT_DEVICES] {
+                    workspace.set_account_rows(list, vec![row.clone(); rows]);
+                }
+                workspace.select(page);
+                let mut placed: Vec<(usize, RECT)> = Vec::new();
+                for control in &workspace.controls {
+                    if unsafe { GetWindowLongPtrW(control.window, GWL_STYLE) } as u32 & WS_VISIBLE.0 == 0 {
+                        continue;
+                    }
+                    let mut rect = RECT::default();
+                    unsafe { GetWindowRect(control.window, &mut rect) }.unwrap();
+                    let mut corners = [POINT { x: rect.left, y: rect.top }, POINT { x: rect.right, y: rect.bottom }];
+                    unsafe { windows::Win32::Graphics::Gdi::MapWindowPoints(None, Some(parent), &mut corners) };
+                    let rect = RECT { left: corners[0].x, top: corners[0].y, right: corners[1].x, bottom: corners[1].y };
+                    let context = format!("control {} on {} at {dpi} dpi, signed in {signed_in}, {rows} rows", control.id, page.crumb());
+                    assert!(rect.right > rect.left && rect.bottom > rect.top, "{context} is empty");
+                    assert!(rect.left >= 0 && rect.top >= 0 && rect.right <= client.right && rect.bottom <= client.bottom, "{context} leaves the window");
+                    for (other, taken) in &placed {
+                        let apart = rect.right <= taken.left || taken.right <= rect.left || rect.bottom <= taken.top || taken.bottom <= rect.top;
+                        assert!(apart, "{context} overlaps control {other}");
+                    }
+                    placed.push((control.id, rect));
+                }
+                let shown = |id| placed.iter().any(|(placed, _)| *placed == id);
+                let (list, empty) = if page == Page::Account { (ACCOUNT_DEVICES, ACCOUNT_DEVICES_EMPTY) } else { (ACCOUNT_MINE, ACCOUNT_MINE_EMPTY) };
+                assert_eq!(shown(list), signed_in && rows != 0);
+                assert_eq!(shown(empty), signed_in && rows == 0);
+                if let Some((_, rect)) = placed.iter().find(|(id, _)| *id == list) {
+                    assert!(rect.bottom - rect.top >= 2 * workspace.theme.borrow().scale(DEVICE_ROW_HEIGHT));
+                }
+            }
+            unsafe { DestroyWindow(parent) }.unwrap();
         }
     }
 

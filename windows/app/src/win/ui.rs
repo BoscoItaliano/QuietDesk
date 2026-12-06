@@ -26,6 +26,7 @@ use super::settings::{
 use super::tailnet::{Panel as TailnetPanel, ViewerTarget};
 use super::util::{display_label, from_wide, wide};
 use super::workspace::*;
+use super::workspace_style::{DeviceRow, TextTone};
 use super::{device_table, displays, qr_dialog, relay_dialog};
 use quietdesk_core::display::RemoteDisplayInfo;
 use quietdesk_core::host::{HostCommand, HostEvent, HostOptions, ParticipantAction};
@@ -927,6 +928,7 @@ impl Main {
                 let selected = if scope_changed { None } else { self.account_selected(list) };
                 self.message(list, LB_RESETCONTENT, 0, 0);
                 let mut rows = Vec::new();
+                let mut drawn = Vec::new();
                 if signed_in {
                     let mut peers = state.devices.iter().filter(|peer| !omit_self || !peer.local).collect::<Vec<_>>();
                     if omit_self {
@@ -960,9 +962,24 @@ impl Main {
                         );
                         self.message(list, LB_ADDSTRING, 0, wide(&label).as_ptr() as isize);
                         rows.push(peer.device.uuid);
+                        let name = if omit_self { alias.unwrap_or(&peer.device.name) } else { &peer.device.name };
+                        let after_status = label[name.len()..].split_once(&format!(" · {}", peer.status.label())).map_or("", |(_, rest)| rest);
+                        drawn.push(DeviceRow {
+                            name: name.into(),
+                            detail: format!("{} · {}{after_status}", peer.device.platform, peer.device.nid.grouped()),
+                            status: peer.status.label().into(),
+                            tone: match peer.status {
+                                DeviceStatus::Connectable => Some(TextTone::Emerald),
+                                DeviceStatus::Offline => None,
+                                _ => Some(TextTone::Amber),
+                            },
+                            local: peer.local,
+                            handheld: ["ios", "android"].contains(&peer.device.platform.to_ascii_lowercase().as_str()),
+                        });
                     }
                 }
                 let row = selected.and_then(|selected| rows.iter().position(|id| *id == selected));
+                self.workspace.set_account_rows(list, drawn);
                 self.message(list, LB_SETCURSEL, row.unwrap_or(usize::MAX), 0);
                 if omit_self {
                     self.account_ui.rows = rows;
