@@ -2786,6 +2786,29 @@ impl Main {
         let _ = reply.send(result.is_ok() && button == IDYES.0);
     }
 
+    fn confirm_direct_files(&self, expired: &dyn Fn() -> bool) -> bool {
+        let consent = LocalHardwareConsent { expired, hardware_button: Cell::new(false) };
+        let config = TASKDIALOGCONFIG {
+            cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+            hwndParent: self.window,
+            dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_CALLBACK_TIMER,
+            dwCommonButtons: TDCBF_YES_BUTTON | TDCBF_NO_BUTTON,
+            pszWindowTitle: w!("QuietDesk · 文件传输"),
+            pszMainInstruction: w!("允许持配对码的设备在本次会话传输文件？"),
+            pszContent: w!("对方可在“接收文件”目录中上传、下载文件，会话结束或收回后失效。
+请用本机的键盘或鼠标确认；远程输入无法同意。"),
+            nDefaultButton: IDNO.0,
+            pfCallback: Some(local_hardware_approval_event),
+            lpCallbackData: std::ptr::from_ref(&consent) as isize,
+            ..Default::default()
+        };
+        let mut button = 0;
+        self.modal_prompt_open.store(true, Ordering::Release);
+        let result = unsafe { TaskDialogIndirect(&config, Some(&mut button), None, None) };
+        self.modal_prompt_open.store(false, Ordering::Release);
+        result.is_ok() && button == IDYES.0
+    }
+
     fn show_display_mode_approval(&self, label: &str, restoring: bool, reply: tokio::sync::oneshot::Sender<bool>) {
         if reply.is_closed() || DesktopLease::acquire().initial_status().is_err() {
             return;
@@ -3356,8 +3379,16 @@ impl Main {
                 let command = view.host_command(self.window);
                 self.modal_prompt_open.store(false, Ordering::Release);
                 match (command, sharing) {
-                    (Some(super::session_tools::HostChoice::DirectFiles(allow)), Some(sharing)) => {
-                        let _ = sharing.send(HostCommand::AllowDirectFiles(view.owner.filter(|_| allow)));
+                    (Some(super::session_tools::HostChoice::DirectFiles(false)), Some(sharing)) => {
+                        let _ = sharing.send(HostCommand::AllowDirectFiles(None));
+                    }
+                    (Some(super::session_tools::HostChoice::DirectFiles(true)), Some(sharing)) => {
+                        // A viewer holding input control reaches the list above, so only a local keyboard or mouse opens files.
+                        if let Some(owner) = view.owner
+                            && self.confirm_direct_files(&|| sharing.is_closed())
+                        {
+                            let _ = sharing.send(HostCommand::AllowDirectFiles(Some(owner)));
+                        }
                     }
                     (Some(super::session_tools::HostChoice::Tool(command)), Some(sharing)) => {
                         if let Some(snapshot) = view.snapshot {
