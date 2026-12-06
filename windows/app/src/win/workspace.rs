@@ -408,6 +408,7 @@ impl Workspace {
         let label = Label(FontRole::Body, Surface::Card, TextTone::Secondary);
         let value = Label(FontRole::Body, Surface::Card, TextTone::Ink);
         let small = Label(FontRole::Small, Surface::Card, TextTone::Muted);
+        let group = Label(FontRole::Small, Surface::Canvas, TextTone::Secondary);
         let multiline = MultilineLabel(FontRole::Small, Surface::Card, TextTone::Secondary);
         let code_label = Label(FontRole::Code, Surface::Card, TextTone::Ink);
         let sidebar_title = Label(FontRole::Emphasis, Surface::Sidebar, TextTone::Ink);
@@ -760,20 +761,23 @@ impl Workspace {
         )?;
         add(Area::Page(HostQuality), &[(title, 0, "默认画质", 0, 88, 0, 36), (subtitle, 0, "设置共享显示器与本机编码上限。", 0, 129, 0, 23)])?;
         add(
-            Area::Left(HostQuality),
-            &[(section, 0, "共享显示器", 14, 177, -14, 23), (label, 0, "选择要共享的屏幕", 14, 216, -14, 22), (Combo, SHARED_DISPLAY, "", 14, 242, -14, 240)],
-        )?;
-        add(
-            Area::Right(HostQuality),
-            &[(section, 0, "编码上限", 14, 177, -14, 23), (label, 0, "共享画质", 14, 216, -14, 22), (Combo, QUALITY_LIMIT, "", 14, 242, -14, 240)],
+            Area::Page(HostQuality),
+            &[
+                (group, 0, "共享显示器", 4, 160, -4, 20),
+                (value, 0, "选择要共享的屏幕", 14, 195, -288, 22),
+                (Combo, SHARED_DISPLAY, "", -274, 193, -14, 240),
+                (group, 0, "编码上限", 4, 242, -4, 20),
+                (value, 0, "共享画质", 14, 277, -288, 22),
+                (Combo, QUALITY_LIMIT, "", -274, 275, -14, 240),
+            ],
         )?;
         add(
             Area::Page(Background),
             &[
                 (title, 0, "后台与传输", 0, 88, 0, 36),
                 (subtitle, 0, "管理共享期间的剪贴板与文件接收。", 0, 129, 0, 23),
-                (section, 0, "剪贴板与文件接收", 14, 177, -14, 24),
-                (Check, ALLOW_CLIPBOARD, "允许同步剪贴板文字、图片和文件", 14, 217, -14, 27),
+                (group, 0, "剪贴板与文件接收", 4, 160, -4, 20),
+                (Check, ALLOW_CLIPBOARD, "允许同步剪贴板文字、图片和文件", 14, 193, -14, 26),
             ],
         )?;
         add(
@@ -869,33 +873,37 @@ impl Workspace {
         )?;
         add(Area::Page(Keyboard), &[(title, 0, "键盘与快捷键", 0, 88, 0, 36), (subtitle, 0, "按本机在远程连接中的角色设置修饰键。", 0, 129, 0, 23)])?;
         add(
-            Area::Left(Keyboard),
-            &[(section, 0, "作为控制端", 14, 177, -14, 24), (label, 0, "发往 Mac 的修饰键", 14, 215, -14, 22), (Combo, PC_MODIFIERS, "", 14, 241, -14, 240)],
-        )?;
-        add(
-            Area::Right(Keyboard),
+            Area::Page(Keyboard),
             &[
-                (section, 0, "被 Mac 控制时", 14, 177, -14, 24),
-                (label, 0, "在 Windows 中使用的修饰键", 14, 215, -14, 22),
-                (Combo, MAC_MODIFIERS, "", 14, 241, -14, 240),
+                (group, 0, "作为控制端", 4, 160, -4, 20),
+                (value, 0, "发往 Mac 的修饰键", 14, 195, -288, 22),
+                (Combo, PC_MODIFIERS, "", -274, 193, -14, 240),
+                (group, 0, "被 Mac 控制时", 4, 242, -4, 20),
+                (value, 0, "在 Windows 中使用的修饰键", 14, 277, -288, 22),
+                (Combo, MAC_MODIFIERS, "", -274, 275, -14, 240),
             ],
         )?;
         add(Area::Page(Defaults), &[(title, 0, "连接默认项", 0, 88, 0, 36), (subtitle, 0, "管理发起连接时的画质请求和重连方式。", 0, 129, 0, 23)])?;
         add(
-            Area::Left(Defaults),
-            &[(section, 0, L::show.text(), 14, 177, -14, 24), (label, 0, "默认画质", 14, 215, -14, 22), (Combo, VIEWER_QUALITY, "", 14, 241, -14, 240)],
+            Area::Page(Defaults),
+            &[
+                (group, 0, L::show.text(), 4, 160, -4, 20),
+                (value, 0, "默认画质", 14, 195, -288, 22),
+                (Combo, VIEWER_QUALITY, "", -274, 193, -14, 240),
+                (group, 0, "传输", 4, 242, -4, 20),
+                (Check, AUTO_RECONNECT, "断线后自动重连", 14, 275, -14, 26),
+            ],
         )?;
-        add(Area::Right(Defaults), &[(section, 0, "传输", 14, 177, -14, 24), (Check, AUTO_RECONNECT, "断线后自动重连", 14, 222, -14, 27)])?;
         add(
             Area::Page(Privacy),
             &[
                 (title, 0, L::privacy.text(), 0, 88, 0, 36),
                 (subtitle, 0, "了解配对码存储方式和本机共享的访问设置。", 0, 129, 0, 23),
-                (section, 0, "本机凭据", 14, 177, -14, 24),
-                (value, 0, "配对码由当前 Windows 账户加密保护。", 14, 216, -14, 23),
-                (Button, PRIVACY_SHARING, "打开本机共享", 14, 263, 123, 31),
-                (Button, APP_LANGUAGE, L::language.text(), 178, 312, -14, 31),
-                (Button, DIAGNOSTIC_EXPORT, "匿名诊断报告…", 14, 312, 153, 31),
+                (group, 0, "本机凭据", 4, 160, -4, 20),
+                (value, 0, "配对码由当前 Windows 账户加密保护。", 14, 196, -151, 23),
+                (Button, PRIVACY_SHARING, "打开本机共享", -137, 192, 123, 31),
+                (Button, APP_LANGUAGE, L::language.text(), 178, 239, 190, 31),
+                (Button, DIAGNOSTIC_EXPORT, "匿名诊断报告…", 14, 239, 153, 31),
             ],
         )?;
         add(
@@ -932,9 +940,9 @@ impl Workspace {
             add(
                 Area::Page(Updates),
                 &[
-                    (section, 0, L::update_policy.text(), 14, 278, -14, 24),
-                    (Check, AUTO_CHECK_UPDATES, L::update_auto_check.text(), 14, 314, -14, 26),
-                    (Check, AUTO_INSTALL_UPDATES, L::update_auto_install.text(), 14, 354, -14, 26),
+                    (group, 0, L::update_policy.text(), 4, 264, -4, 20),
+                    (Check, AUTO_CHECK_UPDATES, L::update_auto_check.text(), 14, 297, -14, 26),
+                    (Check, AUTO_INSTALL_UPDATES, L::update_auto_install.text(), 14, 342, -14, 26),
                 ],
             )?;
         }
@@ -1397,6 +1405,10 @@ impl Workspace {
                 box_at(area, theme.scale(top), theme.scale(bottom));
             }
         };
+        let rule = |y| {
+            let (top, margin) = (theme.scale(y), theme.scale(14));
+            theme.fill(dc, &RECT { left: left + margin, top, right: left + width - margin, bottom: top + 1 }, Surface::Hairline);
+        };
         let signed_in = self.account_signed_in.get();
         let records = if signed_in && page == Page::Devices { ACCOUNT_DEVICES_SHIFT } else { 0 };
         if records != 0 {
@@ -1430,12 +1442,23 @@ impl Workspace {
                 full(156, 218);
                 columns(223, 449);
             }
-            Page::HostQuality | Page::Keyboard | Page::Defaults => columns(160, 305),
-            Page::Background => full(160, 263),
-            Page::Privacy => full(160, 357),
+            Page::HostQuality | Page::Keyboard | Page::Defaults => {
+                full(184, 228);
+                full(266, 310);
+            }
+            Page::Background => full(184, 228),
+            Page::Privacy => {
+                full(184, 278);
+                rule(231);
+            }
+            Page::Updates if self.managed_install => {
+                full(160, 252);
+                full(261, 490);
+            }
             Page::Updates => {
                 full(160, 252);
-                full(261, if self.managed_install { 490 } else { 397 });
+                full(288, 377);
+                rule(332);
             }
             Page::Tailscale => columns(160, 456),
             Page::AccountLines => {
@@ -1601,6 +1624,67 @@ mod localization_checks {
         }
     }
 
+    /// Every visible control with its rectangle in the fixture window, after checking that none is empty, leaves the window or covers another.
+    fn placed_controls(workspace: &Workspace, parent: HWND, context: &str) -> Vec<(usize, RECT)> {
+        let client = workspace.client_rect();
+        let mut placed: Vec<(usize, RECT)> = Vec::new();
+        for control in &workspace.controls {
+            if unsafe { GetWindowLongPtrW(control.window, GWL_STYLE) } as u32 & WS_VISIBLE.0 == 0 {
+                continue;
+            }
+            let mut rect = RECT::default();
+            unsafe { GetWindowRect(control.window, &mut rect) }.unwrap();
+            let mut corners = [POINT { x: rect.left, y: rect.top }, POINT { x: rect.right, y: rect.bottom }];
+            unsafe { windows::Win32::Graphics::Gdi::MapWindowPoints(None, Some(parent), &mut corners) };
+            let rect = RECT { left: corners[0].x, top: corners[0].y, right: corners[1].x, bottom: corners[1].y };
+            let context = format!("control {} on {context}", control.id);
+            assert!(rect.right > rect.left && rect.bottom > rect.top, "{context} is empty");
+            assert!(rect.left >= 0 && rect.top >= 0 && rect.right <= client.right && rect.bottom <= client.bottom, "{context} leaves the window");
+            for (other, taken) in &placed {
+                let apart = rect.right <= taken.left || taken.right <= rect.left || rect.bottom <= taken.top || taken.bottom <= rect.top;
+                assert!(apart, "{context} overlaps control {other}");
+            }
+            placed.push((control.id, rect));
+        }
+        placed
+    }
+
+    #[test]
+    fn sharing_network_and_settings_pages_keep_their_controls_apart_at_the_smallest_window() {
+        for (dpi, managed) in [(96, false), (144, false), (192, false), (96, true), (192, true)] {
+            let frame = window_frame(dpi, 832, 492);
+            let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
+            let parent = unsafe {
+                CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("QuietDesk layout fixture"), FRAME_STYLE, 0, 0, width, height, None, None, None, None)
+            }
+            .unwrap();
+            let workspace = Workspace::new(parent, dpi, 5908, "", managed).unwrap();
+            for signed_in in [false, true] {
+                workspace.show_account(signed_in);
+                workspace.show_account_lines([Visibility { row: true, copy: true, login: true, dismiss: true }; LINE_ROWS]);
+                workspace.show_account_lines_controls(true, true);
+                for page in [
+                    Page::Sharing,
+                    Page::HostQuality,
+                    Page::Background,
+                    Page::Tailscale,
+                    Page::AccountLines,
+                    Page::Keyboard,
+                    Page::Defaults,
+                    Page::Privacy,
+                    Page::Updates,
+                ] {
+                    if page == Page::AccountLines && !signed_in {
+                        continue;
+                    }
+                    workspace.select(page);
+                    placed_controls(&workspace, parent, &format!("{} at {dpi} dpi, signed in {signed_in}, managed {managed}", page.crumb()));
+                }
+            }
+            unsafe { DestroyWindow(parent) }.unwrap();
+        }
+    }
+
     #[test]
     fn every_owner_drawn_button_has_a_drawing() {
         for managed in [false, true] {
@@ -1628,7 +1712,6 @@ mod localization_checks {
             }
             .unwrap();
             let workspace = Workspace::new(parent, dpi, 5908, "", false).unwrap();
-            let client = workspace.client_rect();
             let row = DeviceRow { name: "Fixture".into(), ..Default::default() };
             for (signed_in, rows, page) in
                 [(false, 0, Page::Account), (true, 0, Page::Account), (true, 3, Page::Account), (true, 0, Page::Devices), (true, 3, Page::Devices)]
@@ -1638,25 +1721,7 @@ mod localization_checks {
                     workspace.set_account_rows(list, vec![row.clone(); rows]);
                 }
                 workspace.select(page);
-                let mut placed: Vec<(usize, RECT)> = Vec::new();
-                for control in &workspace.controls {
-                    if unsafe { GetWindowLongPtrW(control.window, GWL_STYLE) } as u32 & WS_VISIBLE.0 == 0 {
-                        continue;
-                    }
-                    let mut rect = RECT::default();
-                    unsafe { GetWindowRect(control.window, &mut rect) }.unwrap();
-                    let mut corners = [POINT { x: rect.left, y: rect.top }, POINT { x: rect.right, y: rect.bottom }];
-                    unsafe { windows::Win32::Graphics::Gdi::MapWindowPoints(None, Some(parent), &mut corners) };
-                    let rect = RECT { left: corners[0].x, top: corners[0].y, right: corners[1].x, bottom: corners[1].y };
-                    let context = format!("control {} on {} at {dpi} dpi, signed in {signed_in}, {rows} rows", control.id, page.crumb());
-                    assert!(rect.right > rect.left && rect.bottom > rect.top, "{context} is empty");
-                    assert!(rect.left >= 0 && rect.top >= 0 && rect.right <= client.right && rect.bottom <= client.bottom, "{context} leaves the window");
-                    for (other, taken) in &placed {
-                        let apart = rect.right <= taken.left || taken.right <= rect.left || rect.bottom <= taken.top || taken.bottom <= rect.top;
-                        assert!(apart, "{context} overlaps control {other}");
-                    }
-                    placed.push((control.id, rect));
-                }
+                let placed = placed_controls(&workspace, parent, &format!("{} at {dpi} dpi, signed in {signed_in}, {rows} rows", page.crumb()));
                 let shown = |id| placed.iter().any(|(placed, _)| *placed == id);
                 let (list, empty) = if page == Page::Account { (ACCOUNT_DEVICES, ACCOUNT_DEVICES_EMPTY) } else { (ACCOUNT_MINE, ACCOUNT_MINE_EMPTY) };
                 assert_eq!(shown(list), signed_in && rows != 0);
