@@ -96,7 +96,7 @@ fn confirm(owner: Option<HWND>, title: &str, text: &str, active: &PrintAccess) -
     }
     let title = wide(title);
     let text = wide(text);
-    let consent = LocalHardwareConsent { expired: &|| !active.live(), hardware_button: Cell::new(false) };
+    let consent = LocalHardwareConsent { expired: &|| !active.live() };
     let config = TASKDIALOGCONFIG {
         cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
         hwndParent: owner.unwrap_or_default(),

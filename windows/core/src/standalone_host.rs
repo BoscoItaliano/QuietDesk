@@ -157,6 +157,11 @@ impl StandaloneHost {
         Self { mapping: Arc::default(), files: files.map(Arc::new), connections: JoinSet::new() }
     }
 
+    /// See [`FileTransferHost::temporary_uploads`]; `None` when this host serves no files.
+    pub fn temporary_uploads(&self, credential: Uuid) -> Option<Arc<crate::file_transfer::TemporaryUploads>> {
+        self.files.as_ref().map(|files| files.temporary_uploads(credential))
+    }
+
     pub fn accept(
         &mut self,
         stream: SecureStream,

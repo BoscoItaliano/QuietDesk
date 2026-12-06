@@ -40,6 +40,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio::sync::watch;
 use windows::Win32::Foundation::*;
@@ -48,12 +49,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, EM_SETPASSWORDCHAR, EM_SETSEL, LVN_ITEMACTIVATE, LVN_ITEMCHANGED, NMHDR, TASKDIALOG_BUTTON, TASKDIALOG_NOTIFICATIONS, TASKDIALOGCONFIG,
     TDCBF_CANCEL_BUTTON, TDCBF_NO_BUTTON, TDCBF_YES_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION, TDF_CALLBACK_TIMER, TDF_NO_DEFAULT_RADIO_BUTTON, TDM_CLICK_BUTTON,
-    TDN_BUTTON_CLICKED, TDN_CREATED, TDN_TIMER, TaskDialogIndirect,
+    TDN_BUTTON_CLICKED, TDN_CREATED, TDN_DESTROYED, TDN_TIMER, TaskDialogIndirect,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetActiveWindow, SetFocus, VK_RETURN, VK_SPACE};
-use windows::Win32::UI::Input::{GetCurrentInputMessageSource, IMO_HARDWARE, INPUT_MESSAGE_SOURCE};
-use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HRESULT, PCWSTR, w};
 
@@ -2665,6 +2664,7 @@ impl Main {
             }
             HostNotice::ModeApproval { label, restoring, reply } => self.show_display_mode_approval(&label, restoring, reply),
             HostNotice::ModeStatus(status) => self.update_session_status(status),
+            HostNotice::DirectFiles(open) => self.extension_tools.direct_files = open,
             HostNotice::Listening(listener) => {
                 let port = listener.local_addr().map_or(self.settings.port, |a| a.port());
                 self.tailnet.share(Some(listener));
@@ -2691,9 +2691,10 @@ impl Main {
                 self.updater.observe_remote_sessions(self.host_activity.connected(), self.viewers.len());
                 self.refresh_update_controls();
             }
-            HostNotice::Connected => {
+            HostNotice::Connected(owner) => {
                 self.viewer_name = None;
                 self.extension_tools = Default::default();
+                self.extension_tools.owner = Some(owner);
                 self.update_host_tool_indicator();
                 self.update_session_status(L::viewers_ready.text().into());
                 self.updater.observe_remote_sessions(self.host_activity.connected(), self.viewers.len());
@@ -2801,12 +2802,35 @@ impl Main {
         let _ = reply.send(result.is_ok() && button == IDYES.0);
     }
 
+    fn confirm_direct_files(&self, expired: &dyn Fn() -> bool) -> bool {
+        let consent = LocalHardwareConsent { expired };
+        let config = TASKDIALOGCONFIG {
+            cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
+            hwndParent: self.window,
+            dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_CALLBACK_TIMER,
+            dwCommonButtons: TDCBF_YES_BUTTON | TDCBF_NO_BUTTON,
+            pszWindowTitle: w!("QuietDesk · 文件传输"),
+            pszMainInstruction: w!("允许持配对码的设备在本次会话传输文件？"),
+            pszContent: w!("对方可在“接收文件”目录中上传、下载文件，会话结束或收回后失效。
+请用本机的键盘或鼠标确认；远程输入无法同意。"),
+            nDefaultButton: IDNO.0,
+            pfCallback: Some(local_hardware_approval_event),
+            lpCallbackData: std::ptr::from_ref(&consent) as isize,
+            ..Default::default()
+        };
+        let mut button = 0;
+        self.modal_prompt_open.store(true, Ordering::Release);
+        let result = unsafe { TaskDialogIndirect(&config, Some(&mut button), None, None) };
+        self.modal_prompt_open.store(false, Ordering::Release);
+        result.is_ok() && button == IDYES.0
+    }
+
     fn show_display_mode_approval(&self, label: &str, restoring: bool, reply: tokio::sync::oneshot::Sender<bool>) {
         if reply.is_closed() || DesktopLease::acquire().initial_status().is_err() {
             return;
         }
         let text = if restoring { wide(label) } else { wide(&format!("{label}。最多 30 分钟，会影响使用此显示器的所有会话。")) };
-        let consent = LocalHardwareConsent { expired: &|| reply.is_closed(), hardware_button: Cell::new(false) };
+        let consent = LocalHardwareConsent { expired: &|| reply.is_closed() };
         let config = TASKDIALOGCONFIG {
             cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
             hwndParent: self.window,
@@ -2966,7 +2990,7 @@ impl Main {
                     && let Some(_consent) = super::app::acquire_local_consent(&offer.input_suspended)
                 {
                     let expired = || notes(viewer.id).is_none();
-                    let consent = LocalHardwareConsent { expired: &expired, hardware_button: Cell::new(false) };
+                    let consent = LocalHardwareConsent { expired: &expired };
                     let prompt = wide(&format!("允许 {} 在本次会话成功结束后向本机投递一条留言？", offer.label));
                     let config = TASKDIALOGCONFIG {
                         cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
@@ -3370,8 +3394,24 @@ impl Main {
                 self.modal_prompt_open.store(true, Ordering::Release);
                 let command = view.host_command(self.window);
                 self.modal_prompt_open.store(false, Ordering::Release);
-                if let (Some(snapshot), Some(sharing), Some(command)) = (view.snapshot, sharing, command) {
-                    let _ = sharing.send(HostCommand::Tool(snapshot.session_id, command));
+                match (command, sharing) {
+                    (Some(super::session_tools::HostChoice::DirectFiles(false)), Some(sharing)) => {
+                        let _ = sharing.send(HostCommand::AllowDirectFiles(None));
+                    }
+                    (Some(super::session_tools::HostChoice::DirectFiles(true)), Some(sharing)) => {
+                        // A viewer holding input control reaches the list above, so only a local keyboard or mouse opens files.
+                        if let Some(owner) = view.owner
+                            && self.confirm_direct_files(&|| sharing.is_closed())
+                        {
+                            let _ = sharing.send(HostCommand::AllowDirectFiles(Some(owner)));
+                        }
+                    }
+                    (Some(super::session_tools::HostChoice::Tool(command)), Some(sharing)) => {
+                        if let Some(snapshot) = view.snapshot {
+                            let _ = sharing.send(HostCommand::Tool(snapshot.session_id, command));
+                        }
+                    }
+                    _ => {}
                 }
             }
             (COPY_CODE, BN_CLICKED) => {
@@ -3824,9 +3864,80 @@ unsafe extern "system" fn connection_approval_event(hwnd: HWND, notification: TA
 
 pub(super) struct LocalHardwareConsent<'a> {
     pub expired: &'a dyn Fn() -> bool,
-    pub hardware_button: Cell<bool>,
 }
 
+/// What a low-level input hook saw of one mouse button or key event while a consent dialog is open.
+#[derive(Clone, Copy)]
+struct ConsentInput {
+    injected: bool,
+    /// Releasing the left button or Space, or pressing Enter: the inputs that press a dialog button.
+    presses: bool,
+}
+
+const LOCAL_PRESS_WINDOW: Duration = Duration::from_secs(2);
+
+thread_local! {
+    static LOCAL_PRESS: Cell<Option<Instant>> = const { Cell::new(None) };
+    static CONSENT_HOOKS: Cell<Option<(HHOOK, HHOOK)>> = const { Cell::new(None) };
+}
+
+/// The press a later Yes click may rely on. An injected event withdraws an earlier local press, so the
+/// click that follows it is never credited to the person at the computer.
+fn press_after(previous: Option<Instant>, input: ConsentInput, now: Instant) -> Option<Instant> {
+    match input {
+        ConsentInput { injected: true, .. } => None,
+        ConsentInput { presses: true, .. } => Some(now),
+        _ => previous,
+    }
+}
+
+fn pressed_locally(press: Option<Instant>, now: Instant) -> bool {
+    press.is_some_and(|at| now.saturating_duration_since(at) <= LOCAL_PRESS_WINDOW)
+}
+
+fn note_consent_input(input: ConsentInput) {
+    LOCAL_PRESS.set(press_after(LOCAL_PRESS.get(), input, Instant::now()));
+}
+
+unsafe extern "system" fn consent_mouse_hook(code: i32, message: WPARAM, event: LPARAM) -> LRESULT {
+    let message = message.0 as u32;
+    if code == HC_ACTION as i32 && matches!(message, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN | WM_MBUTTONUP) {
+        let event = unsafe { &*(event.0 as *const MSLLHOOKSTRUCT) };
+        // Mouse events promoted from touch or pen carry this signature; the host can synthesize those too.
+        let promoted = event.dwExtraInfo & 0xFFFF_FF00 == 0xFF51_5700;
+        note_consent_input(ConsentInput {
+            injected: promoted || event.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED) != 0,
+            presses: message == WM_LBUTTONUP,
+        });
+    }
+    unsafe { CallNextHookEx(None, code, WPARAM(message as usize), event) }
+}
+
+unsafe extern "system" fn consent_keyboard_hook(code: i32, message: WPARAM, event: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let event = unsafe { &*(event.0 as *const KBDLLHOOKSTRUCT) };
+        let released = event.flags.contains(LLKHF_UP);
+        note_consent_input(ConsentInput {
+            injected: event.flags.0 & (LLKHF_INJECTED.0 | LLKHF_LOWER_IL_INJECTED.0) != 0,
+            presses: (event.vkCode == u32::from(VK_SPACE.0) && released) || (event.vkCode == u32::from(VK_RETURN.0) && !released),
+        });
+    }
+    unsafe { CallNextHookEx(None, code, message, event) }
+}
+
+fn remove_consent_hooks() {
+    if let Some((mouse, keyboard)) = CONSENT_HOOKS.take() {
+        unsafe {
+            let _ = UnhookWindowsHookEx(mouse);
+            let _ = UnhookWindowsHookEx(keyboard);
+        }
+    }
+    LOCAL_PRESS.set(None);
+}
+
+/// Lets Yes through only when the click follows a press made on this computer's own keyboard or mouse.
+/// The dialog's buttons carry no control IDs and report their clicks after the input message has been
+/// handled, so the origin is read from low-level hooks, which flag everything `SendInput` produces.
 pub(super) unsafe extern "system" fn local_hardware_approval_event(
     hwnd: HWND,
     notification: TASKDIALOG_NOTIFICATIONS,
@@ -3836,15 +3947,23 @@ pub(super) unsafe extern "system" fn local_hardware_approval_event(
 ) -> HRESULT {
     let consent = unsafe { &*(data as *const LocalHardwareConsent<'_>) };
     if notification == TDN_CREATED {
-        let installed = unsafe { GetDlgItem(Some(hwnd), IDYES.0) }
-            .is_ok_and(|yes| unsafe { SetWindowSubclass(yes, Some(local_hardware_button), 1, data as usize) }.as_bool());
-        if !installed {
-            unsafe {
+        remove_consent_hooks();
+        let mouse = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(consent_mouse_hook), None, 0) };
+        let keyboard = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(consent_keyboard_hook), None, 0) };
+        match (mouse, keyboard) {
+            (Ok(mouse), Ok(keyboard)) => CONSENT_HOOKS.set(Some((mouse, keyboard))),
+            (mouse, keyboard) => unsafe {
+                for hook in [mouse, keyboard].into_iter().flatten() {
+                    let _ = UnhookWindowsHookEx(hook);
+                }
                 let _ = PostMessageW(Some(hwnd), TDM_CLICK_BUTTON.0 as u32, WPARAM(IDNO.0 as usize), LPARAM(0));
-            }
+            },
         }
+    } else if notification == TDN_DESTROYED {
+        remove_consent_hooks();
     } else if notification == TDN_BUTTON_CLICKED && button.0 as i32 == IDYES.0 {
-        if (consent.expired)() || !consent.hardware_button.get() || unsafe { GetForegroundWindow() } != hwnd {
+        let local = pressed_locally(LOCAL_PRESS.take(), Instant::now());
+        if (consent.expired)() || !local || unsafe { GetForegroundWindow() } != hwnd {
             return S_FALSE;
         }
     } else if notification == TDN_TIMER && (consent.expired)() {
@@ -3853,19 +3972,6 @@ pub(super) unsafe extern "system" fn local_hardware_approval_event(
         }
     }
     S_OK
-}
-
-unsafe extern "system" fn local_hardware_button(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _: usize, data: usize) -> LRESULT {
-    if message == WM_LBUTTONUP || (message == WM_KEYUP && wparam.0 == usize::from(VK_SPACE.0)) {
-        let consent = unsafe { &*(data as *const LocalHardwareConsent<'_>) };
-        let mut source = INPUT_MESSAGE_SOURCE::default();
-        let local = unsafe { GetCurrentInputMessageSource(&mut source) }.is_ok() && source.originId == IMO_HARDWARE;
-        consent.hardware_button.set(local);
-        let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
-        consent.hardware_button.set(false);
-        return result;
-    }
-    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
 
 struct WindowState {
@@ -4186,6 +4292,25 @@ fn share_qr_port(configured: &str, share: &ShareState) -> Option<u16> {
 #[cfg(test)]
 mod tailnet_tests {
     use super::*;
+
+    #[test]
+    fn only_a_press_on_a_local_device_lets_a_consent_click_through() {
+        let start = Instant::now();
+        let local = |presses| ConsentInput { injected: false, presses };
+        let injected = |presses| ConsentInput { injected: true, presses };
+        let click = start + Duration::from_millis(50);
+
+        assert!(!pressed_locally(None, click));
+        assert!(pressed_locally(press_after(None, local(true), start), click));
+        assert!(!pressed_locally(press_after(None, injected(true), start), click));
+        // A local button down presses nothing, and a viewer's click after a local one withdraws it.
+        assert!(!pressed_locally(press_after(None, local(false), start), click));
+        let local_then_injected = press_after(press_after(None, local(true), start), injected(false), start);
+        assert!(!pressed_locally(local_then_injected, click));
+        assert!(pressed_locally(press_after(press_after(None, injected(true), start), local(true), start), click));
+        // A local press does not stay usable for a click that arrives long after it.
+        assert!(!pressed_locally(press_after(None, local(true), start), start + LOCAL_PRESS_WINDOW + Duration::from_millis(1)));
+    }
 
     #[test]
     fn direct_connection_reports_zero_port_as_out_of_range() {

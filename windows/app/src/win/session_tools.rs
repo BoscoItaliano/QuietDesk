@@ -22,6 +22,10 @@ pub(super) struct ToolView {
     pub talk_to_host: bool,
     pub talk_to_viewer: bool,
     pub recording_status: Option<RecordingStatus>,
+    /// Host side only: the pairing-code file channel is open for this session.
+    pub direct_files: bool,
+    /// Host side only: the viewer these tools act on, as the worker named it.
+    pub owner: Option<uuid::Uuid>,
     awaiting_finalize: bool,
     pub local_chat: bool,
     pub peer_chat: bool,
@@ -130,6 +134,9 @@ impl ToolView {
             ];
             let granted = active.into_iter().filter_map(|(required, label)| grants.contains(required).then_some(label)).collect::<Vec<_>>();
             lines.push(format!("已开放权限　{}", granted.join("、")));
+        }
+        if self.direct_files {
+            lines.push("已向持配对码的设备开放文件传输（仅限本机接收文件目录，本次会话结束即收回）".into());
         }
         if let Some(status) = &self.recording_status {
             match status {
@@ -291,10 +298,18 @@ impl ToolView {
         }
     }
 
-    pub fn host_command(&self, parent: HWND) -> Option<quietdesk_core::session_tools::HostToolCommand> {
+    /// Whether the host may open (`true`) or close the pairing-code file channel; nothing to offer without a viewer to open it for.
+    fn direct_files_choice(&self) -> Option<bool> {
+        if self.direct_files { Some(false) } else { self.owner.map(|_| true) }
+    }
+
+    pub fn host_command(&self, parent: HWND) -> Option<HostChoice> {
         use quietdesk_core::session_tools::HostToolCommand as Command;
         let mut choices = Vec::new();
         self.chat_choices(&mut choices);
+        if let Some(allow) = self.direct_files_choice() {
+            choices.push((if allow { "允许持配对码的设备在本次会话传输文件" } else { "收回文件传输权限" }, Choice::AllowDirectFiles(allow)));
+        }
         if self.annotation {
             let allowed = self.allowed(SessionPermission::ANNOTATE);
             choices.push((if allowed { "收回画面标注权限" } else { "允许观看者标注画面" }, Choice::AllowAnnotation(!allowed)));
@@ -339,7 +354,8 @@ impl ToolView {
                 _ => {}
             }
         }
-        match self.pick(parent, &choices)? {
+        let command = match self.pick(parent, &choices)? {
+            Choice::AllowDirectFiles(allow) => return Some(HostChoice::DirectFiles(allow)),
             Choice::ChatConsent(allow) => Some(Command::ChatConsent(allow)),
             Choice::ChatText => compose(parent).map(Command::ChatText),
             Choice::Summary => Some(Command::AllowSummary(!summary_allowed)),
@@ -353,7 +369,8 @@ impl ToolView {
             Choice::DecideRecording(ticket, allow) => Some(Command::DecideRecording(ticket, allow)),
             Choice::StopRecording => Some(Command::StopRecording),
             _ => None,
-        }
+        };
+        command.map(HostChoice::Tool)
     }
 
     fn chat_choices(&self, choices: &mut Vec<(&str, Choice)>) {
@@ -381,8 +398,16 @@ impl ToolView {
     }
 }
 
+/// What the person sharing this PC picked in the session tools.
+pub enum HostChoice {
+    Tool(quietdesk_core::session_tools::HostToolCommand),
+    /// Open or close the pairing-code file channel for this session.
+    DirectFiles(bool),
+}
+
 #[derive(Clone, Copy)]
 enum Choice {
+    AllowDirectFiles(bool),
     ChatConsent(bool),
     ChatText,
     Summary,
@@ -396,4 +421,22 @@ enum Choice {
     AllowTalkToHost(bool),
     AllowTalkToViewer(bool),
     DecideRecording(quietdesk_core::recording_consent::RecordingTicket, bool),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ToolView;
+
+    #[test]
+    fn file_transfer_is_offered_only_with_a_viewer_to_open_it_for() {
+        let mut view = ToolView::default();
+        assert_eq!(view.direct_files_choice(), None);
+        view.owner = Some(uuid::Uuid::new_v4());
+        assert_eq!(view.direct_files_choice(), Some(true));
+        view.direct_files = true;
+        assert_eq!(view.direct_files_choice(), Some(false));
+        // A grant that is still open can always be closed.
+        view.owner = None;
+        assert_eq!(view.direct_files_choice(), Some(false));
+    }
 }
