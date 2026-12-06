@@ -198,8 +198,11 @@ final class DeskModel: ObservableObject, Identifiable {
             guard value == relativeMouseSensitivity else { relativeMouseSensitivity = value; return }
             UserDefaults.standard.set(value, forKey: RelativeMouseSensitivity.defaultsKey)
             canvas.relativeMouseSensitivity = value
+            NotificationCenter.default.post(name: Self.relativeMouseSensitivityChanged, object: self)
         }
     }
+    private static let relativeMouseSensitivityChanged = Notification.Name("QuietDesk.relativeMouseSensitivityChanged")
+    private var relativeMouseSensitivityObservation: AnyCancellable?
     @Published private(set) var supportsIndependentCursor = false
     @Published private(set) var cursorStatus = "视频光标"
     @Published var lowLatencyCursorEnabled = UserDefaults.standard.object(forKey: "lowLatencyCursorEnabled") as? Bool ?? true {
@@ -1570,6 +1573,13 @@ final class DeskModel: ObservableObject, Identifiable {
             self.refreshClipboardFocus()
         }
         canvas.relativeMouseSensitivity = relativeMouseSensitivity
+        // Every open session has its own model; the setting is one for all of them.
+        relativeMouseSensitivityObservation = NotificationCenter.default.publisher(for: Self.relativeMouseSensitivityChanged)
+            .sink { [weak self] note in
+                guard let self, let other = note.object as? DeskModel, other !== self,
+                      self.relativeMouseSensitivity != other.relativeMouseSensitivity else { return }
+                self.relativeMouseSensitivity = other.relativeMouseSensitivity
+            }
         canvas.onRelativeMouseCaptureChanged = { [weak self] captured in
             self?.relativeMouseCaptured = captured
         }
