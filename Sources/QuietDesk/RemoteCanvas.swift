@@ -678,6 +678,11 @@ final class RemoteCanvas: NSView {
             reconcileRelativeMouseCapture()
         }
     }
+    /// Multiplies relative mouse movement; 1 keeps the movement unchanged.
+    var relativeMouseSensitivity = 1.0
+    /// With the remote picture off the user watches the remote display itself, so movement is sent in
+    /// screen points instead of being stretched by the ratio between the remote picture and this window.
+    var relativeMouseIgnoresPictureScale = false
     var forwardsTrackpadGestures = false {
         didSet {
             if !forwardsTrackpadGestures {
@@ -1699,8 +1704,13 @@ final class RemoteCanvas: NSView {
             let rawDX = Double(event.deltaX)
             let rawDY = Double(event.deltaY)
             if rawDX.isFinite, rawDY.isFinite, rawDX != 0 || rawDY != 0 {
-                let scaleX = Double(max(1, remoteSize.width) / rect.width)
-                let scaleY = Double(max(1, remoteSize.height) / rect.height)
+                let scale = RelativeMouseSensitivity.scale(
+                    captured: relativeLocked, ignoresPictureScale: relativeMouseIgnoresPictureScale,
+                    sensitivity: relativeMouseSensitivity,
+                    picture: CGSize(width: Double(max(1, remoteSize.width) / rect.width),
+                                    height: Double(max(1, remoteSize.height) / rect.height)))
+                let scaleX = Double(scale.width)
+                let scaleY = Double(scale.height)
                 let limit = RemoteInput.maximumPointerDelta
                 input.pointerDeltaX = min(limit, max(-limit, rawDX * scaleX))
                 input.pointerDeltaY = min(limit, max(-limit, rawDY * scaleY))

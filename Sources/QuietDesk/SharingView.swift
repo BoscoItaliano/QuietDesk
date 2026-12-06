@@ -36,8 +36,8 @@ struct SharingView: View {
     @State private var showQRCodeSheet = false
     @State private var showPermissionTroubleshooting = false
     @State private var showPairingSafety = false
-    @AppStorage("unattendedSharingSetupCompleted") private var unattendedSetupCompleted = false
     @State private var showUnattendedSetup = false
+    @State private var unattendedSetupNotice: String?
     @Environment(\.locale) private var locale
     @State private var deviceToRevoke: ApprovedConnectionDevice?
     @State private var showEncodingDetails = false
@@ -46,6 +46,7 @@ struct SharingView: View {
 
     private var locked: Bool { model.active || model.working }
     private var listenerSettingsLocked: Bool { locked || model.mappingHosting || model.fileTransferHosting }
+    private var hasUnattendedPassword: Bool { !model.needsUnattendedPassword }
 
     init(model: DeskModel, openTraffic: @escaping () -> Void, openRelayWorkspace: (() -> Void)? = nil,
          updates: UpdateController? = nil) {
@@ -150,6 +151,7 @@ struct SharingView: View {
                 showQRCodeSheet = false
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UnattendedSharingSettings.changed)) { _ in unattendedSetupNotice = nil }
         .sheet(isPresented: $showUnattendedSetup) {
             VStack(alignment: .leading, spacing: 16) {
                 ScrollView {
@@ -158,8 +160,14 @@ struct SharingView: View {
                 HStack {
                     Button(QuietDeskText.text("取消", locale: locale), role: .cancel) { showUnattendedSetup = false }
                     Spacer()
+                    if let unattendedSetupNotice {
+                        Text(QuietDeskText.text(unattendedSetupNotice, locale: locale)).font(.caption).foregroundStyle(DeskPalette.coral)
+                    }
                     Button(QuietDeskText.text("开启共享", locale: locale)) {
-                        unattendedSetupCompleted = true
+                        guard hasUnattendedPassword else {
+                            unattendedSetupNotice = "请先设置并保存六位无人值守密码"
+                            return
+                        }
                         showUnattendedSetup = false
                         model.startHosting()
                     }
@@ -372,7 +380,8 @@ struct SharingView: View {
                     .buttonStyle(DeskButtonStyle(.danger))
             } else if model.presentationRoom == nil {
                 Button {
-                    if !unattendedSetupCompleted, model.services.account.snapshot?.phase == .loggedIn {
+                    if !hasUnattendedPassword, model.services.account.snapshot?.phase == .loggedIn {
+                        unattendedSetupNotice = nil
                         showUnattendedSetup = true
                     } else {
                         model.startHosting()
@@ -1254,8 +1263,12 @@ private struct UnattendedSharingSettings: View {
                 .padding(.vertical, 12)
             }
             .onChange(of: owner, initial: true) { _, _ in reload() }
+            // The setup sheet and the sharing page each show one of these for the same password.
+            .onReceive(NotificationCenter.default.publisher(for: Self.changed)) { _ in reload() }
         }
     }
+
+    static let changed = Notification.Name("QuietDesk.unattendedPasswordChanged")
 
     private func text(_ key: String) -> String {
         QuietDeskText.text(key, locale: locale)
@@ -1284,6 +1297,7 @@ private struct UnattendedSharingSettings: View {
                 try UnattendedPassword.shared.save(pin, expiresAt: expiring ? expiresAt : nil, for: owner)
             }
             model.unattendedPasswordChanged(enabled: !revoke)
+            NotificationCenter.default.post(name: Self.changed, object: nil)
             reload()
             notice = revoke ? "已撤销无人值守授权" : "已保存无人值守授权"
         } catch { notice = error.localizedDescription }

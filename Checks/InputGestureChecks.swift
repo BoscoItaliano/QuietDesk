@@ -27,6 +27,27 @@ func runInputGestureChecks() {
                   "Modern Hello lost relativeMouseV1 or trackpadGesturesV1")
     }
 
+    run("Relative mouse sensitivity scales only captured movement and ignores the picture when input-only") {
+        let picture = CGSize(width: 3, height: 2)
+        func scale(_ captured: Bool, _ inputOnly: Bool, _ sensitivity: Double) -> CGSize {
+            RelativeMouseSensitivity.scale(captured: captured, ignoresPictureScale: inputOnly, sensitivity: sensitivity, picture: picture)
+        }
+        try check(scale(false, false, 0.5) == picture && scale(false, true, 0.5) == picture,
+                  "Absolute pointing must keep following the remote picture")
+        try check(scale(true, false, 1) == picture, "Default sensitivity changed relative mouse movement")
+        try check(scale(true, false, 0.5) == CGSize(width: 1.5, height: 1), "Sensitivity did not scale relative mouse movement")
+        try check(scale(true, true, 1) == CGSize(width: 1, height: 1) && scale(true, true, 0.5) == CGSize(width: 0.5, height: 0.5),
+                  "Input-only movement was stretched by the hidden remote picture")
+        try check(RelativeMouseSensitivity.clamped(0) == 0.1 && RelativeMouseSensitivity.clamped(9) == 2
+                  && RelativeMouseSensitivity.clamped(.nan) == 1, "Sensitivity was not clamped")
+        let suite = "RelativeMouseSensitivityChecks-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        try check(RelativeMouseSensitivity.stored(in: defaults) == 1, "Missing preference did not keep the existing speed")
+        defaults.set(0.35, forKey: RelativeMouseSensitivity.defaultsKey)
+        try check(RelativeMouseSensitivity.stored(in: defaults) == 0.35, "Stored sensitivity was not read")
+    }
+
     run("RemoteInput relativeMouse and trackpad gesture validation") {
         // Valid relativeMouse move and drag
         var relMove = RemoteInput(kind: .move)

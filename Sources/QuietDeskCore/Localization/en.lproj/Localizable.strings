@@ -11,6 +11,7 @@
 "无人值守尝试过多，请稍后再试" = "Too many unattended connection attempts. Try again in a few minutes.";
 "请输入六位安全密码" = "Enter a six-digit security password";
 "请输入六位安全密码和有效的到期时间" = "Enter a six-digit security password and a valid expiry date";
+"无法读写无人值守密码设置" = "Could not read or write the unattended password settings";
 "无法访问无人值守钥匙串设置" = "Could not access unattended settings in Keychain";
 "登录 QuietDesk 账号" = "Sign in to QuietDesk";
 "临时协助" = "Temporary assistance";
@@ -524,8 +525,14 @@
 "仅键鼠控制" = "Input-only control";
 "恢复远程画面" = "Restore remote picture";
 "关闭远程画面 · 仅键鼠控制（内网）" = "Turn off remote picture · Input-only control (LAN)";
+"相对鼠标灵敏度" = "Relative mouse sensitivity";
+"同时用于仅键鼠控制" = "Also used by input-only control";
 "仅键鼠控制需要局域网直连" = "Input-only control needs a direct local network connection";
 "仅键鼠控制需要键鼠控制权限" = "Input-only control needs keyboard and mouse control";
 "仅键鼠控制暂不可用" = "Input-only control is not available right now";
 "远程画面与声音已关闭，这台 Mac 的键盘和鼠标正在直接控制对方电脑，请看对方的显示屏操作。" = "The remote picture and sound are off. This Mac's keyboard and mouse now control the other computer directly, so watch its own display.";
 "连按两次右 ⌘ 恢复画面，⌃⌘F 退出全屏。" = "Press the right ⌘ twice to restore the picture, or ⌃⌘F to exit full screen.";
+"请先设置并保存六位无人值守密码" = "Set and save a six-digit unattended password first";
+"远程工具" = "Remote tools";
+"会话信息" = "Session";
+"协作" = "Collaboration";
