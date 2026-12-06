@@ -401,7 +401,8 @@ impl ViewerTarget {
             match attempt(route.clone()).await {
                 Ok((credential, dial, result)) => return Ok((route, credential, dial, result, fallback.unwrap_or(reason))),
                 Err(AccountAttempt::Exchange(error)) if error.retry_next_route() => {
-                    let closed = error.closed_after_prefix();
+                    // Whatever answers on a published public address need not be the host.
+                    let closed = error.closed_after_prefix() && !matches!(route, AccountRoute::PublicDirect { .. });
                     old_host &= closed;
                     let reason = if closed { Reason::OldPeer } else { Reason::ConnectionFailed };
                     self.history.failed(&(target, route), reason);

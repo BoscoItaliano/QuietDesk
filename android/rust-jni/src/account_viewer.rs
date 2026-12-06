@@ -725,6 +725,8 @@ async fn connect_account(
         let (socket, credential, stream, hello) = match attempt {
             Ok(connected) => connected,
             Err(AttemptError::Network(error, closed)) => {
+                // Whatever answers on a published public address need not be the host.
+                let closed = closed && !matches!(route, AccountRoute::PublicDirect { .. });
                 old_peer &= closed;
                 let reason = if closed {
                     Reason::OldPeer
