@@ -8,10 +8,10 @@ use crate::error::{DeskError, Result};
 use crate::tls::SecureStream;
 use crate::wire::{Message, MessageKind};
 use openssl::sha::Sha256;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{ErrorKind, SeekFrom};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -32,6 +32,24 @@ pub struct FileTransferHost {
     completed: Mutex<Completed>,
     sender_namespace: Option<Box<dyn Fn(Uuid) -> Option<Uuid> + Send + Sync>>,
     approve_distribution: Option<Box<DistributionApproval>>,
+    temporary: Mutex<HashMap<Uuid, Weak<TemporaryUploads>>>,
+}
+
+/// Unfinished uploads of a credential that is never used again. They are deleted once this handle and every
+/// channel of the credential are gone, because nothing could resume or discard them afterwards.
+pub struct TemporaryUploads {
+    staging: Directory,
+    names: Mutex<HashSet<String>>,
+}
+
+impl Drop for TemporaryUploads {
+    fn drop(&mut self) {
+        for name in self.names.get_mut().unwrap().drain() {
+            if let Ok(file) = self.staging.partial(&name, false) {
+                let _ = self.staging.remove_partial(&name, &file);
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -98,6 +116,8 @@ struct Session {
     namespace: Uuid,
     partial: Option<GrantPartial>,
     distribution_items: Option<(usize, std::collections::HashSet<Uuid>)>,
+    /// Dropped after `transfer`, whose open file would otherwise keep its partial from being deleted.
+    temporary: Option<Arc<TemporaryUploads>>,
 }
 
 struct GrantPartial {
@@ -124,6 +144,18 @@ impl FileTransferHost {
         self
     }
 
+    /// Marks `credential` as one that will not come back; keep the result for as long as it may open channels.
+    pub fn temporary_uploads(&self, credential: Uuid) -> Arc<TemporaryUploads> {
+        let mut temporary = self.temporary.lock().unwrap();
+        temporary.retain(|_, uploads| uploads.strong_count() > 0);
+        if let Some(uploads) = temporary.get(&credential).and_then(Weak::upgrade) {
+            return uploads;
+        }
+        let uploads = Arc::new(TemporaryUploads { staging: self.root.staging.clone(), names: Mutex::default() });
+        temporary.insert(credential, Arc::downgrade(&uploads));
+        uploads
+    }
+
     pub fn new(path: &Path, backend: Arc<dyn StorageBackend>, name: &str, platform: &'static str) -> Result<Self> {
         Ok(Self {
             root: Arc::new(Root::new(path, backend)?),
@@ -133,6 +165,7 @@ impl FileTransferHost {
             completed: Mutex::default(),
             sender_namespace: None,
             approve_distribution: None,
+            temporary: Mutex::default(),
         })
     }
 
@@ -167,7 +200,9 @@ impl FileTransferHost {
         .send(&mut stream)
         .await?;
         let namespace = self.sender_namespace.as_ref().and_then(|resolve| resolve(credential)).unwrap_or(credential);
-        let mut session = Session { root: self.root.clone(), namespace, checksums, transfer: None, inactive: None, partial: None, distribution_items: None };
+        let temporary = self.temporary.lock().unwrap().get(&credential).and_then(Weak::upgrade);
+        let mut session =
+            Session { root: self.root.clone(), namespace, checksums, transfer: None, inactive: None, partial: None, distribution_items: None, temporary };
         let mut grant = None;
         if distribution {
             let Some(approve) = self.approve_distribution.as_ref().filter(|_| checksums) else { return Ok(()) };
@@ -408,6 +443,9 @@ impl FileTransferHost {
         let mut upload = disk(move || Upload::open(&root, namespace, id, request, resume, &permission)).await?;
         if session.distribution_items.is_some() && session.partial.as_ref().is_none_or(|old| old.name != upload.staging) {
             session.partial = Some(GrantPartial { directory: upload.staging_dir.clone(), name: upload.staging.clone() });
+        }
+        if let Some(temporary) = session.temporary.as_ref().filter(|_| session.distribution_items.is_none()) {
+            temporary.names.lock().unwrap().insert(upload.staging.clone());
         }
         upload.file.seek(SeekFrom::Start(upload.offset)).await?;
         let resume_offset = upload.offset;

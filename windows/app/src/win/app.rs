@@ -265,12 +265,14 @@ struct DirectFileGrant {
     /// Names this grant's uploads; no stored credential ever has it.
     credential: Uuid,
     live: Arc<AtomicBool>,
+    /// Deletes what this grant left unfinished once it is revoked and its channels have closed.
+    uploads: Option<Arc<quietdesk_core::file_transfer::TemporaryUploads>>,
 }
 
 impl DirectFiles {
     fn allow(&mut self, viewer: Uuid) {
         self.revoke();
-        self.grant = Some(DirectFileGrant { viewer, credential: Uuid::new_v4(), live: Arc::new(AtomicBool::new(true)) });
+        self.grant = Some(DirectFileGrant { viewer, credential: Uuid::new_v4(), live: Arc::new(AtomicBool::new(true)), uploads: None });
         self.open.store(true, Ordering::Release);
     }
 
@@ -289,8 +291,11 @@ impl DirectFiles {
         self.grant.as_ref().is_some_and(|grant| grant.viewer == viewer) && self.revoke()
     }
 
-    fn serve(&self, host: &mut quietdesk_core::standalone_host::StandaloneHost, stream: tls::SecureStream) {
-        let Some(grant) = self.grant.as_ref() else { return };
+    fn serve(&mut self, host: &mut quietdesk_core::standalone_host::StandaloneHost, stream: tls::SecureStream) {
+        let Some(grant) = self.grant.as_mut() else { return };
+        if grant.uploads.is_none() {
+            grant.uploads = host.temporary_uploads(grant.credential);
+        }
         let live = grant.live.clone();
         // Port mapping never arrives here, so nothing is ever asked.
         host.accept(stream, ChannelRole::Files, grant.credential, move || live.load(Ordering::Acquire), |_| oneshot::channel().1);
@@ -2782,6 +2787,51 @@ mod pairing_code_file_tests {
         assert_eq!(DirectFiles::approved(Some(shown), None, |_| true), None);
         assert_eq!(DirectFiles::approved(Some(shown), Some(shown), |_| false), None);
         assert_eq!(DirectFiles::approved(None, Some(shown), |_| true), None);
+    }
+
+    #[tokio::test]
+    async fn uploads_a_grant_left_unfinished_are_deleted_when_it_ends() {
+        use quietdesk_core::file_transfer::{TransferAction, TransferOutcome};
+        timeout(Duration::from_secs(30), async {
+            let path = std::env::temp_dir().join(format!("quietdesk-direct-files-{}", Uuid::new_v4()));
+            let _fixture = Fixture(path.clone());
+            let directory = path.join("host");
+            std::fs::create_dir_all(&directory).unwrap();
+            let unfinished = || std::fs::read_dir(path.join(".quietdesk-upload-staging")).unwrap().count();
+            let key = PairingKey::generate().unwrap();
+            let (port, steps, server) = host(&key, &directory).await;
+            let viewer = Uuid::new_v4();
+            steps.send(Step::Allow(viewer)).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            let source = path.join("sample.bin");
+            std::fs::write(&source, vec![7; 550_000]).unwrap();
+            let pause = |done: u64, _| if done == 0 { TransferAction::Continue } else { TransferAction::Pause };
+            // One upload is paused on a channel that then closes, one on a channel that stays open, and one finishes.
+            let mut closed = FileTransferViewer::connect(tls::connect_files("127.0.0.1", port, &key).await.unwrap(), "Fixture").await.unwrap();
+            let file = tokio::fs::File::open(&source).await.unwrap();
+            assert_eq!(closed.upload_task(file, "closed.bin".into(), "/".into(), Uuid::new_v4(), false, pause).await.unwrap(), TransferOutcome::Paused);
+            drop(closed);
+            let mut open = FileTransferViewer::connect(tls::connect_files("127.0.0.1", port, &key).await.unwrap(), "Fixture").await.unwrap();
+            let file = tokio::fs::File::open(&source).await.unwrap();
+            assert_eq!(open.upload_task(file, "open.bin".into(), "/".into(), Uuid::new_v4(), false, pause).await.unwrap(), TransferOutcome::Paused);
+            assert_eq!(open.upload(&source, "/".into(), |_, _| {}).await.unwrap(), 550_000);
+            assert_eq!(unfinished(), 2);
+
+            // The next grant gets another namespace, so nothing could resume or discard these any more.
+            steps.send(Step::End(viewer)).unwrap();
+            let cleared = async {
+                while unfinished() != 0 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            };
+            timeout(Duration::from_secs(5), cleared).await.expect("the ended grant leaves no partial upload behind");
+            assert_eq!(std::fs::read(directory.join("sample.bin")).unwrap().len(), 550_000);
+            assert!(!directory.join("closed.bin").exists() && !directory.join("open.bin").exists());
+            server.abort();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
