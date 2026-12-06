@@ -848,11 +848,11 @@ impl Workspace {
                 ),
                 (multiline, TAILSCALE_STATUS, "未启用", 14, 275, -14, 60),
                 (small, 0, "QuietDesk 连接地址", 14, 342, -14, 20),
-                (readonly, TAILSCALE_ADDRESS, "", 14, 365, -84, 30),
-                (Button, TAILSCALE_COPY, "复制地址", -78, 365, -14, 30),
-                (Button, TAILSCALE_LOGIN, "登录官方网络", 14, 410, 96, 31),
-                (Button, TAILSCALE_DISABLE, "停用", 117, 410, 49, 31),
-                (Button, TAILSCALE_LOGOUT, "退出账号", 173, 410, -14, 31),
+                (readonly, TAILSCALE_ADDRESS, "", 14, 365, -104, 30),
+                (Button, TAILSCALE_COPY, "复制地址", -96, 365, -14, 30),
+                (Button, TAILSCALE_LOGIN, "登录官方网络", 14, 418, 114, 31),
+                (Button, TAILSCALE_DISABLE, "停用", 134, 418, 54, 31),
+                (Button, TAILSCALE_LOGOUT, "退出账号", 194, 418, -14, 31),
             ],
         )?;
         add(
@@ -864,11 +864,11 @@ impl Workspace {
                 (Button, HEADSCALE_SAVE, "保存", -65, 237, -14, 30),
                 (multiline, HEADSCALE_STATUS, "未启用", 14, 275, -14, 60),
                 (small, 0, "QuietDesk 连接地址", 14, 342, -14, 20),
-                (readonly, HEADSCALE_ADDRESS, "", 14, 365, -84, 30),
-                (Button, HEADSCALE_COPY, "复制地址", -78, 365, -14, 30),
-                (Button, HEADSCALE_LOGIN, "登录自建网络", 14, 410, 96, 31),
-                (Button, HEADSCALE_DISABLE, "停用", 117, 410, 49, 31),
-                (Button, HEADSCALE_LOGOUT, "退出账号", 173, 410, -14, 31),
+                (readonly, HEADSCALE_ADDRESS, "", 14, 365, -104, 30),
+                (Button, HEADSCALE_COPY, "复制地址", -96, 365, -14, 30),
+                (Button, HEADSCALE_LOGIN, "登录自建网络", 14, 418, 114, 31),
+                (Button, HEADSCALE_DISABLE, "停用", 134, 418, 54, 31),
+                (Button, HEADSCALE_LOGOUT, "退出账号", 194, 418, -14, 31),
             ],
         )?;
         add(Area::Page(Keyboard), &[(title, 0, "键盘与快捷键", 0, 88, 0, 36), (subtitle, 0, "按本机在远程连接中的角色设置修饰键。", 0, 129, 0, 23)])?;
@@ -1467,7 +1467,11 @@ impl Workspace {
                 full(288, 377);
                 rule(332);
             }
-            Page::Tailscale => columns(160, 456),
+            Page::Tailscale => {
+                columns(160, 463);
+                rule_in(Area::Left(page), 406);
+                rule_in(Area::Right(page), 406);
+            }
             Page::AccountLines => {
                 for (row, visibility) in self.account_lines.get().iter().enumerate() {
                     if visibility.row {
