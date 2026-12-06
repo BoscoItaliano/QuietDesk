@@ -56,6 +56,7 @@ pub(super) enum NavigationIcon {
     Clipboard,
     FullScreen,
     More,
+    Keyboard,
 }
 
 #[derive(Clone, Copy)]
@@ -695,6 +696,13 @@ impl Theme {
                     for dot in [3, 6, 9] {
                         rect(dot, 6, dot + 2, 8);
                     }
+                }
+                NavigationIcon::Keyboard => {
+                    let _ = RoundRect(dc, at_x(0), at_y(2), at_x(15), at_y(13), self.scale(3), self.scale(3));
+                    for key in [3, 6, 9] {
+                        rect(key, 5, key + 2, 7);
+                    }
+                    line(&[point(4, 10), point(11, 10)]);
                 }
                 NavigationIcon::Ready => {
                     line(&[point(7, 1), point(13, 4), point(12, 9), point(7, 13), point(2, 9), point(1, 4), point(7, 1)]);

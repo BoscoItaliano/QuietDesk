@@ -43,6 +43,7 @@ pub(super) const MENU_GAMEPAD: usize = 139;
 pub(super) const MENU_REQUEST_CONTROL: usize = 140;
 pub(super) const MENU_WITHDRAW_CONTROL: usize = 141;
 pub(super) const MENU_SCREENSHOT: usize = 142;
+pub(super) const TOOL_INPUT: usize = 143;
 pub(super) const MENU_QUALITY: usize = 200;
 pub(super) const MENU_PRESET: usize = 210;
 pub(super) const MENU_SCENARIO: usize = 220;
@@ -61,11 +62,12 @@ const GROUP_PAD: i32 = 4;
 /// Where the second toolbar group starts.
 const GROUP_SPLIT: usize = 4;
 /// Toolbar buttons in tab order, each with the gap that follows it. The wide gap separates the two groups.
-const TOOLBAR: [(usize, PCWSTR, i32); 7] = [
+const TOOLBAR: [(usize, PCWSTR, i32); 8] = [
     (TOOL_DISPLAY, w!("显示器 ▾"), 2),
     (TOOL_QUALITY, w!("画质 ▾"), 2),
-    (MENU_REMOTE_AUDIO, w!("远端声音"), 2),
+    (TOOL_INPUT, w!("键鼠 ▾"), 2),
     (TOOL_CLIPBOARD, w!("剪贴板 ▾"), 2 * GROUP_PAD + 8),
+    (MENU_REMOTE_AUDIO, w!("远端声音"), 2),
     (MENU_FULL_SCREEN, w!("全屏"), 2),
     (TOOL_MORE, w!("更多操作 ▾"), 2),
     (TOOL_SETTINGS, w!("会话设置 ▾"), 0),
@@ -74,8 +76,9 @@ const TOOLBAR: [(usize, PCWSTR, i32); 7] = [
 const ICONS: [NavigationIcon; TOOLBAR.len()] = [
     NavigationIcon::Computer,
     NavigationIcon::Options,
-    NavigationIcon::Sound,
+    NavigationIcon::Keyboard,
     NavigationIcon::Clipboard,
+    NavigationIcon::Sound,
     NavigationIcon::FullScreen,
     NavigationIcon::More,
     NavigationIcon::Settings,
@@ -183,6 +186,7 @@ pub(super) struct Chrome {
     latency: Option<String>,
     tailnet_route: Option<String>,
     quality: Rc<Popup>,
+    input: Rc<Popup>,
     clipboard: Rc<Popup>,
     more: Rc<Popup>,
     settings: Rc<Popup>,
@@ -209,12 +213,17 @@ impl Chrome {
                 }
             }
             let clipboard = Popup::items(&[(MENU_SEND_CLIPBOARD, w!("发送本机剪贴板文字")), (MENU_REQUEST_CLIPBOARD, w!("获取远端剪贴板文字"))])?;
-            let more = Popup::items(&[
+            // Each input command lives in this menu only, so its tick and enabled state have one home.
+            let input = Popup::items(&[
                 (MENU_RELEASE, L::release_shortcut.wide()),
                 (MENU_REQUEST_CONTROL, L::request_control.wide()),
                 (MENU_WITHDRAW_CONTROL, L::withdraw_control.wide()),
                 (MENU_RELATIVE_MOUSE, w!("相对鼠标")),
                 (MENU_GAMEPAD, w!("手柄转发（当前会话不可用）")),
+                (0, PCWSTR::null()),
+                (MENU_CAPS_ACTIONS, w!("独立转发 Caps Lock（短按切输入法，长按切大写）")),
+            ])?;
+            let more = Popup::items(&[
                 (MENU_PORT_MAPPING, w!("TCP 端口映射…")),
                 (MENU_EXTENSIONS, w!("会话工具…")),
                 (MENU_PDF_PRINT, w!("PDF 打印")),
@@ -234,12 +243,7 @@ impl Chrome {
                 // Keep disconnect at the bottom of the native menu.
                 InsertMenuW(more.0, MENU_DISCONNECT as u32, MF_BYCOMMAND | MF_STRING, id, PCWSTR(title.as_ptr()))?;
             }
-            let settings = Popup::items(&[
-                (MENU_CAPS_ACTIONS, w!("独立转发 Caps Lock（短按切输入法，长按切大写）")),
-                (MENU_AUTO_CLIPBOARD, w!("自动同步剪贴板")),
-                (0, PCWSTR::null()),
-                (MENU_FULL_SCREEN, w!("全屏\tCtrl+Alt+Enter")),
-            ])?;
+            let settings = Popup::items(&[(MENU_AUTO_CLIPBOARD, w!("自动同步剪贴板")), (0, PCWSTR::null()), (MENU_FULL_SCREEN, w!("全屏\tCtrl+Alt+Enter"))])?;
             let control = |class, title, id, style| {
                 CreateWindowExW(WINDOW_EX_STYLE(0), class, title, WS_CHILD | style, 0, 0, 0, 0, Some(window), Some(HMENU(id as _)), Some(instance), None)
             };
@@ -261,6 +265,7 @@ impl Chrome {
                 latency: None,
                 tailnet_route: None,
                 quality: Rc::new(quality),
+                input,
                 clipboard,
                 more,
                 settings,
@@ -405,6 +410,7 @@ impl Chrome {
         let popup = match id {
             TOOL_DISPLAY => display,
             TOOL_QUALITY => &self.quality,
+            TOOL_INPUT => &self.input,
             TOOL_CLIPBOARD => &self.clipboard,
             TOOL_MORE => &self.more,
             TOOL_SETTINGS => &self.settings,
@@ -425,7 +431,7 @@ impl Chrome {
         unsafe {
             self.enable_button(TOOL_QUALITY, connected);
             self.enable_button(TOOL_CLIPBOARD, connected);
-            self.more.set_item(MENU_RELEASE, connected, false);
+            self.input.set_item(MENU_RELEASE, connected, false);
             self.more.set_item(MENU_EXTENSIONS, connected, false);
             self.more.set_item(MENU_SCREENSHOT, connected, false);
             if !connected {
@@ -453,7 +459,7 @@ impl Chrome {
     pub(super) fn set_action(&self, id: usize, enabled: bool, selected: bool) {
         unsafe {
             match id {
-                MENU_CAPS_ACTIONS | MENU_AUTO_CLIPBOARD => self.settings.set_item(id, enabled, selected),
+                MENU_AUTO_CLIPBOARD => self.settings.set_item(id, enabled, selected),
                 MENU_SEND_CLIPBOARD | MENU_REQUEST_CLIPBOARD => {
                     let title = match (id, enabled) {
                         (MENU_SEND_CLIPBOARD, true) => w!("发送本机剪贴板文字"),
@@ -466,12 +472,11 @@ impl Chrome {
                 }
                 MENU_GAMEPAD => {
                     let title = if enabled { w!("手柄转发") } else { w!("手柄转发（当前会话不可用）") };
-                    let _ = ModifyMenuW(self.more.0, id as u32, MF_BYCOMMAND | MF_STRING, id, title);
-                    self.more.set_item(id, enabled, selected);
+                    let _ = ModifyMenuW(self.input.0, id as u32, MF_BYCOMMAND | MF_STRING, id, title);
+                    self.input.set_item(id, enabled, selected);
                 }
-                MENU_RELATIVE_MOUSE | MENU_ANNOTATE | MENU_CLEAR_ANNOTATION | MENU_TALK | MENU_LISTEN | MENU_REQUEST_CONTROL | MENU_WITHDRAW_CONTROL => {
-                    self.more.set_item(id, enabled, selected)
-                }
+                MENU_CAPS_ACTIONS | MENU_RELATIVE_MOUSE | MENU_REQUEST_CONTROL | MENU_WITHDRAW_CONTROL => self.input.set_item(id, enabled, selected),
+                MENU_ANNOTATE | MENU_CLEAR_ANNOTATION | MENU_TALK | MENU_LISTEN => self.more.set_item(id, enabled, selected),
                 MENU_REMOTE_AUDIO => {
                     let button = self.button(id);
                     let label = if selected { w!("关闭声音") } else { w!("开启声音") };
@@ -623,6 +628,28 @@ mod tests {
     }
 
     #[test]
+    fn each_input_command_is_offered_by_the_input_menu_alone() {
+        let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }.unwrap().0);
+        let parent =
+            unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("fixture"), WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, None, None, None, None) }.unwrap();
+        let chrome = unsafe { Chrome::new(parent, instance, 96, true) }.unwrap();
+        let offers = |popup: &Popup, id: usize| unsafe { GetMenuState(popup.0, id as u32, MF_BYCOMMAND) } != u32::MAX;
+        for id in [MENU_RELEASE, MENU_REQUEST_CONTROL, MENU_WITHDRAW_CONTROL, MENU_RELATIVE_MOUSE, MENU_GAMEPAD, MENU_CAPS_ACTIONS] {
+            assert!(offers(&chrome.input, id), "the input menu lacks command {id}");
+            for other in [&chrome.quality, &chrome.clipboard, &chrome.more, &chrome.settings] {
+                assert!(!offers(other, id), "command {id} is also offered outside the input menu");
+            }
+            if id == MENU_RELEASE {
+                chrome.set_connected(true);
+            } else {
+                chrome.set_action(id, true, true);
+            }
+            assert_eq!(unsafe { GetMenuState(chrome.input.0, id as u32, MF_BYCOMMAND) } & (MF_GRAYED.0 | MF_DISABLED.0), 0);
+        }
+        unsafe { DestroyWindow(parent) }.unwrap();
+    }
+
+    #[test]
     fn the_session_toolbar_shows_whole_labels_down_to_the_smallest_window() {
         for dpi in [96, 144, 192] {
             let scale = |value: i32| value * dpi as i32 / 96;
@@ -631,8 +658,8 @@ mod tests {
                 unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("fixture"), WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, None, None, None, None) }
                     .unwrap();
             let chrome = unsafe { Chrome::new(parent, instance, dpi, true) }.unwrap();
-            assert!(chrome.min_client_width() <= scale(760), "the toolbar needs {} px at {dpi} dpi", chrome.min_client_width());
-            for width in [chrome.min_client_width(), scale(760), scale(1100)] {
+            assert!(chrome.min_client_width() <= scale(850), "the toolbar needs {} px at {dpi} dpi", chrome.min_client_width());
+            for width in [chrome.min_client_width(), scale(900), scale(1100)] {
                 let client = RECT { right: width, bottom: scale(320), ..Default::default() };
                 unsafe { chrome.layout(client, false) };
                 let needed = chrome.button_widths();

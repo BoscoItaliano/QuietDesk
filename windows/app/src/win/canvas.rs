@@ -2341,6 +2341,9 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 if id == TOOL_QUALITY && (*canvas).professional_quality {
                     (*canvas).update_quality_menu();
                 }
+                if id == TOOL_INPUT {
+                    (*canvas).update_input_menu();
+                }
                 if id == TOOL_MORE {
                     (*canvas).update_input_menu();
                     (*canvas).refresh_tools();
