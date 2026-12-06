@@ -205,6 +205,8 @@ pub struct Platform {
     pub(super) microphone: Option<Microphone>,
 }
 
+const IDLE_INTERVAL: Duration = Duration::from_millis(66);
+
 impl Platform {
     pub fn new(
         source: Source,
@@ -419,6 +421,9 @@ impl HostPlatform for Platform {
             };
             let mut assembler = H264FrameAssembler::default();
             let interval = Duration::from_secs_f64(1.0 / settings.frames_per_second as f64);
+            // After a second without changes the screen is polled less often until it changes.
+            let idle_after = settings.frames_per_second;
+            let mut unchanged = 0;
             while !worker.stop.load(Ordering::Acquire) && desktop.borrow().is_none() {
                 let started = Instant::now();
                 if !worker.paused.load(Ordering::Acquire) && frames.has_credit() {
@@ -444,6 +449,7 @@ impl HostPlatform for Platform {
                         }
                         return;
                     }
+                    unchanged = if len > 0 { 0 } else { unchanged + 1 };
                     if len > 0 {
                         let bytes = unsafe { std::slice::from_raw_parts(bytes, len as usize) };
                         let Ok(Some(frame)) = assembler.assemble(bytes) else {
@@ -462,6 +468,11 @@ impl HostPlatform for Platform {
                         worker.key.store(true, Ordering::Release);
                     }
                 }
+                let interval = if portal.is_none() && unchanged > idle_after {
+                    interval.max(IDLE_INTERVAL)
+                } else {
+                    interval
+                };
                 std::thread::sleep(interval.saturating_sub(started.elapsed()));
             }
         });

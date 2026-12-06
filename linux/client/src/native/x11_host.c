@@ -222,6 +222,8 @@ typedef struct {
     struct SwsContext *scale;
     uint32_t size;
     int64_t pts;
+    xcb_get_image_reply_t *previous;
+    int settle;
 } Encoder;
 
 void qd_encoder_free(Encoder *encoder) {
@@ -230,6 +232,7 @@ void qd_encoder_free(Encoder *encoder) {
     av_frame_free(&encoder->frame);
     av_packet_free(&encoder->packet);
     sws_freeContext(encoder->scale);
+    free(encoder->previous);
     qd_screen_free(encoder->screen);
     free(encoder);
 }
@@ -291,6 +294,8 @@ int qd_encoder_pixels(Encoder *encoder, int key, const uint8_t *pixels, int pitc
     return encoder->packet->size;
 }
 
+#define SETTLE_FRAMES 3
+
 // A resize discards the frame and leaves the recovery transaction to the shared host.
 int qd_encoder_frame(Encoder *encoder, int key, const uint8_t **bytes) {
     Screen *screen = encoder->screen;
@@ -305,9 +310,24 @@ int qd_encoder_frame(Encoder *encoder, int key, const uint8_t **bytes) {
         free(image);
         return 0;
     }
-    int result = -1;
-    if (image && xcb_get_image_data_length(image) == 4 * width * height)
-        result = qd_encoder_pixels(encoder, key, xcb_get_image_data(image), width * 4, bytes);
-    free(image);
-    return result;
+    if (!image || xcb_get_image_data_length(image) != 4 * width * height) {
+        free(image);
+        return -1;
+    }
+    // An unchanged screen is not converted or encoded again. A few frames after the last change
+    // are still sent so the encoder can finish refining the picture the viewer keeps looking at.
+    size_t length = (size_t)4 * width * height;
+    if (encoder->previous &&
+        !memcmp(xcb_get_image_data(encoder->previous), xcb_get_image_data(image), length)) {
+        if (!key && !encoder->settle) {
+            free(image);
+            return 0;
+        }
+        if (encoder->settle) encoder->settle--;
+    } else {
+        encoder->settle = SETTLE_FRAMES;
+    }
+    free(encoder->previous);
+    encoder->previous = image;
+    return qd_encoder_pixels(encoder, key, xcb_get_image_data(image), width * 4, bytes);
 }
