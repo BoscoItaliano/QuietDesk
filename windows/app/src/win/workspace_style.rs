@@ -215,6 +215,10 @@ impl Theme {
         round_box(dc, rect, self.scale(20), self.surface_color(Surface::Card), self.surface_color(Surface::Hairline));
     }
 
+    pub(super) fn field(&self, dc: HDC, rect: &RECT, surface: Surface) {
+        round_box(dc, rect, self.scale(12), self.surface_color(surface), self.surface_color(Surface::Hairline));
+    }
+
     pub(super) fn app_mark(&self, dc: HDC, x: i32, y: i32) {
         let color = if self.palette.high_contrast { self.color(TextTone::Ink) } else { self.palette.primary };
         unsafe {

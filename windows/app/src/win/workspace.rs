@@ -298,7 +298,8 @@ impl Kind {
     }
 
     fn native(self) -> (PCWSTR, WINDOW_STYLE, WINDOW_EX_STYLE) {
-        let edge = WS_EX_CLIENTEDGE;
+        // Fields and tables sit inside a rounded frame painted by the workspace instead of a sunken system edge.
+        let edge = WINDOW_EX_STYLE(0);
         let tab = WS_TABSTOP.0;
         let (class, style, extended) = match self {
             Self::Label(..) => (w!("STATIC"), SS_NOPREFIX.0 | SS_ENDELLIPSIS.0, WINDOW_EX_STYLE(0)),
@@ -344,6 +345,8 @@ struct Control {
     kind: Kind,
     // Negative x/y are right/bottom offsets. Nonpositive width/height fill to that edge.
     bounds: (i32, i32, i32, i32),
+    /// The rounded frame painted behind a field, list or table, in client coordinates.
+    frame: Cell<Option<RECT>>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -398,7 +401,7 @@ impl Workspace {
                 if matches!(kind, Table) {
                     device_table::initialize(hwnd)?;
                 }
-                controls.push(Control { window: hwnd, id, area, kind, bounds: (x, y, width, height) });
+                controls.push(Control { window: hwnd, id, area, kind, bounds: (x, y, width, height), frame: Cell::new(None) });
             }
             Ok(())
         };
@@ -1329,6 +1332,7 @@ impl Workspace {
                     _ => true,
                 };
             if !visible {
+                control.frame.set(None);
                 let _ = unsafe { ShowWindow(control.window, SW_HIDE) };
                 continue;
             }
@@ -1356,7 +1360,15 @@ impl Workspace {
                     theme.scale(width)
                 };
                 let height = if height <= 0 { client.bottom + theme.scale(height) - y } else { theme.scale(height) };
-                (left + x, y, width.max(0), height.max(0))
+                let (x, width, height) = (left + x, width.max(0), height.max(0));
+                let inset = match control.kind {
+                    Kind::Edit { .. } => Some((theme.scale(9), ((height - theme.scale(20)) / 2).max(theme.scale(2)))),
+                    Kind::RosterList | Kind::Table => Some((theme.scale(4), theme.scale(4))),
+                    _ => None,
+                };
+                control.frame.set(inset.map(|_| RECT { left: x, top: y, right: x + width, bottom: y + height }));
+                let (dx, dy) = inset.unwrap_or_default();
+                (x + dx, y + dy, (width - 2 * dx).max(0), (height - 2 * dy).max(0))
             };
             let hidden = unsafe { GetWindowLongPtrW(control.window, GWL_STYLE) } as u32 & WS_VISIBLE.0 == 0;
             unsafe {
@@ -1512,8 +1524,18 @@ impl Workspace {
                 full(252, 434);
             }
         }
+        self.paint_field_frames(dc, &theme);
         unsafe {
             let _ = EndPaint(self.window, &paint);
+        }
+    }
+
+    fn paint_field_frames(&self, dc: HDC, theme: &Theme) {
+        for control in &self.controls {
+            if let Some(frame) = control.frame.get() {
+                let surface = if matches!(control.kind, Kind::Edit { read_only: true, .. }) { Surface::Inset } else { Surface::Card };
+                theme.field(dc, &frame, surface);
+            }
         }
     }
 
