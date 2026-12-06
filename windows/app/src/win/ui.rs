@@ -4263,10 +4263,7 @@ fn workspace_enter(window: HWND, message: &MSG) -> bool {
             | DIAGNOSTIC_EXPORT | ABOUT | DETAIL_READY | MANAGE_RECORDS | FINISH_MANAGING | AUTHORIZED_DEVICES | DRAFT_DISPLAY | DRAFT_TRANSPORT
             | RETURN_CONNECTION | FORGET | TAB_ACCOUNT_LINES | LINE_WEB | LINE_PREV | LINE_NEXT | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH
             | ID_LIST_BACK | ID_LIST_ADD | ID_LIST_REMOVE | ID_VISIT_BLOCK | ID_VISIT_REPORT | HOST_SESSION_TOOLS | MACHINE_DISABLE | MACHINE_RESERVE
-            | MACHINE_DEVICE | MACHINE_LOOKUP | MACHINE_CONFIRM | MACHINE_REVOKE => {
-                SendMessageW(message.hwnd, BM_CLICK, None, None);
-            }
-            OUTBOUND_PROXY => {
+            | MACHINE_DEVICE | MACHINE_LOOKUP | MACHINE_CONFIRM | MACHINE_REVOKE | OUTBOUND_PROXY => {
                 SendMessageW(message.hwnd, BM_CLICK, None, None);
             }
             id if account_lines::command(id).is_some() => {
