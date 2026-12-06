@@ -1862,6 +1862,10 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 tools.allow_summary(allow);
                 self.update_tool_policy(events)
             }
+            HostToolCommand::AllowScreenshot(allow) => {
+                tools.allow_screenshot(allow);
+                self.update_tool_policy(events)
+            }
             HostToolCommand::AllowRecording(allow) => {
                 tools.allow_recording(allow);
                 self.update_tool_policy(events)?;

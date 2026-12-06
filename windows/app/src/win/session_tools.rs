@@ -322,6 +322,10 @@ impl ToolView {
             let text = if summary_allowed { "收回系统摘要权限" } else { "允许对方请求系统摘要" };
             choices.push((text, Choice::Summary));
         }
+        if self.allowed(SessionPermission::VIEW) {
+            let allowed = self.allowed(SessionPermission::SCREENSHOT);
+            choices.push((if allowed { "收回截图权限" } else { "允许对方在本次会话保存截图" }, Choice::AllowScreenshot(!allowed)));
+        }
         if self.recording {
             let allowed = self.allowed(SessionPermission::RECORDING);
             let label = if allowed { "收回录制权限" } else { "允许对方申请录制" };
@@ -345,6 +349,7 @@ impl ToolView {
             Choice::AllowTalkToHost(allow) => Some(Command::AllowTalkToHost(allow)),
             Choice::AllowTalkToViewer(allow) => Some(Command::AllowTalkToViewer(allow)),
             Choice::AllowRecording(allow) => Some(Command::AllowRecording(allow)),
+            Choice::AllowScreenshot(allow) => Some(Command::AllowScreenshot(allow)),
             Choice::DecideRecording(ticket, allow) => Some(Command::DecideRecording(ticket, allow)),
             Choice::StopRecording => Some(Command::StopRecording),
             _ => None,
@@ -384,6 +389,7 @@ enum Choice {
     StartRecording(bool),
     StopRecording,
     AllowRecording(bool),
+    AllowScreenshot(bool),
     AllowAnnotation(bool),
     AllowPen(bool),
     AllowTouch(bool),
