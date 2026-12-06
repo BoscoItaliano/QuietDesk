@@ -799,7 +799,7 @@ private struct SessionToolGroup<Content: View>: View {
 private struct SessionToolToggleStyle: ToggleStyle {
     func makeBody(configuration: Configuration) -> some View {
         HStack(spacing: 8) {
-            configuration.label
+            configuration.label.accessibilityHidden(true)
             Spacer(minLength: 8)
             Toggle(isOn: configuration.$isOn) { configuration.label }
                 .labelsHidden()
