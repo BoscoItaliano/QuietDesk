@@ -57,6 +57,7 @@ pub(super) enum NavigationIcon {
     FullScreen,
     More,
     Keyboard,
+    Close,
 }
 
 #[derive(Clone, Copy)]
@@ -65,9 +66,19 @@ pub(super) enum ButtonKind {
     Secondary,
     SidebarAction,
     Danger,
-    Navigation { selected: bool, icon: Option<NavigationIcon> },
-    Tab { selected: bool },
-    Tool { selected: bool, icon: Option<NavigationIcon> },
+    /// A destructive action in a toolbar: the danger colours with the toolbar's icon and weight.
+    DangerTool,
+    Navigation {
+        selected: bool,
+        icon: Option<NavigationIcon>,
+    },
+    Tab {
+        selected: bool,
+    },
+    Tool {
+        selected: bool,
+        icon: Option<NavigationIcon>,
+    },
 }
 
 struct Palette {
@@ -495,7 +506,7 @@ impl Theme {
                 };
                 (Surface::Sidebar, fill, border, hot_text, FontRole::Emphasis, Some(NavigationIcon::Add), DT_LEFT)
             }
-            ButtonKind::Danger => {
+            ButtonKind::Danger | ButtonKind::DangerTool => {
                 let fill = if !enabled {
                     palette.disabled_fill
                 } else if hot {
@@ -505,7 +516,11 @@ impl Theme {
                 };
                 let outline = if palette.high_contrast { border } else { fill };
                 let text = if hot && palette.high_contrast { palette.selection_text } else { palette.danger };
-                (Surface::Card, fill, outline, text, FontRole::Emphasis, None, DT_CENTER)
+                if matches!(kind, ButtonKind::DangerTool) {
+                    (Surface::Card, fill, outline, text, FontRole::Body, Some(NavigationIcon::Close), DT_CENTER)
+                } else {
+                    (Surface::Card, fill, outline, text, FontRole::Emphasis, None, DT_CENTER)
+                }
             }
             ButtonKind::Navigation { selected, icon } => {
                 let (fill, text, role) = if selected || pressed {
@@ -703,6 +718,10 @@ impl Theme {
                         rect(key, 5, key + 2, 7);
                     }
                     line(&[point(4, 10), point(11, 10)]);
+                }
+                NavigationIcon::Close => {
+                    line(&[point(3, 3), point(12, 12)]);
+                    line(&[point(11, 3), point(2, 12)]);
                 }
                 NavigationIcon::Ready => {
                     line(&[point(7, 1), point(13, 4), point(12, 9), point(7, 13), point(2, 9), point(1, 4), point(7, 1)]);

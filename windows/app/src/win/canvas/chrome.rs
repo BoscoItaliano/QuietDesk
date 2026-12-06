@@ -62,7 +62,7 @@ const GROUP_PAD: i32 = 4;
 /// Where the second toolbar group starts.
 const GROUP_SPLIT: usize = 4;
 /// Toolbar buttons in tab order, each with the gap that follows it. The wide gap separates the two groups.
-const TOOLBAR: [(usize, PCWSTR, i32); 8] = [
+const TOOLBAR: [(usize, PCWSTR, i32); 9] = [
     (TOOL_DISPLAY, w!("显示器 ▾"), 2),
     (TOOL_QUALITY, w!("画质 ▾"), 2),
     (TOOL_INPUT, w!("键鼠 ▾"), 2),
@@ -70,7 +70,8 @@ const TOOLBAR: [(usize, PCWSTR, i32); 8] = [
     (MENU_REMOTE_AUDIO, w!("远端声音"), 2),
     (MENU_FULL_SCREEN, w!("全屏"), 2),
     (TOOL_MORE, w!("更多操作 ▾"), 2),
-    (TOOL_SETTINGS, w!("会话设置 ▾"), 0),
+    (TOOL_SETTINGS, w!("会话设置 ▾"), 2),
+    (MENU_DISCONNECT, w!("断开"), 0),
 ];
 /// The icon drawn before each toolbar label, in the same order.
 const ICONS: [NavigationIcon; TOOLBAR.len()] = [
@@ -82,6 +83,7 @@ const ICONS: [NavigationIcon; TOOLBAR.len()] = [
     NavigationIcon::FullScreen,
     NavigationIcon::More,
     NavigationIcon::Settings,
+    NavigationIcon::Close,
 ];
 /// The icon and the gap before the label, as `Theme::draw_button` lays them out.
 const ICON_SPACE: i32 = 20;
@@ -492,7 +494,8 @@ impl Chrome {
         let Some(index) = self.buttons.iter().position(|&button| button == item.hwndItem) else {
             return false;
         };
-        self.theme.draw_button(item, ButtonKind::Tool { selected: false, icon: Some(ICONS[index]) });
+        let kind = if TOOLBAR[index].0 == MENU_DISCONNECT { ButtonKind::DangerTool } else { ButtonKind::Tool { selected: false, icon: Some(ICONS[index]) } };
+        self.theme.draw_button(item, kind);
         true
     }
 
@@ -658,8 +661,8 @@ mod tests {
                 unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("fixture"), WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, None, None, None, None) }
                     .unwrap();
             let chrome = unsafe { Chrome::new(parent, instance, dpi, true) }.unwrap();
-            assert!(chrome.min_client_width() <= scale(850), "the toolbar needs {} px at {dpi} dpi", chrome.min_client_width());
-            for width in [chrome.min_client_width(), scale(900), scale(1100)] {
+            assert!(chrome.min_client_width() <= scale(930), "the toolbar needs {} px at {dpi} dpi", chrome.min_client_width());
+            for width in [chrome.min_client_width(), scale(960), scale(1100)] {
                 let client = RECT { right: width, bottom: scale(320), ..Default::default() };
                 unsafe { chrome.layout(client, false) };
                 let needed = chrome.button_widths();
