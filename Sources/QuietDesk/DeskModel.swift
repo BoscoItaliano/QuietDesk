@@ -3077,6 +3077,13 @@ final class DeskModel: ObservableObject, Identifiable {
         return { .session(valid: { credentials.isCurrent(entry.credential.id) && ScreenLockState.isUnlockedOnConsole }) }
     }
 
+    /// Sharing from a signed-in Mac needs the six-digit password, so same-account devices never wait for someone here.
+    var needsUnattendedPassword: Bool {
+        guard services.account.snapshot?.phase == .loggedIn,
+              let owner = AccountInstallationBinding(snapshot: services.account.snapshot) else { return false }
+        return (try? UnattendedPassword.shared.load(owner))?.isCurrent() != true
+    }
+
     func unattendedPasswordChanged(enabled: Bool) {
         if enabled {
             accountHost.credentials.removeMode(.account, reason: "无人值守密码已变更，请重新连接")

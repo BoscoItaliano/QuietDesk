@@ -45,12 +45,8 @@ struct SharingView: View {
     @FocusState private var portFocused: Bool
 
     private var locked: Bool { model.active || model.working }
-    /// Sharing from a signed-in Mac needs the six-digit password, so same-account devices never wait for someone here.
-    private var hasUnattendedPassword: Bool {
-        guard let owner = AccountInstallationBinding(snapshot: model.services.account.snapshot) else { return true }
-        return (try? UnattendedPassword.shared.load(owner))?.isCurrent() == true
-    }
     private var listenerSettingsLocked: Bool { locked || model.mappingHosting || model.fileTransferHosting }
+    private var hasUnattendedPassword: Bool { !model.needsUnattendedPassword }
 
     init(model: DeskModel, openTraffic: @escaping () -> Void, openRelayWorkspace: (() -> Void)? = nil,
          updates: UpdateController? = nil) {
