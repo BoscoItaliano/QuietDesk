@@ -30,17 +30,73 @@ final class UnattendedPassword {
         pin.utf8.count == 6 && pin.utf8.allSatisfy { (48...57).contains($0) }
     }
 
+    /// Policies live in a file only this user can read, like the other host credentials. The login keychain
+    /// asked for the user's password whenever the app's signature changed, which nobody can answer on an
+    /// unattended Mac.
+    private struct Document: Codable {
+        var policies: [String: Policy] = [:]
+        /// Owners whose password was removed here, so a copy left in the keychain is not brought back.
+        var revoked: Set<String> = []
+    }
+
+    private let file: URL
+    private let readsLegacyKeychain: Bool
+
+    init(directory: URL = KeyStore.credentialsDirectory, readsLegacyKeychain: Bool = true) {
+        file = directory.appendingPathComponent("unattended-password.json")
+        self.readsLegacyKeychain = readsLegacyKeychain
+    }
+
     func load(_ owner: AccountInstallationBinding) throws -> Policy? {
-        var query = try key(owner)
+        let name = try account(owner)
+        let document = try read()
+        if let policy = document.policies[name] {
+            guard policy.salt.count == 32, policy.verifier.count == 32 else { throw Self.storageError }
+            return policy
+        }
+        guard readsLegacyKeychain, !document.revoked.contains(name), let policy = legacyPolicy(owner) else { return nil }
+        try? store(policy, for: owner)
+        return policy
+    }
+
+    /// A password saved by an earlier version. Never asks the user: an item the keychain will not hand over
+    /// silently counts as not set, and the owner sets a new password when sharing starts.
+    private func legacyPolicy(_ owner: AccountInstallationBinding) -> Policy? {
+        guard var query = try? key(owner) else { return nil }
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
+        query[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
         var result: CFTypeRef?
+        var interactive: DarwinBoolean = true
+        let restored = SecKeychainGetUserInteractionAllowed(&interactive) == errSecSuccess
+        SecKeychainSetUserInteractionAllowed(false)
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = result as? Data else { throw Self.storageError }
-        let policy = try JSONDecoder().decode(Policy.self, from: data)
-        guard policy.salt.count == 32, policy.verifier.count == 32 else { throw Self.storageError }
+        if restored { SecKeychainSetUserInteractionAllowed(interactive.boolValue) }
+        guard status == errSecSuccess, let data = result as? Data,
+              let policy = try? JSONDecoder().decode(Policy.self, from: data),
+              policy.salt.count == 32, policy.verifier.count == 32 else { return nil }
         return policy
+    }
+
+    private func read() throws -> Document {
+        guard FileManager.default.fileExists(atPath: file.path) else { return Document() }
+        do { return try JSONDecoder().decode(Document.self, from: Data(contentsOf: file)) }
+        catch { throw Self.storageError }
+    }
+
+    private func write(_ document: Document) throws {
+        do {
+            let manager = FileManager.default
+            try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                        attributes: [.posixPermissions: 0o700])
+            let temporary = file.deletingLastPathComponent().appendingPathComponent(".unattended-password-\(UUID().uuidString)")
+            guard manager.createFile(atPath: temporary.path, contents: try JSONEncoder().encode(document),
+                                     attributes: [.posixPermissions: 0o600]) else { throw Self.storageError }
+            guard rename(temporary.path, file.path) == 0 else {
+                try? manager.removeItem(at: temporary)
+                throw Self.storageError
+            }
+        } catch { throw Self.storageError }
     }
 
     func save(_ pin: String, expiresAt: Date?, for owner: AccountInstallationBinding) throws {
@@ -65,18 +121,19 @@ final class UnattendedPassword {
     static let rememberedLimit = 64
 
     private func store(_ policy: Policy, for owner: AccountInstallationBinding) throws {
-        let query = try key(owner)
-        let value: [String: Any] = [kSecValueData as String: try JSONEncoder().encode(policy)]
-        var status = SecItemUpdate(query as CFDictionary, value as CFDictionary)
-        if status == errSecItemNotFound {
-            status = SecItemAdd(query.merging(value) { _, new in new } as CFDictionary, nil)
-        }
-        guard status == errSecSuccess else { throw Self.storageError }
+        let name = try account(owner)
+        var document = try read()
+        document.policies[name] = policy
+        document.revoked.remove(name)
+        try write(document)
     }
 
     func remove(_ owner: AccountInstallationBinding) throws {
-        let status = SecItemDelete(try key(owner) as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else { throw Self.storageError }
+        let name = try account(owner)
+        var document = try read()
+        document.policies[name] = nil
+        document.revoked.insert(name)
+        try write(document)
     }
 
     func verify(_ pin: String, peer: UUID, policy: Policy, now: Date = Date()) throws -> String? {
@@ -122,14 +179,17 @@ final class UnattendedPassword {
         return output
     }
 
-    private func key(_ owner: AccountInstallationBinding) throws -> [String: Any] {
-        let identifier = SHA256.hash(data: try JSONEncoder.sorted.encode(owner))
-        return [kSecClass as String: kSecClassGenericPassword,
-                kSecAttrService as String: (Bundle.main.bundleIdentifier ?? "QuietDesk") + ".unattended-v1",
-                kSecAttrAccount as String: Data(identifier).base64EncodedString()]
+    private func account(_ owner: AccountInstallationBinding) throws -> String {
+        Data(SHA256.hash(data: try JSONEncoder.sorted.encode(owner))).base64EncodedString()
     }
 
-    private static var storageError: DeskError { .invalid(QuietDeskText.text("无法访问无人值守钥匙串设置")) }
+    private func key(_ owner: AccountInstallationBinding) throws -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: (Bundle.main.bundleIdentifier ?? "QuietDesk") + ".unattended-v1",
+         kSecAttrAccount as String: try account(owner)]
+    }
+
+    private static var storageError: DeskError { .invalid(QuietDeskText.text("无法读写无人值守密码设置")) }
 }
 
 private extension JSONEncoder {

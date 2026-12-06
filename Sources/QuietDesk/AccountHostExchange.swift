@@ -70,7 +70,9 @@ final class AccountHostExchange {
                     ? try UnattendedPassword.shared.load(owner) : nil
             }
             if let policy {
-                if let pin = decision.unattendedPIN, policy.isCurrent() {
+                // Viewers that cannot send the password yet still get in unattended once this Mac knows them.
+                let known = policy.isCurrent() && policy.remembers(decision.peer.uuid)
+                if let pin = decision.unattendedPIN ?? (known ? "" : nil), policy.isCurrent() {
                     guard ScreenLockState.isUnlockedOnConsole else { return .deny }
                     if let reason = try UnattendedPassword.shared.verify(pin, peer: decision.peer.uuid, policy: policy) {
                         if !pin.isEmpty { DiagnosticLog.shared.record(.unattendedAuthentication, role: .host, state: .rejected) }
@@ -85,6 +87,10 @@ final class AccountHostExchange {
                     return .deny
                 } else {
                     choice = await confirm(decision)
+                    // Approving in person stands in for the password, so the next connection needs nobody here.
+                    if choice == .allow, policy.isCurrent(), let owner {
+                        try? UnattendedPassword.shared.remember(decision.peer.uuid, policy: policy, for: owner)
+                    }
                 }
             } else if decision.unattendedPIN?.isEmpty == false {
                 return .deny

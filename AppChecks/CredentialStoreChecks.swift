@@ -128,6 +128,34 @@ private struct CredentialStoreChecks {
             try require(try store.verify(pin, peer: peer, policy: policy, now: expiry) == "denied",
                         "Expired policy still accepted the correct password")
         }
+        run("unattended password is kept in a private file, survives restart and stays removed") { folder in
+            func binding(_ account: UUID, _ installation: UUID) throws -> AccountInstallationBinding {
+                let json = ["account": account.uuidString, "installation": installation.uuidString, "serverURL": "https://one.example"]
+                return try JSONDecoder().decode(AccountInstallationBinding.self, from: JSONSerialization.data(withJSONObject: json))
+            }
+            let owner = try binding(UUID(), UUID())
+            let other = try binding(UUID(), owner.installation)
+            let pin = String(format: "%06d", 271828)
+            let store = UnattendedPassword(directory: folder, readsLegacyKeychain: false)
+            try require(try store.load(owner) == nil, "A password existed before one was set")
+            do { try store.save("12345", expiresAt: nil, for: owner); throw CredentialCheckFailure("A five-digit password was saved") }
+            catch let error as CredentialCheckFailure { throw error } catch {}
+            try store.save(pin, expiresAt: nil, for: owner)
+            let file = folder.appendingPathComponent("unattended-password.json")
+            let mode = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber
+            try require(mode?.intValue == 0o600, "The password file is readable by other users")
+            try require(!String(decoding: try Data(contentsOf: file), as: UTF8.self).contains(pin), "The password was stored in the clear")
+            let reopened = UnattendedPassword(directory: folder, readsLegacyKeychain: false)
+            guard let policy = try reopened.load(owner) else { throw CredentialCheckFailure("The password did not survive a restart") }
+            try require(try reopened.verify(pin, peer: UUID(), policy: policy) == nil, "The saved password was not accepted")
+            try require(try reopened.load(other) == nil, "Another account saw this account's password")
+            try reopened.remove(owner)
+            try require(try UnattendedPassword(directory: folder, readsLegacyKeychain: false).load(owner) == nil,
+                        "A removed password came back")
+            try Data("{".utf8).write(to: file)
+            do { _ = try reopened.load(owner); throw CredentialCheckFailure("A damaged password file was read as no password") }
+            catch let error as CredentialCheckFailure { throw error } catch {}
+        }
         run("unattended grants survive restart and are device-scoped, expiring and revocable") { folder in
             let device = UnattendedGrant.Device(server: "https://one.example", account: UUID(), peer: UUID())
             let other = UnattendedGrant.Device(server: "https://two.example", account: device.account, peer: device.peer)
