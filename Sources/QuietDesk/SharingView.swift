@@ -151,6 +151,7 @@ struct SharingView: View {
                 showQRCodeSheet = false
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UnattendedSharingSettings.changed)) { _ in unattendedSetupNotice = nil }
         .sheet(isPresented: $showUnattendedSetup) {
             VStack(alignment: .leading, spacing: 16) {
                 ScrollView {
@@ -1262,8 +1263,12 @@ private struct UnattendedSharingSettings: View {
                 .padding(.vertical, 12)
             }
             .onChange(of: owner, initial: true) { _, _ in reload() }
+            // The setup sheet and the sharing page each show one of these for the same password.
+            .onReceive(NotificationCenter.default.publisher(for: Self.changed)) { _ in reload() }
         }
     }
+
+    static let changed = Notification.Name("QuietDesk.unattendedPasswordChanged")
 
     private func text(_ key: String) -> String {
         QuietDeskText.text(key, locale: locale)
@@ -1292,6 +1297,7 @@ private struct UnattendedSharingSettings: View {
                 try UnattendedPassword.shared.save(pin, expiresAt: expiring ? expiresAt : nil, for: owner)
             }
             model.unattendedPasswordChanged(enabled: !revoke)
+            NotificationCenter.default.post(name: Self.changed, object: nil)
             reload()
             notice = revoke ? "已撤销无人值守授权" : "已保存无人值守授权"
         } catch { notice = error.localizedDescription }
