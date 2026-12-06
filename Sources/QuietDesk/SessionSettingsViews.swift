@@ -534,6 +534,26 @@ private struct ConnectionOptionsSections: View {
                     disabled: !model.connected || !model.supportsRelativeMouse || !model.effectiveViewerCanControl
                 )
             }
+            Divider()
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("相对鼠标灵敏度")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(DeskPalette.ink)
+                    Text("同时用于仅键鼠控制")
+                        .font(.system(size: 11))
+                        .foregroundStyle(DeskPalette.secondary)
+                }
+                Spacer(minLength: 8)
+                Slider(value: $model.relativeMouseSensitivity, in: RelativeMouseSensitivity.range, step: 0.05)
+                    .frame(width: 120)
+                    .accessibilityLabel("相对鼠标灵敏度")
+                Text("\(Int((model.relativeMouseSensitivity * 100).rounded()))%")
+                    .font(.system(size: 12.5))
+                    .monospacedDigit()
+                    .frame(width: 44, alignment: .trailing)
+            }
+            .padding(.vertical, compact ? 6 : 8.5)
             if model.connected {
                 Divider()
                 HStack {

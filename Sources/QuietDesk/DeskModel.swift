@@ -191,6 +191,15 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published private(set) var trafficHistoryStatus = "按网址/IP＋端口累计；旧版按设备统计单独保留。"
     @Published private(set) var mediaTransportStatus = "TCP 兼容模式"
     @Published private(set) var supportsMediaTransport = false
+    /// Speed of the relative mouse, also used by input-only control. Applies to every connection.
+    @Published var relativeMouseSensitivity = RelativeMouseSensitivity.stored() {
+        didSet {
+            let value = RelativeMouseSensitivity.clamped(relativeMouseSensitivity)
+            guard value == relativeMouseSensitivity else { relativeMouseSensitivity = value; return }
+            UserDefaults.standard.set(value, forKey: RelativeMouseSensitivity.defaultsKey)
+            canvas.relativeMouseSensitivity = value
+        }
+    }
     @Published private(set) var supportsIndependentCursor = false
     @Published private(set) var cursorStatus = "视频光标"
     @Published var lowLatencyCursorEnabled = UserDefaults.standard.object(forKey: "lowLatencyCursorEnabled") as? Bool ?? true {
@@ -1560,6 +1569,7 @@ final class DeskModel: ObservableObject, Identifiable {
             if focused { self.controlResumption.cancel() }
             self.refreshClipboardFocus()
         }
+        canvas.relativeMouseSensitivity = relativeMouseSensitivity
         canvas.onRelativeMouseCaptureChanged = { [weak self] captured in
             self?.relativeMouseCaptured = captured
         }
@@ -9432,6 +9442,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 || (!inputOnly && (pauseTransmission.desiredPaused || pauseTransmission.appliedPaused))
             if inputOnlyActive != inputOnly {
                 inputOnlyActive = inputOnly
+                canvas.relativeMouseIgnoresPictureScale = inputOnly
                 if !inputOnly, inputOnlyRestoresRelativeMouse { setRelativeMouseEnabled(false) }
                 if !inputOnly { inputOnlyRestoresRelativeMouse = false }
             }
@@ -10721,6 +10732,7 @@ final class DeskModel: ObservableObject, Identifiable {
         supportsRelativeMouse = false
         supportsInputOnly = false
         inputOnlyActive = false
+        canvas.relativeMouseIgnoresPictureScale = false
         inputOnlyRestoresRelativeMouse = false
         supportsTrackpadGestures = false
         relativeMouseEnabled = false

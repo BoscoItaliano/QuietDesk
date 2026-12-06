@@ -524,6 +524,8 @@
 "仅键鼠控制" = "Input-only control";
 "恢复远程画面" = "Restore remote picture";
 "关闭远程画面 · 仅键鼠控制（内网）" = "Turn off remote picture · Input-only control (LAN)";
+"相对鼠标灵敏度" = "Relative mouse sensitivity";
+"同时用于仅键鼠控制" = "Also used by input-only control";
 "仅键鼠控制需要局域网直连" = "Input-only control needs a direct local network connection";
 "仅键鼠控制需要键鼠控制权限" = "Input-only control needs keyboard and mouse control";
 "仅键鼠控制暂不可用" = "Input-only control is not available right now";
