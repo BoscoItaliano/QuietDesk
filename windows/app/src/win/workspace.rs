@@ -668,35 +668,35 @@ impl Workspace {
             &[
                 (title, 0, L::sharing.text(), 0, 88, 0, 36),
                 (subtitle, 0, L::sharing_hint.text(), 0, 129, 0, 23),
-                (label, HOST_STATUS, L::not_sharing.text(), 14, 164, -152, 24),
-                (Check, HOST_LOCK_NEXT, L::lock_after.text(), 14, 188, -152, 39),
-                (Button, SHARE, L::start_share.text(), -134, 170, 119, 31),
+                (value, HOST_STATUS, L::not_sharing.text(), 32, 165, -152, 22),
+                (Check, HOST_LOCK_NEXT, L::lock_after.text(), 14, 189, -152, 26),
+                (Button, SHARE, L::start_share.text(), -134, 173, 120, 31),
+                (group, 0, L::connection_information.text(), 4, 229, 250, 20),
             ],
         )?;
         add(
             Area::Left(Sharing),
             &[
-                (section, 0, L::connection_information.text(), 14, 238, -14, 24),
-                (label, 0, L::listen_port.text(), 14, 274, -14, 21),
-                (port_entry, HOST_PORT, &port, 14, 298, 86, 29),
-                (label, 0, L::local_code.text(), 14, 343, -14, 21),
-                (host_code, HOST_CODE, "", 14, 367, -83, 29),
-                (Button, HOST_SHOW_CODE, L::show.text(), -75, 367, 61, 29),
-                (Button, HOST_CODE_INFO, L::security_info.text(), 14, 408, 72, 29),
-                (Button, HOST_QR_CODE, L::qr.text(), 93, 408, 124, 29),
+                (value, 0, L::listen_port.text(), 14, 265, -110, 22),
+                (port_entry, HOST_PORT, &port, -100, 262, 86, 29),
+                (value, 0, L::local_code.text(), 14, 307, -14, 22),
+                (host_code, HOST_CODE, "", 14, 332, -83, 29),
+                (Button, HOST_SHOW_CODE, L::show.text(), -75, 332, 61, 29),
+                (Button, HOST_CODE_INFO, L::security_info.text(), 14, 379, 72, 29),
+                (Button, HOST_QR_CODE, L::qr.text(), 93, 379, 124, 29),
             ],
         )?;
         add(
             Area::Right(Sharing),
             &[
-                (section, 0, L::permissions.text(), 14, 238, -14, 24),
-                (Check, ALLOW_CONTROL, L::allow_control.text(), 14, 265, -14, 36),
-                (multiline, 0, L::allow_control_help.text(), 15, 301, -14, 35),
-                (Button, HOST_SESSION_TOOLS, L::session_tools.text(), 140, 338, 116, 26),
-                (Button, AUTHORIZED_DEVICES, L::authorized.text(), 14, 338, 118, 26),
-                (Button, COPY_CODE, L::copy_code.text(), 14, 367, 118, 29),
-                (Button, NEW_CODE, L::regenerate.text(), 140, 367, 116, 29),
-                (multiline, SHARING_TAILNET, "", 14, 402, -14, 40),
+                (group, 0, L::permissions.text(), 4, 229, -4, 20),
+                (Check, ALLOW_CONTROL, L::allow_control.text(), 14, 258, -14, 34),
+                (multiline, 0, L::allow_control_help.text(), 15, 292, -14, 35),
+                (Button, HOST_SESSION_TOOLS, L::session_tools.text(), 140, 339, 116, 29),
+                (Button, AUTHORIZED_DEVICES, L::authorized.text(), 14, 339, 118, 29),
+                (Button, COPY_CODE, L::copy_code.text(), 14, 373, 118, 29),
+                (Button, NEW_CODE, L::regenerate.text(), 140, 373, 116, 29),
+                (multiline, SHARING_TAILNET, "", 14, 406, -14, 36),
             ],
         )?;
         add(
@@ -1405,10 +1405,12 @@ impl Workspace {
                 box_at(area, theme.scale(top), theme.scale(bottom));
             }
         };
-        let rule = |y| {
+        let rule_in = |area, y| {
+            let (left, width) = Self::area_geometry(area, &theme, client.right);
             let (top, margin) = (theme.scale(y), theme.scale(14));
             theme.fill(dc, &RECT { left: left + margin, top, right: left + width - margin, bottom: top + 1 }, Surface::Hairline);
         };
+        let rule = |y| rule_in(Area::Page(page), y);
         let signed_in = self.account_signed_in.get();
         let records = if signed_in && page == Page::Devices { ACCOUNT_DEVICES_SHIFT } else { 0 };
         if records != 0 {
@@ -1439,8 +1441,13 @@ impl Workspace {
             }
             Page::DraftDisplay | Page::DraftTransport => full(175, 349),
             Page::Sharing => {
-                full(156, 218);
-                columns(223, 449);
+                full(156, 222);
+                theme.sharing_indicator(dc, left + theme.scale(15), theme.scale(173), self.sharing_active.get());
+                box_at(Area::Left(page), theme.scale(252), theme.scale(418));
+                box_at(Area::Right(page), theme.scale(252), theme.scale(446));
+                rule_in(Area::Left(page), 299);
+                rule_in(Area::Left(page), 369);
+                rule_in(Area::Right(page), 331);
             }
             Page::HostQuality | Page::Keyboard | Page::Defaults => {
                 full(184, 228);
