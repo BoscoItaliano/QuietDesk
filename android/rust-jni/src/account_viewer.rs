@@ -70,7 +70,7 @@ pub struct AuthorizedRoute {
 
 impl AuthorizedRoute {
     pub fn proxied_direct(&self) -> bool {
-        self.audit_route == "lan" && outbound_proxy::required(Scope::Direct)
+        direct_route(&self.audit_route) && outbound_proxy::required(Scope::Direct)
     }
 
     pub async fn invalidated(&self) {
@@ -105,7 +105,7 @@ impl AuthorizedRoute {
 
     pub fn diagnostic_route(&self) -> &'static str {
         match self.audit_route.as_str() {
-            "lan" => "direct",
+            "lan" | PUBLIC_DIRECT => "direct",
             "relay" => "relay",
             _ => "tailnet",
         }
@@ -153,7 +153,7 @@ impl FileRoute {
         let tcp = dial_route(
             self.0.endpoint,
             self.0.relay.as_deref(),
-            self.0.audit_route == "lan",
+            direct_route(&self.0.audit_route),
         )
         .await?;
         tls::connect_trusted_files_on(tcp, self.0.credential.id, &self.0.credential.key).await
@@ -306,7 +306,7 @@ impl RouteSocket {
         dial_route(
             self.endpoint,
             self.relay.as_deref(),
-            self.audit_route == "lan",
+            direct_route(&self.audit_route),
         )
         .await
     }
@@ -327,10 +327,19 @@ impl RouteSocket {
 
 fn requires_proxy(route: &AccountRoute) -> bool {
     match route {
-        AccountRoute::Lan { .. } => outbound_proxy::required(Scope::Direct),
+        AccountRoute::Lan { .. } | AccountRoute::PublicDirect { .. } => {
+            outbound_proxy::required(Scope::Direct)
+        }
         AccountRoute::Relay(_) => outbound_proxy::required(Scope::Relay),
         AccountRoute::Line { .. } => false,
     }
+}
+
+const PUBLIC_DIRECT: &str = "publicDirect";
+
+/// Whether the route dials the host's own address, on its network or the published public one.
+fn direct_route(audit_route: &str) -> bool {
+    audit_route == "lan" || audit_route == PUBLIC_DIRECT
 }
 
 async fn open(
@@ -358,6 +367,14 @@ async fn open(
                 allow_udp: allow_udp && !requires_proxy(route),
             })
         }
+        AccountRoute::PublicDirect { host, port } => Ok(RouteSocket {
+            endpoint: quietdesk_core::account::resolve_public_direct(host, *port).await?,
+            label: "公网直连".into(),
+            audit_route: PUBLIC_DIRECT.into(),
+            lease: None,
+            relay: None,
+            allow_udp,
+        }),
         AccountRoute::Line { line, ip, port } => {
             let line = line.clone();
             let kernel = kernel.clone();
@@ -481,7 +498,22 @@ struct Plan {
     cutoff: Option<i64>,
 }
 
-async fn get_plan(destination: Destination, viewer: Option<Arc<ViewerRoutes>>) -> Result<Plan> {
+/// The kernel does not wait for a reconnecting line once it has the host's public address to
+/// offer. An attempt on such a plan that fails on the network is made once more on a plan without
+/// the address, for which the kernel does wait.
+fn retries_without_public_direct<T>(plan: &Plan) -> impl Fn(&Result<T>) -> bool + use<T> {
+    let offered = plan
+        .routes
+        .iter()
+        .any(|route| matches!(route, AccountRoute::PublicDirect { .. }));
+    move |result| offered && matches!(result, Err(error) if error.is_retryable())
+}
+
+async fn get_plan(
+    destination: Destination,
+    viewer: Option<Arc<ViewerRoutes>>,
+    public_direct: bool,
+) -> Result<Plan> {
     tokio::task::spawn_blocking(move || {
         let kernel = account_bridge::active()?;
         kernel.refresh_state()?;
@@ -490,12 +522,14 @@ async fn get_plan(destination: Destination, viewer: Option<Arc<ViewerRoutes>>) -
             .borrow()
             .owner()
             .ok_or_else(|| DeskError::invalid("尚未登录账号"))?;
+        // A viewer that must go through its outbound proxy does not dial the host directly.
+        let public_direct = public_direct && !outbound_proxy::required(Scope::Direct);
         let (nid, peer, params) = match destination {
             Destination::Viewer(nid) => {
                 let peer = kernel.member(nid);
                 let params = peer.map_or_else(
-                    || json!({"nid": nid, "ticketRelay": true}),
-                    |peer| json!({"uuid": peer, "ticketRelay": true}),
+                    || json!({"nid": nid, "ticketRelay": true, "publicDirect": public_direct}),
+                    |peer| json!({"uuid": peer, "ticketRelay": true, "publicDirect": public_direct}),
                 );
                 (Some(nid), peer, params)
             }
@@ -506,11 +540,11 @@ async fn get_plan(destination: Destination, viewer: Option<Arc<ViewerRoutes>>) -
                 (
                     Some(nid),
                     Some(peer),
-                    json!({"uuid": peer, "ticketRelay": true}),
+                    json!({"uuid": peer, "ticketRelay": true, "publicDirect": public_direct}),
                 )
             }
             Destination::Files(peer) => {
-                (None, Some(peer), json!({"uuid": peer, "ticketRelay": true}))
+                (None, Some(peer), json!({"uuid": peer, "ticketRelay": true, "publicDirect": public_direct}))
             }
         };
         if let Some(viewer) = &viewer {
@@ -589,14 +623,31 @@ pub async fn viewer(
     allow_udp: bool,
     waiting: impl Fn(),
 ) -> Result<(SecureStream, Message, AuthorizedRoute)> {
-    let plan = get_plan(Destination::Viewer(nid), Some(viewer.clone())).await?;
+    let plan = get_plan(Destination::Viewer(nid), Some(viewer.clone()), true).await?;
+    let retry = retries_without_public_direct(&plan);
+    let result = viewer_on(plan, &viewer, secret, saved, allow_udp, &waiting).await;
+    if !retry(&result) {
+        return result;
+    }
+    let plan = get_plan(Destination::Viewer(nid), Some(viewer.clone()), false).await?;
+    viewer_on(plan, &viewer, secret, saved, allow_udp, &waiting).await
+}
+
+async fn viewer_on(
+    plan: Plan,
+    viewer: &Arc<ViewerRoutes>,
+    secret: Option<&str>,
+    saved: Option<&SavedCredential>,
+    allow_udp: bool,
+    waiting: &impl Fn(),
+) -> Result<(SecureStream, Message, AuthorizedRoute)> {
     if let (Some(peer), Some(cutoff)) = (plan.peer, plan.cutoff) {
         let kernel = plan.kernel.clone();
         let owner = plan.owner;
         return tokio::select! {
             biased;
             _ = kernel.wait_removed(owner, peer, cutoff) => Err(invalidated()),
-            result = connect_account(plan, &viewer, peer, cutoff, allow_udp) => result,
+            result = connect_account(plan, viewer, peer, cutoff, allow_udp) => result,
         };
     }
     let (route, connected) = authorize(plan, true, secret, saved, allow_udp, waiting).await?;
@@ -674,6 +725,8 @@ async fn connect_account(
         let (socket, credential, stream, hello) = match attempt {
             Ok(connected) => connected,
             Err(AttemptError::Network(error, closed)) => {
+                // Whatever answers on a published public address need not be the host.
+                let closed = closed && !matches!(route, AccountRoute::PublicDirect { .. });
                 old_peer &= closed;
                 let reason = if closed {
                     Reason::OldPeer
@@ -828,30 +881,23 @@ pub async fn viewer_team(
     Err(failure)
 }
 
+async fn tools(destination: Destination) -> Result<AuthorizedRoute> {
+    let plan = get_plan(destination, None, true).await?;
+    let retry = retries_without_public_direct(&plan);
+    let mut result = authorize(plan, false, None, None, false, || {}).await;
+    if retry(&result) {
+        let plan = get_plan(destination, None, false).await?;
+        result = authorize(plan, false, None, None, false, || {}).await;
+    }
+    result.map(|(route, _)| route)
+}
+
 pub async fn mapping(nid: DeviceId) -> Result<AuthorizedRoute> {
-    authorize(
-        get_plan(Destination::Mapping(nid), None).await?,
-        false,
-        None,
-        None,
-        false,
-        || {},
-    )
-    .await
-    .map(|(route, _)| route)
+    tools(Destination::Mapping(nid)).await
 }
 
 pub async fn files(peer: Uuid) -> Result<FileRoute> {
-    authorize(
-        get_plan(Destination::Files(peer), None).await?,
-        false,
-        None,
-        None,
-        false,
-        || {},
-    )
-    .await
-    .map(|(route, _)| FileRoute(route))
+    tools(Destination::Files(peer)).await.map(FileRoute)
 }
 
 async fn authorize(

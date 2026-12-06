@@ -102,3 +102,32 @@ func TestLineBatchWaitsForALineThatLostItsConnection(t *testing.T) {
 		t.Fatalf("waited %v for the line", waited)
 	}
 }
+
+// Android and Windows viewers ask for the whole plan in one request. The published public address
+// must come back at once and ahead of the lines even while the line network is down.
+func TestUnstagedPlanOffersPublicDirectWhileLinesAreDown(t *testing.T) {
+	k, f := lineTestKernel(t, lineFixtureOptions{publicDirect: true})
+	waitLineCheck(t, "directory and running node", func() bool { return len(k.Snapshot().Devices) == 2 && lineState(k) == "running" })
+	f.nodes.SetStatus("platform", kernel.NodeStatus{State: "Running", IP: "100.64.0.92", Problem: kernel.NodeProblemDisconnected})
+	waitLineCheck(t, "line reports the lost connection", func() bool { return k.Snapshot().Lines[0].Message != "" })
+
+	started := time.Now()
+	plan, err := k.RouteBatchWithPublicDirect(t.Context(), routePeer, false, "", true)
+	if err != nil || time.Since(started) > time.Second {
+		t.Fatalf("plan %+v, error %v after %v", plan, err, time.Since(started))
+	}
+	public := -1
+	for index, route := range plan.Routes {
+		switch route.Kind {
+		case "publicDirect":
+			public = index
+		case "line", "relay":
+			if public < 0 {
+				t.Fatalf("%s is ahead of the public address: %+v", route.Kind, plan.Routes)
+			}
+		}
+	}
+	if public < 0 {
+		t.Fatalf("no public route: %+v", plan.Routes)
+	}
+}
