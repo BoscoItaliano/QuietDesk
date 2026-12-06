@@ -26,11 +26,14 @@ use std::{
 use tokio::{
     net::TcpListener,
     sync::{mpsc, watch},
+    task::JoinSet,
     time,
 };
 
 const TICK: Duration = Duration::from_millis(25);
 const CHECK_SESSION: Duration = Duration::from_millis(100);
+const PENDING_HANDSHAKES: usize = 32;
+const UNPAIRED_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Login(NonNull<c_void>);
 
@@ -171,14 +174,27 @@ pub fn run(args: &[&str]) -> Result<()> {
         ))
 }
 
+/// Handshakes run side by side so a connection that never speaks cannot hold up a real viewer.
 async fn authenticated_connection(
     listener: &TcpListener,
-    acceptor: &tls::Acceptor,
+    acceptor: &Arc<tls::Acceptor>,
 ) -> Result<(tls::SecureStream, SocketAddr)> {
+    let mut handshakes = JoinSet::new();
     loop {
-        let (tcp, address) = listener.accept().await?;
-        if let Ok(stream) = acceptor.accept(tcp).await {
-            return Ok((stream, address));
+        tokio::select! {
+            accepted = listener.accept(), if handshakes.len() < PENDING_HANDSHAKES => {
+                let (tcp, address) = accepted?;
+                let acceptor = acceptor.clone();
+                handshakes.spawn(async move {
+                    let stream = time::timeout(UNPAIRED_TIMEOUT, acceptor.accept(tcp)).await;
+                    stream.ok().and_then(|stream| stream.ok()).map(|stream| (stream, address))
+                });
+            }
+            Some(finished) = handshakes.join_next() => {
+                if let Ok(Some(connection)) = finished {
+                    return Ok(connection);
+                }
+            }
         }
     }
 }
@@ -206,7 +222,7 @@ async fn share(
     }
     let key = PairingKey::generate()?;
     let listener = TcpListener::bind(address).await?;
-    let acceptor = tls::Acceptor::new(&key)?;
+    let acceptor = Arc::new(tls::Acceptor::new(&key)?);
     let waiting = format!(
         "端口 {}\n配对码（停止共享前有效）\n{}",
         listener.local_addr()?.port(),
