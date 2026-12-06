@@ -490,7 +490,7 @@ func runLiveSettingsChecks() {
             let lanCeiling = ViewerQualityPolicy.defaultCeiling(
                 offered: offered, leftToViewer: true, localPath: lanLocal,
                 supportsExtended: true, supportsHighRefresh: true)
-            try check(lanCeiling == local, "Account LAN route did not get the 60 fps / 12 Mbps local default")
+            try check(lanCeiling == local, "Account LAN route did not get the 60 fps / 30 Mbps local default")
             var policy = ViewerQualityPolicy()
             let chosen = policy.settingsForConnection(hostDefault: lanCeiling, defaultIsAutomatic: true,
                                                       supportsExtended: true, supportsHighRefresh: true,
@@ -629,7 +629,7 @@ func runLiveSettingsChecks() {
         // Corrupt entry or unknown optional enum value does not wipe valid entries for other devices.
         let mixedJSON = """
         {
-          "\(keyA1)": {"videoSettings":{"longestEdge":1920,"framesPerSecond":60,"megabits":12},"chromaSubsampling":"future999","videoPresetID":123},
+          "\(keyA1)": {"videoSettings":{"longestEdge":1920,"framesPerSecond":60,"megabits":30},"chromaSubsampling":"future999","videoPresetID":123},
           "\(keyB1)": {"videoSettings":{"longestEdge":9999,"framesPerSecond":37,"megabits":999}},
           "\(keyA2)": {"videoSettings":{"longestEdge":8192,"framesPerSecond":60,"megabits":60},"chromaSubsampling":"yuv444"}
         }
