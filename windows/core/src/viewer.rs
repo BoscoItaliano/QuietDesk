@@ -968,7 +968,12 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 let codec = result.codec.unwrap_or(VideoCodec::H264);
                 let known_chroma = result.chroma_subsampling.is_none_or(|chroma| chroma == ChromaSubsampling::Yuv420);
                 let changed = self.quality_revision != request.quality_revision;
-                let retained = result.error.is_some() && self.stream == Some(result.state) && codec == self.applied_codec;
+                // A canvas announced with the display list is not repeated in a settings reply.
+                let retained = result.error.is_some()
+                    && codec == self.applied_codec
+                    && self.stream.is_some_and(|current| {
+                        (current.settings, current.width, current.height) == (result.state.settings, result.state.width, result.state.height)
+                    });
                 let h264_fallback = codec == VideoCodec::H264 && request.selection.codec != codec && !retained;
                 if h264_fallback {
                     self.allow_advanced = false;
@@ -3488,6 +3493,50 @@ mod tests {
             assert!(end.local_stop);
             assert_eq!(platform.enabled_on, (supports_initial && !reject_initial).then_some(stream));
         }
+    }
+
+    #[tokio::test]
+    async fn a_declined_quality_change_keeps_a_session_whose_canvas_came_with_the_display_list() {
+        let (left, right) = tokio::io::duplex(64 * 1024);
+        let (host, mut events) = peer::spawn(left, PeerConfig::default());
+        let (viewer, incoming) = peer::spawn(right, PeerConfig::default());
+        let (commands, queue) = mpsc::unbounded_channel();
+        let (_decoder, acknowledgements) = mpsc::unbounded_channel();
+        let quality = StreamSettings::new(1920, 30, 8);
+        let mut platform = Decoder;
+        let session = run(viewer, incoming, &mut platform, quality, queue, acknowledgements);
+        let exchange = async {
+            let hello = serde_json::json!({"version": 1, "name": "host", "width": 640, "height": 360, "settings": quality,
+                "canControl": false, "liveSettings": true, "extendedVideoSettings": true, "displaySwitchingV1": true});
+            host.send(&Message::json(MessageKind::Hello, &hello).unwrap()).unwrap();
+            let current = VideoStreamState { canvas_generation: None, canvas_binding: None, settings: quality, width: 640, height: 360 };
+            let canvas = VideoStreamState { canvas_generation: std::num::NonZeroU32::new(1), ..current };
+            let displays = vec![RemoteDisplayInfo::new(1, "Main", 640, 360, true)];
+            host.send(&DisplayControl::State { displays, selected: 1, video_state: Some(canvas) }.message().unwrap()).unwrap();
+            for lower in [StreamSettings::new(1280, 30, 5), StreamSettings::new(1280, 30, 3)] {
+                commands.send(ViewerCommand::Quality(lower)).unwrap();
+                let request: StreamSettingsRequest = loop {
+                    let message = next(&mut events).await;
+                    if message.kind == MessageKind::StreamSettingsRequest {
+                        break message.read_json().unwrap();
+                    }
+                };
+                assert_eq!(request.settings, lower);
+                // macOS answers a change it cannot take with the settings it kept and no canvas.
+                let declined = StreamSettingsResult {
+                    id: request.id,
+                    state: current,
+                    error: Some("busy".into()),
+                    codec: None,
+                    chroma_subsampling: None,
+                    restarts_stream: Some(false),
+                };
+                host.send(&Message::json(MessageKind::StreamSettingsResult, &declined).unwrap()).unwrap();
+            }
+            commands.send(ViewerCommand::Disconnect).unwrap();
+        };
+        let (end, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(session, exchange) }).await.unwrap();
+        assert!(end.local_stop);
     }
 
     #[tokio::test]
