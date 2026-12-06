@@ -171,7 +171,19 @@ impl ViewerTarget {
             return self.connect_team(team).await;
         }
         match self.route_plan(json!({"nid": self.nid, "ticketRelay": true, "publicDirect": allows_public_direct()})).await? {
-            RoutePlan::Account { target, routes } => self.connect_account(target, routes).await,
+            RoutePlan::Account { target, routes } => {
+                let offered = offers_public_direct(&routes);
+                match self.connect_account(target, routes).await {
+                    Err(error) if offered && error.is_retryable() => {
+                        // The kernel does not wait for a reconnecting line once it has the public address to offer.
+                        match self.route_plan(json!({"nid": self.nid, "ticketRelay": true})).await? {
+                            RoutePlan::Account { target, routes } => self.connect_account(target, routes).await,
+                            RoutePlan::Code { .. } => Err(error),
+                        }
+                    }
+                    result => result,
+                }
+            }
             RoutePlan::Code { session, target, routes } => {
                 let lease = IdSession::new(self.account.clone(), self.membership.clone(), session);
                 self.connect_code(lease, target.nid, routes).await
@@ -261,7 +273,19 @@ impl ViewerTarget {
             return Err(DeskError::invalid("账号设备线路计划无效"));
         };
         let cutoff = self.peer_cutoff(target.uuid)?;
-        let (_, credential, dial) = self.authorize_account(target.uuid, routes).await?;
+        let offered = offers_public_direct(&routes);
+        let (_, credential, dial) = match self.authorize_account(target.uuid, routes).await {
+            Err(error) if offered && error.is_retryable() => {
+                let RoutePlan::Account { target: retried, routes } = self.route_plan(json!({"uuid": uuid, "ticketRelay": true})).await? else {
+                    return Err(error);
+                };
+                if retried.uuid != target.uuid {
+                    return Err(error);
+                }
+                self.authorize_account(target.uuid, routes).await?
+            }
+            result => result?,
+        };
         let route = ViewerToolsRoute {
             credential,
             owner: ToolsOwner::Account { account: self.account.clone(), member: self.membership.clone(), peer: target.uuid, cutoff, dial: Arc::new(dial) },
@@ -581,6 +605,10 @@ fn requires_proxy(route: &AccountRoute) -> bool {
 /// A viewer that must go through its outbound proxy does not ask for the host's public address.
 fn allows_public_direct() -> bool {
     !outbound_proxy::required(Scope::Direct)
+}
+
+fn offers_public_direct(routes: &[AccountRoute]) -> bool {
+    routes.iter().any(|route| matches!(route, AccountRoute::PublicDirect { .. }))
 }
 
 fn no_route() -> DeskError {

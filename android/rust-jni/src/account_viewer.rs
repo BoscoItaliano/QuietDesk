@@ -498,7 +498,22 @@ struct Plan {
     cutoff: Option<i64>,
 }
 
-async fn get_plan(destination: Destination, viewer: Option<Arc<ViewerRoutes>>) -> Result<Plan> {
+/// The kernel does not wait for a reconnecting line once it has the host's public address to
+/// offer. An attempt on such a plan that fails on the network is made once more on a plan without
+/// the address, for which the kernel does wait.
+fn retries_without_public_direct<T>(plan: &Plan) -> impl Fn(&Result<T>) -> bool + use<T> {
+    let offered = plan
+        .routes
+        .iter()
+        .any(|route| matches!(route, AccountRoute::PublicDirect { .. }));
+    move |result| offered && matches!(result, Err(error) if error.is_retryable())
+}
+
+async fn get_plan(
+    destination: Destination,
+    viewer: Option<Arc<ViewerRoutes>>,
+    public_direct: bool,
+) -> Result<Plan> {
     tokio::task::spawn_blocking(move || {
         let kernel = account_bridge::active()?;
         kernel.refresh_state()?;
@@ -508,7 +523,7 @@ async fn get_plan(destination: Destination, viewer: Option<Arc<ViewerRoutes>>) -
             .owner()
             .ok_or_else(|| DeskError::invalid("尚未登录账号"))?;
         // A viewer that must go through its outbound proxy does not dial the host directly.
-        let public_direct = !outbound_proxy::required(Scope::Direct);
+        let public_direct = public_direct && !outbound_proxy::required(Scope::Direct);
         let (nid, peer, params) = match destination {
             Destination::Viewer(nid) => {
                 let peer = kernel.member(nid);
@@ -608,14 +623,31 @@ pub async fn viewer(
     allow_udp: bool,
     waiting: impl Fn(),
 ) -> Result<(SecureStream, Message, AuthorizedRoute)> {
-    let plan = get_plan(Destination::Viewer(nid), Some(viewer.clone())).await?;
+    let plan = get_plan(Destination::Viewer(nid), Some(viewer.clone()), true).await?;
+    let retry = retries_without_public_direct(&plan);
+    let result = viewer_on(plan, &viewer, secret, saved, allow_udp, &waiting).await;
+    if !retry(&result) {
+        return result;
+    }
+    let plan = get_plan(Destination::Viewer(nid), Some(viewer.clone()), false).await?;
+    viewer_on(plan, &viewer, secret, saved, allow_udp, &waiting).await
+}
+
+async fn viewer_on(
+    plan: Plan,
+    viewer: &Arc<ViewerRoutes>,
+    secret: Option<&str>,
+    saved: Option<&SavedCredential>,
+    allow_udp: bool,
+    waiting: &impl Fn(),
+) -> Result<(SecureStream, Message, AuthorizedRoute)> {
     if let (Some(peer), Some(cutoff)) = (plan.peer, plan.cutoff) {
         let kernel = plan.kernel.clone();
         let owner = plan.owner;
         return tokio::select! {
             biased;
             _ = kernel.wait_removed(owner, peer, cutoff) => Err(invalidated()),
-            result = connect_account(plan, &viewer, peer, cutoff, allow_udp) => result,
+            result = connect_account(plan, viewer, peer, cutoff, allow_udp) => result,
         };
     }
     let (route, connected) = authorize(plan, true, secret, saved, allow_udp, waiting).await?;
@@ -847,30 +879,23 @@ pub async fn viewer_team(
     Err(failure)
 }
 
+async fn tools(destination: Destination) -> Result<AuthorizedRoute> {
+    let plan = get_plan(destination, None, true).await?;
+    let retry = retries_without_public_direct(&plan);
+    let mut result = authorize(plan, false, None, None, false, || {}).await;
+    if retry(&result) {
+        let plan = get_plan(destination, None, false).await?;
+        result = authorize(plan, false, None, None, false, || {}).await;
+    }
+    result.map(|(route, _)| route)
+}
+
 pub async fn mapping(nid: DeviceId) -> Result<AuthorizedRoute> {
-    authorize(
-        get_plan(Destination::Mapping(nid), None).await?,
-        false,
-        None,
-        None,
-        false,
-        || {},
-    )
-    .await
-    .map(|(route, _)| route)
+    tools(Destination::Mapping(nid)).await
 }
 
 pub async fn files(peer: Uuid) -> Result<FileRoute> {
-    authorize(
-        get_plan(Destination::Files(peer), None).await?,
-        false,
-        None,
-        None,
-        false,
-        || {},
-    )
-    .await
-    .map(|(route, _)| FileRoute(route))
+    tools(Destination::Files(peer)).await.map(FileRoute)
 }
 
 async fn authorize(
