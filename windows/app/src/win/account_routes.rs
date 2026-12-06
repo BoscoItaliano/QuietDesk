@@ -3,6 +3,7 @@ use super::id_session::IdSession;
 use super::route_history::{History, Reason};
 use quietdesk_core::account::{
     AccountBridge, AccountCredential, AccountDevice, AccountRoute, DeviceId, ExchangeResult, RoutePlan, SessionId, TeamDeviceReference, TeamRoutePlan,
+    resolve_public_direct,
 };
 use quietdesk_core::account_exchange::{request_account, request_code, request_team};
 use quietdesk_core::error::{DeskError, Result};
@@ -169,7 +170,7 @@ impl ViewerTarget {
         if let Some(team) = self.team {
             return self.connect_team(team).await;
         }
-        match self.route_plan(json!({"nid": self.nid, "ticketRelay": true})).await? {
+        match self.route_plan(json!({"nid": self.nid, "ticketRelay": true, "publicDirect": allows_public_direct()})).await? {
             RoutePlan::Account { target, routes } => self.connect_account(target, routes).await,
             RoutePlan::Code { session, target, routes } => {
                 let lease = IdSession::new(self.account.clone(), self.membership.clone(), session);
@@ -255,7 +256,8 @@ impl ViewerTarget {
 
     pub(super) async fn open_account_tools(&self) -> Result<ViewerToolsRoute> {
         let uuid = self.expected.ok_or_else(|| DeskError::invalid("请从账号设备列表选择设备"))?;
-        let RoutePlan::Account { target, routes } = self.route_plan(json!({"uuid": uuid, "ticketRelay": true})).await? else {
+        let RoutePlan::Account { target, routes } = self.route_plan(json!({"uuid": uuid, "ticketRelay": true, "publicDirect": allows_public_direct()})).await?
+        else {
             return Err(DeskError::invalid("账号设备线路计划无效"));
         };
         let cutoff = self.peer_cutoff(target.uuid)?;
@@ -505,7 +507,9 @@ impl ViewerTarget {
 
     async fn open(&self, route: &AccountRoute, session: Option<&SessionId>) -> Result<(Dial, TcpStream)> {
         let dial = self.prepare(route, session).await?;
-        let tcp = dial.connect(Duration::from_millis(if matches!(route, AccountRoute::Lan { .. }) { 1500 } else { 5000 })).await?;
+        let tcp = dial
+            .connect(Duration::from_millis(if matches!(route, AccountRoute::Lan { .. } | AccountRoute::PublicDirect { .. }) { 1500 } else { 5000 }))
+            .await?;
         Ok((dial, tcp))
     }
 
@@ -514,6 +518,7 @@ impl ViewerTarget {
             AccountRoute::Lan { host, port } if *port > 0 && !host.is_unspecified() && !host.is_multicast() => {
                 Ok(Dial { endpoint: SocketAddr::new(*host, *port), line: None, relay: None, path: None })
             }
+            AccountRoute::PublicDirect { host, port } => Ok(Dial { endpoint: resolve_public_direct(host, *port).await?, line: None, relay: None, path: None }),
             AccountRoute::Line { line, ip, port } if *port > 0 => {
                 let (account, line, ip, port, session) = (self.account.clone(), line.clone(), *ip, *port, session.cloned());
                 let lease = tokio::task::spawn_blocking(move || account.line_open(&line, ip, port, session.as_ref().map(SessionId::as_str)))
@@ -567,10 +572,15 @@ impl ViewerTarget {
 
 fn requires_proxy(route: &AccountRoute) -> bool {
     match route {
-        AccountRoute::Lan { .. } => outbound_proxy::required(Scope::Direct),
+        AccountRoute::Lan { .. } | AccountRoute::PublicDirect { .. } => outbound_proxy::required(Scope::Direct),
         AccountRoute::Relay(_) => outbound_proxy::required(Scope::Relay),
         AccountRoute::Line { .. } => false,
     }
+}
+
+/// A viewer that must go through its outbound proxy does not ask for the host's public address.
+fn allows_public_direct() -> bool {
+    !outbound_proxy::required(Scope::Direct)
 }
 
 fn no_route() -> DeskError {
@@ -580,6 +590,7 @@ fn no_route() -> DeskError {
 fn session_route(route: &AccountRoute) -> &'static str {
     match route {
         AccountRoute::Lan { .. } => "lan",
+        AccountRoute::PublicDirect { .. } => "publicDirect",
         AccountRoute::Line { .. } => "line",
         AccountRoute::Relay(_) => "relay",
     }
@@ -594,6 +605,7 @@ impl ViewerRoute {
         let mut label = match &self.route {
             AccountRoute::Lan { .. } if self.proxied_direct() => "局域网直连 · 出站代理 · 代理端 DNS".into(),
             AccountRoute::Lan { .. } => "局域网直连".into(),
+            AccountRoute::PublicDirect { .. } => "公网直连".into(),
             AccountRoute::Line { line, .. } => self
                 .account
                 .snapshot()
@@ -655,7 +667,7 @@ impl ViewerRoute {
     pub(super) fn diagnostic_control_route(&self) -> super::app::DiagnosticControlRoute {
         use super::app::DiagnosticControlRoute;
         match &self.route {
-            AccountRoute::Lan { .. } => DiagnosticControlRoute::Direct,
+            AccountRoute::Lan { .. } | AccountRoute::PublicDirect { .. } => DiagnosticControlRoute::Direct,
             AccountRoute::Line { .. } => DiagnosticControlRoute::Tailnet,
             AccountRoute::Relay(_) => DiagnosticControlRoute::Relay,
         }

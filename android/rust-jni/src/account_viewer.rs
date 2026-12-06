@@ -70,7 +70,7 @@ pub struct AuthorizedRoute {
 
 impl AuthorizedRoute {
     pub fn proxied_direct(&self) -> bool {
-        self.audit_route == "lan" && outbound_proxy::required(Scope::Direct)
+        direct_route(&self.audit_route) && outbound_proxy::required(Scope::Direct)
     }
 
     pub async fn invalidated(&self) {
@@ -105,7 +105,7 @@ impl AuthorizedRoute {
 
     pub fn diagnostic_route(&self) -> &'static str {
         match self.audit_route.as_str() {
-            "lan" => "direct",
+            "lan" | PUBLIC_DIRECT => "direct",
             "relay" => "relay",
             _ => "tailnet",
         }
@@ -153,7 +153,7 @@ impl FileRoute {
         let tcp = dial_route(
             self.0.endpoint,
             self.0.relay.as_deref(),
-            self.0.audit_route == "lan",
+            direct_route(&self.0.audit_route),
         )
         .await?;
         tls::connect_trusted_files_on(tcp, self.0.credential.id, &self.0.credential.key).await
@@ -306,7 +306,7 @@ impl RouteSocket {
         dial_route(
             self.endpoint,
             self.relay.as_deref(),
-            self.audit_route == "lan",
+            direct_route(&self.audit_route),
         )
         .await
     }
@@ -327,10 +327,19 @@ impl RouteSocket {
 
 fn requires_proxy(route: &AccountRoute) -> bool {
     match route {
-        AccountRoute::Lan { .. } => outbound_proxy::required(Scope::Direct),
+        AccountRoute::Lan { .. } | AccountRoute::PublicDirect { .. } => {
+            outbound_proxy::required(Scope::Direct)
+        }
         AccountRoute::Relay(_) => outbound_proxy::required(Scope::Relay),
         AccountRoute::Line { .. } => false,
     }
+}
+
+const PUBLIC_DIRECT: &str = "publicDirect";
+
+/// Whether the route dials the host's own address, on its network or the published public one.
+fn direct_route(audit_route: &str) -> bool {
+    audit_route == "lan" || audit_route == PUBLIC_DIRECT
 }
 
 async fn open(
@@ -358,6 +367,14 @@ async fn open(
                 allow_udp: allow_udp && !requires_proxy(route),
             })
         }
+        AccountRoute::PublicDirect { host, port } => Ok(RouteSocket {
+            endpoint: quietdesk_core::account::resolve_public_direct(host, *port).await?,
+            label: "公网直连".into(),
+            audit_route: PUBLIC_DIRECT.into(),
+            lease: None,
+            relay: None,
+            allow_udp,
+        }),
         AccountRoute::Line { line, ip, port } => {
             let line = line.clone();
             let kernel = kernel.clone();
@@ -490,12 +507,14 @@ async fn get_plan(destination: Destination, viewer: Option<Arc<ViewerRoutes>>) -
             .borrow()
             .owner()
             .ok_or_else(|| DeskError::invalid("尚未登录账号"))?;
+        // A viewer that must go through its outbound proxy does not dial the host directly.
+        let public_direct = !outbound_proxy::required(Scope::Direct);
         let (nid, peer, params) = match destination {
             Destination::Viewer(nid) => {
                 let peer = kernel.member(nid);
                 let params = peer.map_or_else(
-                    || json!({"nid": nid, "ticketRelay": true}),
-                    |peer| json!({"uuid": peer, "ticketRelay": true}),
+                    || json!({"nid": nid, "ticketRelay": true, "publicDirect": public_direct}),
+                    |peer| json!({"uuid": peer, "ticketRelay": true, "publicDirect": public_direct}),
                 );
                 (Some(nid), peer, params)
             }
@@ -506,11 +525,11 @@ async fn get_plan(destination: Destination, viewer: Option<Arc<ViewerRoutes>>) -
                 (
                     Some(nid),
                     Some(peer),
-                    json!({"uuid": peer, "ticketRelay": true}),
+                    json!({"uuid": peer, "ticketRelay": true, "publicDirect": public_direct}),
                 )
             }
             Destination::Files(peer) => {
-                (None, Some(peer), json!({"uuid": peer, "ticketRelay": true}))
+                (None, Some(peer), json!({"uuid": peer, "ticketRelay": true, "publicDirect": public_direct}))
             }
         };
         if let Some(viewer) = &viewer {
