@@ -1526,9 +1526,15 @@ impl Workspace {
             return true;
         }
 
+        let Some(button) = self.button_kind(item.CtlID as usize) else { return false };
+        self.theme.borrow().draw_button(item, button);
+        true
+    }
+
+    fn button_kind(&self, id: usize) -> Option<ButtonKind> {
         let page = self.page.get();
         let nav = |selected, icon| ButtonKind::Navigation { selected, icon };
-        let button = match item.CtlID as usize {
+        Some(match id {
             NEW_CONNECTION => ButtonKind::SidebarAction,
             NAV_DEVICES => nav(matches!(page, Page::Devices | Page::ManageRecords | Page::IdConnect), Some(NavigationIcon::Devices)),
             NAV_SHARING => nav(page.is_sharing(), Some(NavigationIcon::Sharing)),
@@ -1573,11 +1579,10 @@ impl Workspace {
             | ACCOUNT_FILES | ACCOUNT_MAPPING | ACCOUNT_NOTES | ID_OPEN | ID_CANCEL | ID_COPY_NID | ID_TOGGLE_CODE | ID_COPY_CODE | ID_REFRESH
             | ID_SET_FIXED | ID_CLEAR_FIXED | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_VISIT_REPORT => ButtonKind::Secondary,
             ACCOUNT_TEAM | ACCOUNT_BOOK_EDIT | ACCOUNT_BOOK_GROUPS => ButtonKind::Secondary,
+            OUTBOUND_PROXY | APP_LANGUAGE | MANUAL_RELAY | LAN_DISCOVER | LAN_WAKE => ButtonKind::Secondary,
             MACHINE_DISABLE | MACHINE_RESERVE | MACHINE_DEVICE | MACHINE_LOOKUP | MACHINE_CONFIRM | MACHINE_REVOKE => ButtonKind::Secondary,
-            _ => return false,
-        };
-        self.theme.borrow().draw_button(item, button);
-        true
+            _ => return None,
+        })
     }
 }
 
@@ -1593,6 +1598,23 @@ mod localization_checks {
             let (_, sidebar) = Workspace::area_geometry(Area::Sidebar, &theme, theme.scale(832));
             assert!(left - theme.scale(20 + 43) >= theme.scale(125));
             assert!(sidebar - theme.scale(24 + 43) >= theme.scale(125));
+        }
+    }
+
+    #[test]
+    fn every_owner_drawn_button_has_a_drawing() {
+        for managed in [false, true] {
+            let parent = unsafe {
+                CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("QuietDesk layout fixture"), FRAME_STYLE, 0, 0, 832, 492, None, None, None, None)
+            }
+            .unwrap();
+            let workspace = Workspace::new(parent, 96, 5908, "", managed).unwrap();
+            for control in &workspace.controls {
+                if matches!(control.kind, Kind::Button) {
+                    assert!(workspace.button_kind(control.id).is_some(), "button {} is created but never drawn", control.id);
+                }
+            }
+            unsafe { DestroyWindow(parent) }.unwrap();
         }
     }
 
