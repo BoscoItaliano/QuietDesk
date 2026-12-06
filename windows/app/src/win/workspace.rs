@@ -9,15 +9,17 @@ use super::util::{from_wide, wide};
 use super::workspace_style::{ButtonKind, DeviceRow, FontRole, NavigationIcon, Surface, TextTone, Theme};
 use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::MapWindowPoints;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HDC, InvalidateRect, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_INVALIDATE, RedrawWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemServices::MK_LBUTTON;
 use windows::Win32::System::SystemServices::{SS_CENTER, SS_ENDELLIPSIS, SS_NOPREFIX};
 use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, EM_SETCUEBANNER, EM_SETMARGINS, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVS_REPORT, LVS_SHOWSELALWAYS,
     LVS_SINGLESEL, ODS_DISABLED, ODT_COMBOBOX, ODT_LISTBOX, WC_LISTVIEWW,
 };
 use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
@@ -288,6 +290,14 @@ enum Kind {
     PolicyCombo,
 }
 
+fn contains(rect: &RECT, point: POINT) -> bool {
+    point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
+}
+
+fn nearest_inside(rect: &RECT, point: POINT) -> (i32, i32) {
+    (point.x.clamp(rect.left, (rect.right - 1).max(rect.left)), point.y.clamp(rect.top, (rect.bottom - 1).max(rect.top)))
+}
+
 impl Kind {
     fn font(self) -> FontRole {
         match self {
@@ -298,7 +308,8 @@ impl Kind {
     }
 
     fn native(self) -> (PCWSTR, WINDOW_STYLE, WINDOW_EX_STYLE) {
-        let edge = WS_EX_CLIENTEDGE;
+        // Fields and tables sit inside a rounded frame painted by the workspace instead of a sunken system edge.
+        let edge = WINDOW_EX_STYLE(0);
         let tab = WS_TABSTOP.0;
         let (class, style, extended) = match self {
             Self::Label(..) => (w!("STATIC"), SS_NOPREFIX.0 | SS_ENDELLIPSIS.0, WINDOW_EX_STYLE(0)),
@@ -329,7 +340,7 @@ impl Kind {
             Self::RosterList => (w!("LISTBOX"), tab | WS_VSCROLL.0 | LBS_NOTIFY as u32 | LBS_NOINTEGRALHEIGHT as u32, edge),
             Self::PolicyCombo => (w!("COMBOBOX"), tab | WS_VSCROLL.0 | (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32, WINDOW_EX_STYLE(0)),
             Self::Table => (WC_LISTVIEWW, tab | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, edge),
-            Self::Combo => (w!("COMBOBOX"), tab | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32, WINDOW_EX_STYLE(0)),
+            Self::Combo => (w!("COMBOBOX"), tab | WS_VSCROLL.0 | (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32, WINDOW_EX_STYLE(0)),
         };
         (class, WS_CHILD | WINDOW_STYLE(style), extended)
     }
@@ -344,6 +355,8 @@ struct Control {
     kind: Kind,
     // Negative x/y are right/bottom offsets. Nonpositive width/height fill to that edge.
     bounds: (i32, i32, i32, i32),
+    /// The rounded frame painted behind a field, list or table, in client coordinates.
+    frame: Cell<Option<RECT>>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -368,6 +381,7 @@ pub(super) struct Workspace {
     all_records: Cell<bool>,
     connection_mode: Cell<ConnectionMode>,
     sharing_active: Cell<bool>,
+    sharing_tailnet: Cell<bool>,
     account_signed_in: Cell<bool>,
     account_destination: Cell<bool>,
     account_lines: Cell<[Visibility; LINE_ROWS]>,
@@ -397,7 +411,7 @@ impl Workspace {
                 if matches!(kind, Table) {
                     device_table::initialize(hwnd)?;
                 }
-                controls.push(Control { window: hwnd, id, area, kind, bounds: (x, y, width, height) });
+                controls.push(Control { window: hwnd, id, area, kind, bounds: (x, y, width, height), frame: Cell::new(None) });
             }
             Ok(())
         };
@@ -408,6 +422,7 @@ impl Workspace {
         let label = Label(FontRole::Body, Surface::Card, TextTone::Secondary);
         let value = Label(FontRole::Body, Surface::Card, TextTone::Ink);
         let small = Label(FontRole::Small, Surface::Card, TextTone::Muted);
+        let group = Label(FontRole::Small, Surface::Canvas, TextTone::Secondary);
         let multiline = MultilineLabel(FontRole::Small, Surface::Card, TextTone::Secondary);
         let code_label = Label(FontRole::Code, Surface::Card, TextTone::Ink);
         let sidebar_title = Label(FontRole::Emphasis, Surface::Sidebar, TextTone::Ink);
@@ -449,12 +464,12 @@ impl Workspace {
                 (subtitle, DEVICES_COUNT, L::empty_records.text(), 0, 95, 0, 22),
                 (Button, CONTINUE_CONNECTION, L::continue_editing.text(), -285, 59, 133, 32),
                 (Button, NEW_CONNECTION_PAGE, L::new_connection.text(), -144, 59, 144, 32),
-                (entry, SEARCH_DEVICES, "", 0, 128, -169, 32),
-                (Button, RECENT_SCOPE, L::recent_devices.text(), -161, 128, 78, 32),
-                (Button, ALL_SCOPE, L::all_records.text(), -79, 128, 79, 32),
+                (entry, SEARCH_DEVICES, "", 0, 128, -209, 32),
+                (Button, RECENT_SCOPE, L::recent_devices.text(), -201, 128, 104, 32),
+                (Button, ALL_SCOPE, L::all_records.text(), -93, 128, 93, 32),
                 (Button, MANAGE_RECORDS, L::manage_records.text(), 0, -56, 134, 31),
-                (small, ID_OPEN_REASON, L::sign_in_required.text(), 143, -50, -304, 22),
-                (Button, ID_OPEN, L::connect_id.text(), -302, -56, 162, 31),
+                (small, ID_OPEN_REASON, L::sign_in_required.text(), 143, -50, -364, 22),
+                (Button, ID_OPEN, L::connect_id.text(), -356, -56, 184, 31),
             ],
         )?;
         add(
@@ -522,7 +537,7 @@ impl Workspace {
         )?;
         add(
             Area::AccountSharing,
-            &[(Check, ACCOUNT_DIRECT, "允许本账号设备直接连接", 14, 451, 246, 26), (Check, ACCOUNT_CONFIRM_DIRECT, "每次连接仍需本机确认", 268, 451, 238, 26)],
+            &[(Check, ACCOUNT_DIRECT, "允许本账号设备直接连接", 14, 414, -14, 26), (Check, ACCOUNT_CONFIRM_DIRECT, "每次连接仍需本机确认", 14, 442, -14, 26)],
         )?;
         add(
             Area::DeviceList,
@@ -544,10 +559,10 @@ impl Workspace {
         add(
             Area::Page(Detail),
             &[
-                (title, DETAIL_HEADING, "设备详情", 0, 55, -159, 35),
+                (title, DETAIL_HEADING, "设备详情", 0, 55, -208, 35),
                 (subtitle, DETAIL_ENDPOINT, "", 0, 94, 0, 21),
-                (Button, DETAIL_CONNECT, L::connect_device.text(), -143, 61, 101, 34),
-                (Button, DETAIL_MENU, "…", -35, 61, 35, 34),
+                (Button, DETAIL_CONNECT, L::connect_device.text(), -192, 61, 150, 32),
+                (Button, DETAIL_MENU, "…", -35, 61, 35, 32),
             ],
         )?;
         add(
@@ -555,7 +570,7 @@ impl Workspace {
             &[
                 (section, 0, L::remote_desktop.text(), 14, 148, -14, 24),
                 (CenterLabel(FontRole::Body, Surface::Preview, TextTone::Secondary), PREVIEW_CAPTION, "连接后在会话窗口显示远程桌面", 18, 0, -18, 24),
-                (Button, DETAIL_EDIT, L::edit_connection.text(), 13, -67, 104, 30),
+                (Button, DETAIL_EDIT, L::edit_connection.text(), 13, -67, 118, 30),
                 (Button, DETAIL_OPTIONS, L::connection_options.text(), -117, -67, 103, 30),
             ],
         )?;
@@ -646,13 +661,13 @@ impl Workspace {
         add(
             Area::Page(DraftDisplay),
             &[
-                (section, 0, "画质与输入设置", 14, 191, -14, 24),
-                (label, 0, "默认请求画质", 14, 232, -14, 21),
-                (Combo, DRAFT_QUALITY, "", 14, 258, -14, 240),
-                (small, 0, "修饰键映射可在设置的键盘与快捷键页面调整。", 14, 313, -14, 23),
+                (group, 0, "画质与输入设置", 4, 174, -4, 20),
+                (value, 0, "默认请求画质", 14, 209, -288, 22),
+                (Combo, DRAFT_QUALITY, "", -274, 207, -14, 240),
+                (group, 0, "修饰键映射可在设置的键盘与快捷键页面调整。", 4, 250, -4, 20),
             ],
         )?;
-        add(Area::Page(DraftTransport), &[(section, 0, "远程连接", 14, 191, -14, 24), (Check, DRAFT_RECONNECT, "断线后自动重连", 14, 232, -14, 27)])?;
+        add(Area::Page(DraftTransport), &[(group, 0, "远程连接", 4, 174, -4, 20), (Check, DRAFT_RECONNECT, "断线后自动重连", 14, 207, -14, 27)])?;
         add(
             Area::SharingTabs,
             &[
@@ -667,84 +682,84 @@ impl Workspace {
             &[
                 (title, 0, L::sharing.text(), 0, 88, 0, 36),
                 (subtitle, 0, L::sharing_hint.text(), 0, 129, 0, 23),
-                (label, HOST_STATUS, L::not_sharing.text(), 14, 164, -152, 24),
-                (Check, HOST_LOCK_NEXT, L::lock_after.text(), 14, 188, -152, 39),
-                (Button, SHARE, L::start_share.text(), -134, 170, 119, 31),
+                (value, HOST_STATUS, L::not_sharing.text(), 32, 165, -152, 22),
+                (Check, HOST_LOCK_NEXT, L::lock_after.text(), 14, 189, -152, 26),
+                (Button, SHARE, L::start_share.text(), -134, 173, 120, 31),
+                (group, 0, L::connection_information.text(), 4, 229, 250, 20),
             ],
         )?;
         add(
             Area::Left(Sharing),
             &[
-                (section, 0, L::connection_information.text(), 14, 238, -14, 24),
-                (label, 0, L::listen_port.text(), 14, 274, -14, 21),
-                (port_entry, HOST_PORT, &port, 14, 298, 86, 29),
-                (label, 0, L::local_code.text(), 14, 343, -14, 21),
-                (host_code, HOST_CODE, "", 14, 367, -83, 29),
-                (Button, HOST_SHOW_CODE, L::show.text(), -75, 367, 61, 29),
-                (Button, HOST_CODE_INFO, L::security_info.text(), 14, 408, 72, 29),
-                (Button, HOST_QR_CODE, L::qr.text(), 93, 408, 124, 29),
+                (value, 0, L::listen_port.text(), 14, 265, -110, 22),
+                (port_entry, HOST_PORT, &port, -100, 262, 86, 29),
+                (value, 0, L::local_code.text(), 14, 307, -14, 22),
+                (host_code, HOST_CODE, "", 14, 332, -83, 29),
+                (Button, HOST_SHOW_CODE, L::show.text(), -75, 332, 61, 29),
+                (Button, HOST_CODE_INFO, L::security_info.text(), 14, 379, 72, 29),
+                (Button, HOST_QR_CODE, L::qr.text(), 93, 379, 124, 29),
             ],
         )?;
         add(
             Area::Right(Sharing),
             &[
-                (section, 0, L::permissions.text(), 14, 238, -14, 24),
-                (Check, ALLOW_CONTROL, L::allow_control.text(), 14, 265, -14, 36),
-                (multiline, 0, L::allow_control_help.text(), 15, 301, -14, 35),
-                (Button, HOST_SESSION_TOOLS, L::session_tools.text(), 140, 338, 116, 26),
-                (Button, AUTHORIZED_DEVICES, L::authorized.text(), 14, 338, 118, 26),
-                (Button, COPY_CODE, L::copy_code.text(), 14, 367, 118, 29),
-                (Button, NEW_CODE, L::regenerate.text(), 140, 367, 116, 29),
-                (multiline, SHARING_TAILNET, "", 14, 402, -14, 40),
+                (group, 0, L::permissions.text(), 4, 229, -4, 20),
+                (Check, ALLOW_CONTROL, L::allow_control.text(), 14, 258, -14, 34),
+                (multiline, 0, L::allow_control_help.text(), 15, 292, -14, 35),
+                (Button, HOST_SESSION_TOOLS, L::session_tools.text(), 140, 339, 116, 29),
+                (Button, AUTHORIZED_DEVICES, L::authorized.text(), 14, 339, 118, 29),
+                (Button, COPY_CODE, L::copy_code.text(), 14, 373, 118, 29),
+                (Button, NEW_CODE, L::regenerate.text(), 140, 373, 116, 29),
             ],
         )?;
+        add(Area::Left(Sharing), &[(multiline, SHARING_TAILNET, "", 14, 424, -14, 36)])?;
         add(
             Area::Page(IdSharing),
             &[
                 (title, 0, "设备 ID 与验证码", 0, 88, 0, 36),
-                (section, 0, "本机设备 ID", 14, 143, 128, 22),
-                (code_label, ID_HOST_NID, "", 14, 170, 158, 24),
-                (Button, ID_COPY_NID, "复制 ID", 181, 166, 82, 30),
-                (Button, ID_MANAGE_LISTS, "来访与名单", 272, 166, 105, 30),
-                (Button, ID_POLICY_INFO, "查看策略", 386, 166, 85, 30),
-                (section, 0, "临时验证码", 14, 204, 128, 22),
-                (code_label, ID_HOST_CODE, "", 14, 230, 128, 22),
-                (Button, ID_TOGGLE_CODE, L::show.text(), 151, 226, 60, 30),
-                (Button, ID_COPY_CODE, "复制", 217, 226, 60, 30),
-                (Button, ID_REFRESH, "刷新", 283, 226, 60, 30),
-                (small, ID_HOST_STATUS, "", 14, 260, -14, 21),
+                (label, 0, "本机设备 ID", 14, 146, -312, 20),
+                (code_label, ID_HOST_NID, "", 14, 166, -312, 24),
+                (Button, ID_COPY_NID, "复制 ID", -304, 152, 86, 30),
+                (Button, ID_MANAGE_LISTS, "来访与名单", -212, 152, 105, 30),
+                (Button, ID_POLICY_INFO, "查看策略", -101, 152, 87, 30),
+                (label, 0, "临时验证码", 14, 206, -224, 20),
+                (code_label, ID_HOST_CODE, "", 14, 226, -224, 24),
+                (Button, ID_TOGGLE_CODE, L::show.text(), -216, 212, 64, 30),
+                (Button, ID_COPY_CODE, "复制", -146, 212, 63, 30),
+                (Button, ID_REFRESH, "刷新", -77, 212, 63, 30),
+                (small, ID_HOST_STATUS, "", 14, 259, -14, 21),
             ],
         )?;
         add(
             Area::Left(IdSharing),
             &[
-                (label, 0, "谁可以连接本机", 14, 298, -14, 20),
-                (Combo, ID_PERMISSION, "", 14, 321, -14, 150),
-                (label, 0, "验证方式", 14, 353, -14, 20),
-                (Kind::PolicyCombo, ID_VERIFY, "", 14, 374, -14, 122),
-                (small, ID_FIXED_STATUS, "固定密码未设置", 14, 407, -14, 20),
-                (code_entry, ID_FIXED, "", 14, 429, -142, 28),
-                (Button, ID_SET_FIXED, L::settings.text(), -134, 429, 57, 28),
-                (Button, ID_CLEAR_FIXED, "清除", -71, 429, 57, 28),
+                (label, 0, "谁可以连接本机", 14, 304, -14, 20),
+                (Combo, ID_PERMISSION, "", 14, 327, -14, 150),
+                (label, 0, "验证方式", 14, 359, -14, 20),
+                (Kind::PolicyCombo, ID_VERIFY, "", 14, 380, -14, 122),
+                (small, ID_FIXED_STATUS, "固定密码未设置", 14, 413, -14, 20),
+                (code_entry, ID_FIXED, "", 14, 435, -170, 28),
+                (Button, ID_SET_FIXED, L::settings.text(), -162, 435, 71, 28),
+                (Button, ID_CLEAR_FIXED, "清除", -85, 435, 71, 28),
             ],
         )?;
         add(
             Area::Right(IdSharing),
             &[
-                (label, 0, "临时验证码形态", 14, 298, -14, 20),
-                (Kind::PolicyCombo, ID_STYLE, "", 14, 321, -14, 122),
-                (label, 0, "临时验证码更新", 14, 353, -14, 20),
-                (Kind::PolicyCombo, ID_ROTATE, "", 14, 374, -14, 150),
-                (Check, ID_LOCK_AFTER, "非同账号会话结束后自动锁屏", 14, 428, -14, 28),
+                (label, 0, "临时验证码形态", 14, 304, -14, 20),
+                (Kind::PolicyCombo, ID_STYLE, "", 14, 327, -14, 122),
+                (label, 0, "临时验证码更新", 14, 359, -14, 20),
+                (Kind::PolicyCombo, ID_ROTATE, "", 14, 380, -14, 150),
+                (Check, ID_LOCK_AFTER, "非同账号会话结束后自动锁屏", 14, 434, -14, 28),
             ],
         )?;
         add(
             Area::Page(IdSecurity),
             &[
-                (title, 0, "来访与名单", 0, 88, 0, 36),
+                (title, 0, "来访与名单", 0, 88, -112, 36),
                 (Button, ID_LIST_BACK, "返回设置", -103, 92, 99, 27),
-                (label, 0, "生效模式", 14, 143, 72, 24),
-                (Combo, ID_LIST_MODE, "", 93, 138, 166, 135),
+                (value, 0, "生效模式", 14, 142, -200, 24),
+                (Combo, ID_LIST_MODE, "", -190, 139, -14, 135),
                 (Combo, ID_ROSTER_GROUP, "", 14, 177, 162, 125),
                 (Button, ID_LIST_REFRESH, "刷新", -93, 174, 79, 26),
                 (Kind::RosterList, ID_ROSTER, "", 14, 209, -14, 119),
@@ -760,20 +775,23 @@ impl Workspace {
         )?;
         add(Area::Page(HostQuality), &[(title, 0, "默认画质", 0, 88, 0, 36), (subtitle, 0, "设置共享显示器与本机编码上限。", 0, 129, 0, 23)])?;
         add(
-            Area::Left(HostQuality),
-            &[(section, 0, "共享显示器", 14, 177, -14, 23), (label, 0, "选择要共享的屏幕", 14, 216, -14, 22), (Combo, SHARED_DISPLAY, "", 14, 242, -14, 240)],
-        )?;
-        add(
-            Area::Right(HostQuality),
-            &[(section, 0, "编码上限", 14, 177, -14, 23), (label, 0, "共享画质", 14, 216, -14, 22), (Combo, QUALITY_LIMIT, "", 14, 242, -14, 240)],
+            Area::Page(HostQuality),
+            &[
+                (group, 0, "共享显示器", 4, 160, -4, 20),
+                (value, 0, "选择要共享的屏幕", 14, 195, -288, 22),
+                (Combo, SHARED_DISPLAY, "", -274, 193, -14, 240),
+                (group, 0, "编码上限", 4, 242, -4, 20),
+                (value, 0, "共享画质", 14, 277, -288, 22),
+                (Combo, QUALITY_LIMIT, "", -274, 275, -14, 240),
+            ],
         )?;
         add(
             Area::Page(Background),
             &[
                 (title, 0, "后台与传输", 0, 88, 0, 36),
                 (subtitle, 0, "管理共享期间的剪贴板与文件接收。", 0, 129, 0, 23),
-                (section, 0, "剪贴板与文件接收", 14, 177, -14, 24),
-                (Check, ALLOW_CLIPBOARD, "允许同步剪贴板文字、图片和文件", 14, 217, -14, 27),
+                (group, 0, "剪贴板与文件接收", 4, 160, -4, 20),
+                (Check, ALLOW_CLIPBOARD, "允许同步剪贴板文字、图片和文件", 14, 193, -14, 26),
             ],
         )?;
         add(
@@ -790,7 +808,7 @@ impl Workspace {
                 (title, 0, "账号线路", 0, 87, 112, 36),
                 (Combo, LINE_PUBLIC_MODE, "", 118, 94, -150, 220),
                 (Button, LINE_WEB, "管理个人线路", -137, 93, 130, 32),
-                (small, LINE_PAGE_STATUS, "", 0, 457, -150, 23),
+                (Label(FontRole::Small, Surface::Canvas, TextTone::Muted), LINE_PAGE_STATUS, "", 4, 457, -150, 23),
                 (Button, LINE_PREV, "上一页", -140, 454, 66, 26),
                 (Button, LINE_NEXT, "下一页", -68, 454, 66, 26),
             ],
@@ -801,13 +819,13 @@ impl Workspace {
             add(
                 Area::AccountLine(row),
                 &[
-                    (section, id(Field::Name), "", 14, y + 7, -183, 24),
-                    (small, id(Field::Status), "", 14, y + 34, -183, 20),
-                    (multiline, id(Field::Detail), "", 14, y + 54, -183, 47),
-                    (Check, id(Field::Toggle), "本机启用", -170, y + 7, 154, 27),
-                    (Button, id(Field::Copy), "复制地址", -170, y + 40, 72, 27),
-                    (Button, id(Field::Login), "网页登录", -90, y + 40, 75, 27),
-                    (Button, id(Field::Dismiss), "关闭提醒", -90, y + 71, 75, 27),
+                    (section, id(Field::Name), "", 14, y + 7, -195, 24),
+                    (small, id(Field::Status), "", 14, y + 34, -195, 20),
+                    (multiline, id(Field::Detail), "", 14, y + 54, -195, 47),
+                    (Check, id(Field::Toggle), "本机启用", -184, y + 7, 170, 27),
+                    (Button, id(Field::Copy), "复制地址", -184, y + 40, 82, 27),
+                    (Button, id(Field::Login), "网页登录", -96, y + 40, 82, 27),
+                    (Button, id(Field::Dismiss), "关闭提醒", -96, y + 71, 82, 27),
                 ],
             )?;
         }
@@ -844,11 +862,11 @@ impl Workspace {
                 ),
                 (multiline, TAILSCALE_STATUS, "未启用", 14, 275, -14, 60),
                 (small, 0, "QuietDesk 连接地址", 14, 342, -14, 20),
-                (readonly, TAILSCALE_ADDRESS, "", 14, 365, -84, 30),
-                (Button, TAILSCALE_COPY, "复制地址", -78, 365, -14, 30),
-                (Button, TAILSCALE_LOGIN, "登录官方网络", 14, 410, 96, 31),
-                (Button, TAILSCALE_DISABLE, "停用", 117, 410, 49, 31),
-                (Button, TAILSCALE_LOGOUT, "退出账号", 173, 410, -14, 31),
+                (readonly, TAILSCALE_ADDRESS, "", 14, 365, -104, 30),
+                (Button, TAILSCALE_COPY, "复制地址", -96, 365, -14, 30),
+                (Button, TAILSCALE_LOGIN, "登录官方网络", 14, 418, 114, 31),
+                (Button, TAILSCALE_DISABLE, "停用", 130, 418, 48, 31),
+                (Button, TAILSCALE_LOGOUT, "退出账号", 182, 418, -14, 31),
             ],
         )?;
         add(
@@ -860,42 +878,46 @@ impl Workspace {
                 (Button, HEADSCALE_SAVE, "保存", -65, 237, -14, 30),
                 (multiline, HEADSCALE_STATUS, "未启用", 14, 275, -14, 60),
                 (small, 0, "QuietDesk 连接地址", 14, 342, -14, 20),
-                (readonly, HEADSCALE_ADDRESS, "", 14, 365, -84, 30),
-                (Button, HEADSCALE_COPY, "复制地址", -78, 365, -14, 30),
-                (Button, HEADSCALE_LOGIN, "登录自建网络", 14, 410, 96, 31),
-                (Button, HEADSCALE_DISABLE, "停用", 117, 410, 49, 31),
-                (Button, HEADSCALE_LOGOUT, "退出账号", 173, 410, -14, 31),
+                (readonly, HEADSCALE_ADDRESS, "", 14, 365, -104, 30),
+                (Button, HEADSCALE_COPY, "复制地址", -96, 365, -14, 30),
+                (Button, HEADSCALE_LOGIN, "登录自建网络", 14, 418, 114, 31),
+                (Button, HEADSCALE_DISABLE, "停用", 130, 418, 48, 31),
+                (Button, HEADSCALE_LOGOUT, "退出账号", 182, 418, -14, 31),
             ],
         )?;
         add(Area::Page(Keyboard), &[(title, 0, "键盘与快捷键", 0, 88, 0, 36), (subtitle, 0, "按本机在远程连接中的角色设置修饰键。", 0, 129, 0, 23)])?;
         add(
-            Area::Left(Keyboard),
-            &[(section, 0, "作为控制端", 14, 177, -14, 24), (label, 0, "发往 Mac 的修饰键", 14, 215, -14, 22), (Combo, PC_MODIFIERS, "", 14, 241, -14, 240)],
-        )?;
-        add(
-            Area::Right(Keyboard),
+            Area::Page(Keyboard),
             &[
-                (section, 0, "被 Mac 控制时", 14, 177, -14, 24),
-                (label, 0, "在 Windows 中使用的修饰键", 14, 215, -14, 22),
-                (Combo, MAC_MODIFIERS, "", 14, 241, -14, 240),
+                (group, 0, "作为控制端", 4, 160, -4, 20),
+                (value, 0, "发往 Mac 的修饰键", 14, 195, -288, 22),
+                (Combo, PC_MODIFIERS, "", -274, 193, -14, 240),
+                (group, 0, "被 Mac 控制时", 4, 242, -4, 20),
+                (value, 0, "在 Windows 中使用的修饰键", 14, 277, -288, 22),
+                (Combo, MAC_MODIFIERS, "", -274, 275, -14, 240),
             ],
         )?;
         add(Area::Page(Defaults), &[(title, 0, "连接默认项", 0, 88, 0, 36), (subtitle, 0, "管理发起连接时的画质请求和重连方式。", 0, 129, 0, 23)])?;
         add(
-            Area::Left(Defaults),
-            &[(section, 0, L::show.text(), 14, 177, -14, 24), (label, 0, "默认画质", 14, 215, -14, 22), (Combo, VIEWER_QUALITY, "", 14, 241, -14, 240)],
+            Area::Page(Defaults),
+            &[
+                (group, 0, L::show.text(), 4, 160, -4, 20),
+                (value, 0, "默认画质", 14, 195, -288, 22),
+                (Combo, VIEWER_QUALITY, "", -274, 193, -14, 240),
+                (group, 0, "传输", 4, 242, -4, 20),
+                (Check, AUTO_RECONNECT, "断线后自动重连", 14, 275, -14, 26),
+            ],
         )?;
-        add(Area::Right(Defaults), &[(section, 0, "传输", 14, 177, -14, 24), (Check, AUTO_RECONNECT, "断线后自动重连", 14, 222, -14, 27)])?;
         add(
             Area::Page(Privacy),
             &[
                 (title, 0, L::privacy.text(), 0, 88, 0, 36),
                 (subtitle, 0, "了解配对码存储方式和本机共享的访问设置。", 0, 129, 0, 23),
-                (section, 0, "本机凭据", 14, 177, -14, 24),
-                (value, 0, "配对码由当前 Windows 账户加密保护。", 14, 216, -14, 23),
-                (Button, PRIVACY_SHARING, "打开本机共享", 14, 263, 123, 31),
-                (Button, APP_LANGUAGE, L::language.text(), 178, 312, -14, 31),
-                (Button, DIAGNOSTIC_EXPORT, "匿名诊断报告…", 14, 312, 153, 31),
+                (group, 0, "本机凭据", 4, 160, -4, 20),
+                (value, 0, "配对码由当前 Windows 账户加密保护。", 14, 196, -151, 23),
+                (Button, PRIVACY_SHARING, "打开本机共享", -137, 192, 123, 31),
+                (Button, APP_LANGUAGE, L::language.text(), 178, 239, 190, 31),
+                (Button, DIAGNOSTIC_EXPORT, "匿名诊断报告…", 14, 239, 153, 31),
             ],
         )?;
         add(
@@ -932,9 +954,9 @@ impl Workspace {
             add(
                 Area::Page(Updates),
                 &[
-                    (section, 0, L::update_policy.text(), 14, 278, -14, 24),
-                    (Check, AUTO_CHECK_UPDATES, L::update_auto_check.text(), 14, 314, -14, 26),
-                    (Check, AUTO_INSTALL_UPDATES, L::update_auto_install.text(), 14, 354, -14, 26),
+                    (group, 0, L::update_policy.text(), 4, 264, -4, 20),
+                    (Check, AUTO_CHECK_UPDATES, L::update_auto_check.text(), 14, 297, -14, 26),
+                    (Check, AUTO_INSTALL_UPDATES, L::update_auto_install.text(), 14, 342, -14, 26),
                 ],
             )?;
         }
@@ -954,6 +976,7 @@ impl Workspace {
             all_records: Cell::new(false),
             connection_mode: Cell::new(ConnectionMode::Direct),
             sharing_active: Cell::new(false),
+            sharing_tailnet: Cell::new(false),
             account_signed_in: Cell::new(false),
             account_destination: Cell::new(false),
             account_lines: Cell::new([Visibility::default(); LINE_ROWS]),
@@ -973,6 +996,7 @@ impl Workspace {
             (ACCOUNT_LINK, "粘贴 quietdesk://enroll 登录链接"),
             (ACCOUNT_DEVICE_NAME, "选中设备的新名称"),
             (ACCOUNT_CODE, "新设备显示的设备码"),
+            (ID_TARGET, "九位设备 ID"),
         ] {
             if let Ok(edit) = unsafe { GetDlgItem(Some(window), id as i32) } {
                 unsafe { SendMessageW(edit, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(wide(hint).as_ptr() as isize))) };
@@ -1067,6 +1091,13 @@ impl Workspace {
         self.refresh_buttons();
         if previous == ConnectionMode::SyncedRelay || mode == ConnectionMode::SyncedRelay {
             self.layout();
+        }
+    }
+
+    pub(super) fn show_sharing_tailnet(&self, shown: bool) {
+        if self.sharing_tailnet.replace(shown) != shown {
+            self.layout();
+            let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
         }
     }
 
@@ -1197,7 +1228,7 @@ impl Workspace {
                 let height = self.theme.borrow().scale(if matches!(control.kind, Kind::List) { 34 } else { DEVICE_ROW_HEIGHT });
                 unsafe { SendMessageW(control.window, LB_SETITEMHEIGHT, Some(WPARAM(0)), Some(LPARAM(height as isize))) };
             }
-            if matches!(control.kind, Kind::PolicyCombo) {
+            if matches!(control.kind, Kind::Combo | Kind::PolicyCombo) {
                 let height = self.theme.borrow().scale(23) as isize;
                 unsafe {
                     SendMessageW(control.window, CB_SETITEMHEIGHT, Some(WPARAM(0)), Some(LPARAM(height)));
@@ -1262,6 +1293,7 @@ impl Workspace {
         match area {
             Area::Sidebar => (0, theme.scale(SIDEBAR_WIDTH)),
             Area::Left(page) => (left, Self::columns(theme, width, page).0),
+            Area::AccountSharing => Self::area_geometry(Area::Right(Page::Sharing), theme, client_width),
             Area::Right(page) => {
                 let (first, second) = Self::columns(theme, width, page);
                 (left + first + theme.scale(COLUMN_GAP), second)
@@ -1296,6 +1328,7 @@ impl Workspace {
                     PORT | ACCOUNT_PORT_LABEL => !self.account_destination.get() && self.connection_mode.get() != ConnectionMode::SyncedRelay,
                     CODE | ACCOUNT_PAIRING_LABEL => !self.account_destination.get(),
                     CONNECTION_ROUTE_HINT => self.connection_mode.get() != ConnectionMode::SyncedRelay,
+                    SHARING_TAILNET => self.sharing_tailnet.get(),
                     RECENT => self.record_count.get() != 0,
                     DEVICE_TABLE | OPEN_DEVICE => self.device_count.get() != 0,
                     EMPTY_RECENT => self.record_count.get() == 0,
@@ -1312,6 +1345,7 @@ impl Workspace {
                     _ => true,
                 };
             if !visible {
+                control.frame.set(None);
                 let _ = unsafe { ShowWindow(control.window, SW_HIDE) };
                 continue;
             }
@@ -1339,7 +1373,15 @@ impl Workspace {
                     theme.scale(width)
                 };
                 let height = if height <= 0 { client.bottom + theme.scale(height) - y } else { theme.scale(height) };
-                (left + x, y, width.max(0), height.max(0))
+                let (x, width, height) = (left + x, width.max(0), height.max(0));
+                let inset = match control.kind {
+                    Kind::Edit { .. } => Some((theme.scale(9), ((height - theme.scale(20)) / 2).max(theme.scale(2)))),
+                    Kind::RosterList | Kind::Table => Some((theme.scale(4), theme.scale(4))),
+                    _ => None,
+                };
+                control.frame.set(inset.map(|_| RECT { left: x, top: y, right: x + width, bottom: y + height }));
+                let (dx, dy) = inset.unwrap_or_default();
+                (x + dx, y + dy, (width - 2 * dx).max(0), (height - 2 * dy).max(0))
             };
             let hidden = unsafe { GetWindowLongPtrW(control.window, GWL_STYLE) } as u32 & WS_VISIBLE.0 == 0;
             unsafe {
@@ -1397,6 +1439,12 @@ impl Workspace {
                 box_at(area, theme.scale(top), theme.scale(bottom));
             }
         };
+        let rule_in = |area, y| {
+            let (left, width) = Self::area_geometry(area, &theme, client.right);
+            let (top, margin) = (theme.scale(y), theme.scale(14));
+            theme.fill(dc, &RECT { left: left + margin, top, right: left + width - margin, bottom: top + 1 }, Surface::Hairline);
+        };
+        let rule = |y| rule_in(Area::Page(page), y);
         let signed_in = self.account_signed_in.get();
         let records = if signed_in && page == Page::Devices { ACCOUNT_DEVICES_SHIFT } else { 0 };
         if records != 0 {
@@ -1425,19 +1473,46 @@ impl Workspace {
                 }
                 box_at(Area::Page(page), client.bottom - theme.scale(79), client.bottom - theme.scale(23));
             }
-            Page::DraftDisplay | Page::DraftTransport => full(175, 349),
+            Page::DraftDisplay | Page::DraftTransport => full(198, 242),
             Page::Sharing => {
-                full(156, 218);
-                columns(223, 449);
+                full(156, 222);
+                theme.sharing_indicator(dc, left + theme.scale(15), theme.scale(177), self.sharing_active.get());
+                let tailnet = self.sharing_tailnet.get();
+                box_at(Area::Left(page), theme.scale(252), theme.scale(if tailnet { 466 } else { 418 }));
+                box_at(Area::Right(page), theme.scale(252), theme.scale(if signed_in { 474 } else { 408 }));
+                rule_in(Area::Left(page), 299);
+                rule_in(Area::Left(page), 369);
+                if tailnet {
+                    rule_in(Area::Left(page), 416);
+                }
+                rule_in(Area::Right(page), 331);
+                if signed_in {
+                    rule_in(Area::Right(page), 408);
+                }
             }
-            Page::HostQuality | Page::Keyboard | Page::Defaults => columns(160, 305),
-            Page::Background => full(160, 263),
-            Page::Privacy => full(160, 357),
+            Page::HostQuality | Page::Keyboard | Page::Defaults => {
+                full(184, 228);
+                full(266, 310);
+            }
+            Page::Background => full(184, 228),
+            Page::Privacy => {
+                full(184, 278);
+                rule(231);
+            }
+            Page::Updates if self.managed_install => {
+                full(160, 252);
+                full(261, 490);
+            }
             Page::Updates => {
                 full(160, 252);
-                full(261, if self.managed_install { 490 } else { 397 });
+                full(288, 377);
+                rule(332);
             }
-            Page::Tailscale => columns(160, 456),
+            Page::Tailscale => {
+                columns(160, 463);
+                rule_in(Area::Left(page), 406);
+                rule_in(Area::Right(page), 406);
+            }
             Page::AccountLines => {
                 for (row, visibility) in self.account_lines.get().iter().enumerate() {
                     if visibility.row {
@@ -1447,10 +1522,15 @@ impl Workspace {
                 }
             }
             Page::IdConnect => full(132, 370),
-            Page::IdSecurity => full(132, 462),
+            Page::IdSecurity => {
+                full(132, 462);
+                rule(170);
+            }
             Page::IdSharing => {
-                full(137, 288);
-                columns(291, 472);
+                full(137, 287);
+                rule(196);
+                rule(252);
+                columns(297, 478);
             }
             Page::Account if signed_in => {
                 full(146, 192);
@@ -1462,8 +1542,72 @@ impl Workspace {
                 full(252, 434);
             }
         }
+        self.paint_field_frames(dc, &theme);
         unsafe {
             let _ = EndPaint(self.window, &paint);
+        }
+    }
+
+    fn paint_field_frames(&self, dc: HDC, theme: &Theme) {
+        for control in &self.controls {
+            if let Some(frame) = control.frame.get() {
+                let surface = if matches!(control.kind, Kind::Edit { read_only: true, .. }) { Surface::Inset } else { Surface::Card };
+                theme.field(dc, &frame, surface);
+            }
+        }
+    }
+
+    /// The field, list or table whose painted frame holds `point` (client coordinates) while its window does not.
+    fn frame_margin(&self, point: POINT) -> Option<(&Control, RECT)> {
+        self.controls.iter().find_map(|control| {
+            control.frame.get().filter(|frame| contains(frame, point))?;
+            let mut inner = RECT::default();
+            unsafe {
+                if GetWindowLongPtrW(control.window, GWL_STYLE) as u32 & WS_VISIBLE.0 == 0 || !IsWindowEnabled(control.window).as_bool() {
+                    return None;
+                }
+                GetWindowRect(control.window, &mut inner).ok()?;
+                let corners = std::slice::from_raw_parts_mut(&mut inner as *mut RECT as *mut POINT, 2);
+                MapWindowPoints(None, Some(self.window), corners);
+            }
+            (!contains(&inner, point)).then_some((control, inner))
+        })
+    }
+
+    fn editable(control: &Control) -> bool {
+        matches!(control.kind, Kind::Edit { .. }) && unsafe { GetWindowLongPtrW(control.window, GWL_STYLE) } as u32 & ES_READONLY as u32 == 0
+    }
+
+    /// A click on the padding between a frame and its control goes to the control, as if the control filled the frame.
+    pub(super) fn frame_click(&self, point: POINT, keys: WPARAM) -> bool {
+        let Some((control, inner)) = self.frame_margin(point) else {
+            return false;
+        };
+        if Self::editable(control) {
+            // The nearest point inside the field puts the caret at the nearest end and lets a drag select as usual.
+            let (x, y) = nearest_inside(&inner, point);
+            let position = ((y - inner.top) as u16 as isize) << 16 | (x - inner.left) as u16 as isize;
+            unsafe { SendMessageW(control.window, WM_LBUTTONDOWN, Some(WPARAM(keys.0 | MK_LBUTTON.0 as usize)), Some(LPARAM(position))) };
+        } else if matches!(control.kind, Kind::RosterList | Kind::Table) {
+            let _ = unsafe { SetFocus(Some(control.window)) };
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Shows the text cursor over the padding of an editable field.
+    pub(super) fn frame_cursor(&self) -> bool {
+        let mut point = POINT::default();
+        unsafe {
+            if GetCursorPos(&mut point).is_err() {
+                return false;
+            }
+            MapWindowPoints(None, Some(self.window), std::slice::from_mut(&mut point));
+            if !self.frame_margin(point).is_some_and(|(control, _)| Self::editable(control)) {
+                return false;
+            }
+            LoadCursorW(None, IDC_IBEAM).map(|cursor| SetCursor(Some(cursor))).is_ok()
         }
     }
 
@@ -1479,7 +1623,7 @@ impl Workspace {
     }
 
     pub(super) fn draw_item(&self, item: &DRAWITEMSTRUCT) -> bool {
-        if item.CtlType == ODT_COMBOBOX && matches!(item.CtlID as usize, ID_VERIFY | ID_STYLE | ID_ROTATE) {
+        if item.CtlType == ODT_COMBOBOX && self.controls.iter().any(|control| control.window == item.hwndItem) {
             let mut item = *item;
             let label = if item.itemID == u32::MAX {
                 String::new()
@@ -1526,9 +1670,15 @@ impl Workspace {
             return true;
         }
 
+        let Some(button) = self.button_kind(item.CtlID as usize) else { return false };
+        self.theme.borrow().draw_button(item, button);
+        true
+    }
+
+    fn button_kind(&self, id: usize) -> Option<ButtonKind> {
         let page = self.page.get();
         let nav = |selected, icon| ButtonKind::Navigation { selected, icon };
-        let button = match item.CtlID as usize {
+        Some(match id {
             NEW_CONNECTION => ButtonKind::SidebarAction,
             NAV_DEVICES => nav(matches!(page, Page::Devices | Page::ManageRecords | Page::IdConnect), Some(NavigationIcon::Devices)),
             NAV_SHARING => nav(page.is_sharing(), Some(NavigationIcon::Sharing)),
@@ -1573,17 +1723,18 @@ impl Workspace {
             | ACCOUNT_FILES | ACCOUNT_MAPPING | ACCOUNT_NOTES | ID_OPEN | ID_CANCEL | ID_COPY_NID | ID_TOGGLE_CODE | ID_COPY_CODE | ID_REFRESH
             | ID_SET_FIXED | ID_CLEAR_FIXED | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_VISIT_REPORT => ButtonKind::Secondary,
             ACCOUNT_TEAM | ACCOUNT_BOOK_EDIT | ACCOUNT_BOOK_GROUPS => ButtonKind::Secondary,
+            OUTBOUND_PROXY | APP_LANGUAGE | MANUAL_RELAY | LAN_DISCOVER | LAN_WAKE => ButtonKind::Secondary,
             MACHINE_DISABLE | MACHINE_RESERVE | MACHINE_DEVICE | MACHINE_LOOKUP | MACHINE_CONFIRM | MACHINE_REVOKE => ButtonKind::Secondary,
-            _ => return false,
-        };
-        self.theme.borrow().draw_button(item, button);
-        true
+            _ => return None,
+        })
     }
 }
 
 #[cfg(test)]
 mod localization_checks {
     use super::*;
+    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::Graphics::Gdi::{GetDC, GetTextExtentPoint32W, ReleaseDC, RestoreDC, SaveDC, SelectObject};
 
     #[test]
     fn connection_rail_and_sidebar_allow_space_for_navigation_labels() {
@@ -1593,6 +1744,287 @@ mod localization_checks {
             let (_, sidebar) = Workspace::area_geometry(Area::Sidebar, &theme, theme.scale(832));
             assert!(left - theme.scale(20 + 43) >= theme.scale(125));
             assert!(sidebar - theme.scale(24 + 43) >= theme.scale(125));
+        }
+    }
+
+    /// Every visible control with its rectangle in the fixture window, after checking that none is empty, leaves the window or covers another.
+    fn placed_controls(workspace: &Workspace, parent: HWND, context: &str) -> Vec<(usize, RECT)> {
+        let client = workspace.client_rect();
+        let mut placed: Vec<(usize, RECT)> = Vec::new();
+        for control in &workspace.controls {
+            if unsafe { GetWindowLongPtrW(control.window, GWL_STYLE) } as u32 & WS_VISIBLE.0 == 0 {
+                continue;
+            }
+            let mut rect = RECT::default();
+            unsafe { GetWindowRect(control.window, &mut rect) }.unwrap();
+            let mut corners = [POINT { x: rect.left, y: rect.top }, POINT { x: rect.right, y: rect.bottom }];
+            unsafe { windows::Win32::Graphics::Gdi::MapWindowPoints(None, Some(parent), &mut corners) };
+            let rect = RECT { left: corners[0].x, top: corners[0].y, right: corners[1].x, bottom: corners[1].y };
+            let context = format!("control {} on {context}", control.id);
+            assert!(rect.right > rect.left && rect.bottom > rect.top, "{context} is empty");
+            assert!(rect.left >= 0 && rect.top >= 0 && rect.right <= client.right && rect.bottom <= client.bottom, "{context} leaves the window");
+            for (other, taken) in &placed {
+                let apart = rect.right <= taken.left || taken.right <= rect.left || rect.bottom <= taken.top || taken.bottom <= rect.top;
+                assert!(apart, "{context} overlaps control {other}");
+            }
+            placed.push((control.id, rect));
+        }
+        placed
+    }
+
+    #[test]
+    fn sharing_network_and_settings_pages_keep_their_controls_apart_at_the_smallest_window() {
+        for (dpi, managed) in [(96, false), (144, false), (192, false), (96, true), (192, true)] {
+            let frame = window_frame(dpi, 832, 492);
+            let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
+            let parent = unsafe {
+                CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("QuietDesk layout fixture"), FRAME_STYLE, 0, 0, width, height, None, None, None, None)
+            }
+            .unwrap();
+            let workspace = Workspace::new(parent, dpi, 5908, "", managed).unwrap();
+            for signed_in in [false, true] {
+                workspace.show_account(signed_in);
+                workspace.show_account_lines([Visibility { row: true, copy: true, login: true, dismiss: true }; LINE_ROWS]);
+                workspace.show_account_lines_controls(true, true);
+                for page in [
+                    Page::Sharing,
+                    Page::HostQuality,
+                    Page::Background,
+                    Page::Tailscale,
+                    Page::AccountLines,
+                    Page::Keyboard,
+                    Page::Defaults,
+                    Page::Privacy,
+                    Page::Updates,
+                ] {
+                    if page == Page::AccountLines && !signed_in {
+                        continue;
+                    }
+                    workspace.select(page);
+                    placed_controls(&workspace, parent, &format!("{} at {dpi} dpi, signed in {signed_in}, managed {managed}", page.crumb()));
+                }
+                workspace.select(Page::Sharing);
+                workspace.show_sharing_tailnet(true);
+                let placed = placed_controls(&workspace, parent, &format!("Sharing with a tailnet summary at {dpi} dpi, signed in {signed_in}"));
+                assert!(placed.iter().any(|(id, _)| *id == SHARING_TAILNET));
+                workspace.show_sharing_tailnet(false);
+                let placed = placed_controls(&workspace, parent, &format!("Sharing without a tailnet summary at {dpi} dpi, signed in {signed_in}"));
+                assert!(placed.iter().all(|(id, _)| *id != SHARING_TAILNET));
+            }
+            unsafe { DestroyWindow(parent) }.unwrap();
+        }
+    }
+
+    #[test]
+    fn the_padding_inside_a_field_frame_belongs_to_its_control() {
+        let frame = window_frame(144, 832, 492);
+        use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+        let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
+        let parent = unsafe {
+            CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("QuietDesk layout fixture"), FRAME_STYLE, 0, 0, width, height, None, None, None, None)
+        }
+        .unwrap();
+        let workspace = Workspace::new(parent, 144, 5908, "", false).unwrap();
+        workspace.show_devices(3, 3);
+        let mut checked = (0, 0, 0);
+        for page in [Page::Devices, Page::Connection, Page::Sharing, Page::IdConnect, Page::IdSecurity, Page::Account] {
+            workspace.select(page);
+            for control in &workspace.controls {
+                let Some(frame) = control.frame.get() else { continue };
+                if !unsafe { IsWindowEnabled(control.window) }.as_bool() {
+                    continue;
+                }
+                let middle = POINT { x: (frame.left + frame.right) / 2, y: (frame.top + frame.bottom) / 2 };
+                assert!(workspace.frame_margin(middle).is_none(), "the middle of control {} is its own window", control.id);
+                for point in [POINT { x: frame.left + 1, ..middle }, POINT { x: frame.right - 2, ..middle }] {
+                    let (found, inner) = workspace.frame_margin(point).unwrap_or_else(|| panic!("control {} leaves dead padding", control.id));
+                    assert_eq!(found.id, control.id);
+                    let (x, y) = nearest_inside(&inner, point);
+                    assert!(contains(&inner, POINT { x, y }));
+                }
+                let read_only = matches!(control.kind, Kind::Edit { read_only: true, .. });
+                assert_eq!(Workspace::editable(control), matches!(control.kind, Kind::Edit { .. }) && !read_only);
+                match control.kind {
+                    Kind::Edit { read_only: true, .. } => checked.1 += 1,
+                    Kind::Edit { .. } => checked.0 += 1,
+                    _ => checked.2 += 1,
+                }
+                unsafe {
+                    let _ = EnableWindow(control.window, false);
+                    assert!(workspace.frame_margin(POINT { x: frame.left + 1, ..middle }).is_none(), "disabled control {} takes clicks", control.id);
+                    let _ = EnableWindow(control.window, true);
+                }
+            }
+        }
+        assert!(checked.0 > 0 && checked.2 > 0, "{checked:?}");
+        assert!(workspace.frame_margin(POINT { x: 1, y: 1 }).is_none());
+        unsafe { DestroyWindow(parent) }.unwrap();
+    }
+
+    #[test]
+    fn device_connection_and_device_id_pages_keep_their_controls_apart_at_the_smallest_window() {
+        for dpi in [96, 144, 192] {
+            let frame = window_frame(dpi, 832, 492);
+            let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
+            let parent = unsafe {
+                CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("QuietDesk layout fixture"), FRAME_STYLE, 0, 0, width, height, None, None, None, None)
+            }
+            .unwrap();
+            let workspace = Workspace::new(parent, dpi, 5908, "", false).unwrap();
+            for (signed_in, devices, draft) in [(false, 0, false), (false, 3, true), (true, 0, true), (true, 3, false)] {
+                workspace.show_account(signed_in);
+                workspace.show_devices(devices, devices);
+                workspace.set_draft_available(draft);
+                let check = |page: Page, state: &str| {
+                    assert!(workspace.page() == page, "{} is not shown", page.crumb());
+                    placed_controls(&workspace, parent, &format!("{} ({state}) at {dpi} dpi, signed in {signed_in}, {devices} devices", page.crumb()));
+                };
+                for page in [Page::Devices, Page::ManageRecords, Page::DraftDisplay, Page::DraftTransport] {
+                    workspace.select(page);
+                    check(page, "");
+                }
+                workspace.select(Page::Detail);
+                for (options, state) in [(DetailOptions::Overview, "overview"), (DetailOptions::Display, "display"), (DetailOptions::Transport, "transport")] {
+                    workspace.set_detail_options(options);
+                    check(Page::Detail, state);
+                }
+                workspace.select(Page::Connection);
+                check(Page::Connection, "direct");
+                workspace.set_tailscale_mode(true);
+                check(Page::Connection, "tailscale");
+                if signed_in {
+                    workspace.set_synced_relay_mode();
+                    check(Page::Connection, "account relay");
+                    for account in [true, false] {
+                        workspace.account_destination(account);
+                        check(Page::Connection, "account destination");
+                    }
+                    for page in [Page::IdConnect, Page::IdSharing, Page::IdSecurity] {
+                        workspace.select(page);
+                        check(page, "");
+                    }
+                }
+                workspace.set_tailscale_mode(false);
+            }
+            unsafe { DestroyWindow(parent) }.unwrap();
+        }
+    }
+
+    const ALL_PAGES: [Page; 19] = [
+        Page::Devices,
+        Page::ManageRecords,
+        Page::Detail,
+        Page::Connection,
+        Page::DraftDisplay,
+        Page::DraftTransport,
+        Page::Sharing,
+        Page::HostQuality,
+        Page::Background,
+        Page::Keyboard,
+        Page::Defaults,
+        Page::Privacy,
+        Page::Updates,
+        Page::Tailscale,
+        Page::AccountLines,
+        Page::Account,
+        Page::IdConnect,
+        Page::IdSharing,
+        Page::IdSecurity,
+    ];
+
+    #[test]
+    fn every_button_is_wide_enough_for_its_label() {
+        for dpi in [96, 144, 192] {
+            let frame = window_frame(dpi, 832, 492);
+            let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
+            let parent = unsafe {
+                CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("QuietDesk layout fixture"), FRAME_STYLE, 0, 0, width, height, None, None, None, None)
+            }
+            .unwrap();
+            let workspace = Workspace::new(parent, dpi, 5908, "", false).unwrap();
+            workspace.show_devices(3, 3);
+            workspace.set_draft_available(true);
+            let mut clipped = Vec::new();
+            for signed_in in [false, true] {
+                workspace.show_account(signed_in);
+                workspace.show_account_lines([Visibility { row: true, copy: true, login: true, dismiss: true }; LINE_ROWS]);
+                workspace.show_account_lines_controls(true, true);
+                for page in ALL_PAGES {
+                    if !signed_in && matches!(page, Page::AccountLines | Page::IdConnect | Page::IdSharing | Page::IdSecurity) {
+                        continue;
+                    }
+                    workspace.select(page);
+                    let theme = workspace.theme.borrow();
+                    for control in &workspace.controls {
+                        // The record scope tabs are relabelled with their counts as soon as records load.
+                        if !matches!(control.kind, Kind::Button)
+                            || matches!(control.id, RECENT_SCOPE | ALL_SCOPE)
+                            || unsafe { GetWindowLongPtrW(control.window, GWL_STYLE) } as u32 & WS_VISIBLE.0 == 0
+                        {
+                            continue;
+                        }
+                        let mut label = [0; 128];
+                        let length = unsafe { GetWindowTextW(control.window, &mut label) } as usize;
+                        let (role, icon) = match workspace.button_kind(control.id).unwrap() {
+                            ButtonKind::Secondary => (FontRole::Body, 0),
+                            ButtonKind::SidebarAction | ButtonKind::Navigation { icon: Some(_), .. } => (FontRole::Emphasis, 23),
+                            ButtonKind::Tool { icon: Some(_), .. } => (FontRole::Emphasis, 20),
+                            _ => (FontRole::Emphasis, 0),
+                        };
+                        let mut size = SIZE::default();
+                        let mut rect = RECT::default();
+                        unsafe {
+                            let dc = GetDC(Some(control.window));
+                            let saved = SaveDC(dc);
+                            SelectObject(dc, theme.font(role).into());
+                            let _ = GetTextExtentPoint32W(dc, &label[..length], &mut size);
+                            let _ = RestoreDC(dc, saved);
+                            ReleaseDC(Some(control.window), dc);
+                            GetClientRect(control.window, &mut rect).unwrap();
+                        }
+                        let room = rect.right - theme.scale(20 + icon);
+                        if size.cx > room {
+                            clipped.push(format!(
+                                "{} ({}) on {}: needs {} of {}",
+                                control.id,
+                                String::from_utf16_lossy(&label[..length]),
+                                page.crumb(),
+                                size.cx,
+                                room
+                            ));
+                        }
+                    }
+                }
+            }
+            unsafe { DestroyWindow(parent) }.unwrap();
+            clipped.sort();
+            clipped.dedup();
+            assert!(
+                clipped.is_empty(),
+                "labels cut short at {dpi} dpi:
+{}",
+                clipped.join(
+                    "
+"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn every_owner_drawn_button_has_a_drawing() {
+        for managed in [false, true] {
+            let parent = unsafe {
+                CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("QuietDesk layout fixture"), FRAME_STYLE, 0, 0, 832, 492, None, None, None, None)
+            }
+            .unwrap();
+            let workspace = Workspace::new(parent, 96, 5908, "", managed).unwrap();
+            for control in &workspace.controls {
+                if matches!(control.kind, Kind::Button) {
+                    assert!(workspace.button_kind(control.id).is_some(), "button {} is created but never drawn", control.id);
+                }
+            }
+            unsafe { DestroyWindow(parent) }.unwrap();
         }
     }
 
@@ -1606,7 +2038,6 @@ mod localization_checks {
             }
             .unwrap();
             let workspace = Workspace::new(parent, dpi, 5908, "", false).unwrap();
-            let client = workspace.client_rect();
             let row = DeviceRow { name: "Fixture".into(), ..Default::default() };
             for (signed_in, rows, page) in
                 [(false, 0, Page::Account), (true, 0, Page::Account), (true, 3, Page::Account), (true, 0, Page::Devices), (true, 3, Page::Devices)]
@@ -1616,25 +2047,7 @@ mod localization_checks {
                     workspace.set_account_rows(list, vec![row.clone(); rows]);
                 }
                 workspace.select(page);
-                let mut placed: Vec<(usize, RECT)> = Vec::new();
-                for control in &workspace.controls {
-                    if unsafe { GetWindowLongPtrW(control.window, GWL_STYLE) } as u32 & WS_VISIBLE.0 == 0 {
-                        continue;
-                    }
-                    let mut rect = RECT::default();
-                    unsafe { GetWindowRect(control.window, &mut rect) }.unwrap();
-                    let mut corners = [POINT { x: rect.left, y: rect.top }, POINT { x: rect.right, y: rect.bottom }];
-                    unsafe { windows::Win32::Graphics::Gdi::MapWindowPoints(None, Some(parent), &mut corners) };
-                    let rect = RECT { left: corners[0].x, top: corners[0].y, right: corners[1].x, bottom: corners[1].y };
-                    let context = format!("control {} on {} at {dpi} dpi, signed in {signed_in}, {rows} rows", control.id, page.crumb());
-                    assert!(rect.right > rect.left && rect.bottom > rect.top, "{context} is empty");
-                    assert!(rect.left >= 0 && rect.top >= 0 && rect.right <= client.right && rect.bottom <= client.bottom, "{context} leaves the window");
-                    for (other, taken) in &placed {
-                        let apart = rect.right <= taken.left || taken.right <= rect.left || rect.bottom <= taken.top || taken.bottom <= rect.top;
-                        assert!(apart, "{context} overlaps control {other}");
-                    }
-                    placed.push((control.id, rect));
-                }
+                let placed = placed_controls(&workspace, parent, &format!("{} at {dpi} dpi, signed in {signed_in}, {rows} rows", page.crumb()));
                 let shown = |id| placed.iter().any(|(placed, _)| *placed == id);
                 let (list, empty) = if page == Page::Account { (ACCOUNT_DEVICES, ACCOUNT_DEVICES_EMPTY) } else { (ACCOUNT_MINE, ACCOUNT_MINE_EMPTY) };
                 assert_eq!(shown(list), signed_in && rows != 0);

@@ -383,6 +383,7 @@ impl Main {
             .collect::<Vec<_>>()
             .join("\r\n");
         self.set_text(SHARING_TAILNET, &summary);
+        self.workspace.show_sharing_tailnet(!summary.is_empty());
     }
 
     fn set_tailnet_enabled(&mut self, source: TailnetSource, enabled: bool) {
@@ -4006,6 +4007,19 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN => {
                 return workspace.control_colors(HDC(wparam.0 as _), HWND(lparam.0 as _));
             }
+            WM_LBUTTONDOWN => {
+                let point = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
+                if workspace.frame_click(point, wparam) {
+                    return LRESULT(0);
+                }
+                return DefWindowProcW(window, message, wparam, lparam);
+            }
+            WM_SETCURSOR if wparam.0 == window.0 as usize && lparam.0 as u16 as u32 == HTCLIENT => {
+                if workspace.frame_cursor() {
+                    return LRESULT(1);
+                }
+                return DefWindowProcW(window, message, wparam, lparam);
+            }
             WM_SIZE if wparam.0 != SIZE_MINIMIZED as usize => {
                 workspace.layout();
                 return LRESULT(0);
@@ -4262,7 +4276,7 @@ fn workspace_enter(window: HWND, message: &MSG) -> bool {
             | DIAGNOSTIC_EXPORT | ABOUT | DETAIL_READY | MANAGE_RECORDS | FINISH_MANAGING | AUTHORIZED_DEVICES | DRAFT_DISPLAY | DRAFT_TRANSPORT
             | RETURN_CONNECTION | FORGET | TAB_ACCOUNT_LINES | LINE_WEB | LINE_PREV | LINE_NEXT | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH
             | ID_LIST_BACK | ID_LIST_ADD | ID_LIST_REMOVE | ID_VISIT_BLOCK | ID_VISIT_REPORT | HOST_SESSION_TOOLS | MACHINE_DISABLE | MACHINE_RESERVE
-            | MACHINE_DEVICE | MACHINE_LOOKUP | MACHINE_CONFIRM | MACHINE_REVOKE => {
+            | MACHINE_DEVICE | MACHINE_LOOKUP | MACHINE_CONFIRM | MACHINE_REVOKE | OUTBOUND_PROXY => {
                 SendMessageW(message.hwnd, BM_CLICK, None, None);
             }
             id if account_lines::command(id).is_some() => {
