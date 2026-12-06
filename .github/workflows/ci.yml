@@ -42,6 +42,9 @@ jobs:
           channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' windows/rust-toolchain.toml)"
           rustup toolchain install "$channel" --profile minimal
       - name: Verify native account interop
+        # Hosted runners cannot answer the Local Network prompt the DeskModel fixtures raise, so they hang there.
+        env:
+          QUIETDESK_ACCOUNT_HEADLESS: "1"
         run: ./scripts/run-account-interop-checks.sh
 
   windows-cross:
