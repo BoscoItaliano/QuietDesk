@@ -76,6 +76,8 @@ fn lan_probe(host: &str, port: &str) -> Result<()> {
         .build()?;
     runtime.block_on(async {
         let mut stream = tls::connect(host, port, &key).await?;
+        // The host only answers once its user approved the request.
+        eprintln!("配对码有效，正在等待被控端批准（最长 30 秒）…");
         let message = viewer::read_initial_hello(&mut stream).await?;
         let hello: Hello = message.read_json()?;
         println!(
