@@ -50,7 +50,6 @@ struct View {
     status: String,
     frame: Option<Arc<Frame>>,
     clipboard: Option<String>,
-    clipboard_sync: bool,
     remote_audio: bool,
     audio_enabled: bool,
     audio_pending: bool,
@@ -67,7 +66,6 @@ impl View {
             host: String::new(),
             frame: None,
             clipboard: None,
-            clipboard_sync: false,
             remote_audio: false,
             audio_enabled: false,
             audio_pending: false,
@@ -384,7 +382,7 @@ impl Window {
                 let microphone_status = view.microphone.lock().unwrap().status;
                 let microphone = microphone_status.viewer_label();
                 let capabilities = i32::from(view.connected && view.remote_audio)
-                    | (i32::from(view.connected && view.clipboard_sync) << 1)
+                    | (i32::from(view.connected) << 1)
                     | (i32::from(view.connected && !microphone.is_empty()) << 2)
                     | (i32::from(
                         view.connected
@@ -612,7 +610,7 @@ impl Window {
             4 => {
                 {
                     let view = shared.lock().unwrap();
-                    if !active(&view) || !view.clipboard_sync {
+                    if !active(&view) {
                         return Ok(());
                     }
                 }
@@ -639,7 +637,7 @@ impl Window {
             5 => {
                 let text = {
                     let mut view = shared.lock().unwrap();
-                    if !active(&view) || !view.clipboard_sync {
+                    if !active(&view) {
                         return Ok(());
                     }
                     let text = view.clipboard.take();
