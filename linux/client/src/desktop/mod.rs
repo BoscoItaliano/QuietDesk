@@ -13,7 +13,7 @@ use quietdesk_core::account::AccountBridge;
 use quietdesk_core::error::{DeskError, Result as CoreResult};
 use quietdesk_core::input::{DoubleClick, PcKeyEvent, ViewerInputTranslator};
 use quietdesk_core::keymap::PcModifierMapping;
-use quietdesk_core::messages::StreamSettings;
+use quietdesk_core::messages::{StreamSettings, TypeTextRequest};
 use quietdesk_core::peer::{self, PeerConfig};
 use quietdesk_core::reliability::{self, RetryStatus, ViewerControl};
 use quietdesk_core::viewer::{ViewerCommand, ViewerEnd};
@@ -587,7 +587,10 @@ impl Window {
                 }
             }
             // Hosts without simulated typing keep the old behaviour: composed text is not sent.
-            if !composed.is_empty() && focused && frame.is_some() {
+            // Text the request would refuse, such as an emoji joined by U+200D, is dropped here
+            // because a refused request ends the whole session.
+            let composed = composed.replace("\r\n", "\n").replace('\r', "\n");
+            if TypeTextRequest::validate_text(&composed).is_ok() && focused && frame.is_some() {
                 let view = shared.lock().unwrap();
                 if view.generation == generation && view.can_control && view.type_text {
                     send(ViewerCommand::TypeText {
