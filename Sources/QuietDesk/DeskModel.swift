@@ -740,6 +740,13 @@ final class DeskModel: ObservableObject, Identifiable {
     }
     @Published private var pendingAccountApproval: PendingAccountApproval?
     private var hostApprovalBlocksInput: Bool { hostRoot.inboundApprovalPending }
+    /// An unattended operator answers this Mac's own prompts, so they must not freeze its input.
+    private var hostApprovalSuspendsInput: Bool { hostApprovalBlocksInput && !hostSession.unattendedOperator }
+    /// Injected input counts as a local confirmation only while every session able to inject is an unattended operator.
+    private var unattendedOperatorControls: Bool {
+        let controlling = inboundSessions.filter { $0.connected && $0.hostSession.canControl }
+        return !controlling.isEmpty && controlling.allSatisfy { $0.hostSession.unattendedOperator } && !managedMac.recoveryEnabled
+    }
     private var hostApprovalBlockReason: String {
         "本机正在确认连接、录制或文件请求"
     }
@@ -2885,6 +2892,7 @@ final class DeskModel: ObservableObject, Identifiable {
 
     func startHosting(interactive: Bool = true) {
         guard !active, !working, !systemSleeping else { return }
+        RemoteOperatorTrust.provider = { [weak self] in self?.hostRoot.unattendedOperatorControls == true }
         guard services.account.managedHostAccess.mode != .blocked else {
             status = ManagedHostMode.unavailable
             return
@@ -3084,7 +3092,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private nonisolated static func unattendedFiles(for identity: AccountHostChannelIdentity,
                                                     credentials: AccountCredentialTable) -> @Sendable () -> FileTransferHost.UnattendedAccess {
         guard let entry = identity.account, entry.unattended else { return { .unconfigured } }
-        return { .session(valid: { credentials.isCurrent(entry.credential.id) && ScreenLockState.isUnlockedOnConsole }) }
+        return { .session(valid: { credentials.isCurrent(entry.credential.id) }) }
     }
 
     /// Sharing from a signed-in Mac needs the six-digit password, so same-account devices never wait for someone here.
@@ -3270,7 +3278,7 @@ final class DeskModel: ObservableObject, Identifiable {
         let root = hostRoot
         for owner in root.inboundSessions {
             owner.syncHostInputGate()
-            if root.inboundApprovalPending, owner.holdsInboundControl { owner.hostSession.suspendInput() }
+            if owner.hostApprovalSuspendsInput, owner.holdsInboundControl { owner.hostSession.suspendInput() }
         }
     }
 
@@ -3699,6 +3707,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 host.screenWall = screenWall
                 host.terminationSubscribed = screenWall
                 host.organizationPolicy = identity.account?.policy
+                host.unattendedOperator = identity.account?.unattended == true && !root.managedMac.recoveryEnabled
                 if let account = identity.account, account.session == nil {
                     guard credentials.key(for: account.credential.id) != nil else {
                         candidate.close("账号会话凭据已失效", retryable: false)
@@ -3826,7 +3835,7 @@ final class DeskModel: ObservableObject, Identifiable {
                         guard let root, !root.managedMac.recoveryEnabled,
                               let entry = identity.account, entry.unattended else { return nil }
                         return (22, { [weak root] in
-                            root?.accountHost.credentials.isCurrent(entry.credential.id) == true && ScreenLockState.isUnlockedOnConsole
+                            root?.accountHost.credentials.isCurrent(entry.credential.id) == true
                         })
                     }, activity: { started in
                         DiagnosticLog.shared.recordTerminalActivity(started: started, role: .host)
@@ -8816,7 +8825,7 @@ final class DeskModel: ObservableObject, Identifiable {
         let rejection: String?
         if !canControl || host.injector == nil { rejection = "被控端尚不能接收控制输入" }
         else if power && powerTicket == nil { rejection = "本机未授予电源操作权限" }
-        else if hostApprovalBlocksInput { rejection = hostApprovalBlockReason }
+        else if hostApprovalSuspendsInput { rejection = hostApprovalBlockReason }
         else if host.paused || host.pauseTask != nil { rejection = "远端画面暂停或恢复中，请稍候" }
         else if host.unlockTask != nil { rejection = "远端正在解锁，请稍候" }
         else if host.desktopActionTask != nil { rejection = "正在发送上一次桌面操作，请稍候" }
@@ -8833,7 +8842,7 @@ final class DeskModel: ObservableObject, Identifiable {
             guard let self, let peer, let host, self.peer === peer, self.hostSession === host else { return }
             let result: DesktopActionResult
             @MainActor func sessionReady() -> Bool {
-                self.peer === peer && self.hostSession === host && !self.hostApprovalBlocksInput
+                self.peer === peer && self.hostSession === host && !self.hostApprovalSuspendsInput
                     && !host.paused && host.pauseTask == nil && host.unlockTask == nil && !Task.isCancelled
             }
             if let gate, let powerTicket {
@@ -8868,7 +8877,7 @@ final class DeskModel: ObservableObject, Identifiable {
             return
         }
         // A second request must not replace the running task, which clearSession has to be able to cancel.
-        if hostApprovalBlocksInput {
+        if hostApprovalSuspendsInput {
             if let reply = try? Wire.json(.sessionUnlockResult, SessionUnlockResult(id: request.id, outcome: .failed,
                 error: hostApprovalBlockReason)) { peer.send(reply) }
             return
@@ -9012,7 +9021,7 @@ final class DeskModel: ObservableObject, Identifiable {
         let rejection: String?
         if !canControl || host.injector == nil {
             rejection = "被控端当前不允许接收键盘输入"
-        } else if hostApprovalBlocksInput {
+        } else if hostApprovalSuspendsInput {
             rejection = hostApprovalBlockReason
         } else if host.pauseBlocksInput || host.pauseTask != nil {
             rejection = "远端画面暂停或恢复中，请稍候"
@@ -9039,7 +9048,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 && self.canControl
                 && !host.paused
                 && host.pauseTask == nil
-                && !self.hostApprovalBlocksInput
+                && !self.hostApprovalSuspendsInput
         })
         host.textTyper = typer
         host.typeTextRequestID = request.id
@@ -9586,7 +9595,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private func syncHostInputGate(_ targetHost: HostSession? = nil) {
         let host = targetHost ?? hostSession
         guard mode == .host, host === hostSession else { return }
-        host.syncInput(ready: connected && active, approvalBlocksInput: hostApprovalBlocksInput)
+        host.syncInput(ready: connected && active, approvalBlocksInput: hostApprovalSuspendsInput)
     }
 
     private func hostVideoBudget(_ settings: StreamSettings, keepingDisplay: Bool = false) -> StreamSettings {

@@ -119,10 +119,6 @@ enum AccountHostChannelIdentity {
                 peer?.close(reason, retryable: false)
             })
             if let entry {
-                guard !entry.unattended || ScreenLockState.isUnlockedOnConsole else {
-                    credentials.detach(connection: connectionID, credential: source.id)
-                    return nil
-                }
                 identity = .account(entry)
             } else {
                 guard source.scope == .desktop,
