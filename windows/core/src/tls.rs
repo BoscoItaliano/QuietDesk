@@ -9,6 +9,8 @@ use openssl::ssl::{AlpnError, ErrorCode, Ssl, SslContext, SslContextBuilder, Ssl
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::net::{TcpStream, ToSocketAddrs};
 use tokio::task::JoinSet;
@@ -200,6 +202,16 @@ pub async fn connect_trusted_files(host: &str, port: u16, id: Uuid, key: &Pairin
     connect_trusted_files_on(dial((host, port)).await?, id, key).await
 }
 
+/// The file channel of a host reached with its pairing code alone, as a macOS viewer opens it.
+pub async fn connect_files(host: &str, port: u16, key: &PairingKey) -> Result<SecureStream> {
+    let context = standalone_context(key, FILE_PROTOCOL, FILE_IDENTITY)?;
+    let stream = handshake(&context, dial((host, port)).await?, false).await?;
+    if stream.ssl().selected_alpn_protocol() != Some(&FILE_PROTOCOL[1..]) {
+        return Err(DeskError::invalid("被控端未协商独立文件传输通道"));
+    }
+    Ok(stream)
+}
+
 pub async fn connect_trusted_files_on(tcp: TcpStream, id: Uuid, key: &PairingKey) -> Result<SecureStream> {
     let context = standalone_context(key, FILE_PROTOCOL, FILE_IDENTITY)?;
     let stream = connect_prefixed(tcp, id, &context).await?;
@@ -280,10 +292,27 @@ pub struct Acceptor {
 
 impl Acceptor {
     pub fn new(key: &PairingKey) -> Result<Self> {
-        let mut builder = Self::server_context(key)?;
-        builder.set_alpn_select_callback(|_, offered| {
-            [CONTROL_PROTOCOL, AuxiliaryRole::Video.protocol_list(), AuxiliaryRole::Bulk.protocol_list()]
-                .into_iter()
+        Self::new_with_files(key, Arc::default())
+    }
+
+    /// Also takes the pairing-code file channel, but only for a handshake that starts while `files` is set.
+    pub fn new_with_files(key: &PairingKey, files: Arc<AtomicBool>) -> Result<Self> {
+        let mut builder = context(SslMethod::tls_server()).map_err(configuration_error)?;
+        let desktop_key = *key.bytes();
+        let file_key = crate::relay::hmac_sha256(key.bytes(), FILE_IDENTITY);
+        builder.set_psk_server_callback(move |ssl, identity, psk| {
+            let (expected, secret) = match ssl.selected_alpn_protocol() {
+                Some(protocol) if protocol == &FILE_PROTOCOL[1..] => (FILE_IDENTITY, &file_key),
+                _ => (IDENTITY, &desktop_key),
+            };
+            Ok(copy_server_psk(identity, expected, secret, psk))
+        });
+        builder.set_alpn_select_callback(move |_, offered| {
+            let files: &[&[u8]] = if files.load(Ordering::Acquire) { &[FILE_PROTOCOL] } else { &[] };
+            files
+                .iter()
+                .copied()
+                .chain([CONTROL_PROTOCOL, AuxiliaryRole::Video.protocol_list(), AuxiliaryRole::Bulk.protocol_list()])
                 .find_map(|protocol| openssl::ssl::select_next_proto(protocol, offered))
                 .ok_or(AlpnError::ALERT_FATAL)
         });
@@ -323,6 +352,7 @@ impl Acceptor {
         Ok(Self { context: builder.build() })
     }
 
+    #[cfg(test)]
     fn server_context(key: &PairingKey) -> Result<SslContextBuilder> {
         Self::server_context_with_identity(key, IDENTITY)
     }
@@ -561,6 +591,52 @@ mod tests {
             let (server, client) = role_pair(Acceptor::new(&key).unwrap(), async |addr| connect_to(addr, &key, Some(offer)).await).await;
             assert!(server.is_err() && client.is_err());
         }
+    }
+
+    async fn channel(acceptor: Acceptor, connect: impl AsyncFnOnce(SocketAddr) -> Result<SecureStream>) -> (Result<ChannelRole>, Result<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = async { acceptor.accept_channel(listener.accept().await.unwrap().0).await };
+        let (server, client) = tokio::join!(accept, connect(addr));
+        (server.map(|(role, _)| role), client.map(drop))
+    }
+
+    #[tokio::test]
+    async fn the_pairing_code_file_channel_is_taken_only_while_the_host_allows_it() {
+        let key = PairingKey::generate().unwrap();
+        let open = Arc::new(AtomicBool::new(false));
+        let acceptor = || Acceptor::new_with_files(&key, open.clone()).unwrap();
+        let files = async |addr: SocketAddr| connect_files("127.0.0.1", addr.port(), &key).await;
+        let (server, client) = channel(acceptor(), &files).await;
+        assert!(server.is_err() && client.is_err());
+        open.store(true, Ordering::Release);
+        let (server, client) = channel(acceptor(), &files).await;
+        assert_eq!(server.unwrap(), ChannelRole::Files);
+        client.unwrap();
+
+        // The desktop secret does not open the file channel, nor the file secret the desktop.
+        let context = client_context(&key, Some(FILE_PROTOCOL), IDENTITY).unwrap();
+        let (server, _) = channel(acceptor(), async |addr| handshake(&context, dial(addr).await?, false).await).await;
+        assert!(server.is_err());
+        let derived = PairingKey::from_bytes(crate::relay::hmac_sha256(key.bytes(), FILE_IDENTITY));
+        let context = client_context(&derived, Some(CONTROL_PROTOCOL), FILE_IDENTITY).unwrap();
+        let (server, _) = channel(acceptor(), async |addr| handshake(&context, dial(addr).await?, false).await).await;
+        assert!(server.is_err());
+        let other = PairingKey::generate().unwrap();
+        let (server, client) = channel(acceptor(), async |addr: SocketAddr| connect_files("127.0.0.1", addr.port(), &other).await).await;
+        assert!(server.is_err() && client.is_err());
+
+        // Peers that never offer the file channel are served exactly as before.
+        for role in [AuxiliaryRole::Video, AuxiliaryRole::Bulk] {
+            let (server, client) = role_pair(acceptor(), async |addr| connect_auxiliary(addr, &key, role).await).await;
+            assert_eq!(server.unwrap().0, Some(role));
+            client.unwrap();
+        }
+        let (server, client) = role_pair(acceptor(), async |addr| connect_to(addr, &key, None).await).await;
+        assert_eq!(server.unwrap().0, None);
+        client.unwrap();
+        let (server, _) = role_pair(acceptor(), &files).await;
+        assert!(server.is_err());
     }
 
     #[tokio::test]

@@ -2648,6 +2648,7 @@ impl Main {
             }
             HostNotice::ModeApproval { label, restoring, reply } => self.show_display_mode_approval(&label, restoring, reply),
             HostNotice::ModeStatus(status) => self.update_session_status(status),
+            HostNotice::DirectFiles(open) => self.extension_tools.direct_files = open,
             HostNotice::Listening(listener) => {
                 let port = listener.local_addr().map_or(self.settings.port, |a| a.port());
                 self.tailnet.share(Some(listener));
@@ -3353,8 +3354,16 @@ impl Main {
                 self.modal_prompt_open.store(true, Ordering::Release);
                 let command = view.host_command(self.window);
                 self.modal_prompt_open.store(false, Ordering::Release);
-                if let (Some(snapshot), Some(sharing), Some(command)) = (view.snapshot, sharing, command) {
-                    let _ = sharing.send(HostCommand::Tool(snapshot.session_id, command));
+                match (command, sharing) {
+                    (Some(super::session_tools::HostChoice::DirectFiles(allow)), Some(sharing)) => {
+                        let _ = sharing.send(HostCommand::AllowDirectFiles(allow));
+                    }
+                    (Some(super::session_tools::HostChoice::Tool(command)), Some(sharing)) => {
+                        if let Some(snapshot) = view.snapshot {
+                            let _ = sharing.send(HostCommand::Tool(snapshot.session_id, command));
+                        }
+                    }
+                    _ => {}
                 }
             }
             (COPY_CODE, BN_CLICKED) => {
