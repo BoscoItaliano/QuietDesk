@@ -1,7 +1,7 @@
 use super::super::localization::Message as L;
 use super::super::settings::{PROFESSIONAL_QUALITY, SESSION_QUALITY_PRESETS, VIEWER_QUALITIES};
 use super::super::util::wide;
-use super::super::workspace_style::{ButtonKind, FontRole, Surface, TextTone, Theme};
+use super::super::workspace_style::{ButtonKind, FontRole, NavigationIcon, Surface, TextTone, Theme};
 use quietdesk_core::messages::VideoStreamState;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -70,6 +70,18 @@ const TOOLBAR: [(usize, PCWSTR, i32); 7] = [
     (TOOL_MORE, w!("更多操作 ▾"), 2),
     (TOOL_SETTINGS, w!("会话设置 ▾"), 0),
 ];
+/// The icon drawn before each toolbar label, in the same order.
+const ICONS: [NavigationIcon; TOOLBAR.len()] = [
+    NavigationIcon::Computer,
+    NavigationIcon::Options,
+    NavigationIcon::Sound,
+    NavigationIcon::Clipboard,
+    NavigationIcon::FullScreen,
+    NavigationIcon::More,
+    NavigationIcon::Settings,
+];
+/// The icon and the gap before the label, as `Theme::draw_button` lays them out.
+const ICON_SPACE: i32 = 20;
 
 pub(super) fn color_for_target(color: COLORREF) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r: (color.0 & 255) as f32 / 255.0, g: ((color.0 >> 8) & 255) as f32 / 255.0, b: ((color.0 >> 16) & 255) as f32 / 255.0, a: 1.0 }
@@ -298,8 +310,8 @@ impl Chrome {
             let _ = GetTextExtentPoint32W(dc, &label[..length], &mut size);
             SelectObject(dc, font);
             ReleaseDC(Some(button), dc);
-            // Theme::draw_button keeps 10 units clear on each side of the label.
-            size.cx + self.theme.scale(22)
+            // Theme::draw_button keeps 10 units clear on each side of the icon and label.
+            size.cx + self.theme.scale(22 + ICON_SPACE)
         })
     }
 
@@ -472,10 +484,10 @@ impl Chrome {
     }
 
     pub(super) fn draw_button(&self, item: &DRAWITEMSTRUCT) -> bool {
-        if !self.buttons.contains(&item.hwndItem) {
+        let Some(index) = self.buttons.iter().position(|&button| button == item.hwndItem) else {
             return false;
-        }
-        self.theme.draw_button(item, ButtonKind::Tool { selected: false, icon: None });
+        };
+        self.theme.draw_button(item, ButtonKind::Tool { selected: false, icon: Some(ICONS[index]) });
         true
     }
 
@@ -619,7 +631,7 @@ mod tests {
                 unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("fixture"), WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, None, None, None, None) }
                     .unwrap();
             let chrome = unsafe { Chrome::new(parent, instance, dpi, true) }.unwrap();
-            assert!(chrome.min_client_width() <= scale(680), "the toolbar needs {} px at {dpi} dpi", chrome.min_client_width());
+            assert!(chrome.min_client_width() <= scale(760), "the toolbar needs {} px at {dpi} dpi", chrome.min_client_width());
             for width in [chrome.min_client_width(), scale(760), scale(1100)] {
                 let client = RECT { right: width, bottom: scale(320), ..Default::default() };
                 unsafe { chrome.layout(client, false) };

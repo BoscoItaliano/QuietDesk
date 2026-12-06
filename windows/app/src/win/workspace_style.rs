@@ -52,6 +52,10 @@ pub(super) enum NavigationIcon {
     Ready,
     Account,
     Phone,
+    Sound,
+    Clipboard,
+    FullScreen,
+    More,
 }
 
 #[derive(Clone, Copy)]
@@ -668,6 +672,29 @@ impl Theme {
                 NavigationIcon::Phone => {
                     let _ = RoundRect(dc, at_x(3), at_y(0), at_x(12), at_y(15), self.scale(3), self.scale(3));
                     line(&[point(6, 12), point(9, 12)]);
+                }
+                NavigationIcon::Sound => {
+                    line(&[point(1, 5), point(4, 5), point(8, 1), point(8, 13), point(4, 9), point(1, 9), point(1, 5)]);
+                    line(&[point(10, 5), point(11, 7), point(10, 9)]);
+                    line(&[point(12, 3), point(14, 7), point(12, 11)]);
+                }
+                NavigationIcon::Clipboard => {
+                    rect(1, 2, 13, 15);
+                    rect(4, 0, 10, 4);
+                    line(&[point(4, 8), point(10, 8)]);
+                    line(&[point(4, 11), point(10, 11)]);
+                }
+                NavigationIcon::FullScreen => {
+                    line(&[point(0, 4), point(0, 0), point(5, 0)]);
+                    line(&[point(9, 0), point(14, 0), point(14, 5)]);
+                    line(&[point(14, 9), point(14, 14), point(9, 14)]);
+                    line(&[point(4, 14), point(0, 14), point(0, 9)]);
+                }
+                NavigationIcon::More => {
+                    let _ = Ellipse(dc, at_x(0), at_y(0), at_x(15), at_y(15));
+                    for dot in [3, 6, 9] {
+                        rect(dot, 6, dot + 2, 8);
+                    }
                 }
                 NavigationIcon::Ready => {
                     line(&[point(7, 1), point(13, 4), point(12, 9), point(7, 13), point(2, 9), point(1, 4), point(7, 1)]);
