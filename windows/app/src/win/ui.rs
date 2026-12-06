@@ -4007,6 +4007,19 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN => {
                 return workspace.control_colors(HDC(wparam.0 as _), HWND(lparam.0 as _));
             }
+            WM_LBUTTONDOWN => {
+                let point = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
+                if workspace.frame_click(point) {
+                    return LRESULT(0);
+                }
+                return DefWindowProcW(window, message, wparam, lparam);
+            }
+            WM_SETCURSOR if wparam.0 == window.0 as usize && lparam.0 as u16 as u32 == HTCLIENT => {
+                if workspace.frame_cursor() {
+                    return LRESULT(1);
+                }
+                return DefWindowProcW(window, message, wparam, lparam);
+            }
             WM_SIZE if wparam.0 != SIZE_MINIMIZED as usize => {
                 workspace.layout();
                 return LRESULT(0);

@@ -9,15 +9,17 @@ use super::util::{from_wide, wide};
 use super::workspace_style::{ButtonKind, DeviceRow, FontRole, NavigationIcon, Surface, TextTone, Theme};
 use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::MapWindowPoints;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HDC, InvalidateRect, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_INVALIDATE, RedrawWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemServices::MK_LBUTTON;
 use windows::Win32::System::SystemServices::{SS_CENTER, SS_ENDELLIPSIS, SS_NOPREFIX};
 use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, EM_SETCUEBANNER, EM_SETMARGINS, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVS_REPORT, LVS_SHOWSELALWAYS,
     LVS_SINGLESEL, ODS_DISABLED, ODT_COMBOBOX, ODT_LISTBOX, WC_LISTVIEWW,
 };
 use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, IsWindowEnabled, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
@@ -286,6 +288,14 @@ enum Kind {
     Table,
     Combo,
     PolicyCombo,
+}
+
+fn contains(rect: &RECT, point: POINT) -> bool {
+    point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
+}
+
+fn nearest_inside(rect: &RECT, point: POINT) -> (i32, i32) {
+    (point.x.clamp(rect.left, (rect.right - 1).max(rect.left)), point.y.clamp(rect.top, (rect.bottom - 1).max(rect.top)))
 }
 
 impl Kind {
@@ -1547,6 +1557,60 @@ impl Workspace {
         }
     }
 
+    /// The field, list or table whose painted frame holds `point` (client coordinates) while its window does not.
+    fn frame_margin(&self, point: POINT) -> Option<(&Control, RECT)> {
+        self.controls.iter().find_map(|control| {
+            control.frame.get().filter(|frame| contains(frame, point))?;
+            let mut inner = RECT::default();
+            unsafe {
+                if GetWindowLongPtrW(control.window, GWL_STYLE) as u32 & WS_VISIBLE.0 == 0 || !IsWindowEnabled(control.window).as_bool() {
+                    return None;
+                }
+                GetWindowRect(control.window, &mut inner).ok()?;
+                let corners = std::slice::from_raw_parts_mut(&mut inner as *mut RECT as *mut POINT, 2);
+                MapWindowPoints(None, Some(self.window), corners);
+            }
+            (!contains(&inner, point)).then_some((control, inner))
+        })
+    }
+
+    fn editable(control: &Control) -> bool {
+        matches!(control.kind, Kind::Edit { .. }) && unsafe { GetWindowLongPtrW(control.window, GWL_STYLE) } as u32 & ES_READONLY as u32 == 0
+    }
+
+    /// A click on the padding between a frame and its control goes to the control, as if the control filled the frame.
+    pub(super) fn frame_click(&self, point: POINT) -> bool {
+        let Some((control, inner)) = self.frame_margin(point) else {
+            return false;
+        };
+        if Self::editable(control) {
+            // The nearest point inside the field puts the caret at the nearest end and lets a drag select as usual.
+            let (x, y) = nearest_inside(&inner, point);
+            let position = ((y - inner.top) as u16 as isize) << 16 | (x - inner.left) as u16 as isize;
+            unsafe { SendMessageW(control.window, WM_LBUTTONDOWN, Some(WPARAM(MK_LBUTTON.0 as usize)), Some(LPARAM(position))) };
+        } else if matches!(control.kind, Kind::RosterList | Kind::Table) {
+            let _ = unsafe { SetFocus(Some(control.window)) };
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Shows the text cursor over the padding of an editable field.
+    pub(super) fn frame_cursor(&self) -> bool {
+        let mut point = POINT::default();
+        unsafe {
+            if GetCursorPos(&mut point).is_err() {
+                return false;
+            }
+            MapWindowPoints(None, Some(self.window), std::slice::from_mut(&mut point));
+            if !self.frame_margin(point).is_some_and(|(control, _)| Self::editable(control)) {
+                return false;
+            }
+            LoadCursorW(None, IDC_IBEAM).map(|cursor| SetCursor(Some(cursor))).is_ok()
+        }
+    }
+
     pub(super) fn control_colors(&self, dc: HDC, window: HWND) -> LRESULT {
         let (surface, tone) = match self.controls.iter().find(|control| control.window == window).map(|control| control.kind) {
             Some(Kind::Label(_, surface, tone) | Kind::CenterLabel(_, surface, tone) | Kind::MultilineLabel(_, surface, tone)) => (surface, tone),
@@ -1749,6 +1813,52 @@ mod localization_checks {
             }
             unsafe { DestroyWindow(parent) }.unwrap();
         }
+    }
+
+    #[test]
+    fn the_padding_inside_a_field_frame_belongs_to_its_control() {
+        let frame = window_frame(144, 832, 492);
+        use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+        let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
+        let parent = unsafe {
+            CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("QuietDesk layout fixture"), FRAME_STYLE, 0, 0, width, height, None, None, None, None)
+        }
+        .unwrap();
+        let workspace = Workspace::new(parent, 144, 5908, "", false).unwrap();
+        workspace.show_devices(3, 3);
+        let mut checked = (0, 0, 0);
+        for page in [Page::Devices, Page::Connection, Page::Sharing, Page::IdConnect, Page::IdSecurity, Page::Account] {
+            workspace.select(page);
+            for control in &workspace.controls {
+                let Some(frame) = control.frame.get() else { continue };
+                if !unsafe { IsWindowEnabled(control.window) }.as_bool() {
+                    continue;
+                }
+                let middle = POINT { x: (frame.left + frame.right) / 2, y: (frame.top + frame.bottom) / 2 };
+                assert!(workspace.frame_margin(middle).is_none(), "the middle of control {} is its own window", control.id);
+                for point in [POINT { x: frame.left + 1, ..middle }, POINT { x: frame.right - 2, ..middle }] {
+                    let (found, inner) = workspace.frame_margin(point).unwrap_or_else(|| panic!("control {} leaves dead padding", control.id));
+                    assert_eq!(found.id, control.id);
+                    let (x, y) = nearest_inside(&inner, point);
+                    assert!(contains(&inner, POINT { x, y }));
+                }
+                let read_only = matches!(control.kind, Kind::Edit { read_only: true, .. });
+                assert_eq!(Workspace::editable(control), matches!(control.kind, Kind::Edit { .. }) && !read_only);
+                match control.kind {
+                    Kind::Edit { read_only: true, .. } => checked.1 += 1,
+                    Kind::Edit { .. } => checked.0 += 1,
+                    _ => checked.2 += 1,
+                }
+                unsafe {
+                    let _ = EnableWindow(control.window, false);
+                    assert!(workspace.frame_margin(POINT { x: frame.left + 1, ..middle }).is_none(), "disabled control {} takes clicks", control.id);
+                    let _ = EnableWindow(control.window, true);
+                }
+            }
+        }
+        assert!(checked.0 > 0 && checked.2 > 0, "{checked:?}");
+        assert!(workspace.frame_margin(POINT { x: 1, y: 1 }).is_none());
+        unsafe { DestroyWindow(parent) }.unwrap();
     }
 
     #[test]
