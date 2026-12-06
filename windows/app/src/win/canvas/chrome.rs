@@ -53,7 +53,7 @@ pub(super) const MENU_DISPLAY_PREVIEWS: usize = 336;
 pub(super) const MENU_DISPLAY_STITCHED: usize = 337;
 
 const TOOLBAR_HEIGHT: i32 = 48;
-const STATUS_HEIGHT: i32 = 30;
+const STATUS_HEIGHT: i32 = 38;
 const STATUS_STYLE: WINDOW_STYLE = WINDOW_STYLE(0x0200 | 0x4000); // SS_CENTERIMAGE | SS_ENDELLIPSIS
 const STATUS_ALIGN_RIGHT: WINDOW_STYLE = WINDOW_STYLE(2); // SS_RIGHT
 /// Padding between a toolbar group's outline and its buttons.
@@ -336,7 +336,7 @@ impl Chrome {
                 x += width + px(gap);
             }
             self.groups.set(groups);
-            let footer_y = self.viewport(client, full_screen).bottom + px(1);
+            let footer_y = self.viewport(client, full_screen).bottom + px(1) + px(STATUS_HEIGHT - 30) / 2;
             let metrics_width = (client.right / 2).min(px(440));
             let status_flags = if self.recording.is_some() { SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW } else { flags };
             let _ = SetWindowPos(self.status, None, inset, footer_y, (client.right - metrics_width - 2 * inset).max(0), px(28), status_flags);
