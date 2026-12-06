@@ -172,14 +172,23 @@ pub fn run(args: &[&str]) -> Result<()> {
 }
 
 async fn authenticated_connection(
-    listener: TcpListener,
-    key: PairingKey,
+    listener: &TcpListener,
+    acceptor: &tls::Acceptor,
 ) -> Result<(tls::SecureStream, SocketAddr)> {
-    let acceptor = tls::Acceptor::new(&key)?;
     loop {
         let (tcp, address) = listener.accept().await?;
         if let Ok(stream) = acceptor.accept(tcp).await {
             return Ok((stream, address));
+        }
+    }
+}
+
+/// Closes connections that arrive while the single viewer slot is taken, so they fail at once
+/// instead of waiting in the backlog until the session ends.
+async fn refuse_connections(listener: &TcpListener) {
+    loop {
+        if listener.accept().await.is_err() {
+            time::sleep(CHECK_SESSION).await;
         }
     }
 }
@@ -197,22 +206,49 @@ async fn share(
     }
     let key = PairingKey::generate()?;
     let listener = TcpListener::bind(address).await?;
-    panel.show(
-        1,
-        &format!(
-            "端口 {}\n一次性配对码\n{}",
-            listener.local_addr()?.port(),
-            key.code()
-        ),
-        false,
+    let acceptor = tls::Acceptor::new(&key)?;
+    let waiting = format!(
+        "端口 {}\n配对码（停止共享前有效）\n{}",
+        listener.local_addr()?.port(),
+        key.code()
     );
-    let (stream, viewer) = tokio::select! {
-        biased;
-        action = action(panel, &status) => { action?; return Ok(()); }
-        result = time::timeout(Duration::from_secs(300), authenticated_connection(listener, key)) =>
-            result.map_err(|_| "配对码已过期")??,
-    };
+    let mut source = Some(source);
+    let mut notice = "";
+    // The pairing code stays valid until the user stops sharing, so a viewer that lost its
+    // connection can come back; every connection still needs a fresh local approval.
+    loop {
+        panel.show(1, &format!("{waiting}{notice}"), false);
+        let (stream, viewer) = tokio::select! {
+            biased;
+            action = action(panel, &status) => { action?; return Ok(()); }
+            result = authenticated_connection(&listener, &acceptor) => result?,
+        };
+        let source = match source.take() {
+            Some(source) => source,
+            None => Source::X11(Screen::open()?),
+        };
+        let again = tokio::select! {
+            biased;
+            again = session(panel, stream, viewer, source, portal, microphone.clone(), &status) => again?,
+            () = refuse_connections(&listener) => unreachable!("refusing connections never completes"),
+        };
+        if !again {
+            return Ok(());
+        }
+        notice = "\n上一次连接已结束，主控端可用同一配对码重新连接。";
+    }
+}
 
+/// Serves one approved viewer. Returns whether sharing should wait for the next connection.
+async fn session(
+    panel: &Panel,
+    stream: tls::SecureStream,
+    viewer: SocketAddr,
+    source: Source,
+    portal: Option<&Arc<Portal>>,
+    microphone: Option<MicPanel>,
+    status: &impl Fn() -> Option<DesktopWait>,
+) -> Result<bool> {
     let can_control = match &source {
         Source::X11(screen) => screen.supports_control(),
         Source::Wayland(portal) => portal.supports_control(),
@@ -222,13 +258,13 @@ async fn share(
         &format!("已通过配对的主控端 {} 请求观看此桌面。", viewer.ip()),
         can_control,
     );
-    let decision = time::timeout(Duration::from_secs(60), action(panel, &status))
+    let decision = time::timeout(Duration::from_secs(60), action(panel, status))
         .await
         .map_err(|_| "共享批准请求已过期")??;
     let allow_control = match decision {
         2 => false,
         3 if can_control => true,
-        _ => return Ok(()),
+        _ => return Ok(false),
     };
     if status().is_some() {
         return Err("当前本地图形会话已不可用".into());
@@ -258,7 +294,7 @@ async fn share(
         .await
         .map_err(|_| "选择屏幕或启动 PipeWire 超时")??;
         if !ready {
-            return Ok(());
+            return Ok(false);
         }
         portal.input_enabled()
     } else {
@@ -389,10 +425,15 @@ async fn share(
     {
         retiring_peer.abort();
     }
-    if panel.poll() != 5 && status().is_none() {
-        panel.show(5, "连接已结束。请重新打开面板开始共享。", false);
-        let _ = action(panel, &status).await;
+    eprintln!("QuietDesk 共享会话已结束：{reason}");
+    if panel.poll() == 5 || status().is_some() {
+        return Ok(false);
     }
-    eprintln!("QuietDesk 共享已结束：{reason}");
-    Ok(())
+    // A portal session cannot be reused once cancelled, so Wayland sharing still ends here.
+    if portal.is_some() {
+        panel.show(5, "连接已结束。请重新打开面板开始共享。", false);
+        let _ = action(panel, status).await;
+        return Ok(false);
+    }
+    Ok(true)
 }
