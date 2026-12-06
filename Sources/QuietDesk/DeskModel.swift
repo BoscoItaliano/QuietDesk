@@ -741,7 +741,9 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published private var pendingAccountApproval: PendingAccountApproval?
     private var hostApprovalBlocksInput: Bool { hostRoot.inboundApprovalPending }
     /// An unattended operator answers this Mac's own prompts, so they must not freeze its input.
-    private var hostApprovalSuspendsInput: Bool { hostApprovalBlocksInput && !hostSession.unattendedOperator }
+    private var hostApprovalSuspendsInput: Bool {
+        hostApprovalBlocksInput && !(hostSession.unattendedOperator && !hostRoot.managedMac.recoveryEnabled)
+    }
     /// Injected input counts as a local confirmation only while every session able to inject is an unattended operator.
     private var unattendedOperatorControls: Bool {
         let controlling = inboundSessions.filter { $0.connected && $0.hostSession.canControl }
