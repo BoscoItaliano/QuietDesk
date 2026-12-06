@@ -152,7 +152,7 @@ public actor FileTransferClient {
 
     private func checkHelloTimeout() {
         guard opening != nil else { return }
-        disconnect(.disconnected("等待文件传输服务响应超时", mayTryAlternateRoute: true))
+        disconnect(.disconnected("等待文件传输服务响应超时；被控端可能未开启或不支持文件传输", mayTryAlternateRoute: true))
     }
 
     public var supportsVerifiedRecovery: Bool { checksums }
