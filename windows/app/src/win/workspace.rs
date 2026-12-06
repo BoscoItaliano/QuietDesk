@@ -1579,7 +1579,7 @@ impl Workspace {
     }
 
     /// A click on the padding between a frame and its control goes to the control, as if the control filled the frame.
-    pub(super) fn frame_click(&self, point: POINT) -> bool {
+    pub(super) fn frame_click(&self, point: POINT, keys: WPARAM) -> bool {
         let Some((control, inner)) = self.frame_margin(point) else {
             return false;
         };
@@ -1587,7 +1587,7 @@ impl Workspace {
             // The nearest point inside the field puts the caret at the nearest end and lets a drag select as usual.
             let (x, y) = nearest_inside(&inner, point);
             let position = ((y - inner.top) as u16 as isize) << 16 | (x - inner.left) as u16 as isize;
-            unsafe { SendMessageW(control.window, WM_LBUTTONDOWN, Some(WPARAM(MK_LBUTTON.0 as usize)), Some(LPARAM(position))) };
+            unsafe { SendMessageW(control.window, WM_LBUTTONDOWN, Some(WPARAM(keys.0 | MK_LBUTTON.0 as usize)), Some(LPARAM(position))) };
         } else if matches!(control.kind, Kind::RosterList | Kind::Table) {
             let _ = unsafe { SetFocus(Some(control.window)) };
         } else {

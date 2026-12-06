@@ -4009,7 +4009,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             }
             WM_LBUTTONDOWN => {
                 let point = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
-                if workspace.frame_click(point) {
+                if workspace.frame_click(point, wparam) {
                     return LRESULT(0);
                 }
                 return DefWindowProcW(window, message, wparam, lparam);
