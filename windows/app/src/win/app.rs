@@ -135,7 +135,8 @@ pub enum HostNotice {
         restoring: bool,
         reply: oneshot::Sender<bool>,
     },
-    Connected,
+    /// The viewer the session tools now act on.
+    Connected(Uuid),
     Participants(Vec<Participant>),
     Session(HostEvent),
     Ended(String),
@@ -277,6 +278,11 @@ impl DirectFiles {
     fn revoke(&mut self) -> bool {
         self.open.store(false, Ordering::Release);
         self.grant.take().map(|grant| grant.live.store(false, Ordering::Release)).is_some()
+    }
+
+    /// The viewer a local choice may open files for: only the one the session tools showed when the choice was made.
+    fn approved(chosen: Option<Uuid>, tool_owner: Option<Uuid>, usable: impl Fn(Uuid) -> bool) -> Option<Uuid> {
+        chosen.filter(|id| tool_owner == Some(*id) && usable(*id))
     }
 
     fn revoke_for(&mut self, viewer: Uuid) -> bool {
@@ -1064,8 +1070,8 @@ pub(super) async fn serve_host_with_account(
                 if tool_owner == Some(id) {
                     let present = viewers.values().find(|viewer| viewer.ready && !viewer.ending);
                     tool_owner = present.map(|viewer| viewer.participant.id).or_else(|| viewers.keys().next().copied());
-                    if present.is_some() {
-                        notify(HostNotice::Connected);
+                    if let Some(owner) = tool_owner.filter(|_| present.is_some()) {
+                        notify(HostNotice::Connected(owner));
                     }
                 }
                 broadcast_participants(&viewers, &notify);
@@ -1079,7 +1085,7 @@ pub(super) async fn serve_host_with_account(
                     let Some(event) = event else {
                         viewer.ready = true;
                         if tool_owner == Some(id) {
-                            notify(HostNotice::Connected);
+                            notify(HostNotice::Connected(id));
                         }
                         broadcast_participants(&viewers, &notify);
                         continue;
@@ -1147,14 +1153,15 @@ pub(super) async fn serve_host_with_account(
                             notify(HostNotice::ModeStatus("当前没有可临时匹配的控制会话".into()));
                         }
                     }
-                    HostCommand::AllowDirectFiles(allow) => {
-                        let viewer = tool_owner.filter(|id| viewers.get(id).is_some_and(|viewer| viewer.ready && !viewer.ending));
-                        match viewer.filter(|_| allow && acceptor.is_some() && !managed) {
+                    HostCommand::AllowDirectFiles(chosen) => {
+                        let viewer = DirectFiles::approved(chosen, tool_owner, |id| viewers.get(&id).is_some_and(|viewer| viewer.ready && !viewer.ending));
+                        match viewer.filter(|_| acceptor.is_some() && !managed) {
                             Some(id) => direct_files.allow(id),
                             None => {
                                 direct_files.revoke();
-                                if allow {
-                                    notify(HostNotice::ModeStatus("当前共享方式不支持向配对码设备开放文件传输".into()));
+                                if chosen.is_some() {
+                                    let reason = if viewer.is_some() { "当前共享方式不支持向配对码设备开放文件传输" } else { "会话已变化，未开放文件传输" };
+                                    notify(HostNotice::ModeStatus(reason.into()));
                                 }
                             }
                         }
@@ -2764,6 +2771,17 @@ mod pairing_code_file_tests {
             }
         });
         (port, steps, server)
+    }
+
+    #[test]
+    fn a_choice_made_for_one_viewer_never_opens_files_for_the_next_one() {
+        let (shown, successor) = (Uuid::new_v4(), Uuid::new_v4());
+        assert_eq!(DirectFiles::approved(Some(shown), Some(shown), |_| true), Some(shown));
+        // The viewer the prompt was shown for left while it was open and another took its place.
+        assert_eq!(DirectFiles::approved(Some(shown), Some(successor), |_| true), None);
+        assert_eq!(DirectFiles::approved(Some(shown), None, |_| true), None);
+        assert_eq!(DirectFiles::approved(Some(shown), Some(shown), |_| false), None);
+        assert_eq!(DirectFiles::approved(None, Some(shown), |_| true), None);
     }
 
     #[tokio::test]

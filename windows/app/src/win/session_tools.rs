@@ -24,6 +24,8 @@ pub(super) struct ToolView {
     pub recording_status: Option<RecordingStatus>,
     /// Host side only: the pairing-code file channel is open for this session.
     pub direct_files: bool,
+    /// Host side only: the viewer these tools act on, as the worker named it.
+    pub owner: Option<uuid::Uuid>,
     awaiting_finalize: bool,
     pub local_chat: bool,
     pub peer_chat: bool,

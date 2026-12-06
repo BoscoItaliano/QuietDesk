@@ -2675,9 +2675,10 @@ impl Main {
                 self.updater.observe_remote_sessions(self.host_activity.connected(), self.viewers.len());
                 self.refresh_update_controls();
             }
-            HostNotice::Connected => {
+            HostNotice::Connected(owner) => {
                 self.viewer_name = None;
                 self.extension_tools = Default::default();
+                self.extension_tools.owner = Some(owner);
                 self.update_host_tool_indicator();
                 self.update_session_status(L::viewers_ready.text().into());
                 self.updater.observe_remote_sessions(self.host_activity.connected(), self.viewers.len());
@@ -3356,7 +3357,7 @@ impl Main {
                 self.modal_prompt_open.store(false, Ordering::Release);
                 match (command, sharing) {
                     (Some(super::session_tools::HostChoice::DirectFiles(allow)), Some(sharing)) => {
-                        let _ = sharing.send(HostCommand::AllowDirectFiles(allow));
+                        let _ = sharing.send(HostCommand::AllowDirectFiles(view.owner.filter(|_| allow)));
                     }
                     (Some(super::session_tools::HostChoice::Tool(command)), Some(sharing)) => {
                         if let Some(snapshot) = view.snapshot {
