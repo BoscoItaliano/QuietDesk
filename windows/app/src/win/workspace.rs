@@ -330,7 +330,7 @@ impl Kind {
             Self::RosterList => (w!("LISTBOX"), tab | WS_VSCROLL.0 | LBS_NOTIFY as u32 | LBS_NOINTEGRALHEIGHT as u32, edge),
             Self::PolicyCombo => (w!("COMBOBOX"), tab | WS_VSCROLL.0 | (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32, WINDOW_EX_STYLE(0)),
             Self::Table => (WC_LISTVIEWW, tab | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, edge),
-            Self::Combo => (w!("COMBOBOX"), tab | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32, WINDOW_EX_STYLE(0)),
+            Self::Combo => (w!("COMBOBOX"), tab | WS_VSCROLL.0 | (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32, WINDOW_EX_STYLE(0)),
         };
         (class, WS_CHILD | WINDOW_STYLE(style), extended)
     }
@@ -1216,7 +1216,7 @@ impl Workspace {
                 let height = self.theme.borrow().scale(if matches!(control.kind, Kind::List) { 34 } else { DEVICE_ROW_HEIGHT });
                 unsafe { SendMessageW(control.window, LB_SETITEMHEIGHT, Some(WPARAM(0)), Some(LPARAM(height as isize))) };
             }
-            if matches!(control.kind, Kind::PolicyCombo) {
+            if matches!(control.kind, Kind::Combo | Kind::PolicyCombo) {
                 let height = self.theme.borrow().scale(23) as isize;
                 unsafe {
                     SendMessageW(control.window, CB_SETITEMHEIGHT, Some(WPARAM(0)), Some(LPARAM(height)));
@@ -1551,7 +1551,7 @@ impl Workspace {
     }
 
     pub(super) fn draw_item(&self, item: &DRAWITEMSTRUCT) -> bool {
-        if item.CtlType == ODT_COMBOBOX && matches!(item.CtlID as usize, ID_VERIFY | ID_STYLE | ID_ROTATE) {
+        if item.CtlType == ODT_COMBOBOX && self.controls.iter().any(|control| control.window == item.hwndItem) {
             let mut item = *item;
             let label = if item.itemID == u32::MAX {
                 String::new()
