@@ -132,6 +132,10 @@ public actor FileTransferClient {
             peer.onClose = { [weak self, weak peer] reason in
                 let alternate = peer?.allowsUnauthenticatedRouteRetry == true
                 let retryable = peer?.closeIsRetryable == true
+                // The desktop session already reached this host, so a file handshake that never completes is
+                // most likely a host without the file service rather than a wrong address.
+                let reason = peer?.closeHandshakeTimedOut == true
+                    ? "文件传输连接超时；被控端可能未开启或不支持文件传输" : reason
                 Task { await self?.peerClosed(reason, alternate: alternate, retryable: retryable) }
             }
             peer.start()
