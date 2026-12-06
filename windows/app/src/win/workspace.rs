@@ -1442,7 +1442,7 @@ impl Workspace {
             Page::DraftDisplay | Page::DraftTransport => full(175, 349),
             Page::Sharing => {
                 full(156, 222);
-                theme.sharing_indicator(dc, left + theme.scale(15), theme.scale(173), self.sharing_active.get());
+                theme.sharing_indicator(dc, left + theme.scale(15), theme.scale(177), self.sharing_active.get());
                 box_at(Area::Left(page), theme.scale(252), theme.scale(418));
                 box_at(Area::Right(page), theme.scale(252), theme.scale(446));
                 rule_in(Area::Left(page), 299);
