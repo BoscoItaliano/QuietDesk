@@ -105,7 +105,9 @@ impl<K: Clone + PartialEq> History<K> {
         let mut ranked = Vec::with_capacity(routes.len());
         let groups = routes.chunk_by(|left, right| match (left, right) {
             (AccountRoute::Line { line: left, .. }, AccountRoute::Line { line: right, .. }) => left == right,
-            (AccountRoute::Lan { .. }, AccountRoute::Lan { .. }) | (AccountRoute::Relay(_), AccountRoute::Relay(_)) => true,
+            (AccountRoute::Lan { .. }, AccountRoute::Lan { .. })
+            | (AccountRoute::PublicDirect { .. }, AccountRoute::PublicDirect { .. })
+            | (AccountRoute::Relay(_), AccountRoute::Relay(_)) => true,
             _ => false,
         });
         for group in groups {

@@ -6,7 +6,7 @@ use crate::tls::CredentialScope;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -164,8 +164,22 @@ pub struct AccountRelayRoute {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum AccountRoute {
-    Lan { host: IpAddr, port: u16 },
-    Line { line: String, ip: IpAddr, port: u16 },
+    Lan {
+        host: IpAddr,
+        port: u16,
+    },
+    /// The address or domain name the host published for its forwarded port. The account kernel sends
+    /// it only to a caller that asks with `publicDirect`, and the viewer resolves a name when it dials.
+    #[serde(rename = "publicDirect")]
+    PublicDirect {
+        host: String,
+        port: u16,
+    },
+    Line {
+        line: String,
+        ip: IpAddr,
+        port: u16,
+    },
     Relay(AccountRelayRoute),
 }
 
@@ -358,5 +372,60 @@ mod tests {
         assert_eq!(target.nid.grouped(), "987 654 321");
         assert!(matches!(routes.as_slice(), [AccountRoute::Relay(AccountRelayRoute { udp: Some(true), .. })]));
         assert!(SessionId::try_from("s_AAAAAAAAAAAAAAAAAAAAAB".to_owned()).is_err());
+    }
+}
+
+/// Resolves the published public address. A name that resolves to nothing public is refused, so a
+/// published name cannot steer the viewer to an address on its own network.
+pub async fn resolve_public_direct(host: &str, port: u16) -> Result<SocketAddr> {
+    let unreachable = || DeskError::Network("公网直连地址无法解析".into());
+    if port == 0 {
+        return Err(DeskError::invalid("对端公网端口无效"));
+    }
+    let lookup = tokio::time::timeout(std::time::Duration::from_millis(1500), tokio::net::lookup_host((host, port)))
+        .await
+        .map_err(|_| unreachable())?
+        .map_err(|_| unreachable())?;
+    let mut addresses: Vec<SocketAddr> = lookup.filter(|address| public_address(address.ip())).collect();
+    addresses.sort_by_key(|address| address.is_ipv6());
+    addresses.into_iter().next().ok_or_else(unreachable)
+}
+
+fn public_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
+            !(ip.is_unspecified()
+                || ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_multicast()
+                || ip.is_broadcast()
+                || a == 0
+                || a >= 240
+                || a == 100 && (64..128).contains(&b)
+                || a == 198 && (18..20).contains(&b))
+        }
+        IpAddr::V6(ip) => ip.to_ipv4_mapped().is_none() && ip.segments()[0] & 0xe000 == 0x2000,
+    }
+}
+
+#[cfg(test)]
+mod public_direct_tests {
+    use super::*;
+
+    #[test]
+    fn decodes_the_kernel_route() {
+        let route: AccountRoute = serde_json::from_str(r#"{"kind":"publicDirect","host":"desk.example.com","port":5900}"#).unwrap();
+        assert_eq!(route, AccountRoute::PublicDirect { host: "desk.example.com".into(), port: 5900 });
+    }
+
+    #[tokio::test]
+    async fn refuses_addresses_that_are_not_public() {
+        assert_eq!(resolve_public_direct("8.8.8.8", 5900).await.unwrap(), "8.8.8.8:5900".parse().unwrap());
+        for host in ["127.0.0.1", "10.0.0.2", "192.168.1.9", "100.64.0.1", "169.254.1.1", "::1", "fe80::1", "fd00::1", "::ffff:8.8.8.8"] {
+            assert!(resolve_public_direct(host, 5900).await.is_err(), "{host}");
+        }
+        assert!(resolve_public_direct("8.8.8.8", 0).await.is_err());
     }
 }
