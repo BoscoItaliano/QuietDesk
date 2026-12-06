@@ -366,7 +366,7 @@ impl Chrome {
                 brush.SetColor(&color_for_target(self.theme.surface_color(Surface::Hairline)));
                 target.DrawRoundedRectangle(&outline, brush, 1.0, None);
             }
-            fill(viewport.bottom, client.bottom, Surface::Inset);
+            fill(viewport.bottom, client.bottom, Surface::Card);
             fill(viewport.top - 1, viewport.top, Surface::Hairline);
             fill(viewport.bottom, viewport.bottom + 1, Surface::Hairline);
         }
@@ -490,7 +490,7 @@ impl Chrome {
         } else {
             return None;
         };
-        Some(self.theme.control_colors(hdc, Surface::Inset, tone))
+        Some(self.theme.control_colors(hdc, Surface::Card, tone))
     }
 
     pub(super) fn set_recording_indicator(&mut self, recording: Option<&'static str>) {
