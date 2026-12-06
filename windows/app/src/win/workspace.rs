@@ -454,12 +454,12 @@ impl Workspace {
                 (subtitle, DEVICES_COUNT, L::empty_records.text(), 0, 95, 0, 22),
                 (Button, CONTINUE_CONNECTION, L::continue_editing.text(), -285, 59, 133, 32),
                 (Button, NEW_CONNECTION_PAGE, L::new_connection.text(), -144, 59, 144, 32),
-                (entry, SEARCH_DEVICES, "", 0, 128, -169, 32),
-                (Button, RECENT_SCOPE, L::recent_devices.text(), -161, 128, 78, 32),
-                (Button, ALL_SCOPE, L::all_records.text(), -79, 128, 79, 32),
+                (entry, SEARCH_DEVICES, "", 0, 128, -209, 32),
+                (Button, RECENT_SCOPE, L::recent_devices.text(), -201, 128, 104, 32),
+                (Button, ALL_SCOPE, L::all_records.text(), -93, 128, 93, 32),
                 (Button, MANAGE_RECORDS, L::manage_records.text(), 0, -56, 134, 31),
-                (small, ID_OPEN_REASON, L::sign_in_required.text(), 143, -50, -304, 22),
-                (Button, ID_OPEN, L::connect_id.text(), -302, -56, 162, 31),
+                (small, ID_OPEN_REASON, L::sign_in_required.text(), 143, -50, -364, 22),
+                (Button, ID_OPEN, L::connect_id.text(), -356, -56, 184, 31),
             ],
         )?;
         add(
@@ -549,10 +549,10 @@ impl Workspace {
         add(
             Area::Page(Detail),
             &[
-                (title, DETAIL_HEADING, "设备详情", 0, 55, -159, 35),
+                (title, DETAIL_HEADING, "设备详情", 0, 55, -208, 35),
                 (subtitle, DETAIL_ENDPOINT, "", 0, 94, 0, 21),
-                (Button, DETAIL_CONNECT, L::connect_device.text(), -143, 61, 101, 34),
-                (Button, DETAIL_MENU, "…", -35, 61, 35, 34),
+                (Button, DETAIL_CONNECT, L::connect_device.text(), -192, 61, 150, 32),
+                (Button, DETAIL_MENU, "…", -35, 61, 35, 32),
             ],
         )?;
         add(
@@ -560,7 +560,7 @@ impl Workspace {
             &[
                 (section, 0, L::remote_desktop.text(), 14, 148, -14, 24),
                 (CenterLabel(FontRole::Body, Surface::Preview, TextTone::Secondary), PREVIEW_CAPTION, "连接后在会话窗口显示远程桌面", 18, 0, -18, 24),
-                (Button, DETAIL_EDIT, L::edit_connection.text(), 13, -67, 104, 30),
+                (Button, DETAIL_EDIT, L::edit_connection.text(), 13, -67, 118, 30),
                 (Button, DETAIL_OPTIONS, L::connection_options.text(), -117, -67, 103, 30),
             ],
         )?;
@@ -728,9 +728,9 @@ impl Workspace {
                 (label, 0, "验证方式", 14, 353, -14, 20),
                 (Kind::PolicyCombo, ID_VERIFY, "", 14, 374, -14, 122),
                 (small, ID_FIXED_STATUS, "固定密码未设置", 14, 407, -14, 20),
-                (code_entry, ID_FIXED, "", 14, 429, -142, 28),
-                (Button, ID_SET_FIXED, L::settings.text(), -134, 429, 57, 28),
-                (Button, ID_CLEAR_FIXED, "清除", -71, 429, 57, 28),
+                (code_entry, ID_FIXED, "", 14, 429, -170, 28),
+                (Button, ID_SET_FIXED, L::settings.text(), -162, 429, 71, 28),
+                (Button, ID_CLEAR_FIXED, "清除", -85, 429, 71, 28),
             ],
         )?;
         add(
@@ -746,7 +746,7 @@ impl Workspace {
         add(
             Area::Page(IdSecurity),
             &[
-                (title, 0, "来访与名单", 0, 88, 0, 36),
+                (title, 0, "来访与名单", 0, 88, -112, 36),
                 (Button, ID_LIST_BACK, "返回设置", -103, 92, 99, 27),
                 (label, 0, "生效模式", 14, 143, 72, 24),
                 (Combo, ID_LIST_MODE, "", 93, 138, 166, 135),
@@ -855,8 +855,8 @@ impl Workspace {
                 (readonly, TAILSCALE_ADDRESS, "", 14, 365, -104, 30),
                 (Button, TAILSCALE_COPY, "复制地址", -96, 365, -14, 30),
                 (Button, TAILSCALE_LOGIN, "登录官方网络", 14, 418, 114, 31),
-                (Button, TAILSCALE_DISABLE, "停用", 134, 418, 54, 31),
-                (Button, TAILSCALE_LOGOUT, "退出账号", 194, 418, -14, 31),
+                (Button, TAILSCALE_DISABLE, "停用", 130, 418, 48, 31),
+                (Button, TAILSCALE_LOGOUT, "退出账号", 182, 418, -14, 31),
             ],
         )?;
         add(
@@ -871,8 +871,8 @@ impl Workspace {
                 (readonly, HEADSCALE_ADDRESS, "", 14, 365, -104, 30),
                 (Button, HEADSCALE_COPY, "复制地址", -96, 365, -14, 30),
                 (Button, HEADSCALE_LOGIN, "登录自建网络", 14, 418, 114, 31),
-                (Button, HEADSCALE_DISABLE, "停用", 134, 418, 54, 31),
-                (Button, HEADSCALE_LOGOUT, "退出账号", 194, 418, -14, 31),
+                (Button, HEADSCALE_DISABLE, "停用", 130, 418, 48, 31),
+                (Button, HEADSCALE_LOGOUT, "退出账号", 182, 418, -14, 31),
             ],
         )?;
         add(Area::Page(Keyboard), &[(title, 0, "键盘与快捷键", 0, 88, 0, 36), (subtitle, 0, "按本机在远程连接中的角色设置修饰键。", 0, 129, 0, 23)])?;
@@ -1661,6 +1661,8 @@ impl Workspace {
 #[cfg(test)]
 mod localization_checks {
     use super::*;
+    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::Graphics::Gdi::{GetDC, GetTextExtentPoint32W, ReleaseDC, RestoreDC, SaveDC, SelectObject};
 
     #[test]
     fn connection_rail_and_sidebar_allow_space_for_navigation_labels() {
@@ -1731,6 +1733,156 @@ mod localization_checks {
                 }
             }
             unsafe { DestroyWindow(parent) }.unwrap();
+        }
+    }
+
+    #[test]
+    fn device_connection_and_device_id_pages_keep_their_controls_apart_at_the_smallest_window() {
+        for dpi in [96, 144, 192] {
+            let frame = window_frame(dpi, 832, 492);
+            let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
+            let parent = unsafe {
+                CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("QuietDesk layout fixture"), FRAME_STYLE, 0, 0, width, height, None, None, None, None)
+            }
+            .unwrap();
+            let workspace = Workspace::new(parent, dpi, 5908, "", false).unwrap();
+            for (signed_in, devices, draft) in [(false, 0, false), (false, 3, true), (true, 0, true), (true, 3, false)] {
+                workspace.show_account(signed_in);
+                workspace.show_devices(devices, devices);
+                workspace.set_draft_available(draft);
+                let check = |page: Page, state: &str| {
+                    assert!(workspace.page() == page, "{} is not shown", page.crumb());
+                    placed_controls(&workspace, parent, &format!("{} ({state}) at {dpi} dpi, signed in {signed_in}, {devices} devices", page.crumb()));
+                };
+                for page in [Page::Devices, Page::ManageRecords, Page::DraftDisplay, Page::DraftTransport] {
+                    workspace.select(page);
+                    check(page, "");
+                }
+                workspace.select(Page::Detail);
+                for (options, state) in [(DetailOptions::Overview, "overview"), (DetailOptions::Display, "display"), (DetailOptions::Transport, "transport")] {
+                    workspace.set_detail_options(options);
+                    check(Page::Detail, state);
+                }
+                workspace.select(Page::Connection);
+                check(Page::Connection, "direct");
+                workspace.set_tailscale_mode(true);
+                check(Page::Connection, "tailscale");
+                if signed_in {
+                    workspace.set_synced_relay_mode();
+                    check(Page::Connection, "account relay");
+                    for account in [true, false] {
+                        workspace.account_destination(account);
+                        check(Page::Connection, "account destination");
+                    }
+                    for page in [Page::IdConnect, Page::IdSharing, Page::IdSecurity] {
+                        workspace.select(page);
+                        check(page, "");
+                    }
+                }
+                workspace.set_tailscale_mode(false);
+            }
+            unsafe { DestroyWindow(parent) }.unwrap();
+        }
+    }
+
+    const ALL_PAGES: [Page; 19] = [
+        Page::Devices,
+        Page::ManageRecords,
+        Page::Detail,
+        Page::Connection,
+        Page::DraftDisplay,
+        Page::DraftTransport,
+        Page::Sharing,
+        Page::HostQuality,
+        Page::Background,
+        Page::Keyboard,
+        Page::Defaults,
+        Page::Privacy,
+        Page::Updates,
+        Page::Tailscale,
+        Page::AccountLines,
+        Page::Account,
+        Page::IdConnect,
+        Page::IdSharing,
+        Page::IdSecurity,
+    ];
+
+    #[test]
+    fn every_button_is_wide_enough_for_its_label() {
+        for dpi in [96, 144, 192] {
+            let frame = window_frame(dpi, 832, 492);
+            let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
+            let parent = unsafe {
+                CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("QuietDesk layout fixture"), FRAME_STYLE, 0, 0, width, height, None, None, None, None)
+            }
+            .unwrap();
+            let workspace = Workspace::new(parent, dpi, 5908, "", false).unwrap();
+            workspace.show_devices(3, 3);
+            workspace.set_draft_available(true);
+            let mut clipped = Vec::new();
+            for signed_in in [false, true] {
+                workspace.show_account(signed_in);
+                workspace.show_account_lines([Visibility { row: true, copy: true, login: true, dismiss: true }; LINE_ROWS]);
+                workspace.show_account_lines_controls(true, true);
+                for page in ALL_PAGES {
+                    if !signed_in && matches!(page, Page::AccountLines | Page::IdConnect | Page::IdSharing | Page::IdSecurity) {
+                        continue;
+                    }
+                    workspace.select(page);
+                    let theme = workspace.theme.borrow();
+                    for control in &workspace.controls {
+                        // The record scope tabs are relabelled with their counts as soon as records load.
+                        if !matches!(control.kind, Kind::Button)
+                            || matches!(control.id, RECENT_SCOPE | ALL_SCOPE)
+                            || unsafe { GetWindowLongPtrW(control.window, GWL_STYLE) } as u32 & WS_VISIBLE.0 == 0
+                        {
+                            continue;
+                        }
+                        let mut label = [0; 128];
+                        let length = unsafe { GetWindowTextW(control.window, &mut label) } as usize;
+                        let (role, icon) = match workspace.button_kind(control.id).unwrap() {
+                            ButtonKind::Secondary => (FontRole::Body, 0),
+                            ButtonKind::SidebarAction | ButtonKind::Navigation { icon: Some(_), .. } => (FontRole::Emphasis, 23),
+                            ButtonKind::Tool { icon: Some(_), .. } => (FontRole::Emphasis, 20),
+                            _ => (FontRole::Emphasis, 0),
+                        };
+                        let mut size = SIZE::default();
+                        let mut rect = RECT::default();
+                        unsafe {
+                            let dc = GetDC(Some(control.window));
+                            let saved = SaveDC(dc);
+                            SelectObject(dc, theme.font(role).into());
+                            let _ = GetTextExtentPoint32W(dc, &label[..length], &mut size);
+                            let _ = RestoreDC(dc, saved);
+                            ReleaseDC(Some(control.window), dc);
+                            GetClientRect(control.window, &mut rect).unwrap();
+                        }
+                        let room = rect.right - theme.scale(20 + icon);
+                        if size.cx > room {
+                            clipped.push(format!(
+                                "{} ({}) on {}: needs {} of {}",
+                                control.id,
+                                String::from_utf16_lossy(&label[..length]),
+                                page.crumb(),
+                                size.cx,
+                                room
+                            ));
+                        }
+                    }
+                }
+            }
+            unsafe { DestroyWindow(parent) }.unwrap();
+            clipped.sort();
+            clipped.dedup();
+            assert!(
+                clipped.is_empty(),
+                "labels cut short at {dpi} dpi:
+{}",
+                clipped.join(
+                    "
+"
+                )
+            );
         }
     }
 
