@@ -24,6 +24,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
+    io::Interest,
     net::TcpListener,
     sync::{mpsc, watch},
     task::JoinSet,
@@ -239,23 +240,40 @@ async fn share(
             action = action(panel, &status) => { action?; return Ok(()); }
             result = authenticated_connection(&listener, &acceptor) => result?,
         };
-        let source = match source.take() {
-            Some(source) => source,
-            None => Source::X11(Screen::open()?),
+        let source = match (source.take(), portal) {
+            (Some(source), _) => source,
+            (None, Some(portal)) => Source::Wayland(portal.clone()),
+            (None, None) => Source::X11(Screen::open()?),
         };
-        let again = tokio::select! {
+        let again: Option<&str> = tokio::select! {
             biased;
-            again = session(panel, stream, viewer, source, portal, microphone.clone(), &status) => again?,
+            next = session(panel, stream, viewer, source, portal, microphone.clone(), &status) => next?,
             () = refuse_connections(&listener) => unreachable!("refusing connections never completes"),
         };
-        if !again {
+        let Some(next) = again else {
             return Ok(());
-        }
-        notice = "\n上一次连接已结束，主控端可用同一配对码重新连接。";
+        };
+        notice = next;
     }
 }
 
-/// Serves one approved viewer. Returns whether sharing should wait for the next connection.
+const SESSION_ENDED: &str = "\n上一次连接已结束，主控端可用同一配对码重新连接。";
+const VIEWER_LEFT: &str = "\n主控端在批准前已离开，可用同一配对码重新连接。";
+const APPROVAL_EXPIRED: &str =
+    "\n上一次请求 60 秒内未批准，已自动拒绝。主控端可用同一配对码重新连接。";
+
+/// Resolves once the peer closed its side of a connection nobody reads from yet.
+async fn viewer_left(stream: &tls::SecureStream) {
+    loop {
+        match stream.get_ref().ready(Interest::READABLE).await {
+            Ok(ready) if !ready.is_read_closed() => time::sleep(CHECK_SESSION).await,
+            _ => return,
+        }
+    }
+}
+
+/// Serves one viewer. Returns the notice to show while waiting for the next connection, or
+/// `None` once sharing should stop.
 async fn session(
     panel: &Panel,
     stream: tls::SecureStream,
@@ -264,7 +282,7 @@ async fn session(
     portal: Option<&Arc<Portal>>,
     microphone: Option<MicPanel>,
     status: &impl Fn() -> Option<DesktopWait>,
-) -> Result<bool> {
+) -> Result<Option<&'static str>> {
     let can_control = match &source {
         Source::X11(screen) => screen.supports_control(),
         Source::Wayland(portal) => portal.supports_control(),
@@ -274,13 +292,17 @@ async fn session(
         &format!("已通过配对的主控端 {} 请求观看此桌面。", viewer.ip()),
         can_control,
     );
-    let decision = time::timeout(Duration::from_secs(60), action(panel, status))
-        .await
-        .map_err(|_| "共享批准请求已过期")??;
+    // A viewer that gives up, or a request nobody answers, only ends this request.
+    let decision = tokio::select! {
+        biased;
+        decision = action(panel, status) => decision?,
+        () = viewer_left(&stream) => return Ok(Some(VIEWER_LEFT)),
+        () = time::sleep(Duration::from_secs(60)) => return Ok(Some(APPROVAL_EXPIRED)),
+    };
     let allow_control = match decision {
         2 => false,
         3 if can_control => true,
-        _ => return Ok(false),
+        _ => return Ok(None),
     };
     if status().is_some() {
         return Err("当前本地图形会话已不可用".into());
@@ -310,7 +332,7 @@ async fn session(
         .await
         .map_err(|_| "选择屏幕或启动 PipeWire 超时")??;
         if !ready {
-            return Ok(false);
+            return Ok(None);
         }
         portal.input_enabled()
     } else {
@@ -443,13 +465,13 @@ async fn session(
     }
     eprintln!("QuietDesk 共享会话已结束：{reason}");
     if panel.poll() == 5 || status().is_some() {
-        return Ok(false);
+        return Ok(None);
     }
     // A portal session cannot be reused once cancelled, so Wayland sharing still ends here.
     if portal.is_some() {
         panel.show(5, "连接已结束。请重新打开面板开始共享。", false);
         let _ = action(panel, status).await;
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(true)
+    Ok(Some(SESSION_ENDED))
 }
