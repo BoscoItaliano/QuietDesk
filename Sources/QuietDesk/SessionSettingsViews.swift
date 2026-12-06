@@ -772,10 +772,11 @@ struct CapsLockSettingsView: View {
 private struct SessionToolGroup<Content: View>: View {
     let title: String
     @ViewBuilder let content: Content
+    @State private var empty = false
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        Stack {
+        SessionToolStack(inset: 10, titled: true) {
             Text(QuietDeskText.text(title))
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(DeskPalette.secondary)
@@ -784,36 +785,64 @@ private struct SessionToolGroup<Content: View>: View {
         .font(.system(size: 12.5))
         .foregroundStyle(DeskPalette.ink)
         .buttonStyle(DeskButtonStyle(.secondary, compact: true))
-        .toggleStyle(.switch)
+        .toggleStyle(SessionToolToggleStyle())
         .controlSize(.small)
         .background(DeskPalette.insetBackground, in: shape)
         .overlay { shape.strokeBorder(DeskPalette.hairline, lineWidth: 1) }
         .clipped()
+        .onGeometryChange(for: Bool.self) { $0.size.height == 0 } action: { empty = $0 }
+        .accessibilityHidden(empty)
+    }
+}
+
+/// The label on the left and the switch at the right edge, so the switches of a card line up.
+private struct SessionToolToggleStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 8) {
+            configuration.label
+            Spacer(minLength: 8)
+            Toggle(isOn: configuration.$isOn) { configuration.label }
+                .labelsHidden()
+                .toggleStyle(.switch)
+        }
+    }
+}
+
+/// A leading-aligned column that leaves out subviews with no height. With `titled`, the first subview is a
+/// title and the column is empty when nothing follows it.
+private struct SessionToolStack: Layout {
+    var inset: CGFloat = 0
+    var titled = false
+    private let spacing: CGFloat = 8
+
+    private func shown(_ subviews: Subviews, _ inner: ProposedViewSize) -> [(Int, CGSize)] {
+        let all = subviews.indices.map { ($0, subviews[$0].sizeThatFits(inner)) }.filter { $0.1.height > 0 }
+        return all.count > (titled ? 1 : 0) ? all : []
     }
 
-    /// A leading-aligned column whose first subview is the title; with nothing after it the column is empty.
-    private struct Stack: Layout {
-        private let inset: CGFloat = 10, spacing: CGFloat = 8
+    private func inner(_ width: CGFloat?) -> ProposedViewSize {
+        ProposedViewSize(width: width.map { max(0, $0 - inset * 2) }, height: nil)
+    }
 
-        func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-            guard subviews.count > 1 else { return .zero }
-            let inner = ProposedViewSize(width: proposal.width.map { max(0, $0 - inset * 2) }, height: nil)
-            let sizes = subviews.map { $0.sizeThatFits(inner) }
-            return CGSize(width: proposal.width ?? (sizes.map(\.width).max() ?? 0) + inset * 2,
-                          height: sizes.map(\.height).reduce(0, +) + spacing * CGFloat(sizes.count - 1) + inset * 2)
-        }
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let items = shown(subviews, inner(proposal.width))
+        guard !items.isEmpty else { return .zero }
+        return CGSize(width: proposal.width ?? (items.map(\.1.width).max() ?? 0) + inset * 2,
+                      height: items.map(\.1.height).reduce(0, +) + spacing * CGFloat(items.count - 1) + inset * 2)
+    }
 
-        func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-            guard subviews.count > 1 else {
-                subviews.first?.place(at: bounds.origin, proposal: .zero)
-                return
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let width = inner(bounds.width)
+        let items = shown(subviews, width)
+        let kept = Dictionary(uniqueKeysWithValues: items)
+        var y = bounds.minY + inset
+        for index in subviews.indices {
+            guard let size = kept[index] else {
+                subviews[index].place(at: bounds.origin, proposal: .zero)
+                continue
             }
-            let inner = ProposedViewSize(width: max(0, bounds.width - inset * 2), height: nil)
-            var y = bounds.minY + inset
-            for subview in subviews {
-                subview.place(at: CGPoint(x: bounds.minX + inset, y: y), proposal: inner)
-                y += subview.sizeThatFits(inner).height + spacing
-            }
+            subviews[index].place(at: CGPoint(x: bounds.minX + inset, y: y), proposal: width)
+            y += size.height + spacing
         }
     }
 }
@@ -861,6 +890,7 @@ struct SessionControlsView: View {
                     }
                 } else {
                     ConnectionOptionsSections(model: model, compact: true)
+                    SessionToolStack {
                     SessionToolGroup(title: "远程工具") {
                         MacTerminalEntry(terminal: model.viewerTerminal, open: model.openViewerTerminal)
                         MacSerialBridgeEntry(bridge: model.viewerSerialBridge, open: model.openViewerSerialBridge)
@@ -880,6 +910,7 @@ struct SessionControlsView: View {
                                               drawingChanged: model.setViewerAnnotationDrawing)
                         MacPenControls(collaboration: model.viewerCollaboration)
                         MacTalkControls(collaboration: model.viewerCollaboration)
+                    }
                     }
                 }
             },
