@@ -643,8 +643,8 @@ impl Workspace {
             &[
                 (Button, TAB_SHARING, L::sharing.text(), 0, 40, 102, 33),
                 (Button, TAB_HOST_QUALITY, L::host_quality.text(), 105, 40, 102, 33),
-                (Button, TAB_BACKGROUND, L::background_transfer.text(), 210, 40, 172, 33),
-                (Button, TAB_ID_SHARING, L::device_id_code.text(), 386, 40, 146, 33),
+                (Button, TAB_BACKGROUND, L::background_transfer.text(), 210, 40, 196, 33),
+                (Button, TAB_ID_SHARING, L::device_id_code.text(), 410, 40, 146, 33),
             ],
         )?;
         add(
@@ -1377,7 +1377,7 @@ impl Workspace {
             }
             Page::HostQuality | Page::Keyboard | Page::Defaults => columns(160, 305),
             Page::Background => full(160, 263),
-            Page::Privacy => full(160, 313),
+            Page::Privacy => full(160, 357),
             Page::Updates => {
                 full(160, 252);
                 full(261, if self.managed_install { 490 } else { 397 });
