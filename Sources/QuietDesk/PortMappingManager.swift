@@ -547,7 +547,7 @@ final class PortMappingManager: ObservableObject {
 
     static func acceptsApproval(type: NSEvent.EventType, sourcePID: Int64, timestamp: TimeInterval, requestedAt: TimeInterval) -> Bool {
         let userAction = [.leftMouseUp, .leftMouseDown, .keyDown, .keyUp].contains(type)
-        return userAction && sourcePID != Int64(getpid()) && timestamp >= requestedAt
+        return userAction && (sourcePID != Int64(getpid()) || RemoteOperatorTrust.active) && timestamp >= requestedAt
     }
 
     private func setAllowed(_ targets: Set<PortMappingTarget>) throws {
@@ -662,4 +662,11 @@ final class PortMappingManager: ObservableObject {
             }
         }
     }
+}
+
+/// Whether input this app injects for a viewer may answer prompts that otherwise need someone at this Mac.
+/// Only a viewer admitted with the unattended password qualifies, and only while no other viewer can inject.
+enum RemoteOperatorTrust {
+    @MainActor static var provider: () -> Bool = { false }
+    static var active: Bool { Thread.isMainThread && MainActor.assumeIsolated { provider() } }
 }
