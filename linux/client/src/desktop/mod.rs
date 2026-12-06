@@ -51,6 +51,7 @@ struct View {
     frame: Option<Arc<Frame>>,
     clipboard: Option<String>,
     remote_audio: bool,
+    type_text: bool,
     audio_enabled: bool,
     audio_pending: bool,
     microphone: MicPanel,
@@ -67,6 +68,7 @@ impl View {
             frame: None,
             clipboard: None,
             remote_audio: false,
+            type_text: false,
             audio_enabled: false,
             audio_pending: false,
             microphone: Default::default(),
@@ -462,8 +464,9 @@ impl Window {
                 dirty = false;
             }
 
-            let mut event = Event::default();
+            let mut event: Event = unsafe { std::mem::zeroed() };
             let mut pending_move = None;
+            let mut composed = String::new();
             for _ in 0..256 {
                 if unsafe { qd_window_poll(handle, &mut event, toolbar.2) } == 0 {
                     break;
@@ -529,6 +532,10 @@ impl Window {
                         unsafe { qd_window_clear(handle) };
                         dirty = true;
                     }
+                    11 => {
+                        let text = unsafe { CStr::from_ptr(event.text.as_ptr()) };
+                        composed.push_str(&text.to_string_lossy());
+                    }
                     _ if focused && can_control && frame.is_some() => {
                         let view = shared.lock().unwrap();
                         if view.generation != generation || !view.can_control {
@@ -577,6 +584,16 @@ impl Window {
                         }
                     }
                     _ => {}
+                }
+            }
+            // Hosts without simulated typing keep the old behaviour: composed text is not sent.
+            if !composed.is_empty() && focused && frame.is_some() {
+                let view = shared.lock().unwrap();
+                if view.generation == generation && view.can_control && view.type_text {
+                    send(ViewerCommand::TypeText {
+                        text: composed,
+                        submit_return: false,
+                    });
                 }
             }
             if let Some(movement) = pending_move {

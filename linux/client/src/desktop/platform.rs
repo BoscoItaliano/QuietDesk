@@ -284,12 +284,14 @@ impl ViewerPlatform for Platform {
                 name,
                 can_control,
                 remote_audio,
+                type_text,
                 ..
             } => {
                 view.connected = true;
                 view.host = name;
                 view.can_control = can_control;
                 view.remote_audio = remote_audio;
+                view.type_text = type_text;
                 view.status.clear();
             }
             ViewerEvent::Control(can_control) => view.can_control = can_control,
