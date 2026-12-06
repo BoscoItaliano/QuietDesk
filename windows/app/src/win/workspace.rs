@@ -1086,6 +1086,7 @@ impl Workspace {
 
     pub(super) fn show_sharing_tailnet(&self, shown: bool) {
         if self.sharing_tailnet.replace(shown) != shown {
+            self.layout();
             let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
         }
     }
@@ -1317,6 +1318,7 @@ impl Workspace {
                     PORT | ACCOUNT_PORT_LABEL => !self.account_destination.get() && self.connection_mode.get() != ConnectionMode::SyncedRelay,
                     CODE | ACCOUNT_PAIRING_LABEL => !self.account_destination.get(),
                     CONNECTION_ROUTE_HINT => self.connection_mode.get() != ConnectionMode::SyncedRelay,
+                    SHARING_TAILNET => self.sharing_tailnet.get(),
                     RECENT => self.record_count.get() != 0,
                     DEVICE_TABLE | OPEN_DEVICE => self.device_count.get() != 0,
                     EMPTY_RECENT => self.record_count.get() == 0,
@@ -1737,6 +1739,13 @@ mod localization_checks {
                     workspace.select(page);
                     placed_controls(&workspace, parent, &format!("{} at {dpi} dpi, signed in {signed_in}, managed {managed}", page.crumb()));
                 }
+                workspace.select(Page::Sharing);
+                workspace.show_sharing_tailnet(true);
+                let placed = placed_controls(&workspace, parent, &format!("Sharing with a tailnet summary at {dpi} dpi, signed in {signed_in}"));
+                assert!(placed.iter().any(|(id, _)| *id == SHARING_TAILNET));
+                workspace.show_sharing_tailnet(false);
+                let placed = placed_controls(&workspace, parent, &format!("Sharing without a tailnet summary at {dpi} dpi, signed in {signed_in}"));
+                assert!(placed.iter().all(|(id, _)| *id != SHARING_TAILNET));
             }
             unsafe { DestroyWindow(parent) }.unwrap();
         }
