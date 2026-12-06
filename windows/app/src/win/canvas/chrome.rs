@@ -3,11 +3,14 @@ use super::super::settings::{PROFESSIONAL_QUALITY, SESSION_QUALITY_PRESETS, VIEW
 use super::super::util::wide;
 use super::super::workspace_style::{ButtonKind, FontRole, Surface, TextTone, Theme};
 use quietdesk_core::messages::VideoStreamState;
+use std::cell::Cell;
 use std::rc::Rc;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
-use windows::Win32::Graphics::Direct2D::{D2D1_DC_INITIALIZE_MODE_COPY, ID2D1GdiInteropRenderTarget, ID2D1HwndRenderTarget, ID2D1SolidColorBrush};
-use windows::Win32::Graphics::Gdi::{HBRUSH, HDC, InvalidateRect};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_DC_INITIALIZE_MODE_COPY, D2D1_ROUNDED_RECT, ID2D1GdiInteropRenderTarget, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+};
+use windows::Win32::Graphics::Gdi::{GetDC, GetTextExtentPoint32W, HBRUSH, HDC, InvalidateRect, ReleaseDC, SelectObject};
 use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -50,17 +53,22 @@ pub(super) const MENU_DISPLAY_PREVIEWS: usize = 336;
 pub(super) const MENU_DISPLAY_STITCHED: usize = 337;
 
 const TOOLBAR_HEIGHT: i32 = 48;
-const STATUS_HEIGHT: i32 = 30;
+const STATUS_HEIGHT: i32 = 38;
 const STATUS_STYLE: WINDOW_STYLE = WINDOW_STYLE(0x0200 | 0x4000); // SS_CENTERIMAGE | SS_ENDELLIPSIS
 const STATUS_ALIGN_RIGHT: WINDOW_STYLE = WINDOW_STYLE(2); // SS_RIGHT
-const TOOLBAR: [(usize, PCWSTR, i32, i32); 7] = [
-    (TOOL_DISPLAY, w!("显示器 ▾"), 74, 4),
-    (TOOL_QUALITY, w!("画质 ▾"), 62, 4),
-    (MENU_REMOTE_AUDIO, w!("远端声音"), 88, 10),
-    (TOOL_CLIPBOARD, w!("剪贴板 ▾"), 78, 4),
-    (MENU_FULL_SCREEN, w!("全屏"), 52, 10),
-    (TOOL_MORE, w!("更多操作 ▾"), 88, 4),
-    (TOOL_SETTINGS, w!("会话设置 ▾"), 88, 0),
+/// Padding between a toolbar group's outline and its buttons.
+const GROUP_PAD: i32 = 4;
+/// Where the second toolbar group starts.
+const GROUP_SPLIT: usize = 4;
+/// Toolbar buttons in tab order, each with the gap that follows it. The wide gap separates the two groups.
+const TOOLBAR: [(usize, PCWSTR, i32); 7] = [
+    (TOOL_DISPLAY, w!("显示器 ▾"), 2),
+    (TOOL_QUALITY, w!("画质 ▾"), 2),
+    (MENU_REMOTE_AUDIO, w!("远端声音"), 2),
+    (TOOL_CLIPBOARD, w!("剪贴板 ▾"), 2 * GROUP_PAD + 8),
+    (MENU_FULL_SCREEN, w!("全屏"), 2),
+    (TOOL_MORE, w!("更多操作 ▾"), 2),
+    (TOOL_SETTINGS, w!("会话设置 ▾"), 0),
 ];
 
 pub(super) fn color_for_target(color: COLORREF) -> D2D1_COLOR_F {
@@ -152,6 +160,8 @@ pub(super) struct Chrome {
     pub(super) theme: Theme,
     heading: HWND,
     buttons: [HWND; TOOLBAR.len()],
+    /// The outlines painted behind the two toolbar groups, set by `layout`.
+    groups: Cell<[RECT; 2]>,
     status: HWND,
     metrics: HWND,
     mode: Mode,
@@ -222,13 +232,14 @@ impl Chrome {
                 CreateWindowExW(WINDOW_EX_STYLE(0), class, title, WS_CHILD | style, 0, 0, 0, 0, Some(window), Some(HMENU(id as _)), Some(instance), None)
             };
             let mut buttons = [HWND::default(); TOOLBAR.len()];
-            for (button, (id, label, _, _)) in buttons.iter_mut().zip(TOOLBAR) {
+            for (button, (id, label, _)) in buttons.iter_mut().zip(TOOLBAR) {
                 *button = control(w!("BUTTON"), label, id, WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32))?;
             }
             let chrome = Self {
                 theme: Theme::new(dpi),
                 heading: control(w!("STATIC"), w!("远程桌面"), 0, STATUS_STYLE)?,
                 buttons,
+                groups: Cell::default(),
                 status: control(w!("STATIC"), w!(""), 0, STATUS_STYLE)?,
                 metrics: control(w!("STATIC"), w!(""), 0, STATUS_STYLE | STATUS_ALIGN_RIGHT)?,
                 mode: Mode::Connecting,
@@ -276,24 +287,56 @@ impl Chrome {
         client
     }
 
+    /// The width each toolbar button needs to show its whole label.
+    fn button_widths(&self) -> [i32; TOOLBAR.len()] {
+        self.buttons.map(|button| unsafe {
+            let mut label = [0u16; 32];
+            let length = GetWindowTextW(button, &mut label) as usize;
+            let dc = GetDC(Some(button));
+            let font = SelectObject(dc, self.theme.font(FontRole::Body).into());
+            let mut size = SIZE::default();
+            let _ = GetTextExtentPoint32W(dc, &label[..length], &mut size);
+            SelectObject(dc, font);
+            ReleaseDC(Some(button), dc);
+            // Theme::draw_button keeps 10 units clear on each side of the label.
+            size.cx + self.theme.scale(22)
+        })
+    }
+
+    /// The narrowest client area that still shows every toolbar label whole.
+    pub(super) fn min_client_width(&self) -> i32 {
+        let gaps = TOOLBAR.iter().map(|&(_, _, gap)| self.theme.scale(gap)).sum::<i32>();
+        self.button_widths().iter().sum::<i32>() + gaps + 2 * self.theme.scale(14 + GROUP_PAD)
+    }
+
     pub(super) unsafe fn layout(&self, client: RECT, full_screen: bool) {
         unsafe {
             let px = |value| self.theme.scale(value);
             let inset = px(14);
-            let gaps = TOOLBAR.iter().map(|&(_, _, _, gap)| px(gap)).sum::<i32>();
-            let ideal = TOOLBAR.iter().map(|&(_, _, width, _)| px(width)).sum::<i32>();
-            let available = (client.right - 2 * inset - gaps).clamp(0, ideal);
-            let mut x = (client.right - inset - available - gaps).max(inset);
+            let edge = inset + px(GROUP_PAD);
+            let gaps = TOOLBAR.iter().map(|&(_, _, gap)| px(gap)).sum::<i32>();
+            let widths = self.button_widths();
+            let ideal = widths.iter().sum::<i32>().max(1);
+            let available = (client.right - 2 * edge - gaps).clamp(0, ideal);
+            let mut x = (client.right - edge - available - gaps).max(edge);
             let flags = SWP_NOZORDER | SWP_NOACTIVATE | if full_screen { SWP_HIDEWINDOW } else { SWP_SHOWWINDOW };
-            let heading_width = x - inset - px(16);
+            let heading_width = x - px(GROUP_PAD) - inset - px(16);
             let heading_flags = if heading_width >= px(72) { flags } else { SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW };
             let _ = SetWindowPos(self.heading, None, inset, px(8), heading_width.max(0), px(32), heading_flags);
-            for (button, (_, _, width, gap)) in self.buttons.into_iter().zip(TOOLBAR) {
-                let width = px(width) * available / ideal;
-                let _ = SetWindowPos(button, None, x, px(8), width, px(32), flags);
+            let band = RECT { top: px(6), bottom: px(42), ..Default::default() };
+            let mut groups = [band; 2];
+            for (index, ((button, width), (_, _, gap))) in self.buttons.into_iter().zip(widths).zip(TOOLBAR).enumerate() {
+                let width = width * available / ideal;
+                let _ = SetWindowPos(button, None, x, px(10), width, px(28), flags);
+                let group = &mut groups[(index >= GROUP_SPLIT) as usize];
+                if index == 0 || index == GROUP_SPLIT {
+                    group.left = x - px(GROUP_PAD);
+                }
+                group.right = x + width + px(GROUP_PAD);
                 x += width + px(gap);
             }
-            let footer_y = self.viewport(client, full_screen).bottom + px(1);
+            self.groups.set(groups);
+            let footer_y = self.viewport(client, full_screen).bottom + px(1) + px(STATUS_HEIGHT - 30) / 2;
             let metrics_width = (client.right / 2).min(px(440));
             let status_flags = if self.recording.is_some() { SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW } else { flags };
             let _ = SetWindowPos(self.status, None, inset, footer_y, (client.right - metrics_width - 2 * inset).max(0), px(28), status_flags);
@@ -307,8 +350,23 @@ impl Chrome {
                 brush.SetColor(&color_for_target(self.theme.surface_color(surface)));
                 target.FillRectangle(&D2D_RECT_F { left: 0.0, top: top as f32, right: client.right as f32, bottom: bottom as f32 }, brush);
             };
-            fill(0, viewport.top, Surface::Card);
-            fill(viewport.bottom, client.bottom, Surface::Inset);
+            fill(0, viewport.top, Surface::Canvas);
+            // Each group is a card with a hairline outline; the buttons paint themselves on the card colour.
+            let radius = self.theme.scale(9) as f32;
+            for group in self.groups.get() {
+                let rect = D2D_RECT_F {
+                    left: group.left as f32 + 0.5,
+                    top: group.top as f32 + 0.5,
+                    right: group.right as f32 - 0.5,
+                    bottom: group.bottom as f32 - 0.5,
+                };
+                let outline = D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius };
+                brush.SetColor(&color_for_target(self.theme.surface_color(Surface::Card)));
+                target.FillRoundedRectangle(&outline, brush);
+                brush.SetColor(&color_for_target(self.theme.surface_color(Surface::Hairline)));
+                target.DrawRoundedRectangle(&outline, brush, 1.0, None);
+            }
+            fill(viewport.bottom, client.bottom, Surface::Card);
             fill(viewport.top - 1, viewport.top, Surface::Hairline);
             fill(viewport.bottom, viewport.bottom + 1, Surface::Hairline);
         }
@@ -344,7 +402,7 @@ impl Chrome {
     }
 
     fn button(&self, id: usize) -> HWND {
-        self.buttons[TOOLBAR.iter().position(|&(action, _, _, _)| action == id).expect("toolbar action")]
+        self.buttons[TOOLBAR.iter().position(|&(action, _, _)| action == id).expect("toolbar action")]
     }
 
     pub(super) fn enable_button(&self, id: usize, enabled: bool) {
@@ -423,7 +481,7 @@ impl Chrome {
 
     pub(super) fn status_colors(&self, control: HWND, hdc: HDC) -> Option<HBRUSH> {
         if control == self.heading {
-            return Some(self.theme.control_colors(hdc, Surface::Card, TextTone::Ink));
+            return Some(self.theme.control_colors(hdc, Surface::Canvas, TextTone::Ink));
         }
         let tone = if control == self.status {
             self.mode.tone()
@@ -432,7 +490,7 @@ impl Chrome {
         } else {
             return None;
         };
-        Some(self.theme.control_colors(hdc, Surface::Inset, tone))
+        Some(self.theme.control_colors(hdc, Surface::Card, tone))
     }
 
     pub(super) fn set_recording_indicator(&mut self, recording: Option<&'static str>) {
@@ -533,6 +591,58 @@ impl Chrome {
             for control in self.buttons.into_iter().chain([self.heading, self.status, self.metrics]) {
                 let _ = InvalidateRect(Some(control), None, true);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Gdi::MapWindowPoints;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+
+    fn placed(parent: HWND, control: HWND) -> RECT {
+        let mut rect = RECT::default();
+        unsafe {
+            GetWindowRect(control, &mut rect).unwrap();
+            MapWindowPoints(None, Some(parent), std::slice::from_raw_parts_mut(&mut rect as *mut RECT as *mut POINT, 2));
+        }
+        rect
+    }
+
+    #[test]
+    fn the_session_toolbar_shows_whole_labels_down_to_the_smallest_window() {
+        for dpi in [96, 144, 192] {
+            let scale = |value: i32| value * dpi as i32 / 96;
+            let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }.unwrap().0);
+            let parent =
+                unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("fixture"), WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, None, None, None, None) }
+                    .unwrap();
+            let chrome = unsafe { Chrome::new(parent, instance, dpi, true) }.unwrap();
+            assert!(chrome.min_client_width() <= scale(680), "the toolbar needs {} px at {dpi} dpi", chrome.min_client_width());
+            for width in [chrome.min_client_width(), scale(760), scale(1100)] {
+                let client = RECT { right: width, bottom: scale(320), ..Default::default() };
+                unsafe { chrome.layout(client, false) };
+                let needed = chrome.button_widths();
+                let mut edge = 0;
+                for (button, needed) in chrome.buttons.into_iter().zip(needed) {
+                    let rect = placed(parent, button);
+                    assert!(rect.right - rect.left >= needed, "a toolbar label is cut off at {dpi} dpi in a {width} px window");
+                    assert!(rect.left >= edge && rect.right <= client.right, "toolbar buttons overlap or leave the window at {dpi} dpi in a {width} px window");
+                    assert!(rect.top >= 0 && rect.bottom <= chrome.viewport(client, false).top);
+                    edge = rect.right;
+                }
+                let [first, second] = chrome.groups.get();
+                assert!(
+                    first.left >= 0 && first.right < second.left && second.right <= client.right,
+                    "toolbar groups collide at {dpi} dpi in a {width} px window"
+                );
+                for (index, button) in chrome.buttons.into_iter().enumerate() {
+                    let (rect, group) = (placed(parent, button), if index < GROUP_SPLIT { first } else { second });
+                    assert!(rect.left > group.left && rect.right < group.right && rect.top > group.top && rect.bottom < group.bottom);
+                }
+            }
+            unsafe { DestroyWindow(parent) }.unwrap();
         }
     }
 }

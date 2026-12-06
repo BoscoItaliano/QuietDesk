@@ -2411,7 +2411,12 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             }
             WM_GETMINMAXINFO => {
                 let limits = &mut *(lparam.0 as *mut MINMAXINFO);
-                limits.ptMinTrackSize.x = limits.ptMinTrackSize.x.max(canvas.chrome.theme.scale(600));
+                let (mut frame, mut client) = (RECT::default(), RECT::default());
+                let _ = GetWindowRect(window, &mut frame);
+                let _ = GetClientRect(window, &mut client);
+                // Wide enough for every toolbar label, whatever the frame adds around the client area.
+                let toolbar = canvas.chrome.min_client_width() + (frame.right - frame.left) - client.right;
+                limits.ptMinTrackSize.x = limits.ptMinTrackSize.x.max(canvas.chrome.theme.scale(600)).max(toolbar);
                 limits.ptMinTrackSize.y = limits.ptMinTrackSize.y.max(canvas.chrome.theme.scale(320));
             }
             WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
