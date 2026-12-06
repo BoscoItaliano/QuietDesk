@@ -4265,6 +4265,9 @@ fn workspace_enter(window: HWND, message: &MSG) -> bool {
             | MACHINE_DEVICE | MACHINE_LOOKUP | MACHINE_CONFIRM | MACHINE_REVOKE => {
                 SendMessageW(message.hwnd, BM_CLICK, None, None);
             }
+            OUTBOUND_PROXY => {
+                SendMessageW(message.hwnd, BM_CLICK, None, None);
+            }
             id if account_lines::command(id).is_some() => {
                 SendMessageW(message.hwnd, BM_CLICK, None, None);
             }
