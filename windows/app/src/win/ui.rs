@@ -383,6 +383,7 @@ impl Main {
             .collect::<Vec<_>>()
             .join("\r\n");
         self.set_text(SHARING_TAILNET, &summary);
+        self.workspace.show_sharing_tailnet(!summary.is_empty());
     }
 
     fn set_tailnet_enabled(&mut self, source: TailnetSource, enabled: bool) {

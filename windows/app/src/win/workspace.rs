@@ -368,6 +368,7 @@ pub(super) struct Workspace {
     all_records: Cell<bool>,
     connection_mode: Cell<ConnectionMode>,
     sharing_active: Cell<bool>,
+    sharing_tailnet: Cell<bool>,
     account_signed_in: Cell<bool>,
     account_destination: Cell<bool>,
     account_lines: Cell<[Visibility; LINE_ROWS]>,
@@ -523,7 +524,7 @@ impl Workspace {
         )?;
         add(
             Area::AccountSharing,
-            &[(Check, ACCOUNT_DIRECT, "允许本账号设备直接连接", 14, 451, 246, 26), (Check, ACCOUNT_CONFIRM_DIRECT, "每次连接仍需本机确认", 268, 451, 238, 26)],
+            &[(Check, ACCOUNT_DIRECT, "允许本账号设备直接连接", 14, 414, -14, 26), (Check, ACCOUNT_CONFIRM_DIRECT, "每次连接仍需本机确认", 14, 442, -14, 26)],
         )?;
         add(
             Area::DeviceList,
@@ -696,9 +697,9 @@ impl Workspace {
                 (Button, AUTHORIZED_DEVICES, L::authorized.text(), 14, 339, 118, 29),
                 (Button, COPY_CODE, L::copy_code.text(), 14, 373, 118, 29),
                 (Button, NEW_CODE, L::regenerate.text(), 140, 373, 116, 29),
-                (multiline, SHARING_TAILNET, "", 14, 406, -14, 36),
             ],
         )?;
+        add(Area::Left(Sharing), &[(multiline, SHARING_TAILNET, "", 14, 424, -14, 36)])?;
         add(
             Area::Page(IdSharing),
             &[
@@ -962,6 +963,7 @@ impl Workspace {
             all_records: Cell::new(false),
             connection_mode: Cell::new(ConnectionMode::Direct),
             sharing_active: Cell::new(false),
+            sharing_tailnet: Cell::new(false),
             account_signed_in: Cell::new(false),
             account_destination: Cell::new(false),
             account_lines: Cell::new([Visibility::default(); LINE_ROWS]),
@@ -1075,6 +1077,12 @@ impl Workspace {
         self.refresh_buttons();
         if previous == ConnectionMode::SyncedRelay || mode == ConnectionMode::SyncedRelay {
             self.layout();
+        }
+    }
+
+    pub(super) fn show_sharing_tailnet(&self, shown: bool) {
+        if self.sharing_tailnet.replace(shown) != shown {
+            let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
         }
     }
 
@@ -1270,6 +1278,7 @@ impl Workspace {
         match area {
             Area::Sidebar => (0, theme.scale(SIDEBAR_WIDTH)),
             Area::Left(page) => (left, Self::columns(theme, width, page).0),
+            Area::AccountSharing => Self::area_geometry(Area::Right(Page::Sharing), theme, client_width),
             Area::Right(page) => {
                 let (first, second) = Self::columns(theme, width, page);
                 (left + first + theme.scale(COLUMN_GAP), second)
@@ -1443,11 +1452,18 @@ impl Workspace {
             Page::Sharing => {
                 full(156, 222);
                 theme.sharing_indicator(dc, left + theme.scale(15), theme.scale(177), self.sharing_active.get());
-                box_at(Area::Left(page), theme.scale(252), theme.scale(418));
-                box_at(Area::Right(page), theme.scale(252), theme.scale(446));
+                let tailnet = self.sharing_tailnet.get();
+                box_at(Area::Left(page), theme.scale(252), theme.scale(if tailnet { 466 } else { 418 }));
+                box_at(Area::Right(page), theme.scale(252), theme.scale(if signed_in { 474 } else { 408 }));
                 rule_in(Area::Left(page), 299);
                 rule_in(Area::Left(page), 369);
+                if tailnet {
+                    rule_in(Area::Left(page), 416);
+                }
                 rule_in(Area::Right(page), 331);
+                if signed_in {
+                    rule_in(Area::Right(page), 408);
+                }
             }
             Page::HostQuality | Page::Keyboard | Page::Defaults => {
                 full(184, 228);
