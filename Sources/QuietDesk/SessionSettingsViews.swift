@@ -767,6 +767,89 @@ struct CapsLockSettingsView: View {
     }
 }
 
+/// A titled card for the session tools, which come from separate views with their own controls: it gives
+/// them one size and style, and takes no room when none of them has anything to show.
+private struct SessionToolGroup<Content: View>: View {
+    let title: String
+    @ViewBuilder let content: Content
+    @State private var empty = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        SessionToolStack(inset: 10, titled: true) {
+            Text(QuietDeskText.text(title))
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(DeskPalette.secondary)
+            content
+        }
+        .font(.system(size: 12.5))
+        .foregroundStyle(DeskPalette.ink)
+        .buttonStyle(DeskButtonStyle(.secondary, compact: true))
+        .toggleStyle(SessionToolToggleStyle())
+        .controlSize(.small)
+        .background(DeskPalette.insetBackground, in: shape)
+        .overlay { shape.strokeBorder(DeskPalette.hairline, lineWidth: 1) }
+        .clipped()
+        .onGeometryChange(for: Bool.self) { $0.size.height == 0 } action: { empty = $0 }
+        .accessibilityHidden(empty)
+    }
+}
+
+/// The label on the left and the switch at the right edge, so the switches of a card line up. A click
+/// anywhere on the row flips the switch, as a click on a checkbox label does.
+private struct SessionToolToggleStyle: ToggleStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 8) {
+            configuration.label.accessibilityHidden(true)
+            Spacer(minLength: 8)
+            Toggle(isOn: configuration.$isOn) { configuration.label }
+                .labelsHidden()
+                .toggleStyle(.switch)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { configuration.isOn.toggle() }
+    }
+}
+
+/// A leading-aligned column that leaves out subviews with no height. With `titled`, the first subview is a
+/// title and the column is empty when nothing follows it.
+private struct SessionToolStack: Layout {
+    var inset: CGFloat = 0
+    var titled = false
+    private let spacing: CGFloat = 8
+
+    private func shown(_ subviews: Subviews, _ inner: ProposedViewSize) -> [(Int, CGSize)] {
+        let all = subviews.indices.map { ($0, subviews[$0].sizeThatFits(inner)) }.filter { $0.1.height > 0 }
+        return all.count > (titled ? 1 : 0) ? all : []
+    }
+
+    private func inner(_ width: CGFloat?) -> ProposedViewSize {
+        ProposedViewSize(width: width.map { max(0, $0 - inset * 2) }, height: nil)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let items = shown(subviews, inner(proposal.width))
+        guard !items.isEmpty else { return .zero }
+        return CGSize(width: proposal.width ?? (items.map(\.1.width).max() ?? 0) + inset * 2,
+                      height: items.map(\.1.height).reduce(0, +) + spacing * CGFloat(items.count - 1) + inset * 2)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let width = inner(bounds.width)
+        let items = shown(subviews, width)
+        let kept = Dictionary(uniqueKeysWithValues: items)
+        var y = bounds.minY + inset
+        for index in subviews.indices {
+            guard let size = kept[index] else {
+                subviews[index].place(at: bounds.origin, proposal: .zero)
+                continue
+            }
+            subviews[index].place(at: CGPoint(x: bounds.minX + inset, y: y), proposal: width)
+            y += size.height + spacing
+        }
+    }
+}
+
 struct SessionControlsView: View {
     @ObservedObject var model: DeskModel
     let close: () -> Void
@@ -802,26 +885,36 @@ struct SessionControlsView: View {
                         }
                         Button("退出演示", role: .destructive) { perform(.endSession) }
                     }
-                    MacAnnotationControls(collaboration: model.viewerCollaboration,
-                                          drawingChanged: model.setViewerAnnotationDrawing)
-                    MacTalkControls(collaboration: model.viewerCollaboration)
-                    MacReverseShareControls(share: model.viewerReverseShare)
+                    SessionToolGroup(title: "协作") {
+                        MacAnnotationControls(collaboration: model.viewerCollaboration,
+                                              drawingChanged: model.setViewerAnnotationDrawing)
+                        MacTalkControls(collaboration: model.viewerCollaboration)
+                        MacReverseShareControls(share: model.viewerReverseShare)
+                    }
                 } else {
                     ConnectionOptionsSections(model: model, compact: true)
-                    MacTerminalEntry(terminal: model.viewerTerminal, open: model.openViewerTerminal)
-                    MacSerialBridgeEntry(bridge: model.viewerSerialBridge, open: model.openViewerSerialBridge)
-                    MacSessionPDFPrintControls(printer: model.viewerPDFPrint, host: false)
-                    MacCameraAvailability(camera: model.viewerCamera)
-                    MacViewerSessionToolsControls(tools: model.viewerSessionTools)
-                    MacReverseShareControls(share: model.viewerReverseShare)
-                    MacControlHandoffControls(handoff: model.viewerControlHandoff,
-                        controlling: model.canControl && model.viewerPermits(.input),
-                        canRequest: model.connected && !model.viewerViewOnlyLock,
-                        request: model.requestViewerControlHandoff)
-                    MacAnnotationControls(collaboration: model.viewerCollaboration,
-                                          drawingChanged: model.setViewerAnnotationDrawing)
-                    MacPenControls(collaboration: model.viewerCollaboration)
-                    MacTalkControls(collaboration: model.viewerCollaboration)
+                    SessionToolStack {
+                    SessionToolGroup(title: "远程工具") {
+                        MacTerminalEntry(terminal: model.viewerTerminal, open: model.openViewerTerminal)
+                        MacSerialBridgeEntry(bridge: model.viewerSerialBridge, open: model.openViewerSerialBridge)
+                        MacSessionPDFPrintControls(printer: model.viewerPDFPrint, host: false)
+                        MacCameraAvailability(camera: model.viewerCamera)
+                    }
+                    SessionToolGroup(title: "会话信息") {
+                        MacViewerSessionToolsControls(tools: model.viewerSessionTools)
+                    }
+                    SessionToolGroup(title: "协作") {
+                        MacReverseShareControls(share: model.viewerReverseShare)
+                        MacControlHandoffControls(handoff: model.viewerControlHandoff,
+                            controlling: model.canControl && model.viewerPermits(.input),
+                            canRequest: model.connected && !model.viewerViewOnlyLock,
+                            request: model.requestViewerControlHandoff)
+                        MacAnnotationControls(collaboration: model.viewerCollaboration,
+                                              drawingChanged: model.setViewerAnnotationDrawing)
+                        MacPenControls(collaboration: model.viewerCollaboration)
+                        MacTalkControls(collaboration: model.viewerCollaboration)
+                    }
+                    }
                 }
             },
             keyboard: CapsLockDetails(model: model, compact: true),

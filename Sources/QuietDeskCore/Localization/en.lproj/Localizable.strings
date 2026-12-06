@@ -533,3 +533,6 @@
 "远程画面与声音已关闭，这台 Mac 的键盘和鼠标正在直接控制对方电脑，请看对方的显示屏操作。" = "The remote picture and sound are off. This Mac's keyboard and mouse now control the other computer directly, so watch its own display.";
 "连按两次右 ⌘ 恢复画面，⌃⌘F 退出全屏。" = "Press the right ⌘ twice to restore the picture, or ⌃⌘F to exit full screen.";
 "请先设置并保存六位无人值守密码" = "Set and save a six-digit unattended password first";
+"远程工具" = "Remote tools";
+"会话信息" = "Session";
+"协作" = "Collaboration";
