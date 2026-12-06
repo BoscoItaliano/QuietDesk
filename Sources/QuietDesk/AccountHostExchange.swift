@@ -74,6 +74,7 @@ final class AccountHostExchange {
                 // unless the owner asked to confirm every connection.
                 let known = decision.action != .confirm && policy.isCurrent() && policy.remembers(decision.peer.uuid)
                 if let pin = decision.unattendedPIN ?? (known ? "" : nil), policy.isCurrent() {
+                    guard ScreenLockState.isOnConsole else { return .deny }
                     if let reason = try UnattendedPassword.shared.verify(pin, peer: decision.peer.uuid, policy: policy) {
                         if !pin.isEmpty { DiagnosticLog.shared.record(.unattendedAuthentication, role: .host, state: .rejected) }
                         if reason == "denied" { return .deny }

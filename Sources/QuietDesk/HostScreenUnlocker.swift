@@ -15,6 +15,11 @@ enum ScreenLockState {
         return session?["kCGSSessionOnConsoleKey"] as? Bool == true && !isLocked(session)
     }
 
+    /// This login session owns the display, locked or not; false after Fast User Switching to another user.
+    static var isOnConsole: Bool {
+        (CGSessionCopyCurrentDictionary() as? [String: Any])?["kCGSSessionOnConsoleKey"] as? Bool == true
+    }
+
     static func isLocked(_ session: [String: Any]?) -> Bool {
         session?["CGSSessionScreenIsLocked"] as? Bool == true
     }

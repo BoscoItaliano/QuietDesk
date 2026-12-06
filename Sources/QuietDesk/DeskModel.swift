@@ -3092,7 +3092,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private nonisolated static func unattendedFiles(for identity: AccountHostChannelIdentity,
                                                     credentials: AccountCredentialTable) -> @Sendable () -> FileTransferHost.UnattendedAccess {
         guard let entry = identity.account, entry.unattended else { return { .unconfigured } }
-        return { .session(valid: { credentials.isCurrent(entry.credential.id) }) }
+        return { .session(valid: { credentials.isCurrent(entry.credential.id) && ScreenLockState.isOnConsole }) }
     }
 
     /// Sharing from a signed-in Mac needs the six-digit password, so same-account devices never wait for someone here.
@@ -3835,7 +3835,7 @@ final class DeskModel: ObservableObject, Identifiable {
                         guard let root, !root.managedMac.recoveryEnabled,
                               let entry = identity.account, entry.unattended else { return nil }
                         return (22, { [weak root] in
-                            root?.accountHost.credentials.isCurrent(entry.credential.id) == true
+                            root?.accountHost.credentials.isCurrent(entry.credential.id) == true && ScreenLockState.isOnConsole
                         })
                     }, activity: { started in
                         DiagnosticLog.shared.recordTerminalActivity(started: started, role: .host)
