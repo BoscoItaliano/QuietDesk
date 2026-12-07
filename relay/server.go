@@ -65,21 +65,23 @@ type Snapshot struct {
 }
 
 type Server struct {
-	cfg             Config
-	ticketTCPIdle   time.Duration
-	mu              sync.RWMutex
-	persistMu       sync.Mutex
-	storageFault    string
-	hosts           map[string]*host
-	ticketHosts     map[string]*host
-	owners          map[string]string
-	pendingOwners   map[string]bool
-	circuits        map[string]*circuit
-	datagrams       map[[16]byte]*datagramLease
-	connections     map[net.Conn]struct{}
-	muxes           map[string]*muxSession
-	listener        net.Listener
-	udp             net.PacketConn
+	cfg           Config
+	ticketTCPIdle time.Duration
+	mu            sync.RWMutex
+	persistMu     sync.Mutex
+	storageFault  string
+	hosts         map[string]*host
+	ticketHosts   map[string]*host
+	owners        map[string]string
+	pendingOwners map[string]bool
+	circuits      map[string]*circuit
+	datagrams     map[[16]byte]*datagramLease
+	connections   map[net.Conn]struct{}
+	muxes         map[string]*muxSession
+	listener      net.Listener
+	udp           net.PacketConn
+	// Further sockets on the main UDP port, each read by its own goroutine.
+	udpShards       []net.PacketConn
 	probeUDP        net.PacketConn
 	closed          bool
 	slots           chan struct{}
@@ -262,6 +264,18 @@ func (s *Server) Serve(listener net.Listener, udp net.PacketConn) error {
 
 // ServeWithProbe optionally listens on a second UDP port for assisted address observations.
 func (s *Server) ServeWithProbe(listener net.Listener, udp net.PacketConn, probeUDP net.PacketConn) error {
+	if udp == nil {
+		return s.ServeDatagrams(listener, nil, probeUDP)
+	}
+	return s.ServeDatagrams(listener, []net.PacketConn{udp}, probeUDP)
+}
+
+// ServeDatagrams serves every socket of udp, which must share one port (see ListenDatagrams).
+func (s *Server) ServeDatagrams(listener net.Listener, sockets []net.PacketConn, probeUDP net.PacketConn) error {
+	var udp net.PacketConn
+	if len(sockets) != 0 {
+		udp = sockets[0]
+	}
 	s.mu.Lock()
 	if s.closed || s.listener != nil {
 		s.mu.Unlock()
@@ -269,11 +283,14 @@ func (s *Server) ServeWithProbe(listener net.Listener, udp net.PacketConn, probe
 	}
 	s.listener = listener
 	s.udp = udp
+	if udp != nil {
+		s.udpShards = sockets[1:]
+	}
 	s.probeUDP = probeUDP
 	primaryPort, probePort := datagramPort(udp), datagramPort(probeUDP)
 	serveProbe := primaryPort != 0 && probePort != 0 && primaryPort != probePort
 	if udp != nil {
-		s.wg.Add(1)
+		s.wg.Add(len(sockets))
 	}
 	if serveProbe {
 		s.wg.Add(1)
@@ -284,6 +301,9 @@ func (s *Server) ServeWithProbe(listener net.Listener, udp net.PacketConn, probe
 	s.mu.Unlock()
 	if udp != nil {
 		go func() { defer s.wg.Done(); s.serveUDP(udp) }()
+		for _, shard := range sockets[1:] {
+			go func() { defer s.wg.Done(); s.serveUDP(shard) }()
+		}
 	}
 	if serveProbe {
 		go func() { defer s.wg.Done(); s.serveProbeUDP(probeUDP) }()
@@ -331,7 +351,7 @@ func (s *Server) Close() error {
 		return nil
 	}
 	s.closed = true
-	listener, udp, probeUDP := s.listener, s.udp, s.probeUDP
+	listener, udp, probeUDP, shards := s.listener, s.udp, s.probeUDP, s.udpShards
 	connections := make([]net.Conn, 0, len(s.connections))
 	for conn := range s.connections {
 		connections = append(connections, conn)
@@ -348,6 +368,9 @@ func (s *Server) Close() error {
 	}
 	if udp != nil {
 		udp.Close()
+	}
+	for _, shard := range shards {
+		shard.Close()
 	}
 	if probeUDP != nil {
 		probeUDP.Close()
