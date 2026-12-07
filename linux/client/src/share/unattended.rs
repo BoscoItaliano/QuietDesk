@@ -36,6 +36,7 @@ const GDM_CONFIGURATION: &str = "/etc/gdm3/custom.conf";
 const PINNED_DISPLAY: &str = "QUIETDESK_UNATTENDED_DISPLAY";
 const CHECK_SEAT: Duration = Duration::from_millis(250);
 const SEAT_TIMEOUT: Duration = Duration::from_secs(10);
+const STARTUP_CHECK: Duration = Duration::from_secs(1);
 
 pub const USAGE: &str = "\
   sudo quietdesk unattended enable [--x11] [IP:PORT]
@@ -219,7 +220,13 @@ fn processes(session: &str, uid: u32) -> Vec<Process> {
             let path = entry.path();
             let owned = entry.metadata().ok()?.uid() == uid;
             let in_session = unsafe { qd_pid_in_session(pid, session.as_ptr()) } != 0;
-            let arguments = fs::read(path.join("cmdline")).unwrap_or_default();
+            let trusted = owned || in_session || entry.metadata().ok()?.uid() == 0;
+            // Any user can name a process Xorg, so only root's and the session's own count.
+            let arguments = if trusted {
+                fs::read(path.join("cmdline")).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             let environment = if owned || in_session {
                 fs::read(path.join("environ")).unwrap_or_default()
             } else {
@@ -317,7 +324,8 @@ async fn session(stream: tls::SecureStream, viewer: SocketAddr) -> Result<()> {
             time::sleep(CHECK_SEAT).await;
             // A login or logout moves the seat to another session, often on another display.
             let wait = if shown_session().as_ref() != Some(&shown) {
-                Some(DesktopWait::SessionChanged)
+                // No ending notice: viewers treat one as final, and this one should reconnect.
+                return;
             } else {
                 match monitor_source.size() {
                     Ok(current) if current != size => {
@@ -338,8 +346,11 @@ async fn session(stream: tls::SecureStream, viewer: SocketAddr) -> Result<()> {
     };
     let reason = tokio::select! {
         biased;
-        () = monitor => unreachable!("monitor remains alive while the host cleans up"),
-        reason = host::run(peer, incoming, &mut platform, options, command_queue, |_| {}) => reason,
+        () = monitor => {
+            retiring_peer.abort();
+            DesktopWait::SessionChanged.message().into()
+        }
+        reason = host::run(peer, incoming, &mut platform, options, command_queue, |_| {}) => reason.to_string(),
     };
     drop(platform);
     if time::timeout(Duration::from_millis(250), retiring_peer.finished())
@@ -396,17 +407,25 @@ fn systemctl(arguments: &[&str]) -> Result<bool> {
 /// GDM's configuration with its login screen and sessions moved to X11, or `None` if it already is.
 fn gdm_on_x11(configuration: &str) -> Option<String> {
     const SETTING: &str = "WaylandEnable=false";
-    let setting = |line: &str| {
-        line.trim()
-            .trim_start_matches('#')
-            .trim_start()
-            .starts_with("WaylandEnable")
+    let active = |line: &str| line.trim_start().starts_with("WaylandEnable");
+    let commented = |line: &str| {
+        line.trim_start()
+            .strip_prefix('#')
+            .is_some_and(|rest| rest.trim_start().starts_with("WaylandEnable"))
     };
-    if configuration.lines().any(|line| line.trim() == SETTING) {
-        return None;
-    }
     let mut lines: Vec<&str> = configuration.lines().collect();
-    if let Some(index) = lines.iter().position(|line| setting(line)) {
+    if lines.iter().any(|line| active(line)) {
+        // GDM reads the last assignment, so every active one is set.
+        if lines
+            .iter()
+            .all(|line| !active(line) || line.trim() == SETTING)
+        {
+            return None;
+        }
+        for line in lines.iter_mut().filter(|line| active(line)) {
+            *line = SETTING;
+        }
+    } else if let Some(index) = lines.iter().position(|line| commented(line)) {
         lines[index] = SETTING;
     } else if let Some(index) = lines.iter().position(|line| line.trim() == "[daemon]") {
         lines.insert(index + 1, SETTING);
@@ -461,6 +480,14 @@ fn enable(arguments: &[&str]) -> Result<()> {
     if !systemctl(&["enable", SERVICE])? || !systemctl(&["restart", SERVICE])? {
         return Err(format!("无法启动 {SERVICE}").into());
     }
+    // systemd reports the start before the service has bound its port.
+    std::thread::sleep(STARTUP_CHECK);
+    if !systemctl(&["--quiet", "is-active", SERVICE])? {
+        return Err(format!(
+            "{SERVICE} 启动后退出，监听地址可能已被占用。请查看 journalctl -u {SERVICE}。"
+        )
+        .into());
+    }
     println!("无人值守已开启，开机后自动运行。");
     report(&directory)?;
     if restart_needed {
@@ -506,7 +533,11 @@ pub fn run(arguments: &[&str]) -> Result<()> {
         ["disable"] => {
             require_root()?;
             systemctl(&["disable", "--now", SERVICE])?;
-            let _ = fs::remove_file(directory().join("key"));
+            if let Err(error) = fs::remove_file(directory().join("key"))
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(format!("无人值守已停止，但未能作废配对码：{error}").into());
+            }
             println!("无人值守已关闭，原配对码已作废。");
             Ok(())
         }
@@ -614,5 +645,9 @@ mod tests {
             "[daemon]\nWaylandEnable=false\nAutomaticLogin=u\n"
         );
         assert_eq!(gdm_on_x11("").unwrap(), "[daemon]\nWaylandEnable=false\n");
+        assert_eq!(
+            gdm_on_x11("[daemon]\n#WaylandEnable=false\nWaylandEnable=true\n").unwrap(),
+            "[daemon]\n#WaylandEnable=false\nWaylandEnable=false\n"
+        );
     }
 }

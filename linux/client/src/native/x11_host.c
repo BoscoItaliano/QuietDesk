@@ -1,7 +1,9 @@
 #include <libavcodec/avcodec.h>
 #include <libavutil/opt.h>
 #include <libswscale/swscale.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <systemd/sd-bus.h>
 #include <systemd/sd-login.h>
@@ -215,8 +217,18 @@ static int authority_field(FILE *file, char *field, uint16_t *length) {
 
 // The MIT cookie for a display number, preferring an entry that names the number.
 static int authority_cookie(const char *path, const char *number, char *cookie, uint16_t *length) {
-    FILE *file = fopen(path, "rb");
-    if (!file) return 0;
+    // The path comes from another process, so anything but a regular file is refused unopened.
+    int descriptor = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
+    struct stat status;
+    if (descriptor < 0 || fstat(descriptor, &status) || !S_ISREG(status.st_mode)) {
+        if (descriptor >= 0) close(descriptor);
+        return 0;
+    }
+    FILE *file = fdopen(descriptor, "rb");
+    if (!file) {
+        close(descriptor);
+        return 0;
+    }
     int found = 0;
     uint8_t family[2];
     while (found < 2 && fread(family, 1, 2, file) == 2) {
