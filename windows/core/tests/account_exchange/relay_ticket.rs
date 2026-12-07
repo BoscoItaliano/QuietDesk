@@ -389,8 +389,8 @@ async fn go_relay_ticket_renews_circuits_on_the_same_qdax_route_without_interrup
         media.send(b"lease still open").await.unwrap();
         let count = media.recv(&mut received).await.unwrap();
         assert_eq!(&received[..count], b"lease still open");
-        assert_eq!(viewer.count(), 7, "info, QDAX, control, datagram, expired, video, wrong target");
-        assert_eq!(host.count(), 5, "expired registration, refreshed registration and three successful accepts");
+        assert_eq!(viewer.count(), 8, "info, session, QDAX, control, datagram, expired, video, wrong target");
+        assert_eq!(host.count(), 6, "expired registration, refreshed registration, session and three successful accepts");
 
         drop(video);
         drop(control);
@@ -532,6 +532,107 @@ async fn established_circuit_survives_a_dropped_host_registration() {
         desktop.write_all(b"after!").await.unwrap();
         viewer.read_exact(&mut received).await.unwrap();
         assert_eq!(&received, b"after!");
+        bridge.stop();
+        registration.stop();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn host_requests_share_one_session_that_resumes_on_a_new_connection() {
+    let directory = FixtureDir::new();
+    let identity = Identity::new();
+    let (_relay, endpoint) = start_relay(&directory, &identity, None);
+    timeout(WAIT, async {
+        // Only the host's connections cross this proxy, which counts them and can cut them all.
+        let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let proxied = RelayEndpoint { host: endpoint.host.clone(), port: proxy.local_addr().unwrap().port() };
+        let upstream = (Ipv4Addr::LOCALHOST, endpoint.port);
+        let links = Arc::new(Mutex::new(Vec::new()));
+        let opened = Arc::new(AtomicUsize::new(0));
+        let (accepted, counted) = (links.clone(), opened.clone());
+        tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = proxy.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                accepted.lock().unwrap().push(tokio::spawn(async move {
+                    let mut outbound = TcpStream::connect(upstream).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }));
+            }
+        });
+        let host_id = Uuid::new_v4();
+        let credential = RelayCredential::AccessKey([0x42; 32]);
+        let (listener, _udp) = desktop_listeners().await;
+        let (status, mut statuses) = watch::channel(0usize);
+        let registration = RelayHostRegistration::start(RelayHostConfig {
+            endpoint: proxied,
+            credential: credential.clone(),
+            trust: identity.pin(),
+            device_id: host_id,
+            owner_key: [23; 32],
+            local_port: listener.local_addr().unwrap().port(),
+            peer_assist: RelayPeerAssistMode::Off,
+            on_status: Some(Arc::new(move |state| {
+                if state == RelayHostStatus::Online {
+                    status.send_modify(|count| *count += 1);
+                }
+            })),
+            on_peer_path: None,
+        });
+        statuses.wait_for(|count| *count == 1).await.unwrap();
+        // The node's info reply tells the viewer about sessions; the host learnt it when registering.
+        inspect_relay_node(&endpoint, &credential, &identity.pin(), None).await.unwrap();
+        let mut config = viewer_config(endpoint, identity.pin(), credential, host_id);
+        config.udp_enabled = false;
+        let bridge = RelayViewerBridge::start(config).await.unwrap();
+        let mut circuits = Vec::new();
+        for _ in 0..2 {
+            let mut viewer = bridge.connect_tcp().await.unwrap();
+            let (mut desktop, _) = listener.accept().await.unwrap();
+            viewer.write_all(b"before").await.unwrap();
+            let mut received = [0; 6];
+            desktop.read_exact(&mut received).await.unwrap();
+            assert_eq!(&received, b"before");
+            circuits.push((viewer, desktop));
+        }
+        // The registration's own connection, then one session for both accepted circuits.
+        assert_eq!(opened.load(Ordering::SeqCst), 2);
+
+        for link in links.lock().unwrap().drain(..) {
+            link.abort();
+        }
+        // More than one window, written while the host has no connection to the node.
+        let payload: Vec<u8> = (0..600_000u32).map(|index| (index % 251) as u8).collect();
+        for (viewer, desktop) in &mut circuits {
+            let sent = payload.clone();
+            let (mut reader, mut writer) = viewer.split();
+            let (_, echoed) = tokio::join!(
+                async {
+                    writer.write_all(&sent).await.unwrap();
+                },
+                async {
+                    let mut arrived = vec![0; payload.len()];
+                    desktop.read_exact(&mut arrived).await.unwrap();
+                    desktop.write_all(b"after!").await.unwrap();
+                    arrived
+                }
+            );
+            assert!(echoed == payload, "bytes were lost, repeated or reordered across the resume");
+            let mut received = [0; 6];
+            reader.read_exact(&mut received).await.unwrap();
+            assert_eq!(&received, b"after!");
+        }
+        statuses.wait_for(|count| *count == 2).await.unwrap();
+        // One connection resumed the session; the new registration is a stream on it.
+        assert_eq!(opened.load(Ordering::SeqCst), 3);
+        let mut viewer = bridge.connect_tcp().await.unwrap();
+        let (mut desktop, _) = listener.accept().await.unwrap();
+        viewer.write_all(b"again!").await.unwrap();
+        let mut received = [0; 6];
+        desktop.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"again!");
+        assert_eq!(opened.load(Ordering::SeqCst), 3);
         bridge.stop();
         registration.stop();
     })

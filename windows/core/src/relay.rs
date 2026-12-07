@@ -23,7 +23,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket, lookup_host};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
@@ -35,6 +35,7 @@ use uuid::Uuid;
 mod android_trust;
 #[cfg(target_os = "android")]
 pub use android_trust::install_android_relay_system_anchors;
+mod mux;
 #[cfg(windows)]
 mod windows_trust;
 
@@ -430,6 +431,8 @@ pub enum RelayOp {
     NodeInfo,
     Assist,
     PeerCandidates,
+    Mux,
+    MuxReady,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -468,6 +471,11 @@ pub struct RelayMessage {
     pub capabilities: Option<Vec<String>>,
     #[serde(rename = "deviceOnline", default, skip_serializing_if = "Option::is_none")]
     pub device_online: Option<bool>,
+    /// Multiplexed sessions: the node issues both; the client returns both to resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_b64")]
+    pub resume: Option<Vec<u8>>,
 }
 
 impl fmt::Debug for RelayMessage {
@@ -497,6 +505,8 @@ impl RelayMessage {
             server_version: None,
             capabilities: None,
             device_online: None,
+            session: None,
+            resume: None,
         }
     }
 
@@ -516,7 +526,7 @@ impl RelayMessage {
     }
 }
 
-async fn write_relay_message(stream: &mut SslStream<TcpStream>, msg: &RelayMessage) -> Result<()> {
+async fn write_relay_message<S: AsyncWrite + Unpin>(stream: &mut S, msg: &RelayMessage) -> Result<()> {
     if msg.ticket.as_ref().is_some_and(|ticket| !(1..=MAX_RELAY_TICKET_BYTES).contains(&ticket.len())) {
         return Err(DeskError::invalid("账号中继票据长度无效"));
     }
@@ -532,7 +542,7 @@ async fn write_relay_message(stream: &mut SslStream<TcpStream>, msg: &RelayMessa
     Ok(())
 }
 
-async fn read_relay_message(stream: &mut SslStream<TcpStream>, timeout_dur: Duration) -> Result<RelayMessage> {
+async fn read_relay_message<S: AsyncRead + Unpin>(stream: &mut S, timeout_dur: Duration) -> Result<RelayMessage> {
     let fut = async {
         let mut prefix = [0u8; 4];
         stream.read_exact(&mut prefix).await?;
@@ -586,6 +596,13 @@ impl RelayCredential {
         reply_timeout: Duration,
     ) -> Result<(SslStream<TcpStream>, RelayMessage)> {
         let mut stream = connect_relay_tls(endpoint, trust).await?;
+        self.authorize(&mut message).await?;
+        write_relay_message(&mut stream, &message).await?;
+        let response = read_relay_message(&mut stream, reply_timeout).await?;
+        Ok((stream, response))
+    }
+
+    async fn authorize(&self, message: &mut RelayMessage) -> Result<()> {
         match self {
             Self::AccessKey(key) => message.access_key = Some(key.to_vec()),
             Self::Ticket(provider) => {
@@ -594,9 +611,36 @@ impl RelayCredential {
                 message.ticket = Some(ticket);
             }
         }
-        write_relay_message(&mut stream, &message).await?;
-        let response = read_relay_message(&mut stream, reply_timeout).await?;
-        Ok((stream, response))
+        Ok(())
+    }
+
+    /// Sends a request on the link's session when the node offers `mux1`, else on a connection of its own.
+    async fn open_on(
+        &self,
+        link: &RelayLink,
+        endpoint: &RelayEndpoint,
+        trust: &RelayTrust,
+        message: RelayMessage,
+        reply_timeout: Duration,
+    ) -> Result<(RelayStream, RelayMessage)> {
+        if let Some(mut stream) = link.stream(self, endpoint, trust).await {
+            let mut request = message.clone();
+            let exchange = async {
+                self.authorize(&mut request).await?;
+                write_relay_message(&mut stream, &request).await?;
+                read_relay_message(&mut stream, reply_timeout).await
+            };
+            match exchange.await {
+                Ok(response) => return Ok((RelayStream::Mux(stream), response)),
+                Err(DeskError::Network(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let (stream, response) = self.open(endpoint, trust, message, reply_timeout).await?;
+        if response.capabilities.as_deref().is_some_and(|caps| caps.iter().any(|cap| cap == "mux1")) {
+            remember_mux_support(endpoint, trust);
+        }
+        Ok((RelayStream::Tls(stream), response))
     }
 
     fn require_capability(&self, reply: &RelayMessage) -> Result<()> {
@@ -613,6 +657,106 @@ impl RelayCredential {
             RelayMessage::error_description(code)
         };
         DeskError::Pairing(message)
+    }
+}
+
+/// A request's connection to the node: its own TLS connection or a stream of a shared session.
+enum RelayStream {
+    Tls(SslStream<TcpStream>),
+    Mux(DuplexStream),
+}
+
+impl AsyncRead for RelayStream {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tls(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Mux(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for RelayStream {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tls(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Mux(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tls(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Mux(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tls(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Mux(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Nodes seen advertising `mux1`; a node that later refuses a session is forgotten.
+static MUX_SUPPORT: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn mux_support_key(endpoint: &RelayEndpoint, trust: &RelayTrust) -> String {
+    let pin = match trust {
+        RelayTrust::System => String::new(),
+        RelayTrust::Fingerprint(digest) => digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+        RelayTrust::Certificate(certificate) => certificate.fingerprint_sha256(),
+    };
+    format!("{}:{}#{pin}", endpoint.host, endpoint.port)
+}
+
+fn remember_mux_support(endpoint: &RelayEndpoint, trust: &RelayTrust) {
+    let key = mux_support_key(endpoint, trust);
+    let mut known = MUX_SUPPORT.lock().unwrap();
+    if !known.contains(&key) {
+        if known.len() >= 32 {
+            known.remove(0);
+        }
+        known.push(key);
+    }
+}
+
+/// The session one viewer bridge or host registration shares among its requests.
+#[derive(Clone, Default)]
+struct RelayLink(Arc<tokio::sync::Mutex<Option<mux::MuxClient>>>);
+
+impl RelayLink {
+    async fn stream(&self, credential: &RelayCredential, endpoint: &RelayEndpoint, trust: &RelayTrust) -> Option<DuplexStream> {
+        let key = mux_support_key(endpoint, trust);
+        if !MUX_SUPPORT.lock().unwrap().contains(&key) {
+            return None;
+        }
+        let mut session = self.0.lock().await;
+        if let Some(stream) = session.as_ref().and_then(mux::MuxClient::open) {
+            return Some(stream);
+        }
+        *session = None;
+        match mux::MuxClient::connect(endpoint, trust, credential).await {
+            Ok(client) => {
+                let stream = client.open();
+                *session = Some(client);
+                stream
+            }
+            Err(error) => {
+                if !matches!(error, DeskError::Network(_)) {
+                    MUX_SUPPORT.lock().unwrap().retain(|entry| *entry != key);
+                }
+                None
+            }
+        }
+    }
+
+    fn network_changed(&self) {
+        if let Ok(session) = self.0.try_lock()
+            && let Some(client) = session.as_ref()
+        {
+            client.network_changed();
+        }
     }
 }
 
@@ -798,6 +942,9 @@ pub async fn inspect_relay_node(
     match resp.op {
         RelayOp::NodeInfo => {
             credential.require_capability(&resp)?;
+            if resp.capabilities.as_deref().is_some_and(|caps| caps.iter().any(|cap| cap == "mux1")) {
+                remember_mux_support(endpoint, trust);
+            }
             Ok(RelayNodeInspection {
                 latency_ms,
                 server_version: resp.server_version,
@@ -1663,6 +1810,7 @@ pub struct RelayViewerBridge {
     stop_tx: watch::Sender<bool>,
     last_error: Arc<Mutex<Option<String>>>,
     setups: Arc<ViewerSetups>,
+    link: RelayLink,
 }
 
 impl RelayViewerBridge {
@@ -1692,10 +1840,12 @@ impl RelayViewerBridge {
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let last_error = Arc::new(Mutex::new(None));
         let setups = Arc::new(ViewerSetups::default());
+        let link = RelayLink::default();
 
         let cfg_tcp = config.clone();
         let err_tcp = last_error.clone();
         let pending = setups.clone();
+        let link_tcp = link.clone();
         tokio::spawn(async move {
             let mut forwarders = JoinSet::new();
             loop {
@@ -1715,8 +1865,9 @@ impl RelayViewerBridge {
                         }
                         let c = cfg_tcp.clone();
                         let e = err_tcp.clone();
+                        let link = link_tcp.clone();
                         forwarders.spawn(async move {
-                            forward_viewer_tcp(local_stream, &c, setup, &e).await;
+                            forward_viewer_tcp(local_stream, &c, &link, setup, &e).await;
                         });
                     }
                     Some(_) = forwarders.join_next(), if !forwarders.is_empty() => {}
@@ -1728,14 +1879,15 @@ impl RelayViewerBridge {
         if let Some(local_udp) = udp_socket {
             let stop_udp = stop_tx.subscribe();
             let err_udp = last_error.clone();
+            let link_udp = link.clone();
             tokio::spawn(async move {
-                if let Err(err) = run_viewer_udp_lease(local_udp, config, signal_rx, stop_udp).await {
+                if let Err(err) = run_viewer_udp_lease(local_udp, config, link_udp, signal_rx, stop_udp).await {
                     *err_udp.lock().unwrap() = Some(err.to_string());
                 }
             });
         }
 
-        Ok(Self { local_port, signal_tx, stop_tx, last_error, setups })
+        Ok(Self { local_port, signal_tx, stop_tx, last_error, setups, link })
     }
 
     pub fn local_port(&self) -> u16 {
@@ -1770,6 +1922,7 @@ impl RelayViewerBridge {
     }
 
     pub fn notify_network_changed(&self) {
+        self.link.network_changed();
         let _ = self.signal_tx.send(LeaseSignal::NetworkChanged);
     }
 
@@ -1784,10 +1937,10 @@ impl Drop for RelayViewerBridge {
     }
 }
 
-async fn open_viewer_tcp(cfg: &RelayViewerConfig) -> Result<SslStream<TcpStream>> {
+async fn open_viewer_tcp(cfg: &RelayViewerConfig, link: &RelayLink) -> Result<RelayStream> {
     let mut req = RelayMessage::new(RelayOp::Connect);
     req.device_id = Some(cfg.device_id.hyphenated().to_string());
-    let (remote, reply) = cfg.credential.open(&cfg.endpoint, &cfg.trust, req, Duration::from_secs(12)).await?;
+    let (remote, reply) = cfg.credential.open_on(link, &cfg.endpoint, &cfg.trust, req, Duration::from_secs(12)).await?;
     match reply.op {
         RelayOp::Ready => Ok(remote),
         RelayOp::Error => {
@@ -1807,8 +1960,14 @@ async fn open_viewer_tcp(cfg: &RelayViewerConfig) -> Result<SslStream<TcpStream>
     }
 }
 
-async fn forward_viewer_tcp(mut local: TcpStream, cfg: &RelayViewerConfig, mut setup: Option<oneshot::Sender<Result<()>>>, last_error: &Mutex<Option<String>>) {
-    let opening = open_viewer_tcp(cfg);
+async fn forward_viewer_tcp(
+    mut local: TcpStream,
+    cfg: &RelayViewerConfig,
+    link: &RelayLink,
+    mut setup: Option<oneshot::Sender<Result<()>>>,
+    last_error: &Mutex<Option<String>>,
+) {
+    let opening = open_viewer_tcp(cfg, link);
     let result = if let Some(waiter) = &mut setup {
         tokio::select! {
             _ = waiter.closed() => return,
@@ -1843,6 +2002,7 @@ async fn resolve_relay_udp_addr(endpoint: &RelayEndpoint) -> Result<SocketAddr> 
 async fn run_viewer_udp_lease(
     local_udp: UdpSocket,
     cfg: RelayViewerConfig,
+    link: RelayLink,
     mut signal_rx: mpsc::UnboundedReceiver<LeaseSignal>,
     mut stop_rx: watch::Receiver<bool>,
 ) -> Result<()> {
@@ -1871,7 +2031,7 @@ async fn run_viewer_udp_lease(
     }
     let (mut tls, ready) = tokio::select! {
         _ = stop_rx.changed() => return Ok(()),
-        reply = cfg.credential.open(&cfg.endpoint, &cfg.trust, req, Duration::from_secs(10)) => reply?,
+        reply = cfg.credential.open_on(&link, &cfg.endpoint, &cfg.trust, req, Duration::from_secs(10)) => reply?,
     };
     if ready.op == RelayOp::Error {
         forget_ticket_support(&cfg.endpoint, &cfg.trust);
@@ -2234,6 +2394,7 @@ impl RelayHostRegistration {
             let mut backoff_ms: u64 = 1_000;
             let mut latest_secret: Option<[u8; 32]> = None;
             let mut routes = HostRoutes::default();
+            let link = RelayLink::default();
             loop {
                 if *stop_rx.borrow() {
                     break;
@@ -2241,6 +2402,7 @@ impl RelayHostRegistration {
                 report_host_status(&status_ref, config.on_status.as_ref(), RelayHostStatus::Connecting);
                 let run_res = run_host_registration_once(
                     &config,
+                    &link,
                     &ctrl_sender,
                     &mut ctrl_rx,
                     &mut stop_rx,
@@ -2342,6 +2504,7 @@ const RELAY_HOST_RETAIN_GRACE: Duration = Duration::from_secs(30);
 #[allow(clippy::too_many_arguments)]
 async fn run_host_registration_once(
     cfg: &RelayHostConfig,
+    link: &RelayLink,
     ctrl_sender: &mpsc::UnboundedSender<HostControlSignal>,
     ctrl_rx: &mut mpsc::UnboundedReceiver<HostControlSignal>,
     stop_rx: &mut watch::Receiver<bool>,
@@ -2358,7 +2521,7 @@ async fn run_host_registration_once(
     }
     let (mut tls, reply) = tokio::select! {
         _ = stop_rx.changed() => return Ok(()),
-        reply = cfg.credential.open(&cfg.endpoint, &cfg.trust, reg_msg, Duration::from_secs(12)) => reply?,
+        reply = cfg.credential.open_on(link, &cfg.endpoint, &cfg.trust, reg_msg, Duration::from_secs(12)) => reply?,
     };
     if reply.op == RelayOp::Error {
         return Err(cfg.credential.rejection(reply.error.as_deref()));
@@ -2440,8 +2603,9 @@ async fn run_host_registration_once(
                             let c = cfg.clone();
                             let reg_tok = registration.clone();
                             let local_endpoints = local_endpoints.clone();
+                            let link = link.clone();
                             tcp_circuits.spawn(async move {
-                                let _ = forward_host_tcp(c, reg_tok, circuit_id, &local_endpoints).await;
+                                let _ = forward_host_tcp(c, &link, reg_tok, circuit_id, &local_endpoints).await;
                             });
                         }
                     }
@@ -2520,12 +2684,18 @@ impl Drop for LocalCircuit<'_> {
     }
 }
 
-async fn forward_host_tcp(cfg: RelayHostConfig, registration: String, circuit_id: String, local_endpoints: &Mutex<HashSet<SocketAddr>>) -> Result<()> {
+async fn forward_host_tcp(
+    cfg: RelayHostConfig,
+    link: &RelayLink,
+    registration: String,
+    circuit_id: String,
+    local_endpoints: &Mutex<HashSet<SocketAddr>>,
+) -> Result<()> {
     let mut accept = RelayMessage::new(RelayOp::Accept);
     accept.device_id = Some(cfg.device_id.hyphenated().to_string());
     accept.registration = Some(registration);
     accept.circuit_id = Some(circuit_id);
-    let (mut remote, reply) = cfg.credential.open(&cfg.endpoint, &cfg.trust, accept, Duration::from_secs(12)).await?;
+    let (mut remote, reply) = cfg.credential.open_on(link, &cfg.endpoint, &cfg.trust, accept, Duration::from_secs(12)).await?;
     if reply.op != RelayOp::Ready {
         if cfg.credential.uses_ticket() && reply.op == RelayOp::Error {
             return Err(cfg.credential.rejection(reply.error.as_deref()));
