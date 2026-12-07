@@ -346,7 +346,8 @@ public final class RelayViewerBridge: @unchecked Sendable {
                                                          queue: self.queue, counter: self.peerTraffic,
                                                          probePort: serverAssistSupported ? message.probePort(relativeTo: self.endpoint) : nil,
                                                          interfaceCandidates: self.peerInterfaceCandidates,
-                                                         serverAssistSupported: serverAssistSupported)
+                                                         serverAssistSupported: serverAssistSupported,
+                                                         shortDatagrams: message.capabilities?.contains("udp2") == true)
                         if serverAssistSupported {
                             pipe.onConsent = { [weak self, weak channel] candidates in
                                 guard let self, let channel, self.datagramGeneration == token else { return }

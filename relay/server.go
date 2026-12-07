@@ -125,6 +125,7 @@ type datagramLease struct {
 	addresses [2]net.Addr
 	replay    [2]ReplayWindow
 	sequences [2]uint64
+	short     [2]bool
 	viewer    net.Conn
 	viewerMu  sync.Mutex
 	hostReady chan struct{}
@@ -591,7 +592,7 @@ func (s *Server) capabilities() []string {
 	defer s.mu.RUnlock()
 	capabilities := []string{"tcp", "info", "mux1"}
 	if s.udp != nil {
-		capabilities = append(capabilities, "udp", "assist")
+		capabilities = append(capabilities, "udp", "assist", "udp2")
 	}
 	if s.probeUDP != nil {
 		capabilities = append(capabilities, "dualProbe")
@@ -1223,13 +1224,18 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 		if err != nil {
 			return
 		}
-		if n < DatagramOverhead || n > MaxDatagramPayload+DatagramOverhead || buffer[4] > 1 || buffer[5] != 0 {
+		var id [16]byte
+		var side byte
+		if n >= ShortDatagramOverhead && buffer[0]&^2 == shortDatagramMarker {
+			copy(id[:], buffer[1:17])
+			side = buffer[0] >> 1 & 1
+		} else if n < DatagramOverhead || n > MaxDatagramPayload+DatagramOverhead || buffer[4] > 1 || buffer[5] != 0 {
 			s.rejected.Add(1)
 			continue
+		} else {
+			copy(id[:], buffer[14:30])
+			side = buffer[4]
 		}
-		var id [16]byte
-		copy(id[:], buffer[14:30])
-		side := buffer[4]
 		s.mu.RLock()
 		lease := s.datagrams[id]
 		if lease == nil || probeOnly && lease.probePort == 0 {
@@ -1285,6 +1291,8 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 		}
 		shouldWake := consented && previous != observed
 		lease.addresses[side] = address
+		// A side that sends short datagrams reads them; one that has not keeps getting QDR1.
+		lease.short[side] = packet.Short
 		other := byte(1) - side
 		destination := lease.addresses[other]
 		if destination == nil || len(packet.Payload) == 0 || lease.sequences[other] == ^uint64(0) {
@@ -1308,6 +1316,7 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 		meter.reference(1)
 		lease.sequences[other]++
 		outSeq := lease.sequences[other]
+		packet.Short = lease.short[other] && outSeq <= shortDatagramSequence
 		lease.mu.Unlock()
 		s.mu.RUnlock()
 		if shouldWake {

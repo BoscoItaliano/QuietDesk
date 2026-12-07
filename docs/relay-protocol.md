@@ -76,6 +76,8 @@ v1 帧使用 4 字节网络序 JSON 长度加 1–8192 字节 JSON。JSON 带 `v
 3. Swift 的桌面媒体双方协商 `peerAssistV1` 后，还可在已认证的控制 TLS 中交换绑定当前媒体 `sessionID` 与 `peerDatagramID` 的 `peerCandidates`。地址是有效的 IP 字面量与非零端口。非法范围、作用域及无关会话数据会被拒绝，测试回环观察地址有独立限制。
 4. `QDP1` 由端点做双向连通性探测。Viewer 选择并提名线路，Host 回确认后切换。控制类型包括探测/回复、提名/确认、释放与开始尝试，数据载荷为原 DTLS 记录。控制也可装在 `QDR1` 中比较中继路径 RTT。自动模式可保持较优的中继线路，直连失活时可退回保活中的中继，后续再探。可用路径取决于双方实际可达性。
 
+**短数据报（`udp2`）**：`QDR1` 每包占 64 字节（32 字节头加 32 字节 HMAC）。节点在能力列表声明 `udp2` 时，客户端可改发 39 字节开销的短格式：1 字节 `0xA0 | side << 1 | downstream`，16 字节租约 ID，6 字节大端序号，载荷，再加 HMAC-SHA256 的前 16 字节（密钥与 `QDR1` 相同，覆盖标签之前的全部字节）。两种格式共用同一序号空间和重放窗口。节点两种都接受，并按每一侧最近一个通过认证的包的格式给该侧下发，所以两侧可以各用各的格式；没发过短格式的旧客户端始终收到 `QDR1`。新客户端两种都能读，只在节点声明 `udp2` 后才发短格式。序号超过 48 位时回到 `QDR1`。
+
 `QDP1` 仍为 32 字节头加 32 字节 HMAC。头部偏移 4 为发送方角色，偏移 5 为消息类型，类型字段最高位表示走中继承载。两端先用媒体 `datagramKey`、媒体 `sessionID` 的大写 UUID 文本和上下文 `QuietDesk relay peer path v1` 派生 32 字节秘密。再以 16 字节租约 ID 为盐，使用 `QuietDesk peer path v1 viewer` / `QuietDesk peer path v1 host` 派生方向密钥。两步均用 HKDF-SHA256。直连与中继承载分别维护序号和 512 窗口。节点掌握的是外层租约密钥，`QDP1` 的密钥材料走两端控制 TLS。参考 [RelayPeerPath.swift](../Sources/QuietDeskCore/RelayPeerPath.swift)、[MediaSession.swift](../Sources/QuietDeskCore/MediaSession.swift) 与 [Rust relay.rs](../windows/core/src/relay.rs)。
 
 ## 控制和媒体分别选路

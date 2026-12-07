@@ -68,7 +68,7 @@ private func relayPacket(_ sequence: UInt32, idr: Bool, payloadBytes: Int = 2) -
 private func exerciseNodeInspection(_ fixture: Fixture) throws {
     let certificate = try RelayNodeCertificate(data: fixture.authorities[0])
     let endpoint = try fixture.endpoint, deviceID = UUID()
-    let expectedCapabilities: Set<String> = ["tcp", "info", "udp", "assist", "retain", "mux1"]
+    let expectedCapabilities: Set<String> = ["tcp", "info", "udp", "assist", "udp2", "retain", "mux1"]
     func inspect(target: UUID?, accessKey: Data) throws -> RelayNodeInspector.Info {
         let completed = DispatchSemaphore(value: 0)
         let result = RelayBox<Result<RelayNodeInspector.Info, Error>?>(nil)
