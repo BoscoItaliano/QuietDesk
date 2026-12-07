@@ -75,6 +75,7 @@ final class RelayMuxSession {
     private var lastHeard = DispatchTime.now()
     private var timer: DispatchSourceTimer?
     private var resumeUntil: DispatchTime?
+    private var idleSince: DispatchTime?
     private var backoff = 0.25
     private var attempt = UUID()
 
@@ -168,6 +169,10 @@ final class RelayMuxSession {
     private func tick() {
         guard attached else { return }
         if lastHeard + 12 < .now() { dropTransport(); return }
+        // An unused session gives its connection back to the node; the link opens another when needed.
+        if !streams.isEmpty { idleSince = nil } else if let since = idleSince {
+            if since + Self.linger < .now() { kill(); return }
+        } else { idleSince = .now() }
         queueFrame(Frame.ping, 0)
         for (id, stream) in streams where stream.closing.map({ $0 + Self.linger < .now() }) == true {
             queueFrame(Frame.reset, id); retire(id)
