@@ -1,34 +1,44 @@
 //! Unattended X11 sharing: a system service that follows the screen of the first seat, from the
-//! login screen into a user's desktop, and admits whoever holds the stored pairing code.
+//! login screen into a user's desktop, and admits devices of its own account that know the
+//! six-digit unattended password.
 
 use super::{
     native::*,
     platform::{Platform, Screen, Source},
 };
-use crate::Result;
+use crate::{Result, account::Bridge};
 use quietdesk_core::{
     PairingKey,
+    account::{AccountBridge, AccountCredential, ExchangeDecision, ExchangeMode},
+    account_exchange::{self, HostExchangeResult, UnattendedAnswer},
     host::{self, HostCommand, HostOptions},
     messages::{DesktopWait, StreamSettings},
-    peer, tls,
+    pairing_approval::{self, Incoming},
+    peer,
+    tls::{self, ChannelRole, CredentialScope},
+    unattended_password::{self, Attempts, Policy},
 };
+use serde::Deserialize;
+use serde_json::json;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     ffi::{CStr, CString, c_char},
     fs,
-    io::Write,
-    net::SocketAddr,
+    io::{IsTerminal, Write},
+    net::{IpAddr, SocketAddr, UdpSocket},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, atomic::AtomicBool},
-    time::Duration,
+    sync::{Arc, Mutex, atomic::AtomicBool},
+    time::{Duration, Instant},
 };
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::{mpsc, watch},
+    task::JoinSet,
     time,
 };
+use uuid::Uuid;
 
 const SERVICE: &str = "quietdesk-unattended.service";
 const DEFAULT_BIND: &str = "0.0.0.0:9999";
@@ -37,24 +47,28 @@ const PINNED_DISPLAY: &str = "QUIETDESK_UNATTENDED_DISPLAY";
 const CHECK_SEAT: Duration = Duration::from_millis(250);
 const SEAT_TIMEOUT: Duration = Duration::from_secs(10);
 const STARTUP_CHECK: Duration = Duration::from_secs(1);
+const CHECK_ACCOUNT: Duration = Duration::from_secs(2);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const PENDING_CONNECTIONS: usize = 16;
+const MAX_GRANT_MS: u64 = 12 * 60 * 60 * 1000;
 
 pub const USAGE: &str = "\
+  sudo quietdesk unattended account server HTTPS_URL [CERT_SHA256]
+  sudo quietdesk unattended account login USERNAME
+  sudo quietdesk unattended account status
+  sudo quietdesk unattended account logout
   sudo quietdesk unattended enable [--x11] [IP:PORT]
+  sudo quietdesk unattended password
   sudo quietdesk unattended status
   sudo quietdesk unattended disable
 
-Unattended sharing starts at boot, follows the login screen and the signed-in X11 desktop,
-and lets anyone holding its pairing code view and control this computer without approval.";
+Unattended sharing signs this computer in to your account as a system service. It starts at
+boot, follows the login screen and the signed-in X11 desktop, and lets your other devices view
+and control it with the six-digit password given to enable, without approval on this computer.";
 
 fn directory() -> PathBuf {
     std::env::var_os("QUIETDESK_UNATTENDED_DIR")
         .map_or_else(|| "/var/lib/quietdesk/unattended".into(), PathBuf::from)
-}
-
-fn stored_key(directory: &Path) -> Result<PairingKey> {
-    let code = fs::read_to_string(directory.join("key"))
-        .map_err(|_| "无人值守尚未开启。请运行 sudo quietdesk unattended enable。")?;
-    Ok(PairingKey::parse(code.trim())?)
 }
 
 fn stored_bind(directory: &Path) -> Result<SocketAddr> {
@@ -62,7 +76,262 @@ fn stored_bind(directory: &Path) -> Result<SocketAddr> {
     Ok(bind.trim().parse()?)
 }
 
-/// A display number such as `:0`, without the screen suffix.
+fn stored_policy(directory: &Path) -> Option<Policy> {
+    serde_json::from_slice(&fs::read(directory.join("password.json")).ok()?).ok()
+}
+
+fn host_name() -> String {
+    fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "QuietDesk Linux".into())
+}
+
+fn open_account(directory: &Path) -> Result<Bridge> {
+    Bridge::open_at(directory.join("account"), &host_name())
+}
+
+#[derive(Deserialize)]
+struct AccountState {
+    phase: String,
+    account: Option<AccountOwner>,
+    #[serde(default)]
+    revoked: Vec<Uuid>,
+}
+
+#[derive(Deserialize)]
+struct AccountOwner {
+    id: String,
+    username: String,
+}
+
+impl AccountState {
+    fn read(bridge: &Bridge) -> Result<Self> {
+        Ok(serde_json::from_value(
+            bridge.request("account.state", json!({}))?,
+        )?)
+    }
+
+    fn owner(&self) -> Option<&AccountOwner> {
+        self.account.as_ref().filter(|_| self.phase == "loggedIn")
+    }
+}
+
+struct Grant {
+    key: PairingKey,
+    peer: Uuid,
+    deadline: Instant,
+}
+
+/// What the service shares with its connection handlers.
+struct Host {
+    bridge: Bridge,
+    /// The password of the signed-in account; `None` while signed out or without one.
+    policy: Mutex<Option<Policy>>,
+    grants: Mutex<HashMap<Uuid, Grant>>,
+    attempts: Mutex<Attempts>,
+    sources: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+}
+
+impl Host {
+    fn live(&self, grant: Uuid) -> bool {
+        self.grants
+            .lock()
+            .unwrap()
+            .get(&grant)
+            .is_some_and(|grant| grant.deadline > Instant::now())
+    }
+
+    /// At most three exchanges per source in ten seconds.
+    fn admit(&self, source: IpAddr) -> bool {
+        let now = Instant::now();
+        let mut sources = self.sources.lock().unwrap();
+        sources.retain(|_, attempts| {
+            attempts.retain(|time| now.duration_since(*time) < Duration::from_secs(10));
+            !attempts.is_empty()
+        });
+        if sources.len() >= 128 && !sources.contains_key(&source) {
+            return false;
+        }
+        let attempts = sources.entry(source).or_default();
+        if attempts.len() >= 3 {
+            return false;
+        }
+        attempts.push_back(now);
+        true
+    }
+
+    async fn decide(self: &Arc<Self>, decision: ExchangeDecision) -> UnattendedAnswer {
+        let peer = decision.peer.device.uuid;
+        let policy = self.policy.lock().unwrap().clone();
+        let (Some(policy), Some(ms), ExchangeMode::Account, CredentialScope::Full, true) = (
+            policy,
+            decision
+                .expires_in_ms
+                .filter(|ms| (1..=MAX_GRANT_MS).contains(ms)),
+            decision.mode,
+            decision.scope,
+            decision.peer.same_account,
+        ) else {
+            return UnattendedAnswer::Deny;
+        };
+        let granted = Instant::now();
+        let Some(pin) = decision.unattended_pin else {
+            eprintln!(
+                "QuietDesk 无人值守：{} 的客户端不支持输入无人值守密码，已拒绝",
+                decision.peer.device.name
+            );
+            return UnattendedAnswer::Deny;
+        };
+        let host = self.clone();
+        let verdict = tokio::task::spawn_blocking(move || {
+            host.attempts
+                .lock()
+                .unwrap()
+                .verify(&pin, peer, &policy, Instant::now())
+        })
+        .await;
+        match verdict {
+            Ok(None) => {}
+            Ok(Some(reason)) => {
+                if reason != unattended_password::PIN_REQUIRED {
+                    eprintln!(
+                        "QuietDesk 无人值守：{} 的无人值守密码未通过（{reason}）",
+                        decision.peer.device.name
+                    );
+                }
+                return UnattendedAnswer::Reject(reason);
+            }
+            Err(_) => return UnattendedAnswer::Deny,
+        }
+        let Ok(key) = PairingKey::generate() else {
+            return UnattendedAnswer::Deny;
+        };
+        let id = Uuid::new_v4();
+        // The password stands in for the confirmation an attended host would ask for.
+        self.grants.lock().unwrap().insert(
+            id,
+            Grant {
+                key: key.clone(),
+                peer,
+                deadline: granted + Duration::from_millis(ms),
+            },
+        );
+        UnattendedAnswer::Allow(AccountCredential {
+            id,
+            key,
+            scope: CredentialScope::Full,
+            exp: decision.exp,
+            persistent: false,
+        })
+    }
+
+    /// Runs the account exchange with a viewer; a grant is kept only if the viewer was told of it.
+    async fn exchange(self: Arc<Self>, tcp: TcpStream, source: IpAddr) {
+        if !self.admit(source) {
+            return;
+        }
+        let issued = Mutex::new(None);
+        let result = account_exchange::serve_unattended(tcp, &self.bridge, |decision| async {
+            let answer = self.decide(decision).await;
+            if let UnattendedAnswer::Allow(credential) = &answer {
+                *issued.lock().unwrap() = Some(credential.id);
+            }
+            answer
+        })
+        .await;
+        if !matches!(result, Ok(HostExchangeResult::Approved))
+            && let Some(id) = issued.into_inner().unwrap()
+        {
+            self.grants.lock().unwrap().remove(&id);
+        }
+    }
+
+    /// A viewer's control connection under a grant from an earlier exchange.
+    async fn control(self: Arc<Self>, tcp: TcpStream, id: Uuid) -> Option<tls::SecureStream> {
+        let key = {
+            let grants = self.grants.lock().unwrap();
+            let grant = grants
+                .get(&id)
+                .filter(|grant| grant.deadline > Instant::now())?;
+            grant.key.clone()
+        };
+        let acceptor = tls::Acceptor::new_trusted_scoped(id, &key, CredentialScope::Full).ok()?;
+        match acceptor.accept_channel(tcp).await.ok()? {
+            (ChannelRole::Control, stream) if self.live(id) => Some(stream),
+            _ => None,
+        }
+    }
+
+    /// Keeps the account's view of this host current, and drops grants the account no longer backs.
+    async fn follow_account(self: Arc<Self>, directory: PathBuf, port: u16) {
+        let mut announced = None;
+        let mut owner = None;
+        loop {
+            let state = AccountState::read(&self.bridge).ok();
+            let current = state
+                .as_ref()
+                .and_then(|state| state.owner())
+                .map(|owner| owner.id.clone());
+            let policy = stored_policy(&directory)
+                .filter(|policy| Some(&policy.account) == current.as_ref());
+            {
+                let mut grants = self.grants.lock().unwrap();
+                if current != owner || policy.is_none() {
+                    grants.clear();
+                }
+                let now = Instant::now();
+                let revoked = state.map(|state| state.revoked).unwrap_or_default();
+                grants.retain(|_, grant| grant.deadline > now && !revoked.contains(&grant.peer));
+            }
+            if current != owner {
+                match &current {
+                    Some(_) if policy.is_some() => {
+                        eprintln!("QuietDesk 无人值守：账号已登录，本机可被同账号设备连接")
+                    }
+                    Some(_) => eprintln!("QuietDesk 无人值守：账号已登录，但尚未设置无人值守密码"),
+                    None => eprintln!(
+                        "QuietDesk 无人值守：未登录账号。请运行 sudo quietdesk unattended account login 用户名"
+                    ),
+                }
+                owner = current;
+            }
+            let sharing = policy.is_some();
+            *self.policy.lock().unwrap() = policy;
+            let status = (sharing, if sharing { addresses() } else { Vec::new() });
+            if announced.as_ref() != Some(&status) {
+                let sent = self.bridge.request(
+                    "account.host.set",
+                    json!({"sharing": status.0, "port": port, "udp": false, "lan": status.1}),
+                );
+                announced = sent.is_ok().then_some(status);
+            }
+            time::sleep(CHECK_ACCOUNT).await;
+        }
+    }
+}
+
+/// The addresses other devices on this network reach this computer by.
+fn addresses() -> Vec<String> {
+    // Connecting a datagram socket only selects a route; nothing is sent.
+    ["192.0.2.1:9", "[2001:db8::1]:9"]
+        .into_iter()
+        .filter_map(|probe| {
+            let probe: SocketAddr = probe.parse().ok()?;
+            let socket = UdpSocket::bind(if probe.is_ipv4() {
+                "0.0.0.0:0"
+            } else {
+                "[::]:0"
+            })
+            .ok()?;
+            socket.connect(probe).ok()?;
+            let ip = socket.local_addr().ok()?.ip();
+            (!ip.is_loopback() && !ip.is_unspecified()).then(|| ip.to_string())
+        })
+        .collect()
+}
+
 fn display_name(value: &str) -> Option<&str> {
     let digits = value.strip_prefix(':')?;
     let (number, screen) = digits.split_once('.').unwrap_or((digits, "0"));
@@ -275,7 +544,12 @@ fn shown_session() -> Option<String> {
     }
 }
 
-async fn session(stream: tls::SecureStream, viewer: SocketAddr) -> Result<()> {
+async fn session(
+    stream: tls::SecureStream,
+    viewer: SocketAddr,
+    host: &Host,
+    grant: Uuid,
+) -> Result<()> {
     // A login in progress briefly leaves the seat without a usable display.
     let deadline = time::Instant::now() + SEAT_TIMEOUT;
     let (shown, screen) = loop {
@@ -303,13 +577,8 @@ async fn session(stream: tls::SecureStream, viewer: SocketAddr) -> Result<()> {
         Arc::new(AtomicBool::new(allow_control)),
     );
     platform.clipboard = false;
-    let name = fs::read_to_string("/proc/sys/kernel/hostname")
-        .ok()
-        .map(|name| name.trim().to_owned())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "QuietDesk X11".into());
     let options = HostOptions {
-        name,
+        name: host_name(),
         device_id: None,
         allow_control,
         clipboard: false,
@@ -325,7 +594,9 @@ async fn session(stream: tls::SecureStream, viewer: SocketAddr) -> Result<()> {
             // A login or logout moves the seat to another session, often on another display.
             let wait = if shown_session().as_ref() != Some(&shown) {
                 // No ending notice: viewers treat one as final, and this one should reconnect.
-                return;
+                return DesktopWait::SessionChanged.message();
+            } else if !host.live(grant) {
+                return "此设备的连接授权已失效";
             } else {
                 match monitor_source.size() {
                     Ok(current) if current != size => {
@@ -342,13 +613,13 @@ async fn session(stream: tls::SecureStream, viewer: SocketAddr) -> Result<()> {
                 break;
             }
         }
-        std::future::pending::<()>().await;
+        std::future::pending::<&str>().await
     };
     let reason = tokio::select! {
         biased;
-        () = monitor => {
+        reason = monitor => {
             retiring_peer.abort();
-            DesktopWait::SessionChanged.message().into()
+            reason.into()
         }
         reason = host::run(peer, incoming, &mut platform, options, command_queue, |_| {}) => reason.to_string(),
     };
@@ -363,34 +634,129 @@ async fn session(stream: tls::SecureStream, viewer: SocketAddr) -> Result<()> {
     Ok(())
 }
 
+/// The next control connection a viewer opened under a grant. Exchanges are served along the way.
+async fn granted_connection(
+    listener: &TcpListener,
+    host: &Arc<Host>,
+) -> Result<(tls::SecureStream, SocketAddr, Uuid)> {
+    let mut pending = JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept(), if pending.len() < PENDING_CONNECTIONS => {
+                let (mut tcp, address) = accepted?;
+                let host = host.clone();
+                pending.spawn(async move {
+                    time::timeout(HANDSHAKE_TIMEOUT, async {
+                        match pairing_approval::classify(&mut tcp).await.ok()? {
+                            Incoming::Exchange => {
+                                host.exchange(tcp, address.ip()).await;
+                                None
+                            }
+                            Incoming::Trusted(id) => {
+                                host.control(tcp, id).await.map(|stream| (stream, address, id))
+                            }
+                            // There is no pairing code and nobody to approve a request.
+                            Incoming::Legacy | Incoming::Approval => None,
+                        }
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                });
+            }
+            Some(finished) = pending.join_next() => {
+                if let Ok(Some(connection)) = finished {
+                    return Ok(connection);
+                }
+            }
+        }
+    }
+}
+
 fn serve() -> Result<()> {
     let directory = directory();
-    let key = stored_key(&directory)?;
     let address = stored_bind(&directory)?;
+    let bridge = open_account(&directory)?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
             let listener = TcpListener::bind(address).await?;
-            let acceptor = Arc::new(tls::Acceptor::new(&key)?);
+            let port = listener.local_addr()?.port();
             eprintln!("QuietDesk 无人值守：正在监听 {}", listener.local_addr()?);
-            loop {
-                let (stream, viewer) = super::authenticated_connection(&listener, &acceptor).await?;
-                tokio::select! {
-                    biased;
-                    result = session(stream, viewer) => {
-                        if let Err(error) = result {
-                            eprintln!("QuietDesk 无人值守：{error}");
+            let host = Arc::new(Host {
+                bridge,
+                policy: Mutex::default(),
+                grants: Mutex::default(),
+                attempts: Mutex::default(),
+                sources: Mutex::default(),
+            });
+            let following = tokio::spawn(host.clone().follow_account(directory, port));
+            let served = async {
+                loop {
+                    let (stream, viewer, grant) = granted_connection(&listener, &host).await?;
+                    tokio::select! {
+                        biased;
+                        result = session(stream, viewer, &host, grant) => {
+                            if let Err(error) = result {
+                                eprintln!("QuietDesk 无人值守：{error}");
+                            }
                         }
+                        () = super::refuse_connections(&listener) => unreachable!("refusing connections never completes"),
                     }
-                    () = super::refuse_connections(&listener) => unreachable!("refusing connections never completes"),
                 }
+            };
+            tokio::select! {
+                result = served => result,
+                _ = following => Err("账号状态同步已停止".into()),
             }
         })
 }
 
+/// Reads the six-digit password without echoing it on a terminal.
+fn read_pin() -> Result<String> {
+    let stdin = std::io::stdin();
+    let terminal = stdin.is_terminal();
+    if terminal {
+        eprint!("设置 6 位数字无人值守密码：");
+        let _ = Command::new("stty").arg("-echo").status();
+    }
+    let pin = crate::secret(&mut stdin.lock(), 16);
+    if terminal {
+        let _ = Command::new("stty").arg("echo").status();
+        eprintln!();
+    }
+    let pin = pin?;
+    if !unattended_password::valid(&pin) {
+        return Err("无人值守密码必须是 6 位数字".into());
+    }
+    Ok(pin)
+}
+
+/// Runs `action` on the service's account, which only one process can hold open.
+fn with_account<T>(directory: &Path, action: impl FnOnce(&Bridge) -> Result<T>) -> Result<T> {
+    let running = installed() && systemctl(&["--quiet", "is-active", SERVICE])?;
+    if running {
+        systemctl(&["stop", SERVICE])?;
+    }
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(directory)?;
+    let result = open_account(directory).and_then(|bridge| action(&bridge));
+    if running && !systemctl(&["start", SERVICE])? {
+        return Err(format!("无法重新启动 {SERVICE}").into());
+    }
+    result
+}
+
+/// Whether this is the installed system service; the checks run their own as an ordinary user.
+fn installed() -> bool {
+    std::env::var_os("QUIETDESK_UNATTENDED_DIR").is_none()
+}
+
 fn require_root() -> Result<()> {
-    if fs::metadata("/proc/self")?.uid() != 0 {
+    if installed() && fs::metadata("/proc/self")?.uid() != 0 {
         return Err("此命令需要 root 权限，请使用 sudo 运行。".into());
     }
     Ok(())
@@ -447,22 +813,39 @@ fn enable(arguments: &[&str]) -> Result<()> {
     };
     require_root()?;
     let directory = directory();
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&directory)?;
-    if stored_key(&directory).is_err() {
-        let _ = fs::remove_file(directory.join("key"));
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(directory.join("key"))?;
-        writeln!(file, "{}", PairingKey::generate()?.code())?;
-    }
+    save_password(&directory)?;
     if let Some(bind) = bind {
         fs::write(directory.join("bind"), format!("{bind}\n"))?;
     }
+    start(&directory, x11)
+}
+
+/// Replaces the unattended password with one read from standard input.
+fn save_password(directory: &Path) -> Result<()> {
+    let policy = with_account(directory, |bridge| {
+        let state = AccountState::read(bridge)?;
+        let owner = state
+            .owner()
+            .ok_or("本机尚未登录账号。请先运行 sudo quietdesk unattended account login 用户名。")?;
+        println!("账号 {}", owner.username);
+        Policy::new(&read_pin()?, &owner.id).ok_or_else(|| "无法保存无人值守密码".into())
+    })?;
+    let temporary = directory.join("password.json.tmp");
+    let _ = fs::remove_file(&temporary);
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    file.write_all(&serde_json::to_vec(&policy)?)?;
+    file.sync_all()?;
+    fs::rename(temporary, directory.join("password.json"))?;
+    // Left by the pairing-code version of this service.
+    let _ = fs::remove_file(directory.join("key"));
+    Ok(())
+}
+
+fn start(directory: &Path, x11: bool) -> Result<()> {
     let mut restart_needed = false;
     if x11 {
         match fs::read_to_string(GDM_CONFIGURATION) {
@@ -488,8 +871,8 @@ fn enable(arguments: &[&str]) -> Result<()> {
         )
         .into());
     }
-    println!("无人值守已开启，开机后自动运行。");
-    report(&directory)?;
+    println!("无人值守已开启，开机后自动运行。同账号设备输入无人值守密码即可查看并控制本机。");
+    println!("监听地址 {}", stored_bind(directory)?);
     if restart_needed {
         println!("已将 GDM 切换到 X11，重启后生效。");
     } else if seat() == Seat::NotX11 {
@@ -500,17 +883,20 @@ fn enable(arguments: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn report(directory: &Path) -> Result<()> {
-    println!("监听地址 {}", stored_bind(directory)?);
-    println!("配对码 {}", stored_key(directory)?.code());
-    println!("持有配对码即可查看并控制本机，请妥善保管。");
-    Ok(())
-}
-
 pub fn run(arguments: &[&str]) -> Result<()> {
     match arguments {
         ["run"] => serve(),
         ["enable", rest @ ..] => enable(rest),
+        ["password"] => {
+            require_root()?;
+            save_password(&directory())?;
+            println!("无人值守密码已更新，此前的连接授权已失效。");
+            Ok(())
+        }
+        ["account", rest @ ..] => {
+            require_root()?;
+            with_account(&directory(), |bridge| crate::account_command(rest, bridge))
+        }
         ["status"] => {
             require_root()?;
             let active = systemctl(&["--quiet", "is-active", SERVICE])?;
@@ -522,7 +908,16 @@ pub fn run(arguments: &[&str]) -> Result<()> {
                     "无人值守未运行"
                 }
             );
-            report(&directory())?;
+            let directory = directory();
+            println!("监听地址 {}", stored_bind(&directory)?);
+            println!(
+                "{}",
+                if stored_policy(&directory).is_some() {
+                    "已设置无人值守密码"
+                } else {
+                    "尚未设置无人值守密码"
+                }
+            );
             match seat() {
                 Seat::X11 { .. } => println!("当前屏幕可共享（X11）"),
                 Seat::NotX11 => println!("当前屏幕是 Wayland 会话，无法共享"),
@@ -533,12 +928,15 @@ pub fn run(arguments: &[&str]) -> Result<()> {
         ["disable"] => {
             require_root()?;
             systemctl(&["disable", "--now", SERVICE])?;
-            if let Err(error) = fs::remove_file(directory().join("key"))
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(format!("无人值守已停止，但未能作废配对码：{error}").into());
+            let directory = directory();
+            for name in ["password.json", "key"] {
+                if let Err(error) = fs::remove_file(directory.join(name))
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(format!("无人值守已停止，但未能作废无人值守密码：{error}").into());
+                }
             }
-            println!("无人值守已关闭，原配对码已作废。");
+            println!("无人值守已关闭，无人值守密码已作废。本机仍登录着账号。");
             Ok(())
         }
         _ => Err("无效的无人值守命令。请参阅 quietdesk --help。".into()),
