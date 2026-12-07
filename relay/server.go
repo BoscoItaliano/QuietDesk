@@ -481,6 +481,9 @@ func (s *Server) capabilities() []string {
 	if len(s.cfg.TicketKeys) != 0 {
 		capabilities = append(capabilities, "ticket")
 	}
+	if s.cfg.RegistrationGrace > 0 {
+		capabilities = append(capabilities, "retain")
+	}
 	return capabilities
 }
 
