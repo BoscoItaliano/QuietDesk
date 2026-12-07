@@ -282,6 +282,8 @@ public struct RelayMessage: Codable, Sendable {
     /// Multiplexed sessions: the node issues both; the client returns both to resume.
     public var session: String?
     public var resume: Data?
+    /// A viewer's hint on `connect`, passed to the host with `incoming`: the circuit carries bulk traffic.
+    public var bulk: Bool?
 
     public init(_ op: Operation, accessKey: Data? = nil, ticket: String? = nil, deviceID: UUID? = nil, ownerKey: Data? = nil,
                 registration: String? = nil, circuitID: String? = nil, datagramID: Data? = nil,

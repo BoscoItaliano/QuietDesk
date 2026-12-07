@@ -28,6 +28,7 @@ public final class RelayViewerBridge: @unchecked Sendable {
     private let udpEnabled: Bool
     private let preferredLoopbackPort: UInt16?
     private var bindAttempts = 0
+    private var lightCircuits: Set<UUID> = []
     private var peerAssist: RelayPeerAssistMode
     private let peerInterfaceCandidates: Bool
     private var peerPath = RelayPeerPathState.relay
@@ -275,10 +276,14 @@ public final class RelayViewerBridge: @unchecked Sendable {
             let id = UUID()
             let routeOwned = credential.usesTicket
             if !routeOwned, primary == nil { primary = id }
-            let channel = try link.channel() ?? RelayTLSChannel(endpoint: endpoint, queue: queue, certificateAuthorities: authorities,
-                                                                trustedCertificate: trustedCertificate, leafPin: leafPin)
-            let forwarder = RelayTCPForwarder(local: connection, channel: channel,
-                request: RelayMessage(.connect, deviceID: deviceID), credential: credential)
+            // The session dials control first; a circuit opened while one is live is video, bulk or a mapping.
+            let bulk = !lightCircuits.isEmpty
+            if !bulk { lightCircuits.insert(id) }
+            let channel = try link.channel(bulk: bulk) ?? RelayTLSChannel(endpoint: endpoint, queue: queue, certificateAuthorities: authorities,
+                                                                          trustedCertificate: trustedCertificate, leafPin: leafPin)
+            var request = RelayMessage(.connect, deviceID: deviceID)
+            if bulk { request.bulk = true }
+            let forwarder = RelayTCPForwarder(local: connection, channel: channel, request: request, credential: credential)
             forwarders[id] = forwarder
             if routeOwned {
                 forwarder.onForwarding = { [weak self] in
@@ -289,6 +294,7 @@ public final class RelayViewerBridge: @unchecked Sendable {
             forwarder.onClose = { [weak self, weak forwarder] error in
                 guard let self else { return }
                 self.forwarders.removeValue(forKey: id)
+                self.lightCircuits.remove(id)
                 guard !self.stopped else { return }
                 let failedInSetup = forwarder?.hasForwarded != true
                 if self.primary == id {

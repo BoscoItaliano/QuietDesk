@@ -996,7 +996,7 @@ func (s *Server) connect(conn net.Conn, message Message, hosts map[string]*host,
 	s.circuits[id] = pending
 	s.mu.Unlock()
 	defer func() { s.mu.Lock(); delete(s.circuits, id); s.mu.Unlock(); close(pending.done) }()
-	if h.send(Message{Op: "incoming", CircuitID: id}) != nil {
+	if h.send(Message{Op: "incoming", CircuitID: id, Bulk: message.Bulk}) != nil {
 		return
 	}
 	select {

@@ -727,8 +727,8 @@ private func exerciseSessionResume(_ fixture: Fixture) throws {
         viewer.send(content: Data("before".utf8), completion: .contentProcessed { _ in })
         try waitRelay(greeted, "A circuit accepted on the session carried no data")
     }
-    // The registration's own connection, then one session for both accepted circuits.
-    try requireRelay(proxy.acceptedConnections == 2, "Accepted circuits did not share one connection: \(proxy.acceptedConnections)")
+    // The registration's own connection, a session for the first circuit and one for the circuit hinted as bulk.
+    try requireRelay(proxy.acceptedConnections == 3, "The bulk circuit did not get a session of its own: \(proxy.acceptedConnections)")
 
     proxy.cut()
     for viewer in viewers {
@@ -747,8 +747,8 @@ private func exerciseSessionResume(_ fixture: Fixture) throws {
     for _ in viewers { try waitRelay(answered, "A circuit did not survive the cut connection", seconds: 20) }
     try requireRelay(arrived.read().allSatisfy { Data($0.dropFirst(6)) == payload }, "Bytes were lost, repeated or reordered across the resume")
     try waitRelay(online, "Session host did not register again", seconds: 20)
-    // One connection resumed the session; the new registration is a stream on it.
-    try requireRelay(proxy.acceptedConnections == 3, "Recovery opened \(proxy.acceptedConnections - 2) connections instead of one")
+    // One connection resumed each session; the new registration is a stream on the first.
+    try requireRelay(proxy.acceptedConnections == 5, "Recovery opened \(proxy.acceptedConnections - 3) connections instead of two")
 
     // Stopping releases the registration at once; the node would otherwise hold it for its grace.
     host.stop()

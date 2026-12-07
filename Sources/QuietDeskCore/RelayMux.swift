@@ -21,7 +21,8 @@ final class RelayMuxLink {
     private let queue: DispatchQueue
     private let credential: RelayAccessCredential
     private let makeTransport: () throws -> RelayTLSChannel
-    private var session: RelayMuxSession?
+    /// Bulk circuits get a session of their own so their loss recovery cannot stall signaling and control.
+    private var session: RelayMuxSession?, bulkSession: RelayMuxSession?
 
     init(endpoint: RelayEndpoint, queue: DispatchQueue, credential: RelayAccessCredential,
          makeTransport: @escaping () throws -> RelayTLSChannel) {
@@ -29,17 +30,19 @@ final class RelayMuxLink {
     }
 
     /// A channel that behaves like a fresh connection to the node, or nil when the node offers no sessions.
-    func channel() -> RelayTLSChannel? {
+    func channel(bulk: Bool = false) -> RelayTLSChannel? {
         guard RelayMuxSupport.contains(endpoint) else { return nil }
-        if session?.usable != true {
+        var current = bulk ? bulkSession : session
+        if current?.usable != true {
             let created = RelayMuxSession(endpoint: endpoint, queue: queue, credential: credential, makeTransport: makeTransport)
-            session = created; created.connect()
+            current = created; created.connect()
+            if bulk { bulkSession = created } else { session = created }
         }
-        return session?.open().map { RelayTLSChannel(stream: $0, queue: queue) }
+        return current?.open().map { RelayTLSChannel(stream: $0, queue: queue) }
     }
 
-    func networkChanged() { session?.networkChanged() }
-    func close() { session?.close(); session = nil }
+    func networkChanged() { session?.networkChanged(); bulkSession?.networkChanged() }
+    func close() { session?.close(); bulkSession?.close(); session = nil; bulkSession = nil }
 }
 
 /// Client side of a node's `mux1` session; mirrors relay/mux.go. Confined to `queue`.
