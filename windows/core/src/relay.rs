@@ -543,16 +543,37 @@ async fn write_relay_message<S: AsyncWrite + Unpin>(stream: &mut S, msg: &RelayM
 }
 
 async fn read_relay_message<S: AsyncRead + Unpin>(stream: &mut S, timeout_dur: Duration) -> Result<RelayMessage> {
+    read_relay_message_into(stream, &mut Vec::new(), timeout_dur).await
+}
+
+/// Reads one message without taking a byte beyond it. A read abandoned midway resumes from `partial`,
+/// which matters on a session stream, where a message's prefix and body may arrive a reconnect apart.
+async fn read_relay_message_into<S: AsyncRead + Unpin>(stream: &mut S, partial: &mut Vec<u8>, timeout_dur: Duration) -> Result<RelayMessage> {
     let fut = async {
-        let mut prefix = [0u8; 4];
-        stream.read_exact(&mut prefix).await?;
-        let len = u32::from_be_bytes(prefix) as usize;
-        if len == 0 || len > MAX_RELAY_MESSAGE_BYTES {
-            return Err(DeskError::invalid("中继响应长度无效"));
+        loop {
+            let wanted = match partial.first_chunk::<4>() {
+                None => 4,
+                Some(prefix) => {
+                    let len = u32::from_be_bytes(*prefix) as usize;
+                    if len == 0 || len > MAX_RELAY_MESSAGE_BYTES {
+                        return Err(DeskError::invalid("中继响应长度无效"));
+                    }
+                    4 + len
+                }
+            };
+            if wanted > 4 && partial.len() == wanted {
+                break;
+            }
+            let mut chunk = [0u8; 1024];
+            let room = (wanted - partial.len()).min(chunk.len());
+            let count = stream.read(&mut chunk[..room]).await?;
+            if count == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+            }
+            partial.extend_from_slice(&chunk[..count]);
         }
-        let mut body = vec![0u8; len];
-        stream.read_exact(&mut body).await?;
-        let decoded: RelayMessage = serde_json::from_slice(&body).map_err(|_| DeskError::invalid("中继响应 JSON 无效"))?;
+        let body = std::mem::take(partial);
+        let decoded: RelayMessage = serde_json::from_slice(&body[4..]).map_err(|_| DeskError::invalid("中继响应 JSON 无效"))?;
         if decoded.version != RELAY_VERSION {
             return Err(DeskError::invalid("中继协议版本不受支持"));
         }
@@ -1818,6 +1839,12 @@ impl RelayViewerBridge {
         if config.credential.uses_ticket() && !ticket_support_known(&config.endpoint, &config.trust) {
             inspect_relay_node(&config.endpoint, &config.credential, &config.trust, None).await?;
             remember_ticket_support(&config.endpoint, &config.trust);
+        } else if !config.credential.uses_ticket() && !MUX_SUPPORT.lock().unwrap().contains(&mux_support_key(&config.endpoint, &config.trust)) {
+            // No reply an access-key viewer otherwise sees lists capabilities; this bridge's first circuits do not wait for the answer.
+            let probe = config.clone();
+            tokio::spawn(async move {
+                let _ = inspect_relay_node(&probe.endpoint, &probe.credential, &probe.trust, None).await;
+            });
         }
         let mut bound_pair = None;
         for _ in 0..4 {
@@ -2073,6 +2100,7 @@ async fn run_viewer_udp_lease(
     let mut peer_tick = tokio::time::interval(Duration::from_millis(50));
     let mut net_buf = [0u8; 2048];
 
+    let mut partial = Vec::new();
     loop {
         tokio::select! {
             _ = stop_rx.changed() => {
@@ -2239,7 +2267,7 @@ async fn run_viewer_udp_lease(
                     }
                 }
             }
-            ctrl_msg = read_relay_message(&mut tls, Duration::from_secs(60)) => {
+            ctrl_msg = read_relay_message_into(&mut tls, &mut partial, Duration::from_secs(60)) => {
                 let Ok(msg) = ctrl_msg else { break };
                 match msg.op {
                     RelayOp::PeerCandidates => {
@@ -2550,6 +2578,9 @@ async fn run_host_registration_once(
     let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
     heartbeat.tick().await;
     let mut last_received = tokio::time::Instant::now();
+    let mut partial = Vec::new();
+    // A session watches its own transport and resumes it; only then does the stream end.
+    let watched = matches!(tls, RelayStream::Tls(_));
 
     let outcome: Result<()> = loop {
         tokio::select! {
@@ -2578,14 +2609,14 @@ async fn run_host_registration_once(
                 }
             }
             _ = heartbeat.tick() => {
-                if last_received.elapsed() > Duration::from_secs(12) {
+                if watched && last_received.elapsed() > Duration::from_secs(12) {
                     break Err(DeskError::Network("中继登记连接无响应".into()));
                 }
                 if let Err(e) = write_relay_message(&mut tls, &RelayMessage::new(RelayOp::Ping)).await {
                     break Err(e);
                 }
             }
-            incoming_msg = read_relay_message(&mut tls, Duration::from_secs(50)) => {
+            incoming_msg = read_relay_message_into(&mut tls, &mut partial, Duration::from_secs(50)) => {
                 let msg = match incoming_msg {
                     Ok(m) => m,
                     Err(e) => break Err(e),

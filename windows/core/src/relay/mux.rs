@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
 use tokio::sync::{Notify, mpsc};
-use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 const OPEN: u8 = 1;
@@ -99,13 +98,17 @@ struct Shared {
 
 pub(super) struct MuxClient {
     shared: Arc<Shared>,
-    task: JoinHandle<()>,
 }
 
 impl Drop for MuxClient {
     fn drop(&mut self) {
-        self.task.abort();
-        self.shared.state.lock().unwrap().kill();
+        let mut state = self.shared.state.lock().unwrap();
+        // Tell the node now, or it holds the registration and circuits for its whole grace.
+        for id in state.streams.keys().copied().collect::<Vec<_>>() {
+            state.queue(RESET, id, None);
+        }
+        state.kill();
+        self.shared.work.notify_one();
     }
 }
 
@@ -124,7 +127,7 @@ impl MuxClient {
         }
         let shared = Arc::new(Shared { state: Mutex::new(State::default()), work: Notify::new(), network_changed: Notify::new() });
         let (run, endpoint, trust) = (shared.clone(), endpoint.clone(), trust.clone());
-        let task = tokio::spawn(async move {
+        tokio::spawn(async move {
             let mut transport = Some(transport);
             let mut resumed = false;
             loop {
@@ -137,7 +140,7 @@ impl MuxClient {
             }
             run.state.lock().unwrap().kill();
         });
-        Ok(Self { shared, task })
+        Ok(Self { shared })
     }
 
     /// Opens a stream that behaves like a fresh connection to the node.
@@ -232,7 +235,8 @@ async fn deliver(shared: Arc<Shared>, id: u32, mut delivered: mpsc::UnboundedRec
     while let Some(chunk) = delivered.recv().await {
         gone = gone || writer.write_all(&chunk).await.is_err();
         let mut state = shared.state.lock().unwrap();
-        let Some(stream) = state.streams.get_mut(&id) else { break };
+        // A finished stream still owes the application what the node sent before closing.
+        let Some(stream) = state.streams.get_mut(&id) else { continue };
         stream.consumed += chunk.len() as u64;
         if stream.consumed - stream.ack_sent >= (WINDOW / 4) as u64 {
             stream.ack_sent = stream.consumed;
@@ -271,7 +275,8 @@ async fn resume(
         match tokio::time::timeout_at(deadline, attempt).await {
             Ok(Ok((transport, RelayOp::MuxReady))) => return Some(transport),
             // The node answered and refused: the session expired or never existed there.
-            Ok(Ok(_)) | Ok(Err(DeskError::Pairing(_) | DeskError::Invalid(_))) | Err(_) => return None,
+            Ok(Ok(_)) | Err(_) => return None,
+            // A handshake cut short by the network reports like a rejected certificate; both are retried.
             Ok(Err(_)) => {}
         }
         if Instant::now() + backoff >= deadline {
@@ -377,13 +382,20 @@ async fn drive<T: AsyncRead + AsyncWrite>(shared: &Shared, transport: T, resumed
 /// Writes everything that is due. The error tells whether the session may be resumed.
 async fn flush<W: AsyncWrite + Unpin>(shared: &Shared, writer: &mut W) -> std::result::Result<(), bool> {
     loop {
-        let mut out = {
+        let (mut out, dead) = {
             let mut state = shared.state.lock().unwrap();
-            if state.dead {
-                return Err(false);
-            }
-            std::mem::take(&mut state.control)
+            (std::mem::take(&mut state.control), state.dead)
         };
+        if dead {
+            if !out.is_empty() {
+                let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                    writer.write_all(&out).await?;
+                    writer.flush().await
+                })
+                .await;
+            }
+            return Err(false);
+        }
         {
             let mut state = shared.state.lock().unwrap();
             if state.ready {
@@ -453,7 +465,8 @@ fn receive(state: &mut State, kind: u8, id: u32, payload: &[u8]) -> bool {
                 return false;
             }
             stream.received += payload.len() as u64;
-            if stream.inbox.as_ref().is_none_or(|inbox| inbox.send(payload.to_vec()).is_err()) {
+            // An empty frame occupies no window, so queueing it would be unbounded.
+            if !payload.is_empty() && stream.inbox.as_ref().is_none_or(|inbox| inbox.send(payload.to_vec()).is_err()) {
                 stream.consumed += payload.len() as u64;
             }
         }

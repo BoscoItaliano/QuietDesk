@@ -517,7 +517,7 @@ async fn established_circuit_survives_a_dropped_host_registration() {
             on_peer_path: None,
         });
         statuses.wait_for(|count| *count == 1).await.unwrap();
-        let mut config = viewer_config(endpoint, identity.pin(), credential, host_id);
+        let mut config = viewer_config(endpoint.clone(), identity.pin(), credential.clone(), host_id);
         config.udp_enabled = false;
         let bridge = RelayViewerBridge::start(config).await.unwrap();
         let mut viewer = bridge.connect_tcp().await.unwrap();
@@ -583,7 +583,7 @@ async fn host_requests_share_one_session_that_resumes_on_a_new_connection() {
         statuses.wait_for(|count| *count == 1).await.unwrap();
         // The node's info reply tells the viewer about sessions; the host learnt it when registering.
         inspect_relay_node(&endpoint, &credential, &identity.pin(), None).await.unwrap();
-        let mut config = viewer_config(endpoint, identity.pin(), credential, host_id);
+        let mut config = viewer_config(endpoint.clone(), identity.pin(), credential.clone(), host_id);
         config.udp_enabled = false;
         let bridge = RelayViewerBridge::start(config).await.unwrap();
         let mut circuits = Vec::new();
@@ -635,6 +635,23 @@ async fn host_requests_share_one_session_that_resumes_on_a_new_connection() {
         assert_eq!(opened.load(Ordering::SeqCst), 3);
         bridge.stop();
         registration.stop();
+        // Stopping releases the registration at once; the node would otherwise hold it for its grace.
+        let (status, mut statuses) = watch::channel(false);
+        let again = RelayHostRegistration::start(RelayHostConfig {
+            endpoint,
+            credential,
+            trust: identity.pin(),
+            device_id: host_id,
+            owner_key: [23; 32],
+            local_port: listener.local_addr().unwrap().port(),
+            peer_assist: RelayPeerAssistMode::Off,
+            on_status: Some(Arc::new(move |state| {
+                status.send_replace(state == RelayHostStatus::Online);
+            })),
+            on_peer_path: None,
+        });
+        timeout(Duration::from_secs(3), statuses.wait_for(|online| *online)).await.unwrap().unwrap();
+        again.stop();
     })
     .await
     .unwrap();
