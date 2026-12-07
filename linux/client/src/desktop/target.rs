@@ -53,7 +53,10 @@ pub struct Target {
     /// The host's unattended password, once known; reconnections reuse it.
     pin: RefCell<String>,
     ask_pin: bool,
+    opened: std::time::Instant,
 }
+
+const DIRECTORY_SYNC: Duration = Duration::from_secs(8);
 
 /// Asks for an unattended host's password; `None` if the user declined.
 async fn ask_pin(again: bool) -> Option<String> {
@@ -62,7 +65,15 @@ async fn ask_pin(again: bool) -> Option<String> {
     } else {
         "此设备已开启无人值守，请输入它的 6 位数字密码"
     };
-    let output = tokio::task::spawn_blocking(move || {
+    // Closes the dialog if the connection is abandoned while it is open.
+    struct Dialog(std::process::Child);
+    impl Drop for Dialog {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut dialog = Dialog(
         std::process::Command::new("zenity")
             .args([
                 "--entry",
@@ -71,13 +82,21 @@ async fn ask_pin(again: bool) -> Option<String> {
                 "--text",
                 text,
             ])
-            .output()
-    })
-    .await
-    .ok()?
-    .ok()?;
-    let pin = String::from_utf8(output.stdout).ok()?.trim().to_owned();
-    (output.status.success() && unattended_password::valid(&pin)).then_some(pin)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .ok()?,
+    );
+    let status = loop {
+        match dialog.0.try_wait().ok()? {
+            Some(status) => break status,
+            None => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    };
+    let mut pin = String::new();
+    std::io::Read::read_to_string(dialog.0.stdout.as_mut()?, &mut pin).ok()?;
+    let pin = pin.trim().to_owned();
+    (status.success() && unattended_password::valid(&pin)).then_some(pin)
 }
 
 impl Target {
@@ -101,6 +120,7 @@ impl Target {
             destination,
             bridge,
             ask_pin: pin.is_none(),
+            opened: std::time::Instant::now(),
             pin: RefCell::new(pin.unwrap_or_default()),
         }))
     }
@@ -122,7 +142,15 @@ impl Target {
     }
 
     async fn account(&self, id: Uuid, bridge: &Arc<Bridge>) -> Result<Connection> {
-        let plan = request(bridge.clone(), "account.routes", json!({"uuid": id})).await?;
+        let plan = loop {
+            match request(bridge.clone(), "account.routes", json!({"uuid": id})).await {
+                // A bridge that has just started still plans from the directory it saved last time.
+                Err(DeskError::Network(_)) if self.opened.elapsed() < DIRECTORY_SYNC => {
+                    tokio::time::sleep(Duration::from_millis(500)).await
+                }
+                plan => break plan?,
+            }
+        };
         let RoutePlan::Account { target, routes } =
             serde_json::from_value(plan).map_err(|_| DeskError::invalid("无效的同账号连接线路"))?
         else {
