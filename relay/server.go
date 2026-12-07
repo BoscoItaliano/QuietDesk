@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -12,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net"
 	"net/http"
@@ -117,6 +119,8 @@ type datagramLease struct {
 	mu        sync.Mutex
 	host      *host
 	keys      [2][32]byte
+	macs      [2]hash.Hash
+	macMu     [2]sync.Mutex
 	addresses [2]net.Addr
 	replay    [2]ReplayWindow
 	sequences [2]uint64
@@ -709,6 +713,14 @@ func (s *Server) register(conn net.Conn, message Message, hosts map[string]*host
 	}
 }
 
+// mac returns the reusable keyed MAC of one side; the caller holds macMu[side].
+func (l *datagramLease) mac(side byte) hash.Hash {
+	if l.macs[side] == nil {
+		l.macs[side] = hmac.New(sha256.New, l.keys[side][:])
+	}
+	return l.macs[side]
+}
+
 // adoptOrphans moves circuits and leases retained from this device's previous registration to h.
 func (s *Server) adoptOrphans(h *host) {
 	orphan := func(previous *host) bool {
@@ -1084,6 +1096,7 @@ func (s *Server) serveProbeUDP(conn net.PacketConn) {
 
 func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 	buffer := make([]byte, MaxDatagramPayload+DatagramOverhead+1)
+	scratch := make([]byte, 0, MaxDatagramPayload+DatagramOverhead)
 	for {
 		n, address, err := conn.ReadFrom(buffer)
 		if err != nil {
@@ -1103,9 +1116,10 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 			s.rejected.Add(1)
 			continue
 		}
-		sideKey := lease.keys[side]
 		s.mu.RUnlock()
-		packet, err := DecodeDatagram(buffer[:n], sideKey[:])
+		lease.macMu[side].Lock()
+		packet, err := decodeDatagram(buffer[:n], lease.mac(side))
+		lease.macMu[side].Unlock()
 		observed := observedUDPAddress(address)
 		if err != nil || !observed.IsValid() {
 			s.rejected.Add(1)
@@ -1173,7 +1187,6 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 		meter.reference(1)
 		lease.sequences[other]++
 		outSeq := lease.sequences[other]
-		otherKey := lease.keys[other]
 		lease.mu.Unlock()
 		s.mu.RUnlock()
 		if shouldWake {
@@ -1182,7 +1195,9 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 		packet.Side = other
 		packet.Downstream = true
 		packet.Sequence = outSeq
-		outgoing, err := EncodeDatagram(packet, otherKey[:])
+		lease.macMu[other].Lock()
+		outgoing, err := appendDatagram(scratch, packet, lease.mac(other))
+		lease.macMu[other].Unlock()
 		if err == nil {
 			if n, err := conn.WriteTo(outgoing, destination); err == nil && n == len(outgoing) {
 				s.forwarded.Add(uint64(len(packet.Payload)))

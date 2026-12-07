@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -975,5 +977,27 @@ func TestReregistrationKeepsEstablishedCircuitAndLease(t *testing.T) {
 	lease.Close()
 	if closed := read(t, again, "datagramClosed"); !bytes.Equal(closed.DatagramID, host.DatagramID) {
 		t.Fatal("new registration did not adopt the lease")
+	}
+}
+
+func BenchmarkDatagramReencode(b *testing.B) {
+	key := bytes.Repeat([]byte{7}, 32)
+	incoming, err := EncodeDatagram(Datagram{Side: 1, Sequence: 1, Payload: make([]byte, 1100)}, key)
+	if err != nil {
+		b.Fatal(err)
+	}
+	mac := hmac.New(sha256.New, key)
+	scratch := make([]byte, 0, MaxDatagramPayload+DatagramOverhead)
+	b.SetBytes(1100)
+	b.ReportAllocs()
+	for b.Loop() {
+		packet, err := decodeDatagram(incoming, mac)
+		if err != nil {
+			b.Fatal(err)
+		}
+		packet.Side, packet.Downstream = 0, true
+		if _, err = appendDatagram(scratch, packet, mac); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
