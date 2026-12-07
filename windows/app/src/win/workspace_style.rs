@@ -52,6 +52,12 @@ pub(super) enum NavigationIcon {
     Ready,
     Account,
     Phone,
+    Sound,
+    Clipboard,
+    FullScreen,
+    More,
+    Keyboard,
+    Close,
 }
 
 #[derive(Clone, Copy)]
@@ -60,9 +66,19 @@ pub(super) enum ButtonKind {
     Secondary,
     SidebarAction,
     Danger,
-    Navigation { selected: bool, icon: Option<NavigationIcon> },
-    Tab { selected: bool },
-    Tool { selected: bool, icon: Option<NavigationIcon> },
+    /// A destructive action in a toolbar: the danger colours with the toolbar's icon and weight.
+    DangerTool,
+    Navigation {
+        selected: bool,
+        icon: Option<NavigationIcon>,
+    },
+    Tab {
+        selected: bool,
+    },
+    Tool {
+        selected: bool,
+        icon: Option<NavigationIcon>,
+    },
 }
 
 struct Palette {
@@ -490,7 +506,7 @@ impl Theme {
                 };
                 (Surface::Sidebar, fill, border, hot_text, FontRole::Emphasis, Some(NavigationIcon::Add), DT_LEFT)
             }
-            ButtonKind::Danger => {
+            ButtonKind::Danger | ButtonKind::DangerTool => {
                 let fill = if !enabled {
                     palette.disabled_fill
                 } else if hot {
@@ -500,7 +516,11 @@ impl Theme {
                 };
                 let outline = if palette.high_contrast { border } else { fill };
                 let text = if hot && palette.high_contrast { palette.selection_text } else { palette.danger };
-                (Surface::Card, fill, outline, text, FontRole::Emphasis, None, DT_CENTER)
+                if matches!(kind, ButtonKind::DangerTool) {
+                    (Surface::Card, fill, outline, text, FontRole::Body, Some(NavigationIcon::Close), DT_CENTER)
+                } else {
+                    (Surface::Card, fill, outline, text, FontRole::Emphasis, None, DT_CENTER)
+                }
             }
             ButtonKind::Navigation { selected, icon } => {
                 let (fill, text, role) = if selected || pressed {
@@ -668,6 +688,40 @@ impl Theme {
                 NavigationIcon::Phone => {
                     let _ = RoundRect(dc, at_x(3), at_y(0), at_x(12), at_y(15), self.scale(3), self.scale(3));
                     line(&[point(6, 12), point(9, 12)]);
+                }
+                NavigationIcon::Sound => {
+                    line(&[point(1, 5), point(4, 5), point(8, 1), point(8, 13), point(4, 9), point(1, 9), point(1, 5)]);
+                    line(&[point(10, 5), point(11, 7), point(10, 9)]);
+                    line(&[point(12, 3), point(14, 7), point(12, 11)]);
+                }
+                NavigationIcon::Clipboard => {
+                    rect(1, 2, 13, 15);
+                    rect(4, 0, 10, 4);
+                    line(&[point(4, 8), point(10, 8)]);
+                    line(&[point(4, 11), point(10, 11)]);
+                }
+                NavigationIcon::FullScreen => {
+                    line(&[point(0, 4), point(0, 0), point(5, 0)]);
+                    line(&[point(9, 0), point(14, 0), point(14, 5)]);
+                    line(&[point(14, 9), point(14, 14), point(9, 14)]);
+                    line(&[point(4, 14), point(0, 14), point(0, 9)]);
+                }
+                NavigationIcon::More => {
+                    let _ = Ellipse(dc, at_x(0), at_y(0), at_x(15), at_y(15));
+                    for dot in [3, 6, 9] {
+                        rect(dot, 6, dot + 2, 8);
+                    }
+                }
+                NavigationIcon::Keyboard => {
+                    let _ = RoundRect(dc, at_x(0), at_y(2), at_x(15), at_y(13), self.scale(3), self.scale(3));
+                    for key in [3, 6, 9] {
+                        rect(key, 5, key + 2, 7);
+                    }
+                    line(&[point(4, 10), point(11, 10)]);
+                }
+                NavigationIcon::Close => {
+                    line(&[point(3, 3), point(12, 12)]);
+                    line(&[point(11, 3), point(2, 12)]);
                 }
                 NavigationIcon::Ready => {
                     line(&[point(7, 1), point(13, 4), point(12, 9), point(7, 13), point(2, 9), point(1, 4), point(7, 1)]);

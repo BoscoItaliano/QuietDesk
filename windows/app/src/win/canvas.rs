@@ -75,6 +75,7 @@ const IDLE_TIMER: usize = 3;
 const TOUCHPAD_TIMER: usize = 4;
 const CONTACT_TIMER: usize = 5;
 const GAMEPAD_TIMER: usize = 6;
+const METRICS_TIMER: usize = 7;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const MOVE_INTERVAL: Duration = Duration::from_millis(8);
 
@@ -346,6 +347,29 @@ pub(super) enum RecordUpdate {
     Quality { peer: uuid::Uuid, scenario: Option<VideoScenario> },
 }
 
+/// What the status bar reports once a second while connected: frames put on screen and time since the session connected.
+#[derive(Default)]
+struct SessionMetrics {
+    connected_since: Option<Instant>,
+    presented: u64,
+    sampled: Option<(Instant, u64)>,
+}
+
+impl SessionMetrics {
+    fn connected(&mut self, now: Instant) {
+        *self = Self { connected_since: Some(now), presented: 0, sampled: Some((now, 0)) };
+    }
+
+    /// The frame rate since the previous sample and the time connected, or nothing when the session is not connected.
+    fn sample(&mut self, now: Instant) -> Option<(u32, Duration)> {
+        let since = self.connected_since?;
+        let (previous, frames) = self.sampled.replace((now, self.presented))?;
+        let seconds = now.duration_since(previous).as_secs_f64();
+        let rate = if seconds > 0.0 { ((self.presented - frames) as f64 / seconds).round() as u32 } else { 0 };
+        Some((rate, now.duration_since(since)))
+    }
+}
+
 #[derive(Default)]
 struct DrawStats {
     since: Option<Instant>,
@@ -390,6 +414,7 @@ struct Canvas {
     presented_at: Option<Instant>,
     screenshot_pending: bool,
     draw_stats: DrawStats,
+    session_metrics: SessionMetrics,
     uploaded_codec: Option<quietdesk_core::messages::VideoCodec>,
     uploaded_display: Option<DisplayGeometry>,
     presented_display: Option<DisplayGeometry>,
@@ -634,6 +659,7 @@ fn open_window(
             presented_at: None,
             screenshot_pending: false,
             draw_stats: DrawStats::default(),
+            session_metrics: SessionMetrics::default(),
             uploaded_codec: None,
             uploaded_display: None,
             presented_display: None,
@@ -1659,6 +1685,7 @@ impl Canvas {
                     if let Some(serial) = self.uploaded_serial {
                         self.draw_stats.record(Instant::now(), self.presented_serial, serial);
                     }
+                    self.session_metrics.presented += 1;
                     self.presented_serial = self.uploaded_serial;
                     self.presented_at = Some(Instant::now());
                     self.diagnostic.frame(*width, *height, self.uploaded_codec);
@@ -1781,6 +1808,15 @@ impl Canvas {
             self.send(ViewerCommand::Input(input));
         }
         true
+    }
+
+    /// Runs once a second while connected. Only the status bar text changes, so only that control repaints.
+    unsafe fn update_session_metrics(&mut self) {
+        if !self.connected {
+            self.session_metrics = SessionMetrics::default();
+            let _ = unsafe { KillTimer(Some(self.window), METRICS_TIMER) };
+        }
+        self.chrome.set_session_metrics(self.session_metrics.sample(Instant::now()));
     }
 
     unsafe fn update_retry_title(&mut self) {
@@ -1942,6 +1978,9 @@ impl Canvas {
                 self.diagnostic.connected(stream, can_control, live_settings, remote_audio);
                 self.name = name;
                 self.connected = true;
+                self.session_metrics.connected(Instant::now());
+                self.chrome.set_session_metrics(self.session_metrics.sample(Instant::now()));
+                unsafe { SetTimer(Some(self.window), METRICS_TIMER, 1000, None) };
                 self.can_control = can_control;
                 self.display_windows = display_windows;
                 self.display_host = device_id;
@@ -2341,6 +2380,9 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 if id == TOOL_QUALITY && (*canvas).professional_quality {
                     (*canvas).update_quality_menu();
                 }
+                if id == TOOL_INPUT {
+                    (*canvas).update_input_menu();
+                }
                 if id == TOOL_MORE {
                     (*canvas).update_input_menu();
                     (*canvas).refresh_tools();
@@ -2640,6 +2682,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 return DefWindowProcW(window, message, wparam, lparam);
             }
             WM_TIMER if wparam.0 == GAMEPAD_TIMER => canvas.poll_gamepads(),
+            WM_TIMER if wparam.0 == METRICS_TIMER => canvas.update_session_metrics(),
             WM_TIMER if wparam.0 == CONTACT_TIMER => canvas.contact_heartbeat(),
             WM_MOVE | WM_ENTERSIZEMOVE | WM_ENTERMENULOOP | WM_CANCELMODE
                 if canvas.relative_mouse.is_some() || !canvas.pen.is_empty() || !canvas.touches.is_empty() =>
@@ -2913,6 +2956,21 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_metrics_report_presented_frames_per_second_and_time_connected() {
+        let start = Instant::now();
+        let mut metrics = SessionMetrics::default();
+        assert_eq!(metrics.sample(start), None);
+        metrics.connected(start);
+        metrics.presented += 30;
+        assert_eq!(metrics.sample(start + Duration::from_secs(1)), Some((30, Duration::from_secs(1))));
+        assert_eq!(metrics.sample(start + Duration::from_secs(2)), Some((0, Duration::from_secs(2))));
+        metrics.presented += 45;
+        assert_eq!(metrics.sample(start + Duration::from_millis(3500)), Some((30, Duration::from_millis(3500))));
+        metrics.connected(start + Duration::from_secs(10));
+        assert_eq!(metrics.sample(start + Duration::from_secs(11)), Some((0, Duration::from_secs(1))));
+    }
 
     #[test]
     fn pacing_accumulates_relative_motion_and_replaces_absolute_motion() {
