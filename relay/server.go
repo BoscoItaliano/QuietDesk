@@ -40,10 +40,12 @@ type Config struct {
 	// RegistrationGrace keeps established circuits and datagram leases after their
 	// host registration drops, so a host that registers again can keep them.
 	RegistrationGrace time.Duration
-	UsageURL          string
-	UsageKey          []byte
-	ticketNow         func() time.Time
-	usageClient       *http.Client
+	// DatagramReadyTimeout bounds the wait for a host's first authenticated datagram.
+	DatagramReadyTimeout time.Duration
+	UsageURL             string
+	UsageKey             []byte
+	ticketNow            func() time.Time
+	usageClient          *http.Client
 }
 
 type Snapshot struct {
@@ -198,8 +200,11 @@ func NewServer(cfg Config) (*Server, error) {
 	if cfg.RegistrationGrace == 0 {
 		cfg.RegistrationGrace = 30 * time.Second
 	}
+	if cfg.DatagramReadyTimeout == 0 {
+		cfg.DatagramReadyTimeout = 6 * time.Second
+	}
 	if cfg.MaxConnections < 1 || cfg.MaxConnections > 65536 || cfg.MaxDevices < 1 || cfg.MaxDevices > 65536 || cfg.HandshakeTimeout <= 0 || cfg.IdleTimeout <= 0 || cfg.TunnelTimeout <= 0 ||
-		cfg.RegistrationGrace < 0 {
+		cfg.RegistrationGrace < 0 || cfg.DatagramReadyTimeout < 0 {
 		return nil, errors.New("invalid relay resource configuration")
 	}
 	cfg.AccessKey = append([]byte(nil), cfg.AccessKey...)
@@ -972,7 +977,7 @@ func (s *Server) openDatagram(conn net.Conn, message Message, hosts map[string]*
 	case <-lease.hostReady:
 	case <-h.done:
 		return
-	case <-time.After(2500 * time.Millisecond):
+	case <-time.After(s.cfg.DatagramReadyTimeout):
 		WriteMessage(conn, Message{Op: "error", Error: "timeout"})
 		return
 	}
