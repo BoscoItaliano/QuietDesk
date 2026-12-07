@@ -212,8 +212,17 @@ func TestMuxResumeContinuesStreamsAcrossTransportLoss(t *testing.T) {
 }
 
 func TestMuxSessionExpiresWithoutResume(t *testing.T) {
-	f := newFixture(t, Config{RegistrationGrace: 40 * time.Millisecond})
+	f := newFixture(t, Config{RegistrationGrace: 300 * time.Millisecond})
 	host, _, _, _, viewerSide := muxCircuit(t, f)
+	// A transport replaced while alive does not start the clock for the one that replaced it.
+	host.resume(t)
+	time.Sleep(200 * time.Millisecond)
+	host.drop()
+	time.Sleep(200 * time.Millisecond)
+	if f.server.Snapshot().OnlineDevices != 1 {
+		t.Fatal("a session expired before its last transport had been gone for the grace")
+	}
+	host.resume(t)
 	stranger := f.dial(t)
 	write(t, stranger, Message{Op: "mux", Session: host.session.id, Resume: make([]byte, 32)})
 	if read(t, stranger, "error").Error != "expired" {
@@ -290,6 +299,11 @@ func TestMuxFrameVectorAndBounds(t *testing.T) {
 		}
 	}
 
+	// A session without streams has nothing to resume and does not outlive its transport.
+	empty, session := raw()
+	empty.Close()
+	until(t, func() bool { return !alive(session) })
+
 	// The node answers pings and refuses streams beyond the per-session bound.
 	conn, _ := raw()
 	var opens []byte
@@ -334,4 +348,67 @@ func TestMuxAcceptsTicketsAndResumesAfterTheirExpiry(t *testing.T) {
 	host.resume(t)
 	write(t, registration, Message{Op: "ping"})
 	read(t, registration, "pong")
+}
+
+func TestMuxOutageIsNotIdlenessAndCrossedClosesKeepTheTail(t *testing.T) {
+	f := newFixture(t, Config{IdleTimeout: 150 * time.Millisecond, RegistrationGrace: 5 * time.Second})
+	host, _, registration, hostSide, viewerSide := muxCircuit(t, f)
+	// The host is without a transport for longer than a circuit may stay silent.
+	host.drop()
+	for range 10 {
+		time.Sleep(50 * time.Millisecond)
+		if _, err := viewerSide.Write([]byte("v")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	host.resume(t)
+	got := make([]byte, 10)
+	hostSide.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.ReadFull(hostSide, got); err != nil || string(got) != "vvvvvvvvvv" {
+		t.Fatalf("circuit did not outlive the outage: %q %v", got, err)
+	}
+	write(t, registration, Message{Op: "ping"})
+	read(t, registration, "pong")
+
+	// The peer's close crosses a close that still has a tail queued: the tail and close follow.
+	session := newMuxSession("", nil, false)
+	defer session.kill(net.ErrClosed)
+	go session.write()
+	session.mu.Lock()
+	stream := session.newStream(1)
+	session.mu.Unlock()
+	tail := bytes.Repeat([]byte("t"), 3*muxFrameBytes)
+	if _, err := stream.Write(tail); err != nil {
+		t.Fatal(err)
+	}
+	stream.Close()
+	left, right := net.Pipe()
+	defer left.Close()
+	session.mu.Lock()
+	session.conn = right
+	session.mu.Unlock()
+	if current, valid := session.receive(right, muxClose, 1, nil); !current || !valid {
+		t.Fatal("close refused")
+	}
+	session.mu.Lock()
+	session.ready = true
+	session.mu.Unlock()
+	session.wake()
+	left.SetDeadline(time.Now().Add(5 * time.Second))
+	var received []byte
+	for header := make([]byte, muxHeaderBytes); ; {
+		if _, err := io.ReadFull(left, header); err != nil {
+			t.Fatalf("after %d bytes: %v", len(received), err)
+		}
+		payload := make([]byte, binary.BigEndian.Uint16(header[5:]))
+		io.ReadFull(left, payload)
+		if header[0] == muxClose {
+			break
+		}
+		received = append(received, payload...)
+	}
+	if !bytes.Equal(received, tail) {
+		t.Fatalf("tail lost: %d bytes", len(received))
+	}
+	until(t, func() bool { session.mu.Lock(); defer session.mu.Unlock(); return len(session.streams) == 0 })
 }
