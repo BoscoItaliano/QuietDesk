@@ -18,9 +18,9 @@ v1 帧使用 4 字节网络序 JSON 长度加 1–8192 字节 JSON。JSON 带 `v
 | `register` → `registered` | 宿主提交设备 UUID 和 32 字节 owner key，节点发本次在线 `registration`。接入码模式保存 owner key 的 SHA-256 摘要，同一 UUID 后续以原 owner key 证明归属。两种模式的在线状态与令牌只在进程内。 |
 | `connect` → `incoming` → `accept` → `ready` | 节点向已登记宿主分配随机单次 `circuitID`。宿主另开出站 TLS，携带当前注册令牌与 circuit ID 接管。双方收到 `ready` 后该节点连接转为原始双向字节流，可先承载账号握手，再用独立电路承载桌面 TLS。 |
 | `datagram` → `incomingDatagram` → `datagramReady` | 节点生成 16 字节租约 ID 和两把各 32 字节角色密钥。宿主先收到 `side=1` 凭据，以通过认证的 UDP 包就绪。节点再给 Viewer `side=0` 的凭据。平台中继的 macOS、Windows 和 Android 被控端可按宿主角色登记与收发。 |
-| `ping` / `pong`、`datagramClosed`、`error` | 登记与租约客户端定期保活（常规 15 秒）。断开、过期或注册失效会释放关联电路和租约。节点返回协议错误码，客户端决定是否重试。 |
+| `ping` / `pong`、`datagramClosed`、`error` | 登记与租约客户端定期保活（常规 15 秒）。过期或注册失效会释放关联电路和租约。宿主登记连接断开时，尚未接通的电路和未收到宿主首包的租约立即释放；已接通的电路和已建立的租约默认保留 30 秒，同一设备在此期间重新登记即接管它们，否则到期释放。支持此行为的节点在能力列表中声明 `retain`；宿主客户端只在节点声明后才在登记闪断期间保留本地转发，未声明时保持断开即释放的旧行为。节点返回协议错误码，客户端决定是否重试。 |
 
-节点默认给予 TLS 握手 5 秒、一般空闲 45 秒、待接通 10 秒。票据 TCP 电路默认空闲期限为 90 秒，可容纳验证码握手中最长 60 秒的现场确认。申请 UDP 租约等待宿主首包最多 2.5 秒。运行状态重启后需重新登记。持久状态文件只保存归属摘要等索引，损坏或版本无法识别时停止启动并保留现场。Android 入口见 [host_bridge.rs](../android/rust-jni/src/host_bridge.rs)。
+节点默认给予 TLS 握手 5 秒、一般空闲 45 秒、待接通 10 秒。票据 TCP 电路默认空闲期限为 90 秒，可容纳验证码握手中最长 60 秒的现场确认。申请 UDP 租约等待宿主首包默认最多 6 秒。运行状态重启后需重新登记。持久状态文件只保存归属摘要等索引，损坏或版本无法识别时停止启动并保留现场。Android 入口见 [host_bridge.rs](../android/rust-jni/src/host_bridge.rs)。
 
 ## 平台中继票据
 

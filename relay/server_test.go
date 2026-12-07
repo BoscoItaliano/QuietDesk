@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -218,7 +220,7 @@ func TestNodeInfoRequiresAuthenticationAndReportsRegistration(t *testing.T) {
 	if info := request(f.access, "invalid", "error"); info.Error != "protocol" {
 		t.Fatalf("invalid device ID did not get a protocol error: %+v", info)
 	}
-	expected := []string{"tcp", "info", "udp", "assist"}
+	expected := []string{"tcp", "info", "udp", "assist", "retain"}
 	info := request(f.access, "", "nodeInfo")
 	if info.DeviceOnline != nil {
 		t.Fatal("info without a device ID included an online status")
@@ -246,7 +248,7 @@ func TestNodeInfoCapabilitiesWithoutDatagramListeners(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if capabilities := server.capabilities(); !slices.Equal(capabilities, []string{"tcp", "info"}) {
+	if capabilities := server.capabilities(); !slices.Equal(capabilities, []string{"tcp", "info", "retain"}) {
 		t.Fatalf("unexpected TCP-only capabilities: %v", capabilities)
 	}
 }
@@ -409,7 +411,7 @@ func TestConcurrentPersistenceAndUDPForwarding(t *testing.T) {
 }
 
 func TestOpaqueDuplexAndRegistrationShutdown(t *testing.T) {
-	f := newFixture(t, Config{})
+	f := newFixture(t, Config{RegistrationGrace: 50 * time.Millisecond})
 	registration, registered := f.register(t, deviceA, randomKey(t))
 	viewer := f.dial(t)
 	write(t, viewer, Message{Op: "connect", DeviceID: deviceA, AccessKey: f.access})
@@ -755,7 +757,7 @@ func TestAssistedLeaseAnnouncesTwoDistinctReflexiveMappings(t *testing.T) {
 	t.Cleanup(func() { probe.Close() })
 	f := newFixtureWithProbe(t, Config{}, false, false, false, probe)
 	probeAddress := probe.LocalAddr().(*net.UDPAddr)
-	capabilities := []string{"tcp", "info", "udp", "assist", "dualProbe"}
+	capabilities := []string{"tcp", "info", "udp", "assist", "dualProbe", "retain"}
 	nodeInfo := f.dial(t)
 	write(t, nodeInfo, Message{Op: "info", AccessKey: f.access})
 	assertNodeMetadata(t, read(t, nodeInfo, "nodeInfo"), capabilities)
@@ -914,5 +916,88 @@ func TestAssistIsCapabilityGatedAndValidated(t *testing.T) {
 	}
 	if normalized, ok := LocalCandidates([]Candidate{{Kind: "host", Address: "::ffff:192.0.2.9", Port: 7}}); !ok || normalized[0].Address != "192.0.2.9" {
 		t.Fatal("mapped IPv4 candidate was not normalized")
+	}
+}
+
+func TestReregistrationKeepsEstablishedCircuitAndLease(t *testing.T) {
+	f := newFixture(t, Config{RegistrationGrace: 5 * time.Second})
+	owner := randomKey(t)
+	registration, registered := f.register(t, deviceA, owner)
+	viewer := f.dial(t)
+	write(t, viewer, Message{Op: "connect", DeviceID: deviceA, AccessKey: f.access})
+	incoming := read(t, registration, "incoming")
+	accepted := f.dial(t)
+	write(t, accepted, Message{Op: "accept", DeviceID: deviceA, AccessKey: f.access, CircuitID: incoming.CircuitID, Registration: registered.Registration})
+	read(t, viewer, "ready")
+	read(t, accepted, "ready")
+	lease := f.dial(t)
+	write(t, lease, Message{Op: "datagram", DeviceID: deviceA, AccessKey: f.access})
+	host := read(t, registration, "incomingDatagram")
+	var id [16]byte
+	copy(id[:], host.DatagramID)
+	hostSocket, err := net.DialUDP("udp", nil, f.udpAddress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostSocket.Close()
+	hello, err := EncodeDatagram(Datagram{Side: 1, Sequence: 1, ID: id}, host.DatagramKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostSocket.Write(hello)
+	read(t, lease, "datagramReady")
+	pending := f.dial(t)
+	write(t, pending, Message{Op: "connect", DeviceID: deviceA, AccessKey: f.access})
+	read(t, registration, "incoming")
+
+	registration.Close()
+	// Only the circuit that was still waiting for the host is dropped.
+	pending.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := ReadMessage(pending); err == nil {
+		t.Fatal("unaccepted circuit survived its registration")
+	}
+	until(t, func() bool { return f.server.Snapshot().OnlineDevices == 0 })
+	again, _ := f.register(t, deviceA, owner)
+	echo := func(from, to net.Conn, data string) {
+		if _, err := from.Write([]byte(data)); err != nil {
+			t.Fatal(err)
+		}
+		buffer := make([]byte, len(data))
+		to.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := io.ReadFull(to, buffer); err != nil || string(buffer) != data {
+			t.Fatal("retained circuit stopped forwarding", err)
+		}
+	}
+	echo(viewer, accepted, "after")
+	echo(accepted, viewer, "again")
+	snapshot := f.server.Snapshot()
+	if snapshot.ActiveTunnels != 1 || snapshot.DatagramSessions != 1 {
+		t.Fatalf("retained state lost: %+v", snapshot)
+	}
+	lease.Close()
+	if closed := read(t, again, "datagramClosed"); !bytes.Equal(closed.DatagramID, host.DatagramID) {
+		t.Fatal("new registration did not adopt the lease")
+	}
+}
+
+func BenchmarkDatagramReencode(b *testing.B) {
+	key := bytes.Repeat([]byte{7}, 32)
+	incoming, err := EncodeDatagram(Datagram{Side: 1, Sequence: 1, Payload: make([]byte, 1100)}, key)
+	if err != nil {
+		b.Fatal(err)
+	}
+	mac := hmac.New(sha256.New, key)
+	scratch := make([]byte, 0, MaxDatagramPayload+DatagramOverhead)
+	b.SetBytes(1100)
+	b.ReportAllocs()
+	for b.Loop() {
+		packet, err := decodeDatagram(incoming, mac)
+		if err != nil {
+			b.Fatal(err)
+		}
+		packet.Side, packet.Downstream = 0, true
+		if _, err = appendDatagram(scratch, packet, mac); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -12,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net"
 	"net/http"
@@ -37,10 +39,15 @@ type Config struct {
 	HandshakeTimeout time.Duration
 	IdleTimeout      time.Duration
 	TunnelTimeout    time.Duration
-	UsageURL         string
-	UsageKey         []byte
-	ticketNow        func() time.Time
-	usageClient      *http.Client
+	// RegistrationGrace keeps established circuits and datagram leases after their
+	// host registration drops, so a host that registers again can keep them.
+	RegistrationGrace time.Duration
+	// DatagramReadyTimeout bounds the wait for a host's first authenticated datagram.
+	DatagramReadyTimeout time.Duration
+	UsageURL             string
+	UsageKey             []byte
+	ticketNow            func() time.Time
+	usageClient          *http.Client
 }
 
 type Snapshot struct {
@@ -96,6 +103,7 @@ type host struct {
 	writeMu      sync.Mutex
 	done         chan struct{}
 	assist       bool
+	ticket       bool
 }
 
 type circuit struct {
@@ -111,6 +119,8 @@ type datagramLease struct {
 	mu        sync.Mutex
 	host      *host
 	keys      [2][32]byte
+	macs      [2]hash.Hash
+	macMu     [2]sync.Mutex
 	addresses [2]net.Addr
 	replay    [2]ReplayWindow
 	sequences [2]uint64
@@ -191,7 +201,14 @@ func NewServer(cfg Config) (*Server, error) {
 	if cfg.TunnelTimeout == 0 {
 		cfg.TunnelTimeout = 10 * time.Second
 	}
-	if cfg.MaxConnections < 1 || cfg.MaxConnections > 65536 || cfg.MaxDevices < 1 || cfg.MaxDevices > 65536 || cfg.HandshakeTimeout <= 0 || cfg.IdleTimeout <= 0 || cfg.TunnelTimeout <= 0 {
+	if cfg.RegistrationGrace == 0 {
+		cfg.RegistrationGrace = 30 * time.Second
+	}
+	if cfg.DatagramReadyTimeout == 0 {
+		cfg.DatagramReadyTimeout = 6 * time.Second
+	}
+	if cfg.MaxConnections < 1 || cfg.MaxConnections > 65536 || cfg.MaxDevices < 1 || cfg.MaxDevices > 65536 || cfg.HandshakeTimeout <= 0 || cfg.IdleTimeout <= 0 || cfg.TunnelTimeout <= 0 ||
+		cfg.RegistrationGrace < 0 || cfg.DatagramReadyTimeout < 0 {
 		return nil, errors.New("invalid relay resource configuration")
 	}
 	cfg.AccessKey = append([]byte(nil), cfg.AccessKey...)
@@ -464,6 +481,9 @@ func (s *Server) capabilities() []string {
 	if len(s.cfg.TicketKeys) != 0 {
 		capabilities = append(capabilities, "ticket")
 	}
+	if s.cfg.RegistrationGrace > 0 {
+		capabilities = append(capabilities, "retain")
+	}
 	return capabilities
 }
 
@@ -612,7 +632,7 @@ func (s *Server) register(conn net.Conn, message Message, hosts map[string]*host
 	if err != nil {
 		return
 	}
-	h := &host{id: message.DeviceID, registration: registration, conn: conn, done: make(chan struct{}), assist: message.Assist}
+	h := &host{id: message.DeviceID, registration: registration, conn: conn, done: make(chan struct{}), assist: message.Assist, ticket: ticketAuth}
 	var code string
 	if ticketAuth {
 		code = s.addTicketHost(h)
@@ -627,27 +647,49 @@ func (s *Server) register(conn net.Conn, message Message, hosts map[string]*host
 		WriteMessage(conn, Message{Op: "error", Error: code})
 		return
 	}
+	s.adoptOrphans(h)
 	defer func() {
 		close(h.done)
 		s.mu.Lock()
 		if hosts[h.id] == h {
 			delete(hosts, h.id)
 		}
+		// Established circuits and leases outlive a registration blip for a bounded grace.
+		retained := false
 		var closeConnections []net.Conn
 		for _, pending := range s.circuits {
-			if pending.host == h {
+			if pending.host != h {
+				continue
+			}
+			if pending.active && !s.closed {
+				retained = true
+			} else {
 				closeConnections = append(closeConnections, pending.viewer)
 			}
 		}
 		for id, lease := range s.datagrams {
-			if lease.host == h {
+			if lease.host != h {
+				continue
+			}
+			lease.mu.Lock()
+			established := lease.addresses[1] != nil
+			lease.mu.Unlock()
+			if established && !s.closed {
+				retained = true
+			} else {
 				delete(s.datagrams, id)
 				closeConnections = append(closeConnections, lease.viewer)
 			}
 		}
+		if retained {
+			s.wg.Add(1)
+		}
 		s.mu.Unlock()
 		for _, connection := range closeConnections {
 			connection.Close()
+		}
+		if retained {
+			go func() { defer s.wg.Done(); s.releaseOrphans(h) }()
 		}
 	}()
 	if h.send(Message{Op: "registered", Registration: registration,
@@ -671,6 +713,68 @@ func (s *Server) register(conn net.Conn, message Message, hosts map[string]*host
 		default:
 			return
 		}
+	}
+}
+
+// mac returns the reusable keyed MAC of one side; the caller holds macMu[side].
+func (l *datagramLease) mac(side byte) hash.Hash {
+	if l.macs[side] == nil {
+		l.macs[side] = hmac.New(sha256.New, l.keys[side][:])
+	}
+	return l.macs[side]
+}
+
+// adoptOrphans moves circuits and leases retained from this device's previous registration to h.
+func (s *Server) adoptOrphans(h *host) {
+	orphan := func(previous *host) bool {
+		if previous == h || previous.id != h.id || previous.ticket != h.ticket {
+			return false
+		}
+		select {
+		case <-previous.done:
+			return true
+		default:
+			return false
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, pending := range s.circuits {
+		if orphan(pending.host) {
+			pending.host = h
+		}
+	}
+	for _, lease := range s.datagrams {
+		if orphan(lease.host) {
+			lease.host = h
+		}
+	}
+}
+
+// releaseOrphans closes what a departed registration still owns once the grace has passed.
+func (s *Server) releaseOrphans(h *host) {
+	timer := time.NewTimer(s.cfg.RegistrationGrace)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-s.lifetime.Done():
+	}
+	s.mu.Lock()
+	var closeConnections []net.Conn
+	for _, pending := range s.circuits {
+		if pending.host == h {
+			closeConnections = append(closeConnections, pending.viewer)
+		}
+	}
+	for id, lease := range s.datagrams {
+		if lease.host == h {
+			delete(s.datagrams, id)
+			closeConnections = append(closeConnections, lease.viewer)
+		}
+	}
+	s.mu.Unlock()
+	for _, connection := range closeConnections {
+		connection.Close()
 	}
 }
 
@@ -876,9 +980,10 @@ func (s *Server) openDatagram(conn net.Conn, message Message, hosts map[string]*
 	defer func() {
 		s.mu.Lock()
 		delete(s.datagrams, id)
+		current := lease.host
 		s.mu.Unlock()
 		close(lease.done)
-		h.send(Message{Op: "datagramClosed", DatagramID: id[:]})
+		current.send(Message{Op: "datagramClosed", DatagramID: id[:]})
 	}()
 	if h.send(Message{Op: "incomingDatagram", DatagramID: id[:], DatagramKey: lease.keys[1][:], UDPPort: port, ProbeUDPPort: lease.probePort, Assist: lease.assist}) != nil {
 		return
@@ -887,7 +992,7 @@ func (s *Server) openDatagram(conn net.Conn, message Message, hosts map[string]*
 	case <-lease.hostReady:
 	case <-h.done:
 		return
-	case <-time.After(2500 * time.Millisecond):
+	case <-time.After(s.cfg.DatagramReadyTimeout):
 		WriteMessage(conn, Message{Op: "error", Error: "timeout"})
 		return
 	}
@@ -930,7 +1035,10 @@ func (s *Server) openDatagram(conn net.Conn, message Message, hosts map[string]*
 				return
 			}
 		case request.Op == "assist" && lease.assist && bytes.Equal(request.DatagramID, id[:]):
-			if !s.acceptAssist(h, request.DatagramID, 0, request.Candidates) {
+			s.mu.RLock()
+			current := lease.host
+			s.mu.RUnlock()
+			if !s.acceptAssist(current, request.DatagramID, 0, request.Candidates) {
 				return
 			}
 		default:
@@ -991,6 +1099,7 @@ func (s *Server) serveProbeUDP(conn net.PacketConn) {
 
 func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 	buffer := make([]byte, MaxDatagramPayload+DatagramOverhead+1)
+	scratch := make([]byte, 0, MaxDatagramPayload+DatagramOverhead)
 	for {
 		n, address, err := conn.ReadFrom(buffer)
 		if err != nil {
@@ -1010,9 +1119,10 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 			s.rejected.Add(1)
 			continue
 		}
-		sideKey := lease.keys[side]
 		s.mu.RUnlock()
-		packet, err := DecodeDatagram(buffer[:n], sideKey[:])
+		lease.macMu[side].Lock()
+		packet, err := decodeDatagram(buffer[:n], lease.mac(side))
+		lease.macMu[side].Unlock()
 		observed := observedUDPAddress(address)
 		if err != nil || !observed.IsValid() {
 			s.rejected.Add(1)
@@ -1080,7 +1190,6 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 		meter.reference(1)
 		lease.sequences[other]++
 		outSeq := lease.sequences[other]
-		otherKey := lease.keys[other]
 		lease.mu.Unlock()
 		s.mu.RUnlock()
 		if shouldWake {
@@ -1089,7 +1198,9 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 		packet.Side = other
 		packet.Downstream = true
 		packet.Sequence = outSeq
-		outgoing, err := EncodeDatagram(packet, otherKey[:])
+		lease.macMu[other].Lock()
+		outgoing, err := appendDatagram(scratch, packet, lease.mac(other))
+		lease.macMu[other].Unlock()
 		if err == nil {
 			if n, err := conn.WriteTo(outgoing, destination); err == nil && n == len(outgoing) {
 				s.forwarded.Add(uint64(len(packet.Payload)))
