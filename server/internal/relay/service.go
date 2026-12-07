@@ -2,8 +2,10 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -218,15 +220,39 @@ func (s *Service) SetEnabled(ctx context.Context, id string, enabled bool) error
 	})
 }
 
-// Ready finds the lowest usable node or a specific node containing a live registration.
-func (s *Service) Ready(ctx context.Context, db store.DBTX, preferred string) (Node, error) {
-	return readNode(db.QueryRowContext(ctx, `SELECT `+nodeFields+` FROM relay_nodes
+// Ready finds a specific usable node, or with no preference spreads hosts across the usable nodes.
+// A host keeps its node while the set of usable nodes is unchanged.
+func (s *Service) Ready(ctx context.Context, db store.DBTX, preferred, host string) (Node, error) {
+	rows, err := db.QueryContext(ctx, `SELECT `+nodeFields+` FROM relay_nodes
 		WHERE enabled=1 AND json_extract(health_json,'$.ticket')=1 AND json_extract(health_json,'$.checkedAt')>?
-		AND (?='' OR id=?) ORDER BY id LIMIT 1`, s.Ring.Clock.Now().Add(-healthLifetime).Unix(), preferred, preferred))
+		AND (?='' OR id=?) ORDER BY id`, s.Ring.Clock.Now().Add(-healthLifetime).Unix(), preferred, preferred)
+	if err != nil {
+		return Node{}, err
+	}
+	defer rows.Close()
+	var chosen Node
+	var best [sha256.Size]byte
+	for rows.Next() {
+		node, err := readNode(rows)
+		if err != nil {
+			return Node{}, err
+		}
+		weight := sha256.Sum256([]byte(node.ID + "\x00" + host))
+		if chosen.ID == "" || bytes.Compare(weight[:], best[:]) > 0 {
+			chosen, best = node, weight
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return Node{}, err
+	}
+	if chosen.ID == "" {
+		return Node{}, sql.ErrNoRows
+	}
+	return chosen, nil
 }
 
 func (s *Service) Available(ctx context.Context) (bool, error) {
-	_, err := s.Ready(ctx, s.DB, "")
+	_, err := s.Ready(ctx, s.DB, "", "")
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
