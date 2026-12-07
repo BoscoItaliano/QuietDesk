@@ -2517,6 +2517,7 @@ impl RelayHostRegistration {
             let mut latest_secret: Option<[u8; 32]> = None;
             let mut routes = HostRoutes::default();
             let link = RelayLink::default();
+            let mut route = RouteWatch::new(&config.endpoint);
             loop {
                 if *stop_rx.borrow() {
                     break;
@@ -2532,6 +2533,7 @@ impl RelayHostRegistration {
                     &status_ref,
                     &forward_endpoints,
                     &mut routes,
+                    &mut route,
                 )
                 .await;
                 if *stop_rx.borrow() {
@@ -2555,6 +2557,8 @@ impl RelayHostRegistration {
                             if *stop_rx.borrow() { break; }
                         }
                         _ = &mut retry => break,
+                        // A new network is the moment to retry, not the end of the backoff.
+                        _ = route.changed() => { backoff_ms = 500; break; }
                         _ = async { tokio::time::sleep_until(expiry.unwrap()).await }, if expiry.is_some() => routes.close(),
                     }
                 }
@@ -2623,6 +2627,53 @@ impl HostRoutes {
 
 const RELAY_HOST_RETAIN_GRACE: Duration = Duration::from_secs(30);
 
+/// Notices that the system now reaches the node from another local address, as after a move
+/// between Wi-Fi and cellular. Connecting a UDP socket only asks for the route and sends nothing.
+struct RouteWatch {
+    host: String,
+    port: u16,
+    poll: tokio::time::Interval,
+    local: Option<Option<IpAddr>>,
+}
+
+impl RouteWatch {
+    fn new(endpoint: &RelayEndpoint) -> Self {
+        let mut poll = tokio::time::interval(Duration::from_secs(2));
+        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        Self { host: endpoint.host.clone(), port: endpoint.port, poll, local: None }
+    }
+
+    async fn local_address(&self) -> Option<IpAddr> {
+        let probe = async {
+            for address in lookup_host((self.host.as_str(), self.port)).await.ok()? {
+                let bind: SocketAddr = if address.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
+                let Ok(socket) = UdpSocket::bind(bind).await else { continue };
+                if socket.connect(address).await.is_ok() {
+                    return socket.local_addr().ok().map(|local| local.ip());
+                }
+            }
+            None
+        };
+        tokio::time::timeout(Duration::from_secs(1), probe).await.ok().flatten()
+    }
+
+    /// Resolves when a route to the node appears from an address other than the last one seen.
+    async fn changed(&mut self) {
+        loop {
+            self.poll.tick().await;
+            let now = self.local_address().await;
+            if self.observe(now) {
+                return;
+            }
+        }
+    }
+
+    fn observe(&mut self, now: Option<IpAddr>) -> bool {
+        let before = self.local.replace(now);
+        now.is_some() && before.is_some_and(|before| before != now)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_host_registration_once(
     cfg: &RelayHostConfig,
@@ -2634,6 +2685,7 @@ async fn run_host_registration_once(
     status_slot: &Mutex<RelayHostStatus>,
     local_endpoints: &Arc<Mutex<HashSet<SocketAddr>>>,
     routes: &mut HostRoutes,
+    route: &mut RouteWatch,
 ) -> Result<()> {
     let mut reg_msg = RelayMessage::new(RelayOp::Register);
     reg_msg.device_id = Some(cfg.device_id.hyphenated().to_string());
@@ -2676,11 +2728,25 @@ async fn run_host_registration_once(
     let mut partial = Vec::new();
     // A session watches its own transport and resumes it; only then does the stream end.
     let watched = matches!(tls, RelayStream::Tls(_));
+    // After the route changes, the node must answer a ping by this time or the connection is redialed.
+    let mut answer_by: Option<tokio::time::Instant> = None;
 
     let outcome: Result<()> = loop {
         tokio::select! {
             _ = stop_rx.changed() => {
                 if *stop_rx.borrow() { break Ok(()); }
+            }
+            _ = route.changed() => {
+                link.network_changed();
+                if watched {
+                    if let Err(e) = write_relay_message(&mut tls, &RelayMessage::new(RelayOp::Ping)).await {
+                        break Err(e);
+                    }
+                    answer_by = Some(tokio::time::Instant::now() + Duration::from_secs(3));
+                }
+            }
+            _ = async { tokio::time::sleep_until(answer_by.unwrap()).await }, if answer_by.is_some() => {
+                break Err(DeskError::Network("中继登记连接无响应".into()));
             }
             Some(_) = tcp_circuits.join_next(), if !tcp_circuits.is_empty() => {}
             maybe_sig = ctrl_rx.recv() => {
@@ -2717,6 +2783,7 @@ async fn run_host_registration_once(
                     Err(e) => break Err(e),
                 };
                 last_received = tokio::time::Instant::now();
+                answer_by = None;
                 match msg.op {
                     RelayOp::Pong => {}
                     RelayOp::Ping => {
@@ -3073,6 +3140,21 @@ async fn run_host_udp_lease(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn route_watch_reports_only_a_route_from_another_address() {
+        let mut watch = RouteWatch::new(&RelayEndpoint { host: "127.0.0.1".into(), port: 9 });
+        assert_eq!(watch.local_address().await, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        let wifi = Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)));
+        let cellular = Some(IpAddr::V4(Ipv4Addr::new(10, 40, 3, 7)));
+        // The first observation is the baseline, and losing the route is not yet a new network.
+        assert!(!watch.observe(wifi));
+        assert!(!watch.observe(wifi));
+        assert!(!watch.observe(None));
+        assert!(watch.observe(wifi));
+        assert!(watch.observe(cellular));
+        assert!(!watch.observe(cellular));
+    }
 
     #[test]
     fn relay_messages_omit_absent_tickets_and_redact_credential_fields() {
