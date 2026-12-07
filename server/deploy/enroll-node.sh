@@ -118,7 +118,9 @@ elif [ "$kind" = headscale ]; then
         -v "$root/headscale.yaml:/etc/headscale/config.yaml:ro" -v "$project-data:/var/lib/headscale" \
         "$image" serve >/dev/null
 else
-    image='ghcr.io/nxiaok/quietdesk-relay:latest'
+    image_tag='ghcr.io/nxiaok/quietdesk-relay:latest'
+    docker pull "$image_tag" || fail "Could not pull $image_tag. The enrollment ticket has not been redeemed."
+    image="$(docker image inspect --format '{{.Id}}' "$image_tag")"
     https "$origin/node-enrollment/relay-keys" -o "$work/ticket.keys"
     tar -cf "$work/keys.tar" -C "$work" ticket.keys
     docker run --rm -i --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
