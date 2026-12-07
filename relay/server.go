@@ -277,7 +277,7 @@ func (s *Server) ServeWithProbe(listener net.Listener, udp net.PacketConn, probe
 		s.wg.Add(1)
 	}
 	if s.reporter != nil {
-		s.wg.Go(func() { s.reporter.run(s.lifetime, &s.meters) })
+		s.wg.Go(func() { s.reporter.run(s.lifetime, &s.meters, s.Snapshot) })
 	}
 	s.mu.Unlock()
 	if udp != nil {
@@ -354,6 +354,8 @@ func (s *Server) Close() error {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = s.reporter.report(ctx, &s.meters)
+		// Tells the account server to stop assigning this node at once instead of waiting for a failed probe.
+		_ = s.reporter.heartbeat(ctx, Snapshot{}, true)
 		s.reporter.client.CloseIdleConnections()
 	}
 	return nil
