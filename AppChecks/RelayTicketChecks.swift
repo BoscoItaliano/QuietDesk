@@ -285,9 +285,10 @@ private enum RelayTicketChecks {
         defer { extra.close() }
         try await echo(extra, payload: [39, 91])
         let fresh = sources.counts
-        try requireTicket(fresh.host == first.host + 1 && fresh.viewer == first.viewer + 1
+        // Opened beside control, the circuit rides a second session on each side, which takes a ticket too.
+        try requireTicket(fresh.host == first.host + 2 && fresh.viewer == first.viewer + 2
                           && localHost.roles.read().contains(.bulk),
-                          "Fresh viewer and host tickets were not acquired for the new bulk circuit")
+                          "Fresh viewer and host tickets were not acquired for the new bulk circuit and its session: \(fresh)")
         sources.useWrongTarget()
         let rejected = try? await connect(bridgePort, key: token.pairingKey, role: .video)
         rejected?.close()

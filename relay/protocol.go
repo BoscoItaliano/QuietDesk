@@ -63,6 +63,9 @@ type Message struct {
 	// Multiplexed sessions: the node issues both on a new session; a client returns both to resume it.
 	Session string `json:"session,omitempty"`
 	Resume  []byte `json:"resume,omitempty"`
+
+	// A viewer's hint, passed on to the host with `incoming`, that the circuit carries bulk traffic.
+	Bulk bool `json:"bulk,omitempty"`
 }
 
 // A candidate is an address hint for an assisted direct UDP path, never a routing instruction for the node.

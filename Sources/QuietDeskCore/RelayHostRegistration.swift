@@ -312,7 +312,7 @@ public final class RelayHostRegistration: @unchecked Sendable {
                     guard let circuit = message.circuitID, let registration = self.registration else { throw RelayServiceError.invalid }
                     if self.forwarders.count < 16 {
                         let id = UUID()
-                        let channel = try self.link.channel() ?? RelayTLSChannel(
+                        let channel = try self.link.channel(bulk: message.bulk == true) ?? RelayTLSChannel(
                             endpoint: self.endpoint, queue: self.queue, certificateAuthorities: self.authorities,
                             trustedCertificate: self.trustedCertificate, leafPin: self.leafPin)
                         let local = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: self.localPort)!, using: .tcp)

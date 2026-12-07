@@ -476,6 +476,9 @@ pub struct RelayMessage {
     pub session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_b64")]
     pub resume: Option<Vec<u8>>,
+    /// A viewer's hint on `connect`, passed to the host with `incoming`: the circuit carries bulk traffic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bulk: Option<bool>,
 }
 
 impl fmt::Debug for RelayMessage {
@@ -507,6 +510,7 @@ impl RelayMessage {
             device_online: None,
             session: None,
             resume: None,
+            bulk: None,
         }
     }
 
@@ -742,17 +746,28 @@ fn remember_mux_support(endpoint: &RelayEndpoint, trust: &RelayTrust) {
     }
 }
 
-/// The session one viewer bridge or host registration shares among its requests.
+type RelaySession = Arc<tokio::sync::Mutex<Option<mux::MuxClient>>>;
+
+/// The sessions one viewer bridge or host registration shares among its requests. Bulk circuits get a
+/// session of their own so their loss recovery cannot stall signaling and control.
 #[derive(Clone, Default)]
-struct RelayLink(Arc<tokio::sync::Mutex<Option<mux::MuxClient>>>);
+struct RelayLink {
+    session: RelaySession,
+    bulk: RelaySession,
+}
 
 impl RelayLink {
+    /// The same link with requests placed on its bulk session.
+    fn bulk(&self) -> Self {
+        Self { session: self.bulk.clone(), bulk: self.bulk.clone() }
+    }
+
     async fn stream(&self, credential: &RelayCredential, endpoint: &RelayEndpoint, trust: &RelayTrust) -> Option<DuplexStream> {
         let key = mux_support_key(endpoint, trust);
         if !MUX_SUPPORT.lock().unwrap().contains(&key) {
             return None;
         }
-        let mut session = self.0.lock().await;
+        let mut session = self.session.lock().await;
         if let Some(stream) = session.as_ref().and_then(mux::MuxClient::open) {
             return Some(stream);
         }
@@ -773,10 +788,12 @@ impl RelayLink {
     }
 
     fn network_changed(&self) {
-        if let Ok(session) = self.0.try_lock()
-            && let Some(client) = session.as_ref()
-        {
-            client.network_changed();
+        for session in [&self.session, &self.bulk] {
+            if let Ok(session) = session.try_lock()
+                && let Some(client) = session.as_ref()
+            {
+                client.network_changed();
+            }
         }
     }
 }
@@ -1875,6 +1892,8 @@ impl RelayViewerBridge {
         let link_tcp = link.clone();
         tokio::spawn(async move {
             let mut forwarders = JoinSet::new();
+            // The session dials control first; a circuit opened while one is live is video, bulk or a mapping.
+            let mut light = None;
             loop {
                 tokio::select! {
                     _ = stop_rx.changed() => {
@@ -1893,11 +1912,23 @@ impl RelayViewerBridge {
                         let c = cfg_tcp.clone();
                         let e = err_tcp.clone();
                         let link = link_tcp.clone();
-                        forwarders.spawn(async move {
-                            forward_viewer_tcp(local_stream, &c, &link, setup, &e).await;
+                        let bulk = light.is_some();
+                        let task = forwarders.spawn(async move {
+                            forward_viewer_tcp(local_stream, &c, &link, bulk, setup, &e).await;
                         });
+                        if !bulk {
+                            light = Some(task.id());
+                        }
                     }
-                    Some(_) = forwarders.join_next(), if !forwarders.is_empty() => {}
+                    Some(done) = forwarders.join_next_with_id(), if !forwarders.is_empty() => {
+                        let id = match done {
+                            Ok((id, ())) => id,
+                            Err(error) => error.id(),
+                        };
+                        if light == Some(id) {
+                            light = None;
+                        }
+                    }
                 }
             }
             forwarders.abort_all();
@@ -1964,9 +1995,11 @@ impl Drop for RelayViewerBridge {
     }
 }
 
-async fn open_viewer_tcp(cfg: &RelayViewerConfig, link: &RelayLink) -> Result<RelayStream> {
+async fn open_viewer_tcp(cfg: &RelayViewerConfig, link: &RelayLink, bulk: bool) -> Result<RelayStream> {
     let mut req = RelayMessage::new(RelayOp::Connect);
     req.device_id = Some(cfg.device_id.hyphenated().to_string());
+    req.bulk = bulk.then_some(true);
+    let link = &if bulk { link.bulk() } else { link.clone() };
     let (remote, reply) = cfg.credential.open_on(link, &cfg.endpoint, &cfg.trust, req, Duration::from_secs(12)).await?;
     match reply.op {
         RelayOp::Ready => Ok(remote),
@@ -1991,10 +2024,11 @@ async fn forward_viewer_tcp(
     mut local: TcpStream,
     cfg: &RelayViewerConfig,
     link: &RelayLink,
+    bulk: bool,
     mut setup: Option<oneshot::Sender<Result<()>>>,
     last_error: &Mutex<Option<String>>,
 ) {
-    let opening = open_viewer_tcp(cfg, link);
+    let opening = open_viewer_tcp(cfg, link, bulk);
     let result = if let Some(waiter) = &mut setup {
         tokio::select! {
             _ = waiter.closed() => return,
@@ -2634,7 +2668,7 @@ async fn run_host_registration_once(
                             let c = cfg.clone();
                             let reg_tok = registration.clone();
                             let local_endpoints = local_endpoints.clone();
-                            let link = link.clone();
+                            let link = if msg.bulk == Some(true) { link.bulk() } else { link.clone() };
                             tcp_circuits.spawn(async move {
                                 let _ = forward_host_tcp(c, &link, reg_tok, circuit_id, &local_endpoints).await;
                             });

@@ -319,6 +319,7 @@ async fn drive<T: AsyncRead + AsyncWrite>(shared: &Shared, transport: T, resumed
     let mut pending = Vec::with_capacity(HEADER_BYTES + FRAME_BYTES);
     let mut chunk = vec![0u8; 32 << 10];
     let mut silent_at = Instant::now() + SILENCE;
+    let mut idle_since = None;
     let mut ping = tokio::time::interval(PING_EVERY);
     ping.tick().await;
     let resumable = loop {
@@ -366,6 +367,13 @@ async fn drive<T: AsyncRead + AsyncWrite>(shared: &Shared, transport: T, resumed
                 for id in abandoned {
                     state.queue(RESET, id, None);
                     state.drop_stream(id);
+                }
+                // An unused session gives its connection back to the node; the link opens another when needed.
+                if !state.streams.is_empty() {
+                    idle_since = None;
+                } else if idle_since.get_or_insert_with(Instant::now).elapsed() >= LINGER {
+                    state.kill();
+                    break false;
                 }
             }
             _ = tokio::time::sleep_until(silent_at) => break true,

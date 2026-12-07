@@ -378,19 +378,21 @@ async fn go_relay_ticket_renews_circuits_on_the_same_qdax_route_without_interrup
         bridge.enable_peer_assist([77; 32]);
         let _ = paths.wait_for(|state| matches!(state, RelayPeerPathState::Direct(_))).await.unwrap();
 
+        // Opened beside control, so it rides the bridge's second session; that session takes a ticket too.
+        let mut video = tls::connect_trusted_auxiliary(bridge_addr, credential.id, &credential.key, AuxiliaryRole::Video).await.unwrap();
+        echo(&mut video, b"new video circuit").await;
         viewer.use_next(NextTicket::Expired);
         reject_circuit(&bridge).await;
         echo(&mut control, b"control still open").await;
-        let mut video = tls::connect_trusted_auxiliary(bridge_addr, credential.id, &credential.key, AuxiliaryRole::Video).await.unwrap();
-        echo(&mut video, b"new video circuit").await;
+        echo(&mut video, b"video still open").await;
         viewer.use_next(NextTicket::WrongTarget);
         let error = bridge.connect_tcp().await.unwrap_err();
         assert_eq!(error.to_string(), "中继节点不支持或未接受账号票据");
         media.send(b"lease still open").await.unwrap();
         let count = media.recv(&mut received).await.unwrap();
         assert_eq!(&received[..count], b"lease still open");
-        assert_eq!(viewer.count(), 8, "info, session, QDAX, control, datagram, expired, video, wrong target");
-        assert_eq!(host.count(), 6, "expired registration, refreshed registration, session and three successful accepts");
+        assert_eq!(viewer.count(), 9, "info, session, QDAX, control, datagram, bulk session, video, expired, wrong target");
+        assert_eq!(host.count(), 7, "expired registration, refreshed registration, two sessions and three successful accepts");
 
         drop(video);
         drop(control);
@@ -596,8 +598,8 @@ async fn host_requests_share_one_session_that_resumes_on_a_new_connection() {
             assert_eq!(&received, b"before");
             circuits.push((viewer, desktop));
         }
-        // The registration's own connection, then one session for both accepted circuits.
-        assert_eq!(opened.load(Ordering::SeqCst), 2);
+        // The registration's own connection, a session for the first circuit and one for the circuit hinted as bulk.
+        assert_eq!(opened.load(Ordering::SeqCst), 3);
 
         for link in links.lock().unwrap().drain(..) {
             link.abort();
@@ -624,15 +626,15 @@ async fn host_requests_share_one_session_that_resumes_on_a_new_connection() {
             assert_eq!(&received, b"after!");
         }
         statuses.wait_for(|count| *count == 2).await.unwrap();
-        // One connection resumed the session; the new registration is a stream on it.
-        assert_eq!(opened.load(Ordering::SeqCst), 3);
+        // One connection resumed each session; the new registration is a stream on the first.
+        assert_eq!(opened.load(Ordering::SeqCst), 5);
         let mut viewer = bridge.connect_tcp().await.unwrap();
         let (mut desktop, _) = listener.accept().await.unwrap();
         viewer.write_all(b"again!").await.unwrap();
         let mut received = [0; 6];
         desktop.read_exact(&mut received).await.unwrap();
         assert_eq!(&received, b"again!");
-        assert_eq!(opened.load(Ordering::SeqCst), 3);
+        assert_eq!(opened.load(Ordering::SeqCst), 5);
         bridge.stop();
         registration.stop();
         // Stopping releases the registration at once; the node would otherwise hold it for its grace.

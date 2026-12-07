@@ -1001,3 +1001,15 @@ func BenchmarkDatagramReencode(b *testing.B) {
 		}
 	}
 }
+
+func TestIncomingCarriesTheViewersBulkHint(t *testing.T) {
+	f := newFixture(t, Config{})
+	registration, _ := f.register(t, deviceA, randomKey(t))
+	for _, bulk := range []bool{false, true} {
+		viewer := f.dial(t)
+		write(t, viewer, Message{Op: "connect", DeviceID: deviceA, AccessKey: f.access, Bulk: bulk})
+		if incoming := read(t, registration, "incoming"); incoming.Bulk != bulk {
+			t.Fatalf("bulk hint %v reached the host as %v", bulk, incoming.Bulk)
+		}
+	}
+}
