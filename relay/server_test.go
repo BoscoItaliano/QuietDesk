@@ -220,7 +220,7 @@ func TestNodeInfoRequiresAuthenticationAndReportsRegistration(t *testing.T) {
 	if info := request(f.access, "invalid", "error"); info.Error != "protocol" {
 		t.Fatalf("invalid device ID did not get a protocol error: %+v", info)
 	}
-	expected := []string{"tcp", "info", "udp", "assist", "retain"}
+	expected := []string{"tcp", "info", "mux1", "udp", "assist", "retain"}
 	info := request(f.access, "", "nodeInfo")
 	if info.DeviceOnline != nil {
 		t.Fatal("info without a device ID included an online status")
@@ -248,7 +248,7 @@ func TestNodeInfoCapabilitiesWithoutDatagramListeners(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if capabilities := server.capabilities(); !slices.Equal(capabilities, []string{"tcp", "info", "retain"}) {
+	if capabilities := server.capabilities(); !slices.Equal(capabilities, []string{"tcp", "info", "mux1", "retain"}) {
 		t.Fatalf("unexpected TCP-only capabilities: %v", capabilities)
 	}
 }
@@ -757,7 +757,7 @@ func TestAssistedLeaseAnnouncesTwoDistinctReflexiveMappings(t *testing.T) {
 	t.Cleanup(func() { probe.Close() })
 	f := newFixtureWithProbe(t, Config{}, false, false, false, probe)
 	probeAddress := probe.LocalAddr().(*net.UDPAddr)
-	capabilities := []string{"tcp", "info", "udp", "assist", "dualProbe", "retain"}
+	capabilities := []string{"tcp", "info", "mux1", "udp", "assist", "dualProbe", "retain"}
 	nodeInfo := f.dial(t)
 	write(t, nodeInfo, Message{Op: "info", AccessKey: f.access})
 	assertNodeMetadata(t, read(t, nodeInfo, "nodeInfo"), capabilities)

@@ -77,6 +77,7 @@ type Server struct {
 	circuits        map[string]*circuit
 	datagrams       map[[16]byte]*datagramLease
 	connections     map[net.Conn]struct{}
+	muxes           map[string]*muxSession
 	listener        net.Listener
 	udp             net.PacketConn
 	probeUDP        net.PacketConn
@@ -218,7 +219,7 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	cfg.UsageKey = nil
 	s := &Server{cfg: cfg, ticketTCPIdle: ticketTCPIdle, hosts: make(map[string]*host), ticketHosts: make(map[string]*host), owners: make(map[string]string), pendingOwners: make(map[string]bool),
-		circuits: make(map[string]*circuit), datagrams: make(map[[16]byte]*datagramLease), connections: make(map[net.Conn]struct{}),
+		circuits: make(map[string]*circuit), datagrams: make(map[[16]byte]*datagramLease), connections: make(map[net.Conn]struct{}), muxes: make(map[string]*muxSession),
 		slots: make(chan struct{}, cfg.MaxConnections), reporter: reporter, closedDone: make(chan struct{}),
 		meters: meterBook{limit: max(1024, 4*cfg.MaxConnections), meters: make(map[[32]byte]*ticketMeter)}}
 	if len(cfg.AccessKey) != 0 && cfg.StatePath != "" {
@@ -334,6 +335,10 @@ func (s *Server) Close() error {
 	for conn := range s.connections {
 		connections = append(connections, conn)
 	}
+	sessions := make([]*muxSession, 0, len(s.muxes))
+	for _, session := range s.muxes {
+		sessions = append(sessions, session)
+	}
 	s.mu.Unlock()
 	s.cancel()
 	defer close(s.closedDone)
@@ -348,6 +353,9 @@ func (s *Server) Close() error {
 	}
 	for _, conn := range connections {
 		conn.Close()
+	}
+	for _, session := range sessions {
+		session.kill(net.ErrClosed)
 	}
 	s.wg.Wait()
 	if s.reporter != nil {
@@ -405,10 +413,27 @@ func (s *Server) handle(conn net.Conn) {
 	if err != nil {
 		return
 	}
+	s.serve(conn, true)
+}
+
+// serve handles one request on a TLS connection or, when direct is false, on a stream of a mux session.
+func (s *Server) serve(conn net.Conn, direct bool) {
 	conn.SetDeadline(time.Now().Add(s.cfg.HandshakeTimeout))
 	message, err := ReadMessage(conn)
 	if err != nil {
 		return
+	}
+	if message.Op == "mux" {
+		if !direct {
+			WriteMessage(conn, Message{Op: "error", Error: "unsupported"})
+			return
+		}
+		// The resume secret was issued to an authenticated client and stands in for its credential,
+		// which may have expired since.
+		if message.Session != "" {
+			s.resumeMux(conn, message)
+			return
+		}
 	}
 	ticketAuth := message.Ticket != nil && len(s.cfg.TicketKeys) != 0
 	hosts := s.hosts
@@ -440,7 +465,7 @@ func (s *Server) handle(conn net.Conn) {
 			return
 		}
 		message.DeviceID = strings.ToLower(message.DeviceID)
-		if (message.Op != "info" || message.DeviceID != "") && !devicePattern.MatchString(message.DeviceID) {
+		if (message.Op != "info" && message.Op != "mux" || message.DeviceID != "") && !devicePattern.MatchString(message.DeviceID) {
 			WriteMessage(conn, Message{Op: "error", Error: "protocol"})
 			return
 		}
@@ -465,15 +490,96 @@ func (s *Server) handle(conn net.Conn) {
 		s.openDatagram(conn, message, hosts, meter)
 	case "info":
 		s.nodeInfo(conn, message, hosts, ticketAuth)
+	case "mux":
+		s.openMux(conn)
 	default:
 		WriteMessage(conn, Message{Op: "error", Error: "unsupported"})
 	}
 }
 
+// openMux turns an authenticated connection into the first transport of a new session.
+func (s *Server) openMux(conn net.Conn) {
+	id, err := randomHex()
+	secret := make([]byte, 32)
+	if _, secretErr := rand.Read(secret); err != nil || secretErr != nil {
+		return
+	}
+	session := newMuxSession(id, secret, false)
+	session.ended = func() { s.mu.Lock(); delete(s.muxes, id); s.mu.Unlock() }
+	session.accept = func(stream *muxStream) {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			stream.reset()
+			return
+		}
+		select {
+		case s.slots <- struct{}{}:
+		default:
+			s.mu.Unlock()
+			stream.reset()
+			return
+		}
+		s.wg.Add(1)
+		s.mu.Unlock()
+		go func() {
+			defer s.wg.Done()
+			defer func() { stream.Close(); <-s.slots }()
+			s.serve(stream, false)
+		}()
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.muxes[id] = session
+	s.wg.Add(1)
+	s.mu.Unlock()
+	go func() { defer s.wg.Done(); session.write() }()
+	if WriteMessage(conn, Message{Op: "muxReady", Session: id, Resume: secret,
+		ServerVersion: NormalizedServerVersion(), Capabilities: s.capabilities()}) != nil || !session.attach(conn, false) {
+		session.kill(errMuxExpired)
+		return
+	}
+	s.serveMux(session, conn)
+}
+
+func (s *Server) resumeMux(conn net.Conn, message Message) {
+	s.mu.RLock()
+	session := s.muxes[message.Session]
+	s.mu.RUnlock()
+	if session == nil || subtle.ConstantTimeCompare(message.Resume, session.secret) != 1 {
+		WriteMessage(conn, Message{Op: "error", Error: "expired"})
+		return
+	}
+	if WriteMessage(conn, Message{Op: "muxReady", Session: session.id}) == nil && session.attach(conn, true) {
+		s.serveMux(session, conn)
+	}
+}
+
+// serveMux reads one transport of a session. A session left without a transport for the
+// registration grace is closed together with all of its streams.
+func (s *Server) serveMux(session *muxSession, conn net.Conn) {
+	conn.SetDeadline(time.Time{})
+	session.read(conn, s.cfg.IdleTimeout)
+	session.mu.Lock()
+	attached := session.attached
+	session.mu.Unlock()
+	time.AfterFunc(s.cfg.RegistrationGrace, func() {
+		session.mu.Lock()
+		expired := session.attached == attached && session.conn == nil
+		session.mu.Unlock()
+		if expired {
+			session.kill(errMuxExpired)
+		}
+	})
+}
+
 func (s *Server) capabilities() []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	capabilities := []string{"tcp", "info"}
+	capabilities := []string{"tcp", "info", "mux1"}
 	if s.udp != nil {
 		capabilities = append(capabilities, "udp", "assist")
 	}
