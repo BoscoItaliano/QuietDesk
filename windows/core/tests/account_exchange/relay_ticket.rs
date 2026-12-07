@@ -473,3 +473,68 @@ async fn authenticated_node_info_without_the_ticket_capability_fails_before_publ
     assert_eq!(result.err().unwrap().to_string(), "此中继节点不支持账号票据，请升级节点");
     timeout(WAIT, node).await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn established_circuit_survives_a_dropped_host_registration() {
+    let directory = FixtureDir::new();
+    let identity = Identity::new();
+    let (_relay, endpoint) = start_relay(&directory, &identity, None);
+    timeout(WAIT, async {
+        // Only the host's connections cross this proxy; its first one is the registration.
+        let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let proxied = RelayEndpoint { host: endpoint.host.clone(), port: proxy.local_addr().unwrap().port() };
+        let upstream = (Ipv4Addr::LOCALHOST, endpoint.port);
+        let (first, registration_link) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut first = Some(first);
+            while let Ok((mut inbound, _)) = proxy.accept().await {
+                let link = tokio::spawn(async move {
+                    let mut outbound = TcpStream::connect(upstream).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                });
+                if let Some(first) = first.take() {
+                    let _ = first.send(link);
+                }
+            }
+        });
+        let host_id = Uuid::new_v4();
+        let credential = RelayCredential::AccessKey([0x42; 32]);
+        let (listener, _udp) = desktop_listeners().await;
+        let (status, mut statuses) = watch::channel(0usize);
+        let registration = RelayHostRegistration::start(RelayHostConfig {
+            endpoint: proxied,
+            credential: credential.clone(),
+            trust: identity.pin(),
+            device_id: host_id,
+            owner_key: [23; 32],
+            local_port: listener.local_addr().unwrap().port(),
+            peer_assist: RelayPeerAssistMode::Off,
+            on_status: Some(Arc::new(move |state| {
+                if state == RelayHostStatus::Online {
+                    status.send_modify(|count| *count += 1);
+                }
+            })),
+            on_peer_path: None,
+        });
+        statuses.wait_for(|count| *count == 1).await.unwrap();
+        let mut config = viewer_config(endpoint, identity.pin(), credential, host_id);
+        config.udp_enabled = false;
+        let bridge = RelayViewerBridge::start(config).await.unwrap();
+        let mut viewer = bridge.connect_tcp().await.unwrap();
+        let (mut desktop, _) = listener.accept().await.unwrap();
+        viewer.write_all(b"before").await.unwrap();
+        let mut received = [0; 6];
+        desktop.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"before");
+
+        registration_link.await.unwrap().abort();
+        statuses.wait_for(|count| *count == 2).await.unwrap();
+        desktop.write_all(b"after!").await.unwrap();
+        viewer.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"after!");
+        bridge.stop();
+        registration.stop();
+    })
+    .await
+    .unwrap();
+}

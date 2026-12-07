@@ -2192,15 +2192,28 @@ impl RelayHostRegistration {
         tokio::spawn(async move {
             let mut backoff_ms: u64 = 1_000;
             let mut latest_secret: Option<[u8; 32]> = None;
+            let mut routes = HostRoutes::default();
             loop {
                 if *stop_rx.borrow() {
                     break;
                 }
                 report_host_status(&status_ref, config.on_status.as_ref(), RelayHostStatus::Connecting);
-                let run_res =
-                    run_host_registration_once(&config, &ctrl_sender, &mut ctrl_rx, &mut stop_rx, &mut latest_secret, &status_ref, &forward_endpoints).await;
+                let run_res = run_host_registration_once(
+                    &config,
+                    &ctrl_sender,
+                    &mut ctrl_rx,
+                    &mut stop_rx,
+                    &mut latest_secret,
+                    &status_ref,
+                    &forward_endpoints,
+                    &mut routes,
+                )
+                .await;
                 if *stop_rx.borrow() {
                     break;
+                }
+                if routes.registered_at.take().is_some_and(|at| at.elapsed() >= Duration::from_secs(30)) {
+                    backoff_ms = 1_000;
                 }
                 if let Err(err) = run_res {
                     report_host_status(&status_ref, config.on_status.as_ref(), RelayHostStatus::Failed(err.to_string()));
@@ -2208,14 +2221,21 @@ impl RelayHostRegistration {
                         break;
                     }
                 }
-                tokio::select! {
-                    _ = stop_rx.changed() => {
-                        if *stop_rx.borrow() { break; }
+                let retry = tokio::time::sleep(Duration::from_millis(backoff_ms));
+                tokio::pin!(retry);
+                loop {
+                    let expiry = routes.retained_until;
+                    tokio::select! {
+                        _ = stop_rx.changed() => {
+                            if *stop_rx.borrow() { break; }
+                        }
+                        _ = &mut retry => break,
+                        _ = async { tokio::time::sleep_until(expiry.unwrap()).await }, if expiry.is_some() => routes.close(),
                     }
-                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
                 }
                 backoff_ms = (backoff_ms * 2).min(15_000);
             }
+            routes.close();
         });
 
         Self { ctrl_tx, stop_tx, status, local_endpoints }
@@ -2257,6 +2277,28 @@ fn report_host_status(slot: &Mutex<RelayHostStatus>, cb: Option<&Arc<dyn Fn(Rela
     }
 }
 
+/// Forwards that may outlive one registration when the node advertises `retain`.
+#[derive(Default)]
+struct HostRoutes {
+    tcp_circuits: JoinSet<()>,
+    udp_leases: HashMap<[u8; 16], mpsc::UnboundedSender<HostLeaseSignal>>,
+    retained_until: Option<tokio::time::Instant>,
+    registered_at: Option<tokio::time::Instant>,
+}
+
+impl HostRoutes {
+    fn close(&mut self) {
+        self.retained_until = None;
+        self.tcp_circuits.abort_all();
+        for (_, tx) in self.udp_leases.drain() {
+            let _ = tx.send(HostLeaseSignal::Close);
+        }
+    }
+}
+
+const RELAY_HOST_RETAIN_GRACE: Duration = Duration::from_secs(30);
+
+#[allow(clippy::too_many_arguments)]
 async fn run_host_registration_once(
     cfg: &RelayHostConfig,
     ctrl_sender: &mpsc::UnboundedSender<HostControlSignal>,
@@ -2265,6 +2307,7 @@ async fn run_host_registration_once(
     latest_secret: &mut Option<[u8; 32]>,
     status_slot: &Mutex<RelayHostStatus>,
     local_endpoints: &Arc<Mutex<HashSet<SocketAddr>>>,
+    routes: &mut HostRoutes,
 ) -> Result<()> {
     let mut reg_msg = RelayMessage::new(RelayOp::Register);
     reg_msg.device_id = Some(cfg.device_id.hyphenated().to_string());
@@ -2283,6 +2326,7 @@ async fn run_host_registration_once(
         return Err(DeskError::invalid("中继注册响应无效"));
     }
     cfg.credential.require_capability(&reply)?;
+    let retains = reply.capabilities.as_deref().is_some_and(|caps| caps.iter().any(|cap| cap == "retain"));
     let Some(registration) = reply.registration.filter(|s| s.len() == 64) else {
         return Err(DeskError::invalid("中继注册令牌无效"));
     };
@@ -2292,10 +2336,16 @@ async fn run_host_registration_once(
     }
     report_host_status(status_slot, cfg.on_status.as_ref(), RelayHostStatus::Online);
 
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+    // A node without `retain` already dropped whatever the previous registration carried.
+    if !retains {
+        routes.close();
+    }
+    routes.retained_until = None;
+    routes.registered_at = Some(tokio::time::Instant::now());
+    let HostRoutes { tcp_circuits, udp_leases, .. } = &mut *routes;
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
     heartbeat.tick().await;
-    let mut tcp_circuits = JoinSet::new();
-    let mut udp_leases: HashMap<[u8; 16], mpsc::UnboundedSender<HostLeaseSignal>> = HashMap::new();
+    let mut last_received = tokio::time::Instant::now();
 
     let outcome: Result<()> = loop {
         tokio::select! {
@@ -2324,6 +2374,9 @@ async fn run_host_registration_once(
                 }
             }
             _ = heartbeat.tick() => {
+                if last_received.elapsed() > Duration::from_secs(12) {
+                    break Err(DeskError::Network("中继登记连接无响应".into()));
+                }
                 if let Err(e) = write_relay_message(&mut tls, &RelayMessage::new(RelayOp::Ping)).await {
                     break Err(e);
                 }
@@ -2333,6 +2386,7 @@ async fn run_host_registration_once(
                     Ok(m) => m,
                     Err(e) => break Err(e),
                 };
+                last_received = tokio::time::Instant::now();
                 match msg.op {
                     RelayOp::Pong => {}
                     RelayOp::Ping => {
@@ -2405,9 +2459,11 @@ async fn run_host_registration_once(
         }
     };
 
-    tcp_circuits.abort_all();
-    for (_, tx) in udp_leases {
-        let _ = tx.send(HostLeaseSignal::Close);
+    let transient = matches!(outcome, Err(DeskError::Network(_)));
+    if retains && transient && !*stop_rx.borrow() && !(routes.tcp_circuits.is_empty() && routes.udp_leases.is_empty()) {
+        routes.retained_until = Some(tokio::time::Instant::now() + RELAY_HOST_RETAIN_GRACE);
+    } else {
+        routes.close();
     }
     outcome
 }
