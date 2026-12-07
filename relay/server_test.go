@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -62,6 +63,9 @@ func (socket blockedDatagramSocket) ReadFrom(data []byte) (int, net.Addr, error)
 
 type privatePortSocket struct{ net.PacketConn }
 
+// Sockets a fixture opens on its UDP port.
+var fixtureDatagramSockets = 1
+
 func (socket privatePortSocket) LocalAddr() net.Addr {
 	address := *socket.PacketConn.LocalAddr().(*net.UDPAddr)
 	address.Port = 9
@@ -98,6 +102,7 @@ func newFixtureWithProbe(t *testing.T, cfg Config, blocked, privatePort, ipv6Dat
 	// The node serves TCP and UDP on one port number; retry when an unrelated local socket already holds the UDP side.
 	var listener net.Listener
 	var udp net.PacketConn
+	var shards []net.PacketConn
 	for attempt := 1; udp == nil; attempt++ {
 		candidate, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{certificate}, PrivateKey: key}}, MinVersion: tls.VersionTLS12})
 		if err != nil {
@@ -118,7 +123,7 @@ func newFixtureWithProbe(t *testing.T, cfg Config, blocked, privatePort, ipv6Dat
 			}
 			t.Cleanup(func() { blackhole.Close() })
 		}
-		packets, err := net.ListenPacket("udp", udpAddress)
+		sockets, err := ListenDatagrams(udpAddress, fixtureDatagramSockets)
 		if err != nil {
 			candidate.Close()
 			if attempt < 20 {
@@ -126,7 +131,7 @@ func newFixtureWithProbe(t *testing.T, cfg Config, blocked, privatePort, ipv6Dat
 			}
 			t.Fatal(err)
 		}
-		listener, udp = candidate, packets
+		listener, udp, shards = candidate, sockets[0], sockets[1:]
 	}
 	server, err := NewServer(cfg)
 	if err != nil {
@@ -144,7 +149,9 @@ func newFixtureWithProbe(t *testing.T, cfg Config, blocked, privatePort, ipv6Dat
 	}
 	go func() {
 		var err error
-		if probe == nil {
+		if len(shards) != 0 {
+			err = server.ServeDatagrams(listener, append([]net.PacketConn{packets}, shards...), probe)
+		} else if probe == nil {
 			err = server.Serve(listener, packets)
 		} else {
 			err = server.ServeWithProbe(listener, packets, probe)
@@ -1078,5 +1085,54 @@ func TestShortDatagramsReachOnlyTheSideThatSendsThem(t *testing.T) {
 	vector, _ := EncodeDatagram(Datagram{Side: 1, Downstream: true, Sequence: 0x0102_0304_0506, ID: [16]byte{15: 7}, Payload: []byte{0, 128, 255}, Short: true}, make([]byte, 32))
 	if hex.EncodeToString(vector) != "a3000000000000000000000000000000070102030405060080ff5bbfed9c70626b39d86fb7eec1bd98d1" {
 		t.Fatal("Go and native short datagram contracts diverged")
+	}
+}
+
+func TestDatagramsForwardAcrossSocketsSharingThePort(t *testing.T) {
+	fixtureDatagramSockets = 4
+	defer func() { fixtureDatagramSockets = 1 }()
+	f := newFixture(t, Config{})
+	registration, _ := f.register(t, deviceA, randomKey(t))
+	lease := f.dial(t)
+	write(t, lease, Message{Op: "datagram", DeviceID: deviceA, AccessKey: f.access})
+	host := read(t, registration, "incomingDatagram")
+	var id [16]byte
+	copy(id[:], host.DatagramID)
+	keys := [2][]byte{nil, host.DatagramKey}
+	var sequences [2]uint64
+	// Every packet leaves a new source port, so the kernel may hand it to any of the node's sockets.
+	exchange := func(side byte, payload string, receiver *net.UDPConn) *net.UDPConn {
+		socket, err := net.DialUDP("udp", nil, f.udpAddress)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { socket.Close() })
+		socket.SetDeadline(time.Now().Add(3 * time.Second))
+		sequences[side]++
+		packet, _ := EncodeDatagram(Datagram{Side: side, Sequence: sequences[side], ID: id, Payload: []byte(payload), Short: true}, keys[side])
+		socket.Write(packet)
+		if receiver != nil {
+			buffer := make([]byte, 2048)
+			n, err := receiver.Read(buffer)
+			if err != nil {
+				t.Fatalf("%q was not forwarded: %v", payload, err)
+			}
+			if got, err := DecodeDatagram(buffer[:n], keys[1-side]); err != nil || string(got.Payload) != payload {
+				t.Fatalf("%q arrived as %q: %v", payload, got.Payload, err)
+			}
+		}
+		return socket
+	}
+	hostSocket := exchange(1, "", nil)
+	keys[0] = read(t, lease, "datagramReady").DatagramKey
+	viewerSocket := exchange(0, "", nil)
+	until(t, func() bool {
+		f.server.mu.Lock()
+		defer f.server.mu.Unlock()
+		return f.server.datagrams[id].addresses[0] != nil
+	})
+	for round := range 24 {
+		viewerSocket = exchange(0, "to host "+strconv.Itoa(round), hostSocket)
+		hostSocket = exchange(1, "to viewer "+strconv.Itoa(round), viewerSocket)
 	}
 }
