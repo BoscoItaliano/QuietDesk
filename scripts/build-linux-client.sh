@@ -44,13 +44,19 @@ export LC_ALL=C
 umask 022
 
 channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' windows/rust-toolchain.toml)"
-version="$(python3 - <<'PY'
-from scripts.version import ROOT, configuration
+# A release build passes its allocated version; the binary reads the same two variables.
+read -r QUIETDESK_VERSION QUIETDESK_BUILD_NUMBER < <(python3 - <<'PY'
+import os
+from scripts.version import ROOT, build_number, configuration, parse_version
 
 release = configuration(ROOT)
-print(f"{release['version']}-{release['build']}")
+version = os.environ.get("QUIETDESK_VERSION") or release["version"]
+parse_version(version)
+print(version, build_number(os.environ.get("QUIETDESK_BUILD_NUMBER") or release["build"]))
 PY
-)"
+)
+export QUIETDESK_VERSION QUIETDESK_BUILD_NUMBER
+version="$QUIETDESK_VERSION-$QUIETDESK_BUILD_NUMBER"
 
 stage="$(mktemp -d "$build/stage.XXXXXXXX")"
 trap 'rm -rf -- "$stage"' EXIT
@@ -60,6 +66,14 @@ install -d -m 0755 "$package/DEBIAN" "$package/usr/bin" "$package/usr/lib/quietd
 cargo "+$channel" build --manifest-path windows/Cargo.toml --locked --release --jobs 2 \
     --target "$target" --package quietdesk-linux ${cargo_features[@]+"${cargo_features[@]}"}
 install -m 0755 "$CARGO_TARGET_DIR/$target/release/quietdesk" "$package/usr/bin/quietdesk"
+if [[ "${QUIETDESK_LINUX_CLI_ONLY:-0}" != 1 ]]; then
+    # Desktop builds are native, so the packaged binary can confirm the version it reports.
+    reported="$("$package/usr/bin/quietdesk" --version)"
+    if [[ "$reported" != "QuietDesk $QUIETDESK_VERSION ($QUIETDESK_BUILD_NUMBER)" ]]; then
+        echo "Built client reports '$reported', expected $version" >&2
+        exit 1
+    fi
+fi
 CGO_ENABLED=0 GOOS=linux GOARCH="$architecture" go -C tailnet build -p 2 -mod=readonly -trimpath -buildvcs=false \
     -ldflags '-s -w -buildid=' -o "$package/usr/lib/quietdesk/quietdesk-account-bridge" .
 

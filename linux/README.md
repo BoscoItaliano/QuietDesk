@@ -2,6 +2,10 @@
 
 The Linux client includes a native remote desktop viewer, attended X11 and Wayland sharing, account sign-in, and an authenticated LAN pairing check. It uses the shared Rust viewer and the existing Go account bridge. The package installs the QuietDesk launcher and its per-user account helper.
 
+## Download a Debian package
+
+GitHub Releases carry `quietdesk-client_VERSION-BUILD_amd64.deb` and `_arm64.deb` with a `.sha256` file each. They are built on Ubuntu 24.04 and depend on that release's SDL2 and FFmpeg libraries. On another distribution, build the package there. The client has no in-app update, so install a newer package to upgrade.
+
 ## Build a Debian package
 
 Build on a Debian-family system for the matching amd64 or arm64 architecture. Use the Rust version pinned in `windows/rust-toolchain.toml` and the Go toolchain declared by `tailnet/go.mod`. For a Debian 12 build host, install the development packages and build:

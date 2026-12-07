@@ -38,8 +38,17 @@ struct Version {
 }
 
 fn version() -> Version {
-    serde_json::from_str(include_str!("../../../version.json"))
-        .expect("valid repository version.json")
+    let mut version: Version = serde_json::from_str(include_str!("../../../version.json"))
+        .expect("valid repository version.json");
+    // A release build is given the version allocated to it.
+    if let Some(release) = option_env!("QUIETDESK_VERSION") {
+        version.version = release.into();
+    }
+    if let Some(build) = option_env!("QUIETDESK_BUILD_NUMBER").and_then(|build| build.parse().ok())
+    {
+        version.build = build;
+    }
+    version
 }
 
 fn secret(input: &mut impl BufRead, limit: u64) -> Result<String> {
