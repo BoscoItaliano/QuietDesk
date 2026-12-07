@@ -306,7 +306,7 @@ impl Host {
                     _ if !sharing => Vec::new(),
                     ip if ip.is_unspecified() => addresses(),
                     // The service answers on this address only.
-                    ip => vec![ip.to_string()],
+                    ip => vec![ip.to_canonical().to_string()],
                 },
             );
             if announced.as_ref() != Some(&status) {
