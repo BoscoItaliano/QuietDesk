@@ -107,13 +107,12 @@ final class RelayMuxSession {
                     if case .failure(let error) = result, (error as? RelayTransportError)?.retryable == true { return }
                     guard self.identifier == nil else { self.kill(); return }
                     RelayMuxSupport.forget(self.endpoint)
-                    // Rejected credentials end the requests as they would on their own connections; anything
-                    // else looks like a lost connection, and the retry goes to the node directly.
-                    switch result {
-                    case .success(let reply) where reply.error == .unauthorized: self.kill(RelayServiceError.unauthorized)
-                    case .failure(let error as RelayTransportError): self.kill(error)
-                    default: self.kill()
-                    }
+                    // A wrong access key ends the requests as it would on their own connections. Anything else,
+                    // a refused ticket included, may only mean the node no longer offers sessions: the requests
+                    // end like a lost connection and the retry asks the node directly.
+                    if case .success(let reply) = result, reply.error == .unauthorized, !self.credential.usesTicket {
+                        self.kill(RelayServiceError.unauthorized)
+                    } else { self.kill() }
                     return
                 }
                 if self.identifier == nil {
@@ -131,8 +130,8 @@ final class RelayMuxSession {
                 channel.request(RelayMessage(.mux), credential: self.credential, timeout: 5, completion: answered)
             }
         }
-        channel.onClose = { [weak self, weak channel] _ in
-            guard let self, let channel else { return }; self.lost(channel)
+        channel.onClose = { [weak self, weak channel] error in
+            guard let self, let channel else { return }; self.lost(channel, error)
         }
         channel.start()
     }
@@ -194,14 +193,16 @@ final class RelayMuxSession {
         lost(channel)
     }
 
-    private func lost(_ channel: RelayTLSChannel) {
+    private func lost(_ channel: RelayTLSChannel, _ error: Error? = nil) {
         guard transport === channel else { return }
         transport = nil; attached = false; ready = false; writing = false
         control = Data(); inbound = Data(); syncing = nil
         timer?.cancel(); timer = nil
         guard !dead else { return }
         // The node drops a session that holds no stream as soon as its transport is gone.
-        guard identifier != nil, !streams.isEmpty else { kill(); return }
+        // Before a session exists its requests fail as their own connections would, certificate and proxy errors included.
+        guard identifier != nil else { kill(error); return }
+        guard !streams.isEmpty else { kill(); return }
         let now = DispatchTime.now()
         guard let until = resumeUntil else {
             resumeUntil = now + Self.resumeFor
