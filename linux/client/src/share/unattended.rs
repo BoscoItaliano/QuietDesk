@@ -89,7 +89,8 @@ fn host_name() -> String {
 }
 
 fn open_account(directory: &Path) -> Result<Bridge> {
-    Bridge::open_at(directory.join("account"), &host_name())
+    // The account offers a device to viewers only when it says it can host an account exchange.
+    Bridge::open_at(directory.join("account"), &host_name(), &["host", "qdax1"])
 }
 
 #[derive(Deserialize)]
@@ -265,7 +266,7 @@ impl Host {
     }
 
     /// Keeps the account's view of this host current, and drops grants the account no longer backs.
-    async fn follow_account(self: Arc<Self>, directory: PathBuf, port: u16) {
+    async fn follow_account(self: Arc<Self>, directory: PathBuf, bound: SocketAddr) {
         let mut announced = None;
         let mut owner = None;
         loop {
@@ -299,11 +300,19 @@ impl Host {
             }
             let sharing = policy.is_some();
             *self.policy.lock().unwrap() = policy;
-            let status = (sharing, if sharing { addresses() } else { Vec::new() });
+            let status = (
+                sharing,
+                match bound.ip() {
+                    _ if !sharing => Vec::new(),
+                    ip if ip.is_unspecified() => addresses(),
+                    // The service answers on this address only.
+                    ip => vec![ip.to_string()],
+                },
+            );
             if announced.as_ref() != Some(&status) {
                 let sent = self.bridge.request(
                     "account.host.set",
-                    json!({"sharing": status.0, "port": port, "udp": false, "lan": status.1}),
+                    json!({"sharing": status.0, "port": bound.port(), "udp": false, "lan": status.1}),
                 );
                 announced = sent.is_ok().then_some(status);
             }
@@ -682,7 +691,7 @@ fn serve() -> Result<()> {
         .build()?
         .block_on(async {
             let listener = TcpListener::bind(address).await?;
-            let port = listener.local_addr()?.port();
+            let bound = listener.local_addr()?;
             eprintln!("QuietDesk 无人值守：正在监听 {}", listener.local_addr()?);
             let host = Arc::new(Host {
                 bridge,
@@ -691,7 +700,7 @@ fn serve() -> Result<()> {
                 attempts: Mutex::default(),
                 sources: Mutex::default(),
             });
-            let following = tokio::spawn(host.clone().follow_account(directory, port));
+            let following = tokio::spawn(host.clone().follow_account(directory, bound));
             let served = async {
                 loop {
                     let (stream, viewer, grant) = granted_connection(&listener, &host).await?;
@@ -822,14 +831,22 @@ fn enable(arguments: &[&str]) -> Result<()> {
 
 /// Replaces the unattended password with one read from standard input.
 fn save_password(directory: &Path) -> Result<()> {
-    let policy = with_account(directory, |bridge| {
+    // Asked for before the service stops, so that abandoning the prompt leaves it running.
+    let pin = read_pin()?;
+    // The service is stopped while the password changes: it comes back without the grants the
+    // old one admitted, and cannot admit another with it in between.
+    with_account(directory, |bridge| {
         let state = AccountState::read(bridge)?;
         let owner = state
             .owner()
             .ok_or("本机尚未登录账号。请先运行 sudo quietdesk unattended account login 用户名。")?;
         println!("账号 {}", owner.username);
-        Policy::new(&read_pin()?, &owner.id).ok_or_else(|| "无法保存无人值守密码".into())
-    })?;
+        let policy = Policy::new(&pin, &owner.id).ok_or("无法保存无人值守密码")?;
+        store_policy(directory, &policy)
+    })
+}
+
+fn store_policy(directory: &Path, policy: &Policy) -> Result<()> {
     let temporary = directory.join("password.json.tmp");
     let _ = fs::remove_file(&temporary);
     let mut file = fs::OpenOptions::new()
@@ -837,7 +854,7 @@ fn save_password(directory: &Path) -> Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(&temporary)?;
-    file.write_all(&serde_json::to_vec(&policy)?)?;
+    file.write_all(&serde_json::to_vec(policy)?)?;
     file.sync_all()?;
     fs::rename(temporary, directory.join("password.json"))?;
     // Left by the pairing-code version of this service.

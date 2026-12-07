@@ -63,11 +63,11 @@ impl Drop for Channel {
 
 impl Bridge {
     pub fn open() -> Result<Self> {
-        Self::open_at(state_directory()?, "QuietDesk Linux")
+        Self::open_at(state_directory()?, "QuietDesk Linux", &[])
     }
 
     /// Opens the account kept in `dir`, which only one process can use at a time.
-    pub fn open_at(dir: PathBuf, name: &str) -> Result<Self> {
+    pub fn open_at(dir: PathBuf, name: &str, caps: &[&str]) -> Result<Self> {
         DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
         let metadata = fs::symlink_metadata(&dir)?;
         if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
@@ -114,7 +114,7 @@ impl Bridge {
                     "platform": "linux",
                     "appVersion": version().version,
                     "osVersion": "",
-                    "caps": [],
+                    "caps": caps,
                 },
             }),
         )?;
