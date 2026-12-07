@@ -85,6 +85,31 @@ public struct UpdateArchive: Codable, Equatable, Sendable {
     public init(url: URL, size: Int64, sha256: String) { self.url = url; self.size = size; self.sha256 = sha256 }
 }
 
+public struct UpdateDelta: Codable, Equatable, Sendable {
+    public let fromVersion: String
+    public let fromBuild: Int
+    public let archive: UpdateArchive
+
+    public init(fromVersion: String, fromBuild: Int, archive: UpdateArchive) {
+        self.fromVersion = fromVersion
+        self.fromBuild = fromBuild
+        self.archive = archive
+    }
+
+    public func validate(targetVersion: String, targetBuild: Int, fullArchiveSize: Int64, bundleIdentifier: String,
+                         allowLoopbackForTesting: Bool = false, repository: String = "nXiaoK/QuietDesk") throws {
+        guard try UpdateVersion(fromVersion) < UpdateVersion(targetVersion), fromBuild > 0, fromBuild < targetBuild else {
+            throw UpdateManifestError.invalidField("delta.fromVersion/fromBuild")
+        }
+        guard archive.size > 0, archive.size < fullArchiveSize, archive.size <= UpdateManifestVerifier.maximumArchiveBytes,
+              archive.sha256.utf8.count == 64, archive.sha256.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+            throw UpdateManifestError.invalidField("delta.archive")
+        }
+        try UpdateURLPolicy.validateArchiveURL(archive.url, bundleIdentifier: bundleIdentifier,
+                                               allowLoopbackForTesting: allowLoopbackForTesting, repository: repository)
+    }
+}
+
 public struct WindowsArchPackages: Codable, Equatable, Sendable {
     public let portable: UpdateArchive
     public let installer: UpdateArchive?
@@ -453,13 +478,40 @@ public struct UpdateManifest: Codable, Equatable, Sendable {
     public let releaseNotesURL: URL
     public let notes: String?
     public let archive: UpdateArchive
+    public let delta: UpdateDelta?
 
     public init(schema: Int = 1, bundleIdentifier: String, version: String, build: Int,
                 minimumSystemVersion: String, publishedAt: String, revision: String,
-                releaseNotesURL: URL, notes: String? = nil, archive: UpdateArchive) {
+                releaseNotesURL: URL, notes: String? = nil, archive: UpdateArchive, delta: UpdateDelta? = nil) {
         self.schema = schema; self.bundleIdentifier = bundleIdentifier; self.version = version; self.build = build
         self.minimumSystemVersion = minimumSystemVersion; self.publishedAt = publishedAt; self.revision = revision
         self.releaseNotesURL = releaseNotesURL; self.notes = notes; self.archive = archive
+        self.delta = delta
+    }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        // A malformed optional patch must not prevent a verified full update.
+        self.init(schema: try fields.decode(Int.self, forKey: .schema),
+                  bundleIdentifier: try fields.decode(String.self, forKey: .bundleIdentifier),
+                  version: try fields.decode(String.self, forKey: .version),
+                  build: try fields.decode(Int.self, forKey: .build),
+                  minimumSystemVersion: try fields.decode(String.self, forKey: .minimumSystemVersion),
+                  publishedAt: try fields.decode(String.self, forKey: .publishedAt),
+                  revision: try fields.decode(String.self, forKey: .revision),
+                  releaseNotesURL: try fields.decode(URL.self, forKey: .releaseNotesURL),
+                  notes: try fields.decodeIfPresent(String.self, forKey: .notes),
+                  archive: try fields.decode(UpdateArchive.self, forKey: .archive),
+                  delta: try? fields.decode(UpdateDelta.self, forKey: .delta))
+    }
+
+    public func preferredDelta(currentVersion: String, currentBuild: Int, allowLoopbackForTesting: Bool = false,
+                               repository: String = "nXiaoK/QuietDesk") -> UpdateDelta? {
+        guard let delta, delta.fromVersion == currentVersion, delta.fromBuild == currentBuild,
+              (try? delta.validate(targetVersion: version, targetBuild: build, fullArchiveSize: archive.size,
+                                   bundleIdentifier: bundleIdentifier, allowLoopbackForTesting: allowLoopbackForTesting,
+                                   repository: repository)) != nil else { return nil }
+        return delta
     }
 
     public func validate(bundleIdentifier expectedBundleIdentifier: String, allowLoopbackForTesting: Bool = false,

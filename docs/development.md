@@ -127,6 +127,8 @@ Headscale 检查使用固定版本，默认按发行校验值核验下载。已�
 | iOS | `sign-ios` / `verify-ios`，输入 `--ipa` | `QuietDesk-ios-update.json` |
 | Android | `sign-android` / `verify-android`，按 APK 变体输入归档 | `QuietDesk-android-update.json` |
 
+macOS 发布会读取上一份已验签的 macOS 清单，以其指向的 Universal ZIP 为基准生成补丁。只有补丁比完整 ZIP 小，且实际还原的应用通过逐文件比对和代码签名校验时，发布流程才会上传补丁并将其写入清单的可选 `delta` 字段。完整 ZIP 仍写入 `archive`，旧客户端可以继续使用。
+
 生成命令用 `--out` 写清单，复验命令用 `--manifest` 读取。[release.yml](../.github/workflows/release.yml) 提供各平台的完整参数。[configure-update-feed.py](../scripts/configure-update-feed.py) 管理发布源配置，公钥以 [Resources/update-feed.json](../Resources/update-feed.json) 为准。维护者可用 `QuietDeskUpdateTool generate-key --out <仓库外私钥路径>` 生成密钥。私钥以 `0600` 写到指定文件，命令仅输出公钥对象。发布通过私有环境变量 `QUIETDESK_UPDATE_SIGNING_KEY` 提供密钥内容，用 `QuietDeskUpdateTool check-key --config Resources/update-feed.json` 核对匹配。轮换时先让客户端通过原信任链获得含新公钥的版本，再用新私钥签名。独立测试使用临时密钥。
 
 ```sh

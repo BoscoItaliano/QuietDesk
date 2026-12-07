@@ -107,6 +107,42 @@ func runUpdateManifestChecks() {
         }
     }
 
+    run("macOS deltas are optional, authenticated and selected only for a smaller exact-base update") {
+        let key = Curve25519.Signing.PrivateKey()
+        let original = updateCheckManifest()
+        var payload = try JSONSerialization.jsonObject(with: JSONEncoder().encode(original)) as! [String: Any]
+        let patch = UpdateArchive(url: original.archive.url.deletingLastPathComponent().appendingPathComponent("patch.qdelta"),
+                                  size: 512, sha256: String(repeating: "b", count: 64))
+        let delta = UpdateDelta(fromVersion: "0.7.0", fromBuild: 30, archive: patch)
+        func verify(_ field: Any) throws -> UpdateManifest {
+            payload["delta"] = field
+            let result = try UpdateManifestVerifier.verify(signedUpdateCheckObject(payload, key: key), publicKeys: updateCheckKeys(key),
+                                                         bundleIdentifier: original.bundleIdentifier)
+            guard case .supported(let value) = result, value.archive == original.archive else {
+                throw CheckFailure("Optional patch prevented full update")
+            }
+            return value
+        }
+        let validField = try JSONSerialization.jsonObject(with: JSONEncoder().encode(delta)) as! [String: Any]
+        let valid = try verify(validField)
+        try check(valid.preferredDelta(currentVersion: "0.7.0", currentBuild: 30) == delta, "Matching patch ignored")
+        try check(valid.preferredDelta(currentVersion: "0.7.1", currentBuild: 30) == nil &&
+                  valid.preferredDelta(currentVersion: "0.7.0", currentBuild: 29) == nil, "Different base selected")
+        try check(original.preferredDelta(currentVersion: "0.7.0", currentBuild: 30) == nil, "Legacy manifest selected a patch")
+        for field: Any in [NSNull(), "unsupported", ["fromBuild": "broken"]] {
+            try check(try verify(field).delta == nil, "Malformed optional patch was used")
+        }
+        for (name, value): (String, Any) in [("size", original.archive.size), ("size", -1),
+                                              ("url", "https://example.com/x"), ("sha256", "invalid")] {
+            var field = validField
+            var archive = field["archive"] as! [String: Any]
+            archive[name] = value
+            field["archive"] = archive
+            try check(try verify(field).preferredDelta(currentVersion: "0.7.0", currentBuild: 30) == nil,
+                      "Unusable patch \(name) was selected")
+        }
+    }
+
     run("Future update schemas return safe manual-update links without requiring old payload fields") {
         let key = Curve25519.Signing.PrivateKey()
         let url = URL(string: "https://github.com/nXiaoK/QuietDesk/releases/latest")!

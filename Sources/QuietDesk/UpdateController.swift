@@ -26,7 +26,8 @@ protocol UpdateInstalling: Sendable {
     func consumeResult() -> UpdateInstaller.InstallationResult?
     func downloadAndStage(expectation: UpdateInstaller.Expectation,
                           progress: @escaping @Sendable (Int64, Int64?) -> Void,
-                          onVerifying: @escaping @Sendable () -> Void) async throws -> UpdateInstaller.PreparedUpdate
+                          onVerifying: @escaping @Sendable () -> Void,
+                          onFallbackToFull: @escaping @Sendable () -> Void) async throws -> UpdateInstaller.PreparedUpdate
     func installationAvailability() -> String?
     func launchInstaller(for prepared: UpdateInstaller.PreparedUpdate) async throws
     func launchInstaller(for prepared: UpdateInstaller.PreparedUpdate, options: UpdateInstaller.LaunchOptions) async throws
@@ -55,6 +56,7 @@ final class UpdateController: ObservableObject {
     @Published private(set) var lastCheckedAt: Date?
     @Published private(set) var receivedBytes: Int64 = 0
     @Published private(set) var totalBytes: Int64?
+    @Published private var usingFullFallback = false
     @Published private(set) var needsManualInstall = false
     @Published private(set) var manualReleaseURL: URL?
     @Published private(set) var completionNotice: String?
@@ -184,6 +186,16 @@ final class UpdateController: ObservableObject {
     }
 
     var busy: Bool { operation != nil || state == .installing }
+    private func preferredDelta(for update: UpdateManifest) -> UpdateDelta? {
+        update.preferredDelta(currentVersion: currentVersion, currentBuild: currentBuild,
+                              allowLoopbackForTesting: true, repository: repository)
+    }
+
+    func downloadSize(for update: UpdateManifest) -> Int64 {
+        if usingFullFallback && [.downloading, .verifying, .ready, .installing].contains(state) { return update.archive.size }
+        return preferredDelta(for: update)?.archive.size ?? update.archive.size
+    }
+
     var session: UpdateSessionContext { sessionContext() }
     var isRemoteControlActive: Bool {
         let context = session
@@ -522,11 +534,13 @@ final class UpdateController: ObservableObject {
         let id = UUID(); operationID = id
         currentDownloadIsAutomatic = automatic
         pausedDownloadForRemoteSession = false
+        let delta = preferredDelta(for: update)
+        usingFullFallback = false
         state = .downloading; receivedBytes = 0; totalBytes = nil
-        message = automatic ? "正在后台下载更新 \(update.version)…" : "正在下载更新…"
+        message = delta != nil ? "正在下载增量更新…" : (automatic ? "正在后台下载更新 \(update.version)…" : "正在下载更新…")
         let expected = UpdateInstaller.Expectation(bundleIdentifier: update.bundleIdentifier, version: update.version,
             build: update.build, minimumSystemVersion: update.minimumSystemVersion, archiveURL: update.archive.url,
-            archiveSize: update.archive.size, sha256: update.archive.sha256, repository: repository)
+            archiveSize: update.archive.size, sha256: update.archive.sha256, repository: repository, delta: delta)
         DiagnosticLog.shared.record(.updateDownload, state: .requested)
         operation = Task { [weak self] in
             guard let self else { return }
@@ -548,14 +562,24 @@ final class UpdateController: ObservableObject {
             }
             do {
                 let staged = try await self.installer.downloadAndStage(expectation: expected, progress: { [weak self] received, total in
-                    Task { @MainActor in
+                    DispatchQueue.main.async { [weak self] in
                         guard let self, self.operationID == id, self.state == .downloading else { return }
                         self.receivedBytes = received; self.totalBytes = total
                     }
                 }, onVerifying: { [weak self] in
-                    Task { @MainActor in
+                    DispatchQueue.main.async { [weak self] in
                         guard let self, self.operationID == id, self.state == .downloading else { return }
                         self.state = .verifying; self.message = "正在校验并暂存更新…"
+                    }
+                }, onFallbackToFull: { [weak self] in
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.operationID == id, self.state == .downloading || self.state == .verifying else { return }
+                        self.usingFullFallback = true
+                        self.state = .downloading
+                        self.receivedBytes = 0
+                        self.totalBytes = nil
+                        self.message = "增量更新不可用，正在下载完整更新…"
+                        _ = self.observeRemoteSessionTransition(self.session, now: self.clock())
                     }
                 })
                 guard !Task.isCancelled, self.operationID == id else { self.installer.discard(staged); return }

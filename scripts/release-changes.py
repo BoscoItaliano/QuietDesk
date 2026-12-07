@@ -80,6 +80,7 @@ MACOS_EXACT_FILES = frozenset({
     "scripts/build-mac-assist.sh",
     "build-app.sh",
     "scripts/package-app.py",
+    "scripts/prepare-macos-delta.py",
     "scripts/package-notarized-macos.py",
     "scripts/macos-release-entitlements.plist",
     "scripts/configure-update-feed.py",

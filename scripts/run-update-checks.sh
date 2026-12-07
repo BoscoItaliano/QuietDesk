@@ -50,13 +50,15 @@ root = pathlib.Path(sys.argv[1])
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         request_path = urllib.parse.urlsplit(self.path).path
+        with (root / 'requests.log').open('a') as log:
+            log.write(request_path + '\n')
         if request_path == '/insecure-redirect':
             self.send_response(302)
             self.send_header('Location', 'http://example.invalid/archive.zip')
             self.end_headers()
             return
         path = request_path.removeprefix('/slow/').removeprefix('/unknown/').removeprefix('/')
-        if '/' in path or path not in ('archive.zip', 'manifest.json'):
+        if '/' in path or path not in ('archive.zip', 'manifest.json', 'delta.patch', 'invalid.patch', 'other-target.patch'):
             self.send_error(404)
             return
         data = (root / path).read_bytes()
@@ -83,6 +85,7 @@ class Server(http.server.ThreadingHTTPServer):
         self.server_name, self.server_port = '127.0.0.1', self.server_address[1]
 
 server = Server(('127.0.0.1', 0), Handler)
+(root / 'requests.log').write_text('')
 (root / 'server-port').write_text(str(server.server_port))
 server.serve_forever()
 PY

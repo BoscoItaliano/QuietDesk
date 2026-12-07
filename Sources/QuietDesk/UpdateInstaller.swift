@@ -15,12 +15,15 @@ final class UpdateInstaller: @unchecked Sendable {
         let archiveSize: Int64
         let sha256: String
         let repository: String
+        let delta: UpdateDelta?
 
         init(bundleIdentifier: String, version: String, build: Int, minimumSystemVersion: String,
-             archiveURL: URL, archiveSize: Int64, sha256: String, repository: String = "nXiaoK/QuietDesk") {
+             archiveURL: URL, archiveSize: Int64, sha256: String, repository: String = "nXiaoK/QuietDesk",
+             delta: UpdateDelta? = nil) {
             self.bundleIdentifier = bundleIdentifier; self.version = version; self.build = build
             self.minimumSystemVersion = minimumSystemVersion; self.archiveURL = archiveURL
             self.archiveSize = archiveSize; self.sha256 = sha256; self.repository = repository
+            self.delta = delta
         }
     }
 
@@ -100,27 +103,66 @@ final class UpdateInstaller: @unchecked Sendable {
 
     func downloadAndStage(expectation: Expectation,
                           progress: @escaping @Sendable (Int64, Int64?) -> Void,
-                          onVerifying: @escaping @Sendable () -> Void = {}) async throws -> PreparedUpdate {
+                          onVerifying: @escaping @Sendable () -> Void = {},
+                          onFallbackToFull: @escaping @Sendable () -> Void = {}) async throws -> PreparedUpdate {
         try begin()
         defer { end() }
         try Self.validateExpectation(expectation)
         try Self.secureDirectory(updatesDirectory)
         let cache = updatesDirectory.appendingPathComponent("\(expectation.version)-\(expectation.build)", isDirectory: true)
         try Self.secureDirectory(cache)
-        let archive = cache.appendingPathComponent("archive-\(UUID().uuidString).zip")
         defer {
-            try? FileManager.default.removeItem(at: archive)
             if (try? FileManager.default.contentsOfDirectory(atPath: cache.path).isEmpty) == true {
                 try? FileManager.default.removeItem(at: cache)
             }
         }
-        let download = ArchiveTransfer(expectation: expectation, destination: archive, progress: progress)
+        if let delta = matchingDelta(for: expectation) {
+            do {
+                return try await stage(delta.archive, isDelta: true, expectation: expectation, cache: cache,
+                                       progress: progress, onVerifying: onVerifying)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try checkCancellation()
+            }
+        }
+        if expectation.delta != nil {
+            try checkCancellation()
+            onFallbackToFull()
+            progress(0, nil)
+        }
+        let fullArchive = UpdateArchive(url: expectation.archiveURL, size: expectation.archiveSize, sha256: expectation.sha256)
+        return try await stage(fullArchive, isDelta: false, expectation: expectation, cache: cache,
+                               progress: progress, onVerifying: onVerifying)
+    }
+
+    private func matchingDelta(for expectation: Expectation) -> UpdateDelta? {
+        guard let delta = expectation.delta,
+              (try? delta.validate(targetVersion: expectation.version, targetBuild: expectation.build,
+                                   fullArchiveSize: expectation.archiveSize, bundleIdentifier: expectation.bundleIdentifier,
+                                   allowLoopbackForTesting: true, repository: expectation.repository)) != nil,
+              let data = try? Data(contentsOf: applicationURL.appendingPathComponent("Contents/Info.plist")),
+              let info = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any],
+              info["CFBundleIdentifier"] as? String == expectation.bundleIdentifier,
+              info["CFBundleShortVersionString"] as? String == delta.fromVersion,
+              info["CFBundleVersion"] as? String == String(delta.fromBuild) else { return nil }
+        return delta
+    }
+
+    private func stage(_ artifact: UpdateArchive, isDelta: Bool, expectation: Expectation, cache: URL,
+                       progress: @escaping @Sendable (Int64, Int64?) -> Void,
+                       onVerifying: @escaping @Sendable () -> Void) async throws -> PreparedUpdate {
+        let archive = cache.appendingPathComponent("archive-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: archive) }
+        let download = ArchiveTransfer(artifact: artifact, bundleIdentifier: expectation.bundleIdentifier,
+                                       destination: archive, progress: progress)
         setTransfer(download)
         try checkCancellation()
         try await withTaskCancellationHandler(operation: { try await download.run() }, onCancel: { download.cancel() })
         try checkCancellation()
         onVerifying()
-        try Self.validateZIP(archive)
+        try checkCancellation()
+        if !isDelta { try Self.validateZIP(archive) }
         var manualReason = installationAvailability()
         let replacement: URL
         if manualReason != nil {
@@ -138,13 +180,17 @@ final class UpdateInstaller: @unchecked Sendable {
         var retained = false
         defer { if !retained { try? FileManager.default.removeItem(at: staging) } }
         try Self.secureDirectory(staging)
-        try Self.run("/usr/bin/ditto", ["-x", "-k", archive.path, staging.path])
+        let app = staging.appendingPathComponent("QuietDesk.app", isDirectory: true)
+        if isDelta {
+            try MacUpdateDelta.apply(patch: archive, baseApp: applicationURL, targetApp: app)
+        } else {
+            try Self.run("/usr/bin/ditto", ["-x", "-k", archive.path, staging.path])
+        }
         try checkCancellation()
         let entries = try FileManager.default.contentsOfDirectory(at: staging, includingPropertiesForKeys: nil)
         guard entries.count == 1, entries[0].lastPathComponent == "QuietDesk.app" else {
             throw Failure.invalid("更新归档必须只包含 QuietDesk.app。")
         }
-        let app = entries[0]
         try Self.validateApplication(app, expectation: expectation,
                                      currentTeamIdentifier: try Self.signingInformation(applicationURL).team)
         try Self.removeQuarantine(app)
@@ -772,10 +818,11 @@ final class UpdateInstaller: @unchecked Sendable {
     }
 }
 
-// A data delegate writes and hashes each received chunk once, without holding the ZIP
+// A data delegate writes and hashes each received chunk once, without holding the download
 // in memory. Bytes, cancellation and the size limit follow the actual response stream.
 private final class ArchiveTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let expectation: UpdateInstaller.Expectation
+    private let artifact: UpdateArchive
+    private let bundleIdentifier: String
     private let destination: URL
     private let progress: @Sendable (Int64, Int64?) -> Void
     private let lock = NSLock()
@@ -789,9 +836,10 @@ private final class ArchiveTransfer: NSObject, URLSessionDataDelegate, @unchecke
     private var stopped = false
     private var failure: Error?
 
-    init(expectation: UpdateInstaller.Expectation, destination: URL,
+    init(artifact: UpdateArchive, bundleIdentifier: String, destination: URL,
          progress: @escaping @Sendable (Int64, Int64?) -> Void) {
-        self.expectation = expectation; self.destination = destination; self.progress = progress
+        self.artifact = artifact; self.bundleIdentifier = bundleIdentifier
+        self.destination = destination; self.progress = progress
     }
 
     func run() async throws {
@@ -812,7 +860,7 @@ private final class ArchiveTransfer: NSObject, URLSessionDataDelegate, @unchecke
             let queue = OperationQueue(); queue.maxConcurrentOperationCount = 1
             let session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
             self.session = session
-            var request = URLRequest(url: expectation.archiveURL)
+            var request = URLRequest(url: artifact.url)
             request.setValue("QuietDesk/\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0")", forHTTPHeaderField: "User-Agent")
             let task = session.dataTask(with: request); self.task = task
             lock.unlock()
@@ -824,7 +872,7 @@ private final class ArchiveTransfer: NSObject, URLSessionDataDelegate, @unchecke
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        guard let url = request.url, UpdateURLPolicy.allowsRedirect(to: url, bundleIdentifier: expectation.bundleIdentifier,
+        guard let url = request.url, UpdateURLPolicy.allowsRedirect(to: url, bundleIdentifier: bundleIdentifier,
                                                                    allowLoopbackForTesting: true) else {
             failure = UpdateInstaller.Failure.invalid("更新下载被重定向到不安全地址。")
             completionHandler(nil); task.cancel(); return
@@ -835,7 +883,7 @@ private final class ArchiveTransfer: NSObject, URLSessionDataDelegate, @unchecke
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
         guard let response = response as? HTTPURLResponse, response.statusCode == 200,
-              response.expectedContentLength <= expectation.archiveSize else {
+              response.expectedContentLength <= artifact.size else {
             failure = UpdateInstaller.Failure.invalid("更新下载失败或大小不符。")
             completionHandler(.cancel); return
         }
@@ -847,7 +895,7 @@ private final class ArchiveTransfer: NSObject, URLSessionDataDelegate, @unchecke
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         guard failure == nil else { return }
         received += Int64(data.count)
-        guard received <= expectation.archiveSize else {
+        guard received <= artifact.size else {
             failure = UpdateInstaller.Failure.invalid("更新下载超过清单声明大小。")
             dataTask.cancel(); return
         }
@@ -867,7 +915,7 @@ private final class ArchiveTransfer: NSObject, URLSessionDataDelegate, @unchecke
         if cancelled || (error as? URLError)?.code == .cancelled && failure == nil { continuation?.resume(throwing: CancellationError()) }
         else if let failure { continuation?.resume(throwing: failure) }
         else if let error { continuation?.resume(throwing: error) }
-        else if received != expectation.archiveSize || digest != expectation.sha256 {
+        else if received != artifact.size || digest != artifact.sha256 {
             continuation?.resume(throwing: UpdateInstaller.Failure.invalid("更新下载的大小或 SHA-256 校验失败。"))
         } else { continuation?.resume() }
     }

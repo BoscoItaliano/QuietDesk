@@ -50,13 +50,15 @@ private struct AppMetadata {
 private func arguments() throws -> (String, [String: String]) {
     let items = Array(CommandLine.arguments.dropFirst())
     guard let command = items.first else {
-        throw ToolError.invalid("用法: QuietDeskUpdateTool generate-key|sign|verify|sign-windows|verify-windows|sign-ios|verify-ios|sign-android|verify-android|check-key [选项]")
+        throw ToolError.invalid("用法: QuietDeskUpdateTool generate-key|sign|verify|delta-base|create-delta|sign-windows|verify-windows|sign-ios|verify-ios|sign-android|verify-android|check-key [选项]")
     }
     let allowed: Set<String>
     switch command {
     case "generate-key": allowed = ["--out"]
-    case "sign": allowed = ["--app", "--archive", "--tag", "--repository", "--notes-file", "--out"]
-    case "verify": allowed = ["--app", "--archive", "--manifest"]
+    case "sign": allowed = ["--app", "--archive", "--tag", "--repository", "--notes-file", "--out", "--base-app", "--delta"]
+    case "verify": allowed = ["--app", "--archive", "--manifest", "--delta"]
+    case "delta-base": allowed = ["--app", "--manifest"]
+    case "create-delta": allowed = ["--app", "--base-app", "--out", "--reconstructed"]
     case "sign-windows":
         allowed = [
             "--config", "--app-id", "--version", "--build", "--revision", "--tag", "--repository",
@@ -202,6 +204,23 @@ private func sign(_ options: [String: String]) throws {
     let key = try signingKey()
     let trusted = try matchedKey(key, in: app.publicKeys)
     let (size, digest) = try archiveDigest(archiveURL)
+    let downloadURL = URL(string: "https://github.com/\(repository)/releases/download/\(tag)/")!
+    var delta: UpdateDelta?
+    if options["--delta"] != nil || options["--base-app"] != nil {
+        let base = try AppMetadata(url: URL(fileURLWithPath: required("--base-app", in: options)))
+        let patch = URL(fileURLWithPath: try required("--delta", in: options))
+        guard base.bundleIdentifier == app.bundleIdentifier,
+              patch.lastPathComponent == "QuietDesk-\(app.version)-macOS-universal-from-\(base.version)-\(base.build).qdelta" else {
+            throw ToolError.invalid("增量包文件名或基础应用标识不匹配")
+        }
+        let (bytes, sha256) = try archiveDigest(patch)
+        let entry = UpdateDelta(fromVersion: base.version, fromBuild: base.build,
+                                archive: UpdateArchive(url: downloadURL.appendingPathComponent(patch.lastPathComponent),
+                                                       size: bytes, sha256: sha256))
+        try entry.validate(targetVersion: app.version, targetBuild: app.build, fullArchiveSize: size,
+                           bundleIdentifier: app.bundleIdentifier, repository: repository)
+        delta = entry
+    }
     let notes = try options["--notes-file"].map { path in
         let text = try String(contentsOfFile: path, encoding: .utf8)
         return String(String.UnicodeScalarView(text.unicodeScalars.prefix(4_000)))
@@ -210,8 +229,8 @@ private func sign(_ options: [String: String]) throws {
                                   minimumSystemVersion: app.minimumSystemVersion,
                                   publishedAt: ISO8601DateFormatter().string(from: Date()), revision: app.revision,
                                   releaseNotesURL: URL(string: "https://github.com/\(repository)/releases/tag/\(tag)")!, notes: notes,
-                                  archive: UpdateArchive(url: URL(string: "https://github.com/\(repository)/releases/download/\(tag)/\(archiveURL.lastPathComponent)")!,
-                                                         size: size, sha256: digest))
+                                  archive: UpdateArchive(url: downloadURL.appendingPathComponent(archiveURL.lastPathComponent),
+                                                         size: size, sha256: digest), delta: delta)
     try manifest.validate(bundleIdentifier: app.bundleIdentifier, repository: repository)
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys]
@@ -224,20 +243,54 @@ private func sign(_ options: [String: String]) throws {
     print("已签名更新清单")
 }
 
-private func verify(_ options: [String: String]) throws {
-    let app = try AppMetadata(url: URL(fileURLWithPath: required("--app", in: options)))
-    let url = URL(fileURLWithPath: try required("--manifest", in: options))
+private func authenticatedManifest(_ url: URL, trustedBy app: AppMetadata) throws -> UpdateManifest {
     let handle = try FileHandle(forReadingFrom: url)
     defer { try? handle.close() }
     let data = try handle.read(upToCount: UpdateManifestVerifier.maximumEnvelopeBytes + 1) ?? Data()
     let result = try UpdateManifestVerifier.verify(data, publicKeys: app.publicKeys, bundleIdentifier: app.bundleIdentifier, repository: app.repository)
-    guard case .supported(let manifest) = result,
-          manifest.version == app.version, manifest.build == app.build,
+    guard case .supported(let manifest) = result else { throw ToolError.invalid("更新清单版本不受支持") }
+    return manifest
+}
+
+private func deltaBase(_ options: [String: String]) throws {
+    let target = try AppMetadata(url: URL(fileURLWithPath: required("--app", in: options)))
+    let manifest = try authenticatedManifest(URL(fileURLWithPath: required("--manifest", in: options)), trustedBy: target)
+    let expectedURL = "https://github.com/\(target.repository)/releases/download/v\(manifest.version)/QuietDesk-\(manifest.version)-macOS-universal.zip"
+    guard try UpdateVersion(manifest.version) < UpdateVersion(target.version),
+          manifest.build < target.build, manifest.archive.url.absoluteString == expectedURL else {
+        throw ToolError.invalid("基础清单的版本、构建号或下载地址不适用")
+    }
+    print(String(decoding: try JSONEncoder().encode(manifest), as: UTF8.self))
+}
+
+private func createDelta(_ options: [String: String]) throws {
+    let base = URL(fileURLWithPath: try required("--base-app", in: options))
+    let target = URL(fileURLWithPath: try required("--app", in: options))
+    let patch = URL(fileURLWithPath: try required("--out", in: options))
+    let reconstructed = URL(fileURLWithPath: try required("--reconstructed", in: options))
+    try MacUpdateDelta.create(from: base, to: target, patch: patch)
+    try MacUpdateDelta.apply(patch: patch, baseApp: base, targetApp: reconstructed)
+}
+
+private func verify(_ options: [String: String]) throws {
+    let app = try AppMetadata(url: URL(fileURLWithPath: required("--app", in: options)))
+    let manifest = try authenticatedManifest(URL(fileURLWithPath: required("--manifest", in: options)), trustedBy: app)
+    guard manifest.version == app.version, manifest.build == app.build,
           manifest.minimumSystemVersion == app.minimumSystemVersion, manifest.revision == app.revision else {
         throw ToolError.invalid("清单与应用元数据不一致")
     }
     let archive = try archiveDigest(URL(fileURLWithPath: required("--archive", in: options)))
     guard archive.0 == manifest.archive.size, archive.1 == manifest.archive.sha256 else { throw ToolError.invalid("归档大小或 SHA-256 不匹配") }
+    if let delta = manifest.delta {
+        try delta.validate(targetVersion: app.version, targetBuild: app.build, fullArchiveSize: archive.0,
+                           bundleIdentifier: app.bundleIdentifier, repository: app.repository)
+        let patch = URL(fileURLWithPath: try required("--delta", in: options))
+        let (size, digest) = try archiveDigest(patch)
+        guard patch.lastPathComponent == delta.archive.url.lastPathComponent, size == delta.archive.size,
+              digest == delta.archive.sha256 else { throw ToolError.invalid("增量包与清单不匹配") }
+    } else if options["--delta"] != nil {
+        throw ToolError.invalid("清单缺少指定的增量包")
+    }
     print("更新签名、应用元数据与归档校验通过")
 }
 
@@ -588,6 +641,8 @@ do {
     case "generate-key": try generateKey(to: required("--out", in: options))
     case "sign": try sign(options)
     case "verify": try verify(options)
+    case "delta-base": try deltaBase(options)
+    case "create-delta": try createDelta(options)
     case "sign-windows": try signWindows(options)
     case "verify-windows": try verifyWindows(options)
     case "sign-ios": try signIOS(options)

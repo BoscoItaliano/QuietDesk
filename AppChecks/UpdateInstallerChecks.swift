@@ -46,8 +46,10 @@ private final class ProgressRecord: @unchecked Sendable {
     var bytes: Int64 = 0
     var unknownLength = false
     var verifying = false
+    var phases: [String] = []
     func progress(_ received: Int64, _ total: Int64?) { lock.lock(); bytes = received; unknownLength = total == nil; lock.unlock() }
-    func verify() { lock.lock(); verifying = true; lock.unlock() }
+    func verify() { lock.lock(); verifying = true; phases.append("verify"); lock.unlock() }
+    func fallback() { lock.lock(); phases.append("full"); lock.unlock() }
 }
 
 @main
@@ -135,6 +137,65 @@ private struct UpdateInstallerChecks {
         }
     }
 
+    static func descriptor(for file: URL, server: URL, fromVersion: String = "0.0.1", sha: String? = nil) throws -> UpdateDelta {
+        let data = try Data(contentsOf: file)
+        let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return UpdateDelta(fromVersion: fromVersion, fromBuild: 1,
+            archive: UpdateArchive(url: server.appendingPathComponent(file.lastPathComponent), size: Int64(data.count), sha256: sha ?? hash))
+    }
+
+    static func checkDeltaDownloads(installer: UpdateInstaller, installed: URL, modifiedBase: URL, otherTarget: URL,
+                                    root: URL, server: URL, expectation: (UpdateDelta) -> UpdateInstaller.Expectation) async throws {
+        try MacUpdateDelta.create(from: installed, to: otherTarget, patch: root.appendingPathComponent("other-target.patch"))
+        try Data("synthetic invalid patch".utf8).write(to: root.appendingPathComponent("invalid.patch"))
+
+        func descriptor(_ name: String = "delta.patch", fromVersion: String = "0.0.1", sha: String? = nil) throws -> UpdateDelta {
+            try Self.descriptor(for: root.appendingPathComponent(name), server: server, fromVersion: fromVersion, sha: sha)
+        }
+        func requests() throws -> [String] {
+            try String(contentsOf: root.appendingPathComponent("requests.log"), encoding: .utf8)
+                .split(separator: "\n").map(String.init)
+        }
+        func download(_ delta: UpdateDelta, paths: [String], phases: [String], using selectedInstaller: UpdateInstaller) async throws {
+            let offset = try requests().count
+            let progress = ProgressRecord()
+            let request = expectation(delta)
+            let staged = try await selectedInstaller.downloadAndStage(expectation: request, progress: { progress.progress($0, $1) },
+                onVerifying: { progress.verify() }, onFallbackToFull: { progress.fallback() })
+            defer { selectedInstaller.discard(staged) }
+            let actual = Array(try requests().dropFirst(offset))
+            try require(actual == paths && progress.phases == phases, "Wrong requests or phases: \(actual), \(progress.phases)")
+            let expectedBytes = paths.last == "/archive.zip" ? request.archiveSize : delta.archive.size
+            try require(progress.bytes == expectedBytes, "Wrong transfer byte count: \(progress.bytes)")
+            try UpdateInstaller.validateApplication(staged.applicationURL, expectation: request, currentTeamIdentifier: nil)
+        }
+        let valid = try descriptor()
+        try await download(valid, paths: ["/delta.patch"], phases: ["verify"], using: installer)
+        try await download(descriptor(fromVersion: "0.0.0"), paths: ["/archive.zip"], phases: ["full", "verify"], using: installer)
+        let testCache = otherTarget.deletingLastPathComponent().appendingPathComponent("Cache")
+        let otherBuild = UpdateInstaller(applicationURL: otherTarget, cachesURL: testCache)
+        try await download(valid, paths: ["/archive.zip"], phases: ["full", "verify"], using: otherBuild)
+        let modified = UpdateInstaller(applicationURL: modifiedBase, cachesURL: testCache)
+        try await download(valid, paths: ["/delta.patch", "/archive.zip"], phases: ["verify", "full", "verify"], using: modified)
+        try await download(descriptor(sha: String(repeating: "0", count: 64)),
+            paths: ["/delta.patch", "/archive.zip"], phases: ["full", "verify"], using: installer)
+        for name in ["invalid.patch", "other-target.patch"] {
+            try await download(descriptor(name), paths: ["/" + name, "/archive.zip"],
+                               phases: ["verify", "full", "verify"], using: installer)
+        }
+        let offset = try requests().count
+        let cancelled = ProgressRecord()
+        do {
+            let unexpected = try await installer.downloadAndStage(expectation: expectation(valid), progress: { _, _ in },
+                onVerifying: { installer.cancel() }, onFallbackToFull: { cancelled.fallback() })
+            installer.discard(unexpected)
+            throw CheckFailure("Cancelled patch was accepted")
+        } catch is CancellationError { }
+        let actual = Array(try requests().dropFirst(offset))
+        try require(actual == ["/delta.patch"] && cancelled.phases.isEmpty, "Cancelling the patch started a full download")
+        print("PASS patch-only download, exact source version/build, corrupt patch SHA, invalid payload and target, full fallback and cancellation")
+    }
+
     static func runChecks() async throws {
         print("Update checks use synthetic ad-hoc apps and temporary Applications under work/update-checks; no production app, permissions or user data are touched.")
         let environment = ProcessInfo.processInfo.environment
@@ -175,15 +236,19 @@ private struct UpdateInstallerChecks {
         try command("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", source.path, archive.path])
         let archiveData = try Data(contentsOf: archive)
         let digest = SHA256.hash(data: archiveData).map { String(format: "%02x", $0) }.joined()
-        func expectation(size: Int64? = nil, sha: String? = nil, path: String = "archive.zip") -> UpdateInstaller.Expectation {
+        func expectation(size: Int64? = nil, sha: String? = nil, path: String = "archive.zip", delta: UpdateDelta? = nil) -> UpdateInstaller.Expectation {
             .init(bundleIdentifier: bundleID, version: "0.0.2", build: 2, minimumSystemVersion: "14.0",
-                  archiveURL: base.appendingPathComponent(path), archiveSize: size ?? Int64(archiveData.count), sha256: sha ?? digest)
+                  archiveURL: base.appendingPathComponent(path), archiveSize: size ?? Int64(archiveData.count), sha256: sha ?? digest,
+                  delta: delta)
         }
 
         let key = Curve25519.Signing.PrivateKey()
+        let patch = root.appendingPathComponent("delta.patch")
+        try MacUpdateDelta.create(from: application, to: source, patch: patch)
         let manifest = UpdateManifest(bundleIdentifier: bundleID, version: "0.0.2", build: 2, minimumSystemVersion: "14.0",
             publishedAt: "2026-10-19T00:00:00Z", revision: "", releaseNotesURL: URL(string: "https://github.com/nXiaoK/QuietDesk/releases/tag/v0.0.2")!,
-            archive: .init(url: expectation().archiveURL, size: Int64(archiveData.count), sha256: digest))
+            archive: .init(url: expectation().archiveURL, size: Int64(archiveData.count), sha256: digest),
+            delta: try descriptor(for: patch, server: base))
         let payload = try JSONEncoder().encode(manifest)
         let signature = try key.signature(for: UpdateManifestVerifier.signingPrefix + payload)
         let envelope = SignedUpdateEnvelope(keyID: "temporary", payload: payload.base64EncodedString(), signature: signature.base64EncodedString())
@@ -192,7 +257,8 @@ private struct UpdateInstallerChecks {
         let (feed, _) = try await network.data(from: base.appendingPathComponent("manifest.json"))
         network.invalidateAndCancel()
         let keys = [UpdatePublicKey(id: "temporary", key: key.publicKey.rawRepresentation.base64EncodedString())]
-        guard case .supported = try UpdateManifestVerifier.verify(feed, publicKeys: keys, bundleIdentifier: bundleID, allowLoopbackForTesting: true) else {
+        guard case .supported(let verified) = try UpdateManifestVerifier.verify(feed, publicKeys: keys, bundleIdentifier: bundleID, allowLoopbackForTesting: true),
+              let signedDelta = verified.delta else {
             throw CheckFailure("Synthetic signed feed was not accepted")
         }
         let badEnvelope = SignedUpdateEnvelope(keyID: envelope.keyID, payload: envelope.payload, signature: Data(repeating: 0, count: 64).base64EncodedString())
@@ -209,6 +275,13 @@ private struct UpdateInstallerChecks {
         let top = try FileManager.default.contentsOfDirectory(atPath: prepared.stagingDirectory.path)
         try require(top == ["QuietDesk.app"], "ditto did not merge __MACOSX metadata into one top-level app")
         print("PASS actual ditto release ZIP, SHA-256, real progress, staging, architecture and ad-hoc signature")
+
+        let otherTarget = fixtures.appendingPathComponent("other-target/QuietDesk.app")
+        try makeApp(otherTarget, version: "0.0.1", build: 3)
+        let modifiedBase = fixtures.appendingPathComponent("modified-base/QuietDesk.app")
+        try makeApp(modifiedBase, version: "0.0.1", build: 1, delayReadiness: true)
+        try await checkDeltaDownloads(installer: installer, installed: application, modifiedBase: modifiedBase, otherTarget: otherTarget,
+            root: root, server: base, expectation: { expectation(delta: $0) })
 
         for (name, request) in [("SHA mismatch", expectation(sha: String(repeating: "0", count: 64))),
                                 ("size mismatch", expectation(size: Int64(archiveData.count + 1))),
@@ -443,6 +516,13 @@ private struct UpdateInstallerChecks {
         try require(stillOriginal["CFBundleVersion"] as? String == "1", "Cancelled quit still replaced original")
         print("PASS abort after readiness preserves original app and removes pending plan")
 
+        let deltaProgress = ProgressRecord()
+        let patched = try await installer.downloadAndStage(expectation: expectation(delta: signedDelta),
+            progress: { deltaProgress.progress($0, $1) }, onFallbackToFull: { deltaProgress.fallback() })
+        defer { installer.discard(patched) }
+        try require(deltaProgress.bytes == signedDelta.archive.size && deltaProgress.phases.isEmpty, "Detached installation fixture fetched a full ZIP")
+        try save(PreparedRecord(applicationURL: patched.applicationURL, stagingDirectory: patched.stagingDirectory,
+                                expectation: patched.expectation), preparedRecord)
         let parent = Process(); parent.executableURL = application.appendingPathComponent("Contents/MacOS/UpdateInstallerChecks")
         parent.arguments = ["--fixture-parent"]
         try parent.run()
@@ -465,12 +545,12 @@ private struct UpdateInstallerChecks {
         let finalInfo = try PropertyListSerialization.propertyList(from: Data(contentsOf: application.appendingPathComponent("Contents/Info.plist")), format: nil) as! [String: Any]
         try require(finalInfo["CFBundleVersion"] as? String == "2", "Synthetic v2 was not installed")
         try require(!FileManager.default.fileExists(atPath: planURL.path), "Startup acknowledgement did not clean the install plan")
-        try require(!FileManager.default.fileExists(atPath: prepared.stagingDirectory.path), "Staging directory was not cleaned")
+        try require(!FileManager.default.fileExists(atPath: patched.stagingDirectory.path), "Staging directory was not cleaned")
         let consumedMessage = try String(contentsOf: URL(fileURLWithPath: marker.path + "-result"), encoding: .utf8)
         try require(consumedMessage == "已更新到 0.0.2", "Synthetic v2 did not receive installation result")
         let leftovers = try FileManager.default.contentsOfDirectory(atPath: updates.path)
         try require(!leftovers.contains(where: { $0.hasSuffix(".ack") || $0.hasSuffix(".ready") }), "Installer handshake artifacts remain after result cleanup")
-        print("PASS end-to-end signed feed → download → verify → detached install after parent exit → reopen v2 → result consumption and cleanup")
+        print("PASS end-to-end signed feed → patch-only download → reconstructed app → detached install after parent exit → reopen v2 → result consumption and cleanup")
         print("PASS all update installer checks (synthetic; App Management, TCC, other macOS versions and Intel remain real-machine acceptance items)")
     }
 }

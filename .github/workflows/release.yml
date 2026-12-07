@@ -825,6 +825,18 @@ jobs:
         run: |
           gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber \
             outputs/server/QuietDesk-Server-*.tar.gz "outputs/server/SHA256SUMS-$RELEASE_VERSION-Server.txt"
+      - name: Prepare verified macOS delta
+        id: macos-delta
+        if: steps.draft.outputs.skip != 'true' && steps.update-signing.outputs.enabled == 'true' && needs.release-version.outputs.macos == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS_TAG: ${{ needs.release-version.outputs.previous_tag }}
+          RELEASE_VERSION: ${{ needs.release-version.outputs.version }}
+        run: |
+          asset="$(python3 scripts/prepare-macos-delta.py --tool "$(swift build --show-bin-path)/QuietDeskUpdateTool" \
+            --previous-tag "$PREVIOUS_TAG" --repository "$GITHUB_REPOSITORY" --metadata "$RUNNER_TEMP/quietdesk-macos-metadata" \
+            --archive "dist/QuietDesk-$RELEASE_VERSION-macOS-universal.zip" --work "$RUNNER_TEMP/quietdesk-macos-delta")"
+          echo "asset=$asset" >> "$GITHUB_OUTPUT"
       - name: Sign update manifest
         if: steps.draft.outputs.skip != 'true' && steps.update-signing.outputs.enabled == 'true' && needs.release-version.outputs.any_client == 'true'
         env:
@@ -833,6 +845,7 @@ jobs:
           RELEASE_VERSION: ${{ needs.release-version.outputs.version }}
           RELEASE_BUILD: ${{ needs.release-version.outputs.build }}
           RELEASE_TAG: ${{ needs.release-version.outputs.tag }}
+          MACOS_DELTA: ${{ steps.macos-delta.outputs.asset }}
           BUILD_MACOS: ${{ needs.release-version.outputs.macos }}
           BUILD_WINDOWS: ${{ needs.release-version.outputs.windows }}
           BUILD_IOS: ${{ needs.release-version.outputs.ios }}
@@ -844,9 +857,17 @@ jobs:
           revision="$(git rev-parse HEAD)"
           tool="$(swift build --show-bin-path)/QuietDeskUpdateTool"
           if [[ "$BUILD_MACOS" == true ]]; then
+            delta=()
+            base=()
+            if [[ -n "$MACOS_DELTA" ]]; then
+              delta=(--delta "dist/$MACOS_DELTA")
+              base=(--base-app "$RUNNER_TEMP/quietdesk-macos-delta/base/QuietDesk.app")
+            fi
             "$tool" sign --app "$RUNNER_TEMP/quietdesk-macos-metadata" --archive "dist/QuietDesk-$RELEASE_VERSION-macOS-universal.zip" \
+              "${base[@]}" "${delta[@]}" \
               --tag "$RELEASE_TAG" --repository "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/quietdesk-release-notes.txt" --out dist/QuietDesk-update.json
-            "$tool" verify --app "$RUNNER_TEMP/quietdesk-macos-metadata" --archive "dist/QuietDesk-$RELEASE_VERSION-macOS-universal.zip" --manifest dist/QuietDesk-update.json
+            "$tool" verify --app "$RUNNER_TEMP/quietdesk-macos-metadata" --archive "dist/QuietDesk-$RELEASE_VERSION-macOS-universal.zip" \
+              "${delta[@]}" --manifest dist/QuietDesk-update.json
           fi
           if [[ "$BUILD_WINDOWS" == true ]]; then
             "$tool" sign-windows --config Resources/update-feed.json --version "$RELEASE_VERSION" --build "$RELEASE_BUILD" --revision "$revision" \
@@ -892,6 +913,7 @@ jobs:
           path: |
             dist/*.dmg
             dist/*.zip
+            dist/*.qdelta
             dist/QuietDesk-update.json
             dist/QuietDesk-windows-update.json
             dist/QuietDesk-ios-update.json
@@ -917,7 +939,11 @@ jobs:
           PREVIOUS_TAG: ${{ needs.release-version.outputs.previous_tag }}
           BUILT_TARGETS: ${{ needs.release-version.outputs.built_targets }}
           UPDATE_SIGNING_ENABLED: ${{ steps.update-signing.outputs.enabled }}
+          MACOS_DELTA: ${{ steps.macos-delta.outputs.asset }}
         run: |
+          if [[ -n "$MACOS_DELTA" ]]; then
+            gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber "dist/$MACOS_DELTA"
+          fi
           if [[ "$UPDATE_SIGNING_ENABLED" == true ]]; then
             gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber \
               dist/QuietDesk-update.json dist/QuietDesk-windows-update.json \

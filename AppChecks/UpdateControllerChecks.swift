@@ -192,9 +192,15 @@ private final class UpdateCheckInstaller: UpdateInstalling, @unchecked Sendable 
     }
     func downloadAndStage(expectation: UpdateInstaller.Expectation,
                           progress: @escaping @Sendable (Int64, Int64?) -> Void,
-                          onVerifying: @escaping @Sendable () -> Void) async throws -> UpdateInstaller.PreparedUpdate {
+                          onVerifying: @escaping @Sendable () -> Void,
+                          onFallbackToFull: @escaping @Sendable () -> Void) async throws -> UpdateInstaller.PreparedUpdate {
         lock.withLock { downloads += 1; verifying = onVerifying }
         var checkpoints = progressCheckpoints?.makeAsyncIterator()
+        if let delta = expectation.delta {
+            progress(delta.archive.size, delta.archive.size)
+            onVerifying()
+            onFallbackToFull()
+        }
         progress(8, nil)
         let entry = lock.withLock { downloadGates.isEmpty ? nil : downloadGates.removeFirst() }
         if let entry {
@@ -390,6 +396,28 @@ private struct UpdateControllerChecks {
             controller.cancel()
             try requireUpdate(controller.state == .available && installer.discardCount == 1, "Cancelling ready update retained staging")
             try requireUpdate(fixture.defaults.string(forKey: "skippedUpdateVersion") == nil, "Cancelling ready update skipped it")
+        }
+
+        await run("Matching delta advertises its size and failed reconstruction resets the UI to full download") { directory in
+            let patch = UpdateArchive(url: URL(string: "https://github.com/nXiaoK/QuietDesk/releases/download/v0.8.0/patch.qdelta")!,
+                                      size: 4, sha256: String(repeating: "b", count: 64))
+            let delta = UpdateDelta(fromVersion: "0.7.0", fromBuild: 30, archive: patch)
+            let fixture = try Fixture(directory: directory, responses: [.data(try signedManifest(delta: delta))])
+            let (checkpoints, proceed) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(2))
+            let installer = UpdateCheckInstaller(directory: directory, progressCheckpoints: checkpoints)
+            let controller = fixture.controller(installer: installer)
+            defer { controller.shutdown(); controller.later(); proceed.finish() }
+            controller.check(manual: false)
+            try await settled(controller)
+            guard let manifest = controller.manifest else { throw UpdateControllerCheckFailure("Missing signed update") }
+            try requireUpdate(controller.downloadSize(for: manifest) == 4, "The full size was shown for a matching patch")
+            controller.download()
+            try await expectDownloadProgress(controller, received: 8, total: nil, message: "Full download progress did not resume")
+            try requireUpdate(controller.downloadSize(for: manifest) == 16 && controller.message.contains("完整更新"),
+                              "Fallback retained the delta size or status")
+            proceed.yield(()); proceed.yield(())
+            try await settled(controller)
+            try requireUpdate(controller.state == .ready && controller.downloadSize(for: manifest) == 16, "Full fallback lost ready state")
         }
 
         await run("Cancellation keeps the task exclusive until cleanup and allows a fresh download afterwards") { directory in
@@ -1021,12 +1049,13 @@ private struct UpdateControllerChecks {
 
     private static func signedManifest(version: String = "0.8.0", build: Int = 31,
                                        minimumSystemVersion: String = "14.0",
+                                       delta: UpdateDelta? = nil,
                                        key: Curve25519.Signing.PrivateKey? = nil) throws -> Data {
         let manifest = UpdateManifest(bundleIdentifier: identifier, version: version, build: build,
             minimumSystemVersion: minimumSystemVersion, publishedAt: "2026-10-19T08:00:00Z", revision: "",
             releaseNotesURL: URL(string: "https://github.com/nXiaoK/QuietDesk/releases/tag/v\(version)")!, notes: "合成状态，仅用于更新器检查。",
             archive: UpdateArchive(url: URL(string: "https://github.com/nXiaoK/QuietDesk/releases/download/v\(version)/QuietDesk.zip")!,
-                                   size: 16, sha256: String(repeating: "a", count: 64)))
+                                   size: 16, sha256: String(repeating: "a", count: 64)), delta: delta)
         return try signedPayload(JSONEncoder().encode(manifest), key: key)
     }
     private static func signedPayload(_ payload: Data, key: Curve25519.Signing.PrivateKey? = nil) throws -> Data {

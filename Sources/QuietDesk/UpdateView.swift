@@ -99,7 +99,7 @@ struct UpdateView: View {
                     Text("新版本 \(update.version)")
                         .font(.system(size: 15, weight: .bold))
                     DeskPillBadge(
-                        text: ByteCountFormatter.string(fromByteCount: update.archive.size, countStyle: .file),
+                        text: ByteCountFormatter.string(fromByteCount: controller.downloadSize(for: update), countStyle: .file),
                         tint: DeskPalette.accent,
                         monospaced: true
                     )
@@ -423,7 +423,7 @@ struct UpdateSettingsPanel: View {
                 DeskInfoPopoverButton(
                     title: "自动更新安全与空闲判定说明",
                     lines: [
-                        "更新清单经内置 Ed25519 公钥验签，归档校验大小、SHA-256、ZIP 结构、代码签名与开发团队一致性。",
+                        "更新清单经内置 Ed25519 公钥验签。增量包和完整包均校验大小与 SHA-256，安装前校验新版应用的代码签名。",
                         "本机仅开启共享等待连接（无远端接入）时，可自动更新并在重启后恢复共享。",
                         "远程连接断开后留出 10 秒空闲稳定期，避免短暂网络重连触发重启。"
                     ]
@@ -455,7 +455,7 @@ struct UpdateSettingsPanel: View {
                     Text("版本 \(update.version) 更新说明")
                         .font(.system(size: 14, weight: .bold))
                     DeskPillBadge(
-                        text: ByteCountFormatter.string(fromByteCount: update.archive.size, countStyle: .file),
+                        text: ByteCountFormatter.string(fromByteCount: controller.downloadSize(for: update), countStyle: .file),
                         tint: DeskPalette.accent,
                         monospaced: true
                     )

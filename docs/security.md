@@ -106,7 +106,7 @@ macOS、Windows、iOS 和 Android 客户端各使用受信任的内置 Ed25519 �
 
 | 平台 | 发布清单 | Ed25519 域分隔前缀 | 更新路径 |
 | --- | --- | --- | --- |
-| macOS | `QuietDesk-update.json` | `QuietDesk-update-v1\n` | 核对 ZIP 大小、摘要与应用身份后安装。按会话状态延后安装 |
+| macOS | `QuietDesk-update.json` | `QuietDesk-update-v1\n` | 核对补丁或完整 ZIP 的大小和 SHA-256。应用补丁时核对基准与还原后的应用内容，安装前验证应用身份和代码签名。按会话状态延后安装 |
 | Windows | `QuietDesk-windows-update.json` | `QuietDesk-windows-update-v1\n` | 核对架构、包大小和 SHA-256，应用与安装方式匹配的更新包 |
 | iOS / iPadOS | `QuietDesk-ios-update.json` | `QuietDesk-ios-update-v1\n` | 验证清单并显示无签名 IPA 下载地址与摘要。由用户核对下载并用选定工具安装或重签 |
 | Android | `QuietDesk-android-update.json` | `QuietDesk-android-update-v1\n` | 核对签名清单、APK 大小与 SHA-256，在会话空闲时提交系统安装确认。Android 安装器校验升级包与已安装应用的签名兼容性 |

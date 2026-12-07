@@ -7,9 +7,85 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import stat
 import subprocess
 import tempfile
+
+
+def check_macos_delta(tool, fixture, metadata, run, secret):
+    root = fixture / "macos-delta"
+    releases = root / "releases"
+    version_a, version_b = "0.8.0", "0.9.0"
+    shared_resource = os.urandom(256 * 1024)
+    bundles = []
+    archives = []
+    for version, build in ((version_a, 31), (version_b, 35)):
+        folder = root / version
+        app = folder / "QuietDesk.app"
+        (app / "Contents/MacOS").mkdir(parents=True)
+        (app / "Contents/Resources").mkdir()
+        shutil.copy("/usr/bin/true", app / "Contents/MacOS/QuietDesk")
+        (app / "Contents/Resources/data").write_bytes(shared_resource + version.encode())
+        info = {**metadata, "CFBundleVersion": str(build), "CFBundleShortVersionString": version,
+                "CFBundleExecutable": "QuietDesk", "CFBundlePackageType": "APPL"}
+        (app / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
+        subprocess.run(["codesign", "--force", "--sign", "-", app], check=True, capture_output=True)
+        archive = releases / f"v{version}" / f"QuietDesk-{version}-macOS-universal.zip"
+        archive.parent.mkdir(parents=True)
+        subprocess.run(["ditto", "-c", "-k", "--keepParent", app, archive], check=True)
+        archives.append(archive)
+        bundles.append(app)
+
+    # The immediately preceding tag only updated another platform and carries an older macOS manifest.
+    carried = releases / "v0.8.9/QuietDesk-update.json"
+    carried.parent.mkdir()
+    repo = "nXiaoK/QuietDesk"
+    run("sign", "--app", bundles[0], "--archive", archives[0], "--tag", f"v{version_a}", "--repository", repo,
+        "--out", carried, secret=secret)
+    gh = root / "gh"
+    gh.write_text("""#!/usr/bin/env python3
+import os, pathlib, shutil, sys
+args = sys.argv[1:]
+assert args[:2] == ['release', 'download'] and args[args.index('--repo') + 1] == 'nXiaoK/QuietDesk'
+source = pathlib.Path(os.environ['FIXTURE_RELEASES']) / args[2] / args[args.index('--pattern') + 1]
+shutil.copyfile(source, args[args.index('--output') + 1])
+""")
+    gh.chmod(0o755)
+    environment = {**os.environ, "FIXTURE_RELEASES": str(releases), "PATH": str(root) + os.pathsep + os.environ["PATH"]}
+    script = Path(__file__).with_name("prepare-macos-delta.py")
+
+    def prepare(work):
+        proc = subprocess.run(["python3", script, "--tool", tool, "--repository", repo, "--previous-tag", "v0.8.9",
+                               "--metadata", bundles[1], "--archive", archives[1], "--work", work],
+                              check=True, capture_output=True, text=True, env=environment)
+        return proc.stdout.strip(), proc.stderr
+
+    name, details = prepare(root / "good")
+    expected_name = f"QuietDesk-{version_b}-macOS-universal-from-{version_a}-31.qdelta"
+    if name != expected_name:
+        raise AssertionError(f"Could not publish a delta from the carried macOS build: {details}")
+    patch = archives[1].with_name(name)
+    manifest = archives[1].with_name("QuietDesk-update.json")
+    sign = ("sign", "--app", bundles[1], "--archive", archives[1], "--tag", f"v{version_b}", "--repository", repo,
+            "--out", manifest)
+    run(*sign, "--delta", patch, succeeds=False, secret=secret)
+    run(*sign, "--base-app", bundles[0], "--delta", patch, secret=secret)
+    verify = ("verify", "--app", bundles[1], "--archive", archives[1], "--manifest", manifest)
+    run(*verify, "--delta", patch)
+    run(*verify, succeeds=False)
+    patch.write_bytes(patch.read_bytes() + b"tampered")
+    run(*verify, "--delta", patch, succeeds=False)
+    patch.write_bytes(bytes(archives[1].stat().st_size))
+    run(*sign, "--base-app", bundles[0], "--delta", patch, secret=secret, succeeds=False)
+    archives[0].write_bytes(b"tampered")
+    name, details = prepare(root / "bad-archive")
+    if name or "signed size or SHA-256" not in details:
+        raise AssertionError("Failed to reject an altered base archive before extraction")
+    carried.write_text("{}")
+    name, details = prepare(root / "bad-manifest")
+    if name or "No verified macOS delta available" not in details:
+        raise AssertionError("Failed to fall back on an unauthenticated base manifest")
 
 
 def check(tool, work):
@@ -86,6 +162,7 @@ def check(tool, work):
         metadata["CFBundleVersion"] = "32"
         plist.write_bytes(plistlib.dumps(metadata))
         run(*verify_arguments, succeeds=False)
+        check_macos_delta(tool, fixture, metadata, run, known_secrets[0])
 
         win_config = fixture / "win-feed.json"
         win_config.write_text(
