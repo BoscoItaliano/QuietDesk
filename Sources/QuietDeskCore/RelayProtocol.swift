@@ -424,19 +424,31 @@ public struct RelayReplayWindow: Sendable {
 public struct RelayDatagram: Sendable {
     public static let maximumPayloadBytes = 1_152
     public static let overhead = 64
+    /// The `udp2` form: marker and flags, lease ID, 48-bit sequence, payload and a 16-byte tag.
+    public static let shortOverhead = 39
+    public static func isShort(_ data: Data) -> Bool { data.count >= shortOverhead && data[data.startIndex] & 0xfc == 0xa0 }
     public let side: UInt8
     public let downstream: Bool
     public let sequence: UInt64
     public let id: Data
     public let payload: Data
+    public let short: Bool
 
-    public init(side: UInt8, downstream: Bool = false, sequence: UInt64, id: Data, payload: Data) throws {
-        guard side <= 1, sequence > 0, id.count == 16, payload.count <= Self.maximumPayloadBytes else { throw RelayServiceError.invalid }
+    public init(side: UInt8, downstream: Bool = false, sequence: UInt64, id: Data, payload: Data, short: Bool = false) throws {
+        guard side <= 1, sequence > 0, id.count == 16, payload.count <= Self.maximumPayloadBytes,
+              !short || sequence < 1 << 48 else { throw RelayServiceError.invalid }
         self.side = side; self.downstream = downstream; self.sequence = sequence; self.id = id; self.payload = payload
+        self.short = short
     }
 
     public func encode(key: Data) throws -> Data {
         guard key.count == 32 else { throw RelayServiceError.invalid }
+        if short {
+            var data = Data([0xa0 | side << 1 | (downstream ? 1 : 0)])
+            data.append(id); data.put(UInt16(sequence >> 32)); data.put(UInt32(truncatingIfNeeded: sequence)); data.append(payload)
+            data.append(contentsOf: HMAC<SHA256>.authenticationCode(for: data, using: SymmetricKey(data: key)).prefix(16))
+            return data
+        }
         var data = Data("QDR1".utf8)
         data.append(side); data.append(downstream ? 1 : 0); data.put(sequence); data.append(id)
         data.put(UInt16(payload.count)); data.append(payload)
@@ -445,6 +457,19 @@ public struct RelayDatagram: Sendable {
     }
 
     public static func decode(_ data: Data, key: Data) throws -> RelayDatagram {
+        if isShort(data) {
+            guard key.count == 32, data.count <= shortOverhead + maximumPayloadBytes else { throw RelayServiceError.invalid }
+            let authenticated = Data(data.dropLast(16))
+            let tag = Data(HMAC<SHA256>.authenticationCode(for: authenticated, using: SymmetricKey(data: key)).prefix(16))
+            var difference: UInt8 = 0
+            for (left, right) in zip(tag, data.suffix(16)) { difference |= left ^ right }
+            guard difference == 0 else { throw RelayServiceError.invalid }
+            var reader = ByteReader(authenticated)
+            let flags: UInt8 = try reader.take(), id = try reader.bytes(16)
+            let high: UInt16 = try reader.take(), low: UInt32 = try reader.take()
+            return try Self(side: flags >> 1 & 1, downstream: flags & 1 == 1, sequence: UInt64(high) << 32 | UInt64(low), id: id,
+                            payload: reader.bytes(reader.remaining), short: true)
+        }
         guard key.count == 32, data.count >= overhead, data.count <= overhead + maximumPayloadBytes else { throw RelayServiceError.invalid }
         let authenticated = Data(data.dropLast(32))
         guard HMAC<SHA256>.isValidAuthenticationCode(Data(data.suffix(32)), authenticating: authenticated, using: SymmetricKey(data: key)) else {

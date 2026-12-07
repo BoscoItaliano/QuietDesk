@@ -43,6 +43,7 @@ pub const RELAY_VERSION: u8 = 1;
 pub const MAX_RELAY_MESSAGE_BYTES: usize = 8_192;
 pub const MAX_DATAGRAM_PAYLOAD: usize = 1_152;
 pub const DATAGRAM_OVERHEAD: usize = 64;
+pub const SHORT_DATAGRAM_OVERHEAD: usize = 39;
 pub const MAX_LOCAL_CANDIDATES: usize = 4;
 pub const MAX_PEER_CANDIDATES: usize = 8;
 pub const MAX_CERT_BYTES: usize = 65_536;
@@ -1086,7 +1087,62 @@ pub struct RelayDatagram {
     pub payload: Vec<u8>,
 }
 
+/// A lease's datagram key and whether the node declared `udp2`, the short form this side then sends.
+#[derive(Clone, Copy)]
+pub struct LeaseKey {
+    pub key: [u8; 32],
+    pub short: bool,
+}
+
+impl std::ops::Deref for LeaseKey {
+    type Target = [u8; 32];
+    fn deref(&self) -> &[u8; 32] {
+        &self.key
+    }
+}
+
 impl RelayDatagram {
+    pub fn is_short(data: &[u8]) -> bool {
+        data.len() >= SHORT_DATAGRAM_OVERHEAD && data[0] & 0xfc == 0xa0
+    }
+
+    /// Marker and flags, lease ID, 48-bit sequence, payload and a 16-byte tag.
+    pub fn encode_for(&self, key: &LeaseKey) -> Result<Vec<u8>> {
+        if !key.short || self.sequence >= 1 << 48 {
+            return self.encode(key);
+        }
+        if self.side > 1 || self.sequence == 0 || self.payload.len() > MAX_DATAGRAM_PAYLOAD {
+            return Err(DeskError::invalid("QDR1 数据报字段无效"));
+        }
+        let mut out = Vec::with_capacity(SHORT_DATAGRAM_OVERHEAD + self.payload.len());
+        out.push(0xa0 | self.side << 1 | u8::from(self.downstream));
+        out.extend_from_slice(&self.id);
+        out.extend_from_slice(&self.sequence.to_be_bytes()[2..]);
+        out.extend_from_slice(&self.payload);
+        let tag = hmac_sha256(&key.key, &out);
+        out.extend_from_slice(&tag[..16]);
+        Ok(out)
+    }
+
+    fn decode_short(data: &[u8], key: &[u8; 32]) -> Result<Self> {
+        if data.len() > SHORT_DATAGRAM_OVERHEAD + MAX_DATAGRAM_PAYLOAD {
+            return Err(DeskError::invalid("QDR1 数据报长度或头部无效"));
+        }
+        let (body, tag) = data.split_at(data.len() - 16);
+        if !memcmp::eq(&hmac_sha256(key, body)[..16], tag) {
+            return Err(DeskError::Pairing("QDR1 数据报鉴权失败".into()));
+        }
+        let mut sequence = [0u8; 8];
+        sequence[2..].copy_from_slice(&body[17..23]);
+        let sequence = u64::from_be_bytes(sequence);
+        if sequence == 0 {
+            return Err(DeskError::invalid("QDR1 数据报序号无效"));
+        }
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&body[1..17]);
+        Ok(Self { side: body[0] >> 1 & 1, downstream: body[0] & 1 == 1, sequence, id, payload: body[23..].to_vec() })
+    }
+
     pub fn encode(&self, key: &[u8; 32]) -> Result<Vec<u8>> {
         if self.side > 1 || self.sequence == 0 || self.payload.len() > MAX_DATAGRAM_PAYLOAD {
             return Err(DeskError::invalid("QDR1 数据报字段无效"));
@@ -1105,6 +1161,9 @@ impl RelayDatagram {
     }
 
     pub fn decode(data: &[u8], key: &[u8; 32]) -> Result<Self> {
+        if Self::is_short(data) {
+            return Self::decode_short(data, key);
+        }
         if data.len() < DATAGRAM_OVERHEAD || data.len() > DATAGRAM_OVERHEAD + MAX_DATAGRAM_PAYLOAD || &data[..4] != b"QDR1" || data[4] > 1 || data[5] > 1 {
             return Err(DeskError::invalid("QDR1 数据报长度或头部无效"));
         }
@@ -2113,6 +2172,7 @@ async fn run_viewer_udp_lease(
     lease_id.copy_from_slice(&id_vec);
     let mut lease_key = [0u8; 32];
     lease_key.copy_from_slice(&key_vec);
+    let lease_key = LeaseKey { key: lease_key, short: ready.capabilities.as_deref().is_some_and(|caps| caps.iter().any(|cap| cap == "udp2")) };
 
     let mut qdr_seq: u64 = 0;
     let mut qdr_replay = RelayReplayWindow::default();
@@ -2124,7 +2184,7 @@ async fn run_viewer_udp_lease(
 
     for pkt in pending_first.drain(..) {
         qdr_seq += 1;
-        if let Ok(framed) = (RelayDatagram { side: 0, downstream: false, sequence: qdr_seq, id: lease_id, payload: pkt }).encode(&lease_key) {
+        if let Ok(framed) = (RelayDatagram { side: 0, downstream: false, sequence: qdr_seq, id: lease_id, payload: pkt }).encode_for(&lease_key) {
             let _ = net_udp.send_to(&framed, relay_udp_addr).await;
         }
     }
@@ -2247,7 +2307,7 @@ async fn run_viewer_udp_lease(
                         id: lease_id,
                         payload: inner.to_vec(),
                     })
-                    .encode(&lease_key)
+                    .encode_for(&lease_key)
                     {
                         let _ = net_udp.send_to(&framed, relay_udp_addr).await;
                     }
@@ -2257,7 +2317,7 @@ async fn run_viewer_udp_lease(
                 let Ok((n, src)) = net_pkt else { break };
                 let raw = &net_buf[..n];
                 let now_s = started_at.elapsed().as_secs_f64();
-                if raw.starts_with(b"QDR1") {
+                if raw.starts_with(b"QDR1") || RelayDatagram::is_short(raw) {
                     if let Ok(dgram) = RelayDatagram::decode(raw, &lease_key)
                         && dgram.side == 0
                         && dgram.downstream
@@ -2364,7 +2424,7 @@ async fn dispatch_peer_actions(
     relay_udp_addr: SocketAddr,
     qdr_seq: &mut u64,
     lease_id: &[u8; 16],
-    lease_key: &[u8; 32],
+    lease_key: &LeaseKey,
     on_peer_path: Option<&Arc<dyn Fn(RelayPeerPathState) + Send + Sync>>,
 ) {
     dispatch_peer_actions_for_side(0, actions, net_udp, relay_udp_addr, qdr_seq, lease_id, lease_key, on_peer_path).await;
@@ -2378,7 +2438,7 @@ async fn dispatch_peer_actions_for_side(
     relay_udp_addr: SocketAddr,
     qdr_seq: &mut u64,
     lease_id: &[u8; 16],
-    lease_key: &[u8; 32],
+    lease_key: &LeaseKey,
     on_peer_path: Option<&Arc<dyn Fn(RelayPeerPathState) + Send + Sync>>,
 ) {
     for action in actions {
@@ -2388,7 +2448,7 @@ async fn dispatch_peer_actions_for_side(
             }
             PeerAction::SendViaRelay(pkt) => {
                 *qdr_seq += 1;
-                if let Ok(framed) = (RelayDatagram { side, downstream: false, sequence: *qdr_seq, id: *lease_id, payload: pkt }).encode(lease_key) {
+                if let Ok(framed) = (RelayDatagram { side, downstream: false, sequence: *qdr_seq, id: *lease_id, payload: pkt }).encode_for(lease_key) {
                     let _ = net_udp.send_to(&framed, relay_udp_addr).await;
                 }
             }
@@ -2593,6 +2653,7 @@ async fn run_host_registration_once(
     }
     cfg.credential.require_capability(&reply)?;
     let retains = reply.capabilities.as_deref().is_some_and(|caps| caps.iter().any(|cap| cap == "retain"));
+    let short_datagrams = reply.capabilities.as_deref().is_some_and(|caps| caps.iter().any(|cap| cap == "udp2"));
     let Some(registration) = reply.registration.filter(|s| s.len() == 64) else {
         return Err(DeskError::invalid("中继注册令牌无效"));
     };
@@ -2686,6 +2747,7 @@ async fn run_host_registration_once(
                             if let std::collections::hash_map::Entry::Vacant(e) = udp_leases.entry(lease_id) {
                                 let mut lease_key = [0u8; 32];
                                 lease_key.copy_from_slice(&key_vec);
+                                let lease_key = LeaseKey { key: lease_key, short: short_datagrams };
                                 let server_assist = msg.assist == Some(true);
                                 let (lease_tx, lease_rx) = mpsc::unbounded_channel();
                                 if let Some(sec) = *latest_secret {
@@ -2780,7 +2842,7 @@ async fn forward_host_tcp(
 async fn run_host_udp_lease(
     cfg: RelayHostConfig,
     lease_id: [u8; 16],
-    lease_key: [u8; 32],
+    lease_key: LeaseKey,
     server_assist: bool,
     mut lease_rx: mpsc::UnboundedReceiver<HostLeaseSignal>,
     ctrl_tx: mpsc::UnboundedSender<HostControlSignal>,
@@ -2802,7 +2864,7 @@ async fn run_host_udp_lease(
     let mut pending_relay_qdp: VecDeque<Vec<u8>> = VecDeque::new();
 
     // Immediately announce side=1 UDP binding to the relay node so viewer's initial DTLS ClientHello can flow downstream.
-    if let Ok(initial) = (RelayDatagram { side: 1, downstream: false, sequence: qdr_seq, id: lease_id, payload: Vec::new() }).encode(&lease_key) {
+    if let Ok(initial) = (RelayDatagram { side: 1, downstream: false, sequence: qdr_seq, id: lease_id, payload: Vec::new() }).encode_for(&lease_key) {
         let _ = net_udp.send_to(&initial, relay_udp_addr).await;
     }
 
@@ -2922,7 +2984,7 @@ async fn run_host_udp_lease(
                         id: lease_id,
                         payload: inner.to_vec(),
                     })
-                    .encode(&lease_key)
+                    .encode_for(&lease_key)
                     {
                         let _ = net_udp.send_to(&framed, relay_udp_addr).await;
                     }
@@ -2932,7 +2994,7 @@ async fn run_host_udp_lease(
                 let Ok((n, src)) = net_pkt else { break };
                 let raw = &net_buf[..n];
                 let now_s = started_at.elapsed().as_secs_f64();
-                if raw.starts_with(b"QDR1") {
+                if raw.starts_with(b"QDR1") || RelayDatagram::is_short(raw) {
                     if let Ok(dgram) = RelayDatagram::decode(raw, &lease_key)
                         && dgram.side == 1
                         && dgram.downstream
@@ -2983,7 +3045,7 @@ async fn run_host_udp_lease(
             }
             _ = keepalive.tick() => {
                 qdr_seq += 1;
-                if let Ok(ka) = (RelayDatagram { side: 1, downstream: false, sequence: qdr_seq, id: lease_id, payload: Vec::new() }).encode(&lease_key) {
+                if let Ok(ka) = (RelayDatagram { side: 1, downstream: false, sequence: qdr_seq, id: lease_id, payload: Vec::new() }).encode_for(&lease_key) {
                     let _ = net_udp.send_to(&ka, relay_udp_addr).await;
                 }
             }
@@ -3064,6 +3126,22 @@ mod tests {
         assert_eq!(RelayDatagram::decode(&wire, &key).unwrap(), pkt);
         wire[33] ^= 0x01;
         assert!(RelayDatagram::decode(&wire, &key).is_err());
+
+        // The node's `udp2` vector.
+        let mut id = [0u8; 16];
+        id[15] = 7;
+        let pkt = RelayDatagram { side: 1, downstream: true, sequence: 0x0102_0304_0506, id, payload: vec![0, 128, 255] };
+        let short = LeaseKey { key: [0; 32], short: true };
+        let wire = pkt.encode_for(&short).unwrap();
+        let hex: String = wire.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(hex, "a3000000000000000000000000000000070102030405060080ff5bbfed9c70626b39d86fb7eec1bd98d1");
+        assert_eq!(RelayDatagram::decode(&wire, &short).unwrap(), pkt);
+        for index in 0..wire.len() {
+            let mut changed = wire.clone();
+            changed[index] ^= 0x10;
+            assert!(RelayDatagram::decode(&changed, &short).is_err());
+        }
+        assert_eq!(pkt.encode_for(&LeaseKey { key: [0; 32], short: false }).unwrap().len(), DATAGRAM_OVERHEAD + 3);
     }
 
     #[test]

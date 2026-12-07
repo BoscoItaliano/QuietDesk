@@ -17,6 +17,10 @@ const (
 	MaxMessageBytes    = 8192
 	MaxDatagramPayload = 1152
 	DatagramOverhead   = 64
+	// A short datagram (capability `udp2`) carries the same fields in 23 bytes and a 16-byte tag.
+	ShortDatagramOverhead = 39
+	shortDatagramMarker   = 0xa0
+	shortDatagramSequence = 1<<48 - 1
 	// Assisted direct paths: each side reports at most MaxLocalCandidates of its own
 	// addresses; a peer list adds the node-observed addresses and stays within MaxPeerCandidates.
 	MaxLocalCandidates = 4
@@ -214,6 +218,7 @@ type Datagram struct {
 	Sequence   uint64
 	ID         [16]byte
 	Payload    []byte
+	Short      bool
 }
 
 func EncodeDatagram(packet Datagram, key []byte) ([]byte, error) {
@@ -227,6 +232,23 @@ func EncodeDatagram(packet Datagram, key []byte) ([]byte, error) {
 func appendDatagram(dst []byte, packet Datagram, mac hash.Hash) ([]byte, error) {
 	if packet.Side > 1 || packet.Sequence == 0 || len(packet.Payload) > MaxDatagramPayload {
 		return nil, errors.New("invalid relay datagram")
+	}
+	if packet.Short {
+		if packet.Sequence > shortDatagramSequence {
+			return nil, errors.New("invalid relay datagram")
+		}
+		data := append(dst[:0], shortDatagramMarker|packet.Side<<1)
+		if packet.Downstream {
+			data[0] |= 1
+		}
+		data = append(data, packet.ID[:]...)
+		data = append(binary.BigEndian.AppendUint16(data, uint16(packet.Sequence>>32)), 0, 0, 0, 0)
+		binary.BigEndian.PutUint32(data[19:23], uint32(packet.Sequence))
+		data = append(data, packet.Payload...)
+		var sum [sha256.Size]byte
+		mac.Reset()
+		mac.Write(data)
+		return append(data, mac.Sum(sum[:0])[:16]...), nil
 	}
 	data := append(dst[:0], make([]byte, 32)...)
 	data = append(data, packet.Payload...)
@@ -252,6 +274,27 @@ func DecodeDatagram(data, key []byte) (Datagram, error) {
 
 func decodeDatagram(data []byte, mac hash.Hash) (Datagram, error) {
 	var packet Datagram
+	if len(data) >= ShortDatagramOverhead && data[0]&^3 == shortDatagramMarker {
+		if len(data) > ShortDatagramOverhead+MaxDatagramPayload {
+			return packet, errors.New("invalid relay datagram")
+		}
+		var sum [sha256.Size]byte
+		mac.Reset()
+		mac.Write(data[:len(data)-16])
+		if !hmac.Equal(mac.Sum(sum[:0])[:16], data[len(data)-16:]) {
+			return packet, errors.New("unauthenticated relay datagram")
+		}
+		packet.Short = true
+		packet.Side = data[0] >> 1 & 1
+		packet.Downstream = data[0]&1 == 1
+		copy(packet.ID[:], data[1:17])
+		packet.Sequence = uint64(binary.BigEndian.Uint16(data[17:19]))<<32 | uint64(binary.BigEndian.Uint32(data[19:23]))
+		if packet.Sequence == 0 {
+			return packet, errors.New("invalid relay sequence")
+		}
+		packet.Payload = data[23 : len(data)-16]
+		return packet, nil
+	}
 	if len(data) < DatagramOverhead || len(data) > DatagramOverhead+MaxDatagramPayload ||
 		string(data[:4]) != "QDR1" || data[4] > 1 || data[5] > 1 ||
 		int(binary.BigEndian.Uint16(data[30:32])) != len(data)-DatagramOverhead {

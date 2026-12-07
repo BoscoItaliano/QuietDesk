@@ -220,7 +220,7 @@ func TestNodeInfoRequiresAuthenticationAndReportsRegistration(t *testing.T) {
 	if info := request(f.access, "invalid", "error"); info.Error != "protocol" {
 		t.Fatalf("invalid device ID did not get a protocol error: %+v", info)
 	}
-	expected := []string{"tcp", "info", "mux1", "udp", "assist", "retain"}
+	expected := []string{"tcp", "info", "mux1", "udp", "assist", "udp2", "retain"}
 	info := request(f.access, "", "nodeInfo")
 	if info.DeviceOnline != nil {
 		t.Fatal("info without a device ID included an online status")
@@ -757,7 +757,7 @@ func TestAssistedLeaseAnnouncesTwoDistinctReflexiveMappings(t *testing.T) {
 	t.Cleanup(func() { probe.Close() })
 	f := newFixtureWithProbe(t, Config{}, false, false, false, probe)
 	probeAddress := probe.LocalAddr().(*net.UDPAddr)
-	capabilities := []string{"tcp", "info", "mux1", "udp", "assist", "dualProbe", "retain"}
+	capabilities := []string{"tcp", "info", "mux1", "udp", "assist", "udp2", "dualProbe", "retain"}
 	nodeInfo := f.dial(t)
 	write(t, nodeInfo, Message{Op: "info", AccessKey: f.access})
 	assertNodeMetadata(t, read(t, nodeInfo, "nodeInfo"), capabilities)
@@ -1011,5 +1011,72 @@ func TestIncomingCarriesTheViewersBulkHint(t *testing.T) {
 		if incoming := read(t, registration, "incoming"); incoming.Bulk != bulk {
 			t.Fatalf("bulk hint %v reached the host as %v", bulk, incoming.Bulk)
 		}
+	}
+}
+
+func TestShortDatagramsReachOnlyTheSideThatSendsThem(t *testing.T) {
+	f := newFixture(t, Config{})
+	registration, _ := f.register(t, deviceA, randomKey(t))
+	lease := f.dial(t)
+	write(t, lease, Message{Op: "datagram", DeviceID: deviceA, AccessKey: f.access})
+	host := read(t, registration, "incomingDatagram")
+	var id [16]byte
+	copy(id[:], host.DatagramID)
+	sockets := [2]*net.UDPConn{}
+	for side := range sockets {
+		socket, err := net.DialUDP("udp", nil, f.udpAddress)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer socket.Close()
+		socket.SetDeadline(time.Now().Add(3 * time.Second))
+		sockets[side] = socket
+	}
+	keys := [2][]byte{nil, host.DatagramKey}
+	send := func(side byte, sequence uint64, short bool, payload []byte) {
+		packet, err := EncodeDatagram(Datagram{Side: side, Sequence: sequence, ID: id, Payload: payload, Short: short}, keys[side])
+		if err != nil {
+			t.Fatal(err)
+		}
+		sockets[side].Write(packet)
+	}
+	receive := func(side byte, short bool, payload string) {
+		buffer := make([]byte, 2048)
+		n, err := sockets[side].Read(buffer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		overhead := DatagramOverhead
+		if short {
+			overhead = ShortDatagramOverhead
+		}
+		packet, err := DecodeDatagram(buffer[:n], keys[side])
+		if err != nil || packet.Short != short || n != overhead+len(payload) || !packet.Downstream || packet.Side != side || string(packet.Payload) != payload {
+			t.Fatalf("side %d received %d bytes, short %v: %v", side, n, packet.Short, err)
+		}
+	}
+	send(1, 1, false, nil)
+	keys[0] = read(t, lease, "datagramReady").DatagramKey
+	// The viewer speaks the short form and the host does not: each gets what it sent.
+	send(0, 1, true, nil)
+	send(0, 2, true, []byte("to host"))
+	receive(1, false, "to host")
+	send(1, 2, false, []byte("to viewer"))
+	receive(0, true, "to viewer")
+	// A replayed sequence is refused whichever form carries it.
+	send(0, 2, false, []byte("replayed"))
+	send(1, 3, true, []byte("host upgraded"))
+	receive(0, true, "host upgraded")
+	send(0, 3, true, []byte("both short"))
+	receive(1, true, "both short")
+
+	tampered, _ := EncodeDatagram(Datagram{Side: 0, Sequence: 9, ID: id, Payload: []byte("x"), Short: true}, keys[0])
+	tampered[len(tampered)-1] ^= 1
+	if _, err := DecodeDatagram(tampered, keys[0]); err == nil {
+		t.Fatal("a short datagram with a wrong tag was accepted")
+	}
+	vector, _ := EncodeDatagram(Datagram{Side: 1, Downstream: true, Sequence: 0x0102_0304_0506, ID: [16]byte{15: 7}, Payload: []byte{0, 128, 255}, Short: true}, make([]byte, 32))
+	if hex.EncodeToString(vector) != "a3000000000000000000000000000000070102030405060080ff5bbfed9c70626b39d86fb7eec1bd98d1" {
+		t.Fatal("Go and native short datagram contracts diverged")
 	}
 }

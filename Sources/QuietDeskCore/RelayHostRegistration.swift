@@ -81,6 +81,7 @@ public final class RelayHostRegistration: @unchecked Sendable {
     private var registration: String?
     private var registeredWithAssist = false
     private var relayAdvertisesAssist = false
+    private var relayShortDatagrams = false
     // A node advertising "retain" keeps established circuits and leases while this host registers again.
     private var relayRetains = false
     private var retained: DispatchWorkItem?
@@ -263,6 +264,7 @@ public final class RelayHostRegistration: @unchecked Sendable {
                         self.registration = registration
                         self.registeredWithAssist = requestedAssist
                         self.relayAdvertisesAssist = message.capabilities?.contains("assist") == true
+                        self.relayShortDatagrams = message.capabilities?.contains("udp2") == true
                         self.relayRetains = message.capabilities?.contains("retain") == true
                         if let pending = self.retained {
                             pending.cancel(); self.retained = nil
@@ -337,7 +339,8 @@ public final class RelayHostRegistration: @unchecked Sendable {
                     if self.routes.count < 4, self.routes[id] == nil {
                         let route = try HostDatagramRoute(message: message, endpoint: self.endpoint, localPort: self.localPort, queue: self.queue,
                                                           mode: self.peerAssist, counter: self.peerTraffic,
-                                                          interfaceCandidates: self.peerInterfaceCandidates)
+                                                          interfaceCandidates: self.peerInterfaceCandidates,
+                                                          shortDatagrams: self.relayShortDatagrams)
                         self.routes[id] = route
                         if message.assist == true {
                             route.pipe.onConsent = { [weak self, weak connection] candidates in
@@ -465,7 +468,8 @@ private final class HostDatagramRoute {
     private var registeredLocalPort: UInt16?
 
     init(message: RelayMessage, endpoint: RelayEndpoint, localPort: UInt16, queue: DispatchQueue,
-         mode: RelayPeerAssistMode, counter: RelayPeerTrafficCounter, interfaceCandidates: Bool) throws {
+         mode: RelayPeerAssistMode, counter: RelayPeerTrafficCounter, interfaceCandidates: Bool,
+         shortDatagrams: Bool) throws {
         guard let id = message.datagramID, let key = message.datagramKey, message.udpPort != nil else { throw RelayServiceError.invalid }
         self.queue = queue
         let serverAssistSupported = message.assist == true
@@ -473,7 +477,8 @@ private final class HostDatagramRoute {
         pipe = try RelayAssistedPipe(endpoint: endpoint, id: id, key: key, side: 1, mode: mode, queue: queue,
                                      counter: counter,
                                      probePort: serverAssistSupported ? message.probePort(relativeTo: endpoint) : nil,
-                                     interfaceCandidates: interfaceCandidates, serverAssistSupported: serverAssistSupported)
+                                     interfaceCandidates: interfaceCandidates, serverAssistSupported: serverAssistSupported,
+                                     shortDatagrams: shortDatagrams)
         let parameters = NWParameters.udp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         local = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: localPort)!, using: parameters)
