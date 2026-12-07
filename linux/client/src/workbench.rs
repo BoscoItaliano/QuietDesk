@@ -22,6 +22,8 @@ fn device_rows(snapshot: &Value) -> impl Iterator<Item = (uuid::Uuid, String)> +
         .as_array()
         .into_iter()
         .flatten()
+        // This device cannot connect to itself.
+        .filter(|device| device["self"] != true)
         .filter_map(|device| {
             let id = device["uuid"].as_str()?.parse().ok()?;
             let name = device["name"]
@@ -53,11 +55,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn device_rows_validate_ids_and_cannot_insert_extra_rows() {
+    fn device_rows_validate_ids_skip_this_device_and_cannot_insert_extra_rows() {
         let id = uuid::Uuid::new_v4();
         let snapshot = json!({"devices": [
             {"uuid": id, "name": "设备\t名称\n"},
-            {"uuid": "invalid", "name": "ignored"}
+            {"uuid": "invalid", "name": "ignored"},
+            {"uuid": uuid::Uuid::new_v4(), "name": "本机", "self": true}
         ]});
         assert_eq!(
             device_rows(&snapshot).collect::<Vec<_>>(),

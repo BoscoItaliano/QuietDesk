@@ -573,6 +573,8 @@ pub enum HostCommand {
     RefreshDisplays,
     /// Local Windows sharing UI only. The worker owns confirmation and the mode transaction.
     MatchLocalDisplay,
+    /// Local Windows sharing UI only. Opens the pairing-code file channel until the named viewer's session ends; `None` closes it.
+    AllowDirectFiles(Option<Uuid>),
     Tool(Uuid, HostToolCommand),
     RefreshToolPolicy,
 }
@@ -1030,7 +1032,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
                         let _ = released.send(());
                         policy
                     }
-                    Some(HostCommand::Participant(..) | HostCommand::MatchLocalDisplay) => Ok(()),
+                    Some(HostCommand::Participant(..) | HostCommand::MatchLocalDisplay | HostCommand::AllowDirectFiles(..)) => Ok(()),
                     Some(HostCommand::Clipboard(enabled)) => {
                         self.options.clipboard = enabled;
                         self.clipboard.as_ref().map_or(Ok(()), |copy| copy.preferences(enabled, !self.paused))
@@ -1860,6 +1862,10 @@ impl<P: HostPlatform> HostSession<'_, P> {
             HostToolCommand::TalkPressed(held) => self.hold_voice(held, events),
             HostToolCommand::AllowSummary(allow) => {
                 tools.allow_summary(allow);
+                self.update_tool_policy(events)
+            }
+            HostToolCommand::AllowScreenshot(allow) => {
+                tools.allow_screenshot(allow);
                 self.update_tool_policy(events)
             }
             HostToolCommand::AllowRecording(allow) => {

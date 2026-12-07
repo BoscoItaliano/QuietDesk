@@ -20,7 +20,7 @@ pub(super) enum Surface {
     Selection,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum TextTone {
     Ink,
     Secondary,
@@ -50,6 +50,14 @@ pub(super) enum NavigationIcon {
     Network,
     Options,
     Ready,
+    Account,
+    Phone,
+    Sound,
+    Clipboard,
+    FullScreen,
+    More,
+    Keyboard,
+    Close,
 }
 
 #[derive(Clone, Copy)]
@@ -58,9 +66,19 @@ pub(super) enum ButtonKind {
     Secondary,
     SidebarAction,
     Danger,
-    Navigation { selected: bool, icon: Option<NavigationIcon> },
-    Tab { selected: bool },
-    Tool { selected: bool, icon: Option<NavigationIcon> },
+    /// A destructive action in a toolbar: the danger colours with the toolbar's icon and weight.
+    DangerTool,
+    Navigation {
+        selected: bool,
+        icon: Option<NavigationIcon>,
+    },
+    Tab {
+        selected: bool,
+    },
+    Tool {
+        selected: bool,
+        icon: Option<NavigationIcon>,
+    },
 }
 
 struct Palette {
@@ -126,6 +144,17 @@ impl Palette {
             disabled_fill: rgb(0xF1F3F7),
         }
     }
+}
+
+/// One account device as the account lists draw it: every field comes from the account snapshot.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct DeviceRow {
+    pub name: String,
+    pub detail: String,
+    pub status: String,
+    pub tone: Option<TextTone>,
+    pub local: bool,
+    pub handheld: bool,
 }
 
 pub(super) struct Theme {
@@ -200,6 +229,10 @@ impl Theme {
 
     pub(super) fn card(&self, dc: HDC, rect: &RECT) {
         round_box(dc, rect, self.scale(20), self.surface_color(Surface::Card), self.surface_color(Surface::Hairline));
+    }
+
+    pub(super) fn field(&self, dc: HDC, rect: &RECT, surface: Surface) {
+        round_box(dc, rect, self.scale(12), self.surface_color(surface), self.surface_color(Surface::Hairline));
     }
 
     pub(super) fn app_mark(&self, dc: HDC, x: i32, y: i32) {
@@ -320,6 +353,109 @@ impl Theme {
         self.paint_item(item, &mut label, ButtonKind::Navigation { selected: false, icon: Some(NavigationIcon::Computer) });
     }
 
+    /// Two-line account device row: icon tile, name with a 本机 tag, details, and a status pill on the right.
+    pub(super) fn draw_device_row(&self, item: &DRAWITEMSTRUCT, row: &DeviceRow) {
+        let dc = item.hDC;
+        let palette = &self.palette;
+        let bounds = item.rcItem;
+        let selected = item.itemState.0 & ODS_SELECTED.0 != 0;
+        let focused = item.itemState.0 & ODS_FOCUS.0 != 0 && item.itemState.0 & ODS_NOFOCUSRECT.0 == 0;
+        let card = self.surface_color(Surface::Card);
+        self.fill(dc, &bounds, Surface::Card);
+        let inner = RECT {
+            left: bounds.left + self.scale(2),
+            top: bounds.top + self.scale(2),
+            right: bounds.right - self.scale(2),
+            bottom: bounds.bottom - self.scale(2),
+        };
+        if selected {
+            let outline = if palette.high_contrast { self.surface_color(Surface::Selection) } else { rgb(0xB9CDF5) };
+            round_box(dc, &inner, self.scale(12), self.surface_color(Surface::Selection), outline);
+        } else {
+            let line = RECT { left: bounds.left + self.scale(48), top: bounds.bottom - 1, right: bounds.right - self.scale(8), bottom: bounds.bottom };
+            self.fill(dc, &line, Surface::Hairline);
+        }
+        let plain = |tone| if selected && palette.high_contrast { palette.selection_text } else { self.color(tone) };
+        let middle = (bounds.top + bounds.bottom) / 2;
+        let tile =
+            RECT { left: bounds.left + self.scale(10), top: middle - self.scale(15), right: bounds.left + self.scale(40), bottom: middle + self.scale(15) };
+        if !palette.high_contrast {
+            round_box(dc, &tile, self.scale(10), if selected { card } else { self.surface_color(Surface::Selection) }, self.surface_color(Surface::Hairline));
+        }
+        let icon = if row.handheld { NavigationIcon::Phone } else { NavigationIcon::Computer };
+        let icon_color = if palette.high_contrast { plain(TextTone::Ink) } else { palette.primary };
+        self.draw_icon(dc, icon, tile.left + self.scale(8), tile.top + self.scale(8), icon_color);
+        unsafe {
+            let saved = SaveDC(dc);
+            SetBkMode(dc, TRANSPARENT);
+            let measure = |text: &[u16]| {
+                let mut size = SIZE::default();
+                let _ = GetTextExtentPoint32W(dc, text, &mut size);
+                size.cx
+            };
+            let mut right = bounds.right - self.scale(12);
+            let pill = |label: &str, tone: Option<TextTone>, right: &mut i32| {
+                if label.is_empty() {
+                    return;
+                }
+                let mut text: Vec<u16> = label.encode_utf16().collect();
+                SelectObject(dc, self.font(FontRole::Small).into());
+                let width = measure(&text) + self.scale(16);
+                let mut rect = RECT { left: (*right - width).max(tile.right), top: middle - self.scale(10), right: *right, bottom: middle + self.scale(10) };
+                let (fill, ink) = match tone {
+                    _ if palette.high_contrast => (if selected { self.surface_color(Surface::Selection) } else { card }, plain(TextTone::Ink)),
+                    Some(TextTone::Emerald) => (rgb(0xE2F3EA), self.color(TextTone::Emerald)),
+                    Some(TextTone::Amber) => (rgb(0xFBF0DC), self.color(TextTone::Amber)),
+                    Some(TextTone::Accent) => (card, self.color(TextTone::Accent)),
+                    _ => (self.surface_color(Surface::Inset), self.color(TextTone::Secondary)),
+                };
+                let outline = if palette.high_contrast || tone == Some(TextTone::Accent) { self.surface_color(Surface::Hairline) } else { fill };
+                round_box(dc, &rect, self.scale(20), fill, outline);
+                SetTextColor(dc, ink);
+                DrawTextW(dc, &mut text, &mut rect, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+                *right = rect.left - self.scale(6);
+            };
+            pill(&row.status, row.tone, &mut right);
+            if row.local {
+                pill("本机", Some(TextTone::Accent), &mut right);
+            }
+            let left = tile.right + self.scale(10);
+            let single = row.detail.is_empty();
+            let mut name: Vec<u16> = row.name.encode_utf16().collect();
+            let mut name_bounds = if single {
+                RECT { left, top: bounds.top, right, bottom: bounds.bottom }
+            } else {
+                RECT { left, top: middle - self.scale(18), right, bottom: middle }
+            };
+            if name_bounds.right > name_bounds.left {
+                SelectObject(dc, self.font(FontRole::Emphasis).into());
+                SetTextColor(dc, plain(TextTone::Ink));
+                DrawTextW(dc, &mut name, &mut name_bounds, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+                if !single {
+                    let mut detail: Vec<u16> = row.detail.encode_utf16().collect();
+                    let mut detail_bounds = RECT { left, top: middle, right, bottom: middle + self.scale(17) };
+                    SelectObject(dc, self.font(FontRole::Small).into());
+                    SetTextColor(dc, plain(TextTone::Secondary));
+                    DrawTextW(dc, &mut detail, &mut detail_bounds, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+                }
+            }
+            if focused {
+                let inset = self.scale(4);
+                let focus = RECT { left: bounds.left + inset, top: bounds.top + inset, right: bounds.right - inset, bottom: bounds.bottom - inset };
+                if palette.high_contrast {
+                    let _ = DrawFocusRect(dc, &focus);
+                } else {
+                    SelectObject(dc, GetStockObject(DC_PEN));
+                    SelectObject(dc, GetStockObject(NULL_BRUSH));
+                    SetDCPenColor(dc, palette.primary);
+                    let radius = self.scale(9);
+                    let _ = RoundRect(dc, focus.left, focus.top, focus.right, focus.bottom, radius, radius);
+                }
+            }
+            let _ = RestoreDC(dc, saved);
+        }
+    }
+
     fn paint_item(&self, item: &DRAWITEMSTRUCT, label: &mut [u16], kind: ButtonKind) {
         let dc = item.hDC;
         let palette = &self.palette;
@@ -370,7 +506,7 @@ impl Theme {
                 };
                 (Surface::Sidebar, fill, border, hot_text, FontRole::Emphasis, Some(NavigationIcon::Add), DT_LEFT)
             }
-            ButtonKind::Danger => {
+            ButtonKind::Danger | ButtonKind::DangerTool => {
                 let fill = if !enabled {
                     palette.disabled_fill
                 } else if hot {
@@ -380,7 +516,11 @@ impl Theme {
                 };
                 let outline = if palette.high_contrast { border } else { fill };
                 let text = if hot && palette.high_contrast { palette.selection_text } else { palette.danger };
-                (Surface::Card, fill, outline, text, FontRole::Emphasis, None, DT_CENTER)
+                if matches!(kind, ButtonKind::DangerTool) {
+                    (Surface::Card, fill, outline, text, FontRole::Body, Some(NavigationIcon::Close), DT_CENTER)
+                } else {
+                    (Surface::Card, fill, outline, text, FontRole::Emphasis, None, DT_CENTER)
+                }
             }
             ButtonKind::Navigation { selected, icon } => {
                 let (fill, text, role) = if selected || pressed {
@@ -540,6 +680,48 @@ impl Theme {
                     rect(5, 1, 10, 6);
                     rect(0, 10, 5, 15);
                     rect(10, 10, 15, 15);
+                }
+                NavigationIcon::Account => {
+                    let _ = Ellipse(dc, at_x(4), at_y(0), at_x(11), at_y(7));
+                    line(&[point(1, 14), point(1, 12), point(4, 9), point(10, 9), point(13, 12), point(13, 14)]);
+                }
+                NavigationIcon::Phone => {
+                    let _ = RoundRect(dc, at_x(3), at_y(0), at_x(12), at_y(15), self.scale(3), self.scale(3));
+                    line(&[point(6, 12), point(9, 12)]);
+                }
+                NavigationIcon::Sound => {
+                    line(&[point(1, 5), point(4, 5), point(8, 1), point(8, 13), point(4, 9), point(1, 9), point(1, 5)]);
+                    line(&[point(10, 5), point(11, 7), point(10, 9)]);
+                    line(&[point(12, 3), point(14, 7), point(12, 11)]);
+                }
+                NavigationIcon::Clipboard => {
+                    rect(1, 2, 13, 15);
+                    rect(4, 0, 10, 4);
+                    line(&[point(4, 8), point(10, 8)]);
+                    line(&[point(4, 11), point(10, 11)]);
+                }
+                NavigationIcon::FullScreen => {
+                    line(&[point(0, 4), point(0, 0), point(5, 0)]);
+                    line(&[point(9, 0), point(14, 0), point(14, 5)]);
+                    line(&[point(14, 9), point(14, 14), point(9, 14)]);
+                    line(&[point(4, 14), point(0, 14), point(0, 9)]);
+                }
+                NavigationIcon::More => {
+                    let _ = Ellipse(dc, at_x(0), at_y(0), at_x(15), at_y(15));
+                    for dot in [3, 6, 9] {
+                        rect(dot, 6, dot + 2, 8);
+                    }
+                }
+                NavigationIcon::Keyboard => {
+                    let _ = RoundRect(dc, at_x(0), at_y(2), at_x(15), at_y(13), self.scale(3), self.scale(3));
+                    for key in [3, 6, 9] {
+                        rect(key, 5, key + 2, 7);
+                    }
+                    line(&[point(4, 10), point(11, 10)]);
+                }
+                NavigationIcon::Close => {
+                    line(&[point(3, 3), point(12, 12)]);
+                    line(&[point(11, 3), point(2, 12)]);
                 }
                 NavigationIcon::Ready => {
                     line(&[point(7, 1), point(13, 4), point(12, 9), point(7, 13), point(2, 9), point(1, 4), point(7, 1)]);

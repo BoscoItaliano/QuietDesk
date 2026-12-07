@@ -75,6 +75,7 @@ const IDLE_TIMER: usize = 3;
 const TOUCHPAD_TIMER: usize = 4;
 const CONTACT_TIMER: usize = 5;
 const GAMEPAD_TIMER: usize = 6;
+const METRICS_TIMER: usize = 7;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const MOVE_INTERVAL: Duration = Duration::from_millis(8);
 
@@ -346,6 +347,29 @@ pub(super) enum RecordUpdate {
     Quality { peer: uuid::Uuid, scenario: Option<VideoScenario> },
 }
 
+/// What the status bar reports once a second while connected: frames put on screen and time since the session connected.
+#[derive(Default)]
+struct SessionMetrics {
+    connected_since: Option<Instant>,
+    presented: u64,
+    sampled: Option<(Instant, u64)>,
+}
+
+impl SessionMetrics {
+    fn connected(&mut self, now: Instant) {
+        *self = Self { connected_since: Some(now), presented: 0, sampled: Some((now, 0)) };
+    }
+
+    /// The frame rate since the previous sample and the time connected, or nothing when the session is not connected.
+    fn sample(&mut self, now: Instant) -> Option<(u32, Duration)> {
+        let since = self.connected_since?;
+        let (previous, frames) = self.sampled.replace((now, self.presented))?;
+        let seconds = now.duration_since(previous).as_secs_f64();
+        let rate = if seconds > 0.0 { ((self.presented - frames) as f64 / seconds).round() as u32 } else { 0 };
+        Some((rate, now.duration_since(since)))
+    }
+}
+
 #[derive(Default)]
 struct DrawStats {
     since: Option<Instant>,
@@ -390,6 +414,7 @@ struct Canvas {
     presented_at: Option<Instant>,
     screenshot_pending: bool,
     draw_stats: DrawStats,
+    session_metrics: SessionMetrics,
     uploaded_codec: Option<quietdesk_core::messages::VideoCodec>,
     uploaded_display: Option<DisplayGeometry>,
     presented_display: Option<DisplayGeometry>,
@@ -436,6 +461,9 @@ struct Canvas {
     supports_quality: bool,
     quality_pending: bool,
     confirmed_quality: Option<StreamSettings>,
+    /// The quality picked from the menu until the host answers it.
+    chosen_quality: Option<StreamSettings>,
+    quality_limited: Option<String>,
     audio_layout: AudioLayout,
     supports_pause: bool,
     supports_clipboard: bool,
@@ -631,6 +659,7 @@ fn open_window(
             presented_at: None,
             screenshot_pending: false,
             draw_stats: DrawStats::default(),
+            session_metrics: SessionMetrics::default(),
             uploaded_codec: None,
             uploaded_display: None,
             presented_display: None,
@@ -677,6 +706,8 @@ fn open_window(
             supports_quality: false,
             quality_pending: false,
             confirmed_quality: None,
+            chosen_quality: None,
+            quality_limited: None,
             audio_layout: AudioLayout::Stereo,
             supports_pause: false,
             supports_clipboard: false,
@@ -930,6 +961,12 @@ fn retry_title(status: &RetryStatus, now: Instant) -> String {
     }
 }
 
+/// What to tell the user when the host confirmed less than the menu entry asked for.
+fn limited_quality(chosen: StreamSettings, confirmed: StreamSettings) -> Option<String> {
+    let lower = confirmed.longest_edge < chosen.longest_edge || confirmed.frames_per_second < chosen.frames_per_second || confirmed.megabits < chosen.megabits;
+    lower.then(|| format!("对端上限生效 · 实际画质 {}", confirmed.summary()))
+}
+
 impl Canvas {
     fn surface_target(&self) -> Option<(u32, MediaStreamId)> {
         let (generation, stream) = self.annotation_canvas?;
@@ -1173,6 +1210,11 @@ impl Canvas {
     }
 
     fn choose_quality(&mut self, command: ViewerCommand) {
+        self.quality_limited = None;
+        self.chosen_quality = match &command {
+            ViewerCommand::Quality(settings) | ViewerCommand::QualityPreset(settings, _) => Some(*settings),
+            _ => None,
+        };
         let command = if self.professional_quality && self.current_generation() {
             self.quality_pending = true;
             self.set_status("正在等待对端确认画质…");
@@ -1233,12 +1275,19 @@ impl Canvas {
         self.tools.as_ref().filter(|route| route.active())
     }
 
+    /// A host that sends no permissions takes clipboard text as older versions do.
+    fn clipboard_permitted(&self, direction: SessionPermission) -> bool {
+        self.extension_tools.snapshot.is_none_or(|snapshot| snapshot.permissions().contains(direction))
+    }
+
     fn update_input_menu(&self) {
         for (id, supported, selected) in [
             (MENU_CAPS_ACTIONS, self.supports_input_actions, self.caps_forwarding),
             (MENU_GAMEPAD, self.gamepad_access.is_some(), self.gamepad_enabled),
             (MENU_RELATIVE_MOUSE, self.relative_supported, self.relative_enabled),
             (MENU_AUTO_CLIPBOARD, self.supports_clipboard, self.mailbox.clipboard_enabled.load(Ordering::Relaxed)),
+            (MENU_SEND_CLIPBOARD, self.clipboard_permitted(SessionPermission::CLIPBOARD_TO_HOST), false),
+            (MENU_REQUEST_CLIPBOARD, self.clipboard_permitted(SessionPermission::CLIPBOARD_TO_VIEWER), false),
             (MENU_REMOTE_AUDIO, self.supports_audio && !self.audio_pending, self.audio_playing),
             (MENU_REQUEST_CONTROL, self.handoff_available && !self.handoff_requested && (!self.can_control || self.handoff_withdrawn), false),
             (MENU_WITHDRAW_CONTROL, self.handoff_available && (self.handoff_requested || (self.can_control && !self.handoff_withdrawn)), false),
@@ -1636,6 +1685,7 @@ impl Canvas {
                     if let Some(serial) = self.uploaded_serial {
                         self.draw_stats.record(Instant::now(), self.presented_serial, serial);
                     }
+                    self.session_metrics.presented += 1;
                     self.presented_serial = self.uploaded_serial;
                     self.presented_at = Some(Instant::now());
                     self.diagnostic.frame(*width, *height, self.uploaded_codec);
@@ -1758,6 +1808,15 @@ impl Canvas {
             self.send(ViewerCommand::Input(input));
         }
         true
+    }
+
+    /// Runs once a second while connected. Only the status bar text changes, so only that control repaints.
+    unsafe fn update_session_metrics(&mut self) {
+        if !self.connected {
+            self.session_metrics = SessionMetrics::default();
+            let _ = unsafe { KillTimer(Some(self.window), METRICS_TIMER) };
+        }
+        self.chrome.set_session_metrics(self.session_metrics.sample(Instant::now()));
     }
 
     unsafe fn update_retry_title(&mut self) {
@@ -1919,6 +1978,9 @@ impl Canvas {
                 self.diagnostic.connected(stream, can_control, live_settings, remote_audio);
                 self.name = name;
                 self.connected = true;
+                self.session_metrics.connected(Instant::now());
+                self.chrome.set_session_metrics(self.session_metrics.sample(Instant::now()));
+                unsafe { SetTimer(Some(self.window), METRICS_TIMER, 1000, None) };
                 self.can_control = can_control;
                 self.display_windows = display_windows;
                 self.display_host = device_id;
@@ -1970,7 +2032,12 @@ impl Canvas {
                 self.chrome.set_stream(stream);
                 match error {
                     Some(error) => self.set_status(&format!("画质调整失败：{error}")),
-                    None => self.set_status(&stream.settings.summary()),
+                    None => {
+                        // The host's ceiling can leave less than the menu entry names.
+                        self.quality_limited = self.chosen_quality.take().and_then(|chosen| limited_quality(chosen, stream.settings));
+                        let status = self.quality_limited.clone().unwrap_or_else(|| stream.settings.summary());
+                        self.set_status(&status);
+                    }
                 }
             }
             ViewerEvent::Displays { displays, selected, pending, error, revision, .. } => unsafe {
@@ -2055,6 +2122,7 @@ impl Canvas {
                 {
                     unsafe { self.release() };
                 }
+                self.update_input_menu();
                 self.chrome.set_recording_indicator(self.extension_tools.recording_indicator(true));
                 unsafe {
                     self.layout_chrome();
@@ -2312,6 +2380,9 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 if id == TOOL_QUALITY && (*canvas).professional_quality {
                     (*canvas).update_quality_menu();
                 }
+                if id == TOOL_INPUT {
+                    (*canvas).update_input_menu();
+                }
                 if id == TOOL_MORE {
                     (*canvas).update_input_menu();
                     (*canvas).refresh_tools();
@@ -2382,7 +2453,12 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             }
             WM_GETMINMAXINFO => {
                 let limits = &mut *(lparam.0 as *mut MINMAXINFO);
-                limits.ptMinTrackSize.x = limits.ptMinTrackSize.x.max(canvas.chrome.theme.scale(600));
+                let (mut frame, mut client) = (RECT::default(), RECT::default());
+                let _ = GetWindowRect(window, &mut frame);
+                let _ = GetClientRect(window, &mut client);
+                // Wide enough for every toolbar label, whatever the frame adds around the client area.
+                let toolbar = canvas.chrome.min_client_width() + (frame.right - frame.left) - client.right;
+                limits.ptMinTrackSize.x = limits.ptMinTrackSize.x.max(canvas.chrome.theme.scale(600)).max(toolbar);
                 limits.ptMinTrackSize.y = limits.ptMinTrackSize.y.max(canvas.chrome.theme.scale(320));
             }
             WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
@@ -2414,7 +2490,9 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                                 if applied {
                                     let message = scenario
                                         .and_then(|selected| PROFESSIONAL_QUALITY.iter().find(|&&(_, item)| item == selected))
-                                        .map_or_else(|| "画质设置已确认".into(), |(title, _)| format!("已选择{title} · 实际格式见画质菜单"));
+                                        .map(|(title, _)| format!("已选择{title} · 实际格式见画质菜单"))
+                                        .or_else(|| canvas.quality_limited.take())
+                                        .unwrap_or_else(|| "画质设置已确认".into());
                                     canvas.set_status(&message);
                                 } else {
                                     canvas.set_status("画质切换失败 · 预设偏好已保留");
@@ -2604,6 +2682,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 return DefWindowProcW(window, message, wparam, lparam);
             }
             WM_TIMER if wparam.0 == GAMEPAD_TIMER => canvas.poll_gamepads(),
+            WM_TIMER if wparam.0 == METRICS_TIMER => canvas.update_session_metrics(),
             WM_TIMER if wparam.0 == CONTACT_TIMER => canvas.contact_heartbeat(),
             WM_MOVE | WM_ENTERSIZEMOVE | WM_ENTERMENULOOP | WM_CANCELMODE
                 if canvas.relative_mouse.is_some() || !canvas.pen.is_empty() || !canvas.touches.is_empty() =>
@@ -2877,6 +2956,21 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_metrics_report_presented_frames_per_second_and_time_connected() {
+        let start = Instant::now();
+        let mut metrics = SessionMetrics::default();
+        assert_eq!(metrics.sample(start), None);
+        metrics.connected(start);
+        metrics.presented += 30;
+        assert_eq!(metrics.sample(start + Duration::from_secs(1)), Some((30, Duration::from_secs(1))));
+        assert_eq!(metrics.sample(start + Duration::from_secs(2)), Some((0, Duration::from_secs(2))));
+        metrics.presented += 45;
+        assert_eq!(metrics.sample(start + Duration::from_millis(3500)), Some((30, Duration::from_millis(3500))));
+        metrics.connected(start + Duration::from_secs(10));
+        assert_eq!(metrics.sample(start + Duration::from_secs(11)), Some((0, Duration::from_secs(1))));
+    }
 
     #[test]
     fn pacing_accumulates_relative_motion_and_replaces_absolute_motion() {

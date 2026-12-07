@@ -16,6 +16,7 @@ typedef struct {
 typedef struct {
     int kind, code, down, repeat, caps, inside, x, y;
     double nx, ny, dx, dy;
+    char text[SDL_TEXTINPUTEVENT_TEXT_SIZE];
 } Event;
 
 static int wayland_renderer(void) {
@@ -174,6 +175,9 @@ static const int pc_scans[SDL_NUM_SCANCODES] = {
 };
 
 int qd_window_poll(Window *window, Event *event, int capabilities) {
+    // Text that follows a forwarded key press is that key's own character. Text that arrives
+    // on its own was composed by an input method, whose key presses never reach this window.
+    static int key_text;
     SDL_Event input;
     while (SDL_PollEvent(&input)) {
         *event = (Event){0};
@@ -204,7 +208,9 @@ int qd_window_poll(Window *window, Event *event, int capabilities) {
                 }
                 break;
             }
+            if (input.type == SDL_KEYUP) key_text = 0;
             if ((unsigned)key.scancode < SDL_NUM_SCANCODES && pc_scans[key.scancode]) {
+                if (input.type == SDL_KEYDOWN) key_text = 1;
                 event->kind = 3;
                 event->code = pc_scans[key.scancode];
                 event->down = input.type == SDL_KEYDOWN;
@@ -213,6 +219,14 @@ int qd_window_poll(Window *window, Event *event, int capabilities) {
             }
             break;
         }
+        case SDL_TEXTINPUT:
+            if (!key_text) {
+                event->kind = 11;
+                memcpy(event->text, input.text.text, sizeof event->text);
+                event->text[sizeof event->text - 1] = 0;
+            }
+            key_text = 0;
+            break;
         case SDL_MOUSEMOTION:
             event->kind = 4;
             pointer(window, event, input.motion.x, input.motion.y);

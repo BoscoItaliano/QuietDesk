@@ -5,7 +5,7 @@ mod macos_tests;
 mod storage;
 mod viewer;
 
-pub use host::{DistributionGrant, DistributionRequest, FileTransferHost};
+pub use host::{DistributionGrant, DistributionRequest, FileTransferHost, TemporaryUploads};
 pub use viewer::{DownloadTask, FileListing, FileTransferViewer, LocalFolder, TransferAction, TransferOutcome};
 
 use crate::error::{DeskError, Result};

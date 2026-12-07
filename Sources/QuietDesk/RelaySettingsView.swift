@@ -642,6 +642,10 @@ struct RelaySettingsView: View {
                     guard requestID == token else { return }; probe = nil
                     switch result {
                     case .success(let value): candidate = value
+                    case .failure(RelayTransportError.network): failure = "无法连接节点，请检查地址、端口和网络。"
+                    case .failure(RelayTransportError.timeout): failure = "连接节点超时，请检查地址、端口和网络。"
+                    case .failure(RelayTransportError.certificate):
+                        failure = "节点证书无效：证书须在有效期内，使用者备用名称（SAN）须包含所填 IP 或域名，并具备服务器身份验证用途。"
                     case .failure: failure = "无法获取有效的节点证书，请检查网络、地址匹配及证书有效期。"
                     }
                 }

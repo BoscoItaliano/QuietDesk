@@ -1841,6 +1841,19 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
     }
 
+    /// A viewer that starts recording mid-session needs parameter sets; continuous motion never emits them unasked.
+    func requestKeyFrame() {
+        queue.async { [weak self] in
+            guard let self, self.running, !self.reconfiguring, !self.sessionPaused else { return }
+            if self.latest == nil {
+                self.latest = self.lastCapture
+                self.latest?.2 = nil
+            }
+            self.frameFlow.requestKeyFrame()
+            self.pump()
+        }
+    }
+
     func resumeMediaFrames() {
         queue.async { [weak self] in
             guard let self, self.running, !self.reconfiguring, !self.sessionPaused,

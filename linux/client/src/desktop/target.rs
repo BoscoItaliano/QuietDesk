@@ -1,6 +1,8 @@
 use crate::account::Bridge;
 use quietdesk_core::PairingKey;
-use quietdesk_core::account::{AccountBridge, AccountRoute, ExchangeResult, RoutePlan};
+use quietdesk_core::account::{
+    AccountBridge, AccountRoute, ExchangeResult, RoutePlan, resolve_public_direct,
+};
 use quietdesk_core::account_exchange::request_account;
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::invitation::ConnectionInvitation;
@@ -97,6 +99,15 @@ impl Target {
         for route in routes {
             let (address, line) = match route {
                 AccountRoute::Lan { host, port } => (SocketAddr::new(host, port), None),
+                AccountRoute::PublicDirect { host, port } => {
+                    match resolve_public_direct(&host, port).await {
+                        Ok(address) => (address, None),
+                        Err(error) => {
+                            failure = error;
+                            continue;
+                        }
+                    }
+                }
                 AccountRoute::Line { line, ip, port } => {
                     let bridge = bridge.clone();
                     let lease = tokio::task::spawn_blocking(move || {

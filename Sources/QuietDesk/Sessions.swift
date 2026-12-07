@@ -158,6 +158,8 @@ final class HostSession {
     var deviceIdentityAdvertised = false
     var remoteDeviceID: UUID?
     var accountConnection: AccountHostSession?
+    /// The viewer got in with the unattended password, so its input stands in for someone at this Mac.
+    var unattendedOperator = false
     var organizationPolicy: OrganizationSessionPolicy?
     var managedIdleTask: Task<Void, Never>?
     var managedIdleNotice: ManagedDesktopRecovery?

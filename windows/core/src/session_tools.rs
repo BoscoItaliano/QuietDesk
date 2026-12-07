@@ -67,6 +67,7 @@ pub enum HostToolCommand {
     AllowTalkToViewer(bool),
     TalkPressed(bool),
     AllowRecording(bool),
+    AllowScreenshot(bool),
     DecideRecording(RecordingTicket, bool),
     StopRecordingTicket(RecordingTicket),
     StopRecording,
@@ -163,6 +164,13 @@ impl HostTools {
 
     pub fn allow_recording(&mut self, allowed: bool) {
         self.gate.set_grant(SessionPermission::RECORDING, allowed);
+    }
+
+    /// Off until the person sharing turns it on; a policy owned elsewhere is left alone.
+    pub fn allow_screenshot(&mut self, allowed: bool) {
+        if !self.shared_policy {
+            self.gate.set_grant(SessionPermission::SCREENSHOT, allowed);
+        }
     }
 
     pub fn has_shared_policy(&self) -> bool {

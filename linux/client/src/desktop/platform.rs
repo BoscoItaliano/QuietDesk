@@ -283,15 +283,15 @@ impl ViewerPlatform for Platform {
             ViewerEvent::Connected {
                 name,
                 can_control,
-                clipboard_sync,
                 remote_audio,
+                type_text,
                 ..
             } => {
                 view.connected = true;
                 view.host = name;
                 view.can_control = can_control;
-                view.clipboard_sync = clipboard_sync;
                 view.remote_audio = remote_audio;
+                view.type_text = type_text;
                 view.status.clear();
             }
             ViewerEvent::Control(can_control) => view.can_control = can_control,

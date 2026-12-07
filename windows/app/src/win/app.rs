@@ -34,6 +34,7 @@ use quietdesk_core::video::VideoPacket;
 use quietdesk_core::viewer::{DecoderCapability, VideoScenario, ViewerEnd, ViewerEvent, ViewerPlatform, ViewerVideoCapabilities};
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
@@ -126,13 +127,16 @@ pub enum HostNotice {
     },
     Annotation(Uuid, Option<(windows::Win32::Foundation::RECT, Vec<quietdesk_core::collaboration::Point>)>),
     DisplayError(String),
+    /// Whether the pairing-code file channel is open for the current session.
+    DirectFiles(bool),
     ModeStatus(String),
     ModeApproval {
         label: String,
         restoring: bool,
         reply: oneshot::Sender<bool>,
     },
-    Connected,
+    /// The viewer the session tools now act on.
+    Connected(Uuid),
     Participants(Vec<Participant>),
     Session(HostEvent),
     Ended(String),
@@ -162,6 +166,7 @@ enum HostOpening {
     Approval { pending: Box<HostPending>, address: Option<SocketAddr>, store: ApprovedConnections },
     AccountExchange(TcpStream),
     Standalone(ChannelRole, uuid::Uuid, tls::SecureStream),
+    DirectFiles(tls::SecureStream),
     Auxiliary(Option<Uuid>, BoundAuxiliary),
 }
 
@@ -180,10 +185,12 @@ async fn open_host_connection(
     match incoming {
         Incoming::Legacy => {
             let acceptor = acceptor.ok_or_else(|| DeskError::invalid("本机配对码待配置"))?;
-            let (role, stream) = acceptor.accept_role(tcp).await?;
+            let (role, stream) = acceptor.accept_channel(tcp).await?;
             Ok(match role {
-                None => HostOpening::Control { stream, grant: None },
-                Some(role) => HostOpening::Auxiliary(None, BoundAuxiliary::read(role, stream).await?),
+                ChannelRole::Control => HostOpening::Control { stream, grant: None },
+                ChannelRole::Media(role) => HostOpening::Auxiliary(None, BoundAuxiliary::read(role, stream).await?),
+                ChannelRole::Files => HostOpening::DirectFiles(stream),
+                ChannelRole::Mapping => return Err(DeskError::invalid("不支持的连接角色")),
             })
         }
         Incoming::Approval => {
@@ -243,6 +250,56 @@ fn serve_standalone(
             decision
         },
     );
+}
+
+/// The file access the person at this PC opened to pairing-code viewers for one desktop session.
+#[derive(Default)]
+struct DirectFiles {
+    /// Read by the pairing-code acceptor for every new handshake.
+    open: Arc<AtomicBool>,
+    grant: Option<DirectFileGrant>,
+}
+
+struct DirectFileGrant {
+    viewer: Uuid,
+    /// Names this grant's uploads; no stored credential ever has it.
+    credential: Uuid,
+    live: Arc<AtomicBool>,
+    /// Deletes what this grant left unfinished once it is revoked and its channels have closed.
+    uploads: Option<Arc<quietdesk_core::file_transfer::TemporaryUploads>>,
+}
+
+impl DirectFiles {
+    fn allow(&mut self, viewer: Uuid) {
+        self.revoke();
+        self.grant = Some(DirectFileGrant { viewer, credential: Uuid::new_v4(), live: Arc::new(AtomicBool::new(true)), uploads: None });
+        self.open.store(true, Ordering::Release);
+    }
+
+    /// Closes the channels of the current grant too; true when there was one.
+    fn revoke(&mut self) -> bool {
+        self.open.store(false, Ordering::Release);
+        self.grant.take().map(|grant| grant.live.store(false, Ordering::Release)).is_some()
+    }
+
+    /// The viewer a local choice may open files for: only the one the session tools showed when the choice was made.
+    fn approved(chosen: Option<Uuid>, tool_owner: Option<Uuid>, usable: impl Fn(Uuid) -> bool) -> Option<Uuid> {
+        chosen.filter(|id| tool_owner == Some(*id) && usable(*id))
+    }
+
+    fn revoke_for(&mut self, viewer: Uuid) -> bool {
+        self.grant.as_ref().is_some_and(|grant| grant.viewer == viewer) && self.revoke()
+    }
+
+    fn serve(&mut self, host: &mut quietdesk_core::standalone_host::StandaloneHost, stream: tls::SecureStream) {
+        let Some(grant) = self.grant.as_mut() else { return };
+        if grant.uploads.is_none() {
+            grant.uploads = host.temporary_uploads(grant.credential);
+        }
+        let live = grant.live.clone();
+        // Port mapping never arrives here, so nothing is ever asked.
+        host.accept(stream, ChannelRole::Files, grant.credential, move || live.load(Ordering::Acquire), |_| oneshot::channel().1);
+    }
 }
 
 pub(super) fn acquire_local_consent(input_suspended: &Arc<Mutex<bool>>) -> Option<MappingConsent> {
@@ -409,6 +466,85 @@ fn the_account_confirmation_and_remote_input_cannot_overlap() {
     assert!(activity.start_session().is_some());
 }
 
+/// Connections that have not authenticated yet. A full queue gives up its oldest handshake instead of refusing the
+/// newest, so sockets that never speak cannot keep a paired viewer out.
+struct Handshakes<T> {
+    tasks: JoinSet<Result<T>>,
+    order: VecDeque<(tokio::task::Id, tokio::task::AbortHandle)>,
+}
+
+impl<T> Default for Handshakes<T> {
+    fn default() -> Self {
+        Self { tasks: JoinSet::new(), order: VecDeque::new() }
+    }
+}
+
+impl<T: Send + 'static> Handshakes<T> {
+    const LIMIT: usize = 32;
+    const DEADLINE: Duration = Duration::from_secs(20);
+
+    fn admit(&mut self, opening: impl Future<Output = Result<T>> + Send + 'static) {
+        while self.order.len() >= Self::LIMIT {
+            if let Some((_, oldest)) = self.order.pop_front() {
+                oldest.abort();
+            }
+        }
+        let handle = self.tasks.spawn(async move {
+            tokio::time::timeout(Self::DEADLINE, opening).await.unwrap_or_else(|_| Err(DeskError::Network("连接未在限定时间内完成配对握手".into())))
+        });
+        self.order.push_back((handle.id(), handle));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tasks.is_empty()
+    }
+
+    fn abort_all(&mut self) {
+        self.order.clear();
+        self.tasks.abort_all();
+    }
+
+    async fn join_next(&mut self) -> Option<Result<T>> {
+        let (id, result) = match self.tasks.join_next_with_id().await? {
+            Ok((id, result)) => (id, result),
+            Err(error) => (error.id(), Err(DeskError::Network("配对握手已被新的连接替换".into()))),
+        };
+        self.order.retain(|(pending, _)| *pending != id);
+        Some(result)
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn idle_unauthenticated_connections_do_not_keep_a_viewer_out() {
+    use tokio::io::AsyncWriteExt;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut waiting = Handshakes::default();
+    let mut idle = Vec::new();
+    for _ in 0..Handshakes::<Incoming>::LIMIT * 2 {
+        idle.push(TcpStream::connect(address).await.unwrap());
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        waiting.admit(async move { pairing_approval::classify(&mut tcp).await });
+    }
+    let mut viewer = TcpStream::connect(address).await.unwrap();
+    viewer.write_all(&[0x16]).await.unwrap();
+    let (mut tcp, _) = listener.accept().await.unwrap();
+    waiting.admit(async move { pairing_approval::classify(&mut tcp).await });
+    let classified = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(Ok(incoming)) = waiting.join_next().await {
+                break incoming;
+            }
+        }
+    })
+    .await
+    .expect("the viewer must be served while idle sockets are still open");
+    assert_eq!(classified, Incoming::Legacy);
+    assert!(waiting.order.len() < Handshakes::<Incoming>::LIMIT);
+    drop(idle);
+}
+
 async fn accept_host(listener: &TcpListener, synced_relay: Option<&HostRelay>) -> std::io::Result<(TcpStream, bool)> {
     if let Some(relay) = synced_relay {
         tokio::select! {
@@ -490,7 +626,8 @@ pub(super) async fn serve_host_with_account(
         Ok(listener) => listener,
         Err(error) => return notify(HostNotice::Failed(format!("无法监听端口 {port}：{error}"))),
     };
-    let acceptor = match key.as_ref().map(tls::Acceptor::new).transpose() {
+    let mut direct_files = DirectFiles::default();
+    let acceptor = match key.as_ref().map(|key| tls::Acceptor::new_with_files(key, direct_files.open.clone())).transpose() {
         Ok(acceptor) => acceptor,
         Err(error) => return notify(HostNotice::Failed(error.to_string())),
     };
@@ -543,7 +680,7 @@ pub(super) async fn serve_host_with_account(
     let mut next_approval = Instant::now();
     let mut account_exchanges = JoinSet::new();
     let shared_capture = super::pipeline::SharedCaptures::default();
-    let mut waiting = JoinSet::new();
+    let mut waiting = Handshakes::default();
     let mut approvals = JoinSet::new();
     let mut sessions = JoinSet::new();
     let mut viewers: BTreeMap<Uuid, ActiveViewer> = BTreeMap::new();
@@ -568,6 +705,7 @@ pub(super) async fn serve_host_with_account(
             approvals.abort_all();
             account_exchanges.abort_all();
             standalone.take();
+            direct_files.revoke();
             super::display_mode_session::Fence::invalidate_approval();
             for viewer in viewers.values_mut() {
                 viewer.ending = true;
@@ -617,10 +755,10 @@ pub(super) async fn serve_host_with_account(
                 }
             }
             accepted = accept_host(&listener, synced_relay.as_ref()), if !stopping => {
-                if let Ok((tcp, via_sync)) = accepted && waiting.len() < 4 {
+                if let Ok((tcp, via_sync)) = accepted {
                     let opening = open_host_connection(tcp, acceptor.clone(), approved.clone(), host_name.clone(), account.clone(), via_sync);
                     let desktop = DesktopLease::acquire();
-                    waiting.spawn(async move { opening.await.map(|opening| (opening, via_sync, desktop)) });
+                    waiting.admit(async move { opening.await.map(|opening| (opening, via_sync, desktop)) });
                 }
             }
             secured = waiting.join_next(), if !waiting.is_empty() && !stopping => {
@@ -631,23 +769,29 @@ pub(super) async fn serve_host_with_account(
                     continue;
                 }
                 let (stream, grant, via_sync, desktop) = match secured {
-                    Some(Ok(Ok((HostOpening::Control { stream, grant }, via_sync, desktop)))) => (stream, grant, via_sync, desktop),
-                    Some(Ok(Ok((HostOpening::Approval { pending, address, store }, _, desktop)))) => {
+                    Some(Ok((HostOpening::Control { stream, grant }, via_sync, desktop))) => (stream, grant, via_sync, desktop),
+                    Some(Ok((HostOpening::Approval { pending, address, store }, _, desktop))) => {
                         if desktop.check().is_ok() && viewers.is_empty() && approvals.is_empty() && Instant::now() >= next_approval {
                             next_approval = Instant::now() + Duration::from_secs(5);
                             approvals.spawn(settle_approval(*pending, address, store, desktop, notify.clone()));
                         }
                         continue;
                     }
-                    Some(Ok(Ok((HostOpening::AccountExchange(tcp), _, desktop)))) => {
+                    Some(Ok((HostOpening::AccountExchange(tcp), _, desktop))) => {
                         start_account_exchange(&mut account_exchanges, tcp, account.clone(), approved.clone(), managed.then_some(desktop), notify.clone());
                         continue;
                     }
-                    Some(Ok(Ok((HostOpening::Standalone(role, id, stream), false, _)))) => {
+                    Some(Ok((HostOpening::Standalone(role, id, stream), false, _))) => {
                         serve_standalone(standalone.as_mut().expect("sharing is active"), role, id, stream, account.clone(), input_suspended.clone(), notify.clone());
                         continue;
                     }
-                    Some(Ok(Ok((HostOpening::Auxiliary(credential, candidate), via_sync, _)))) => {
+                    Some(Ok((HostOpening::DirectFiles(stream), false, _))) => {
+                        if let Some(host) = standalone.as_mut() {
+                            direct_files.serve(host, stream);
+                        }
+                        continue;
+                    }
+                    Some(Ok((HostOpening::Auxiliary(credential, candidate), via_sync, _))) => {
                         let source = candidate.source();
                         let registration = source.and_then(|source| {
                             if via_sync { synced_relay.as_ref()?.registration_for(source) } else { platform_relay.as_ref()?.registration_for(source) }
@@ -665,7 +809,7 @@ pub(super) async fn serve_host_with_account(
                         }
                         continue;
                     }
-                    Some(Ok(Err(error))) => {
+                    Some(Err(error)) => {
                         log::info!("a connection did not complete the pairing handshake: {error}");
                         continue;
                     }
@@ -921,6 +1065,9 @@ pub(super) async fn serve_host_with_account(
                     None => continue,
                 };
                 viewers.remove(&id);
+                if direct_files.revoke_for(id) {
+                    notify(HostNotice::DirectFiles(false));
+                }
                 notify(HostNotice::Annotation(id, None));
                 if input_owner == Some(id) {
                     input_owner = None;
@@ -928,8 +1075,8 @@ pub(super) async fn serve_host_with_account(
                 if tool_owner == Some(id) {
                     let present = viewers.values().find(|viewer| viewer.ready && !viewer.ending);
                     tool_owner = present.map(|viewer| viewer.participant.id).or_else(|| viewers.keys().next().copied());
-                    if present.is_some() {
-                        notify(HostNotice::Connected);
+                    if let Some(owner) = tool_owner.filter(|_| present.is_some()) {
+                        notify(HostNotice::Connected(owner));
                     }
                 }
                 broadcast_participants(&viewers, &notify);
@@ -943,7 +1090,7 @@ pub(super) async fn serve_host_with_account(
                     let Some(event) = event else {
                         viewer.ready = true;
                         if tool_owner == Some(id) {
-                            notify(HostNotice::Connected);
+                            notify(HostNotice::Connected(id));
                         }
                         broadcast_participants(&viewers, &notify);
                         continue;
@@ -989,6 +1136,7 @@ pub(super) async fn serve_host_with_account(
                         approvals.abort_all();
                         account_exchanges.abort_all();
                         standalone.take();
+                        direct_files.revoke();
                         HostCommand::End
                     }
                 };
@@ -1009,6 +1157,20 @@ pub(super) async fn serve_host_with_account(
                         } else {
                             notify(HostNotice::ModeStatus("当前没有可临时匹配的控制会话".into()));
                         }
+                    }
+                    HostCommand::AllowDirectFiles(chosen) => {
+                        let viewer = DirectFiles::approved(chosen, tool_owner, |id| viewers.get(&id).is_some_and(|viewer| viewer.ready && !viewer.ending));
+                        match viewer.filter(|_| acceptor.is_some() && !managed) {
+                            Some(id) => direct_files.allow(id),
+                            None => {
+                                direct_files.revoke();
+                                if chosen.is_some() {
+                                    let reason = if viewer.is_some() { "当前共享方式不支持向配对码设备开放文件传输" } else { "会话已变化，未开放文件传输" };
+                                    notify(HostNotice::ModeStatus(reason.into()));
+                                }
+                            }
+                        }
+                        notify(HostNotice::DirectFiles(direct_files.grant.is_some()));
                     }
                     HostCommand::Participant(id, ParticipantAction::Remove) => {
                         if let Some(viewer) = viewers.get_mut(&id) {
@@ -2561,6 +2723,162 @@ pub fn verify_id_connection(manifest: &str, host_password: &str, viewer_password
     })();
     let _ = std::fs::remove_dir_all(root);
     result
+}
+
+#[cfg(test)]
+mod pairing_code_file_tests {
+    use super::*;
+    use quietdesk_core::file_transfer::{FileTransferHost, FileTransferViewer};
+    use quietdesk_core::standalone_host::StandaloneHost;
+    use tokio::time::timeout;
+
+    struct Fixture(std::path::PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    enum Step {
+        Allow(Uuid),
+        End(Uuid),
+    }
+
+    /// The pairing-code listener as `serve_host` runs it, with the session tools' choices arriving as steps.
+    async fn host(key: &PairingKey, directory: &std::path::Path) -> (u16, mpsc::UnboundedSender<Step>, tokio::task::JoinHandle<()>) {
+        let mut direct = DirectFiles::default();
+        let acceptor = tls::Acceptor::new_with_files(key, direct.open.clone()).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let files = FileTransferHost::new(directory, Arc::new(super::super::clipboard_storage::WindowsStorage), "Fixture", "Windows").unwrap();
+        let (steps, mut pending) = mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let mut host = StandaloneHost::new(Some(files));
+            let mut desktop = Vec::new();
+            loop {
+                tokio::select! {
+                    step = pending.recv() => match step {
+                        Some(Step::Allow(viewer)) => direct.allow(viewer),
+                        Some(Step::End(viewer)) => {
+                            direct.revoke_for(viewer);
+                        }
+                        None => return,
+                    },
+                    accepted = listener.accept() => {
+                        let account = super::super::account_host::Host::new(Default::default());
+                        match open_host_connection(accepted.unwrap().0, Some(acceptor.clone()), None, "Fixture".into(), account, false).await {
+                            Ok(HostOpening::DirectFiles(stream)) => direct.serve(&mut host, stream),
+                            Ok(HostOpening::Control { stream, .. }) => desktop.push(stream),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+        (port, steps, server)
+    }
+
+    #[test]
+    fn a_choice_made_for_one_viewer_never_opens_files_for_the_next_one() {
+        let (shown, successor) = (Uuid::new_v4(), Uuid::new_v4());
+        assert_eq!(DirectFiles::approved(Some(shown), Some(shown), |_| true), Some(shown));
+        // The viewer the prompt was shown for left while it was open and another took its place.
+        assert_eq!(DirectFiles::approved(Some(shown), Some(successor), |_| true), None);
+        assert_eq!(DirectFiles::approved(Some(shown), None, |_| true), None);
+        assert_eq!(DirectFiles::approved(Some(shown), Some(shown), |_| false), None);
+        assert_eq!(DirectFiles::approved(None, Some(shown), |_| true), None);
+    }
+
+    #[tokio::test]
+    async fn uploads_a_grant_left_unfinished_are_deleted_when_it_ends() {
+        use quietdesk_core::file_transfer::{TransferAction, TransferOutcome};
+        timeout(Duration::from_secs(30), async {
+            let path = std::env::temp_dir().join(format!("quietdesk-direct-files-{}", Uuid::new_v4()));
+            let _fixture = Fixture(path.clone());
+            let directory = path.join("host");
+            std::fs::create_dir_all(&directory).unwrap();
+            let unfinished = || std::fs::read_dir(path.join(".quietdesk-upload-staging")).unwrap().count();
+            let key = PairingKey::generate().unwrap();
+            let (port, steps, server) = host(&key, &directory).await;
+            let viewer = Uuid::new_v4();
+            steps.send(Step::Allow(viewer)).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+
+            let source = path.join("sample.bin");
+            std::fs::write(&source, vec![7; 550_000]).unwrap();
+            let pause = |done: u64, _| if done == 0 { TransferAction::Continue } else { TransferAction::Pause };
+            // One upload is paused on a channel that then closes, one on a channel that stays open, and one finishes.
+            let mut closed = FileTransferViewer::connect(tls::connect_files("127.0.0.1", port, &key).await.unwrap(), "Fixture").await.unwrap();
+            let file = tokio::fs::File::open(&source).await.unwrap();
+            assert_eq!(closed.upload_task(file, "closed.bin".into(), "/".into(), Uuid::new_v4(), false, pause).await.unwrap(), TransferOutcome::Paused);
+            drop(closed);
+            let mut open = FileTransferViewer::connect(tls::connect_files("127.0.0.1", port, &key).await.unwrap(), "Fixture").await.unwrap();
+            let file = tokio::fs::File::open(&source).await.unwrap();
+            assert_eq!(open.upload_task(file, "open.bin".into(), "/".into(), Uuid::new_v4(), false, pause).await.unwrap(), TransferOutcome::Paused);
+            assert_eq!(open.upload(&source, "/".into(), |_, _| {}).await.unwrap(), 550_000);
+            assert_eq!(unfinished(), 2);
+
+            // The next grant gets another namespace, so nothing could resume or discard these any more.
+            steps.send(Step::End(viewer)).unwrap();
+            let cleared = async {
+                while unfinished() != 0 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            };
+            timeout(Duration::from_secs(5), cleared).await.expect("the ended grant leaves no partial upload behind");
+            assert_eq!(std::fs::read(directory.join("sample.bin")).unwrap().len(), 550_000);
+            assert!(!directory.join("closed.bin").exists() && !directory.join("open.bin").exists());
+            server.abort();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pairing_code_alone_opens_no_file_channel_until_the_host_allows_it() {
+        timeout(Duration::from_secs(30), async {
+            let path = std::env::temp_dir().join(format!("quietdesk-direct-files-{}", Uuid::new_v4()));
+            let _fixture = Fixture(path.clone());
+            let directory = path.join("host");
+            std::fs::create_dir_all(&directory).unwrap();
+            let key = PairingKey::generate().unwrap();
+            let (port, steps, server) = host(&key, &directory).await;
+            let (viewer, other) = (Uuid::new_v4(), Uuid::new_v4());
+
+            assert!(tls::connect_files("127.0.0.1", port, &key).await.is_err());
+            // A peer that never offers the file channel pairs exactly as before, allowed or not.
+            tls::connect("127.0.0.1", port, &key).await.unwrap();
+            steps.send(Step::Allow(viewer)).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tls::connect("127.0.0.1", port, &key).await.unwrap();
+
+            assert!(tls::connect_files("127.0.0.1", port, &PairingKey::generate().unwrap()).await.is_err());
+            let stream = tls::connect_files("127.0.0.1", port, &key).await.unwrap();
+            let mut files = FileTransferViewer::connect(stream, "Fixture").await.unwrap();
+            assert!(files.list("/../".into()).await.is_err());
+            assert!(files.list("/".into()).await.unwrap().entries.is_empty());
+            let source = path.join("sample.bin");
+            let content: Vec<_> = (0..550_000).map(|index| (index % 251) as u8).collect();
+            std::fs::write(&source, &content).unwrap();
+            assert_eq!(files.upload(&source, "/".into(), |_, _| {}).await.unwrap(), content.len() as u64);
+            assert_eq!(files.list("/".into()).await.unwrap().entries.len(), 1);
+            let download = path.join("download.bin");
+            assert_eq!(files.download("/sample.bin".into(), &download, |_, _| {}).await.unwrap(), content.len() as u64);
+            assert_eq!(openssl::sha::sha256(&std::fs::read(download).unwrap()), openssl::sha::sha256(&content));
+
+            // Another viewer leaving changes nothing; the allowed one leaving closes the channel and turns new ones away.
+            steps.send(Step::End(other)).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(files.list("/".into()).await.is_ok());
+            steps.send(Step::End(viewer)).unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(tls::connect_files("127.0.0.1", port, &key).await.is_err());
+            assert!(files.list("/".into()).await.is_err());
+            server.abort();
+        })
+        .await
+        .unwrap();
+    }
 }
 
 mod account_failover_check;
