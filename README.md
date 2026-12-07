@@ -32,7 +32,7 @@ QuietDesk 是原生跨平台远程桌面。Mac、Windows、Linux 和 Android 可
 | --- | --- | --- |
 | macOS 14+ · Apple 芯片与 Intel | 主控、被控 | Universal `-macOS-universal.dmg` 或 `-macOS-universal.zip`，把 QuietDesk 放入「应用程序」 |
 | Windows 10 / 11 · x64 与 ARM64 | 主控、被控 | 原生 Rust / Win32，选对应架构的 `-Setup.exe` 或便携 ZIP。[Windows 指南](docs/windows.md) |
-| Linux · Debian 系 amd64 / arm64 | 主控、有人值守的 X11 / Wayland 共享 | 下载对应架构的 `.deb`（Ubuntu 24.04），或从源码构建。[Linux 指南](linux/README.md) |
+| Linux · Debian 系 amd64 / arm64 | 主控、有人值守的 X11 / Wayland 共享、无人值守的 X11 共享 | 下载对应架构的 `.deb`（Ubuntu 24.04），或从源码构建。[Linux 指南](linux/README.md) |
 | iOS / iPadOS 17.0+ | 主控、临时协助只读共享 | 重签并安装 `-iOS-unsigned.ipa`。使用系统屏幕广播时，主应用和广播扩展须签入同一可用 App Group。[移动端指南](docs/mobile.md) |
 | Android 10 / API 29+ | 主控、免 Root 被控 | 签名 `-Android-arm64-v8a.apk` 或包含 arm64-v8a、x86_64 的 `-Android-universal.apk`，支持应用内验签更新。[移动端指南](docs/mobile.md) |
 

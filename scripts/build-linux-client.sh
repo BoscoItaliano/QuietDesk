@@ -82,6 +82,31 @@ recommends=
 description='Command-line account sign-in and authenticated LAN pairing check.'
 if [[ "${QUIETDESK_LINUX_CLI_ONLY:-0}" != 1 ]]; then
     install -D -m 0644 linux/quietdesk.desktop "$package/usr/share/applications/quietdesk.desktop"
+    # Installed disabled; `quietdesk unattended enable` turns it on.
+    install -D -m 0644 linux/quietdesk-unattended.service "$package/usr/lib/systemd/system/quietdesk-unattended.service"
+    cat > "$package/DEBIAN/prerm" <<'PRERM'
+#!/bin/sh
+set -e
+if [ -d /run/systemd/system ]; then
+    case "$1" in
+        remove) systemctl disable --now quietdesk-unattended.service >/dev/null 2>&1 || true ;;
+        # The replacing version starts it again if it still ships the service.
+        # deb-systemd-invoke honours a local policy-rc.d.
+        upgrade) deb-systemd-invoke stop quietdesk-unattended.service >/dev/null 2>&1 || true ;;
+    esac
+fi
+PRERM
+    cat > "$package/DEBIAN/postinst" <<'POSTINST'
+#!/bin/sh
+set -e
+if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    if systemctl --quiet is-enabled quietdesk-unattended.service 2>/dev/null; then
+        deb-systemd-invoke restart quietdesk-unattended.service >/dev/null 2>&1 || true
+    fi
+fi
+POSTINST
+    chmod 0755 "$package/DEBIAN/prerm" "$package/DEBIAN/postinst"
     mkdir "$stage/debian"
     cat > "$stage/debian/control" <<'SHLIBS'
 Source: quietdesk-client
@@ -96,9 +121,9 @@ Description: QuietDesk native Linux client
 SHLIBS
     shlib_depends="$(cd "$stage" && dpkg-shlibdeps -O -e "$package/usr/bin/quietdesk")"
     # SDL loads EGL and GLES at runtime for the Wayland renderer.
-    depends="$depends, zenity, libegl1, libgles2, gstreamer1.0-pipewire, gstreamer1.0-plugins-base, ${shlib_depends#shlibs:Depends=}"
+    depends="$depends, init-system-helpers, zenity, libegl1, libgles2, gstreamer1.0-pipewire, gstreamer1.0-plugins-base, ${shlib_depends#shlibs:Depends=}"
     recommends=$'\nRecommends: fonts-noto-cjk'
-    description='Remote desktop viewer, attended desktop sharing, and account sign-in.'
+    description='Remote desktop viewer, attended and unattended desktop sharing, and account sign-in.'
 fi
 
 cat LICENSE Resources/Tailnet-Licenses.txt windows/licenses/THIRD-PARTY-OPUS.txt \

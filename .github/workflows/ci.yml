@@ -178,6 +178,20 @@ jobs:
           (cd outputs/linux-client && sha256sum -c "$(basename "$package").sha256")
           [[ "$(dpkg-deb -f "$package" Version)" == 9.8.7-654 ]]
           [[ "$(dpkg-deb -f "$package" Architecture)" == "${{ matrix.architecture }}" ]]
+      - name: Check unattended sharing on a virtual X display
+        run: |
+          sudo apt-get install -y --no-install-recommends xvfb xauth
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' windows/rust-toolchain.toml)"
+          cargo "+$channel" test --manifest-path windows/Cargo.toml --locked -p quietdesk-linux --features desktop --bin quietdesk unattended
+          dpkg-deb -x "outputs/linux-client/quietdesk-client_9.8.7-654_${{ matrix.architecture }}.deb" "$RUNNER_TEMP/quietdesk-client"
+          test -f "$RUNNER_TEMP/quietdesk-client/usr/lib/systemd/system/quietdesk-unattended.service"
+          ./scripts/run-linux-unattended-checks.sh "$RUNNER_TEMP/quietdesk-client/usr/bin/quietdesk"
+      - name: Check the installed unattended service on GDM's login screen
+        if: matrix.architecture == 'amd64'
+        env:
+          # The runner is thrown away after the job.
+          QUIETDESK_DISPOSABLE_MACHINE: 1
+        run: ./scripts/run-linux-unattended-system-checks.sh "$PWD/outputs/linux-client/quietdesk-client_9.8.7-654_amd64.deb"
 
   check:
     runs-on: macos-26
