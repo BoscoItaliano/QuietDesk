@@ -2633,7 +2633,8 @@ struct RouteWatch {
     host: String,
     port: u16,
     poll: tokio::time::Interval,
-    local: Option<Option<IpAddr>>,
+    /// The local IPv4 and IPv6 addresses last seen, since the connection may use either family.
+    local: Option<[Option<IpAddr>; 2]>,
 }
 
 impl RouteWatch {
@@ -2643,34 +2644,45 @@ impl RouteWatch {
         Self { host: endpoint.host.clone(), port: endpoint.port, poll, local: None }
     }
 
-    async fn local_address(&self) -> Option<IpAddr> {
+    async fn local_addresses(&self) -> [Option<IpAddr>; 2] {
         let probe = async {
-            for address in lookup_host((self.host.as_str(), self.port)).await.ok()? {
-                let bind: SocketAddr = if address.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
+            let mut local = [None; 2];
+            // A name the proxy is to resolve must not reach the system resolver.
+            let targets: Vec<SocketAddr> = match self.host.parse::<IpAddr>() {
+                Ok(ip) => vec![(ip, self.port).into()],
+                Err(_) if outbound_proxy::required(Scope::Relay) => Vec::new(),
+                Err(_) => lookup_host((self.host.as_str(), self.port)).await.map(Iterator::collect).unwrap_or_default(),
+            };
+            for address in targets {
+                let (family, bind): (usize, SocketAddr) =
+                    if address.is_ipv4() { (0, (Ipv4Addr::UNSPECIFIED, 0).into()) } else { (1, (Ipv6Addr::UNSPECIFIED, 0).into()) };
+                if local[family].is_some() {
+                    continue;
+                }
                 let Ok(socket) = UdpSocket::bind(bind).await else { continue };
                 if socket.connect(address).await.is_ok() {
-                    return socket.local_addr().ok().map(|local| local.ip());
+                    local[family] = socket.local_addr().ok().map(|local| local.ip());
                 }
             }
-            None
+            local
         };
-        tokio::time::timeout(Duration::from_secs(1), probe).await.ok().flatten()
+        tokio::time::timeout(Duration::from_secs(1), probe).await.unwrap_or_default()
     }
 
     /// Resolves when a route to the node appears from an address other than the last one seen.
     async fn changed(&mut self) {
         loop {
             self.poll.tick().await;
-            let now = self.local_address().await;
+            let now = self.local_addresses().await;
             if self.observe(now) {
                 return;
             }
         }
     }
 
-    fn observe(&mut self, now: Option<IpAddr>) -> bool {
+    fn observe(&mut self, now: [Option<IpAddr>; 2]) -> bool {
         let before = self.local.replace(now);
-        now.is_some() && before.is_some_and(|before| before != now)
+        before.is_some_and(|before| (0..2).any(|family| now[family].is_some() && now[family] != before[family]))
     }
 }
 
@@ -3144,16 +3156,19 @@ mod tests {
     #[tokio::test]
     async fn route_watch_reports_only_a_route_from_another_address() {
         let mut watch = RouteWatch::new(&RelayEndpoint { host: "127.0.0.1".into(), port: 9 });
-        assert_eq!(watch.local_address().await, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert_eq!(watch.local_addresses().await, [Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), None]);
         let wifi = Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)));
         let cellular = Some(IpAddr::V4(Ipv4Addr::new(10, 40, 3, 7)));
+        let v6 = Some(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)));
         // The first observation is the baseline, and losing the route is not yet a new network.
-        assert!(!watch.observe(wifi));
-        assert!(!watch.observe(wifi));
-        assert!(!watch.observe(None));
-        assert!(watch.observe(wifi));
-        assert!(watch.observe(cellular));
-        assert!(!watch.observe(cellular));
+        assert!(!watch.observe([wifi, v6]));
+        assert!(!watch.observe([wifi, v6]));
+        assert!(!watch.observe([None, v6]));
+        assert!(watch.observe([wifi, v6]));
+        // Either family may carry the connection, so a change in one is enough.
+        assert!(watch.observe([cellular, v6]));
+        assert!(!watch.observe([cellular, None]));
+        assert!(watch.observe([cellular, v6]));
     }
 
     #[test]
