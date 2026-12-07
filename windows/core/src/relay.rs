@@ -1621,6 +1621,42 @@ fn bound_loopback_tcp() -> Result<TcpSocket> {
     Ok(socket)
 }
 
+/// Nodes confirmed for tickets recently; each confirmation costs one TLS handshake before the bridge opens.
+static TICKET_SUPPORT: Mutex<Vec<(String, std::time::Instant)>> = Mutex::new(Vec::new());
+const TICKET_SUPPORT_TTL: Duration = Duration::from_secs(600);
+
+fn ticket_support_key(endpoint: &RelayEndpoint, trust: &RelayTrust) -> Option<String> {
+    let pin = match trust {
+        RelayTrust::System => String::new(),
+        RelayTrust::Fingerprint(digest) => digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+        RelayTrust::Certificate(_) => return None,
+    };
+    Some(format!("{}:{}#{pin}", endpoint.host, endpoint.port))
+}
+
+fn ticket_support_known(endpoint: &RelayEndpoint, trust: &RelayTrust) -> bool {
+    let Some(key) = ticket_support_key(endpoint, trust) else { return false };
+    let mut known = TICKET_SUPPORT.lock().unwrap();
+    known.retain(|(_, confirmed)| confirmed.elapsed() < TICKET_SUPPORT_TTL);
+    known.iter().any(|(entry, _)| *entry == key)
+}
+
+fn remember_ticket_support(endpoint: &RelayEndpoint, trust: &RelayTrust) {
+    let Some(key) = ticket_support_key(endpoint, trust) else { return };
+    let mut known = TICKET_SUPPORT.lock().unwrap();
+    known.retain(|(entry, _)| *entry != key);
+    if known.len() >= 32 {
+        known.remove(0);
+    }
+    known.push((key, std::time::Instant::now()));
+}
+
+fn forget_ticket_support(endpoint: &RelayEndpoint, trust: &RelayTrust) {
+    if let Some(key) = ticket_support_key(endpoint, trust) {
+        TICKET_SUPPORT.lock().unwrap().retain(|(entry, _)| *entry != key);
+    }
+}
+
 pub struct RelayViewerBridge {
     local_port: u16,
     signal_tx: mpsc::UnboundedSender<LeaseSignal>,
@@ -1631,8 +1667,9 @@ pub struct RelayViewerBridge {
 
 impl RelayViewerBridge {
     pub async fn start(config: RelayViewerConfig) -> Result<Self> {
-        if config.credential.uses_ticket() {
+        if config.credential.uses_ticket() && !ticket_support_known(&config.endpoint, &config.trust) {
             inspect_relay_node(&config.endpoint, &config.credential, &config.trust, None).await?;
+            remember_ticket_support(&config.endpoint, &config.trust);
         }
         let mut bound_pair = None;
         for _ in 0..4 {
@@ -1760,7 +1797,10 @@ async fn open_viewer_tcp(cfg: &RelayViewerConfig) -> Result<SslStream<TcpStream>
                 Some("offline") => DeskError::RelayOffline(message),
                 Some("capacity") => DeskError::RelayCapacity(message),
                 Some("timeout" | "storage") => DeskError::Network(message),
-                _ => cfg.credential.rejection(code),
+                _ => {
+                    forget_ticket_support(&cfg.endpoint, &cfg.trust);
+                    cfg.credential.rejection(code)
+                }
             })
         }
         _ => Err(DeskError::invalid("中继连接握手返回意外状态")),
@@ -1834,6 +1874,7 @@ async fn run_viewer_udp_lease(
         reply = cfg.credential.open(&cfg.endpoint, &cfg.trust, req, Duration::from_secs(10)) => reply?,
     };
     if ready.op == RelayOp::Error {
+        forget_ticket_support(&cfg.endpoint, &cfg.trust);
         return Err(cfg.credential.rejection(ready.error.as_deref()));
     }
     if ready.op != RelayOp::DatagramReady {
