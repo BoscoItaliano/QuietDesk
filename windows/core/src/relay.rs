@@ -2669,7 +2669,7 @@ impl RouteWatch {
         tokio::time::timeout(Duration::from_secs(1), probe).await.unwrap_or_default()
     }
 
-    /// Resolves when a route to the node appears from an address other than the last one seen.
+    /// Resolves when the local addresses that reach the node change and some route remains.
     async fn changed(&mut self) {
         loop {
             self.poll.tick().await;
@@ -2682,7 +2682,8 @@ impl RouteWatch {
 
     fn observe(&mut self, now: [Option<IpAddr>; 2]) -> bool {
         let before = self.local.replace(now);
-        before.is_some_and(|before| (0..2).any(|family| now[family].is_some() && now[family] != before[family]))
+        // Losing one family while the other remains may have taken the connection with it.
+        before.is_some_and(|before| before != now) && now.iter().any(Option::is_some)
     }
 }
 
@@ -3160,14 +3161,15 @@ mod tests {
         let wifi = Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)));
         let cellular = Some(IpAddr::V4(Ipv4Addr::new(10, 40, 3, 7)));
         let v6 = Some(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)));
-        // The first observation is the baseline, and losing the route is not yet a new network.
+        // The first observation is the baseline, and with no route left there is nothing to redial.
         assert!(!watch.observe([wifi, v6]));
         assert!(!watch.observe([wifi, v6]));
-        assert!(!watch.observe([None, v6]));
+        assert!(!watch.observe([None, None]));
         assert!(watch.observe([wifi, v6]));
-        // Either family may carry the connection, so a change in one is enough.
+        // Either family may carry the connection, so a change or loss in one is enough.
         assert!(watch.observe([cellular, v6]));
-        assert!(!watch.observe([cellular, None]));
+        assert!(watch.observe([None, v6]));
+        assert!(!watch.observe([None, v6]));
         assert!(watch.observe([cellular, v6]));
     }
 
