@@ -273,6 +273,8 @@ public final class MediaSession: @unchecked Sendable {
     private var udpRecoveryStartedAt: TimeInterval?
     private var pendingReliableSwitch: MediaSwitchCause?
     private var roundTrip: TimeInterval = 0.01
+    // Higher RTT observed from unrepaired UDP reassembly feedback before the next challenge answers.
+    private var observedDeliveryRoundTrip: (seconds: TimeInterval, sentAt: TimeInterval, observedAt: TimeInterval)?
     // Send time of the newest answered challenge.
     private var lastAnsweredChallengeAt: TimeInterval = 0
     private var controlRoundTrip: (milliseconds: Double, at: TimeInterval)?
@@ -333,8 +335,8 @@ public final class MediaSession: @unchecked Sendable {
     private var udpJitter = MediaJitterEstimator()
     private var deliveryEstimator = MediaDeliveryEstimator()
     private var deliveryPath: Path?
-    // Hand-off time and the frame's own pacing time, which is not queueing.
-    private var deliverySentAt: [MediaFrameHeader: (at: TimeInterval, paced: TimeInterval)] = [:]
+    // Hand-off time, media clock, pacing and prior backlog, so feedback measures path RTT without queueing.
+    private var deliverySentAt: [MediaFrameHeader: (at: TimeInterval, mediaAt: TimeInterval, paced: TimeInterval, queued: TimeInterval)] = [:]
     private var sampleEncode = MediaComputeTiming()
     private var sampleDecode = MediaComputeTiming()
     private var sampleDirectReduction = false
@@ -590,6 +592,7 @@ public final class MediaSession: @unchecked Sendable {
             guard let self, !self.stopped, self.paused != value else { return }
             self.paused = value
             self.challenges.clear()
+            self.observedDeliveryRoundTrip = nil
             self.refreshInteractiveDatagramAvailability()
             self.reliableDeliveryFailures = 0; self.reliableFailureNotified = false
             if !value { self.livenessResumedAt = self.mediaTime }
@@ -612,6 +615,7 @@ public final class MediaSession: @unchecked Sendable {
             guard let self, !self.stopped else { return }
             self.udpVerified = false
             self.hasMeasuredRoundTrip = false
+            self.observedDeliveryRoundTrip = nil
             self.refreshInteractiveDatagramAvailability()
             self.controlRoundTrip = nil
             self.udpJitter.reset()
@@ -631,6 +635,7 @@ public final class MediaSession: @unchecked Sendable {
             self.alternateEndpoint = nil; self.alternateProbePending = false; self.alternateRequested = false
             guard usingAlternate else { return }
             self.udpVerified = false; self.receivedChallenge = false; self.challenges.clear()
+            self.observedDeliveryRoundTrip = nil
             self.refreshInteractiveDatagramAvailability()
             self.udpJitter.reset()
             self.udpPeer?.close("中继媒体路径已关闭")
@@ -648,6 +653,7 @@ public final class MediaSession: @unchecked Sendable {
             self.udpRecoveryStartedAt = nil
             self.refreshInteractiveDatagramAvailability()
             self.recoveryHold = true
+            self.observedDeliveryRoundTrip = nil
             self.udpJitter.reset()
             self.abortTransaction(retry: false)
             self.clearDatagrams()
@@ -695,6 +701,7 @@ public final class MediaSession: @unchecked Sendable {
             self.releaseHostDatagramListener()
             self.udpPeer?.close(); self.udpPeer = nil
             self.challenges.clear()
+            self.observedDeliveryRoundTrip = nil
             for peer in self.pendingDatagramPeers.values { peer.close() }
             self.pendingDatagramPeers.removeAll()
             self.videoPeer?.close(); self.videoPeer = nil
@@ -1171,6 +1178,7 @@ public final class MediaSession: @unchecked Sendable {
         if side == .host { hostAssist = hostBinding; udpRelayed = hostBinding != nil }
         udpPeer = peer; udpVerified = false; receivedChallenge = false; challenges.clear(); lastPongAt = 0
         lastAnsweredChallengeAt = 0
+        observedDeliveryRoundTrip = nil
         refreshInteractiveDatagramAvailability()
         udpJitter.reset()
         peer.onReady = { [weak self, weak peer] in
@@ -1254,6 +1262,9 @@ public final class MediaSession: @unchecked Sendable {
                 if sample.sentAt >= schedulingClock.lastGapAt {
                     roundTrip = max(0.001, measured)
                     hasMeasuredRoundTrip = true
+                    if let observed = observedDeliveryRoundTrip, sample.sentAt >= observed.sentAt {
+                        observedDeliveryRoundTrip = nil
+                    }
                     udpJitter.observeRoundTrip(measured)
                     if side == .viewer { receiver?.updateLimits(bufferLimits) }
                     else { refreshHostFrameWindow() }
@@ -1467,8 +1478,19 @@ public final class MediaSession: @unchecked Sendable {
 
     private var expectedStream: MediaStreamID? { transaction?.stream ?? active?.stream }
 
+    private var activeObservedDeliveryRoundTrip: TimeInterval? {
+        guard side == .host, (transaction?.path ?? active?.path) == .udp,
+              let observed = observedDeliveryRoundTrip,
+              mediaTime - observed.observedAt <= 1.0 else { return nil }
+        return observed.seconds
+    }
+
+    private var udpDeliveryRoundTrip: TimeInterval {
+        max(roundTrip, activeObservedDeliveryRoundTrip ?? 0)
+    }
+
     private var effectiveRoundTripSeconds: TimeInterval? {
-        let udpRTT: TimeInterval? = ((transaction?.path ?? active?.path) == .udp && hasMeasuredRoundTrip) ? roundTrip : nil
+        let udpRTT: TimeInterval? = ((transaction?.path ?? active?.path) == .udp && hasMeasuredRoundTrip) ? udpDeliveryRoundTrip : nil
         let ctrlRTT: TimeInterval? = controlRoundTrip.flatMap {
             SessionClock.now - $0.at <= 15 ? $0.milliseconds / 1_000 : nil
         }
@@ -1506,7 +1528,7 @@ public final class MediaSession: @unchecked Sendable {
                                 effectiveHostReceiveWindow ?? MediaBufferLimits.receiveFrameWindow)
         }
         return MediaBufferLimits(maximumFrames: maximumFrames,
-                                 frameTimeToLive: (transaction?.path ?? active?.path) == .udp ? max(0.25, roundTrip * 3 + 0.08) : 5,
+                                 frameTimeToLive: (transaction?.path ?? active?.path) == .udp ? max(0.25, udpDeliveryRoundTrip * 3 + 0.08) : 5,
                                  keyFrameTimeToLive: 5, completedFrameTimeToLive: 5)
     }
 
@@ -1615,12 +1637,17 @@ public final class MediaSession: @unchecked Sendable {
             let paced = Self.udpPacingSpan(payloadBytes: bytes, megabits: settings.megabits, parityShards: parityShards)
             let queued = target.1 == .udp ? Double(pendingDatagramBytes) / bytesPerSecond : 0
             let budget = target.1 != .udp ? 5
-                : isIDR ? max(1, queued + paced + roundTrip * 2 + 0.2) : max(0.25, queued + paced + roundTrip * 3 + 0.08)
+                : isIDR ? max(1, queued + paced + udpDeliveryRoundTrip * 2 + 0.2) : max(0.25, queued + paced + udpDeliveryRoundTrip * 3 + 0.08)
             let fragments = try cache!.insert(frame, deadline: deliveryTime(for: target.1) + min(5, budget))
-            if deliveryPath != target.1 { deliveryPath = target.1; deliveryEstimator.reset(); deliverySentAt.removeAll() }
+            if deliveryPath != target.1 {
+                deliveryPath = target.1
+                deliveryEstimator.reset()
+                deliverySentAt.removeAll()
+                observedDeliveryRoundTrip = nil
+            }
             if !isIDR, deliverySentAt.count < 16 {
                 let pacedSpan = target.1 == .udp ? paced : Double(bytes) / VideoSendPacing(megabits: settings.megabits).bytesPerSecond
-                deliverySentAt[header] = (SessionClock.now, pacedSpan)
+                deliverySentAt[header] = (SessionClock.now, mediaTime, pacedSpan, queued)
             }
             if transaction != nil { transaction?.frameSubmitted = true }
             nextFrameID += 1
@@ -1776,16 +1803,24 @@ public final class MediaSession: @unchecked Sendable {
         if !(viaControl && udp), feedback.kind == .reassembled || feedback.kind == .decoded,
            let sent = deliverySentAt.removeValue(forKey: feedback.header) {
             deliveryEstimator.add(max(0, SessionClock.now - sent.at - sent.paced), at: SessionClock.now)
+            if udp, feedback.kind == .reassembled, sent.mediaAt >= schedulingClock.lastGapAt {
+                let observed = min(1.0, max(0, mediaTime - sent.mediaAt - sent.paced - sent.queued))
+                if observed > udpDeliveryRoundTrip {
+                    observedDeliveryRoundTrip = (observed, sent.mediaAt, mediaTime)
+                    refreshHostFrameWindow()
+                    if udpPeer != nil, SessionClock.uptime - lastPingAt >= 0.05 { sendPing() }
+                }
+            }
         }
         if feedback.kind == .reassembled, feedback.header == targetHeader,
            reassembledAtPeer.insert(feedback.header).inserted {
             discardQueued(feedback.header)
         }
-        handleSendEvents(cache?.handle(accepted, estimatedRoundTrip: roundTrip) ?? [])
+        handleSendEvents(cache?.handle(accepted, estimatedRoundTrip: udpDeliveryRoundTrip) ?? [])
     }
 
     private func sendTailProbes() {
-        guard let probes = cache?.tailProbes(estimatedRoundTrip: roundTrip), !probes.isEmpty else { return }
+        guard let probes = cache?.tailProbes(estimatedRoundTrip: udpDeliveryRoundTrip), !probes.isEmpty else { return }
         // A paced frame the viewer never reported is loss, and its delivery time now includes the probe.
         lastHostNackAt = SessionClock.now
         for case .retransmit(let fragments) in probes {
@@ -2289,6 +2324,7 @@ public final class MediaSession: @unchecked Sendable {
     private func retireDatagramPath() {
         let previous = udpPeer
         udpPeer = nil; udpVerified = false; receivedChallenge = false; challenges.clear(); lastPongAt = 0
+        observedDeliveryRoundTrip = nil
         refreshInteractiveDatagramAvailability()
         udpJitter.reset()
         previous?.close("媒体路径失活，需要重新握手")

@@ -623,6 +623,63 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
                     && cache.requiresRecovery, "Late receipt revived an invalidated generation")
     }
 
+    run("Growing frameTimeToLive extends pending non-IDR sender deadlines without double-adding") {
+        let time = MediaCheckClock()
+        let initialLimits = MediaBufferLimits(frameTimeToLive: 0.25, keyFrameTimeToLive: 2.0, completedFrameTimeToLive: 5)
+        let cache = try MediaRetransmissionCache(stream: stream, limits: initialLimits, clock: { time.now })
+        let first = try frame(1, idr: true, sequence: 301)
+        _ = try cache.insert(first, deadline: 1.0)
+        _ = cache.handle(try MediaFeedback(kind: .decoded, header: first.header), estimatedRoundTrip: 0.01)
+
+        let second = try frame(2, sequence: 302)
+        // Initial deadline includes 0.03 s extra pacing/queue budget above frameTimeToLive (0.25 s).
+        _ = try cache.insert(second, deadline: 0.28)
+        let grownLimits = MediaBufferLimits(frameTimeToLive: 0.56, keyFrameTimeToLive: 2.0, completedFrameTimeToLive: 5)
+        cache.updateLimits(grownLimits)
+
+        time.now = 0.20
+        let nack = try MediaFeedback(kind: .nack, header: second.header, missingRanges: [.init(first: 0, count: 1)])
+        let repaired = cache.handle(nack, estimatedRoundTrip: 0.16)
+        try require(repaired.contains { if case .retransmit(let parts) = $0 { return !parts.isEmpty }; return false },
+                    "A pending P-frame did not inherit the grown RTT budget for repair")
+
+        time.now = 0.58
+        try require(cache.expire().isEmpty, "Extended P-frame expired before updated frameTimeToLive + extraBudget")
+
+        // Oscillating limits down and back up must not shrink or double-add the extension.
+        cache.updateLimits(initialLimits)
+        cache.updateLimits(grownLimits)
+        try require(cache.expire().isEmpty, "Shrinking and re-growing limits prematurely expired the frame")
+        time.now = 0.591
+        try require(cache.expire().contains { if case .recoveryRequired(let header) = $0 { return header == second.header }; return false },
+                    "Oscillating limits double-extended the pending P-frame deadline")
+
+        // Extension stays bounded by keyFrameTimeToLive and never extends an unconfirmed IDR.
+        _ = cache.replaceStream(nextStream)
+        time.now = 1.0
+        let cappedCache = try MediaRetransmissionCache(stream: nextStream, limits: initialLimits, clock: { time.now })
+        let idr = try frame(1, idr: true, sequence: 303, stream: nextStream)
+        _ = try cappedCache.insert(idr, deadline: 1.5)
+        cappedCache.updateLimits(MediaBufferLimits(frameTimeToLive: 1.8, keyFrameTimeToLive: 2.0, completedFrameTimeToLive: 5))
+        time.now = 1.501
+        try require(cappedCache.expire().contains { if case .recoveryRequired(let header) = $0 { return header == idr.header }; return false },
+                    "Growing frameTimeToLive unexpectedly extended an IDR deadline")
+
+        let cappedP = try MediaRetransmissionCache(stream: nextStream, limits: initialLimits, clock: { time.now })
+        time.now = 2.0
+        let baseIDR = try frame(1, idr: true, sequence: 304, stream: nextStream)
+        _ = try cappedP.insert(baseIDR, deadline: 3.0)
+        _ = cappedP.handle(try MediaFeedback(kind: .decoded, header: baseIDR.header), estimatedRoundTrip: 0.01)
+        let queuedP = try frame(2, sequence: 305, stream: nextStream)
+        _ = try cappedP.insert(queuedP, deadline: 2.75)
+        cappedP.updateLimits(MediaBufferLimits(frameTimeToLive: 1.8, keyFrameTimeToLive: 2.0, completedFrameTimeToLive: 5))
+        time.now = 3.99
+        try require(cappedP.expire().isEmpty, "Capped P-frame expired before keyFrameTimeToLive bound")
+        time.now = 4.001
+        try require(cappedP.expire().contains { if case .recoveryRequired(let header) = $0 { return header == queuedP.header }; return false },
+                    "Extended P-frame exceeded keyFrameTimeToLive")
+    }
+
     run("Media IDR assembly and initial gap have a separate finite recovery budget") {
         let time = MediaCheckClock()
         let receiver = try MediaFrameReassembler(stream: stream, clock: { time.now })

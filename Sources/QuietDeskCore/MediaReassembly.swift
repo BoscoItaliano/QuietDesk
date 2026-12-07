@@ -865,6 +865,8 @@ public final class MediaRetransmissionCache {
         let sequence: UInt32
         let fragments: [MediaFragment]
         let bytes: Int
+        let insertedAt: TimeInterval
+        let extraBudget: TimeInterval
         var deadline: TimeInterval
         var reassembled = false
         var repairRounds = 0
@@ -892,7 +894,18 @@ public final class MediaRetransmissionCache {
 
     public func updateLimits(_ limits: MediaBufferLimits) {
         guard (try? limits.validate()) != nil else { return }
+        let grew = limits.frameTimeToLive > self.limits.frameTimeToLive
         self.limits = limits
+        guard grew else { return }
+        for id in frames.keys {
+            guard var cached = frames[id], !cached.header.isIDR, !cached.reassembled else { continue }
+            let maximumDeadline = cached.insertedAt + limits.keyFrameTimeToLive
+            let extended = min(maximumDeadline, cached.insertedAt + limits.frameTimeToLive + cached.extraBudget)
+            if extended > cached.deadline {
+                cached.deadline = extended
+                frames[id] = cached
+            }
+        }
     }
 
     // On an insertion error after encoding, the caller must abandon that reference chain and replace the epoch.
@@ -913,8 +926,10 @@ public final class MediaRetransmissionCache {
         }
         let fragments = try MediaFragment.fragment(frame: frame, startingPacketSequence: nextPacketSequence)
         nextPacketSequence += UInt64(count)
+        let extraBudget = frame.header.isIDR ? 0 : max(0, deadline - now - limits.frameTimeToLive)
         frames[frame.header.frameID] = CachedFrame(header: frame.header, sequence: frame.packet.sequence,
-                                                 fragments: fragments, bytes: bytes, deadline: deadline)
+                                                 fragments: fragments, bytes: bytes,
+                                                 insertedAt: now, extraBudget: extraBudget, deadline: deadline)
         bufferedBytes += bytes
         nextFrameID += 1
         highestInserted = frame.header.frameID
