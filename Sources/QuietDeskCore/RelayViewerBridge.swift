@@ -137,7 +137,32 @@ public final class RelayViewerBridge: @unchecked Sendable {
         }
     }
 
+    // A node confirmed for tickets recently is not asked again: each preflight costs one TLS handshake.
+    private struct TicketSupport {
+        let endpoint: RelayEndpoint, authorities: [Data], certificate: RelayNodeCertificate?, leafPin: RelayLeafPin?
+        let serverVersion: String?, capabilities: [String], expires: DispatchTime
+    }
+    private static let ticketSupportLock = NSLock()
+    nonisolated(unsafe) private static var ticketSupport: [TicketSupport] = []
+
+    private func knownTicketSupport(forget: Bool = false) -> TicketSupport? {
+        Self.ticketSupportLock.withLock {
+            let now = DispatchTime.now()
+            Self.ticketSupport.removeAll { $0.expires <= now }
+            let index = Self.ticketSupport.firstIndex {
+                $0.endpoint == endpoint && $0.authorities == authorities && $0.certificate == trustedCertificate && $0.leafPin == leafPin
+            }
+            guard let index else { return nil }
+            return forget ? Self.ticketSupport.remove(at: index) : Self.ticketSupport[index]
+        }
+    }
+
     private func confirmTicketSupport() {
+        if let known = knownTicketSupport() {
+            onServerInfo?(known.serverVersion, known.capabilities)
+            startTCPListener()
+            return
+        }
         ticketPreflight = Task { [weak self, endpoint, credential, authorities, trustedCertificate, leafPin] in
             let result: Result<RelayMessage, Error>
             do {
@@ -151,6 +176,15 @@ public final class RelayViewerBridge: @unchecked Sendable {
                 self.ticketPreflight = nil
                 switch result {
                 case .success(let reply):
+                    if reply.op == .nodeInfo {
+                        let entry = TicketSupport(endpoint: self.endpoint, authorities: self.authorities, certificate: self.trustedCertificate,
+                                                  leafPin: self.leafPin, serverVersion: reply.serverVersion,
+                                                  capabilities: reply.capabilities ?? [], expires: .now() + 600)
+                        Self.ticketSupportLock.withLock {
+                            if Self.ticketSupport.count >= 32 { Self.ticketSupport.removeFirst() }
+                            Self.ticketSupport.append(entry)
+                        }
+                    }
                     self.onServerInfo?(reply.serverVersion, reply.capabilities ?? [])
                     self.startTCPListener()
                 case .failure(let error): self.fail(error)
@@ -412,6 +446,7 @@ public final class RelayViewerBridge: @unchecked Sendable {
 
     private func fail(_ error: Error, serviceSetup: Bool = true) {
         guard !stopped else { return }
+        if credential.usesTicket { _ = knownTicketSupport(forget: true) }
         failureLock.withLock { failure = error; serviceSetupFailure = serviceSetup }
         closeAll(); onClose?(error)
     }
