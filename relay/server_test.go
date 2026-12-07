@@ -409,7 +409,7 @@ func TestConcurrentPersistenceAndUDPForwarding(t *testing.T) {
 }
 
 func TestOpaqueDuplexAndRegistrationShutdown(t *testing.T) {
-	f := newFixture(t, Config{})
+	f := newFixture(t, Config{RegistrationGrace: 50 * time.Millisecond})
 	registration, registered := f.register(t, deviceA, randomKey(t))
 	viewer := f.dial(t)
 	write(t, viewer, Message{Op: "connect", DeviceID: deviceA, AccessKey: f.access})
@@ -914,5 +914,66 @@ func TestAssistIsCapabilityGatedAndValidated(t *testing.T) {
 	}
 	if normalized, ok := LocalCandidates([]Candidate{{Kind: "host", Address: "::ffff:192.0.2.9", Port: 7}}); !ok || normalized[0].Address != "192.0.2.9" {
 		t.Fatal("mapped IPv4 candidate was not normalized")
+	}
+}
+
+func TestReregistrationKeepsEstablishedCircuitAndLease(t *testing.T) {
+	f := newFixture(t, Config{RegistrationGrace: 5 * time.Second})
+	owner := randomKey(t)
+	registration, registered := f.register(t, deviceA, owner)
+	viewer := f.dial(t)
+	write(t, viewer, Message{Op: "connect", DeviceID: deviceA, AccessKey: f.access})
+	incoming := read(t, registration, "incoming")
+	accepted := f.dial(t)
+	write(t, accepted, Message{Op: "accept", DeviceID: deviceA, AccessKey: f.access, CircuitID: incoming.CircuitID, Registration: registered.Registration})
+	read(t, viewer, "ready")
+	read(t, accepted, "ready")
+	lease := f.dial(t)
+	write(t, lease, Message{Op: "datagram", DeviceID: deviceA, AccessKey: f.access})
+	host := read(t, registration, "incomingDatagram")
+	var id [16]byte
+	copy(id[:], host.DatagramID)
+	hostSocket, err := net.DialUDP("udp", nil, f.udpAddress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostSocket.Close()
+	hello, err := EncodeDatagram(Datagram{Side: 1, Sequence: 1, ID: id}, host.DatagramKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostSocket.Write(hello)
+	read(t, lease, "datagramReady")
+	pending := f.dial(t)
+	write(t, pending, Message{Op: "connect", DeviceID: deviceA, AccessKey: f.access})
+	read(t, registration, "incoming")
+
+	registration.Close()
+	// Only the circuit that was still waiting for the host is dropped.
+	pending.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := ReadMessage(pending); err == nil {
+		t.Fatal("unaccepted circuit survived its registration")
+	}
+	until(t, func() bool { return f.server.Snapshot().OnlineDevices == 0 })
+	again, _ := f.register(t, deviceA, owner)
+	echo := func(from, to net.Conn, data string) {
+		if _, err := from.Write([]byte(data)); err != nil {
+			t.Fatal(err)
+		}
+		buffer := make([]byte, len(data))
+		to.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := io.ReadFull(to, buffer); err != nil || string(buffer) != data {
+			t.Fatal("retained circuit stopped forwarding", err)
+		}
+	}
+	echo(viewer, accepted, "after")
+	echo(accepted, viewer, "again")
+	snapshot := f.server.Snapshot()
+	if snapshot.ActiveTunnels != 1 || snapshot.DatagramSessions != 1 {
+		t.Fatalf("retained state lost: %+v", snapshot)
+	}
+	lease.Close()
+	if closed := read(t, again, "datagramClosed"); !bytes.Equal(closed.DatagramID, host.DatagramID) {
+		t.Fatal("new registration did not adopt the lease")
 	}
 }

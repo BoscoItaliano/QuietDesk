@@ -37,10 +37,13 @@ type Config struct {
 	HandshakeTimeout time.Duration
 	IdleTimeout      time.Duration
 	TunnelTimeout    time.Duration
-	UsageURL         string
-	UsageKey         []byte
-	ticketNow        func() time.Time
-	usageClient      *http.Client
+	// RegistrationGrace keeps established circuits and datagram leases after their
+	// host registration drops, so a host that registers again can keep them.
+	RegistrationGrace time.Duration
+	UsageURL          string
+	UsageKey          []byte
+	ticketNow         func() time.Time
+	usageClient       *http.Client
 }
 
 type Snapshot struct {
@@ -96,6 +99,7 @@ type host struct {
 	writeMu      sync.Mutex
 	done         chan struct{}
 	assist       bool
+	ticket       bool
 }
 
 type circuit struct {
@@ -191,7 +195,11 @@ func NewServer(cfg Config) (*Server, error) {
 	if cfg.TunnelTimeout == 0 {
 		cfg.TunnelTimeout = 10 * time.Second
 	}
-	if cfg.MaxConnections < 1 || cfg.MaxConnections > 65536 || cfg.MaxDevices < 1 || cfg.MaxDevices > 65536 || cfg.HandshakeTimeout <= 0 || cfg.IdleTimeout <= 0 || cfg.TunnelTimeout <= 0 {
+	if cfg.RegistrationGrace == 0 {
+		cfg.RegistrationGrace = 30 * time.Second
+	}
+	if cfg.MaxConnections < 1 || cfg.MaxConnections > 65536 || cfg.MaxDevices < 1 || cfg.MaxDevices > 65536 || cfg.HandshakeTimeout <= 0 || cfg.IdleTimeout <= 0 || cfg.TunnelTimeout <= 0 ||
+		cfg.RegistrationGrace < 0 {
 		return nil, errors.New("invalid relay resource configuration")
 	}
 	cfg.AccessKey = append([]byte(nil), cfg.AccessKey...)
@@ -612,7 +620,7 @@ func (s *Server) register(conn net.Conn, message Message, hosts map[string]*host
 	if err != nil {
 		return
 	}
-	h := &host{id: message.DeviceID, registration: registration, conn: conn, done: make(chan struct{}), assist: message.Assist}
+	h := &host{id: message.DeviceID, registration: registration, conn: conn, done: make(chan struct{}), assist: message.Assist, ticket: ticketAuth}
 	var code string
 	if ticketAuth {
 		code = s.addTicketHost(h)
@@ -627,27 +635,49 @@ func (s *Server) register(conn net.Conn, message Message, hosts map[string]*host
 		WriteMessage(conn, Message{Op: "error", Error: code})
 		return
 	}
+	s.adoptOrphans(h)
 	defer func() {
 		close(h.done)
 		s.mu.Lock()
 		if hosts[h.id] == h {
 			delete(hosts, h.id)
 		}
+		// Established circuits and leases outlive a registration blip for a bounded grace.
+		retained := false
 		var closeConnections []net.Conn
 		for _, pending := range s.circuits {
-			if pending.host == h {
+			if pending.host != h {
+				continue
+			}
+			if pending.active && !s.closed {
+				retained = true
+			} else {
 				closeConnections = append(closeConnections, pending.viewer)
 			}
 		}
 		for id, lease := range s.datagrams {
-			if lease.host == h {
+			if lease.host != h {
+				continue
+			}
+			lease.mu.Lock()
+			established := lease.addresses[1] != nil
+			lease.mu.Unlock()
+			if established && !s.closed {
+				retained = true
+			} else {
 				delete(s.datagrams, id)
 				closeConnections = append(closeConnections, lease.viewer)
 			}
 		}
+		if retained {
+			s.wg.Add(1)
+		}
 		s.mu.Unlock()
 		for _, connection := range closeConnections {
 			connection.Close()
+		}
+		if retained {
+			go func() { defer s.wg.Done(); s.releaseOrphans(h) }()
 		}
 	}()
 	if h.send(Message{Op: "registered", Registration: registration,
@@ -671,6 +701,60 @@ func (s *Server) register(conn net.Conn, message Message, hosts map[string]*host
 		default:
 			return
 		}
+	}
+}
+
+// adoptOrphans moves circuits and leases retained from this device's previous registration to h.
+func (s *Server) adoptOrphans(h *host) {
+	orphan := func(previous *host) bool {
+		if previous == h || previous.id != h.id || previous.ticket != h.ticket {
+			return false
+		}
+		select {
+		case <-previous.done:
+			return true
+		default:
+			return false
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, pending := range s.circuits {
+		if orphan(pending.host) {
+			pending.host = h
+		}
+	}
+	for _, lease := range s.datagrams {
+		if orphan(lease.host) {
+			lease.host = h
+		}
+	}
+}
+
+// releaseOrphans closes what a departed registration still owns once the grace has passed.
+func (s *Server) releaseOrphans(h *host) {
+	timer := time.NewTimer(s.cfg.RegistrationGrace)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-s.lifetime.Done():
+	}
+	s.mu.Lock()
+	var closeConnections []net.Conn
+	for _, pending := range s.circuits {
+		if pending.host == h {
+			closeConnections = append(closeConnections, pending.viewer)
+		}
+	}
+	for id, lease := range s.datagrams {
+		if lease.host == h {
+			delete(s.datagrams, id)
+			closeConnections = append(closeConnections, lease.viewer)
+		}
+	}
+	s.mu.Unlock()
+	for _, connection := range closeConnections {
+		connection.Close()
 	}
 }
 
@@ -876,9 +960,10 @@ func (s *Server) openDatagram(conn net.Conn, message Message, hosts map[string]*
 	defer func() {
 		s.mu.Lock()
 		delete(s.datagrams, id)
+		current := lease.host
 		s.mu.Unlock()
 		close(lease.done)
-		h.send(Message{Op: "datagramClosed", DatagramID: id[:]})
+		current.send(Message{Op: "datagramClosed", DatagramID: id[:]})
 	}()
 	if h.send(Message{Op: "incomingDatagram", DatagramID: id[:], DatagramKey: lease.keys[1][:], UDPPort: port, ProbeUDPPort: lease.probePort, Assist: lease.assist}) != nil {
 		return
@@ -930,7 +1015,10 @@ func (s *Server) openDatagram(conn net.Conn, message Message, hosts map[string]*
 				return
 			}
 		case request.Op == "assist" && lease.assist && bytes.Equal(request.DatagramID, id[:]):
-			if !s.acceptAssist(h, request.DatagramID, 0, request.Candidates) {
+			s.mu.RLock()
+			current := lease.host
+			s.mu.RUnlock()
+			if !s.acceptAssist(current, request.DatagramID, 0, request.Candidates) {
 				return
 			}
 		default:
