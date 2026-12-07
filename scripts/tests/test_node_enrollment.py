@@ -8,10 +8,12 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 ADMIN = "https://admin.example"
 HEADSCALE = "https://headscale.example"
+RELAY_IMAGE = "ghcr.io/nxiaok/quietdesk-relay:latest"
+LATEST_IMAGE_ID = "sha256:" + "a" * 64
 
 
 class NodeEnrollmentTests(unittest.TestCase):
-    def run_installer(self, directory, statuses, redeem_status=204, healthy=True, reason=""):
+    def run_installer(self, directory, statuses=(), redeem_status=204, healthy=True, reason="", *, relay=False):
         installer = directory / "install.sh"
         source = (ROOT / "server/deploy/enroll-node.sh").read_text()
         installer.write_text(source.replace("/var/lib/quietdesk-node-enrollment/$project",
@@ -22,18 +24,26 @@ class NodeEnrollmentTests(unittest.TestCase):
             "flock": "exit 0",
             "sleep": "exit 0",
             "docker": """
+echo "$*" >>"$FIXTURE/docker-calls"
 case "$1 $2" in
     'container inspect') [ -e "$FIXTURE/container" ] ;;
+    'pull '*)
+        [ ! -e "$FIXTURE/registry-offline" ] || exit 1
+        echo "$LATEST_IMAGE_ID" >"$FIXTURE/image-id"
+        ;;
+    'image inspect') cat "$FIXTURE/image-id" ;;
     'run -d')
         touch "$FIXTURE/container"
-        echo 'Status: Downloaded newer image for headscale/headscale' >&2
+        echo 'Status: Downloaded newer image' >&2
         ;;
     'inspect -f')
         case "$3" in
-            *Config.Labels*) echo quietdesk-enrolled-headscale ;;
+            *Config.Labels*) echo "$4" ;;
+            *State.Health*) echo healthy ;;
             *) echo 'Container status: restarting (exit code 1)' ;;
         esac
         ;;
+    'exec quietdesk-enrolled-relay-r1') echo 'sha256 Fingerprint=AA:BB' ;;
     'exec quietdesk-enrolled-headscale')
         case "$4" in
             health) [ "$HEALTHY" = 1 ] ;;
@@ -57,6 +67,7 @@ done
 printf '%s\n' "$url" >>"$FIXTURE/requests"
 case "$url" in
     */headscale-config) echo 'fixture: true' >"$out" ;;
+    */relay-keys) echo 'fixture relay public keys' >"$out" ;;
     */version)
         status="$(head -n 1 "$FIXTURE/statuses")"
         if [ -n "$status" ]; then
@@ -82,13 +93,51 @@ esac
         environment = {**os.environ, "PATH": f"{directory}{os.pathsep}{os.environ['PATH']}",
                        "FIXTURE": str(directory), "TMPDIR": str(directory),
                        "REDEEM_STATUS": str(redeem_status), "HEALTHY": str(int(healthy)),
-                       "REDEEM_REASON": reason}
-        result = subprocess.run(["sh", str(installer), "headscale", ADMIN, HEADSCALE],
+                       "REDEEM_REASON": reason, "LATEST_IMAGE_ID": LATEST_IMAGE_ID}
+        args = ["headscale", ADMIN, HEADSCALE]
+        if relay:
+            args = ["relay", ADMIN, "tls://192.0.2.1:7443", "r1", "fixture-issuer", "192.0.2.1", "7443"]
+        result = subprocess.run(["sh", str(installer), *args],
                                 input="fake-ticket\n", env=environment, capture_output=True,
                                 text=True, timeout=10)
         self.assertNotIn("fake-ticket", result.stderr + result.stdout)
         self.assertNotIn("fake-management-key", result.stderr + result.stdout)
         return result
+
+    def test_relay_uses_pulled_image_for_both_containers_and_can_restart_offline(self):
+        with tempfile.TemporaryDirectory() as fixture:
+            directory = Path(fixture)
+            (directory / "image-id").write_text("old-cached-image")
+            docker_log = directory / "docker-calls"
+            result = self.run_installer(directory, relay=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = docker_log.read_text().splitlines()
+            self.assertEqual([call for call in calls if call.startswith("pull ")], [f"pull {RELAY_IMAGE}"])
+            provision, start = [call for call in calls if call.startswith("run ")]
+            self.assertIn(f"--entrypoint /usr/local/bin/provision-relay {LATEST_IMAGE_ID} ", provision)
+            self.assertEqual(start.split()[-1], LATEST_IMAGE_ID)
+
+            (directory / "registry-offline").touch()
+            docker_log.write_text("")
+            result = self.run_installer(directory, relay=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("already enrolled and healthy", result.stdout)
+            calls = docker_log.read_text().splitlines()
+            self.assertIn("start quietdesk-enrolled-relay-r1", calls)
+            self.assertFalse(any(call.startswith(("pull ", "run ")) for call in calls))
+
+    def test_relay_pull_failure_stops_before_provisioning_or_redeeming(self):
+        with tempfile.TemporaryDirectory() as fixture:
+            directory = Path(fixture)
+            (directory / "image-id").write_text("old-cached-image")
+            (directory / "registry-offline").touch()
+            (directory / "requests").touch()
+            result = self.run_installer(directory, relay=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(f"Could not pull {RELAY_IMAGE}", result.stderr)
+            calls = (directory / "docker-calls").read_text().splitlines()
+            self.assertFalse(any(call.startswith("run ") for call in calls))
+            self.assertNotIn(f"{ADMIN}/node-enrollment/redeem", (directory / "requests").read_text().splitlines())
 
     def test_public_proxy_unready_does_not_submit_ticket_and_can_resume(self):
         with tempfile.TemporaryDirectory() as fixture:

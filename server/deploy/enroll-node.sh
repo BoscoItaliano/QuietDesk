@@ -110,6 +110,7 @@ image='ghcr.io/nxiaok/quietdesk-relay:latest'
 if [ -f "$root/enrolled" ]; then
     # An interrupted switch to usage reporting leaves no container behind.
     if [ "$kind" = relay ] && ! docker container inspect "$project" >/dev/null 2>&1; then
+        [ ! -s "$root/image" ] || image="$(cat "$root/image")"
         run_relay
     else
         start_existing
@@ -141,6 +142,10 @@ elif [ "$kind" = headscale ]; then
         -v "$root/headscale.yaml:/etc/headscale/config.yaml:ro" -v "$project-data:/var/lib/headscale" \
         "$image" serve >/dev/null
 else
+    image_tag="$image"
+    docker pull "$image_tag" || fail "Could not pull $image_tag. The enrollment ticket has not been redeemed."
+    image="$(docker image inspect --format '{{.Id}}' "$image_tag")"
+    printf '%s\n' "$image" >"$root/image"
     https "$origin/node-enrollment/relay-keys" -o "$work/ticket.keys"
     if [ -n "$named" ]; then
         # The image only self-signs for an IP, so a named node gets its pinned certificate here.
