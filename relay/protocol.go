@@ -59,6 +59,10 @@ type Message struct {
 	ServerVersion string   `json:"serverVersion,omitempty"`
 	Capabilities  []string `json:"capabilities,omitempty"`
 	DeviceOnline  *bool    `json:"deviceOnline,omitempty"`
+
+	// Multiplexed sessions: the node issues both on a new session; a client returns both to resume it.
+	Session string `json:"session,omitempty"`
+	Resume  []byte `json:"resume,omitempty"`
 }
 
 // A candidate is an address hint for an assisted direct UDP path, never a routing instruction for the node.
