@@ -52,9 +52,10 @@ type muxSession struct {
 	accept func(*muxStream)
 	ended  func()
 
-	mu       sync.Mutex
-	conn     net.Conn
-	attached uint64
+	mu         sync.Mutex
+	conn       net.Conn
+	attached   uint64
+	attachedAt time.Time
 	// ready is false between a resumed attach and the exchange of stream offsets.
 	ready   bool
 	syncing map[uint32]uint64
@@ -104,15 +105,17 @@ func (m *muxSession) newStream(id uint32) *muxStream {
 
 // attach makes conn the session's transport. A resumed transport carries no stream data until
 // both sides have exchanged how much of every stream they received.
-func (m *muxSession) attach(conn net.Conn, resume bool) bool {
+func (m *muxSession) attach(conn net.Conn, resume bool) (generation uint64) {
 	m.mu.Lock()
 	if m.err != nil {
 		m.mu.Unlock()
-		return false
+		return 0
 	}
 	previous := m.conn
 	m.conn, m.ready, m.control, m.syncing = conn, !resume, nil, nil
 	m.attached++
+	m.attachedAt = time.Now()
+	generation = m.attached
 	if resume {
 		m.syncing = make(map[uint32]uint64)
 		if m.client {
@@ -127,7 +130,7 @@ func (m *muxSession) attach(conn net.Conn, resume bool) bool {
 		previous.Close()
 	}
 	m.wake()
-	return true
+	return generation
 }
 
 func (m *muxSession) detach(conn net.Conn) {
@@ -211,6 +214,9 @@ func (m *muxSession) write() {
 							break
 						}
 						stream.closeFlushed, kind = true, muxClose
+						if stream.remoteClosed {
+							delete(m.streams, stream.id)
+						}
 					}
 					m.mu.Unlock()
 					frame[0] = kind
@@ -323,7 +329,7 @@ func (m *muxSession) receive(conn net.Conn, kind byte, id uint32, payload []byte
 		stream.remoteClosed = true
 		signal(stream.readable)
 		signal(stream.writable)
-		if stream.closing {
+		if stream.closing && stream.closeFlushed {
 			delete(m.streams, id)
 		}
 	case muxReset:
@@ -447,10 +453,29 @@ func (s *muxStream) reset() {
 	m.mu.Unlock()
 }
 
+// overdue reports whether a deadline has passed. A session that is without a transport, or
+// has only just resumed, is not idle: its lifetime is bounded by the session's expiry instead.
+func (s *muxStream) overdue(deadline *muxDeadline) (overdue bool, wait <-chan struct{}) {
+	if !deadline.expired() {
+		return false, deadline.wait()
+	}
+	m := s.session
+	m.mu.Lock()
+	suspended := m.err == nil && (m.conn == nil || m.attached > 1 && time.Since(m.attachedAt) < muxWriteTimeout)
+	m.mu.Unlock()
+	if !suspended {
+		return true, nil
+	}
+	recheck := make(chan struct{})
+	time.AfterFunc(200*time.Millisecond, func() { close(recheck) })
+	return false, recheck
+}
+
 func (s *muxStream) Read(data []byte) (int, error) {
 	m := s.session
 	for {
-		if s.readDeadline.expired() {
+		overdue, deadline := s.overdue(&s.readDeadline)
+		if overdue {
 			return 0, os.ErrDeadlineExceeded
 		}
 		m.mu.Lock()
@@ -477,7 +502,7 @@ func (s *muxStream) Read(data []byte) (int, error) {
 		select {
 		case <-s.readable:
 		case <-s.dead:
-		case <-s.readDeadline.wait():
+		case <-deadline:
 		}
 	}
 }
@@ -486,7 +511,8 @@ func (s *muxStream) Write(data []byte) (int, error) {
 	m := s.session
 	written := 0
 	for len(data) > 0 {
-		if s.writeDeadline.expired() {
+		overdue, deadline := s.overdue(&s.writeDeadline)
+		if overdue {
 			return written, os.ErrDeadlineExceeded
 		}
 		m.mu.Lock()
@@ -511,7 +537,7 @@ func (s *muxStream) Write(data []byte) (int, error) {
 		select {
 		case <-s.writable:
 		case <-s.dead:
-		case <-s.writeDeadline.wait():
+		case <-deadline:
 		}
 	}
 	return written, nil
@@ -533,12 +559,10 @@ func (s *muxStream) Close() error {
 	if m.streams[s.id] != s {
 		return nil
 	}
-	if s.remoteClosed {
-		delete(m.streams, s.id)
-		m.queue(muxClose, s.id)
-		return nil
-	}
 	m.wake()
+	if s.remoteClosed {
+		return nil // the writer drops the stream once its tail and close are out
+	}
 	time.AfterFunc(muxLinger, func() {
 		m.mu.Lock()
 		if m.streams[s.id] == s {

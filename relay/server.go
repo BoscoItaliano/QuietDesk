@@ -538,11 +538,11 @@ func (s *Server) openMux(conn net.Conn) {
 	s.mu.Unlock()
 	go func() { defer s.wg.Done(); session.write() }()
 	if WriteMessage(conn, Message{Op: "muxReady", Session: id, Resume: secret,
-		ServerVersion: NormalizedServerVersion(), Capabilities: s.capabilities()}) != nil || !session.attach(conn, false) {
+		ServerVersion: NormalizedServerVersion(), Capabilities: s.capabilities()}) != nil {
 		session.kill(errMuxExpired)
 		return
 	}
-	s.serveMux(session, conn)
+	s.serveMux(session, conn, false)
 }
 
 func (s *Server) resumeMux(conn net.Conn, message Message) {
@@ -553,27 +553,37 @@ func (s *Server) resumeMux(conn net.Conn, message Message) {
 		WriteMessage(conn, Message{Op: "error", Error: "expired"})
 		return
 	}
-	if WriteMessage(conn, Message{Op: "muxReady", Session: session.id}) == nil && session.attach(conn, true) {
-		s.serveMux(session, conn)
+	if WriteMessage(conn, Message{Op: "muxReady", Session: session.id}) == nil {
+		s.serveMux(session, conn, true)
 	}
 }
 
 // serveMux reads one transport of a session. A session left without a transport for the
-// registration grace is closed together with all of its streams.
-func (s *Server) serveMux(session *muxSession, conn net.Conn) {
+// registration grace is closed together with all of its streams; one that holds no stream
+// has nothing to resume and is closed at once.
+func (s *Server) serveMux(session *muxSession, conn net.Conn, resume bool) {
+	attached := session.attach(conn, resume)
+	if attached == 0 {
+		return
+	}
 	conn.SetDeadline(time.Time{})
 	session.read(conn, s.cfg.IdleTimeout)
-	session.mu.Lock()
-	attached := session.attached
-	session.mu.Unlock()
-	time.AfterFunc(s.cfg.RegistrationGrace, func() {
+	expire := func() {
 		session.mu.Lock()
 		expired := session.attached == attached && session.conn == nil
 		session.mu.Unlock()
 		if expired {
 			session.kill(errMuxExpired)
 		}
-	})
+	}
+	session.mu.Lock()
+	empty := len(session.streams) == 0
+	session.mu.Unlock()
+	if empty {
+		expire()
+	} else {
+		time.AfterFunc(s.cfg.RegistrationGrace, expire)
+	}
 }
 
 func (s *Server) capabilities() []string {
