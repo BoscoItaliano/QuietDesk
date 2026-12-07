@@ -19,6 +19,12 @@ public final class RelayViewerBridge: @unchecked Sendable {
     private let authorities: [Data]
     private let trustedCertificate: RelayNodeCertificate?
     private let leafPin: RelayLeafPin?
+    /// Requests share one resumable session when the node offers `mux1`; otherwise each opens its own connection.
+    private lazy var link = RelayMuxLink(endpoint: endpoint, queue: queue, credential: credential) {
+        [endpoint, queue, authorities, trustedCertificate, leafPin] in
+        try RelayTLSChannel(endpoint: endpoint, queue: queue, certificateAuthorities: authorities,
+                            trustedCertificate: trustedCertificate, leafPin: leafPin)
+    }
     private let udpEnabled: Bool
     private let preferredLoopbackPort: UInt16?
     private var bindAttempts = 0
@@ -269,8 +275,8 @@ public final class RelayViewerBridge: @unchecked Sendable {
             let id = UUID()
             let routeOwned = credential.usesTicket
             if !routeOwned, primary == nil { primary = id }
-            let channel = try RelayTLSChannel(endpoint: endpoint, queue: queue, certificateAuthorities: authorities,
-                                              trustedCertificate: trustedCertificate, leafPin: leafPin)
+            let channel = try link.channel() ?? RelayTLSChannel(endpoint: endpoint, queue: queue, certificateAuthorities: authorities,
+                                                                trustedCertificate: trustedCertificate, leafPin: leafPin)
             let forwarder = RelayTCPForwarder(local: connection, channel: channel,
                 request: RelayMessage(.connect, deviceID: deviceID), credential: credential)
             forwarders[id] = forwarder
@@ -309,8 +315,8 @@ public final class RelayViewerBridge: @unchecked Sendable {
         }
         connection.start(queue: queue)
         do {
-            let channel = try RelayTLSChannel(endpoint: endpoint, queue: queue, certificateAuthorities: authorities,
-                                              trustedCertificate: trustedCertificate, leafPin: leafPin)
+            let channel = try link.channel() ?? RelayTLSChannel(endpoint: endpoint, queue: queue, certificateAuthorities: authorities,
+                                                                trustedCertificate: trustedCertificate, leafPin: leafPin)
             datagramChannel = channel
             channel.onReady = { [weak self, weak channel] in
                 guard let self, let channel, self.datagramGeneration == token, !self.stopped else { return }
@@ -459,6 +465,7 @@ public final class RelayViewerBridge: @unchecked Sendable {
         closeDatagram()
         let active = Array(forwarders.values); forwarders.removeAll()
         for forwarder in active { forwarder.close() }
+        link.close()
     }
 
     public func stop() { queue.async { [self] in closeAll() } }

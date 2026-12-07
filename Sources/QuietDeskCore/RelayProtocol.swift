@@ -256,6 +256,8 @@ public struct RelayMessage: Codable, Sendable {
         case info, nodeInfo
         // Only sent after both endpoints negotiated `assist`; older peers never see them.
         case assist, peerCandidates
+        // Only sent to nodes advertising `mux1`.
+        case mux, muxReady
     }
     public static let maximumBytes = 8_192
     public static let maximumTicketBytes = 1_024
@@ -277,6 +279,9 @@ public struct RelayMessage: Codable, Sendable {
     public var serverVersion: String?
     public var capabilities: [String]?
     public var deviceOnline: Bool?
+    /// Multiplexed sessions: the node issues both; the client returns both to resume.
+    public var session: String?
+    public var resume: Data?
 
     public init(_ op: Operation, accessKey: Data? = nil, ticket: String? = nil, deviceID: UUID? = nil, ownerKey: Data? = nil,
                 registration: String? = nil, circuitID: String? = nil, datagramID: Data? = nil,
@@ -307,6 +312,7 @@ public struct RelayMessage: Codable, Sendable {
               ticket.map({ (1...Self.maximumTicketBytes).contains($0.utf8.count) }) ?? true,
               deviceID.map({ UUID(uuidString: $0) != nil }) ?? true,
               registration == nil || token(registration), circuitID == nil || token(circuitID),
+              session == nil || token(session), resume.map({ $0.count == 32 }) ?? true,
               datagramID.map({ $0.count == 16 }) ?? true, datagramKey.map({ $0.count == 32 }) ?? true,
               udpPort.map({ (1...65_535).contains($0) }) ?? true,
               probeUDPPort.map({ (1...65_535).contains($0) }) ?? true,
@@ -329,6 +335,8 @@ public struct RelayMessage: Codable, Sendable {
                   (candidates ?? []).allSatisfy({ $0.kind == .host }) else { throw RelayServiceError.invalid }
         case .peerCandidates: guard datagramID != nil, candidates != nil else { throw RelayServiceError.invalid }
         case .info: guard authenticated else { throw RelayServiceError.invalid }
+        case .mux: guard authenticated || (session != nil && resume != nil) else { throw RelayServiceError.invalid }
+        case .muxReady: break
         case .nodeInfo, .ready, .ping, .pong: break
         }
     }

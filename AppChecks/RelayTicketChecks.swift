@@ -269,7 +269,8 @@ private enum RelayTicketChecks {
         try await echo(control, payload: [17, 88])
         try requireTicket(localHost.roles.read().contains(.control), "After QDPX EOF, QDPT did not reach account control on the same bridge")
         let first = sources.counts
-        try requireTicket(first.host == 3 && first.viewer == 3, "Ticket providers were not invoked for each registration, inspection and initial circuit")
+        try requireTicket(first.host == 4 && first.viewer == 4,
+                          "Ticket providers were not invoked for each registration, inspection, session and initial circuit: \(first)")
         print("PASS ticket registration, accept, real QDAX EOF and QDPT control survive on one bridge")
 
         try Data(String(start + 16).utf8).write(to: directory.appendingPathComponent("ticket-clock"), options: .atomic)

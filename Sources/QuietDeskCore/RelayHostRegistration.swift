@@ -69,6 +69,12 @@ public final class RelayHostRegistration: @unchecked Sendable {
     private let authorities: [Data]
     private let trustedCertificate: RelayNodeCertificate?
     private let leafPin: RelayLeafPin?
+    /// Requests share one resumable session when the node offers `mux1`; otherwise each opens its own connection.
+    private lazy var link = RelayMuxLink(endpoint: endpoint, queue: queue, credential: credential) {
+        [endpoint, queue, authorities, trustedCertificate, leafPin] in
+        try RelayTLSChannel(endpoint: endpoint, queue: queue, certificateAuthorities: authorities,
+                            trustedCertificate: trustedCertificate, leafPin: leafPin)
+    }
     private let queue: DispatchQueue
     private var channel: RelayTLSChannel?
     private var heartbeat: DispatchSourceTimer?
@@ -213,9 +219,10 @@ public final class RelayHostRegistration: @unchecked Sendable {
             guard let self, let monitor, self.pathMonitor === monitor, !self.stopped else { return }
             guard self.pathSeen else { self.pathSeen = true; return }
             guard path.status == .satisfied else { return }
+            self.link.networkChanged()
             if let connection = self.channel {
                 // A registration bound to the previous network is found within seconds instead of at the idle timeout.
-                guard self.registration != nil else { return }
+                guard self.registration != nil, !connection.multiplexed else { return }
                 let sent = DispatchTime.now()
                 connection.send(RelayMessage(.ping))
                 self.queue.asyncAfter(deadline: .now() + 3) { [weak self, weak connection] in
@@ -236,8 +243,8 @@ public final class RelayHostRegistration: @unchecked Sendable {
         let token = UUID(); generation = token
         onStatus?(.connecting)
         do {
-            let connection = try RelayTLSChannel(endpoint: endpoint, queue: queue, certificateAuthorities: authorities,
-                                                 trustedCertificate: trustedCertificate, leafPin: leafPin)
+            let connection = try link.channel() ?? RelayTLSChannel(endpoint: endpoint, queue: queue, certificateAuthorities: authorities,
+                                                                   trustedCertificate: trustedCertificate, leafPin: leafPin)
             channel = connection
             connection.onReady = { [weak self, weak connection] in
                 guard let self, let connection, self.channel === connection, !self.stopped else { return }
@@ -269,7 +276,8 @@ public final class RelayHostRegistration: @unchecked Sendable {
                         timer.schedule(deadline: .now() + 5, repeating: 5)
                         timer.setEventHandler { [weak self, weak connection] in
                             guard let self, let connection, self.channel === connection else { return }
-                            if self.lastReceived + 12 < .now() { self.disconnected(RelayTransportError.timeout, channel: connection); return }
+                            // A session watches its own transport and resumes it; its stream ends only when that fails.
+                            if !connection.multiplexed, self.lastReceived + 12 < .now() { self.disconnected(RelayTransportError.timeout, channel: connection); return }
                             connection.send(RelayMessage(.ping))
                         }
                         self.heartbeat = timer; timer.resume()
@@ -304,8 +312,9 @@ public final class RelayHostRegistration: @unchecked Sendable {
                     guard let circuit = message.circuitID, let registration = self.registration else { throw RelayServiceError.invalid }
                     if self.forwarders.count < 16 {
                         let id = UUID()
-                        let channel = try RelayTLSChannel(endpoint: self.endpoint, queue: self.queue, certificateAuthorities: self.authorities,
-                                                          trustedCertificate: self.trustedCertificate, leafPin: self.leafPin)
+                        let channel = try self.link.channel() ?? RelayTLSChannel(
+                            endpoint: self.endpoint, queue: self.queue, certificateAuthorities: self.authorities,
+                            trustedCertificate: self.trustedCertificate, leafPin: self.leafPin)
                         let local = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: self.localPort)!, using: .tcp)
                         let forwarder = RelayTCPForwarder(local: local, channel: channel,
                             request: RelayMessage(.accept, deviceID: self.deviceID, registration: registration, circuitID: circuit),
@@ -436,6 +445,7 @@ public final class RelayHostRegistration: @unchecked Sendable {
             pathMonitor?.cancel(); pathMonitor = nil
             closeRegistrationChannel()
             closeRoutes()
+            link.close()
         }
     }
 
