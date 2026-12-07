@@ -82,6 +82,16 @@ recommends=
 description='Command-line account sign-in and authenticated LAN pairing check.'
 if [[ "${QUIETDESK_LINUX_CLI_ONLY:-0}" != 1 ]]; then
     install -D -m 0644 linux/quietdesk.desktop "$package/usr/share/applications/quietdesk.desktop"
+    # Installed disabled; `quietdesk unattended enable` turns it on.
+    install -D -m 0644 linux/quietdesk-unattended.service "$package/usr/lib/systemd/system/quietdesk-unattended.service"
+    cat > "$package/DEBIAN/prerm" <<'PRERM'
+#!/bin/sh
+set -e
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    systemctl disable --now quietdesk-unattended.service >/dev/null 2>&1 || true
+fi
+PRERM
+    chmod 0755 "$package/DEBIAN/prerm"
     mkdir "$stage/debian"
     cat > "$stage/debian/control" <<'SHLIBS'
 Source: quietdesk-client
@@ -98,7 +108,7 @@ SHLIBS
     # SDL loads EGL and GLES at runtime for the Wayland renderer.
     depends="$depends, zenity, libegl1, libgles2, gstreamer1.0-pipewire, gstreamer1.0-plugins-base, ${shlib_depends#shlibs:Depends=}"
     recommends=$'\nRecommends: fonts-noto-cjk'
-    description='Remote desktop viewer, attended desktop sharing, and account sign-in.'
+    description='Remote desktop viewer, attended and unattended desktop sharing, and account sign-in.'
 fi
 
 cat LICENSE Resources/Tailnet-Licenses.txt windows/licenses/THIRD-PARTY-OPUS.txt \

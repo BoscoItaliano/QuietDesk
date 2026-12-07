@@ -1,6 +1,6 @@
 # QuietDesk for Linux
 
-The Linux client includes a native remote desktop viewer, attended X11 and Wayland sharing, account sign-in, and an authenticated LAN pairing check. It uses the shared Rust viewer and the existing Go account bridge. The package installs the QuietDesk launcher and its per-user account helper.
+The Linux client includes a native remote desktop viewer, attended X11 and Wayland sharing, unattended X11 sharing, account sign-in, and an authenticated LAN pairing check. It uses the shared Rust viewer and the existing Go account bridge. The package installs the QuietDesk launcher and its per-user account helper.
 
 ## Download a Debian package
 
@@ -94,6 +94,24 @@ On Wayland, QuietDesk opens the desktop's system chooser after the local viewer 
 Wayland needs an active local logind session, a working ScreenCast backend for that desktop, and PipeWire. The deb supplies the GStreamer capture libraries and PipeWire plugin. Install the distro's desktop portal backend if it is missing. The host connects through the session's portal-provided PipeWire file descriptor. Backends that support only ScreenCast provide view-only sharing. QuietDesk offers KDE Portal sessions as view-only because the native deb cannot require the system control prompt on Plasma 5.27. Backends with keyboard and pointer permission must also support the RemoteDesktop D-Bus `Notify*` methods for remote input. A failed input call ends the share. A Wayland session uses the Wayland path even when XWayland is available.
 
 Every Wayland connection requires fresh consent. A portal cancellation, revoked permission, portal restart, logout, lock, inactive login, or loss or size change of the selected capture ends the share. Open a new panel to pair and select a source again. QuietDesk keeps restore tokens and screen selections out of persistent storage. During a live share, **Switch to view only** releases the viewer's held input and blocks further remote input. **Stop sharing** closes the portal session and its PipeWire source.
+
+### Unattended sharing
+
+Unattended sharing lets this computer be viewed and controlled after it boots, with nobody signed in and nobody approving the connection. It is off until an administrator turns it on:
+
+```sh
+sudo quietdesk unattended enable --x11
+sudo quietdesk unattended status
+sudo quietdesk unattended disable
+```
+
+`enable` creates a pairing code, starts `quietdesk-unattended.service` and enables it at boot. It prints the listening address and the code. Connect from a viewer with this computer's address, the port (9999 unless `enable` is given an `IP:PORT`) and that code. The code stays the same across restarts until `disable`, which stops the service and discards it. Anyone who holds the code and can reach the port gets the keyboard and mouse of the login screen and of every user's desktop, so treat it like a root password and restrict the port to a trusted network or a Tailnet address.
+
+The service runs as root and follows whatever the first seat shows: the display manager's login screen, then the desktop of the user who signs in, including its lock screen. A sign-in or sign-out ends the current connection, and the viewer connects again to the new screen. Text clipboard transfer and the session microphone are unavailable in unattended sessions.
+
+Only X11 screens can be shared this way. A Wayland session asks the local user to pick a screen for every capture, so the service reports that it cannot share it. `--x11` sets `WaylandEnable=false` in `/etc/gdm3/custom.conf`, which moves GDM's login screen and sessions to X11 after a restart. With another display manager, choose an X11 session there. Unattended connections use an address, port and code. The Linux host does not register with an account or a platform relay.
+
+Removing the package disables the service. The pairing code is kept in `/var/lib/quietdesk/unattended`, readable by root only.
 
 To upgrade, install the newer `.deb` with APT. To roll back, reinstall the previous package with `apt install --allow-downgrades ./previous-package.deb`. Sign out using `quietdesk account logout` before removing the package if the account session should end. `sudo apt remove quietdesk-client` removes the packaged files. APT leaves user-owned account state in place so reinstalling can recover it. The Linux server and relay packages have separate binaries and paths.
 

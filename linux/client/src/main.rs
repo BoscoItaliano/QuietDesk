@@ -162,7 +162,8 @@ fn run(args: &[&str]) -> Result<()> {
             println!("{USAGE}");
             #[cfg(feature = "desktop")]
             println!(
-                "\n  quietdesk [workbench]\n  quietdesk view --terminal-menu\n  quietdesk view [--microphone-source PIPEWIRE_SERIAL] [address HOST PORT | invite | account UUID]\n\n  quietdesk share [--session-microphone] [IP:PORT]\n\nAddress and invite read their pairing secret from stdin."
+                "\n  quietdesk [workbench]\n  quietdesk view --terminal-menu\n  quietdesk view [--microphone-source PIPEWIRE_SERIAL] [address HOST PORT | invite | account UUID]\n\n  quietdesk share [--session-microphone] [IP:PORT]\n\nAddress and invite read their pairing secret from stdin.\n\n{}",
+                share::unattended::USAGE
             );
         }
         ["--version"] => {
@@ -170,6 +171,8 @@ fn run(args: &[&str]) -> Result<()> {
             println!("QuietDesk {} ({})", version.version, version.build);
         }
         ["lan", "probe", host, port] => lan_probe(host, port)?,
+        #[cfg(feature = "desktop")]
+        ["unattended", args @ ..] => share::unattended::run(args)?,
         #[cfg(feature = "desktop")]
         ["share", args @ ..] => share::run(args)?,
         #[cfg(feature = "desktop")]
@@ -179,7 +182,7 @@ fn run(args: &[&str]) -> Result<()> {
         #[cfg(feature = "desktop")]
         ["workbench-account-state"] => workbench::account_state()?,
         #[cfg(not(feature = "desktop"))]
-        ["view" | "share", ..] => {
+        ["view" | "share" | "unattended", ..] => {
             return Err("此版本仅包含命令行工具。请安装桌面版。".into());
         }
         ["account", "server", url] | ["account", "server", url, _] => {
