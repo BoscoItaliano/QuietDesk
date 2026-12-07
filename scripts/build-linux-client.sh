@@ -91,7 +91,8 @@ if [ -d /run/systemd/system ]; then
     case "$1" in
         remove) systemctl disable --now quietdesk-unattended.service >/dev/null 2>&1 || true ;;
         # The replacing version starts it again if it still ships the service.
-        upgrade) systemctl stop quietdesk-unattended.service >/dev/null 2>&1 || true ;;
+        # deb-systemd-invoke honours a local policy-rc.d.
+        upgrade) deb-systemd-invoke stop quietdesk-unattended.service >/dev/null 2>&1 || true ;;
     esac
 fi
 PRERM
@@ -101,7 +102,7 @@ set -e
 if [ "$1" = configure ] && [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
     if systemctl --quiet is-enabled quietdesk-unattended.service 2>/dev/null; then
-        systemctl restart quietdesk-unattended.service >/dev/null 2>&1 || true
+        deb-systemd-invoke restart quietdesk-unattended.service >/dev/null 2>&1 || true
     fi
 fi
 POSTINST
@@ -120,7 +121,7 @@ Description: QuietDesk native Linux client
 SHLIBS
     shlib_depends="$(cd "$stage" && dpkg-shlibdeps -O -e "$package/usr/bin/quietdesk")"
     # SDL loads EGL and GLES at runtime for the Wayland renderer.
-    depends="$depends, zenity, libegl1, libgles2, gstreamer1.0-pipewire, gstreamer1.0-plugins-base, ${shlib_depends#shlibs:Depends=}"
+    depends="$depends, init-system-helpers, zenity, libegl1, libgles2, gstreamer1.0-pipewire, gstreamer1.0-plugins-base, ${shlib_depends#shlibs:Depends=}"
     recommends=$'\nRecommends: fonts-noto-cjk'
     description='Remote desktop viewer, attended and unattended desktop sharing, and account sign-in.'
 fi
