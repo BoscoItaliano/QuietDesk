@@ -312,8 +312,8 @@ private final class InteropMediaRoute: @unchecked Sendable {
 
 /// Frames of a moving pattern encoded by this Mac's hardware or software H.264 encoder.
 private func encodeFrames(width: Int, height: Int, count: Int, colorSpace: VideoColorSpace = .sRGB) throws -> [VideoPacket] {
-    let encoder = try VideoEncoder(width: width, height: height,
-                                   settings: StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: 3), colorSpace: colorSpace)
+    let settings = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: 3)
+    let encoder = try VideoEncoder.screenH264(width: width, height: height, settings: settings, colorSpace: colorSpace)
     let output = Shared((results: [Result<VideoPacket, Error>](), dropped: 0))
     encoder.onOutput = { result in output.update { $0.results.append(result) } }
     encoder.onDropped = { _ in output.update { $0.dropped += 1 } }

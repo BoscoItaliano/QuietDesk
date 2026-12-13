@@ -1092,6 +1092,17 @@ private struct VideoPipelineChecks {
                         "The temporary cap overwrote a negotiated bitrate or reconfigured the encoder: \(bitrates)")
         }
 
+        run("Screen H.264 supports live rate changes with write-only data rate limits") {
+            let encoder = try VideoEncoder.screenH264(width: 1920, height: 1080,
+                settings: StreamSettings(framesPerSecond: 60, megabits: 12), colorSpace: .sRGB)
+            defer { encoder.stop() }
+            try encoder.setVideoSendBacklogLimited(true)
+            try encoder.updateBitrate(megabits: 16)
+            try encoder.updateEncodingParameters(settings: StreamSettings(framesPerSecond: 30, megabits: 8))
+            try encoder.setVideoSendBacklogLimited(false)
+            try require(encoder.realTimeMode == true, "Screen H.264 failed to switch to 30 fps in place")
+        }
+
         run("A rejected live property restores earlier writes on the running encoder") {
             var session: VTCompressionSession?, rejected: CFString?, failures = 0
             let encoder = try VideoEncoder(width: 64, height: 64, settings: StreamSettings(framesPerSecond: 30, megabits: 8)) {

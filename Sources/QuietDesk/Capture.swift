@@ -790,8 +790,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                                                chromaSubsampling: .yuv420, colorSpace: colorSpace) {
             encoder = hevc
         } else {
-            encoder = try VideoEncoder(width: width, height: height, settings: settings, codec: .h264,
-                                       chromaSubsampling: .yuv420, colorSpace: colorSpace)
+            encoder = try VideoEncoder.screenH264(width: width, height: height, settings: settings, colorSpace: colorSpace)
         }
         encoder.onOutput = { [weak self] result in
             guard let self else { return }

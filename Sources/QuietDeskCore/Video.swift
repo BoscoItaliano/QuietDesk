@@ -13,6 +13,7 @@ public final class VideoEncoder {
     public let colorSpace: VideoColorSpace
     public let main10PQ: Bool
     private var configuredSettings: StreamSettings
+    private var lastDataRateLimits: CFTypeRef?
     private var refinementBoostActive = false
     private var qualityToRestore: NSNumber?
     private var videoSendBacklogLimited = false
@@ -64,6 +65,19 @@ public final class VideoEncoder {
         #endif
     }()
 
+    #if os(macOS)
+    /// Media Foundation can buffer four frames even with reordering disabled if the H.264
+    /// stream omits the zero-reorder constraint. VideoToolbox's low-latency mode signals it.
+    public static func screenH264(width: Int, height: Int, settings: StreamSettings, colorSpace: VideoColorSpace) throws -> VideoEncoder {
+        if let encoder = try? VideoEncoder(width: width, height: height, settings: settings, colorSpace: colorSpace,
+                                          lowLatencyRateControl: true, writeProperty: VTSessionSetProperty) {
+            return encoder
+        }
+        // Some hardware or frame sizes reject the mode during creation, configuration or preparation.
+        return try VideoEncoder(width: width, height: height, settings: settings, colorSpace: colorSpace)
+    }
+    #endif
+
     public convenience init(width: Int, height: Int, settings: StreamSettings, codec: VideoCodec = .h264,
                             chromaSubsampling: VideoChromaSubsampling = .yuv420,
                             colorSpace: VideoColorSpace = .sRGB, h264Baseline: Bool = false,
@@ -75,7 +89,8 @@ public final class VideoEncoder {
 
     init(width: Int, height: Int, settings: StreamSettings, codec: VideoCodec = .h264,
          chromaSubsampling: VideoChromaSubsampling = .yuv420, colorSpace: VideoColorSpace = .sRGB,
-         h264Baseline: Bool = false, main10PQ: Bool = false, writeProperty: @escaping (VTCompressionSession, CFString, CFTypeRef?) -> OSStatus) throws {
+         h264Baseline: Bool = false, main10PQ: Bool = false, lowLatencyRateControl: Bool = false,
+         writeProperty: @escaping (VTCompressionSession, CFString, CFTypeRef?) -> OSStatus) throws {
         guard codec != .av1 else { throw DeskError.invalid("AV1 编码器不可用") }
         guard chromaSubsampling == .yuv420 || codec == .hevc else {
             throw DeskError.invalid("4:4:4 真彩模式需要 HEVC 编码")
@@ -92,7 +107,12 @@ public final class VideoEncoder {
         var specification: [CFString: Any] = [:]
         if #available(macOS 14.0, iOS 17.4, *) {
             specification[kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder] = true
-            if codec == .hevc { specification[kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder] = true }
+            if codec == .hevc || lowLatencyRateControl {
+                specification[kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder] = true
+            }
+            #if os(macOS)
+            if lowLatencyRateControl { specification[kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = true }
+            #endif
         }
         var created: VTCompressionSession?
         let status = VTCompressionSessionCreate(allocator: nil, width: Int32(width), height: Int32(height),
@@ -166,6 +186,7 @@ public final class VideoEncoder {
     private func set(_ key: CFString, _ value: CFTypeRef?, on session: VTCompressionSession) throws {
         let result = writeProperty(session, key, value)
         guard result == noErr else { throw DeskError.system("设置视频参数失败：\(key)", result) }
+        if key == kVTCompressionPropertyKey_DataRateLimits { lastDataRateLimits = value }
     }
 
     private func updateProperties(_ change: (SetProperty) throws -> Void) throws {
@@ -175,8 +196,15 @@ public final class VideoEncoder {
             try change { key, value in
                 var saved: Unmanaged<CFTypeRef>?
                 let status = VTSessionCopyProperty(session, key: key, allocator: nil, valueOut: &saved)
-                guard status == noErr else { throw DeskError.system("读取视频参数失败：\(key)", status) }
-                let oldValue = saved?.takeRetainedValue()
+                let oldValue: CFTypeRef?
+                if status == kVTPropertyNotSupportedErr, key == kVTCompressionPropertyKey_DataRateLimits,
+                   let limits = self.lastDataRateLimits {
+                    // The low-latency H.264 encoder accepts DataRateLimits but cannot read them back.
+                    oldValue = limits
+                } else {
+                    guard status == noErr else { throw DeskError.system("读取视频参数失败：\(key)", status) }
+                    oldValue = saved?.takeRetainedValue()
+                }
                 try self.set(key, value, on: session)
                 previous.append((key, oldValue))
             }
@@ -278,8 +306,8 @@ public final class VideoEncoder {
             let boost = Self.refinementParameters(for: configuredSettings, pass: pass)
             _ = writeProperty(session, kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: boost.expectedFPS))
             _ = writeProperty(session, kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: boost.megabits * 1_000_000))
-            _ = writeProperty(session, kVTCompressionPropertyKey_DataRateLimits,
-                              [NSNumber(value: Self.dataRateLimitBytes(megabits: boost.megabits)), NSNumber(value: 1)] as CFArray)
+            try? set(kVTCompressionPropertyKey_DataRateLimits,
+                     [NSNumber(value: Self.dataRateLimitBytes(megabits: boost.megabits)), NSNumber(value: 1)] as CFArray, on: session)
             if let original = qualityToRestore ?? Self.restorableQuality(of: session),
                writeProperty(session, kVTCompressionPropertyKey_Quality, NSNumber(value: boost.quality)) == noErr {
                 qualityToRestore = original
