@@ -700,12 +700,16 @@ html, body {
 
 <script>
 (() => {
+  function connectionDraft(port = 5908) {
+    return { address: '', port: String(port), code: '', idTarget: '', idSecret: '' };
+  }
+
   const ui = {
     page: 'devices',
     connectTab: 'direct',
     discovering: false,
     search: '',
-    form: { address: '', port: '5908', code: '', idTarget: '', idSecret: '', headscaleUrl: '' },
+    form: { ...connectionDraft(), headscaleUrl: '' },
     state: null,
   };
 
@@ -1219,13 +1223,17 @@ html, body {
     }
   }
 
-  function render({ lanSelection, idTarget, invitation } = {}) {
+  function render({ lanSelection, idTarget, invitation, newConnection } = {}) {
     const s = ui.state;
     if (!s) return;
     const activeId = document.activeElement?.id || '';
     const selStart = document.activeElement?.selectionStart;
     captureInputs();
-    if (invitation) {
+    if (newConnection) {
+      ui.page = 'devices';
+      ui.connectTab = 'direct';
+      Object.assign(ui.form, connectionDraft(s.sharing?.port));
+    } else if (invitation) {
       ui.connectTab = invitation.tailnet ? 'tailnet' : 'direct';
       ui.form.address = invitation.address;
       ui.form.port = String(invitation.port);
@@ -1252,7 +1260,9 @@ html, body {
     else if (ui.page === 'account') main.innerHTML = renderAccountPage(s);
     else if (ui.page === 'settings') main.innerHTML = renderSettingsPage(s);
 
-    if (lanSelection) {
+    if (newConnection) {
+      document.getElementById('f-address').focus();
+    } else if (lanSelection) {
       document.getElementById('f-code')?.focus();
     } else if (idTarget) {
       document.getElementById('f-id-secret')?.focus();
@@ -1284,9 +1294,7 @@ html, body {
       return;
     }
     if (e.target.closest('#btn-quick-new')) {
-      ui.page = 'devices';
-      render();
-      document.getElementById('f-address')?.focus();
+      render({ newConnection: true });
       return;
     }
     const actEl = e.target.closest('[data-act]');
