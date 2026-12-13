@@ -4089,7 +4089,7 @@ impl Main {
                 "active": self.sharing.is_some(),
                 "summary": self.text(HOST_STATUS),
                 "status": self.text(HOST_STATUS),
-                "port": self.settings.port,
+                "port": if self.account_share.sharing { self.account_share.port } else { self.settings.port },
                 "code": self.settings.host_code.as_deref().and_then(unprotect).unwrap_or_default(),
                 "codeVisible": self.host_code_visible,
                 "allowControl": self.settings.allow_control,
@@ -4209,12 +4209,20 @@ impl Main {
             "open_authorized" => self.command(AUTHORIZED_DEVICES, BN_CLICKED),
             "open_session_tools" => self.command(HOST_SESSION_TOOLS, BN_CLICKED),
             "set_host_port" => {
-                if let Some(port) = payload.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok())
-                    && port > 0
-                {
-                    self.settings.port = port;
-                    self.set_text(HOST_PORT, &port.to_string());
-                    self.save();
+                if self.sharing.is_some() {
+                    return;
+                }
+                let Some(port) = payload["port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0) else {
+                    return self.alert(L::port_invalid.text());
+                };
+                let previous = std::mem::replace(&mut self.settings.port, port);
+                if let Err(error) = self.settings.save() {
+                    self.settings.port = previous;
+                    return self.alert(&error.to_string());
+                }
+                self.set_text(HOST_PORT, &port.to_string());
+                if payload["startSharing"] == true {
+                    self.toggle_sharing();
                 }
             }
             "set_allow_control" => {

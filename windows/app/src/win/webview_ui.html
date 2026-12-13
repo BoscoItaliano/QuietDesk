@@ -708,6 +708,7 @@ html, body {
     page: 'devices',
     connectTab: 'direct',
     discovering: false,
+    hostPort: null,
     search: '',
     form: { ...connectionDraft(), headscaleUrl: '' },
     state: null,
@@ -942,7 +943,13 @@ html, body {
               <div class="card-desc">${esc(sh.status || (sh.active ? '等待远程设备连接' : '开启后将监听端口并允许配对连接'))}</div>
             </div>
           </div>
-          <span class="pill ${sh.active ? 'emerald' : ''}">端口 ${sh.port || 5908}</span>
+          ${sh.active ? `<span class="pill emerald">端口 ${sh.port}</span>` : `
+            <div class="header-actions">
+              <label for="f-host-port">端口</label>
+              <input id="f-host-port" class="input mono" style="width:82px" inputmode="numeric"
+                     value="${esc(ui.hostPort ?? sh.port ?? 5908)}">
+              <button class="btn" data-act="set_host_port">保存端口</button>
+            </div>`}
         </div>
 
         <div class="code-strip">
@@ -1277,6 +1284,18 @@ html, body {
     }
   }
 
+  function saveHostPort(startSharing = false) {
+    const input = document.getElementById('f-host-port');
+    const port = Number(input.value);
+    if (!/^\d+$/.test(input.value) || port < 1 || port > 65535) {
+      input.setCustomValidity('端口应为 1 到 65535 的数字');
+      input.reportValidity();
+      return;
+    }
+    ui.hostPort = null;
+    send({ action: 'set_host_port', port, startSharing });
+  }
+
   document.addEventListener('click', (e) => {
     if (ui.discovering) return;
     const nav = e.target.closest('[data-page]');
@@ -1315,6 +1334,10 @@ html, body {
       if (!actEl.dataset.recordId || actEl.disabled) return;
       if (act === 'forget_saved') actEl.disabled = true;
       send({ action: act, recordId: actEl.dataset.recordId });
+    } else if (act === 'set_host_port') {
+      saveHostPort();
+    } else if (act === 'toggle_sharing' && ui.hostPort !== null) {
+      saveHostPort(true);
     } else if (act === 'headscale_save') {
       send({ action: 'headscale_save', url: ui.form.headscaleUrl });
     } else {
@@ -1342,6 +1365,10 @@ html, body {
 
   document.addEventListener('input', (e) => {
     const { id, value } = e.target;
+    if (id === 'f-host-port') {
+      e.target.setCustomValidity('');
+      ui.hostPort = value;
+    }
     if (['f-address', 'f-port', 'f-code'].includes(id) && /^quietdesk:\/\/.*#.{64,}$/i.test(value.trim())) {
       send({ action: 'parse_invitation', field: id, text: value });
     }
@@ -1350,7 +1377,9 @@ html, body {
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' || ui.discovering || e.isComposing || e.repeat) return;
     const id = e.target?.id;
-    if (id === 'f-address' || id === 'f-port' || id === 'f-code') {
+    if (id === 'f-host-port') {
+      saveHostPort();
+    } else if (id === 'f-address' || id === 'f-port' || id === 'f-code') {
       captureInputs();
       send({ action: 'connect', mode: ui.connectTab, address: ui.form.address, port: ui.form.port, code: ui.form.code });
     } else if (id === 'f-id-target' || id === 'f-id-secret') {
@@ -1386,6 +1415,7 @@ html, body {
         return;
       }
       ui.state = data;
+      if (data.sharing?.active) ui.hostPort = null;
       render();
     });
   }
