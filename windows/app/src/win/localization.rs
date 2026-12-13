@@ -132,6 +132,11 @@ messages! {
     cancel: "取消", "Cancel";
     settings: "设置", "Settings";
     privacy: "隐私偏好", "Privacy";
+    privacy_overview: "了解配对码存储方式和本机共享的访问设置。", "Review how pairing codes are stored and manage access to this PC.";
+    local_credentials: "本机凭据", "Local credentials";
+    pairing_storage: "配对码由当前 Windows 账户加密保护。", "Your Windows account encrypts the pairing code.";
+    open_sharing: "打开本机共享", "Open sharing";
+    anonymous_report: "匿名诊断报告…", "Diagnostic report…";
     connect: "连接", "Connect";
     connect_device: "连接设备", "Connect to device";
     new_connection: "新建连接", "New connection";

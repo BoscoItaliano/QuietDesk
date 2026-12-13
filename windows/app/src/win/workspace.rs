@@ -916,12 +916,12 @@ impl Workspace {
             Area::Page(Privacy),
             &[
                 (title, 0, L::privacy.text(), 0, 88, 0, 36),
-                (subtitle, 0, "了解配对码存储方式和本机共享的访问设置。", 0, 129, 0, 23),
-                (group, 0, "本机凭据", 4, 160, -4, 20),
-                (value, 0, "配对码由当前 Windows 账户加密保护。", 14, 196, -151, 23),
-                (Button, PRIVACY_SHARING, "打开本机共享", -137, 192, 123, 31),
+                (subtitle, 0, L::privacy_overview.text(), 0, 129, 0, 23),
+                (group, 0, L::local_credentials.text(), 4, 160, -4, 20),
+                (value, 0, L::pairing_storage.text(), 14, 196, -151, 23),
+                (Button, PRIVACY_SHARING, L::open_sharing.text(), -137, 192, 123, 31),
                 (Button, APP_LANGUAGE, L::language.text(), 178, 239, 190, 31),
-                (Button, DIAGNOSTIC_EXPORT, "匿名诊断报告…", 14, 239, 153, 31),
+                (Button, DIAGNOSTIC_EXPORT, L::anonymous_report.text(), 14, 239, 153, 31),
             ],
         )?;
         add(
