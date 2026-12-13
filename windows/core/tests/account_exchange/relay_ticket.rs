@@ -476,11 +476,28 @@ async fn authenticated_node_info_without_the_ticket_capability_fails_before_publ
     timeout(WAIT, node).await.unwrap().unwrap();
 }
 
+fn circuit_relay(directory: &FixtureDir, identity: &Identity, host: Uuid) -> (RelayChild, RelayEndpoint, RelayCredential, RelayCredential) {
+    // The access-key server requires POSIX permissions for its ownership database.
+    // Ticket registrations exercise the same circuit and resume paths without that file on Windows.
+    if cfg!(windows) {
+        let signer = PKey::generate_ed25519().unwrap();
+        let (relay, endpoint) = start_relay(directory, identity, Some(&signer));
+        let registration = Tickets::new(&signer, host, None);
+        let viewer = Tickets::new(&signer, Uuid::new_v4(), Some(host));
+        (relay, endpoint, registration.credential, viewer.credential)
+    } else {
+        let (relay, endpoint) = start_relay(directory, identity, None);
+        let credential = RelayCredential::AccessKey([0x42; 32]);
+        (relay, endpoint, credential.clone(), credential)
+    }
+}
+
 #[tokio::test]
 async fn established_circuit_survives_a_dropped_host_registration() {
     let directory = FixtureDir::new();
     let identity = Identity::new();
-    let (_relay, endpoint) = start_relay(&directory, &identity, None);
+    let host_id = Uuid::new_v4();
+    let (_relay, endpoint, credential, viewer_credential) = circuit_relay(&directory, &identity, host_id);
     timeout(WAIT, async {
         // Only the host's connections cross this proxy; its first one is the registration.
         let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -499,8 +516,6 @@ async fn established_circuit_survives_a_dropped_host_registration() {
                 }
             }
         });
-        let host_id = Uuid::new_v4();
-        let credential = RelayCredential::AccessKey([0x42; 32]);
         let (listener, _udp) = desktop_listeners().await;
         let (status, mut statuses) = watch::channel(0usize);
         let registration = RelayHostRegistration::start(RelayHostConfig {
@@ -519,7 +534,7 @@ async fn established_circuit_survives_a_dropped_host_registration() {
             on_peer_path: None,
         });
         statuses.wait_for(|count| *count == 1).await.unwrap();
-        let mut config = viewer_config(endpoint.clone(), identity.pin(), credential.clone(), host_id);
+        let mut config = viewer_config(endpoint.clone(), identity.pin(), viewer_credential, host_id);
         config.udp_enabled = false;
         let bridge = RelayViewerBridge::start(config).await.unwrap();
         let mut viewer = bridge.connect_tcp().await.unwrap();
@@ -545,7 +560,8 @@ async fn established_circuit_survives_a_dropped_host_registration() {
 async fn host_requests_share_one_session_that_resumes_on_a_new_connection() {
     let directory = FixtureDir::new();
     let identity = Identity::new();
-    let (_relay, endpoint) = start_relay(&directory, &identity, None);
+    let host_id = Uuid::new_v4();
+    let (_relay, endpoint, credential, viewer_credential) = circuit_relay(&directory, &identity, host_id);
     timeout(WAIT, async {
         // Only the host's connections cross this proxy, which counts them and can cut them all.
         let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -563,8 +579,6 @@ async fn host_requests_share_one_session_that_resumes_on_a_new_connection() {
                 }));
             }
         });
-        let host_id = Uuid::new_v4();
-        let credential = RelayCredential::AccessKey([0x42; 32]);
         let (listener, _udp) = desktop_listeners().await;
         let (status, mut statuses) = watch::channel(0usize);
         let registration = RelayHostRegistration::start(RelayHostConfig {
@@ -584,8 +598,8 @@ async fn host_requests_share_one_session_that_resumes_on_a_new_connection() {
         });
         statuses.wait_for(|count| *count == 1).await.unwrap();
         // The node's info reply tells the viewer about sessions; the host learnt it when registering.
-        inspect_relay_node(&endpoint, &credential, &identity.pin(), None).await.unwrap();
-        let mut config = viewer_config(endpoint.clone(), identity.pin(), credential.clone(), host_id);
+        inspect_relay_node(&endpoint, &viewer_credential, &identity.pin(), None).await.unwrap();
+        let mut config = viewer_config(endpoint.clone(), identity.pin(), viewer_credential, host_id);
         config.udp_enabled = false;
         let bridge = RelayViewerBridge::start(config).await.unwrap();
         let mut circuits = Vec::new();
