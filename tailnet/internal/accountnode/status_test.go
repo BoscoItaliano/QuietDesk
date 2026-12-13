@@ -42,6 +42,24 @@ func TestNodeProblemUsesHTTPStatusInsteadOfRegistrationResponseText(t *testing.T
 	}
 }
 
+func TestNodeProblemRecognizesWindowsControlDialFailures(t *testing.T) {
+	for _, tc := range []struct {
+		detail string
+		want   string
+	}{
+		{`fetch control key: Get "https://control.example/key": dial tcp 127.0.0.1:443: connectex: No connection could be made because the target machine actively refused it.`, kernel.NodeProblemControlUnavailable},
+		{`register request: Post "https://control.example/register": dial tcp [::1]:443: connectex: 由于目标计算机积极拒绝，无法连接。`, kernel.NodeProblemControlUnavailable},
+		{"register request: http 403: connectex: connection refused", ""},
+	} {
+		state := &health.State{Warnings: map[health.WarnableCode]health.UnhealthyState{
+			tsconst.HealthWarnableLoginState: {Args: health.Args{health.ArgError: tc.detail}},
+		}}
+		if got := classifyProblem(state, "https://control.example"); got != tc.want {
+			t.Errorf("classifyProblem(%q) = %q, want %q", tc.detail, got, tc.want)
+		}
+	}
+}
+
 func TestRunningNodeIsDisconnectedOnlyWithoutControlOrDERP(t *testing.T) {
 	state := &health.State{Warnings: map[health.WarnableCode]health.UnhealthyState{tsconst.HealthWarnableLoginState: {}}}
 	if isDisconnected(state) || isDisconnected(&health.State{}) {

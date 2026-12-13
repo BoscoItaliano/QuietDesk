@@ -70,7 +70,9 @@ func classifyProblem(state *health.State, controlURL string) string {
 		}
 		// Match HTTP client errors separately from text supplied in an HTTP response.
 		if strings.HasPrefix(detail, "fetch control key: get \"") || strings.HasPrefix(detail, "register request: post \"") {
-			if strings.HasSuffix(detail, "connection refused") || strings.HasSuffix(detail, "no such host") ||
+			// Windows localizes the socket error after the ConnectEx operation name.
+			if strings.Contains(detail, ": connectex: ") ||
+				strings.HasSuffix(detail, "connection refused") || strings.HasSuffix(detail, "no such host") ||
 				strings.HasSuffix(detail, "network is unreachable") || strings.HasSuffix(detail, "no route to host") ||
 				strings.HasSuffix(detail, "i/o timeout") || strings.HasSuffix(detail, "context deadline exceeded") ||
 				strings.HasSuffix(detail, "client.timeout exceeded while awaiting headers)") {
