@@ -697,9 +697,11 @@ mod tests {
 
         let target = Target::manual(&address, &"73".repeat(32), &"5a".repeat(32), &Uuid::new_v4().to_string()).unwrap();
         let pairing = PairingKey::generate().unwrap();
-        let peer = async {
+        // The capability probe and the first circuit open independent TLS connections.
+        let serve_once = || async {
             let (tcp, _) = listener.accept().await.unwrap();
             let tcp = tcp.into_std().unwrap();
+            let acceptor = acceptor.clone();
             tokio::task::spawn_blocking(move || {
                 tcp.set_nonblocking(false).unwrap();
                 tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -709,7 +711,8 @@ mod tests {
             .await
             .unwrap();
         };
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(8), async { tokio::join!(target.connect(&pairing), peer) }).await.unwrap();
+        let (result, (), ()) =
+            tokio::time::timeout(Duration::from_secs(8), async { tokio::join!(target.connect(&pairing), serve_once(), serve_once()) }).await.unwrap();
         assert!(matches!(result, Err(DeskError::Pairing(reason)) if reason.contains("指纹")));
     }
 
