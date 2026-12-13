@@ -15,7 +15,7 @@ pub fn from_wide(text: &[u16]) -> String {
 
 pub fn display_label(display: &RemoteDisplayInfo) -> String {
     let name = display.name.replace(char::is_control, " ");
-    let main = if display.is_main { "（主屏）" } else { "" };
+    let main = if display.is_main { super::localization::Message::primary_suffix.text() } else { "" };
     format!("{name}{main} · {} × {}", display.width, display.height)
 }
 

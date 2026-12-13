@@ -651,7 +651,7 @@ html, body {
 
     <button class="btn-new-conn" id="btn-quick-new">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
-      新建连接
+      <span data-en="New connection">新建连接</span>
     </button>
 
     <div class="search-box">
@@ -662,30 +662,30 @@ html, body {
     <nav class="nav-group" id="nav-list">
       <button class="nav-item active" data-page="devices">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
-        <span>全部设备</span>
+        <span data-en="All devices">全部设备</span>
         <span class="nav-badge" id="badge-devices">0</span>
       </button>
       <button class="nav-item" data-page="sharing">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>
-        <span>本机共享</span>
+        <span data-en="Sharing">本机共享</span>
         <span class="nav-badge" id="badge-sharing">未开启</span>
       </button>
       <button class="nav-item" data-page="network">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-        <span>网络与线路</span>
+        <span data-en="Networks">网络与线路</span>
       </button>
       <button class="nav-item" data-page="account">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
-        <span>账号</span>
+        <span data-en="Account">账号</span>
         <span class="nav-badge" id="badge-account">未登录</span>
       </button>
       <button class="nav-item" data-page="settings">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-        <span>设置</span>
+        <span data-en="Settings">设置</span>
       </button>
     </nav>
 
-    <div class="sidebar-section-label">快捷设备</div>
+    <div class="sidebar-section-label" data-en="Quick access">快捷设备</div>
     <div class="sidebar-devices" id="sidebar-devices"></div>
 
     <div class="sidebar-footer">
@@ -733,6 +733,22 @@ html, body {
     return `data-act="account_connect_device" data-device-id="${esc(device.uuid)}" data-directory-id="${esc(account.directoryId)}" ${enabled ? '' : 'disabled'}`;
   }
 
+  function t(zh, en) {
+    return ui.state.english ? en : zh;
+  }
+
+  function qualityLabel(label) {
+    if (!ui.state.english) return label;
+    const names = { '省流': 'Data saver', '流畅': 'Smooth', '均衡': 'Balanced', '高清': 'High' };
+    return label.replace(/^(省流|流畅|均衡|高清)（(.*)）$/, (_, name, details) => names[name] + ' (' + details + ')');
+  }
+
+  function networkStatus(status) {
+    if (status === '未启用') return t(status, 'Disabled');
+    if (status === '请先配置控制服务器地址') return t(status, 'Set the control server address first.');
+    return status;
+  }
+
   function updateSidebar() {
     const s = ui.state;
     if (!s) return;
@@ -741,29 +757,29 @@ html, body {
     document.getElementById('badge-devices').textContent = String(totalDevices);
 
     const sbShare = document.getElementById('badge-sharing');
-    sbShare.textContent = s.sharing?.active ? '共享中' : '未开启';
+    sbShare.textContent = s.sharing?.active ? t('共享中', 'On') : t('未开启', 'Off');
     sbShare.className = 'nav-badge' + (s.sharing?.active ? ' live' : '');
 
     const sbAcc = document.getElementById('badge-account');
-    sbAcc.textContent = s.account?.signedIn ? (s.account.displayName || s.account.username || '已登录') : '未登录';
+    sbAcc.textContent = s.account?.signedIn ? (s.account.displayName || s.account.username || t('已登录', 'Signed in')) : t('未登录', 'Signed out');
     sbAcc.className = 'nav-badge' + (s.account?.signedIn ? ' live' : '');
 
     const fDot = document.getElementById('footer-dot');
     const fStatus = document.getElementById('footer-status');
     fDot.className = 'dot' + (s.sharing?.active ? ' online' : '');
     fStatus.textContent = s.sharing?.active
-      ? (s.sharing.participantsCount > 0 ? `已连接 ${s.sharing.participantsCount} 台` : '等待连接')
-      : '未开启共享';
+      ? (s.sharing.participantsCount > 0 ? t(`已连接 ${s.sharing.participantsCount} 台`, `Connected: ${s.sharing.participantsCount}`) : t('等待连接', 'Waiting'))
+      : t('未开启共享', 'Sharing off');
 
     const fPriv = document.getElementById('footer-priv');
     if (s.privilege?.elevated) {
-      fPriv.textContent = '管理员';
+      fPriv.textContent = t('管理员', 'Admin');
       fPriv.className = 'pill emerald';
     } else if (s.privilege?.uipiBlockedCount > 0) {
-      fPriv.textContent = '权限受限';
+      fPriv.textContent = t('权限受限', 'Limited');
       fPriv.className = 'pill coral';
     } else {
-      fPriv.textContent = '标准权限';
+      fPriv.textContent = t('标准权限', 'Standard');
       fPriv.className = 'pill';
     }
 
@@ -790,7 +806,7 @@ html, body {
     });
     document.getElementById('sidebar-devices').innerHTML = list.length
       ? list.join('')
-      : `<div style="padding:8px;font-size:12px;color:var(--muted);">暂无快捷设备</div>`;
+      : `<div style="padding:8px;font-size:12px;color:var(--muted);">${t('暂无快捷设备', 'No recent devices')}</div>`;
   }
 
   function renderDevicesPage(s) {
@@ -801,45 +817,45 @@ html, body {
     const connectForm = ui.connectTab === 'id'
       ? `<div class="form-grid-2">
            <div class="field">
-             <label>目标设备 ID</label>
-             <input class="input mono" id="f-id-target" placeholder="例如 123 456 789" value="${esc(ui.form.idTarget)}">
+             <label>${t('目标设备 ID', 'Device ID')}</label>
+             <input class="input mono" id="f-id-target" placeholder="${t('例如 123 456 789', 'e.g. 123 456 789')}" value="${esc(ui.form.idTarget)}">
            </div>
            <div class="field">
-             <label>访问密码 / 配对码（可选）</label>
-             <input class="input mono" id="f-id-secret" type="password" placeholder="按对端策略填写" value="${esc(ui.form.idSecret)}">
+             <label>${t('访问密码 / 配对码（可选）', 'Password or pairing code (optional)')}</label>
+             <input class="input mono" id="f-id-secret" type="password" placeholder="${t('按对端策略填写', 'If required by the device')}" value="${esc(ui.form.idSecret)}">
            </div>
          </div>
          <div style="display:flex;justify-content:flex-end;">
-           <button class="btn btn-primary" data-act="submit_id">通过 ID 连接</button>
+           <button class="btn btn-primary" data-act="submit_id">${t('通过 ID 连接', 'Connect by ID')}</button>
          </div>`
       : `<div class="form-grid">
            <div class="field">
-             <label>${ui.connectTab === 'tailnet' ? 'Tailnet 主机名或 IP' : '主机地址 / IP'}</label>
-             <input class="input" id="f-address" placeholder="${ui.connectTab === 'tailnet' ? '例如 my-mac.ts.net 或 100.x.x.x' : '例如 192.168.1.20'}" value="${esc(ui.form.address)}">
+             <label>${ui.connectTab === 'tailnet' ? t('Tailnet 主机名或 IP', 'Tailnet hostname or IP') : t('主机地址 / IP', 'Host or IP address')}</label>
+             <input class="input" id="f-address" placeholder="${ui.connectTab === 'tailnet' ? t('例如 my-mac.ts.net 或 100.x.x.x', 'e.g. my-mac.ts.net or 100.x.x.x') : t('例如 192.168.1.20', 'e.g. 192.168.1.20')}" value="${esc(ui.form.address)}">
            </div>
            <div class="field">
-             <label>端口</label>
+             <label>${t('端口', 'Port')}</label>
              <input class="input mono" id="f-port" value="${esc(ui.form.port)}">
            </div>
            <div class="field">
-             <label>配对码</label>
-             <input class="input mono" id="f-code" placeholder="输入对端配对码" value="${esc(ui.form.code)}">
+             <label>${t('配对码', 'Pairing code')}</label>
+             <input class="input mono" id="f-code" placeholder="${t('输入对端配对码', 'Enter the remote pairing code')}" value="${esc(ui.form.code)}">
            </div>
          </div>
          <div style="display:flex;justify-content:flex-end;gap:8px;">
-           <button class="btn" data-act="open_lan_discover" ${ui.discovering ? 'disabled' : ''}>局域网发现</button>
-           <button class="btn" data-act="open_manual_relay">手动中继</button>
-           <button class="btn btn-primary" data-act="submit_connect">立即连接</button>
+           <button class="btn" data-act="open_lan_discover" ${ui.discovering ? 'disabled' : ''}>${t('局域网发现', 'Find LAN devices')}</button>
+           <button class="btn" data-act="open_manual_relay">${t('手动中继', 'Manual relay')}</button>
+           <button class="btn btn-primary" data-act="submit_connect">${t('立即连接', 'Connect')}</button>
          </div>`;
 
     const accSection = s.account?.signedIn ? `
       <section class="card">
         <div class="card-header">
           <div>
-            <div class="card-title">同账号设备</div>
-            <div class="card-desc">已绑定到当前账号的远程设备，点击即可通过原生 D3D11 画布连接</div>
+            <div class="card-title">${t('同账号设备', 'Account devices')}</div>
+            <div class="card-desc">${t('已绑定到当前账号的远程设备，点击即可通过原生 D3D11 画布连接', 'Connect to a device linked to your account.')}</div>
           </div>
-          <span class="pill emerald">${accDevices.filter(d => d.online).length} 台在线</span>
+          <span class="pill emerald">${accDevices.filter(d => d.online).length} ${t('台在线', 'online')}</span>
         </div>
         ${accDevices.length ? accDevices.map(d => `
           <div class="device-row">
@@ -853,26 +869,26 @@ html, body {
               </div>
               <div class="device-ep">ID ${d.nid || '—'}</div>
             </div>
-            <button class="btn btn-primary" ${accountDeviceAction(s.account, d)}>连接</button>
-          </div>`).join('') : `<div class="empty">当前账号下没有其他设备</div>`}
+            <button class="btn btn-primary" ${accountDeviceAction(s.account, d)}>${t('连接', 'Connect')}</button>
+          </div>`).join('') : `<div class="empty">${t('当前账号下没有其他设备', 'No other devices on this account')}</div>`}
       </section>` : '';
 
     return `<div class="page">
       <div class="page-header">
         <div>
-          <div class="page-title">全部设备</div>
-          <div class="page-sub">发起新的远程连接，或从已保存与同账号设备中快速打开会话</div>
+          <div class="page-title">${t('全部设备', 'All devices')}</div>
+          <div class="page-sub">${t('发起新的远程连接，或从已保存与同账号设备中快速打开会话', 'Connect to a new device or open a saved or linked device.')}</div>
         </div>
         <div class="header-actions">
-          <button class="btn" data-act="open_system_client">外部协议</button>
+          <button class="btn" data-act="open_system_client">${t('外部协议', 'External protocol')}</button>
         </div>
       </div>
 
       <section class="card" id="connect-card">
         <div class="tabs">
-          <button class="tab ${ui.connectTab === 'direct' ? 'active' : ''}" data-ctab="direct">地址直连</button>
+          <button class="tab ${ui.connectTab === 'direct' ? 'active' : ''}" data-ctab="direct">${t('地址直连', 'Direct address')}</button>
           <button class="tab ${ui.connectTab === 'tailnet' ? 'active' : ''}" data-ctab="tailnet">Tailnet</button>
-          <button class="tab ${ui.connectTab === 'id' ? 'active' : ''}" data-ctab="id">设备 ID 连接</button>
+          <button class="tab ${ui.connectTab === 'id' ? 'active' : ''}" data-ctab="id">${t('设备 ID 连接', 'Device ID')}</button>
         </div>
         ${connectForm}
       </section>
@@ -882,10 +898,10 @@ html, body {
       <section class="card">
         <div class="card-header">
           <div>
-            <div class="card-title">已保存的设备</div>
-            <div class="card-desc">最近连接与收藏的主机记录</div>
+            <div class="card-title">${t('已保存的设备', 'Saved devices')}</div>
+            <div class="card-desc">${t('最近连接与收藏的主机记录', 'Recent connections and favorites')}</div>
           </div>
-          <span class="pill">${saved.length} 台</span>
+          <span class="pill">${saved.length}${t(' 台', '')}</span>
         </div>
         ${saved.length ? saved.map(d => `
           <div class="device-row">
@@ -899,9 +915,9 @@ html, body {
               </div>
               <div class="device-ep">${esc(d.address)}:${d.port}</div>
             </div>
-            <button class="btn btn-primary" data-act="connect_saved" data-record-id="${esc(d.recordId)}">连接</button>
-            <button class="btn btn-ghost" data-act="forget_saved" data-record-id="${esc(d.recordId)}">移除</button>
-          </div>`).join('') : `<div class="empty">还没有保存的设备记录，可在上方输入地址、Tailnet 或设备 ID 发起连接。</div>`}
+            <button class="btn btn-primary" data-act="connect_saved" data-record-id="${esc(d.recordId)}">${t('连接', 'Connect')}</button>
+            <button class="btn btn-ghost" data-act="forget_saved" data-record-id="${esc(d.recordId)}">${t('移除', 'Remove')}</button>
+          </div>`).join('') : `<div class="empty">${t('还没有保存的设备记录，可在上方输入地址、Tailnet 或设备 ID 发起连接。', 'No saved devices. Enter an address, Tailnet host or device ID above to connect.')}</div>`}
       </section>
     </div>`;
   }
@@ -910,26 +926,26 @@ html, body {
     const sh = s.sharing || {};
     const pr = s.privilege || {};
     const bannerClass = pr.elevated ? 'emerald' : (pr.uipiBlockedCount > 0 ? 'coral' : 'amber');
-    const codeText = sh.code ? (sh.codeVisible ? sh.code : '••••••') : '未生成';
+    const codeText = sh.code ? (sh.codeVisible ? sh.code : '••••••') : t('未生成', 'Not generated');
     const choices = sh.displays || [];
-    const prompt = !choices.length ? '暂无可用显示器' : '请选择共享显示器';
+    const prompt = !choices.length ? t('暂无可用显示器', 'No displays available') : t('请选择共享显示器', 'Select a display');
     const displays = (choices.some(choice => choice.selected) ? '' : `<option value="" selected disabled>${prompt}</option>`) +
       choices.map(choice => `<option value="${choice.id === null ? 'primary' : esc(choice.id)}" ${choice.selected ? 'selected' : ''}>${esc(choice.label)}</option>`).join('');
     const limits = (sh.qualityLimits || []).map((label, idx) =>
-      `<option value="${idx}" ${idx === sh.qualityLimit ? 'selected' : ''}>${esc(label)}</option>`
+      `<option value="${idx}" ${idx === sh.qualityLimit ? 'selected' : ''}>${esc(qualityLabel(label))}</option>`
     ).join('');
 
     return `<div class="page">
       <div class="page-header">
         <div>
-          <div class="page-title">本机共享</div>
-          <div class="page-sub">将此 Windows 桌面安全共享给其他设备远程观看与控制</div>
+          <div class="page-title">${t('本机共享', 'Sharing')}</div>
+          <div class="page-sub">${t('将此 Windows 桌面安全共享给其他设备远程观看与控制', 'Let other devices view or control this Windows desktop.')}</div>
         </div>
         <div class="header-actions">
-          <button class="btn" data-act="open_authorized">已授权设备</button>
-          <button class="btn" data-act="open_session_tools">会话工具</button>
+          <button class="btn" data-act="open_authorized">${t('已授权设备', 'Authorized devices')}</button>
+          <button class="btn" data-act="open_session_tools">${t('会话工具', 'Session tools')}</button>
           <button class="btn ${sh.active ? 'btn-danger' : 'btn-primary'}" data-act="toggle_sharing">
-            ${sh.active ? '停止共享' : '开启共享'}
+            ${sh.active ? t('停止共享', 'Stop sharing') : t('开启共享', 'Start sharing')}
           </button>
         </div>
       </div>
@@ -939,80 +955,80 @@ html, body {
           <div style="display:flex;align-items:center;gap:10px;">
             <span class="dot ${sh.active ? 'online' : ''}" style="width:10px;height:10px;"></span>
             <div>
-              <div class="card-title">${sh.active ? '正在共享此电脑' : '本机共享未开启'}</div>
-              <div class="card-desc">${esc(sh.status || (sh.active ? '等待远程设备连接' : '开启后将监听端口并允许配对连接'))}</div>
+              <div class="card-title">${sh.active ? t('正在共享此电脑', 'Sharing this PC') : t('本机共享未开启', 'Sharing is off')}</div>
+              <div class="card-desc">${esc(sh.status || (sh.active ? t('等待远程设备连接', 'Waiting for remote devices') : t('开启后将监听端口并允许配对连接', 'Start sharing to accept pairing requests on this port.')))}</div>
             </div>
           </div>
-          ${sh.active ? `<span class="pill emerald">端口 ${sh.port}</span>` : `
+          ${sh.active ? `<span class="pill emerald">${t('端口', 'Port')} ${sh.port}</span>` : `
             <div class="header-actions">
-              <label for="f-host-port">端口</label>
+              <label for="f-host-port">${t('端口', 'Port')}</label>
               <input id="f-host-port" class="input mono" style="width:82px" inputmode="numeric"
                      value="${esc(ui.hostPort ?? sh.port ?? 5908)}">
-              <button class="btn" data-act="set_host_port">保存端口</button>
+              <button class="btn" data-act="set_host_port">${t('保存端口', 'Save port')}</button>
             </div>`}
         </div>
 
         <div class="code-strip">
           <div style="flex:1;">
-            <div style="font-size:11.5px;color:var(--secondary);margin-bottom:2px;">当前配对码</div>
+            <div style="font-size:11.5px;color:var(--secondary);margin-bottom:2px;">${t('当前配对码', 'Current pairing code')}</div>
             <div class="code-value">${esc(codeText)}</div>
           </div>
-          <button class="btn" data-act="toggle_code_visibility">${sh.codeVisible ? '隐藏' : '显示'}</button>
-          <button class="btn" data-act="copy_code">复制</button>
-          <button class="btn" data-act="new_code">更换</button>
-          <button class="btn" data-act="show_host_qr">二维码</button>
+          <button class="btn" data-act="toggle_code_visibility">${sh.codeVisible ? t('隐藏', 'Hide') : t('显示', 'Show')}</button>
+          <button class="btn" data-act="copy_code">${t('复制', 'Copy')}</button>
+          <button class="btn" data-act="new_code">${t('更换', 'Replace')}</button>
+          <button class="btn" data-act="show_host_qr">${t('二维码', 'QR code')}</button>
         </div>
       </section>
 
       <div class="banner ${bannerClass}">
         <div class="banner-text">
-          <strong>${pr.elevated ? '管理员权限运行中' : (pr.uipiBlockedCount > 0 ? '检测到系统权限拦截（UIPI）' : '当前以标准权限运行')}</strong><br>
+          <strong>${pr.elevated ? t('管理员权限运行中', 'Running as admin') : (pr.uipiBlockedCount > 0 ? t('检测到系统权限拦截（UIPI）', 'Windows blocked remote input (UIPI)') : t('当前以标准权限运行', 'Running with standard privileges'))}</strong><br>
           ${esc(pr.hint || '')}
         </div>
         <button class="btn ${pr.elevated ? '' : 'btn-primary'}" data-act="restart_as_admin" ${pr.elevated ? 'disabled' : ''}>
-          ${esc(pr.buttonLabel || '以管理员身份重启')}
+          ${esc(pr.buttonLabel || t('以管理员身份重启', 'Restart as admin'))}
         </button>
       </div>
 
       <section class="card">
-        <div class="card-title">共享与控制选项</div>
+        <div class="card-title">${t('共享与控制选项', 'Sharing and control')}</div>
         <div class="row-list">
           <div class="row">
             <div class="row-info">
-              <div class="row-title">允许远程控制</div>
-              <div class="row-sub">允许已授权控制端发送鼠标、键盘与触控输入</div>
+              <div class="row-title">${t('允许远程控制', 'Allow remote control')}</div>
+              <div class="row-sub">${t('允许已授权控制端发送鼠标、键盘与触控输入', 'Allow authorized viewers to send mouse, keyboard and touch input.')}</div>
             </div>
             <label class="switch"><input type="checkbox" data-toggle="set_allow_control" ${sh.allowControl ? 'checked' : ''}><span class="slider"></span></label>
           </div>
           <div class="row">
             <div class="row-info">
-              <div class="row-title">同步剪贴板</div>
-              <div class="row-sub">在控制端与本机之间双向同步文本与图片剪贴板</div>
+              <div class="row-title">${t('同步剪贴板', 'Sync clipboard')}</div>
+              <div class="row-sub">${t('在控制端与本机之间双向同步文本与图片剪贴板', 'Sync text and images between this PC and the viewer.')}</div>
             </div>
             <label class="switch"><input type="checkbox" data-toggle="set_allow_clipboard" ${sh.allowClipboard ? 'checked' : ''}><span class="slider"></span></label>
           </div>
           <div class="row">
             <div class="row-info">
-              <div class="row-title">共享显示器</div>
-              <div class="row-sub">${sh.missingDisplay ? '上次选择的显示器已不可用，请重新选择' : '选择被远程查看和控制的本机屏幕'}</div>
+              <div class="row-title">${t('共享显示器', 'Shared display')}</div>
+              <div class="row-sub">${sh.missingDisplay ? t('上次选择的显示器已不可用，请重新选择', 'The last display is unavailable. Select another.') : t('选择被远程查看和控制的本机屏幕', 'Choose which display viewers can see and control.')}</div>
             </div>
             <select class="select" data-select="set_shared_display" ${choices.length ? '' : 'disabled'}>${displays}</select>
           </div>
           <div class="row">
             <div class="row-info">
-              <div class="row-title">编码画质上限</div>
-              <div class="row-sub">限制本机推送给控制端的最大画质档位</div>
+              <div class="row-title">${t('编码画质上限', 'Maximum quality')}</div>
+              <div class="row-sub">${t('限制本机推送给控制端的最大画质档位', 'Limit the video quality sent to viewers.')}</div>
             </div>
             <select class="select" data-select="set_quality_limit">${limits}</select>
           </div>
           <div class="row">
             <div class="row-info">
-              <div class="row-title">Mac 控制端修饰键映射</div>
-              <div class="row-sub">控制 macOS 客户端 ⌘ / ⌃ 键如何映射到 Windows</div>
+              <div class="row-title">${t('Mac 控制端修饰键映射', 'Mac modifier keys')}</div>
+              <div class="row-sub">${t('控制 macOS 客户端 ⌘ / ⌃ 键如何映射到 Windows', 'Map macOS modifier keys to Windows.')}</div>
             </div>
             <select class="select" data-select="set_mac_modifiers">
-              <option value="0" ${sh.macModifiers === 0 ? 'selected' : ''}>⌘ 与 ⌃ 都作为 Ctrl，右 ⌘ 作为 Win 键</option>
-              <option value="1" ${sh.macModifiers === 1 ? 'selected' : ''}>标准：⌃=Ctrl ⌥=Alt ⌘=Win 键</option>
+              <option value="0" ${sh.macModifiers === 0 ? 'selected' : ''}>${t('⌘ 与 ⌃ 都作为 Ctrl，右 ⌘ 作为 Win 键', '⌘ and ⌃ = Ctrl, right ⌘ = Win')}</option>
+              <option value="1" ${sh.macModifiers === 1 ? 'selected' : ''}>${t('标准：⌃=Ctrl ⌥=Alt ⌘=Win 键', 'Standard: ⌃=Ctrl ⌥=Alt ⌘=Win')}</option>
             </select>
           </div>
         </div>
@@ -1028,48 +1044,48 @@ html, body {
     return `<div class="page">
       <div class="page-header">
         <div>
-          <div class="page-title">网络与线路</div>
-          <div class="page-sub">管理 Tailscale、Headscale 与账号同步中继线路</div>
+          <div class="page-title">${t('网络与线路', 'Networks')}</div>
+          <div class="page-sub">${t('管理 Tailscale、Headscale 与账号同步中继线路', 'Manage Tailscale, Headscale and account relay routes.')}</div>
         </div>
       </div>
 
       <section class="card">
         <div class="card-header">
           <div>
-            <div class="card-title">Tailscale 官方网络</div>
-            <div class="card-desc">${esc(net.tailscaleStatus || '未启用')}</div>
+            <div class="card-title">${t('Tailscale 官方网络', 'Tailscale')}</div>
+            <div class="card-desc">${esc(networkStatus(net.tailscaleStatus) || t('未启用', 'Disabled'))}</div>
           </div>
-          <span class="pill ${net.tailscaleEnabled ? 'emerald' : ''}">${net.tailscaleAddress ? esc(net.tailscaleAddress) : (net.tailscaleEnabled ? '已启用' : '未启用')}</span>
+          <span class="pill ${net.tailscaleEnabled ? 'emerald' : ''}">${net.tailscaleAddress ? esc(net.tailscaleAddress) : (net.tailscaleEnabled ? t('已启用', 'Enabled') : t('未启用', 'Disabled'))}</span>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button class="btn btn-primary" data-act="tailscale_login">登录 Tailscale</button>
-          <button class="btn" data-act="tailscale_copy">复制地址</button>
-          <button class="btn" data-act="tailscale_disable">停用</button>
-          <button class="btn btn-danger" data-act="tailscale_logout">退出登录</button>
+          <button class="btn btn-primary" data-act="tailscale_login">${t('登录 Tailscale', 'Sign in to Tailscale')}</button>
+          <button class="btn" data-act="tailscale_copy">${t('复制地址', 'Copy address')}</button>
+          <button class="btn" data-act="tailscale_disable">${t('停用', 'Disable')}</button>
+          <button class="btn btn-danger" data-act="tailscale_logout">${t('退出登录', 'Sign out')}</button>
         </div>
       </section>
 
       <section class="card">
         <div class="card-header">
           <div>
-            <div class="card-title">Headscale 自建控制面</div>
-            <div class="card-desc">${esc(net.headscaleStatus || '未配置')}</div>
+            <div class="card-title">${t('Headscale 自建控制面', 'Self-hosted Headscale')}</div>
+            <div class="card-desc">${esc(networkStatus(net.headscaleStatus) || t('未配置', 'Not configured'))}</div>
           </div>
-          <span class="pill ${net.headscaleEnabled ? 'emerald' : ''}">${net.headscaleAddress ? esc(net.headscaleAddress) : (net.headscaleEnabled ? '已启用' : '未启用')}</span>
+          <span class="pill ${net.headscaleEnabled ? 'emerald' : ''}">${net.headscaleAddress ? esc(net.headscaleAddress) : (net.headscaleEnabled ? t('已启用', 'Enabled') : t('未启用', 'Disabled'))}</span>
         </div>
         <div style="display:flex;gap:8px;">
           <input class="input" id="f-headscale-url" style="flex:1;" placeholder="https://headscale.example.com" value="${esc(ui.form.headscaleUrl)}">
-          <button class="btn" data-act="headscale_save">保存地址</button>
+          <button class="btn" data-act="headscale_save">${t('保存地址', 'Save address')}</button>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button class="btn btn-primary" data-act="headscale_login">登录 Headscale</button>
-          <button class="btn" data-act="headscale_disable">停用</button>
-          <button class="btn btn-danger" data-act="headscale_logout">退出登录</button>
+          <button class="btn btn-primary" data-act="headscale_login">${t('登录 Headscale', 'Sign in to Headscale')}</button>
+          <button class="btn" data-act="headscale_disable">${t('停用', 'Disable')}</button>
+          <button class="btn btn-danger" data-act="headscale_logout">${t('退出登录', 'Sign out')}</button>
         </div>
       </section>
 
       ${lines.length ? `<section class="card">
-        <div class="card-title">账号同步线路</div>
+        <div class="card-title">${t('账号同步线路', 'Account routes')}</div>
         <div class="row-list">
           ${lines.map(l => `<div class="row">
             <div class="row-info">
@@ -1090,16 +1106,16 @@ html, body {
       return `<div class="page">
         <div class="page-header">
           <div>
-            <div class="page-title">账号</div>
-            <div class="page-sub">登录 QuietDesk 账号以同步同账号设备列表、ID 连接与中继线路</div>
+            <div class="page-title">${t('账号', 'Account')}</div>
+            <div class="page-sub">${t('登录 QuietDesk 账号以同步同账号设备列表、ID 连接与中继线路', 'Sign in to sync devices, ID connections and relay routes.')}</div>
           </div>
         </div>
         <section class="card">
-          <div class="card-title">${esc(acc.serverUrl || '连接账号服务器')}</div>
+          <div class="card-title">${esc(acc.serverUrl || t('连接账号服务器', 'Connect to account server'))}</div>
           <div class="card-desc" style="white-space:pre-line;">${esc(acc.status)}</div>
-          <div class="card-desc">在 Windows 原生账号页检查服务器，使用密码、登录链接或设备码登录。完成或取消登录后返回此页。</div>
+          <div class="card-desc">${t('在 Windows 原生账号页检查服务器，使用密码、登录链接或设备码登录。完成或取消登录后返回此页。', 'Check the server in the Windows sign-in window and use a password, login link or device code. You will return here after signing in or cancelling.')}</div>
           <div>
-            <button class="btn btn-primary" data-act="account_login">打开账号登录页</button>
+            <button class="btn btn-primary" data-act="account_login">${t('打开账号登录页', 'Open sign-in window')}</button>
           </div>
         </section>
       </div>`;
@@ -1109,12 +1125,12 @@ html, body {
     return `<div class="page">
       <div class="page-header">
         <div>
-          <div class="page-title">账号</div>
+          <div class="page-title">${t('账号', 'Account')}</div>
           <div class="page-sub">${esc(acc.serverName || acc.serverUrl)}</div>
         </div>
         <div class="header-actions">
-          <button class="btn" data-act="account_web">网页控制台</button>
-          <button class="btn btn-danger" data-act="account_logout">退出登录</button>
+          <button class="btn" data-act="account_web">${t('网页控制台', 'Web console')}</button>
+          <button class="btn btn-danger" data-act="account_logout">${t('退出登录', 'Sign out')}</button>
         </div>
       </div>
 
@@ -1122,15 +1138,15 @@ html, body {
         <div class="card-header">
           <div>
             <div class="card-title">${esc(acc.displayName || acc.username)}</div>
-            <div class="card-desc">@${esc(acc.username)} · 本机名称：${esc(acc.deviceName || 'Windows')}</div>
+            <div class="card-desc">@${esc(acc.username)} · ${t('本机名称：', 'Device: ')}${esc(acc.deviceName || 'Windows')}</div>
           </div>
-          <span class="pill emerald">本机 ID ${acc.nid || '—'}</span>
+          <span class="pill emerald">${t('本机 ID', 'Local ID')} ${acc.nid || '—'}</span>
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          <button class="btn" data-act="id_copy_nid">复制本机 ID</button>
-          ${idc && idc.code ? `<button class="btn" data-act="id_copy_code">复制 ID 访问码</button><button class="btn" data-act="id_refresh">刷新访问码</button>` : ''}
+          <button class="btn" data-act="id_copy_nid">${t('复制本机 ID', 'Copy local ID')}</button>
+          ${idc && idc.code ? `<button class="btn" data-act="id_copy_code">${t('复制 ID 访问码', 'Copy ID access code')}</button><button class="btn" data-act="id_refresh">${t('刷新访问码', 'Refresh access code')}</button>` : ''}
         </div>
-        ${idc ? `<div class="row-sub">ID 远程访问：${idc.available ? '可用' : esc(idc.reason || '不可用')} · 权限策略：${esc(idc.permission)} · 验证方式：${esc(idc.verify)}</div>` : ''}
+        ${idc ? `<div class="row-sub">${t('ID 远程访问：', 'ID access: ')}${idc.available ? t('可用', 'Available') : esc(idc.reason || t('不可用', 'Unavailable'))} · ${t('权限策略：', 'Permissions: ')}${esc(idc.permission)} · ${t('验证方式：', 'Verification: ')}${esc(idc.verify)}</div>` : ''}
       </section>
     </div>`;
   }
@@ -1138,41 +1154,51 @@ html, body {
   function renderSettingsPage(s) {
     const st = s.settings || {};
     const qualities = (st.viewerQualities || []).map((label, idx) =>
-      `<option value="${idx}" ${idx === st.viewerQuality ? 'selected' : ''}>${esc(label)}</option>`
+      `<option value="${idx}" ${idx === st.viewerQuality ? 'selected' : ''}>${esc(qualityLabel(label))}</option>`
     ).join('');
 
     return `<div class="page">
       <div class="page-header">
         <div>
-          <div class="page-title">设置</div>
-          <div class="page-sub">默认观看画质、键盘映射、自动更新与诊断工具</div>
+          <div class="page-title">${t('设置', 'Settings')}</div>
+          <div class="page-sub">${t('默认观看画质、键盘映射、自动更新与诊断工具', 'Language, video quality, keyboard, updates and diagnostics')}</div>
         </div>
       </div>
 
       <section class="card">
-        <div class="card-title">观看与输入</div>
+        <div class="row">
+          <div class="row-info">
+            <div class="row-title">${t('界面语言', 'App language')}</div>
+            <div class="row-sub">${esc(st.language === 'en' ? 'English' : st.language === 'zh-CN' ? '简体中文' : t('跟随系统', 'System language'))}</div>
+          </div>
+          <button class="btn" data-act="choose_language">${t('选择语言…', 'Choose language…')}</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-title">${t('观看与输入', 'Viewing and input')}</div>
         <div class="row-list">
           <div class="row">
             <div class="row-info">
-              <div class="row-title">默认观看画质</div>
-              <div class="row-sub">新打开远程画布窗口时默认请求的清晰度</div>
+              <div class="row-title">${t('默认观看画质', 'Default video quality')}</div>
+              <div class="row-sub">${t('新打开远程画布窗口时默认请求的清晰度', 'Quality to request when opening a remote desktop.')}</div>
             </div>
             <select class="select" data-select="set_viewer_quality">${qualities}</select>
           </div>
           <div class="row">
             <div class="row-info">
-              <div class="row-title">PC 修饰键映射</div>
-              <div class="row-sub">控制本机 Windows 键盘如何映射到远程 macOS</div>
+              <div class="row-title">${t('PC 修饰键映射', 'PC modifier keys')}</div>
+              <div class="row-sub">${t('控制本机 Windows 键盘如何映射到远程 macOS', 'Map Windows modifier keys to a remote Mac.')}</div>
             </div>
             <select class="select" data-select="set_pc_modifiers">
-              <option value="0" ${st.pcModifiers === 0 ? 'selected' : ''}>标准：Ctrl=⌃ Alt=⌥ Win=⌘</option>
-              <option value="1" ${st.pcModifiers === 1 ? 'selected' : ''}>左 Ctrl 作为 ⌘，右 Ctrl 仍为 ⌃</option>
+              <option value="0" ${st.pcModifiers === 0 ? 'selected' : ''}>${t('标准：Ctrl=⌃ Alt=⌥ Win=⌘', 'Standard: Ctrl=⌃ Alt=⌥ Win=⌘')}</option>
+              <option value="1" ${st.pcModifiers === 1 ? 'selected' : ''}>${t('左 Ctrl 作为 ⌘，右 Ctrl 仍为 ⌃', 'Left Ctrl = ⌘, right Ctrl = ⌃')}</option>
             </select>
           </div>
           <div class="row">
             <div class="row-info">
-              <div class="row-title">断线自动重连</div>
-              <div class="row-sub">网络抖动导致远程会话中断时自动尝试重连</div>
+              <div class="row-title">${t('断线自动重连', 'Reconnect automatically')}</div>
+              <div class="row-sub">${t('网络抖动导致远程会话中断时自动尝试重连', 'Retry when the network interrupts a session.')}</div>
             </div>
             <label class="switch"><input type="checkbox" data-toggle="set_auto_reconnect" ${st.autoReconnect ? 'checked' : ''}><span class="slider"></span></label>
           </div>
@@ -1182,23 +1208,23 @@ html, body {
       <section class="card">
         <div class="card-header">
           <div>
-            <div class="card-title">软件更新</div>
-            <div class="card-desc">${esc(st.updateStatus || ('当前版本 v' + (s.version || '')))}</div>
+            <div class="card-title">${t('软件更新', 'Software updates')}</div>
+            <div class="card-desc">${esc(st.updateStatus || (t('当前版本 v', 'Current version v') + (s.version || '')))}</div>
           </div>
-          <button class="btn btn-primary" data-act="update_action" ${st.updateActionEnabled ? '' : 'disabled'}>${esc(st.updateActionLabel || '检查更新')}</button>
+          <button class="btn btn-primary" data-act="update_action" ${st.updateActionEnabled ? '' : 'disabled'}>${esc(st.updateActionLabel || t('检查更新', 'Check for updates'))}</button>
         </div>
         ${st.managedInstall ? '' : `<div class="row-list">
           <div class="row">
             <div class="row-info">
-              <div class="row-title">自动检查更新</div>
-              <div class="row-sub">后台定期检查新版本</div>
+              <div class="row-title">${t('自动检查更新', 'Check for updates automatically')}</div>
+              <div class="row-sub">${t('后台定期检查新版本', 'Periodically check for new versions in the background.')}</div>
             </div>
             <label class="switch"><input type="checkbox" data-toggle="set_auto_check_updates" ${st.autoCheckUpdates ? 'checked' : ''}><span class="slider"></span></label>
           </div>
           <div class="row">
             <div class="row-info">
-              <div class="row-title">空闲时自动安装更新</div>
-              <div class="row-sub">无活动远程会话时自动应用已下载的更新</div>
+              <div class="row-title">${t('空闲时自动安装更新', 'Install updates when idle')}</div>
+              <div class="row-sub">${t('无活动远程会话时自动应用已下载的更新', 'Install downloaded updates when no remote sessions are active.')}</div>
             </div>
             <label class="switch"><input type="checkbox" data-toggle="set_auto_install_updates" ${st.autoInstallUpdates ? 'checked' : ''}><span class="slider"></span></label>
           </div>
@@ -1206,10 +1232,10 @@ html, body {
       </section>
 
       <section class="card">
-        <div class="card-title">诊断与关于</div>
+        <div class="card-title">${t('诊断与关于', 'Diagnostics and about')}</div>
         <div style="display:flex;gap:8px;">
-          <button class="btn" data-act="open_diagnostic_export">导出诊断日志</button>
-          <button class="btn" data-act="open_about">关于 QuietDesk</button>
+          <button class="btn" data-act="open_diagnostic_export">${t('导出诊断日志', 'Export diagnostic logs')}</button>
+          <button class="btn" data-act="open_about">${t('关于 QuietDesk', 'About QuietDesk')}</button>
         </div>
       </section>
     </div>`;
@@ -1288,7 +1314,7 @@ html, body {
     const input = document.getElementById('f-host-port');
     const port = Number(input.value);
     if (!/^\d+$/.test(input.value) || port < 1 || port > 65535) {
-      input.setCustomValidity('端口应为 1 到 65535 的数字');
+      input.setCustomValidity(t('端口应为 1 到 65535 的数字', 'Enter a port between 1 and 65535.'));
       input.reportValidity();
       return;
     }
@@ -1413,6 +1439,11 @@ html, body {
       if (data.event === 'idConnectionRequired') {
         render({ idTarget: data.target });
         return;
+      }
+      if (!ui.state && data.english) {
+        document.documentElement.lang = 'en';
+        document.querySelectorAll('[data-en]').forEach(el => { el.textContent = el.dataset.en; });
+        document.getElementById('search-input').placeholder = 'Search devices, addresses or IDs';
       }
       ui.state = data;
       if (data.sharing?.active) ui.hostPort = null;

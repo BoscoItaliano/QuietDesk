@@ -128,7 +128,7 @@ fn shared_display_choices(displays: &[RemoteDisplayInfo], active: Option<u32>, p
         return Vec::new();
     }
     let follow = preference.is_none() && active.is_none_or(|id| displays.iter().any(|display| display.id == id && display.is_main));
-    let mut choices = vec![SharedDisplayChoice { id: None, label: "跟随主显示器".into(), selected: follow }];
+    let mut choices = vec![SharedDisplayChoice { id: None, label: L::follow_primary.text().into(), selected: follow }];
     choices.extend(displays.iter().map(|display| SharedDisplayChoice {
         id: Some(display.id),
         label: display_label(display),
@@ -2832,7 +2832,12 @@ impl Main {
                 self.account_share = ShareState { sharing: true, port, udp: false, lan: local_addresses() };
                 self.account.share(self.account_share.clone());
                 self.set_text(HOST_PORT, &port.to_string());
-                self.set_text(HOST_STATUS, &format!("等待连接 · 端口 {port}（首次共享时请在防火墙提示中允许访问）"));
+                let status = if english() {
+                    format!("Waiting on port {port}. Allow access if Windows Firewall prompts you.")
+                } else {
+                    format!("等待连接 · 端口 {port}（首次共享时请在防火墙提示中允许访问）")
+                };
+                self.set_text(HOST_STATUS, &status);
             }
             HostNotice::MediaSocket(active, socket) => {
                 self.account_share.udp = active && socket.local_addr().is_ok_and(|addr| addr.port() == self.account_share.port);
@@ -4076,6 +4081,7 @@ impl Main {
 
         json!({
             "theme": if super::workspace_style::system_prefers_dark() { "dark" } else { "light" },
+            "english": english(),
             "version": env!("QUIETDESK_VERSION"),
             "activeViewers": self.viewers.len(),
             "privilege": {
@@ -4139,6 +4145,7 @@ impl Main {
         };
         match action {
             "ready" => {}
+            "choose_language" => self.choose_language(),
             "parse_invitation" => {
                 if let Some(text) = payload["text"].as_str()
                     && let Some(invitation) = ConnectionInvitation::parse(text)

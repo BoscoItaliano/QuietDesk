@@ -152,6 +152,8 @@ messages! {
     pairing_code: "配对码", "Pairing code";
     local_code: "本机配对码", "Local pairing code";
     sharing: "本机共享", "Sharing";
+    follow_primary: "跟随主显示器", "Follow primary display";
+    primary_suffix: "（主屏）", " (primary)";
     restart_as_admin: "以管理员身份重启", "Restart as admin";
     running_as_admin: "已是管理员权限", "Running as admin";
     privilege_admin_hint: "管理员权限 · 可远程操作常规窗口与管理员窗口。", "Administrator privileges · Can control standard and elevated windows.";
