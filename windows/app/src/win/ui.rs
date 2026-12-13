@@ -4139,6 +4139,17 @@ impl Main {
         };
         match action {
             "ready" => {}
+            "parse_invitation" => {
+                if let Some(text) = payload["text"].as_str()
+                    && let Some(invitation) = ConnectionInvitation::parse(text)
+                {
+                    webview.post_json(&json!({
+                        "event": "invitation", "field": payload["field"], "text": text,
+                        "tailnet": ViewerTarget::embedded_host(&invitation.address).is_some(),
+                        "address": invitation.address, "port": invitation.port, "code": invitation.code,
+                    }));
+                }
+            }
             "connect" => {
                 let address = payload.get("address").and_then(Value::as_str).unwrap_or("").trim();
                 let port = payload.get("port").and_then(Value::as_str).unwrap_or("5908").trim();
@@ -4147,10 +4158,18 @@ impl Main {
                 self.selected_record.set(None);
                 self.draft_synced_relay.replace(None);
                 self.draft_tailnet.replace(None);
-                self.workspace.set_tailscale_mode(mode == "tailnet");
-                self.set_text(ADDRESS, address);
-                self.set_text(PORT, port);
-                self.set_text(CODE, code);
+                // Enter may arrive before the WebView receives the parsed invitation.
+                if let Some(invitation) = [address, port, code].into_iter().find_map(ConnectionInvitation::parse) {
+                    self.workspace.set_tailscale_mode(ViewerTarget::embedded_host(&invitation.address).is_some());
+                    self.set_text(ADDRESS, &invitation.address);
+                    self.set_text(PORT, &invitation.port.to_string());
+                    self.set_text(CODE, &invitation.code);
+                } else {
+                    self.workspace.set_tailscale_mode(mode == "tailnet");
+                    self.set_text(ADDRESS, address);
+                    self.set_text(PORT, port);
+                    self.set_text(CODE, code);
+                }
                 self.connect();
             }
             "connect_id" => {

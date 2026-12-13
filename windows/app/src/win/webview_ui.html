@@ -1219,13 +1219,18 @@ html, body {
     }
   }
 
-  function render({ lanSelection, idTarget } = {}) {
+  function render({ lanSelection, idTarget, invitation } = {}) {
     const s = ui.state;
     if (!s) return;
     const activeId = document.activeElement?.id || '';
     const selStart = document.activeElement?.selectionStart;
     captureInputs();
-    if (lanSelection) {
+    if (invitation) {
+      ui.connectTab = invitation.tailnet ? 'tailnet' : 'direct';
+      ui.form.address = invitation.address;
+      ui.form.port = String(invitation.port);
+      ui.form.code = invitation.code;
+    } else if (lanSelection) {
       ui.page = 'devices';
       ui.connectTab = 'direct';
       ui.form.address = lanSelection.address;
@@ -1327,6 +1332,13 @@ html, body {
     }
   });
 
+  document.addEventListener('input', (e) => {
+    const { id, value } = e.target;
+    if (['f-address', 'f-port', 'f-code'].includes(id) && /^quietdesk:\/\/.*#.{64,}$/i.test(value.trim())) {
+      send({ action: 'parse_invitation', field: id, text: value });
+    }
+  });
+
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' || ui.discovering || e.isComposing || e.repeat) return;
     const id = e.target?.id;
@@ -1349,6 +1361,10 @@ html, body {
       const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
       if (data.event === 'nativeLoginClosed') {
         ui.page = data.page;
+        return;
+      }
+      if (data.event === 'invitation') {
+        if (document.getElementById(data.field)?.value === data.text) render({ invitation: data });
         return;
       }
       if (data.event === 'lanDiscovery') {
