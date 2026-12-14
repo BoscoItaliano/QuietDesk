@@ -759,7 +759,7 @@ html, body {
     document.getElementById('badge-devices').textContent = String(totalDevices);
 
     const sbShare = document.getElementById('badge-sharing');
-    sbShare.textContent = s.sharing?.active ? t('共享中', 'On') : t('未开启', 'Off');
+    sbShare.textContent = s.sharing?.active ? t('共享中', 'On') : s.sharing?.pending ? t('准备中', 'Starting') : t('未开启', 'Off');
     sbShare.className = 'nav-badge' + (s.sharing?.active ? ' live' : '');
 
     const sbAcc = document.getElementById('badge-account');
@@ -771,7 +771,7 @@ html, body {
     fDot.className = 'dot' + (s.sharing?.active ? ' online' : '');
     fStatus.textContent = s.sharing?.active
       ? (s.sharing.participantsCount > 0 ? t(`已连接 ${s.sharing.participantsCount} 台`, `Connected: ${s.sharing.participantsCount}`) : t('等待连接', 'Waiting'))
-      : t('未开启共享', 'Sharing off');
+      : s.sharing?.pending ? t('正在准备共享', 'Preparing to share') : t('未开启共享', 'Sharing off');
 
     const fPriv = document.getElementById('footer-priv');
     if (s.privilege?.elevated) {
@@ -926,6 +926,7 @@ html, body {
 
   function renderSharingPage(s) {
     const sh = s.sharing || {};
+    const requested = sh.active || sh.pending;
     const pr = s.privilege || {};
     const bannerClass = pr.elevated ? 'emerald' : (pr.uipiBlockedCount > 0 ? 'coral' : 'amber');
     const codeText = sh.code ? (sh.codeVisible ? sh.code : '••••••') : t('未生成', 'Not generated');
@@ -946,8 +947,8 @@ html, body {
         <div class="header-actions">
           <button class="btn" data-act="open_authorized">${t('已授权设备', 'Authorized devices')}</button>
           <button class="btn" data-act="open_session_tools">${t('会话工具', 'Session tools')}</button>
-          <button class="btn ${sh.active ? 'btn-danger' : 'btn-primary'}" data-act="toggle_sharing">
-            ${sh.active ? t('停止共享', 'Stop sharing') : t('开启共享', 'Start sharing')}
+          <button class="btn ${requested ? 'btn-danger' : 'btn-primary'}" data-act="toggle_sharing">
+            ${sh.active ? t('停止共享', 'Stop sharing') : sh.pending ? t('取消开启', 'Cancel start') : t('开启共享', 'Start sharing')}
           </button>
         </div>
       </div>
@@ -957,11 +958,11 @@ html, body {
           <div style="display:flex;align-items:center;gap:10px;">
             <span class="dot ${sh.active ? 'online' : ''}" style="width:10px;height:10px;"></span>
             <div>
-              <div class="card-title">${sh.active ? t('正在共享此电脑', 'Sharing this PC') : t('本机共享未开启', 'Sharing is off')}</div>
+              <div class="card-title">${sh.active ? t('正在共享此电脑', 'Sharing this PC') : sh.pending ? t('正在准备共享', 'Preparing to share') : t('本机共享未开启', 'Sharing is off')}</div>
               <div class="card-desc">${esc(sh.status || (sh.active ? t('等待远程设备连接', 'Waiting for remote devices') : t('开启后将监听端口并允许配对连接', 'Start sharing to accept pairing requests on this port.')))}</div>
             </div>
           </div>
-          ${sh.active ? `<span class="pill emerald">${t('端口', 'Port')} ${sh.port}</span>` : `
+          ${sh.active ? `<span class="pill emerald">${t('端口', 'Port')} ${sh.port}</span>` : sh.pending ? '' : `
             <div class="header-actions">
               <label for="f-host-port">${t('端口', 'Port')}</label>
               <input id="f-host-port" class="input mono" style="width:82px" inputmode="numeric"
@@ -977,8 +978,8 @@ html, body {
           </div>
           <button class="btn" data-act="toggle_code_visibility">${sh.codeVisible ? t('隐藏', 'Hide') : t('显示', 'Show')}</button>
           <button class="btn" data-act="copy_code">${t('复制', 'Copy')}</button>
-          <button class="btn" data-act="new_code">${t('更换', 'Replace')}</button>
-          <button class="btn" data-act="show_host_qr">${t('二维码', 'QR code')}</button>
+          <button class="btn" data-act="new_code" ${requested ? 'disabled' : ''}>${t('更换', 'Replace')}</button>
+          <button class="btn" data-act="show_host_qr" ${sh.accountOnly ? 'disabled' : ''}>${t('二维码', 'QR code')}</button>
         </div>
       </section>
 
@@ -1455,7 +1456,7 @@ html, body {
         document.getElementById('search-input').placeholder = 'Search devices, addresses or IDs';
       }
       ui.state = data;
-      if (data.sharing?.active) ui.hostPort = null;
+      if (data.sharing?.active || data.sharing?.pending) ui.hostPort = null;
       render();
     });
   }

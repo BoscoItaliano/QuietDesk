@@ -515,7 +515,7 @@ impl Account {
         self.0.snapshot.read().unwrap().clone()
     }
 
-    pub(super) fn notes_snapshot(&self) -> Option<Arc<Snapshot>> {
+    pub(super) fn current_snapshot(&self) -> Option<Arc<Snapshot>> {
         self.snapshot().filter(|state| state.helper_generation == self.0.generation.load(Ordering::Relaxed) && !self.0.stopped.load(Ordering::Acquire))
     }
 

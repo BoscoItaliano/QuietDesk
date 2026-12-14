@@ -89,7 +89,12 @@ messages! {
     login_all: "管理员为所有用户启用了登录自启。", "An administrator enabled startup for all users.";
     login_other: "另一份 QuietDesk 已登记自启，请先在该版本中关闭。", "Turn off startup in the other copy of QuietDesk first.";
     login_unavailable: "无法读取 Windows 启动项。", "Could not read Windows startup settings.";
-    login_hint: "关闭主窗口后，点击任务栏通知区域的 QuietDesk 图标可重新打开。", "Click the QuietDesk notification icon to reopen the window.";
+    login_hint: "登录时恢复上次开启的共享。关闭窗口后可从托盘打开或退出。", "Resume active sharing at sign-in. Reopen or quit from the tray.";
+    sharing_account_wait: "正在等待账号就绪…", "Waiting for your account…";
+    sharing_account_only: "当前仅通过账号共享。请先停止共享，再生成配对二维码。", "Stop account-only sharing before generating a pairing QR code.";
+    sharing_account_ended: "账号已退出、停用或切换，请确认登录后重新开启共享。", "Account signed out, disabled or changed. Sign in and start sharing again.";
+    sharing_display_wait: "正在等待上次共享的显示器，可重新选择显示器。", "Waiting for the previous display. You can select another display.";
+    cancel_share: "取消开启", "Cancel start";
     first_share_code: "首次开始共享时生成", "Generated when you start sharing";
     keyboard: "键盘与快捷键", "Keyboard shortcuts";
     connection_defaults: "连接默认项", "Connection defaults";

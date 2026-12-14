@@ -26,7 +26,7 @@ impl Scope {
     }
 
     pub(super) fn current(&self, account: &Account) -> bool {
-        account.notes_snapshot().and_then(|state| Self::from(&state)).as_ref() == Some(self)
+        account.current_snapshot().and_then(|state| Self::from(&state)).as_ref() == Some(self)
     }
 
     fn params(&self, action: &str, session: Option<&SessionId>, body: &str) -> Value {
@@ -144,7 +144,7 @@ const REMOVE: i32 = 555;
 const REFRESH: i32 = 556;
 
 pub(super) fn show(parent: HWND, account: Account) {
-    let Some(scope) = account.notes_snapshot().and_then(|state| Scope::from(&state)) else { return };
+    let Some(scope) = account.current_snapshot().and_then(|state| Scope::from(&state)) else { return };
     let Ok(instance) = (unsafe { GetModuleHandleW(None) }) else { return };
     let mut mailbox = Mailbox { account, scope, notes: Vec::new(), selected: None, pending: None };
     unsafe {

@@ -157,6 +157,13 @@ fn default_true() -> bool {
     true
 }
 
+/// Settings can roam, but permission to resume sharing belongs to one PC and, for account-only sharing, one membership.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct LoginSharing {
+    pub device: Uuid,
+    pub account: Option<Membership>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -165,6 +172,8 @@ pub struct Settings {
     pub port: u16,
     /// This PC's pairing code, protected for this account.
     pub host_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) login_sharing: Option<LoginSharing>,
     pub allow_control: bool,
     pub clipboard: bool,
     pub quality_limit: usize,
@@ -208,6 +217,7 @@ impl Default for Settings {
             language: String::new(),
             port: 5908,
             host_code: None,
+            login_sharing: None,
             allow_control: true,
             clipboard: true,
             quality_limit: 1,
@@ -740,6 +750,7 @@ mod tests {
     fn older_settings_enable_reconnect_and_keep_saved_connections() {
         let json = r#"{"port":49123,"hostCode":"test-host","connections":[{"address":"example.invalid","port":49124,"name":"测试电脑","code":"test-code"}]}"#;
         let mut settings: Settings = serde_json::from_str(json).unwrap();
+        assert!(settings.login_sharing.is_none());
         assert!(settings.auto_reconnect);
         assert!(!settings.tailscale_enabled);
         assert!(!settings.headscale_enabled);
@@ -757,6 +768,22 @@ mod tests {
         assert_eq!(saved.connections[0].code, "test-code");
         assert_eq!(saved.connections[0].tailnet_source, None);
         assert_eq!(saved.connections[0].tailnet_control_url, None);
+    }
+
+    #[test]
+    fn login_sharing_is_saved_and_explicit_stop_removes_it_even_after_an_unrelated_save() {
+        let directory = TemporaryDirectory::new();
+        let path = directory.0.join("settings.json");
+        let mut settings = Settings::load_from(&path);
+        settings.login_sharing = Some(LoginSharing { device: Uuid::new_v4(), account: None });
+        settings.save_to(&path).unwrap();
+        let mut other = Settings::load_from(&path);
+        assert_eq!(other.login_sharing, settings.login_sharing);
+        settings.login_sharing = None;
+        settings.save_to(&path).unwrap();
+        other.clipboard = false;
+        other.save_to(&path).unwrap();
+        assert!(Settings::load_from(&path).login_sharing.is_none());
     }
 
     #[test]

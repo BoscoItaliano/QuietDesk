@@ -623,6 +623,9 @@ pub(super) async fn serve_host_with_account(
             return notify(HostNotice::Failed(reason.into()));
         }
     }
+    if commands.is_closed() {
+        return;
+    }
     let listener = match TcpListener::bind(("0.0.0.0", port)).await {
         Ok(listener) => listener,
         Err(error) => return notify(HostNotice::Failed(format!("无法监听端口 {port}：{error}"))),

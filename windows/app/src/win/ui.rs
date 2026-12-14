@@ -21,7 +21,8 @@ use super::canvas::{self, RecordUpdate, WM_CANVAS_CLOSED, WM_CANVAS_OPEN_DISPLAY
 use super::clipboard;
 use super::desktop_session::DesktopLease;
 use super::settings::{
-    Connection, QUALITY_LIMITS, SavedIdTrust, Settings, TailnetSource, VIEWER_QUALITIES, local_device_id, parse_tailnet_address, protect, unprotect,
+    Connection, LoginSharing, QUALITY_LIMITS, SavedIdTrust, Settings, TailnetSource, VIEWER_QUALITIES, local_device_id, parse_tailnet_address, protect,
+    unprotect,
 };
 use super::startup::{self, Startup};
 use super::tailnet::{Panel as TailnetPanel, ViewerTarget};
@@ -183,6 +184,56 @@ struct PendingRelayProbe {
     results: std::sync::mpsc::Receiver<quietdesk_core::error::Result<quietdesk_core::relay::RelayNodeInspection>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ShareAccess {
+    Pairing,
+    // An update from an older version may only carry the fact that sharing was on.
+    Account(Option<Membership>),
+}
+
+impl ShareAccess {
+    fn resume(settings: &Settings, device: Option<Uuid>, at_login: bool, after_update: bool) -> Option<Self> {
+        if !at_login && !after_update {
+            return None;
+        }
+        if let Some(saved) = &settings.login_sharing {
+            if Some(saved.device) != device {
+                return None;
+            }
+            return Some(match &saved.account {
+                Some(member) => Self::Account(Some(member.clone())),
+                None => Self::Pairing,
+            });
+        }
+        if !after_update {
+            return None;
+        }
+        if settings.host_code.is_some() { Some(Self::Pairing) } else { settings.account_configured.then_some(Self::Account(None)) }
+    }
+
+    fn for_login(&self, device: Uuid) -> Option<LoginSharing> {
+        let account = match self {
+            Self::Pairing => None,
+            Self::Account(member) => Some(member.clone()?),
+        };
+        Some(LoginSharing { device, account })
+    }
+
+    fn account_ready(&mut self, snapshot: Option<&Snapshot>) -> Result<bool, L> {
+        let Self::Account(expected) = self else { return Ok(true) };
+        let Some(state) = snapshot else { return Ok(false) };
+        if state.phase == Phase::LoggingIn {
+            return Ok(false);
+        }
+        let member = state.membership().ok_or(L::sharing_account_ended)?;
+        if expected.as_ref().is_some_and(|owner| *owner != member) {
+            return Err(L::sharing_account_ended);
+        }
+        *expected = Some(member);
+        Ok(true)
+    }
+}
+
 struct Main {
     window: HWND,
     workspace: Rc<Workspace>,
@@ -212,6 +263,7 @@ struct Main {
     modal_prompt_open: AtomicBool,
     auto_reconnect: watch::Sender<bool>,
     runtime: tokio::runtime::Handle,
+    requested_share: Option<ShareAccess>,
     /// Present while this PC is shared; closing it stops the listener and ends the session.
     sharing: Option<UnboundedSender<HostCommand>>,
     end_lock: Option<Arc<super::session_effects::EndLock>>,
@@ -490,6 +542,7 @@ impl Main {
     }
 
     fn finish_for_update_restart(&mut self) {
+        self.requested_share = None;
         self.tailnet.share(None);
         self.sharing = None;
         unsafe {
@@ -503,7 +556,7 @@ impl Main {
             has_host_connection: self.host_activity.connected(),
             viewer_count: self.viewers.len(),
             has_blocking_prompt: self.modal_prompt_open.load(Ordering::Acquire),
-            is_sharing_enabled: self.sharing.is_some(),
+            is_sharing_enabled: self.requested_share.is_some(),
             window_minimized_or_hidden: self.window_is_minimized_or_hidden(),
         }
     }
@@ -517,7 +570,7 @@ impl Main {
             if !self.viewers.is_empty() {
                 prompt.push_str("\n当前打开的远程控制窗口将会断开。");
             }
-            if self.sharing.is_some() {
+            if self.requested_share.is_some() {
                 prompt.push_str("\n重启后会自动恢复本机共享。");
             }
             self.modal_prompt_open.store(true, Ordering::Release);
@@ -694,6 +747,25 @@ impl Main {
         if let Err(error) = result {
             let message = if english() { "Could not change Windows startup" } else { "无法更改 Windows 登录自启" };
             self.alert(&format!("{message} · {error}"));
+        } else if !enabled && self.requested_share.is_some() && self.sharing.is_none() {
+            self.stop_sharing(L::not_sharing.text());
+        } else {
+            self.remember_login_sharing();
+        }
+    }
+
+    fn remember_login_sharing(&mut self) {
+        if self.managed_install || self.startup == Startup::Unavailable && self.requested_share.is_some() {
+            return;
+        }
+        let saved = if self.startup.enabled() && self.account_share.sharing {
+            self.local_identity.as_ref().and_then(|device| self.requested_share.as_ref()?.for_login(device.id))
+        } else {
+            None
+        };
+        if self.settings.login_sharing != saved {
+            self.settings.login_sharing = saved;
+            self.save();
         }
     }
 
@@ -739,8 +811,12 @@ impl Main {
         }
     }
 
+    fn saved_host_key(&self) -> Option<PairingKey> {
+        self.settings.host_code.as_deref().and_then(unprotect).and_then(|code| PairingKey::parse(&code).ok())
+    }
+
     fn host_key(&mut self) -> Option<PairingKey> {
-        if let Some(key) = self.settings.host_code.as_deref().and_then(unprotect).and_then(|code| PairingKey::parse(&code).ok()) {
+        if let Some(key) = self.saved_host_key() {
             return Some(key);
         }
         if self.settings.host_code.is_some() {
@@ -1038,8 +1114,11 @@ impl Main {
             self.settings.account_configured = configured;
             self.save();
         }
-        if !signed_in && self.account_share.sharing && self.settings.host_code.is_none() {
-            self.toggle_sharing();
+        if let Some(ShareAccess::Account(expected)) = &self.requested_share
+            && self.sharing.is_some()
+            && (member.is_none() || member != *expected)
+        {
+            self.stop_sharing(L::sharing_account_ended.text());
         }
         let revision = Some((state.device.uuid, state.rev));
         let directory_member = member.clone().map(|member| (member, state.directory_epoch));
@@ -2322,6 +2401,9 @@ impl Main {
     }
 
     fn show_qr_code(&mut self) {
+        if matches!(self.requested_share, Some(ShareAccess::Account(_))) {
+            return self.alert(L::sharing_account_only.text());
+        }
         let Some(port) = share_qr_port(&self.text(HOST_PORT), &self.account_share) else {
             return self.alert("共享监听端口应为 1 到 65535 的整数");
         };
@@ -2392,9 +2474,11 @@ impl Main {
     }
 
     fn refresh_sharing_summary(&self) {
-        let active = self.sharing.is_some();
-        let text = if !active {
+        let requested = self.requested_share.is_some();
+        let text = if !requested {
             L::share_inactive.text()
+        } else if !self.account_share.sharing {
+            L::preparing_share.text()
         } else if self.host_effects.privacy {
             L::privacy_on.text()
         } else if self.host_effects.muted {
@@ -2404,11 +2488,20 @@ impl Main {
         } else {
             L::sharing_on.text()
         };
-        self.workspace.set_sharing_active(active);
+        let button = if self.account_share.sharing {
+            L::stop_share
+        } else if requested {
+            L::cancel_share
+        } else {
+            L::start_share
+        };
+        self.set_text(SHARE, button.text());
+        let _ = unsafe { EnableWindow(self.item(HOST_QR_CODE), !matches!(self.requested_share, Some(ShareAccess::Account(_)))) };
+        self.workspace.set_sharing_active(requested);
         self.set_text(SHARING_SUMMARY, text);
         self.refresh_sharing_tailnet();
         for control in [NEW_CODE, HOST_PORT] {
-            let _ = unsafe { EnableWindow(self.item(control), !active) };
+            let _ = unsafe { EnableWindow(self.item(control), !requested) };
         }
     }
 
@@ -2517,7 +2610,7 @@ impl Main {
     }
 
     fn toggle_synced_relay_host(&mut self, device: Option<Uuid>) {
-        if self.sharing.is_some() {
+        if self.requested_share.is_some() {
             return self.alert("请先停止共享，再更改中继被控登记设置。");
         }
         let previous = self.settings.synced_relay_enabled;
@@ -2687,50 +2780,90 @@ impl Main {
         );
     }
 
-    fn toggle_sharing(&mut self) {
+    fn stop_sharing(&mut self, status: &str) {
+        self.requested_share = None;
+        self.sharing = None;
+        self.notices = Arc::default();
         self.viewer_name = None;
-        if self.sharing.take().is_some() {
-            self.file_grants.clear();
-            self.host_effects = Default::default();
-            self.tailnet.share(None);
-            self.account_share = ShareState::default();
-            self.account.share(self.account_share.clone());
-            self.set_text(HOST_PORT, &self.settings.port.to_string());
-            self.active_display = None;
-            self.refresh_displays();
-            self.set_text(SHARE, L::start_share.text());
-            self.end_lock = None;
-            self.message(HOST_LOCK_NEXT, BM_SETCHECK, 0, 0);
-            let _ = unsafe { EnableWindow(self.item(HOST_LOCK_NEXT), true) };
-            self.extension_tools = Default::default();
-            self.update_host_tool_indicator();
-            self.set_text(HOST_STATUS, L::not_sharing.text());
-            self.refresh_sharing_summary();
-            self.updater.observe_remote_sessions(self.host_activity.connected(), self.viewers.len());
-            self.refresh_update_controls();
-            return;
+        self.file_grants.clear();
+        self.host_effects = Default::default();
+        self.tailnet.share(None);
+        self.account_share = ShareState::default();
+        self.account.share(self.account_share.clone());
+        self.set_text(HOST_PORT, &self.settings.port.to_string());
+        self.active_display = None;
+        self.refresh_displays();
+        self.end_lock = None;
+        self.message(HOST_LOCK_NEXT, BM_SETCHECK, 0, 0);
+        let _ = unsafe { EnableWindow(self.item(HOST_LOCK_NEXT), true) };
+        self.participants.clear();
+        self.annotations.clear();
+        self.extension_tools = Default::default();
+        self.update_host_tool_indicator();
+        self.set_text(HOST_STATUS, status);
+        self.refresh_sharing_summary();
+        self.updater.observe_remote_sessions(self.host_activity.connected(), self.viewers.len());
+        self.refresh_update_controls();
+        self.remember_login_sharing();
+    }
+
+    fn toggle_sharing(&mut self) {
+        if self.requested_share.is_some() {
+            return self.stop_sharing(L::not_sharing.text());
         }
         let lock_next_session = self.message(HOST_LOCK_NEXT, BM_GETCHECK, 0, 0) == 1;
         if lock_next_session && self.host_activity.connected() {
             return self.alert("请在当前会话结束后，再为下一次会话选择结束锁屏。");
         }
         let Ok(port) = self.text(HOST_PORT).parse::<u16>() else { return self.alert(L::port_invalid.text()) };
-        if let Some(id) = self.settings.shared_display {
-            self.refresh_displays();
-            if !self.displays.iter().any(|display| display.id == id) {
-                return self.alert("上次选择的显示器已不可用，请重新选择后再开启共享。");
-            }
+        if !self.shared_display_available() {
+            return self.alert("上次选择的显示器已不可用，请重新选择后再开启共享。");
         }
-        let account_only =
-            self.settings.host_code.is_none() && self.account.get().and_then(|account| account.snapshot()).is_some_and(|state| state.phase == Phase::LoggedIn);
-        let key = if account_only {
-            None
+        let member = self.account.get().and_then(|account| account.snapshot()).and_then(|state| state.membership());
+        let (access, key) = if self.settings.host_code.is_none() && member.is_some() {
+            (ShareAccess::Account(member), None)
         } else {
             let Some(key) = self.host_key() else { return };
-            Some(key)
+            (ShareAccess::Pairing, Some(key))
         };
         self.settings.port = port;
         self.save();
+        self.requested_share = Some(access);
+        self.start_listener(key, lock_next_session);
+    }
+
+    fn shared_display_available(&mut self) -> bool {
+        let Some(id) = self.settings.shared_display else { return true };
+        self.refresh_displays();
+        self.displays.iter().any(|display| display.id == id)
+    }
+
+    fn resume_sharing(&mut self) {
+        if self.sharing.is_some() {
+            return;
+        }
+        let Some(access) = &mut self.requested_share else { return };
+        let snapshot = self.account.get().and_then(|account| account.current_snapshot());
+        match access.account_ready(snapshot.as_deref()) {
+            Err(reason) => return self.stop_sharing(reason.text()),
+            Ok(false) => return self.set_text(HOST_STATUS, L::sharing_account_wait.text()),
+            Ok(true) => {}
+        }
+        if !self.shared_display_available() {
+            return self.set_text(HOST_STATUS, L::sharing_display_wait.text());
+        }
+        let key = if self.requested_share == Some(ShareAccess::Pairing) {
+            // Restoring must never create a new pairing code or switch to a different authorization mode.
+            let Some(key) = self.saved_host_key() else { return self.stop_sharing(L::code_unreadable.text()) };
+            Some(key)
+        } else {
+            None
+        };
+        self.start_listener(key, false);
+    }
+
+    fn start_listener(&mut self, key: Option<PairingKey>, lock_next_session: bool) {
+        let port = self.settings.port;
         let options = HostOptions {
             name: computer_name(),
             device_id: self.local_identity.as_ref().map(|device| device.id),
@@ -2761,10 +2894,8 @@ impl Main {
         ));
         let _ = unsafe { EnableWindow(self.item(HOST_LOCK_NEXT), lock_next_session) };
         self.sharing = Some(commands);
-        self.set_text(SHARE, L::stop_share.text());
         self.set_text(HOST_STATUS, L::starting_share.text());
         self.refresh_sharing_summary();
-        self.set_text(SHARING_SUMMARY, L::preparing_share.text());
     }
 
     fn talk_key(&mut self, down: bool, repeated: bool) -> bool {
@@ -2861,6 +2992,7 @@ impl Main {
                 self.tailnet.share(Some(listener));
                 self.account_share = ShareState { sharing: true, port, udp: false, lan: local_addresses() };
                 self.account.share(self.account_share.clone());
+                self.remember_login_sharing();
                 self.set_text(HOST_PORT, &port.to_string());
                 let status = if english() {
                     format!("Waiting on port {port}. Allow access if Windows Firewall prompts you.")
@@ -2874,19 +3006,7 @@ impl Main {
                 self.account.share(self.account_share.clone());
                 self.tailnet.media_socket(active, socket);
             }
-            HostNotice::Failed(reason) => {
-                self.tailnet.share(None);
-                self.account_share = ShareState::default();
-                self.account.share(self.account_share.clone());
-                self.set_text(HOST_PORT, &self.settings.port.to_string());
-                self.sharing = None;
-                self.end_lock = None;
-                self.set_text(SHARE, L::start_share.text());
-                let _ = unsafe { EnableWindow(self.item(HOST_LOCK_NEXT), true) };
-                self.set_text(HOST_STATUS, &format!("共享未开启：{reason}"));
-                self.updater.observe_remote_sessions(self.host_activity.connected(), self.viewers.len());
-                self.refresh_update_controls();
-            }
+            HostNotice::Failed(reason) => return self.stop_sharing(&format!("共享未开启：{reason}")),
             HostNotice::Connected(owner) => {
                 self.viewer_name = None;
                 self.extension_tools = Default::default();
@@ -3591,7 +3711,7 @@ impl Main {
                 }
             }
             (NEW_CODE, BN_CLICKED) => {
-                if self.sharing.is_some() {
+                if self.requested_share.is_some() {
                     return self.alert("请先停止共享，再重新生成配对码");
                 }
                 self.modal_prompt_open.store(true, Ordering::Release);
@@ -3749,6 +3869,7 @@ impl Main {
                 }
                 self.refresh_tailnet_controls();
                 self.refresh_account();
+                self.resume_sharing();
                 self.refresh_privilege_status();
                 self.poll_synced_relay_probe();
             }
@@ -4123,7 +4244,9 @@ impl Main {
             },
             "devices": saved_devices,
             "sharing": {
-                "active": self.sharing.is_some(),
+                "active": self.account_share.sharing,
+                "pending": self.requested_share.is_some() && !self.account_share.sharing,
+                "accountOnly": matches!(self.requested_share, Some(ShareAccess::Account(_))),
                 "summary": self.text(HOST_STATUS),
                 "status": self.text(HOST_STATUS),
                 "port": if self.account_share.sharing { self.account_share.port } else { self.settings.port },
@@ -4250,7 +4373,7 @@ impl Main {
             "open_authorized" => self.command(AUTHORIZED_DEVICES, BN_CLICKED),
             "open_session_tools" => self.command(HOST_SESSION_TOOLS, BN_CLICKED),
             "set_host_port" => {
-                if self.sharing.is_some() {
+                if self.requested_share.is_some() {
                     return;
                 }
                 let Some(port) = payload["port"].as_u64().and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0) else {
@@ -4907,6 +5030,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             host_activity: Arc::default(),
             modal_prompt_open: AtomicBool::new(false),
             runtime: network_runtime(),
+            requested_share: None,
             sharing: None,
             end_lock: None,
             notices: Arc::new(Mutex::new(VecDeque::new())),
@@ -4925,11 +5049,14 @@ unsafe fn run_window() -> windows::core::Result<()> {
             account_share: ShareState::default(),
         };
         main.initialize_controls();
-        if main.settings.account_configured {
+        main.requested_share = ShareAccess::resume(
+            &main.settings,
+            main.local_identity.as_ref().map(|device| device.id),
+            background && main.startup.enabled(),
+            post_update_options.as_ref().is_some_and(|options| options.resume_host_sharing),
+        );
+        if main.settings.account_configured || matches!(main.requested_share, Some(ShareAccess::Account(_))) {
             main.ensure_account();
-        }
-        if post_update_options.as_ref().is_some_and(|options| options.resume_host_sharing) {
-            main.toggle_sharing();
         }
         let webview = WebViewHost::try_create(window);
         let state = Box::new(WindowState {
@@ -4943,6 +5070,11 @@ unsafe fn run_window() -> windows::core::Result<()> {
         SetWindowLongPtrW(window, GWLP_USERDATA, std::ptr::from_ref(state.as_ref()) as isize);
         let _ = SetTimer(Some(window), TIMER_UPDATE_TICK, 5_000, None);
         let _ = SetTimer(Some(window), TIMER_TAILNET_TICK, 750, None);
+        {
+            let mut main = state.main.borrow_mut();
+            main.refresh_sharing_summary();
+            main.resume_sharing();
+        }
         let minimize = background || post_update_options.is_some_and(|options| options.minimize_on_launch);
         let in_tray = state.tray.refresh(state.main.borrow().account_share.sharing);
         if !minimize || !in_tray {
@@ -5043,6 +5175,49 @@ fn share_qr_port(configured: &str, share: &ShareState) -> Option<u16> {
 #[cfg(test)]
 mod webview_tests {
     use super::*;
+
+    #[test]
+    fn login_requires_a_previous_listener_on_this_pc_and_an_enabled_startup() {
+        let device = Uuid::new_v4();
+        let mut settings = Settings::default();
+        assert_eq!(ShareAccess::resume(&settings, Some(device), true, false), None);
+        assert_eq!(ShareAccess::resume(&settings, Some(device), false, true), None);
+        settings.host_code = Some("test-only".into());
+        assert_eq!(ShareAccess::resume(&settings, Some(device), true, false), None);
+        assert_eq!(ShareAccess::resume(&settings, Some(device), false, true), Some(ShareAccess::Pairing));
+        settings.login_sharing = ShareAccess::Pairing.for_login(device);
+        assert_eq!(ShareAccess::resume(&settings, Some(device), false, false), None);
+        assert_eq!(ShareAccess::resume(&settings, None, true, false), None);
+        assert_eq!(ShareAccess::resume(&settings, Some(Uuid::new_v4()), true, false), None);
+        assert_eq!(ShareAccess::resume(&settings, Some(device), true, false), Some(ShareAccess::Pairing));
+    }
+
+    #[test]
+    fn account_sharing_waits_for_the_same_membership_and_never_falls_back_to_pairing() {
+        let device = Uuid::new_v4();
+        let mut state = Snapshot::default();
+        state.phase = Phase::LoggedIn;
+        state.account = Some(super::super::account::Profile { id: Uuid::new_v4(), username: "user".into(), name: "User".into() });
+        let mut settings = Settings::default();
+        settings.account_configured = true;
+        let mut restored = ShareAccess::resume(&settings, Some(device), false, true).unwrap();
+        assert!(restored.for_login(device).is_none());
+        assert!(matches!(restored.account_ready(Some(&state)), Ok(true)));
+        settings.login_sharing = restored.for_login(device);
+        settings.host_code = Some("test-only".into());
+        let mut access = ShareAccess::resume(&settings, Some(device), true, false).unwrap();
+        assert_eq!(access, restored);
+        assert!(matches!(access.account_ready(None), Ok(false)));
+        state.phase = Phase::LoggingIn;
+        assert!(matches!(access.account_ready(Some(&state)), Ok(false)));
+        for phase in [Phase::Suspended, Phase::LoggedOut] {
+            state.phase = phase;
+            assert!(access.account_ready(Some(&state)).is_err());
+        }
+        state.phase = Phase::LoggedIn;
+        state.account.as_mut().unwrap().id = Uuid::new_v4();
+        assert!(access.account_ready(Some(&state)).is_err());
+    }
 
     #[test]
     fn id_connection_prompt_delivers_only_the_target_once_per_request() {

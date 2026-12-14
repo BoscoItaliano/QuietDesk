@@ -16,7 +16,7 @@ pub(super) struct IdSession {
 
 impl IdSession {
     pub fn new(account: Account, member: Membership, id: SessionId) -> Self {
-        let notes = account.notes_snapshot().and_then(|state| super::session_notes::Scope::from(&state)).filter(|scope| scope.member == member);
+        let notes = account.current_snapshot().and_then(|state| super::session_notes::Scope::from(&state)).filter(|scope| scope.member == member);
         Self { account, member, id, started: None, notes, result: Some("failed"), report_delay: Duration::ZERO }
     }
 
