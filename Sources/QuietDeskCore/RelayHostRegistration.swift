@@ -70,7 +70,9 @@ public final class RelayHostRegistration: @unchecked Sendable {
     private let trustedCertificate: RelayNodeCertificate?
     private let leafPin: RelayLeafPin?
     /// Requests share one resumable session when the node offers `mux1`; otherwise each opens its own connection.
-    private lazy var link = RelayMuxLink(endpoint: endpoint, queue: queue, credential: credential) {
+    private lazy var link = RelayMuxLink(
+        scope: RelayMuxScope(endpoint: endpoint, authorities: authorities, certificate: trustedCertificate, leafPin: leafPin),
+        queue: queue, credential: credential) {
         [endpoint, queue, authorities, trustedCertificate, leafPin] in
         try RelayTLSChannel(endpoint: endpoint, queue: queue, certificateAuthorities: authorities,
                             trustedCertificate: trustedCertificate, leafPin: leafPin)

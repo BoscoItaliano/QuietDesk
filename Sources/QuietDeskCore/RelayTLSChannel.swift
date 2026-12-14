@@ -34,7 +34,7 @@ public final class RelayTLSChannel: @unchecked Sendable {
     private let connection: NWConnection?
     /// Set instead of `connection` when the channel is one stream of a multiplexed session.
     private let stream: RelayMuxStream?
-    private let endpoint: RelayEndpoint?
+    private let muxScope: RelayMuxScope?
     private let usesProxy: Bool
     private var started = false
     private var ready = false
@@ -70,7 +70,8 @@ public final class RelayTLSChannel: @unchecked Sendable {
 
     public init(endpoint: RelayEndpoint, queue: DispatchQueue, certificateAuthorities: [Data] = [],
                 trustedCertificate: RelayNodeCertificate? = nil, leafPin: RelayLeafPin? = nil) throws {
-        self.queue = queue; self.endpoint = endpoint; stream = nil
+        self.queue = queue; stream = nil
+        muxScope = RelayMuxScope(endpoint: endpoint, authorities: certificateAuthorities, certificate: trustedCertificate, leafPin: leafPin)
         let tls = NWProtocolTLS.Options()
         let options = tls.securityProtocolOptions
         sec_protocol_options_set_min_tls_protocol_version(options, .TLSv12)
@@ -120,7 +121,7 @@ public final class RelayTLSChannel: @unchecked Sendable {
     }
 
     init(stream: RelayMuxStream, queue: DispatchQueue) {
-        self.queue = queue; self.stream = stream; connection = nil; endpoint = nil; usesProxy = false
+        self.queue = queue; self.stream = stream; connection = nil; muxScope = nil; usesProxy = false
     }
 
     var multiplexed: Bool { stream != nil }
@@ -307,8 +308,8 @@ public final class RelayTLSChannel: @unchecked Sendable {
                         guard let self, self.readID == id else { return }
                         do {
                             let message = try RelayMessage.decode(body)
-                            if let endpoint = self.endpoint, message.capabilities?.contains("mux1") == true {
-                                RelayMuxSupport.remember(endpoint)
+                            if let scope = self.muxScope, message.capabilities?.contains("mux1") == true {
+                                RelayMuxSupport.remember(scope)
                             }
                             let callback = self.readCompletion; self.readCompletion = nil; self.readID = nil; self.readDeadline = 0
                             callback?(.success(message))

@@ -31,6 +31,7 @@ type SessionViewer struct {
 }
 
 type RelayRoute struct {
+	Mux1       bool    `json:"mux1,omitempty"`
 	Node       string  `json:"node"`
 	Endpoint   string  `json:"endpoint"`
 	CertSHA256 *string `json:"certSHA256"`

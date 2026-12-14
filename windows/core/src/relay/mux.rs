@@ -115,7 +115,20 @@ impl Drop for MuxClient {
 impl MuxClient {
     /// Opens a session. A relay `error` reply means the node does not offer sessions to this credential.
     pub(super) async fn connect(endpoint: &RelayEndpoint, trust: &RelayTrust, credential: &RelayCredential) -> Result<Self> {
+        Self::negotiate(endpoint, trust, credential, false).await?.ok_or_else(|| DeskError::invalid("中继会话不受支持"))
+    }
+
+    pub(super) async fn negotiate(endpoint: &RelayEndpoint, trust: &RelayTrust, credential: &RelayCredential, hinted: bool) -> Result<Option<Self>> {
         let (transport, reply) = credential.open(endpoint, trust, RelayMessage::new(RelayOp::Mux), Duration::from_secs(5)).await?;
+        if hinted && reply.op == RelayOp::Error && reply.error.as_deref() == Some("unsupported") {
+            return Ok(None);
+        }
+        if hinted && reply.op == RelayOp::MuxReady {
+            credential.require_capability(&reply)?;
+            if !reply.capabilities.as_ref().is_some_and(|caps| caps.iter().any(|cap| cap == "mux1")) {
+                return Ok(None);
+            }
+        }
         let (Some(session), Some(secret)) = (reply.session.filter(|id| id.len() == 64), reply.resume.filter(|secret| secret.len() == 32)) else {
             return Err(match reply.op {
                 RelayOp::Error => credential.rejection(reply.error.as_deref()),
@@ -140,7 +153,7 @@ impl MuxClient {
             }
             run.state.lock().unwrap().kill();
         });
-        Ok(Self { shared })
+        Ok(Some(Self { shared }))
     }
 
     /// Opens a stream that behaves like a fresh connection to the node.

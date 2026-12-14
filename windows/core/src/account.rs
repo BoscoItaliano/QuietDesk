@@ -150,10 +150,12 @@ pub struct TeamRoutePlan {
     pub routes: Vec<AccountRoute>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Serialize, Deserialize)]
 pub struct AccountRelayRoute {
     #[serde(rename = "relayAttempt", default, skip_serializing)]
     pub relay_attempt: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub mux1: bool,
     pub node: String,
     pub endpoint: String,
     #[serde(rename = "certSHA256")]
@@ -161,6 +163,17 @@ pub struct AccountRelayRoute {
     #[serde(rename = "deviceID")]
     pub device_id: Uuid,
     pub udp: Option<bool>,
+}
+
+// Reconnect matching must ignore the ephemeral route plan handle and capability hint.
+impl PartialEq for AccountRelayRoute {
+    fn eq(&self, other: &Self) -> bool {
+        self.node == other.node
+            && self.endpoint == other.endpoint
+            && self.cert_sha256 == other.cert_sha256
+            && self.device_id == other.device_id
+            && self.udp == other.udp
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

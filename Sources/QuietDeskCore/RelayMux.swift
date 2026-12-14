@@ -1,40 +1,58 @@
 import Foundation
 
-/// Nodes seen advertising `mux1`. A node that refuses a session is forgotten.
+struct RelayMuxScope: Equatable {
+    let endpoint: RelayEndpoint
+    let authorities: [Data]
+    let certificate: RelayNodeCertificate?
+    let leafPin: RelayLeafPin?
+}
+
+/// Advertisements are scoped to the exact TLS trust settings used to obtain them.
 enum RelayMuxSupport {
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var nodes: Set<String> = []
+    nonisolated(unsafe) private static var nodes: [(scope: RelayMuxScope, expires: DispatchTime)] = []
 
-    static func contains(_ endpoint: RelayEndpoint) -> Bool { lock.withLock { nodes.contains(endpoint.address) } }
-    static func remember(_ endpoint: RelayEndpoint) {
+    static func contains(_ scope: RelayMuxScope) -> Bool {
+        lock.withLock { nodes.contains { $0.scope == scope && $0.expires > .now() } }
+    }
+    static func remember(_ scope: RelayMuxScope) {
         lock.withLock {
-            if nodes.count >= 32 { nodes.removeAll() }
-            nodes.insert(endpoint.address)
+            nodes.removeAll { $0.scope == scope || $0.expires <= .now() }
+            if nodes.count >= 32 { nodes.removeFirst() }
+            nodes.append((scope, .now() + 600))
         }
     }
-    static func forget(_ endpoint: RelayEndpoint) { lock.withLock { _ = nodes.remove(endpoint.address) } }
+    static func forget(_ scope: RelayMuxScope) { lock.withLock { nodes.removeAll { $0.scope == scope } } }
 }
 
 /// The session one host registration or viewer bridge shares among its requests. Confined to `queue`.
 final class RelayMuxLink {
-    private let endpoint: RelayEndpoint
+    private let scope: RelayMuxScope
     private let queue: DispatchQueue
     private let credential: RelayAccessCredential
     private let makeTransport: () throws -> RelayTLSChannel
     /// Bulk circuits get a session of their own so their loss recovery cannot stall signaling and control.
     private var session: RelayMuxSession?, bulkSession: RelayMuxSession?
 
-    init(endpoint: RelayEndpoint, queue: DispatchQueue, credential: RelayAccessCredential,
+    init(scope: RelayMuxScope, queue: DispatchQueue, credential: RelayAccessCredential,
          makeTransport: @escaping () throws -> RelayTLSChannel) {
-        self.endpoint = endpoint; self.queue = queue; self.credential = credential; self.makeTransport = makeTransport
+        self.scope = scope; self.queue = queue; self.credential = credential; self.makeTransport = makeTransport
+    }
+
+    /// Negotiate on the transport that will carry the first stream. A hint grants no authority.
+    func prepare(_ completion: @escaping (Result<RelayMessage, Error>) -> Void) {
+        let created = RelayMuxSession(scope: scope, queue: queue, credential: credential, makeTransport: makeTransport)
+        session = created
+        created.onPrepared = completion
+        created.connect()
     }
 
     /// A channel that behaves like a fresh connection to the node, or nil when the node offers no sessions.
     func channel(bulk: Bool = false) -> RelayTLSChannel? {
-        guard RelayMuxSupport.contains(endpoint) else { return nil }
         var current = bulk ? bulkSession : session
         if current?.usable != true {
-            let created = RelayMuxSession(endpoint: endpoint, queue: queue, credential: credential, makeTransport: makeTransport)
+            guard RelayMuxSupport.contains(scope) else { return nil }
+            let created = RelayMuxSession(scope: scope, queue: queue, credential: credential, makeTransport: makeTransport)
             current = created; created.connect()
             if bulk { bulkSession = created } else { session = created }
         }
@@ -58,7 +76,7 @@ final class RelayMuxSession {
     /// The node keeps a session without a transport for its registration grace, 30 seconds by default.
     private static let resumeFor = 30.0, linger = 30.0
 
-    private let endpoint: RelayEndpoint
+    private let scope: RelayMuxScope
     private let queue: DispatchQueue
     private let credential: RelayAccessCredential
     private let makeTransport: () throws -> RelayTLSChannel
@@ -79,11 +97,12 @@ final class RelayMuxSession {
     private var backoff = 0.25
     private var attempt = UUID()
 
+    var onPrepared: ((Result<RelayMessage, Error>) -> Void)?
     var usable: Bool { !dead }
 
-    init(endpoint: RelayEndpoint, queue: DispatchQueue, credential: RelayAccessCredential,
+    init(scope: RelayMuxScope, queue: DispatchQueue, credential: RelayAccessCredential,
          makeTransport: @escaping () throws -> RelayTLSChannel) {
-        self.endpoint = endpoint; self.queue = queue; self.credential = credential; self.makeTransport = makeTransport
+        self.scope = scope; self.queue = queue; self.credential = credential; self.makeTransport = makeTransport
     }
 
     deinit { timer?.cancel(); transport?.close() }
@@ -100,7 +119,8 @@ final class RelayMuxSession {
     func connect() {
         guard !dead, transport == nil else { return }
         attempt = UUID()
-        guard let channel = try? makeTransport() else { kill(); return }
+        let channel: RelayTLSChannel
+        do { channel = try makeTransport() } catch { kill(error); return }
         transport = channel
         channel.onReady = { [weak self, weak channel] in
             guard let self, let channel, self.transport === channel else { return }
@@ -110,7 +130,14 @@ final class RelayMuxSession {
                     // A failed read also closes the channel; an answer that is not muxReady is a refusal.
                     if case .failure(let error) = result, (error as? RelayTransportError)?.retryable == true { return }
                     guard self.identifier == nil else { self.kill(); return }
-                    RelayMuxSupport.forget(self.endpoint)
+                    RelayMuxSupport.forget(self.scope)
+                    if self.onPrepared != nil {
+                        switch result {
+                        case .success(let reply): self.kill(reply.error ?? .invalid)
+                        case .failure(let error): self.kill(error)
+                        }
+                        return
+                    }
                     // A wrong access key ends the requests as it would on their own connections. Anything else,
                     // a refused ticket included, may only mean the node no longer offers sessions: the requests
                     // end like a lost connection and the retry asks the node directly.
@@ -121,8 +148,15 @@ final class RelayMuxSession {
                 }
                 if self.identifier == nil {
                     guard let identifier = reply.session, let secret = reply.resume else { self.kill(); return }
+                    if self.onPrepared != nil {
+                        do { try self.credential.validateCapabilities(reply) }
+                        catch { self.kill(error); return }
+                        guard reply.capabilities?.contains("mux1") == true else { self.kill(RelayServiceError.unsupported); return }
+                    }
                     self.identifier = identifier; self.secret = secret
                     self.attach(channel, resumed: false)
+                    let prepared = self.onPrepared; self.onPrepared = nil
+                    prepared?(.success(reply))
                 } else {
                     self.attach(channel, resumed: true)
                 }
@@ -231,6 +265,8 @@ final class RelayMuxSession {
         let channel = transport; transport = nil; attached = false; ready = false
         channel?.onClose = nil; channel?.close()
         for id in Array(streams.keys) { retire(id, error) }
+        let prepared = onPrepared; onPrepared = nil
+        prepared?(.failure(error ?? RelayTransportError.network))
     }
 
     /// Ends every stream now, so the node does not hold registrations and circuits for its grace.

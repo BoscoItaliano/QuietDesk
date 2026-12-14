@@ -98,7 +98,7 @@ func TestKernelsCompleteIDSessionWithLiveServiceAndRelay(t *testing.T) {
 		t.Fatal(err)
 	}
 	if plan.Mode != "code" || len(plan.Routes) != 1 || plan.Routes[0].Kind != "relay" ||
-		plan.Routes[0].RelayRoute == nil || plan.Routes[0].DeviceID != device.UUID {
+		plan.Routes[0].RelayRoute == nil || plan.Routes[0].DeviceID != device.UUID || !plan.Routes[0].Mux1 || plan.Routes[0].RelayAttempt == "" {
 		t.Fatal("server did not produce a scoped relay offer")
 	}
 	renewed, err := viewer.ViewerTicket(t.Context(), "", plan.Session)

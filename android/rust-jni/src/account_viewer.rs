@@ -474,15 +474,18 @@ async fn open_relay(
             Ok(ticket.ticket)
         }
     });
-    RelayViewerBridge::start(RelayViewerConfig {
-        endpoint,
-        credential,
-        device_id: route.device_id,
-        trust,
-        udp_enabled: allow_udp && route.udp != Some(false),
-        peer_assist: RelayPeerAssistMode::On,
-        on_peer_path: None,
-    })
+    RelayViewerBridge::start_with_mux_hint(
+        RelayViewerConfig {
+            endpoint,
+            credential,
+            device_id: route.device_id,
+            trust,
+            udp_enabled: allow_udp && route.udp != Some(false),
+            peer_assist: RelayPeerAssistMode::On,
+            on_peer_path: None,
+        },
+        route.mux1,
+    )
     .await
 }
 

@@ -172,7 +172,7 @@ public enum AccountIDConnection {
                 guard entry.matches(reply.route) else { throw invalidRoute }
                 return reply.ticket
             }, deviceID: entry.deviceID, udpEnabled: route.udp ?? false,
-            leafPin: RelayLeafPin(sha256: entry.certSHA256), peerAssist: peerAssist)
+            leafPin: RelayLeafPin(sha256: entry.certSHA256), peerAssist: peerAssist, muxHint: route.muxHint)
         do {
             let port: UInt16 = try await CallbackOperation.run { finish in
                 relay.onReady = { finish(.success($0)) }

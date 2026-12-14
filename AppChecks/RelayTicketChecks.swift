@@ -254,7 +254,8 @@ private enum RelayTicketChecks {
             ownerKey: PairingKey.generate().data, localPort: localPort, leafPin: pin)
         defer { registration.stop() }
         try await registered(registration)
-        let bridge = try RelayViewerBridge(endpoint: endpoint, credential: sources.viewer, deviceID: hostID, udpEnabled: false, leafPin: pin)
+        let bridge = try RelayViewerBridge(endpoint: endpoint, credential: sources.viewer, deviceID: hostID,
+                                           udpEnabled: false, leafPin: pin, muxHint: true)
         defer { bridge.stop() }
         let bridgePort = try await startBridge(bridge)
         let plain = NWConnection(host: "127.0.0.1", port: bridgePort, using: .tcp)
@@ -269,8 +270,8 @@ private enum RelayTicketChecks {
         try await echo(control, payload: [17, 88])
         try requireTicket(localHost.roles.read().contains(.control), "After QDPX EOF, QDPT did not reach account control on the same bridge")
         let first = sources.counts
-        try requireTicket(first.host == 4 && first.viewer == 4,
-                          "Ticket providers were not invoked for each registration, inspection, session and initial circuit: \(first)")
+        try requireTicket(first.host == 4 && first.viewer == 3,
+                          "Expected one authenticated viewer mux and two circuits without separate inspection: \(first)")
         print("PASS ticket registration, accept, real QDAX EOF and QDPT control survive on one bridge")
 
         try Data(String(start + 16).utf8).write(to: directory.appendingPathComponent("ticket-clock"), options: .atomic)

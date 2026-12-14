@@ -20,11 +20,14 @@ public final class RelayViewerBridge: @unchecked Sendable {
     private let trustedCertificate: RelayNodeCertificate?
     private let leafPin: RelayLeafPin?
     /// Requests share one resumable session when the node offers `mux1`; otherwise each opens its own connection.
-    private lazy var link = RelayMuxLink(endpoint: endpoint, queue: queue, credential: credential) {
+    private lazy var link = RelayMuxLink(
+        scope: RelayMuxScope(endpoint: endpoint, authorities: authorities, certificate: trustedCertificate, leafPin: leafPin),
+        queue: queue, credential: credential) {
         [endpoint, queue, authorities, trustedCertificate, leafPin] in
         try RelayTLSChannel(endpoint: endpoint, queue: queue, certificateAuthorities: authorities,
                             trustedCertificate: trustedCertificate, leafPin: leafPin)
     }
+    private let muxHint: Bool
     private let udpEnabled: Bool
     private let preferredLoopbackPort: UInt16?
     private var bindAttempts = 0
@@ -81,7 +84,8 @@ public final class RelayViewerBridge: @unchecked Sendable {
     public init(endpoint: RelayEndpoint, credential: RelayAccessCredential, deviceID: UUID, udpEnabled: Bool = true,
                 certificateAuthorities: [Data] = [], trustedCertificate: RelayNodeCertificate? = nil, leafPin: RelayLeafPin? = nil,
                 preferredLoopbackPort: UInt16? = nil, peerAssist: RelayPeerAssistMode = .off,
-                peerInterfaceCandidates: Bool = true) throws {
+                peerInterfaceCandidates: Bool = true, muxHint: Bool = false) throws {
+        self.muxHint = muxHint
         try credential.validateConfiguration()
         self.endpoint = endpoint; self.credential = credential; self.deviceID = deviceID
         let proxyRequired = OutboundProxyRouting.required(.relay)
@@ -174,6 +178,20 @@ public final class RelayViewerBridge: @unchecked Sendable {
             startTCPListener()
             return
         }
+        if muxHint {
+            link.prepare { [weak self] result in
+                guard let self, !self.stopped else { return }
+                switch result {
+                case .success(let reply): self.confirmedTicketSupport(reply)
+                case .failure(let error) where (error as? RelayServiceError) == .unsupported:
+                    self.inspectTicketSupport()
+                case .failure(let error): self.fail(error)
+                }
+            }
+        } else { inspectTicketSupport() }
+    }
+
+    private func inspectTicketSupport() {
         ticketPreflight = Task { [weak self, endpoint, credential, authorities, trustedCertificate, leafPin] in
             let result: Result<RelayMessage, Error>
             do {
@@ -186,22 +204,25 @@ public final class RelayViewerBridge: @unchecked Sendable {
                 guard let self, !self.stopped else { return }
                 self.ticketPreflight = nil
                 switch result {
-                case .success(let reply):
-                    if reply.op == .nodeInfo {
-                        let entry = TicketSupport(endpoint: self.endpoint, authorities: self.authorities, certificate: self.trustedCertificate,
-                                                  leafPin: self.leafPin, serverVersion: reply.serverVersion,
-                                                  capabilities: reply.capabilities ?? [], expires: .now() + 600)
-                        Self.ticketSupportLock.withLock {
-                            if Self.ticketSupport.count >= 32 { Self.ticketSupport.removeFirst() }
-                            Self.ticketSupport.append(entry)
-                        }
-                    }
-                    self.onServerInfo?(reply.serverVersion, reply.capabilities ?? [])
-                    self.startTCPListener()
+                case .success(let reply): self.confirmedTicketSupport(reply)
                 case .failure(let error): self.fail(error)
                 }
             }
         }
+    }
+
+    private func confirmedTicketSupport(_ reply: RelayMessage) {
+        if reply.op == .nodeInfo || reply.op == .muxReady {
+            let entry = TicketSupport(endpoint: endpoint, authorities: authorities, certificate: trustedCertificate,
+                                      leafPin: leafPin, serverVersion: reply.serverVersion,
+                                      capabilities: reply.capabilities ?? [], expires: .now() + 600)
+            Self.ticketSupportLock.withLock {
+                if Self.ticketSupport.count >= 32 { Self.ticketSupport.removeFirst() }
+                Self.ticketSupport.append(entry)
+            }
+        }
+        onServerInfo?(reply.serverVersion, reply.capabilities ?? [])
+        startTCPListener()
     }
 
     private func startTCPListener() {

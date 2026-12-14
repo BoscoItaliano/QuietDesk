@@ -360,11 +360,23 @@ public struct AccountRoutePlan: Codable, Equatable, Sendable {
         public let relay: AccountRelayRoute?
         // Ephemeral kernel handle. Never encode it into a saved plan.
         let relayAttempt: String?
+        let muxHint: Bool
         public let udp: Bool?
 
         public var usesDirectSocket: Bool { kind == .lan || kind == .publicDirect }
 
-        private enum CodingKeys: String, CodingKey { case kind, host, line, ip, port, udp, relayAttempt }
+        // Per-attempt authorization and hints do not change the reconnect destination.
+        public static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.kind == rhs.kind && lhs.host == rhs.host && lhs.line == rhs.line && lhs.ip == rhs.ip &&
+                lhs.port == rhs.port && lhs.relay == rhs.relay && lhs.udp == rhs.udp
+        }
+
+        public func hash(into hasher: inout Hasher) {
+            hasher.combine(kind); hasher.combine(host); hasher.combine(line); hasher.combine(ip)
+            hasher.combine(port); hasher.combine(relay); hasher.combine(udp)
+        }
+
+        private enum CodingKeys: String, CodingKey { case kind, host, line, ip, port, udp, relayAttempt, mux1 }
 
         public init(from decoder: any Decoder) throws {
             let fields = try decoder.container(keyedBy: CodingKeys.self)
@@ -374,6 +386,7 @@ public struct AccountRoutePlan: Codable, Equatable, Sendable {
             ip = try fields.decodeIfPresent(String.self, forKey: .ip)
             udp = try fields.decodeIfPresent(Bool.self, forKey: .udp)
             relayAttempt = try fields.decodeIfPresent(String.self, forKey: .relayAttempt)
+            muxHint = try fields.decodeIfPresent(Bool.self, forKey: .mux1) == true
             if kind == .relay {
                 port = 0
                 relay = try AccountRelayRoute(from: decoder)

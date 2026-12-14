@@ -1928,8 +1928,19 @@ pub struct RelayViewerBridge {
 
 impl RelayViewerBridge {
     pub async fn start(config: RelayViewerConfig) -> Result<Self> {
+        Self::start_with_mux_hint(config, false).await
+    }
+
+    pub async fn start_with_mux_hint(config: RelayViewerConfig, mux_hint: bool) -> Result<Self> {
+        let link = RelayLink::default();
         if config.credential.uses_ticket() && !ticket_support_known(&config.endpoint, &config.trust) {
-            inspect_relay_node(&config.endpoint, &config.credential, &config.trust, None).await?;
+            let prepared = if mux_hint { mux::MuxClient::negotiate(&config.endpoint, &config.trust, &config.credential, true).await? } else { None };
+            if let Some(session) = prepared {
+                remember_mux_support(&config.endpoint, &config.trust);
+                *link.session.lock().await = Some(session);
+            } else {
+                inspect_relay_node(&config.endpoint, &config.credential, &config.trust, None).await?;
+            }
             remember_ticket_support(&config.endpoint, &config.trust);
         } else if !config.credential.uses_ticket() && !MUX_SUPPORT.lock().unwrap().contains(&mux_support_key(&config.endpoint, &config.trust)) {
             // No reply an access-key viewer otherwise sees lists capabilities; this bridge's first circuits do not wait for the answer.
@@ -1959,8 +1970,6 @@ impl RelayViewerBridge {
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let last_error = Arc::new(Mutex::new(None));
         let setups = Arc::new(ViewerSetups::default());
-        let link = RelayLink::default();
-
         let cfg_tcp = config.clone();
         let err_tcp = last_error.clone();
         let pending = setups.clone();

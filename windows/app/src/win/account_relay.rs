@@ -76,16 +76,19 @@ pub(super) async fn viewer_bridge(
             Ok(reply.ticket)
         }
     });
-    RelayViewerBridge::start(RelayViewerConfig {
-        endpoint,
-        credential,
-        device_id: route.device_id,
-        trust,
-        // The host binds DTLS during its desktop session. The authenticated media offer enables the UDP lease.
-        udp_enabled: true,
-        peer_assist: RelayPeerAssistMode::Automatic,
-        on_peer_path: Some(Arc::new(on_peer_path)),
-    })
+    RelayViewerBridge::start_with_mux_hint(
+        RelayViewerConfig {
+            endpoint,
+            credential,
+            device_id: route.device_id,
+            trust,
+            // The host binds DTLS during its desktop session. The authenticated media offer enables the UDP lease.
+            udp_enabled: route.udp != Some(false),
+            peer_assist: RelayPeerAssistMode::Automatic,
+            on_peer_path: Some(Arc::new(on_peer_path)),
+        },
+        route.mux1,
+    )
     .await
 }
 

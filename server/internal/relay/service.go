@@ -393,6 +393,8 @@ func (s *Service) sign(ctx context.Context, tx *sql.Tx, node Node, kind wire.Tic
 	if target == "" {
 		target = device
 	}
-	return wire.RelayTicketResponse{RelayRoute: wire.RelayRoute{Node: node.ID, Endpoint: node.Address,
+	mux := kind == wire.TicketViewer && node.Health.Ticket && node.Health.CheckedAt > s.Ring.Clock.Now().Add(-healthLifetime).Unix() &&
+		slices.Contains(node.Health.Capabilities, "mux1")
+	return wire.RelayTicketResponse{RelayRoute: wire.RelayRoute{Node: node.ID, Endpoint: node.Address, Mux1: mux,
 		CertSHA256: node.CertSHA256, DeviceID: target, Ticket: ticket}, Exp: exp}, kid, nil
 }
