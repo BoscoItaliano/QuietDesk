@@ -24,6 +24,8 @@ struct MobilePointerAids: View {
                     .position(x: geometry.size.width / 2, y: geometry.size.height - 46)
                     MobileMouseButton(session: session, button: 2, title: "鼠标中键")
                         .position(x: geometry.size.width - 77, y: wheelY)
+                    MobilePointerWheel(session: session)
+                        .position(x: geometry.size.width - 25, y: wheelY)
                 } else if virtualMouse {
                     Button { expanded = true } label: {
                         Image(systemName: "computermouse.fill").font(.system(size: 20))
@@ -33,10 +35,8 @@ struct MobilePointerAids: View {
                     }
                     .buttonStyle(.plain).accessibilityLabel("展开虚拟鼠标")
                     .accessibilityIdentifier("expandVirtualMouse")
-                    .position(x: geometry.size.width - 77, y: wheelY)
-                }
-                MobilePointerWheel(session: session)
                     .position(x: geometry.size.width - 25, y: wheelY)
+                }
             }
         }
     }
@@ -74,7 +74,12 @@ private struct MobileVirtualMouse: View {
     @AppStorage("mobile.virtualMouse.anchorY") private var anchorY = 0.5
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dragOrigin: CGPoint?
-    @State private var transientCorner: CGPoint?
+    @State private var tip: CGPoint?
+    @State private var touchingHandle = false
+    @State private var handleMoved = false
+    @State private var wheelStartY: CGFloat = 0
+    @AppStorage("mobile.virtualMouse.tipX") private var savedX: Double = -1
+    @AppStorage("mobile.virtualMouse.tipY") private var savedY: Double = -1
     @State private var movingBody = false
     @State private var button: Int?
     @State private var wheelPressed = false
@@ -82,30 +87,36 @@ private struct MobileVirtualMouse: View {
     @State private var leftTapRegion = false
     @State private var wheelTask: Task<Void, Never>?
     @GestureState private var touching = false
-    private let width: CGFloat = 100
-    private let height: CGFloat = 112
-    private let margin: CGFloat = 8
+    private let width = MobileMouseGeometry.shell.width
+    private let height = MobileMouseGeometry.shell.height
 
-    private var range: CGSize {
-        CGSize(width: max(0, size.width - width - 2 * margin),
-               height: max(0, size.height - height - 2 * margin))
+    private var initialTip: CGPoint {
+        if savedX >= 0 && savedY >= 0 {
+            return CGPoint(x: size.width * savedX, y: size.height * savedY)
+        }
+        return CGPoint(x: 8 + max(0, size.width - width - 16) * anchorX - MobileMouseGeometry.gap,
+                       y: 8 + max(0, size.height - height - 16) * anchorY)
     }
 
     private var corner: CGPoint {
-        clamp(transientCorner ?? CGPoint(x: margin + range.width * anchorX,
-                                        y: margin + range.height * anchorY))
+        MobileMouseGeometry.corner(for: tip ?? initialTip, in: size)
     }
 
-    private func clamp(_ point: CGPoint) -> CGPoint {
-        CGPoint(x: min(margin + range.width, max(margin, point.x)),
-                y: min(margin + range.height, max(margin, point.y)))
+    private func positionPointer(_ point: CGPoint, dragging: Bool) {
+        tip = mapping.move(MobileMouseGeometry.bounded(point, in: size), dragging: dragging)
+    }
+
+    private func savePosition() {
+        guard let tip, size.width > 1, size.height > 1 else { return }
+        savedX = min(1, max(0, tip.x / size.width))
+        savedY = min(1, max(0, tip.y / size.height))
     }
 
     var body: some View {
         ZStack(alignment: .topLeading) {
             mouse
                 .frame(width: width, height: height)
-                .scaleEffect(!reduceMotion && (movingBody || button != nil) ? 1.045 : 1)
+                .scaleEffect(!reduceMotion && (movingBody || button != nil) ? 1.015 : 1)
                 .shadow(color: .black.opacity(movingBody ? 0.45 : 0.18), radius: movingBody ? 10 : 3, y: movingBody ? 5 : 1)
                 .contentShape(RoundedRectangle(cornerRadius: 36))
                 .gesture(drag)
@@ -119,6 +130,8 @@ private struct MobileVirtualMouse: View {
                 .accessibilityAction(named: Text("滚轮向下")) { session.sendScroll(deltaX: 0, deltaY: -48) }
             Button { release(); close() } label: {
                 Image(systemName: "xmark").font(.system(size: 16, weight: .medium))
+                    .frame(width: 25, height: 25)
+                    .background(.black.opacity(0.45), in: Circle())
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
@@ -128,8 +141,11 @@ private struct MobileVirtualMouse: View {
                       y: max(22, corner.y - 10))
         }
         .coordinateSpace(name: "virtualMouseStage")
-        .onAppear { _ = mapping.move(corner, dragging: false) }
-        .onChange(of: size) { _, _ in release() }
+        .onAppear { positionPointer(initialTip, dragging: false) }
+        .onChange(of: size) { _, _ in
+            release()
+            positionPointer(initialTip, dragging: false)
+        }
         .onChange(of: touching) { _, active in if !active { release() } }
         .onDisappear { release() }
     }
@@ -140,7 +156,13 @@ private struct MobileVirtualMouse: View {
             let shape = UnevenRoundedRectangle(topLeadingRadius: 36, bottomLeadingRadius: 42,
                                                bottomTrailingRadius: 42, topTrailingRadius: 36).path(in: rect)
             context.fill(shape, with: .color(MobilePalette.Session.mouseFill))
-            if let button, button != 2 {
+            if movingBody {
+                var highlight = context
+                highlight.clip(to: shape)
+                highlight.fill(Path(CGRect(x: 0, y: height * 0.56, width: width, height: height * 0.44)),
+                               with: .color(MobilePalette.Session.accent.opacity(0.52)))
+            }
+            if let button {
                 var highlight = context
                 highlight.clip(to: shape)
                 highlight.fill(Path(CGRect(x: button == 0 ? 0 : width / 2, y: 0,
@@ -158,8 +180,8 @@ private struct MobileVirtualMouse: View {
             for (index, box) in [CGRect(x: width / 2 - 13, y: 6 + wheelOffset, width: 26, height: 33),
                                  CGRect(x: width / 2 - 12, y: height * 0.56 - 12, width: 24, height: 24)].enumerated() {
                 let path = Path(roundedRect: box, cornerRadius: 8)
-                let active = index == 0 ? wheelPressed : button == 2 || movingBody
-                context.fill(path, with: .color(active ? MobilePalette.Session.wheelThumb : MobilePalette.Session.mouseFill))
+                let active = index == 0 ? wheelPressed : touchingHandle
+                context.fill(path, with: .color(active ? MobilePalette.Session.accent : MobilePalette.Session.mouseFill))
                 context.stroke(path, with: .color(MobilePalette.Session.mouseLine), lineWidth: 2)
             }
             triangle(&context, y: 16 + wheelOffset, up: true)
@@ -188,17 +210,22 @@ private struct MobileVirtualMouse: View {
             .updating($touching) { _, active, _ in active = true }
             .onChanged { value in
                 if dragOrigin == nil {
-                    dragOrigin = corner
+                    if let tip { positionPointer(tip, dragging: false) }
+                    dragOrigin = tip ?? initialTip
                     let x = value.startLocation.x - corner.x
                     let y = value.startLocation.y - corner.y
                     if abs(x - width / 2) < 16 && y < 43 {
+                        wheelStartY = y
                         wheelPressed = true
                     } else if abs(x - width / 2) < 13 && abs(y - height * 0.56) < 12 {
-                        button = 2
-                        session.setMouseDown(true, button: 2)
+                        touchingHandle = true
+                        mapping.controller?.setMovingHandle(true)
                     } else if y < height * 0.56 {
-                        button = x < width / 2 ? 0 : 1
-                        session.setMouseDown(true, button: button!)
+                        let side = x < width / 2 ? 0 : 1
+                        button = side
+                        session.setMouseDown(true, button: side)
+                    } else {
+                        movingBody = true
                     }
                     return
                 }
@@ -209,25 +236,22 @@ private struct MobileVirtualMouse: View {
                     if abs(wheelDisplacement) > 4 && wheelTask == nil { beginWheel() }
                     return
                 }
-                guard button != 2, let origin = dragOrigin else { return }
-                if button == nil {
-                    guard movingBody || hypot(value.translation.width, value.translation.height) > 5 else { return }
-                    movingBody = true
+                guard let origin = dragOrigin else { return }
+                if touchingHandle {
+                    guard handleMoved || hypot(value.translation.width, value.translation.height) > 5 else { return }
+                    handleMoved = true
                 }
-                let target = clamp(CGPoint(x: origin.x + value.translation.width, y: origin.y + value.translation.height))
-                transientCorner = target
-                _ = mapping.move(target, dragging: button != nil)
+                positionPointer(CGPoint(x: origin.x + value.translation.width, y: origin.y + value.translation.height),
+                                dragging: button != nil)
             }
             .onEnded { value in
-                if wheelPressed && !leftTapRegion
-                    && hypot(value.translation.width, value.translation.height) <= 5 {
-                    let y = value.startLocation.y - (dragOrigin?.y ?? corner.y)
-                    session.sendScroll(deltaX: 0, deltaY: y < 22 ? 48 : -48)
+                let isTap = hypot(value.translation.width, value.translation.height) <= 5
+                if wheelPressed && !leftTapRegion && isTap {
+                    session.sendScroll(deltaX: 0, deltaY: wheelStartY < 22 ? 48 : -48)
+                } else if touchingHandle && !handleMoved && isTap {
+                    session.click(button: 2)
                 }
-                if let point = transientCorner {
-                    if range.width > 0 { anchorX = (point.x - margin) / range.width }
-                    if range.height > 0 { anchorY = (point.y - margin) / range.height }
-                }
+                savePosition()
                 release()
             }
     }
@@ -249,7 +273,9 @@ private struct MobileVirtualMouse: View {
         if let button { session.setMouseDown(false, button: button) }
         button = nil
         dragOrigin = nil
-        transientCorner = nil
+        if touchingHandle { mapping.controller?.setMovingHandle(false) }
+        touchingHandle = false
+        handleMoved = false
         movingBody = false
         wheelPressed = false
         wheelDisplacement = 0

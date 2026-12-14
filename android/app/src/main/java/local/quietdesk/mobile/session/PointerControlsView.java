@@ -48,6 +48,7 @@ final class PointerControlsView extends FrameLayout {
         left.setVisibility(buttons);
         right.setVisibility(buttons);
         middle.setVisibility(buttons);
+        wheel.setVisibility(buttons);
         launcher.setVisibility(direct && showVirtualMouse ? VISIBLE : GONE);
     }
 
@@ -64,7 +65,9 @@ final class PointerControlsView extends FrameLayout {
         midParams.rightMargin = SessionWidgets.dp(getContext(), 54);
         midParams.topMargin = center - mid / 2;
         middle.setLayoutParams(midParams);
-        launcher.setLayoutParams(new FrameLayout.LayoutParams(midParams));
+        FrameLayout.LayoutParams launchParams = new FrameLayout.LayoutParams(midParams);
+        launchParams.rightMargin = SessionWidgets.dp(getContext(), 1);
+        launcher.setLayoutParams(launchParams);
         int trackHeight = SessionWidgets.dp(getContext(), 118);
         FrameLayout.LayoutParams wheelParams = new FrameLayout.LayoutParams(SessionWidgets.dp(getContext(), 48), trackHeight, Gravity.TOP | Gravity.END);
         wheelParams.rightMargin = SessionWidgets.dp(getContext(), 1);

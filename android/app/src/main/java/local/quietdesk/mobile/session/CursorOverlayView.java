@@ -31,6 +31,13 @@ public final class CursorOverlayView extends View {
     private int remoteWidth = 1920;
     private int remoteHeight = 1080;
     private boolean cursorVisible = true;
+    private boolean movingHandle;
+    private final Paint handlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+    void setMovingHandle(boolean active) {
+        movingHandle = active;
+        invalidate();
+    }
 
     public CursorOverlayView(Context context) {
         super(context);
@@ -105,7 +112,22 @@ public final class CursorOverlayView extends View {
         float px = (float) (normX * getWidth());
         float py = (float) (normY * getHeight());
 
-        if (cursorBitmap != null && !cursorBitmap.isRecycled()) {
+        if (movingHandle) {
+            float unit = getResources().getDisplayMetrics().density;
+            canvas.save();
+            canvas.translate(px, py);
+            canvas.scale(unit, unit);
+            handlePaint.setColor(SessionPalette.ACCENT);
+            handlePaint.setStrokeWidth(2.2f);
+            handlePaint.setStrokeCap(Paint.Cap.ROUND);
+            for (int i = 0; i < 4; i++) {
+                canvas.drawLine(0, 0, 0, -10, handlePaint);
+                canvas.drawLine(-3, -7, 0, -10, handlePaint);
+                canvas.drawLine(3, -7, 0, -10, handlePaint);
+                canvas.rotate(90);
+            }
+            canvas.restore();
+        } else if (cursorBitmap != null && !cursorBitmap.isRecycled()) {
             float scaleX = (float) getWidth() / remoteWidth;
             float scaleY = (float) getHeight() / remoteHeight;
             float scale = Math.max(0.65f, Math.min(2.2f, Math.min(scaleX, scaleY)));

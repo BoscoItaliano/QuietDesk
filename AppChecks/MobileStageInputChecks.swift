@@ -18,6 +18,17 @@ enum MobileStageInputChecks {
         precondition(functions.contains { $0.id == "grave" && $0.keyCode == 0x32 })
         precondition(functions.contains { $0.id == "del" && $0.keyCode == 0x75 })
 
+        for size in [CGSize(width: 375, height: 750), CGSize(width: 730, height: 320)] {
+            for x in [-30.0, 100, size.width + 32] {
+                for y in [-30.0, 110, size.height + 80] {
+                    let tip = MobileMouseGeometry.bounded(CGPoint(x: x, y: y), in: size)
+                    let frame = CGRect(origin: MobileMouseGeometry.corner(for: tip, in: size),
+                                       size: MobileMouseGeometry.shell)
+                    precondition(CGRect(origin: .zero, size: size).contains(frame) && !frame.contains(tip))
+                    precondition(frame.minY >= 32 && frame.maxX <= size.width - 8)
+                }
+            }
+        }
         var mouse = MobileHardwareMouseState()
         precondition(!mouse.acceptsInput(gate(), locked: false))
         mouse.hovering = true

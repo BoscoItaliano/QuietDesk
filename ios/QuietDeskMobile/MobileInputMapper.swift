@@ -19,6 +19,36 @@ public enum MobileTouchMode: String, CaseIterable, Equatable, Sendable {
     }
 }
 
+struct MobileMouseGeometry {
+    static let shell = CGSize(width: 110, height: 122)
+    static let gap: CGFloat = 24
+
+    static func bounded(_ point: CGPoint, in size: CGSize) -> CGPoint {
+        CGPoint(x: min(max(0, size.width - 1), max(0, point.x)),
+                y: min(max(0, size.height - 1), max(0, point.y)))
+    }
+
+    static func corner(for tip: CGPoint, in size: CGSize) -> CGPoint {
+        let right = max(0, size.width - shell.width - 8)
+        let bottom = max(0, size.height - shell.height - 8)
+        let top = min(32, bottom)
+        let room = right - tip.x
+        var x = min(right, tip.x + gap)
+        var y = min(bottom, max(top, tip.y))
+        // Let the tip travel to each edge independently of the shell and close target.
+        if room < gap {
+            if tip.y + gap <= bottom {
+                y = max(top, tip.y + gap - max(0, room))
+            } else if tip.x >= shell.width + gap {
+                x = tip.x - shell.width - gap
+            } else if tip.y >= shell.height + top {
+                y = max(top, tip.y - shell.height - gap)
+            }
+        }
+        return CGPoint(x: max(0, min(right, x)), y: max(0, min(bottom, y)))
+    }
+}
+
 struct MobileStageInputGate {
     let focused: Bool
     let blocked: Bool

@@ -931,13 +931,14 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 touchController.setMouseButtonDown(button, down);
             }
             @Override public void wheel(int lines) { touchController.rollMouseWheel(lines); }
+            @Override public void handle(boolean active) { cursorView.setMovingHandle(active); }
             @Override public void close() {
                 virtualMouse.cancel();
                 expandedVirtualMouse = false;
                 updateMouseControls();
             }
         });
-        FrameLayout.LayoutParams mouseParams = new FrameLayout.LayoutParams(dp(124), dp(186), Gravity.END | Gravity.CENTER_VERTICAL);
+        FrameLayout.LayoutParams mouseParams = new FrameLayout.LayoutParams(dp(110), dp(170), Gravity.END | Gravity.CENTER_VERTICAL);
         mouseParams.rightMargin = dp(8);
         mouseParams.bottomMargin = dp(24);
         stageLayout.addView(virtualMouse, mouseParams);
@@ -961,7 +962,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         if (!show && directExpanded) virtualMouse.cancel();
         virtualMouse.setVisibility(show && directExpanded ? View.VISIBLE : View.GONE);
         pointerControls.setMode(direct, showVirtualMouse);
-        pointerControls.setVisibility(show && (direct ? !directExpanded : showPointerButtons) ? View.VISIBLE : View.GONE);
+        pointerControls.setVisibility(show && (direct ? showVirtualMouse && !directExpanded : showPointerButtons) ? View.VISIBLE : View.GONE);
         touchController.setDirectMouseExpanded(show && directExpanded);
     }
 
@@ -1937,7 +1938,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
         if (!focused) {
             discardImeText();
             sendCommandJson("{\"op\":\"releaseInput\"}");
-            if (virtualMouse != null) clearAllStickyModifiers();
+            if (virtualMouse != null) {
+                virtualMouse.cancel();
+                clearAllStickyModifiers();
+            }
         }
         syncGameKeys();
         if (!focused && collaboration != null) {

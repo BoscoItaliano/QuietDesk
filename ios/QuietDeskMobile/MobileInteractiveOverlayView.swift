@@ -84,6 +84,8 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
         videoView.screenshotFrame(for: context)
     }
     private let cursorImageView = UIImageView()
+    private let handleCursor = UIImageView(image: UIImage(systemName: "arrow.up.and.down.and.arrow.left.and.right"))
+    private var movingHandle = false
     private let fallbackCursorLayer = CAShapeLayer()
     private let hiddenInput = MobileRemoteImeField()
     private let draggingLabel = UILabel()
@@ -172,6 +174,11 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
         cursorImageView.contentMode = .scaleToFill
         cursorImageView.isUserInteractionEnabled = false
         zoomContainer.addSubview(cursorImageView)
+        handleCursor.isUserInteractionEnabled = false
+        handleCursor.contentMode = .scaleAspectFit
+        handleCursor.tintColor = .systemBlue
+        handleCursor.isHidden = true
+        view.addSubview(handleCursor)
 
         configureHiddenKeyboardField()
         configureGestureRecognizers()
@@ -374,10 +381,17 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
         }
     }
 
+    func setMovingHandle(_ active: Bool) {
+        movingHandle = active
+        updateCursorOverlayPosition()
+    }
+
     private func updateCursorOverlayPosition() {
-        let showsDirectCursor = session.cursorEnabled && (virtualMouseExpanded || GCMouse.current != nil)
+        let showsDirectCursor = virtualMouseExpanded || (session.cursorEnabled && GCMouse.current != nil)
         let shouldShow = session.collaboration.mode == .mouse && session.effectiveCanControl && (session.touchMode == .trackpad || showsDirectCursor)
-        cursorImageView.isHidden = !shouldShow
+        let handle = virtualMouseExpanded && movingHandle && !surfaceBlocked && handleCursor.image != nil
+        cursorImageView.isHidden = !shouldShow || handle
+        handleCursor.isHidden = !shouldShow || !handle
         guard shouldShow else { return }
 
         let rect = videoView.frame
@@ -388,6 +402,10 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
 
         let px = rect.minX + CGFloat(session.localCursorX) * rect.width
         let py = rect.minY + CGFloat(session.localCursorY) * rect.height
+        if handle {
+            let center = zoomContainer.convert(CGPoint(x: px, y: py), to: view)
+            handleCursor.frame = CGRect(x: center.x - 11, y: center.y - 11, width: 22, height: 22)
+        }
 
         if let img = session.cursorImage, cursorImageView.image != nil {
             let w = CGFloat(img.logicalWidth) * cursorScale

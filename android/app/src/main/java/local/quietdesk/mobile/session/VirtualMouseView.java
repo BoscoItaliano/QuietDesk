@@ -19,6 +19,7 @@ final class VirtualMouseView extends View {
         void move(float x, float y, boolean dragging);
         void button(int button, boolean down);
         void wheel(int lines);
+        void handle(boolean active);
         void close();
     }
 
@@ -29,8 +30,8 @@ final class VirtualMouseView extends View {
     private boolean moving;
     private float downRawX;
     private float downRawY;
-    private float downLeft;
-    private float downTop;
+    private float tipX, tipY, startX, startY;
+    private boolean touchingHandle, handleMoved;
     private final AccessibilityNodeProvider accessibility = new AccessibilityNodeProvider() {
         @Override public AccessibilityNodeInfo createAccessibilityNodeInfo(int id) {
             if (id == View.NO_ID) {
@@ -110,7 +111,11 @@ final class VirtualMouseView extends View {
         paint.setColor(SessionPalette.LABEL);
         paint.setTextSize(SessionWidgets.dp(getContext(), 22));
         paint.setTextAlign(Paint.Align.CENTER);
-        canvas.drawText("×", w - SessionWidgets.dp(getContext(), 12), top - SessionWidgets.dp(getContext(), 2), paint);
+        float closeX = w - SessionWidgets.dp(getContext(), 14), closeY = top - SessionWidgets.dp(getContext(), 14);
+        paint.setColor(SessionPalette.POINTER_DISC);
+        canvas.drawCircle(closeX, closeY, SessionWidgets.dp(getContext(), 12), paint);
+        paint.setColor(SessionPalette.LABEL);
+        canvas.drawText("×", closeX, closeY - (paint.ascent() + paint.descent()) / 2, paint);
         canvas.save();
         canvas.translate(0, top);
         float divider = h * .56f;
@@ -122,19 +127,28 @@ final class VirtualMouseView extends View {
                 new float[] {w * .37f, w * .37f, w * .37f, w * .37f,
                         w * .43f, w * .43f, w * .43f, w * .43f}, Path.Direction.CW);
         canvas.drawPath(body, paint);
+        if (moving && !touchingHandle) {
+            canvas.save();
+            canvas.clipPath(body);
+            paint.setColor(0x853A7BFC);
+            if (pressed < 0) canvas.drawRect(0, divider, w, h, paint);
+            else canvas.drawRect(pressed == 0 ? 0 : w / 2, 0, pressed == 0 ? w / 2 : w, divider, paint);
+            canvas.restore();
+        }
         paint.setColor(SessionPalette.MOUSE_LINE);
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(stroke);
         canvas.drawPath(body, paint);
         canvas.drawLine(stroke, divider, w - stroke, divider, paint);
         canvas.drawLine(w / 2, stroke, w / 2, divider, paint);
-        drawButton(canvas, w / 2, h * .20f, w * .24f, h * .29f);
-        drawButton(canvas, w / 2, divider, w * .24f, w * .24f);
+        drawButton(canvas, w / 2, h * .20f, w * .24f, h * .29f, false);
+        drawButton(canvas, w / 2, divider, w * .24f, w * .24f, touchingHandle);
         paint.setColor(SessionPalette.MOUSE_LINE);
         paint.setStyle(Paint.Style.FILL);
         SessionWidgets.triangle(getContext(), canvas, paint, w / 2, h * .20f - SessionWidgets.dp(getContext(), 7), true);
         SessionWidgets.triangle(getContext(), canvas, paint, w / 2, h * .20f + SessionWidgets.dp(getContext(), 7), false);
         paint.setStyle(Paint.Style.STROKE);
+        if (touchingHandle) paint.setColor(SessionPalette.LABEL);
         for (int i = -1; i <= 1; i++) {
             float y = divider + i * SessionWidgets.dp(getContext(), 4);
             canvas.drawLine(w / 2 - SessionWidgets.dp(getContext(), 6), y, w / 2 + SessionWidgets.dp(getContext(), 6), y, paint);
@@ -142,9 +156,9 @@ final class VirtualMouseView extends View {
         canvas.restore();
     }
 
-    private void drawButton(Canvas canvas, float cx, float cy, float width, float height) {
+    private void drawButton(Canvas canvas, float cx, float cy, float width, float height, boolean active) {
         RectF rect = new RectF(cx - width / 2, cy - height / 2, cx + width / 2, cy + height / 2);
-        paint.setColor(SessionPalette.MOUSE_FILL);
+        paint.setColor(active ? SessionPalette.ACCENT : SessionPalette.MOUSE_FILL);
         paint.setStyle(Paint.Style.FILL);
         canvas.drawRoundRect(rect, SessionWidgets.dp(getContext(), 8), SessionWidgets.dp(getContext(), 8), paint);
         paint.setStyle(Paint.Style.STROKE);
@@ -152,12 +166,34 @@ final class VirtualMouseView extends View {
         canvas.drawRoundRect(rect, SessionWidgets.dp(getContext(), 8), SessionWidgets.dp(getContext(), 8), paint);
     }
 
+    private int dp(int value) { return SessionWidgets.dp(getContext(), value); }
+
     void positionPointer() {
-        int top = SessionWidgets.dp(getContext(), 48);
-        float[] point = actions.clamp(getX(), getY() + top);
-        setX(point[0]);
-        setY(point[1] - top);
-        actions.move(point[0], point[1], false);
+        if (getVisibility() == VISIBLE) moveTip(getX() - dp(24), getY() + dp(48));
+    }
+
+    private void moveTip(float requestedX, float requestedY) {
+        if (!(getParent() instanceof ViewGroup parent)) return;
+        int width = parent.getWidth(), height = parent.getHeight();
+        if (width <= 1 || height <= 1) return;
+        float[] point = actions.clamp(Math.max(0, Math.min(width - 1, requestedX)),
+                Math.max(0, Math.min(height - 1, requestedY)));
+        tipX = point[0];
+        tipY = point[1];
+        float gap = dp(24), bodyHeight = getHeight() - dp(48);
+        float right = Math.max(0, width - getWidth() - dp(8));
+        float bottom = Math.max(0, height - bodyHeight - dp(8)), top = Math.min(dp(32), bottom);
+        float room = right - tipX;
+        float left = Math.min(right, tipX + gap);
+        float y = Math.min(bottom, Math.max(top, tipY));
+        if (room < gap) {
+            if (tipY + gap <= bottom) y = Math.max(top, tipY + gap - Math.max(0, room));
+            else if (tipX >= getWidth() + gap) left = tipX - getWidth() - gap;
+            else if (tipY >= bodyHeight + top) y = Math.max(top, tipY - bodyHeight - gap);
+        }
+        setX(Math.max(0, Math.min(right, left)));
+        setY(Math.max(0, Math.min(bottom, y)) - dp(48));
+        actions.move(tipX, tipY, pressed >= 0);
     }
 
     void cancel() {
@@ -166,6 +202,19 @@ final class VirtualMouseView extends View {
         if (pressed >= 0) actions.button(pressed, false);
         pressed = -1;
         moving = false;
+        if (touchingHandle) actions.handle(false);
+        touchingHandle = handleMoved = false;
+        invalidate();
+    }
+
+    @Override public void onVisibilityAggregated(boolean visible) {
+        super.onVisibilityAggregated(visible);
+        if (!visible) cancel();
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        cancel();
+        super.onDetachedFromWindow();
     }
 
     @Override public boolean onTouchEvent(MotionEvent event) {
@@ -177,16 +226,16 @@ final class VirtualMouseView extends View {
                 if (y < 0 && x <= w - SessionWidgets.dp(getContext(), 48)) return false;
                 downRawX = event.getRawX();
                 downRawY = event.getRawY();
-                downLeft = getX();
-                downTop = getY();
+                startX = tipX;
+                startY = tipY;
                 if (x > w - SessionWidgets.dp(getContext(), 48) && y < 0) {
                     actions.close();
                 } else if (Math.abs(x - w / 2) < w * .12f && y > h * .06f && y < h * .34f) {
                     wheel = y < h * .20f ? 3 : -3;
                     repeat.run();
                 } else if (Math.abs(x - w / 2) < w * .12f && Math.abs(y - divider) < w * .12f) {
-                    pressed = 2;
-                    actions.button(pressed, true);
+                    touchingHandle = moving = true;
+                    actions.handle(true);
                 } else if (y < divider) {
                     pressed = x < w / 2 ? 0 : 1;
                     actions.button(pressed, true);
@@ -194,19 +243,29 @@ final class VirtualMouseView extends View {
                 } else {
                     moving = true;
                 }
+                invalidate();
+                return true;
+            case MotionEvent.ACTION_POINTER_DOWN:
+                cancel();
                 return true;
             case MotionEvent.ACTION_MOVE:
-                if (moving && getParent() instanceof ViewGroup parent) {
-                    float visible = SessionWidgets.dp(getContext(), 36);
-                    float targetX = downLeft + event.getRawX() - downRawX;
-                    float targetY = downTop + event.getRawY() - downRawY + top;
-                    float[] point = actions.clamp(targetX, targetY);
-                    setX(Math.max(0, Math.min(parent.getWidth() - visible, point[0])));
-                    setY(Math.max(0, Math.min(parent.getHeight() - visible, point[1])) - top);
-                    actions.move(point[0], point[1], pressed >= 0);
+                if (moving) {
+                    float dx = event.getRawX() - downRawX, dy = event.getRawY() - downRawY;
+                    if (touchingHandle) {
+                        if (!handleMoved && Math.hypot(dx, dy) <= dp(5)) return true;
+                        handleMoved = true;
+                    }
+                    moveTip(startX + dx, startY + dy);
                 }
                 return true;
             case MotionEvent.ACTION_UP:
+                if (touchingHandle && !handleMoved
+                        && Math.hypot(event.getRawX() - downRawX, event.getRawY() - downRawY) <= dp(5)) {
+                    actions.button(2, true);
+                    actions.button(2, false);
+                }
+                cancel();
+                return true;
             case MotionEvent.ACTION_CANCEL:
                 cancel();
                 return true;

@@ -48,6 +48,7 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             onMain(this::inputRoutes);
             onMain(this::keyboardPages);
             onMain(this::modeSelector);
+            onMain(this::virtualMouse);
             result.putString("stream", "\nPASS Android MotionEvent collaboration checks and RWP78 input routes\n");
             finish(Activity.RESULT_OK, result);
         } catch (Throwable error) {
@@ -62,6 +63,49 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             try { action.run(); } catch (Throwable error) { failure.set(error); }
         });
         if (failure.get() != null) throw new AssertionError(failure.get());
+    }
+
+    private void virtualMouse() {
+        Context context = getTargetContext();
+        ArrayList<String> events = new ArrayList<>();
+        FrameLayout parent = new FrameLayout(context);
+        parent.layout(0, 0, 1400, 1100);
+        VirtualMouseView mouse = new VirtualMouseView(context, new VirtualMouseView.Actions() {
+            public float[] clamp(float x, float y) { return new float[] {x, y}; }
+            public void move(float x, float y, boolean dragging) { events.add(dragging ? "drag" : "move"); }
+            public void button(int button, boolean down) { events.add(button + (down ? "+" : "-")); }
+            public void wheel(int lines) { events.add("wheel"); }
+            public void handle(boolean active) { events.add(active ? "handle" : "restore"); }
+            public void close() { events.add("close"); }
+        });
+        parent.addView(mouse);
+        mouse.layout(200, 120, 200 + SessionWidgets.dp(context, 110), 120 + SessionWidgets.dp(context, 170));
+        mouse.positionPointer();
+        require(events.equals(List.of("move")), "opening only positions the cursor");
+        events.clear();
+        mouseSample(mouse, MotionEvent.ACTION_DOWN, 55, 116);
+        mouseSample(mouse, MotionEvent.ACTION_UP, 55, 116);
+        require(events.equals(List.of("handle", "2+", "2-", "restore")), "tap sends exactly one middle click");
+        events.clear();
+        mouseSample(mouse, MotionEvent.ACTION_DOWN, 55, 116);
+        mouseSample(mouse, MotionEvent.ACTION_MOVE, 89, 160);
+        mouseSample(mouse, MotionEvent.ACTION_UP, 89, 160);
+        require(events.equals(List.of("handle", "move", "restore")), "moving the handle sends no button");
+        events.clear();
+        mouseSample(mouse, MotionEvent.ACTION_DOWN, 92, 94);
+        mouseSample(mouse, MotionEvent.ACTION_MOVE, 1200, 1400);
+        mouseSample(mouse, MotionEvent.ACTION_CANCEL, 1200, 1400);
+        mouse.cancel();
+        require(events.equals(List.of("1+", "drag", "1-")), "cancel releases exactly one right drag");
+        require(mouse.getX() >= 0 && mouse.getX() + mouse.getWidth() <= parent.getWidth() &&
+                mouse.getY() + mouse.getHeight() <= parent.getHeight(), "shell remains reachable at bottom right");
+    }
+
+    private void mouseSample(android.view.View view, int action, float x, float y) {
+        long now = SystemClock.uptimeMillis();
+        float scale = view.getResources().getDisplayMetrics().density;
+        MotionEvent event = MotionEvent.obtain(now, now, action, x * scale, y * scale, 0);
+        try { view.dispatchTouchEvent(event); } finally { event.recycle(); }
     }
 
     private void modeSelector() {
