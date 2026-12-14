@@ -41,9 +41,8 @@ struct MobileSessionContainerView: View {
     @State private var disconnectConfirmation = false
     @State private var restartConfirmation = false
     @State private var shutdownConfirmation = false
-    @State private var message: String?
-    @State private var messageColor = MobilePalette.Session.label
-    @State private var messageTask: Task<Void, Never>?
+    @State private var notices = SessionNotices()
+    @AppStorage("session.hidePrivacyNotice") private var hidePrivacyNotice = false
     @ScaledMetric(relativeTo: .body) private var tabSize: CGFloat = 17
     @ScaledMetric(relativeTo: .footnote) private var toolbarLabelSize: CGFloat = 11
     @ScaledMetric(relativeTo: .body) private var statusTitleSize: CGFloat = 18
@@ -217,7 +216,7 @@ struct MobileSessionContainerView: View {
         }
         .onDisappear {
             releaseGameKeys()
-            messageTask?.cancel()
+            notices = SessionNotices()
             screenshot = nil
             savingScreenshotID = nil
         }
@@ -389,7 +388,7 @@ struct MobileSessionContainerView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .overlay(alignment: .topTrailing) { stageStatus }
+            .overlay(alignment: .top) { stageNotices }
             .overlay(alignment: .bottomLeading) {
                 if gameKeysActive {
                     gameKeyControls
@@ -397,24 +396,8 @@ struct MobileSessionContainerView: View {
                     collaborationControls
                 }
             }
-            .overlay(alignment: .topLeading) {
-                let state = session.sessionTools.recordingState
-                if state.canStop || state == .finalizing, let status = state.label {
-                    Label(status, systemImage: "record.circle")
-                        .font(.caption.weight(.semibold))
-                        .padding(8)
-                        .background(.regularMaterial, in: Capsule())
-                        .padding(8)
-                        .allowsHitTesting(false)
-                }
-            }
             .overlay(alignment: .bottomTrailing) {
                 if controlsHidden { showControlsButton }
-            }
-            .overlay(alignment: .bottom) {
-                if let message {
-                    SessionMessage(text: message, color: messageColor).padding(.bottom, 12)
-                }
             }
             if let keyboardMode {
                 keyboardPanel(keyboardMode)
@@ -466,6 +449,70 @@ struct MobileSessionContainerView: View {
             }
             .background(.regularMaterial, in: Capsule())
             .padding(8)
+        }
+    }
+
+    private var visibleNotice: SessionNotices.Notice? {
+        guard connected, scenePhase == .active, let notice = notices.current,
+              !operationsVisible || notice.kind == .message else { return nil }
+        return notice
+    }
+
+    private var stageNotices: some View {
+        VStack(spacing: 0) {
+            HStack(alignment: .top, spacing: 0) {
+                let state = session.sessionTools.recordingState
+                if state.canStop || state == .finalizing, let status = state.label {
+                    Label(status, systemImage: "record.circle")
+                        .font(.caption.weight(.semibold))
+                        .padding(8).background(.regularMaterial, in: Capsule()).padding(8)
+                        .allowsHitTesting(false)
+                }
+                Spacer(minLength: 0)
+                stageStatus
+            }
+            if let notice = visibleNotice {
+                Group {
+                    if notice.kind == .privacy {
+                        HStack(spacing: 6) {
+                            Label(notice.text, systemImage: "eye.slash.fill").font(.subheadline)
+                            Button("不再提示") {
+                                hidePrivacyNotice = true
+                                notices.finish(notice.id)
+                            }.font(.footnote.weight(.semibold)).frame(minHeight: 44)
+                            Button { notices.finish(notice.id) } label: {
+                                Image(systemName: "xmark").frame(width: 44, height: 44)
+                            }.accessibilityLabel("关闭提醒")
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.leading, 12)
+                        .background(MobilePalette.Session.message, in: RoundedRectangle(cornerRadius: 12))
+                        .padding(.horizontal, 8)
+                    } else {
+                        SessionMessage(text: notice.text, color: notice.color)
+                    }
+                }
+                .padding(.top, 6)
+                .contentShape(Rectangle())
+                .onTapGesture { notices.finish(notice.id) }
+                .id(notice.id)
+                .transition(.opacity)
+            }
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: visibleNotice?.id)
+        .onChange(of: connected && session.sessionEffects.privacy, initial: true) { _, enabled in
+            if enabled && !hidePrivacyNotice {
+                notices.add(.privacy, text: "隐私黑屏已开启", seconds: 7)
+            } else { notices.remove(.privacy) }
+        }
+        .onChange(of: connected && session.cellularPath, initial: true) { _, enabled in
+            if enabled { notices.add(.cellular, text: "当前使用移动网络，请留意流量消耗", seconds: 3.5) }
+            else { notices.remove(.cellular) }
+        }
+        .task(id: visibleNotice?.id) {
+            guard let notice = visibleNotice else { return }
+            do { try await Task.sleep(for: .seconds(notice.seconds)) } catch { return }
+            notices.finish(notice.id)
         }
     }
 
@@ -546,13 +593,7 @@ struct MobileSessionContainerView: View {
     }
 
     private func showMessage(_ text: String, color: Color = MobilePalette.Session.label, seconds: Double) {
-        messageTask?.cancel()
-        message = text
-        messageColor = color
-        messageTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(seconds))
-            if !Task.isCancelled { message = nil }
-        }
+        notices.add(.message, text: text, color: color, seconds: seconds)
     }
 
     private func systemAction(_ action: RemoteDesktopAction) {

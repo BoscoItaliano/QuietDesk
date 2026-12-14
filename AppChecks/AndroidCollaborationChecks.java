@@ -55,6 +55,7 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             onMain(this::deviceRoutes);
             onMain(this::fileTasks);
             onMain(this::connectionCover);
+            onMain(this::sessionNotices);
             result.putString("stream", "\nPASS Android MotionEvent collaboration checks and RWP78 input routes\n");
             finish(Activity.RESULT_OK, result);
         } catch (Throwable error) {
@@ -69,6 +70,28 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             try { action.run(); } catch (Throwable error) { failure.set(error); }
         });
         if (failure.get() != null) throw new AssertionError(failure.get());
+    }
+
+    private void sessionNotices() {
+        var queue = new SessionNotices.Queue();
+        var network = new SessionNotices.Notice(SessionNotices.Kind.CELLULAR, "mobile", 0, 3500);
+        var privacy = new SessionNotices.Notice(SessionNotices.Kind.PRIVACY, "confirmed", 0, 7000);
+        queue.offer(network);
+        queue.offer(privacy);
+        queue.offer(privacy);
+        queue.finish(network);
+        require(queue.first() == privacy, "old timeout dismissed the privacy confirmation");
+        queue.finish(privacy);
+        require(queue.first() == network, "network notice lost or duplicate confirmation");
+        queue.remove(SessionNotices.Kind.CELLULAR);
+        require(queue.first() == null, "outdated mobile network notice");
+        SessionNotices banner = new SessionNotices(getTargetContext());
+        banner.state(false, false, false, true);
+        require(banner.getVisibility() == android.view.View.GONE, "notice over handshake");
+        banner.state(true, false, false, true);
+        require(banner.getVisibility() == android.view.View.VISIBLE, "network notice suppressed");
+        banner.state(true, false, false, false);
+        require(banner.getVisibility() == android.view.View.GONE, "notice visible on Wi-Fi");
     }
 
     private void connectionCover() {
