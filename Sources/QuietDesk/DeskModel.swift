@@ -435,6 +435,7 @@ final class DeskModel: ObservableObject, Identifiable {
             }
             relayHostRegistrations.forEach { $0.setPeerAssistMode(relayPeerAssist) }
             platformRelay?.setPeerAssistMode(relayPeerAssist)
+            for registration in extraPlatformRelays.values { registration.setPeerAssistMode(relayPeerAssist) }
             refreshRelayPeerStatus()
         }
     }
@@ -924,6 +925,11 @@ final class DeskModel: ObservableObject, Identifiable {
     private var platformRelayPort: UInt16?
     private var platformRelayStartup: Task<Void, Never>?
     private var platformRelayOnline = false
+    private var extraPlatformRelays: [String: RelayHostRegistration] = [:]
+    private var extraPlatformTasks: [String: Task<Void, Never>] = [:]
+    private var platformRegistrations: [RelayHostRegistration] {
+        (platformRelay.map { [$0] } ?? []) + Array(extraPlatformRelays.values)
+    }
     private var relayRegistrationStates: [RelayEndpoint: RelayRegistrationStatus] = [:]
     private var relaySelectedForTarget = false
     private var relayFallbackAttempted = false
@@ -1469,6 +1475,10 @@ final class DeskModel: ObservableObject, Identifiable {
         var cache: AccountRouteRunner.Cache?
         var lease: AccountRouteLease?
         var work: Task<Void, Never>?
+        var switching: Task<Void, Never>?
+        var selectedRelay: AccountRouteRunner.RelaySelection?
+        var restoreRelay: AccountRouteRunner.RelaySelection?
+        var relaySwitchAllowed = false
         var subscription: AnyCancellable?
         var startedAt: Date?
         var lastPathProbe: ContinuousClock.Instant?
@@ -1488,6 +1498,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private let screenWallViewer: Bool
     weak var screenWallTile: ScreenWallTile?
     private var accountAttempt: AccountViewerAttempt?
+    @Published private(set) var switchingRelayNode: String?
     struct Target {
         let address: String
         let port: UInt16
@@ -3022,7 +3033,14 @@ final class DeskModel: ObservableObject, Identifiable {
             stopPlatformRelay()
             return
         }
-        if platformRelayOwner == owner, platformRelayPort == port { return }
+        if platformRelayOwner == owner, platformRelayPort == port {
+            if snapshot?.server.features.clientRouteSwitch == true, snapshot?.settings.accountDirect == true {
+                for node in snapshot?.relayRequests ?? [] where node != platformRelayNode && extraPlatformTasks[node] == nil {
+                    prepareExtraPlatformRelay(node, owner: owner, port: port)
+                }
+            }
+            return
+        }
         stopPlatformRelay()
         platformRelayOwner = owner
         platformRelayPort = port
@@ -3054,7 +3072,7 @@ final class DeskModel: ObservableObject, Identifiable {
                             guard let self, let registration, self.platformRelay === registration else { return }
                             let online = if case .online = status { true } else { false }
                             self.platformRelayOnline = online
-                            do { try await AccountIDConnection.hostStatus(node: ticket.route.node, online: online, through: bridge) }
+                            do { try await AccountIDConnection.hostStatus(node: ticket.route.node, online: online, through: bridge, switchable: true) }
                             catch {
                                 if self.platformRelay === registration { self.platformRelayOnline = false }
                             }
@@ -3074,7 +3092,71 @@ final class DeskModel: ObservableObject, Identifiable {
         }
     }
 
+    private func prepareExtraPlatformRelay(_ node: String, owner: AccountInstallationBinding, port: UInt16) {
+        guard extraPlatformTasks.count < 8 else { return }
+        let bridge = services.account.bridge
+        extraPlatformTasks[node] = Task { [weak self] in
+            do {
+                let ticket = try await AccountIDConnection.extraHostTicket(node: node, through: bridge)
+                try Task.checkCancellation()
+                guard let self, self.platformRelayOwner == owner, self.platformRelayPort == port,
+                      self.services.account.snapshot?.server.features.clientRouteSwitch == true,
+                      ticket.route.deviceID == owner.installation else { throw CancellationError() }
+                let registration = try AccountIDConnection.hostRegistration(for: ticket, localPort: port,
+                    through: bridge, peerAssist: self.relayPeerAssist, additional: true)
+                self.extraPlatformRelays[node] = registration
+                registration.onStatus = { [weak self, weak registration] status in
+                    Task { @MainActor in
+                        guard let self, let registration, self.extraPlatformRelays[node] === registration else { return }
+                        if case .failed = status, await registration.stopIfIdle() {
+                            self.removeExtraRelay(node, registration)
+                            return
+                        }
+                        guard case .online = status else { return }
+                        do {
+                            try await AccountIDConnection.hostStatus(node: node, online: true, through: bridge, additional: true)
+                        } catch {
+                            if await registration.stopIfIdle() { self.removeExtraRelay(node, registration) }
+                        }
+                    }
+                }
+                registration.start()
+                // Keep the registration during handshakes and active transfers. A failed
+                // or abandoned switch must not leave an idle host on every tried node.
+                while !Task.isCancelled {
+                    try await Task.sleep(for: .seconds(60))
+                    if await registration.stopIfIdle(grace: 20) {
+                        self.removeExtraRelay(node, registration)
+                        return
+                    }
+                }
+            } catch {
+                guard !Task.isCancelled, let self, self.platformRelayOwner == owner, self.platformRelayPort == port else { return }
+                try? await AccountIDConnection.hostStatus(node: node, online: false, through: bridge, additional: true)
+                if !Task.isCancelled { self.extraPlatformTasks[node] = nil }
+            }
+        }
+    }
+
+    private func removeExtraRelay(_ node: String, _ registration: RelayHostRegistration) {
+        guard extraPlatformRelays[node] === registration else { return }
+        extraPlatformTasks.removeValue(forKey: node)?.cancel()
+        extraPlatformRelays[node] = nil
+        let bridge = services.account.bridge
+        Task { try? await AccountIDConnection.hostStatus(node: node, online: false, through: bridge, additional: true) }
+    }
+
     private func stopPlatformRelay() {
+        for task in extraPlatformTasks.values { task.cancel() }
+        extraPlatformTasks.removeAll()
+        for (node, registration) in extraPlatformRelays {
+            registration.stop()
+            if platformRelayOwner == AccountInstallationBinding(snapshot: services.account.snapshot) {
+                let bridge = services.account.bridge
+                Task { try? await AccountIDConnection.hostStatus(node: node, online: false, through: bridge, additional: true) }
+            }
+        }
+        extraPlatformRelays.removeAll()
         platformRelayStartup?.cancel()
         platformRelayStartup = nil
         platformRelay?.stop()
@@ -3683,7 +3765,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 guard mayAcceptAccountHandshake, services.account.snapshot?.phase == .loggedIn else { return }
                 let exchange = accountHost.beginExchange()
                 let owner = AccountInstallationBinding(snapshot: services.account.snapshot)
-                let relay = platformRelay?.ownsLocalEndpoint(connection.endpoint) == true
+                let relay = platformRegistrations.contains { $0.ownsLocalEndpoint(connection.endpoint) }
                 let line = RelayHostRegistration.loopbackPort(of: connection.endpoint) != nil &&
                     !relayHostRegistrations.contains { $0.ownsLocalEndpoint(connection.endpoint) }
                 let result = try await AccountHostExchange(credentials: accountHost.credentials, approvals: approvedConnectionStore,
@@ -3811,8 +3893,8 @@ final class DeskModel: ObservableObject, Identifiable {
         let history = trafficHistoryStore
         let mapping = mappingServer
         let files = fileTransferIngress
-        let platformRegistration = platformRelay
-        let relayRegistrations = relayHostRegistrations + (platformRegistration.map { [$0] } ?? [])
+        let platformRegistrations = self.platformRegistrations
+        let relayRegistrations = relayHostRegistrations + platformRegistrations
         let credentialStore = approvedConnectionStore
         let access = services.account.managedHostAccess
         let credentials = accountHost.credentials
@@ -3867,7 +3949,7 @@ final class DeskModel: ObservableObject, Identifiable {
             // The node that forwarded this control channel, if any; every node carries the same device ID.
             let relayRegistration = relayRegistrations.first { $0.ownsLocalEndpoint(connection.endpoint) }
             let relayed = relayRegistration != nil
-            let platformRelayed = relayRegistration != nil && relayRegistration === platformRegistration
+            let platformRelayed = platformRegistrations.contains { $0 === relayRegistration }
             if relayed { candidate?.setTransportDiagnosticsSupported(false) }
             let role = MediaSecureTransport.negotiatedRole(on: connection)
             guard let candidate,
@@ -4406,7 +4488,7 @@ final class DeskModel: ObservableObject, Identifiable {
                             deviceIdentityExchange: host.deviceIdentityAdvertised ? true : nil,
                             highRefreshVideoSettings: true, preferredHighRefreshSettings: preferredSettings.highRefreshCompatible,
                             sessionEffects: roomID == nil ? true : nil, sessionPause: true, mediaTransportV1: true, independentCursorV1: true,
-                            relayTransportV1: true, relayDeviceID: platformRelayed ? platformRegistration?.deviceID
+                            relayTransportV1: true, relayDeviceID: platformRelayed ? relayRegistration?.deviceID
                                 : (self.relayEnabled ? UUID(uuidString: self.relayDeviceID) : nil),
                             sessionLockV1: true,
                             adaptiveVideoV1: true, sessionUnlockV1: roomID == nil && !self.hostRoot.managedMac.recoveryEnabled, screenLocked: ScreenLockState.isLockedOnConsole,
@@ -5615,6 +5697,14 @@ final class DeskModel: ObservableObject, Identifiable {
             attempt.subscription = services.account.$snapshot.sink { [weak self, weak attempt] snapshot in
                 Task { @MainActor in
                     guard let self, let attempt, self.accountAttempt === attempt else { return }
+                    if let device = attempt.cache?.host.uuid {
+                        let allowed = snapshot?.allowsRelaySwitch(toDevice: device) == true
+                        if attempt.relaySwitchAllowed != allowed {
+                            attempt.relaySwitchAllowed = allowed
+                            if !allowed { self.cancelRelaySwitch() }
+                            self.objectWillChange.send()
+                        }
+                    }
                     let removed = peerID.map { id in
                         snapshot?.devices.contains(where: { $0.uuid == id }) != true
                             || (snapshot?.revocationCutoffs[id] ?? 0) > originalCutoff
@@ -5653,13 +5743,16 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         // A host that is updating and restarting drops its in-memory account credentials; always renegotiate QDAX.
         let allowCachedCredential = reuseCredential && viewerSession.awaitingHostUpdate == nil
+        if let selected = attempt.selectedRelay, snapshot?.allowsRelaySwitch(toDevice: selected.device) != true {
+            attempt.selectedRelay = nil
+        }
         attempt.work = Task { [weak self, weak attempt] in
             guard let self, let attempt else { return }
             do {
                 let resolved = try await runner.connect(requested, cached: allowCachedCredential ? attempt.cache : nil,
                     secret: secret, trusted: trusted, peerAssist: screenWallTile == nil ? effectiveRelayPeerAssist : .off,
                     requireProxy: attempt.requiresProxy,
-                    allowPublicDirect: attempt.allowsPublicDirect,
+                    allowPublicDirect: attempt.allowsPublicDirect, selectedRelay: attempt.selectedRelay,
                     onMandatoryProxyAttempt: { [weak attempt] in attempt?.requiresProxy = true },
                     onAwaitingHostResult: { [weak self, weak attempt] in
                         await self?.waitingForIDResult(attempt, generation: token)
@@ -5690,26 +5783,8 @@ final class DeskModel: ObservableObject, Identifiable {
                     }
                     return
                 }
-                attempt.lease = resolved.lease
-                attempt.requiresProxy = AccountRouteRunner.requiresProxy(resolved.lease.route)
-                attempt.lastPathProbe = nil
-                attempt.linePath = nil
-                attempt.cache = resolved.cache
-                attempt.serviceSession = resolved.session
-                attempt.reusedCredential = resolved.reusedCredential
-                attempt.startedAt = Date()
-                attempt.label = AccountRouteRunner.label(resolved.lease.route, lines: services.account.snapshot?.lines ?? [])
-                let endpoint = try TrafficEndpoint(address: resolved.lease.host, port: resolved.lease.port)
-                let target = Target(address: requested.address, port: 5908, key: resolved.cache.credential.pairingKey,
-                                    recordID: requested.recordID, trafficEndpoint: endpoint,
-                                    routeSelectionReason: resolved.selectionReason)
-                self.target = target
-                remoteName = resolved.cache.host.name
-                if let relay = resolved.lease.relay {
-                    viewerSession.relayBridge = relay
-                    observePeerPath(relay, viewer: viewerSession)
-                }
-                beginPeerConnection(target, host: resolved.lease.host, port: resolved.lease.port, viaRelay: resolved.lease.relay != nil)
+                let endpoint = try accountEndpoint(resolved)
+                startAccountPeer(resolved, attempt: attempt, endpoint: endpoint)
             } catch is CancellationError {
                 return
             } catch {
@@ -5721,6 +5796,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     return
                 }
                 if reconnecting, (error as? AccountKernelError)?.code == "no_route", effectiveAutoReconnect, target != nil {
+                    attempt.selectedRelay = nil
                     scheduleReconnect(error.localizedDescription)
                     return
                 }
@@ -5729,6 +5805,102 @@ final class DeskModel: ObservableObject, Identifiable {
                 connectionError = message
                 status = message
                 if (error as? AccountKernelError)?.code == "id_code_required" { idCodeRequested?(requested.nid) }
+            }
+        }
+    }
+
+    private func accountEndpoint(_ resolved: AccountRouteRunner.Resolved) throws -> TrafficEndpoint {
+        do { return try TrafficEndpoint(address: resolved.lease.host, port: resolved.lease.port) }
+        catch { resolved.lease.close(); throw error }
+    }
+
+    private func startAccountPeer(_ resolved: AccountRouteRunner.Resolved, attempt: AccountViewerAttempt, endpoint: TrafficEndpoint) {
+        let requested = attempt.destination
+        attempt.relaySwitchAllowed = services.account.snapshot?.allowsRelaySwitch(toDevice: resolved.cache.host.uuid) == true
+        attempt.lease = resolved.lease
+        attempt.requiresProxy = AccountRouteRunner.requiresProxy(resolved.lease.route)
+        attempt.lastPathProbe = nil
+        attempt.linePath = nil
+        attempt.cache = resolved.cache
+        attempt.serviceSession = resolved.session
+        attempt.reusedCredential = resolved.reusedCredential
+        attempt.startedAt = Date()
+        attempt.label = AccountRouteRunner.label(resolved.lease.route, lines: services.account.snapshot?.lines ?? [])
+        let target = Target(address: requested.address, port: 5908, key: resolved.cache.credential.pairingKey,
+                            recordID: requested.recordID, trafficEndpoint: endpoint,
+                            routeSelectionReason: resolved.selectionReason)
+        self.target = target
+        remoteName = resolved.cache.host.name
+        if let relay = resolved.lease.relay {
+            viewerSession.relayBridge = relay
+            observePeerPath(relay, viewer: viewerSession)
+        }
+        beginPeerConnection(target, host: resolved.lease.host, port: resolved.lease.port, viaRelay: resolved.lease.relay != nil)
+    }
+
+    var switchablePlatformNode: String? {
+        guard mode == .viewer, connected, !systemSleeping, !viewerInPresentation, !isAwaitingHostUpdateRestart,
+              !screenWallViewer, activeRouteBenchmarkOverride == nil, let attempt = accountAttempt,
+              attempt.serviceSession == nil, attempt.destination.teamDevice == nil, attempt.destination.matches(services.account.snapshot),
+              let cache = attempt.cache, cache.credential.scope == .full,
+              services.account.snapshot?.allowsRelaySwitch(toDevice: cache.host.uuid) == true,
+              let relay = attempt.lease?.route.relay, relay.deviceID == cache.host.uuid else { return nil }
+        return relay.node
+    }
+
+    func relayNodeOptions() async throws -> [AccountIDConnection.RelayNode] {
+        guard switchablePlatformNode != nil, let device = accountAttempt?.cache?.host.uuid else { throw CancellationError() }
+        return try await AccountIDConnection.relayNodes(for: device, through: services.account.bridge)
+    }
+
+    func cancelRelaySwitch() {
+        accountAttempt?.switching?.cancel()
+        accountAttempt?.switching = nil
+        switchingRelayNode = nil
+    }
+
+    func switchPlatformRelay(to node: String) {
+        guard let current = switchablePlatformNode, current != node, let oldPeer = peer,
+              let attempt = accountAttempt, attempt.switching == nil, let device = attempt.cache?.host.uuid else { return }
+        let selection = AccountRouteRunner.RelaySelection(device: device, node: node)
+        let runner = AccountRouteRunner(bridge: services.account.bridge)
+        let token = generation
+        switchingRelayNode = node
+        attempt.switching = Task { [weak self, weak attempt, weak oldPeer] in
+            guard let self, let attempt, let oldPeer, !Task.isCancelled else { return }
+            defer {
+                if !Task.isCancelled, accountAttempt === attempt {
+                    attempt.switching = nil
+                    switchingRelayNode = nil
+                }
+            }
+            do {
+                // Keep the current desktop intact until the selected node is registered
+                // and the same device has completed the account exchange through it.
+                let resolved = try await runner.connect(attempt.destination, cached: nil, peerAssist: effectiveRelayPeerAssist,
+                    requireProxy: attempt.requiresProxy, allowPublicDirect: false, selectedRelay: selection)
+                guard !Task.isCancelled, generation == token, accountAttempt === attempt, peer === oldPeer,
+                      switchablePlatformNode == current else {
+                    resolved.lease.close()
+                    return
+                }
+                let endpoint = try accountEndpoint(resolved)
+                attempt.switching = nil
+                canvas.releaseControl()
+                generation = UUID()
+                oldPeer.close()
+                clearSession()
+                attempt.restoreRelay = .init(device: device, node: current)
+                attempt.selectedRelay = selection
+                active = true
+                working = true
+                reconnecting = true
+                status = "正在切换到平台中继 \(node)…"
+                activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep, reason: "账号桌面连接")
+                startAccountPeer(resolved, attempt: attempt, endpoint: endpoint)
+            } catch {
+                guard !Task.isCancelled, generation == token, accountAttempt === attempt, peer === oldPeer else { return }
+                showDesktopActionNotice("未切换，仍使用 \(current)。\(error.localizedDescription)")
             }
         }
     }
@@ -7017,7 +7189,12 @@ final class DeskModel: ObservableObject, Identifiable {
                     let crossAccount = account.serviceSession != nil
                     let failedPublicDirect = !wasConnected && viewer?.helloReceived != true && account.lease?.route.kind == .publicDirect
                     self.clearSession()
-                    if failedPublicDirect {
+                    if let previous = account.restoreRelay, !wasConnected, retryable, viewer?.helloReceived != true {
+                        account.restoreRelay = nil
+                        account.selectedRelay = previous
+                        account.cache = nil
+                        self.beginAccountConnection(account, reuseCredential: false)
+                    } else if failedPublicDirect {
                         account.allowsPublicDirect = false
                         account.cache = nil
                         self.beginAccountConnection(account, reuseCredential: false)
@@ -8258,6 +8435,7 @@ final class DeskModel: ObservableObject, Identifiable {
             }
             viewerSession.mappingRecordID = currentRecordID ?? target?.recordID
             viewerSession.mappingHostDeviceID = hello.deviceID
+            accountAttempt?.restoreRelay = nil
             connected = true
             connectedSince = Date()
             metrics.sessionTraffic = peer.trafficMeter.snapshot().totals.runningTotalLabel
@@ -11119,6 +11297,7 @@ final class DeskModel: ObservableObject, Identifiable {
             }
         }
         if let attempt = accountAttempt {
+            cancelRelaySwitch()
             attempt.work?.cancel()
             attempt.work = nil
             if let lease = attempt.lease, let started = attempt.startedAt {

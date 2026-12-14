@@ -55,6 +55,7 @@ type Settings struct {
 	POWBits               int                      `json:"powBits"`
 	POWOverrides          POWOverrides             `json:"powOverrides,omitzero"`
 	PlatformRelay         bool                     `json:"platformRelay"`
+	ClientRouteSwitch     bool                     `json:"clientRouteSwitch,omitempty"`
 	Relay                 RelayPolicy              `json:"relay"`
 	PublicNetwork         wire.PublicNetworkPolicy `json:"publicNetwork,omitzero"`
 	TemporaryAssist       bool                     `json:"temporaryAssist,omitempty"`

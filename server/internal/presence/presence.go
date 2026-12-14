@@ -61,8 +61,13 @@ func normalize(request wire.PresenceRequest) (wire.PresenceRequest, error) {
 		len(request.LAN) > 4 || len(request.Lines) > wire.MaxLines || !devices.ValidUpdateMetadata(request.AppVersion, request.Caps) {
 		return wire.PresenceRequest{}, bad
 	}
-	if request.Relay != nil && !wire.ValidRelayNodeID(request.Relay.Node) {
-		return wire.PresenceRequest{}, bad
+	if r := request.Relay; r != nil {
+		if !r.Valid() {
+			return wire.PresenceRequest{}, bad
+		}
+		copy := *r
+		copy.Additional = slices.Clone(r.Additional)
+		request.Relay = &copy
 	}
 	if request.PublicDirect != nil {
 		endpoint, valid := request.PublicDirect.Canonical()

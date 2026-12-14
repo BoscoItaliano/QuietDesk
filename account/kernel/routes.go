@@ -26,6 +26,7 @@ type Route struct {
 	Port int    `json:"port,omitempty"`
 	*wire.RelayRoute
 	RelayAttempt string `json:"relayAttempt,omitempty"`
+	SelectedNode string `json:"selectedNode,omitempty"`
 	UDP          *bool  `json:"udp,omitempty"`
 }
 

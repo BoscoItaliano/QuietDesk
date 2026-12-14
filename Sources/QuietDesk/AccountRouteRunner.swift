@@ -73,6 +73,11 @@ final class AccountRouteLease {
 
 @MainActor
 struct AccountRouteRunner {
+    struct RelaySelection {
+        let device: UUID
+        let node: String
+    }
+
     struct Cache: Sendable {
         let route: AccountRoutePlan.Route
         let credential: AccountSessionCredential
@@ -109,6 +114,7 @@ struct AccountRouteRunner {
 
     func connect(_ target: AccountLaunchTarget, cached: Cache?, secret: String? = nil, trusted: TrustedIDHost? = nil,
                  peerAssist: RelayPeerAssistMode = .off, requireProxy: Bool = false, allowPublicDirect: Bool = true,
+                 selectedRelay: RelaySelection? = nil,
                  onMandatoryProxyAttempt: (() -> Void)? = nil,
                  onAwaitingHostResult: (@Sendable () async -> Void)? = nil) async throws -> Resolved {
         var pin = ""
@@ -116,7 +122,7 @@ struct AccountRouteRunner {
         while true {
             do {
                 return try await connect(target, cached: pin.isEmpty ? cached : nil, secret: secret, trusted: trusted,
-                    peerAssist: peerAssist, requireProxy: mandatoryProxy, allowPublicDirect: allowPublicDirect,
+                    peerAssist: peerAssist, requireProxy: mandatoryProxy, allowPublicDirect: allowPublicDirect, selectedRelay: selectedRelay,
                     onMandatoryProxyAttempt: {
                         mandatoryProxy = true
                         onMandatoryProxyAttempt?()
@@ -140,14 +146,19 @@ struct AccountRouteRunner {
 
     private func connect(_ target: AccountLaunchTarget, cached: Cache?, secret: String?, trusted: TrustedIDHost?,
                          peerAssist: RelayPeerAssistMode, requireProxy: Bool, allowPublicDirect: Bool,
+                         selectedRelay: RelaySelection?,
                          onMandatoryProxyAttempt: (() -> Void)?,
                          onAwaitingHostResult: (@Sendable () async -> Void)?, unattendedPIN: String) async throws -> Resolved {
-        if target.teamDevice == nil && target.peer == nil && (secret?.isEmpty ?? true) && trusted == nil {
+        if selectedRelay == nil && target.teamDevice == nil && target.peer == nil && (secret?.isEmpty ?? true) && trusted == nil {
             throw AccountKernelError(code: "id_code_required", message: "请输入对方的验证码或固定密码。")
         }
         let plan: AccountRoutePlan
         let probePublicDirect = allowPublicDirect && !requireProxy && !OutboundProxyRouting.required(.direct)
-        if let device = target.teamDevice {
+        if let selectedRelay {
+            guard target.teamDevice == nil, target.peer == nil || target.peer?.uuid == selectedRelay.device else { throw invalidRoute }
+            plan = try await AccountIDConnection.switchRelay(for: selectedRelay.device, node: selectedRelay.node, through: bridge)
+            guard plan.target.nid == target.nid else { throw invalidRoute }
+        } else if let device = target.teamDevice {
             plan = try await device.routes(through: bridge)
             guard plan.mode == .organization else { throw invalidRoute }
         } else if let peer = target.peer, !target.discoversByID {

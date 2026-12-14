@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strings"
 )
 
@@ -33,6 +34,7 @@ type ServerFeatures struct {
 	Organizations       bool  `json:"organizations,omitempty"`
 	PlatformNetwork     bool  `json:"platformNetwork"`
 	PlatformRelay       bool  `json:"platformRelay"`
+	ClientRouteSwitch   bool  `json:"clientRouteSwitch,omitempty"`
 	RelayReselect       bool  `json:"relayReselect,omitempty"`
 	IDConnect           bool  `json:"idConnect"`
 	WakeRelay           bool  `json:"wakeRelay,omitempty"`
@@ -285,8 +287,45 @@ type PublicDERPUsageRequest struct {
 }
 
 type RelayPresence struct {
-	Node   string `json:"node"`
-	Online bool   `json:"online"`
+	Node       string   `json:"node"`
+	Online     bool     `json:"online"`
+	Switchable bool     `json:"switchable,omitempty"`
+	Additional []string `json:"additional,omitempty"`
+}
+
+const MaxAdditionalRelays = 8
+
+func (r RelayPresence) Valid() bool {
+	if !ValidRelayNodeID(r.Node) || len(r.Additional) > MaxAdditionalRelays ||
+		len(r.Additional) != 0 && (!r.Online || !r.Switchable) {
+		return false
+	}
+	for i, node := range r.Additional {
+		if !ValidRelayNodeID(node) || node == r.Node || slices.Contains(r.Additional[:i], node) {
+			return false
+		}
+	}
+	return true
+}
+
+type RelayNodesRequest struct {
+	Target string `json:"target"`
+	Node   string `json:"node,omitempty"`
+}
+
+type RelayNodeOption struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Region string `json:"region,omitempty"`
+}
+
+type RelayNodesResponse struct {
+	Nodes []RelayNodeOption `json:"nodes"`
+}
+
+type RelayRegistrationRequest struct {
+	Node      string `json:"node"`
+	ExpiresAt int64  `json:"expiresAt"`
 }
 
 type IDConnectPresence struct {
@@ -333,6 +372,7 @@ const (
 	EventAccountSignedOut EventType = "account.signedOut"
 	EventLinesChanged     EventType = "lines.changed"
 	EventPolicyChanged    EventType = "policy.changed"
+	EventRelayRequested   EventType = "relay.requested"
 	EventNewDevice        EventType = "notice.newDevice"
 	EventDeviceApproval   EventType = "notice.deviceApproval"
 )

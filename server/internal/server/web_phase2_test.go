@@ -115,6 +115,36 @@ func TestWebPhaseTwoRelayRolesAndKeyRotation(t *testing.T) {
 	assertScalar(t, f, `SELECT count(*) FROM audit WHERE actor_kind='admin' AND action IN ('relay.upsert','relay.enabled','relay.check','relay.delete')`, 6)
 }
 
+func TestWebRelayRouteSwitchPolicy(t *testing.T) {
+	f := newFixture(t, false)
+	root := phaseBrowser(f, phaseAccount(t, f, "switch-super", "superadmin"))
+	admin := phaseBrowser(f, phaseAccount(t, f, "switch-admin", "admin"))
+	device, _ := sessionDevice(f, "switch-member")
+	cursor := currentCursor(t, device)
+	const path = "/admin/relays"
+	if sessionFeatures(t, f).ClientRouteSwitch || strings.Contains(admin.get(path, http.StatusOK).body, `value="route-switch-policy"`) {
+		t.Fatal("switch enabled by default or editable by a read-only admin")
+	}
+	form := url.Values{"action": {"route-switch-policy"}, "enabled": {"1"}}
+	phaseRequest(admin, path, form, http.StatusForbidden)
+	form.Del("csrf")
+	root.post(path, form, http.StatusForbidden)
+	view := phaseRequest(root, path, form, http.StatusOK).body
+	if !sessionFeatures(t, f).ClientRouteSwitch || !strings.Contains(view, `aria-checked="true"`) {
+		t.Fatal("enabled policy not visible")
+	}
+	msg := signed[wire.EventsResponse](t, device, http.MethodGet, fmt.Sprintf("/events?cursor=%d", cursor), nil, http.StatusOK)
+	if len(msg.Events) == 0 || msg.Events[len(msg.Events)-1].Type != wire.EventPolicyChanged {
+		t.Fatal("client not notified")
+	}
+	form.Set("enabled", "0")
+	phaseRequest(root, path, form, http.StatusOK)
+	if sessionFeatures(t, f).ClientRouteSwitch {
+		t.Fatal("switch did not turn off")
+	}
+	assertScalar(t, f, "SELECT COUNT(*) FROM audit WHERE action='relay.route-switch' AND actor_kind='admin'", 2)
+}
+
 func TestWebRelayUpdatePolicyAndReportedVersion(t *testing.T) {
 	f := newFixtureWithOptions(t, false, func(*fixture, *Options) {})
 	f.now.Store(time.Now().Unix())

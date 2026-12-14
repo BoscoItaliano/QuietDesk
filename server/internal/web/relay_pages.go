@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"quietdesk/server/internal/audit"
 	"quietdesk/server/internal/config"
 	"quietdesk/server/internal/relay"
+	"quietdesk/server/internal/store"
 )
 
 type relayRow struct {
@@ -37,6 +39,7 @@ type relayPage struct {
 	KeyFile, CurrentKey string
 	UsageKey, UsageNode string
 	Catalog             *relay.UpdateCatalogStatus
+	ClientRouteSwitch   bool
 }
 
 func (w *Web) relayRows(ctx context.Context, currentKey string) ([]relayRow, error) {
@@ -80,13 +83,34 @@ func (w *Web) relays(response http.ResponseWriter, request *http.Request, sessio
 	if request.Method == http.MethodPost {
 		id, action := collected(request, "id"), request.PostForm.Get("action")
 		ctx = audit.WithOperator(ctx, session.Account.ID, w.ClientIP(request))
-		if action != "refresh-release" && !wire.ValidRelayNodeID(id) {
+		if action != "refresh-release" && action != "route-switch-policy" && !wire.ValidRelayNodeID(id) {
 			w.fail(response, request, session, badInput("请输入有效的中继节点标识"))
 			return
 		}
 		var err error
 		shouldCheck := false
 		switch action {
+		case "route-switch-policy":
+			value := request.PostForm.Get("enabled")
+			if value != "1" && value != "0" {
+				w.fail(response, request, session, badInput("请选择是否允许切换线路"))
+				return
+			}
+			err = store.Transaction(ctx, w.DB, func(tx *sql.Tx) error {
+				var changed bool
+				if err := config.UpdateTx(ctx, tx, func(settings *config.Settings) error {
+					changed = settings.ClientRouteSwitch != (value == "1")
+					settings.ClientRouteSwitch = value == "1"
+					return nil
+				}); err != nil || !changed {
+					return err
+				}
+				if err := w.publishAccountPolicyChange(ctx, tx); err != nil {
+					return err
+				}
+				return w.record(ctx, tx, session, request, "relay.route-switch", value)
+			})
+			page.Message = "已更新同账号远控的线路切换策略。"
 		case "refresh-release":
 			if w.Relay.Updates == nil {
 				page.Problem = "管理端尚未配置中继程序更新源。"
@@ -170,6 +194,12 @@ func (w *Web) relays(response http.ResponseWriter, request *http.Request, sessio
 			page.Message = "中继操作已完成"
 		}
 	}
+	settings, err := config.Read(ctx, w.DB)
+	if err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
+	data.ClientRouteSwitch = settings.ClientRouteSwitch
 	keys, err := w.Relay.TicketKeys(ctx)
 	if err != nil {
 		w.fail(response, request, session, err)

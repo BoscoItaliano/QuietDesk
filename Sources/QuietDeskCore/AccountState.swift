@@ -34,6 +34,7 @@ public enum AccountDeviceStatus: String, Codable, Sendable {
 public struct AccountServerFeatures: Codable, Equatable, Sendable {
     public let platformNetwork: Bool
     public let platformRelay: Bool
+    public let clientRouteSwitch: Bool?
     public let idConnect: Bool
     public let personalLines: Bool
     public let publicNodeSelection: Bool?
@@ -49,9 +50,11 @@ public struct AccountServerFeatures: Codable, Equatable, Sendable {
     public init(platformNetwork: Bool = false, platformRelay: Bool = false, idConnect: Bool = false,
                 personalLines: Bool = false, publicNodeSelection: Bool? = nil, reports: Bool? = nil,
                 mailConfigured: Bool? = nil, temporaryAssist: Bool? = nil, browserHost: Bool? = nil,
-                addressBook: Bool? = nil, wakeRelay: Bool? = nil, sessionNotes: Bool? = nil, publicDirect: Bool? = nil) {
+                addressBook: Bool? = nil, wakeRelay: Bool? = nil, sessionNotes: Bool? = nil, publicDirect: Bool? = nil,
+                clientRouteSwitch: Bool? = nil) {
         self.platformNetwork = platformNetwork
         self.platformRelay = platformRelay
+        self.clientRouteSwitch = clientRouteSwitch
         self.idConnect = idConnect
         self.personalLines = personalLines
         self.publicNodeSelection = publicNodeSelection
@@ -213,17 +216,20 @@ public struct AccountPeerState: Codable, Equatable, Identifiable, Sendable {
     public let online: Bool
     public let lastSeen: Int64
     public let status: AccountDeviceStatus
+    public let relaySwitchable: Bool?
 
     public var id: UUID { uuid }
 
     private enum CodingKeys: String, CodingKey {
         case uuid, nativeDeviceID, managedMachine, nid, name, platform, model, appVersion, online, lastSeen, status
+        case relaySwitchable
         case isSelf = "self"
     }
 
     public init(uuid: UUID, nid: Int, name: String, platform: String, model: String = "",
                 appVersion: String = "", isSelf: Bool = false, online: Bool, lastSeen: Int64 = 0,
-                status: AccountDeviceStatus, nativeDeviceID: UUID? = nil, managedMachine: ManagedMachine? = nil) {
+                status: AccountDeviceStatus, nativeDeviceID: UUID? = nil, managedMachine: ManagedMachine? = nil,
+                relaySwitchable: Bool? = nil) {
         self.uuid = uuid
         self.nativeDeviceID = nativeDeviceID
         self.managedMachine = managedMachine
@@ -236,6 +242,7 @@ public struct AccountPeerState: Codable, Equatable, Identifiable, Sendable {
         self.online = online
         self.lastSeen = lastSeen
         self.status = status
+        self.relaySwitchable = relaySwitchable
     }
 
     public var bookReference: AccountDeviceReference { .init(.personal, uuid) }
@@ -273,6 +280,11 @@ public struct AccountNoticeState: Codable, Equatable, Identifiable, Sendable {
 }
 
 public struct AccountStateSnapshot: Codable, Equatable, Sendable {
+    public func allowsRelaySwitch(toDevice uuid: UUID) -> Bool {
+        phase == .loggedIn && server.features.platformRelay && server.features.clientRouteSwitch == true &&
+            devices.contains { $0.uuid == uuid && !$0.isSelf && $0.status == .connectable && $0.relaySwitchable == true }
+    }
+
     public let rev: UInt64
     public let directoryEpoch: UInt64?
     public let phase: AccountPhase
@@ -289,6 +301,7 @@ public struct AccountStateSnapshot: Codable, Equatable, Sendable {
     public let idConnect: AccountIDConnectState?
     public let endedSessions: [String]?
     public let relayConfigs: [AccountRelayConfig]?
+    public let relayRequests: [String]?
     private let revokedAt: [String: Int64]?
 
     public init(rev: UInt64, phase: AccountPhase, server: AccountServerState = .init(),
@@ -297,7 +310,8 @@ public struct AccountStateSnapshot: Codable, Equatable, Sendable {
                 publicNetwork: AccountPublicNetworkState? = nil, devices: [AccountPeerState] = [],
                 settings: AccountSettingsState = .init(), revoked: [UUID] = [], notices: [AccountNoticeState] = [],
                 revokedAt: [String: Int64]? = nil, idConnect: AccountIDConnectState? = nil,
-                endedSessions: [String]? = nil, relayConfigs: [AccountRelayConfig]? = nil, directoryEpoch: UInt64? = nil) {
+                endedSessions: [String]? = nil, relayConfigs: [AccountRelayConfig]? = nil, directoryEpoch: UInt64? = nil,
+                relayRequests: [String]? = nil) {
         self.rev = rev
         self.directoryEpoch = directoryEpoch
         self.phase = phase
@@ -315,6 +329,7 @@ public struct AccountStateSnapshot: Codable, Equatable, Sendable {
         self.idConnect = idConnect
         self.endedSessions = endedSessions
         self.relayConfigs = relayConfigs
+        self.relayRequests = relayRequests
     }
 
     public var revocationCutoffs: [UUID: Int64] {

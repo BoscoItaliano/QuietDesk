@@ -61,6 +61,43 @@ public struct AccountRelayRoute: Codable, Hashable, Sendable {
 }
 
 public enum AccountIDConnection {
+    public struct RelayNode: Decodable, Identifiable, Hashable, Sendable {
+        public let id: String
+        public let name: String
+        public let region: String?
+        public var title: String {
+            let label = name.isEmpty ? id : name
+            return [label, region, label == id ? nil : id].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+        }
+    }
+
+    private struct NodeRequest: Encodable {
+        var uuid: String?
+        var node: String?
+    }
+
+    public static func relayNodes(for uuid: UUID, through bridge: any AccountKernelBridge) async throws -> [RelayNode] {
+        struct List: Decodable { let nodes: [RelayNode] }
+        let response: List = try await bridge.call("relay.nodes", params: NodeRequest(uuid: uuid.uuidString.lowercased()))
+        guard Set(response.nodes.map(\.id)).count == response.nodes.count else { throw invalidRoute }
+        return response.nodes
+    }
+
+    public static func switchRelay(for uuid: UUID, node: String, through bridge: any AccountKernelBridge) async throws -> AccountRoutePlan {
+        let request = NodeRequest(uuid: uuid.uuidString.lowercased(), node: node)
+        let plan: AccountRoutePlan = try await bridge.call("relay.switch", params: request)
+        guard plan.mode == .account, plan.target.uuid == uuid, plan.session == nil, plan.nextStage == nil,
+              plan.routes.count == 1, let route = plan.routes.first, route.kind == .relay,
+              route.relay?.deviceID == uuid, route.relay?.node == node, route.selectedNode == node else { throw invalidRoute }
+        return plan
+    }
+
+    public static func extraHostTicket(node: String, through bridge: any AccountKernelBridge) async throws -> HostTicket {
+        let ticket: HostTicket = try await bridge.call("relay.extraHostTicket", params: NodeRequest(node: node))
+        guard ticket.route.node == node else { throw invalidRoute }
+        return ticket
+    }
+
     public enum Role: String, Encodable, Sendable { case viewer, host }
     public enum Route: String, Encodable, Sendable { case line, relay }
     public enum Result: String, Encodable, Sendable {
@@ -164,25 +201,34 @@ public enum AccountIDConnection {
     }
 
     public static func hostRegistration(for ticket: HostTicket, localPort: UInt16, through bridge: any AccountKernelBridge,
-                                        peerAssist: RelayPeerAssistMode = .off) throws -> RelayHostRegistration {
+                                        peerAssist: RelayPeerAssistMode = .off, additional: Bool = false) throws -> RelayHostRegistration {
         let route = ticket.route
         return try RelayHostRegistration(endpoint: RelayEndpoint(address: route.endpoint),
             credential: .ticket {
-                let reply: RelayTicket = try await bridge.call("relay.hostTicket", params: Empty())
+                let reply: RelayTicket
+                if additional {
+                    reply = try await bridge.call("relay.extraHostTicket", params: NodeRequest(node: route.node))
+                } else {
+                    reply = try await bridge.call("relay.hostTicket", params: Empty())
+                }
                 guard route.matches(reply.route), reply.ownerKey == ticket.ownerKey else { throw invalidRoute }
                 return reply.ticket
             }, deviceID: route.deviceID, ownerKey: ticket.ownerKey, localPort: localPort,
             leafPin: RelayLeafPin(sha256: route.certSHA256), peerAssist: peerAssist)
     }
 
-    public static func hostStatus(node: String, online: Bool, through bridge: any AccountKernelBridge) async throws {
-        let _: OK = try await bridge.call("relay.hostStatus", params: Registration(node: node, online: online))
+    public static func hostStatus(node: String, online: Bool, through bridge: any AccountKernelBridge,
+                                  switchable: Bool = false, additional: Bool = false) async throws {
+        let _: OK = try await bridge.call(additional ? "relay.extraHostStatus" : "relay.hostStatus",
+                                           params: Registration(node: node, online: online, switchable: switchable ? true : nil))
     }
 
     public static func openRelay(_ route: AccountRoutePlan.Route, session: String?, through bridge: any AccountKernelBridge,
                                  peerAssist: RelayPeerAssistMode = .off) async throws -> (bridge: RelayViewerBridge, port: UInt16) {
         guard route.kind == .relay, let entry = route.relay else { throw invalidRoute }
-        let credentials = TicketTarget(uuid: session == nil ? entry.deviceID.uuidString.lowercased() : nil, session: session)
+        if let node = route.selectedNode, session != nil || node != entry.node { throw invalidRoute }
+        let credentials = TicketTarget(uuid: session == nil ? entry.deviceID.uuidString.lowercased() : nil,
+                                       session: session, node: route.selectedNode)
         let relay = try RelayViewerBridge(endpoint: RelayEndpoint(address: entry.endpoint),
             credential: .viewerTicket { operation in
                 var params = credentials
@@ -243,6 +289,7 @@ public enum AccountIDConnection {
     private struct TicketTarget: Encodable {
         let uuid: String?
         let session: String?
+        var node: String?
         var relayAttempt: String?
         var purpose: String?
     }
@@ -252,7 +299,7 @@ public enum AccountIDConnection {
     private struct Session: Decodable { let session: String }
     private struct Password: Encodable { let password: String }
     private struct Code: Decodable { let code: String }
-    private struct Registration: Encodable { let node: String; let online: Bool }
+    private struct Registration: Encodable { let node: String; let online: Bool; let switchable: Bool? }
     private struct RelayTicket: Decodable {
         let route: AccountRelayRoute
         let ticket: String

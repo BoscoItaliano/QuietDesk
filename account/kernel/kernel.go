@@ -61,6 +61,9 @@ type Kernel struct {
 	hostRetryDelay     time.Duration
 	viewerStarts       map[string]*viewerStart
 	platformRelay      *wire.RelayPresence
+	switchHost         bool
+	relayRequests      map[string]int64
+	extraRelays        []string
 	relayConfigs       []wire.RelayConfig
 	relayRefreshEpoch  uint64
 
@@ -237,6 +240,7 @@ func (k *Kernel) resetWorkLocked() {
 	k.idSessions, k.endedID, k.pendingIDEnds, k.idWatch = nil, nil, nil, false
 	k.idPolicyBlocked = false
 	k.hostRelayTicket, k.platformRelay = nil, nil
+	k.switchHost, k.relayRequests, k.extraRelays = false, nil, nil
 	k.hostChoiceUntil = time.Time{}
 	k.hostRetryAt, k.hostRetryDelay = time.Time{}, 0
 	k.viewerStarts = nil
@@ -276,6 +280,7 @@ func (k *Kernel) Snapshot() Snapshot {
 		state.PublicNetwork = &pn
 	}
 	state.RelayConfigs = slices.Clone(state.RelayConfigs)
+	state.RelayRequests = slices.Clone(state.RelayRequests)
 	for i := range state.Lines {
 		if expiry := state.Lines[i].CredentialExpiresAt; expiry != nil {
 			value := *expiry
@@ -331,9 +336,20 @@ func (k *Kernel) refreshLocked() {
 		next.Settings.AccountDirect = k.directAllowedLocked()
 		next.IDConnect = k.idConnectSnapshotLocked(now.Unix())
 		next.Incoming, next.EndedSessions = k.idSnapshotsLocked(now.Unix())
+		if s.Info.Features.ClientRouteSwitch && k.host.Sharing && k.switchHost {
+			for node, expires := range k.relayRequests {
+				if expires > now.Unix() {
+					next.RelayRequests = append(next.RelayRequests, node)
+				} else {
+					delete(k.relayRequests, node)
+				}
+			}
+			sort.Strings(next.RelayRequests)
+		}
 		for _, device := range s.Directory.Devices {
 			next.Devices = append(next.Devices, PeerSnapshot{UUID: device.UUID, NID: device.NID, Name: device.Name,
-				NativeDeviceID: device.NativeDeviceID, ManagedMachine: machinePresenceAt(device.ManagedMachine, now.Unix()),
+				RelaySwitchable: device.Relay != nil && device.Relay.Online && device.Relay.Switchable,
+				NativeDeviceID:  device.NativeDeviceID, ManagedMachine: machinePresenceAt(device.ManagedMachine, now.Unix()),
 				Platform: device.Platform, Model: device.Model, AppVersion: device.AppVersion, Self: device.UUID == s.Identity.UUID,
 				Online: device.Online, LastSeen: device.LastSeen, Status: peerStatus(device)})
 			if device.UUID == s.Identity.UUID {
@@ -450,6 +466,7 @@ func (k *Kernel) SetHost(host HostStatus) error {
 		k.host = host
 		if !host.Sharing {
 			k.platformRelay = nil
+			k.switchHost, k.relayRequests, k.extraRelays = false, nil, nil
 			k.hostChoiceUntil = time.Time{}
 			k.hostRetryAt, k.hostRetryDelay = time.Time{}, 0
 		}

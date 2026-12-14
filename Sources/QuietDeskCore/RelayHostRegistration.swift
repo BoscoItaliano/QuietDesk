@@ -96,6 +96,7 @@ public final class RelayHostRegistration: @unchecked Sendable {
     private var generation = UUID()
     private var retry = RetryBackoff()
     private var forwarders: [UUID: RelayTCPForwarder] = [:]
+    private var lastTransferEnd = DispatchTime.now()
     private var routes: [Data: HostDatagramRoute] = [:]
     private let endpointLock = NSLock()
     private var localSources: [UUID: UInt16] = [:]
@@ -332,6 +333,7 @@ public final class RelayHostRegistration: @unchecked Sendable {
                             guard let self else { return }
                             self.endpointLock.withLock { _ = self.localSources.removeValue(forKey: id) }
                             self.forwarders.removeValue(forKey: id)
+                            self.lastTransferEnd = .now()
                             self.reregisterIfIdle()
                         }
                         forwarder.start()
@@ -382,6 +384,7 @@ public final class RelayHostRegistration: @unchecked Sendable {
                             guard let self, let route, self.routes[id] === route else { return }
                             self.datagramBindings.remove(lease)
                             self.routes.removeValue(forKey: id)
+                            self.lastTransferEnd = .now()
                             if self.peerPathRoute === route { self.selectPeerPathRoute(nil) }
                             self.reregisterIfIdle()
                         }
@@ -446,13 +449,27 @@ public final class RelayHostRegistration: @unchecked Sendable {
     }
 
     public func stop() {
-        queue.async { [self] in
-            guard !stopped else { return }; stopped = true; generation = UUID()
-            pathMonitor?.cancel(); pathMonitor = nil
-            closeRegistrationChannel()
-            closeRoutes()
-            link.close()
+        queue.async { [self] in stopOnQueue() }
+    }
+
+    /// Retire a temporary registration only when it has no live TCP or UDP work.
+    public func stopIfIdle(grace: TimeInterval = 0) async -> Bool {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                let idle = forwarders.isEmpty && routes.isEmpty && DispatchTime.now() >= lastTransferEnd + grace
+                if idle { stopOnQueue() }
+                continuation.resume(returning: idle)
+            }
         }
+    }
+
+    private func stopOnQueue() {
+        guard !stopped else { return }
+        stopped = true; generation = UUID()
+        pathMonitor?.cancel(); pathMonitor = nil
+        closeRegistrationChannel()
+        closeRoutes()
+        link.close()
     }
 
     deinit { heartbeat?.cancel(); pathMonitor?.cancel(); channel?.close() }

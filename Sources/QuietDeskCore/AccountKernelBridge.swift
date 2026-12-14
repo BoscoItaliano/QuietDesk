@@ -360,6 +360,7 @@ public struct AccountRoutePlan: Codable, Equatable, Sendable {
         public let relay: AccountRelayRoute?
         // Ephemeral kernel handle. Never encode it into a saved plan.
         let relayAttempt: String?
+        let selectedNode: String?
         let muxHint: Bool
         public let udp: Bool?
 
@@ -376,7 +377,7 @@ public struct AccountRoutePlan: Codable, Equatable, Sendable {
             hasher.combine(port); hasher.combine(relay); hasher.combine(udp)
         }
 
-        private enum CodingKeys: String, CodingKey { case kind, host, line, ip, port, udp, relayAttempt, mux1 }
+        private enum CodingKeys: String, CodingKey { case kind, host, line, ip, port, udp, relayAttempt, mux1, selectedNode }
 
         public init(from decoder: any Decoder) throws {
             let fields = try decoder.container(keyedBy: CodingKeys.self)
@@ -386,6 +387,7 @@ public struct AccountRoutePlan: Codable, Equatable, Sendable {
             ip = try fields.decodeIfPresent(String.self, forKey: .ip)
             udp = try fields.decodeIfPresent(Bool.self, forKey: .udp)
             relayAttempt = try fields.decodeIfPresent(String.self, forKey: .relayAttempt)
+            selectedNode = try fields.decodeIfPresent(String.self, forKey: .selectedNode)
             muxHint = try fields.decodeIfPresent(Bool.self, forKey: .mux1) == true
             if kind == .relay {
                 port = 0

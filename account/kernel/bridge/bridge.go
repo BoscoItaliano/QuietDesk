@@ -633,6 +633,28 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 			return nil, err
 		}
 		return ok{true}, k.CompleteIDRejection(params.Session)
+	case "relay.nodes", "relay.switch", "relay.extraHostTicket", "relay.extraHostStatus":
+		var params struct {
+			UUID   string `json:"uuid"`
+			Node   string `json:"node"`
+			Online *bool  `json:"online"`
+		}
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		switch request.Op {
+		case "relay.nodes":
+			return k.RelayNodes(ctx, params.UUID)
+		case "relay.switch":
+			return k.SwitchRelay(ctx, params.UUID, params.Node)
+		case "relay.extraHostTicket":
+			return k.ExtraHostTicket(ctx, params.Node)
+		default:
+			if params.Online == nil {
+				return nil, kernel.ErrInvalid
+			}
+			return ok{true}, k.ExtraHostStatus(params.Node, *params.Online)
+		}
 	case "relay.hostTicket":
 		if err := read(request.Params, &struct{}{}); err != nil {
 			return nil, err
@@ -653,23 +675,25 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 			Session string `json:"session"`
 			Attempt string `json:"relayAttempt"`
 			Purpose string `json:"purpose"`
+			Node    string `json:"node"`
 		}
 		if err := read(request.Params, &params); err != nil {
 			return nil, err
 		}
-		if params.Attempt != "" || params.Purpose != "" {
-			return k.ViewerStartupTicket(ctx, params.UUID, params.Session, params.Attempt, params.Purpose)
+		if params.Attempt != "" || params.Purpose != "" || params.Node != "" {
+			return k.ViewerSelectedTicket(ctx, params.UUID, params.Session, params.Attempt, params.Purpose, params.Node)
 		}
 		return k.ViewerTicket(ctx, params.UUID, params.Session)
 	case "relay.hostStatus":
 		var params struct {
-			Node   string `json:"node"`
-			Online *bool  `json:"online"`
+			Node       string `json:"node"`
+			Online     *bool  `json:"online"`
+			Switchable bool   `json:"switchable"`
 		}
 		if err := read(request.Params, &params); err != nil || params.Online == nil {
 			return nil, kernel.ErrInvalid
 		}
-		return ok{true}, k.RelayHostStatus(params.Node, *params.Online)
+		return ok{true}, k.RelayHostRegistrationStatus(params.Node, *params.Online, params.Switchable)
 	case "qdax.host.start":
 		if err := read(request.Params, &struct{}{}); err != nil {
 			return nil, err

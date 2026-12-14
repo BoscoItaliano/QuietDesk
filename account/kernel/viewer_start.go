@@ -12,6 +12,7 @@ import (
 // account exchange. Every subsequent circuit gets its own policy check and budget.
 type viewerStart struct {
 	uuid, session string
+	selectedNode  string
 	route         wire.RelayRoute
 	reuseUntil    time.Time
 	used          map[string]bool
@@ -33,7 +34,7 @@ func (k *Kernel) prepareViewerStartLocked(routes []Route, uuid, session string) 
 		}
 		id := rand.Text()
 		routes[i].RelayAttempt = id
-		k.viewerStarts[id] = &viewerStart{uuid: uuid, session: session, route: cloneRelayRoute(*r.RelayRoute),
+		k.viewerStarts[id] = &viewerStart{uuid: uuid, session: session, selectedNode: r.SelectedNode, route: cloneRelayRoute(*r.RelayRoute),
 			reuseUntil: time.Now().Add(5 * time.Second), used: make(map[string]bool)}
 		// Also discard unselected plans. This handle is local to the current login.
 		time.AfterFunc(30*time.Second, func() {
@@ -45,13 +46,23 @@ func (k *Kernel) prepareViewerStartLocked(routes []Route, uuid, session string) 
 }
 
 func (k *Kernel) ViewerStartupTicket(ctx context.Context, uuid, sessionID, id, purpose string) (wire.RelayTicketResponse, error) {
+	return k.ViewerSelectedTicket(ctx, uuid, sessionID, id, purpose, "")
+}
+
+func (k *Kernel) ViewerSelectedTicket(ctx context.Context, uuid, sessionID, id, purpose, node string) (wire.RelayTicketResponse, error) {
+	if node != "" && (sessionID != "" || !wire.ValidRelayNodeID(node)) {
+		return wire.RelayTicketResponse{}, ErrInvalid
+	}
+	if id == "" && purpose == "" && node != "" {
+		return k.viewerTicket(ctx, uuid, "", node)
+	}
 	if len(id) < 16 || len(id) > 64 || (purpose != "info" && purpose != "mux" && purpose != "connect") {
 		return wire.RelayTicketResponse{}, ErrInvalid
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	start := k.viewerStarts[id]
-	if start != nil && (start.uuid != uuid || start.session != sessionID) {
+	if start != nil && (start.uuid != uuid || start.session != sessionID || start.selectedNode != node) {
 		return wire.RelayTicketResponse{}, ErrInvalid
 	}
 	refreshed := false
@@ -62,7 +73,7 @@ func (k *Kernel) ViewerStartupTicket(ctx context.Context, uuid, sessionID, id, p
 		if start == nil || start.used[purpose] {
 			// Expired plans and later circuits always go back to the account service.
 			k.mu.Unlock()
-			reply, err := k.ViewerTicket(ctx, uuid, sessionID)
+			reply, err := k.viewerTicket(ctx, uuid, sessionID, node)
 			k.mu.Lock()
 			return reply, err
 		}
@@ -76,7 +87,8 @@ func (k *Kernel) ViewerStartupTicket(ctx context.Context, uuid, sessionID, id, p
 				return wire.RelayTicketResponse{}, ErrNotFound
 			}
 		} else if target, ok := k.routeTargetLocked(uuid); !ok || peerStatus(target) != "connectable" ||
-			target.Relay == nil || !target.Relay.Online || target.Relay.Node != start.route.Node {
+			target.Relay == nil || !target.Relay.Online || node == "" && target.Relay.Node != start.route.Node ||
+			node != "" && !k.canSwitchToLocked(uuid, node) {
 			delete(k.viewerStarts, id)
 			return wire.RelayTicketResponse{}, noRoute("中继线路已变化，请重新申请")
 		}
@@ -110,7 +122,7 @@ func (k *Kernel) ViewerStartupTicket(ctx context.Context, uuid, sessionID, id, p
 		flight := &viewerRefresh{done: make(chan struct{})}
 		start.refresh = flight
 		k.mu.Unlock()
-		fresh, err := k.ViewerTicket(ctx, uuid, sessionID)
+		fresh, err := k.viewerTicket(ctx, uuid, sessionID, node)
 		k.mu.Lock()
 		if err == nil && (fresh.Node != route.Node || fresh.DeviceID != route.DeviceID || fresh.Endpoint != route.Endpoint ||
 			pinValue(fresh.CertSHA256) != pinValue(route.CertSHA256) || fresh.Exp <= active.client.now().Unix()+5) {

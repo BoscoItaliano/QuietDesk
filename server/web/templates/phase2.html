@@ -20,6 +20,13 @@
 {{end}}
 
 {{define "relays"}}{{$d:=.Data}}
+<section class="panel" id="relay-route-switch">
+<div class="panel-head"><div><h2>允许客户端切换线路</h2>
+<p class="panel-sub">同账号通过平台中继远控时，主控可在功能菜单中改用其他可用的中继节点。两端均需支持此功能，切换时画面会短暂重连。</p></div>
+{{if $d.Super}}<form method="post" class="inline">
+<input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="route-switch-policy">
+<button type="submit" name="enabled" role="switch" aria-label="允许客户端切换线路" aria-checked="{{$d.ClientRouteSwitch}}" value="{{if $d.ClientRouteSwitch}}0{{else}}1{{end}}" class="{{if $d.ClientRouteSwitch}}secondary {{end}}btn-sm">{{if $d.ClientRouteSwitch}}已开启 · 点击关闭{{else}}已关闭 · 点击开启{{end}}</button>
+</form>{{else}}<span class="badge">{{if $d.ClientRouteSwitch}}已开启{{else}}已关闭{{end}}</span>{{end}}</div></section>
 {{if $d.Super}}{{template "relay-docker-enrollment" .}}{{end}}
 {{if $d.UsageKey}}<section class="panel"><div class="panel-head"><h2>{{$d.UsageNode}} 的用量密钥</h2></div>
 <p>此密钥只显示一次。请保存到节点的私有用量密钥文件。</p>

@@ -189,6 +189,52 @@ func TestSignedSessionsAndRelayTickets(t *testing.T) {
 	f.assertLogSafe(hostTicket.Ticket, owned.Ticket, renewed.Ticket, offer.Routes[0].Ticket, syntheticPass)
 }
 
+func TestRelaySwitchRequiresSameAccountAndRegistration(t *testing.T) {
+	f := newFixture(t, false)
+	f.now.Store(time.Now().Unix())
+	host, _ := sessionDevice(f, "relay-peer")
+	own := f.device()
+	f.logIn(own, "relay-peer")
+	other, _ := sessionDevice(f, "relay-other")
+	platformRelay(t, f, "r2")
+	platformRelay(t, f, "r3")
+	report := hostReport()
+	report.AccountDirect = true
+	report.Relay = &wire.RelayPresence{Node: "r2", Online: true}
+	publishPresence(t, host, report)
+	request := wire.RelayNodesRequest{Target: host.Device.UUID}
+	ticket := wire.RelayTicketRequest{Kind: wire.TicketViewer, Target: host.Device.UUID, Node: "r3"}
+	fail(t, own, http.MethodPost, "/relay/nodes", request, wire.CodeNotAllowed)
+	fail(t, own, http.MethodPost, "/relay/tickets", ticket, wire.CodeNotAllowed)
+	if err := config.Update(t.Context(), f.db, func(s *config.Settings) error {
+		s.ClientRouteSwitch, s.PlatformRelay = true, true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fail(t, own, http.MethodPost, "/relay/nodes", request, wire.CodeRelayUnavailable)
+	report.Relay.Switchable = true
+	publishPresence(t, host, report)
+	fail(t, other, http.MethodPost, "/relay/nodes", request, wire.CodeNotFound)
+	fail(t, other, http.MethodPost, "/relay/tickets", ticket, wire.CodeNotFound)
+	fail(t, host, http.MethodPost, "/relay/nodes", request, wire.CodeBadRequest)
+	fail(t, own, http.MethodPost, "/relay/tickets", ticket, wire.CodeRelayUnavailable)
+	request.Node = "rmissing"
+	fail(t, own, http.MethodPost, "/relay/nodes", request, wire.CodeRelayUnavailable)
+	ticket.Target, ticket.Session = "", "s_AAAAAAAAAAAAAAAAAAAAAA"
+	fail(t, own, http.MethodPost, "/relay/tickets", ticket, wire.CodeBadRequest)
+	for _, invalid := range [][]string{{"r2"}, {"r3", "r3"}, {"https://other.invalid"}} {
+		report.Relay.Additional = invalid
+		fail(t, host, http.MethodPost, "/presence", report, wire.CodeBadRequest)
+	}
+	report.Relay.Additional = []string{"r3"}
+	publishPresence(t, host, report)
+	report.AccountDirect = false
+	publishPresence(t, host, report)
+	request.Node = "r3"
+	fail(t, own, http.MethodPost, "/relay/nodes", request, wire.CodeRelayUnavailable)
+}
+
 func TestUnavailableTargetsReturnIdenticalBodies(t *testing.T) {
 	f := newFixture(t, false)
 	viewer, _ := sessionDevice(f, "uniform-viewer")

@@ -158,8 +158,17 @@ func (k *Kernel) watchPresence(active session) {
 			payload.IDConnect = &wire.IDConnectPresence{Accept: k.codeConnectionAllowedLocked(settings) &&
 				(settings.Verify != "fixed" || len(settings.Hash) == passwordHashBytes), Confirm: settings.Permission == "confirm"}
 		}
-		if k.state.Info.Features.PlatformRelay && h.Sharing {
-			payload.Relay = k.platformRelay
+		if k.state.Info.Features.PlatformRelay && h.Sharing && k.platformRelay != nil {
+			relay := *k.platformRelay
+			if k.switchHost && k.state.Info.Features.ClientRouteSwitch && payload.AccountDirect {
+				relay.Switchable = true
+				for _, node := range k.extraRelays {
+					if node != relay.Node {
+						relay.Additional = append(relay.Additional, node)
+					}
+				}
+			}
+			payload.Relay = &relay
 		}
 		k.mu.Unlock()
 		if payload.LAN == nil {
@@ -255,6 +264,7 @@ func (k *Kernel) pollEvents(active session) error {
 	var notices []Notice
 	var revoked []revocation
 	var incoming []wire.SessionIncomingEvent
+	var registrations []wire.RelayRegistrationRequest
 	var ended []string
 	refreshDirectory, refreshInfo, refreshRelays, signOut := false, false, false, false
 	for _, event := range response.Events {
@@ -305,6 +315,11 @@ func (k *Kernel) pollEvents(active session) error {
 				notices = append(notices, Notice{ID: "event-" + strconv.FormatInt(event.Seq, 10), Type: "deviceApproval",
 					Text: "新设备「" + details.Name + "」请求登录批准", At: details.CreatedAt})
 			}
+		case wire.EventRelayRequested:
+			var request wire.RelayRegistrationRequest
+			if json.Unmarshal(event.Data, &request) == nil && wire.ValidRelayNodeID(request.Node) {
+				registrations = append(registrations, request)
+			}
 		case wire.EventSessionIncoming:
 			var offer wire.SessionIncomingEvent
 			if json.Unmarshal(event.Data, &offer) != nil {
@@ -329,6 +344,13 @@ func (k *Kernel) pollEvents(active session) error {
 	}
 	if err := k.markRevocations(active, revoked); err != nil {
 		return err
+	}
+	if len(registrations) > 0 {
+		k.mu.Lock()
+		if k.sessionCurrentLocked(active) {
+			k.addRelayRequestsLocked(registrations, active.client.now().Unix())
+		}
+		k.mu.Unlock()
 	}
 	if len(incoming)+len(ended) > 0 {
 		k.mu.Lock()
@@ -371,6 +393,7 @@ func (k *Kernel) fetchDirectory(active session) (wire.DirectoryResponse, error) 
 	machines := make(map[string]bool)
 	for _, device := range directory.Devices {
 		if !wire.ValidDeviceUUID(device.UUID) || !wire.ValidNID(device.NID) || !wire.ValidDeviceName(device.Name) ||
+			device.Relay != nil && !device.Relay.Valid() ||
 			device.NativeDeviceID != "" && !wire.ValidDeviceUUID(device.NativeDeviceID) ||
 			!wire.ValidPlatform(device.Platform) || seen[device.UUID] || device.LastSeen < 0 ||
 			device.Port < 0 || device.Port > 65535 || len(device.LAN) > 4 || len(device.Caps) > 64 {
@@ -440,6 +463,9 @@ func (k *Kernel) commitSynchronized(active session, cursor *int64, refreshDirect
 		if info.ServerID != next.Info.ServerID {
 			return Error{"network", "账号服务器身份已改变，请重新核对配置"}
 		}
+		if next.Info.Features.ClientRouteSwitch != info.Features.ClientRouteSwitch {
+			k.relayRequests = nil
+		}
 		next.Info = info
 		if err := k.applyIDPolicyLocked(&next, active.client.now().Unix()); err != nil {
 			k.setIDPolicyBlockedLocked(true)
@@ -472,6 +498,10 @@ func (k *Kernel) commitSynchronized(active session, cursor *int64, refreshDirect
 	k.ensureIDWatchLocked(active)
 	if refreshDirectory {
 		k.directoryCheckedAt = k.clock.Now()
+		if next.Info.Features.ClientRouteSwitch {
+			// Registration changes may not affect the public peer snapshot.
+			k.notifyLocked()
+		}
 	}
 	return nil
 }

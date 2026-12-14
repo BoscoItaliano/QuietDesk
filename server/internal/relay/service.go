@@ -133,7 +133,11 @@ func readNode(row scanner) (Node, error) {
 }
 
 func (s *Service) List(ctx context.Context) ([]Node, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT `+nodeFields+` FROM relay_nodes ORDER BY id`)
+	return s.ListIn(ctx, s.DB)
+}
+
+func (s *Service) ListIn(ctx context.Context, db store.DBTX) ([]Node, error) {
+	rows, err := db.QueryContext(ctx, `SELECT `+nodeFields+` FROM relay_nodes ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}

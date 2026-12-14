@@ -222,6 +222,7 @@
 | `POST /sessions` | 设备 | `{"target": 123456789}` | 会话与线路，见下 | `target_unavailable`、`not_allowed`、`no_route`、`quota_exceeded` |
 | `POST /sessions/{id}/heartbeat` | 设备 | `{"state": "active", "route": "relay"}` | `{"ok": true, "ttl": 90}` | `not_found` |
 | `POST /sessions/{id}/end` | 设备 | `{"result", "seconds"}` | `{"ok": true}` | `not_found` |
+| `POST /relay/nodes` | 设备 | `{"target": "<deviceUUID>", "node"?: "r2"}` | `{"nodes": [{"id", "name", "region"?}]}` | `not_allowed`、`not_found`、`relay_unavailable`、`rate_limited` |
 | `POST /relay/tickets` | 设备 | 见下 | `{"node", "endpoint", "certSHA256", "deviceID", "ticket", "exp"}` | `relay_unavailable`、`not_allowed`、`not_found` |
 | `POST /relay/usage` | 节点用量 HMAC | [03 § 12.4](03-wire-formats.md#124-中继限速与用量上报) 的累计上报 | `{"ok": true}` | `bad_signature`、`replay`、`bad_request` |
 
@@ -259,6 +260,12 @@
 - 会话结束时账号服务撤销临时互通授权，并向另一端推送 `session.ended`。
 - 服务端把主控提交的 `bad_secret` 记为 `failed`。主控先结束一个仍有效的会话时，被控端可以在原截止时间前补报一次 `bad_secret`。补报只记滥用计数与审计，已结束的会话及其授权保持结束。
 
+**同账号平台中继节点切换**
+
+- 仅当管理端启用 `features.clientRouteSwitch` 且平台中继可用时开放。支持切换的被控端在共享且允许同账号连接时，可在 `presence.relay` 附带 `switchable: true` 及 `additional` 节点 ID 数组。最多 8 个附加节点，不得重复或包含主节点。缺失字段沿用单节点行为。
+- 对同账号另一台支持切换的在线设备调用 `POST /relay/nodes`，不带 `node` 列出可用节点。指定 `node` 时返回空数组，目标尚未登记该节点时向该设备投递 `relay.requested`，携带 `node` 和 20 秒后过期的 `expiresAt`。被控端验证票据并登记成功后上报 `additional`，主控等待目录更新后才能取得该节点的票据。
+- 指定节点仍校验可用性、账号归属、设备状态、共享策略和主控配额。端点和证书指纹只取自服务端票据响应。不得将 `node` 与 `session` 或 `avoidNode` 同时使用。
+
 **中继票据**
 
 | 请求 | 条件 |
@@ -266,6 +273,8 @@
 | `{"kind": "host"}` | 本机可作被控。返回本机所属中继节点的 `host` 票据 |
 | `{"kind": "host", "avoidNode": "r1"}` | 仅在 `features.relayReselect` 为真时使用。优先分配其他健康节点，若无替代，仍可返回健康的原节点 |
 | `{"kind": "viewer", "target": "<deviceUUID>"}` | 目标与本机同账号 |
+| `{"kind": "host", "node": "r2"}` | 被控端具备切换能力并已在主节点上线，申请临时登记 |
+| `{"kind": "viewer", "target": "<deviceUUID>", "node": "r2"}` | 同账号目标已在该节点登记，且允许切换 |
 | `{"kind": "viewer", "session": "s_..."}` | 本机是该会话的主控端，会话未结束 |
 
 `certSHA256` 为 `null` 表示节点使用系统可验证的证书。

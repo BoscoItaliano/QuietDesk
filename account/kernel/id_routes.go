@@ -279,6 +279,10 @@ func (k *Kernel) hostTicket(ctx context.Context, current, preferred string) (Hos
 }
 
 func (k *Kernel) ViewerTicket(ctx context.Context, uuid, sessionID string) (wire.RelayTicketResponse, error) {
+	return k.viewerTicket(ctx, uuid, sessionID, "")
+}
+
+func (k *Kernel) viewerTicket(ctx context.Context, uuid, sessionID, node string) (wire.RelayTicketResponse, error) {
 	if (uuid == "") == (sessionID == "") || uuid != "" && !wire.ValidDeviceUUID(uuid) ||
 		sessionID != "" && !wire.ValidSessionID(sessionID) {
 		return wire.RelayTicketResponse{}, ErrInvalid
@@ -290,7 +294,8 @@ func (k *Kernel) ViewerTicket(ctx context.Context, uuid, sessionID string) (wire
 	var expected *wire.RelayRoute
 	var sessionOffer *idSession
 	k.mu.Lock()
-	if !k.sessionCurrentLocked(active) || !k.state.Info.Features.PlatformRelay {
+	if !k.sessionCurrentLocked(active) || !k.state.Info.Features.PlatformRelay ||
+		node != "" && (sessionID != "" || !wire.ValidRelayNodeID(node) || !k.canSwitchToLocked(uuid, node)) {
 		k.mu.Unlock()
 		return wire.RelayTicketResponse{}, ErrNotFound
 	}
@@ -312,7 +317,7 @@ func (k *Kernel) ViewerTicket(ctx context.Context, uuid, sessionID string) (wire
 	k.mu.Unlock()
 	var reply wire.RelayTicketResponse
 	if err := k.deviceRequest(ctx, active, http.MethodPost, "/relay/tickets", wire.RelayTicketRequest{
-		Kind: wire.TicketViewer, Target: uuid, Session: sessionID,
+		Kind: wire.TicketViewer, Target: uuid, Session: sessionID, Node: node,
 	}, &reply); err != nil {
 		return wire.RelayTicketResponse{}, err
 	}
@@ -324,6 +329,9 @@ func (k *Kernel) ViewerTicket(ctx context.Context, uuid, sessionID string) (wire
 	claims, err := k.verifyRelayLocked(&reply.RelayRoute, wire.TicketViewer, uuid, active.client.now())
 	if err != nil || reply.Exp != claims.ExpiresAt {
 		return wire.RelayTicketResponse{}, ErrInternal
+	}
+	if node != "" && (reply.Node != node || !k.canSwitchToLocked(uuid, node)) {
+		return wire.RelayTicketResponse{}, ErrNotFound
 	}
 	if expected != nil && (reply.Node != expected.Node || reply.DeviceID != expected.DeviceID ||
 		reply.Endpoint != expected.Endpoint || pinValue(reply.CertSHA256) != pinValue(expected.CertSHA256)) {
@@ -348,6 +356,10 @@ func cloneRelayRoute(route wire.RelayRoute) wire.RelayRoute {
 }
 
 func (k *Kernel) RelayHostStatus(node string, online bool) error {
+	return k.RelayHostRegistrationStatus(node, online, false)
+}
+
+func (k *Kernel) RelayHostRegistrationStatus(node string, online, switchable bool) error {
 	if !wire.ValidRelayNodeID(node) {
 		return ErrInvalid
 	}
@@ -362,6 +374,7 @@ func (k *Kernel) RelayHostStatus(node string, online bool) error {
 			return ErrNotFound
 		}
 		k.platformRelay = &wire.RelayPresence{Node: node, Online: true}
+		k.switchHost = switchable
 		k.hostChoiceUntil = time.Time{}
 		k.hostRetryAt, k.hostRetryDelay = time.Time{}, 0
 	} else if k.host.Sharing && k.hostRelayTicket != nil && k.hostRelayTicket.Node == node {

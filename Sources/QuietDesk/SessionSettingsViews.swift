@@ -948,6 +948,58 @@ private struct SessionToolStack: Layout {
     }
 }
 
+private struct PlatformRelayMenu: View {
+    @ObservedObject var model: DeskModel
+    let current: String
+    @State private var nodes: [AccountIDConnection.RelayNode]?
+    @State private var failure: String?
+    @State private var refresh = 0
+
+    var body: some View {
+        SessionToolGroup(title: "切换线路") {
+            HStack {
+                Label("平台中继", systemImage: "point.3.connected.trianglepath.dotted")
+                Spacer(minLength: 8)
+                if let pending = model.switchingRelayNode {
+                    Text("正在准备 \(pending)…").foregroundStyle(DeskPalette.secondary)
+                    Button("取消", action: model.cancelRelaySwitch)
+                } else if let nodes {
+                    Menu {
+                        ForEach(nodes) { node in
+                            Button { model.switchPlatformRelay(to: node.id) } label: {
+                                if node.id == current { Label(node.title, systemImage: "checkmark") }
+                                else { Text(verbatim: node.title) }
+                            }.disabled(node.id == current)
+                        }
+                    } label: {
+                        Text(verbatim: nodes.first { $0.id == current }?.title ?? current).lineLimit(1)
+                    }
+                    .disabled(!nodes.contains { $0.id != current })
+                } else {
+                    Text(failure == nil ? "正在获取节点…" : current)
+                }
+                if model.switchingRelayNode == nil {
+                    Button { refresh += 1 } label: { Image(systemName: "arrow.clockwise") }
+                        .help("刷新平台中继节点")
+                        .accessibilityLabel("刷新平台中继节点")
+                }
+            }
+            Text(failure ?? (nodes?.contains { $0.id != current } == false ? "暂无其他可用节点" : "仅本次会话生效，切换时画面会短暂中断。"))
+                .font(.caption).foregroundStyle(DeskPalette.secondary)
+        }
+        .task(id: refresh) {
+            failure = nil
+            nodes = nil
+            do {
+                let options = try await model.relayNodeOptions()
+                if !Task.isCancelled { nodes = options }
+            } catch {
+                if !Task.isCancelled { failure = error.localizedDescription }
+            }
+        }
+    }
+}
+
 struct SessionControlsView: View {
     @ObservedObject var model: DeskModel
     let close: () -> Void
@@ -997,6 +1049,9 @@ struct SessionControlsView: View {
                         MacReverseShareControls(share: model.viewerReverseShare)
                     }
                 } else {
+                    if let current = model.switchablePlatformNode {
+                        PlatformRelayMenu(model: model, current: current).id(current)
+                    }
                     ConnectionOptionsSections(model: model, compact: true, openDisplayOverview: openDisplayOverview.map { open in
                         { stitched in close(); open(stitched) }
                     })

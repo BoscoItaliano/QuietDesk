@@ -293,7 +293,11 @@ func TestPhaseTwoAutoSuspensionFromKernelProofs(t *testing.T) {
 
 func accountIDRelay(t *testing.T, f fixture) (string, *tls.Config) {
 	t.Helper()
-	const node = "rfixtureid"
+	return namedAccountRelay(t, f, "rfixtureid")
+}
+
+func namedAccountRelay(t *testing.T, f fixture, node string) (string, *tls.Config) {
+	t.Helper()
 	_, signing, err := f.ring.PublicKeys(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -315,6 +319,142 @@ func accountIDRelay(t *testing.T, f fixture) (string, *tls.Config) {
 		t.Fatal("relay fixture failed signed health check")
 	}
 	return address, trust
+}
+
+func TestSameAccountRelaySwitchKeepsOriginalRegistration(t *testing.T) {
+	f := runServer(t)
+	if err := config.Update(t.Context(), f.db, func(s *config.Settings) error {
+		s.PlatformRelay, s.ClientRouteSwitch = true, true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	type endpoint struct {
+		address string
+		trust   *tls.Config
+	}
+	nodes := map[string]endpoint{}
+	for _, id := range []string{"ra", "rb"} {
+		address, trust := namedAccountRelay(t, f, id)
+		nodes[id] = endpoint{address, trust}
+	}
+	const name = "switch-peer"
+	if _, err := f.service.Accounts.CreateAdmin(t.Context(), accounts.NewAccount{Username: name, Password: password}); err != nil {
+		t.Fatal(err)
+	}
+	login := func(label string) installation {
+		client := openKernel(t, f.url, label)
+		if err := client.LoginPassword(kernel.PasswordLogin{Username: name, Password: password}); err != nil {
+			t.Fatal(err)
+		}
+		waitSnapshot(t, client.Kernel, func(s kernel.Snapshot) bool { return s.Phase == kernel.LoggedIn && s.Server.Features.ClientRouteSwitch })
+		return client
+	}
+	host, viewer := login("Switch host"), login("Switch viewer")
+	if err := host.SetHost(kernel.HostStatus{Sharing: true, Port: 5908}); err != nil {
+		t.Fatal(err)
+	}
+	primary, err := host.HostTicket(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := host.Snapshot().Device.UUID
+	dial := func(id string) net.Conn {
+		c, err := tls.Dial("tcp", nodes[id].address, nodes[id].trust)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		c.SetDeadline(time.Now().Add(12 * time.Second))
+		return c
+	}
+	register := func(ticket kernel.HostRelayTicket) (net.Conn, protocol.Message) {
+		c := dial(ticket.Node)
+		if err := protocol.WriteMessage(c, protocol.Message{Op: "register", DeviceID: target, Ticket: &ticket.Ticket, OwnerKey: ticket.OwnerKey}); err != nil {
+			t.Fatal(err)
+		}
+		registered, err := protocol.ReadMessage(c)
+		if err != nil || registered.Op != "registered" {
+			t.Fatal("relay host registration failed")
+		}
+		return c, registered
+	}
+	first, registered := register(primary)
+	if err := host.RelayHostRegistrationStatus(primary.Node, true, true); err != nil {
+		t.Fatal(err)
+	}
+	waitIDCondition(t, "both authorized relay choices", func() bool {
+		list, err := viewer.RelayNodes(t.Context(), target)
+		return err == nil && len(list.Nodes) == 2
+	})
+	other := "ra"
+	if primary.Node == other {
+		other = "rb"
+	}
+	type result struct {
+		plan kernel.RoutePlan
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		plan, err := viewer.SwitchRelay(t.Context(), target, other)
+		done <- result{plan, err}
+	}()
+	waitSnapshot(t, host.Kernel, func(s kernel.Snapshot) bool { return slices.Contains(s.RelayRequests, other) })
+	extra, err := host.ExtraHostTicket(t.Context(), other)
+	if err != nil || extra.Node != other || !bytes.Equal(extra.OwnerKey, primary.OwnerKey) {
+		t.Fatalf("alternate registration: %v", err)
+	}
+	second, registeredSecond := register(extra)
+	if err := host.ExtraHostStatus(other, true); err != nil {
+		t.Fatal(err)
+	}
+	switched := <-done
+	if switched.err != nil || len(switched.plan.Routes) != 1 || switched.plan.Routes[0].SelectedNode != other {
+		t.Fatalf("missing selected relay: %v", switched.err)
+	}
+	start := switched.plan.Routes[0]
+	connect := func(h kernel.HostRelayTicket, registration net.Conn, ready protocol.Message, ticket wire.RelayTicketResponse) {
+		client, accepted := dial(h.Node), dial(h.Node)
+		if err := protocol.WriteMessage(client, protocol.Message{Op: "connect", DeviceID: target, Ticket: &ticket.Ticket}); err != nil {
+			t.Fatal(err)
+		}
+		incoming, err := protocol.ReadMessage(registration)
+		if err != nil || incoming.Op != "incoming" {
+			t.Fatal("missing incoming circuit")
+		}
+		if err := protocol.WriteMessage(accepted, protocol.Message{Op: "accept", DeviceID: target, Ticket: &h.Ticket, Registration: ready.Registration, CircuitID: incoming.CircuitID}); err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range []net.Conn{client, accepted} {
+			if reply, err := protocol.ReadMessage(c); err != nil || reply.Op != "ready" {
+				t.Fatal("circuit failed")
+			}
+		}
+		if _, err := client.Write([]byte{42}); err != nil {
+			t.Fatal(err)
+		}
+		var b [1]byte
+		if _, err := io.ReadFull(accepted, b[:]); err != nil || b[0] != 42 {
+			t.Fatal("wrong circuit")
+		}
+	}
+	selected, err := viewer.ViewerSelectedTicket(t.Context(), target, "", start.RelayAttempt, "connect", other)
+	if err != nil || selected.Node != other {
+		t.Fatal("selected ticket is not scoped to the alternate node")
+	}
+	connect(extra, second, registeredSecond, selected)
+	ordinary, err := viewer.ViewerTicket(t.Context(), target, "")
+	if err != nil || ordinary.Node != primary.Node {
+		t.Fatal("switch displaced primary node")
+	}
+	connect(primary, first, registered, ordinary)
+	if err := config.Update(t.Context(), f.db, func(s *config.Settings) error { s.ClientRouteSwitch = false; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := viewer.ViewerSelectedTicket(t.Context(), target, "", "", "", other); err == nil {
+		t.Fatal("renewed a switch ticket after policy withdrawal")
+	}
 }
 
 func startRelayFixture(t *testing.T, cfg protocol.Config) (string, string, *tls.Config) {

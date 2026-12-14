@@ -94,6 +94,7 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 		features.RelayConfigs = true
 		features.Reports = true
 		features.PersonalLines = settings.PersonalLines
+		features.ClientRouteSwitch = settings.ClientRouteSwitch
 		features.PlatformRelay, features.IDConnect = false, false
 		if settings.PlatformRelay {
 			features.PlatformRelay, err = services.Relay.Available(ctx)

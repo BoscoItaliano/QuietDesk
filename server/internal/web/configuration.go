@@ -489,6 +489,10 @@ func (w *Web) setIDSecurityPolicy(request *http.Request, tx *sql.Tx, session *Se
 	}); err != nil || !changed {
 		return err
 	}
+	return w.publishAccountPolicyChange(ctx, tx)
+}
+
+func (w *Web) publishAccountPolicyChange(ctx context.Context, tx *sql.Tx) error {
 	rows, err := tx.QueryContext(ctx, `SELECT a.id FROM accounts a
 		WHERE a.status='active' AND EXISTS (SELECT 1 FROM devices d WHERE d.account_id=a.id AND d.status='active')`)
 	if err != nil {
