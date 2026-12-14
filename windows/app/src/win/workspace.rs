@@ -396,6 +396,14 @@ pub(super) struct Workspace {
 }
 
 impl Workspace {
+    pub(super) fn window_handle(&self) -> HWND {
+        self.window
+    }
+
+    pub(super) fn is_button(&self, id: usize) -> bool {
+        self.controls.iter().any(|c| c.id == id && matches!(c.kind, Kind::Button))
+    }
+
     pub(super) fn new(window: HWND, dpi: u32, port: u16, update_status: &str, managed_install: bool) -> windows::core::Result<Self> {
         use Kind::*;
         use Page::*;

@@ -60,6 +60,5 @@ mod tray;
 pub mod ui;
 pub mod update;
 pub mod util;
-mod webview_host;
 mod workspace;
 mod workspace_style;
