@@ -100,6 +100,7 @@ pub(super) const HOME_SHARE: usize = 1765;
 pub(super) const HOME_ID: usize = 1766;
 pub(super) const SHARING_DISPLAY: usize = 1767;
 const CODE_SAFETY: usize = 1768;
+const EMPTY_TIP: usize = 1769;
 const COLUMN_GAP: i32 = 13;
 const ACCOUNT_MINE_EMPTY: usize = 1695;
 const ACCOUNT_DEVICES_EMPTY: usize = 1696;
@@ -527,7 +528,7 @@ impl Workspace {
                 (Button, RECENT_SCOPE, L::recent_devices.text(), -201, 128, 104, 32),
                 (Button, ALL_SCOPE, L::all_records.text(), -93, 128, 93, 32),
                 (Button, MANAGE_RECORDS, L::manage_records.text(), 0, -56, 134, 31),
-                (small, ID_OPEN_REASON, L::sign_in_required.text(), 143, -50, -364, 22),
+                (group, ID_OPEN_REASON, L::sign_in_required.text(), 143, -50, -364, 22),
                 (Button, ID_OPEN, L::connect_id.text(), -356, -56, 184, 31),
             ],
         )?;
@@ -597,7 +598,8 @@ impl Workspace {
         add(
             Area::DeviceList,
             &[
-                (label, EMPTY_DEVICES, L::empty_filtered_records.text(), 16, 203, -16, 24),
+                (CenterLabel(FontRole::SectionTitle, Surface::Card, TextTone::Ink), EMPTY_DEVICES, L::empty_records.text(), 16, 0, -16, 26),
+                (CenterLabel(FontRole::Small, Surface::Card, TextTone::Secondary), EMPTY_TIP, L::saved_hint.text(), 16, 0, -16, 22),
                 (Table, DEVICE_TABLE, "", 0, 175, 0, -69),
                 (Button, OPEN_DEVICE, L::open_selected_device.text(), -164, -56, 164, 31),
             ],
@@ -605,10 +607,10 @@ impl Workspace {
         add(
             Area::Page(ManageRecords),
             &[
-                (title, 0, "管理连接记录", 0, 54, -110, 36),
-                (subtitle, 0, "移除记录时会同时清除本机保存的配对码。", 0, 96, 0, 22),
-                (Button, FINISH_MANAGING, "完成", -80, 59, 80, 32),
-                (Button, FORGET, "移除选中记录…", 0, -56, 130, 31),
+                (title, 0, L::remove_records.text(), 0, 54, -110, 36),
+                (subtitle, 0, L::clear_pairing.text(), 0, 96, 0, 22),
+                (Button, FINISH_MANAGING, L::done.text(), -80, 59, 80, 32),
+                (Button, FORGET, L::remove_selected.text(), 0, -56, 130, 31),
             ],
         )?;
         add(
@@ -1308,7 +1310,19 @@ impl Workspace {
         }
     }
 
-    pub(super) fn show_devices(&self, visible: usize, total: usize) {
+    pub(super) fn show_devices(&self, visible: usize, total: usize, searching: bool) {
+        if visible == 0 {
+            let (title, hint) = if total == 0 {
+                (L::empty_records, L::saved_hint)
+            } else if searching {
+                (L::empty_filtered_records, L::filtered_hint)
+            } else {
+                // The local table suppresses rows already in the account list.
+                (L::grouped_records, L::grouped_hint)
+            };
+            self.set_label(EMPTY_DEVICES, title.text());
+            self.set_label(EMPTY_TIP, hint.text());
+        }
         let previous_total = self.record_count.replace(total);
         if self.device_count.replace(visible) != visible || previous_total != total {
             self.layout();
@@ -1422,6 +1436,18 @@ impl Workspace {
         RECT { left: left + margin, top: theme.scale(180), right: left + width - margin, bottom: client.bottom - theme.scale(86) }
     }
 
+    // The account list can leave only 98 DIPs between the filter and
+    // footer. Text takes priority over the illustration in that case.
+    fn empty_records(&self, theme: &Theme, client: RECT) -> (RECT, i32, bool) {
+        let shift = if self.account_signed_in.get() && self.page.get() == Page::Devices { ACCOUNT_DEVICES_SHIFT } else { 0 };
+        let (left, width) = Self::page_geometry(theme, client.right);
+        let top = theme.scale(175 + shift);
+        let bottom = client.bottom - theme.scale(69);
+        let illustrated = bottom - top >= theme.scale(154);
+        let title = (top + bottom) / 2 + theme.scale(if illustrated { 9 } else { -26 });
+        (RECT { left, right: left + width, top, bottom }, title, illustrated)
+    }
+
     fn home_grid(&self, height: i32) -> HomeGrid {
         HomeGrid::new(((i64::from(height) * 96 + i64::from(self.dpi.get()) / 2) / i64::from(self.dpi.get().max(1))) as i32)
     }
@@ -1449,7 +1475,7 @@ impl Workspace {
                     RECENT => self.record_count.get() != 0,
                     DEVICE_TABLE | OPEN_DEVICE => self.device_count.get() != 0,
                     EMPTY_RECENT => self.record_count.get() == 0,
-                    EMPTY_DEVICES => self.device_count.get() == 0,
+                    EMPTY_DEVICES | EMPTY_TIP => self.device_count.get() == 0,
                     ACCOUNT_MINE => !self.account_rows.borrow()[0].is_empty(),
                     ACCOUNT_MINE_EMPTY => self.account_rows.borrow()[0].is_empty(),
                     ACCOUNT_DEVICES => !self.account_rows.borrow()[1].is_empty(),
@@ -1491,7 +1517,10 @@ impl Workspace {
                     y += ACCOUNT_DEVICES_SHIFT;
                 }
                 let x = if x < 0 { extent + theme.scale(x) } else { theme.scale(x) };
-                let y = if control.id == PREVIEW_CAPTION {
+                let y = if matches!(control.id, EMPTY_DEVICES | EMPTY_TIP) {
+                    let (_, title, _) = self.empty_records(&theme, client);
+                    title + if control.id == EMPTY_TIP { theme.scale(30) } else { 0 }
+                } else if control.id == PREVIEW_CAPTION {
                     let preview = Self::preview_rect(&theme, client);
                     (preview.top + preview.bottom) / 2 + theme.scale(48)
                 } else if y < 0 {
@@ -1603,7 +1632,13 @@ impl Workspace {
             full(122, 268);
         }
         match page {
-            Page::Devices | Page::ManageRecords if self.device_count.get() == 0 => full(175 + records, 248 + records),
+            Page::Devices | Page::ManageRecords if self.device_count.get() == 0 => {
+                let (area, title, illustrated) = self.empty_records(&theme, client);
+                theme.card(dc, &area);
+                if illustrated {
+                    theme.devices_mark(dc, (area.left + area.right) / 2, title - theme.scale(63));
+                }
+            }
             Page::Devices | Page::ManageRecords => {}
             Page::Detail => {
                 for area in [Area::Left(page), Area::Right(page)] {
@@ -2014,7 +2049,7 @@ mod localization_checks {
         use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
         let parent = fixture(144, 832, 492);
         let workspace = Workspace::new(parent, 144, 5908, "", false).unwrap();
-        workspace.show_devices(3, 3);
+        workspace.show_devices(3, 3, false);
         let mut checked = (0, 0, 0);
         for page in [Page::Devices, Page::Connection, Page::Sharing, Page::IdConnect, Page::IdSecurity, Page::Account] {
             workspace.select(page);
@@ -2057,7 +2092,7 @@ mod localization_checks {
             let workspace = Workspace::new(parent, dpi, 5908, "", false).unwrap();
             for (signed_in, devices, draft) in [(false, 0, false), (false, 3, true), (true, 0, true), (true, 3, false)] {
                 workspace.show_account(signed_in);
-                workspace.show_devices(devices, devices);
+                workspace.show_devices(devices, devices, false);
                 workspace.set_draft_available(draft);
                 let check = |page: Page, state: &str| {
                     assert!(workspace.page() == page, "{} is not shown", page.crumb());
@@ -2090,6 +2125,36 @@ mod localization_checks {
                 }
                 workspace.set_tailscale_mode(false);
             }
+            unsafe { DestroyWindow(parent) }.unwrap();
+        }
+    }
+
+    #[test]
+    fn device_list_distinguishes_new_filtered_and_account_records() {
+        for (width, height, dpi) in [(832, 492, 96), (1024, 620, 120), (1280, 740, 192)] {
+            let parent = fixture(dpi, width, height);
+            let workspace = Workspace::new(parent, dpi, 5908, "", false).unwrap();
+            workspace.select(Page::Devices);
+            for (total, searching, signed_in, expected) in
+                [(0, false, false, L::empty_records), (2, true, false, L::empty_filtered_records), (2, false, true, L::grouped_records)]
+            {
+                workspace.show_account(signed_in);
+                workspace.show_devices(0, total, searching);
+                let placed = placed_controls(&workspace, parent, "empty device directory");
+                let (area, _, _) = workspace.empty_records(&workspace.theme.borrow(), workspace.client_rect());
+                for target in [EMPTY_DEVICES, EMPTY_TIP] {
+                    let (_, label) = placed.iter().find(|(id, _)| *id == target).unwrap();
+                    assert!(label.top > area.top && label.bottom < area.bottom);
+                }
+                let mut buffer = [0; 128];
+                let label = unsafe { GetDlgItem(Some(parent), EMPTY_DEVICES as i32) }.unwrap();
+                let length = unsafe { GetWindowTextW(label, &mut buffer) };
+                assert_eq!(String::from_utf16_lossy(&buffer[..length as usize]), expected.text());
+            }
+            workspace.show_devices(1, 2, false);
+            let placed = placed_controls(&workspace, parent, "populated device directory");
+            assert!(placed.iter().any(|(id, _)| *id == DEVICE_TABLE));
+            assert!(placed.iter().all(|(id, _)| !matches!(*id, EMPTY_DEVICES | EMPTY_TIP)));
             unsafe { DestroyWindow(parent) }.unwrap();
         }
     }
@@ -2158,7 +2223,7 @@ mod localization_checks {
         for dpi in [96, 144, 192] {
             let parent = fixture(dpi, 832, 492);
             let workspace = Workspace::new(parent, dpi, 5908, "", false).unwrap();
-            workspace.show_devices(3, 3);
+            workspace.show_devices(3, 3, false);
             workspace.set_draft_available(true);
             let mut clipped = Vec::new();
             for signed_in in [false, true] {

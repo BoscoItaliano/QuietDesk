@@ -56,6 +56,14 @@ macro_rules! messages {
 
 messages! {
     empty_records: "暂无本机连接记录", "No saved connections";
+    saved_hint: "连接成功后，可以从这里再次连接设备。", "Connect to a device to see it here next time.";
+    filtered_hint: "试试其他设备名称、地址或设备 ID。", "Try another name, address or device ID.";
+    grouped_records: "记录已归入账号设备", "Saved devices are shown above";
+    grouped_hint: "可从上方连接，或在“管理记录”中查看本机记录。", "Select a device above or open Manage records for the full list.";
+    remove_records: "管理连接记录", "Manage connections";
+    clear_pairing: "移除记录时会同时清除本机保存的配对码。", "Removing a connection also removes its saved pairing code.";
+    remove_selected: "移除选中记录…", "Remove…";
+    done: "完成", "Done";
     continue_editing: "继续编辑", "Continue editing";
     all_records: "全部记录", "All records";
     manage_records: "管理记录", "Manage records";

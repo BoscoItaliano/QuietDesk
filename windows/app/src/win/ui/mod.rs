@@ -385,7 +385,7 @@ impl Main {
         let selected_row = self.selected().and_then(|index| rows.iter().position(|(row, ..)| *row == index));
         device_table::select(table, selected_row);
         self.table_records.replace(rows.iter().map(|(index, ..)| *index).collect());
-        self.workspace.show_devices(rows.len(), total);
+        self.workspace.show_devices(rows.len(), total, !query.is_empty());
         let (count, recent, all) = if english() {
             (format!("{total} saved · {} shown", rows.len()), format!("Recent ({})", total.min(3)), format!("All ({total})"))
         } else {

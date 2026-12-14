@@ -375,6 +375,26 @@ impl Theme {
         self.sharing_indicator(dc, badge.left, badge.top, active);
     }
 
+    pub(super) fn devices_mark(&self, dc: HDC, center: i32, top: i32) {
+        let at = |left, y, right, bottom| RECT {
+            left: center + self.scale(left),
+            top: top + self.scale(y),
+            right: center + self.scale(right),
+            bottom: top + self.scale(bottom),
+        };
+        let card = self.surface_color(Surface::Card);
+        let glass = if self.palette.high_contrast { card } else { self.surface_color(Surface::Selection) };
+        let ink = self.color(TextTone::Accent);
+        round_box(dc, &at(-34, 4, 20, 40), self.scale(9), ink, ink);
+        solid_shape(dc, &at(-32, 6, 18, 35), self.scale(6), glass);
+        solid_shape(dc, &at(-12, 39, -2, 46), 0, ink);
+        solid_shape(dc, &at(-20, 45, 6, 47), self.scale(2), ink);
+        solid_shape(dc, &at(10, 14, 36, 52), self.scale(10), card);
+        round_box(dc, &at(12, 16, 34, 51), self.scale(8), ink, ink);
+        solid_shape(dc, &at(14, 18, 32, 49), self.scale(5), card);
+        solid_shape(dc, &at(20, 45, 26, 47), self.scale(2), ink);
+    }
+
     pub(super) fn device_preview(&self, dc: HDC, rect: &RECT) {
         let bounds = |left, top, right, bottom| RECT { left, top, right, bottom };
         let preview = self.surface_color(Surface::Preview);
