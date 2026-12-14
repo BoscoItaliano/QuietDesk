@@ -311,7 +311,7 @@ private final class InteropMediaRoute: @unchecked Sendable {
 }
 
 /// Frames of a moving pattern encoded by this Mac's hardware or software H.264 encoder.
-private func encodeFrames(width: Int, height: Int, count: Int, colorSpace: VideoColorSpace = .sRGB) throws -> [VideoPacket] {
+private func encodeFrames(width: Int, height: Int, count: Int, colorSpace: VideoColorSpace = .sRGB, changedTile: Int = 0) throws -> [VideoPacket] {
     let settings = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: 3)
     let encoder = try VideoEncoder.screenH264(width: width, height: height, settings: settings, colorSpace: colorSpace)
     let output = Shared((results: [Result<VideoPacket, Error>](), dropped: 0))
@@ -332,6 +332,19 @@ private func encodeFrames(width: Int, height: Int, count: Int, colorSpace: Video
             for row in 0..<rows {
                 for column in 0..<stride {
                     base[row * stride + column] = plane == 0 ? UInt8(truncatingIfNeeded: (column + frame * 5) / 2 + row) : 128
+                }
+            }
+        }
+        // A translated gradient alone can compress into a single P-frame
+        // fragment. Give the XOR case real, deterministic changed luma.
+        if frame == 2 && changedTile > 0 {
+            let stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, 0)
+            let pixels = CVPixelBufferGetBaseAddressOfPlane(buffer, 0)!.assumingMemoryBound(to: UInt8.self)
+            var noise: UInt32 = 1
+            for y in 0..<min(height, changedTile) {
+                for x in 0..<min(width, changedTile) {
+                    noise = noise &* 1_664_525 &+ 1_013_904_223
+                    pixels[y * stride + x] = UInt8(16 + (noise >> 16) % 220)
                 }
             }
         }
@@ -2910,9 +2923,24 @@ private struct WindowsInteropChecks {
 
         for fec in [CheckFEC.xor, .block] {
             run("A Mac reconstructs selected Windows UDP fragments using \(fec.rawValue) negotiation") {
-                try withWindowsHost(useMedia: false, udp: true) { _, viewer in
+                var path = recording
+                var frames = replayFrames
+                if fec == .xor {
+                    // The loss-free sender protects dependent frames of 2...6
+                    // fragments. Leave space for the packet header. Different
+                    // VideoToolbox implementations compress this tile differently.
+                    let payload = MediaFragment.maximumPayloadBytes
+                    let target = (payload + 1)..<(5 * payload)
+                    path = work + "/xor.h264"
+                    for edge in [48, 64, 32, 80] {
+                        frames = try writeRecording(encodeFrames(width: size.width, height: size.height, count: 8, changedTile: edge), to: path)
+                        if target.contains(frames[1].count) { break }
+                    }
+                    try require(target.contains(frames[1].count), "No eligible XOR picture in synthetic recording")
+                }
+                try withWindowsHost(useMedia: false, udp: true, videoRecording: path) { _, viewer in
                     try until("Windows offers its synthetic stream") { !viewer.state.get().decoded.isEmpty }
-                    try viewer.checkDatagramRepair(recording: replayFrames, fec: fec)
+                    try viewer.checkDatagramRepair(recording: frames, fec: fec)
                 }
             }
         }
