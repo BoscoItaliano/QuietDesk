@@ -335,6 +335,7 @@ public final class RelayHostRegistration: @unchecked Sendable {
                         forwarder.start()
                     }
                 case .incomingDatagram:
+                    guard !OutboundProxyRouting.required(.relay) else { break }
                     guard let id = message.datagramID else { throw RelayServiceError.invalid }
                     if self.routes.count < 4, self.routes[id] == nil {
                         let route = try HostDatagramRoute(message: message, endpoint: self.endpoint, localPort: self.localPort, queue: self.queue,

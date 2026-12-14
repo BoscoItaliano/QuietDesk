@@ -4254,7 +4254,7 @@ final class DeskModel: ObservableObject, Identifiable {
                             allowsSensitiveTraffic = nil
                         }
                         let media = try MediaSession.host(control: candidate, key: key, port: listeningPort, settings: settings,
-                                                          relayRouting: true, udpEnabled: self.hostParent == nil,
+                                                          relayRouting: true, udpEnabled: self.hostParent == nil && (!relayed || !OutboundProxyRouting.required(.relay)),
                                                           hostAllowsSensitiveTraffic: allowsSensitiveTraffic)
                         let tailnet = self.services.tailnet
                         media.beforeHostDatagramBind = { begin in
@@ -5775,7 +5775,8 @@ final class DeskModel: ObservableObject, Identifiable {
             self?.managedIdleCanvasCovered == true
         })
         let media = try MediaSession.viewer(control: peer, key: target.key, host: viewer.transportHost ?? target.address, port: viewer.transportPort ?? target.port,
-                                            settings: settings, udpEnabled: !effectiveMediaTCPOnly, relayRouting: relayRouting,
+                                            settings: settings, udpEnabled: !effectiveMediaTCPOnly && (!viewer.usesRelayControl || viewer.relayBridge?.datagramsAvailable == true),
+                                            relayRouting: relayRouting,
                                             relayedDatagram: viewer.usesRelayControl, outboundProxy: viewer.directProxy)
         media.diagnostics = performanceDiagnostics
         if let diagnostics = connectionDiagnostics {
@@ -5923,7 +5924,7 @@ final class DeskModel: ObservableObject, Identifiable {
             }
         }
         if relayRouting {
-            if !viewer.usesRelayControl, viewer.directProxy == nil, viewer.relayTargetVerified,
+            if !viewer.usesRelayControl, viewer.directProxy == nil, viewer.relayTargetVerified, !OutboundProxyRouting.required(.relay),
                let relay = target.relay, relay.strategy == .automatic, let access = target.relayAccessKey {
                 media.prepareAlternateDatagramPath = { [weak self, weak viewer, weak media] completion in
                     DispatchQueue.main.async {
@@ -5945,6 +5946,9 @@ final class DeskModel: ObservableObject, Identifiable {
                                 DispatchQueue.main.async {
                                     guard let self, let viewer, let bridge, self.viewerSession === viewer,
                                           viewer.mediaRelayBridge === bridge, self.active else { completion(nil); return }
+                                    guard bridge.datagramsAvailable else {
+                                        viewer.mediaRelayBridge = nil; bridge.stop(); completion(nil); return
+                                    }
                                     completion(MediaSession.DatagramEndpoint(host: "127.0.0.1", port: port,
                                                                              retire: { [weak bridge] in bridge?.retireDatagramPath() }))
                                 }

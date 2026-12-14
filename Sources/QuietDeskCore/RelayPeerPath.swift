@@ -1221,6 +1221,8 @@ final class RelayAssistedPipe {
     func start() {
         guard !started else { return }
         started = true
+        // Neither CONNECT nor our SOCKS5 stream transport carries relay datagrams.
+        guard !OutboundProxyRouting.required(.relay) else { finish(OutboundProxy.Failure.configuration); return }
         let host = endpoint.host, port = endpoint.port
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let addresses = RelayPeerAddress.resolve(host: host, port: port)

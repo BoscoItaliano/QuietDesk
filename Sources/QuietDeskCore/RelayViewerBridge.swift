@@ -54,6 +54,9 @@ public final class RelayViewerBridge: @unchecked Sendable {
     private var datagramReady = false
     private var pendingDatagrams: [Data] = []
     private let failureLock = NSLock()
+    private var datagramsReady = false
+    /// The published loopback port may be TCP-only after a bind failure or a proxy requirement.
+    public var datagramsAvailable: Bool { failureLock.withLock { datagramsReady } }
     private var failure: Error?
     private var serviceSetupFailure = false
 
@@ -81,10 +84,11 @@ public final class RelayViewerBridge: @unchecked Sendable {
                 peerInterfaceCandidates: Bool = true) throws {
         try credential.validateConfiguration()
         self.endpoint = endpoint; self.credential = credential; self.deviceID = deviceID
-        self.udpEnabled = udpEnabled; authorities = certificateAuthorities
+        let proxyRequired = OutboundProxyRouting.required(.relay)
+        self.udpEnabled = udpEnabled && !proxyRequired; authorities = certificateAuthorities
         self.trustedCertificate = trustedCertificate; self.leafPin = leafPin
         self.preferredLoopbackPort = preferredLoopbackPort
-        self.peerAssist = OutboundProxyRouting.required(.relay) ? .off : peerAssist; self.peerInterfaceCandidates = peerInterfaceCandidates
+        self.peerAssist = proxyRequired ? .off : peerAssist; self.peerInterfaceCandidates = peerInterfaceCandidates
     }
 
     /// The desktop session authenticated the relayed DTLS flow; `secret` is derived from its media key.
@@ -267,7 +271,10 @@ public final class RelayViewerBridge: @unchecked Sendable {
     }
 
     private func publish(_ port: UInt16) {
-        guard !published, !stopped else { return }; published = true; onReady?(port)
+        guard !published, !stopped else { return }
+        published = true
+        failureLock.withLock { datagramsReady = udpListener != nil }
+        onReady?(port)
     }
 
     private func acceptTCP(_ connection: NWConnection) {
@@ -308,6 +315,7 @@ public final class RelayViewerBridge: @unchecked Sendable {
     }
 
     private func acceptUDP(_ connection: NWConnection) {
+        guard !OutboundProxyRouting.required(.relay) else { connection.cancel(); return }
         closeDatagram()
         let token = datagramGeneration
         datagramLocal = connection
@@ -466,6 +474,7 @@ public final class RelayViewerBridge: @unchecked Sendable {
 
     private func closeAll() {
         stopped = true
+        failureLock.withLock { datagramsReady = false }
         ticketPreflight?.cancel(); ticketPreflight = nil
         listener?.stateUpdateHandler = nil; listener?.cancel(); listener = nil
         udpListener?.stateUpdateHandler = nil; udpListener?.cancel(); udpListener = nil

@@ -772,6 +772,22 @@ private func exerciseSessionResume(_ fixture: Fixture) throws {
                 do { try body(); passed += 1; print("PASS \(name)") }
                 catch { failed += 1; print("FAIL \(name): \(error)") }
             }
+            run("Required and unavailable relay proxies publish only TCP, independent scopes preserve UDP") {
+                defer { OutboundProxyRouting.configure { _ in nil } }
+                let proxy = try OutboundProxy(kind: .connect, host: "127.0.0.1", port: 8080)
+                for mode in [0, 1, 2] {
+                    OutboundProxyRouting.configure { scope in
+                        if mode == 2 && scope == .relay { throw OutboundProxy.Failure.configuration }
+                        return scope == (mode == 0 ? .account : .relay) ? proxy : nil
+                    }
+                    let bridge = try RelayViewerBridge(endpoint: fixture.endpoint, accessKey: fixture.accessKey, deviceID: UUID())
+                    defer { bridge.stop() }
+                    let ready = DispatchSemaphore(value: 0)
+                    bridge.onReady = { _ in ready.signal() }
+                    bridge.start(); try waitRelay(ready, "Proxy test bridge did not bind")
+                    try requireRelay(bridge.datagramsAvailable == (mode == 0), "Incorrect proxy datagram policy")
+                }
+            }
             if CommandLine.arguments.contains("--mixed") {
                 run("Healthy direct TCP and static media never contact a configured relay") { try exerciseMixedRelay(fixture, drop: false) }
                 run("Delivery failure migrates video to relay DTLS without rebuilding control or duplicating input") { try exerciseMixedRelay(fixture, drop: true) }

@@ -2035,7 +2035,8 @@ public final class MobileViewerSession: ObservableObject {
                         host: self.activeDialHost,
                         port: self.activeDialPort,
                         settings: initialDesired,
-                        udpEnabled: (target.udpEnabled && activeAccountRoute?.udpEnabled != false),
+                        udpEnabled: target.udpEnabled && activeAccountRoute?.udpEnabled != false &&
+                            (!viaRelay || self.relayBridge?.datagramsAvailable == true),
                         relayRouting: viaRelay,
                         relayedDatagram: viaRelay && (target.udpEnabled && activeAccountRoute?.udpEnabled != false),
                         outboundProxy: self.directProxy
