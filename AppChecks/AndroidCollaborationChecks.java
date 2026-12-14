@@ -46,6 +46,7 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             SystemClock.sleep(80);
             onMain(this::checkQuickContacts);
             onMain(this::inputRoutes);
+            onMain(this::keyboardPages);
             result.putString("stream", "\nPASS Android MotionEvent collaboration checks and RWP78 input routes\n");
             finish(Activity.RESULT_OK, result);
         } catch (Throwable error) {
@@ -60,6 +61,42 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             try { action.run(); } catch (Throwable error) { failure.set(error); }
         });
         if (failure.get() != null) throw new AssertionError(failure.get());
+    }
+
+    private void keyboardPages() {
+        Context context = getTargetContext();
+        int[] selected = {0}, clicks = {0};
+        FrameLayout letters = new FrameLayout(context);
+        FrameLayout functions = new FrameLayout(context);
+        for (FrameLayout page : new FrameLayout[] {letters, functions}) {
+            page.setMinimumHeight(300);
+            page.setOnClickListener(view -> clicks[0]++);
+        }
+        KeyboardPager pager = new KeyboardPager(context, letters, functions, 0, index -> selected[0] = index);
+        pager.measure(android.view.View.MeasureSpec.makeMeasureSpec(1000, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(300, android.view.View.MeasureSpec.EXACTLY));
+        pager.layout(0, 0, 1000, 300);
+        long start = SystemClock.uptimeMillis();
+        swipeSample(pager, start, 0, MotionEvent.ACTION_DOWN, 850);
+        swipeSample(pager, start, 110, MotionEvent.ACTION_MOVE, 500);
+        require(letters.getTranslationX() == -350 && functions.getTranslationX() == 650,
+                "both key rows follow the same drag distance");
+        swipeSample(pager, start, 170, MotionEvent.ACTION_CANCEL, 500);
+        require(selected[0] == 0 && clicks[0] == 0, "cancel retains the original page and sends no key");
+        pager.setVisibility(android.view.View.GONE);
+        pager.setVisibility(android.view.View.VISIBLE);
+        require(letters.getTranslationX() == 0, "dismissal resets an interrupted swipe");
+        swipeSample(pager, start, 210, MotionEvent.ACTION_DOWN, 850);
+        swipeSample(pager, start, 380, MotionEvent.ACTION_MOVE, 110);
+        swipeSample(pager, start, 400, MotionEvent.ACTION_UP, 110);
+        require(selected[0] == 1 && clicks[0] == 0, "horizontal swipe only switches pages");
+        pager.setVisibility(android.view.View.GONE);
+        require(functions.getTranslationX() == 0, "function page stays selected");
+    }
+
+    private void swipeSample(android.view.View view, long start, long offset, int action, float x) {
+        MotionEvent event = MotionEvent.obtain(start, start + offset, action, x, 100, 0);
+        try { view.dispatchTouchEvent(event); } finally { event.recycle(); }
     }
 
     private void setup() {

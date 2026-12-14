@@ -9,6 +9,15 @@ enum MobileStageInputChecks {
                                  mouseMode: mouse, editing: editing, gameKeysActive: game)
         }
 
+        let functions = MobileKeyMap.functionRows.flatMap { $0 }
+        precondition(MobileKeyMap.functionRows.map(\.count) == [9, 9, 9])
+        precondition(Set(functions.map(\.id)).count == functions.count)
+        precondition(MobileKeyMap.primaryQuickKeys.allSatisfy { key in
+            functions.contains { $0.id == key.id && $0.keyCode == key.keyCode && $0.extraFlags == key.extraFlags }
+        })
+        precondition(functions.contains { $0.id == "grave" && $0.keyCode == 0x32 })
+        precondition(functions.contains { $0.id == "del" && $0.keyCode == 0x75 })
+
         var mouse = MobileHardwareMouseState()
         precondition(!mouse.acceptsInput(gate(), locked: false))
         mouse.hovering = true

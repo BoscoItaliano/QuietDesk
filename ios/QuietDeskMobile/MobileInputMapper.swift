@@ -206,6 +206,19 @@ public enum MobileKeyMap {
         QuickKey("f12", "F12", keyCode: 0x6F)
     ]
 
+    // Preserve the accessory strip order while keeping both full keyboard pages four rows tall.
+    static let functionRows: [[QuickKey]] = {
+        var keys = Dictionary(uniqueKeysWithValues: primaryQuickKeys.map { ($0.id, $0) })
+        keys["del"] = QuickKey("del", "Del", keyCode: 0x75)
+        keys["grave"] = QuickKey("grave", "~ `", keyCode: 0x32)
+        let rows = [
+            ["f1", "f2", "f3", "f4", "grave", "esc", "tab", "bs", "ret"],
+            ["f5", "f6", "f7", "f8", "home", "end", "pgup", "pgdn", "del"],
+            ["f9", "f10", "f11", "f12", "space", "left", "up", "down", "right"]
+        ]
+        return rows.map { row in row.compactMap { keys[$0] } }
+    }()
+
     public static func intrinsicFlags(for keyCode: UInt16) -> UInt64 {
         switch keyCode {
         case 123...126:

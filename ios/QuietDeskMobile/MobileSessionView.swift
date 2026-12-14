@@ -18,6 +18,8 @@ struct MobileSessionContainerView: View {
     @State private var shortcutsVisible = false
     @State private var keyboardPresented = false
     @State private var keyboardMode: KeyboardMode?
+    @Namespace private var keyboardTabs
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var landscape = false
     @State private var zoomScale: CGFloat = 1
     @State private var showVirtualMouse = true
@@ -493,7 +495,9 @@ struct MobileSessionContainerView: View {
                                 .foregroundStyle(item == mode ? MobilePalette.Session.keyboardAccent : .white)
                             Spacer()
                             if item == mode {
-                                Rectangle().fill(MobilePalette.Session.keyboardAccent).frame(height: 2)
+                                Capsule().fill(MobilePalette.Session.keyboardAccent)
+                                    .frame(height: 2)
+                                    .matchedGeometryEffect(id: "keyboardSelection", in: keyboardTabs)
                             } else { Color.clear.frame(height: 2) }
                         }
                         .fixedSize(horizontal: true, vertical: false)
@@ -514,6 +518,7 @@ struct MobileSessionContainerView: View {
                 .buttonStyle(.plain).accessibilityLabel(QuietDeskText.text("收起键盘"))
             }
             .frame(height: 46).background(MobilePalette.Session.keyboardTabs)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: mode)
             if mode == .computer {
                 MobileComputerKeyboard(session: session, compact: landscape) {
                     let names = session.usesWindowsKeyboard ? "Ctrl/Shift/Alt/Win" : "Control/Shift/Option/⌘"

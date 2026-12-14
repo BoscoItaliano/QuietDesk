@@ -7,6 +7,7 @@ struct MobileComputerKeyboard: View {
     let onCombinationHint: () -> Void
     @State private var combinationMode = false
     @State private var page = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .body) private var combinationSize: CGFloat = 17
     @ScaledMetric(relativeTo: .subheadline) private var modifierSize: CGFloat = 15
     @ScaledMetric(relativeTo: .body) private var characterSize: CGFloat = 20
@@ -20,47 +21,17 @@ struct MobileComputerKeyboard: View {
     var body: some View {
         VStack(spacing: 6) {
             modifiers
-            VStack(spacing: 6) {
-                if page == 0 {
-                    HStack(spacing: 6) {
-                        ForEach(punctuation.indices, id: \.self) { index in
-                            characterKey(punctuation[index].0, character: punctuation[index].1)
-                        }
-                    }
-                    characters("1234567890")
-                    characters("QWERTYUIOP")
-                    HStack(spacing: 6) {
-                        ForEach(Array("ASDFGHJKL"), id: \.self) { character in
-                            characterKey(String(character), character: String(character).lowercased())
-                        }
-                        key("←") { session.tapKey(0x33) }
-                    }
-                    KeyboardBottomRow(keyHeight: keyHeight) {
-                        ForEach(Array("ZXCVBNM"), id: \.self) { character in
-                            characterKey(String(character), character: String(character).lowercased())
-                        }
-                        key("Space") { session.tapKey(0x31) }
-                        key("Enter") { session.tapKey(0x24) }
-                    }
-                } else {
-                    ForEach(0..<4) { row in
-                        HStack(spacing: 6) {
-                            ForEach(Array(MobileKeyMap.primaryQuickKeys.dropFirst(row * 7).prefix(7))) { item in
-                                key(item.title) { session.tapQuickKey(item) }
-                            }
-                            if row == 3 { characterKey("~ `", character: "`") }
-                        }
-                    }
-                }
+            TabView(selection: $page) {
+                letterPage.tag(0)
+                functionPage.tag(1)
             }
-            .highPriorityGesture(DragGesture(minimumDistance: 30).onEnded { value in
-                if abs(value.translation.width) > abs(value.translation.height) {
-                    page = value.translation.width < 0 ? 1 : 0
-                }
-            })
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            .frame(height: 4 * keyHeight + 18)
             HStack(spacing: -18) {
                 ForEach(0..<2) { index in
-                    Button { page = index } label: {
+                    Button {
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) { page = index }
+                    } label: {
                         Capsule().fill(index == page ? MobilePalette.Session.pageDotOn : MobilePalette.Session.pageDotOff)
                             .frame(width: 18, height: 4).frame(width: 44, height: 44)
                     }
@@ -74,6 +45,43 @@ struct MobileComputerKeyboard: View {
         .background(MobilePalette.Session.keyboardBg)
         .disabled(!session.effectiveCanControl)
         .onDisappear { if combinationMode { session.stickyModifiers.clearAll() } }
+    }
+
+    private var letterPage: some View {
+        VStack(spacing: 6) {
+            characters("1234567890")
+            characters("QWERTYUIOP")
+            HStack(spacing: 6) {
+                ForEach(Array("ASDFGHJKL"), id: \.self) { character in
+                    characterKey(String(character), character: String(character).lowercased())
+                }
+                key("⌫") { session.tapKey(0x33) }
+            }
+            KeyboardBottomRow(keyHeight: keyHeight) {
+                ForEach(Array("ZXCVBNM"), id: \.self) { character in
+                    characterKey(String(character), character: String(character).lowercased())
+                }
+                key("Space") { session.tapKey(0x31) }
+                key("Enter") { session.tapKey(0x24) }
+            }
+        }
+    }
+
+    private var functionPage: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                ForEach(punctuation.indices, id: \.self) { index in
+                    characterKey(punctuation[index].0, character: punctuation[index].1)
+                }
+            }
+            ForEach(MobileKeyMap.functionRows.indices, id: \.self) { row in
+                HStack(spacing: 6) {
+                    ForEach(MobileKeyMap.functionRows[row]) { item in
+                        key(item.title) { session.tapQuickKey(item) }
+                    }
+                }
+            }
+        }
     }
 
     private var modifiers: some View {
@@ -158,9 +166,18 @@ struct MobileComputerKeyboard: View {
                 .contentShape(Rectangle())
                 .background(MobilePalette.Session.keyboardTabs, in: RoundedRectangle(cornerRadius: 6))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ComputerKeyStyle())
         .frame(maxWidth: .infinity)
         .accessibilityIdentifier(label)
+    }
+}
+
+private struct ComputerKeyStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.overlay {
+            RoundedRectangle(cornerRadius: 6)
+                .fill(MobilePalette.Session.keyboardAccent.opacity(configuration.isPressed ? 0.42 : 0))
+        }
     }
 }
 

@@ -15,7 +15,6 @@ import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.database.Cursor;
 import android.graphics.Insets;
-import android.graphics.drawable.Drawable;
 import android.graphics.drawable.InsetDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.net.ConnectivityManager;
@@ -37,7 +36,6 @@ import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
-import android.view.ViewConfiguration;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
@@ -215,6 +213,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private LinearLayout dockTools;
     private FrameLayout dockBox;
     private LinearLayout keyboardPanel;
+    private KeyboardTabs keyboardTabs;
     private LinearLayout computerKeys;
     private ScrollView computerKeyScroller;
     private Button inputMethodTab;
@@ -964,7 +963,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         keyboardPanel = new LinearLayout(this);
         keyboardPanel.setOrientation(LinearLayout.VERTICAL);
         keyboardPanel.setBackgroundColor(SessionPalette.KEYBOARD_BG);
-        LinearLayout tabs = new LinearLayout(this);
+        KeyboardTabs tabs = keyboardTabs = new KeyboardTabs(this);
         tabs.setGravity(Gravity.CENTER_VERTICAL);
         tabs.setBackgroundColor(SessionPalette.KEYBOARD_TABS);
         inputMethodTab = sessionButton("输入法", v -> switchKeyboard(false));
@@ -991,48 +990,11 @@ public final class SessionActivity extends Activity implements TouchInputControl
         computerKeys.setOrientation(LinearLayout.VERTICAL);
         computerKeys.setPadding(dp(8), dp(8), dp(8), dp(8));
         computerKeyScroller = new ScrollView(this) {
-            private float downX;
-            private float downY;
-            private boolean swiping;
-
-            @Override public boolean onInterceptTouchEvent(MotionEvent event) {
-                switch (event.getActionMasked()) {
-                    case MotionEvent.ACTION_DOWN:
-                        downX = event.getX();
-                        downY = event.getY();
-                        swiping = false;
-                        break;
-                    case MotionEvent.ACTION_MOVE:
-                        float dx = event.getX() - downX;
-                        float dy = event.getY() - downY;
-                        if (Math.abs(dx) > ViewConfiguration.get(getContext()).getScaledTouchSlop()
-                                && Math.abs(dx) > Math.abs(dy)) {
-                            swiping = true;
-                            return true;
-                        }
-                        break;
-                }
-                return super.onInterceptTouchEvent(event);
-            }
-
-            @Override public boolean onTouchEvent(MotionEvent event) {
-                if (swiping) {
-                    if (event.getActionMasked() == MotionEvent.ACTION_UP) {
-                        buildComputerKeys(event.getX() < downX);
-                        swiping = false;
-                    } else if (event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
-                        swiping = false;
-                    }
-                    return true;
-                }
-                return super.onTouchEvent(event);
-            }
-
             @Override
             protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
                 Configuration configuration = getResources().getConfiguration();
                 if (configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
-                    int heightLimit = dp(Math.max(72, configuration.screenHeightDp * 55 / 100 - 48));
+                    int heightLimit = dp(Math.max(72, configuration.screenHeightDp * 70 / 100 - 46));
                     int size = View.MeasureSpec.getMode(heightMeasureSpec) == View.MeasureSpec.UNSPECIFIED
                             ? heightLimit : Math.min(View.MeasureSpec.getSize(heightMeasureSpec), heightLimit);
                     heightMeasureSpec = View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.AT_MOST);
@@ -1060,7 +1022,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
         combinations.setOnCheckedChangeListener((button, checked) -> {
             combinationMode = checked;
             clearAllStickyModifiers();
-            buildComputerKeys(this.functionPage);
+            button.setTextColor(checked ? SessionPalette.KEYBOARD_ACCENT : SessionPalette.COMBO_LABEL);
+            button.setButtonTintList(ColorStateList.valueOf(checked ? SessionPalette.CHECKBOX_ON : SessionPalette.CHECKBOX_BORDER));
             if (checked) showCombinationToast();
         });
         modifiers.addView(combinations, new LinearLayout.LayoutParams(0, dp(keyHeight()), 2.3f));
@@ -1076,29 +1039,36 @@ public final class SessionActivity extends Activity implements TouchInputControl
         refreshModifierPills();
         computerKeys.addView(modifiers, new LinearLayout.LayoutParams(-1, -2));
 
-        if (functionPage) {
-            addDesktopKeyRow(new String[] {"`", "Esc", "F1", "F2", "F3", "F4", "F5", "F6"},
-                    new int[] {0x32, 0x35, 0x7A, 0x78, 0x63, 0x76, 0x60, 0x61});
-            addDesktopKeyRow(new String[] {"Tab", "F7", "F8", "F9", "F10", "F11", "F12"},
-                    new int[] {0x30, 0x62, 0x64, 0x65, 0x6D, 0x67, 0x6F});
-            addDesktopKeyRow(new String[] {"Home", "End", "PgUp", "PgDn", "Del"},
-                    new int[] {0x73, 0x77, 0x74, 0x79, 0x75});
-            addDesktopKeyRow(new String[] {"←", "↓", "↑", "→", "Space", "Enter"},
-                    new int[] {0x7B, 0x7D, 0x7E, 0x7C, 0x31, 0x24});
-        } else {
-            addDesktopKeyRow(new String[] {"_ -", "+ =", "{ [", "} ]", "| \\", ": ;", "\" '", "< ,", "> .", "? /"},
-                    new int[] {0x1B, 0x18, 0x21, 0x1E, 0x2A, 0x29, 0x27, 0x2B, 0x2F, 0x2C});
-            addDesktopKeyRow(new String[] {"1", "2", "3", "4", "5", "6", "7", "8", "9", "0"},
-                    new int[] {0x12, 0x13, 0x14, 0x15, 0x17, 0x16, 0x1A, 0x1C, 0x19, 0x1D});
-            addDesktopKeyRow(new String[] {"Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"},
-                    new int[] {0x0C, 0x0D, 0x0E, 0x0F, 0x11, 0x10, 0x20, 0x22, 0x1F, 0x23});
-            addDesktopKeyRow(new String[] {"A", "S", "D", "F", "G", "H", "J", "K", "L", "←"},
-                    new int[] {0x00, 0x01, 0x02, 0x03, 0x05, 0x04, 0x26, 0x28, 0x25, 0x33});
-            addDesktopKeyRow(new String[] {"Z", "X", "C", "V", "B", "N", "M", "Space", "Enter"},
-                    new int[] {0x06, 0x07, 0x08, 0x09, 0x0B, 0x2D, 0x2E, 0x31, 0x24});
-        }
+        LinearLayout letters = SessionWidgets.column(this);
+        addDesktopKeyRow(letters, new String[] {"1", "2", "3", "4", "5", "6", "7", "8", "9", "0"},
+                new int[] {0x12, 0x13, 0x14, 0x15, 0x17, 0x16, 0x1A, 0x1C, 0x19, 0x1D});
+        addDesktopKeyRow(letters, new String[] {"Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"},
+                new int[] {0x0C, 0x0D, 0x0E, 0x0F, 0x11, 0x10, 0x20, 0x22, 0x1F, 0x23});
+        addDesktopKeyRow(letters, new String[] {"A", "S", "D", "F", "G", "H", "J", "K", "L", "⌫"},
+                new int[] {0x00, 0x01, 0x02, 0x03, 0x05, 0x04, 0x26, 0x28, 0x25, 0x33});
+        addDesktopKeyRow(letters, new String[] {"Z", "X", "C", "V", "B", "N", "M", "Space", "Enter"},
+                new int[] {0x06, 0x07, 0x08, 0x09, 0x0B, 0x2D, 0x2E, 0x31, 0x24});
+        LinearLayout functions = SessionWidgets.column(this);
+        addDesktopKeyRow(functions, new String[] {"_ -", "+ =", "{ [", "} ]", "| \\", ": ;", "\" '", "< ,", "> .", "? /"},
+                new int[] {0x1B, 0x18, 0x21, 0x1E, 0x2A, 0x29, 0x27, 0x2B, 0x2F, 0x2C});
+        addDesktopKeyRow(functions, new String[] {"F1", "F2", "F3", "F4", "~ `", "Esc", "Tab", "⌫", "⏎"},
+                new int[] {0x7A, 0x78, 0x63, 0x76, 0x32, 0x35, 0x30, 0x33, 0x24});
+        addDesktopKeyRow(functions, new String[] {"F5", "F6", "F7", "F8", "Home", "End", "PgUp", "PgDn", "Del"},
+                new int[] {0x60, 0x61, 0x62, 0x64, 0x73, 0x77, 0x74, 0x79, 0x75});
+        addDesktopKeyRow(functions, new String[] {"F9", "F10", "F11", "F12", "Space", "←", "↑", "↓", "→"},
+                new int[] {0x65, 0x6D, 0x67, 0x6F, 0x31, 0x7B, 0x7E, 0x7D, 0x7C});
         LinearLayout dots = new LinearLayout(this);
         dots.setGravity(Gravity.CENTER);
+        KeyboardPager pager = new KeyboardPager(this, letters, functions, functionPage ? 1 : 0, index -> {
+            this.functionPage = index == 1;
+            for (int i = 0; i < dots.getChildCount(); i++) {
+                FrameLayout target = (FrameLayout) dots.getChildAt(i);
+                target.setSelected(index == i);
+                target.getChildAt(0).setBackground(SessionWidgets.shape(this,
+                        index == i ? SessionPalette.PAGE_DOT_ON : SessionPalette.PAGE_DOT_OFF, 2));
+            }
+        });
+        computerKeys.addView(pager, new LinearLayout.LayoutParams(-1, -2));
         for (int i = 0; i < 2; i++) {
             final boolean page = i == 1;
             View dot = new View(this);
@@ -1106,10 +1076,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
             FrameLayout target = new FrameLayout(this);
             target.setContentDescription(page ? "键盘第二页" : "键盘第一页");
             target.setSelected(page == functionPage);
-            target.setOnClickListener(v -> buildComputerKeys(page));
+            target.setOnClickListener(v -> pager.select(page ? 1 : 0));
             target.addView(dot, new FrameLayout.LayoutParams(dp(18), dp(4), Gravity.CENTER));
-            LinearLayout.LayoutParams targetParams = new LinearLayout.LayoutParams(dp(48), dp(48));
-            if (i != 0) targetParams.leftMargin = -dp(22);
+            LinearLayout.LayoutParams targetParams = new LinearLayout.LayoutParams(dp(36), dp(keyHeight() == 30 ? 26 : 44));
             dots.addView(target, targetParams);
         }
         computerKeys.addView(dots);
@@ -1119,18 +1088,18 @@ public final class SessionActivity extends Activity implements TouchInputControl
         return getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE ? 30 : 46;
     }
 
-    private void addDesktopKeyRow(String[] labels, int[] codes) {
+    private void addDesktopKeyRow(LinearLayout page, String[] labels, int[] codes) {
         LinearLayout row = new LinearLayout(this);
         for (int i = 0; i < labels.length; i++) {
             int code = codes[i];
             Button button = desktopKeyButton(labels[i], v -> sendDesktopKeyboardKey(code));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(keyHeight()), labels[i].length() >= 4 ? 2f : 1f);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(keyHeight()), "Space".equals(labels[i]) || "Enter".equals(labels[i]) ? 2f : 1f);
             if (i > 0) lp.leftMargin = dp(6);
             row.addView(button, lp);
         }
         LinearLayout.LayoutParams rowParams = new LinearLayout.LayoutParams(-1, -2);
         rowParams.topMargin = dp(6);
-        computerKeys.addView(row, rowParams);
+        page.addView(row, rowParams);
     }
 
     private Button desktopKeyButton(String label, View.OnClickListener action) {
@@ -1143,7 +1112,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
         button.setSingleLine(true);
         button.setTextSize(label.length() == 1 ? 20 : label.length() <= 3 ? 16 : 15);
         button.setTextColor(SessionPalette.KEY_LABEL);
-        button.setBackground(SessionWidgets.shape(this, SessionPalette.KEYBOARD_TABS, 6));
+        button.setAutoSizeTextTypeUniformWithConfiguration(9, label.length() == 1 ? 20 : 16, 1, TypedValue.COMPLEX_UNIT_SP);
+        button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x663A7DFF),
+                SessionWidgets.shape(this, SessionPalette.KEYBOARD_TABS, 6), null));
         return button;
     }
 
@@ -1221,6 +1192,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         restoreToolsBtn.setVisibility(connected && !expanded ? View.VISIBLE : View.GONE);
         keyboardPanel.setVisibility(keyboardOpen ? View.VISIBLE : View.GONE);
         computerKeyScroller.setVisibility(keyboardOpen && computerKeyboardSelected ? View.VISIBLE : View.GONE);
+        keyboardTabs.select(computerKeyboardSelected ? 1 : 0);
         styleKeyboardTab(inputMethodTab, !computerKeyboardSelected);
         styleKeyboardTab(computerKeyboardTab, computerKeyboardSelected);
         keyboardBtn.setEnabled(control);
@@ -1236,9 +1208,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private void styleKeyboardTab(Button button, boolean selected) {
         button.setTextColor(selected ? SessionPalette.KEYBOARD_ACCENT : SessionPalette.KEY_LABEL);
         button.setBackground(SessionWidgets.shape(this, SessionPalette.KEYBOARD_TABS, 0));
-        Drawable underline = selected ? SessionWidgets.shape(this, SessionPalette.KEYBOARD_ACCENT, 1) : null;
-        if (underline != null) underline.setBounds(0, 0, (int) Math.ceil(button.getPaint().measureText(button.getText().toString())), dp(2));
-        button.setCompoundDrawables(null, null, null, underline);
+        button.setSelected(selected);
     }
 
     private void toggleViewOnly() {
