@@ -40,10 +40,30 @@ python3 scripts/package-app.py
 
 ## Windows x64 / ARM64
 
+[Windows 架构与选型](windows-architecture.md) 说明了桌面工作区、主控、被控与共享协议库的边界。先在开发机运行不依赖窗口、编解码器或 Windows 权限的队列、线程调度和布局测试，再验证原生入口。
+
 ```sh
-(cd windows && cargo fmt --check && cargo test --locked -p quietdesk-core)
+(cd windows && cargo fmt --check && cargo test --locked -p quietdesk-core && cargo test --locked -p quietdesk-app --lib)
 ./scripts/build-windows.sh all
 ./scripts/run-windows-interop-checks.sh
+```
+
+[双角色回环测试](../windows/app/src/win/app/live_checks.rs) 使用临时配对密钥，采集测试桌面，禁用远程输入与剪贴板交换。只在隔离的交互式 Windows 测试桌面运行。先在开发机生成测试程序，例如在 macOS 完成上面的工具链准备后执行以下命令。将 Cargo 打印的测试可执行文件复制到隔离系统并命名为 `Tests.exe`。
+
+```sh
+source scripts/windows-toolchain.sh
+(cd windows && QUIETDESK_WINDOWS_APP_ID=QuietDesk.Windows.RebuildPreview cargo test --locked --release -p quietdesk-app --target aarch64-pc-windows-gnullvm --lib --no-run)
+```
+
+x64 将目标换为 `x86_64-pc-windows-gnullvm`。在隔离系统新开 PowerShell 窗口，用空目录隔离设置，不带入日常用户的资料。测试结束后关闭该窗口，恢复原先的进程环境。
+
+```powershell
+$lab = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+$env:APPDATA = Join-Path $lab "Roaming"
+$env:LOCALAPPDATA = Join-Path $lab "Local"
+New-Item -ItemType Directory -Force -Path $env:APPDATA, $env:LOCALAPPDATA | Out-Null
+$env:QUIETDESK_ISOLATED_DESKTOP_CHECK = "1"
+.\Tests.exe --ignored --test-threads=1 live_checks::
 ```
 
 - [build-windows.sh](../scripts/build-windows.sh) 接受 `all`、`x64`、`arm64`、`--build-only` 和 `--with-managed-service`。目标分别为 `x86_64-pc-windows-gnullvm` 与 `aarch64-pc-windows-gnullvm`。[windows-toolchain.sh](../scripts/windows-toolchain.sh) 在仓库根目录通过 `source` 加载，校验固定的 llvm-mingw 下载并配置各目标链接器，调用 [windows-cmake.sh](../scripts/windows-cmake.sh) 与 [windows-openssl-arm64.sh](../scripts/windows-openssl-arm64.sh)。交叉 Clippy 可在同一 shell 加载工具链后，从 `windows/` 运行 `cargo clippy --locked --target x86_64-pc-windows-gnullvm -p quietdesk-app -- -D warnings`，ARM64 改用对应目标。

@@ -23,6 +23,15 @@ GitHub 星标用于筛选活跃的开源参考项目。表中是 2026-12-14 调�
 - **主控端**。用有界队列隔离网络和 [Media Foundation](https://learn.microsoft.com/en-us/windows/win32/medfound/h-264-video-decoder)。以会话和媒体代次验证解码回执，首帧在提交后可见，关闭连接后禁止旧线程更新画面。保留 H.264 基线，更高规格须由双端实际探测。
 - **交付**。Rust 工具链及依赖锁定，沿用 llvm-mingw、双架构便携 ZIP 和 Inno Setup。保留原应用标识与设置目录。调试预览使用独立应用标识及临时数据目录。
 
+## 代码入口
+
+| 场景 | 入口 | 需要保持的行为 |
+| --- | --- | --- |
+| 工作区 | [窗口消息](../windows/app/src/win/ui/shell.rs) · [页面](../windows/app/src/win/workspace.rs) · [通知队列](../windows/app/src/native_inbox.rs) | 只有监听成功后才显示正在共享。不能把程序填入地址、端口时触发的同步通知当成用户编辑。 |
+| 主控 | [连接](../windows/app/src/win/app/viewer/mod.rs) · [解码](../windows/app/src/win/app/viewer/decoder.rs) · [帧队列](../windows/app/src/playback.rs) · [重连窗口](../windows/app/src/win/canvas/reconnect.rs) | 旧画面可留作断线提示。新流解码首帧后仍需等待提交，过期解码结果不得再发布。 |
+| 被控 | [监听与授权](../windows/app/src/win/app/host/mod.rs) · [采集](../windows/app/src/win/pipeline/worker.rs) · [编码](../windows/app/src/win/pipeline/encode.rs) | 切换屏幕前检验目标与编码器。切换失败时只有仍有效的原屏幕才可继续共享。 |
+| 并发与恢复 | [运行时](../windows/app/src/session_runtime.rs) · [重连监督](../windows/core/src/reliability.rs) · [测试入口](development.md#windows-x64--arm64) | 进程共用网络线程池。主动结束、撤销授权、关闭自动重连均须尊重用户选择。 |
+
 ## 验收
 
 1. 无桌面依赖的测试覆盖队列退役、积压、取消、首帧和硬编进度，回归旧协议和认证失败。执行 `scripts/run-windows-interop-checks.sh` 检查 Rust 与 Swift 回环。
