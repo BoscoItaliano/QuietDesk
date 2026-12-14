@@ -91,6 +91,15 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
                     self.assertIn("cache: ${{ runner.environment == 'github-hosted' }}",
                                   [line.strip() for line in step.splitlines()])
 
+    def test_canvas_checks_require_a_visible_desktop_on_local_macs(self):
+        ci_jobs = self.workflow_jobs((ROOT / ".github/workflows/ci.yml").read_text())
+        for jobs, job in ((self.jobs, "macos-checks"), (ci_jobs, "check")):
+            with self.subTest(job=job):
+                self.assertIn(f"{job}:quietdesk-gui", jobs["select-macos"])
+                self.assertIn(f".{job} || 'macos-26'", jobs[job])
+                self.assertIn("run: ./scripts/run-all-checks.sh", jobs[job])
+                self.assertNotIn("continue-on-error:", jobs[job])
+
     def test_windows_portable_prefers_its_selected_runner_and_falls_back_to_hosted_intel(self):
         self.assertIn("runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').windows-portable || 'macos-26-intel' }}",
                       self.jobs["windows-portable"])

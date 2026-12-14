@@ -81,7 +81,7 @@ jobs:
     uses: ./.github/workflows/select-macos-runners.yml
     with:
       candidates: >-
-        ${{ needs.release-version.outputs.macos == 'true' && 'macos-checks macos-package:quietdesk-macos-signing' || '' }}
+        ${{ needs.release-version.outputs.macos == 'true' && 'macos-checks:quietdesk-gui macos-package:quietdesk-macos-signing' || '' }}
         ${{ needs.release-version.outputs.windows == 'true' && 'windows-portable' || '' }}
         ${{ needs.release-version.outputs.android == 'true' && 'android-package:quietdesk-android' || '' }}
         ${{ needs.release-version.outputs.ios == 'true' && 'ios-package' || '' }}
