@@ -1,5 +1,5 @@
 //! Account kernel process, current state and per-process forwarding leases.
-use super::tailnet::{Executable, helper_root, spawn_helper};
+use super::tailnet::{helper_root, spawn_helper};
 use quietdesk_core::account::{AccountBridge, AccountBridgeError, AccountDevice};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -725,12 +725,11 @@ struct Envelope {
 struct ChildProcess {
     child: Child,
     channel: Arc<Channel>,
-    _executable: Executable,
 }
 
 impl ChildProcess {
     fn start(root: &std::path::Path, generation: u64, test_loopback: bool) -> io::Result<Self> {
-        let (mut child, executable) = spawn_helper(root, |command| {
+        let mut child = spawn_helper(root, |command| {
             command.arg("--account").arg("--state-dir").arg(root.join("Account"));
             if test_loopback {
                 command.arg("--test-loopback");
@@ -769,7 +768,7 @@ impl ChildProcess {
             let _ = child.wait();
             return Err(error);
         }
-        Ok(Self { child, channel, _executable: executable })
+        Ok(Self { child, channel })
     }
 }
 

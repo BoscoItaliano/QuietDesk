@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Ipv4Addr;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -24,6 +25,7 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use uuid::Uuid;
+use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, w};
@@ -91,12 +93,8 @@ impl PeerRoute {
     }
 }
 
-pub(super) struct Executable(PathBuf);
-impl Drop for Executable {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
+const HELPER_NAME: &str = "QuietDeskTailnet.exe";
+const HELPER_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/QuietDeskTailnet.exe"));
 
 pub(super) fn helper_root() -> io::Result<PathBuf> {
     std::env::var_os("LOCALAPPDATA")
@@ -106,22 +104,61 @@ pub(super) fn helper_root() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("缺少本地用户目录"))
 }
 
-pub(super) fn spawn_helper(root: &Path, configure: impl FnOnce(&mut Command)) -> io::Result<(Child, Executable)> {
+// Keep this handle open through CreateProcess so a verified image cannot be rewritten or replaced during launch.
+fn verified_helper(path: &Path) -> io::Result<Option<File>> {
+    let mut file = match File::options().read(true).share_mode(FILE_SHARE_READ.0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() != HELPER_IMAGE.len() as u64 {
+        return Ok(None);
+    }
+    let mut buffer = [0; 64 * 1024];
+    for expected in HELPER_IMAGE.chunks(buffer.len()) {
+        let chunk = &mut buffer[..expected.len()];
+        file.read_exact(chunk)?;
+        if chunk != expected {
+            return Ok(None);
+        }
+    }
+    Ok(Some(file))
+}
+
+fn prepare_helper(path: &Path) -> io::Result<File> {
+    if let Some(file) = verified_helper(path)? {
+        return Ok(file);
+    }
+    // Account and both Tailnet nodes can start together. Publish only complete images, then verify the winner.
+    let temporary = path.with_extension(format!("{}.tmp", Uuid::new_v4()));
+    let mut output = File::create_new(&temporary)?;
+    let written = output.write_all(HELPER_IMAGE);
+    drop(output);
+    let published = written.and_then(|_| fs::rename(&temporary, path));
+    if published.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    if let Some(file) = verified_helper(path)? {
+        return Ok(file);
+    }
+    published?;
+    Err(io::Error::other("内置辅助程序校验失败"))
+}
+
+pub(super) fn spawn_helper(root: &Path, configure: impl FnOnce(&mut Command)) -> io::Result<Child> {
     fs::create_dir_all(root)?;
-    let path = root.join(format!("QuietDeskTailnet-{}.exe", Uuid::new_v4()));
-    let mut image = File::create_new(&path)?;
-    let executable = Executable(path);
-    image.write_all(include_bytes!(concat!(env!("OUT_DIR"), "/QuietDeskTailnet.exe")))?;
-    drop(image);
-    let mut command = Command::new(&executable.0);
+    // Windows Firewall associates the user's choice with the executable path, including across restarts.
+    let path = root.join(HELPER_NAME);
+    let _image = prepare_helper(&path)?;
+    let mut command = Command::new(path);
     configure(&mut command);
-    let child = command
+    command
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()?;
-    Ok((child, executable))
+        .spawn()
 }
 
 struct Process {
@@ -129,7 +166,6 @@ struct Process {
     input: Option<ChildStdin>,
     output: mpsc::Receiver<Status>,
     sequence: u64,
-    _executable: Executable,
 }
 
 impl Process {
@@ -138,7 +174,7 @@ impl Process {
     }
 
     fn start_in(root: &Path, control_url: &str) -> io::Result<Self> {
-        let (mut child, executable) = spawn_helper(root, |command| {
+        let mut child = spawn_helper(root, |command| {
             command.arg("--state-dir").arg(root.join("Tailscale"));
             if !control_url.is_empty() {
                 command.arg("--control-url").arg(control_url);
@@ -164,7 +200,7 @@ impl Process {
             let _ = child.wait();
             return Err(error);
         }
-        Ok(Self { child, input: Some(input), output: receive, sequence: 0, _executable: executable })
+        Ok(Self { child, input: Some(input), output: receive, sequence: 0 })
     }
 
     fn call(&mut self, op: &str, port: u16, host: Option<Ipv4Addr>, udp: bool) -> io::Result<Status> {
@@ -1062,21 +1098,30 @@ mod tests {
     const CUSTOM_URL: &str = "https://headscale.example.test:8443/coord";
 
     #[test]
-    fn bundled_helper_answers_over_stdio_and_cleans_up_without_enrollment() {
+    fn bundled_helper_repairs_stale_images_and_reuses_one_verified_path_for_both_nodes() {
         let root = std::env::temp_dir().join(format!("quietdesk-tailnet-check-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let image = root.join(HELPER_NAME);
+        let stale = File::create_new(&image).unwrap();
+        stale.set_len(HELPER_IMAGE.len() as u64).unwrap();
+        drop(stale);
+        assert!(verified_helper(&image).unwrap().is_none());
+        let mut nodes = Vec::new();
         for control in ["", CUSTOM_URL] {
             let mut process = Process::start_in(&root, control).unwrap();
-            let image = process._executable.0.clone();
             // A malformed request is rejected before either node enrolls or contacts a server.
             writeln!(process.input.as_mut().unwrap(), "{{\"id\":0}}").unwrap();
             let response = process.output.recv_timeout(Duration::from_secs(15)).unwrap();
             assert_eq!(response.id, 0);
             assert!(response.error.is_some());
-            drop(process);
-            assert!(!image.exists());
+            nodes.push(process);
+            assert!(verified_helper(&image).unwrap().is_some());
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
             assert!(!root.join("Tailscale").exists());
         }
-        fs::remove_dir(&root).unwrap();
+        drop(nodes);
+        assert!(verified_helper(&image).unwrap().is_some());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     fn mock_router() -> (Router, mpsc::Receiver<Request>, mpsc::Receiver<Request>) {
