@@ -7,6 +7,7 @@ struct MobileOperationsPanel: View {
         case root, display = "显示", resolution = "分辨率", security = "安全", more = "更多"
         case permissions = "会话授权", chat = "聊天", summary = "系统摘要", recording = "本地录制"
         case system = "系统快捷操作", details = "连接详情", clipboard = "剪贴板与文件"
+        case relay = "切换线路"
 
         var parent: Page {
             switch self {
@@ -90,6 +91,12 @@ struct MobileOperationsPanel: View {
                     case .more: more
                     case .system: system
                     case .details: details
+                    case .relay:
+                        if let current = session.switchablePlatformNode {
+                            MobileRelayNodePage(session: session, current: current).id(current)
+                        } else {
+                            Text("当前会话无法切换平台中继节点。")
+                        }
                     case .clipboard: MobileSessionClipboardPage(session: session)
                     case .permissions: permissions
                     case .chat: chat
@@ -216,6 +223,10 @@ struct MobileOperationsPanel: View {
             }
             section("会话设置")
             SessionCard {
+                if let current = session.switchablePlatformNode {
+                    SessionRow(title: "切换线路", symbol: "arrow.triangle.swap", value: current, chevron: true) { page = .relay }
+                    SessionDivider()
+                }
                 if session.hostSupportsLiveSettings || !session.displays.isEmpty {
                     SessionRow(title: "显示", symbol: "display", chevron: true) { page = .display }
                     SessionDivider()
@@ -684,6 +695,80 @@ struct MobileOperationsPanel: View {
                 SessionDivider()
                 SessionRow(title: "视频", value: "\(session.videoWidth) × \(session.videoHeight) · \(session.appliedCodec.displayName)")
             }
+        }
+    }
+}
+
+private struct MobileRelayNodePage: View {
+    @ObservedObject var session: MobileViewerSession
+    let current: String
+    @State private var nodes: [AccountIDConnection.RelayNode]?
+    @State private var refresh = 0
+    @State private var pending: String?
+    @State private var failure: String?
+    @State private var challenge: String?
+    @State private var askPIN = false
+    @State private var incorrect = false
+    @State private var pin = ""
+
+    var body: some View {
+        Text("仅切换本次会话的平台中继节点，切换时画面会短暂中断。")
+            .font(.footnote).foregroundStyle(MobilePalette.Session.secondary)
+        SessionCard {
+            SessionRow(title: "当前节点", value: nodes?.first { $0.id == current }?.title ?? current)
+            if let pending {
+                SessionDivider()
+                SessionRow(title: "正在准备 \(pending)…", value: "取消") { self.pending = nil }
+            } else if let nodes {
+                ForEach(nodes.filter { $0.id != current }) { node in
+                    SessionDivider()
+                    SessionRow(title: node.title, value: "切换") { pending = node.id }
+                }
+                if !nodes.contains(where: { $0.id != current }) {
+                    SessionDivider()
+                    SessionRow(title: "暂无其他可用节点")
+                }
+            } else if failure == nil {
+                ProgressView("正在获取节点…").padding()
+            }
+        }
+        .task(id: refresh) {
+            failure = nil
+            nodes = nil
+            do {
+                let options = try await session.relayNodeOptions()
+                if !Task.isCancelled { nodes = options }
+            } catch {
+                if !Task.isCancelled { failure = error.localizedDescription }
+            }
+        }
+        .task(id: pending) {
+            guard let node = pending else { return }
+            let input = pin
+            pin = ""
+            failure = nil
+            do {
+                try await session.switchPlatformRelay(to: node, unattendedPIN: input)
+            } catch {
+                guard !Task.isCancelled, pending == node else { return }
+                pending = nil
+                if let request = error as? MobileUnattendedPINRequired {
+                    challenge = node
+                    incorrect = request.incorrect
+                    askPIN = true
+                } else {
+                    failure = "未切换，仍使用 \(current)。\(error.localizedDescription)"
+                }
+            }
+        }
+        .alert(incorrect ? "无人值守密码有误" : "需要无人值守密码", isPresented: $askPIN) {
+            SecureField("无人值守密码", text: $pin)
+            Button("取消", role: .cancel) { pin = ""; challenge = nil }
+            Button("继续") { pending = challenge; challenge = nil }.disabled(pin.isEmpty)
+        }
+        if let failure { Text(verbatim: failure).font(.footnote) }
+        if pending == nil {
+            Button("刷新节点") { refresh += 1 }.frame(minHeight: 44)
         }
     }
 }

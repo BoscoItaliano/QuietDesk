@@ -15,9 +15,48 @@ struct MobileAccountChecks {
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
+        try await checkRelaySwitch()
         try await checkAccountFileRequest()
         try await checkDownloads(in: root)
         try checkAccountAliases(in: root)
+    }
+
+    private static func checkRelaySwitch() async throws {
+        let device = UUID()
+        func allowed(policy: Bool?, supported: Bool?, phase: AccountPhase = .loggedIn) -> Bool {
+            let features = AccountServerFeatures(platformRelay: true, clientRouteSwitch: policy)
+            let peer = AccountPeerState(uuid: device, nid: 123456789, name: "Desk", platform: "macos",
+                                        online: true, status: .connectable, relaySwitchable: supported)
+            return AccountStateSnapshot(rev: 1, phase: phase, server: .init(features: features),
+                                        device: .init(uuid: UUID(), name: "Viewer"), devices: [peer])
+                .allowsRelaySwitch(toDevice: device)
+        }
+        try require(allowed(policy: true, supported: true) && !allowed(policy: nil, supported: true) &&
+                    !allowed(policy: false, supported: true) && !allowed(policy: true, supported: nil) &&
+                    !allowed(policy: true, supported: true, phase: .suspended), "Unexpected platform relay switch access")
+        struct Bridge: AccountKernelBridge {
+            let device: UUID
+            let issued: String
+
+            func request(_ json: Data) async throws -> Data {
+                let id = device.uuidString.lowercased()
+                guard let call = try JSONSerialization.jsonObject(with: json) as? [String: Any],
+                      let requestID = call["id"], call["op"] as? String == "relay.switch",
+                      call["params"] as? [String: String] == ["uuid": id, "node": "rb"] else {
+                    throw DeskError.invalid("Unexpected relay request")
+                }
+                let route = ["kind": "relay", "node": issued, "selectedNode": issued,
+                             "deviceID": id, "endpoint": "tls://relay.invalid:7443"]
+                let result: [String: Any] = ["mode": "account", "routes": [route],
+                    "target": ["uuid": id, "nid": 123456789, "name": "Desk", "platform": "macos"]]
+                return try JSONSerialization.data(withJSONObject: ["id": requestID, "result": result])
+            }
+        }
+        let plan = try await AccountIDConnection.switchRelay(for: device, node: "rb", through: Bridge(device: device, issued: "rb"))
+        try require(plan.routes.first?.relay?.node == "rb", "Selected relay was lost")
+        let other = try? await AccountIDConnection.switchRelay(for: device, node: "rb", through: Bridge(device: device, issued: "ra"))
+        try require(other == nil, "Accepted a relay other than the requested node")
+        print("PASS mobile relay switch requires policy, host support and exact node")
     }
 
     @MainActor

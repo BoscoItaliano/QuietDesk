@@ -243,6 +243,9 @@ public final class MobileViewerSession: ObservableObject {
     private var accountObservation: AnyCancellable?
     private var accountTask: Task<Void, Never>?
     private var activeAccountRoute: MobileAccountRoute?
+    private var selectedRelayNode: String?
+    private var restoreRelayNode: String?
+    @Published private var relaySwitchAllowed = false
     private var nextAccountLinePathProbe: TimeInterval = 0
     @Published private var accountLinePath: AccountConnectionPath?
 
@@ -254,6 +257,44 @@ public final class MobileViewerSession: ObservableObject {
         case .relay:
             if mediaPathLabel.hasPrefix("打洞直连") { return AccountConnectionPath.relay.summary(video: .direct) }
             return AccountConnectionPath.relay.title
+        }
+    }
+
+    var switchablePlatformNode: String? {
+        guard phase == .connected, !isBackgrounded, teamDevice == nil, hostUpdateRestartStartedAt == nil,
+              relaySwitchAllowed, let route = activeAccountRoute, route.offer == nil, route.credential.scope == .full,
+              route.kind == .relay, accountTargetID == route.target.uuid,
+              account?.snapshot?.allowsRelaySwitch(toDevice: route.target.uuid) == true else { return nil }
+        return route.relayNode
+    }
+
+    func relayNodeOptions() async throws -> [AccountIDConnection.RelayNode] {
+        guard let account, let device = accountTargetID, switchablePlatformNode != nil else { throw CancellationError() }
+        return try await AccountIDConnection.relayNodes(for: device, through: account)
+    }
+
+    func switchPlatformRelay(to node: String, unattendedPIN: String) async throws {
+        guard let account, let original = activeAccountRoute, let current = switchablePlatformNode,
+              current != node, target != nil else { throw CancellationError() }
+        let generation = attemptGeneration
+        let route = try await account.openRoute(to: original.target.uuid, reuse: false, unattendedPIN: unattendedPIN,
+            onProxy: { _ in }, requireProxy: accountRequiresProxy, selectedRelay: node)
+        guard !Task.isCancelled, generation == attemptGeneration, activeAccountRoute === original,
+              switchablePlatformNode == current, route.relayNode == node, route.target.nid == original.target.nid,
+              route.membership == original.membership else {
+            route.close()
+            throw CancellationError()
+        }
+        if let scope = route.desktop?.proxyScope, !OutboundProxyRouting.required(scope) {
+            route.close()
+            throw OutboundProxy.Failure.configuration
+        }
+        releaseAllInputs()
+        restoreRelayNode = current
+        selectedRelayNode = node
+        dialAttempt(attemptNumber: 1) {
+            try account.validate(route)
+            return route
         }
     }
 
@@ -1435,6 +1476,8 @@ public final class MobileViewerSession: ObservableObject {
         }
         let team = teamDevice
         let requireProxy = accountRequiresProxy
+        if let directoryID, account.snapshot?.allowsRelaySwitch(toDevice: directoryID) != true { selectedRelayNode = nil }
+        let selected = selectedRelayNode
         let onProxy: @MainActor (UUID) -> Void = { [weak self] device in
             guard let self, !Task.isCancelled else { return }
             self.accountTargetID = device
@@ -1446,7 +1489,7 @@ public final class MobileViewerSession: ObservableObject {
             }
             if let directoryID {
                 return try await account.openRoute(to: directoryID, reuse: unattendedPIN.isEmpty, unattendedPIN: unattendedPIN,
-                                                   onProxy: onProxy, requireProxy: requireProxy)
+                                                   onProxy: onProxy, requireProxy: requireProxy, selectedRelay: selected)
             }
             if let address {
                 return try await account.openIDRoute(to: address, secret: secret, approval: approval,
@@ -1476,6 +1519,7 @@ public final class MobileViewerSession: ObservableObject {
                     self.accountRequiresProxy = true
                 }
                 self.activeAccountRoute = route
+                self.relaySwitchAllowed = self.account?.snapshot?.allowsRelaySwitch(toDevice: route.target.uuid) == true
                 self.accountRouteSelectionReason = route.desktop?.reason
                 if route.offer == nil && self.teamDevice == nil { self.accountTargetID = route.target.uuid }
                 self.accountLineLabel = route.lineName
@@ -1509,6 +1553,12 @@ public final class MobileViewerSession: ObservableObject {
                     return
                 }
                 let kernelError = error as? AccountKernelError
+                if self.selectedRelayNode != nil, kernelError?.code == "no_route", target.autoReconnect,
+                   self.accountSessionPreviouslyEstablished {
+                    self.selectedRelayNode = nil
+                    self.scheduleReconnect(reason: error.localizedDescription, hadEstablishedSession: true, peerRetryable: true)
+                    return
+                }
                 let awaitingHostUpdate = self.hostUpdateRestartStartedAt.map {
                     HostUpdateRestartNotice.reconnectDelay(startedAt: $0, now: SessionClock.uptime) != nil
                 } ?? false
@@ -1526,6 +1576,8 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     private func handleAccountState(_ state: AccountStateSnapshot?) {
+        let allowed = accountTargetID.map { state?.allowsRelaySwitch(toDevice: $0) == true } ?? false
+        if relaySwitchAllowed != allowed { relaySwitchAllowed = allowed }
         if let teamDevice, AccountTeamScope(state) != teamDevice.scope {
             stopInternal(reason: "账号状态已更改，请重新发起连接。", resetTarget: true)
             return
@@ -1827,6 +1879,7 @@ public final class MobileViewerSession: ObservableObject {
                     peer.send(offer)
                 }
                 activeAccountRoute?.desktop?.record(.connected)
+                restoreRelayNode = nil
                 connectedAtUptime = SessionClock.uptime
                 if teamDevice == nil && activeAccountRoute?.offer == nil && activeAccountRoute != nil {
                     accountSessionStartedAt = Int64(Date().timeIntervalSince1970)
@@ -2430,6 +2483,12 @@ public final class MobileViewerSession: ObservableObject {
             ?? (established ? retryable || allowsAlternate : !authenticated && allowsAlternate))
         if recoverable {
             desktop.record(.failed)
+            if let previous = restoreRelayNode, !established, !isBackgrounded {
+                restoreRelayNode = nil
+                selectedRelayNode = previous
+                dialAttempt(attemptNumber: 1)
+                return true
+            }
             if !isBackgrounded, (!established || target.autoReconnect), let alternate = route.takeAlternate() {
                 reopenAccountAfterFailure(alternate, reason: reason)
                 return true
@@ -2721,6 +2780,9 @@ public final class MobileViewerSession: ObservableObject {
             target = nil
             sessionPairingKey = nil
             accountTargetID = nil
+            selectedRelayNode = nil
+            restoreRelayNode = nil
+            relaySwitchAllowed = false
             knownAccountRevocations.removeAll()
             accountSessionPreviouslyEstablished = false
             accountRequiresProxy = false

@@ -14,6 +14,7 @@ public final class MobileAccountRoute: @unchecked Sendable {
     public let lineName: String
     public let reusedCredential: Bool
     let relayBridge: RelayViewerBridge?
+    let relayNode: String?
     let udpEnabled: Bool?
     let isDirect: Bool
     let kind: AccountRoutePlan.Route.Kind
@@ -47,6 +48,7 @@ public final class MobileAccountRoute: @unchecked Sendable {
         self.lineName = lineName
         self.reusedCredential = reusedCredential
         self.relayBridge = relayBridge
+        relayNode = candidate.relay?.node
         udpEnabled = candidate.udp
         isDirect = candidate.usesDirectSocket
         kind = candidate.kind
@@ -232,13 +234,15 @@ final class MobileAccountRouteExecutor {
     }
 
     func open(device: UUID, membership: MobileAccountMembership, reuse: Bool, unattendedPIN: String = "",
-              onProxy: (@MainActor (UUID) -> Void)? = nil, requireProxy: Bool = false) async throws -> MobileAccountRoute {
+              onProxy: (@MainActor (UUID) -> Void)? = nil, requireProxy: Bool = false,
+              selectedRelay: String? = nil) async throws -> MobileAccountRoute {
         try await openAccount(device: device, membership: membership, reuse: reuse, unattendedPIN: unattendedPIN, onProxy: onProxy,
-                              requireProxy: requireProxy)
+                              requireProxy: requireProxy, selectedRelay: selectedRelay)
     }
 
     private func openAccount(device: UUID, membership: MobileAccountMembership, reuse: Bool, unattendedPIN: String = "",
               onProxy: (@MainActor (UUID) -> Void)? = nil, requireProxy: Bool = false,
+              selectedRelay: String? = nil,
               restrictedTo allowed: Set<AccountRoutePlan.Route>? = nil, expectedNID: Int? = nil,
               previous: DesktopAttempt? = nil, renewing: AccountRoutePlan.Route? = nil,
               remainingAfterRefresh: Set<AccountRoutePlan.Route> = []) async throws -> MobileAccountRoute {
@@ -250,8 +254,13 @@ final class MobileAccountRouteExecutor {
         }
         let plan: AccountRoutePlan
         do {
-            plan = try await AccountIDConnection.routes(for: device, through: bridge,
-                publicDirect: !requireProxy && !OutboundProxyRouting.required(.direct))
+            if let selectedRelay {
+                guard onProxy != nil else { throw DeskError.invalid("切换节点仅适用于同账号远控") }
+                plan = try await AccountIDConnection.switchRelay(for: device, node: selectedRelay, through: bridge)
+            } else {
+                plan = try await AccountIDConnection.routes(for: device, through: bridge,
+                    publicDirect: !requireProxy && !OutboundProxyRouting.required(.direct))
+            }
         } catch let failure as AccountKernelError where failure.code == "no_route" {
             let name = bridge.snapshot?.devices.first(where: { $0.uuid == device })?.name ?? "设备"
             throw AccountKernelError(code: failure.code, message: "无法连接「\(name)」：\(failure.message)")
@@ -260,7 +269,7 @@ final class MobileAccountRouteExecutor {
             throw DeskError.invalid("账号线路计划无效")
         }
         return try await selectAccount(plan.routes.filter { allowed?.contains($0) ?? true }, identity: identity,
-                                       membership: membership, reuse: reuse, unattendedPIN: unattendedPIN, onProxy: onProxy,
+                                       membership: membership, reuse: reuse && selectedRelay == nil, unattendedPIN: unattendedPIN, onProxy: onProxy,
                                        requireProxy: requireProxy, epoch: startedEpoch, revocation: revocation,
                                        recovering: previous != nil && reuse, renewing: renewing,
                                        remainingAfterRefresh: remainingAfterRefresh)
