@@ -29,6 +29,7 @@ enum Signal {
     Frame(MediaStreamId),
     Committed(MediaStreamId),
     Paused(bool),
+    Participants(usize),
     Released,
     Retry(RetryStatus),
     Failure(String),
@@ -122,6 +123,10 @@ fn listen(port: u16, key: PairingKey, send: &mpsc::UnboundedSender<Signal>) -> (
                     Signal::Listening(address.port())
                 }
                 HostNotice::Failed(message) | HostNotice::Interrupted(message) => Signal::Failure(message),
+                HostNotice::Participants(viewers) if viewers.iter().any(|viewer| viewer.controls) => {
+                    Signal::Failure("a view-only session acquired input".into())
+                }
+                HostNotice::Participants(viewers) => Signal::Participants(viewers.len()),
                 HostNotice::Ended(_) => Signal::Released,
                 _ => return,
             };
@@ -129,6 +134,57 @@ fn listen(port: u16, key: PairingKey, send: &mpsc::UnboundedSender<Signal>) -> (
         },
     ));
     (host, listener)
+}
+
+#[test]
+#[ignore = "requires an isolated, interactive Windows preview desktop"]
+fn the_second_viewer_keeps_streaming_after_the_first_leaves() {
+    isolated();
+    let runtime = network_runtime();
+    runtime.block_on(async {
+        let key = PairingKey::generate().unwrap();
+        let (send, signals) = mpsc::unbounded_channel();
+        let mut server = Monitor { signals, current: None };
+        let (host, listener) = listen(0, key.clone(), &send);
+        let Signal::Listening(port) = server.wait("listener", |s| matches!(s, Signal::Listening(_))).await else { unreachable!() };
+        let open = || {
+            let (commands, queue) = mpsc::unbounded_channel();
+            let (events, signals) = mpsc::unbounded_channel();
+            let frame = Arc::new(Mutex::new(Frame::default()));
+            let viewer =
+                runtime.spawn(run_viewer((Ipv4Addr::LOCALHOST.to_string(), port), key.clone(), SETTINGS, true, queue, frame.clone(), Arc::new(View(events))));
+            (commands, viewer, frame, Monitor { signals, current: None })
+        };
+        let (first, primary, old, mut a) = open();
+        a.wait("first viewer", |s| matches!(s, Signal::Frame(_))).await;
+        let (second, remaining, frame, mut b) = open();
+        server.wait("two viewers", |s| matches!(s, Signal::Participants(2))).await;
+        b.wait("second viewer", |s| matches!(s, Signal::Frame(_))).await;
+        assert_ne!(a.current.unwrap().session_id, b.current.unwrap().session_id);
+
+        first.send(ViewerCommand::Disconnect.into()).unwrap();
+        let end = timeout(Duration::from_secs(8), primary).await.unwrap().unwrap();
+        assert!(end.local_stop && !end.should_retry(true));
+        server.wait("first viewer left", |s| matches!(s, Signal::Participants(1))).await;
+        let retired = old.lock().unwrap().serial;
+
+        // Resume requires a fresh picture even on a completely static desktop.
+        second.send(ViewerCommand::Pause(true).into()).unwrap();
+        b.wait("second viewer paused", |s| matches!(s, Signal::Paused(true))).await;
+        let before = frame.lock().unwrap().serial;
+        second.send(ViewerCommand::Pause(false).into()).unwrap();
+        b.wait("second viewer resumed", |s| matches!(s, Signal::Paused(false))).await;
+        b.wait("independent picture", |s| matches!(s, Signal::Frame(_))).await;
+        assert!(frame.lock().unwrap().serial > before);
+        assert_eq!(old.lock().unwrap().serial, retired);
+        host.send(HostCommand::End).unwrap();
+        let end = timeout(Duration::from_secs(8), remaining).await.unwrap().unwrap();
+        assert!(end.host_ended && !end.should_retry(true));
+        server.wait("last viewer left", |s| matches!(s, Signal::Participants(0))).await;
+        server.wait("host release", |s| matches!(s, Signal::Released)).await;
+        drop(host);
+        timeout(Duration::from_secs(6), listener).await.unwrap().unwrap();
+    });
 }
 
 #[test]
