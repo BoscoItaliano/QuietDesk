@@ -10,12 +10,21 @@ struct MobilePointerAids: View {
 
     var body: some View {
         GeometryReader { geometry in
-            if session.touchMode == .directTouch && virtualMouse {
-                if expanded {
-                    MobileVirtualMouse(session: session, mapping: mapping, size: geometry.size) {
-                        expanded = false
+            let wheelY = geometry.size.height * (landscape ? 0.50 : 0.62)
+            if session.touchMode == .directTouch && virtualMouse && expanded {
+                MobileVirtualMouse(session: session, mapping: mapping, size: geometry.size) {
+                    expanded = false
+                }
+            } else {
+                if session.touchMode == .trackpad {
+                    HStack(spacing: 22) {
+                        MobileMouseButton(session: session, button: 0, title: "鼠标左键")
+                        MobileMouseButton(session: session, button: 1, title: "鼠标右键")
                     }
-                } else {
+                    .position(x: geometry.size.width / 2, y: geometry.size.height - 46)
+                    MobileMouseButton(session: session, button: 2, title: "鼠标中键")
+                        .position(x: geometry.size.width - 77, y: wheelY)
+                } else if virtualMouse {
                     Button { expanded = true } label: {
                         Image(systemName: "computermouse.fill").font(.system(size: 20))
                             .frame(width: 34, height: 34)
@@ -24,18 +33,10 @@ struct MobilePointerAids: View {
                     }
                     .buttonStyle(.plain).accessibilityLabel("展开虚拟鼠标")
                     .accessibilityIdentifier("expandVirtualMouse")
-                    .position(x: geometry.size.width - 26, y: geometry.size.height / 2)
+                    .position(x: geometry.size.width - 77, y: wheelY)
                 }
-            } else if session.touchMode == .trackpad {
-                HStack(spacing: 22) {
-                    MobileMouseButton(session: session, button: 0, title: "鼠标左键")
-                    MobileMouseButton(session: session, button: 1, title: "鼠标右键")
-                }
-                .position(x: geometry.size.width / 2, y: geometry.size.height - 46)
-                MobileMouseButton(session: session, button: 2, title: "鼠标中键")
-                    .position(x: geometry.size.width - 77, y: geometry.size.height * (landscape ? 0.50 : 0.62))
                 MobilePointerWheel(session: session)
-                    .position(x: geometry.size.width - 25, y: geometry.size.height * (landscape ? 0.50 : 0.62))
+                    .position(x: geometry.size.width - 25, y: wheelY)
             }
         }
     }

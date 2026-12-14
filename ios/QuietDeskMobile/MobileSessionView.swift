@@ -161,6 +161,9 @@ struct MobileSessionContainerView: View {
             if !presented && keyboardMode == .inputMethod { setKeyboardMode(nil) }
         }
         .onChange(of: session.touchMode) { _, _ in virtualMouseExpanded = false }
+        .onChange(of: showVirtualMouse) { _, enabled in
+            if !enabled { virtualMouseExpanded = false }
+        }
         .onChange(of: session.lastDesktopActionError) { _, error in
             if let error { showMessage("操作失败：\(error)", seconds: 5) }
         }
@@ -331,9 +334,9 @@ struct MobileSessionContainerView: View {
                     landscape: $landscape
                 )
                 .allowsHitTesting(!surfaceBlocked)
-                if !gameKeysActive && session.collaboration.mode == .mouse && session.effectiveCanControl && !surfaceBlocked && !controlsHidden && keyboardMode == nil &&
-                    ((session.touchMode == .directTouch && showVirtualMouse) ||
-                     (session.touchMode == .trackpad && showPointerButtons)) {
+                if !gameKeysActive && session.collaboration.mode == .mouse && session.effectiveCanControl &&
+                    !surfaceBlocked && !controlsHidden && keyboardMode == nil &&
+                    (session.touchMode == .directTouch || showPointerButtons) {
                     MobilePointerAids(session: session, mapping: mapping, landscape: landscape,
                                       expanded: $virtualMouseExpanded, virtualMouse: showVirtualMouse)
                 }
