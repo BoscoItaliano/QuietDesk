@@ -64,7 +64,8 @@ type meterBook struct {
 }
 
 type ticketMeter struct {
-	book   *meterBook
+	// The registry may lock a meter. A meter never takes the registry lock.
+	mu     sync.Mutex
 	ticket relayTicket
 	dirs   [2]*bucket
 	refs   int
@@ -80,8 +81,9 @@ type meterDay struct {
 }
 
 type pendingUsage struct {
-	row UsageRecord
-	day *meterDay
+	row   UsageRecord
+	day   *meterDay
+	meter *ticketMeter
 }
 
 func (b *meterBook) acquire(raw string, ticket relayTicket, reporting bool, now int64) (*ticketMeter, bool) {
@@ -93,7 +95,7 @@ func (b *meterBook) acquire(raw string, ticket relayTicket, reporting bool, now 
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if meter := b.meters[id]; meter != nil {
-		meter.refs++
+		meter.reference(1)
 		return meter, true
 	}
 	if len(b.meters) >= b.limit {
@@ -102,7 +104,7 @@ func (b *meterBook) acquire(raw string, ticket relayTicket, reporting bool, now 
 			return nil, false
 		}
 	}
-	m := &ticketMeter{book: b, ticket: ticket, refs: 1}
+	m := &ticketMeter{ticket: ticket, refs: 1}
 	if *ticket.Kbps != 0 {
 		m.dirs = [2]*bucket{newBucket(*ticket.Kbps), newBucket(*ticket.Kbps)}
 	}
@@ -115,24 +117,26 @@ func (b *meterBook) acquire(raw string, ticket relayTicket, reporting bool, now 
 
 func (b *meterBook) pruneLocked(now int64) {
 	for id, meter := range b.meters {
-		if meter.refs != 0 || meter.ticket.Expires >= now {
+		if meter.ticket.Expires >= now {
 			continue
 		}
-		unconfirmed := false
+		meter.mu.Lock()
+		keep := meter.refs != 0
 		for _, day := range meter.days {
-			unconfirmed = unconfirmed || day.row != day.ack
+			keep = keep || day.row != day.ack
 		}
-		if !unconfirmed {
+		if !keep {
 			delete(b.meters, id)
 		}
+		meter.mu.Unlock()
 	}
 }
 
 func (m *ticketMeter) reference(change int) {
 	if m != nil {
-		m.book.mu.Lock()
+		m.mu.Lock()
 		m.refs += change
-		m.book.mu.Unlock()
+		m.mu.Unlock()
 	}
 }
 
@@ -150,8 +154,8 @@ func (m *ticketMeter) activeChange(change int) {
 	if m == nil || m.days == nil {
 		return
 	}
-	m.book.mu.Lock()
-	defer m.book.mu.Unlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	now := time.Now()
 	m.tickLocked(now)
 	m.active += change
@@ -185,8 +189,8 @@ func (m *ticketMeter) record(udp bool, n int) {
 	if m == nil || m.days == nil || n == 0 {
 		return
 	}
-	m.book.mu.Lock()
-	defer m.book.mu.Unlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	row := &m.daysAt(UsageDay(time.Now())).row
 	counter := &row.TCP
 	if udp {
@@ -197,15 +201,23 @@ func (m *ticketMeter) record(udp bool, n int) {
 
 func (b *meterBook) snapshot(now time.Time) []pendingUsage {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	var rows []pendingUsage
+	meters := make([]*ticketMeter, 0, len(b.meters))
 	for _, meter := range b.meters {
+		if meter.days != nil {
+			meters = append(meters, meter)
+		}
+	}
+	b.mu.Unlock()
+	rows := make([]pendingUsage, 0, min(len(meters), 4096))
+	for _, meter := range meters {
+		meter.mu.Lock()
 		meter.tickLocked(now)
 		for _, day := range meter.days {
 			if day.row != day.ack {
-				rows = append(rows, pendingUsage{day.row, day})
+				rows = append(rows, pendingUsage{day.row, day, meter})
 			}
 		}
+		meter.mu.Unlock()
 	}
 	sort.Slice(rows, func(i, j int) bool {
 		if rows[i].row.Day != rows[j].row.Day {
@@ -217,11 +229,18 @@ func (b *meterBook) snapshot(now time.Time) []pendingUsage {
 }
 
 func (b *meterBook) acknowledge(sent []pendingUsage, now int64) {
+	for _, row := range sent {
+		row.meter.mu.Lock()
+		// Reports are cumulative. A delayed acknowledgement cannot roll back
+		// a newer snapshot or consume bytes recorded after the sent snapshot.
+		ack := &row.day.ack
+		ack.TCP = max(ack.TCP, row.row.TCP)
+		ack.UDP = max(ack.UDP, row.row.UDP)
+		ack.Seconds = max(ack.Seconds, row.row.Seconds)
+		row.meter.mu.Unlock()
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for _, row := range sent {
-		row.day.ack = row.row
-	}
 	b.pruneLocked(now)
 }
 

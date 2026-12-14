@@ -187,6 +187,61 @@ func TestUnlimitedTicketDoesNotThrottleOrReportWithoutConfiguration(t *testing.T
 	}
 }
 
+func TestConcurrentUsageSnapshotsAndLateAcknowledgement(t *testing.T) {
+	book := meterBook{limit: 16, meters: make(map[[32]byte]*ticketMeter)}
+	now := time.Now().Unix()
+	var writers sync.WaitGroup
+	for i := range 8 {
+		id := string(rune('a' + i))
+		meter, ok := book.acquire(id, relayTicket{Kbps: new(int64), UsageID: id, Expires: now + 1}, true, now)
+		if !ok {
+			t.Fatal("failed to reserve meter")
+		}
+		meter.record(true, 1)
+		writers.Go(func() {
+			for range 2000 {
+				meter.reference(1)
+				meter.record(true, 100)
+				meter.record(false, 50)
+				meter.reference(-1)
+			}
+			meter.reference(-1)
+		})
+	}
+	early := book.snapshot(time.Now())
+	for range 10 {
+		_ = book.snapshot(time.Now())
+	}
+	writers.Wait()
+	final := book.snapshot(time.Now())
+	var udp, tcp int64
+	for _, row := range final {
+		udp += row.row.UDP
+		tcp += row.row.TCP
+	}
+	if udp != 8*200001 || tcp != 8*100000 {
+		t.Fatalf("lost usage UDP=%d TCP=%d", udp, tcp)
+	}
+	book.acknowledge(final, now)
+	book.acknowledge(early, now)
+	if len(book.snapshot(time.Now())) != 0 {
+		t.Fatal("old acknowledgement rolled counters back")
+	}
+	book.acknowledge(nil, now+2)
+	if len(book.meters) != 0 {
+		t.Fatal("confirmed expired meters retained")
+	}
+}
+
+func TestMeterSplitsDurationAtUTCMidnight(t *testing.T) {
+	day := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	m := ticketMeter{days: make(map[int64]*meterDay), since: day.Add(-2 * time.Second)}
+	m.tickLocked(day.Add(3 * time.Second))
+	if len(m.days) != 2 || m.daysAt(UsageDay(day)-1).row.Seconds != 2 || m.daysAt(UsageDay(day)).row.Seconds != 3 {
+		t.Fatal("duration did not split across the day boundary")
+	}
+}
+
 func TestUsageReporterRetainsCumulativeDataAfterFailedPush(t *testing.T) {
 	cfg, host, viewer := testMeterTickets(t, 0, true)
 	cfg.UsageKey = randomKey(t)
