@@ -151,6 +151,7 @@ impl Drop for Popup {
 pub(super) enum Mode {
     Connecting,
     Reconnecting,
+    Paused,
     ViewOnly,
     Ready,
     Controlling,
@@ -163,6 +164,7 @@ impl Mode {
         match self {
             Self::Connecting => L::connecting.text(),
             Self::Reconnecting => L::reconnecting.text(),
+            Self::Paused => L::paused.text(),
             Self::ViewOnly => L::view_only.text(),
             Self::Ready => L::released.text(),
             Self::Controlling => L::controlling.text(),
@@ -174,7 +176,7 @@ impl Mode {
     fn tone(self) -> TextTone {
         match self {
             Self::Controlling | Self::RelativeMouse => TextTone::Emerald,
-            Self::Reconnecting => TextTone::Amber,
+            Self::Reconnecting | Self::Paused => TextTone::Amber,
             _ => TextTone::Secondary,
         }
     }
@@ -795,6 +797,8 @@ impl Chrome {
         self.set_recording_indicator(None);
         self.resolution.clear();
         self.latency = None;
+        self.frame_rate = None;
+        self.connected_for = None;
         self.tailnet_route = None;
         self.update_metrics_text();
     }
@@ -843,6 +847,23 @@ mod tests {
             MapWindowPoints(None, Some(parent), std::slice::from_raw_parts_mut(&mut rect as *mut RECT as *mut POINT, 2));
         }
         rect
+    }
+
+    #[test]
+    fn resetting_metrics_removes_previous_attempt_values_immediately() {
+        unsafe {
+            let instance = HINSTANCE(GetModuleHandleW(None).unwrap().0);
+            let parent = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 100, 100, None, None, None, None).unwrap();
+            let mut chrome = Chrome::new(parent, instance, 96, false).unwrap();
+            chrome.set_mode(Mode::Reconnecting);
+            chrome.set_session_metrics(Some((23, std::time::Duration::from_secs(110))));
+            chrome.set_latency(39.0);
+            chrome.set_tailnet_route(Some("route".into()));
+            assert!(GetWindowTextLengthW(chrome.metrics) > 0);
+            chrome.reset_metrics();
+            assert_eq!(GetWindowTextLengthW(chrome.metrics), 0);
+            DestroyWindow(parent).unwrap();
+        }
     }
 
     #[test]

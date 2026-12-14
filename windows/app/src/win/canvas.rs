@@ -54,6 +54,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
 mod chrome;
+mod reconnect;
+use reconnect::RetryPanel;
 mod display_overview;
 mod gamepad;
 mod mapping;
@@ -901,106 +903,6 @@ impl DisplayMenu {
     }
 }
 
-struct RetryPanel {
-    status: HWND,
-    retry: HWND,
-    cancel: HWND,
-}
-
-impl RetryPanel {
-    unsafe fn new(window: HWND, instance: HINSTANCE, chrome: &Chrome) -> windows::core::Result<Self> {
-        unsafe {
-            let control = |class, title, id, style| -> windows::core::Result<HWND> {
-                let child =
-                    CreateWindowExW(WINDOW_EX_STYLE(0), class, title, WS_CHILD | style, 0, 0, 0, 0, Some(window), Some(HMENU(id as _)), Some(instance), None)?;
-                Ok(child)
-            };
-            let status_style = WINDOW_STYLE(0x0201 | 0x4000); // SS_CENTER | SS_CENTERIMAGE | SS_ENDELLIPSIS
-            let button_style = WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32);
-            let panel = Self {
-                status: control(w!("STATIC"), w!(""), 0, status_style)?,
-                retry: control(w!("BUTTON"), w!("立即重试"), RETRY_NOW, button_style)?,
-                cancel: control(w!("BUTTON"), w!("取消重连"), CANCEL_RETRY, button_style)?,
-            };
-            panel.apply_font(chrome);
-            Ok(panel)
-        }
-    }
-
-    unsafe fn apply_font(&self, chrome: &Chrome) {
-        unsafe {
-            let font = WPARAM(chrome.theme.font(FontRole::Body).0 as usize);
-            for control in [self.status, self.retry, self.cancel] {
-                SendMessageW(control, WM_SETFONT, Some(font), Some(LPARAM(1)));
-            }
-        }
-    }
-
-    fn bounds(viewport: RECT, chrome: &Chrome) -> RECT {
-        let px = |value| chrome.theme.scale(value);
-        let width = px(484).min((viewport.right - px(24)).max(0));
-        let left = (viewport.right - width) / 2;
-        let top = viewport.top + px(12);
-        RECT { left, top, right: left + width, bottom: top + px(92) }
-    }
-
-    unsafe fn layout(&self, viewport: RECT, chrome: &Chrome) {
-        unsafe {
-            let px = |value| chrome.theme.scale(value);
-            let padding = px(12);
-            let gap = px(8);
-            let card = Self::bounds(viewport, chrome);
-            let width = (card.right - card.left - 2 * padding).max(0);
-            let button = px(104).min((width - gap).max(0) / 2);
-            let buttons_left = (viewport.right - button * 2 - gap) / 2;
-            let flags = SWP_NOZORDER | SWP_NOACTIVATE;
-            let _ = SetWindowPos(self.status, None, card.left + padding, card.top + px(7), width, px(32), flags);
-            let _ = SetWindowPos(self.retry, None, buttons_left, card.top + px(46), button, px(32), flags);
-            let _ = SetWindowPos(self.cancel, None, buttons_left + button + gap, card.top + px(46), button, px(32), flags);
-        }
-    }
-
-    unsafe fn paint(target: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush, viewport: RECT, chrome: &Chrome) {
-        let bounds = Self::bounds(viewport, chrome);
-        let radius = chrome.theme.scale(10) as f32;
-        let card = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F { left: bounds.left as f32, top: bounds.top as f32, right: bounds.right as f32, bottom: bounds.bottom as f32 },
-            radiusX: radius,
-            radiusY: radius,
-        };
-        unsafe {
-            brush.SetColor(&color_for_target(chrome.theme.surface_color(Surface::Card)));
-            target.FillRoundedRectangle(&card, brush);
-            brush.SetColor(&color_for_target(chrome.theme.surface_color(Surface::Hairline)));
-            target.DrawRoundedRectangle(&card, brush, 1.0, None);
-        }
-    }
-
-    unsafe fn visible(&self, visible: bool) {
-        unsafe {
-            for control in [self.status, self.retry, self.cancel] {
-                let _ = ShowWindow(control, if visible { SW_SHOWNA } else { SW_HIDE });
-            }
-        }
-    }
-}
-
-fn retry_title(status: &RetryStatus, now: Instant) -> String {
-    match status {
-        RetryStatus::Waiting { attempt, deadline, reason } => {
-            let remaining = deadline.saturating_duration_since(now);
-            if remaining.is_zero() {
-                format!("第 {attempt} 次重连即将开始 · {reason}")
-            } else {
-                let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
-                format!("第 {attempt} 次重连，{seconds} 秒后重试 · {reason}")
-            }
-        }
-        RetryStatus::Connecting { attempt } => format!("正在进行第 {attempt} 次重连…"),
-        RetryStatus::Deferred { reason } => format!("已暂停重连，返回窗口后继续 · {reason}"),
-    }
-}
-
 fn limited_quality(chosen: StreamSettings, confirmed: StreamSettings) -> Option<String> {
     let lower = confirmed.longest_edge < chosen.longest_edge || confirmed.frames_per_second < chosen.frames_per_second || confirmed.megabits < chosen.megabits;
     lower.then(|| format!("协商后画质上限 · {}", confirmed.summary()))
@@ -1441,6 +1343,8 @@ impl Canvas {
             Mode::Reconnecting
         } else if !self.connected {
             Mode::Connecting
+        } else if self.paused {
+            Mode::Paused
         } else if self.relative_mouse.is_some() {
             Mode::RelativeMouse
         } else if !self.can_control {
@@ -1891,9 +1795,10 @@ impl Canvas {
 
     unsafe fn update_retry_title(&mut self) {
         if let Some(status) = &self.retry {
-            let title = retry_title(status, Instant::now());
+            let (title, reason) = reconnect::caption(status, Instant::now(), super::localization::english());
             self.set_status(&title);
             let _ = unsafe { SetWindowTextW(self.retry_panel.status, PCWSTR(wide(&title).as_ptr())) };
+            let _ = unsafe { SetWindowTextW(self.retry_panel.detail, PCWSTR(wide(&reason).as_ptr())) };
         }
     }
 
@@ -1919,6 +1824,8 @@ impl Canvas {
             self.chrome.set_connected(false);
             self.tailnet_route = None;
             self.tools = None;
+            let _ = KillTimer(Some(self.window), METRICS_TIMER);
+            self.session_metrics = SessionMetrics::default();
             self.chrome.reset_metrics();
             self.update_input_menu();
             let _ = self.displays.update(&[], None, false, false, false);
@@ -1998,7 +1905,13 @@ impl Canvas {
     unsafe fn disconnect(&mut self) {
         if !self.closing {
             self.closing = true;
-            unsafe { self.release() };
+            unsafe {
+                let _ = KillTimer(Some(self.window), RETRY_TIMER);
+                if self.retry.take().is_some() {
+                    self.retry_panel.visible(false);
+                }
+                self.release();
+            }
             self.connected = false;
             self.chrome.set_connected(false);
             self.chrome.enable_button(TOOL_DISPLAY, false);
@@ -2543,8 +2456,9 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 if let Some(brush) = canvas.chrome.status_colors(control, hdc) {
                     return LRESULT(brush.0 as isize);
                 }
-                if control == canvas.retry_panel.status {
-                    let brush = canvas.chrome.theme.control_colors(hdc, Surface::Card, TextTone::Ink);
+                if control == canvas.retry_panel.status || control == canvas.retry_panel.detail {
+                    let tone = if control == canvas.retry_panel.status { TextTone::Ink } else { TextTone::Secondary };
+                    let brush = canvas.chrome.theme.control_colors(hdc, Surface::Card, tone);
                     return LRESULT(brush.0 as isize);
                 }
                 return DefWindowProcW(window, message, wparam, lparam);
@@ -3233,16 +3147,5 @@ mod tests {
         assert!(state.idle);
         state.update(now, true, false);
         assert!(!state.idle);
-    }
-
-    #[test]
-    fn retry_caption_uses_remaining_time_until_the_actual_attempt_starts() {
-        let now = Instant::now();
-        let wait = RetryStatus::Waiting { attempt: 2, deadline: now + Duration::from_millis(1001), reason: "连接中断".into() };
-        assert_eq!(retry_title(&wait, now), "第 2 次重连，2 秒后重试 · 连接中断");
-        assert_eq!(retry_title(&wait, now + Duration::from_secs(2)), "第 2 次重连即将开始 · 连接中断");
-        assert_eq!(retry_title(&RetryStatus::Connecting { attempt: 2 }, now), "正在进行第 2 次重连…");
-        let defer = RetryStatus::Deferred { reason: "连接中断".into() };
-        assert_eq!(retry_title(&defer, now), "已暂停重连，返回窗口后继续 · 连接中断");
     }
 }

@@ -233,6 +233,9 @@ messages! {
     view_only: "仅观看", "Viewing only";
     connecting: "正在连接", "Connecting";
     reconnecting: "正在重连", "Reconnecting";
+    paused: "已暂停画面传输", "Stream paused";
+    retry_now: "立即重试", "Retry now";
+    cancel_retry: "取消重连", "Cancel retry";
     released: "已释放控制", "Control released";
     controlling: "控制中", "Controlling";
     relative_lock: "相对鼠标锁定", "Relative mouse locked";
