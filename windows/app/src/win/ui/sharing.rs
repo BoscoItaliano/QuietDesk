@@ -148,7 +148,7 @@ impl Main {
             );
         };
         self.runtime.spawn(serve_host_with_account(
-            port,
+            std::net::SocketAddr::from(([0; 4], port)),
             key,
             Arc::new(Mutex::new(options)),
             queue,

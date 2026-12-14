@@ -664,12 +664,13 @@ pub async fn serve_host(
     activity: Arc<HostActivity>,
     notify: impl Fn(HostNotice) + Clone + Send + Sync + 'static,
 ) {
-    serve_host_with_account(port, Some(key), options, commands, activity, super::account::AccountSlot::default(), None, notify).await;
+    serve_host_with_account(SocketAddr::from(([0; 4], port)), Some(key), options, commands, activity, super::account::AccountSlot::default(), None, notify)
+        .await;
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn serve_host_with_account(
-    port: u16,
+    listen: SocketAddr,
     key: Option<PairingKey>,
     options: Arc<Mutex<HostOptions>>,
     mut commands: mpsc::UnboundedReceiver<HostCommand>,
@@ -700,7 +701,8 @@ pub(super) async fn serve_host_with_account(
     if commands.is_closed() {
         return;
     }
-    let listener = match TcpListener::bind(("0.0.0.0", port)).await {
+    let port = listen.port();
+    let listener = match TcpListener::bind(listen).await {
         Ok(listener) => listener,
         Err(error) => {
             use std::io::ErrorKind;
@@ -2222,7 +2224,7 @@ pub fn verify_account_host(origin: &str, password: &str) -> std::result::Result<
             };
             let activity = Arc::new(HostActivity::default());
             let host_task = tokio::spawn(serve_host_with_account(
-                0,
+                SocketAddr::from(([0; 4], 0)),
                 None,
                 Arc::new(Mutex::new(options)),
                 receiver,
@@ -2465,7 +2467,7 @@ pub fn verify_id_connection(manifest: &str, host_password: &str, viewer_password
             };
             let host_slot = AccountSlot::fixture(host.clone());
             let host_task = tokio::spawn(serve_host_with_account(
-                0,
+                SocketAddr::from(([0; 4], 0)),
                 None,
                 Arc::new(Mutex::new(options)),
                 receiver,
@@ -2757,3 +2759,6 @@ mod pairing_code_file_tests {
 
 mod account_failover_check;
 pub use account_failover_check::verify_account_failover;
+
+#[cfg(test)]
+mod live_checks;
