@@ -1,5 +1,16 @@
 //! Layout math for the connection center. The compact grid is in DIPs. Both
 //! painted surfaces and native controls are anchored to the same grid.
+pub(crate) const MINIMUM_CLIENT: (i32, i32) = (832, 492);
+
+/// Keep the requested text scale whenever the whole form fits. On a short
+/// desktop reduce it in eighth steps, so a one-pixel resize rarely recreates
+/// the control fonts. At 87.5% the compact form also fits an 800 px screen.
+pub(crate) fn workspace_dpi(native: u32, width: i32, height: i32) -> u32 {
+    let limit = |pixels: i32, dips: i32| ((i64::from(pixels.max(0)) * 96 + 47) / i64::from(dips)) as u32;
+    let available = limit(width, MINIMUM_CLIENT.0).min(limit(height, MINIMUM_CLIENT.1));
+    if available >= native { native } else { (available / 12 * 12).max(84).min(native) }
+}
+
 pub(crate) struct HomeGrid {
     extra: i32,
     origin: i32,
@@ -7,7 +18,7 @@ pub(crate) struct HomeGrid {
 
 impl HomeGrid {
     pub(crate) fn new(height: i32) -> Self {
-        let spare = (height - 492).max(0);
+        let spare = (height - MINIMUM_CLIENT.1).max(0);
         let extra = spare.min(188);
         Self { extra, origin: (spare - extra) / 4 }
     }
@@ -67,6 +78,22 @@ impl HomeGrid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn high_scale_on_a_small_desktop_fits_without_shrinking_roomy_desktops() {
+        assert_eq!(workspace_dpi(192, 1248, 786), 144);
+        assert_eq!(workspace_dpi(192, 1664, 984), 192);
+        assert_eq!(workspace_dpi(153, 1900, 1020), 153);
+        assert_eq!(workspace_dpi(96, 782, 524), 84);
+        for native in [96, 120, 144, 168, 192, 240, 288] {
+            for (width, height) in (728..=3000).map(|width| (width, 1800)).chain((431..=1800).map(|height| (3000, height))) {
+                let dpi = workspace_dpi(native, width, height);
+                assert!(dpi <= native);
+                assert!((MINIMUM_CLIENT.0 * dpi as i32 + 48) / 96 <= width);
+                assert!((MINIMUM_CLIENT.1 * dpi as i32 + 48) / 96 <= height);
+            }
+        }
+    }
 
     #[test]
     fn sharing_rows_do_not_collapse_at_intermediate_heights() {

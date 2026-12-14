@@ -141,7 +141,15 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 return result;
             }
             WM_DPICHANGED if lparam.0 != 0 => view.dpi_changed((wparam.0 & 0xffff) as u32, &*(lparam.0 as *const RECT)),
+            WM_EXITSIZEMOVE => view.fit_work_area(),
+            WM_DISPLAYCHANGE => {
+                view.fit_work_area();
+                state.dispatch(message, wparam, lparam);
+            }
             WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+                if message == WM_SETTINGCHANGE {
+                    view.fit_work_area();
+                }
                 view.refresh_palette();
                 return default();
             }
@@ -161,7 +169,6 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             | WM_HOST_NOTICE
             | WM_UPDATE_EVENT
             | WM_TIMER
-            | WM_DISPLAYCHANGE
             | WM_CANVAS_RECORDS
             | WM_CANVAS_OPEN_DISPLAY
             | WM_CANVAS_CLOSED
@@ -262,7 +269,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             updater.apply_startup_result()
         };
         let dpi = GetDpiForWindow(window);
-        fit_initial_window(window, dpi, (1056, 662), (832, 492));
+        fit_initial_window(window, dpi, (1056, 662), crate::home_layout::MINIMUM_CLIENT);
         let workspace = match Workspace::new(window, dpi, settings.port, &updater.status_text, managed_install) {
             Ok(workspace) => Rc::new(workspace),
             Err(error) => {

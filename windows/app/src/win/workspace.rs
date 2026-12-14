@@ -3,7 +3,7 @@
 use super::account_lines::{self, Field, LINE_NEXT, LINE_PAGE_STATUS, LINE_PREV, LINE_PUBLIC_MODE, LINE_ROWS, LINE_WEB, TAB_ACCOUNT_LINES, Visibility};
 use super::account_ui::*;
 use super::localization::Message as L;
-use crate::home_layout::HomeGrid;
+use crate::home_layout::{HomeGrid, MINIMUM_CLIENT, workspace_dpi};
 
 use super::device_table;
 use super::util::{from_wide, wide};
@@ -206,22 +206,32 @@ fn outer_size(window: HWND, dpi: u32, width: i32, height: i32) -> (i32, i32) {
     }
 }
 
-pub(super) fn fit_initial_window(window: HWND, dpi: u32, desired: (i32, i32), minimum: (i32, i32)) {
-    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+fn work_area(rect: &RECT) -> Option<RECT> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect};
     let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let ok = unsafe { GetMonitorInfoW(MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST), &mut monitor) };
+    let area = monitor.rcWork;
+    (ok.as_bool() && area.right > area.left && area.bottom > area.top).then_some(area)
+}
+
+fn position_window(window: HWND, requested: RECT) {
+    let mut w = requested.right - requested.left;
+    let mut h = requested.bottom - requested.top;
+    let (mut x, mut y) = (requested.left, requested.top);
+    if let Some(area) = work_area(&requested) {
+        w = w.min(area.right - area.left);
+        h = h.min(area.bottom - area.top);
+        x = x.clamp(area.left, area.right - w);
+        y = y.clamp(area.top, area.bottom - h);
+    }
+    let _ = unsafe { SetWindowPos(window, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE) };
+}
+
+pub(super) fn fit_initial_window(window: HWND, dpi: u32, desired: (i32, i32), minimum: (i32, i32)) {
     let mut initial = RECT::default();
-    unsafe {
-        if !GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool() || GetWindowRect(window, &mut initial).is_err() {
-            return;
-        }
-        let area = monitor.rcWork;
-        let (min_w, min_h) = outer_size(window, dpi, minimum.0, minimum.1);
-        let (w, h) = outer_size(window, dpi, desired.0, desired.1);
-        let w = w.min(area.right - area.left).max(min_w);
-        let h = h.min(area.bottom - area.top).max(min_h);
-        let x = initial.left.min(area.right - w).max(area.left);
-        let y = initial.top.min(area.bottom - h).max(area.top);
-        let _ = SetWindowPos(window, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    if unsafe { GetWindowRect(window, &mut initial) }.is_ok() {
+        let (w, h) = outer_size(window, dpi, desired.0.max(minimum.0), desired.1.max(minimum.1));
+        position_window(window, RECT { right: initial.left + w, bottom: initial.top + h, ..initial });
     }
 }
 
@@ -420,6 +430,7 @@ enum ConnectionMode {
 
 pub(super) struct Workspace {
     window: HWND,
+    monitor_dpi: Cell<u32>,
     dpi: Cell<u32>,
     theme: RefCell<Theme>,
     page: Cell<Page>,
@@ -627,8 +638,8 @@ impl Workspace {
             &[
                 (section, 0, L::remote_desktop.text(), 14, 148, -14, 24),
                 (CenterLabel(FontRole::Body, Surface::Preview, TextTone::Secondary), PREVIEW_CAPTION, "连接后在会话窗口显示远程桌面", 18, 0, -18, 24),
-                (Button, DETAIL_EDIT, L::edit_connection.text(), 13, -67, 118, 30),
-                (Button, DETAIL_OPTIONS, L::connection_options.text(), -117, -67, 103, 30),
+                (Button, DETAIL_EDIT, L::edit_connection.text(), 13, -67, 130, 30),
+                (Button, DETAIL_OPTIONS, L::connection_options.text(), -122, -67, 108, 30),
             ],
         )?;
         add(
@@ -820,9 +831,9 @@ impl Workspace {
                 (label, 0, "验证方式", 14, 359, -14, 20),
                 (Kind::PolicyCombo, ID_VERIFY, "", 14, 380, -14, 122),
                 (small, ID_FIXED_STATUS, "固定密码未设置", 14, 413, -14, 20),
-                (code_entry, ID_FIXED, "", 14, 435, -170, 28),
-                (Button, ID_SET_FIXED, L::settings.text(), -162, 435, 71, 28),
-                (Button, ID_CLEAR_FIXED, "清除", -85, 435, 71, 28),
+                (code_entry, ID_FIXED, "", 14, 435, -186, 28),
+                (Button, ID_SET_FIXED, L::settings.text(), -178, 435, 79, 28),
+                (Button, ID_CLEAR_FIXED, "清除", -93, 435, 79, 28),
             ],
         )?;
         add(
@@ -884,7 +895,7 @@ impl Workspace {
             &[
                 (Button, TAB_TAILSCALE, "Tailscale", 0, 40, 101, 33),
                 (Button, TAB_ACCOUNT_LINES, "账号线路", 105, 40, 105, 33),
-                (Button, OPEN_SYNCED_RELAY, L::account_relay.text(), 214, 40, 105, 33),
+                (Button, OPEN_SYNCED_RELAY, L::account_relay.text(), 214, 40, 120, 33),
             ],
         )?;
         add(
@@ -917,9 +928,9 @@ impl Workspace {
         add(
             Area::SettingsTabs,
             &[
-                (Button, TAB_KEYBOARD, L::keyboard.text(), 0, 40, 157, 33),
-                (Button, TAB_DEFAULTS, L::connection_defaults.text(), 159, 40, 175, 33),
-                (Button, TAB_PRIVACY, L::privacy.text(), 336, 40, 92, 33),
+                (Button, TAB_KEYBOARD, L::keyboard.text(), 0, 40, 161, 33),
+                (Button, TAB_DEFAULTS, L::connection_defaults.text(), 163, 40, 175, 33),
+                (Button, TAB_PRIVACY, L::privacy.text(), 340, 40, 88, 33),
                 (Button, TAB_UPDATES, L::software_updates.text(), 430, 40, 155, 33),
             ],
         )?;
@@ -949,9 +960,9 @@ impl Workspace {
                 (small, 0, "QuietDesk 连接地址", 14, 342, -14, 20),
                 (readonly, TAILSCALE_ADDRESS, "", 14, 365, -104, 30),
                 (Button, TAILSCALE_COPY, "复制地址", -96, 365, -14, 30),
-                (Button, TAILSCALE_LOGIN, "登录官方网络", 14, 418, 114, 31),
-                (Button, TAILSCALE_DISABLE, "停用", 130, 418, 54, 31),
-                (Button, TAILSCALE_LOGOUT, "退出账号", 188, 418, -14, 31),
+                (Button, TAILSCALE_LOGIN, "登录官方网络", 14, 418, 119, 31),
+                (Button, TAILSCALE_DISABLE, "停用", 135, 418, 53, 31),
+                (Button, TAILSCALE_LOGOUT, "退出账号", 190, 418, -14, 31),
             ],
         )?;
         add(
@@ -965,9 +976,9 @@ impl Workspace {
                 (small, 0, "QuietDesk 连接地址", 14, 342, -14, 20),
                 (readonly, HEADSCALE_ADDRESS, "", 14, 365, -104, 30),
                 (Button, HEADSCALE_COPY, "复制地址", -96, 365, -14, 30),
-                (Button, HEADSCALE_LOGIN, "登录自建网络", 14, 418, 114, 31),
-                (Button, HEADSCALE_DISABLE, "停用", 130, 418, 54, 31),
-                (Button, HEADSCALE_LOGOUT, "退出账号", 188, 418, -14, 31),
+                (Button, HEADSCALE_LOGIN, "登录自建网络", 14, 418, 119, 31),
+                (Button, HEADSCALE_DISABLE, "停用", 135, 418, 53, 31),
+                (Button, HEADSCALE_LOGOUT, "退出账号", 190, 418, -14, 31),
             ],
         )?;
         add(Area::Page(Keyboard), &[(title, 0, "键盘与快捷键", 0, 88, 0, 36), (subtitle, 0, "按本机在远程连接中的角色设置修饰键。", 0, 129, 0, 23)])?;
@@ -1048,6 +1059,7 @@ impl Workspace {
 
         let workspace = Self {
             window,
+            monitor_dpi: Cell::new(dpi),
             dpi: Cell::new(dpi),
             theme: RefCell::new(theme),
             page: Cell::new(Connection),
@@ -1365,26 +1377,53 @@ impl Workspace {
     }
 
     pub(super) fn dpi_changed(&self, dpi: u32, suggested: &RECT) {
-        self.dpi.set(dpi);
-        let old = self.theme.replace(Theme::new(dpi));
-        self.update_fonts();
-        drop(old);
-        unsafe {
-            let _ = SetWindowPos(
-                self.window,
-                None,
-                suggested.left,
-                suggested.top,
-                suggested.right - suggested.left,
-                suggested.bottom - suggested.top,
-                SWP_NOACTIVATE | SWP_NOZORDER,
-            );
+        self.monitor_dpi.set(dpi);
+        if unsafe { IsZoomed(self.window).as_bool() } {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.window,
+                    None,
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOACTIVATE | SWP_NOZORDER,
+                );
+            }
+        } else {
+            position_window(self.window, *suggested);
         }
         self.layout();
     }
 
+    pub(super) fn fit_work_area(&self) {
+        let mut rect = RECT::default();
+        unsafe {
+            if IsZoomed(self.window).as_bool() || IsIconic(self.window).as_bool() || GetWindowRect(self.window, &mut rect).is_err() {
+                return;
+            }
+        }
+        if let Some(area) = work_area(&rect)
+            && (rect.right - rect.left > area.right - area.left
+                || rect.bottom - rect.top > area.bottom - area.top
+                || rect.right <= area.left
+                || rect.left >= area.right
+                || rect.top < area.top
+                || rect.top >= area.bottom)
+        {
+            position_window(self.window, rect);
+        }
+    }
+
     pub(super) fn min_size(&self, info: &mut MINMAXINFO) {
-        let (x, y) = outer_size(self.window, self.dpi.get(), 832, 492);
+        let (mut x, mut y) = outer_size(self.window, self.monitor_dpi.get(), MINIMUM_CLIENT.0, MINIMUM_CLIENT.1);
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(self.window, &mut rect) }.is_ok()
+            && let Some(area) = work_area(&rect)
+        {
+            x = x.min(area.right - area.left);
+            y = y.min(area.bottom - area.top);
+        }
         info.ptMinTrackSize = POINT { x, y };
     }
 
@@ -1454,6 +1493,15 @@ impl Workspace {
 
     pub(super) fn layout(&self) {
         let client = self.client_rect();
+        if client.right <= 0 || client.bottom <= 0 {
+            return;
+        }
+        let dpi = workspace_dpi(self.monitor_dpi.get(), client.right, client.bottom);
+        if self.dpi.replace(dpi) != dpi {
+            let old = self.theme.replace(Theme::new(dpi));
+            self.update_fonts();
+            drop(old);
+        }
         let page = self.page.get();
         let grid = self.home_grid(client.bottom);
         let relay = self.connection_mode.get() == ConnectionMode::SyncedRelay;
@@ -1516,6 +1564,9 @@ impl Workspace {
                 if signed_in && page == Page::Devices && y >= 128 && matches!(control.area, Area::Page(Page::Devices) | Area::DeviceList) {
                     y += ACCOUNT_DEVICES_SHIFT;
                 }
+                // Round shared edges once. At fractional scale a separately
+                // rounded origin and length can overlap the next control.
+                let (anchor_x, anchor_y) = (x, y);
                 let x = if x < 0 { extent + theme.scale(x) } else { theme.scale(x) };
                 let y = if matches!(control.id, EMPTY_DEVICES | EMPTY_TIP) {
                     let (_, title, _) = self.empty_records(&theme, client);
@@ -1533,7 +1584,7 @@ impl Workspace {
                 } else if width <= 0 {
                     extent + theme.scale(width) - x
                 } else {
-                    theme.scale(width)
+                    theme.scale(anchor_x + width) - theme.scale(anchor_x)
                 };
                 let (x, width) = if let Some(index) = [DIRECT_MODE, TAILNET_MODE, SYNCED_RELAY_MODE].iter().position(|&id| id == control.id) {
                     HomeGrid::slot(extent, theme.scale(16), theme.scale(6), index as i32, if signed_in { 3 } else { 2 })
@@ -1544,7 +1595,13 @@ impl Workspace {
                 } else {
                     (x, width)
                 };
-                let height = if height <= 0 { client.bottom + theme.scale(height) - y } else { theme.scale(height) };
+                let height = if height <= 0 {
+                    client.bottom + theme.scale(height) - y
+                } else if control.id == ACCOUNT_MINE {
+                    2 * theme.scale(DEVICE_ROW_HEIGHT)
+                } else {
+                    theme.scale(anchor_y + height) - theme.scale(anchor_y)
+                };
                 let (x, width, height) = (left + x, width.max(0), height.max(0));
                 let inset = match control.kind {
                     Kind::Edit { .. } => Some((theme.scale(9), ((height - theme.scale(20)) / 2).max(theme.scale(2)))),
@@ -1946,12 +2003,28 @@ mod localization_checks {
     use windows::Win32::Foundation::SIZE;
     use windows::Win32::Graphics::Gdi::{GetDC, GetTextExtentPoint32W, ReleaseDC, RestoreDC, SaveDC, SelectObject};
 
+    const LAYOUT_SCALES: [u32; 12] = [84, 96, 108, 120, 132, 144, 156, 168, 180, 192, 216, 240];
+
     fn fixture(dpi: u32, width: i32, height: i32) -> HWND {
-        let parent =
-            unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("QuietDesk layout fixture"), FRAME_STYLE, 0, 0, 832, 492, None, None, None, None) }
-                .unwrap();
-        // A 200% monitor has a 200% caption even when exercising a 100% grid.
-        // Verify the requested client pixels before checking every control.
+        // Windows caps resizable frames to the physical monitor. A hidden
+        // borderless surface can exercise larger synthetic client grids too.
+        let parent = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("QuietDesk layout fixture"),
+                WS_POPUP | WS_CLIPCHILDREN,
+                0,
+                0,
+                832,
+                492,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
         let (w, h) = outer_size(parent, dpi, width, height);
         let mut rect = RECT::default();
         unsafe {
@@ -1960,6 +2033,42 @@ mod localization_checks {
         }
         assert_eq!((rect.right, rect.bottom), ((width * dpi as i32 + 48) / 96, (height * dpi as i32 + 48) / 96));
         parent
+    }
+
+    #[test]
+    fn native_frame_fits_the_work_area_and_uses_the_measured_caption() {
+        let window =
+            unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("QuietDesk frame fixture"), FRAME_STYLE, 0, 0, 480, 320, None, None, None, None) }
+                .unwrap();
+        let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(window) };
+        let mut rect = RECT::default();
+        fit_initial_window(window, 96, (480, 300), (0, 0));
+        unsafe { GetClientRect(window, &mut rect) }.unwrap();
+        assert_eq!((rect.right, rect.bottom), (480, 300));
+        fit_initial_window(window, dpi, (1056, 662), MINIMUM_CLIENT);
+        unsafe { GetWindowRect(window, &mut rect) }.unwrap();
+        let area = work_area(&rect).unwrap();
+        assert!(rect.left >= area.left && rect.top >= area.top && rect.right <= area.right && rect.bottom <= area.bottom);
+        let workspace = Workspace::new(window, dpi, 5908, "", false).unwrap();
+        let mut limits = MINMAXINFO::default();
+        workspace.min_size(&mut limits);
+        assert!(limits.ptMinTrackSize.x <= area.right - area.left && limits.ptMinTrackSize.y <= area.bottom - area.top);
+        placed_controls(&workspace, window, "real work area");
+        unsafe { DestroyWindow(window) }.unwrap();
+    }
+
+    #[test]
+    fn workspace_recovers_the_requested_scale_after_its_window_grows() {
+        let window = fixture(96, 1248, 786);
+        let workspace = Workspace::new(window, 192, 5908, "", false).unwrap();
+        workspace.layout();
+        assert_eq!(workspace.dpi.get(), 144);
+        placed_controls(&workspace, window, "compact work area");
+        unsafe { SetWindowPos(window, None, 0, 0, 1664, 984, SWP_NOZORDER | SWP_NOACTIVATE) }.unwrap();
+        workspace.layout();
+        assert_eq!(workspace.dpi.get(), 192);
+        placed_controls(&workspace, window, "restored scale");
+        unsafe { DestroyWindow(window) }.unwrap();
     }
 
     #[test]
@@ -2003,7 +2112,7 @@ mod localization_checks {
 
     #[test]
     fn sharing_network_and_settings_pages_keep_their_controls_apart_at_the_smallest_window() {
-        for (dpi, managed) in [(96, false), (144, false), (192, false), (96, true), (192, true)] {
+        for (dpi, managed) in LAYOUT_SCALES.map(|dpi| (dpi, false)).into_iter().chain([(84, true), (96, true), (192, true)]) {
             let parent = fixture(dpi, 832, 492);
             let workspace = Workspace::new(parent, dpi, 5908, "", managed).unwrap();
             for signed_in in [false, true] {
@@ -2087,7 +2196,7 @@ mod localization_checks {
 
     #[test]
     fn device_connection_and_device_id_pages_keep_their_controls_apart_at_the_smallest_window() {
-        for dpi in [96, 144, 192] {
+        for dpi in LAYOUT_SCALES {
             let parent = fixture(dpi, 832, 492);
             let workspace = Workspace::new(parent, dpi, 5908, "", false).unwrap();
             for (signed_in, devices, draft) in [(false, 0, false), (false, 3, true), (true, 0, true), (true, 3, false)] {
@@ -2220,12 +2329,12 @@ mod localization_checks {
         if let Ok(locale) = std::env::var("QUIETDESK_LOCALE_FIXTURE") {
             super::super::localization::initialize(&locale);
         }
-        for dpi in [96, 144, 192] {
+        let mut clipped = Vec::new();
+        for dpi in LAYOUT_SCALES {
             let parent = fixture(dpi, 832, 492);
             let workspace = Workspace::new(parent, dpi, 5908, "", false).unwrap();
             workspace.show_devices(3, 3, false);
             workspace.set_draft_available(true);
-            let mut clipped = Vec::new();
             for signed_in in [false, true] {
                 workspace.show_account(signed_in);
                 workspace.show_account_lines([Visibility { row: true, copy: true, login: true, dismiss: true }; LINE_ROWS]);
@@ -2266,7 +2375,7 @@ mod localization_checks {
                         let room = rect.right - theme.scale(20 + icon);
                         if size.cx > room {
                             clipped.push(format!(
-                                "{} ({}) on {}: needs {} of {}",
+                                "{dpi} dpi: {} ({}) on {} needs {} of {}",
                                 control.id,
                                 String::from_utf16_lossy(&label[..length]),
                                 page.crumb(),
@@ -2278,18 +2387,10 @@ mod localization_checks {
                 }
             }
             unsafe { DestroyWindow(parent) }.unwrap();
-            clipped.sort();
-            clipped.dedup();
-            assert!(
-                clipped.is_empty(),
-                "labels cut short at {dpi} dpi:
-{}",
-                clipped.join(
-                    "
-"
-                )
-            );
         }
+        clipped.sort();
+        clipped.dedup();
+        assert!(clipped.is_empty(), "labels cut short:\n{}", clipped.join("\n"));
     }
 
     #[test]
@@ -2311,7 +2412,7 @@ mod localization_checks {
 
     #[test]
     fn account_cards_keep_their_controls_apart_at_the_smallest_window() {
-        for dpi in [96, 144, 192] {
+        for dpi in LAYOUT_SCALES {
             let parent = fixture(dpi, 832, 492);
             let workspace = Workspace::new(parent, dpi, 5908, "", false).unwrap();
             let row = DeviceRow { name: "Fixture".into(), ..Default::default() };
