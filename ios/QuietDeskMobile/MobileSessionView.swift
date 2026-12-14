@@ -15,6 +15,9 @@ struct MobileSessionContainerView: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var mapping = MobileStageMapping()
     @State private var immersive = false
+    @State private var placement = SessionWindowPlacement()
+    @State private var resizingWindow = false
+    @State private var resizeID = 0
     @State private var shortcutsVisible = false
     @State private var keyboardPresented = false
     @State private var keyboardMode: KeyboardMode?
@@ -52,11 +55,12 @@ struct MobileSessionContainerView: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private var connected: Bool { session.phase == .connected && session.hasPresentedDesktop }
-    private var controlsHidden: Bool { connected && immersive }
+    private var compact: Bool { connected && session.compactViewing }
+    private var controlsHidden: Bool { connected && (immersive || compact) }
     private var title: String { session.hostName.isEmpty ? QuietDeskText.text("远程桌面") : session.hostName }
 
     private var surfaceBlocked: Bool {
-        !connected || scenePhase != .active || operationsVisible || passwordSheet || gameProfileSheet ||
+        !connected || compact || resizingWindow || scenePhase != .active || operationsVisible || passwordSheet || gameProfileSheet ||
             screenshot != nil || disconnectConfirmation || restartConfirmation || shutdownConfirmation ||
             orientationMessage != nil || session.pendingFileOffer != nil || session.autoUnlockOffered
     }
@@ -68,17 +72,36 @@ struct MobileSessionContainerView: View {
 
     private var sessionLayout: some View {
         GeometryReader { geometry in
-            let showToolbar = connected && !controlsHidden && keyboardMode == nil
-            let side = landscape && showToolbar
-            let layout = side ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
-            layout {
-                stageWithKeyboard(window: geometry.size)
-                if showToolbar {
-                    if side { landscapeToolbar }
-                    else { portraitToolbar }
+            let size = geometry.size
+            let aspect = CGFloat(max(1, session.videoWidth)) / CGFloat(max(1, session.videoHeight))
+            let rect = compact ? placement.rect(in: size, aspect: aspect) : CGRect(origin: .zero, size: size)
+            ZStack(alignment: .topLeading) {
+                if compact {
+                    SessionDevicePage(session: session, title: title, restore: { resizeWindow(false) },
+                                      disconnect: { disconnectConfirmation = true })
+                        .transition(.opacity)
                 }
+                desktop(size: rect.size)
+                    .allowsHitTesting(!compact && !resizingWindow)
+                    .accessibilityHidden(compact)
+                    .overlay {
+                        if compact {
+                            SessionWindowGestures(placement: $placement, size: size, aspect: aspect,
+                                                  restore: { resizeWindow(false) }, disconnect: { disconnectConfirmation = true })
+                        }
+                    }
+                    .frame(width: rect.width, height: rect.height)
+                    .background(Color.black)
+                    .clipShape(RoundedRectangle(cornerRadius: compact ? 14 : 0, style: .continuous))
+                    .overlay {
+                        if compact {
+                            RoundedRectangle(cornerRadius: 14).stroke(.white.opacity(0.3))
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .shadow(color: .black.opacity(compact ? 0.48 : 0), radius: compact ? 16 : 0)
+                    .position(x: rect.midX, y: rect.midY)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .background(MobilePalette.Session.bg.ignoresSafeArea())
         .foregroundStyle(MobilePalette.Session.label)
@@ -86,6 +109,40 @@ struct MobileSessionContainerView: View {
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
         .tint(MobilePalette.Session.accent)
+    }
+
+    private func desktop(size: CGSize) -> some View {
+        let showToolbar = connected && !controlsHidden && keyboardMode == nil
+        let side = landscape && showToolbar
+        let layout = side ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+        return layout {
+            stageWithKeyboard(window: size)
+            if showToolbar {
+                if side { landscapeToolbar }
+                else { portraitToolbar }
+            }
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func resizeWindow(_ small: Bool) {
+        guard connected, compact != small, !resizingWindow else { return }
+        resizeID &+= 1
+        let id = resizeID
+        resizingWindow = true
+        operationsRevision &+= 1
+        operationsClosing = false
+        operationsVisible = false
+        releaseGameKeys()
+        gameKeysEnabled = false
+        virtualMouseExpanded = false
+        shortcutsVisible = false
+        setKeyboardMode(nil)
+        immersive = false
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.24), completionCriteria: .removed) {
+            session.setCompactViewing(small)
+        } completion: {
+            if id == resizeID { resizingWindow = false }
+        }
     }
 
     private var sessionDialogs: some View {
@@ -160,7 +217,12 @@ struct MobileSessionContainerView: View {
             if !visible { operationsClosing = false }
         }
         .onChange(of: connected) { _, isConnected in
-            if !isConnected { operationsVisible = false; gameKeysEnabled = false }
+            if !isConnected {
+                operationsVisible = false
+                gameKeysEnabled = false
+                resizingWindow = false
+                resizeID &+= 1
+            }
         }
         .onChange(of: gameKeysActive) { _, active in
             if !active { releaseGameKeys() }
@@ -372,6 +434,7 @@ struct MobileSessionContainerView: View {
                         onRotate: rotateSession,
                         onGameKeys: openGameProfile,
                         onFullscreen: { operationsVisible = false; immersive = true },
+                        onCompact: { resizeWindow(true) },
                         onPassword: { operationsVisible = false; passwordSheet = true },
                         onSystemAction: systemAction,
                         onMessage: { showMessage($0, seconds: 5) },
@@ -388,7 +451,7 @@ struct MobileSessionContainerView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .overlay(alignment: .top) { stageNotices }
+            .overlay(alignment: .top) { stageNotices.opacity(compact ? 0 : 1) }
             .overlay(alignment: .bottomLeading) {
                 if gameKeysActive {
                     gameKeyControls
@@ -397,7 +460,7 @@ struct MobileSessionContainerView: View {
                 }
             }
             .overlay(alignment: .bottomTrailing) {
-                if controlsHidden { showControlsButton }
+                if controlsHidden && !compact { showControlsButton }
             }
             if let keyboardMode {
                 keyboardPanel(keyboardMode)
@@ -453,7 +516,7 @@ struct MobileSessionContainerView: View {
     }
 
     private var visibleNotice: SessionNotices.Notice? {
-        guard connected, scenePhase == .active, let notice = notices.current,
+        guard connected, !compact, scenePhase == .active, let notice = notices.current,
               !operationsVisible || notice.kind == .message else { return nil }
         return notice
     }

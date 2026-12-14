@@ -56,6 +56,7 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             onMain(this::fileTasks);
             onMain(this::connectionCover);
             onMain(this::sessionNotices);
+            onMain(this::compactWindow);
             result.putString("stream", "\nPASS Android MotionEvent collaboration checks and RWP78 input routes\n");
             finish(Activity.RESULT_OK, result);
         } catch (Throwable error) {
@@ -70,6 +71,25 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             try { action.run(); } catch (Throwable error) { failure.set(error); }
         });
         if (failure.get() != null) throw new AssertionError(failure.get());
+    }
+
+    private void compactWindow() {
+        for (int[] size : new int[][]{{320, 720}, {720, 320}, {180, 110}, {2112, 1080}}) {
+            for (float width : new float[]{30, 250, 4000}) {
+                var rect = SessionWindow.bounds(size[0], size[1], 2f, width, 1.6f, 1, .86f, -9999, 9999);
+                require(new android.graphics.Rect(0, 0, size[0], size[1]).contains(rect), "window escaped viewport");
+            }
+        }
+        Context context = getTargetContext();
+        FrameLayout surface = new FrameLayout(context);
+        SessionWindow window = new SessionWindow(context, surface, () -> {}, () -> {}, () -> {});
+        window.measure(android.view.View.MeasureSpec.makeMeasureSpec(780, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(1280, android.view.View.MeasureSpec.EXACTLY));
+        window.layout(0, 0, 780, 1280);
+        window.showSmall(true, false);
+        require(window.blocksInput() && surface.getParent() == window, "small window lost original stage");
+        window.showSmall(false, false);
+        require(!window.blocksInput() && surface.getParent() == window, "restoring replaced the stage");
     }
 
     private void sessionNotices() {

@@ -258,6 +258,136 @@ struct SessionBitrateSlider: View {
     }
 }
 
+/// Retain a normalized location across rotation. All distances are local points.
+struct SessionWindowPlacement {
+    var anchor = CGPoint(x: 1, y: 0.86)
+    var width: CGFloat = 278
+
+    func rect(in size: CGSize, aspect: CGFloat, delta: CGSize = .zero, scale: CGFloat = 1) -> CGRect {
+        let inset = min(12, max(0, min(size.width, size.height) / 10))
+        let ratio = min(2.2, max(0.85, aspect))
+        let room = CGSize(width: max(0, size.width - inset * 2), height: max(0, size.height - inset * 2))
+        let limit = min(room.width, room.height * ratio, 600)
+        let w = min(limit, max(188, width * scale))
+        let h = w / ratio
+        let x = min(room.width - w, max(0, (room.width - w) * anchor.x + delta.width))
+        let y = min(room.height - h, max(0, (room.height - h) * anchor.y + delta.height))
+        return CGRect(x: inset + x, y: inset + y, width: w, height: h)
+    }
+
+    mutating func commit(_ rect: CGRect, in size: CGSize) {
+        let inset = min(12, max(0, min(size.width, size.height) / 10))
+        let dx = size.width - rect.width - 2 * inset
+        let dy = size.height - rect.height - 2 * inset
+        if dx > 1 { anchor.x = min(1, max(0, (rect.minX - inset) / dx)) }
+        if dy > 1 { anchor.y = min(1, max(0, (rect.minY - inset) / dy)) }
+        width = rect.width
+    }
+}
+
+/// The device page contains live values from the current viewer, with no new dial or audio client.
+struct SessionDevicePage: View {
+    @ObservedObject var session: MobileViewerSession
+    let title: String
+    let restore: () -> Void
+    let disconnect: () -> Void
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                Label("当前设备", systemImage: "desktopcomputer")
+                    .font(.headline).foregroundStyle(MobilePalette.Session.secondary)
+                Text(title).font(.title2.bold()).accessibilityAddTraits(.isHeader)
+                SessionCard {
+                    SessionRow(title: "远程桌面", value: "小窗观看中")
+                    SessionDivider()
+                    SessionRow(title: "画面尺寸", value: "\(session.videoWidth) × \(session.videoHeight)")
+                    SessionDivider()
+                    SessionRow(title: "线路", value: session.mediaPathLabel)
+                    if let delay = session.roundTripMilliseconds {
+                        SessionDivider()
+                        SessionRow(title: "往返延迟", value: String(format: "%.0f ms", delay))
+                    }
+                    if session.sessionEffects.privacy {
+                        SessionDivider()
+                        SessionRow(title: "隐私黑屏", value: "已开启")
+                    }
+                    if let label = session.sessionTools.recordingState.label {
+                        SessionDivider()
+                        SessionRow(title: "本地录制", value: label)
+                    }
+                }
+                Text("拖动小窗移动位置，双指缩放。小窗内的操作不会发送到电脑。")
+                    .font(.subheadline).foregroundStyle(MobilePalette.Session.secondary)
+                HStack {
+                    Button("返回全屏", action: restore).buttonStyle(.borderedProminent)
+                    Button("结束远控", role: .destructive, action: disconnect).buttonStyle(.bordered)
+                }
+                .controlSize(.large)
+            }
+            .frame(maxWidth: 610, alignment: .leading)
+            .padding(20).padding(.bottom, 220).frame(maxWidth: .infinity)
+        }
+        .background(MobilePalette.Session.bg)
+    }
+}
+
+struct SessionWindowGestures: View {
+    @Binding var placement: SessionWindowPlacement
+    let size: CGSize
+    let aspect: CGFloat
+    let restore: () -> Void
+    let disconnect: () -> Void
+    @State private var initial: SessionWindowPlacement?
+    @State private var drag = CGSize.zero
+    @State private var zoom: CGFloat = 1
+
+    private func move(delta: CGSize?, scale: CGFloat?) {
+        if initial == nil {
+            var start = placement
+            start.commit(placement.rect(in: size, aspect: aspect), in: size)
+            initial = start
+        }
+        if let delta { drag = delta }
+        if let scale { zoom = scale }
+        guard let initial else { return }
+        placement.commit(initial.rect(in: size, aspect: aspect, delta: drag, scale: zoom), in: size)
+    }
+
+    private func end() {
+        initial = nil
+        drag = .zero
+        zoom = 1
+    }
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            Color.clear.contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                    .simultaneously(with: MagnifyGesture())
+                    .onChanged { move(delta: $0.first?.translation, scale: $0.second?.magnification) }
+                    .onEnded { _ in end() })
+                .onTapGesture(count: 2, perform: restore)
+                .accessibilityLabel("桌面小窗，仅观看")
+                .accessibilityAdjustableAction { direction in
+                    move(delta: nil, scale: direction == .increment ? 1.15 : 0.85)
+                    end()
+                }
+            HStack {
+                Button(action: restore) {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right").frame(width: 44, height: 44)
+                }.accessibilityLabel("返回全屏")
+                Spacer()
+                Button(action: disconnect) {
+                    Image(systemName: "xmark").frame(width: 44, height: 44)
+                }.accessibilityLabel("结束远控")
+            }
+            .foregroundStyle(.white).font(.headline).buttonStyle(.plain)
+            .background(LinearGradient(colors: [.black.opacity(0.8), .clear], startPoint: .top, endPoint: .bottom))
+        }
+        .onChange(of: size) { _, _ in end() }
+    }
+}
+
 struct SessionNotices {
     enum Kind: Int { case cellular, privacy, message }
     struct Notice: Identifiable {

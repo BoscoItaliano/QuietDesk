@@ -316,6 +316,36 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
             try require(inputs.last?.kind == .scroll && inputs.last?.deltaX == wheel.delta.width &&
                         inputs.last?.deltaY == wheel.delta.height, "virtual wheel changed axes in transit")
         }
+        let originalConnection = viewer.mailbox.activeConnectionToken
+        let beforeSmall = inputs.count
+        viewer.setCompactViewing(true)
+        viewer.click()
+        viewer.sendGameKey(turn, down: true)
+        viewer.sendScroll(deltaX: 12, deltaY: 0)
+        try await Task.sleep(for: .milliseconds(80))
+        try require(viewer.compactViewing && !viewer.effectiveCanControl && !viewer.collaboration.allows(.pen) &&
+                    !viewer.collaboration.allows(.touch) && inputs.count == beforeSmall, "compact window forwarded input")
+        viewer.setCompactViewing(false)
+        try require(viewer.effectiveCanControl && viewer.mailbox.activeConnectionToken == originalConnection,
+                    "restore reconnected or retained local input lock")
+        var placement = SessionWindowPlacement()
+        for size in [CGSize(width: 320, height: 720), CGSize(width: 720, height: 320), CGSize(width: 210, height: 130)] {
+            for scale in [0.1, 1.0, 4.0] {
+                let rect = placement.rect(in: size, aspect: 1.6, delta: CGSize(width: -999, height: 999), scale: scale)
+                try require(CGRect(origin: .zero, size: size).contains(rect), "small window escaped bounds")
+                placement.commit(rect, in: size)
+            }
+        }
+        let originalGrants = gate.snapshot.permissions
+        viewer.setCompactViewing(true)
+        _ = gate.replace([.view, .annotate])
+        try hostPeer?.send(gate.snapshot.message(using: hostCapabilities)!)
+        try await until("revocation during compact viewing") { !viewer.sessionTools.allows(.input) }
+        viewer.setCompactViewing(false)
+        try require(!viewer.effectiveCanControl, "restoring the window overrode host revocation")
+        _ = gate.replace(originalGrants)
+        try hostPeer?.send(gate.snapshot.message(using: hostCapabilities)!)
+        try await until("re-grant while full screen") { viewer.effectiveCanControl }
         let heldCount = inputs.count + 1
         viewer.sendGameKey(forward, down: true)
         try await until("held key") { self.inputs.count == heldCount }

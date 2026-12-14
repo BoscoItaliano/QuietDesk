@@ -27,6 +27,7 @@ struct MobileOperationsPanel: View {
     let onRotate: () -> Void
     let onGameKeys: () -> Void
     let onFullscreen: () -> Void
+    let onCompact: () -> Void
     let onPassword: () -> Void
     let onSystemAction: (RemoteDesktopAction) -> Void
     let onMessage: (String) -> Void
@@ -197,6 +198,7 @@ struct MobileOperationsPanel: View {
                 HStack(spacing: 9) {
                     SessionTile(title: "退出远控", symbol: "rectangle.portrait.and.arrow.right", action: onDisconnect)
                     SessionTile(title: "旋转屏幕", symbol: "rotate.right", action: onRotate)
+                    SessionTile(title: "小窗", symbol: "pip.enter", action: onCompact)
                     if session.effectiveCanControl {
                         SessionTile(title: "游戏触屏键位", symbol: "gamecontroller", action: onGameKeys)
                     }
