@@ -30,13 +30,30 @@ impl Drop for Session {
 
 struct Status {
     revision: u64,
+    committed: Option<(u64, u64)>,
+    cancel: bool,
     update: Update,
 }
 
 impl Status {
     fn publish(&mut self, update: Update) {
         self.revision += 1;
+        if let Update::UploadCommitted { bytes } = update {
+            self.committed = Some((self.revision, bytes));
+        }
         self.update = update;
+    }
+
+    // A quick refresh can replace UploadCommitted before the next UI poll.
+    fn committed_since(&self, since: u64) -> Option<u64> {
+        self.committed
+            .filter(|(at, _)| *at > since)
+            .map(|(_, bytes)| bytes)
+    }
+
+    fn progress(&mut self, update: Update) -> bool {
+        self.publish(update);
+        self.cancel
     }
 }
 
@@ -54,7 +71,10 @@ enum Update {
         bytes: u64,
         total: u64,
     },
-    UploadCommitted,
+    UploadCommitted {
+        bytes: u64,
+    },
+    Cancelled,
     Downloading {
         bytes: u64,
         total: u64,
@@ -77,6 +97,7 @@ enum Command {
     Open { peer: Uuid },
     State { handle: u64, since: u64 },
     Operate { handle: u64, operation: Operation },
+    Cancel { handle: u64 },
     Close { handle: u64 },
 }
 
@@ -103,6 +124,8 @@ pub fn execute(input: &str) -> String {
             let (command, next) = mpsc::channel(1);
             let state = Arc::new(Mutex::new(Status {
                 revision: 1,
+                committed: None,
+                cancel: false,
                 update: Update::Connecting,
             }));
             let output = state.clone();
@@ -110,7 +133,9 @@ pub fn execute(input: &str) -> String {
                 if let Err(error) = run(peer, next, &output).await {
                     let mut snapshot = output.lock().unwrap();
                     let error = match snapshot.update {
-                        Update::UploadCommitted => format!("上传已完成，但无法刷新目录。{error}"),
+                        Update::UploadCommitted { .. } => {
+                            format!("上传已完成，但无法刷新目录。{error}")
+                        }
                         Update::Uploading { .. } => format!("无法确认上传结果。{error}"),
                         _ => error.to_string(),
                     };
@@ -138,16 +163,29 @@ pub fn execute(input: &str) -> String {
                 if state.revision == since {
                     return json!({ "ok": true, "revision": since }).to_string();
                 }
-                json!({ "ok": true, "revision": state.revision, "update": state.update })
-                    .to_string()
+                json!({ "ok": true, "revision": state.revision, "update": state.update,
+                    "committedBytes": state.committed_since(since) })
+                .to_string()
             } else {
                 json!({ "ok": false, "error": "文件连接已关闭" }).to_string()
             }
         }
+        Command::Cancel { handle } => {
+            if let Some(session) = sessions.get(&handle) {
+                session.state.lock().unwrap().cancel = true;
+                return json!({ "ok": true }).to_string();
+            }
+            json!({ "ok": false }).to_string()
+        }
         Command::Operate { handle, operation } => {
-            let queued = sessions
-                .get(&handle)
-                .is_some_and(|session| session.command.try_send(operation).is_ok());
+            let queued = sessions.get(&handle).is_some_and(|session| {
+                let mut status = session.state.lock().unwrap();
+                if session.command.try_send(operation).is_err() {
+                    return false;
+                }
+                status.cancel = false;
+                true
+            });
             json!({ "ok": queued }).to_string()
         }
     }
@@ -179,21 +217,37 @@ async fn operate(
         match operation {
             Operation::List { path } => publish_listing(updates, viewer.list(path).await?),
             Operation::Upload { source, directory } => {
-                viewer
-                    .upload(&source, directory.clone(), |bytes, total| {
-                        publish(updates, Update::Uploading { bytes, total });
+                let sent = viewer
+                    .upload_cancellable(&source, directory.clone(), |bytes, total| {
+                        updates
+                            .lock()
+                            .unwrap()
+                            .progress(Update::Uploading { bytes, total })
                     })
                     .await?;
-                publish(updates, Update::UploadCommitted);
-                publish_listing(updates, viewer.list(directory).await?);
+                if let Some(bytes) = sent {
+                    publish(updates, Update::UploadCommitted { bytes });
+                    publish_listing(updates, viewer.list(directory).await?);
+                } else {
+                    publish(updates, Update::Cancelled);
+                }
             }
             Operation::Download { path, destination } => {
-                let bytes = viewer
-                    .download(path, &destination, |bytes, total| {
-                        publish(updates, Update::Downloading { bytes, total });
+                let received = viewer
+                    .download_cancellable(path, &destination, |bytes, total| {
+                        updates
+                            .lock()
+                            .unwrap()
+                            .progress(Update::Downloading { bytes, total })
                     })
                     .await?;
-                publish(updates, Update::Downloaded { bytes });
+                publish(
+                    updates,
+                    match received {
+                        Some(bytes) => Update::Downloaded { bytes },
+                        None => Update::Cancelled,
+                    },
+                );
             }
         }
     }
@@ -210,4 +264,29 @@ fn publish_listing(state: &Mutex<Status>, listing: FileListing) {
             truncated: listing.truncated,
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_ack_survives_refresh_failure_once() {
+        let mut status = Status {
+            revision: 1,
+            committed: None,
+            cancel: false,
+            update: Update::Connecting,
+        };
+        status.publish(Update::UploadCommitted { bytes: 0 });
+        status.publish(Update::Failed {
+            error: "refresh".into(),
+        });
+        assert_eq!(status.committed_since(1), Some(0));
+        assert_eq!(status.committed_since(2), None);
+        status.cancel = true;
+        assert!(status.progress(Update::Uploading { bytes: 1, total: 4 }));
+        status.publish(Update::Cancelled);
+        assert_eq!(status.committed_since(3), None);
+    }
 }

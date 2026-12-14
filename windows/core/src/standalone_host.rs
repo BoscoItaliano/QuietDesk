@@ -106,8 +106,13 @@ mod tests {
             let source = path.join("sample.bin");
             let content: Vec<_> = (0..550_000).map(|index| (index % 251) as u8).collect();
             std::fs::write(&source, &content).unwrap();
+            assert_eq!(files.upload_cancellable(&source, "/".into(), |done, _| done > 0).await.unwrap(), None);
+            assert!(files.list("/".into()).await.unwrap().entries.is_empty());
             assert_eq!(files.upload(&source, "/".into(), |_, _| {}).await.unwrap(), content.len() as u64);
             let download = path.join("download.bin");
+            assert_eq!(files.download_cancellable("/sample.bin".into(), &download, |done, _| done > 0).await.unwrap(), None);
+            assert!(!download.exists());
+            assert!(!std::fs::read_dir(&path).unwrap().flatten().any(|item| item.path().extension().is_some_and(|ext| ext == "qdpart")));
             assert_eq!(files.download("/sample.bin".into(), &download, |_, _| {}).await.unwrap(), content.len() as u64);
             assert_eq!(openssl::sha::sha256(&std::fs::read(download).unwrap()), openssl::sha::sha256(&content));
             let mapping = |target| {

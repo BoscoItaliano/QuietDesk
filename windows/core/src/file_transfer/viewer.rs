@@ -195,23 +195,31 @@ impl FileTransferViewer {
     }
 
     pub async fn upload(&mut self, source: &Path, destination_directory: String, progress: impl Fn(u64, u64)) -> Result<u64> {
+        self.upload_cancellable(source, destination_directory, |done, total| {
+            progress(done, total);
+            false
+        })
+        .await?
+        .ok_or_else(protocol_error)
+    }
+
+    /// Returns None only after the host acknowledges cancellation of this single-use transfer.
+    pub async fn upload_cancellable(&mut self, source: &Path, destination_directory: String, should_cancel: impl Fn(u64, u64) -> bool) -> Result<Option<u64>> {
         let name = source.file_name().and_then(|name| name.to_str()).ok_or_else(protocol_error)?.to_owned();
         storage::name(&name)?;
         let file = File::open(source).await?;
         let id = Uuid::new_v4();
         self.active_upload = Some(id);
-        match self
+        let result = self
             .upload_task(file, name, destination_directory, id, false, |done, total| {
-                progress(done, total);
-                TransferAction::Continue
+                if should_cancel(done, total) { TransferAction::Cancel } else { TransferAction::Continue }
             })
-            .await?
-        {
-            TransferOutcome::Completed(bytes) => {
-                self.active_upload = None;
-                Ok(bytes)
-            }
-            _ => Err(protocol_error()),
+            .await?;
+        self.active_upload = None;
+        match result {
+            TransferOutcome::Completed(bytes) => Ok(Some(bytes)),
+            TransferOutcome::Cancelled => Ok(None),
+            TransferOutcome::Paused => Err(protocol_error()),
         }
     }
 
@@ -299,18 +307,29 @@ impl FileTransferViewer {
     }
 
     pub async fn download(&mut self, source_path: String, destination: &Path, progress: impl Fn(u64, u64)) -> Result<u64> {
+        self.download_cancellable(source_path, destination, |done, total| {
+            progress(done, total);
+            false
+        })
+        .await?
+        .ok_or_else(protocol_error)
+    }
+
+    /// A cancelled transfer drops the staging file without publishing a destination.
+    pub async fn download_cancellable(&mut self, source_path: String, destination: &Path, should_cancel: impl Fn(u64, u64) -> bool) -> Result<Option<u64>> {
         let id = Uuid::new_v4();
         let staging = destination.with_file_name(format!(".{id}.qdpart"));
         let mut file = OpenOptions::new().read(true).write(true).create_new(true).open(&staging).await?;
         let mut staging = Staging(Some(staging));
-        let TransferOutcome::Completed(bytes) = self
-            .receive_download(source_path, id, &mut file, &mut None, |done, total| {
-                progress(done, total);
-                TransferAction::Continue
+        let result =
+            self.receive_download(source_path, id, &mut file, &mut None, |done, total| {
+                if should_cancel(done, total) { TransferAction::Cancel } else { TransferAction::Continue }
             })
-            .await?
-        else {
-            return Err(protocol_error());
+            .await?;
+        let bytes = match result {
+            TransferOutcome::Completed(bytes) => bytes,
+            TransferOutcome::Cancelled => return Ok(None),
+            TransferOutcome::Paused => return Err(protocol_error()),
         };
         file.sync_all().await?;
         drop(file);
@@ -323,7 +342,7 @@ impl FileTransferViewer {
             tokio::fs::remove_file(partial).await?;
         }
         staging.0.take();
-        Ok(bytes)
+        Ok(Some(bytes))
     }
 
     async fn receive_download(

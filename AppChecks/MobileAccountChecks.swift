@@ -17,8 +17,32 @@ struct MobileAccountChecks {
         defer { try? FileManager.default.removeItem(at: root) }
         try await checkRelaySwitch()
         try await checkAccountFileRequest()
+        try checkHistory()
         try await checkDownloads(in: root)
         try checkAccountAliases(in: root)
+    }
+
+    private static func checkHistory() throws {
+        var log = MobileTransferHistory()
+        let first = UUID(), second = UUID()
+        log.begin(id: first, name: "photo", sending: true)
+        try require(log.active?.total == nil, "unknown size reported as zero")
+        log.progress(id: first, bytes: 3, total: 5)
+        log.stop(id: first, reason: "cancelled")
+        log.finish(id: first, bytes: 5)
+        try require(log.active == nil && log.items.first?.category == .incomplete, "late update revived cancellation")
+        log.begin(id: second, name: "file", sending: false, total: 0)
+        log.finish(id: second, bytes: 0)
+        try require(log.active?.id == second, "arrival without a local save counted as receipt")
+        let saved = URL(fileURLWithPath: "/synthetic/example")
+        log.finish(id: second, bytes: 0, saved: saved)
+        try require(log.items.first?.local == saved && log.items.first?.category == .received, "saved zero-byte file missing")
+        let third = UUID()
+        log.begin(id: third, name: "movie", sending: true)
+        log.finish(id: third, bytes: 200)
+        log.stop(id: third, reason: "directory refresh failed")
+        try require(log.items.first?.category == .sent, "listing failure overwrote a committed upload")
+        print("PASS mobile file task boundaries, cancellation, local save and commit before directory refresh")
     }
 
     private static func checkRelaySwitch() async throws {
