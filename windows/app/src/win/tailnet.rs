@@ -1121,7 +1121,10 @@ mod tests {
         }
         drop(nodes);
         assert!(verified_helper(&image).unwrap().is_some());
-        fs::remove_dir_all(&root).unwrap();
+        // Both nodes use the same executable. Even after both waits succeed,
+        // Windows can briefly retain its mapping, especially under emulation.
+        crate::win::account::remove_check_directory(root.clone()).unwrap();
+        assert!(!root.try_exists().unwrap());
     }
 
     fn mock_router() -> (Router, mpsc::Receiver<Request>, mpsc::Receiver<Request>) {
