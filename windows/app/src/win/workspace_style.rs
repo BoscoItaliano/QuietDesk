@@ -313,21 +313,40 @@ impl Theme {
         round_box(dc, rect, self.scale(12), self.surface_color(surface), self.surface_color(Surface::Hairline));
     }
 
-    pub(super) fn app_mark(&self, dc: HDC, x: i32, y: i32) {
-        let color = if self.palette.high_contrast { self.color(TextTone::Ink) } else { self.palette.primary };
+    // A stock DC pen is always one physical pixel. Scale icon strokes with
+    // the monitor, while keeping the one-pixel separators between surfaces.
+    fn outline(&self, dc: HDC, color: COLORREF, weight: i32, draw: impl FnOnce()) {
         unsafe {
             let saved = SaveDC(dc);
-            SelectObject(dc, GetStockObject(DC_PEN));
+            if saved == 0 {
+                return;
+            }
+            let pen = CreatePen(PS_SOLID, self.scale(weight).max(1), color);
+            if pen.is_invalid() {
+                SelectObject(dc, GetStockObject(DC_PEN));
+                SetDCPenColor(dc, color);
+            } else {
+                SelectObject(dc, pen.into());
+            }
             SelectObject(dc, GetStockObject(NULL_BRUSH));
-            SetDCPenColor(dc, color);
+            draw();
+            let _ = RestoreDC(dc, saved);
+            if !pen.is_invalid() {
+                let _ = DeleteObject(pen.into());
+            }
+        }
+    }
+
+    pub(super) fn app_mark(&self, dc: HDC, x: i32, y: i32) {
+        let color = if self.palette.high_contrast { self.color(TextTone::Ink) } else { self.palette.primary };
+        self.outline(dc, color, 2, || unsafe {
             for offset in [0, self.scale(6)] {
                 let size = self.scale(14);
                 let radius = self.scale(5);
                 let (left, top) = (x + offset, y + offset);
                 let _ = RoundRect(dc, left, top, left + size, top + size, radius, radius);
             }
-            let _ = RestoreDC(dc, saved);
-        }
+        });
     }
 
     pub(super) fn sharing_indicator(&self, dc: HDC, x: i32, y: i32, active: bool) {
@@ -745,11 +764,7 @@ impl Theme {
         let rect = |left, top, right, bottom| {
             let _ = unsafe { Rectangle(dc, at_x(left), at_y(top), at_x(right), at_y(bottom)) };
         };
-        unsafe {
-            let saved = SaveDC(dc);
-            SelectObject(dc, GetStockObject(DC_PEN));
-            SelectObject(dc, GetStockObject(NULL_BRUSH));
-            SetDCPenColor(dc, color);
+        self.outline(dc, color, 1, || unsafe {
             match icon {
                 NavigationIcon::Devices => {
                     rect(0, 0, 6, 6);
@@ -841,8 +856,7 @@ impl Theme {
                     line(&[point(4, 7), point(6, 9), point(10, 5)]);
                 }
             }
-            let _ = RestoreDC(dc, saved);
-        }
+        });
     }
 }
 
