@@ -164,6 +164,12 @@ struct MobileOperationsPanel: View {
         }
     }
 
+    private var usage: String {
+        let bytes = Int64(clamping: session.mailbox.receivedPictureBytes)
+        let amount = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        return "本次接收画面 \(amount)" + (session.sessionEffects.privacy ? " · 隐私黑屏已开启" : "")
+    }
+
     private var root: some View {
         VStack(alignment: .leading, spacing: 10) {
             Button { page = .details } label: {
@@ -172,6 +178,10 @@ struct MobileOperationsPanel: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(title).font(.system(size: detailSize, weight: .semibold)).fixedSize(horizontal: false, vertical: true)
                         Text(status).font(.system(size: statusSize)).foregroundStyle(MobilePalette.Session.secondary).fixedSize(horizontal: false, vertical: true)
+                        TimelineView(.periodic(from: .now, by: 1)) { _ in
+                            Text(usage).font(.system(size: statusSize)).monospacedDigit()
+                                .foregroundStyle(MobilePalette.Session.secondary).fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                     Spacer()
                     Image(systemName: "chevron.right").foregroundStyle(MobilePalette.Session.chevron).accessibilityHidden(true)
@@ -180,7 +190,7 @@ struct MobileOperationsPanel: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(QuietDeskText.format("%@：%@", QuietDeskText.text("连接详情"), title))
-            .accessibilityValue(status)
+            .accessibilityValue(status + "，" + usage)
             .accessibilityIdentifier("连接详情")
             section("快捷操作")
             ScrollView(.horizontal) {
@@ -658,6 +668,12 @@ struct MobileOperationsPanel: View {
             SessionRow(title: "设备", value: title)
             SessionDivider()
             SessionRow(title: "状态", value: session.isResuming ? "正在恢复画面…" : session.isPaused ? "已暂停" : "已连接")
+            SessionDivider()
+            TimelineView(.periodic(from: .now, by: 1)) { _ in
+                SessionRow(title: "画面用量", value: usage)
+            }
+            Text("仅统计收到的编码画面，不含音频、文件与网络开销。")
+                .font(.caption).foregroundStyle(MobilePalette.Session.secondary).padding(.horizontal, 12).padding(.bottom, 8)
             SessionDivider()
             SessionRow(title: "线路", value: session.accountLineLabel ?? session.mediaPathLabel)
             if let path = session.accountConnectionPathSummary {

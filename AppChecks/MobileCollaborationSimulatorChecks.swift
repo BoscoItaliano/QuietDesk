@@ -105,6 +105,18 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
         } catch {
             throw Failure("connection did not negotiate: viewer=\(viewer.phase), hostClose=\(hostCloseReason ?? "none")")
         }
+        let meter = LatestMobileFrameMailbox()
+        let packet = VideoPacket(sequence: 1, codec: .hevc, vps: Data(count: 2), sps: Data(count: 3),
+                                 pps: Data(count: 4), avcc: Data(count: 5))
+        let original = meter.activeConnectionToken
+        meter.received(packet, connection: original)
+        meter.retireConnection()
+        meter.received(packet, connection: original)
+        try require(meter.receivedPictureBytes == 14, "stale frame counted after reconnect")
+        meter.received(packet, connection: meter.activeConnectionToken)
+        try require(meter.receivedPictureBytes == 28, "reconnect lost the original payload")
+        meter.beginUsage()
+        try require(meter.receivedPictureBytes == 0, "a new viewer inherited traffic")
         viewer.presentedFirstPicture(connection: viewer.mailbox.activeConnectionToken &- 1)
         try require(!viewer.hasPresentedDesktop && !viewer.effectiveCanControl, "handshake or stale frame opened the desktop")
         try require(viewer.collaboration.mode == .mouse && !viewer.collaboration.allows(.annotation),

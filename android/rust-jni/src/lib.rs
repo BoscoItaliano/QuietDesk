@@ -172,6 +172,9 @@ struct ViewerSharedState {
     unattended_pin: Option<(Uuid, tokio::sync::oneshot::Sender<String>)>,
     events: VecDeque<Value>,
     video: VideoQueue,
+    received_picture_bytes: u64,
+    reported_picture_bytes: u64,
+    last_usage_report: Option<std::time::Instant>,
     screenshot: screenshot::Screenshot,
     audio_pcm: VecDeque<Vec<f32>>,
     voice: collaboration_bridge::Voice,
@@ -190,6 +193,26 @@ struct ViewerSharedState {
 }
 
 impl ViewerSharedState {
+    // Count complete encoded picture payloads once at delivery, before any decoder retries.
+    // One state survives transport changes and automatic reconnections for the same viewer.
+    fn received_picture(&mut self, packet: &VideoPacket) {
+        let bytes = packet.vps.len() + packet.sps.len() + packet.pps.len() + packet.avcc.len();
+        self.received_picture_bytes = self.received_picture_bytes.saturating_add(bytes as u64);
+    }
+
+    fn usage_report(&mut self, now: std::time::Instant) -> Option<Value> {
+        if self.received_picture_bytes == self.reported_picture_bytes
+            || self
+                .last_usage_report
+                .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1))
+        {
+            return None;
+        }
+        self.last_usage_report = Some(now);
+        self.reported_picture_bytes = self.received_picture_bytes;
+        Some(json!({"event": "pictureBytes", "bytes": self.received_picture_bytes}))
+    }
+
     fn request_unattended_pin(&mut self, invalid: bool) -> tokio::sync::oneshot::Receiver<String> {
         let (send, receive) = tokio::sync::oneshot::channel();
         let request = Uuid::new_v4();
@@ -755,6 +778,7 @@ impl ViewerPlatform for BridgeViewerPlatform {
             is_media_frame: 0,
         };
         let mut guard = self.shared.shared.lock().unwrap();
+        guard.received_picture(&packet);
         guard.video.enqueue(QueuedFrame {
             meta,
             annex_b,
@@ -788,6 +812,7 @@ impl ViewerPlatform for BridgeViewerPlatform {
             is_media_frame: 1,
         };
         let mut guard = self.shared.shared.lock().unwrap();
+        guard.received_picture(&packet);
         guard.video.enqueue(QueuedFrame {
             meta,
             annex_b,
@@ -2503,6 +2528,11 @@ fn poll_viewer_events_internal(handle: u64, max_events: usize) -> String {
             batch.push(ev);
         }
     }
+    if batch.len() < max_events.clamp(1, 128)
+        && let Some(report) = guard.usage_report(std::time::Instant::now())
+    {
+        batch.push(report);
+    }
     Value::Array(batch).to_string()
 }
 
@@ -3395,6 +3425,32 @@ mod video_queue_tests {
             receipt,
             first_in_stream: false,
         }
+    }
+
+    #[test]
+    fn usage_counts_payload_once_and_survives_a_decoder_reset() {
+        let mut state = ViewerSharedState::default();
+        let packet = VideoPacket {
+            sequence: 10,
+            codec: VideoCodec::Hevc,
+            vps: vec![0; 2],
+            sps: vec![0; 3],
+            pps: vec![0; 4],
+            avcc: vec![0; 5],
+        };
+        let now = std::time::Instant::now();
+        assert!(state.usage_report(now).is_none());
+        state.received_picture(&packet);
+        assert_eq!(state.usage_report(now).unwrap()["bytes"], 14);
+        state.video.reset();
+        assert!(state.usage_report(now + Duration::from_secs(1)).is_none());
+        state.received_picture(&packet);
+        assert!(state.usage_report(now).is_none());
+        assert_eq!(
+            state.usage_report(now + Duration::from_secs(1)).unwrap()["bytes"],
+            28
+        );
+        assert!(ViewerSharedState::default().usage_report(now).is_none());
     }
 
     #[test]
