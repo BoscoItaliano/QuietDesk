@@ -105,7 +105,7 @@ mkdir -p "$derived" "$output"
 if [[ "$mode" == "all" || "$mode" == "simulator" ]]; then
     QUIETDESK_IOS_BUILD_DIR="$derived" ./scripts/build-tailnet-mobile.sh ios-sim
     sim_tailnet_lib="$derived/tailnet/sim/libquietdesk_tailnet.a"
-    xcodebuild -jobs 2 -project ios/QuietDeskMobile.xcodeproj \
+    xcodebuild -quiet -jobs 2 -project ios/QuietDeskMobile.xcodeproj \
         -scheme QuietDeskMobile \
         -configuration Debug \
         -sdk iphonesimulator \
@@ -120,7 +120,7 @@ if [[ "$mode" == "all" || "$mode" == "simulator" ]]; then
         CODE_SIGNING_ALLOWED=NO \
         CODE_SIGNING_REQUIRED=NO \
         CODE_SIGN_IDENTITY="" \
-        build >/dev/null
+        build
     sim_app="$derived/sim/Build/Products/Debug-iphonesimulator/QuietDeskMobile.app"
     [[ -f "$sim_app/QuietDeskMobile" ]] || { echo "Simulator binary missing" >&2; exit 1; }
     plutil -lint "$sim_app/Info.plist" >/dev/null
@@ -131,7 +131,7 @@ fi
 if [[ "$mode" == "all" || "$mode" == "ipa" ]]; then
     QUIETDESK_IOS_BUILD_DIR="$derived" ./scripts/build-tailnet-mobile.sh ios-device
     dev_tailnet_lib="$derived/tailnet/device/libquietdesk_tailnet.a"
-    xcodebuild -jobs 2 -project ios/QuietDeskMobile.xcodeproj \
+    xcodebuild -quiet -jobs 2 -project ios/QuietDeskMobile.xcodeproj \
         -scheme QuietDeskMobile \
         -configuration Release \
         -sdk iphoneos \
@@ -148,7 +148,7 @@ if [[ "$mode" == "all" || "$mode" == "ipa" ]]; then
         CODE_SIGNING_ALLOWED=NO \
         CODE_SIGNING_REQUIRED=NO \
         CODE_SIGN_IDENTITY="" \
-        build >/dev/null
+        build
 
     device_app="$derived/device/Build/Products/Release-iphoneos/QuietDeskMobile.app"
     binary="$device_app/QuietDeskMobile"
