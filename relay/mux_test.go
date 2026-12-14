@@ -104,6 +104,9 @@ func TestMuxSharesOneConnectionAmongRequests(t *testing.T) {
 	if connections := f.server.Snapshot().Connections; connections != 2 {
 		t.Fatalf("a registration and a circuit used %d node connections instead of one per client", connections)
 	}
+	if load := f.server.Snapshot(); load.SlotsUsed != 5 || load.SlotCapacity != 1024 {
+		t.Fatalf("expected two transports and three streams in the same slot pool: %+v", load)
+	}
 	// More than one window in each direction proves acknowledgements keep both senders moving.
 	left, right := make([]byte, 3*muxWindow+17), make([]byte, 2*muxWindow+5)
 	rand.Read(left)

@@ -330,7 +330,7 @@ func TestHeartbeatReportsLoadAndAnnouncesShutdown(t *testing.T) {
 	if err := f.server.reporter.heartbeat(context.Background(), f.server.Snapshot(), false); err != nil {
 		t.Fatal(err)
 	}
-	if beat := <-beats; beat.Devices != 1 || beat.Tunnels != 0 || beat.Draining {
+	if beat := <-beats; beat.Devices != 1 || beat.Tunnels != 0 || beat.Draining || beat.SlotsUsed != 1 || beat.SlotCapacity != 1024 {
 		t.Fatalf("heartbeat reported %+v for one registered host", beat)
 	}
 	if err := f.server.Close(); err != nil {

@@ -52,6 +52,9 @@ type Config struct {
 }
 
 type Snapshot struct {
+	SlotsUsed              int     `json:"slotsUsed"`
+	SlotCapacity           int     `json:"slotCapacity"`
+	SlotRejections         uint64  `json:"slotRejections"`
 	Connections            int     `json:"connections"`
 	OnlineDevices          int     `json:"onlineDevices"`
 	PendingTunnels         int     `json:"pendingTunnels"`
@@ -87,6 +90,7 @@ type Server struct {
 	closed          bool
 	restarting      bool
 	slots           chan struct{}
+	slotRejections  atomic.Uint64
 	activeTunnels   int
 	forwarded       atomic.Uint64
 	rejected        atomic.Uint64
@@ -324,6 +328,7 @@ func (s *Server) ServeDatagrams(listener net.Listener, sockets []net.PacketConn,
 		select {
 		case s.slots <- struct{}{}:
 		default:
+			s.slotRejections.Add(1)
 			conn.Close()
 			continue
 		}
@@ -428,6 +433,7 @@ func (s *Server) Snapshot() Snapshot {
 		}
 	}
 	snapshot := Snapshot{
+		SlotsUsed: len(s.slots), SlotCapacity: cap(s.slots), SlotRejections: s.slotRejections.Load(),
 		Connections: len(s.connections), OnlineDevices: len(s.hosts) + len(s.ticketHosts), PendingTunnels: pending,
 		ActiveTunnels: s.activeTunnels, DatagramSessions: len(s.datagrams), ForwardedDatagramBytes: s.forwarded.Load(),
 		RejectedDatagrams: s.rejected.Load(), AssistedLeases: assisted,
@@ -560,6 +566,7 @@ func (s *Server) openMux(conn net.Conn) {
 		select {
 		case s.slots <- struct{}{}:
 		default:
+			s.slotRejections.Add(1)
 			s.mu.Unlock()
 			stream.reset()
 			return

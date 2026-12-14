@@ -307,6 +307,17 @@ func TestRelayHeartbeatSteersNewHostsByLoadAndShutdown(t *testing.T) {
 		t.Fatalf("idle nodes split 400 hosts %d to %d", first, second)
 	}
 
+	postHeartbeat(t, f, "ra", label, protocol.Heartbeat{Version: 1, Boot: boot, SlotsUsed: 101, SlotCapacity: 100}, reportNonce(t), keys["ra"], http.StatusBadRequest)
+	postHeartbeat(t, f, "ra", label, protocol.Heartbeat{Version: 1, Boot: boot, SlotsUsed: 99, SlotCapacity: 100, SlotRejections: 12, PendingTunnels: 4, RateLimitedDatagrams: 5, ForwardedDatagramBytes: 900}, reportNonce(t), keys["ra"], http.StatusOK)
+	if first, _ := share(); first >= 50 {
+		t.Fatalf("near-capacity node received %d new hosts", first)
+	}
+	if n, err := f.service.Relay.Ready(t.Context(), f.db, "ra", ""); err != nil || n.ID != "ra" || n.Beat.SlotRejections != 12 ||
+		n.Beat.PendingTunnels != 4 || n.Beat.RateLimitedDatagrams != 5 || n.Beat.ForwardedDatagramBytes != 900 {
+		t.Fatal("registered route or usage metrics lost")
+	}
+	postHeartbeat(t, f, "ra", label, protocol.Heartbeat{Version: 1, Boot: boot}, reportNonce(t), keys["ra"], http.StatusOK)
+
 	busy := protocol.Heartbeat{Version: 1, Boot: boot, Devices: 400, Tunnels: 240}
 	postHeartbeat(t, f, "ra", label, busy, reportNonce(t), keys["rb"], http.StatusUnauthorized)
 	postHeartbeat(t, f, "ra", "QuietDesk relay usage v1", busy, reportNonce(t), keys["ra"], http.StatusUnauthorized)

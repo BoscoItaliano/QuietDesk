@@ -175,6 +175,8 @@ func (s *Service) AcceptHeartbeat(ctx context.Context, identity protocol.UsageAu
 			return err
 		}
 		state := Beat{At: s.Ring.Clock.Now().Unix(), Devices: beat.Devices, Tunnels: beat.Tunnels, Draining: beat.Draining,
+			SlotsUsed: beat.SlotsUsed, SlotCapacity: beat.SlotCapacity, SlotRejections: beat.SlotRejections, PendingTunnels: beat.PendingTunnels,
+			ForwardedDatagramBytes: beat.ForwardedDatagramBytes, RateLimitedDatagrams: beat.RateLimitedDatagrams,
 			RelayVersion: beat.RelayVersion, Platform: beat.Platform, ManagedUpdate: beat.ManagedUpdate, UpdateStatus: beat.UpdateStatus}
 		raw, err := json.Marshal(state)
 		if err != nil {

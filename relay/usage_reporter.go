@@ -118,6 +118,8 @@ type reportAck struct {
 
 func (r *usageReporter) sendHeartbeat(ctx context.Context, load Snapshot, draining bool) (json.RawMessage, error) {
 	beat := Heartbeat{Version: 1, Boot: r.boot, RelayVersion: NormalizedServerVersion(), Platform: runtime.GOOS + "-" + runtime.GOARCH,
+		SlotsUsed: load.SlotsUsed, SlotCapacity: load.SlotCapacity, SlotRejections: load.SlotRejections, PendingTunnels: load.PendingTunnels,
+		ForwardedDatagramBytes: load.ForwardedDatagramBytes, RateLimitedDatagrams: load.RateLimitedDatagrams,
 		Devices: min(load.OnlineDevices, heartbeatMaxCount), Tunnels: min(load.ActiveTunnels+load.DatagramSessions, heartbeatMaxCount), Draining: draining}
 	if r.updates != nil {
 		beat.ManagedUpdate = true

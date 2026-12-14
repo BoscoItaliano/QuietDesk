@@ -47,17 +47,32 @@ type Health struct {
 
 // Beat is the last load a node reported about itself.
 type Beat struct {
-	At            int64  `json:"at,omitempty"`
-	Devices       int    `json:"devices,omitempty"`
-	Tunnels       int    `json:"tunnels,omitempty"`
-	Draining      bool   `json:"draining,omitempty"`
-	RelayVersion  string `json:"relayVersion,omitempty"`
-	Platform      string `json:"platform,omitempty"`
-	ManagedUpdate bool   `json:"managedUpdate,omitempty"`
-	UpdateStatus  string `json:"updateStatus,omitempty"`
+	SlotsUsed              int    `json:"slotsUsed,omitempty"`
+	SlotCapacity           int    `json:"slotCapacity,omitempty"`
+	SlotRejections         uint64 `json:"slotRejections,omitempty"`
+	PendingTunnels         int    `json:"pendingTunnels,omitempty"`
+	ForwardedDatagramBytes uint64 `json:"forwardedDatagramBytes,omitempty"`
+	RateLimitedDatagrams   uint64 `json:"rateLimitedDatagrams,omitempty"`
+	At                     int64  `json:"at,omitempty"`
+	Devices                int    `json:"devices,omitempty"`
+	Tunnels                int    `json:"tunnels,omitempty"`
+	Draining               bool   `json:"draining,omitempty"`
+	RelayVersion           string `json:"relayVersion,omitempty"`
+	Platform               string `json:"platform,omitempty"`
+	ManagedUpdate          bool   `json:"managedUpdate,omitempty"`
+	UpdateStatus           string `json:"updateStatus,omitempty"`
 }
 
 func (b Beat) Fresh(now time.Time) bool { return b.At > now.Add(-heartbeatLifetime).Unix() }
+
+// Physical connections and mux streams share the same slots. Reduce new
+// placements above 75% utilization while retaining a single-node fallback.
+func (b Beat) capacityWeight(now time.Time) float64 {
+	if !b.Fresh(now) || b.SlotCapacity <= 0 {
+		return 1
+	}
+	return max(0.02, min(1.0, 4*float64(b.SlotCapacity-b.SlotsUsed)/float64(b.SlotCapacity)))
+}
 
 type Node struct {
 	ID, Name, Address, Region string
@@ -281,7 +296,8 @@ func (s *Service) InitialHost(ctx context.Context, db store.DBTX, host string) (
 		}
 		return 0
 	}
-	if load(second) > loadHalving+load(node) {
+	now := s.Ring.Clock.Now()
+	if load(second) > loadHalving+load(node) || second.Beat.capacityWeight(now) < node.Beat.capacityWeight(now) {
 		return node, nil, nil
 	}
 	return node, &wire.RelayCandidate{Node: second.ID, Endpoint: second.Address}, nil
@@ -317,7 +333,7 @@ func (s *Service) ready(ctx context.Context, db store.DBTX, preferred, host, exc
 			if node.Beat.Draining {
 				continue
 			}
-			share = loadHalving / float64(loadHalving+node.Beat.Devices+node.Beat.Tunnels)
+			share = node.Beat.capacityWeight(now) * loadHalving / float64(loadHalving+node.Beat.Devices+node.Beat.Tunnels+node.Beat.PendingTunnels)
 		}
 		// Weighted rendezvous hashing: each node wins a host with probability proportional to its share.
 		digest := sha256.Sum256([]byte(node.ID + "\x00" + host))

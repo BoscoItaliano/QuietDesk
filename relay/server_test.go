@@ -656,6 +656,9 @@ func TestConnectionAndRegistryResourceBounds(t *testing.T) {
 		conn.Close()
 		t.Fatal("connection resource bound exceeded")
 	}
+	if load := f.server.Snapshot(); load.SlotsUsed != 1 || load.SlotCapacity != 1 || load.SlotRejections != 1 {
+		t.Fatalf("missing slot rejection: %+v", load)
+	}
 	registry := newFixture(t, Config{MaxDevices: 1})
 	conn, _ := registry.register(t, deviceA, randomKey(t))
 	conn.Close()
