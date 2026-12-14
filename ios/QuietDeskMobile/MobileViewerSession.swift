@@ -122,6 +122,7 @@ public final class MobileViewerSession: ObservableObject {
     func presentedFirstPicture(connection: UInt64) {
         guard phase == .connected, !hasPresentedDesktop, connection == mailbox.activeConnectionToken else { return }
         hasPresentedDesktop = true
+        refreshCollaboration()
         if assistanceInput == nil { offerAutoUnlockIfLocked() }
     }
     private var diagnosticVideo: (width: Int, height: Int, codec: VideoCodec)?
@@ -138,6 +139,22 @@ public final class MobileViewerSession: ObservableObject {
             }
         }
     }
+    @Published private(set) var compactViewing = false
+
+    func setCompactViewing(_ compact: Bool) {
+        guard compact != compactViewing, !compact || (phase == .connected && hasPresentedDesktop) else { return }
+        releaseAllInputs()
+        if compact {
+            screenshotEpoch &+= 1
+            collaboration.select(.mouse)
+            #if os(iOS)
+            pushToTalk.release()
+            #endif
+        }
+        compactViewing = compact
+        refreshCollaboration()
+    }
+
     @Published public var viewOnly: Bool = false {
         didSet {
             if viewOnly {
@@ -472,7 +489,7 @@ public final class MobileViewerSession: ObservableObject {
         #if os(iOS)
         guard assistanceInput != nil || hasPresentedDesktop else { return false }
         #endif
-        return phase == .connected && canControl && permitsSessionOperation(.input) && !viewOnly && !isPaused && !isResuming && !isBackgrounded
+        return phase == .connected && canControl && permitsSessionOperation(.input) && !compactViewing && !viewOnly && !isPaused && !isResuming && !isBackgrounded
     }
 
     func permitsSessionOperation(_ permission: SessionPermission) -> Bool {
@@ -1165,11 +1182,11 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     private func refreshCollaboration(allowListening: Bool = true) {
-        var local: SessionPermission = [.view, .annotate]
+        var local: SessionPermission = compactViewing ? [.view] : [.view, .annotate]
         if effectiveCanControl { local.formUnion([.input, .pen, .touch]) }
         #if os(iOS)
         if phase == .connected && !isBackgrounded {
-            local.insert(.talkToHost)
+            if !compactViewing { local.insert(.talkToHost) }
             if pushToTalk.listening && allowListening { local.insert(.talkToViewer) }
         }
         #endif
@@ -2722,6 +2739,7 @@ public final class MobileViewerSession: ObservableObject {
         newestCanvas = 0
         newestCanvasBinding = nil
         if hasPresentedDesktop { hasPresentedDesktop = false }
+        if compactViewing { compactViewing = false }
         mailbox.retireConnection()
         let oldExtensions = extensions
         extensions = nil

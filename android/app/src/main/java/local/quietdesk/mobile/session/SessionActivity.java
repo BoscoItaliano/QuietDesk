@@ -220,6 +220,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private String hostName = "";
     private TextView panelStatus;
     private LinearLayout sessionRow;
+    private SessionWindow sessionWindow;
     private LinearLayout bottomToolbar;
     private LinearLayout dockTools;
     private FrameLayout dockBox;
@@ -484,7 +485,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
             @Override
             public boolean onTouchEvent(MotionEvent event) {
-                if (!pictureReady || operationsVisible) return true;
+                if (!pictureReady || localWindow() || operationsVisible) return true;
                 return (collaboration != null && collaboration.touch(event))
                         || (touchController != null && touchController.onTouchEvent(event));
             }
@@ -497,7 +498,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
             @Override
             public boolean onGenericMotionEvent(MotionEvent event) {
-                if (!pictureReady || operationsVisible) return true;
+                if (!pictureReady || localWindow() || operationsVisible) return true;
                 return (touchController != null && touchController.onGenericMotionEvent(event))
                         || super.onGenericMotionEvent(event);
             }
@@ -552,7 +553,12 @@ public final class SessionActivity extends Activity implements TouchInputControl
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(SessionPalette.BG);
         sessionRow = new LinearLayout(this);
-        root.addView(sessionRow, new LinearLayout.LayoutParams(-1, 0, 1f));
+        sessionWindow = new SessionWindow(this, sessionRow, this::restoreDesktop, this::requestDisconnect, () -> {
+            updateSessionChrome();
+            refreshVoicePermissions();
+            touchController.updateCursorVisibility();
+        });
+        root.addView(sessionWindow, new LinearLayout.LayoutParams(-1, 0, 1f));
         sessionRow.addView(stageLayout);
         buildBottomToolbar(sessionRow);
         buildOperationsPanel();
@@ -830,7 +836,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void refreshVoicePermissions() {
-        boolean permitted = started && pictureReady && voiceAllowed("talkToHost");
+        boolean permitted = started && pictureReady && !localWindow() && voiceAllowed("talkToHost");
         if (!permitted) sessionAudio.stopTalking();
         talkButton.setVisibility(permitted ? View.VISIBLE : View.GONE);
         if (sessionAudio.isListening() && !voiceAllowed("talkToViewer")) sessionAudio.setListening(false);
@@ -1188,7 +1194,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void updateNotices() {
-        if (notices != null) notices.state(started && connected && pictureReady, operationsVisible,
+        if (notices != null) notices.state(started && connected && pictureReady && !localWindow(), operationsVisible,
                 connected && effectPrivacy, connected && cellularPath);
     }
 
@@ -1220,6 +1226,44 @@ public final class SessionActivity extends Activity implements TouchInputControl
         refreshModifierPills();
     }
 
+    private boolean localWindow() {
+        return sessionWindow != null && sessionWindow.blocksInput();
+    }
+
+    private void watchInWindow() {
+        if (!connected || !pictureReady || localWindow()) return;
+        screenshot.invalidate();
+        hideSoftKeyboard();
+        discardImeText();
+        clearGameKeys();
+        gameKeysEnabled = false;
+        collaboration.cancelGesture();
+        sessionAudio.stopTalking();
+        touchController.cancelInteractions();
+        touchController.releasePointerCaptureIfHeld();
+        virtualMouse.cancel();
+        expandedVirtualMouse = false;
+        pointerControls.cancel();
+        clearAllStickyModifiers();
+        if (canInjectControl()) sendCommandJson("{\"op\":\"releaseInput\"}");
+        finishOperationsClose();
+        hudExpanded = true;
+        updateWindowDescription();
+        sessionWindow.showSmall(true, true);
+    }
+
+    private void updateWindowDescription() {
+        String latency = rttLabel();
+        sessionWindow.describe(currentHostName(), liveRouteLabel() + (latency.isEmpty() ? "" : " · " + latency),
+                videoWidth, videoHeight, effectPrivacy);
+    }
+
+    private void restoreDesktop() {
+        if (!sessionWindow.small()) return;
+        // The gesture belongs to the local container until expansion has finished.
+        sessionWindow.showSmall(false, connected && pictureReady);
+    }
+
     private void setToolsExpanded(boolean expanded) {
         hudExpanded = expanded;
         if (!expanded) {
@@ -1234,8 +1278,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
         boolean expanded = hudExpanded || !connected;
         boolean control = canInjectControl();
         boolean keyboardOpen = expanded && control && keyboardPanelVisible;
-        dockBox.setVisibility(connected && pictureReady && expanded && !keyboardOpen ? View.VISIBLE : View.GONE);
-        restoreToolsBtn.setVisibility(connected && pictureReady && !expanded ? View.VISIBLE : View.GONE);
+        dockBox.setVisibility(connected && pictureReady && !localWindow() && expanded && !keyboardOpen ? View.VISIBLE : View.GONE);
+        restoreToolsBtn.setVisibility(connected && pictureReady && !localWindow() && !expanded ? View.VISIBLE : View.GONE);
         keyboardPanel.setVisibility(keyboardOpen ? View.VISIBLE : View.GONE);
         computerKeyScroller.setVisibility(keyboardOpen && computerKeyboardSelected ? View.VISIBLE : View.GONE);
         keyboardTabs.select(computerKeyboardSelected ? 1 : 0);
@@ -1836,7 +1880,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     @Override
     public void onBackPressed() {
-        if (keyboardPanelVisible) {
+        if (localWindow()) {
+            restoreDesktop();
+        } else if (keyboardPanelVisible) {
             hideSoftKeyboard();
             updateSessionChrome();
         } else if (operationsVisible && operationsPage != OperationsPage.ROOT) {
@@ -1888,7 +1934,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     @Override
     public boolean canInjectControl() {
-        return connected && pictureReady && hostCanControl && allows("input") && !viewOnly;
+        return connected && pictureReady && !localWindow() && hostCanControl && allows("input") && !viewOnly;
     }
 
     private boolean allows(String permission) {
@@ -2774,6 +2820,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         LinearLayout tiles = new LinearLayout(this);
         addTile(tiles, getString(R.string.end_remote), R.drawable.qd_session_exit, false, this::requestDisconnect);
         addTile(tiles, getString(R.string.panel_rotate), R.drawable.qd_session_rotate, false, this::rotateSession);
+        addTile(tiles, "小窗", R.drawable.qd_session_window, false, this::watchInWindow);
         if (collaboration.canDraw()) {
             addTile(tiles, "标注", R.drawable.qd_session_tools, collaboration.isDrawing(), () -> {
                 boolean enabled = !collaboration.isDrawing();
@@ -3674,6 +3721,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void updatePanelStatus() {
+        if (connected && sessionWindow.small()) updateWindowDescription();
         if (!connected || panelStatus == null) return;
         String latency = rttLabel();
         String status = liveRouteLabel();
@@ -3703,6 +3751,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         virtualMouse.cancel();
         finishOperationsClose();
         connected = false;
+        if (localWindow()) sessionWindow.showSmall(false, false);
         refreshVoicePermissions();
         pictureReady = false;
         mediaCommitted = false;
