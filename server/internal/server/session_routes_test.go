@@ -146,11 +146,13 @@ func TestSignedSessionsAndRelayTickets(t *testing.T) {
 	}
 	fail(t, viewer, http.MethodPost, "/relay/tickets", wire.RelayTicketRequest{Kind: wire.TicketViewer, Target: host.Device.UUID}, wire.CodeNotFound)
 	cursor := signed[wire.EventsResponse](t, host, http.MethodGet, "/events", nil, http.StatusOK).Cursor
+	poll := startPoll(t, host, cursor, 25)
+	waitForPolls(t, f.service.EventStream, 1)
 	offer := signed[wire.SessionOffer](t, viewer, http.MethodPost, "/sessions", request, http.StatusOK)
 	if !wire.ValidSessionID(offer.Session) || len(offer.Routes) != 1 || offer.Routes[0].Kind != wire.SessionRelay || offer.Routes[0].Node != "r3" || offer.ExpiresAt != f.clock().Add(120*time.Second).Unix() {
 		t.Fatal("wrong relay offer")
 	}
-	offered := signed[wire.EventsResponse](t, host, http.MethodGet, fmt.Sprintf("/events?cursor=%d", cursor), nil, http.StatusOK)
+	offered := decodeResponse[wire.EventsResponse](t, receivePoll(t, poll, 2*time.Second), http.StatusOK)
 	if len(offered.Events) != 1 || offered.Events[0].Type != wire.EventSessionIncoming {
 		t.Fatal("wrong host incoming event")
 	}

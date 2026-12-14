@@ -186,6 +186,7 @@ func (s *Service) CreateWithOptions(ctx context.Context, actor auth.Actor, targe
 		lineReady = err == nil
 	}
 	var removed string
+	var recipient auth.Actor
 	err = s.transaction(ctx, func(tx *sql.Tx, lookup presence.Lookup) error {
 		x, err := readSession(ctx, tx, id)
 		if err != nil {
@@ -281,6 +282,7 @@ func (s *Service) CreateWithOptions(ctx context.Context, actor auth.Actor, targe
 				SessionHost: viewer.host, UUID: viewer.actor.DeviceUUID, Account: viewer.name, AccountID: viewer.actor.AccountID}}}); err != nil {
 			return err
 		}
+		recipient = host.actor
 		offer = wire.SessionOffer{Session: id, ExpiresAt: x.expires, Host: host.host, Routes: routes}
 		return nil
 	})
@@ -288,6 +290,9 @@ func (s *Service) CreateWithOptions(ctx context.Context, actor auth.Actor, targe
 		return wire.SessionOffer{}, err
 	}
 	settled = true
+	if wake, ok := s.Events.(interface{ WakeDevice(account, device string) }); ok && offer.Session != "" {
+		wake.WakeDevice(recipient.AccountID, recipient.DeviceUUID)
+	}
 	if removed != "" {
 		s.scheduleCleanup(ctx, removed)
 	}

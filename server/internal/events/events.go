@@ -35,7 +35,7 @@ type Stream struct {
 	Clock clock.Clock
 
 	mu          sync.Mutex
-	accounts    map[string]*subscription
+	accounts    map[string]map[string]*subscription
 	waiters     int
 	watermark   int64
 	cancelWatch context.CancelFunc
@@ -47,7 +47,7 @@ type subscription struct {
 }
 
 func New(db *sql.DB, c clock.Clock) *Stream {
-	return &Stream{DB: db, Clock: c, accounts: make(map[string]*subscription)}
+	return &Stream{DB: db, Clock: c, accounts: make(map[string]map[string]*subscription)}
 }
 
 // Publish stores a notification in the same transaction as its associated state change.
@@ -167,7 +167,7 @@ func (s *Stream) Poll(ctx context.Context, account, device string, cursor *int64
 	if wait == 0 || cursor == nil {
 		return s.read(ctx, account, device, cursor)
 	}
-	sub, leave := s.subscribe(account)
+	sub, leave := s.subscribe(account, device)
 	defer leave()
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
@@ -195,7 +195,7 @@ func (s *Stream) Waiting() int {
 	return s.waiters
 }
 
-func (s *Stream) subscribe(account string) (*subscription, func()) {
+func (s *Stream) subscribe(account, device string) (*subscription, func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.waiters == 0 {
@@ -203,10 +203,15 @@ func (s *Stream) subscribe(account string) (*subscription, func()) {
 		s.cancelWatch = cancel
 		go s.watch(ctx)
 	}
-	sub := s.accounts[account]
+	devices := s.accounts[account]
+	if devices == nil {
+		devices = make(map[string]*subscription)
+		s.accounts[account] = devices
+	}
+	sub := devices[device]
 	if sub == nil {
 		sub = &subscription{changed: make(chan struct{})}
-		s.accounts[account] = sub
+		devices[device] = sub
 	}
 	sub.count++
 	s.waiters++
@@ -216,12 +221,32 @@ func (s *Stream) subscribe(account string) (*subscription, func()) {
 		sub.count--
 		s.waiters--
 		if sub.count == 0 {
-			delete(s.accounts, account)
+			delete(devices, device)
+			if len(devices) == 0 {
+				delete(s.accounts, account)
+			}
 		}
 		if s.waiters == 0 {
 			s.cancelWatch()
 		}
 	}
+}
+
+// WakeDevice is a post-commit hint for latency-sensitive incoming sessions.
+// Poll still checks the receiver and cursor in the DB. Leave the shared
+// watermark untouched so other commits and other processes cannot be skipped.
+func (s *Stream) WakeDevice(account, device string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sub := s.accounts[account][device]; sub != nil {
+		sub.wake()
+	}
+}
+
+// Caller holds Stream.mu.
+func (sub *subscription) wake() {
+	close(sub.changed)
+	sub.changed = make(chan struct{})
 }
 
 // Watching committed rows keeps transaction rollbacks invisible even when callers publish before commit.
@@ -263,9 +288,8 @@ func (s *Stream) wakeCommittedAccounts(ctx context.Context) {
 	defer s.mu.Unlock()
 	for account, seq := range changed {
 		s.watermark = max(s.watermark, seq)
-		if sub := s.accounts[account]; sub != nil {
-			close(sub.changed)
-			sub.changed = make(chan struct{})
+		for _, sub := range s.accounts[account] {
+			sub.wake()
 		}
 	}
 }
