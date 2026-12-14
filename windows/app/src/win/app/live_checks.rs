@@ -1,11 +1,25 @@
 //! Opt-in integration checks for a disposable, isolated Windows desktop.
 //! The test pair shares one process and uses a fresh in-memory key. No
 //! clipboard exchange, input commands, account or saved device identity.
-use super::*;
+use super::{Frame, HostNotice, ViewerSink, network_runtime, run_viewer, serve_host_with_account};
 use quietdesk_core::keymap::MacModifierMapping;
 use quietdesk_core::viewer::ViewerCommand;
+use quietdesk_core::{
+    PairingKey,
+    host::{HostCommand, HostOptions},
+    media::MediaStreamId,
+    messages::StreamSettings,
+    reliability::RetryStatus,
+    viewer::ViewerEvent,
+};
 use std::net::Ipv4Addr;
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::time::timeout;
+use tokio::{net::TcpListener, sync::mpsc};
 
 const SETTINGS: StreamSettings = StreamSettings::new(1280, 30, 4);
 

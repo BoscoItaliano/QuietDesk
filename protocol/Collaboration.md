@@ -43,7 +43,7 @@ On physical release, microphone authorization withdrawal, OS interruption, or se
 | Endpoint | Available collaboration paths |
 | --- | --- |
 | macOS desktop | The host and viewer register directional voice. On macOS 14.4 and later both register annotation and participant pointers, and a viewer can send tablet pen input to a capable host. [Mac session bindings](../Sources/QuietDesk/MacCollaboration.swift) |
-| Windows desktop | The interactive viewer and eligible sharing host offer annotation, pen, touch and both voice directions. Host input also depends on the effective control grant and native injection support. [Viewer](../windows/app/src/win/app.rs) · [Host](../windows/app/src/win/pipeline.rs) |
+| Windows desktop | The interactive viewer and eligible sharing host offer annotation, pen, touch and both voice directions. Host input also depends on the effective control grant and native injection support. [Viewer](../windows/app/src/win/app/viewer/mod.rs) · [Host](../windows/app/src/win/pipeline.rs) |
 | iOS / iPadOS | The desktop viewer can negotiate voice. On iOS 17.4 and later it binds annotation and touch to the presented frame, with pen input on iPad. The ReplayKit screen-sharing extension offers a separate viewing session. [Mobile viewer](../ios/QuietDeskMobile/MobileViewerSession.swift) |
 | Android | The collaboration-enabled desktop viewer offers annotation, pen, touch and incoming voice. Its outgoing voice offer depends on microphone availability. Ordinary Android screen sharing uses its own host capability set. [Viewer](../android/rust-jni/src/lib.rs) · [Host](../android/rust-jni/src/host_bridge.rs) |
 

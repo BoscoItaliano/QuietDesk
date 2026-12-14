@@ -1,6 +1,7 @@
 //! Opt-in WinCheck fixture. The native host admission and account control transport
 //! are real. An in-memory payload stands in for desktop capture in Wine.
-use super::{HostOpening, network_runtime, open_host_connection};
+use super::{HostOpening, open_host_connection};
+use crate::session_runtime::network_runtime;
 use crate::win::account::{Account, AccountSlot, ShareState};
 use crate::win::account_host::Host;
 use crate::win::account_routes;
