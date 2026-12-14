@@ -444,7 +444,7 @@ struct DeskView: View {
     @State private var workspaceAccountDeviceID: UUID?
     @State private var workspaceDeviceListInitialized = false
     @State private var showNewConnection = false
-    @State private var openDeviceRequest: UUID?
+    @State private var openDeviceRequest: SidebarDeviceRequest?
     @State private var openFileTransferRequest: UUID?
     @State private var recordToRename: ConnectionRecord?
     @State private var sidebarCollapsed = false
@@ -1664,6 +1664,7 @@ struct DeskView: View {
                         accountBook: models.services.account.addressBook,
                         workspaceDeviceID: $workspaceDeviceID,
                         workspaceAccountDeviceID: $workspaceAccountDeviceID,
+                        openDeviceRequest: $openDeviceRequest,
                         roleLocked: roleLocked,
                         toggleSidebar: {
                             withAnimation(.snappy(duration: 0.18)) {
@@ -1673,12 +1674,6 @@ struct DeskView: View {
                         newConnection: {
                             models.workspaceSection = .connect
                             showNewConnection = true
-                        },
-                        openDevice: { id in
-                            workspaceAccountDeviceID = nil
-                            workspaceDeviceID = id
-                            models.workspaceSection = .connect
-                            openDeviceRequest = id
                         },
                         renameDevice: { recordToRename = $0 },
                         showNetwork: {
@@ -1830,7 +1825,7 @@ struct DeskView: View {
                     workspaceDeviceID = $0.id
                 },
                 showNewConnection: $showNewConnection,
-                openRecordRequest: $openDeviceRequest,
+                openDeviceRequest: $openDeviceRequest,
                 fileTransferRecordRequest: $openFileTransferRequest
             )
         case .sharing:
@@ -2459,11 +2454,10 @@ private struct DeskWorkspaceSidebar: View {
     @ObservedObject var accountBook: AccountAddressBook
     @Binding var workspaceDeviceID: UUID?
     @Binding var workspaceAccountDeviceID: UUID?
+    @Binding var openDeviceRequest: SidebarDeviceRequest?
     let roleLocked: Bool
     let toggleSidebar: () -> Void
     let newConnection: () -> Void
-    /// Shows a device's page and connects to it, or brings its session window forward.
-    let openDevice: (UUID) -> Void
     let renameDevice: (ConnectionRecord) -> Void
     let showNetwork: () -> Void
     @State private var copiedHostCode = false
@@ -2485,6 +2479,11 @@ private struct DeskWorkspaceSidebar: View {
                 models.workspaceSection = .connect
             }
         )
+    }
+
+    private func openDevice(_ id: UUID) {
+        deviceSelection.wrappedValue = id
+        openDeviceRequest = .record(id)
     }
 
     private var sharingStatus: String {
@@ -2600,6 +2599,10 @@ private struct DeskWorkspaceSidebar: View {
                                     }
                                 }
                                 .buttonStyle(DeskSidebarRowStyle(selected: selected))
+                                .simultaneousGesture(TapGesture(count: 2).onEnded {
+                                    guard !roleLocked else { return }
+                                    openDeviceRequest = .account(peer.id)
+                                })
                                 .disabled(roleLocked)
                                 .help("\(accountBook.title(peer)) · \(peer.nid)")
                                 .accessibilityValue(QuietDeskText.text(peer.status.title))

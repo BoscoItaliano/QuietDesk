@@ -22,7 +22,7 @@ struct ConnectionView: View {
     let selectedAccountDeviceID: UUID?
     let selectRecord: ((ConnectionRecord) -> Void)?
     @Binding var showNewConnection: Bool
-    @Binding var openRecordRequest: UUID?
+    @Binding var openDeviceRequest: SidebarDeviceRequest?
     @Binding var fileTransferRecordRequest: UUID?
     @State private var showScreenWall = false
     @State private var showRelaySettings = false
@@ -49,7 +49,7 @@ struct ConnectionView: View {
         selectedAccountDeviceID: UUID? = nil,
         selectRecord: ((ConnectionRecord) -> Void)? = nil,
         showNewConnection: Binding<Bool> = .constant(false),
-        openRecordRequest: Binding<UUID?> = .constant(nil),
+        openDeviceRequest: Binding<SidebarDeviceRequest?> = .constant(nil),
         fileTransferRecordRequest: Binding<UUID?> = .constant(nil)
     ) {
         self.models = models
@@ -68,7 +68,7 @@ struct ConnectionView: View {
         self.selectedAccountDeviceID = selectedAccountDeviceID
         self.selectRecord = selectRecord
         self._showNewConnection = showNewConnection
-        self._openRecordRequest = openRecordRequest
+        self._openDeviceRequest = openDeviceRequest
         self._fileTransferRecordRequest = fileTransferRecordRequest
     }
 
@@ -131,7 +131,7 @@ struct ConnectionView: View {
             records: displayedRecords,
             selectedRecord: selectedRecord,
             showNewConnection: $showNewConnection,
-            openRecordRequest: $openRecordRequest,
+            openDeviceRequest: $openDeviceRequest,
             locked: locked,
             failure: pageFailure,
             status: model.status,

@@ -184,12 +184,16 @@ enum ConnectionEntryPresentation {
     }
 }
 
+enum SidebarDeviceRequest: Equatable {
+    case record(UUID)
+    case account(UUID)
+}
+
 struct ConnectionEntryView<NodePicker: View, Options: View>: View {
     let records: [ConnectionRecord]
     let selectedRecord: ConnectionRecord?
     @Binding var showNewConnection: Bool
-    /// A record the sidebar asked to connect to, by a double-click, Return or its menu; taken once.
-    var openRecordRequest: Binding<UUID?> = .constant(nil)
+    var openDeviceRequest: Binding<SidebarDeviceRequest?> = .constant(nil)
     let locked: Bool
     let failure: String?
     let status: String
@@ -399,12 +403,19 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
         .onChange(of: showNewConnection, initial: true) { _, requested in
             if requested { openNewConnection() }
         }
-        .onChange(of: openRecordRequest.wrappedValue, initial: true) { _, id in
-            guard let id else { return }
-            openRecordRequest.wrappedValue = nil
-            // The same path as the page's own button: it switches to a running session, or asks for what is missing.
-            guard !locked, sheet == nil, let record = records.first(where: { $0.id == id }) else { return }
-            connectSavedDevice(record)
+        .onChange(of: openDeviceRequest.wrappedValue, initial: true) { _, request in
+            guard let request else { return }
+            openDeviceRequest.wrappedValue = nil
+            guard !locked, sheet == nil else { return }
+            switch request {
+            case .record(let id):
+                guard let record = records.first(where: { $0.id == id }) else { return }
+                connectSavedDevice(record)
+            case .account(let id):
+                guard let directory = accountDirectory, !directory.locked,
+                      let peer = directory.selectedPeer, peer.id == id, peer.status == .connectable else { return }
+                directory.openAccountDevice(peer)
+            }
         }
         .onChange(of: fileTransferRecordRequest.wrappedValue, initial: true) { _, id in
             guard let id else { return }
