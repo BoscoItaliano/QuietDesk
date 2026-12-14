@@ -371,20 +371,20 @@ func (c *UpdateCatalog) eligibleArtifact(beat Beat) (protocol.RelayReleaseArtifa
 	return asset, len(c.envelope) != 0 && linux && ok && beat.ManagedUpdate && !beat.Draining && protocol.IsNewerRelayVersion(c.release.Version, beat.RelayVersion)
 }
 
-func (c *UpdateCatalog) offer(beat Beat) json.RawMessage {
+func (c *UpdateCatalog) offer(beat Beat, automatic bool, target string) json.RawMessage {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if _, ok := c.eligibleArtifact(beat); !ok {
+	if _, ok := c.eligibleArtifact(beat); !ok || (!automatic && target != c.release.Version) {
 		return nil
 	}
 	return bytes.Clone(c.envelope)
 }
 
-func (c *UpdateCatalog) openUpdate(beat Beat, digest string) (*os.File, int64, error) {
+func (c *UpdateCatalog) openUpdate(node Node, digest string) (*os.File, int64, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	asset, ok := c.eligibleArtifact(beat)
-	if !ok || asset.SHA256 != digest {
+	asset, ok := c.eligibleArtifact(node.Beat)
+	if !ok || asset.SHA256 != digest || (!node.AutoUpdate && node.ManualUpdateVersion != c.release.Version) {
 		return nil, 0, errUpdateUnavailable
 	}
 	f, err := os.Open(c.blob(digest))

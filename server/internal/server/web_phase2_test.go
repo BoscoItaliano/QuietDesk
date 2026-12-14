@@ -155,6 +155,12 @@ func TestWebRelayUpdatePolicyAndReportedVersion(t *testing.T) {
 	if !strings.Contains(view, "自动下发：已关闭") || !strings.Contains(view, "运行版本 1.2.3") {
 		t.Fatal("pausing the policy must preserve the reported running version")
 	}
+	manual := url.Values{"id": {id}, "action": {"send-update"}, "version": {"2.0.1"}}
+	phaseRequest(admin, path, manual, http.StatusForbidden)
+	manual.Del("csrf")
+	root.post(path, manual, http.StatusForbidden)
+	phaseRequest(root, path, manual, http.StatusBadRequest)
+	assertScalar(t, f, "SELECT count(*) FROM relay_nodes WHERE manual_update_version<>'' OR auto_update<>0", 0)
 }
 
 func webIDPolicy() url.Values {

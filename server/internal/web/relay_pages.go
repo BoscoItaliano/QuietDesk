@@ -27,6 +27,7 @@ type relayRow struct {
 	Version, VersionSource string
 	VersionAt              int64
 	NewerVersion           string
+	DispatchVersion        string
 }
 
 type relayPage struct {
@@ -93,6 +94,17 @@ func (w *Web) relays(response http.ResponseWriter, request *http.Request, sessio
 				w.Relay.Updates.RequestRefresh()
 				page.Message = "已请求管理端检查发行版本并同步程序。"
 				err = w.record(ctx, w.DB, session, request, "relay.update.check", "")
+			}
+		case "send-update", "cancel-update":
+			cancel := action == "cancel-update"
+			err = w.Relay.SetManualUpdate(ctx, id, collected(request, "version"), cancel)
+			if errors.Is(err, relay.ErrManualUpdateUnavailable) {
+				err = badInput("节点或可下发版本已变化，请刷新页面并确认节点已启用托管更新")
+			}
+			if cancel {
+				page.Message = "已撤销本次手动下发，自动下发设置保持不变。"
+			} else {
+				page.Message = "已安排手动下发。节点在下次心跳时获取指定版本，空闲后安装。"
 			}
 		case "enable-auto-update", "disable-auto-update":
 			enable := action == "enable-auto-update"
@@ -180,8 +192,14 @@ func (w *Web) relays(response http.ResponseWriter, request *http.Request, sessio
 		catalog := w.Relay.Updates.Snapshot()
 		data.Catalog = &catalog
 		for i := range data.Rows {
-			if protocol.IsNewerRelayVersion(catalog.Version, data.Rows[i].Version) {
-				data.Rows[i].NewerVersion = catalog.Version
+			row := &data.Rows[i]
+			if protocol.IsNewerRelayVersion(catalog.Version, row.Version) {
+				row.NewerVersion = catalog.Version
+			}
+			if row.Enabled && row.UsageConfigured && row.Beat.ManagedUpdate && !row.Beat.Draining &&
+				(row.Beat.Platform == "linux-arm64" || row.Beat.Platform == "linux-amd64") &&
+				protocol.IsNewerRelayVersion(catalog.Version, row.Beat.RelayVersion) && row.ManualUpdateVersion != catalog.Version {
+				row.DispatchVersion = catalog.Version
 			}
 		}
 	}

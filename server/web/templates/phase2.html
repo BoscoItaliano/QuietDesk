@@ -28,7 +28,7 @@
 <div class="action-row"><button class="secondary btn-sm" type="button" data-copy="relay-usage-key">复制密钥</button><small class="badge badge-neutral copy-status" role="status"></small></div>
 </section>{{end}}
 <section class="panel" id="relay-programs">
-<div class="panel-head"><div><h2>中继程序更新</h2><p class="panel-sub">管理端同步并校验发行包。开启自动下发后，节点通过心跳获取更新，从此管理端下载对应架构的程序。</p></div>
+<div class="panel-head"><div><h2>中继程序更新</h2><p class="panel-sub">节点通过心跳获取已校验的程序，现有连接结束后安装。手动下发只针对选定版本，不改变自动下发设置。</p></div>
 {{if and $d.Super $d.Catalog}}<form method="post"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="secondary btn-sm" name="action" value="refresh-release"{{if $d.Catalog.Syncing}} disabled{{end}}>检查并同步发布版本</button></form>{{end}}</div>
 {{with $d.Catalog}}
   {{if .Version}}<p>可下发版本 <strong>{{.Version}}</strong></p>{{else}}<p>管理端尚未缓存已验证的发布版本。</p>{{end}}
@@ -70,6 +70,13 @@
 {{if .Beat.Platform}}<small>{{.Beat.Platform}}</small>{{end}}
 <small>自动下发：{{if .AutoUpdate}}已开启{{else}}已关闭{{end}}</small>
 <small>{{template "relay-update-state" .}}</small>
+{{if .ManualUpdateVersion}}<small role="status">手动下发 {{.ManualUpdateVersion}} · {{if and $d.Catalog (ne .ManualUpdateVersion $d.Catalog.Version)}}版本已变更，请重新选择{{else}}等待运行版本确认{{end}}</small>{{end}}
+{{if $d.Super}}
+{{if .DispatchVersion}}<form method="post" class="inline"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="version" value="{{.DispatchVersion}}">
+<button class="btn-sm" name="action" value="send-update" aria-label="向{{.Name}}手动下发 {{.DispatchVersion}}">手动下发 {{.DispatchVersion}}</button></form>{{end}}
+{{if .ManualUpdateVersion}}<form method="post" class="inline"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="version" value="{{.ManualUpdateVersion}}">
+<button class="secondary btn-sm" name="action" value="cancel-update" aria-label="撤销向{{.Name}}手动下发 {{.ManualUpdateVersion}}">撤销手动下发</button></form>{{end}}
+{{end}}
 {{if $d.Super}}<form method="post" class="inline"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
 {{if .AutoUpdate}}<button class="secondary btn-sm" name="action" value="disable-auto-update" aria-label="暂停向{{.Name}}自动下发更新">暂停自动下发</button>
 {{else}}<button class="secondary btn-sm" name="action" value="enable-auto-update" aria-label="向{{.Name}}自动下发更新">开启自动下发</button>{{end}}</form>{{end}}</td>

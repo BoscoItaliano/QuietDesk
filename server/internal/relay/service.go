@@ -82,6 +82,7 @@ type Node struct {
 	Beat                      Beat
 	UsageConfigured           bool
 	AutoUpdate                bool
+	ManualUpdateVersion       string
 }
 
 type Service struct {
@@ -115,14 +116,14 @@ func (s *Service) TicketKeys(ctx context.Context) ([]wire.SigningKey, error) {
 	return tickets, err
 }
 
-const nodeFields = `id,name,address,region,cert_sha256,enabled,health_json,heartbeat_json,usage_key_ciphertext IS NOT NULL,auto_update`
+const nodeFields = `id,name,address,region,cert_sha256,enabled,health_json,heartbeat_json,usage_key_ciphertext IS NOT NULL,auto_update,manual_update_version`
 
 type scanner interface{ Scan(...any) error }
 
 func readNode(row scanner) (Node, error) {
 	var node Node
 	var raw, beat []byte
-	if err := row.Scan(&node.ID, &node.Name, &node.Address, &node.Region, &node.CertSHA256, &node.Enabled, &raw, &beat, &node.UsageConfigured, &node.AutoUpdate); err != nil {
+	if err := row.Scan(&node.ID, &node.Name, &node.Address, &node.Region, &node.CertSHA256, &node.Enabled, &raw, &beat, &node.UsageConfigured, &node.AutoUpdate, &node.ManualUpdateVersion); err != nil {
 		return node, err
 	}
 	if err := json.Unmarshal(beat, &node.Beat); err != nil {
@@ -180,6 +181,8 @@ func (s *Service) upsert(ctx context.Context, node Node, register bool) (Node, s
 		saved, err = readNode(tx.QueryRowContext(ctx, `INSERT INTO relay_nodes(id,name,address,region,cert_sha256,enabled)
 			VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,address=excluded.address,
 			region=excluded.region,cert_sha256=excluded.cert_sha256,enabled=excluded.enabled,
+			manual_update_version=CASE WHEN enabled AND excluded.enabled AND address=excluded.address AND cert_sha256 IS excluded.cert_sha256
+			THEN manual_update_version ELSE '' END,
 			health_json=CASE WHEN address=excluded.address AND cert_sha256 IS excluded.cert_sha256 AND enabled=excluded.enabled
 			THEN health_json ELSE '{}' END RETURNING `+nodeFields,
 			node.ID, node.Name, node.Address, node.Region, node.CertSHA256, node.Enabled))
@@ -253,8 +256,9 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 func (s *Service) SetEnabled(ctx context.Context, id string, enabled bool) error {
 	return store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
 		var changed string
-		if err := tx.QueryRowContext(ctx, `UPDATE relay_nodes SET enabled=?,health_json=CASE WHEN enabled=? THEN health_json ELSE '{}' END
-			WHERE id=? RETURNING id`, enabled, enabled, id).Scan(&changed); err != nil {
+		if err := tx.QueryRowContext(ctx, `UPDATE relay_nodes SET enabled=?,health_json=CASE WHEN enabled=? THEN health_json ELSE '{}' END,
+			manual_update_version=CASE WHEN ? THEN manual_update_version ELSE '' END
+			WHERE id=? RETURNING id`, enabled, enabled, enabled, id).Scan(&changed); err != nil {
 			return err
 		}
 		return (audit.Log{Clock: s.Ring.Clock}).Write(ctx, tx, audit.Entry{ActorKind: "service", ActorID: s.ServerID,
@@ -273,6 +277,37 @@ func (s *Service) SetAutoUpdate(ctx context.Context, id string, enabled bool) er
 			action = "relay.auto-update.enable"
 		}
 		return (audit.Log{Clock: s.Ring.Clock}).Write(ctx, tx, audit.Entry{ActorKind: "service", ActorID: s.ServerID, Action: action, Target: changed})
+	})
+}
+
+var ErrManualUpdateUnavailable = errors.New("requested relay release is no longer eligible")
+
+// SetManualUpdate pins a single verified release. A stale admin page must never
+// authorize a newer release, or cancel a different operator's newer request.
+func (s *Service) SetManualUpdate(ctx context.Context, id, version string, cancel bool) error {
+	if !protocol.ValidRelayVersion(version) {
+		return ErrManualUpdateUnavailable
+	}
+	return store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
+		node, err := readNode(tx.QueryRowContext(ctx, "SELECT "+nodeFields+" FROM relay_nodes WHERE id=?", id))
+		if err != nil {
+			return err
+		}
+		target, action := version, "relay.update.request"
+		if cancel {
+			if node.ManualUpdateVersion != version {
+				return ErrManualUpdateUnavailable
+			}
+			target, action = "", "relay.update.cancel"
+		} else if !node.Enabled || !node.UsageConfigured || node.Beat.At == 0 || node.ManualUpdateVersion == version ||
+			s.Updates == nil || len(s.Updates.offer(node.Beat, false, version)) == 0 {
+			return ErrManualUpdateUnavailable
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE relay_nodes SET manual_update_version=? WHERE id=?", target, id); err != nil {
+			return err
+		}
+		return (audit.Log{Clock: s.Ring.Clock}).Write(ctx, tx, audit.Entry{ActorKind: "service", ActorID: s.ServerID,
+			Action: action, Target: id, Detail: map[string]any{"version": version}})
 	})
 }
 

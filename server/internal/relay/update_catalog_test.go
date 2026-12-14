@@ -223,12 +223,42 @@ func TestNodeUpdateUsesSignedHeartbeatAndServesOnlyOfferedArchitecture(t *testin
 	if _, _, err := svc.OpenNodeUpdate(t.Context(), sign("QuietDesk relay update download v1", data), data); err == nil {
 		t.Fatal("served binary after policy disabled")
 	}
-	if err := svc.SetAutoUpdate(t.Context(), "rtest", true); err != nil {
+	if err := svc.SetManualUpdate(t.Context(), "rtest", "2.0.0", false); err == nil {
+		t.Fatal("accepted stale release selection")
+	}
+	queue := func(cancel bool) {
+		t.Helper()
+		if err := svc.SetManualUpdate(t.Context(), "rtest", release.Version, cancel); err != nil {
+			t.Fatal(err)
+		}
+	}
+	queue(false)
+	if len(beatRequest()) == 0 || len(beatRequest()) == 0 {
+		t.Fatal("one-off offer must survive download and subsequent idle checks")
+	}
+	manual, _, err := svc.OpenNodeUpdate(t.Context(), sign("QuietDesk relay update download v1", data), data)
+	if err != nil {
 		t.Fatal(err)
 	}
+	manual.Close()
+	queue(true)
+	if len(beatRequest()) != 0 {
+		t.Fatal("revoked offer still visible")
+	}
+	if _, _, err := svc.OpenNodeUpdate(t.Context(), sign("QuietDesk relay update download v1", data), data); err == nil {
+		t.Fatal("revoked download accepted")
+	}
+	queue(false)
 	beat.RelayVersion = release.Version
 	if offer := beatRequest(); len(offer) != 0 {
 		t.Fatal("up-to-date node received its own version")
+	}
+	node, err = svc.Get(t.Context(), "rtest")
+	if err != nil || node.AutoUpdate || node.ManualUpdateVersion != "" {
+		t.Fatal("confirmed update left a persistent authorization")
+	}
+	if err := svc.SetManualUpdate(t.Context(), "rtest", release.Version, false); err == nil {
+		t.Fatal("allowed a same-version reinstall")
 	}
 }
 

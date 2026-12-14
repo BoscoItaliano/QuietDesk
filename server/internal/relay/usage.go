@@ -183,11 +183,19 @@ func (s *Service) AcceptHeartbeat(ctx context.Context, identity protocol.UsageAu
 			return err
 		}
 		var enabled, automatic bool
-		if err := tx.QueryRowContext(ctx, "UPDATE relay_nodes SET heartbeat_json=? WHERE id=? RETURNING enabled,auto_update", string(raw), identity.Node).Scan(&enabled, &automatic); err != nil {
+		var target string
+		if err := tx.QueryRowContext(ctx, "UPDATE relay_nodes SET heartbeat_json=? WHERE id=? RETURNING enabled,auto_update,manual_update_version", string(raw), identity.Node).Scan(&enabled, &automatic, &target); err != nil {
 			return err
 		}
-		if enabled && automatic && s.Updates != nil {
-			offer = s.Updates.offer(state)
+		// Download and staging are not installation. Wait for the new worker's signed heartbeat.
+		if target != "" && (state.RelayVersion == target || protocol.IsNewerRelayVersion(state.RelayVersion, target)) {
+			if _, err := tx.ExecContext(ctx, "UPDATE relay_nodes SET manual_update_version='' WHERE id=?", identity.Node); err != nil {
+				return err
+			}
+			target = ""
+		}
+		if enabled && (automatic || target != "") && s.Updates != nil {
+			offer = s.Updates.offer(state, automatic, target)
 		}
 		return nil
 	})
@@ -212,10 +220,10 @@ func (s *Service) OpenNodeUpdate(ctx context.Context, identity protocol.UsageAut
 		if err != nil {
 			return err
 		}
-		if !node.Enabled || !node.AutoUpdate || !node.Beat.Fresh(s.Ring.Clock.Now()) || s.Updates == nil {
+		if !node.Enabled || !node.Beat.Fresh(s.Ring.Clock.Now()) || s.Updates == nil {
 			return errUpdateUnavailable
 		}
-		file, size, err = s.Updates.openUpdate(node.Beat, download.SHA256)
+		file, size, err = s.Updates.openUpdate(node, download.SHA256)
 		return err
 	})
 	if err != nil && file != nil {
