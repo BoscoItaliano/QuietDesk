@@ -51,7 +51,7 @@ func TestPublicDirectRequiresBothServerAndCallerSupport(t *testing.T) {
 	for _, server := range []bool{false, true} {
 		for _, client := range []bool{false, true} {
 			k, _ := lineTestKernel(t, lineFixtureOptions{publicDirect: server})
-			waitLineCheck(t, "directory", func() bool { return len(k.Snapshot().Devices) == 2 })
+			waitLineCheck(t, "directory and running node", func() bool { return len(k.Snapshot().Devices) == 2 && lineState(k) == "running" })
 			plan, err := k.RouteBatchWithPublicDirect(t.Context(), routePeer, true, "preferred", client)
 			if err != nil {
 				t.Fatal(err)
@@ -73,6 +73,30 @@ func TestPublicDirectRequiresBothServerAndCallerSupport(t *testing.T) {
 				t.Fatalf("same-account numeric ID plan = %+v, error %v, want %+v", byID, err, plan)
 			}
 		}
+	}
+}
+
+func TestSlowLineAndRelayPreparation(t *testing.T) {
+	for _, usable := range []bool{true, false} {
+		k, f := lineTestKernel(t, lineFixtureOptions{relayReady: usable, relayQuota: !usable})
+		waitLineCheck(t, "directory and running node", func() bool { return len(k.Snapshot().Devices) == 2 && lineState(k) == "running" })
+		f.nodes.SetStatus("platform", kernel.NodeStatus{State: "Running", IP: "100.64.0.92", Problem: kernel.NodeProblemDisconnected})
+		waitLineCheck(t, "line reports the lost connection", func() bool { return k.Snapshot().Lines[0].Message != "" })
+		want := "relay"
+		if !usable {
+			want = "line"
+			go func() {
+				time.Sleep(900 * time.Millisecond)
+				f.nodes.SetPeer(netip.MustParseAddr("100.64.0.51"), true)
+			}()
+		}
+		start := time.Now()
+		plan, err := k.RouteBatch(t.Context(), routePeer, true, "lines")
+		wait := time.Since(start)
+		if err != nil || len(plan.Routes) != 1 || plan.Routes[0].Kind != want || f.viewerTickets.Load() != 1 || wait < 450*time.Millisecond || wait > 3*time.Second {
+			t.Fatalf("expected %s, got %d routes after %s with %d requests: %v", want, len(plan.Routes), wait, f.viewerTickets.Load(), err)
+		}
+		t.Logf("%s selected after %s", want, wait)
 	}
 }
 

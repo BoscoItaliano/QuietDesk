@@ -51,31 +51,46 @@ func (k *Kernel) RouteBatch(ctx context.Context, uuid string, ticketRelay bool, 
 // lineReconnectWait bounds how long a connection waits for account lines that are still coming up.
 var lineReconnectWait = 10 * time.Second
 
+type pendingRelay struct {
+	done       chan struct{}
+	generation uint64
+	ticket     wire.RelayTicketResponse
+	err        error
+}
+
 func (k *Kernel) RouteBatchWithPublicDirect(ctx context.Context, uuid string, ticketRelay bool, stage string, publicDirect bool) (RoutePlan, error) {
 	if !wire.ValidDeviceUUID(uuid) || (stage != "" && stage != "preferred" && stage != "lines" && stage != "relay") {
 		return RoutePlan{}, ErrInvalid
 	}
+	var prepared *pendingRelay
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	switch stage {
 	case "lines":
-		k.awaitPendingLines(ctx, uuid)
+		prepared = k.awaitPendingLines(ctx, uuid, ticketRelay)
 	case "":
 		// A caller that takes every route at once waits only when nothing direct or already connected can carry it.
-		if plan, err := k.routeBatch(ctx, uuid, false, "preferred", publicDirect); err != nil || len(plan.Routes) == 0 {
-			k.awaitPendingLines(ctx, uuid)
+		if plan, err := k.routeBatch(ctx, uuid, false, "preferred", publicDirect, nil); err != nil || len(plan.Routes) == 0 {
+			prepared = k.awaitPendingLines(ctx, uuid, ticketRelay)
 		}
 	}
-	return k.routeBatch(ctx, uuid, ticketRelay, stage, publicDirect)
+	if err := ctx.Err(); err != nil {
+		return RoutePlan{}, err
+	}
+	return k.routeBatch(ctx, uuid, ticketRelay, stage, publicDirect, prepared)
 }
 
 // awaitPendingLines gives the lines shared with the target a moment to connect. The target is online
 // according to the server, so a line that is still starting or has lost its connection is rechecked at
 // once and waited for, instead of being left out of the route plan.
-func (k *Kernel) awaitPendingLines(ctx context.Context, uuid string) {
+func (k *Kernel) awaitPendingLines(ctx context.Context, uuid string, ticketRelay bool) (prepared *pendingRelay) {
 	type endpoint struct {
 		line string
 		ip   netip.Addr
 	}
 	deadline := time.Now().Add(lineReconnectWait)
+	prepareAt := time.Now().Add(500 * time.Millisecond)
+	var available <-chan struct{}
 	kicked := false
 	for {
 		k.mu.Lock()
@@ -122,6 +137,9 @@ func (k *Kernel) awaitPendingLines(ctx context.Context, uuid string) {
 			k.invalidateLinesLocked()
 			k.notifyLocked()
 		}
+		eligible := ticketRelay && k.state.Info.Features.PlatformRelay && target.Relay != nil && target.Relay.Online &&
+			uuid != k.state.Identity.UUID && target.Port > 0
+		generation := k.generation
 		k.mu.Unlock()
 		if !pending {
 			return
@@ -135,15 +153,30 @@ func (k *Kernel) awaitPendingLines(ctx context.Context, uuid string) {
 		if wait <= 0 {
 			return
 		}
+		// Only a pending line with no usable peer merits speculative work. The
+		// account request never opens a desktop circuit or submits a user secret.
+		if eligible && prepared == nil && !time.Now().Before(prepareAt) {
+			prepared = &pendingRelay{done: make(chan struct{}), generation: generation}
+			available = prepared.done
+			go func(p *pendingRelay) {
+				p.ticket, p.err = k.ViewerTicket(ctx, uuid, "")
+				close(p.done)
+			}(prepared)
+		}
 		select {
 		case <-ctx.Done():
 			return
+		case <-available:
+			available = nil
+			if eligible && prepared.err == nil && prepared.ticket.Node == target.Relay.Node {
+				return
+			}
 		case <-time.After(min(wait, 250*time.Millisecond)):
 		}
 	}
 }
 
-func (k *Kernel) routeBatch(ctx context.Context, uuid string, ticketRelay bool, stage string, publicDirect bool) (RoutePlan, error) {
+func (k *Kernel) routeBatch(ctx context.Context, uuid string, ticketRelay bool, stage string, publicDirect bool, prepared *pendingRelay) (RoutePlan, error) {
 	if !wire.ValidDeviceUUID(uuid) || (stage != "" && stage != "preferred" && stage != "lines" && stage != "relay") {
 		return RoutePlan{}, ErrInvalid
 	}
@@ -253,7 +286,20 @@ func (k *Kernel) routeBatch(ctx context.Context, uuid string, ticketRelay bool, 
 			result.NextStage = "relay"
 		}
 	} else if useRelay {
-		ticket, err := k.ViewerTicket(ctx, uuid, "")
+		var ticket wire.RelayTicketResponse
+		if prepared == nil {
+			ticket, err = k.ViewerTicket(ctx, uuid, "")
+		} else {
+			select {
+			case <-ctx.Done():
+				return RoutePlan{}, ctx.Err()
+			case <-prepared.done:
+				if prepared.generation != active.generation {
+					return RoutePlan{}, ErrNotLogged
+				}
+				ticket, err = prepared.ticket, prepared.err
+			}
+		}
 		if err == nil && ticket.Node == target.Relay.Node {
 			result.Routes = append(result.Routes, Route{Kind: "relay", RelayRoute: &ticket.RelayRoute, UDP: target.UDP})
 		} else if serviceCode(err) == wire.CodeQuotaExceeded {

@@ -45,6 +45,7 @@ type lineFixture struct {
 	private          ed25519.PrivateKey
 	legacy           bool
 	relayQuota       bool
+	relayReady       bool
 	publicDirect     bool
 	mode             atomic.Int32
 	enrolled         atomic.Int32
@@ -65,6 +66,7 @@ type lineFixture struct {
 type lineFixtureOptions struct {
 	legacy              bool
 	relayQuota          bool
+	relayReady          bool
 	publicDirect        bool
 	failLogin           bool
 	emitAssignmentEvent bool
@@ -79,7 +81,7 @@ func lineTestKernel(t *testing.T, options lineFixtureOptions) (*kernel.Kernel, *
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &lineFixture{public: public, private: private, legacy: options.legacy, relayQuota: options.relayQuota, publicDirect: options.publicDirect, nodes: nodetest.New("100.64.0.92"),
+	f := &lineFixture{public: public, private: private, legacy: options.legacy, relayQuota: options.relayQuota, relayReady: options.relayReady, publicDirect: options.publicDirect, nodes: nodetest.New("100.64.0.92"),
 		listStarted: make(chan struct{}, 1), listCanceled: make(chan struct{}, 1),
 		personal: options.personal, personalReported: make(map[string]int)}
 	if options.emitAssignmentEvent {
@@ -126,7 +128,8 @@ func (f *lineFixture) serve(w http.ResponseWriter, r *http.Request) {
 	case "/api/v1/server/info":
 		value = wire.ServerInfo{ServerID: lineIssuer, Name: "Fixture", Registration: "closed", Time: now,
 			WebURL: "http://" + r.Host, CertKeys: []wire.SigningKey{{KID: "key1", Pub: wire.EncodeB64U(f.public)}},
-			Policy: wire.ServerPolicy{CertTTL: 86400, PresenceInterval: 30}, Features: wire.ServerFeatures{PlatformRelay: f.relayQuota, PublicDirect: f.publicDirect}}
+			TicketKeys: []wire.SigningKey{{KID: "key1", Pub: wire.EncodeB64U(f.public)}},
+			Policy:     wire.ServerPolicy{CertTTL: 86400, PresenceInterval: 30}, Features: wire.ServerFeatures{PlatformRelay: f.relayQuota || f.relayReady, PublicDirect: f.publicDirect}}
 	case "/api/v1/auth/login":
 		var req wire.LoginRequest
 		if json.NewDecoder(r.Body).Decode(&req) != nil {
@@ -173,13 +176,27 @@ func (f *lineFixture) serve(w http.ResponseWriter, r *http.Request) {
 				Caps: []string{"host", "qdax1"}, LAN: []string{"fd00::14", "192.168.3.4", "192.168.3.5", "192.168.3.6"},
 				Lines: []wire.DirectoryLine{{Line: "platform", IP: "100.64.0.51"}}},
 		}}
-		if f.relayQuota {
+		if f.relayQuota || f.relayReady {
 			directory.Devices[1].Relay = &wire.RelayPresence{Node: "rquota", Online: true}
 		}
 		directory.Devices[1].PublicDirect = &wire.PublicDirectEndpoint{IP: "93.184.216.34", Port: 15908}
 		value = directory
 	case "/api/v1/relay/tickets":
 		f.viewerTickets.Add(1)
+		if f.relayReady {
+			f.mu.Lock()
+			viewer := f.device.UUID
+			f.mu.Unlock()
+			ticket, err := wire.SignRelayTicket(wire.RelayTicket{Version: 1, KID: "key1", Issuer: lineIssuer, Node: "rquota",
+				Kind: wire.TicketViewer, DeviceUUID: viewer, Target: routePeer, ExpiresAt: now + 120}, f.private)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			value = wire.RelayTicketResponse{RelayRoute: wire.RelayRoute{Node: "rquota", Endpoint: "tls://relay.example.test:7443",
+				DeviceID: routePeer, Ticket: ticket}, Exp: now + 120}
+			break
+		}
 		if !f.relayQuota {
 			w.WriteHeader(http.StatusNotFound)
 			return
