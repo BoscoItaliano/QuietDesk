@@ -616,9 +616,7 @@ public final class MainActivity extends Activity {
             files.setContentDescription("管理「" + title + "」的文件");
             files.setOnClickListener(view -> {
                 if (DeviceRoute.available(route.resolve(AccountManager.get(this).state()))) {
-                    startActivity(route.put(new Intent(this, AccountFilesActivity.class))
-                            .putExtra(AccountFilesActivity.EXTRA_PEER, uuid)
-                            .putExtra(AccountFilesActivity.EXTRA_NAME, title));
+                    AccountFilesActivity.open(this, route, title);
                 } else {
                     Toast.makeText(this, "设备状态已变化，请刷新后重试。", Toast.LENGTH_SHORT).show();
                 }

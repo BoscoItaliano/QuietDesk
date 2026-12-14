@@ -8,6 +8,9 @@ import UniformTypeIdentifiers
 
 extension MobileOutgoingFiles: Transferable {
     static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .movie) { received in
+            try MobileOutgoingFiles(copying: [received.file])
+        }
         FileRepresentation(importedContentType: .image) { received in
             try MobileOutgoingFiles(copying: [received.file])
         }

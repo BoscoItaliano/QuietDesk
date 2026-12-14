@@ -189,9 +189,7 @@ public final class DeviceDetailsActivity extends Activity {
     private void openFiles() {
         JSONObject peer = current();
         if (!DeviceRoute.available(peer)) { unavailable(); return; }
-        startActivity(route.put(new Intent(this, AccountFilesActivity.class))
-                .putExtra(AccountFilesActivity.EXTRA_PEER, route.uuid())
-                .putExtra(AccountFilesActivity.EXTRA_NAME, name(peer)));
+        AccountFilesActivity.open(this, route, name(peer));
     }
 
     private void unavailable() {

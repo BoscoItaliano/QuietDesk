@@ -2,6 +2,7 @@ package local.quietdesk.mobile.session;
 
 import android.app.Activity;
 import local.quietdesk.mobile.account.DeviceRoute;
+import local.quietdesk.mobile.files.TransferHistory;
 import android.app.Instrumentation;
 import android.content.Context;
 import android.os.Build;
@@ -52,6 +53,7 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             onMain(this::virtualMouse);
             onMain(this::pointerButtons);
             onMain(this::deviceRoutes);
+            onMain(this::fileTasks);
             result.putString("stream", "\nPASS Android MotionEvent collaboration checks and RWP78 input routes\n");
             finish(Activity.RESULT_OK, result);
         } catch (Throwable error) {
@@ -66,6 +68,32 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             try { action.run(); } catch (Throwable error) { failure.set(error); }
         });
         if (failure.get() != null) throw new AssertionError(failure.get());
+    }
+
+    private void fileTasks() {
+        TransferHistory records = new TransferHistory();
+        require(records.items().isEmpty(), "empty chooser created a transfer");
+        long sending = records.begin("fixture", true, -1);
+        require(records.active().total() == -1, "unknown size was estimated");
+        records.progress(sending, null, 60, 60, "发送");
+        require(records.active() != null, "100% without remote commit");
+        records.sent(sending, 60);
+        records.stop(sending, "刷新失败");
+        require(records.items().get(0).group() == TransferHistory.Group.SENT, "commit lost on refresh failure");
+        long saving = records.begin("download", false, 1);
+        records.progress(saving, null, 1, 1, "待保存");
+        records.sent(saving, 1);
+        require(records.active() != null, "downloaded before local save");
+        records.stop(saving, "取消");
+        records.saved(saving, 1);
+        require(records.items().get(0).group() == TransferHistory.Group.INCOMPLETE, "late save revived a cancelled task");
+        for (int i = 0; i < 101; i++) {
+            long id = records.begin("zero", false, 0);
+            records.progress(saving, "stale", 1, 1, "过期");
+            records.saved(id, 0);
+        }
+        require(records.items().size() == 100 && records.items().get(0).name().equals("zero")
+                && records.items().get(0).group() == TransferHistory.Group.RECEIVED, "file history boundary");
     }
 
     private void deviceRoutes() {
