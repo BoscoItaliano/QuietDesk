@@ -1,3 +1,16 @@
+{{define "brand"}}
+<a class="brand" href="/">
+  <svg width="34" height="34" viewBox="0 0 36 36" aria-hidden="true">
+    <rect width="36" height="36" rx="10" fill="currentColor"/>
+    <g fill="none" stroke="white" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M15 24H9a3 3 0 0 1-3-3V11a3 3 0 0 1 3-3h17a3 3 0 0 1 3 3v5M12 28h7"/>
+      <path fill="white" stroke-width="1.3" d="m17 15 13 6-6 2-2 6Z"/>
+    </g>
+  </svg>
+  <strong>QuietDesk</strong>
+</a>
+{{end}}
+
 {{define "layout"}}
 <!doctype html>
 <html lang="zh-CN">
@@ -13,29 +26,16 @@
 {{if not .Session}}
 <div class="auth-shell">
   <aside class="auth-showcase" aria-label="QuietDesk">
-    <header class="mast auth-mast">
-      <a class="brand" href="/">
-        <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="19" height="13" rx="3"/><path d="M8 21h8m-4-4.5V21m-3-10.5 2 2 4-4"/></svg></span>
-        <span class="brand-copy"><strong>QuietDesk</strong><small>账号服务</small></span>
-      </a>
-    </header>
+    {{template "brand"}}
     <div class="showcase-body">
-      <p class="showcase-kicker">QUIETDESK / CONTROL PLANE</p>
-      <h2 class="showcase-title">统一管理<br>远程连接。</h2>
-      <p class="showcase-desc">从设备资产、公共网络到平台中继，在同一控制台查看状态与审计记录。</p>
-      <svg class="showcase-art" viewBox="0 0 540 330" fill="none" stroke="currentColor" aria-hidden="true" focusable="false">
-        <circle cx="270" cy="168" r="72" opacity=".42"/><circle cx="270" cy="168" r="102" opacity=".28"/><circle cx="270" cy="168" r="132" opacity=".14"/>
-        <path d="M94 86l176 82 162-111M270 168l144 90m-144-90L104 270M94 86l10 184m328-213-18 201" stroke-dasharray="5 7" opacity=".65"/>
-        <g fill="#28618e"><circle cx="94" cy="86" r="15"/><circle cx="432" cy="57" r="15"/><circle cx="414" cy="258" r="15"/><circle cx="104" cy="270" r="15"/><rect x="230" y="128" width="80" height="80" rx="22"/></g>
-        <g fill="currentColor" stroke="none"><circle cx="94" cy="86" r="4"/><circle cx="432" cy="57" r="4"/><circle cx="414" cy="258" r="4"/><circle cx="104" cy="270" r="4"/></g>
-        <g stroke-width="3" stroke-linecap="round"><rect x="249" y="149" width="42" height="28" rx="6"/><path d="m269 169 20 19m-32-31h20"/></g>
-      </svg>
+      <img src="/static/devices.svg" width="360" height="290" alt="">
+      <h2>远程连接，集中管理</h2>
+      <p>查看设备状态，管理网络与中继，追踪每一次连接。</p>
     </div>
   </aside>
   <div class="auth-stage">
     <main class="narrow auth-main">
       <div class="auth-header">
-        <span class="eyebrow">QuietDesk · 账号服务</span>
         <h1>{{.Title}}</h1>
         <p class="page-lead">{{pageLead .View false .Title}}</p>
       </div>
@@ -53,20 +53,19 @@
 {{else}}
 {{$adminShell := and .IsAdmin (not .Session.SetupOnly) (ne .Session.Account.Role "user")}}
 <div class="console-shell{{if $adminShell}} admin-shell{{end}}">
-  <aside class="rail" aria-label="侧边主导航">
+  <aside class="rail" id="site-rail" aria-label="侧边主导航">
     <div class="rail-head">
-      <a class="brand" href="/">
-        <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="19" height="13" rx="3"/><path d="M8 21h8m-4-4.5V21m-3-10.5 2 2 4-4"/></svg></span>
-        <span class="brand-copy"><strong>QuietDesk</strong><small>{{if $adminShell}}管理控制台{{else}}个人空间{{end}}</small></span>
-      </a>
-      {{if and (not .Session.SetupOnly) (ne .Session.Account.Role "user")}}
-      <div class="mode-switch" role="navigation" aria-label="工作区切换">
-        <a href="/admin" class="{{if .IsAdmin}}is-active{{end}}"{{if .IsAdmin}} aria-current="page"{{end}}>管理控制台</a>
-        <a href="/me" class="{{if not .IsAdmin}}is-active{{end}}"{{if not .IsAdmin}} aria-current="page"{{end}}>个人空间</a>
-      </div>
-      {{end}}
+      {{template "brand"}}
+      <button class="icon-button rail-close" type="button" data-rail-close aria-label="关闭导航">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12m0-12L6 18"/></svg>
+      </button>
     </div>
-
+    {{if $adminShell}}
+    <label class="nav-search" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg>
+      <input type="search" placeholder="搜索菜单" aria-label="搜索管理菜单" autocomplete="off">
+    </label>
+    {{end}}
     <div class="rail-scroll">
       {{if $adminShell}}
       <nav class="admin-nav" aria-label="管理后台导航">
@@ -92,6 +91,7 @@
           <a href="/admin/audit"{{if navActive $.Path "/admin/audit"}} class="is-active" aria-current="page"{{end}}><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M3.5 2h6.3l2.7 2.7V14h-9V2Z"/><path d="M5.8 7h4.4M5.8 9.8h4.4M5.8 4.6h2.2"/></svg><span>审计记录</span></a>
         </div>
       </nav>
+      <p class="nav-empty" role="status" hidden>未找到匹配的菜单</p>
       {{else if not .Session.SetupOnly}}
       <nav class="personal-nav" aria-label="个人空间侧栏">
         <div class="nav-group">
@@ -118,37 +118,52 @@
         </div>
         <form method="post" action="/logout" class="logout-form">
           <input type="hidden" name="csrf" value="{{.CSRF}}">
-          <button class="quiet" type="submit" title="退出登录">退出</button>
+          <button class="icon-button" type="submit" title="退出登录" aria-label="退出登录">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h5m-1-8h12m-5-5 5 5-5 5"/></svg>
+          </button>
         </form>
       </div>
     </div>
   </aside>
 
+  <div class="rail-backdrop" data-rail-close></div>
   <div class="workspace-stage">
-    <header class="mast topbar">
+    <header class="topbar">
       <div class="topbar-crumbs" aria-label="页面路径">
-        <span class="crumb-root">QuietDesk</span>
-        <span class="crumb-sep" aria-hidden="true">/</span>
-        <span class="crumb-section">{{if $adminShell}}管理控制台{{else}}个人中心{{end}}</span>
-        <span class="crumb-sep" aria-hidden="true">/</span>
+        <button class="icon-button rail-toggle" type="button" data-rail-toggle aria-controls="site-rail" aria-label="切换导航" hidden>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M10 4v16"/></svg>
+        </button>
+        {{template "brand"}}
+        <span class="crumb-root">{{if $adminShell}}管理控制台{{else}}个人空间{{end}}</span>
+        <svg class="crumb-sep" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
         <strong class="crumb-current"{{with .ContentLanguage}} lang="{{.}}"{{end}}>{{.Title}}</strong>
       </div>
-      {{if not .Session.SetupOnly}}
-      <nav class="topbar-links" aria-label="账号导航">
-        <span class="env-pill"><span class="env-dot" aria-hidden="true"></span>TLS · 审计保护中</span>
-        <a href="/me"{{if not .IsAdmin}} class="is-active"{{end}}>个人空间</a>
-        {{if ne .Session.Account.Role "user"}}<a href="/admin" class="topbar-switch{{if .IsAdmin}} is-active{{end}}">管理后台</a>{{end}}
+      {{if and (not .Session.SetupOnly) (ne .Session.Account.Role "user")}}
+      <nav class="mode-switch" aria-label="工作区切换">
+        <a href="/admin"{{if $adminShell}} aria-current="true"{{end}}>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 8 3v5c0 5-3 8-8 10-5-2-8-5-8-10V6Z"/><path d="m9 12 2 2 4-4"/></svg>管理后台
+        </a>
+        <a href="/me"{{if not $adminShell}} aria-current="true"{{end}}>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 7 0 0 1 16 0"/></svg>个人空间
+        </a>
       </nav>
       {{end}}
     </header>
 
     <main class="workspace-main" id="workspace">
       <div class="page-hero">
-        <div class="page-hero-copy"{{with .ContentLanguage}} lang="{{.}}"{{end}}>
-          {{if $adminShell}}<div class="eyebrow">{{if or (eq .View "overview") (eq .View "accounts") (eq .View "account") (eq .View "devices")}}概览与资产{{else if or (eq .View "relays") (eq .View "networks") (eq .View "traffic") (eq .View "sessions")}}网络与调度{{else}}安全与治理{{end}}</div>{{end}}
+        <div{{with .ContentLanguage}} lang="{{.}}"{{end}}>
           <h1>{{.Title}}</h1>
           {{with pageLead .View $adminShell .Title}}<p class="page-lead">{{.}}</p>{{end}}
         </div>
+        {{if and $adminShell (eq .View "overview")}}
+        <div class="overview-tools">
+          <span><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="16" rx="3"/><path d="M8 3v5m8-5v5M4 11h16"/></svg>{{formatDate .Data.Day}} UTC</span>
+          <a class="btn-secondary" href="/admin" aria-label="刷新运营概览"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10a8 8 0 1 0-.5 6M20 4v6h-6"/></svg>刷新</a>
+        </div>
+        {{else if and $adminShell (eq .View "accounts")}}
+        <a class="btn-primary" href="#create-account"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14m-7-7h14"/></svg>创建账号</a>
+        {{end}}
       </div>
       {{if .Message}}<p class="notice" role="status">{{.Message}}</p>{{end}}
       {{if .Problem}}<p class="problem" role="alert"{{with .ContentLanguage}} lang="{{.}}"{{end}}>{{.Problem}}</p>{{end}}

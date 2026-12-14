@@ -12,7 +12,7 @@
 {{end}}
 
 {{define "relay-docker-enrollment"}}
-<div class="panel install-launch"><div><h2>Docker 安装与迁移</h2><p class="panel-sub">安装平台中继，或为已通过此管理端安装的容器启用托管更新。</p></div><button type="button" data-open-enrollment="relay-enrollment" aria-haspopup="dialog">生成中继命令</button></div>
+<div class="panel install-launch" id="relay-install"><div><h2>Docker 安装与迁移</h2><p class="panel-sub">安装平台中继，或为已通过此管理端安装的容器启用托管更新。</p></div><button type="button" data-open-enrollment="relay-enrollment" aria-haspopup="dialog">生成中继命令</button></div>
 <dialog class="enrollment-dialog" id="relay-enrollment" aria-labelledby="relay-enrollment-title">
 <div class="dialog-header"><div><span class="eyebrow">平台中继</span><h2 id="relay-enrollment-title">Docker 安装与迁移</h2></div><button type="button" class="secondary btn-sm" data-close-enrollment autofocus>关闭</button></div>
 <p class="panel-sub">填入节点可达的 IP 或域名和端口，放行对应的 TCP 和 UDP。安装命令从管理端下载已验证的中继镜像。节点使用自动生成并固定指纹的证书，仅接受平台票据。</p>

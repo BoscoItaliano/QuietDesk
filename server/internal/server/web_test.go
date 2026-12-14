@@ -147,7 +147,23 @@ func TestWebSetupRoleFencesAndSecurityHeaders(t *testing.T) {
 	userBrowser.get("/admin", http.StatusForbidden)
 	adminBrowser := newBrowser(f)
 	adminBrowser.login(admin.Username, syntheticPass, "")
-	adminBrowser.get("/admin", http.StatusOK)
+	day := f.clock().UTC().Format(time.DateOnly)
+	for _, operator := range []struct {
+		browser *browserFixture
+		super   bool
+	}{{b, true}, {adminBrowser, false}} {
+		body := operator.browser.get("/admin", http.StatusOK).body
+		for _, path := range []string{"/admin/networks", "/admin/settings", "/admin/upgrade"} {
+			if strings.Contains(body, `href="`+path+`"`) != operator.super {
+				t.Fatalf("incorrect dashboard access to %s for superadmin=%t", path, operator.super)
+			}
+		}
+		for _, link := range []string{"/admin/devices?online=yes", "/admin/audit?q=auth.login", "/admin/sessions?from=" + day + "&amp;to=" + day} {
+			if !strings.Contains(body, `href="`+link+`"`) {
+				t.Errorf("missing dashboard link to %s", link)
+			}
+		}
+	}
 	adminBrowser.get("/admin/networks", http.StatusForbidden)
 	adminBrowser.get("/admin/settings", http.StatusForbidden)
 	var superID string

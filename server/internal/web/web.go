@@ -126,7 +126,7 @@ var templates = template.Must(template.New("pages").Funcs(template.FuncMap{
 		switch view {
 		case "auth":
 			switch title {
-			case "创建超级管理员", "初始化服务":
+			case "创建超级管理员", "初始化服务", "初始化账号服务":
 				return "配置对外访问基地址并初始化首个超级管理员账号"
 			case "注册账号", "注册":
 				return "创建新的 QuietDesk 成员账号以接入设备与组网线路"
@@ -137,45 +137,45 @@ var templates = template.Must(template.New("pages").Funcs(template.FuncMap{
 			case "重置密码":
 				return "验证邮箱身份并设置新的高强度账号密码"
 			default:
-				return "使用成员或管理员凭据安全登录 QuietDesk 控制平面"
+				return "使用 QuietDesk 账号进入个人空间或管理后台"
 			}
 		case "organizations":
 			return ""
 		case "overview":
 			if admin {
-				return "实时掌握全网设备在线率、ID 连接会话吞吐、Headscale 节点池容量与中继健康度"
+				return ""
 			}
 			return "查看当前账号关联设备、公共网络接入状态与今日平台中继流量配额"
 		case "accounts":
-			return "集中检索平台成员账号、分配管理员角色并管控账号启用状态"
+			return "查找成员，管理角色、权限和账号状态。"
 		case "account":
-			return "精细化配置单账号角色权限、设备并发上限、中继流量配额及安全凭据"
+			return "设置账号权限、设备上限和中继配额。"
 		case "devices":
 			if admin {
-				return "跨账号检索全平台登记终端，监控客户端版本分布、在线心跳与强制下线操作"
+				return "按账号、平台或在线状态查找已登记的设备。"
 			}
 			return "管理当前账号名下的已登记设备、在线状态与登录审批请求"
 		case "networks":
-			return "编排 Headscale 公共控制平面实例池、监控节点容量水位与跨实例平滑迁移"
+			return "管理 Headscale 实例，查看可用容量和节点分配。"
 		case "relays":
-			return "管理平台 TLS 票据中继集群、同步签名公钥文件并执行节点连通性探测"
+			return "查看中继节点的运行状态、版本和连接能力。"
 		case "traffic":
-			return "按 UTC 自然日汇总平台中继与公共节点 DERP 转发流量，排除局域网和 P2P 直连。"
+			return "按 UTC 自然日查看中继转发和公共线路直连流量。"
 		case "sessions":
 			if admin {
-				return "按账号、设备、时段与结果检索全平台 ID 连接记录，支持管理员强制回收会话"
+				return "查询 ID 连接记录，查看结果或结束进行中的会话。"
 			}
 			return "查看当前账号参与的主控与被控远程连接历史记录"
 		case "invites":
-			return "签发具备次数与时效约束的注册邀请码，跟踪使用进度与到期状态"
+			return "创建注册邀请码，查看剩余次数和到期时间。"
 		case "settings":
-			return "统一治理两步验证策略、SMTP 邮件投递、客户端准入基线、速率限制与数据留存"
+			return "配置账号安全、邮件、连接策略和数据留存。"
 		case "abuse":
-			return "处置异常账号与设备封禁、维护 IP 及邮箱域名黑名单并审理用户举报工单"
+			return "处理举报，管理账号、设备、IP 和邮箱域名的拦截规则。"
 		case "audit":
-			return "全量追溯关键管理动作、认证事件与策略变更轨迹，支持按条件筛选与 CSV 导出"
+			return "查找登录、管理操作和策略变更记录，可导出为 CSV。"
 		case "upgrade":
-			return "检测 GitHub 容器仓库新版本镜像，支持一键平滑软升级与健康检查自动回滚"
+			return "检查容器镜像版本，查看升级进度和健康检查结果。"
 		case "enroll":
 			return "通过一次性加密二维码或设备短码将新终端安全绑定至当前账号"
 		case "security":

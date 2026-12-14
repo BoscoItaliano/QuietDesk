@@ -21,6 +21,7 @@ import (
 )
 
 type overview struct {
+	Day                    int64
 	Admin                  bool
 	Username, Network      string
 	Devices, Online, Today int
@@ -39,7 +40,7 @@ func (w *Web) admin(response http.ResponseWriter, request *http.Request, session
 		return
 	}
 	now := w.Clock.Now().UTC().Truncate(24 * time.Hour)
-	data := overview{Admin: true, Username: session.Account.Username, Devices: list.Total, Online: list.OnlineCount}
+	data := overview{Admin: true, Day: now.Unix(), Username: session.Account.Username, Devices: list.Total, Online: list.OnlineCount}
 	if err = w.DB.QueryRowContext(ctx, `SELECT count(*) FROM audit WHERE at>=? AND action='auth.login'`, now.Unix()).Scan(&data.Today); err == nil {
 		data.Instances, err = w.Lines.ListInstances(ctx)
 	}
@@ -59,7 +60,7 @@ func (w *Web) admin(response http.ResponseWriter, request *http.Request, session
 		w.fail(response, request, session, err)
 		return
 	}
-	w.render(response, request, http.StatusOK, Page{Title: "管理后台", View: "overview", Session: session, Data: data})
+	w.render(response, request, http.StatusOK, Page{Title: "运营概览", View: "overview", Session: session, Data: data})
 }
 
 type accountItem struct {

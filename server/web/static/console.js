@@ -91,6 +91,8 @@ for (const button of document.querySelectorAll("[data-copy]")) {
       await navigator.clipboard.writeText(field.value);
       status.textContent = "已复制";
     } catch {
+      const details = field.closest("details");
+      if (details) details.open = true;
       field.focus();
       field.select();
       status.textContent = "已选中文本，请使用系统复制命令。";
@@ -211,4 +213,74 @@ if (upgradeRoot && upgradeRoot.dataset.busy === "true") {
   };
 
   window.setTimeout(pollUpgrade, 1200);
+}
+
+// Keep navigation available inline if scripting is disabled.
+const shell = document.querySelector(".console-shell");
+if (shell) {
+  const toggle = shell.querySelector("[data-rail-toggle]");
+  const stage = shell.querySelector(".workspace-stage");
+  const rail = shell.querySelector(".rail");
+  const compact = window.matchMedia("(max-width: 980px)");
+  const showRail = open => {
+    const modal = compact.matches && open;
+    toggle.setAttribute("aria-expanded", String(open));
+    rail.hidden = !open;
+    stage.inert = modal;
+    shell.classList.toggle("rail-open", modal);
+    if (modal) rail.querySelector(".rail-close").focus();
+  };
+  toggle.hidden = false;
+  shell.classList.add("with-toggle");
+  showRail(!compact.matches);
+  compact.addEventListener("change", () => showRail(!compact.matches));
+  toggle.addEventListener("click", () => showRail(rail.hidden));
+  const closeRail = () => {
+    showRail(false);
+    toggle.focus();
+  };
+  for (const close of shell.querySelectorAll("[data-rail-close]")) {
+    close.addEventListener("click", closeRail);
+  }
+
+  const search = rail.querySelector(".nav-search input");
+  if (search) {
+    const groups = rail.querySelectorAll(".nav-group");
+    const empty = rail.querySelector(".nav-empty");
+    search.parentElement.hidden = false;
+    search.addEventListener("input", () => {
+      const term = search.value.trim().toLowerCase();
+      for (const group of groups) {
+        for (const link of group.querySelectorAll("a")) {
+          link.hidden = !link.textContent.toLowerCase().includes(term);
+        }
+        group.hidden = !group.querySelector("a:not([hidden])");
+      }
+      empty.hidden = !!rail.querySelector(".nav-group:not([hidden])");
+    });
+    search.addEventListener("keydown", event => {
+      if (event.key === "Enter" && !event.isComposing && search.value.trim()) {
+        rail.querySelector(".nav-group a:not([hidden])")?.click();
+      }
+    });
+  }
+  rail.addEventListener("keydown", event => {
+    if (event.key !== "Escape" || event.isComposing || !compact.matches) return;
+    if (event.target === search && search.value) return;
+    closeRail();
+  });
+}
+
+// Reuse the rendered column names on narrow screens. No JS keeps a scrollable table.
+for (const table of document.querySelectorAll(".admin-shell .record-panel table")) {
+  const headers = table.tHead?.rows[0]?.cells;
+  if (!headers || !table.tBodies.length) continue;
+  for (const row of table.tBodies[0].rows) {
+    let column = 0;
+    for (const cell of row.cells) {
+      if (cell.colSpan === 1 && headers[column]) cell.dataset.column = headers[column].textContent.trim();
+      column += cell.colSpan;
+    }
+  }
+  table.classList.add("responsive-table");
 }

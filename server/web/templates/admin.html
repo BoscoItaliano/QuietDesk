@@ -28,7 +28,7 @@
 <td class="col-actions">{{if .Manageable}}<a class="btn-secondary btn-sm" href="/admin/accounts/{{.ID}}">管理</a>{{end}}</td></tr>{{else}}
 <tr>
 <td colspan="6" class="empty-cell">没有匹配的账号</td></tr>{{end}}</tbody></table></div></section>
-<section class="panel">
+<section class="panel" id="create-account">
 <div class="panel-head"><div><h2>创建账号</h2><p class="panel-sub">手动开通新成员或管理员账号并下发初始登录密码</p></div></div>
 <form method="post" class="form-grid">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
