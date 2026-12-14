@@ -1871,7 +1871,7 @@ async fn viewer_session<S: ViewerSink>(
     let packets = Arc::new(DecodeQueue::new(window::MAX_BUFFERED_BYTES));
     let lease = crate::playback::AttemptGuard(packets.clone());
     let (acknowledgements, acknowledged) = mpsc::unbounded_channel();
-    let (finished, decode_result) = tokio::sync::oneshot::channel();
+    let (finished, mut decode_result) = tokio::sync::oneshot::channel();
     let (ready, decode_ready) = tokio::sync::oneshot::channel();
     let (decode_queue, decode_sink) = (packets.clone(), sink.clone());
     let decoding = std::thread::Builder::new().name("decode".to_string()).spawn(move || {
@@ -1887,17 +1887,25 @@ async fn viewer_session<S: ViewerSink>(
             reason: format!("无法启动解码线程：{error}"), access_problem: None, host_ended: false, retryable: false, local_stop: false
         };
     }
-    let (hevc_decodable, av1_decodable, main10_pq) = match tokio::time::timeout(Duration::from_secs(8), decode_ready).await {
-        Ok(Ok(caps)) => caps,
-        Ok(Err(_)) => {
-            return match decode_result.await {
-                Ok(Err(error)) => error.into(),
-                _ => DeskError::platform("视频解码已停止").into(),
-            };
+    // Startup failures can take time to tear down a driver too. Bound both
+    // paths by the same deadline and let the user leave before either returns.
+    let startup = tokio::time::timeout(Duration::from_secs(8), async {
+        match decode_ready.await {
+            Ok(caps) => Ok(caps),
+            Err(_) => match (&mut decode_result).await {
+                Ok(Err(error)) => Err(error),
+                _ => Err(DeskError::platform("视频解码已停止")),
+            },
         }
-        Err(_) => return DeskError::platform("启动视频解码器超时，请检查媒体功能包和显卡驱动").into(),
+    });
+    let (hevc_decodable, av1_decodable, main10_pq) = match attempt.prepare(startup).await {
+        Ok(Ok(Ok(caps))) => caps,
+        Ok(Ok(Err(error))) => return error.into(),
+        Ok(Err(_)) => return DeskError::platform("启动视频解码器超时，请检查媒体功能包和显卡驱动").into(),
+        Err(stopped) => return stopped,
     };
     let (peer, incoming) = peer::spawn_with_initial_message(stream, PeerConfig::default(), initial_hello);
+    let transport = crate::playback::Transport(peer);
     let ViewerSessionOptions { display_window, route_allows_print, observe_round_trip } = options;
     let pdf_print = route_allows_print && display_window.is_none() && !crate::managed::is_managed_app();
     let mut platform = WindowsViewer {
@@ -1914,10 +1922,11 @@ async fn viewer_session<S: ViewerSink>(
         pdf_print,
         observe_round_trip,
     };
-    let mut end = attempt.run(peer.clone(), incoming, &mut platform, acknowledged).await;
+    let mut end = attempt.run(transport.0.clone(), incoming, &mut platform, acknowledged).await;
     drop(lease);
     // The driver may still be draining. It no longer owns publication rights.
-    let (_, decode_result) = tokio::join!(peer.finished(), tokio::time::timeout(Duration::from_secs(2), decode_result));
+    let budget = Duration::from_secs(2);
+    let (_, decode_result) = tokio::join!(transport.finish(budget), tokio::time::timeout(budget, decode_result));
     if end.retryable
         && let Ok(Ok(Err(error))) = decode_result
     {

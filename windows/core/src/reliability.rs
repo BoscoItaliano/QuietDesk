@@ -9,7 +9,7 @@ use crate::viewer::{self, ViewerCommand, ViewerEnd, ViewerPlatform};
 use std::future::Future;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc};
 
 const STABLE_CONNECTION: Duration = Duration::from_secs(30);
 
@@ -63,6 +63,7 @@ impl RetryBackoff {
 pub(crate) struct AttemptProgress {
     pub(crate) hello: OnceLock<Instant>,
     pub(crate) end: OnceLock<Instant>,
+    stop_opening: Notify,
 }
 
 /// The command queue and negotiated lifetime of one authenticated connection.
@@ -79,6 +80,17 @@ pub struct Attempt {
 impl Attempt {
     pub(crate) fn new(quality: StreamSettings, commands: mpsc::UnboundedReceiver<ViewerCommand>) -> Self {
         Self { quality, video_scenario: None, confirm_quality: false, commands, progress: Arc::default(), auxiliary: None, datagram: None }
+    }
+
+    /// Wait for an attempt's transport or platform setup before the command
+    /// loop starts. Cancellation is local to this attempt and must not consume
+    /// any queued quality, display or other viewer commands.
+    pub async fn prepare<T>(&self, work: impl Future<Output = T>) -> std::result::Result<T, ViewerEnd> {
+        tokio::select! {
+            biased;
+            _ = self.progress.stop_opening.notified() => Err(ViewerEnd::stopped("已断开连接")),
+            result = work => Ok(result),
+        }
     }
 
     /// Start from the last accepted preference of a viewer that tracks quality replies.
@@ -218,15 +230,11 @@ where
         let (commands, queue) = mpsc::unbounded_channel();
         let attempt = Attempt::new(supervisor.quality, queue);
         let progress = attempt.progress.clone();
-        let (cancel, cancelled) = oneshot::channel::<()>();
         let connection = async {
-            let stream = tokio::select! {
-                biased;
-                _ = cancelled => return ViewerEnd::stopped("已断开连接"),
-                result = connect() => match result {
-                    Ok(stream) => stream,
-                    Err(error) => return ViewerEnd::from(error),
-                }
+            let stream = match attempt.prepare(connect()).await {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(error)) => return ViewerEnd::from(error),
+                Err(stopped) => return stopped,
             };
             session(stream, attempt).await
         };
@@ -241,7 +249,7 @@ where
                         Action::AttentionChanged if supervisor.idle && recovering && progress.hello.get().is_none() => None,
                         _ => continue,
                     };
-                    let _ = cancel.send(());
+                    progress.stop_opening.notify_one();
                     let _ = commands.send(ViewerCommand::Disconnect);
                     let end = connection.await;
                     if !end.retryable && !end.local_stop { return end; }
@@ -272,16 +280,55 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), future).await.expect("recovery did not respond to the control")
     }
 
+    #[tokio::test]
+    async fn cancelling_after_transport_setup_interrupts_a_stalled_device() {
+        for close_channel in [false, true] {
+            let (input, queue) = mpsc::unbounded_channel();
+            let mut input = Some(input);
+            let end = completes(run(
+                QUALITY,
+                true,
+                queue,
+                |_| panic!("a local stop must not retry"),
+                || ready(Ok(())),
+                |(), attempt| {
+                    let control = input.take().unwrap();
+                    async move {
+                        if !close_channel {
+                            control.send(ViewerCommand::Disconnect.into()).unwrap();
+                        }
+                        drop(control);
+                        attempt.prepare(pending::<()>()).await.unwrap_err()
+                    }
+                },
+            ))
+            .await;
+            assert!(end.local_stop && !end.retryable);
+        }
+    }
+
+    #[tokio::test]
+    async fn preparing_an_attempt_keeps_commands_and_does_not_inherit_a_previous_stop() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let first = Attempt::new(QUALITY, rx);
+        first.progress.stop_opening.notify_one();
+        assert!(first.prepare(ready(1)).await.unwrap_err().local_stop);
+        let mut next = Attempt::new(QUALITY, first.commands);
+        tx.send(ViewerCommand::Pause(true)).unwrap();
+        assert_eq!(next.prepare(ready(2)).await.unwrap(), 2);
+        assert!(matches!(next.commands.try_recv(), Ok(ViewerCommand::Pause(true))));
+    }
+
     #[test]
     fn rapid_disconnects_keep_their_backoff_until_a_session_was_stable() {
         let mut backoff = RetryBackoff::default();
         let start = Instant::now();
         for expected in [1, 2, 4, 8, 16, 30, 30] {
             assert_eq!(backoff.next().as_secs(), expected);
-            let progress = AttemptProgress { hello: start.into(), end: (start + Duration::from_secs(29)).into() };
+            let progress = AttemptProgress { hello: start.into(), end: (start + Duration::from_secs(29)).into(), ..Default::default() };
             backoff.finished(&progress);
         }
-        let stable = AttemptProgress { hello: start.into(), end: (start + Duration::from_secs(30)).into() };
+        let stable = AttemptProgress { hello: start.into(), end: (start + Duration::from_secs(30)).into(), ..Default::default() };
         backoff.finished(&stable);
         assert_eq!(backoff.next().as_secs(), 1);
         assert_eq!(backoff.attempt, 1);
