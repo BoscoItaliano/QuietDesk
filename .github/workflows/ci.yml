@@ -42,6 +42,7 @@ jobs:
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: tailnet/go.mod
+          cache: ${{ runner.environment == 'github-hosted' }}
           cache-dependency-path: |
             tailnet/go.sum
             server/go.sum
@@ -73,6 +74,7 @@ jobs:
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: tailnet/go.mod
+          cache: ${{ runner.environment == 'github-hosted' }}
           cache-dependency-path: tailnet/go.sum
       - name: Install pinned Rust toolchain
         run: |
@@ -228,6 +230,7 @@ jobs:
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: tailnet/go.mod
+          cache: ${{ runner.environment == 'github-hosted' }}
           cache-dependency-path: tailnet/go.sum
       - name: Verify relay build toolchain
         run: go version

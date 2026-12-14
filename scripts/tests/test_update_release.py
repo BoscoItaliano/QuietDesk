@@ -71,8 +71,25 @@ class UpdateBuildConfigurationTests(unittest.TestCase):
 class UpdateReleaseWorkflowTests(unittest.TestCase):
     def setUp(self):
         self.workflow = (ROOT / ".github/workflows/release.yml").read_text()
-        jobs = self.workflow.split("\njobs:\n", 1)[1]
-        self.jobs = dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  \S|\Z)", jobs))
+        self.jobs = self.workflow_jobs(self.workflow)
+
+    @staticmethod
+    def workflow_jobs(workflow):
+        jobs = workflow.split("\njobs:\n", 1)[1]
+        return dict(re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  \S|\Z)", jobs))
+
+    def test_local_mac_jobs_use_hosted_only_go_caching(self):
+        ci_jobs = self.workflow_jobs((ROOT / ".github/workflows/ci.yml").read_text())
+        for jobs in (self.jobs, ci_jobs):
+            go_steps = [
+                (name, step) for name, job in jobs.items() if "needs.select-macos.outputs.routes" in job
+                for step in job.split("\n      - ") if "uses: actions/setup-go@" in step
+            ]
+            self.assertTrue(go_steps)
+            for name, step in go_steps:
+                with self.subTest(job=name):
+                    self.assertIn("cache: ${{ runner.environment == 'github-hosted' }}",
+                                  [line.strip() for line in step.splitlines()])
 
     def test_windows_portable_prefers_its_selected_runner_and_falls_back_to_hosted_intel(self):
         self.assertIn("runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').windows-portable || 'macos-26-intel' }}",
