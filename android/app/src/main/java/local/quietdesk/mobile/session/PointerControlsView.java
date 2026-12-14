@@ -5,29 +5,50 @@ import android.content.res.Configuration;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RectF;
+import android.graphics.drawable.InsetDrawable;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import java.util.function.IntConsumer;
+import local.quietdesk.mobile.R;
 
 final class PointerControlsView extends FrameLayout {
     private final Disc left;
     private final Disc right;
     private final Disc middle;
+    private final ImageView launcher;
     private final Wheel wheel;
 
-    PointerControlsView(Context context, IntConsumer click, IntConsumer scroll) {
+    PointerControlsView(Context context, IntConsumer click, IntConsumer scroll, Runnable expandMouse) {
         super(context);
         left = new Disc(context, 0, () -> click.accept(0));
         right = new Disc(context, 1, () -> click.accept(1));
         middle = new Disc(context, 2, () -> click.accept(2));
+        launcher = SessionWidgets.icon(context, R.drawable.qd_session_mouse, SessionPalette.LABEL);
+        launcher.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
+        launcher.setContentDescription("展开虚拟鼠标");
+        launcher.setBackground(new InsetDrawable(SessionWidgets.shape(context, SessionPalette.LAUNCHER, 20), SessionWidgets.dp(context, 4)));
+        int padding = SessionWidgets.dp(context, 12);
+        launcher.setPadding(padding, padding, padding, padding);
+        launcher.setOnClickListener(v -> expandMouse.run());
         wheel = new Wheel(context, scroll);
         int size = SessionWidgets.dp(context, 52);
         addView(left, new FrameLayout.LayoutParams(size, size));
         addView(right, new FrameLayout.LayoutParams(size, size));
-        addView(middle, new FrameLayout.LayoutParams(SessionWidgets.dp(context, 48), SessionWidgets.dp(context, 48)));
-        addView(wheel, new FrameLayout.LayoutParams(SessionWidgets.dp(context, 48), SessionWidgets.dp(context, 118)));
+        int sideSize = SessionWidgets.dp(context, 48);
+        addView(middle, new FrameLayout.LayoutParams(sideSize, sideSize));
+        addView(launcher, new FrameLayout.LayoutParams(sideSize, sideSize));
+        addView(wheel, new FrameLayout.LayoutParams(sideSize, SessionWidgets.dp(context, 118)));
+    }
+
+    void setMode(boolean direct, boolean showVirtualMouse) {
+        int buttons = direct ? GONE : VISIBLE;
+        left.setVisibility(buttons);
+        right.setVisibility(buttons);
+        middle.setVisibility(buttons);
+        launcher.setVisibility(direct && showVirtualMouse ? VISIBLE : GONE);
     }
 
     @Override protected void onSizeChanged(int w, int h, int oldw, int oldh) {
@@ -43,11 +64,13 @@ final class PointerControlsView extends FrameLayout {
         midParams.rightMargin = SessionWidgets.dp(getContext(), 54);
         midParams.topMargin = center - mid / 2;
         middle.setLayoutParams(midParams);
+        launcher.setLayoutParams(new FrameLayout.LayoutParams(midParams));
         int trackHeight = SessionWidgets.dp(getContext(), 118);
         FrameLayout.LayoutParams wheelParams = new FrameLayout.LayoutParams(SessionWidgets.dp(getContext(), 48), trackHeight, Gravity.TOP | Gravity.END);
         wheelParams.rightMargin = SessionWidgets.dp(getContext(), 1);
         wheelParams.topMargin = center - trackHeight / 2;
         wheel.setLayoutParams(wheelParams);
+        wheel.reset();
     }
 
     private FrameLayout.LayoutParams position(int width, int height, int gravity, int offset, int top, int bottom) {
@@ -113,6 +136,23 @@ final class PointerControlsView extends FrameLayout {
             setOnClickListener(v -> scroll.accept(3));
         }
 
+        @Override public void onVisibilityAggregated(boolean visible) {
+            super.onVisibilityAggregated(visible);
+            if (!visible) reset();
+        }
+
+        @Override public void onWindowFocusChanged(boolean focused) {
+            super.onWindowFocusChanged(focused);
+            if (!focused) reset();
+        }
+
+        private void reset() {
+            dragging = false;
+            removeCallbacks(repeat);
+            displacement = 0;
+            invalidate();
+        }
+
         @Override protected void onDraw(Canvas canvas) {
             float w = getWidth(), h = getHeight();
             float left = (w - SessionWidgets.dp(getContext(), 30)) / 2;
@@ -148,10 +188,7 @@ final class PointerControlsView extends FrameLayout {
                     return true;
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_CANCEL:
-                    dragging = false;
-                    removeCallbacks(repeat);
-                    displacement = 0;
-                    invalidate();
+                    reset();
                     return true;
                 default:
                     return true;

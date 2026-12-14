@@ -221,7 +221,6 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private Button computerKeyboardTab;
     private PointerControlsView pointerControls;
     private VirtualMouseView virtualMouse;
-    private ImageView mouseLauncher;
     private TextView draggingLabel;
     private ImageView restoreToolsBtn;
     private LinearLayout operationsBtn;
@@ -909,7 +908,11 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void buildMouseControls() {
-        pointerControls = new PointerControlsView(this, touchController::clickMouseButton, touchController::rollMouseWheel);
+        pointerControls = new PointerControlsView(this, touchController::clickMouseButton, touchController::rollMouseWheel, () -> {
+            expandedVirtualMouse = true;
+            updateMouseControls();
+            virtualMouse.post(virtualMouse::positionPointer);
+        });
         stageLayout.addView(pointerControls, new FrameLayout.LayoutParams(-1, -1));
         virtualMouse = new VirtualMouseView(this, new VirtualMouseView.Actions() {
             @Override public float[] clamp(float x, float y) {
@@ -933,20 +936,6 @@ public final class SessionActivity extends Activity implements TouchInputControl
         mouseParams.bottomMargin = dp(24);
         stageLayout.addView(virtualMouse, mouseParams);
 
-        mouseLauncher = SessionWidgets.icon(this, R.drawable.qd_session_mouse, SessionPalette.LABEL);
-        mouseLauncher.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
-        mouseLauncher.setContentDescription("展开虚拟鼠标");
-        mouseLauncher.setBackground(new InsetDrawable(SessionWidgets.shape(this, SessionPalette.LAUNCHER, 20), dp(4)));
-        mouseLauncher.setPadding(dp(12), dp(12), dp(12), dp(12));
-        mouseLauncher.setOnClickListener(v -> {
-            expandedVirtualMouse = true;
-            updateMouseControls();
-            virtualMouse.post(virtualMouse::positionPointer);
-        });
-        FrameLayout.LayoutParams launcherParams = new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER_VERTICAL | Gravity.END);
-        launcherParams.rightMargin = dp(2);
-        stageLayout.addView(mouseLauncher, launcherParams);
-
         draggingLabel = SessionWidgets.text(this, "拖动", 16, SessionPalette.LABEL, true);
         draggingLabel.setPadding(dp(12), dp(6), dp(12), dp(6));
         draggingLabel.setBackground(SessionWidgets.shape(this, SessionPalette.HINT, 6));
@@ -961,10 +950,12 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private void updateMouseControls() {
         boolean direct = touchController.getTouchMode() == TouchInputController.MODE_DIRECT_TOUCH;
         boolean directExpanded = direct && showVirtualMouse && expandedVirtualMouse;
-        boolean show = hudExpanded && canInjectControl();
-        mouseLauncher.setVisibility(show && direct && showVirtualMouse && !expandedVirtualMouse ? View.VISIBLE : View.GONE);
+        boolean show = hudExpanded && canInjectControl() && !operationsVisible && !keyboardPanelVisible
+                && !gameKeysEnabled && !collaboration.isDrawing();
+        if (!show && directExpanded) virtualMouse.cancel();
         virtualMouse.setVisibility(show && directExpanded ? View.VISIBLE : View.GONE);
-        pointerControls.setVisibility(show && !direct && showPointerButtons ? View.VISIBLE : View.GONE);
+        pointerControls.setMode(direct, showVirtualMouse);
+        pointerControls.setVisibility(show && (direct ? !directExpanded : showPointerButtons) ? View.VISIBLE : View.GONE);
         touchController.setDirectMouseExpanded(show && directExpanded);
     }
 
