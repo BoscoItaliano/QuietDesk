@@ -63,7 +63,7 @@ struct MobileSessionContainerView: View {
             keyboardMode == nil && session.collaboration.mode == .mouse
     }
 
-    var body: some View {
+    private var sessionLayout: some View {
         GeometryReader { geometry in
             let showToolbar = connected && !controlsHidden && keyboardMode == nil
             let side = landscape && showToolbar
@@ -83,6 +83,10 @@ struct MobileSessionContainerView: View {
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
         .tint(MobilePalette.Session.accent)
+    }
+
+    private var sessionDialogs: some View {
+        sessionLayout
         .sheet(item: $screenshot) { request in
             MobileSessionFolderPicker { folder in
                 guard screenshot?.id == request.id else { return }
@@ -134,6 +138,10 @@ struct MobileSessionContainerView: View {
             Text(QuietDeskText.format("远端请求发送 %@（共 %@）：%@",
                                      QuietDeskText.count(offer.count, key: "%lld 项"), size, names))
         }
+    }
+
+    private var sessionInput: some View {
+        sessionDialogs
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { setKeyboardMode(nil) }
             if phase == .background { session.sessionTools.stopRecording(reason: "应用已进入后台，录制已停止") }
@@ -164,6 +172,10 @@ struct MobileSessionContainerView: View {
         .onChange(of: showVirtualMouse) { _, enabled in
             if !enabled { virtualMouseExpanded = false }
         }
+    }
+
+    var body: some View {
+        sessionInput
         .onChange(of: session.lastDesktopActionError) { _, error in
             if let error { showMessage("操作失败：\(error)", seconds: 5) }
         }
