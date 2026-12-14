@@ -105,15 +105,14 @@ impl Screenshot {
                 self.invalidate();
             }
             ViewerEvent::SessionUnlock(result)
-                if matches!(
-                    result.outcome,
-                    SessionUnlockOutcome::Unlocked | SessionUnlockOutcome::NotLocked
-                ) =>
+                if self.screen_locked
+                    && matches!(
+                        result.outcome,
+                        SessionUnlockOutcome::Unlocked | SessionUnlockOutcome::NotLocked
+                    ) =>
             {
-                if self.screen_locked {
-                    self.screen_locked = false;
-                    self.invalidate();
-                }
+                self.screen_locked = false;
+                self.invalidate();
             }
             _ => {}
         }
