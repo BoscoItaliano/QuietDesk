@@ -55,6 +55,7 @@ pub mod settings;
 mod site_wake;
 mod system_client;
 mod tailnet;
+mod tray;
 pub mod ui;
 pub mod update;
 pub mod util;

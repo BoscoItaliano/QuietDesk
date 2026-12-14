@@ -28,7 +28,7 @@ use super::util::{display_label, from_wide, wide};
 use super::webview_host::{WM_WEBVIEW_MESSAGE, WM_WEBVIEW_READY, WebViewHost};
 use super::workspace::*;
 use super::workspace_style::{DeviceRow, TextTone};
-use super::{device_table, displays, inject, qr_dialog, relay_dialog};
+use super::{device_table, displays, inject, qr_dialog, relay_dialog, tray};
 use quietdesk_core::display::RemoteDisplayInfo;
 use quietdesk_core::host::{HostCommand, HostEvent, HostOptions, ParticipantAction};
 use quietdesk_core::invitation::ConnectionInvitation;
@@ -492,7 +492,7 @@ impl Main {
         self.sharing = None;
         unsafe {
             let _ = KillTimer(Some(self.window), TIMER_UPDATE_TICK);
-            let _ = PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0));
+            PostQuitMessage(0);
         }
     }
 
@@ -3580,9 +3580,7 @@ impl Main {
             (RESTART_AS_ADMIN, BN_CLICKED) => {
                 if !inject::is_process_elevated() {
                     match inject::restart_as_administrator(self.window) {
-                        Ok(()) => {
-                            let _ = unsafe { PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-                        }
+                        Ok(()) => unsafe { PostQuitMessage(0) },
                         Err(error) => self.set_text(HOST_PRIVILEGE, &error),
                     }
                 }
@@ -4522,6 +4520,7 @@ pub(super) unsafe extern "system" fn local_hardware_approval_event(
 
 struct WindowState {
     workspace: Rc<Workspace>,
+    tray: tray::Tray,
     webview: Option<WebViewHost>,
     last_webview_json: RefCell<String>,
     main: RefCell<Main>,
@@ -4563,12 +4562,42 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             return DefWindowProcW(window, message, wparam, lparam);
         };
         let workspace = &state.workspace;
+        if state.tray.explorer_restarted(message) {
+            if let Ok(main) = state.main.try_borrow() {
+                state.tray.refresh(main.account_share.sharing);
+            }
+            return LRESULT(0);
+        }
         let webview_ready = state.webview.as_ref().is_some_and(WebViewHost::is_visible);
         let release_talk = (message == WM_ACTIVATE && wparam.0 as u16 == WA_INACTIVE as u16) || message == WM_ENTERMENULOOP || message == WM_CANCELMODE;
         if release_talk && let Ok(mut main) = state.main.try_borrow_mut() {
             main.talk_key(false, false);
         }
         match message {
+            WM_CLOSE => {
+                state.tray.hide();
+                return LRESULT(0);
+            }
+            tray::REOPEN => {
+                state.tray.open();
+                return LRESULT(0);
+            }
+            tray::CALLBACK => {
+                if IsWindowEnabled(window).as_bool() {
+                    state.tray.click(lparam);
+                } else {
+                    let _ = SetForegroundWindow(GetLastActivePopup(window));
+                }
+                return LRESULT(0);
+            }
+            WM_SYSCOMMAND if wparam.0 & 0xfff0 == tray::EXIT => {
+                PostQuitMessage(0);
+                return LRESULT(0);
+            }
+            WM_ENDSESSION if wparam.0 != 0 => {
+                state.tray.remove();
+                return DefWindowProcW(window, message, wparam, lparam);
+            }
             WM_PAINT => {
                 if webview_ready {
                     let _ = ValidateRect(Some(window), None);
@@ -4665,6 +4694,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 return DefWindowProcW(window, message, wparam, lparam);
             }
             WM_DESTROY => {
+                state.tray.remove();
                 if let Some(webview) = &state.webview {
                     webview.close();
                 }
@@ -4727,6 +4757,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             webview.post_json(&json!({"event": "nativeLoginClosed", "page": page}));
             webview_action = true;
         }
+        state.tray.refresh(main.account_share.sharing);
         state.sync_webview(&main, webview_action);
         if let Some(prompt) = take_id_prompt(&main.webview_id_prompt)
             && let Some(webview) = state.webview.as_ref().filter(|webview| webview.is_visible())
@@ -4738,9 +4769,8 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
     }
 }
 
-/// Runs the application until its main window closes.
+/// Runs until an explicit quit, update or Windows sign-out.
 pub fn run() {
-    start_logging();
     let apartment = unsafe { windows::Win32::System::Ole::OleInitialize(None) };
     if let Err(error) = unsafe { run_window() } {
         log::error!("the main window could not be created: {error}");
@@ -4753,8 +4783,13 @@ pub fn run() {
 
 unsafe fn run_window() -> windows::core::Result<()> {
     unsafe {
+        let background = std::env::args_os().nth(1).is_some_and(|arg| arg == "--background");
+        let class_name = concat!(env!("QUIETDESK_WINDOWS_APP_ID"), ".Main");
+        let Some(_instance_lock) = tray::Instance::acquire(class_name, background)? else { return Ok(()) };
+        let class_name = wide(class_name);
+        let class = PCWSTR(class_name.as_ptr());
+        start_logging();
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
-        let class = w!("QuietDeskMain");
         let definition = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(window_procedure),
@@ -4854,13 +4889,22 @@ unsafe fn run_window() -> windows::core::Result<()> {
             main.toggle_sharing();
         }
         let webview = WebViewHost::try_create(window);
-        let state =
-            Box::new(WindowState { workspace, webview, last_webview_json: RefCell::new(String::new()), main: RefCell::new(main), pending: RefCell::default() });
+        let state = Box::new(WindowState {
+            workspace,
+            tray: tray::Tray::new(window, definition.hIcon),
+            webview,
+            last_webview_json: RefCell::new(String::new()),
+            main: RefCell::new(main),
+            pending: RefCell::default(),
+        });
         SetWindowLongPtrW(window, GWLP_USERDATA, std::ptr::from_ref(state.as_ref()) as isize);
         let _ = SetTimer(Some(window), TIMER_UPDATE_TICK, 5_000, None);
         let _ = SetTimer(Some(window), TIMER_TAILNET_TICK, 750, None);
-        let minimize = post_update_options.is_some_and(|options| options.minimize_on_launch);
-        let _ = ShowWindow(window, if minimize { SW_SHOWMINNOACTIVE } else { SW_SHOW });
+        let minimize = background || post_update_options.is_some_and(|options| options.minimize_on_launch);
+        let in_tray = state.tray.refresh(state.main.borrow().account_share.sharing);
+        if !minimize || !in_tray {
+            let _ = ShowWindow(window, if minimize { SW_SHOWMINNOACTIVE } else { SW_SHOW });
+        }
         if !minimize && GetActiveWindow() == window && state.webview.is_none() {
             let main = state.main.borrow();
             let initial_focus = if main.settings.connections.is_empty() { ADDRESS } else { DEVICE_TABLE };

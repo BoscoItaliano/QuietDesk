@@ -83,6 +83,8 @@ messages! {
     background_transfer: "后台与传输", "Background & transfers";
     device_id_code: "设备 ID 与验证码", "Device ID & code";
     sharing_on: "本机共享已开启", "Sharing is on";
+    open_app: "打开 QuietDesk", "Open QuietDesk";
+    quit_app: "退出 QuietDesk", "Quit QuietDesk";
     first_share_code: "首次开始共享时生成", "Generated when you start sharing";
     keyboard: "键盘与快捷键", "Keyboard shortcuts";
     connection_defaults: "连接默认项", "Connection defaults";

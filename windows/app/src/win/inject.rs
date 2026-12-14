@@ -95,7 +95,7 @@ fn target_window_elevated(point: Option<POINT>) -> bool {
 pub(super) fn restart_as_administrator(window: HWND) -> std::result::Result<(), String> {
     let exe = std::env::current_exe().map_err(|error| format!("无法定位当前程序路径：{error}"))?;
     let exe_wide = wide(&exe.to_string_lossy());
-    let result = unsafe { ShellExecuteW(Some(window), w!("runas"), PCWSTR(exe_wide.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+    let result = unsafe { ShellExecuteW(Some(window), w!("runas"), PCWSTR(exe_wide.as_ptr()), w!("--quietdesk-admin-restart"), PCWSTR::null(), SW_SHOWNORMAL) };
     if result.0 as isize > 32 { Ok(()) } else { Err("未能获取管理员权限（可能已取消 UAC 提示）".into()) }
 }
 
