@@ -577,6 +577,11 @@ impl Account {
             return Err(disconnected());
         }
         let mut state = self.0.process.lock().unwrap();
+        // A poll or line request can have been waiting here while stop()
+        // removed the last child. It must not launch a replacement.
+        if self.0.stopped.load(Ordering::Acquire) {
+            return Err(disconnected());
+        }
         if let Some(process) = state.process.as_ref().filter(|child| !child.channel.dead.load(Ordering::Acquire)) {
             return Ok(process.channel.clone());
         }
@@ -598,6 +603,9 @@ impl Account {
             }
         }
         channel.send("account.start", startup, START_TIMEOUT)?;
+        if self.0.stopped.load(Ordering::Acquire) {
+            return Err(disconnected());
+        }
         state.process = Some(process);
         Ok(channel)
     }
@@ -788,6 +796,30 @@ impl Drop for ChildProcess {
     }
 }
 
+/// Only used for the private, per-run WinCheck directory after stopping its
+/// helpers. Windows can retain the executable mapping briefly after wait().
+pub(super) fn remove_check_directory(root: PathBuf) -> io::Result<()> {
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, WIN32_ERROR};
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut delay = Duration::from_millis(20);
+    loop {
+        match std::fs::remove_dir_all(&root) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !root.try_exists()? => return Ok(()),
+            Err(error) => {
+                let code = error.raw_os_error().map(|code| WIN32_ERROR(code as u32));
+                if !matches!(code, Some(ERROR_ACCESS_DENIED | ERROR_DIR_NOT_EMPTY | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION))
+                    || Instant::now() >= deadline
+                {
+                    return Err(error);
+                }
+                thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(200));
+            }
+        }
+    }
+}
+
 pub fn verify_helper() -> Result<(), String> {
     let root = std::env::temp_dir().join(format!("QuietDesk-AccountCheck-{}", Uuid::new_v4()));
     let key = *quietdesk_core::PairingKey::generate().map_err(|error| error.to_string())?.bytes();
@@ -841,9 +873,12 @@ pub fn verify_helper() -> Result<(), String> {
             }
         })();
         account.stop();
+        if account.channel().is_ok() || account.0.process.lock().unwrap().process.is_some() {
+            return Err("账号辅助程序停止后仍可接收请求".into());
+        }
         checks
     })();
-    let cleanup = std::fs::remove_dir_all(root);
+    let cleanup = remove_check_directory(root);
     match (result, cleanup) {
         (Err(error), _) => Err(error),
         (Ok(()), Err(error)) => Err(format!("无法清理隔离账号检查：{error}")),
@@ -853,6 +888,23 @@ pub fn verify_helper() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn account_check_waits_for_an_exclusive_file_handle_to_be_released() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = std::env::temp_dir().join(format!("QuietDesk-AccountCheck-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let file = std::fs::File::options().write(true).create_new(true).share_mode(0).open(root.join("fixture")).unwrap();
+        assert!(std::fs::remove_dir_all(&root).is_err());
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(file);
+        });
+        super::remove_check_directory(root.clone()).unwrap();
+        worker.join().unwrap();
+        assert!(!root.try_exists().unwrap());
+        super::remove_check_directory(root).unwrap();
+    }
+
     #[test]
     fn account_helper_starts_routes_concurrent_requests_and_recovers() {
         super::verify_helper().unwrap();

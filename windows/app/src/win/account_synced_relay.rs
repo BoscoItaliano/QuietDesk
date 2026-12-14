@@ -643,7 +643,7 @@ pub fn verify_relay_sync(manifest: &str, password: &str, mut control: impl FnMut
         host.stop();
         checked
     });
-    let _ = std::fs::remove_dir_all(root);
+    let _ = super::account::remove_check_directory(root);
     result
 }
 

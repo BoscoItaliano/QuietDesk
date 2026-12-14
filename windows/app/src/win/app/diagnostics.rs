@@ -149,7 +149,7 @@ pub fn verify_account_host(origin: &str, password: &str) -> std::result::Result<
         host.stop();
         result
     })();
-    let cleanup = std::fs::remove_dir_all(root);
+    let cleanup = crate::win::account::remove_check_directory(root);
     match (result, cleanup) {
         (Err(error), _) => Err(error),
         (Ok(()), Err(error)) => Err(format!("无法清理隔离账号会话检查：{error}")),
@@ -433,6 +433,6 @@ pub fn verify_id_connection(manifest: &str, host_password: &str, viewer_password
         viewer.stop();
         result
     })();
-    let _ = std::fs::remove_dir_all(root);
+    let _ = crate::win::account::remove_check_directory(root);
     result
 }

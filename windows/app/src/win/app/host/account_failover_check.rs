@@ -76,7 +76,7 @@ pub fn verify_account_failover(manifest: &str, password: &str) -> std::result::R
         }
         result
     });
-    let cleanup = std::fs::remove_dir_all(root).map_err(|error| error.to_string());
+    let cleanup = crate::win::account::remove_check_directory(root).map_err(|error| error.to_string());
     result.and(cleanup)
 }
 
