@@ -95,6 +95,7 @@ pub(super) async fn run(instance: Arc<MobileHostInstance>, local_port: u16) {
         *instance.platform_relay.lock().unwrap() = Some(relay.clone());
         let mut reported = None;
         let mut refresh = tokio::time::interval(Duration::from_secs(38));
+        refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         refresh.tick().await;
         loop {
             let online = *changes.borrow_and_update() == RelayHostStatus::Online;
@@ -118,15 +119,19 @@ pub(super) async fn run(instance: Arc<MobileHostInstance>, local_port: u16) {
             }
             tokio::select! {
                 _ = stop.wait_for(|value| *value) => break,
-                updated = states.changed() => if updated.is_err() { break; },
-                changed = changes.changed() => if changed.is_err() { break; },
-                _ = refresh.tick(), if !online => {
-                    if let Ok(next) = ticket(&kernel).await {
-                        if !account_session::same_relay(&installed, &next.route) {
-                            break;
-                        }
-                    }
-                }
+                updated = states.changed() => if updated.is_err() { break; } else { continue; },
+                changed = changes.changed() => if changed.is_err() { break; } else { continue; },
+                _ = refresh.tick(), if !online => {}
+            }
+            // Drop the watch guard before awaiting the kernel and keep shutdown cancellable.
+            let next = tokio::select! {
+                _ = stop.wait_for(|value| *value) => break,
+                result = ticket(&kernel) => result,
+            };
+            if let Ok(next) = next
+                && !account_session::same_relay(&installed, &next.route)
+            {
+                break;
             }
         }
         relay.stop();
