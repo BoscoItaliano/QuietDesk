@@ -453,10 +453,22 @@ impl Theme {
     }
 
     pub(super) fn draw_button(&self, item: &DRAWITEMSTRUCT, kind: ButtonKind) {
+        self.draw_padded_button(item, kind, 10);
+    }
+
+    pub(super) fn draw_padded_button(&self, item: &DRAWITEMSTRUCT, kind: ButtonKind, inset: i32) {
         let length = unsafe { GetWindowTextLengthW(item.hwndItem) } as usize;
         let mut label = vec![0; length + 1];
         let length = unsafe { GetWindowTextW(item.hwndItem, &mut label) } as usize;
-        self.paint_item(item, &mut label[..length], kind);
+        self.paint_item(item, &mut label[..length], kind, inset);
+    }
+
+    // DrawText can select a fallback glyph for the menu triangle. Measure
+    // with the same formatter used to paint it, including in Latin labels.
+    pub(super) fn button_text_width(dc: HDC, label: &mut [u16]) -> i32 {
+        let mut bounds = RECT::default();
+        unsafe { DrawTextW(dc, label, &mut bounds, DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX) };
+        bounds.right - bounds.left
     }
 
     pub(super) fn draw_policy_choice(&self, item: &DRAWITEMSTRUCT, label: &str) {
@@ -488,7 +500,7 @@ impl Theme {
             return;
         }
         let mut label: Vec<u16> = label.encode_utf16().collect();
-        self.paint_item(item, &mut label, ButtonKind::Navigation { selected: false, icon: Some(NavigationIcon::Computer) });
+        self.paint_item(item, &mut label, ButtonKind::Navigation { selected: false, icon: Some(NavigationIcon::Computer) }, 10);
     }
 
     /// Two-line account device row: icon tile, name with a 本机 tag, details, and a status pill on the right.
@@ -594,7 +606,7 @@ impl Theme {
         }
     }
 
-    fn paint_item(&self, item: &DRAWITEMSTRUCT, label: &mut [u16], kind: ButtonKind) {
+    fn paint_item(&self, item: &DRAWITEMSTRUCT, label: &mut [u16], kind: ButtonKind, inset: i32) {
         let dc = item.hDC;
         let palette = &self.palette;
         let has_state = |flag: ODS_FLAGS| item.itemState.0 & flag.0 != 0;
@@ -717,14 +729,13 @@ impl Theme {
         round_box(dc, &bounds, self.scale(12), fill, outline);
 
         let text = if enabled { text } else { palette.disabled };
-        let mut text_bounds = RECT { left: bounds.left + self.scale(10), right: bounds.right - self.scale(10), ..bounds };
+        let mut text_bounds = RECT { left: bounds.left + self.scale(inset), right: bounds.right - self.scale(inset), ..bounds };
         unsafe {
             let saved = SaveDC(dc);
             SelectObject(dc, self.font(role).into());
             SetTextColor(dc, text);
             SetBkMode(dc, TRANSPARENT);
-            let mut text_size = SIZE::default();
-            let _ = GetTextExtentPoint32W(dc, label, &mut text_size);
+            let text_width = Self::button_text_width(dc, label);
             let text_align = if let Some(icon) = icon {
                 let middle = (bounds.top + bounds.bottom) / 2;
                 let icon_and_gap = self.scale(if label.is_empty() { 14 } else { 20 });
@@ -732,7 +743,7 @@ impl Theme {
                 if align == DT_CENTER {
                     let width = bounds.right - bounds.left;
                     let text_space = (width - self.scale(12)).max(0);
-                    let group_width = (text_size.cx + icon_and_gap).min(text_space.max(self.scale(14)));
+                    let group_width = (text_width + icon_and_gap).min(text_space.max(self.scale(14)));
                     icon_left = (bounds.left + bounds.right - group_width) / 2;
                 }
                 let icon_color =
@@ -747,7 +758,7 @@ impl Theme {
                 DrawTextW(dc, label, &mut text_bounds, text_align | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
             }
             if matches!(kind, ButtonKind::Tab { selected: true }) && enabled && !palette.high_contrast {
-                let width = text_size.cx.min((bounds.right - bounds.left - self.scale(20)).max(0));
+                let width = text_width.min((bounds.right - bounds.left - self.scale(20)).max(0));
                 let mid = (bounds.left + bounds.right) / 2;
                 let underline = RECT { left: mid - width / 2, right: mid - width / 2 + width, top: bounds.bottom - self.scale(2), bottom: bounds.bottom };
                 solid_shape(dc, &underline, 0, palette.primary);

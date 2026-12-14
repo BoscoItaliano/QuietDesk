@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_DC_INITIALIZE_MODE_COPY, D2D1_ROUNDED_RECT, ID2D1GdiInteropRenderTarget, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
 };
-use windows::Win32::Graphics::Gdi::{GetDC, GetTextExtentPoint32W, HBRUSH, HDC, InvalidateRect, ReleaseDC, SelectObject};
+use windows::Win32::Graphics::Gdi::{GetDC, HBRUSH, HDC, InvalidateRect, ReleaseDC, SelectObject};
 use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -55,6 +55,9 @@ pub(super) const MENU_DISPLAY_PREVIEWS: usize = 336;
 pub(super) const MENU_DISPLAY_STITCHED: usize = 337;
 
 const TOOLBAR_HEIGHT: i32 = 44;
+const EXTRA_ROW: i32 = 38;
+const BUTTON_INSET: i32 = 8;
+const COMPACT_INSET: i32 = 5;
 const STATUS_HEIGHT: i32 = 32;
 const FULLSCREEN_DOCK_HEIGHT: i32 = 40;
 const FULLSCREEN_DOCK_FLOAT_TOP: i32 = 10;
@@ -187,6 +190,13 @@ impl Mode {
     }
 }
 
+struct ToolbarLayout<const N: usize> {
+    // Offsets relative to the toolbar, widths including padding, and row numbers.
+    buttons: [(i32, i32, i32); N],
+    width: i32,
+    wrapped: bool,
+}
+
 pub(super) struct Chrome {
     pub(super) theme: Theme,
     heading: HWND,
@@ -195,6 +205,7 @@ pub(super) struct Chrome {
     /// The outlines painted behind the two toolbar groups, set by `layout`.
     groups: Cell<[RECT; 2]>,
     compact: Cell<bool>,
+    wrapped: Cell<bool>,
     full_screen: bool,
     full_screen_pinned: bool,
     full_screen_revealed: bool,
@@ -285,6 +296,7 @@ impl Chrome {
                 pin_button,
                 groups: Cell::default(),
                 compact: Cell::new(false),
+                wrapped: Cell::new(false),
                 full_screen: false,
                 full_screen_pinned: true,
                 full_screen_revealed: true,
@@ -336,7 +348,8 @@ impl Chrome {
 
     pub(super) fn viewport(&self, mut client: RECT, full_screen: bool) -> RECT {
         if !full_screen {
-            client.top = self.theme.scale(TOOLBAR_HEIGHT).min(client.bottom);
+            let extra = if self.wrapped.get() { EXTRA_ROW } else { 0 };
+            client.top = self.theme.scale(TOOLBAR_HEIGHT + extra).min(client.bottom);
         }
         if !full_screen || self.recording.is_some() {
             client.bottom = (client.bottom - self.theme.scale(STATUS_HEIGHT)).max(client.top);
@@ -344,32 +357,75 @@ impl Chrome {
         client
     }
 
-    fn measure_button(&self, button: HWND, has_icon: bool) -> i32 {
+    fn label_width(&self, button: HWND) -> i32 {
         unsafe {
             let mut label = [0u16; 32];
             let length = GetWindowTextW(button, &mut label) as usize;
             let dc = GetDC(Some(button));
             let font = SelectObject(dc, self.theme.font(FontRole::Body).into());
-            let mut size = SIZE::default();
-            let _ = GetTextExtentPoint32W(dc, &label[..length], &mut size);
+            let mut width = Theme::button_text_width(dc, &mut label[..length]);
             if button == self.button(MENU_REMOTE_AUDIO) {
                 // The audio control can switch names without a resize.
                 for title in [L::bar_mute, L::bar_unmute] {
-                    let mut alternate = SIZE::default();
-                    let _ = GetTextExtentPoint32W(dc, title.wide().as_wide(), &mut alternate);
-                    size.cx = size.cx.max(alternate.cx);
+                    let title = title.wide();
+                    let text = title.as_wide();
+                    label[..text.len()].copy_from_slice(text);
+                    width = width.max(Theme::button_text_width(dc, &mut label[..text.len()]));
                 }
+            }
+            if button == self.pin_button {
+                // Pinning switches to semibold without resizing the dock.
+                SelectObject(dc, self.theme.font(FontRole::Emphasis).into());
+                width = width.max(Theme::button_text_width(dc, &mut label[..length]));
             }
             SelectObject(dc, font);
             ReleaseDC(Some(button), dc);
-            // Theme::draw_button keeps 10 units clear on each side of the icon and label.
-            size.cx + self.theme.scale(22 + if has_icon { ICON_SPACE } else { 0 })
+            width
         }
     }
 
-    /// The width each toolbar button needs to show its whole label.
-    fn button_widths(&self) -> [i32; TOOLBAR.len()] {
-        self.buttons.map(|button| self.measure_button(button, true))
+    fn button_width(&self, button: HWND, text: i32, compact: bool) -> i32 {
+        let icon = button != self.pin_button && (!compact || button == self.button(MENU_DISCONNECT));
+        let inset = if compact { COMPACT_INSET } else { BUTTON_INSET };
+        text + 2 * self.theme.scale(inset) + self.theme.scale(2) + if icon { self.theme.scale(ICON_SPACE) } else { 0 }
+    }
+
+    // A monitor can have fewer logical pixels than the minimum track size.
+    // Try a tighter single row, then wrap without shrinking the glyphs or hit targets.
+    fn arrange<const N: usize>(&self, order: [(HWND, i32); N], limit: i32, split: usize) -> ToolbarLayout<N> {
+        let labels = order.map(|(button, _)| self.label_width(button));
+        let widths = |compact| std::array::from_fn::<_, N, _>(|i| self.button_width(order[i].0, labels[i], compact));
+        let row_width =
+            |sizes: &[i32; N], start: usize, end: usize| sizes[start..end].iter().sum::<i32>() + order[start..end - 1].iter().map(|(_, gap)| gap).sum::<i32>();
+        let wide = widths(false);
+        let tight = widths(true);
+        let wrapped = row_width(&tight, 0, N) > limit;
+        let end = if wrapped { split } else { N };
+        let needed = |sizes: &[i32; N]| {
+            let first = row_width(sizes, 0, end);
+            if wrapped { first.max(row_width(sizes, split, N)) } else { first }
+        };
+        let compact = needed(&wide) > limit;
+        self.compact.set(compact);
+        let sizes = if compact { tight } else { wide };
+        let width = needed(&sizes).min(limit.max(0));
+        let mut buttons = [(0, 0, 0); N];
+        let mut place = |start: usize, end: usize, row: i32| {
+            let total = row_width(&sizes, start, end);
+            let mut x = (width - total).max(0) / 2;
+            let content = sizes[start..end].iter().sum::<i32>().max(1);
+            let available = (width - total + content).clamp(0, content);
+            for i in start..end {
+                let w = sizes[i] * available / content;
+                buttons[i] = (x, w, row);
+                x += w + order[i].1;
+            }
+        };
+        place(0, end, 0);
+        if wrapped {
+            place(split, N, 1);
+        }
+        ToolbarLayout { buttons, width, wrapped }
     }
 
     pub(super) fn set_heading(&self, name: &str) {
@@ -424,26 +480,14 @@ impl Chrome {
         x >= dock.left && x <= dock.right && y >= dock.top && y <= dock.bottom
     }
 
-    // Keep the disconnect icon distinct even in the compact layout.
-    fn without_optional_icons(&self, mut widths: [i32; TOOLBAR.len()]) -> [i32; TOOLBAR.len()] {
-        let saved = self.theme.scale(22 + ICON_SPACE) - self.theme.scale(22);
-        for (index, width) in widths.iter_mut().enumerate() {
-            if TOOLBAR[index].0 != MENU_DISCONNECT {
-                *width -= saved;
-            }
-        }
-        widths
+    fn row_width(&self, compact: bool) -> i32 {
+        let buttons = self.buttons.map(|button| self.button_width(button, self.label_width(button), compact));
+        let gaps = TOOLBAR.iter().map(|&(_, _, gap)| self.theme.scale(gap)).sum::<i32>();
+        buttons.iter().sum::<i32>() + gaps + 2 * (self.theme.scale(14) + self.theme.scale(GROUP_PAD))
     }
 
     pub(super) fn compact_width(&self) -> i32 {
-        let saved = self.theme.scale(22 + ICON_SPACE) - self.theme.scale(22);
-        self.min_client_width() - saved * (TOOLBAR.len() as i32 - 1)
-    }
-
-    /// The narrowest client area that shows every toolbar label with its icon.
-    pub(super) fn min_client_width(&self) -> i32 {
-        let gaps = TOOLBAR.iter().map(|&(_, _, gap)| self.theme.scale(gap)).sum::<i32>();
-        self.button_widths().iter().sum::<i32>() + gaps + 2 * self.theme.scale(14 + GROUP_PAD)
+        self.row_width(true)
     }
 
     pub(super) unsafe fn layout(&self, client: RECT, full_screen: bool) {
@@ -468,52 +512,35 @@ impl Chrome {
                 }
                 // Order matches macOS FullScreenToolbar: display/quality/input/clipboard | audio/more/settings/pin | exit fullscreen / disconnect
                 let order = [
-                    (self.buttons[0], true, px(2)),
-                    (self.buttons[1], true, px(2)),
-                    (self.buttons[2], true, px(2)),
-                    (self.buttons[3], true, px(11)),
-                    (self.buttons[4], true, px(2)),
-                    (self.buttons[6], true, px(2)),
-                    (self.buttons[7], true, px(2)),
-                    (self.pin_button, false, px(11)),
-                    (self.buttons[5], true, px(2)),
-                    (self.buttons[8], true, 0),
+                    (self.buttons[0], px(2)),
+                    (self.buttons[1], px(2)),
+                    (self.buttons[2], px(2)),
+                    (self.buttons[3], px(11)),
+                    (self.buttons[4], px(2)),
+                    (self.buttons[6], px(2)),
+                    (self.buttons[7], px(2)),
+                    (self.pin_button, px(11)),
+                    (self.buttons[5], px(2)),
+                    (self.buttons[8], 0),
                 ];
-                let mut widths = order.map(|(button, has_icon, _)| self.measure_button(button, has_icon));
-                let gaps: i32 = order.iter().map(|&(_, _, gap)| gap).sum();
                 let pad_x = px(FULLSCREEN_DOCK_PAD_X);
                 let margin = px(16);
-                let max_inner = (client.right - 2 * margin - 2 * pad_x - gaps).max(1);
-                self.compact.set(widths.iter().sum::<i32>() > max_inner);
-                if self.compact.get() {
-                    let saved = px(22 + ICON_SPACE) - px(22);
-                    for ((button, has_icon, _), width) in order.iter().zip(&mut widths) {
-                        if *has_icon && *button != self.button(MENU_DISCONNECT) {
-                            *width -= saved;
-                        }
-                    }
-                }
-                let ideal = widths.iter().sum::<i32>().max(1);
-                let available = ideal.min(max_inner);
-                let dock_width = available + gaps + 2 * pad_x;
+                let layout = self.arrange(order, client.right - 2 * (margin + pad_x), 5);
+                let dock_width = layout.width + 2 * pad_x;
                 let dock_left = ((client.right - dock_width) / 2).max(margin);
                 let dock_top = if self.full_screen_pinned { 0 } else { px(FULLSCREEN_DOCK_FLOAT_TOP) };
-                let dock_height = px(FULLSCREEN_DOCK_HEIGHT);
+                let dock_height = px(FULLSCREEN_DOCK_HEIGHT) * if layout.wrapped { 2 } else { 1 };
                 let dock = RECT { left: dock_left, top: dock_top, right: dock_left + dock_width, bottom: dock_top + dock_height };
                 self.full_screen_dock.set(dock);
-                let mut x = dock.left + pad_x;
-                let button_y = dock.top + (dock_height - px(28)) / 2;
                 let show = SWP_NOACTIVATE | SWP_SHOWWINDOW;
                 let mut dividers = [0, 0];
-                for (index, ((button, _, gap), width)) in order.into_iter().zip(widths).enumerate() {
-                    let w = width * available / ideal;
-                    let _ = SetWindowPos(button, Some(HWND_TOP), x, button_y, w, px(28), show);
-                    if index == 3 {
-                        dividers[0] = x + w + gap / 2;
-                    } else if index == 7 {
-                        dividers[1] = x + w + gap / 2;
+                for (index, ((button, gap), (offset, width, row))) in order.into_iter().zip(layout.buttons).enumerate() {
+                    let x = dock.left + pad_x + offset;
+                    let y = dock.top + row * px(FULLSCREEN_DOCK_HEIGHT) + (px(FULLSCREEN_DOCK_HEIGHT) - px(28)) / 2;
+                    let _ = SetWindowPos(button, Some(HWND_TOP), x, y, width, px(28), show);
+                    if !layout.wrapped && (index == 3 || index == 7) {
+                        dividers[index / 4] = x + width + gap / 2;
                     }
-                    x += w + gap;
                 }
                 self.full_screen_dividers.set(dividers);
                 return;
@@ -523,28 +550,26 @@ impl Chrome {
             self.full_screen_dock.set(RECT::default());
             self.full_screen_dividers.set([0, 0]);
             let edge = inset + px(GROUP_PAD);
-            let gaps = TOOLBAR.iter().map(|&(_, _, gap)| px(gap)).sum::<i32>();
-            let widths = self.button_widths();
-            self.compact.set(widths.iter().sum::<i32>() + 2 * edge + gaps > client.right);
-            let widths = if self.compact.get() { self.without_optional_icons(widths) } else { widths };
-            let ideal = widths.iter().sum::<i32>().max(1);
-            let available = (client.right - 2 * edge - gaps).clamp(0, ideal);
-            let mut x = (client.right - edge - available - gaps).max(edge);
+            let order = std::array::from_fn::<_, { TOOLBAR.len() }, _>(|index| (self.buttons[index], px(TOOLBAR[index].2)));
+            let layout = self.arrange(order, client.right - 2 * edge, GROUP_SPLIT);
+            self.wrapped.set(layout.wrapped);
+            let left = if layout.wrapped { (client.right - layout.width) / 2 } else { client.right - edge - layout.width };
             let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW;
-            let heading_width = x - px(GROUP_PAD) - inset - px(16);
-            let heading_flags = if heading_width >= px(72) { flags } else { hide };
+            let heading_width = left - px(GROUP_PAD) - inset - px(16);
+            let heading_flags = if !layout.wrapped && heading_width >= px(72) { flags } else { hide };
             let _ = SetWindowPos(self.heading, None, inset, px(6), heading_width.max(0), px(32), heading_flags);
-            let band = RECT { top: px(5), bottom: px(39), ..Default::default() };
-            let mut groups = [band; 2];
-            for (index, ((button, width), (_, _, gap))) in self.buttons.into_iter().zip(widths).zip(TOOLBAR).enumerate() {
-                let width = width * available / ideal;
-                let _ = SetWindowPos(button, None, x, px(8), width, px(28), flags);
+            let mut groups = [RECT::default(); 2];
+            for (index, (button, (offset, width, row))) in self.buttons.into_iter().zip(layout.buttons).enumerate() {
+                let x = left + offset;
+                let y = px(8 + row * EXTRA_ROW);
+                let _ = SetWindowPos(button, None, x, y, width, px(28), flags);
                 let group = &mut groups[(index >= GROUP_SPLIT) as usize];
                 if index == 0 || index == GROUP_SPLIT {
                     group.left = x - px(GROUP_PAD);
+                    group.top = px(5 + row * EXTRA_ROW);
+                    group.bottom = px(39 + row * EXTRA_ROW);
                 }
                 group.right = x + width + px(GROUP_PAD);
-                x += width + px(gap);
             }
             self.groups.set(groups);
             let footer_y = self.viewport(client, false).bottom + px(1) + px(STATUS_HEIGHT - 26) / 2;
@@ -730,8 +755,9 @@ impl Chrome {
     }
 
     pub(super) fn draw_button(&self, item: &DRAWITEMSTRUCT) -> bool {
+        let inset = if self.compact.get() { COMPACT_INSET } else { BUTTON_INSET };
         if item.hwndItem == self.pin_button {
-            self.theme.draw_button(item, ButtonKind::Tool { selected: self.full_screen_pinned, icon: None });
+            self.theme.draw_padded_button(item, ButtonKind::Tool { selected: self.full_screen_pinned, icon: None }, inset);
             return true;
         }
         let Some(index) = self.buttons.iter().position(|&button| button == item.hwndItem) else {
@@ -742,7 +768,7 @@ impl Chrome {
         } else {
             ButtonKind::Tool { selected: false, icon: (!self.compact.get()).then_some(ICONS[index]) }
         };
-        self.theme.draw_button(item, kind);
+        self.theme.draw_padded_button(item, kind, inset);
         true
     }
 
@@ -954,12 +980,58 @@ mod tests {
                 unsafe { chrome.layout(client, false) };
                 assert!(chrome.compact.get());
                 let mut edge = 0;
-                for (index, button) in chrome.buttons.into_iter().enumerate() {
+                for button in chrome.buttons {
                     let rect = placed(parent, button);
-                    let needed = chrome.measure_button(button, TOOLBAR[index].0 == MENU_DISCONNECT);
+                    let needed = chrome.button_width(button, chrome.label_width(button), true);
                     assert!(rect.left >= edge && rect.right <= width && rect.right - rect.left >= needed);
                     assert!(unsafe { GetWindowTextLengthW(button) } > 0);
                     edge = rect.right;
+                }
+            }
+            unsafe { DestroyWindow(parent) }.unwrap();
+        }
+    }
+
+    #[test]
+    fn work_area_narrower_than_the_track_limit_preserves_every_toolbar_action() {
+        if let Ok(locale) = std::env::var("QUIETDESK_LOCALE_FIXTURE") {
+            super::super::super::localization::initialize(&locale);
+        }
+        let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }.unwrap().0);
+        for dpi in [84, 96, 108, 120, 132, 144, 156, 168, 180, 192, 216, 240] {
+            let parent = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 1280, 960, None, None, None, None) }.unwrap();
+            let mut chrome = unsafe { Chrome::new(parent, instance, dpi, true) }.unwrap();
+            for full in [false, true, false] {
+                chrome.set_full_screen(full);
+                let boundary = chrome.compact_width();
+                for width in [chrome.theme.scale(480), chrome.theme.scale(627), 1254, boundary - 1, boundary, chrome.theme.scale(1000)] {
+                    let client = RECT { right: width, bottom: chrome.theme.scale(320), ..Default::default() };
+                    unsafe { chrome.layout(client, full) };
+                    let viewport = chrome.viewport(client, full);
+                    let dock = chrome.full_screen_dock.get();
+                    let mut seen: Vec<RECT> = vec![];
+                    for button in chrome.buttons.into_iter().chain(full.then_some(chrome.pin_button)) {
+                        let rect = placed(parent, button);
+                        let inset = if chrome.compact.get() { COMPACT_INSET } else { BUTTON_INSET };
+                        let icon = button != chrome.pin_button && (!chrome.compact.get() || button == chrome.button(MENU_DISCONNECT));
+                        let room = rect.right - rect.left - 2 * chrome.theme.scale(inset) - if icon { chrome.theme.scale(ICON_SPACE) } else { 0 };
+                        assert!(room >= chrome.label_width(button), "cut label at dpi={dpi}, width={width}, fullscreen={full}, room={room}");
+                        assert!(rect.left >= 0 && rect.right <= width && rect.top >= 0);
+                        if full {
+                            assert!(rect.left >= dock.left && rect.top >= dock.top && rect.right <= dock.right && rect.bottom <= dock.bottom);
+                        } else {
+                            assert!(rect.bottom < viewport.top && viewport.top < viewport.bottom);
+                        }
+                        for earlier in &seen {
+                            assert!(rect.left >= earlier.right || rect.right <= earlier.left || rect.top >= earlier.bottom || rect.bottom <= earlier.top);
+                        }
+                        seen.push(rect);
+                    }
+                    if !full {
+                        let [first, second] = chrome.groups.get();
+                        assert_eq!(chrome.wrapped.get(), width < boundary);
+                        assert!(first.right < second.left || first.bottom < second.top);
+                    }
                 }
             }
             unsafe { DestroyWindow(parent) }.unwrap();
@@ -975,11 +1047,11 @@ mod tests {
                 unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("fixture"), WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, None, None, None, None) }
                     .unwrap();
             let chrome = unsafe { Chrome::new(parent, instance, dpi, true) }.unwrap();
-            assert!(chrome.min_client_width() <= scale(930), "the toolbar needs {} px at {dpi} dpi", chrome.min_client_width());
-            for width in [chrome.min_client_width(), scale(960), scale(1100)] {
+            assert!(chrome.row_width(false) <= scale(930), "the toolbar needs {} px at {dpi} dpi", chrome.row_width(false));
+            for width in [chrome.row_width(false), scale(960), scale(1100)] {
                 let client = RECT { right: width, bottom: scale(320), ..Default::default() };
                 unsafe { chrome.layout(client, false) };
-                let needed = chrome.button_widths();
+                let needed = chrome.buttons.map(|button| chrome.button_width(button, chrome.label_width(button), false));
                 let mut edge = 0;
                 for (button, needed) in chrome.buttons.into_iter().zip(needed) {
                     let rect = placed(parent, button);

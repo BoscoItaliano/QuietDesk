@@ -206,7 +206,7 @@ fn outer_size(window: HWND, dpi: u32, width: i32, height: i32) -> (i32, i32) {
     }
 }
 
-fn work_area(rect: &RECT) -> Option<RECT> {
+pub(super) fn work_area(rect: &RECT) -> Option<RECT> {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect};
     let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     let ok = unsafe { GetMonitorInfoW(MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST), &mut monitor) };

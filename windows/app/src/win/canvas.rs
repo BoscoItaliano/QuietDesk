@@ -2468,15 +2468,20 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 }
                 return DefWindowProcW(window, message, wparam, lparam);
             }
-            WM_GETMINMAXINFO => {
+            WM_GETMINMAXINFO if canvas.full_screen.is_none() && lparam.0 != 0 => {
                 let limits = &mut *(lparam.0 as *mut MINMAXINFO);
                 let (mut frame, mut client) = (RECT::default(), RECT::default());
                 let _ = GetWindowRect(window, &mut frame);
                 let _ = GetClientRect(window, &mut client);
-                // Compact presentation retains every label without optional icons.
+                // On a small monitor a second row is preferable to resizing
+                // past the screen edge. Fullscreen uses the monitor bounds.
                 let toolbar = canvas.chrome.compact_width() + (frame.right - frame.left) - client.right;
                 limits.ptMinTrackSize.x = limits.ptMinTrackSize.x.max(canvas.chrome.theme.scale(600)).max(toolbar);
                 limits.ptMinTrackSize.y = limits.ptMinTrackSize.y.max(canvas.chrome.theme.scale(320));
+                if let Some(area) = super::workspace::work_area(&frame) {
+                    limits.ptMinTrackSize.x = limits.ptMinTrackSize.x.min(area.right - area.left);
+                    limits.ptMinTrackSize.y = limits.ptMinTrackSize.y.min(area.bottom - area.top);
+                }
             }
             WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
                 canvas.chrome.refresh_palette(window);
