@@ -19,6 +19,7 @@ if [[ -n "$manifest" || -n "$trust" ]]; then
 fi
 
 source scripts/windows-toolchain.sh
+quietdesk_windows_release_paths "$arch"
 version="${QUIETDESK_VERSION:-$(python3 scripts/version.py current | head -1)}"
 output="${QUIETDESK_WINDOWS_ASSIST_DIST_DIR:-$PWD/outputs/windows-assist}"
 mkdir -p "$output" work
@@ -55,6 +56,7 @@ PY_BUILD
 (cd account && CGO_ENABLED=0 GOOS=windows GOARCH="$go_arch" go build -trimpath -ldflags="-s -w" -o "$stage/QuietDeskAssistKernel.exe" ./cmd/quietdesk-assist-guest)
 file "$stage/QuietDeskAssist.exe" | grep -q "PE32+ executable (GUI) $machine"
 file "$stage/QuietDeskAssistKernel.exe" | grep -q "PE32+ executable (console) $machine"
+quietdesk_verify_windows_paths "$stage/QuietDeskAssist.exe" "$stage/QuietDeskAssistKernel.exe"
 cp LICENSE windows/licenses/THIRD-PARTY-OPUS.txt account/THIRD-PARTY.md "$stage/"
 files=(QuietDeskAssist.exe QuietDeskAssistKernel.exe LICENSE THIRD-PARTY-OPUS.txt THIRD-PARTY.md)
 if [[ -n "$manifest" ]]; then

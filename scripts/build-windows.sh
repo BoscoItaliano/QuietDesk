@@ -46,6 +46,7 @@ else
 fi
 
 source scripts/windows-toolchain.sh
+quietdesk_windows_release_paths "$arch_selection"
 version="${QUIETDESK_VERSION:-$(python3 scripts/version.py current | head -1)}"
 output="${QUIETDESK_WINDOWS_DIST_DIR:-$PWD/outputs/windows}"
 if [[ "$managed_service" == true ]]; then
@@ -82,6 +83,7 @@ for arch in "${arches[@]}"; do
     if [[ "$build_only" == true ]]; then
         continue
     fi
+    quietdesk_verify_windows_paths "$built/QuietDesk.exe"
 
     # The executable may depend only on libraries that are part of Windows 10 and later.
     imports="$("$objdump_bin" -p "$built/QuietDesk.exe" | sed -n 's/.*DLL Name: //p' | tr 'A-Z' 'a-z' | sort -u)"
@@ -93,6 +95,7 @@ for arch in "${arches[@]}"; do
     file "$built/QuietDesk.exe" | grep -q "$pe_pattern"
 
     if [[ "$managed_service" == true ]]; then
+        quietdesk_verify_windows_paths "$built/QuietDeskManagedService.exe" "$built/QuietDeskMachine.exe"
         mkdir -p "$output/managed-input/$arch"
         cp "$built/QuietDeskManagedService.exe" "$built/QuietDeskMachine.exe" "$output/managed-input/$arch/"
     fi

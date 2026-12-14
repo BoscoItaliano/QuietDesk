@@ -108,6 +108,7 @@ class PathClassificationTests(unittest.TestCase):
             ("windows/app/src/main.rs", {"windows"}),
             ("windows/installer/QuietDesk.iss", {"windows"}),
             ("scripts/build-windows.sh", {"windows"}),
+            ("scripts/windows-openssl.sh", {"windows"}),
             ("ios/QuietDeskMobile/App.swift", {"ios"}),
             ("scripts/build-ios.sh", {"ios"}),
             ("android/app/src/main/java/App.java", {"android"}),

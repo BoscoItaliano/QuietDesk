@@ -100,7 +100,9 @@ WINDOWS_EXACT_FILES = frozenset({
     "scripts/build-windows.sh",
     "scripts/build-windows-assist.sh",
     "scripts/windows-toolchain.sh",
+    # Diffs against releases before the two-target builder can include its deletion.
     "scripts/windows-openssl-arm64.sh",
+    "scripts/windows-openssl.sh",
     "scripts/package-windows-installer.py",
     "scripts/run-windows-interop-checks.sh",
 })

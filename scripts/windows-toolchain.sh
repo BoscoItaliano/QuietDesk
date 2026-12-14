@@ -49,8 +49,44 @@ for rust_target in x86_64-pc-windows-gnullvm aarch64-pc-windows-gnullvm; do
     fi
 done
 if [[ "${QUIETDESK_SKIP_ARM64_OPENSSL:-0}" != "1" ]]; then
-    openssl_arm64_dir="$(bash scripts/windows-openssl-arm64.sh)" || return 1
+    openssl_arm64_dir="$(bash scripts/windows-openssl.sh arm64)" || return 1
     export AARCH64_PC_WINDOWS_GNULLVM_OPENSSL_NO_VENDOR=1
     export AARCH64_PC_WINDOWS_GNULLVM_OPENSSL_STATIC=1
     export AARCH64_PC_WINDOWS_GNULLVM_OPENSSL_DIR="$openssl_arm64_dir"
 fi
+
+# Absolute paths from file!(), libopus assertions and OpenSSL configuration
+# would otherwise disclose the build account in stripped Windows binaries.
+quietdesk_windows_release_paths() {
+    local arch="$1" rust_flags="" c_flags="" root
+    for root in "$HOME" "${CARGO_HOME:-$HOME/.cargo}"; do
+        [[ -n "$root" && "$root" != / ]] || continue
+        rust_flags+=" --remap-path-prefix=$root=/build/quietdesk"
+        c_flags+=" -ffile-prefix-map=$root=/build/quietdesk"
+    done
+    export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS="${CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS:-}$rust_flags"
+    export CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_RUSTFLAGS="${CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_RUSTFLAGS:-}$rust_flags"
+    export TARGET_CFLAGS="${TARGET_CFLAGS:-}$c_flags"
+    export TARGET_CXXFLAGS="${TARGET_CXXFLAGS:-}$c_flags"
+    if [[ "$arch" != arm64 && -z "${X86_64_PC_WINDOWS_GNULLVM_OPENSSL_DIR:-}" ]]; then
+        local openssl_x64_dir
+        openssl_x64_dir="$(bash scripts/windows-openssl.sh x64)" || return 1
+        export X86_64_PC_WINDOWS_GNULLVM_OPENSSL_NO_VENDOR=1
+        export X86_64_PC_WINDOWS_GNULLVM_OPENSSL_STATIC=1
+        export X86_64_PC_WINDOWS_GNULLVM_OPENSSL_DIR="$openssl_x64_dir"
+    fi
+}
+
+quietdesk_verify_windows_paths() {
+    python3 - "$@" <<'PY'
+import os, pathlib, sys
+roots = {pathlib.Path.home(), pathlib.Path.cwd()}
+if os.environ.get("CARGO_HOME"):
+    roots.add(pathlib.Path(os.environ["CARGO_HOME"]).resolve())
+for name in sys.argv[1:]:
+    data = pathlib.Path(name).read_bytes()
+    for root in roots:
+        if root.parent != root and any((str(root) + "/").encode(codec) in data for codec in ("utf-8", "utf-16le")):
+            raise SystemExit(f"{pathlib.Path(name).name}: contains a local build path")
+PY
+}
