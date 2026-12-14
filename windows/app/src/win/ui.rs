@@ -234,6 +234,25 @@ impl ShareAccess {
     }
 }
 
+/// Only a listener that has previously started successfully is eligible for automatic recovery.
+struct ShareRecovery {
+    next_attempt: Instant,
+    delay: Duration,
+}
+
+impl ShareRecovery {
+    fn ready() -> Self {
+        Self { next_attempt: Instant::now(), delay: Duration::from_secs(2) }
+    }
+
+    fn defer(&mut self, now: Instant) -> Duration {
+        let delay = self.delay;
+        self.next_attempt = now + delay;
+        self.delay = (delay * 2).min(Duration::from_secs(30));
+        delay
+    }
+}
+
 struct Main {
     window: HWND,
     workspace: Rc<Workspace>,
@@ -264,6 +283,7 @@ struct Main {
     auto_reconnect: watch::Sender<bool>,
     runtime: tokio::runtime::Handle,
     requested_share: Option<ShareAccess>,
+    share_recovery: Option<ShareRecovery>,
     /// Present while this PC is shared; closing it stops the listener and ends the session.
     sharing: Option<UnboundedSender<HostCommand>>,
     end_lock: Option<Arc<super::session_effects::EndLock>>,
@@ -543,6 +563,7 @@ impl Main {
 
     fn finish_for_update_restart(&mut self) {
         self.requested_share = None;
+        self.share_recovery = None;
         self.tailnet.share(None);
         self.sharing = None;
         unsafe {
@@ -2782,6 +2803,22 @@ impl Main {
 
     fn stop_sharing(&mut self, status: &str) {
         self.requested_share = None;
+        self.share_recovery = None;
+        self.clear_listener(status);
+        self.remember_login_sharing();
+    }
+
+    fn sharing_interrupted(&mut self, reason: &str) {
+        let Some(recovery) = &mut self.share_recovery else {
+            return self.stop_sharing(&format!("共享未开启：{reason}"));
+        };
+        let seconds = recovery.defer(Instant::now()).as_secs();
+        log::info!("host listener will retry in {seconds}s");
+        let status = if english() { format!("Retrying in {seconds}s · {reason}") } else { format!("{seconds} 秒后自动重试 · {reason}") };
+        self.clear_listener(&status);
+    }
+
+    fn clear_listener(&mut self, status: &str) {
         self.sharing = None;
         self.notices = Arc::default();
         self.viewer_name = None;
@@ -2793,9 +2830,12 @@ impl Main {
         self.set_text(HOST_PORT, &self.settings.port.to_string());
         self.active_display = None;
         self.refresh_displays();
-        self.end_lock = None;
-        self.message(HOST_LOCK_NEXT, BM_SETCHECK, 0, 0);
-        let _ = unsafe { EnableWindow(self.item(HOST_LOCK_NEXT), true) };
+        let keep_lock = self.requested_share.is_some() && self.end_lock.as_ref().is_some_and(|lock| lock.is_armed());
+        if !keep_lock {
+            self.end_lock = None;
+            self.message(HOST_LOCK_NEXT, BM_SETCHECK, 0, 0);
+        }
+        let _ = unsafe { EnableWindow(self.item(HOST_LOCK_NEXT), self.requested_share.is_none() || keep_lock) };
         self.participants.clear();
         self.annotations.clear();
         self.extension_tools = Default::default();
@@ -2804,7 +2844,6 @@ impl Main {
         self.refresh_sharing_summary();
         self.updater.observe_remote_sessions(self.host_activity.connected(), self.viewers.len());
         self.refresh_update_controls();
-        self.remember_login_sharing();
     }
 
     fn toggle_sharing(&mut self) {
@@ -2829,7 +2868,8 @@ impl Main {
         self.settings.port = port;
         self.save();
         self.requested_share = Some(access);
-        self.start_listener(key, lock_next_session);
+        self.end_lock = lock_next_session.then(|| Arc::new(super::session_effects::EndLock::new()));
+        self.start_listener(key);
     }
 
     fn shared_display_available(&mut self) -> bool {
@@ -2839,6 +2879,15 @@ impl Main {
     }
 
     fn resume_sharing(&mut self) {
+        if self.sharing.as_ref().is_some_and(UnboundedSender::is_closed) {
+            // A terminal policy decision may already be queued before its window message is delivered.
+            self.drain_host_notices();
+            if self.sharing.is_some() {
+                log::warn!("host listener worker exited unexpectedly");
+                self.sharing_interrupted(L::listener_interrupted.text());
+            }
+            return;
+        }
         if self.sharing.is_some() {
             return;
         }
@@ -2848,6 +2897,9 @@ impl Main {
             Err(reason) => return self.stop_sharing(reason.text()),
             Ok(false) => return self.set_text(HOST_STATUS, L::sharing_account_wait.text()),
             Ok(true) => {}
+        }
+        if self.share_recovery.as_ref().is_some_and(|recovery| Instant::now() < recovery.next_attempt) {
+            return;
         }
         if !self.shared_display_available() {
             return self.set_text(HOST_STATUS, L::sharing_display_wait.text());
@@ -2859,10 +2911,10 @@ impl Main {
         } else {
             None
         };
-        self.start_listener(key, false);
+        self.start_listener(key);
     }
 
-    fn start_listener(&mut self, key: Option<PairingKey>, lock_next_session: bool) {
+    fn start_listener(&mut self, key: Option<PairingKey>) {
         let port = self.settings.port;
         let options = HostOptions {
             name: computer_name(),
@@ -2881,7 +2933,6 @@ impl Main {
             notices.lock().unwrap().push_back(notice);
             let _ = unsafe { PostMessageW(Some(HWND(window as _)), WM_HOST_NOTICE, WPARAM(0), LPARAM(0)) };
         };
-        self.end_lock = lock_next_session.then(|| Arc::new(super::session_effects::EndLock::new()));
         self.runtime.spawn(serve_host_with_account(
             port,
             key,
@@ -2892,7 +2943,7 @@ impl Main {
             self.end_lock.clone(),
             notify,
         ));
-        let _ = unsafe { EnableWindow(self.item(HOST_LOCK_NEXT), lock_next_session) };
+        let _ = unsafe { EnableWindow(self.item(HOST_LOCK_NEXT), self.end_lock.is_some()) };
         self.sharing = Some(commands);
         self.set_text(HOST_STATUS, L::starting_share.text());
         self.refresh_sharing_summary();
@@ -2919,6 +2970,13 @@ impl Main {
             true
         } else {
             false
+        }
+    }
+
+    fn drain_host_notices(&mut self) {
+        let notices = std::mem::take(&mut *self.notices.lock().unwrap());
+        for notice in notices {
+            self.host_notice(notice);
         }
     }
 
@@ -2988,6 +3046,8 @@ impl Main {
             HostNotice::ModeStatus(status) => self.update_session_status(status),
             HostNotice::DirectFiles(open) => self.extension_tools.direct_files = open,
             HostNotice::Listening(listener) => {
+                self.share_recovery = Some(ShareRecovery::ready());
+                log::info!("host listener ready");
                 let port = listener.local_addr().map_or(self.settings.port, |a| a.port());
                 self.tailnet.share(Some(listener));
                 self.account_share = ShareState { sharing: true, port, udp: false, lan: local_addresses() };
@@ -3007,6 +3067,7 @@ impl Main {
                 self.tailnet.media_socket(active, socket);
             }
             HostNotice::Failed(reason) => return self.stop_sharing(&format!("共享未开启：{reason}")),
+            HostNotice::Interrupted(reason) => return self.sharing_interrupted(&reason),
             HostNotice::Connected(owner) => {
                 self.viewer_name = None;
                 self.extension_tools = Default::default();
@@ -3658,7 +3719,7 @@ impl Main {
                 }
             }
             (SHARE, BN_CLICKED) => self.toggle_sharing(),
-            (HOST_LOCK_NEXT, BN_CLICKED) if self.sharing.is_some() => {
+            (HOST_LOCK_NEXT, BN_CLICKED) if self.requested_share.is_some() => {
                 if let Some(choice) = self.end_lock.take() {
                     choice.cancel();
                 }
@@ -3837,12 +3898,7 @@ impl Main {
         match message {
             WM_COMMAND => self.command(wparam.0 & 0xFFFF, ((wparam.0 >> 16) & 0xFFFF) as u32),
             WM_ACTIVATEAPP if wparam.0 != 0 => self.refresh_startup(),
-            WM_HOST_NOTICE => {
-                let notices = std::mem::take(&mut *self.notices.lock().unwrap());
-                for notice in notices {
-                    self.host_notice(notice);
-                }
-            }
+            WM_HOST_NOTICE => self.drain_host_notices(),
             WM_UPDATE_EVENT => {
                 let events = std::mem::take(&mut *self.updater.events.lock().unwrap());
                 let mut should_save = false;
@@ -5031,6 +5087,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             modal_prompt_open: AtomicBool::new(false),
             runtime: network_runtime(),
             requested_share: None,
+            share_recovery: None,
             sharing: None,
             end_lock: None,
             notices: Arc::new(Mutex::new(VecDeque::new())),
@@ -5055,6 +5112,10 @@ unsafe fn run_window() -> windows::core::Result<()> {
             background && main.startup.enabled(),
             post_update_options.as_ref().is_some_and(|options| options.resume_host_sharing),
         );
+        if main.requested_share.is_some() {
+            main.share_recovery = Some(ShareRecovery::ready());
+            let _ = EnableWindow(main.item(HOST_LOCK_NEXT), false);
+        }
         if main.settings.account_configured || matches!(main.requested_share, Some(ShareAccess::Account(_))) {
             main.ensure_account();
         }
@@ -5175,6 +5236,18 @@ fn share_qr_port(configured: &str, share: &ShareState) -> Option<u16> {
 #[cfg(test)]
 mod webview_tests {
     use super::*;
+
+    #[test]
+    fn interrupted_sharing_uses_a_bounded_retry_interval() {
+        let mut recovery = ShareRecovery::ready();
+        let mut now = Instant::now();
+        for seconds in [2, 4, 8, 16, 30, 30] {
+            let expected = Duration::from_secs(seconds);
+            assert_eq!(recovery.defer(now), expected);
+            now += expected;
+            assert_eq!(recovery.next_attempt, now);
+        }
+    }
 
     #[test]
     fn login_requires_a_previous_listener_on_this_pc_and_an_enabled_startup() {

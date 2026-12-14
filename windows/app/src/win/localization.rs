@@ -94,6 +94,7 @@ messages! {
     sharing_account_only: "当前仅通过账号共享。请先停止共享，再生成配对二维码。", "Stop account-only sharing before generating a pairing QR code.";
     sharing_account_ended: "账号已退出、停用或切换，请确认登录后重新开启共享。", "Account signed out, disabled or changed. Sign in and start sharing again.";
     sharing_display_wait: "正在等待上次共享的显示器，可重新选择显示器。", "Waiting for the previous display. You can select another display.";
+    listener_interrupted: "共享监听意外中断", "The sharing listener stopped unexpectedly";
     cancel_share: "取消开启", "Cancel start";
     first_share_code: "首次开始共享时生成", "Generated when you start sharing";
     keyboard: "键盘与快捷键", "Keyboard shortcuts";

@@ -55,8 +55,38 @@ struct PolicyIdentity {
 }
 
 fn policy_identity(account: &super::account::Account) -> Option<PolicyIdentity> {
-    let state = account.snapshot()?;
+    let state = account.current_snapshot()?;
     Some(PolicyIdentity { membership: state.membership()?, epoch: state.directory_epoch })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PolicyFailure {
+    Required,
+    Unverified,
+    Unavailable,
+}
+
+impl PolicyFailure {
+    // Only a missing snapshot or a renewal for the same membership can be retried.
+    fn renewal(snapshot: Option<&super::account::Snapshot>, previous: Option<&PolicyIdentity>) -> Self {
+        let Some(state) = snapshot else { return Self::Unavailable };
+        if state.phase == super::account::Phase::LoggingIn {
+            return Self::Unavailable;
+        }
+        match state.membership() {
+            Some(member) if previous.is_none_or(|old| old.membership == member) => Self::Unavailable,
+            _ => Self::Unverified,
+        }
+    }
+
+    fn notice(self) -> HostNotice {
+        log::info!("organization host verification stopped sharing: {self:?}");
+        match self {
+            Self::Required => HostNotice::Failed(REQUIRED.into()),
+            Self::Unverified => HostNotice::Failed(UNVERIFIED.into()),
+            Self::Unavailable => HostNotice::Interrupted(UNVERIFIED.into()),
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -84,7 +114,7 @@ async fn fetch_host_policy(account: super::account::Account, epoch: u64) -> Opti
     .ok()?
 }
 
-fn apply_host_policy(access: &mut Access<Instant>, identity: &PolicyIdentity, policy: HostPolicy, started: Instant) -> Option<&'static str> {
+fn apply_host_policy(access: &mut Access<Instant>, identity: &PolicyIdentity, policy: HostPolicy, started: Instant) -> Option<PolicyFailure> {
     let binding = serde_json::to_vec(&identity.membership).expect("serializable account binding");
     let applied = access.apply(&binding, policy.organization_id.is_some(), policy.detached, policy.required, started);
     if applied.is_err() {
@@ -92,12 +122,50 @@ fn apply_host_policy(access: &mut Access<Instant>, identity: &PolicyIdentity, po
     }
     if policy.required {
         log::info!("organization host policy revision {} requires an unsupported policy", policy.revision);
-        Some(REQUIRED)
-    } else if applied.is_err() || !access.permits(Instant::now()) {
-        Some(UNVERIFIED)
+        Some(PolicyFailure::Required)
+    } else if applied.is_err() || access.bound() && access.deadline().is_none() {
+        Some(PolicyFailure::Unverified)
+    } else if !access.permits(Instant::now()) {
+        Some(PolicyFailure::Unavailable)
     } else {
         None
     }
+}
+
+#[cfg(test)]
+#[test]
+fn host_policy_retries_require_fresh_authorization_for_the_same_membership() {
+    use super::account::{Phase, Profile, Snapshot};
+
+    let mut state = Snapshot::default();
+    state.phase = Phase::LoggedIn;
+    state.account = Some(Profile { id: Uuid::new_v4(), username: "user".into(), name: "User".into() });
+    let identity = PolicyIdentity { membership: state.membership().unwrap(), epoch: 1 };
+    let renewal = |snapshot: Option<&Snapshot>| PolicyFailure::renewal(snapshot, Some(&identity));
+    assert_eq!(renewal(None), PolicyFailure::Unavailable);
+    assert_eq!(renewal(Some(&state)), PolicyFailure::Unavailable);
+    for phase in [Phase::LoggedOut, Phase::Suspended] {
+        state.phase = phase;
+        assert_eq!(renewal(Some(&state)), PolicyFailure::Unverified);
+    }
+    state.phase = Phase::LoggedIn;
+    state.account.as_mut().unwrap().id = Uuid::new_v4();
+    assert_eq!(renewal(Some(&state)), PolicyFailure::Unverified);
+
+    let mut access = Access::new(None);
+    let policy = |required, detached| HostPolicy { organization_id: Some(Uuid::new_v4()), detached, revision: 1, required };
+    let now = Instant::now();
+    assert_eq!(apply_host_policy(&mut access, &identity, policy(true, false), now), Some(PolicyFailure::Required));
+    assert!(!access.permits(now));
+    assert_eq!(apply_host_policy(&mut access, &identity, policy(false, false), now - LEASE), Some(PolicyFailure::Unavailable));
+    assert!(!access.permits(now));
+    assert_eq!(apply_host_policy(&mut access, &identity, policy(false, false), now), None);
+    assert!(access.permits(now));
+    assert_eq!(apply_host_policy(&mut access, &identity, policy(false, true), now), Some(PolicyFailure::Unverified));
+    assert!(!access.permits(now));
+    assert!(matches!(PolicyFailure::Required.notice(), HostNotice::Failed(_)));
+    assert!(matches!(PolicyFailure::Unverified.notice(), HostNotice::Failed(_)));
+    assert!(matches!(PolicyFailure::Unavailable.notice(), HostNotice::Interrupted(_)));
 }
 
 #[derive(Debug)]
@@ -106,6 +174,8 @@ pub enum HostNotice {
     MediaSocket(bool, Arc<std::net::UdpSocket>),
     /// Sharing could not start or had to stop.
     Failed(String),
+    /// A previously active listener can be restarted after repeating all authorization checks.
+    Interrupted(String),
     Approval(ConnectionApproval),
     AccountApproval(super::account_host::Approval),
     SessionNoteOffer(Uuid, super::session_notes::Offer),
@@ -613,14 +683,17 @@ pub(super) async fn serve_host_with_account(
     let mut identity = account_at_start.as_ref().and_then(policy_identity);
     if access.bound() {
         let started = Instant::now();
-        let (Some(account), Some(signed_in)) = (account_at_start, identity.as_ref()) else {
-            return notify(HostNotice::Failed(UNVERIFIED.into()));
+        let Some(account) = account_at_start else {
+            return notify(PolicyFailure::Unverified.notice());
         };
-        let Some(policy) = fetch_host_policy(account, signed_in.epoch).await.filter(|_| slot.get().as_ref().and_then(policy_identity) == identity) else {
-            return notify(HostNotice::Failed(UNVERIFIED.into()));
+        let Some(signed_in) = identity.as_ref() else {
+            return notify(PolicyFailure::renewal(account.current_snapshot().as_deref(), None).notice());
+        };
+        let Some(policy) = fetch_host_policy(account.clone(), signed_in.epoch).await.filter(|_| policy_identity(&account) == identity) else {
+            return notify(PolicyFailure::renewal(account.current_snapshot().as_deref(), Some(signed_in)).notice());
         };
         if let Some(reason) = apply_host_policy(&mut access, signed_in, policy, started) {
-            return notify(HostNotice::Failed(reason.into()));
+            return notify(reason.notice());
         }
     }
     if commands.is_closed() {
@@ -628,7 +701,21 @@ pub(super) async fn serve_host_with_account(
     }
     let listener = match TcpListener::bind(("0.0.0.0", port)).await {
         Ok(listener) => listener,
-        Err(error) => return notify(HostNotice::Failed(format!("无法监听端口 {port}：{error}"))),
+        Err(error) => {
+            use std::io::ErrorKind;
+            log::warn!("host listener bind failed: {:?}", error.kind());
+            let message = format!("无法监听端口 {port}：{error}");
+            return notify(match error.kind() {
+                ErrorKind::AddrInUse
+                | ErrorKind::AddrNotAvailable
+                | ErrorKind::NetworkDown
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::Interrupted
+                | ErrorKind::WouldBlock
+                | ErrorKind::TimedOut => HostNotice::Interrupted(message),
+                _ => HostNotice::Failed(message),
+            });
+        }
     };
     let mut direct_files = DirectFiles::default();
     let acceptor = match key.as_ref().map(|key| tls::Acceptor::new_with_files(key, direct_files.open.clone())).transpose() {
@@ -699,11 +786,9 @@ pub(super) async fn serve_host_with_account(
     let mut policy_tick = tokio::time::interval(Duration::from_millis(250));
     policy_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut next_policy = Instant::now();
-    let mut policy_failure: Option<&'static str> = None;
+    let mut policy_failure: Option<PolicyFailure> = None;
     loop {
-        if let Some(reason) = policy_failure
-            && !stopping
-        {
+        if policy_failure.is_some() && !stopping {
             stopping = true;
             waiting.abort_all();
             approvals.abort_all();
@@ -715,31 +800,34 @@ pub(super) async fn serve_host_with_account(
                 viewer.ending = true;
                 let _ = viewer.commands.send(HostCommand::End);
             }
-            log::info!("organization host stopped sharing: {reason}");
         }
         if stopping && sessions.is_empty() {
             if let Some(reason) = policy_failure {
-                notify(HostNotice::Failed(reason.into()));
+                notify(reason.notice());
             }
             return;
         }
         let expiry = access.deadline();
         tokio::select! {
             _ = async { tokio::time::sleep_until(expiry.expect("policy deadline")).await }, if !stopping && expiry.is_some() => {
-                policy_failure = Some(UNVERIFIED);
+                let snapshot = slot.get().and_then(|account| account.current_snapshot());
+                policy_failure = Some(PolicyFailure::renewal(snapshot.as_deref(), identity.as_ref()));
             }
             _ = policy_tick.tick(), if !stopping => {
                 access.refresh_binding();
                 let account = slot.get();
                 let current = account.as_ref().and_then(policy_identity);
                 if identity != current {
-                    identity = current;
                     access.reset();
                     next_policy = Instant::now();
                 }
                 if !access.permits(Instant::now()) {
-                    policy_failure = Some(UNVERIFIED);
-                } else if policy_requests.is_empty() && Instant::now() >= next_policy
+                    let snapshot = account.and_then(|account| account.current_snapshot());
+                    policy_failure = Some(PolicyFailure::renewal(snapshot.as_deref(), identity.as_ref()));
+                    continue;
+                }
+                identity = current;
+                if policy_requests.is_empty() && Instant::now() >= next_policy
                     && let Some(requested) = identity.clone()
                     && let Some(account) = account.filter(|account| access.bound() || account.snapshot().is_some_and(|s| s.server.features.managed_machines))
                 {
@@ -769,7 +857,8 @@ pub(super) async fn serve_host_with_account(
                 if !access.permits(Instant::now())
                     || access.bound() && slot.get().as_ref().and_then(policy_identity) != identity
                 {
-                    policy_failure = Some(UNVERIFIED);
+                    let snapshot = slot.get().and_then(|account| account.current_snapshot());
+                    policy_failure = Some(PolicyFailure::renewal(snapshot.as_deref(), identity.as_ref()));
                     continue;
                 }
                 let (stream, grant, via_sync, desktop) = match secured {
