@@ -248,6 +248,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private boolean keyboardRequested;
     private boolean keyboardVisible;
     private boolean pictureReady;
+    private long receivedPictureBytes;
     private Button cmdModBtn;
     private Button ctrlModBtn;
     private Button optModBtn;
@@ -2109,6 +2110,11 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 }
                 String kind = ev.optString("event", "");
                 switch (kind) {
+                    case "pictureBytes": {
+                        receivedPictureBytes = Math.max(receivedPictureBytes, ev.optLong("bytes"));
+                        updatePanelStatus();
+                        break;
+                    }
                     case "sessionCapabilities": {
                         supportsSystemSummary = ev.optBoolean("systemSummary");
                         supportsChat = ev.optBoolean("chat");
@@ -2334,6 +2340,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     case "sessionEffects": {
                         effectMuted = ev.optBoolean("muted", false);
                         effectPrivacy = ev.optBoolean("privacy", false);
+                        updatePanelStatus();
                         effectLockOnDisconnect = ev.optBoolean("lockOnDisconnect", false);
                         effectDimBuiltIn = ev.optBoolean("dimBuiltInDisplay", false);
                         setLockUnconfirmed(effectLockOnDisconnect);
@@ -2698,7 +2705,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         name.setEllipsize(TextUtils.TruncateAt.END);
         labels.addView(name);
         panelStatus = SessionWidgets.text(this, "", 12, SessionPalette.SECONDARY, false);
-        panelStatus.setSingleLine(true);
+        panelStatus.setMaxLines(4);
         panelStatus.setEllipsize(TextUtils.TruncateAt.END);
         labels.addView(panelStatus);
         LinearLayout.LayoutParams labelsParams = new LinearLayout.LayoutParams(0, -2, 1);
@@ -2706,7 +2713,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
         identity.addView(labels, labelsParams);
         identity.addView(SessionWidgets.text(this, "›", 24, SessionPalette.CHEVRON, false));
         identity.setOnClickListener(v -> openOperationsPage(OperationsPage.CONNECTION));
-        operationsContent.addView(identity, new LinearLayout.LayoutParams(-1, dp(52)));
+        identity.setMinimumHeight(dp(62));
+        operationsContent.addView(identity, new LinearLayout.LayoutParams(-1, -2));
         updatePanelStatus();
 
         addSection(getString(R.string.panel_quick_actions));
@@ -3214,6 +3222,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "本机型号", Build.MODEL + " · Android " + Build.VERSION.RELEASE, false, null));
         SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "实际线路", liveRouteLabel(), false, null));
         if (!rttLabel().isEmpty()) SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "控制往返延迟", rttLabel(), false, null));
+        SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "画面用量", "仅统计收到的编码画面，不含音频、文件与网络开销", false, null));
         String video = videoWidth + " × " + videoHeight;
         if (pictureReady && decoder != null && decoder.currentCodec() >= 0) video += switch (decoder.currentCodec()) { case 2 -> " · AV1"; case 1 -> " · HEVC"; default -> " · H.264"; };
         SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "视频尺寸", video, false, null));
@@ -3648,7 +3657,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
         if (viewOnly || !hostCanControl) {
             status += " · " + getString(R.string.view_only_label);
         }
-        panelStatus.setText(status);
+        String usage = "本次接收画面 " + android.text.format.Formatter.formatShortFileSize(this, receivedPictureBytes);
+        if (effectPrivacy) usage += " · 隐私黑屏已开启";
+        panelStatus.setText(status + "\n" + usage);
     }
 
     private String currentHostName() {

@@ -20,6 +20,19 @@ public final class LatestMobileFrameMailbox: @unchecked Sendable {
     private var sampleStream: MediaStreamID?
     private var latestFrameID: UInt64?
     private var connectionToken: UInt64 = 0
+    private var pictureBytes: UInt64 = 0
+
+    // Count complete encoded payloads at delivery, independent of presentation and decoder retries.
+    // Reconnects retire a connection token without resetting the current viewer's total.
+    var receivedPictureBytes: UInt64 { lock.withLock { pictureBytes } }
+    func beginUsage() { lock.withLock { pictureBytes = 0 } }
+    func received(_ packet: VideoPacket, connection: UInt64) {
+        let count = UInt64(packet.vps.count + packet.sps.count + packet.pps.count + packet.avcc.count)
+        lock.withLock {
+            guard connection == connectionToken else { return }
+            pictureBytes += min(count, UInt64.max - pictureBytes)
+        }
+    }
 
     var activeConnectionToken: UInt64 { lock.withLock { connectionToken } }
 

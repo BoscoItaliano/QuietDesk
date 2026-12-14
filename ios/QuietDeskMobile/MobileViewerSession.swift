@@ -560,6 +560,7 @@ public final class MobileViewerSession: ObservableObject {
         lastTypeTextResult = nil
         typingNotice = nil
         self.decodedFrameCount = 0
+        mailbox.beginUsage()
         if hasDecodedVideo { hasDecodedVideo = false }
         diagnosticVideo = nil
         self.hostEndReason = nil
@@ -2165,6 +2166,7 @@ public final class MobileViewerSession: ObservableObject {
                     }
                     media.onVideo = { [weak self] frame, ack in
                         let receivedAt = SessionClock.uptime
+                        frameMailbox.received(frame.packet, connection: frameToken)
                         if frame.packet.codec == .av1,
                            ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue {
                             ack(false)
@@ -2395,6 +2397,7 @@ public final class MobileViewerSession: ObservableObject {
                 let activeDecoder = self.decoder
                 let frameMailbox = self.mailbox
                 let frameToken = frameMailbox.activeConnectionToken
+                frameMailbox.received(packet, connection: frameToken)
                 if packet.codec == .av1,
                    ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue {
                     fallbackFromAV1(generation: generation)
