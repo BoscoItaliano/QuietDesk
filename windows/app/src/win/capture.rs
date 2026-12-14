@@ -397,7 +397,7 @@ impl ScreenCapture {
         Err(DeskError::platform("没有找到所选显示器的 DXGI 输出"))
     }
 
-    fn open_gdi(display: &Display, independent: bool) -> Result<Self> {
+    pub(super) fn open_gdi(display: &Display, independent: bool) -> Result<Self> {
         let gdi = Gdi::open(display.bounds)?;
         let frame = vec![0; gdi.surface.bytes];
         Ok(Self { source: Source::Gdi(gdi), display: display.clone(), frame, scrgb: Vec::new(), has_frame: false, independent, accumulated_frames: 0 })
@@ -541,11 +541,6 @@ impl ScreenCapture {
                 let cursorless = needs_cursorless_capture(independent, source.position, self.display.bounds, || cursor_info().ok());
                 let copied = if acquired && !cursorless && (info.LastPresentTime != 0 || first || source.frame_from_gdi) {
                     resource.and_then(|resource| resource.cast::<ID3D11Texture2D>().ok()).map(|texture| {
-                        if let Some(gpu) = source.gpu.as_mut().filter(|_| independent) {
-                            source.context.CopyResource(&gpu.texture, &texture);
-                            gpu.current = true;
-                            return Ok(());
-                        }
                         let mut incoming = D3D11_TEXTURE2D_DESC::default();
                         let mut staging = D3D11_TEXTURE2D_DESC::default();
                         texture.GetDesc(&mut incoming);
@@ -554,6 +549,14 @@ impl ScreenCapture {
                             || !matches!(incoming.Format, DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R16G16B16A16_FLOAT)
                         {
                             return Err(DeskError::platform("桌面采集格式已改变"));
+                        }
+                        if let Some(gpu) = source.gpu.as_mut().filter(|_| independent) {
+                            if incoming.Format != staging.Format {
+                                return Err(DeskError::platform("GPU 桌面采集格式已改变"));
+                            }
+                            source.context.CopyResource(&gpu.texture, &texture);
+                            gpu.current = true;
+                            return Ok(());
                         }
                         if incoming.Format != staging.Format {
                             staging.Format = incoming.Format;

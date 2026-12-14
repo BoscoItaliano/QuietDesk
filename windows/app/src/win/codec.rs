@@ -220,10 +220,11 @@ fn drain_access_units<T>(
     mut assemble: impl FnMut(T) -> Result<Option<EncodedFrame>>,
     frames: &mut Vec<EncodedFrame>,
 ) -> Result<()> {
-    while let Some(sample) = next()? {
+    for _ in 0..64 {
+        let Some(sample) = next()? else { return Ok(()) };
         frames.extend(assemble(sample)?);
     }
-    Ok(())
+    Err(DeskError::platform("视频编码器单次输出过多"))
 }
 
 /// The Microsoft software H.264 encoder in low-latency mode.
@@ -341,6 +342,13 @@ impl H264Encoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_driver_repeating_only_metadata_cannot_hold_the_capture_worker() {
+        let mut outputs = Vec::new();
+        assert!(drain_access_units(|| Ok(Some(())), |_| Ok(None), &mut outputs).is_err());
+        assert!(outputs.is_empty());
+    }
 
     #[test]
     fn a_batched_encoder_output_retains_the_idr_and_each_prediction_in_order() {

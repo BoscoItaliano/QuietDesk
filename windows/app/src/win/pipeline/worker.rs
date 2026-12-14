@@ -1,0 +1,439 @@
+//! The capture thread owns all native surfaces, the active encoder and the
+//! screen-to-input binding. Never publish a target until it has a first frame.
+use super::*;
+use crate::capture_policy::Recovery;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub(super) struct Worker {
+    owner: CaptureSession,
+    stop: Arc<AtomicBool>,
+    preferred: Option<u32>,
+    selected: Option<u32>,
+    capture: Option<ScreenCapture>,
+    stream: Option<Stream>,
+    subscription: Option<CaptureSubscription>,
+    privacy: Option<Overlay>,
+    cursor: Option<CursorWorker>,
+    generation: CanvasGeneration,
+    mode: display_mode_session::Session,
+    revision: u64,
+    next_mode_poll: Instant,
+    paused: bool,
+    hardware: bool,
+    recovery: Recovery,
+    frames: Vec<EncodedFrame>,
+    media: Result<MediaFoundation>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.owner.privacy_state.set_available(false);
+        *self.owner.input_display.lock().unwrap() = None;
+        self.privacy = None;
+        self.stream = None;
+        self.capture = None;
+        self.mode.release(self.owner.desktop.check().is_ok());
+    }
+}
+
+pub(super) fn run(commands: Receiver<Command>, preferred: Option<u32>, lost: impl Fn() -> bool, owner: CaptureSession, stop: Arc<AtomicBool>) {
+    let _com = Com::enter();
+    let mut worker = Worker {
+        owner,
+        stop,
+        preferred,
+        selected: None,
+        capture: None,
+        stream: None,
+        subscription: None,
+        privacy: None,
+        cursor: None,
+        generation: CanvasGeneration::default(),
+        mode: display_mode_session::Session::default(),
+        revision: 0,
+        next_mode_poll: Instant::now(),
+        paused: false,
+        hardware: true,
+        recovery: Recovery::default(),
+        frames: Vec::new(),
+        media: MediaFoundation::start(),
+    };
+    while !worker.stop.load(Ordering::Acquire) {
+        let wait = worker.next_wake(Instant::now());
+        let command = match wait {
+            Some(wait) => commands.recv_timeout(wait),
+            None => commands.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        if !worker.live() {
+            return;
+        }
+        match command {
+            Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return,
+            Ok(command) => worker.dispatch(command),
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if !worker.live() {
+            return;
+        }
+        worker.tick_mode();
+        if let Err(error) = worker.pump() {
+            log::warn!("capture interrupted: {error}");
+            worker.retire();
+            if !worker.live() || !lost() {
+                worker.stream = None;
+            }
+        }
+    }
+}
+
+impl Worker {
+    fn live(&self) -> bool {
+        !self.stop.load(Ordering::Acquire) && self.owner.desktop.check().is_ok()
+    }
+
+    fn active(&self) -> bool {
+        !self.paused && self.capture.is_some() && self.stream.is_some()
+    }
+
+    fn next_wake(&mut self, now: Instant) -> Option<Duration> {
+        let mut wait = self.stream.as_ref().filter(|_| self.active()).map(|s| s.video_wait(now));
+        if let Some(overlay) = &self.privacy {
+            if !self.active() || !overlay.pump() || !self.capture.as_ref().is_some_and(|s| s.display.still_at_bounds()) {
+                self.privacy = None;
+            } else {
+                let poll = Duration::from_millis(24);
+                wait = Some(wait.map_or(poll, |d| d.min(poll)));
+            }
+        }
+        if let Some(delay) = self.mode.poll_delay() {
+            let poll = self.next_mode_poll.saturating_duration_since(now).min(delay);
+            wait = Some(wait.map_or(poll, |d| d.min(poll)));
+        }
+        self.owner.privacy_state.set_available(self.active() && self.capture.as_ref().is_some_and(ScreenCapture::is_plain_gdi));
+        wait
+    }
+
+    fn tick_mode(&mut self) {
+        if let Some(delay) = self.mode.poll_delay()
+            && Instant::now() >= self.next_mode_poll
+        {
+            self.next_mode_poll = Instant::now() + delay;
+            self.mode.tick(self.revision, self.active() && self.privacy.is_none(), self.selected);
+        }
+    }
+
+    fn retire(&mut self) {
+        *self.owner.input_display.lock().unwrap() = None;
+        self.owner.privacy_state.set_available(false);
+        self.privacy = None;
+        self.subscription = None;
+        self.revision += 1;
+        if let Some(screen) = self.capture.take()
+            && !screen.is_plain_gdi()
+            && screen.display.still_on_surface()
+        {
+            self.recovery.lost(screen.display.info.id, Instant::now());
+        }
+        if let Some(worker) = &self.cursor {
+            let _ = worker.set_target(CursorTarget::Unavailable);
+        }
+    }
+
+    fn acquire(&self, display: &Display) -> Result<ScreenCapture> {
+        let open = || {
+            let independent = self.cursor.is_some() && self.owner.assist.is_none();
+            if self.recovery.prefer_gdi(display.info.id, Instant::now()) {
+                log::info!("using GDI after repeated desktop duplication failures");
+                ScreenCapture::open_gdi(display, independent)?.ready()
+            } else {
+                ScreenCapture::for_cursor_mode(display, independent)?.ready()
+            }
+        };
+        let screen = match &self.owner.assist {
+            Some(scope) => scope.perform(SessionPermission::VIEW, open).ok_or_else(stopped)??,
+            None => open()?,
+        };
+        if !self.live() || !display.still_on_surface() {
+            return Err(DeskError::platform("准备采集期间显示器布局已改变"));
+        }
+        Ok(screen)
+    }
+
+    fn target(&self, display: &Display) -> Result<()> {
+        if let Some(cursor) = &self.cursor {
+            cursor.set_target(if self.paused { CursorTarget::Paused } else { CursorTarget::Active(display.bounds) })?;
+        }
+        Ok(())
+    }
+
+    fn bind(&mut self, capture: ScreenCapture) {
+        self.privacy = None;
+        self.subscription = None;
+        self.selected = Some(capture.display.info.id);
+        *self.owner.input_display.lock().unwrap() = Some(capture.display.clone());
+        self.capture = Some(capture);
+    }
+
+    fn ensure_source(&mut self) -> Result<(u32, u32)> {
+        if self.capture.is_none() {
+            let outputs = displays::outputs()?;
+            let id = self.selected.or(self.preferred);
+            let display = displays::preferred(&outputs, id);
+            if id.is_some_and(|id| id != display.info.id) {
+                return Err(DeskError::platform("共享显示器已断开，请重新选择"));
+            }
+            let capture = self.acquire(display)?;
+            self.target(display)?;
+            self.bind(capture);
+        }
+        let screen = self.capture.as_ref().ok_or_else(stopped)?;
+        Ok((screen.width() as u32, screen.height() as u32))
+    }
+
+    fn topology(&mut self) -> Result<HostDisplays> {
+        let outputs = displays::outputs()?;
+        let target = displays::preferred(&outputs, self.selected.or(self.preferred));
+        if !matches!(outputs.as_slice(), [only] if self.capture.as_ref().is_some_and(|s| s.display.same_surface(only))) {
+            self.privacy = None;
+        }
+        let needs_restart = self.capture.as_ref().map_or(self.stream.is_some(), |s| !s.display.same_surface(target));
+        let id = target.info.id;
+        Ok(HostDisplays { selected_display_id: id, needs_restart, displays: displays::directory(outputs, Some(id)) })
+    }
+
+    fn switch(&mut self, id: u32, settings: StreamSettings, sink: FrameSink, reply: &oneshot::Sender<Result<DisplaySwitch>>) -> Result<DisplaySwitch> {
+        self.revision += 1;
+        let outputs = displays::outputs()?;
+        // Stage a complete replacement before disturbing the current stream.
+        let staged = (|| {
+            let display = outputs.iter().find(|d| d.info.id == id).ok_or_else(|| DeskError::platform("所选显示器已断开"))?;
+            let same = self.capture.as_ref().is_some_and(|s| s.display.same_surface(display));
+            let replacement = if same { None } else { Some(self.acquire(display)?) };
+            let screen = replacement.as_ref().or(self.capture.as_ref()).ok_or_else(stopped)?;
+            let codec = self.stream.as_ref().map_or(VideoCodec::H264, Stream::codec);
+            let main10 = self.stream.as_ref().is_some_and(|stream| stream.main10_requested);
+            let (stream, state) = open_stream(screen, settings, codec, sink, self.hardware, main10)?;
+            if reply.is_closed() || !self.live() || !display.still_on_surface() {
+                return Err(DeskError::platform("切换已取消或显示器布局已改变"));
+            }
+            Ok((replacement, stream, state, display))
+        })();
+        let (replacement, stream, mut state, display) = match staged {
+            Ok(staged) => staged,
+            Err(error)
+                if self.live() && self.capture.as_ref().is_some_and(|s| s.display.still_on_surface() && outputs.iter().any(|d| d.same_surface(&s.display))) =>
+            {
+                return Ok(DisplaySwitch::Retained(error.to_string()));
+            }
+            Err(error) => return Err(error),
+        };
+        self.target(display)?;
+        self.generation.update(display, &mut state, replacement.is_some() || self.capture.is_none())?;
+        if let Some(next) = replacement {
+            self.bind(next);
+        }
+        self.stream = Some(stream);
+        Ok(DisplaySwitch::Applied(state))
+    }
+
+    fn configure(&mut self, settings: StreamSettings, codec: VideoCodec, pq: bool, sink: FrameSink) -> Result<(VideoStreamState, VideoCodec)> {
+        self.revision += 1;
+        self.media.as_ref().map_err(|error| DeskError::platform(error.to_string()))?;
+        self.stream = None;
+        let replaced = self.capture.is_none();
+        self.ensure_source()?;
+        let screen = self.capture.as_ref().ok_or_else(stopped)?;
+        let (stream, mut state) = open_stream(screen, settings, codec, sink, self.hardware, pq)?;
+        if !self.live() || !screen.display.still_on_surface() {
+            return Err(stopped());
+        }
+        if self.owner.assist.is_none() {
+            self.generation.update(&screen.display, &mut state, replaced)?;
+        }
+        let actual = stream.codec();
+        self.stream = Some(stream);
+        Ok((state, actual))
+    }
+
+    fn probe(&self, settings: StreamSettings, codec: VideoCodec, pq: bool) -> Option<()> {
+        if !self.hardware || self.media.is_err() {
+            return None;
+        }
+        let screen = self.capture.as_ref()?;
+        let device = screen.gpu_device().filter(|_| !pq || !screen.scrgb.is_empty())?;
+        let (w, h) = settings.dimensions(screen.width() as u32, screen.height() as u32);
+        HardwareEncoder::new(w, h, settings, device, codec, pq).ok().map(drop)
+    }
+
+    fn pause(&mut self, pause: bool) -> Result<()> {
+        if self.paused == pause {
+            return Ok(());
+        }
+        self.revision += 1;
+        if pause {
+            self.privacy = None;
+        } else if self.stream.is_some() {
+            // Don't let a buffered pre-pause IDR leave a software MFT on resume.
+            request_stream_key_frame(&mut self.stream, true, &mut self.hardware)?;
+        }
+        if let Some(cursor) = &self.cursor {
+            cursor.set_target(match (pause, &self.capture) {
+                (true, _) => CursorTarget::Paused,
+                (false, Some(screen)) => CursorTarget::Active(screen.display.bounds),
+                _ => CursorTarget::Unavailable,
+            })?;
+        }
+        self.paused = pause;
+        Ok(())
+    }
+
+    fn cursor(&mut self, output: Option<watch::Sender<Option<HostCursorSample>>>) -> Result<()> {
+        self.revision += 1;
+        let screen = self.capture.as_mut().ok_or_else(stopped)?;
+        let target = if self.paused { CursorTarget::Paused } else { CursorTarget::Active(screen.display.bounds) };
+        let next = match (&self.cursor, output) {
+            (Some(worker), Some(output)) => return worker.rebind(output, target),
+            (None, Some(output)) => Some(CursorWorker::start(output, target)?),
+            (_, None) => None,
+        };
+        if next.is_some() != self.cursor.is_some() {
+            self.privacy = None;
+            if self.stream.is_some() {
+                request_stream_key_frame(&mut self.stream, true, &mut self.hardware)?;
+            }
+            screen.set_cursor_mode(next.is_some())?;
+        }
+        self.cursor = next;
+        Ok(())
+    }
+
+    fn dispatch(&mut self, command: Command) {
+        match command {
+            Command::MatchLocalDisplay(request) => {
+                self.mode.toggle(request, self.revision, || {
+                    let screen = self.capture.as_ref().filter(|_| self.owner.assist.is_none() && !self.paused && self.privacy.is_none())?;
+                    let stream = self.stream.as_ref()?;
+                    displays::ModeProposal::for_capture(
+                        &screen.display,
+                        stream.picture.size.0.max(stream.picture.size.1),
+                        stream.settings.frames_per_second as u32,
+                    )
+                });
+            }
+            Command::Privacy(enable, reply) => {
+                self.revision += 1;
+                if !enable {
+                    self.privacy = None;
+                }
+                if let Some(reply) = reply.filter(|r| !r.is_closed()) {
+                    let result = if enable && self.privacy.is_none() && self.active() {
+                        self.capture
+                            .as_mut()
+                            .ok_or_else(local_privacy::unavailable)
+                            .and_then(|s| Overlay::show(s, self.owner.privacy_state.clone(), || reply.is_closed()))
+                            .map(|overlay| self.privacy = Some(overlay))
+                    } else if enable && self.privacy.is_none() {
+                        Err(local_privacy::unavailable())
+                    } else {
+                        Ok(())
+                    };
+                    if reply.send(result).is_err() && enable {
+                        self.privacy = None;
+                    }
+                }
+            }
+            Command::Size(reply) => {
+                let _ = reply.send(self.ensure_source());
+            }
+            Command::InitialSize(reply) => {
+                let _ = reply.send(self.ensure_source());
+            }
+            Command::Displays(reply) => {
+                let _ = reply.send(self.topology());
+            }
+            Command::SwitchDisplay(id, settings, sink, reply) => {
+                if !reply.is_closed() {
+                    let result = self.switch(id, settings, sink, &reply);
+                    let _ = reply.send(result);
+                }
+            }
+            Command::ProbeCodec(settings, codec, pq, reply) => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.probe(settings, codec, pq).is_some());
+                }
+            }
+            Command::Configure(settings, codec, pq, sink, reply) => {
+                if !reply.is_closed() && reply.send(self.configure(settings, codec, pq, sink)).is_err() {
+                    self.stream = None;
+                }
+            }
+            Command::Bitrate(rate, reply) => {
+                let _ = reply.send(self.stream.as_mut().ok_or_else(stopped).and_then(|s| s.set_bitrate(rate)));
+            }
+            Command::Pause(paused, reply) => {
+                let _ = reply.send(self.pause(paused));
+            }
+            Command::KeyFrame(reply) => {
+                let _ = reply.send(request_stream_key_frame(&mut self.stream, true, &mut self.hardware));
+            }
+            Command::Cursor(output, reply) => {
+                let _ = reply.send(self.cursor(output));
+            }
+            Command::Stop => {}
+        }
+    }
+
+    fn pump(&mut self) -> Result<()> {
+        if !self.active() {
+            if let Some(stream) = &mut self.stream {
+                stream.stats = None;
+            }
+            return Ok(());
+        }
+        let screen = self.capture.as_mut().ok_or_else(stopped)?;
+        if !screen.display.still_on_surface() {
+            return Err(DeskError::platform("共享屏幕已改变"));
+        }
+        if let Some(shared) = &self.owner.shared_captures
+            && self.subscription.as_ref().is_none_or(|s| !s.surface.display.same_surface(&screen.display))
+        {
+            self.subscription = Some(CaptureSubscription {
+                surface: shared.attach(&screen.display, &self.owner.desktop),
+                seen: None,
+                cursor: EmbeddedPointer::default(),
+                pixels: Vec::new(),
+            });
+        }
+        let stream = self.stream.as_mut().ok_or_else(stopped)?;
+        let now = Instant::now();
+        stream.stats.get_or_insert_with(|| VideoStats::new(now, screen.backend())).report_if_due(now, screen.backend());
+        match stream.poll(&mut self.frames, &mut self.hardware) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.stream = None;
+                return Ok(());
+            }
+            Err(error) => {
+                log::error!("encoder failed: {error}");
+                self.stream = None;
+                return Ok(());
+            }
+        }
+        if !stream.can_capture() || !stream.cadence.take_slot(Instant::now()) {
+            return Ok(());
+        }
+        let frame = stream.sample(screen, &mut self.subscription, self.cursor.is_some(), self.owner.assist.as_deref())?;
+        if self.stop.load(Ordering::Acquire) || self.owner.desktop.check().is_err() || !screen.display.still_on_surface() {
+            return Err(stopped());
+        }
+        match stream.submit(frame, &mut self.frames, &mut self.hardware) {
+            Ok(true) => {}
+            Ok(false) => self.stream = None,
+            Err(error) => {
+                log::error!("video encoding stopped: {error}");
+                self.stream = None;
+            }
+        }
+        Ok(())
+    }
+}

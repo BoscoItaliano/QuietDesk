@@ -91,7 +91,7 @@ impl PictureConversion {
     fn convert(&mut self, screen: &mut ScreenCapture, hardware: bool) -> Result<()> {
         self.gpu_picture = false;
         if let Some(texture) = screen.gpu_frame() {
-            let scaler = self.gpu.as_mut().expect("GPU capture follows scaler setup");
+            let scaler = self.gpu.as_mut().ok_or_else(|| DeskError::platform("GPU 缩放器已切换"))?;
             match scaler.convert(texture).and_then(|()| if hardware { Ok(()) } else { scaler.read_nv12(&mut self.nv12) }) {
                 Ok(()) => {
                     self.gpu_picture = hardware;
@@ -184,7 +184,7 @@ impl HardwareVideo {
         let texture = encoder_texture(&self.device, picture.size, (!picture.gpu_picture).then_some(pixels), pq)?;
         if picture.gpu_picture {
             // The transform may still own the submitted texture at the next desktop update.
-            let scaled = picture.gpu.as_ref().expect("GPU picture was produced by a scaler").texture();
+            let scaled = picture.gpu.as_ref().ok_or_else(|| DeskError::platform("GPU 画面已失效"))?.texture();
             unsafe { self.context.CopyResource(&texture, scaled) };
         } else if self.flush_cpu_upload {
             // The NVIDIA transform can access a CPU-initialized texture before its upload is submitted.
@@ -200,6 +200,7 @@ enum Encoder {
 }
 
 struct Stream {
+    progress: crate::capture_policy::EncoderProgress,
     main10_requested: bool,
     stats: Option<VideoStats>,
     picture: PictureConversion,
@@ -402,7 +403,20 @@ fn build_stream(
 ) -> (Stream, VideoStreamState) {
     let picture = PictureConversion::new(source, (width, height), settings.frames_per_second as u32);
     let cadence = CaptureCadence::new(Instant::now(), settings.frames_per_second as u32);
-    let stream = Stream { main10_requested, stats: None, picture, encoder, settings, sink, cadence, fresh: true, refused_key_frames: 0, fed: 0, flush: 0 };
+    let stream = Stream {
+        progress: Default::default(),
+        main10_requested,
+        stats: None,
+        picture,
+        encoder,
+        settings,
+        sink,
+        cadence,
+        fresh: true,
+        refused_key_frames: 0,
+        fed: 0,
+        flush: 0,
+    };
     (stream, VideoStreamState { canvas_generation: None, canvas_binding: None, settings, width: i64::from(width), height: i64::from(height) })
 }
 
@@ -512,502 +526,8 @@ struct CaptureSession {
     shared_captures: Option<SharedCaptures>,
 }
 
-fn run(commands: Receiver<Command>, preferred: Option<u32>, capture_lost: impl Fn() -> bool, session: CaptureSession) {
-    let CaptureSession { input_display, assist, desktop, privacy_state, shared_captures } = session;
-    let _com = Com::enter();
-    let media = MediaFoundation::start();
-    let mut capture: Option<ScreenCapture> = None;
-    let mut stream: Option<Stream> = None;
-    let mut outputs = Vec::new();
-    let mut sampler: Option<CursorWorker> = None;
-    let mut paused = false;
-    let mut selected = None;
-    let mut generation = CanvasGeneration::default();
-    let mut subscription: Option<CaptureSubscription> = None;
-    let mut privacy: Option<Overlay> = None;
-    let mut hardware_allowed = true;
-    let mut mode = display_mode_session::Session::default();
-    let mut capture_revision = 0u64;
-    let mut next_mode_poll = Instant::now();
-    let open = |capture: &mut Option<ScreenCapture>, selected: &mut Option<u32>, cursor: Option<&CursorWorker>, paused: bool| -> Result<(usize, usize)> {
-        if capture.is_none() {
-            let outputs = displays::outputs()?;
-            let target = displays::preferred(&outputs, selected.or(preferred));
-            if selected.is_some_and(|id| id != target.info.id) {
-                return Err(DeskError::platform("原共享显示器已断开，正在重新选择"));
-            }
-            let opened = match &assist {
-                Some(scope) => scope.perform(SessionPermission::VIEW, || ScreenCapture::for_cursor_mode(target, false)).ok_or_else(stopped)??,
-                None => ScreenCapture::for_cursor_mode(target, cursor.is_some())?,
-            };
-            if let Some(cursor) = cursor
-                && !paused
-            {
-                cursor.set_target(CursorTarget::Active(opened.display.bounds))?;
-            }
-            *selected = Some(target.info.id);
-            *input_display.lock().unwrap() = Some(opened.display.clone());
-            *capture = Some(opened);
-        }
-        let capture = capture.as_ref().expect("capture was opened above");
-        Ok((capture.width(), capture.height()))
-    };
-    loop {
-        let active = stream.as_ref().filter(|_| !paused && capture.is_some());
-        let now = Instant::now();
-        let mut video_wait = active.map(|active| active.video_wait(now));
-        if let Some(overlay) = &privacy {
-            if stream.is_none() || !overlay.pump() || !capture.as_ref().is_some_and(|screen| screen.display.still_at_bounds()) {
-                privacy = None;
-            } else {
-                let poll = Duration::from_millis(24);
-                video_wait = Some(video_wait.map_or(poll, |wait| wait.min(poll)));
-            }
-        }
-        if let Some(poll) = mode.poll_delay() {
-            let remaining = next_mode_poll.saturating_duration_since(now).min(poll);
-            video_wait = Some(video_wait.map_or(remaining, |wait| wait.min(remaining)));
-        }
-        privacy_state.set_available(active.is_some() && capture.as_ref().is_some_and(ScreenCapture::is_plain_gdi));
-        let command = match video_wait {
-            Some(wait) => commands.recv_timeout(wait),
-            None => commands.recv().map_err(|_| RecvTimeoutError::Disconnected),
-        };
-        if desktop.check().is_err() {
-            *input_display.lock().unwrap() = None;
-            drop(capture.take());
-            mode.release(false);
-            return;
-        }
-        match command {
-            Ok(Command::MatchLocalDisplay(request)) => {
-                mode.toggle(request, capture_revision, || {
-                    let screen = capture.as_ref().filter(|_| assist.is_none() && !paused && privacy.is_none())?;
-                    let active = stream.as_ref()?;
-                    displays::ModeProposal::for_capture(
-                        &screen.display,
-                        active.picture.size.0.max(active.picture.size.1),
-                        active.settings.frames_per_second as u32,
-                    )
-                });
-            }
-            Ok(Command::Privacy(enable, reply)) => {
-                capture_revision += 1;
-                if !enable {
-                    privacy = None;
-                }
-                if let Some(reply) = reply.filter(|reply| !reply.is_closed()) {
-                    let result = if enable && privacy.is_none() {
-                        capture.as_mut().filter(|_| !paused && stream.is_some()).ok_or_else(local_privacy::unavailable).and_then(|screen| {
-                            privacy = Some(Overlay::show(screen, privacy_state.clone(), || reply.is_closed())?);
-                            Ok(())
-                        })
-                    } else {
-                        Ok(())
-                    };
-                    if reply.send(result).is_err() && enable {
-                        privacy = None;
-                    }
-                }
-            }
-            Ok(Command::Size(reply)) => {
-                let _ = reply.send(open(&mut capture, &mut selected, sampler.as_ref(), paused).map(|(width, height)| (width as u32, height as u32)));
-            }
-            Ok(Command::InitialSize(reply)) => {
-                let _ = reply.send(open(&mut capture, &mut selected, sampler.as_ref(), paused).map(|(width, height)| (width as u32, height as u32)));
-            }
-            Ok(Command::Displays(reply)) => {
-                let snapshot = displays::outputs().map(|outputs| {
-                    let target = displays::preferred(&outputs, selected.or(preferred));
-                    let selected_display_id = target.info.id;
-                    if privacy.is_some()
-                        && !matches!(outputs.as_slice(), [display] if capture.as_ref().is_some_and(|screen| screen.display.same_surface(display)))
-                    {
-                        privacy = None;
-                    }
-                    let needs_restart = match &capture {
-                        Some(current) => !current.display.same_surface(target),
-                        None => stream.is_some(),
-                    };
-                    HostDisplays { selected_display_id, needs_restart, displays: displays::directory(outputs, Some(selected_display_id)) }
-                });
-                let _ = reply.send(snapshot);
-            }
-            Ok(Command::SwitchDisplay(id, settings, sink, reply)) => {
-                capture_revision += 1;
-                let result = (|| {
-                    let outputs = displays::outputs()?;
-                    let opened: Result<_> = (|| {
-                        let display = outputs.iter().find(|d| d.info.id == id).ok_or_else(|| DeskError::platform("所选显示器已断开"))?;
-                        let replacement = if capture.as_ref().is_some_and(|s| s.display.same_surface(display)) {
-                            None
-                        } else {
-                            Some(ScreenCapture::for_cursor_mode(display, sampler.is_some())?.ready()?)
-                        };
-                        let screen = replacement.as_ref().or(capture.as_ref()).expect("the target capture was opened above");
-                        let codec = stream.as_ref().map_or(VideoCodec::H264, Stream::codec);
-                        let main10 = stream.as_ref().is_some_and(|stream| stream.main10_requested);
-                        let new_stream = open_stream(screen, settings, codec, sink, hardware_allowed, main10)?;
-                        if !display.still_at_bounds() {
-                            return Err(DeskError::platform("准备采集期间显示器布局已改变"));
-                        }
-                        Ok((replacement, new_stream, display.clone()))
-                    })();
-                    match opened {
-                        Ok((replacement, (new_stream, mut state), display)) => {
-                            generation.update(&display, &mut state, replacement.is_some())?;
-                            if let Some(sampler) = &sampler {
-                                let target = if paused { CursorTarget::Unavailable } else { CursorTarget::Active(display.bounds) };
-                                sampler.set_target(target)?;
-                            }
-                            if let Some(replacement) = replacement {
-                                privacy = None;
-                                capture = Some(replacement);
-                            }
-                            selected = Some(id);
-                            stream = Some(new_stream);
-                            *input_display.lock().unwrap() = Some(display);
-                            Ok(DisplaySwitch::Applied(state))
-                        }
-                        Err(error) if capture.as_ref().is_some_and(|s| s.display.still_at_bounds() && outputs.iter().any(|d| d.same_surface(&s.display))) => {
-                            Ok(DisplaySwitch::Retained(error.to_string()))
-                        }
-                        Err(error) => Err(error),
-                    }
-                })();
-                let _ = reply.send(result);
-            }
-            Ok(Command::ProbeCodec(settings, codec, main10_pq, reply)) => {
-                if main10_pq && let Some(screen) = &mut capture {
-                    // InitialSize only opens the source. The format of an acquired frame is authoritative.
-                    let _ = screen.grab(250);
-                }
-                let available = media.is_ok()
-                    && capture
-                        .as_ref()
-                        .and_then(|screen| {
-                            let device = screen.gpu_device().filter(|_| !main10_pq || !screen.scrgb.is_empty())?;
-                            let (width, height) = settings.dimensions(screen.width() as u32, screen.height() as u32);
-                            HardwareEncoder::new(width, height, settings, device, codec, main10_pq).ok()
-                        })
-                        .is_some();
-                let _ = reply.send(available);
-            }
-            Ok(Command::Configure(settings, codec, main10_pq, sink, reply)) => {
-                capture_revision += 1;
-                stream = None;
-                let opened = match &media {
-                    Ok(_) => open(&mut capture, &mut selected, sampler.as_ref(), paused).and_then(|_| {
-                        let screen = capture.as_ref().expect("capture was opened above");
-                        let (stream, mut state) = open_stream(screen, settings, codec, sink, hardware_allowed, main10_pq)?;
-                        if assist.is_none() {
-                            generation.update(&screen.display, &mut state, false)?;
-                        }
-                        Ok((stream, state))
-                    }),
-                    Err(error) => Err(DeskError::platform(error.to_string())),
-                };
-                let _ = reply.send(opened.map(|(opened, state)| {
-                    let codec = opened.codec();
-                    stream = Some(opened);
-                    (state, codec)
-                }));
-            }
-            Ok(Command::Bitrate(megabits, reply)) => {
-                let result = stream.as_mut().ok_or_else(stopped).and_then(|stream| stream.set_bitrate(megabits));
-                let _ = reply.send(result);
-            }
-            Ok(Command::Pause(pause, reply)) => {
-                capture_revision += 1;
-                if pause {
-                    privacy = None;
-                }
-                let result = (|| {
-                    if stream.is_some() {
-                        request_stream_key_frame(&mut stream, false, &mut hardware_allowed)?;
-                    }
-                    if let Some(sampler) = &sampler {
-                        let target = match (pause, &capture) {
-                            (true, _) => CursorTarget::Paused,
-                            (false, Some(screen)) => CursorTarget::Active(screen.display.bounds),
-                            (false, None) => CursorTarget::Unavailable,
-                        };
-                        sampler.set_target(target)?;
-                    }
-                    paused = pause;
-                    Ok(())
-                })();
-                let _ = reply.send(result);
-            }
-            Ok(Command::KeyFrame(reply)) => {
-                let result = request_stream_key_frame(&mut stream, true, &mut hardware_allowed);
-                let _ = reply.send(result);
-            }
-            Ok(Command::Cursor(output, reply)) => {
-                capture_revision += 1;
-                let result = (|| {
-                    let screen = capture.as_mut().ok_or_else(stopped)?;
-                    let target = if paused { CursorTarget::Paused } else { CursorTarget::Active(screen.display.bounds) };
-                    let next_sampler = match (sampler.as_ref(), output) {
-                        (Some(sampler), Some(output)) => return sampler.rebind(output, target),
-                        (None, Some(output)) => Some(CursorWorker::start(output, target)?),
-                        (_, None) => None,
-                    };
-                    if next_sampler.is_some() != sampler.is_some() {
-                        privacy = None;
-                        if stream.is_some() {
-                            request_stream_key_frame(&mut stream, false, &mut hardware_allowed)?;
-                        }
-                        screen.set_cursor_mode(next_sampler.is_some())?;
-                    }
-                    sampler = next_sampler;
-                    Ok(())
-                })();
-                let _ = reply.send(result);
-            }
-            Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => {
-                *input_display.lock().unwrap() = None;
-                drop(privacy.take());
-                drop(capture.take());
-                mode.release(desktop.check().is_ok());
-                return;
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-        }
-        if mode.poll_delay().is_some_and(|poll| {
-            if Instant::now() < next_mode_poll {
-                return false;
-            }
-            next_mode_poll = Instant::now() + poll;
-            true
-        }) {
-            mode.tick(capture_revision, capture.is_some() && stream.is_some() && !paused && privacy.is_none(), selected);
-        }
-        let (Some(active), Some(screen), false) = (&mut stream, &mut capture, paused) else {
-            if let Some(active) = &mut stream {
-                active.stats = None;
-            }
-            continue;
-        };
-        if !screen.display.still_on_surface() {
-            privacy = None;
-            capture = None;
-            capture_revision += 1;
-            subscription = None;
-            *input_display.lock().unwrap() = None;
-            if let Some(sampler) = &sampler {
-                let _ = sampler.set_target(CursorTarget::Unavailable);
-            }
-            if !capture_lost() {
-                stream = None;
-            }
-            continue;
-        }
-        if let Some(shared) = &shared_captures
-            && subscription.as_ref().is_none_or(|sub| !sub.surface.display.same_surface(&screen.display))
-        {
-            subscription = Some(CaptureSubscription {
-                surface: shared.attach(&screen.display, &desktop),
-                seen: None,
-                cursor: EmbeddedPointer::default(),
-                pixels: Vec::new(),
-            });
-        }
-        let now = Instant::now();
-        active.stats.get_or_insert_with(|| VideoStats::new(now, screen.backend())).report_if_due(now, screen.backend());
-        if let Encoder::Hardware(hardware) = &mut active.encoder {
-            // Poll even when capture has no frame credit or the desktop has stopped changing.
-            match hardware.encoder.poll(&mut outputs) {
-                Ok(()) => {
-                    if let Some(elapsed) = hardware.encoder.take_encode_elapsed() {
-                        active.sink.record_encode_time(elapsed);
-                    }
-                    match active.output(&mut outputs) {
-                        FrameSubmission::Closed => {
-                            stream = None;
-                            continue;
-                        }
-                        FrameSubmission::Dropped => {
-                            if let Err(error) = active.request_key_frame(false, &mut hardware_allowed) {
-                                log::error!("the encoder could not restart after backpressure: {error}");
-                                stream = None;
-                            }
-                            continue;
-                        }
-                        FrameSubmission::Queued => {}
-                    }
-                }
-                Err(error) => {
-                    outputs.clear();
-                    hardware_allowed = false;
-                    if let Err(error) = active.use_software(&error) {
-                        log::error!("the software encoder could not resume the stream: {error}");
-                        stream = None;
-                        continue;
-                    }
-                }
-            }
-        }
-        if !active.can_capture() || !active.cadence.take_slot(Instant::now()) {
-            continue;
-        }
-        let hardware = matches!(active.encoder, Encoder::Hardware(_));
-        let main10_pq = active.main10_pq();
-        let mut hdr_lost = false;
-        let stats = active.stats.as_mut().expect("statistics were started above");
-        let (converted, changed) = match (if subscription.as_ref().is_none_or(|sub| Arc::strong_count(&sub.surface) == 1) {
-            active.picture.prepare(screen)
-        } else {
-            active.picture.gpu = None;
-            Ok(())
-        })
-        .and_then(|()| {
-            let start = Instant::now();
-            let mut waited = Duration::ZERO;
-            let captured = match &assist {
-                Some(scope) => scope.perform(SessionPermission::VIEW, || screen.grab_timed(0, &mut waited)).ok_or_else(stopped)?.map(|changed| (None, changed)),
-                None => match &mut subscription {
-                    Some(sub) => sub.sample(screen, &mut waited, Duration::from_secs_f64(1.0 / active.settings.frames_per_second as f64)),
-                    None => screen.grab_timed(0, &mut waited).map(|changed| (None, changed)),
-                },
-            };
-            stats.captured(screen.backend(), start.elapsed(), waited, matches!(captured, Ok((_, true))));
-            stats.desktop_updates(screen.accumulated_frames());
-            let (shared, mut changed) = captured?;
-            let start = Instant::now();
-            if let Some(picture) = shared {
-                let sub = subscription.as_mut().expect("shared picture requires a subscription");
-                let size = (screen.width(), screen.height());
-                let pointer = if sampler.is_none() {
-                    let (pointer, moved) = sub.cursor.sample(screen.display.bounds);
-                    changed |= moved;
-                    pointer
-                } else {
-                    None
-                };
-                if !changed && !active.fresh {
-                    return Ok((false, false));
-                }
-                if main10_pq && !picture.scrgb.is_empty() {
-                    if pointer.is_some() {
-                        sub.pixels.clone_from(&picture.bgra);
-                    }
-                    active.picture.convert_main10(&mut sub.pixels, &picture.scrgb, size, pointer);
-                } else if main10_pq {
-                    hdr_lost = true;
-                    return Ok((false, false));
-                } else if let Some(pointer) = pointer {
-                    sub.pixels.clone_from(&picture.bgra);
-                    active.picture.convert_pixels(&mut sub.pixels, size, Some(pointer));
-                } else {
-                    active.picture.gpu_picture = false;
-                    active.picture.cpu.convert(&picture.bgra, size.0 * 4, &mut active.picture.nv12);
-                }
-            } else {
-                if !screen.has_frame() || !(changed || active.fresh) {
-                    return Ok((false, false));
-                }
-                if main10_pq && !screen.scrgb.is_empty() {
-                    let size = (screen.width(), screen.height());
-                    let pointer = screen.pointer();
-                    active.picture.convert_main10(&mut screen.frame, &screen.scrgb, size, pointer.as_ref());
-                } else if main10_pq {
-                    hdr_lost = true;
-                    return Ok((false, false));
-                } else {
-                    active.picture.convert(screen, hardware)?;
-                }
-            }
-            stats.convert.record(start.elapsed());
-            Ok((true, changed))
-        }) {
-            Ok(picture) => picture,
-            Err(error) => {
-                // The desktop was switched (lock screen, elevation prompt) or the display mode changed.
-                log::warn!("screen capture was interrupted: {error}");
-                privacy = None;
-                capture = None;
-                capture_revision += 1;
-                subscription = None;
-                *input_display.lock().unwrap() = None;
-                if let Some(sampler) = &sampler {
-                    let _ = sampler.set_target(CursorTarget::Unavailable);
-                }
-                // Keep the sink alive while the session reconciles the current display topology.
-                if !capture_lost() {
-                    stream = None;
-                }
-                continue;
-            }
-        };
-        if hdr_lost {
-            if let Err(error) = active.use_software(&DeskError::platform("桌面采集回退为 SDR")) {
-                log::error!("the software encoder could not resume the stream: {error}");
-                stream = None;
-            }
-            continue;
-        }
-        let stats = active.stats.as_mut().expect("statistics were started above");
-        // Desktop duplication can time out before delivering the very first surface.
-        if !converted && active.flush == 0 {
-            continue;
-        }
-        let start = Instant::now();
-        if let Encoder::Hardware(hardware) = &mut active.encoder {
-            match hardware.submit(&active.picture) {
-                Ok(true) => {
-                    stats.encoded(start.elapsed(), !changed, active.picture.gpu_picture);
-                    active.fed += 1;
-                }
-                Ok(false) => {}
-                Err(error) => {
-                    hardware_allowed = false;
-                    if let Err(error) = active.use_software(&error) {
-                        log::error!("the software encoder could not resume the stream: {error}");
-                        stream = None;
-                    }
-                }
-            }
-            continue;
-        }
-        let Encoder::Software(software) = &mut active.encoder else { unreachable!() };
-        let encoded = software.encode(&active.picture.nv12, &mut outputs);
-        let elapsed = start.elapsed();
-        stats.encoded(elapsed, !changed, false);
-        if encoded.is_ok() {
-            active.sink.record_encode_time(elapsed);
-        }
-        if let Err(error) = encoded {
-            log::error!("encoding failed, ending the stream: {error}");
-            stream = None;
-            continue;
-        }
-        active.fed += 1;
-        // A one-in-one-out encoder holds nothing and needs no repeats. One that delays its output would
-        // keep the newest picture, and the pointer in it, until the screen changes again.
-        active.flush = if converted { software.pending() } else { active.flush - 1 };
-        let produced = !outputs.is_empty();
-        match active.output(&mut outputs) {
-            FrameSubmission::Dropped => {
-                if let Err(error) = active.request_key_frame(false, &mut hardware_allowed) {
-                    log::error!("the encoder could not restart after backpressure: {error}");
-                    stream = None;
-                }
-            }
-            FrameSubmission::Closed => stream = None,
-            FrameSubmission::Queued => {
-                if produced
-                    && active.refused_key_frames >= 3
-                    && let Encoder::Software(software) = &mut active.encoder
-                    && let Err(error) = software.restart()
-                {
-                    log::error!("the encoder could not be restarted for a keyframe, ending the stream: {error}");
-                    stream = None;
-                }
-            }
-        }
-    }
-}
+mod encode;
+mod worker;
 
 /// What a host session needs from this PC. Dropping it ends the capture thread.
 type AnnotationUpdate = Option<(windows::Win32::Foundation::RECT, Vec<quietdesk_core::collaboration::Point>)>;
@@ -1023,6 +543,7 @@ impl DisplayModeControl {
 }
 
 pub struct WindowsHost {
+    stopping: Arc<std::sync::atomic::AtomicBool>,
     commands: Sender<Command>,
     buttons: inject::MouseButtons,
     pointer_spans_desktop: bool,
@@ -1038,7 +559,30 @@ pub struct WindowsHost {
     privacy: Arc<PrivacyState>,
 }
 
+impl Drop for WindowsHost {
+    fn drop(&mut self) {
+        self.stop_capture();
+    }
+}
+
 impl WindowsHost {
+    fn stop_capture(&self) {
+        if !self.stopping.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            *self.input_display.lock().unwrap() = None;
+            let _ = self.commands.send(Command::Stop);
+        }
+    }
+
+    async fn response<T>(&mut self, answer: oneshot::Receiver<Result<T>>) -> Result<T> {
+        match tokio::time::timeout(Duration::from_secs(10), answer).await {
+            Ok(result) => result.map_err(|_| stopped())?,
+            Err(_) => {
+                self.stop_capture();
+                Err(DeskError::platform("屏幕采集未及时响应，请检查显卡驱动和当前桌面"))
+            }
+        }
+    }
+
     pub(super) fn display_mode_control(&self) -> DisplayModeControl {
         DisplayModeControl(self.commands.clone())
     }
@@ -1085,8 +629,14 @@ impl WindowsHost {
         let privacy = Arc::new(PrivacyState::default());
         let session =
             CaptureSession { input_display: input_display.clone(), assist, desktop: desktop.clone(), privacy_state: privacy.clone(), shared_captures: shared };
-        std::thread::Builder::new().name("capture".to_string()).spawn(move || run(queue, preferred, capture_lost, session)).expect("the capture thread starts");
+        let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = stopping.clone();
+        if let Err(error) = std::thread::Builder::new().name("capture".into()).spawn(move || worker::run(queue, preferred, capture_lost, session, cancel)) {
+            // Dropping the receiver fails the first request through the normal host error path.
+            log::error!("capture worker could not start: {error}");
+        }
         Self {
+            stopping,
             commands,
             buttons: inject::MouseButtons::default(),
             pointer_spans_desktop: false,
@@ -1363,7 +913,7 @@ impl HostPlatform for WindowsHost {
     async fn switch_display(&mut self, id: u32, settings: StreamSettings, sink: FrameSink) -> Result<DisplaySwitch> {
         let (reply, answer) = oneshot::channel();
         self.commands.send(Command::SwitchDisplay(id, settings, sink, reply)).map_err(|_| stopped())?;
-        answer.await.map_err(|_| stopped())?
+        self.response(answer).await
     }
 
     fn supports_independent_cursor(&self) -> bool {
@@ -1373,7 +923,7 @@ impl HostPlatform for WindowsHost {
     async fn configure_cursor(&mut self, samples: Option<watch::Sender<Option<HostCursorSample>>>) -> Result<()> {
         let (reply, answer) = oneshot::channel();
         self.commands.send(Command::Cursor(samples, reply)).map_err(|_| stopped())?;
-        answer.await.map_err(|_| stopped())?
+        self.response(answer).await
     }
 
     fn display_size(&mut self) -> Result<(u32, u32)> {
@@ -1385,7 +935,7 @@ impl HostPlatform for WindowsHost {
     async fn initial_display_size(&mut self) -> Result<(u32, u32)> {
         let (reply, answer) = oneshot::channel();
         self.commands.send(Command::InitialSize(reply)).map_err(|_| stopped())?;
-        tokio::time::timeout(Duration::from_secs(10), answer).await.map_err(|_| stopped())?.map_err(|_| stopped())?
+        self.response(answer).await
     }
 
     async fn configure(&mut self, settings: StreamSettings, frames: FrameSink) -> Result<VideoStreamState> {
@@ -1394,17 +944,20 @@ impl HostPlatform for WindowsHost {
 
     async fn probe_hevc(&mut self, settings: StreamSettings) -> bool {
         let (reply, answer) = oneshot::channel();
-        self.commands.send(Command::ProbeCodec(settings, VideoCodec::Hevc, false, reply)).is_ok() && answer.await.unwrap_or(false)
+        self.commands.send(Command::ProbeCodec(settings, VideoCodec::Hevc, false, reply)).is_ok()
+            && matches!(tokio::time::timeout(Duration::from_secs(3), answer).await, Ok(Ok(true)))
     }
 
     async fn probe_av1(&mut self, settings: StreamSettings) -> bool {
         let (reply, answer) = oneshot::channel();
-        self.commands.send(Command::ProbeCodec(settings, VideoCodec::Av1, false, reply)).is_ok() && answer.await.unwrap_or(false)
+        self.commands.send(Command::ProbeCodec(settings, VideoCodec::Av1, false, reply)).is_ok()
+            && matches!(tokio::time::timeout(Duration::from_secs(3), answer).await, Ok(Ok(true)))
     }
 
     async fn probe_main10_pq(&mut self, settings: StreamSettings) -> bool {
         let (reply, answer) = oneshot::channel();
-        self.commands.send(Command::ProbeCodec(settings, VideoCodec::Hevc, true, reply)).is_ok() && answer.await.unwrap_or(false)
+        self.commands.send(Command::ProbeCodec(settings, VideoCodec::Hevc, true, reply)).is_ok()
+            && matches!(tokio::time::timeout(Duration::from_secs(3), answer).await, Ok(Ok(true)))
     }
 
     async fn configure_codec(&mut self, settings: StreamSettings, codec: VideoCodec, frames: FrameSink) -> Result<(VideoStreamState, VideoCodec)> {
@@ -1420,7 +973,7 @@ impl HostPlatform for WindowsHost {
     ) -> Result<(VideoStreamState, VideoCodec)> {
         let (reply, answer) = oneshot::channel();
         self.commands.send(Command::Configure(settings, codec, main10_pq, frames, reply)).map_err(|_| stopped())?;
-        answer.await.map_err(|_| stopped())?
+        self.response(answer).await
     }
 
     fn supports_adaptive_video(&self) -> bool {
@@ -1430,19 +983,19 @@ impl HostPlatform for WindowsHost {
     async fn set_bitrate(&mut self, megabits: i64) -> Result<()> {
         let (reply, answer) = oneshot::channel();
         self.commands.send(Command::Bitrate(megabits, reply)).map_err(|_| stopped())?;
-        answer.await.map_err(|_| stopped())?
+        self.response(answer).await
     }
 
     async fn set_paused(&mut self, paused: bool) -> Result<()> {
         let (reply, answer) = oneshot::channel();
         self.commands.send(Command::Pause(paused, reply)).map_err(|_| stopped())?;
-        answer.await.map_err(|_| stopped())?
+        self.response(answer).await
     }
 
     async fn request_key_frame(&mut self) -> Result<()> {
         let (reply, answer) = oneshot::channel();
         self.commands.send(Command::KeyFrame(reply)).map_err(|_| stopped())?;
-        answer.await.map_err(|_| stopped())?
+        self.response(answer).await
     }
 
     fn inject(&mut self, operations: &[InjectOp]) -> bool {
@@ -1481,7 +1034,7 @@ impl HostPlatform for WindowsHost {
     }
 
     fn stop(&mut self) {
-        let _ = self.commands.send(Command::Stop);
+        self.stop_capture();
         if self.desktop.check().is_ok() {
             self.gestures.cancel();
             self.buttons.release_all();

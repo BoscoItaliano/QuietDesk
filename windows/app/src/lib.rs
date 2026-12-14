@@ -13,3 +13,6 @@ pub mod win;
 
 #[cfg(any(windows, test))]
 mod playback;
+
+#[cfg(any(windows, test))]
+mod capture_policy;
