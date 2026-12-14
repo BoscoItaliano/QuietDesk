@@ -2165,19 +2165,35 @@ private func windowsIDReceive(_ count: Int, over connection: NWConnection) async
     }
 }
 
-private func windowsIDRoute(_ kernel: WindowsIDKernel, nid: Int) async throws -> (AccountRoutePlan, AccountRoutePlan.Route) {
+// Local relay registration precedes the server's presence update. A cross-account
+// lookup spends a session attempt even if the relay is not advertised yet. Observe
+// the same-account directory by UUID first, without starting a numeric ID session.
+private func windowsIDReadyHost(_ host: WindowsIDKernel, observedBy observer: WindowsIDKernel) async throws -> Int {
+    let device = try await host.state().device
     let deadline = ContinuousClock.now + .seconds(5)
-    while true {
+    repeat {
         do {
-            let plan = try await AccountIDConnection.routes(for: AccountAddress(nid: nid), through: kernel)
-            guard plan.target.nid == nid, let route = plan.routes.first(where: { $0.kind == .relay }) else {
-                throw Failure("The real service did not offer the fixture ticket relay")
+            let plan = try await AccountIDConnection.routes(for: device.uuid, through: observer, stage: .relay)
+            guard plan.mode == .account, plan.session == nil, plan.target.uuid == device.uuid, plan.target.nid == device.nid else {
+                throw Failure("Unexpected account or target while checking fixture relay readiness")
             }
-            return (plan, route)
-        } catch let error as AccountKernelError where error.code == "no_route" && ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(50))
+            if plan.routes.contains(where: { $0.kind == .relay && $0.relay?.deviceID == device.uuid }) {
+                return device.nid
+            }
+        } catch let error as AccountKernelError where error.code == "no_route" {
+            // The directory has not received the sharing state yet.
         }
+        try await Task.sleep(for: .milliseconds(50))
+    } while ContinuousClock.now < deadline
+    throw Failure("Fixture ticket relay did not become visible in the account directory")
+}
+
+private func windowsIDRoute(_ kernel: WindowsIDKernel, nid: Int) async throws -> (AccountRoutePlan, AccountRoutePlan.Route) {
+    let plan = try await AccountIDConnection.routes(for: AccountAddress(nid: nid), through: kernel)
+    guard plan.target.nid == nid, let route = plan.routes.first(where: { $0.kind == .relay }) else {
+        throw Failure("The real service did not offer the fixture ticket relay")
     }
+    return (plan, route)
 }
 
 private func windowsIDCode(_ host: WindowsIDKernel) async throws -> String {
@@ -2247,7 +2263,7 @@ private func windowsIDConnect(_ viewer: WindowsIDKernel, nid: Int, secret: Strin
     return credential
 }
 
-private func windowsSwiftIDHost(_ host: WindowsIDKernel, probePath: String) async throws {
+private func windowsSwiftIDHost(_ host: WindowsIDKernel, observedBy observer: WindowsIDKernel, probePath: String) async throws {
     let credentials = Shared<(AccountSessionCredential, String)?>(nil)
     let errors = Shared<[String]>([])
     let queue = DispatchQueue(label: "quietdesk.windows-id.swift-host")
@@ -2311,6 +2327,7 @@ private func windowsSwiftIDHost(_ host: WindowsIDKernel, probePath: String) asyn
         queue.asyncAfter(deadline: .now() + 8) { finish(.failure(Failure("Swift ID relay registration timed out"))) }
     }
     try await AccountIDConnection.hostStatus(node: ticket.route.node, online: true, through: host)
+    _ = try await windowsIDReadyHost(host, observedBy: observer)
     _ = try await windowsIDCode(host)
     let probe = try Probe(probePath, ["id-viewer"])
     defer { probe.stop() }
@@ -2331,7 +2348,7 @@ private func runWindowsIDChecks(probePath: String, port: UInt16) async throws {
     let rustHost = try Probe(probePath, ["id-host"])
     defer { rustHost.stop() }
     _ = try rustHost.next("id-host-ready")
-    let nid = try await host.state().device.nid
+    let nid = try await windowsIDReadyHost(host, observedBy: same)
     let temporary = try await windowsIDCode(host)
     let direct = try await windowsIDConnect(viewer, nid: nid, secret: temporary, timing: "Swift viewer to Rust host")
     try require(!direct.persistent, "Automatically approved ID connection was unexpectedly persistent")
@@ -2362,7 +2379,7 @@ private func runWindowsIDChecks(probePath: String, port: UInt16) async throws {
     let rustLock = try Probe(probePath, ["id-lock-host"])
     defer { rustLock.stop() }
     _ = try rustLock.next("id-host-ready")
-    let lockNID = try await lockHost.state().device.nid
+    let lockNID = try await windowsIDReadyHost(lockHost, observedBy: same)
     let actual = try await windowsIDCode(lockHost)
     for _ in 0..<5 {
         let result = try await windowsIDAttempt(lockout, nid: lockNID, secret: "wrong synthetic verification")
@@ -2381,7 +2398,8 @@ private func runWindowsIDChecks(probePath: String, port: UInt16) async throws {
     print("PASS Five bad codes lock the Rust host and expose the real retry time")
     rustLock.stop()
 
-    try await windowsSwiftIDHost(viewer, probePath: probePath)
+    let viewerPeer = WindowsIDKernel(port: port, peer: "rustviewer")
+    try await windowsSwiftIDHost(viewer, observedBy: viewerPeer, probePath: probePath)
     print("PASS Rust ID viewer reached the Swift host through a real ticket relay")
 }
 
