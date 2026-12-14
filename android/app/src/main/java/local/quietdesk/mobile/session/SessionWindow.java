@@ -23,6 +23,7 @@ final class SessionWindow extends FrameLayout {
     private final ScrollView overview;
     private final FrameLayout gestures;
     private final TextView host, details;
+    private final LinearLayout page;
     private final Runnable changed;
     private final float density;
     private float width, aspect = 1.6f;
@@ -38,7 +39,7 @@ final class SessionWindow extends FrameLayout {
         width = dp(278);
         setBackgroundColor(SessionPalette.BG);
         overview = new ScrollView(context);
-        LinearLayout page = SessionWidgets.column(context);
+        page = SessionWidgets.column(context);
         page.setPadding(dp(20), dp(28), dp(20), dp(224));
         page.addView(SessionWidgets.text(context, "当前设备", 16, SessionPalette.SECONDARY, true));
         host = SessionWidgets.text(context, "", 23, SessionPalette.LABEL, true);
@@ -99,6 +100,13 @@ final class SessionWindow extends FrameLayout {
         addControl(R.drawable.qd_session_fullscreen, "返回全屏", Gravity.START, restore);
         addControl(R.drawable.qd_session_exit, "结束远控", Gravity.END, disconnect);
         addView(gestures);
+    }
+
+    void enablePicture(Runnable action) {
+        View enter = button("跨应用画中画", action);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
+        params.topMargin = dp(12);
+        page.addView(enter, params);
     }
 
     private int dp(int value) { return Math.round(value * density); }

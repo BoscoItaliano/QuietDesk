@@ -80,6 +80,8 @@
 
         <activity
             android:name="local.quietdesk.mobile.session.SessionActivity"
+            android:supportsPictureInPicture="true"
+            android:resizeableActivity="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density"
             android:exported="false"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar"

@@ -74,6 +74,8 @@ public final class AndroidCollaborationChecks extends Instrumentation {
     }
 
     private void compactWindow() {
+        require(SystemPicture.ratio(1, 1000).floatValue() >= .5f &&
+                SystemPicture.ratio(99999, 0).floatValue() <= 2.2f, "platform picture bounds");
         for (int[] size : new int[][]{{320, 720}, {720, 320}, {180, 110}, {2112, 1080}}) {
             for (float width : new float[]{30, 250, 4000}) {
                 var rect = SessionWindow.bounds(size[0], size[1], 2f, width, 1.6f, 1, .86f, -9999, 9999);

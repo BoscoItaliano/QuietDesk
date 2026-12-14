@@ -221,6 +221,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private TextView panelStatus;
     private LinearLayout sessionRow;
     private SessionWindow sessionWindow;
+    private SystemPicture systemPicture;
     private LinearLayout bottomToolbar;
     private LinearLayout dockTools;
     private FrameLayout dockBox;
@@ -402,6 +403,11 @@ public final class SessionActivity extends Activity implements TouchInputControl
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (SystemPicture.occupied()) {
+            Toast.makeText(this, "请先打开或关闭已有的远控画中画。", Toast.LENGTH_SHORT).show();
+            finish();
+            return;
+        }
         if (savedInstanceState != null) {
             receivedFiles = savedInstanceState.getStringArrayList("receivedFiles");
             exportingFiles = savedInstanceState.getStringArrayList("exportingFiles");
@@ -559,6 +565,16 @@ public final class SessionActivity extends Activity implements TouchInputControl
             touchController.updateCursorVisibility();
         });
         root.addView(sessionWindow, new LinearLayout.LayoutParams(-1, 0, 1f));
+        systemPicture = new SystemPicture(this, new SystemPicture.Viewer() {
+            @Override public boolean available() { return connected && pictureReady && !isFinishing() && !isDestroyed(); }
+            @Override public void showVideoOnly(boolean enabled) {
+                sessionWindow.showSmall(!enabled, false);
+                refreshVoicePermissions();
+            }
+            @Override public int videoWidth() { return videoWidth; }
+            @Override public int videoHeight() { return videoHeight; }
+        });
+        if (systemPicture.supported()) sessionWindow.enablePicture(systemPicture::explain);
         sessionRow.addView(stageLayout);
         buildBottomToolbar(sessionRow);
         buildOperationsPanel();
@@ -931,7 +947,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
             applySessionOrientation(configuration);
             buildComputerKeys(functionPage);
             if (expandedVirtualMouse) virtualMouse.post(this::updateStageProjection);
-            enterImmersiveFullscreen();
+            if (!isInPictureInPictureMode()) enterImmersiveFullscreen();
         }
     }
 
@@ -1227,7 +1243,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private boolean localWindow() {
-        return sessionWindow != null && sessionWindow.blocksInput();
+        return (systemPicture != null && systemPicture.active()) || (sessionWindow != null && sessionWindow.blocksInput());
     }
 
     private void watchInWindow() {
@@ -2044,8 +2060,14 @@ public final class SessionActivity extends Activity implements TouchInputControl
     @Override
     protected void onResume() {
         super.onResume();
+        if (systemPicture != null) systemPicture.resume();
         screenshotResumed = true;
         screenshot.foreground(hasWindowFocus());
+    }
+
+    @Override public void onPictureInPictureModeChanged(boolean enabled, Configuration configuration) {
+        super.onPictureInPictureModeChanged(enabled, configuration);
+        if (systemPicture != null) systemPicture.modeChanged(enabled);
     }
 
     @Override
@@ -2058,6 +2080,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     protected void onPause() {
         screenshotResumed = false;
         screenshot.foreground(false);
+        if (collaboration == null) { super.onPause(); return; }
         discardImeText();
         clearGameKeys();
         collaboration.cancelGesture();
@@ -2068,6 +2091,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     @Override
     protected void onStop() {
+        if (systemPicture != null && systemPicture.active() && !isChangingConfigurations()) finish();
+        if (collaboration == null) { super.onStop(); return; }
         collaboration.cancelGesture();
         started = false;
         updateNotices();
@@ -2090,6 +2115,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     @Override
     protected void onDestroy() {
+        if (systemPicture != null) systemPicture.close();
         if (accountPINDialog != null) accountPINDialog.dismiss();
         screenshot.invalidate();
         if (surfaceView != null) unregisterReceiver(screenshotScreenOff);
@@ -3751,6 +3777,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         virtualMouse.cancel();
         finishOperationsClose();
         connected = false;
+        systemPicture.disconnected();
         if (localWindow()) sessionWindow.showSmall(false, false);
         refreshVoicePermissions();
         pictureReady = false;
