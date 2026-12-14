@@ -49,6 +49,13 @@ final class PointerControlsView extends FrameLayout {
         addView(wheel, new FrameLayout.LayoutParams(sideSize, SessionWidgets.dp(context, 118)));
     }
 
+    void cancel() {
+        left.release();
+        right.release();
+        middle.release();
+        wheel.reset();
+    }
+
     void setMode(boolean direct, boolean showVirtualMouse) {
         int buttons = direct ? GONE : VISIBLE;
         left.setVisibility(buttons);

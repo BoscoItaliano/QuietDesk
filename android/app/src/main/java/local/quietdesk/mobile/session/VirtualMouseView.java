@@ -35,6 +35,7 @@ final class VirtualMouseView extends View {
     private float downRawX;
     private float downRawY;
     private float tipX, tipY, startX, startY;
+    private boolean positioned;
     private boolean touchingHandle, handleMoved;
     private final AccessibilityNodeProvider accessibility = new AccessibilityNodeProvider() {
         @Override public AccessibilityNodeInfo createAccessibilityNodeInfo(int id) {
@@ -238,16 +239,27 @@ final class VirtualMouseView extends View {
 
     private int dp(int value) { return SessionWidgets.dp(getContext(), value); }
 
-    void positionPointer() {
-        if (getVisibility() == VISIBLE) moveTip(getX() - dp(24), getY() + dp(48));
+    @Override protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
+        super.onLayout(changed, left, top, right, bottom);
+        positionPointer();
     }
 
-    private void moveTip(float requestedX, float requestedY) {
+    void positionPointer() {
+        if (getVisibility() != VISIBLE || positioned || getWidth() == 0 || getHeight() == 0) return;
+        moveTip(getX() - dp(24), getY() + dp(48), true);
+    }
+
+    void project(float[] point) {
+        if (positioned && getVisibility() == VISIBLE) moveTip(point[0], point[1], false);
+    }
+
+    private void moveTip(float requestedX, float requestedY, boolean send) {
         if (!(getParent() instanceof ViewGroup parent)) return;
         int width = parent.getWidth(), height = parent.getHeight();
         if (width <= 1 || height <= 1) return;
         float[] point = actions.clamp(Math.max(0, Math.min(width - 1, requestedX)),
                 Math.max(0, Math.min(height - 1, requestedY)));
+        positioned = true;
         tipX = point[0];
         tipY = point[1];
         float gap = dp(24), bodyHeight = getHeight() - dp(48);
@@ -263,7 +275,7 @@ final class VirtualMouseView extends View {
         }
         setX(Math.max(0, Math.min(right, left)));
         setY(Math.max(0, Math.min(bottom, y)) - dp(48));
-        actions.move(tipX, tipY, pressed >= 0);
+        if (send) actions.move(tipX, tipY, pressed >= 0);
     }
 
     void cancel() {
@@ -329,7 +341,7 @@ final class VirtualMouseView extends View {
                         if (!handleMoved && Math.hypot(dx, dy) <= dp(5)) return true;
                         handleMoved = true;
                     }
-                    moveTip(startX + dx, startY + dy);
+                    moveTip(startX + dx, startY + dy, true);
                 }
                 return true;
             case MotionEvent.ACTION_UP:

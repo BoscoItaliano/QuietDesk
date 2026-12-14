@@ -117,6 +117,10 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
                 let location = CGPoint(x: size.width / 2 - 80 * scale, y: size.height / 2 + 60 * scale)
                 let point = stage.normalizedPoint(for: location)
                 try require(point?.0 == 0.25 && point?.1 == 0.75, "rotated geometry drift")
+                let tip = stage.stagePoint(x: 0.25, y: 0.75)
+                try require(abs(tip.x - location.x) < 0.1 && abs(tip.y - location.y) < 0.1, "cursor projection drift")
+                let shell = CGRect(origin: MobileMouseGeometry.corner(for: tip, in: size), size: MobileMouseGeometry.shell)
+                try require(CGRect(origin: .zero, size: size).contains(shell) && !shell.contains(tip), "rotated shell covers cursor")
             }
         }
         viewer.selectCollaborationMode(.annotation)

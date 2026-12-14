@@ -132,7 +132,7 @@ public final class TouchInputController implements PointerControlsView.ButtonAct
     }
 
     public void updateHostPosition(double x, double y) {
-        if (touchMode == MODE_DIRECT_TOUCH && !touchActive) {
+        if (touchMode == MODE_DIRECT_TOUCH && !touchActive && !directMouseExpanded) {
             cursorView.setCursorPosition(x, y);
         }
     }
@@ -154,6 +154,14 @@ public final class TouchInputController implements PointerControlsView.ButtonAct
         double[] position = viewToNormalized(x, y);
         float nx = (float) Math.max(0, Math.min(1, position[0]));
         float ny = (float) Math.max(0, Math.min(1, position[1]));
+        return stagePoint(nx, ny);
+    }
+
+    float[] cursorStagePoint() {
+        return stagePoint((float) cursorView.getNormX(), (float) cursorView.getNormY());
+    }
+
+    private float[] stagePoint(float nx, float ny) {
         float cx = stageView.getWidth() * .5f;
         float cy = stageView.getHeight() * .5f;
         return new float[] {
@@ -208,7 +216,17 @@ public final class TouchInputController implements PointerControlsView.ButtonAct
         callback.onZoomChanged(zoomScale);
     }
 
+    private int previousWidth, previousHeight;
+
     public void onStageLayoutChanged() {
+        int width = cursorView.getWidth(), height = cursorView.getHeight();
+        if (width < 2 || height < 2) return;
+        if (previousWidth > 1 && previousHeight > 1) {
+            panOffsetX *= (float) width / previousWidth;
+            panOffsetY *= (float) height / previousHeight;
+        }
+        previousWidth = width;
+        previousHeight = height;
         applyZoomTransform();
     }
 

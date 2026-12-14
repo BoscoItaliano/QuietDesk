@@ -81,6 +81,7 @@ private struct MobileVirtualMouse: View {
     @State private var tip: CGPoint?
     @State private var touchingHandle = false
     @State private var handleMoved = false
+    @State private var interrupted = false
     @State private var wheelStartY: CGFloat = 0
     @AppStorage("mobile.virtualMouse.tipX") private var savedX: Double = -1
     @AppStorage("mobile.virtualMouse.tipY") private var savedY: Double = -1
@@ -152,10 +153,16 @@ private struct MobileVirtualMouse: View {
         .coordinateSpace(name: "virtualMouseStage")
         .onAppear { positionPointer(initialTip, dragging: false) }
         .onChange(of: size) { _, _ in
+            interrupted = touching
             release()
-            positionPointer(initialTip, dragging: false)
+            // Reproject the actual remote point. Layout alone must not send a pointer move.
+            let point = mapping.controller?.stagePoint(x: session.localCursorX, y: session.localCursorY) ?? initialTip
+            tip = MobileMouseGeometry.bounded(point, in: size)
+            savePosition()
         }
-        .onChange(of: touching) { _, active in if !active { release() } }
+        .onChange(of: touching) { _, active in
+            if !active { release(); interrupted = false }
+        }
         .onDisappear { release() }
     }
 
@@ -242,6 +249,7 @@ private struct MobileVirtualMouse: View {
         DragGesture(minimumDistance: 0, coordinateSpace: .named("virtualMouseStage"))
             .updating($touching) { _, active, _ in active = true }
             .onChanged { value in
+                guard !interrupted else { return }
                 if dragOrigin == nil {
                     if let tip { positionPointer(tip, dragging: false) }
                     dragOrigin = tip ?? initialTip

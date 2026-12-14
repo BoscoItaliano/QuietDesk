@@ -494,7 +494,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
         cursorView = new CursorOverlayView(this);
         cursorView.addOnLayoutChangeListener((view, left, top, right, bottom,
-                oldLeft, oldTop, oldRight, oldBottom) -> touchController.onStageLayoutChanged());
+                oldLeft, oldTop, oldRight, oldBottom) -> updateStageProjection());
         zoomContainer.addView(cursorView, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT, Gravity.CENTER));
 
@@ -896,28 +896,39 @@ public final class SessionActivity extends Activity implements TouchInputControl
             sessionAudio.stopTalking();
             touchController.cancelInteractions();
             virtualMouse.cancel();
-            virtualMouse.setTranslationX(0);
-            virtualMouse.setTranslationY(0);
+            pointerControls.cancel();
+            if (canInjectControl()) sendCommandJson("{\"op\":\"releaseInput\"}");
             touchController.releasePointerCaptureIfHeld();
             applySessionOrientation(configuration);
             buildComputerKeys(functionPage);
-            if (expandedVirtualMouse) virtualMouse.post(virtualMouse::positionPointer);
+            if (expandedVirtualMouse) virtualMouse.post(this::updateStageProjection);
             enterImmersiveFullscreen();
         }
     }
 
     private void rotateSession() {
         boolean landscape = getResources().getConfiguration().orientation == Configuration.ORIENTATION_LANDSCAPE;
-        setRequestedOrientation(landscape
-                ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-                : ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+        if (isInMultiWindowMode()) {
+            showTransientMessage("当前窗口无法切换方向。", SessionPalette.LABEL, 2500);
+            return;
+        }
+        try {
+            setRequestedOrientation(landscape
+                    ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                    : ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+        } catch (IllegalStateException | SecurityException ignored) {
+            showTransientMessage("当前窗口无法切换方向。", SessionPalette.LABEL, 2500);
+        }
     }
 
     private void buildMouseControls() {
         pointerControls = new PointerControlsView(this, touchController, touchController::rollMouseWheel, () -> {
             expandedVirtualMouse = true;
             updateMouseControls();
-            virtualMouse.post(virtualMouse::positionPointer);
+            virtualMouse.post(() -> {
+                virtualMouse.positionPointer();
+                updateStageProjection();
+            });
         });
         stageLayout.addView(pointerControls, new FrameLayout.LayoutParams(-1, -1));
         virtualMouse = new VirtualMouseView(this, new VirtualMouseView.Actions() {
@@ -960,7 +971,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
         boolean show = hudExpanded && canInjectControl() && !operationsVisible && !keyboardPanelVisible
                 && !gameKeysEnabled && !collaboration.isDrawing();
         if (!show && directExpanded) virtualMouse.cancel();
+        boolean reveal = show && directExpanded && virtualMouse.getVisibility() != View.VISIBLE;
         virtualMouse.setVisibility(show && directExpanded ? View.VISIBLE : View.GONE);
+        if (reveal) virtualMouse.post(this::updateStageProjection);
         pointerControls.setMode(direct, showVirtualMouse);
         pointerControls.setVisibility(show && (direct ? showVirtualMouse && !directExpanded : showPointerButtons) ? View.VISIBLE : View.GONE);
         touchController.setDirectMouseExpanded(show && directExpanded);
@@ -3659,7 +3672,14 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 v.setLayoutParams(lp);
             }
         }
-        cursorView.post(touchController::onStageLayoutChanged);
+        cursorView.post(this::updateStageProjection);
+    }
+
+    private void updateStageProjection() {
+        touchController.onStageLayoutChanged();
+        if (expandedVirtualMouse && virtualMouse.getVisibility() == View.VISIBLE) {
+            virtualMouse.project(touchController.cursorStagePoint());
+        }
     }
 
     private void showOverlay(String title, String message, String retryLabel,

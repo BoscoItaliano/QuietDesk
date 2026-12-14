@@ -206,6 +206,13 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
 
     override func viewWillTransition(to size: CGSize, with coordinator: any UIViewControllerTransitionCoordinator) {
         discardImeText()
+        collaborationSurface.cancelContacts()
+        finishTwoFingerGesture(cancelled: true)
+        _ = touchPointerGate.endButton()
+        cancelSingleFinger(release: false)
+        tapHistory.reset()
+        setMovingHandle(false)
+        releaseHardwareInput()
         super.viewWillTransition(to: size, with: coordinator)
     }
 
@@ -305,9 +312,14 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
     }
 
     private func layoutVideoAspectFit() {
+        let previousSize = videoView.frame.size
         zoomContainer.bounds = view.bounds
         zoomContainer.center = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
         videoView.frame = videoContentRect()
+        if previousSize.width > 1 && previousSize.height > 1 && videoView.frame.size != previousSize {
+            panOffset.x *= videoView.frame.width / previousSize.width
+            panOffset.y *= videoView.frame.height / previousSize.height
+        }
         redrawInk()
         applyZoomTransform(animated: false)
     }
@@ -428,13 +440,17 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
         return (min(1.0, max(0.0, nx)), min(1.0, max(0.0, ny)))
     }
 
+    func stagePoint(x: Double, y: Double) -> CGPoint {
+        let rect = videoView.frame
+        let local = CGPoint(x: rect.minX + CGFloat(x) * rect.width, y: rect.minY + CGFloat(y) * rect.height)
+        return zoomContainer.convert(local, to: view)
+    }
+
     func moveVirtualPointer(to point: CGPoint, dragging: Bool) -> CGPoint {
         guard let (x, y) = normalizedPoint(for: point, clamp: true) else { return point }
         session.moveDirectTouch(normX: x, normY: y, dragging: dragging)
         updateCursorOverlayPosition()
-        let rect = videoView.frame
-        let local = CGPoint(x: rect.minX + CGFloat(x) * rect.width, y: rect.minY + CGFloat(y) * rect.height)
-        return zoomContainer.convert(local, to: view)
+        return stagePoint(x: x, y: y)
     }
 
     private func reportOrientation() {

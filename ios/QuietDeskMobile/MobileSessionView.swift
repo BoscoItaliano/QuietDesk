@@ -378,8 +378,8 @@ struct MobileSessionContainerView: View {
                         onMessage: { showMessage($0, seconds: 5) },
                         onScreenshot: session.screenshotContext != nil && savingScreenshotID == nil ? prepareScreenshot : nil
                     )
-                    .frame(width: landscape ? min(390, max(290, window.width * 0.34)) : nil,
-                           height: landscape ? nil : max(300, window.height * 0.36))
+                    .frame(width: landscape ? min(max(0, window.width - 76), 390, max(290, window.width * 0.34)) : nil,
+                           height: landscape ? nil : min(max(0, window.height - 70), max(300, window.height * 0.36)))
                     .frame(maxWidth: .infinity, maxHeight: .infinity,
                            alignment: landscape ? .trailing : .bottom)
                     .opacity(operationsClosing ? 0 : 1)
@@ -571,9 +571,11 @@ struct MobileSessionContainerView: View {
     }
 
     private func rotateSession() {
-        guard let scene = UIApplication.shared.connectedScenes
-            .compactMap({ $0 as? UIWindowScene })
-            .first(where: { $0.activationState == .foregroundActive }) else { return }
+        guard let scene = mapping.controller?.viewIfLoaded?.window?.windowScene,
+              scene.activationState == .foregroundActive else {
+            orientationMessage = "当前窗口无法切换方向。"
+            return
+        }
         let target: UIInterfaceOrientationMask = scene.effectiveGeometry.interfaceOrientation.isLandscape ? .portrait : .landscape
         scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in
             Task { @MainActor in orientationMessage = "当前窗口无法切换方向。" }

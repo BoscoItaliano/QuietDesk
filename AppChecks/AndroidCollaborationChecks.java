@@ -106,7 +106,10 @@ public final class AndroidCollaborationChecks extends Instrumentation {
         parent.addView(mouse);
         mouse.layout(200, 120, 200 + SessionWidgets.dp(context, 110), 120 + SessionWidgets.dp(context, 170));
         mouse.positionPointer();
-        require(events.equals(List.of("move")), "opening only positions the cursor");
+        mouse.project(new float[] {420, 314});
+        mouse.layout(500, 140, 500 + SessionWidgets.dp(context, 110), 140 + SessionWidgets.dp(context, 170));
+        mouse.project(new float[] {330, 215});
+        require(events.equals(List.of("move")), "rotation projects locally without moving the remote pointer");
         events.clear();
         mouseSample(mouse, MotionEvent.ACTION_DOWN, 55, 116);
         mouseSample(mouse, MotionEvent.ACTION_UP, 55, 116);
@@ -212,6 +215,18 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             public void onDragChanged(boolean dragging) {}
         });
         require(controller.getTouchMode() == TouchInputController.MODE_DIRECT_TOUCH, "new session defaults to direct touch");
+        cursor.setCursorPosition(.25, .75);
+        controller.onStageLayoutChanged();
+        float[] portrait = controller.cursorStagePoint();
+        require(portrait[0] == 250 && portrait[1] == 625, "portrait projection includes letterbox");
+        stage.layout(0, 0, 1600, 800);
+        cursor.layout(0, 0, 1600, 800);
+        controller.onStageLayoutChanged();
+        float[] landscape = controller.cursorStagePoint();
+        require(landscape[0] == 400 && landscape[1] == 600, "landscape projection preserves normalized cursor");
+        stage.layout(0, 0, 1000, 1000);
+        cursor.layout(0, 250, 1000, 750);
+        controller.onStageLayoutChanged();
         surface = new CollaborationSurface(context, controller, () -> inject, text -> commands.add(json(text)));
         surface.geometry(1600, 800);
         surface.capabilities(json("{\"annotation\":true,\"pen\":true,\"touch\":true}"));
