@@ -10,3 +10,6 @@ mod recording;
 pub mod managed;
 #[cfg(windows)]
 pub mod win;
+
+#[cfg(any(windows, test))]
+mod playback;

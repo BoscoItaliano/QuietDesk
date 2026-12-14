@@ -36,7 +36,7 @@ use quietdesk_core::viewer::{DecoderCapability, VideoScenario, ViewerEnd, Viewer
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant as WallInstant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
@@ -1517,96 +1517,11 @@ struct WindowsViewer<S: ViewerSink> {
     observe_round_trip: Option<super::route_history::RoundTripObserver>,
 }
 
-enum DecodeCommand {
-    Packet { packet: VideoPacket, receipt: DecodeReceipt, first: bool, display: Option<DisplayGeometry>, queued: WallInstant, depth: usize },
-    Commit(MediaStreamId),
-}
-
-impl DecodeCommand {
-    fn bytes(&self) -> usize {
-        match self {
-            Self::Packet { packet, .. } => packet.encoded_len(),
-            Self::Commit(_) => 0,
-        }
-    }
-}
-
-#[derive(Default)]
-struct DecodeQueueState {
-    commands: VecDeque<DecodeCommand>,
-    in_flight_bytes: usize,
-    receiving: Option<MediaStreamId>,
-    closed: bool,
-}
-
-struct DecodeQueue {
-    state: Mutex<DecodeQueueState>,
-    ready: Condvar,
-    byte_limit: usize,
-}
-
-impl DecodeQueue {
-    fn new(byte_limit: usize) -> Self {
-        Self { state: Mutex::default(), ready: Condvar::new(), byte_limit }
-    }
-
-    fn receiving(&self, stream: Option<MediaStreamId>) {
-        let mut state = self.state.lock().unwrap();
-        if state.receiving != stream {
-            state.receiving = stream;
-            state.commands.retain(|command| matches!(command, DecodeCommand::Packet { receipt: DecodeReceipt::Legacy(_), .. }));
-        }
-    }
-
-    fn send(&self, mut command: DecodeCommand) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
-        if state.closed {
-            return Err(DeskError::platform("视频解码已停止"));
-        }
-        // An opening commit shares the decoder thread with the negotiated frame window.
-        if state.commands.len() == window::MAX_DYNAMIC_FRAMES + 1 {
-            return Err(DeskError::platform("视频解码队列已满"));
-        }
-        if state.in_flight_bytes + state.commands.iter().map(DecodeCommand::bytes).sum::<usize>() + command.bytes() > self.byte_limit {
-            return Err(DeskError::platform("视频解码字节队列已满"));
-        }
-        if let DecodeCommand::Packet { depth, .. } = &mut command {
-            *depth = 1 + state.commands.iter().filter(|queued| matches!(queued, DecodeCommand::Packet { .. })).count();
-        }
-        state.commands.push_back(command);
-        self.ready.notify_one();
-        Ok(())
-    }
-
-    fn recv(&self) -> Option<DecodeCommand> {
-        let mut state = self.state.lock().unwrap();
-        // The decoder finishes and drops the previous command before receiving the next one.
-        state.in_flight_bytes = 0;
-        let mut state = self.ready.wait_while(state, |state| state.commands.is_empty() && !state.closed).unwrap();
-        let command = state.commands.pop_front()?;
-        state.in_flight_bytes = command.bytes();
-        Some(command)
-    }
-
-    /// Keep retirement ordered with the final frame swap and receipt, after decoding outside this lock.
-    fn while_current<T>(&self, stream: MediaStreamId, apply: impl FnOnce() -> T) -> Option<T> {
-        let state = self.state.lock().unwrap();
-        (!state.closed && state.receiving == Some(stream)).then(apply)
-    }
-
-    fn close(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.closed = true;
-        state.commands.clear();
-        self.ready.notify_one();
-    }
-}
-
-impl<S: ViewerSink> Drop for WindowsViewer<S> {
-    fn drop(&mut self) {
-        self.packets.close();
-    }
-}
+type DecodeCommand = crate::playback::Command<DisplayGeometry>;
+type DecodeQueue = crate::playback::Queue<DisplayGeometry>;
+mod decoder;
+#[cfg(test)]
+use decoder::present_opening;
 
 impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
     fn requests_presentation_binding(&self) -> bool {
@@ -1758,215 +1673,6 @@ impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
         }
         self.sink.event(event);
     }
-}
-
-fn present_opening(
-    packets: &DecodeQueue,
-    frame: &Mutex<Frame>,
-    candidate: &mut Option<MediaStreamId>,
-    output: &mut Frame,
-    stream: MediaStreamId,
-) -> Result<bool> {
-    let mut visible = frame.lock().unwrap();
-    let applied = packets.while_current(stream, || -> Result<()> {
-        candidate.take_if(|opening| *opening == stream).ok_or_else(|| DeskError::platform("媒体流缺少已解码的首帧"))?;
-        visible.present(output);
-        Ok(())
-    });
-    Ok(applied.transpose()?.is_some())
-}
-
-fn decode<S: ViewerSink>(
-    packets: &DecodeQueue,
-    acknowledgements: mpsc::UnboundedSender<DecodeReceipt>,
-    frame: Arc<Mutex<Frame>>,
-    sink: Arc<S>,
-    ready: tokio::sync::oneshot::Sender<(bool, bool, bool)>,
-) -> Result<()> {
-    let _com = Com::enter();
-    let _media = MediaFoundation::start()?;
-    let mut first_decoder = Some(VideoDecoder::new()?);
-    let hevc = VideoDecoder::probe_codec(VideoCodec::Hevc, false, |_| true);
-    let main10 = hevc.as_ref().and_then(|_| {
-        VideoDecoder::probe_codec(VideoCodec::Hevc, true, |picture| {
-            let mut rendered = Frame::default();
-            // The fixture is neutral 128/1023 PQ. A range conversion or an 8-bit surface changes these codes.
-            let y = u16::from_le_bytes(picture.luma.data[..2].try_into().unwrap()) >> 6;
-            let uv = u16::from_le_bytes(picture.chroma.data[..2].try_into().unwrap()) >> 6;
-            rendered.update(picture);
-            y.abs_diff(128) <= 2
-                && uv.abs_diff(514) <= 2
-                && rendered.bgra.as_chunks::<4>().0.iter().all(|&[b, g, r, a]| (20..=60).contains(&b) && b.abs_diff(g) <= 6 && b.abs_diff(r) <= 6 && a == 255)
-        })
-    });
-    let av1 = VideoDecoder::probe_codec(VideoCodec::Av1, false, |_| true);
-    if ready.send((hevc.is_some(), av1.is_some(), main10.is_some())).is_err() {
-        return Ok(());
-    }
-    let mut legacy_decoder = None;
-    let mut legacy_display = None;
-    let mut legacy_codec = VideoCodec::H264;
-    let mut media_codec = VideoCodec::H264;
-    let mut advanced_failed = false;
-    let failure = |codec| if codec == VideoCodec::Av1 { DecodeReceipt::Av1Failed } else { DecodeReceipt::HevcFailed };
-    let open = |codec, pq, first_decoder: &mut Option<VideoDecoder>| match codec {
-        VideoCodec::H264 => first_decoder.take().map_or_else(VideoDecoder::new, Ok),
-        VideoCodec::Hevc | VideoCodec::Av1 => {
-            let activate = if codec == VideoCodec::Av1 {
-                &av1
-            } else if pq {
-                &main10
-            } else {
-                &hevc
-            };
-            VideoDecoder::open_codec(activate.as_ref().ok_or_else(|| DeskError::platform("视频解码器不可用"))?, codec, pq)
-        }
-        _ => Err(DeskError::platform("不支持的视频解码格式")),
-    };
-    let mut media_decoder = None;
-    let mut pending = VecDeque::new();
-    let mut candidate = None;
-    let mut output = Frame::default();
-    let mut legacy_output = Frame::default();
-    while let Some(command) = packets.recv() {
-        let (packet, receipt, first, display, timing) = match command {
-            DecodeCommand::Packet { packet, receipt, first, display, queued, depth } => {
-                (packet, receipt, first, display, DecodeTiming { queued, started: WallInstant::now(), depth })
-            }
-            DecodeCommand::Commit(stream) => {
-                if present_opening(packets, &frame, &mut candidate, &mut output, stream)? {
-                    sink.event(ViewerEvent::MediaCommitted(stream));
-                    sink.frame_ready(Some(stream));
-                }
-                continue;
-            }
-        };
-        if packet.codec != VideoCodec::H264 && advanced_failed {
-            continue;
-        }
-        let profile = (!packet.sps.is_empty()).then(|| packet.codec == VideoCodec::Hevc && quietdesk_core::video::hevc_sps_is_main10_pq(&packet.sps));
-        let stream = match receipt {
-            DecodeReceipt::Legacy(_) => {
-                let result = (|| {
-                    if display != legacy_display
-                        || packet.codec != legacy_codec
-                        || profile.is_some_and(|pq| legacy_decoder.as_ref().is_some_and(|decoder: &VideoDecoder| decoder.main10_pq != pq))
-                    {
-                        legacy_decoder = None;
-                        legacy_display = display;
-                        legacy_codec = packet.codec;
-                    }
-                    let opening = legacy_decoder.is_none();
-                    let decoder = match &mut legacy_decoder {
-                        Some(decoder) => decoder,
-                        None => legacy_decoder.insert(open(packet.codec, profile.unwrap_or(false), &mut first_decoder)?),
-                    };
-                    let mut decoded = false;
-                    decoder.decode(&packet.decoder_bytes()?, &packet.sps, |picture| {
-                        decoded = true;
-                        legacy_output.stream = None;
-                        legacy_output.codec = Some(packet.codec);
-                        legacy_output.display = display;
-                        legacy_output.update(picture);
-                        frame.lock().unwrap().present(&mut legacy_output);
-                        sink.frame_ready(None);
-                    })?;
-                    if opening && packet.codec != VideoCodec::H264 && !decoded {
-                        return Err(DeskError::platform("视频解码器未能输出首帧"));
-                    }
-                    Ok(())
-                })();
-                if let Err(error) = result {
-                    if packet.codec == VideoCodec::H264 {
-                        return Err(error);
-                    }
-                    log::warn!("{:?} decoding stopped: {error}", packet.codec);
-                    legacy_decoder = None;
-                    advanced_failed = true;
-                    let _ = acknowledgements.send(failure(packet.codec));
-                } else if acknowledgements.send(receipt).is_err() {
-                    break;
-                }
-                continue;
-            }
-            DecodeReceipt::Media(stream, _) => stream,
-            DecodeReceipt::HevcFailed | DecodeReceipt::Av1Failed => unreachable!("decoder queue holds video submissions"),
-        };
-
-        let outcome = (|| {
-            // A fresh MFT isolates the candidate from buffered pictures and timestamps of retired streams.
-            if first {
-                media_decoder = Some(open(packet.codec, profile.unwrap_or(false), &mut first_decoder)?);
-                media_codec = packet.codec;
-                pending.clear();
-                candidate = None;
-            }
-            if packet.codec != media_codec {
-                return Err(DeskError::invalid("媒体流内的编解码格式已改变"));
-            }
-            let annex_b = packet.decoder_bytes()?;
-            let decoder = media_decoder.as_mut().expect("the media receiver starts each stream with its opening frame");
-            if profile.is_some_and(|pq| decoder.main10_pq != pq) {
-                return Err(DeskError::invalid("媒体流内的视频色彩格式已改变"));
-            }
-
-            // A buffering transform may need another copy of the same IDR to yield the first picture.
-            let copies = if first && packet.codec == VideoCodec::H264 { 3 } else { 1 };
-            for _ in 0..copies {
-                if packets.while_current(stream, || ()).is_none() {
-                    return Ok(());
-                }
-                pending.push_back((decoder.next_sample_time(), receipt, timing));
-                decoder.decode(&annex_b, &packet.sps, |picture| {
-                    let Some(time) = picture.sample_time else { return };
-                    let Some(position) = pending.iter().position(|(tag, ..)| *tag == time) else { return };
-                    let (_, completed, decoded) = pending.remove(position).expect("a picture with this sample time is pending");
-                    output.stream = Some(stream);
-                    output.codec = Some(packet.codec);
-                    output.display = display;
-                    output.update(picture);
-                    if let Some(timing) = &mut output.timing {
-                        timing.decode = Some(decoded);
-                    }
-                    if first {
-                        packets.while_current(stream, || {
-                            candidate = Some(stream);
-                            // Later outputs for the same IDR copy have no separate receipt or visible frame.
-                            pending.clear();
-                            let _ = acknowledgements.send(completed);
-                        });
-                    } else {
-                        let displayed = {
-                            let mut visible = frame.lock().unwrap();
-                            packets.while_current(stream, || {
-                                visible.present(&mut output);
-                                let _ = acknowledgements.send(completed);
-                            })
-                        };
-                        if displayed.is_some() {
-                            sink.frame_ready(Some(stream));
-                        }
-                    }
-                })?;
-                if !first || candidate.is_some() {
-                    break;
-                }
-            }
-            if first && candidate.is_none() { Err(DeskError::platform("视频解码器未能输出媒体关键帧")) } else { Ok(()) }
-        })();
-        if let Err(error) = outcome
-            && packets.while_current(stream, || ()).is_some()
-        {
-            if packet.codec == VideoCodec::H264 {
-                return Err(error);
-            }
-            log::warn!("{:?} decoding stopped: {error}", packet.codec);
-            media_decoder = None;
-            advanced_failed = true;
-            let _ = acknowledgements.send(failure(packet.codec));
-        }
-    }
-    Ok(())
 }
 
 /// Connects to a host and runs the session until it ends. Pictures appear in `frame`.
@@ -2162,12 +1868,13 @@ async fn viewer_session<S: ViewerSink>(
     options: ViewerSessionOptions,
 ) -> ViewerEnd {
     let packets = Arc::new(DecodeQueue::new(window::MAX_BUFFERED_BYTES));
+    let lease = crate::playback::AttemptGuard(packets.clone());
     let (acknowledgements, acknowledged) = mpsc::unbounded_channel();
     let (finished, decode_result) = tokio::sync::oneshot::channel();
     let (ready, decode_ready) = tokio::sync::oneshot::channel();
     let (decode_queue, decode_sink) = (packets.clone(), sink.clone());
     let decoding = std::thread::Builder::new().name("decode".to_string()).spawn(move || {
-        let result = decode(&decode_queue, acknowledgements, frame, decode_sink, ready);
+        let result = decoder::run(&decode_queue, acknowledgements, frame, decode_sink, ready);
         decode_queue.close();
         if let Err(error) = &result {
             log::error!("decoding stopped: {error}");
@@ -2179,11 +1886,15 @@ async fn viewer_session<S: ViewerSink>(
             reason: format!("无法启动解码线程：{error}"), access_problem: None, host_ended: false, retryable: false, local_stop: false
         };
     }
-    let Ok((hevc_decodable, av1_decodable, main10_pq)) = decode_ready.await else {
-        return match decode_result.await {
-            Ok(Err(error)) => error.into(),
-            _ => DeskError::platform("视频解码已停止").into(),
-        };
+    let (hevc_decodable, av1_decodable, main10_pq) = match tokio::time::timeout(Duration::from_secs(8), decode_ready).await {
+        Ok(Ok(caps)) => caps,
+        Ok(Err(_)) => {
+            return match decode_result.await {
+                Ok(Err(error)) => error.into(),
+                _ => DeskError::platform("视频解码已停止").into(),
+            };
+        }
+        Err(_) => return DeskError::platform("启动视频解码器超时，请检查媒体功能包和显卡驱动").into(),
     };
     let (peer, incoming) = peer::spawn_with_initial_message(stream, PeerConfig::default(), initial_hello);
     let ViewerSessionOptions { display_window, route_allows_print, observe_round_trip } = options;
@@ -2203,10 +1914,11 @@ async fn viewer_session<S: ViewerSink>(
         observe_round_trip,
     };
     let mut end = attempt.run(peer.clone(), incoming, &mut platform, acknowledged).await;
-    drop(platform);
-    let (_, decode_result) = tokio::join!(peer.finished(), decode_result);
+    drop(lease);
+    // The driver may still be draining. It no longer owns publication rights.
+    let (_, decode_result) = tokio::join!(peer.finished(), tokio::time::timeout(Duration::from_secs(2), decode_result));
     if end.retryable
-        && let Ok(Err(error)) = decode_result
+        && let Ok(Ok(Err(error))) = decode_result
     {
         end = error.into();
     }

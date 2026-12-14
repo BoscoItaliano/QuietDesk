@@ -600,7 +600,9 @@ impl VideoDecoder {
             let sample = sample_with(annex_b, self.next_sample_time, Self::SAMPLE_DURATION).map_err(failed("准备解码输入"))?;
             self.next_sample_time += Self::SAMPLE_DURATION;
             let mut submitted = false;
-            loop {
+            // Driver events may repeatedly report a format change without ever
+            // consuming a sample. Bound the drain even on a broken transform.
+            for _ in 0..64 {
                 if !submitted {
                     match self.transform.ProcessInput(0, &sample, 0) {
                         Ok(()) => {
@@ -654,6 +656,7 @@ impl VideoDecoder {
                 }
                 let _ = buffer.Unlock();
             }
+            Err(DeskError::platform("视频解码器反复请求更改格式或输出过多画面"))
         }
     }
 }
