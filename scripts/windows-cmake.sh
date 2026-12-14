@@ -24,7 +24,10 @@ if [[ ! -x "$bin/cmake" ]]; then
     mkdir -p "$root"
     staging="$(mktemp -d "$root/cmake.XXXXXX")"
     trap 'rm -rf "$staging"' EXIT
-    curl --fail --silent --show-error --location --retry 2 \
+    # curl's default retry set excludes a dropped TLS handshake (exit 35).
+    # This is an idempotent GET to a private staging file, verified below.
+    curl --fail --silent --show-error --location --connect-timeout 20 \
+        --retry 4 --retry-all-errors --retry-max-time 180 \
         "https://github.com/Kitware/CMake/releases/download/v$version/$package.tar.gz" -o "$staging/$package.tar.gz"
     echo "$digest  $staging/$package.tar.gz" | shasum -a 256 -c - >/dev/null
     tar -xzf "$staging/$package.tar.gz" -C "$staging"
