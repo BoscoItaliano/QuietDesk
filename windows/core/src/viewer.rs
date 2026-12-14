@@ -83,6 +83,26 @@ pub async fn read_initial_hello<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut 
     .map_err(|_| DeskError::Network("加密连接建立后超过 30 秒未收到共享信息".into()))?
 }
 
+/// Opaque SSH traffic is private even in debug builds. Bind queued frames to
+/// the current permission session so a reconnect cannot inherit a terminal.
+pub struct TerminalFrame {
+    pub session_id: Uuid,
+    pub payload: Vec<u8>,
+}
+
+// Releasing a bridge remains possible after the input grant was withdrawn.
+fn terminal_end(payload: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(payload)
+        .ok()
+        .is_some_and(|v| v.get("operation").and_then(|op| op.as_object()).is_some_and(|op| op.len() == 1 && op.contains_key("end")))
+}
+
+impl std::fmt::Debug for TerminalFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TerminalFrame")
+    }
+}
+
 #[derive(Debug)]
 pub enum ViewerCommand {
     /// The local decoder lost its reference chain. The receipt fences callbacks from retired streams.
@@ -124,6 +144,7 @@ pub enum ViewerCommand {
     UnlockSession(String),
     DesktopAction(RemoteDesktopAction),
     Tool(SessionToolCommand),
+    Terminal(TerminalFrame),
     CancelPdfPrint(Uuid),
     Collaboration(CollaborationCommand),
     TalkPressed(bool),
@@ -285,6 +306,8 @@ pub trait ViewerPlatform {
 
     /// Poll or deliver a microphone extension body after bilateral capability negotiation.
     fn session_microphone(&mut self, _peer: &PeerHandle, _body: Option<&[u8]>) {}
+
+    fn terminal_frame(&mut self, _session_id: Uuid, _payload: &[u8]) {}
 
     fn session_capabilities(&self) -> &[SessionCapability] {
         &[]
@@ -836,6 +859,14 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             return self.connected(initial_hello(&message)?);
         };
         match message.kind {
+            MessageKind::TerminalSession => {
+                if self.terminal_access()
+                    && let Some(snapshot) = self.tools.snapshot()
+                {
+                    let payload = if message.payload.len() <= 11_264 { &message.payload[..] } else { &[] };
+                    self.platform.terminal_frame(snapshot.session_id, payload);
+                }
+            }
             MessageKind::SessionMicrophone if self.capabilities.supports(SessionCapability::SessionMicrophone) => {
                 self.platform.session_microphone(self.peer, Some(&message.payload));
             }
@@ -1798,6 +1829,15 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             && (!self.capabilities.supports(SessionCapability::SessionPermissions) || self.tools.allowed(required))
     }
 
+    fn terminal_access(&self) -> bool {
+        self.capabilities.supports(SessionCapability::InteractiveTerminal)
+            && self.capabilities.supports(SessionCapability::SessionPermissions)
+            && self.hello.as_ref().is_some_and(|h| h.can_control && h.host_platform.as_deref() == Some("macos"))
+            && self.permits(SessionPermission::VIEW | SessionPermission::INPUT)
+            && !self.paused
+            && self.pending_pause.is_none()
+    }
+
     fn sync_gamepad_access(&mut self) {
         let allowed = self.capabilities.supports(SessionCapability::Gamepad)
             && self.capabilities.supports(SessionCapability::SessionPermissions)
@@ -1869,6 +1909,17 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             ViewerCommand::SessionQuality { settings, preset } => self.choose_quality(settings, preset, None),
             ViewerCommand::VideoScenario(scenario) => self.choose_quality(self.desired, None, Some(scenario)),
             _ if self.hello.is_none() => Ok(()),
+            ViewerCommand::Terminal(frame) => {
+                if self.tools.snapshot().is_some_and(|s| s.session_id == frame.session_id)
+                    && self.capabilities.supports(SessionCapability::InteractiveTerminal)
+                    && !frame.payload.is_empty()
+                    && frame.payload.len() <= 4096
+                    && (self.terminal_access() || terminal_end(&frame.payload))
+                {
+                    self.peer.send(&Message::new(MessageKind::TerminalSession, frame.payload))?;
+                }
+                Ok(())
+            }
             ViewerCommand::Input(input) => self.queue_input(input, false),
             ViewerCommand::Gamepad(frame) => {
                 if self.gamepad_access == Some(frame.revision) {
@@ -2317,6 +2368,95 @@ mod tests {
                 PeerEvent::RoundTrip(_) | PeerEvent::AssistanceInput(..) => {}
                 PeerEvent::Closed(error) => panic!("session ended before expected message: {error}"),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_requires_bilateral_support_and_the_original_desktop_grant() {
+        use crate::session_permissions::{SessionPermissionBinding, SessionPermissionGate};
+
+        struct TerminalViewer(mpsc::UnboundedSender<ViewerEvent>, mpsc::UnboundedSender<Uuid>);
+        impl ViewerPlatform for TerminalViewer {
+            fn session_capabilities(&self) -> &[SessionCapability] {
+                &[SessionCapability::SessionPermissions, SessionCapability::InteractiveTerminal]
+            }
+            fn video(&mut self, _: VideoPacket) -> Result<()> {
+                unreachable!()
+            }
+            fn media_video(&mut self, _: VideoPacket, _: MediaStreamId, _: bool) -> Result<()> {
+                unreachable!()
+            }
+            fn terminal_frame(&mut self, id: Uuid, _: &[u8]) {
+                self.1.send(id).unwrap()
+            }
+            fn event(&mut self, event: ViewerEvent) {
+                self.0.send(event).unwrap()
+            }
+        }
+        for enabled in [false, true] {
+            let (left, right) = tokio::io::duplex(8192);
+            let (host, mut requests) = peer::spawn(left, PeerConfig::default());
+            let (viewer, incoming) = peer::spawn(right, PeerConfig::default());
+            let (input, commands) = mpsc::unbounded_channel();
+            let (_decoder, acks) = mpsc::unbounded_channel();
+            let (notices, mut events) = mpsc::unbounded_channel();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mut platform = TerminalViewer(notices, tx);
+            let quality = StreamSettings::new(1920, 30, 8);
+            let exchange = async {
+                let hello = serde_json::json!({
+                    "version": 1, "name": "synthetic", "width": 1280, "height": 720,
+                    "settings": quality, "canControl": true, "capabilityNegotiationV1": true,"hostPlatform":"macos"
+                });
+                host.send(&Message::json(MessageKind::Hello, &hello).unwrap()).unwrap();
+                let offer = next(&mut requests).await;
+                let mut local = vec![SessionCapability::SessionPermissions];
+                if enabled {
+                    local.push(SessionCapability::InteractiveTerminal)
+                }
+                let mut capabilities = SessionCapabilities::host(true, &local);
+                host.send(&capabilities.receive(&offer.payload).unwrap().unwrap()).unwrap();
+                let id = Uuid::new_v4();
+                let gate = SessionPermissionGate::new(
+                    SessionPermissionBinding { session_id: id, actor_id: "viewer".into(), target_id: "host".into() },
+                    SessionPermission::VIEW,
+                    None,
+                );
+                let payload = serde_json::to_vec(&serde_json::json!({"id":Uuid::new_v4(),"operation":{"request":{}}})).unwrap();
+                let send = |session_id| input.send(ViewerCommand::Terminal(TerminalFrame { session_id, payload: payload.clone() })).unwrap();
+                assert!(!format!("{:?}", TerminalFrame { session_id: id, payload: payload.clone() }).contains("request"));
+                for permission in [SessionPermission::VIEW, SessionPermission::VIEW | SessionPermission::INPUT, SessionPermission::VIEW] {
+                    gate.replace(permission);
+                    host.send(&gate.snapshot().message(&capabilities).unwrap().unwrap()).unwrap();
+                    while !matches!(events.recv().await.unwrap(), ViewerEvent::Tool(SessionToolEvent::Permissions { .. })) {}
+                    send(Uuid::new_v4());
+                    send(id);
+                    input.send(ViewerCommand::ReleaseInput).unwrap();
+                    host.send(&Message::new(MessageKind::TerminalSession, payload.clone())).unwrap();
+                    let mut forwarded = 0;
+                    loop {
+                        let msg = next(&mut requests).await;
+                        if msg.kind == MessageKind::ReleaseInput {
+                            break;
+                        }
+                        assert_eq!(msg.kind, MessageKind::TerminalSession);
+                        forwarded += 1;
+                    }
+                    let allowed = enabled && permission.contains(SessionPermission::INPUT);
+                    assert_eq!(forwarded, usize::from(allowed));
+                    if allowed {
+                        assert_eq!(rx.recv().await.unwrap(), id)
+                    } else {
+                        assert!(tokio::time::timeout(Duration::from_millis(35), rx.recv()).await.is_err())
+                    }
+                }
+                input.send(ViewerCommand::Disconnect).unwrap();
+            };
+            let (end, ()) =
+                tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(run(viewer, incoming, &mut platform, quality, commands, acks), exchange) })
+                    .await
+                    .unwrap();
+            assert!(end.local_stop);
         }
     }
 

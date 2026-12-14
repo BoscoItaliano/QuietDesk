@@ -35,7 +35,16 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
     private var listenerReady = false
     private var hostCloseReason: String?
     private var hostCapabilities = SessionCapabilities.host(local: [.sessionPermissions, .annotation, .penInput,
-                                                                    .touchInput, .talkToHost, .talkToViewer])
+                                                                    .touchInput, .talkToHost, .talkToViewer,
+                                                                    .interactiveTerminal, .unattendedTerminal])
+    private enum TerminalOperation: Codable, Equatable {
+        case request, approve(Int), connect, end(String)
+    }
+    private struct TerminalFrame: Codable {
+        let id: UUID
+        let operation: TerminalOperation
+    }
+    private var terminalFrames: [TerminalFrame] = []
     private let gate = SessionPermissionGate(binding: .init(actorID: "synthetic-ios", targetID: "synthetic-host"),
                                              permissions: [.view, .annotate, .talkToHost, .talkToViewer])
     private var hostReceiver: CollaborationReceiver?
@@ -175,8 +184,29 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
         try await Task.sleep(for: .milliseconds(75))
         try require(viewer.viewOnly && !viewer.effectiveCanControl && inputs.isEmpty && !viewer.collaboration.allows(.touch),
                     "watch-only startup forwarded input after a host permission change")
+        try require(!viewer.canUseTerminal && !viewer.terminal.open(login: "fixture"), "watch-only opened terminal")
         viewer.viewOnly = false
         try await until("native mode grant") { viewer.collaboration.allows(.pen) && viewer.collaboration.allows(.touch) }
+        try require(viewer.canUseTerminal && !hostCapabilities.negotiated.contains(.unattendedTerminal),
+                    "missing negotiated terminal or unattended mobile approval")
+        let terminal = viewer.terminal
+        try require(!terminal.open(login: "-bad") && terminal.open(login: "fixture"), "terminal login gate")
+        try await until("terminal approval request") { self.terminalFrames.last?.operation == .request }
+        let firstID = terminalFrames.last!.id
+        try require(!terminal.authenticate("unused") && !terminal.input("unused"), "input before approval")
+        terminal.rename("  合成测试  ")
+        try require(terminal.title == "合成测试", "local rename")
+        hostPeer?.send(try Wire.json(.terminalSession, TerminalFrame(id: firstID, operation: .approve(5))))
+        try await until("approval connects") { self.terminalFrames.last?.operation == .connect }
+        try require(terminal.remaining > 0 && terminal.remaining <= 300, "missing terminal lease")
+        hostPeer?.send(try Wire.json(.terminalSession, TerminalFrame(id: firstID, operation: .end("revoked"))))
+        try await until("host revoked terminal") { !terminal.running && terminal.screen.isEmpty }
+        try require(terminal.open(login: "fixture"), "second desktop terminal request")
+        hostPeer?.send(try Wire.json(.terminalSession, TerminalFrame(id: firstID, operation: .approve(15))))
+        try await until("fresh approval request") { self.terminalFrames.last?.operation == .request }
+        try require(terminalFrames.last?.id != firstID && terminal.phase == "requested", "old approval reopened terminal")
+        terminal.stop()
+        try await until("terminate keeps desktop") { self.terminalFrames.last?.operation == .end("closed") && viewer.effectiveCanControl }
         viewer.selectCollaborationMode(.pen)
         let pen = CollaborationPoint(id: 0, x: 2500, y: 7500, pressure: 8000, tiltX: -3000, tiltY: 2000)
         viewer.collaboration.contacts(.pen, points: [pen])
@@ -214,6 +244,7 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
         try await verifyInputRoutes(viewer: viewer, stage: stage)
         let retired = viewer.mailbox.activeConnectionToken
         viewer.disconnect()
+        try require(!viewer.terminal.running && !viewer.canUseTerminal, "disconnect kept terminal")
         let lateFrame = try makeFrame()
         try require(!viewer.mailbox.offer(lateFrame, stream: stream(2), connectionToken: retired),
                     "old decoder published after disconnect")
@@ -228,7 +259,7 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
                 let hello = Hello(name: self.display.name, width: 320, height: 240, settings: .automaticDefault,
                                   canControl: true, inputActions: false, clipboardSync: false, liveSettings: false,
                                   controlStatusUpdates: false, displaySwitchingV1: true,
-                                  displays: [self.display], selectedDisplayID: 1, typeTextV1: true, capabilityNegotiationV1: true)
+                                  displays: [self.display], selectedDisplayID: 1, typeTextV1: true, hostPlatform: "macos", capabilityNegotiationV1: true)
                 peer?.send(try! Wire.json(.hello, hello))
             }
         }
@@ -246,6 +277,8 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
             if let reply = try hostCapabilities.receive(message.payload) { hostPeer?.send(reply) }
             if let snapshot = try gate.snapshot.message(using: hostCapabilities) { hostPeer?.send(snapshot) }
             hostReceiver = CollaborationReceiver(access: .init(hostCapabilities))
+        } else if message.kind == .terminalSession {
+            terminalFrames.append(try Wire.readJSON(TerminalFrame.self, message.payload))
         } else if message.kind == .input {
             inputs.append(try Wire.readJSON(RemoteInput.self, message.payload))
         } else if message.kind == .typeTextRequest {
@@ -318,7 +351,9 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
         }
         let originalConnection = viewer.mailbox.activeConnectionToken
         let beforeSmall = inputs.count
+        try require(viewer.terminal.open(login: "fixture"), "request before compact")
         viewer.setCompactViewing(true)
+        try require(!viewer.terminal.running && !viewer.canUseTerminal, "compact retained terminal")
         viewer.click()
         viewer.sendGameKey(turn, down: true)
         viewer.sendScroll(deltaX: 12, deltaY: 0)
@@ -346,6 +381,7 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
         _ = gate.replace(originalGrants)
         try hostPeer?.send(gate.snapshot.message(using: hostCapabilities)!)
         try await until("re-grant while full screen") { viewer.effectiveCanControl }
+        try require(viewer.terminal.open(login: "fixture"), "request before revocation")
         let heldCount = inputs.count + 1
         viewer.sendGameKey(forward, down: true)
         try await until("held key") { self.inputs.count == heldCount }
@@ -359,6 +395,11 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
         let textCount = textRequests.count
         try await Task.sleep(for: .milliseconds(75))
         try require(inputs.count == heldCount && textRequests.count == textCount, "revoked key, wheel or text reached host")
+        try require(!viewer.terminal.running && !viewer.canUseTerminal, "revocation kept terminal")
+        _ = gate.replace(originalGrants)
+        try hostPeer?.send(gate.snapshot.message(using: hostCapabilities)!)
+        try await until("terminal restored only by new grant") { viewer.canUseTerminal }
+        try require(viewer.terminal.open(login: "fixture"), "request before disconnect")
     }
 
     private var currentCanvas: UInt32 = 0

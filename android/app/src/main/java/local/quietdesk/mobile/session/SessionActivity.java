@@ -293,6 +293,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private boolean supportsSystemSummary;
     private boolean supportsChat;
     private final SessionChatPanel chat = new SessionChatPanel();
+    private final MobileTerminal terminal = new MobileTerminal(this::terminalGrant, this::transmitTerminal);
+    private final TerminalPanel terminalPanel = new TerminalPanel(this, terminal);
     private boolean supportsRecording;
     private TextView recordingBadge;
     private AlertDialog systemSummaryDialog;
@@ -355,6 +357,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         if (record == null || effectiveAccountRelayID.isEmpty() || (sessionHandle == 0 && approvalHandle == 0)
                 || store.relays.resolve(record.relayEndpoint, effectiveAccountRelayID) != null) return;
         polling = false;
+        terminalPanel.close();
         stopApproval();
         unregisterNetworkHandoffMonitor();
         if (sessionAudio != null) sessionAudio.suspend();
@@ -1248,6 +1251,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     private void watchInWindow() {
         if (!connected || !pictureReady || localWindow()) return;
+        terminalPanel.close();
         screenshot.invalidate();
         hideSoftKeyboard();
         discardImeText();
@@ -1322,6 +1326,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         collaboration.cancelGesture();
         viewOnly = !viewOnly;
         if (viewOnly) {
+            terminalPanel.close();
             sendCommandJson("{\"op\":\"releaseInput\"}");
             clearAllStickyModifiers();
             hideSoftKeyboard();
@@ -2078,6 +2083,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     @Override
     protected void onPause() {
+        terminalPanel.close();
         screenshotResumed = false;
         screenshot.foreground(false);
         if (collaboration == null) { super.onPause(); return; }
@@ -2115,6 +2121,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     @Override
     protected void onDestroy() {
+        terminalPanel.close();
         if (systemPicture != null) systemPicture.close();
         if (accountPINDialog != null) accountPINDialog.dismiss();
         screenshot.invalidate();
@@ -2230,8 +2237,12 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         showSystemSummary(ev);
                         break;
                     }
+                    case "terminalFrame":
+                        terminal.receive(ev);
+                        break;
                     case "collaborationCapabilities":
                         collaborationCapabilities = ev;
+                        if (!terminal.allowed()) terminalPanel.close();
                         collaboration.capabilities(ev);
                         refreshVoicePermissions();
                         refreshOperationsPage(true);
@@ -2244,6 +2255,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     case "collaborationClear": collaboration.clearPeer(); break;
                     case "sessionPermissions": {
                         sessionPermissions = ev.isNull("sessionID") ? null : ev;
+                        if (!terminal.allowed()) terminalPanel.close();
                         collaboration.permissions(sessionPermissions);
                         sessionAudio.stopTalking();
                         refreshVoicePermissions();
@@ -2259,6 +2271,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         break;
                     }
                     case "connected": {
+                        terminalPanel.close();
                         collaborationCapabilities = null;
                         sessionPermissions = null;
                         refreshVoicePermissions();
@@ -2340,6 +2353,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                             touchController.cancelInteractions();
                         }
                         hostCanControl = ev.optBoolean("canControl", false);
+                        if (!terminal.allowed()) terminalPanel.close();
                         touchController.updateCursorVisibility();
                         if (!canInjectControl()) {
                             clearAllStickyModifiers();
@@ -3149,8 +3163,22 @@ public final class SessionActivity extends Activity implements TouchInputControl
         } catch (JSONException ignored) {}
     }
 
+    private String terminalGrant() {
+        if (!started || !screenshotResumed || sessionHandle == 0 || isFinishing() || isDestroyed()
+                || teamOrganization != null || !canInjectControl() || !"macos".equals(hostPlatform)
+                || collaborationCapabilities == null || !collaborationCapabilities.optBoolean("terminal")
+                || sessionPermissions == null || !allows("view")) return null;
+        return sessionPermissions.optString("sessionID");
+    }
+
+    private boolean transmitTerminal(String message) {
+        return sessionHandle != 0 && NativeBridge.viewerCommand(sessionHandle, message) == 0;
+    }
+
     private void buildMorePage() {
         LinearLayout card = SessionWidgets.card(this);
+        if (terminal.allowed()) SessionWidgets.addRow(card, SessionWidgets.row(this, 0,
+                "终端会话", null, true, terminalPanel::show));
         if ("macos".equals(hostPlatform)) {
             SessionWidgets.addRow(card, SessionWidgets.row(this, 0, getString(screenshot.actionTitle(sessionHandle)), null, true,
                     () -> screenshot.begin(sessionHandle, decoder)));
@@ -3767,6 +3795,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void clearDisconnectedSessionUi() {
+        terminalPanel.close();
         if (accountPINDialog != null) accountPINDialog.dismiss();
         gameKeysEnabled = false;
         clearGameKeys();

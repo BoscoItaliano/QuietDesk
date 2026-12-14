@@ -37,6 +37,7 @@ type FnFree = unsafe extern "C" fn(*mut c_char);
 struct TailnetAbi {
     library: usize,
     start: FnStart,
+    terminal: Option<FnStart>,
     request: FnRequest,
     stop: FnStop,
     free: FnFree,
@@ -49,6 +50,7 @@ impl TailnetAbi {
         }
         unsafe {
             let s_start = dlsym(lib, c"qd_tailnet_start".as_ptr());
+            let terminal = dlsym(lib, c"qd_terminal_request".as_ptr());
             let s_req = dlsym(lib, c"qd_tailnet_request".as_ptr());
             let s_stop = dlsym(lib, c"qd_tailnet_stop".as_ptr());
             let s_free = dlsym(lib, c"qd_tailnet_free_string".as_ptr());
@@ -58,6 +60,8 @@ impl TailnetAbi {
             Some(Self {
                 library: lib as usize,
                 start: std::mem::transmute::<*mut c_void, FnStart>(s_start),
+                terminal: (!terminal.is_null())
+                    .then(|| std::mem::transmute::<*mut c_void, FnStart>(terminal)),
                 request: std::mem::transmute::<*mut c_void, FnRequest>(s_req),
                 stop: std::mem::transmute::<*mut c_void, FnStop>(s_stop),
                 free: std::mem::transmute::<*mut c_void, FnFree>(s_free),
@@ -125,6 +129,22 @@ fn ensure_abi_locked(st: &mut TailnetState) -> Result<TailnetAbi> {
     Err(DeskError::platform(
         "未找到内置 Tailscale 动态库（libquietdesk_tailnet）",
     ))
+}
+
+pub(crate) fn terminal_available() -> bool {
+    ensure_abi_locked(&mut TAILNET.lock().unwrap()).is_ok_and(|abi| abi.terminal.is_some())
+}
+
+pub(crate) fn terminal_command(mut data: Vec<u8>) -> Option<String> {
+    let abi = ensure_abi_locked(&mut TAILNET.lock().unwrap()).ok()?;
+    let request = abi.terminal?;
+    if data.contains(&0) {
+        return None;
+    }
+    data.push(0);
+    let result = unsafe { abi.take_string(request(data.as_ptr().cast())) };
+    data.fill(0);
+    Some(result)
 }
 
 pub(crate) fn mobile_library_handle() -> Result<usize> {

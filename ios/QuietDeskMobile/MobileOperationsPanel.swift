@@ -39,6 +39,7 @@ struct MobileOperationsPanel: View {
     @State private var sliderIndex = 0.0
     @State private var draggingBitrate = false
     @State private var exportingRecordings = false
+    @State private var showingTerminal = false
     @State private var recordingExportStatus: String?
     @State private var chatDraft = ""
     @State private var unlockPrompt = false
@@ -124,6 +125,10 @@ struct MobileOperationsPanel: View {
         }
         .onChange(of: session.appliedSettings.megabits) { _, value in
             sliderIndex = bitrateIndex(value)
+        }
+        .fullScreenCover(isPresented: $showingTerminal) {
+            MobileTerminalPage(terminal: session.terminal)
+                .onChange(of: session.canUseTerminal) { _, allowed in if !allowed { showingTerminal = false } }
         }
         .sheet(isPresented: $exportingRecordings, onDismiss: {
             if recordingExportStatus == nil { recordingExportStatus = "已取消导出" }
@@ -474,6 +479,13 @@ struct MobileOperationsPanel: View {
             if session.sessionTools.snapshot != nil {
                 SessionCard {
                     SessionRow(title: "会话授权", symbol: "checkmark.shield", chevron: true) { page = .permissions }
+                    if session.canUseTerminal {
+                        SessionDivider()
+                        SessionRow(title: "终端会话", symbol: "terminal", chevron: true) {
+                            session.releaseAllInputs()
+                            showingTerminal = true
+                        }
+                    }
                     if session.sessionTools.hasChat {
                         SessionDivider()
                         SessionRow(title: "聊天", symbol: "bubble.left.and.bubble.right", chevron: true) { page = .chat }

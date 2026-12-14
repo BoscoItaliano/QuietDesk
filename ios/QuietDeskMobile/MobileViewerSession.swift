@@ -375,6 +375,12 @@ public final class MobileViewerSession: ObservableObject {
     private var extensions: AppleSessionExtensions?
     let collaboration = MobileCollaboration()
     #if os(iOS)
+    let terminal = MobileTerminal()
+    var canUseTerminal: Bool {
+        effectiveCanControl && assistanceInput == nil && teamDevice == nil && hostPlatform == "macos" &&
+            extensions?.capabilities?.negotiated.contains(.interactiveTerminal) == true &&
+            sessionTools.snapshot?.permissions.contains([.view, .input]) == true
+    }
     let pushToTalk: MobilePushToTalk
     private var talkObservation: AnyCancellable?
     #endif
@@ -1198,6 +1204,7 @@ public final class MobileViewerSession: ObservableObject {
         }
         collaboration.configure(snapshot: sessionTools.snapshot, available: local, canvas: canvas)
         #if os(iOS)
+        if terminal.running && !canUseTerminal { terminal.stop() }
         pushToTalk.synchronize()
         #endif
     }
@@ -1718,6 +1725,9 @@ public final class MobileViewerSession: ObservableObject {
                 if removed.contains(.filesToViewer) { self.respondToFileOffer(accept: false) }
             }
             #if os(iOS)
+            terminal.register(extensions, allowed: { [weak self] in self?.canUseTerminal == true }) { [weak peer] payload in
+                peer?.send(Message(.terminalSession, payload))
+            }
             if #available(iOS 17.4, *) {
                 extensions.register(.annotationUpdate, requiring: .annotation, consent: {
                     .init(hostAllows: true, viewerAllows: true)

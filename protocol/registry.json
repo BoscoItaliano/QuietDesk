@@ -830,7 +830,7 @@
     {
       "id": 68,
       "swift": "terminalSession",
-      "rust": null,
+      "rust": "TerminalSession",
       "direction": "both",
       "channels": [
         "control"
@@ -1054,7 +1054,7 @@
     {
       "id": 14,
       "swift": "interactiveTerminal",
-      "rust": null,
+      "rust": "InteractiveTerminal",
       "direction": "both",
       "requires": "macOS desktop session with eligible credentials",
       "example": "InteractiveTerminal.md"

@@ -19,6 +19,7 @@ pub enum SessionCapability {
     TalkToViewer = 11,
     LocalCamera = 12,
     SessionPDFPrint = 13,
+    InteractiveTerminal = 14,
     Gamepad = 15,
     ControlHandoff = 17,
     SessionPrintQueue = 19,

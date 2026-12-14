@@ -85,6 +85,18 @@ public final class NativeBridge {
 
     private static native byte[] accountCommandUtf8(byte[] commandJson);
 
+    public static String terminalCommand(String commandJson) {
+        byte[] data = commandJson.getBytes(StandardCharsets.UTF_8);
+        try {
+            byte[] reply = terminalCommandUtf8(data);
+            return reply == null ? "" : new String(reply, StandardCharsets.UTF_8);
+        } finally {
+            java.util.Arrays.fill(data, (byte) 0);
+        }
+    }
+
+    private static native byte[] terminalCommandUtf8(byte[] commandJson);
+
     public static String accountFilesCommand(String commandJson) {
         byte[] reply = accountFilesCommandUtf8(commandJson.getBytes(StandardCharsets.UTF_8));
         return reply == null ? "" : new String(reply, StandardCharsets.UTF_8);

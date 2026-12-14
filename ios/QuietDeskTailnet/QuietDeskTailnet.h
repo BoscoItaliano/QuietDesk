@@ -16,6 +16,8 @@ char *qd_account_start(const char *cfg_json);
 char *qd_account_request(uint64_t handle, const char *req_json);
 void qd_account_stop(uint64_t handle);
 
+char *qd_terminal_request(const char *request_json);
+
 #ifdef __cplusplus
 }
 #endif

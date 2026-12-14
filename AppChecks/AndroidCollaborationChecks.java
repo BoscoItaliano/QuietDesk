@@ -57,6 +57,7 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             onMain(this::connectionCover);
             onMain(this::sessionNotices);
             onMain(this::compactWindow);
+            onMain(this::terminal);
             result.putString("stream", "\nPASS Android MotionEvent collaboration checks and RWP78 input routes\n");
             finish(Activity.RESULT_OK, result);
         } catch (Throwable error) {
@@ -71,6 +72,51 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             try { action.run(); } catch (Throwable error) { failure.set(error); }
         });
         if (failure.get() != null) throw new AssertionError(failure.get());
+    }
+
+    private void terminal() {
+        AtomicReference<String> grant = new AtomicReference<>();
+        ArrayList<JSONObject> frames = new ArrayList<>();
+        MobileTerminal terminal = new MobileTerminal(grant::get, outgoing -> {
+            JSONObject cmd = json(outgoing);
+            require("terminal".equals(cmd.optString("op")) && session.toString().equals(cmd.optString("sessionId")),
+                    "terminal lost desktop binding");
+            byte[] bytes = android.util.Base64.decode(cmd.optString("frame"), android.util.Base64.NO_WRAP);
+            require(bytes.length <= 4096, "oversized terminal control frame");
+            frames.add(json(new String(bytes, java.nio.charset.StandardCharsets.UTF_8)));
+            return true;
+        });
+        require(!terminal.open("fixture"), "terminal opened before lease rights");
+        grant.set(session.toString());
+        require(!terminal.open("-bad") && terminal.open("fixture"), "terminal short name validation");
+        require(frames.size() == 1 && frames.get(0).optJSONObject("operation").has("request"),
+                "approval request missing");
+        String first = frames.get(0).optString("id");
+        require(!terminal.authenticate("unused") && !terminal.input("text\r"), "terminal sent early input");
+        terminal.rename("  合成测试  ");
+        require("合成测试".equals(terminal.title), "terminal rename");
+        terminal.receive(terminalEvent("old-desktop", first, "\"approve\":{\"_0\":5}"));
+        require("requested".equals(terminal.phase), "approval crossed desktop");
+        terminal.receive(terminalEvent(session.toString(), first, "\"approve\":{\"_0\":5}"));
+        require("connecting".equals(terminal.phase) && frames.get(1).optJSONObject("operation").has("connect"),
+                "approval did not connect");
+        terminal.receive(terminalEvent(session.toString(), first, "\"end\":{\"_0\":\"revoked\"}"));
+        require(!terminal.running() && terminal.screen.isEmpty() && frames.size() == 2, "revoked session retained");
+        require(terminal.open("fixture"), "fresh terminal request");
+        terminal.receive(terminalEvent(session.toString(), first, "\"approve\":{\"_0\":15}"));
+        require("requested".equals(terminal.phase) && !first.equals(frames.get(2).optString("id")),
+                "retired approval reopened terminal");
+        grant.set(null);
+        require(!terminal.allowed(), "terminal retained revoked permission");
+        terminal.stop();
+        require(!terminal.running() && frames.get(3).optJSONObject("operation").has("end"), "missing end");
+    }
+
+    private static JSONObject terminalEvent(String desktop, String id, String operation) {
+        String frame = "{\"id\":\"" + id + "\",\"operation\":{" + operation + "}}";
+        String encoded = android.util.Base64.encodeToString(frame.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                android.util.Base64.NO_WRAP);
+        return json("{\"sessionID\":\"" + desktop + "\",\"frame\":\"" + encoded + "\"}");
     }
 
     private void compactWindow() {

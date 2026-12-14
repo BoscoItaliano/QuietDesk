@@ -63,8 +63,8 @@ use quietdesk_core::session_tools::{
 use quietdesk_core::tls;
 use quietdesk_core::video::VideoPacket;
 use quietdesk_core::viewer::{
-    CollaborationCommand, ViewerCommand, ViewerEvent, ViewerPlatform, ViewerVideoCapabilities,
-    read_initial_hello,
+    CollaborationCommand, TerminalFrame, ViewerCommand, ViewerEvent, ViewerPlatform,
+    ViewerVideoCapabilities, read_initial_hello,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -317,6 +317,10 @@ fn default_true() -> bool {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 enum BridgeCommand {
+    Terminal {
+        session_id: Uuid,
+        frame: String,
+    },
     CanvasPresented {
         stream: Option<MediaStreamId>,
         width: Option<i64>,
@@ -611,7 +615,7 @@ impl ViewerPlatform for BridgeViewerPlatform {
                 capabilities.supports(SessionPermissions) && capabilities.supports(feature)
             };
             self.shared.shared.lock().unwrap().events.push_back(json!({
-                "event": "collaborationCapabilities",
+                "event": "collaborationCapabilities", "terminal": enabled(InteractiveTerminal),
                 "annotation": enabled(Annotation), "pen": enabled(PenInput), "touch": enabled(TouchInput),
                 "talkToHost": enabled(TalkToHost), "talkToViewer": enabled(TalkToViewer),
             }));
@@ -645,6 +649,28 @@ impl ViewerPlatform for BridgeViewerPlatform {
             }
             shared.events.push_back(event);
         }
+    }
+
+    fn terminal_frame(&mut self, session_id: Uuid, payload: &[u8]) {
+        let mut shared = self.shared.shared.lock().unwrap();
+        // The protocol has just one in-flight chunk in each direction.
+        // Bound a misbehaving peer independently of input and permission events.
+        let pending = shared
+            .events
+            .iter()
+            .filter(|e| e["event"] == "terminalFrame")
+            .count();
+        if pending > 3 {
+            return;
+        }
+        let frame = if pending < 3 {
+            relay::base64_encode(payload)
+        } else {
+            String::new()
+        };
+        shared
+            .events
+            .push_back(json!({"event":"terminalFrame","sessionID":session_id,"frame":frame}));
     }
 
     fn session_capabilities(&self) -> &[SessionCapability] {
@@ -2059,7 +2085,8 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                             SessionCapability::PenInput,
                             SessionCapability::TouchInput,
                             SessionCapability::TalkToViewer,
-                        ]).chain(collaboration_mic.then_some(SessionCapability::TalkToHost)).collect(),
+                        ]).chain(collaboration_mic.then_some(SessionCapability::TalkToHost))
+                          .chain((collaboration && tailnet_bridge::terminal_available()).then_some(SessionCapability::InteractiveTerminal)).collect(),
                         #[cfg(target_os = "android")]
                         recorder: recording::VideoRecorder::default(),
                         #[cfg(target_os = "android")]
@@ -2211,6 +2238,23 @@ fn send_viewer_command_internal(handle: u64, cmd_json: &str) -> i32 {
                     revision,
                     action,
                     points,
+                })
+                .into(),
+            )
+        }
+        BridgeCommand::Terminal { session_id, frame } => {
+            if frame.len() > 5464 {
+                return -2;
+            }
+            let Some(payload) =
+                relay::base64_decode(&frame).filter(|p| !p.is_empty() && p.len() <= 4096)
+            else {
+                return -2;
+            };
+            send_one(
+                ViewerCommand::Terminal(TerminalFrame {
+                    session_id,
+                    payload,
                 })
                 .into(),
             )
@@ -3264,6 +3308,18 @@ pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_form
         .map(|inv| inv.text())
         .unwrap_or_default();
     unsafe { make_jstring(env, &formatted) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_local_quietdesk_mobile_core_NativeBridge_terminalCommandUtf8(
+    env: *mut JNIEnv,
+    _class: jclass,
+    command: jbyteArray,
+) -> jbyteArray {
+    let reply = unsafe { read_jbyte_array(env, command, 24 * 1024) }
+        .and_then(tailnet_bridge::terminal_command)
+        .unwrap_or_default();
+    unsafe { make_jbyte_array(env, reply.as_bytes()) }
 }
 
 #[unsafe(no_mangle)]
