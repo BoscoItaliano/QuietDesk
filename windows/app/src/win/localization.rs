@@ -85,6 +85,11 @@ messages! {
     sharing_on: "本机共享已开启", "Sharing is on";
     open_app: "打开 QuietDesk", "Open QuietDesk";
     quit_app: "退出 QuietDesk", "Quit QuietDesk";
+    login_start: "登录 Windows 后在后台启动", "Start in the background at Windows sign-in";
+    login_all: "管理员为所有用户启用了登录自启。", "An administrator enabled startup for all users.";
+    login_other: "另一份 QuietDesk 已登记自启，请先在该版本中关闭。", "Turn off startup in the other copy of QuietDesk first.";
+    login_unavailable: "无法读取 Windows 启动项。", "Could not read Windows startup settings.";
+    login_hint: "关闭主窗口后，点击任务栏通知区域的 QuietDesk 图标可重新打开。", "Click the QuietDesk notification icon to reopen the window.";
     first_share_code: "首次开始共享时生成", "Generated when you start sharing";
     keyboard: "键盘与快捷键", "Keyboard shortcuts";
     connection_defaults: "连接默认项", "Connection defaults";

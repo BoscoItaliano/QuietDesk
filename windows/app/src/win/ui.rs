@@ -23,6 +23,7 @@ use super::desktop_session::DesktopLease;
 use super::settings::{
     Connection, QUALITY_LIMITS, SavedIdTrust, Settings, TailnetSource, VIEWER_QUALITIES, local_device_id, parse_tailnet_address, protect, unprotect,
 };
+use super::startup::{self, Startup};
 use super::tailnet::{Panel as TailnetPanel, ViewerTarget};
 use super::util::{display_label, from_wide, wide};
 use super::webview_host::{WM_WEBVIEW_MESSAGE, WM_WEBVIEW_READY, WebViewHost};
@@ -219,6 +220,7 @@ struct Main {
     viewers: Vec<(canvas::ViewerWindow, Option<ViewerHistory>)>,
     updater: super::update::WindowUpdater,
     managed_install: bool,
+    startup: Startup,
     machine_result: Option<(super::account::Membership, Value)>,
     tailnet: TailnetPanel,
     account: AccountSlot,
@@ -664,6 +666,34 @@ impl Main {
     fn save(&self) {
         if let Err(error) = self.settings.save() {
             self.alert(&error.to_string());
+        }
+    }
+
+    fn refresh_startup(&mut self) {
+        if self.managed_install {
+            return;
+        }
+        self.startup = Startup::current();
+        let hint = match self.startup {
+            Startup::AllUsers => L::login_all,
+            Startup::OtherCopy => L::login_other,
+            Startup::Unavailable => L::login_unavailable,
+            _ => L::login_hint,
+        };
+        self.set_text(LOGIN_HINT, hint.text());
+        self.message(LOGIN_START, BM_SETCHECK, usize::from(self.startup.enabled()), 0);
+        let _ = unsafe { EnableWindow(self.item(LOGIN_START), self.startup.editable()) };
+    }
+
+    fn set_startup(&mut self, enabled: bool) {
+        if self.managed_install {
+            return;
+        }
+        let result = startup::set(enabled);
+        self.refresh_startup();
+        if let Err(error) = result {
+            let message = if english() { "Could not change Windows startup" } else { "无法更改 Windows 登录自启" };
+            self.alert(&format!("{message} · {error}"));
         }
     }
 
@@ -3476,6 +3506,7 @@ impl Main {
                     self.select_shared_display(choice.id);
                 }
             }
+            (LOGIN_START, BN_CLICKED) => self.set_startup(checked(self, id)),
             (AUTO_RECONNECT | DRAFT_RECONNECT, BN_CLICKED) => {
                 let enabled = checked(self, id);
                 self.settings.auto_reconnect = enabled;
@@ -3685,6 +3716,7 @@ impl Main {
     fn dispatch_event(&mut self, message: u32, wparam: WPARAM, lparam: LPARAM) {
         match message {
             WM_COMMAND => self.command(wparam.0 & 0xFFFF, ((wparam.0 >> 16) & 0xFFFF) as u32),
+            WM_ACTIVATEAPP if wparam.0 != 0 => self.refresh_startup(),
             WM_HOST_NOTICE => {
                 let notices = std::mem::take(&mut *self.notices.lock().unwrap());
                 for notice in notices {
@@ -3889,6 +3921,7 @@ impl Main {
     }
 
     fn initialize_controls(&mut self) {
+        self.refresh_startup();
         self.account.set_synced_relay_enabled(self.settings.synced_relay_enabled);
         let fill = |id: usize, labels: &[&str], selected: usize| {
             for label in labels {
@@ -4118,6 +4151,9 @@ impl Main {
             },
             "account": account_json,
             "settings": {
+                "startAtLogin": self.startup.enabled(),
+                "startupEditable": self.startup.editable(),
+                "startupHint": self.text(LOGIN_HINT),
                 "viewerQuality": self.settings.viewer_quality,
                 "viewerQualities": VIEWER_QUALITIES.map(|(label, _)| label),
                 "pcModifiers": usize::from(self.settings.pc_modifiers != PcModifierMapping::Standard),
@@ -4270,6 +4306,11 @@ impl Main {
                 if let Some(index) = payload.get("index").and_then(Value::as_u64).map(|v| v as usize) {
                     self.message(PC_MODIFIERS, CB_SETCURSEL, index, 0);
                     self.command(PC_MODIFIERS, CBN_SELCHANGE);
+                }
+            }
+            "set_start_at_login" => {
+                if let Some(enabled) = payload["value"].as_bool() {
+                    self.set_startup(enabled);
                 }
             }
             "set_auto_reconnect" => {
@@ -4704,6 +4745,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 return LRESULT(0);
             }
             WM_COMMAND
+            | WM_ACTIVATEAPP
             | WM_WEBVIEW_MESSAGE
             | WM_HOST_NOTICE
             | WM_UPDATE_EVENT
@@ -4783,7 +4825,7 @@ pub fn run() {
 
 unsafe fn run_window() -> windows::core::Result<()> {
     unsafe {
-        let background = std::env::args_os().nth(1).is_some_and(|arg| arg == "--background");
+        let background = std::env::args_os().nth(1).is_some_and(|arg| arg == startup::BACKGROUND);
         let class_name = concat!(env!("QUIETDESK_WINDOWS_APP_ID"), ".Main");
         let Some(_instance_lock) = tray::Instance::acquire(class_name, background)? else { return Ok(()) };
         let class_name = wide(class_name);
@@ -4872,6 +4914,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             viewers: Vec::new(),
             updater,
             managed_install,
+            startup: Startup::Off,
             machine_result: None,
             tailnet: TailnetPanel::default(),
             account: AccountSlot::for_gui(),

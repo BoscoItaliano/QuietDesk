@@ -540,6 +540,8 @@ html, body {
 }
 .switch input:checked + .slider { background: var(--action-fill); }
 .switch input:checked + .slider::before { transform: translateX(16px); }
+.switch input:disabled + .slider { opacity: .55; cursor: default; }
+.switch input:focus-visible + .slider { outline: 2px solid var(--action-fill); outline-offset: 3px; }
 
 /* Device Rows */
 .device-row {
@@ -1165,7 +1167,7 @@ html, body {
         </div>
       </div>
 
-      <section class="card">
+      <section class="card row-list">
         <div class="row">
           <div class="row-info">
             <div class="row-title">${t('界面语言', 'App language')}</div>
@@ -1173,6 +1175,13 @@ html, body {
           </div>
           <button class="btn" data-act="choose_language">${t('选择语言…', 'Choose language…')}</button>
         </div>
+        ${st.managedInstall ? '' : `<div class="row">
+          <div class="row-info">
+            <label class="row-title" for="start-at-login">${t('登录 Windows 后在后台启动', 'Start in the background at Windows sign-in')}</label>
+            <div class="row-sub">${esc(st.startupHint)}</div>
+          </div>
+          <label class="switch"><input id="start-at-login" type="checkbox" data-toggle="set_start_at_login" ${st.startAtLogin ? 'checked' : ''} ${st.startupEditable ? '' : 'disabled'}><span class="slider"></span></label>
+        </div>`}
       </section>
 
       <section class="card">

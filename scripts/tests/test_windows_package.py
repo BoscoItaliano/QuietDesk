@@ -81,6 +81,9 @@ class WindowsInstallerPackagingTests(unittest.TestCase):
         self.assertIn("PrivilegesRequired=lowest", text)
         self.assertIn('Name: "desktopicon"', text)
         self.assertIn('Name: "autostart"', text)
+        self.assertIn('ValueData: """{app}\\QuietDesk.exe"" --background"; Check: EnableAutostart', text)
+        self.assertIn('if WizardSilent and not ExplicitTasks then', text)
+        self.assertIn('(CurUninstallStep = usUninstall) and OwnsStartup', text)
         self.assertIn("skipifsilent", text)
 
     def test_packages_x64_and_arm64_installers_and_checksums(self):

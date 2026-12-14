@@ -99,6 +99,8 @@ const ACCOUNT_DEVICES_SHIFT: i32 = 150;
 const DEVICE_ROW_HEIGHT: i32 = 46;
 
 pub(super) const APP_LANGUAGE: usize = 1370;
+pub(super) const LOGIN_START: usize = 1371;
+pub(super) const LOGIN_HINT: usize = 1372;
 pub(super) const OUTBOUND_PROXY: usize = 1369;
 pub(super) const NAV_NETWORK: usize = 1315;
 pub(super) const TAB_BACKGROUND: usize = 1316;
@@ -798,6 +800,9 @@ impl Workspace {
                 (Check, ALLOW_CLIPBOARD, "允许同步剪贴板文字、图片和文件", 14, 193, -14, 26),
             ],
         )?;
+        if !managed_install {
+            add(Area::Page(Background), &[(Check, LOGIN_START, L::login_start.text(), 14, 252, -14, 26), (small, LOGIN_HINT, "", 14, 282, -14, 23)])?;
+        }
         add(
             Area::NetworkTabs,
             &[
@@ -1508,7 +1513,12 @@ impl Workspace {
                 full(184, 228);
                 full(266, 310);
             }
-            Page::Background => full(184, 228),
+            Page::Background => {
+                full(184, 228);
+                if !self.managed_install {
+                    full(243, 314);
+                }
+            }
             Page::Privacy => {
                 full(184, 278);
                 rule(231);

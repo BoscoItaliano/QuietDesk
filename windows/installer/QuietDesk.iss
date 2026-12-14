@@ -151,7 +151,7 @@ UninstalledAll=%1 已成功从你的电脑移除。
 #ifndef ManagedServicePath
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式(&D)"; GroupDescription: "附加选项："; Flags: unchecked
-Name: "autostart"; Description: "登录 Windows 后自动启动 QuietDesk(&A)"; GroupDescription: "附加选项："; Flags: unchecked
+Name: "autostart"; Description: "登录 Windows 后在后台启动 QuietDesk(&A)"; GroupDescription: "附加选项："; Flags: unchecked
 
 #endif
 
@@ -176,13 +176,74 @@ Name: "{autoprograms}\QuietDesk 受管版更新"; Filename: "https://github.com/
 Name: "{autodesktop}\QuietDesk"; Filename: "{app}\QuietDesk.exe"; Tasks: desktopicon
 
 [Registry]
-Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "QuietDesk"; ValueData: """{app}\QuietDesk.exe"""; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "QuietDesk"; ValueData: """{app}\QuietDesk.exe"" --background"; Check: EnableAutostart
+Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "QuietDesk"; Flags: deletevalue; Check: DisableAutostart
 
 [UninstallDelete]
 Type: files; Name: "{app}\.QuietDesk-update-backup-*.exe"
 
 [Run]
 Filename: "{app}\QuietDesk.exe"; Description: "立即启动 QuietDesk"; Flags: nowait postinstall skipifsilent
+
+[Code]
+const
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+
+var
+  TasksInitialized: Boolean;
+
+function OwnsStartup: Boolean;
+var
+  Command, Exe: String;
+begin
+  Exe := ExpandConstant('{app}\QuietDesk.exe');
+  Result := RegQueryStringValue(HKA, RunKey, 'QuietDesk', Command) and
+    ((CompareText(Command, Exe) = 0) or (CompareText(Command, '"' + Exe + '"') = 0) or
+     (CompareText(Command, '"' + Exe + '" --background') = 0));
+end;
+
+function ExplicitTasks: Boolean;
+var
+  I: Integer;
+begin
+  Result := True;
+  for I := 1 to ParamCount do
+    if (Pos('/TASKS=', Uppercase(ParamStr(I))) = 1) or (Pos('/MERGETASKS=', Uppercase(ParamStr(I))) = 1) then
+      Exit;
+  Result := False;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID = wpSelectTasks) and not TasksInitialized and not ExplicitTasks then
+  begin
+    TasksInitialized := True;
+    if OwnsStartup then
+      WizardSelectTasks('autostart')
+    else
+      WizardSelectTasks('!autostart');
+  end;
+end;
+
+function EnableAutostart: Boolean;
+begin
+  { The in-app updater runs silently. Its saved installer tasks can predate a change in Settings. }
+  if WizardSilent and not ExplicitTasks then
+    Result := OwnsStartup
+  else
+    Result := WizardIsTaskSelected('autostart');
+end;
+
+function DisableAutostart: Boolean;
+begin
+  Result := not EnableAutostart and OwnsStartup;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if (CurUninstallStep = usUninstall) and OwnsStartup then
+    RegDeleteValue(HKA, RunKey, 'QuietDesk');
+end;
 
 #else
 [UninstallDelete]
