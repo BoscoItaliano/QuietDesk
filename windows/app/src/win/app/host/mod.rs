@@ -811,6 +811,9 @@ pub(in crate::win) async fn serve_host_with_account(
                         let lock_choice = lock_after_session.as_deref();
                         let _ = events.send((id, None));
                         let (peer, incoming) = peer::spawn(stream, PeerConfig::default());
+                        // The listener can be dropped with active sessions in its JoinSet.
+                        // Detached readers retain a handle even if this future never resumes.
+                        let transport = crate::session_runtime::Transport(peer);
                         let rescan = session_commands.clone();
                         let mut platform = WindowsHost::start_shared(
                             current.preferred_display, desktop.clone(), shared_capture,
@@ -835,7 +838,7 @@ pub(in crate::win) async fn serve_host_with_account(
                         let offered_note = std::sync::atomic::AtomicBool::new(false);
                         let mut note_request = JoinSet::new();
                         let session = host::run_with_relay_assist(
-                            peer.clone(), incoming, &mut platform, current, queue,
+                            transport.0.clone(), incoming, &mut platform, current, queue,
                             |event| {
                                 if matches!(event, HostEvent::Streaming(_)) {
                                     if let Some(choice) = lock_choice {
@@ -898,9 +901,7 @@ pub(in crate::win) async fn serve_host_with_account(
                             }
                         };
                         note_requests.close();
-                        if tokio::time::timeout(Duration::from_millis(250), peer.finished()).await.is_err() {
-                            peer.abort();
-                        }
+                        transport.finish(Duration::from_millis(250)).await;
                         let local_lock = lock_choice.is_some_and(EndLock::take_request) && !revoking && !grant_ended();
                         let available = desktop.check().is_ok();
                         let mut id_lock = false;

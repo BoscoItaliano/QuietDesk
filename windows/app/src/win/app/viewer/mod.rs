@@ -546,7 +546,7 @@ async fn viewer_session<S: ViewerSink>(
         Err(stopped) => return stopped,
     };
     let (peer, incoming) = peer::spawn_with_initial_message(stream, PeerConfig::default(), initial_hello);
-    let transport = crate::playback::Transport(peer);
+    let transport = crate::session_runtime::Transport(peer);
     let ViewerSessionOptions { display_window, route_allows_print, observe_round_trip } = options;
     let pdf_print = route_allows_print && display_window.is_none() && !crate::managed::is_managed_app();
     let mut platform = WindowsViewer {

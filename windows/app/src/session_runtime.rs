@@ -1,7 +1,25 @@
 //! A single process-wide I/O pool for hosts, viewers and helper connections.
 //! Capture, input, UI and Media Foundation remain on their owning threads.
 use std::sync::OnceLock;
+use std::time::Duration;
 use tokio::runtime::{Builder, Handle, Runtime};
+
+/// Dropping either end of a session (including a revoked account or a cancelled task) must
+/// also stop its detached reader and writer. Give normal disconnects a short
+/// chance to send their final notices, even if the other peer stopped reading.
+pub(crate) struct Transport(pub(crate) quietdesk_core::peer::PeerHandle);
+
+impl Transport {
+    pub(crate) async fn finish(self, budget: Duration) {
+        let _ = tokio::time::timeout(budget, self.0.finished()).await;
+    }
+}
+
+impl Drop for Transport {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 pub fn network_runtime() -> Handle {
     static NETWORK: OnceLock<Runtime> = OnceLock::new();
@@ -21,6 +39,21 @@ mod tests {
     use super::network_runtime;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn dropping_or_timing_out_either_role_retires_a_stalled_transport() {
+        for wait in [false, true] {
+            let (local, _other) = tokio::io::duplex(1);
+            let (peer, _incoming) = quietdesk_core::peer::spawn(local, Default::default());
+            let transport = super::Transport(peer.clone());
+            if wait {
+                transport.finish(Duration::from_millis(20)).await;
+            } else {
+                drop(transport);
+            }
+            tokio::time::timeout(Duration::from_secs(2), peer.finished()).await.expect("stale reader or writer");
+        }
+    }
 
     #[test]
     fn concurrent_callers_share_the_same_io_pool() {

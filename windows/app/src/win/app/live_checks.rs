@@ -9,7 +9,7 @@ use quietdesk_core::{
     host::{HostCommand, HostOptions},
     media::MediaStreamId,
     messages::StreamSettings,
-    reliability::RetryStatus,
+    reliability::{RetryStatus, ViewerControl},
     viewer::ViewerEvent,
 };
 use std::net::Ipv4Addr;
@@ -30,14 +30,15 @@ enum Signal {
     Committed(MediaStreamId),
     Paused(bool),
     Released,
+    Retry(RetryStatus),
     Failure(String),
 }
 
 struct View(mpsc::UnboundedSender<Signal>);
 
 impl ViewerSink for View {
-    fn retry(&self, _: RetryStatus) {
-        let _ = self.0.send(Signal::Failure("unexpected retry".into()));
+    fn retry(&self, status: RetryStatus) {
+        let _ = self.0.send(Signal::Retry(status));
     }
 
     fn event(&self, event: ViewerEvent) {
@@ -68,13 +69,16 @@ impl Monitor {
         timeout(Duration::from_secs(12), async {
             loop {
                 let signal = self.signals.recv().await.expect("session ended early");
+                let reached = until(&signal);
                 match &signal {
+                    Signal::Retry(status) if !reached => panic!("unexpected reconnect while waiting for {label}: {status:?}"),
+                    Signal::Retry(_) => self.current = None,
                     Signal::Failure(error) => panic!("{label} failed: {error}"),
                     Signal::Frame(id) => assert_eq!(self.current, Some(*id), "uncommitted or retired picture"),
                     Signal::Committed(id) => self.current = Some(*id),
                     _ => {}
                 }
-                if until(&signal) {
+                if reached {
                     return signal;
                 }
             }
@@ -89,6 +93,44 @@ fn isolated() {
     assert_eq!(std::env::var("QUIETDESK_ISOLATED_DESKTOP_CHECK").as_deref(), Ok("1"));
 }
 
+fn listen(port: u16, key: PairingKey, send: &mpsc::UnboundedSender<Signal>) -> (mpsc::UnboundedSender<HostCommand>, tokio::task::JoinHandle<()>) {
+    let options = HostOptions {
+        name: "QuietDesk loopback".into(),
+        device_id: None,
+        allow_control: false,
+        clipboard: false,
+        preferred: SETTINGS,
+        limit: SETTINGS,
+        modifiers: MacModifierMapping::CommandAsControl,
+        preferred_display: None,
+    };
+    let (host, requests) = mpsc::unbounded_channel();
+    let notices = send.clone();
+    let listener = network_runtime().spawn(serve_host_with_account(
+        SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        Some(key),
+        Arc::new(Mutex::new(options)),
+        requests,
+        Arc::default(),
+        Default::default(),
+        None,
+        move |notice| {
+            let signal = match notice {
+                HostNotice::Listening(socket) => {
+                    let address = socket.local_addr().unwrap();
+                    assert!(address.ip().is_loopback());
+                    Signal::Listening(address.port())
+                }
+                HostNotice::Failed(message) | HostNotice::Interrupted(message) => Signal::Failure(message),
+                HostNotice::Ended(_) => Signal::Released,
+                _ => return,
+            };
+            let _ = notices.send(signal);
+        },
+    ));
+    (host, listener)
+}
+
 #[test]
 #[ignore = "requires an isolated, interactive Windows preview desktop"]
 fn simultaneous_windows_roles_pause_resume_and_release() {
@@ -96,42 +138,9 @@ fn simultaneous_windows_roles_pause_resume_and_release() {
     let runtime = network_runtime();
     runtime.block_on(async {
         let key = PairingKey::generate().unwrap();
-        let options = HostOptions {
-            name: "QuietDesk loopback".into(),
-            device_id: None,
-            allow_control: false,
-            clipboard: false,
-            preferred: SETTINGS,
-            limit: SETTINGS,
-            modifiers: MacModifierMapping::CommandAsControl,
-            preferred_display: None,
-        };
         let (send, signals) = mpsc::unbounded_channel();
         let mut monitor = Monitor { signals, current: None };
-        let (host, requests) = mpsc::unbounded_channel();
-        let notices = send.clone();
-        let listener = runtime.spawn(serve_host_with_account(
-            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-            Some(key.clone()),
-            Arc::new(Mutex::new(options)),
-            requests,
-            Arc::default(),
-            Default::default(),
-            None,
-            move |notice| {
-                let signal = match notice {
-                    HostNotice::Listening(socket) => {
-                        let address = socket.local_addr().unwrap();
-                        assert!(address.ip().is_loopback());
-                        Signal::Listening(address.port())
-                    }
-                    HostNotice::Failed(message) | HostNotice::Interrupted(message) => Signal::Failure(message),
-                    HostNotice::Ended(_) => Signal::Released,
-                    _ => return,
-                };
-                let _ = notices.send(signal);
-            },
-        ));
+        let (host, listener) = listen(0, key.clone(), &send);
         let Signal::Listening(port) = monitor.wait("listener", |s| matches!(s, Signal::Listening(_))).await else { unreachable!() };
         // Keep the host alive. Reuse the same frame, as the canvas does when it reconnects.
         let frame = Arc::new(Mutex::new(Frame::default()));
@@ -208,6 +217,59 @@ fn disconnect_during_windows_handshake_releases_the_socket() {
         let closed = timeout(Duration::from_secs(2), tokio::io::copy(&mut peer, &mut tokio::io::sink())).await.unwrap();
         if let Err(error) = closed {
             assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+        }
+    });
+}
+
+#[test]
+#[ignore = "requires an isolated, interactive Windows preview desktop"]
+fn dropped_sharing_tasks_release_the_live_connection_and_recover_in_place() {
+    isolated();
+    let runtime = network_runtime();
+    runtime.block_on(async {
+        let key = PairingKey::generate().unwrap();
+        let (send, signals) = mpsc::unbounded_channel();
+        let mut monitor = Monitor { signals, current: None };
+        let (mut host, mut listener) = listen(0, key.clone(), &send);
+        let Signal::Listening(port) = monitor.wait("listener", |s| matches!(s, Signal::Listening(_))).await else { unreachable!() };
+        let frame = Arc::new(Mutex::new(Frame::default()));
+        let (commands, queue) = mpsc::unbounded_channel();
+        let session =
+            runtime.spawn(run_viewer((Ipv4Addr::LOCALHOST.to_string(), port), key.clone(), SETTINGS, true, queue, frame.clone(), Arc::new(View(send.clone()))));
+        monitor.wait("first picture", |s| matches!(s, Signal::Frame(_))).await;
+        for attempt in 1..=3 {
+            // Simulate loss of the host process. No End command, no graceful goodbye.
+            listener.abort();
+            assert!(listener.await.unwrap_err().is_cancelled());
+            assert!(host.is_closed());
+            monitor.wait("unexpected loss", |s| matches!(s, Signal::Retry(RetryStatus::Waiting { attempt: n, .. }) if *n == attempt)).await;
+            let (before, old) = {
+                let shown = frame.lock().unwrap();
+                (shown.serial, shown.stream.unwrap())
+            };
+            if attempt == 3 {
+                commands.send(ViewerCommand::Disconnect.into()).unwrap();
+                let end = timeout(Duration::from_secs(2), session).await.expect("cancel was ignored").unwrap();
+                assert!(end.local_stop && !end.should_retry(true));
+                assert_eq!(before, frame.lock().unwrap().serial);
+                break;
+            }
+            commands.send(ViewerControl::Idle(true)).unwrap();
+            monitor.wait("background deferral", |s| matches!(s, Signal::Retry(RetryStatus::Deferred { .. }))).await;
+            (host, listener) = listen(port, key.clone(), &send);
+            monitor.wait("rebind same port", |s| matches!(s, Signal::Listening(r) if *r == port)).await;
+            // Stay in the background beyond the first reconnect deadline.
+            tokio::time::sleep(Duration::from_millis(if attempt == 1 { 1200 } else { 150 })).await;
+            assert_eq!(before, frame.lock().unwrap().serial, "old decoder published during recovery");
+            commands.send(if attempt == 1 { ViewerControl::Idle(false) } else { ViewerControl::RetryNow }).unwrap();
+            monitor.wait("retry", |s| matches!(s, Signal::Retry(RetryStatus::Connecting { attempt: n }) if *n == attempt)).await;
+            if attempt == 2 {
+                commands.send(ViewerControl::Idle(false)).unwrap();
+            }
+            monitor.wait("new committed picture", |s| matches!(s, Signal::Frame(_))).await;
+            let shown = frame.lock().unwrap();
+            assert!(shown.serial > before);
+            assert_ne!(old.session_id, shown.stream.unwrap().session_id);
         }
     });
 }
