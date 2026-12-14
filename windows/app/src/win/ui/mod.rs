@@ -311,6 +311,15 @@ impl Main {
 
     fn set_text(&self, id: usize, text: &str) {
         let _ = unsafe { SetWindowTextW(self.item(id), PCWSTR(wide(text).as_ptr())) };
+        // Programmatic edits do not come back through EN_CHANGE while the
+        // controller is processing an event. Reconcile the route here too.
+        if id == ADDRESS {
+            self.update_destination(text);
+        }
+    }
+
+    fn update_destination(&self, address: &str) {
+        self.workspace.account_destination(address.trim().split_once(':').is_some_and(|(prefix, _)| prefix.eq_ignore_ascii_case("qd")));
     }
 
     fn message(&self, id: usize, message: u32, wparam: usize, lparam: isize) -> isize {
@@ -395,6 +404,7 @@ impl Main {
     }
 
     fn initialize_controls(&mut self) {
+        self.set_text(HOME_NAME, &self.local_identity.as_ref().map_or_else(computer_name, |identity| identity.name.clone()));
         self.refresh_startup();
         self.account.set_synced_relay_enabled(self.settings.synced_relay_enabled);
         let fill = |id: usize, labels: &[&str], selected: usize| {

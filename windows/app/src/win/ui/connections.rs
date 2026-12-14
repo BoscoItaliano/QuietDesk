@@ -78,7 +78,7 @@ impl Main {
     }
 
     pub(super) fn reset_draft(&self) {
-        self.set_text(DEVICE_HEADING, L::new_connection.text());
+        self.set_text(DEVICE_HEADING, L::home.text());
         self.set_text(DEVICE_DETAIL, L::connection_hint.text());
         self.set_text(ADDRESS, "");
         self.set_text(PORT, &self.settings.port.to_string());
@@ -246,6 +246,12 @@ impl Main {
         }
     }
 
+    pub(super) fn refresh_home_access(&self) {
+        let choice = shared_display_choices(&self.displays, self.active_display, self.settings.shared_display).into_iter().find(|choice| choice.selected);
+        self.set_text(HOME_DISPLAY, choice.as_ref().map_or(L::no_display.text(), |display| display.label.as_str()));
+        self.set_text(HOME_PERMISSION, if self.settings.allow_control { L::local_access.text() } else { L::view_only.text() });
+    }
+
     pub(super) fn refresh_sharing_summary(&self) {
         let requested = self.requested_share.is_some();
         let text = if !requested {
@@ -270,7 +276,19 @@ impl Main {
         };
         self.set_text(SHARE, button.text());
         let _ = unsafe { EnableWindow(self.item(HOST_QR_CODE), !matches!(self.requested_share, Some(ShareAccess::Account(_)))) };
-        self.workspace.set_sharing_active(requested);
+        self.workspace.show_listener(requested, self.account_share.sharing);
+        self.set_text(HOME_STATUS, text);
+        self.set_text(HOME_SHARE, if requested { button.text() } else { L::open_sharing.text() });
+        let endpoint = if !self.account_share.sharing {
+            if requested { L::preparing_share.text() } else { L::no_endpoint.text() }.to_owned()
+        } else if matches!(self.requested_share, Some(ShareAccess::Account(_))) {
+            L::account_access.text().to_owned()
+        } else if let Some(address) = self.account_share.lan.first() {
+            std::net::SocketAddr::new(*address, self.account_share.port).to_string()
+        } else {
+            format!("{}  {}", L::listen_port.text(), self.account_share.port)
+        };
+        self.set_text(HOME_ENDPOINT, &endpoint);
         self.set_text(SHARING_SUMMARY, text);
         self.refresh_sharing_tailnet();
         for control in [NEW_CODE, HOST_PORT] {

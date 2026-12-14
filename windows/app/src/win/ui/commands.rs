@@ -46,6 +46,21 @@ impl Main {
             }
             (id, BN_CLICKED) if id == LINE_WEB || id == LINE_PREV || id == LINE_NEXT || account_lines::command(id).is_some() => self.line_command(id),
             (LINE_PUBLIC_MODE, CBN_SELCHANGE) => self.line_command(LINE_PUBLIC_MODE),
+            (HOME_ID, BN_CLICKED) => {
+                if self.account.get().and_then(|account| account.snapshot()).is_some_and(|state| state.phase == Phase::LoggedIn) {
+                    self.show_id_connection(None);
+                } else {
+                    self.command(NAV_ACCOUNT, BN_CLICKED);
+                }
+            }
+            (HOME_SHARE, BN_CLICKED) => {
+                if self.requested_share.is_some() {
+                    self.stop_sharing(L::not_sharing.text());
+                } else {
+                    self.workspace.select(Page::Sharing);
+                    let _ = unsafe { SetFocus(Some(self.item(SHARE))) };
+                }
+            }
             (ID_OPEN, BN_CLICKED) => self.show_id_connection(None),
             (ID_CANCEL, BN_CLICKED) => {
                 self.set_text(ID_SECRET, "");
@@ -132,7 +147,7 @@ impl Main {
             (ADDRESS | PORT | CODE, EN_CHANGE) => {
                 self.on_connection_field_changed(id);
                 if id == ADDRESS {
-                    self.workspace.account_destination(self.text(ADDRESS).split_once(':').is_some_and(|(prefix, _)| prefix.eq_ignore_ascii_case("qd")));
+                    self.update_destination(&self.text(ADDRESS));
                 }
             }
             (SEARCH_DEVICES, EN_CHANGE) => self.refresh_device_list(),
@@ -364,6 +379,7 @@ impl Main {
             }
             (ALLOW_CONTROL, BN_CLICKED) => {
                 self.settings.allow_control = checked(self, id);
+                self.refresh_home_access();
                 if let Some(sharing) = &self.sharing {
                     if !self.settings.allow_control
                         && self.host_activity.connected()

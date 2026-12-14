@@ -435,6 +435,7 @@ impl Main {
     }
 
     pub(super) fn refresh_display_choices(&self) {
+        self.refresh_home_access();
         self.message(SHARED_DISPLAY, CB_RESETCONTENT, 0, 0);
         for (index, choice) in shared_display_choices(&self.displays, self.active_display, self.settings.shared_display).iter().enumerate() {
             self.message(SHARED_DISPLAY, CB_ADDSTRING, 0, wide(&choice.label).as_ptr() as isize);

@@ -3,6 +3,7 @@
 use super::account_lines::{self, Field, LINE_NEXT, LINE_PAGE_STATUS, LINE_PREV, LINE_PUBLIC_MODE, LINE_ROWS, LINE_WEB, TAB_ACCOUNT_LINES, Visibility};
 use super::account_ui::*;
 use super::localization::Message as L;
+use crate::home_layout::HomeGrid;
 
 use super::device_table;
 use super::util::{from_wide, wide};
@@ -90,7 +91,13 @@ pub(super) const FRAME_STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 
 const SIDEBAR_WIDTH: i32 = 192;
 const PAGE_MARGIN: i32 = 22;
 const INSPECTOR_WIDTH: i32 = 244;
-const FORM_RAIL_WIDTH: i32 = 194;
+pub(super) const HOME_NAME: usize = 1760;
+pub(super) const HOME_STATUS: usize = 1761;
+pub(super) const HOME_DISPLAY: usize = 1762;
+pub(super) const HOME_PERMISSION: usize = 1763;
+pub(super) const HOME_ENDPOINT: usize = 1764;
+pub(super) const HOME_SHARE: usize = 1765;
+pub(super) const HOME_ID: usize = 1766;
 const COLUMN_GAP: i32 = 13;
 const ACCOUNT_MINE_EMPTY: usize = 1695;
 const ACCOUNT_DEVICES_EMPTY: usize = 1696;
@@ -385,6 +392,7 @@ pub(super) struct Workspace {
     all_records: Cell<bool>,
     connection_mode: Cell<ConnectionMode>,
     sharing_active: Cell<bool>,
+    sharing_requested: Cell<bool>,
     sharing_tailnet: Cell<bool>,
     account_signed_in: Cell<bool>,
     account_destination: Cell<bool>,
@@ -456,10 +464,10 @@ impl Workspace {
                 (Button, NAV_NETWORK, L::network.text(), 8, 181, -8, 33),
                 (Button, NAV_SETTINGS, L::settings.text(), 8, 217, -8, 33),
                 (Button, NAV_ACCOUNT, L::account.text(), 8, 253, -8, 33),
-                (sidebar_hint, 0, L::recent_devices.text(), 16, 311, -12, 20),
-                (sidebar_hint, EMPTY_RECENT, L::no_saved_devices.text(), 16, 347, -12, 22),
-                (List, RECENT, "", 8, 337, -8, 104),
-                (sidebar_hint, SHARING_SUMMARY, L::share_inactive.text(), 28, -28, -12, 20),
+                (sidebar_hint, 0, L::recent_devices.text(), 18, 307, -12, 20),
+                (sidebar_hint, EMPTY_RECENT, L::no_saved_devices.text(), 18, 340, -12, 22),
+                (List, RECENT, "", 8, 333, -8, -49),
+                (sidebar_hint, SHARING_SUMMARY, L::share_inactive.text(), 32, -29, -12, 20),
             ],
         )?;
         add(
@@ -612,40 +620,54 @@ impl Workspace {
                 (Button, DETAIL_SETTINGS, "打开连接默认项", 14, 319, -14, 30),
             ],
         )?;
+        // Keyboard traversal follows the visual hierarchy. All dynamic slots
+        // are resolved by the same grid used when painting their card.
         add(
             Area::Page(Connection),
             &[
-                (title, DEVICE_HEADING, L::new_connection.text(), 0, 54, 0, 36),
-                (subtitle, DEVICE_DETAIL, L::connection_hint.text(), 0, 94, 0, 22),
-                (Button, NEW_OPTIONS, L::connection_options.text(), 14, -67, 104, 31),
-                (Button, SYSTEM_CLIENT, L::external_protocol.text(), 126, -67, 152, 31),
-                (Button, CANCEL_CONNECTION, L::cancel.text(), -192, -67, 79, 31),
-                (Button, CONNECT, L::connect.text(), -104, -67, 89, 31),
+                (title, DEVICE_HEADING, L::home.text(), 0, 48, -200, 33),
+                (subtitle, DEVICE_DETAIL, L::connection_hint.text(), 0, 83, -193, 22),
+                (Button, HOME_ID, L::id_login.text(), -190, 58, 190, 34),
             ],
         )?;
         add(
             Area::Left(Connection),
             &[
-                (section, 0, L::connection_mode.text(), 14, 145, -14, 24),
-                (Button, DIRECT_MODE, L::direct.text(), 10, 182, -10, 37),
-                (Button, TAILNET_MODE, "Tailscale", 10, 227, -10, 37),
-                (Button, SYNCED_RELAY_MODE, L::account_relay.text(), 10, 272, -10, 37),
-                (Button, MANUAL_RELAY, L::manual_relay.text(), 10, 314, -10, 32),
-                (Button, LAN_DISCOVER, L::lan_discover.text(), 10, 350, -10, 32),
-                (Button, LAN_WAKE, L::lan_wake.text(), 10, 386, -10, 32),
+                (section, 0, L::remote_host.text(), 43, 134, -126, 25),
+                (Button, NEW_OPTIONS, L::connection_options.text(), -121, 130, 105, 29),
+                (Button, DIRECT_MODE, L::direct.text(), 0, 165, 0, 32),
+                (Button, TAILNET_MODE, "Tailscale", 0, 165, 0, 32),
+                (Button, SYNCED_RELAY_MODE, L::relay_short.text(), 0, 165, 0, 32),
+                (label, ENDPOINT_LABEL, L::address.text(), 16, 205, -112, 20),
+                (entry, ADDRESS, "", 16, 226, -112, 34),
+                (label, ACCOUNT_PORT_LABEL, L::port.text(), -98, 205, 82, 20),
+                (port_entry, PORT, &port, -98, 226, 82, 34),
+                (label, ACCOUNT_PAIRING_LABEL, L::pairing_code.text(), 16, 268, -16, 20),
+                (code_entry, CODE, "", 16, 290, -16, 34),
+                (small, CONNECTION_ROUTE_HINT, L::desktop_hint.text(), 16, 330, -16, 26),
+                (Button, CANCEL_CONNECTION, L::cancel.text(), 16, 366, 86, 38),
+                (Button, CONNECT, L::connect_device.text(), 112, 366, -16, 38),
             ],
         )?;
         add(
             Area::Right(Connection),
             &[
-                (section, 0, L::connection_information.text(), 14, 145, -14, 25),
-                (label, ENDPOINT_LABEL, L::address.text(), 14, 192, -112, 20),
-                (entry, ADDRESS, "", 14, 217, -112, 31),
-                (label, ACCOUNT_PORT_LABEL, L::port.text(), -96, 192, 80, 20),
-                (port_entry, PORT, &port, -96, 217, 80, 31),
-                (label, ACCOUNT_PAIRING_LABEL, L::pairing_code.text(), 14, 272, -14, 20),
-                (code_entry, CODE, "", 14, 296, -14, 31),
-                (small, CONNECTION_ROUTE_HINT, L::builtin_network_hint.text(), 14, 345, -14, 22),
+                (section, 0, L::this_pc.text(), 43, 134, -16, 25),
+                (Label(FontRole::Emphasis, Surface::Card, TextTone::Ink), HOME_NAME, "", 76, 167, -16, 22),
+                (small, HOME_STATUS, L::share_inactive.text(), 76, 190, -16, 20),
+                (value, HOME_ENDPOINT, "", 16, 229, -16, 26),
+                (label, HOME_DISPLAY, "", 42, 276, -16, 24),
+                (label, HOME_PERMISSION, "", 42, 311, -16, 24),
+                (Button, HOME_SHARE, L::open_sharing.text(), 16, 366, -16, 38),
+            ],
+        )?;
+        add(
+            Area::Page(Connection),
+            &[
+                (Button, LAN_DISCOVER, L::lan_discover.text(), 0, 442, 0, 32),
+                (Button, LAN_WAKE, L::lan_wake.text(), 0, 442, 0, 32),
+                (Button, MANUAL_RELAY, L::manual_relay.text(), 0, 442, 0, 32),
+                (Button, SYSTEM_CLIENT, L::external_protocol.text(), 0, 442, 0, 32),
             ],
         )?;
         add(
@@ -993,6 +1015,7 @@ impl Workspace {
             all_records: Cell::new(false),
             connection_mode: Cell::new(ConnectionMode::Direct),
             sharing_active: Cell::new(false),
+            sharing_requested: Cell::new(false),
             sharing_tailnet: Cell::new(false),
             account_signed_in: Cell::new(false),
             account_destination: Cell::new(false),
@@ -1006,6 +1029,7 @@ impl Workspace {
         workspace.apply_theme_colors();
         workspace.set_label(BREADCRUMB, Connection.crumb());
         for (id, hint) in [
+            (ADDRESS, L::address_hint.text()),
             (SEARCH_DEVICES, "搜索设备名、地址或设备 ID"),
             (ACCOUNT_SERVER, "https://desk.example.com"),
             (ACCOUNT_USERNAME, "用户名或邮箱"),
@@ -1102,10 +1126,19 @@ impl Workspace {
         }
         let label = match mode {
             ConnectionMode::Direct => L::address.text(),
-            ConnectionMode::Tailnet => "Tailscale 地址",
-            ConnectionMode::SyncedRelay => "中继设备标识（UUID）",
+            ConnectionMode::Tailnet => L::tailnet_address.text(),
+            ConnectionMode::SyncedRelay => L::relay_uuid.text(),
         };
         self.set_label(ENDPOINT_LABEL, label);
+        self.update_connection_hint();
+        let cue = match mode {
+            ConnectionMode::Direct => L::address_hint,
+            ConnectionMode::Tailnet => L::tailnet_address,
+            ConnectionMode::SyncedRelay => L::relay_uuid,
+        };
+        if let Ok(field) = unsafe { GetDlgItem(Some(self.window), ADDRESS as i32) } {
+            unsafe { SendMessageW(field, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(cue.wide().as_ptr() as isize))) };
+        }
         self.refresh_buttons();
         if previous == ConnectionMode::SyncedRelay || mode == ConnectionMode::SyncedRelay {
             self.layout();
@@ -1119,8 +1152,9 @@ impl Workspace {
         }
     }
 
-    pub(super) fn set_sharing_active(&self, active: bool) {
-        if self.sharing_active.replace(active) != active {
+    pub(super) fn show_listener(&self, requested: bool, active: bool) {
+        let request_changed = self.sharing_requested.replace(requested) != requested;
+        if self.sharing_active.replace(active) != active || request_changed {
             self.refresh_buttons();
             let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
         }
@@ -1169,6 +1203,7 @@ impl Workspace {
 
     pub(super) fn show_account(&self, signed_in: bool) {
         if self.account_signed_in.replace(signed_in) != signed_in {
+            self.set_label(HOME_ID, if signed_in { L::connect_id.text() } else { L::id_login.text() });
             if !signed_in && matches!(self.sharing_page.get(), Page::IdSharing | Page::IdSecurity) {
                 self.sharing_page.set(Page::Sharing);
             }
@@ -1206,8 +1241,19 @@ impl Workspace {
         }
     }
 
+    fn update_connection_hint(&self) {
+        let hint = match self.connection_mode.get() {
+            ConnectionMode::SyncedRelay => L::relay_hint,
+            _ if self.account_destination.get() => L::account_hint,
+            ConnectionMode::Tailnet => L::builtin_network_hint,
+            ConnectionMode::Direct => L::desktop_hint,
+        };
+        self.set_label(CONNECTION_ROUTE_HINT, hint.text());
+    }
+
     pub(super) fn account_destination(&self, account: bool) {
         if self.account_destination.replace(account) != account {
+            self.update_connection_hint();
             self.layout();
         }
     }
@@ -1292,13 +1338,15 @@ impl Workspace {
 
     fn page_geometry(theme: &Theme, client_width: i32) -> (i32, i32) {
         let left = theme.scale(SIDEBAR_WIDTH + PAGE_MARGIN);
-        (left, (client_width - left - theme.scale(PAGE_MARGIN)).max(0))
+        let available = (client_width - left - theme.scale(PAGE_MARGIN)).max(0);
+        let width = available.min(theme.scale(1040));
+        (left + (available - width) / 2, width)
     }
 
     fn columns(theme: &Theme, width: i32, page: Page) -> (i32, i32) {
         let gap = theme.scale(COLUMN_GAP);
         let left = match page {
-            Page::Connection => theme.scale(FORM_RAIL_WIDTH),
+            Page::Connection => HomeGrid::form_width(width - gap),
             Page::Detail => width - gap - theme.scale(INSPECTOR_WIDTH),
             _ => (width - gap) / 2,
         }
@@ -1330,9 +1378,16 @@ impl Workspace {
         RECT { left: left + margin, top: theme.scale(180), right: left + width - margin, bottom: client.bottom - theme.scale(86) }
     }
 
+    fn home_grid(&self, height: i32) -> HomeGrid {
+        HomeGrid::new(((i64::from(height) * 96 + i64::from(self.dpi.get()) / 2) / i64::from(self.dpi.get().max(1))) as i32)
+    }
+
     pub(super) fn layout(&self) {
         let client = self.client_rect();
         let page = self.page.get();
+        let grid = self.home_grid(client.bottom);
+        let relay = self.connection_mode.get() == ConnectionMode::SyncedRelay;
+        let account = self.account_destination.get() && !relay;
         for control in &self.controls {
             let signed_in = self.account_signed_in.get();
             let visible = control.area.shows(page, self.options.get())
@@ -1343,9 +1398,8 @@ impl Workspace {
                     _ => true,
                 }
                 && match control.id {
-                    PORT | ACCOUNT_PORT_LABEL => !self.account_destination.get() && self.connection_mode.get() != ConnectionMode::SyncedRelay,
-                    CODE | ACCOUNT_PAIRING_LABEL => !self.account_destination.get(),
-                    CONNECTION_ROUTE_HINT => self.connection_mode.get() != ConnectionMode::SyncedRelay,
+                    PORT | ACCOUNT_PORT_LABEL => !account && !relay,
+                    CODE | ACCOUNT_PAIRING_LABEL => !account,
                     SHARING_TAILNET => self.sharing_tailnet.get(),
                     RECENT => self.record_count.get() != 0,
                     DEVICE_TABLE | OPEN_DEVICE => self.device_count.get() != 0,
@@ -1371,6 +1425,9 @@ impl Workspace {
                 let theme = self.theme.borrow();
                 let (left, extent) = Self::area_geometry(control.area, &theme, client.right);
                 let (x, mut y, width, height) = control.bounds;
+                if matches!(control.area, Area::Page(Page::Connection) | Area::Left(Page::Connection) | Area::Right(Page::Connection)) {
+                    y = grid.y(if control.id == CONNECTION_ROUTE_HINT && account { 268 } else { y });
+                }
                 if signed_in && page == Page::Devices && y >= 128 && matches!(control.area, Area::Page(Page::Devices) | Area::DeviceList) {
                     y += ACCOUNT_DEVICES_SHIFT;
                 }
@@ -1383,12 +1440,19 @@ impl Workspace {
                 } else {
                     theme.scale(y)
                 };
-                let width = if control.id == ADDRESS && self.connection_mode.get() == ConnectionMode::SyncedRelay {
-                    extent - x - theme.scale(14)
+                let width = if matches!(control.id, ADDRESS | ENDPOINT_LABEL) && (relay || account) {
+                    extent - x - theme.scale(16)
                 } else if width <= 0 {
                     extent + theme.scale(width) - x
                 } else {
                     theme.scale(width)
+                };
+                let (x, width) = if let Some(index) = [DIRECT_MODE, TAILNET_MODE, SYNCED_RELAY_MODE].iter().position(|&id| id == control.id) {
+                    HomeGrid::slot(extent, theme.scale(16), theme.scale(6), index as i32, if signed_in { 3 } else { 2 })
+                } else if let Some(index) = [LAN_DISCOVER, LAN_WAKE, MANUAL_RELAY, SYSTEM_CLIENT].iter().position(|&id| id == control.id) {
+                    HomeGrid::slot(extent, theme.scale(8), theme.scale(6), index as i32, 4)
+                } else {
+                    (x, width)
                 };
                 let height = if height <= 0 { client.bottom + theme.scale(height) - y } else { theme.scale(height) };
                 let (x, width, height) = (left + x, width.max(0), height.max(0));
@@ -1444,7 +1508,7 @@ impl Workspace {
         theme.fill(dc, &RECT { left: sidebar - 1, right: sidebar, bottom: client.bottom, ..Default::default() }, Surface::Hairline);
         theme.app_mark(dc, theme.scale(15), theme.scale(17));
         theme.sharing_indicator(dc, theme.scale(15), client.bottom - theme.scale(24), self.sharing_active.get());
-        for line in [theme.scale(261), client.bottom - theme.scale(43)] {
+        for line in [theme.scale(295), client.bottom - theme.scale(43)] {
             theme.fill(dc, &RECT { left: theme.scale(13), top: line, right: sidebar - theme.scale(13), bottom: line + 1 }, Surface::Hairline);
         }
         let (left, width) = Self::page_geometry(&theme, client.right);
@@ -1495,10 +1559,20 @@ impl Workspace {
                 }
             }
             Page::Connection => {
-                for area in [Area::Left(page), Area::Right(page)] {
-                    box_at(area, theme.scale(128), client.bottom - theme.scale(85));
+                let grid = self.home_grid(client.bottom);
+                let y = |row| theme.scale(grid.y(row));
+                for (area, icon) in [(Area::Left(page), NavigationIcon::Computer), (Area::Right(page), NavigationIcon::Sharing)] {
+                    box_at(area, y(118), y(420));
+                    let (x, _) = Self::area_geometry(area, &theme, client.right);
+                    theme.draw_icon(dc, icon, x + theme.scale(18), y(139), theme.color(TextTone::Accent));
                 }
-                box_at(Area::Page(page), client.bottom - theme.scale(79), client.bottom - theme.scale(23));
+                let (x, _) = Self::area_geometry(Area::Right(page), &theme, client.right);
+                let at = |offset| x + theme.scale(offset);
+                theme.local_pc(dc, at(16), y(165), self.sharing_active.get());
+                rule_in(Area::Right(page), grid.y(262));
+                theme.draw_icon(dc, NavigationIcon::Computer, at(18), y(279), theme.color(TextTone::Muted));
+                theme.draw_icon(dc, NavigationIcon::Keyboard, at(18), y(314), theme.color(TextTone::Muted));
+                box_at(Area::Page(page), y(433), y(483));
             }
             Page::DraftDisplay | Page::DraftTransport => full(198, 242),
             Page::Sharing => {
@@ -1717,9 +1791,17 @@ impl Workspace {
             NAV_NETWORK => nav(page.is_network(), Some(NavigationIcon::Network)),
             NAV_ACCOUNT => nav(page == Page::Account, Some(NavigationIcon::Account)),
             NAV_SETTINGS => nav(page.is_settings(), Some(NavigationIcon::Settings)),
-            DIRECT_MODE => nav(self.connection_mode.get() == ConnectionMode::Direct, Some(NavigationIcon::Devices)),
-            TAILNET_MODE => nav(self.tailscale_mode(), Some(NavigationIcon::Network)),
-            SYNCED_RELAY_MODE => nav(self.connection_mode.get() == ConnectionMode::SyncedRelay, Some(NavigationIcon::Network)),
+            HOME_ID => ButtonKind::Link,
+            HOME_SHARE if self.sharing_requested.get() => ButtonKind::Danger,
+            HOME_SHARE => ButtonKind::Secondary,
+            DIRECT_MODE | TAILNET_MODE | SYNCED_RELAY_MODE => {
+                let active = match self.connection_mode.get() {
+                    ConnectionMode::Direct => DIRECT_MODE,
+                    ConnectionMode::Tailnet => TAILNET_MODE,
+                    ConnectionMode::SyncedRelay => SYNCED_RELAY_MODE,
+                };
+                ButtonKind::Route { selected: id == active }
+            }
             OPEN_SYNCED_RELAY => ButtonKind::Secondary,
             RECENT_SCOPE => ButtonKind::Tab { selected: !self.all_records.get() },
             ALL_SCOPE => ButtonKind::Tab { selected: self.all_records.get() },
@@ -1744,7 +1826,7 @@ impl Workspace {
             id if account_lines::command(id).is_some() => ButtonKind::Secondary,
             CONNECT | DETAIL_CONNECT | NEW_CONNECTION_PAGE | UPDATE_ACTION | TAILSCALE_LOGIN | HEADSCALE_LOGIN | RETURN_CONNECTION | FINISH_MANAGING
             | ACCOUNT_LOGIN | ACCOUNT_CONNECT | ID_CONNECT | ID_LIST_ADD => ButtonKind::Primary,
-            SHARE if self.sharing_active.get() => ButtonKind::Danger,
+            SHARE if self.sharing_requested.get() => ButtonKind::Danger,
             SHARE => ButtonKind::Primary,
             FORGET | ID_LIST_REMOVE | ID_VISIT_BLOCK => ButtonKind::Danger,
             COPY_CODE | NEW_CODE | UPDATE_NOTES | TAILSCALE_LOGOUT | HEADSCALE_LOGOUT | TAILSCALE_COPY | HEADSCALE_COPY | TAILSCALE_DISABLE
@@ -1771,7 +1853,7 @@ mod localization_checks {
     use windows::Win32::Graphics::Gdi::{GetDC, GetTextExtentPoint32W, ReleaseDC, RestoreDC, SaveDC, SelectObject};
 
     #[test]
-    fn connection_rail_and_sidebar_allow_space_for_navigation_labels() {
+    fn connection_card_and_sidebar_allow_space_for_navigation_labels() {
         for dpi in [96, 192] {
             let theme = Theme::new(dpi);
             let (left, _) = Workspace::columns(&theme, theme.scale(576), Page::Connection);
@@ -1944,6 +2026,57 @@ mod localization_checks {
         }
     }
 
+    #[test]
+    fn home_tracks_routes_and_only_reports_a_bound_listener_as_active() {
+        for (width, height, dpi) in [(832, 492, 120), (1056, 662, 144), (1600, 900, 192)] {
+            let frame = window_frame(dpi, width, height);
+            let parent = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!("QuietDesk home fixture"),
+                    FRAME_STYLE,
+                    0,
+                    0,
+                    frame.right - frame.left,
+                    frame.bottom - frame.top,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .unwrap();
+            let workspace = Workspace::new(parent, dpi, 5908, "", false).unwrap();
+            assert!(workspace.page() == Page::Connection);
+            for (requested, listening) in [(false, false), (true, false), (true, true), (true, false), (false, false)] {
+                workspace.show_listener(requested, listening);
+                assert_eq!(workspace.sharing_active.get(), listening);
+                assert_eq!(matches!(workspace.button_kind(HOME_SHARE), Some(ButtonKind::Danger)), requested);
+            }
+            for signed_in in [true, false] {
+                workspace.show_account(signed_in);
+                for account in [true, false] {
+                    workspace.account_destination(account);
+                    let visible = placed_controls(&workspace, parent, "home");
+                    let shown = |id| visible.iter().any(|(control, _)| *control == id);
+                    assert!(shown(HOME_ID) && shown(HOME_SHARE) && shown(CONNECT));
+                    assert_eq!(shown(SYNCED_RELAY_MODE), signed_in);
+                    assert_eq!(shown(CODE), !account);
+                    assert_eq!(shown(PORT), !account);
+                    if signed_in {
+                        workspace.set_synced_relay_mode();
+                        let placed = placed_controls(&workspace, parent, "relay");
+                        assert!(placed.iter().any(|(control, _)| *control == CODE));
+                        assert!(!placed.iter().any(|(control, _)| *control == PORT));
+                        workspace.set_tailscale_mode(false);
+                    }
+                }
+            }
+            unsafe { DestroyWindow(parent) }.unwrap();
+        }
+    }
+
     const ALL_PAGES: [Page; 19] = [
         Page::Devices,
         Page::ManageRecords,
@@ -2098,8 +2231,8 @@ mod localization_checks {
     fn explicit_language_reaches_native_core_controls() {
         let Ok(locale) = std::env::var("QUIETDESK_LOCALE_FIXTURE") else { return };
         let (connect, share, control, network, update, notes) = match locale.as_str() {
-            "en" => ("Connect", "Start sharing", "Allow keyboard and mouse control", "Networks", "Check for updates", "Release notes"),
-            "zh-CN" => ("连接", "开始共享", "允许控制端操作键盘和鼠标", "网络与线路", "检查更新", "更新说明"),
+            "en" => ("Connect to device", "Start sharing", "Allow keyboard and mouse control", "Networks", "Check for updates", "Release notes"),
+            "zh-CN" => ("连接设备", "开始共享", "允许控制端操作键盘和鼠标", "网络与线路", "检查更新", "更新说明"),
             _ => panic!("unknown fixture language"),
         };
         super::super::localization::initialize(&locale);

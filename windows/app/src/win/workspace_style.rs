@@ -67,6 +67,10 @@ pub(super) enum ButtonKind {
     Primary,
     Secondary,
     SidebarAction,
+    Link,
+    Route {
+        selected: bool,
+    },
     Danger,
     /// A destructive action in a toolbar: the danger colours with the toolbar's icon and weight.
     DangerTool,
@@ -331,6 +335,27 @@ impl Theme {
         self.dot(dc, x, y, self.scale(7), color);
     }
 
+    pub(super) fn local_pc(&self, dc: HDC, x: i32, y: i32, active: bool) {
+        let at = |left, top, right, bottom| RECT {
+            left: x + self.scale(left),
+            top: y + self.scale(top),
+            right: x + self.scale(right),
+            bottom: y + self.scale(bottom),
+        };
+        let foreground = self.color(TextTone::Accent);
+        let surface = if self.palette.high_contrast { Surface::Card } else { Surface::Selection };
+        let tile = self.surface_color(surface);
+        let card = self.surface_color(Surface::Card);
+        round_box(dc, &at(0, 0, 46, 46), self.scale(20), tile, tile);
+        round_box(dc, &at(9, 10, 37, 30), self.scale(5), foreground, foreground);
+        solid_shape(dc, &at(11, 12, 35, 27), self.scale(3), card);
+        solid_shape(dc, &at(21, 29, 25, 34), 0, foreground);
+        solid_shape(dc, &at(16, 33, 30, 35), self.scale(2), foreground);
+        let badge = at(39, 38, 0, 0);
+        self.dot(dc, badge.left, badge.top, self.scale(14), card);
+        self.sharing_indicator(dc, badge.left, badge.top, active);
+    }
+
     pub(super) fn device_preview(&self, dc: HDC, rect: &RECT) {
         let bounds = |left, top, right, bottom| RECT { left, top, right, bottom };
         let preview = self.surface_color(Surface::Preview);
@@ -569,6 +594,20 @@ impl Theme {
                     card
                 };
                 (Surface::Card, fill, border, hot_text, FontRole::Body, None, DT_CENTER)
+            }
+            ButtonKind::Link => {
+                let (fill, text) = if hot { (palette.hot, hot_text) } else { (canvas, accent) };
+                (Surface::Canvas, fill, fill, text, FontRole::Emphasis, None, DT_CENTER)
+            }
+            ButtonKind::Route { selected } => {
+                let (fill, text, outline) = if selected {
+                    (selection, palette.selection_text, if palette.high_contrast { selection } else { palette.selection_outline })
+                } else if hot {
+                    (palette.hot, hot_text, border)
+                } else {
+                    (card, secondary, border)
+                };
+                (Surface::Card, fill, outline, text, FontRole::Emphasis, None, DT_CENTER)
             }
             ButtonKind::SidebarAction => {
                 let fill = if !enabled {
