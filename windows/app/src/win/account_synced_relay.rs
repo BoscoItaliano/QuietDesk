@@ -389,6 +389,21 @@ async fn reconcile(slot: AccountSlot, device: Uuid, share_port: u16, port: u16, 
     }
 }
 
+/// An invalid frame is a fixture failure, not evidence that the relay closed the circuit.
+async fn check_circuit_closed(stream: &mut (impl tokio::io::AsyncRead + Unpin), phase: &str, limit: Duration) -> std::result::Result<(), String> {
+    tokio::time::timeout(limit, async {
+        loop {
+            match quietdesk_core::wire::read_message(stream).await {
+                Ok(Some(_)) => continue,
+                Ok(None) | Err(DeskError::Network(_)) => return Ok(()),
+                Err(error) => return Err(format!("invalid relay frame during {phase}: {error}")),
+            }
+        }
+    })
+    .await
+    .map_err(|_| format!("relay circuit still open after {phase}"))?
+}
+
 /// Checks the signed account snapshot and native pairing path using disposable loopback services.
 pub fn verify_relay_sync(manifest: &str, password: &str, mut control: impl FnMut(&str) -> std::result::Result<(), String>) -> std::result::Result<(), String> {
     use super::account::{Account, ShareState};
@@ -399,6 +414,12 @@ pub fn verify_relay_sync(manifest: &str, password: &str, mut control: impl FnMut
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::task::JoinSet;
+
+    // Each forced transport loss can consume the full relay/mux.rs RESUME_FOR
+    // window. Keep both waits bounded inside the 130 s wincheck process limit.
+    const RESUME_WINDOW: Duration = Duration::from_secs(30);
+    const DISCONNECT_LIMIT: Duration = RESUME_WINDOW.saturating_add(Duration::from_secs(5));
+    let transfer_limit = Duration::from_secs(55) + 2 * RESUME_WINDOW;
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -559,7 +580,7 @@ pub fn verify_relay_sync(manifest: &str, password: &str, mut control: impl FnMut
                     return Err("the paired stream did not enter the expected Windows host".into());
                 }
                 control("capacity")?;
-                while let Ok(Some(_)) = quietdesk_core::wire::read_message(&mut stream).await {}
+                check_circuit_closed(&mut stream, "capacity", DISCONNECT_LIMIT).await?;
                 drop(live);
                 let capacity_trial = Target::new(viewer_slot.clone(), reference.clone()).map_err(|error| error.to_string())?;
                 let (_, message, replacement) = capacity_trial.connect(&pairing).await.map_err(|error| error.to_string())?;
@@ -577,7 +598,7 @@ pub fn verify_relay_sync(manifest: &str, password: &str, mut control: impl FnMut
                 }
                 let (mut stream, _, live) = target.connect(&pairing).await.map_err(|error| error.to_string())?;
                 control("outage")?;
-                while let Ok(Some(_)) = quietdesk_core::wire::read_message(&mut stream).await {}
+                check_circuit_closed(&mut stream, "outage", DISCONNECT_LIMIT).await?;
                 live.ended(&DeskError::Network("fixture circuit interrupted".into()).into());
                 drop(live);
                 let (alternate_stream, message, alternate_route) = target.connect(&pairing).await.map_err(|error| error.to_string())?;
@@ -630,10 +651,9 @@ pub fn verify_relay_sync(manifest: &str, password: &str, mut control: impl FnMut
                     return Err("old connection reference survived config deletion".into());
                 }
                 // The real relay must close the paired circuit after live removal.
-                while let Ok(Some(_)) = quietdesk_core::wire::read_message(&mut stream).await {}
-                Ok(())
+                check_circuit_closed(&mut stream, "config deletion", Duration::from_secs(10)).await
             };
-            let outcome = tokio::time::timeout(Duration::from_secs(55), transfer).await;
+            let outcome = tokio::time::timeout(transfer_limit, transfer).await;
             host_task.abort();
             let _ = host_task.await;
             outcome.map_err(|_| "relay sync session or withdrawal timed out")?
@@ -651,6 +671,16 @@ pub fn verify_relay_sync(manifest: &str, password: &str, mut control: impl FnMut
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn relay_sync_requires_disconnect_and_rejects_malformed_or_stalled_streams() {
+        let limit = Duration::from_millis(50);
+        check_circuit_closed(&mut tokio::io::empty(), "eof", limit).await.unwrap();
+        let mut invalid = &[0u8; 4][..];
+        assert!(check_circuit_closed(&mut invalid, "bad frame", limit).await.unwrap_err().contains("invalid relay frame"));
+        let (mut client, _peer) = tokio::io::duplex(16);
+        assert_eq!(check_circuit_closed(&mut client, "outage", limit).await.unwrap_err(), "relay circuit still open after outage");
+    }
 
     #[test]
     fn manual_relay_uses_the_supplied_leaf_pin_and_target_without_an_account() {
