@@ -61,23 +61,23 @@ const FULLSCREEN_DOCK_FLOAT_TOP: i32 = 10;
 const FULLSCREEN_DOCK_PAD_X: i32 = 8;
 const FULLSCREEN_REVEAL_STRIP: i32 = 8;
 const FULLSCREEN_HIDE_MARGIN: i32 = 28;
-const STATUS_STYLE: WINDOW_STYLE = WINDOW_STYLE(0x0200 | 0x4000); // SS_CENTERIMAGE | SS_ENDELLIPSIS
+const STATUS_STYLE: WINDOW_STYLE = WINDOW_STYLE(0x0200 | 0x4000 | 0x0080); // SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX
 const STATUS_ALIGN_RIGHT: WINDOW_STYLE = WINDOW_STYLE(2); // SS_RIGHT
 /// Padding between a toolbar group's outline and its buttons.
 const GROUP_PAD: i32 = 4;
 /// Where the second toolbar group starts.
 const GROUP_SPLIT: usize = 4;
 /// Toolbar buttons in tab order, each with the gap that follows it. The wide gap separates the two groups.
-const TOOLBAR: [(usize, PCWSTR, i32); 9] = [
-    (TOOL_DISPLAY, w!("显示器 ▾"), 2),
-    (TOOL_QUALITY, w!("画质 ▾"), 2),
-    (TOOL_INPUT, w!("键鼠 ▾"), 2),
-    (TOOL_CLIPBOARD, w!("剪贴板 ▾"), 2 * GROUP_PAD + 8),
-    (MENU_REMOTE_AUDIO, w!("远端声音"), 2),
-    (MENU_FULL_SCREEN, w!("全屏"), 2),
-    (TOOL_MORE, w!("更多操作 ▾"), 2),
-    (TOOL_SETTINGS, w!("会话设置 ▾"), 2),
-    (MENU_DISCONNECT, w!("断开"), 0),
+const TOOLBAR: [(usize, L, i32); 9] = [
+    (TOOL_DISPLAY, L::bar_screen, 2),
+    (TOOL_QUALITY, L::bar_quality, 2),
+    (TOOL_INPUT, L::bar_input, 2),
+    (TOOL_CLIPBOARD, L::bar_clipboard, 2 * GROUP_PAD + 8),
+    (MENU_REMOTE_AUDIO, L::bar_sound, 2),
+    (MENU_FULL_SCREEN, L::bar_fullscreen, 2),
+    (TOOL_MORE, L::bar_more, 2),
+    (TOOL_SETTINGS, L::bar_settings, 2),
+    (MENU_DISCONNECT, L::bar_leave, 0),
 ];
 /// The icon drawn before each toolbar label, in the same order.
 const ICONS: [NavigationIcon; TOOLBAR.len()] = [
@@ -100,7 +100,8 @@ pub(super) fn color_for_target(color: COLORREF) -> D2D1_COLOR_F {
 
 fn connected_label(seconds: u64) -> String {
     let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
-    if hours > 0 { format!("已连接 {hours}:{minutes:02}:{seconds:02}") } else { format!("已连接 {minutes}:{seconds:02}") }
+    let prefix = L::bar_time.text();
+    if hours > 0 { format!("{prefix} {hours}:{minutes:02}:{seconds:02}") } else { format!("{prefix} {minutes}:{seconds:02}") }
 }
 
 pub(super) struct Popup(pub(super) HMENU);
@@ -193,6 +194,7 @@ pub(super) struct Chrome {
     pin_button: HWND,
     /// The outlines painted behind the two toolbar groups, set by `layout`.
     groups: Cell<[RECT; 2]>,
+    compact: Cell<bool>,
     full_screen: bool,
     full_screen_pinned: bool,
     full_screen_revealed: bool,
@@ -235,29 +237,29 @@ impl Chrome {
                     AppendMenuW(quality.0, MF_STRING | MF_GRAYED, id, w!(" "))?;
                 }
             }
-            let clipboard = Popup::items(&[(MENU_SEND_CLIPBOARD, w!("发送本机剪贴板文字")), (MENU_REQUEST_CLIPBOARD, w!("获取远端剪贴板文字"))])?;
+            let clipboard = Popup::items(&[(MENU_SEND_CLIPBOARD, L::clipboard_send.wide()), (MENU_REQUEST_CLIPBOARD, L::clipboard_get.wide())])?;
             // Each input command lives in this menu only, so its tick and enabled state have one home.
             let input = Popup::items(&[
                 (MENU_RELEASE, L::release_shortcut.wide()),
                 (MENU_REQUEST_CONTROL, L::request_control.wide()),
                 (MENU_WITHDRAW_CONTROL, L::withdraw_control.wide()),
-                (MENU_RELATIVE_MOUSE, w!("相对鼠标")),
-                (MENU_GAMEPAD, w!("手柄转发（当前会话不可用）")),
+                (MENU_RELATIVE_MOUSE, L::relative_mode.wide()),
+                (MENU_GAMEPAD, L::gamepad_off.wide()),
                 (0, PCWSTR::null()),
-                (MENU_CAPS_ACTIONS, w!("独立转发 Caps Lock（短按切输入法，长按切大写）")),
+                (MENU_CAPS_ACTIONS, L::special_caps.wide()),
             ])?;
             let more = Popup::items(&[
-                (MENU_PORT_MAPPING, w!("TCP 端口映射…")),
-                (MENU_EXTENSIONS, w!("会话工具…")),
-                (MENU_PDF_PRINT, w!("PDF 打印")),
-                (MENU_SCREENSHOT, w!("保存远端截图…")),
-                (MENU_ANNOTATE, w!("画面标注")),
-                (MENU_CLEAR_ANNOTATION, w!("清除标注")),
-                (MENU_TALK, w!("按住 F8 说话")),
-                (MENU_LISTEN, w!("接收远端语音")),
+                (MENU_PORT_MAPPING, L::tcp_port_mapping.wide()),
+                (MENU_EXTENSIONS, L::session_actions.wide()),
+                (MENU_PDF_PRINT, L::pdf_print.wide()),
+                (MENU_SCREENSHOT, L::save_screenshot.wide()),
+                (MENU_ANNOTATE, L::annotate.wide()),
+                (MENU_CLEAR_ANNOTATION, L::clear_annotations.wide()),
+                (MENU_TALK, L::hold_to_talk.wide()),
+                (MENU_LISTEN, L::listen.wide()),
                 (0, PCWSTR::null()),
-                (super::tools::TYPE_TEXT, w!("模拟键入…")),
-                (super::tools::CANCEL_TYPING, w!("取消模拟键入")),
+                (super::tools::TYPE_TEXT, L::type_remote.wide()),
+                (super::tools::CANCEL_TYPING, L::stop_typing.wide()),
                 (0, PCWSTR::null()),
                 (MENU_DISCONNECT, L::disconnect.wide()),
             ])?;
@@ -266,21 +268,23 @@ impl Chrome {
                 // Keep disconnect at the bottom of the native menu.
                 InsertMenuW(more.0, MENU_DISCONNECT as u32, MF_BYCOMMAND | MF_STRING, id, PCWSTR(title.as_ptr()))?;
             }
-            let settings = Popup::items(&[(MENU_AUTO_CLIPBOARD, w!("自动同步剪贴板")), (0, PCWSTR::null()), (MENU_FULL_SCREEN, w!("全屏\tCtrl+Alt+Enter"))])?;
+            let settings =
+                Popup::items(&[(MENU_AUTO_CLIPBOARD, L::clipboard_auto.wide()), (0, PCWSTR::null()), (MENU_FULL_SCREEN, L::bar_fullscreen_key.wide())])?;
             let control = |class, title, id, style| {
                 CreateWindowExW(WINDOW_EX_STYLE(0), class, title, WS_CHILD | style, 0, 0, 0, 0, Some(window), Some(HMENU(id as _)), Some(instance), None)
             };
             let mut buttons = [HWND::default(); TOOLBAR.len()];
             for (button, (id, label, _)) in buttons.iter_mut().zip(TOOLBAR) {
-                *button = control(w!("BUTTON"), label, id, WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32))?;
+                *button = control(w!("BUTTON"), label.wide(), id, WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32))?;
             }
-            let pin_button = control(w!("BUTTON"), w!("固定"), MENU_PIN_TOOLBAR, WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32))?;
+            let pin_button = control(w!("BUTTON"), L::bar_pin.wide(), MENU_PIN_TOOLBAR, WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32))?;
             let chrome = Self {
                 theme: Theme::new(dpi),
-                heading: control(w!("STATIC"), w!("●  远程桌面"), 0, STATUS_STYLE)?,
+                heading: control(w!("STATIC"), L::remote_desktop.wide(), 0, STATUS_STYLE)?,
                 buttons,
                 pin_button,
                 groups: Cell::default(),
+                compact: Cell::new(false),
                 full_screen: false,
                 full_screen_pinned: true,
                 full_screen_revealed: true,
@@ -348,6 +352,14 @@ impl Chrome {
             let font = SelectObject(dc, self.theme.font(FontRole::Body).into());
             let mut size = SIZE::default();
             let _ = GetTextExtentPoint32W(dc, &label[..length], &mut size);
+            if button == self.button(MENU_REMOTE_AUDIO) {
+                // The audio control can switch names without a resize.
+                for title in [L::bar_mute, L::bar_unmute] {
+                    let mut alternate = SIZE::default();
+                    let _ = GetTextExtentPoint32W(dc, title.wide().as_wide(), &mut alternate);
+                    size.cx = size.cx.max(alternate.cx);
+                }
+            }
             SelectObject(dc, font);
             ReleaseDC(Some(button), dc);
             // Theme::draw_button keeps 10 units clear on each side of the icon and label.
@@ -362,7 +374,7 @@ impl Chrome {
 
     pub(super) fn set_heading(&self, name: &str) {
         let cleaned = name.replace(char::is_control, " ");
-        let label = if cleaned.trim().is_empty() { "远程桌面" } else { cleaned.trim() };
+        let label = if cleaned.trim().is_empty() { L::remote_desktop.text() } else { cleaned.trim() };
         let text = wide(&format!("●  {label}"));
         let _ = unsafe { SetWindowTextW(self.heading, PCWSTR(text.as_ptr())) };
     }
@@ -370,8 +382,8 @@ impl Chrome {
     pub(super) fn set_full_screen(&mut self, full_screen: bool) {
         self.full_screen = full_screen;
         self.full_screen_revealed = true;
-        let button_label = if full_screen { w!("退出全屏") } else { w!("全屏") };
-        let menu_label = if full_screen { w!("退出全屏\tCtrl+Alt+Enter") } else { w!("全屏\tCtrl+Alt+Enter") };
+        let button_label = if full_screen { L::bar_exit_fullscreen.wide() } else { L::bar_fullscreen.wide() };
+        let menu_label = if full_screen { L::bar_exit_key.wide() } else { L::bar_fullscreen_key.wide() };
         unsafe {
             let _ = SetWindowTextW(self.button(MENU_FULL_SCREEN), button_label);
             let _ = ModifyMenuW(self.settings.0, MENU_FULL_SCREEN as u32, MF_BYCOMMAND | MF_STRING, MENU_FULL_SCREEN, menu_label);
@@ -412,7 +424,23 @@ impl Chrome {
         x >= dock.left && x <= dock.right && y >= dock.top && y <= dock.bottom
     }
 
-    /// The narrowest client area that still shows every toolbar label whole.
+    // Keep the disconnect icon distinct even in the compact layout.
+    fn without_optional_icons(&self, mut widths: [i32; TOOLBAR.len()]) -> [i32; TOOLBAR.len()] {
+        let saved = self.theme.scale(22 + ICON_SPACE) - self.theme.scale(22);
+        for (index, width) in widths.iter_mut().enumerate() {
+            if TOOLBAR[index].0 != MENU_DISCONNECT {
+                *width -= saved;
+            }
+        }
+        widths
+    }
+
+    pub(super) fn compact_width(&self) -> i32 {
+        let saved = self.theme.scale(22 + ICON_SPACE) - self.theme.scale(22);
+        self.min_client_width() - saved * (TOOLBAR.len() as i32 - 1)
+    }
+
+    /// The narrowest client area that shows every toolbar label with its icon.
     pub(super) fn min_client_width(&self) -> i32 {
         let gaps = TOOLBAR.iter().map(|&(_, _, gap)| self.theme.scale(gap)).sum::<i32>();
         self.button_widths().iter().sum::<i32>() + gaps + 2 * self.theme.scale(14 + GROUP_PAD)
@@ -451,12 +479,21 @@ impl Chrome {
                     (self.buttons[5], true, px(2)),
                     (self.buttons[8], true, 0),
                 ];
-                let widths = order.map(|(button, has_icon, _)| self.measure_button(button, has_icon));
+                let mut widths = order.map(|(button, has_icon, _)| self.measure_button(button, has_icon));
                 let gaps: i32 = order.iter().map(|&(_, _, gap)| gap).sum();
-                let ideal: i32 = widths.iter().sum::<i32>().max(1);
                 let pad_x = px(FULLSCREEN_DOCK_PAD_X);
                 let margin = px(16);
                 let max_inner = (client.right - 2 * margin - 2 * pad_x - gaps).max(1);
+                self.compact.set(widths.iter().sum::<i32>() > max_inner);
+                if self.compact.get() {
+                    let saved = px(22 + ICON_SPACE) - px(22);
+                    for ((button, has_icon, _), width) in order.iter().zip(&mut widths) {
+                        if *has_icon && *button != self.button(MENU_DISCONNECT) {
+                            *width -= saved;
+                        }
+                    }
+                }
+                let ideal = widths.iter().sum::<i32>().max(1);
                 let available = ideal.min(max_inner);
                 let dock_width = available + gaps + 2 * pad_x;
                 let dock_left = ((client.right - dock_width) / 2).max(margin);
@@ -488,6 +525,8 @@ impl Chrome {
             let edge = inset + px(GROUP_PAD);
             let gaps = TOOLBAR.iter().map(|&(_, _, gap)| px(gap)).sum::<i32>();
             let widths = self.button_widths();
+            self.compact.set(widths.iter().sum::<i32>() + 2 * edge + gaps > client.right);
+            let widths = if self.compact.get() { self.without_optional_icons(widths) } else { widths };
             let ideal = widths.iter().sum::<i32>().max(1);
             let available = (client.right - 2 * edge - gaps).clamp(0, ideal);
             let mut x = (client.right - edge - available - gaps).max(edge);
@@ -643,7 +682,7 @@ impl Chrome {
     }
 
     pub(super) fn set_pdf_print(&self, action: Option<&str>) {
-        let label = wide(action.unwrap_or("PDF 打印"));
+        let label = wide(action.unwrap_or(L::pdf_print.text()));
         unsafe {
             let _ = ModifyMenuW(self.more.0, MENU_PDF_PRINT as u32, MF_BYCOMMAND | MF_STRING, MENU_PDF_PRINT, PCWSTR(label.as_ptr()));
             self.more.set_item(MENU_PDF_PRINT, action.is_some(), false);
@@ -664,16 +703,16 @@ impl Chrome {
                 MENU_AUTO_CLIPBOARD => self.settings.set_item(id, enabled, selected),
                 MENU_SEND_CLIPBOARD | MENU_REQUEST_CLIPBOARD => {
                     let title = match (id, enabled) {
-                        (MENU_SEND_CLIPBOARD, true) => w!("发送本机剪贴板文字"),
-                        (MENU_SEND_CLIPBOARD, false) => w!("发送本机剪贴板文字（对方未开放）"),
-                        (_, true) => w!("获取远端剪贴板文字"),
-                        (_, false) => w!("获取远端剪贴板文字（对方未开放）"),
+                        (MENU_SEND_CLIPBOARD, true) => L::clipboard_send.wide(),
+                        (MENU_SEND_CLIPBOARD, false) => L::clipboard_send_off.wide(),
+                        (_, true) => L::clipboard_get.wide(),
+                        (_, false) => L::clipboard_get_off.wide(),
                     };
                     let _ = ModifyMenuW(self.clipboard.0, id as u32, MF_BYCOMMAND | MF_STRING, id, title);
                     self.clipboard.set_item(id, enabled, selected);
                 }
                 MENU_GAMEPAD => {
-                    let title = if enabled { w!("手柄转发") } else { w!("手柄转发（当前会话不可用）") };
+                    let title = if enabled { L::send_gamepad.wide() } else { L::gamepad_off.wide() };
                     let _ = ModifyMenuW(self.input.0, id as u32, MF_BYCOMMAND | MF_STRING, id, title);
                     self.input.set_item(id, enabled, selected);
                 }
@@ -681,7 +720,7 @@ impl Chrome {
                 MENU_ANNOTATE | MENU_CLEAR_ANNOTATION | MENU_TALK | MENU_LISTEN => self.more.set_item(id, enabled, selected),
                 MENU_REMOTE_AUDIO => {
                     let button = self.button(id);
-                    let label = if selected { w!("关闭声音") } else { w!("开启声音") };
+                    let label = if selected { L::bar_mute.wide() } else { L::bar_unmute.wide() };
                     let _ = EnableWindow(button, enabled);
                     let _ = SetWindowTextW(button, label);
                 }
@@ -698,7 +737,11 @@ impl Chrome {
         let Some(index) = self.buttons.iter().position(|&button| button == item.hwndItem) else {
             return false;
         };
-        let kind = if TOOLBAR[index].0 == MENU_DISCONNECT { ButtonKind::DangerTool } else { ButtonKind::Tool { selected: false, icon: Some(ICONS[index]) } };
+        let kind = if TOOLBAR[index].0 == MENU_DISCONNECT {
+            ButtonKind::DangerTool
+        } else {
+            ButtonKind::Tool { selected: false, icon: (!self.compact.get()).then_some(ICONS[index]) }
+        };
         self.theme.draw_button(item, kind);
         true
     }
@@ -817,7 +860,7 @@ impl Chrome {
             self.frame_rate.as_deref(),
             self.latency.as_deref(),
             self.connected_for.as_deref(),
-            self.mode.needs_release_hint().then_some("Ctrl+Alt+Esc 释放"),
+            self.mode.needs_release_hint().then_some(L::bar_release.text()),
         ];
         let text = wide(&values.into_iter().flatten().collect::<Vec<_>>().join("   ·   "));
         let _ = unsafe { SetWindowTextW(self.metrics, PCWSTR(text.as_ptr())) };
@@ -868,9 +911,9 @@ mod tests {
 
     #[test]
     fn the_time_connected_reads_as_a_clock() {
-        assert_eq!(connected_label(0), "已连接 0:00");
-        assert_eq!(connected_label(754), "已连接 12:34");
-        assert_eq!(connected_label(3_723), "已连接 1:02:03");
+        assert_eq!(connected_label(0), format!("{} 0:00", L::bar_time.text()));
+        assert_eq!(connected_label(754), format!("{} 12:34", L::bar_time.text()));
+        assert_eq!(connected_label(3_723), format!("{} 1:02:03", L::bar_time.text()));
     }
 
     #[test]
@@ -893,6 +936,34 @@ mod tests {
             assert_eq!(unsafe { GetMenuState(chrome.input.0, id as u32, MF_BYCOMMAND) } & (MF_GRAYED.0 | MF_DISABLED.0), 0);
         }
         unsafe { DestroyWindow(parent) }.unwrap();
+    }
+
+    #[test]
+    fn compact_toolbar_keeps_every_action_and_its_native_label() {
+        if let Ok(locale) = std::env::var("QUIETDESK_LOCALE_FIXTURE") {
+            super::super::super::localization::initialize(&locale);
+        }
+        let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }.unwrap().0);
+        for dpi in [96, 120, 144, 192, 240] {
+            let parent = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 100, 100, None, None, None, None) }.unwrap();
+            let chrome = unsafe { Chrome::new(parent, instance, dpi, true) }.unwrap();
+            let width = chrome.compact_width();
+            for playing in [false, true] {
+                chrome.set_action(MENU_REMOTE_AUDIO, true, playing);
+                let client = RECT { right: width, bottom: chrome.theme.scale(320), ..Default::default() };
+                unsafe { chrome.layout(client, false) };
+                assert!(chrome.compact.get());
+                let mut edge = 0;
+                for (index, button) in chrome.buttons.into_iter().enumerate() {
+                    let rect = placed(parent, button);
+                    let needed = chrome.measure_button(button, TOOLBAR[index].0 == MENU_DISCONNECT);
+                    assert!(rect.left >= edge && rect.right <= width && rect.right - rect.left >= needed);
+                    assert!(unsafe { GetWindowTextLengthW(button) } > 0);
+                    edge = rect.right;
+                }
+            }
+            unsafe { DestroyWindow(parent) }.unwrap();
+        }
     }
 
     #[test]

@@ -775,6 +775,11 @@ fn open_window(
         canvas.chrome.set_connected(false);
         canvas.update_input_menu();
         canvas.chrome.enable_button(TOOL_DISPLAY, false);
+        // The provisional CreateWindow dimensions are physical pixels.
+        // Size the client on the assigned monitor before placing its toolbar.
+        let dpi = GetDpiForWindow(window).max(96);
+        let min_width = (canvas.chrome.compact_width() * 96 + dpi as i32 - 1) / dpi as i32;
+        super::workspace::fit_initial_window(window, dpi, (1280, 800), (min_width.max(600), 320));
         canvas.layout_chrome();
         SetWindowLongPtrW(window, GWLP_USERDATA, Box::into_raw(canvas) as isize);
         // A full Win32 message queue can reject even the final session post.
@@ -2079,7 +2084,7 @@ impl Canvas {
                         self.reconcile_pause();
                     }
                 } else {
-                    self.set_status(if paused { "已暂停画面传输" } else { "已恢复画面传输" });
+                    self.set_status(if paused { L::paused.text() } else { L::bar_resumed.text() });
                     self.reconcile_pause();
                 }
                 unsafe { self.draw() };
@@ -2468,8 +2473,8 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 let (mut frame, mut client) = (RECT::default(), RECT::default());
                 let _ = GetWindowRect(window, &mut frame);
                 let _ = GetClientRect(window, &mut client);
-                // Wide enough for every toolbar label, whatever the frame adds around the client area.
-                let toolbar = canvas.chrome.min_client_width() + (frame.right - frame.left) - client.right;
+                // Compact presentation retains every label without optional icons.
+                let toolbar = canvas.chrome.compact_width() + (frame.right - frame.left) - client.right;
                 limits.ptMinTrackSize.x = limits.ptMinTrackSize.x.max(canvas.chrome.theme.scale(600)).max(toolbar);
                 limits.ptMinTrackSize.y = limits.ptMinTrackSize.y.max(canvas.chrome.theme.scale(320));
             }

@@ -206,7 +206,7 @@ fn outer_size(window: HWND, dpi: u32, width: i32, height: i32) -> (i32, i32) {
     }
 }
 
-pub(super) fn fit_initial_window(window: HWND, dpi: u32) {
+pub(super) fn fit_initial_window(window: HWND, dpi: u32, desired: (i32, i32), minimum: (i32, i32)) {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     let mut initial = RECT::default();
@@ -215,8 +215,8 @@ pub(super) fn fit_initial_window(window: HWND, dpi: u32) {
             return;
         }
         let area = monitor.rcWork;
-        let (min_w, min_h) = outer_size(window, dpi, 832, 492);
-        let (w, h) = outer_size(window, dpi, 1056, 662);
+        let (min_w, min_h) = outer_size(window, dpi, minimum.0, minimum.1);
+        let (w, h) = outer_size(window, dpi, desired.0, desired.1);
         let w = w.min(area.right - area.left).max(min_w);
         let h = h.min(area.bottom - area.top).max(min_h);
         let x = initial.left.min(area.right - w).max(area.left);

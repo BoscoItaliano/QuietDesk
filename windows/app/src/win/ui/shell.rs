@@ -262,7 +262,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             updater.apply_startup_result()
         };
         let dpi = GetDpiForWindow(window);
-        fit_initial_window(window, dpi);
+        fit_initial_window(window, dpi, (1056, 662), (832, 492));
         let workspace = match Workspace::new(window, dpi, settings.port, &updater.status_text, managed_install) {
             Ok(workspace) => Rc::new(workspace),
             Err(error) => {
