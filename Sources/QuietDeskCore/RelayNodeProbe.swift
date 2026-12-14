@@ -35,6 +35,13 @@ public enum RelayNodeProbe {
         case online, sharedConfiguration, unknown, offline
     }
 
+    public static func prefersAlternative(to primary: Measurement, alternative: Measurement) -> Bool {
+        guard primary.attempts == 2, alternative.attempts == 2, alternative.failures == 0,
+              let candidate = alternative.score, candidate.isFinite, candidate >= 0 else { return false }
+        guard let baseline = primary.score else { return primary.failures == primary.attempts }
+        return candidate + 25 < baseline && candidate < baseline * 0.75
+    }
+
     public struct Candidate: Sendable {
         public let endpoint: RelayEndpoint
         public let reason: DiagnosticRoute.SelectionReason

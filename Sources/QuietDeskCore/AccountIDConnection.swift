@@ -70,13 +70,16 @@ public enum AccountIDConnection {
     public struct HostTicket: Decodable, Sendable {
         public let route: AccountRelayRoute
         public let ownerKey: Data
+        fileprivate struct Candidate: Decodable, Sendable { let node: String, endpoint: String }
+        fileprivate let alternative: Candidate?
 
-        private enum CodingKeys: String, CodingKey { case ownerKey }
+        private enum CodingKeys: String, CodingKey { case ownerKey, alternative }
 
         public init(from decoder: any Decoder) throws {
             route = try AccountRelayRoute(from: decoder)
             let fields = try decoder.container(keyedBy: CodingKeys.self)
             ownerKey = try fields.decode(Data.self, forKey: .ownerKey)
+            alternative = try fields.decodeIfPresent(Candidate.self, forKey: .alternative)
             guard ownerKey.count == 32 else { throw invalidRoute }
         }
     }
@@ -138,7 +141,26 @@ public enum AccountIDConnection {
     }
 
     public static func hostTicket(through bridge: any AccountKernelBridge) async throws -> HostTicket {
-        try await bridge.call("relay.hostTicket", params: Empty())
+        let primary: HostTicket = try await bridge.call("relay.hostTicket", params: Empty())
+        guard let candidate = primary.alternative, !OutboundProxyRouting.required(.relay),
+              let first = try? RelayEndpoint(address: primary.route.endpoint),
+              let second = try? RelayEndpoint(address: candidate.endpoint), first != second else { return primary }
+        // No credentials on the probes. Keep the server's choice on small or inconsistent gains.
+        let samples = await RelayNodeProbe.measure([first, second], attempts: 2, timeout: 0.2)
+        try Task.checkCancellation()
+        guard let baseline = samples[first], let other = samples[second],
+              RelayNodeProbe.prefersAlternative(to: baseline, alternative: other) else { return primary }
+        struct Choice: Encodable { let current, preferred: String }
+        do {
+            let choice = Choice(current: primary.route.node, preferred: candidate.node)
+            let selected: HostTicket = try await bridge.call("relay.preferHost", params: choice)
+            guard selected.route.node == candidate.node, selected.route.endpoint == candidate.endpoint,
+                  selected.route.deviceID == primary.route.deviceID, selected.ownerKey == primary.ownerKey else { throw invalidRoute }
+            return selected
+        } catch let error as AccountKernelError where error.code == "not_found" || error.code == "network" {
+            try Task.checkCancellation()
+            return primary
+        }
     }
 
     public static func hostRegistration(for ticket: HostTicket, localPort: UInt16, through bridge: any AccountKernelBridge,

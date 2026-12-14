@@ -90,7 +90,14 @@ type RelayTicketRequest struct {
 
 type RelayTicketResponse struct {
 	RelayRoute
-	Exp int64 `json:"exp"`
+	Exp         int64           `json:"exp"`
+	Alternative *RelayCandidate `json:"alternative,omitempty"`
+}
+
+// RelayCandidate carries no credentials. Only the account service suggests endpoints.
+type RelayCandidate struct {
+	Node     string `json:"node"`
+	Endpoint string `json:"endpoint"`
 }
 
 type SessionIncomingEvent struct {

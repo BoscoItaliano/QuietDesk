@@ -638,6 +638,15 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 			return nil, err
 		}
 		return k.HostTicket(ctx)
+	case "relay.preferHost":
+		var params struct {
+			Current   string `json:"current"`
+			Preferred string `json:"preferred"`
+		}
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return k.PreferHostRelay(ctx, params.Current, params.Preferred)
 	case "relay.viewerTicket":
 		var params struct {
 			UUID    string `json:"uuid"`

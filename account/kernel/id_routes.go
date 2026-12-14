@@ -181,6 +181,17 @@ type HostRelayTicket struct {
 }
 
 func (k *Kernel) HostTicket(ctx context.Context) (HostRelayTicket, error) {
+	return k.hostTicket(ctx, "", "")
+}
+
+func (k *Kernel) PreferHostRelay(ctx context.Context, current, preferred string) (HostRelayTicket, error) {
+	if !wire.ValidRelayNodeID(current) || !wire.ValidRelayNodeID(preferred) || current == preferred {
+		return HostRelayTicket{}, ErrInvalid
+	}
+	return k.hostTicket(ctx, current, preferred)
+}
+
+func (k *Kernel) hostTicket(ctx context.Context, current, preferred string) (HostRelayTicket, error) {
 	active, err := k.activeSession()
 	if err != nil {
 		return HostRelayTicket{}, err
@@ -205,14 +216,22 @@ func (k *Kernel) HostTicket(ctx context.Context) (HostRelayTicket, error) {
 	old := k.hostRelayTicket
 	now := active.client.wallClock.Now()
 	reselect := old != nil && k.platformRelay == nil && !k.hostRetryAt.IsZero() && !now.Before(k.hostRetryAt)
-	if old != nil && !reselect && old.Exp-active.client.now().Unix() >= int64((12*time.Hour)/time.Second) {
+	if preferred != "" {
+		if old == nil || old.Node != current || old.Alternative == nil || old.Alternative.Node != preferred ||
+			!now.Before(k.hostChoiceUntil) || !k.state.Info.Features.RelayReselect || k.platformRelay != nil || !k.hostRetryAt.IsZero() {
+			k.mu.Unlock()
+			return HostRelayTicket{}, ErrNotFound
+		}
+		k.hostChoiceUntil = time.Time{}
+	} else if old != nil && !reselect && old.Exp-active.client.now().Unix() >= int64((12*time.Hour)/time.Second) {
 		copy := *old
+		copy.Alternative = nil
 		copy.RelayRoute = cloneRelayRoute(copy.RelayRoute)
 		result := HostRelayTicket{RelayTicketResponse: copy, OwnerKey: slices.Clone(next.OwnerKey)}
 		k.mu.Unlock()
 		return result, nil
 	}
-	request := wire.RelayTicketRequest{Kind: wire.TicketHost}
+	request := wire.RelayTicketRequest{Kind: wire.TicketHost, AvoidNode: current}
 	if reselect {
 		// Reserve the next retry before releasing the lock. Both the native
 		// registration and the route watcher may ask for a ticket concurrently.
@@ -237,12 +256,24 @@ func (k *Kernel) HostTicket(ctx context.Context) (HostRelayTicket, error) {
 	if err != nil || reply.Exp != claims.ExpiresAt {
 		return HostRelayTicket{}, ErrInternal
 	}
+	if preferred != "" && (reply.Node != preferred || reply.Endpoint != old.Alternative.Endpoint || k.platformRelay != nil || !k.hostRetryAt.IsZero()) {
+		return HostRelayTicket{}, ErrNotFound
+	}
 	if k.platformRelay != nil && k.platformRelay.Node != reply.Node {
 		k.platformRelay = nil
 		k.signalPresence()
 	}
 	stored := reply
 	stored.RelayRoute = cloneRelayRoute(reply.RelayRoute)
+	if alt := reply.Alternative; old == nil && k.state.Info.Features.RelayReselect && alt != nil && wire.ValidRelayNodeID(alt.Node) &&
+		alt.Node != reply.Node && alt.Endpoint != reply.Endpoint && validRelayEndpoint(alt.Endpoint) {
+		copy := *alt
+		stored.Alternative = &copy
+		k.hostChoiceUntil = active.client.wallClock.Now().Add(5 * time.Second)
+	} else {
+		stored.Alternative = nil
+		reply.Alternative = nil
+	}
 	k.hostRelayTicket = &stored
 	return HostRelayTicket{RelayTicketResponse: reply, OwnerKey: slices.Clone(next.OwnerKey)}, nil
 }
@@ -331,6 +362,7 @@ func (k *Kernel) RelayHostStatus(node string, online bool) error {
 			return ErrNotFound
 		}
 		k.platformRelay = &wire.RelayPresence{Node: node, Online: true}
+		k.hostChoiceUntil = time.Time{}
 		k.hostRetryAt, k.hostRetryDelay = time.Time{}, 0
 	} else if k.host.Sharing && k.hostRelayTicket != nil && k.hostRelayTicket.Node == node {
 		k.platformRelay = nil

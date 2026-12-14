@@ -119,6 +119,10 @@ func TestSignedSessionsAndRelayTickets(t *testing.T) {
 		t.Fatal("healthy relay did not activate route features")
 	}
 	hostTicket := signed[wire.RelayTicketResponse](t, host, http.MethodPost, "/relay/tickets", wire.RelayTicketRequest{Kind: wire.TicketHost}, http.StatusOK)
+	if hostTicket.Alternative == nil || hostTicket.Alternative.Node == hostTicket.Node ||
+		hostTicket.Alternative.Node == "r1" || hostTicket.Alternative.Endpoint == hostTicket.Endpoint {
+		t.Fatal("first registration was not offered a distinct healthy candidate")
+	}
 	claims, err := wire.VerifyRelayTicket(hostTicket.Ticket, keys, f.issuer, hostTicket.Node, f.clock())
 	if err != nil || hostTicket.Node != "r2" && hostTicket.Node != "r3" || hostTicket.DeviceID != host.Device.UUID || claims.Kind != wire.TicketHost || hostTicket.Exp != f.clock().Add(24*time.Hour).Unix() {
 		t.Fatal("host ticket claims or node selection are incorrect")

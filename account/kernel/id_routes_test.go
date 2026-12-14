@@ -101,6 +101,54 @@ func TestIDHostTicketRefreshDoesNotRotateTheOwnerKey(t *testing.T) {
 	}
 }
 
+func TestHostChoiceIsBoundToTheOriginalPlan(t *testing.T) {
+	p := newIDPair(t)
+	k := p.host
+	device := k.Snapshot().Device.UUID
+	k.mu.Lock()
+	k.state.Info.Features.PlatformRelay = true
+	k.state.Info.Features.RelayReselect = true
+	k.state.Info.TicketKeys = []wire.SigningKey{{KID: "key1", Pub: wire.EncodeB64U(p.f.public)}}
+	k.mu.Unlock()
+	var calls atomic.Int64
+	idFixtureHTTP(t, k, func(w http.ResponseWriter, r *http.Request) {
+		var req wire.RelayTicketRequest
+		if json.NewDecoder(r.Body).Decode(&req) != nil {
+			w.WriteHeader(400)
+			return
+		}
+		calls.Add(1)
+		node := "rprimary"
+		if req.AvoidNode == node {
+			node = "rnear"
+		}
+		exp := p.f.clock.Now().Add(24 * time.Hour).Unix()
+		ticket, err := wire.SignRelayTicket(wire.RelayTicket{Version: 1, KID: "key1", Issuer: fixtureIssuer, Kind: wire.TicketHost, DeviceUUID: device, Node: node, ExpiresAt: exp}, p.f.private)
+		if err != nil {
+			w.WriteHeader(500)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(wire.RelayTicketResponse{RelayRoute: wire.RelayRoute{Node: node, Endpoint: "tls://" + node + ".example.test:7443", DeviceID: device, Ticket: ticket}, Exp: exp,
+			Alternative: &wire.RelayCandidate{Node: "rnear", Endpoint: "tls://rnear.example.test:7443"}})
+	})
+	first, err := k.HostTicket(t.Context())
+	if err != nil || first.Alternative == nil {
+		t.Fatal("missing candidate")
+	}
+	if _, err := k.PreferHostRelay(t.Context(), first.Node, "rother"); err == nil || calls.Load() != 1 {
+		t.Fatal("unoffered selection")
+	}
+	chosen, err := k.PreferHostRelay(t.Context(), first.Node, "rnear")
+	if err != nil || chosen.Node != "rnear" || !slices.Equal(chosen.OwnerKey, first.OwnerKey) {
+		t.Fatal("could not select the measured node")
+	}
+	cached, err := k.HostTicket(t.Context())
+	if err != nil || cached.Node != "rnear" || cached.Alternative != nil || calls.Load() != 2 {
+		t.Fatal("selection did not stick")
+	}
+}
+
 func TestIDEndRetriesTheOriginalSignedResult(t *testing.T) {
 	p := newIDPair(t)
 	event := p.offer(t, true)

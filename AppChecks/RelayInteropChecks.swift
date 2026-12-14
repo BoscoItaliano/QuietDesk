@@ -779,6 +779,14 @@ private func exerciseSessionResume(_ fixture: Fixture) throws {
                 do { try body(); passed += 1; print("PASS \(name)") }
                 catch { failed += 1; print("FAIL \(name): \(error)") }
             }
+            run("Host prefers a consistently faster relay and ignores marginal or lossy samples") {
+                let primary = RelayNodeProbe.Measurement(milliseconds: 100, attempts: 2, failures: 0)
+                for (ms, failures, expected) in [(40.0, 0, true), (80.0, 0, false), (20.0, 1, false)] {
+                    let sample = RelayNodeProbe.Measurement(milliseconds: ms, attempts: 2, failures: failures)
+                    try requireRelay(RelayNodeProbe.prefersAlternative(to: primary, alternative: sample) == expected,
+                                     "Unexpected host relay selection")
+                }
+            }
             run("Required and unavailable relay proxies publish only TCP, independent scopes preserve UDP") {
                 defer { OutboundProxyRouting.configure { _ in nil } }
                 let proxy = try OutboundProxy(kind: .connect, host: "127.0.0.1", port: 8080)

@@ -41,6 +41,7 @@ func (s *Service) Ticket(ctx context.Context, actor auth.Actor, request wire.Rel
 			return err
 		}
 		var node relay.Node
+		var alternative *wire.RelayCandidate
 		var target auth.Actor
 		switch {
 		case request.Kind == wire.TicketHost:
@@ -69,7 +70,7 @@ func (s *Service) Ticket(ctx context.Context, actor auth.Actor, request wire.Rel
 				}
 			}
 			if node.ID == "" {
-				node, err = s.Relay.Ready(ctx, tx, "", actor.DeviceUUID)
+				node, alternative, err = s.Relay.InitialHost(ctx, tx, actor.DeviceUUID)
 				if errors.Is(err, sql.ErrNoRows) {
 					return relayUnavailable
 				}
@@ -135,6 +136,7 @@ func (s *Service) Ticket(ctx context.Context, actor auth.Actor, request wire.Rel
 			target = host.actor
 		}
 		response, err = s.Relay.Issue(ctx, tx, node, request.Kind, actor, target, settings.Relay)
+		response.Alternative = alternative
 		return err
 	})
 	return response, err

@@ -265,19 +265,38 @@ func (s *Service) SetAutoUpdate(ctx context.Context, id string, enabled bool) er
 // sending fewer to nodes that report more load. A node that announced its shutdown is not usable.
 // A host keeps its node while the usable nodes and their reported load are unchanged.
 func (s *Service) Ready(ctx context.Context, db store.DBTX, preferred, host string) (Node, error) {
-	return s.ready(ctx, db, preferred, host, "")
+	return s.ready(ctx, db, preferred, host, "", nil)
+}
+
+// InitialHost ranks both candidates in one pass without issuing a second host ticket.
+func (s *Service) InitialHost(ctx context.Context, db store.DBTX, host string) (Node, *wire.RelayCandidate, error) {
+	var second Node
+	node, err := s.ready(ctx, db, "", host, "", &second)
+	if err != nil || second.ID == "" || second.Address == node.Address {
+		return node, nil, err
+	}
+	load := func(n Node) int {
+		if n.Beat.Fresh(s.Ring.Clock.Now()) {
+			return n.Beat.Devices + n.Beat.Tunnels
+		}
+		return 0
+	}
+	if load(second) > loadHalving+load(node) {
+		return node, nil, nil
+	}
+	return node, &wire.RelayCandidate{Node: second.ID, Endpoint: second.Address}, nil
 }
 
 // Replacement keeps the previous node as a last resort in single-node deployments.
 func (s *Service) Replacement(ctx context.Context, db store.DBTX, host, previous string) (Node, error) {
-	node, err := s.ready(ctx, db, "", host, previous)
+	node, err := s.ready(ctx, db, "", host, previous, nil)
 	if errors.Is(err, sql.ErrNoRows) {
 		return s.Ready(ctx, db, previous, host)
 	}
 	return node, err
 }
 
-func (s *Service) ready(ctx context.Context, db store.DBTX, preferred, host, exclude string) (Node, error) {
+func (s *Service) ready(ctx context.Context, db store.DBTX, preferred, host, exclude string, second *Node) (Node, error) {
 	rows, err := db.QueryContext(ctx, `SELECT `+nodeFields+` FROM relay_nodes
 		WHERE enabled=1 AND json_extract(health_json,'$.ticket')=1 AND json_extract(health_json,'$.checkedAt')>?
 		AND (?='' OR id=?) AND id<>? ORDER BY id`, s.Ring.Clock.Now().Add(-healthLifetime).Unix(), preferred, preferred, exclude)
@@ -287,7 +306,7 @@ func (s *Service) ready(ctx context.Context, db store.DBTX, preferred, host, exc
 	defer rows.Close()
 	now := s.Ring.Clock.Now()
 	var chosen Node
-	var best float64
+	var best, next float64
 	for rows.Next() {
 		node, err := readNode(rows)
 		if err != nil {
@@ -304,7 +323,12 @@ func (s *Service) ready(ctx context.Context, db store.DBTX, preferred, host, exc
 		digest := sha256.Sum256([]byte(node.ID + "\x00" + host))
 		draw := (float64(binary.BigEndian.Uint64(digest[:8])>>11) + 0.5) / (1 << 53)
 		if score := -share / math.Log(draw); chosen.ID == "" || score > best {
+			if second != nil {
+				*second, next = chosen, best
+			}
 			chosen, best = node, score
+		} else if second != nil && score > next {
+			*second, next = node, score
 		}
 	}
 	if err := rows.Err(); err != nil {
