@@ -8,6 +8,7 @@ mod account_fixture;
 mod assistance_fixture;
 mod audio;
 mod clipboard;
+mod host_listener;
 mod id_fixture;
 
 use clipboard::SyntheticClipboard;
@@ -40,7 +41,6 @@ use std::num::NonZeroU32;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
@@ -340,11 +340,12 @@ async fn run_host(arguments: &HashMap<String, String>) -> Result<()> {
         modifiers: if arguments.contains_key("standard-modifiers") { MacModifierMapping::Standard } else { MacModifierMapping::CommandAsControl },
     };
     let refuse_edge = arguments.get("refuse-edge").and_then(|value| value.parse().ok());
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    emit(json!({ "event": "listening", "port": listener.local_addr()?.port() }));
-    let acceptor = tls::Acceptor::new(&key)?;
     let auxiliary_enabled = !arguments.contains_key("no-auxiliary");
     let datagrams_enabled = auxiliary_enabled && !arguments.contains_key("no-udp");
+    let (listener, mut reservation) = host_listener::bind(datagrams_enabled).await?;
+    let address = listener.local_addr()?;
+    emit(json!({ "event": "listening", "port": address.port() }));
+    let acceptor = tls::Acceptor::new(&key)?;
     let mut lines = input_lines();
 
     let replay = Arc::new(Mutex::new(Replay {
@@ -403,11 +404,8 @@ async fn run_host(arguments: &HashMap<String, String>) -> Result<()> {
         drop(waiting);
         let mut active = tls::PendingHandshakes::new(&acceptor);
         let (auxiliary, accepted) = mpsc::channel(4);
-        let connections = HostConnections {
-            auxiliary: auxiliary_enabled.then_some(accepted),
-            datagram: if datagrams_enabled { stream.get_ref().local_addr().ok() } else { None },
-            ..Default::default()
-        };
+        let connections =
+            HostConnections { auxiliary: auxiliary_enabled.then_some(accepted), datagram: datagrams_enabled.then_some(address), ..Default::default() };
         emit(json!({ "event": "accepted" }));
         let (peer, incoming) = peer::spawn(stream, PeerConfig::default());
         let (commands, command_queue) = mpsc::unbounded_channel();
@@ -436,6 +434,9 @@ async fn run_host(arguments: &HashMap<String, String>) -> Result<()> {
             HostEvent::ClipboardStatus(message) => emit(json!({"event":"clipboardStatus","message":message})),
             _ => {}
         };
+        // Keep the port through route setup and TLS admission. The production
+        // session binds its own DTLS socket when it receives a media request.
+        drop(reservation.take());
         let session = host::run_with_auxiliary(peer.clone(), incoming, &mut platform, options.clone(), command_queue, report, connections);
         tokio::pin!(session);
         let (reason, quit) = loop {
