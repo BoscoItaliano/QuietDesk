@@ -299,6 +299,7 @@ public final class MediaSession: @unchecked Sendable {
     private var transportEpoch: UInt32 = 0
     private var codecEpoch: UInt32 = 0
     private var fallbackAt: TimeInterval = 0
+    private var relayFirstFrameAt: TimeInterval = .infinity
     private var retryAt: TimeInterval = 0
     private var retryPath: Path?
     private var requestedRecoveryAt: TimeInterval = 0
@@ -824,6 +825,8 @@ public final class MediaSession: @unchecked Sendable {
             fastRecoveryNegotiated = value.fastRecovery == true
             refreshInteractiveDatagramAvailability()
             fallbackAt = SessionClock.now + 1.5
+            // Give a healthy relay a head start without waiting out the entire DTLS probe.
+            if initialDatagramRelayed && udpAvailable { relayFirstFrameAt = mediaTime + 0.35 }
             openAuxiliary(.video); openAuxiliary(.bulk)
             if udpAvailable { handleActions(policy.tick(now: mediaTime)) }
             return
@@ -1387,6 +1390,8 @@ public final class MediaSession: @unchecked Sendable {
         }
         if side == .viewer {
             if receivedPong { policy.receivedPong(epoch: policy.epoch, now: mediaTime) }
+            // Selecting UDP aborts an in-flight transaction. Finish the first reliable IDR first.
+            if initialDatagramRelayed, active == nil, transaction?.path == .tcp { return }
             if let probe = policy.probeID { handleActions(policy.probeSucceeded(id: probe, now: mediaTime)) }
         }
     }
@@ -2213,6 +2218,10 @@ public final class MediaSession: @unchecked Sendable {
                 }
             }
             if udpAvailable, pendingReliableSwitch == nil {
+                if initialDatagramRelayed, transaction == nil, udpVerified, let probe = policy.probeID,
+                   lastPongAt > 0, mediaTime - lastPongAt < 1 {
+                    handleActions(policy.probeSucceeded(id: probe, now: mediaTime))
+                }
                 handleActions(policy.tick(now: mediaTime, allowTrialTimeout: false))
                 if let started = udpRecoveryStartedAt, mediaTime - started >= MediaPathPolicy.udpRecoveryBudget {
                     handleActions(policy.mediaRecoveryTimedOut(now: mediaTime))
@@ -2230,6 +2239,9 @@ public final class MediaSession: @unchecked Sendable {
                     retryAt = 0; retryPath = nil
                     if retry == .udp, udpVerified { beginSwitch(.udp, cause: .retry) }
                     else { beginReliableSwitch(cause: .retry) }
+                } else if active == nil, videoBound, policy.probeID != nil, mediaTime >= relayFirstFrameAt {
+                    relayFirstFrameAt = .infinity
+                    beginReliableSwitch(cause: .initial)
                 } else if active == nil, (videoBound && !udpAvailable || now >= fallbackAt), policy.probeID == nil {
                     beginReliableSwitch(cause: .initial)
                 }

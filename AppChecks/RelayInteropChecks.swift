@@ -143,7 +143,7 @@ func exerciseRelay(_ fixture: Fixture, udp: Bool, blocked: Bool = false, wrongPa
             hostReady.update { $0 = true }
             verifiedSource.update { $0 = hostAgent.read()?.ownsLocalEndpoint(connection.endpoint) == true }
             do {
-                let media = try MediaSession.host(control: peer, key: key, port: hostPort.read(), settings: settings)
+                let media = try MediaSession.host(control: peer, key: key, port: hostPort.read(), settings: settings, relayRouting: true)
                 hostMedia.update { $0 = media }
                 media.onPrepareRecovery = { $0(true) }
                 media.onProduceRecoveryFrame = { [weak media] in
@@ -197,10 +197,17 @@ func exerciseRelay(_ fixture: Fixture, udp: Bool, blocked: Bool = false, wrongPa
     client.onClose = { _ in closed.signal() }
     client.onReady = {
         do {
-            let media = try MediaSession.viewer(control: client, key: key, host: "127.0.0.1", port: bridgePort.read()!, settings: settings, udpEnabled: udp)
+            let media = try MediaSession.viewer(control: client, key: key, host: "127.0.0.1", port: bridgePort.read()!,
+                                                settings: settings, udpEnabled: udp, relayRouting: true, relayedDatagram: true)
+            let started = ProcessInfo.processInfo.systemUptime
             viewerMedia.update { $0 = media }
             media.onVideo = { frame, complete in complete(true); if !frame.header.isIDR { predicted.signal() } }
-            media.onCommitStream = { _, _ in committed.signal() }
+            media.onCommitStream = { _, _ in
+                if blocked && ProcessInfo.processInfo.systemUptime - started >= 3 {
+                    errors.update { $0.append("First frame waited for the blocked five-second UDP probe") }
+                }
+                committed.signal()
+            }
             media.onState = { state in states.update { $0.append(state) } }
             client.onMessageHandled = { message, resume in _ = media.receive(message); resume() }
             media.start()
@@ -217,7 +224,7 @@ func exerciseRelay(_ fixture: Fixture, udp: Bool, blocked: Bool = false, wrongPa
     viewerMedia.read()?.sendReliableData(Message(.clipboardCancel, Data([1, 7, 255])))
     try waitRelay(data, "Relay bulk channel did not preserve reliable payload")
     try requireRelay(verifiedSource.read(), "Relayed host source was mistaken for an ordinary loopback client")
-    let expected = udp && !blocked ? "UDP 视频" : "TCP 视频"
+    let expected = udp && !blocked ? "中继 UDP 视频" : "TCP 视频"
     for _ in 0..<100 where !states.read().contains(expected) { Thread.sleep(forTimeInterval: 0.01) }
     try requireRelay(states.read().contains(expected), "Wrong committed relay transport: \(states.read())")
     if udp && !blocked {
