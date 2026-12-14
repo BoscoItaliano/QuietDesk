@@ -18,7 +18,7 @@ if [[ "${1:-}" == "--capabilities-only" ]]; then
     (cd windows && cargo test --locked -p quietdesk-core --test wire_registry)
     (cd windows && cargo test --locked -p quietdesk-core --test loopback an_unknown_capability)
 elif [[ "${1:-}" != "--account-only" && "${1:-}" != "--idconnect-only" ]]; then
-    (cd windows && cargo test --locked -p quietdesk-core)
+    (cd windows && cargo test --locked -p quietdesk-core -p quietdesk-probe)
 fi
 (cd windows && cargo build --locked -p quietdesk-probe)
 if [[ "${1:-}" == "--rust-only" ]]; then exit 0; fi
