@@ -18,6 +18,12 @@ enum MobileStageInputChecks {
         precondition(functions.contains { $0.id == "grave" && $0.keyCode == 0x32 })
         precondition(functions.contains { $0.id == "del" && $0.keyCode == 0x75 })
 
+        precondition(MobileWheelPosition(CGSize(width: 4, height: -3)).delta == .zero)
+        let farLeft = MobileWheelPosition(CGSize(width: -100, height: 8))
+        precondition(farLeft.offset == CGSize(width: -38, height: 0) && farLeft.delta == CGSize(width: 60, height: 0))
+        precondition(MobileWheelPosition(CGSize(width: 100, height: 0)).delta == CGSize(width: -60, height: 0))
+        precondition(MobileWheelPosition(CGSize(width: -4, height: -24)).delta == CGSize(width: 0, height: 36))
+        precondition(MobileWheelPosition(CGSize(width: 12, height: 24)).delta == CGSize(width: 0, height: -36))
         for size in [CGSize(width: 375, height: 750), CGSize(width: 730, height: 320)] {
             for x in [-30.0, 100, size.width + 32] {
                 for y in [-30.0, 110, size.height + 80] {

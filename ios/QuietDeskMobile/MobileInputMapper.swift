@@ -19,6 +19,21 @@ public enum MobileTouchMode: String, CaseIterable, Equatable, Sendable {
     }
 }
 
+struct MobileWheelPosition: Equatable {
+    let offset: CGSize
+    let delta: CGSize
+
+    init(_ drag: CGSize = .zero) {
+        let horizontal = abs(drag.width) > abs(drag.height)
+        let value = horizontal ? drag.width : drag.height
+        let travel = abs(value) > 5 ? min(38, max(-38, value)) : 0
+        offset = horizontal ? CGSize(width: travel, height: 0) : CGSize(width: 0, height: travel)
+        // Protocol axes are positive to the left and up, matching the host's native wheel.
+        let units = travel == 0 ? 0 : max(1, (abs(travel) / 8).rounded()) * (travel > 0 ? -12 : 12)
+        delta = horizontal ? CGSize(width: units, height: 0) : CGSize(width: 0, height: units)
+    }
+}
+
 struct MobileMouseGeometry {
     static let shell = CGSize(width: 110, height: 122)
     static let gap: CGFloat = 24

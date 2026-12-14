@@ -259,17 +259,28 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
             try await until("composed ASCII text routing") { self.textRequests == ["x"] }
         }
 
+        for direction in [CGSize(width: -29, height: 1), CGSize(width: 29, height: 0),
+                          CGSize(width: 2, height: -26), CGSize(width: 0, height: 26)] {
+            let wheel = MobileWheelPosition(direction)
+            let next = inputs.count + 1
+            viewer.sendScroll(deltaX: wheel.delta.width, deltaY: wheel.delta.height)
+            try await until("virtual wheel reached host") { self.inputs.count == next }
+            try require(inputs.last?.kind == .scroll && inputs.last?.deltaX == wheel.delta.width &&
+                        inputs.last?.deltaY == wheel.delta.height, "virtual wheel changed axes in transit")
+        }
+        let heldCount = inputs.count + 1
         viewer.sendGameKey(forward, down: true)
-        try await until("held key") { self.inputs.count == 5 }
+        try await until("held key") { self.inputs.count == heldCount }
         let releases = inputReleases
         _ = gate.replace([.view, .annotate])
         try hostPeer?.send(gate.snapshot.message(using: hostCapabilities)!)
         try await until("revoked input released") { !viewer.effectiveCanControl && self.inputReleases > releases }
         viewer.sendGameKey(turn, down: true)
         viewer.sendCommittedText("revoked", composed: true)
+        viewer.sendScroll(deltaX: 24, deltaY: 0)
         let textCount = textRequests.count
         try await Task.sleep(for: .milliseconds(75))
-        try require(inputs.count == 5 && textRequests.count == textCount, "revoked key or text reached host")
+        try require(inputs.count == heldCount && textRequests.count == textCount, "revoked key, wheel or text reached host")
     }
 
     private var currentCanvas: UInt32 = 0

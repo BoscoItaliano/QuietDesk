@@ -74,7 +74,7 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             public float[] clamp(float x, float y) { return new float[] {x, y}; }
             public void move(float x, float y, boolean dragging) { events.add(dragging ? "drag" : "move"); }
             public void button(int button, boolean down) { events.add(button + (down ? "+" : "-")); }
-            public void wheel(int lines) { events.add("wheel"); }
+            public void wheel(int x, int y) { events.add(x + "," + y); }
             public void handle(boolean active) { events.add(active ? "handle" : "restore"); }
             public void close() { events.add("close"); }
         });
@@ -91,6 +91,19 @@ public final class AndroidCollaborationChecks extends Instrumentation {
         mouseSample(mouse, MotionEvent.ACTION_MOVE, 89, 160);
         mouseSample(mouse, MotionEvent.ACTION_UP, 89, 160);
         require(events.equals(List.of("handle", "move", "restore")), "moving the handle sends no button");
+        events.clear();
+        mouseSample(mouse, MotionEvent.ACTION_DOWN, 55, 63);
+        mouseSample(mouse, MotionEvent.ACTION_UP, 55, 63);
+        mouseSample(mouse, MotionEvent.ACTION_DOWN, 55, 72);
+        mouseSample(mouse, MotionEvent.ACTION_MOVE, 57, 70);
+        mouseSample(mouse, MotionEvent.ACTION_MOVE, 160, 80);
+        mouseSample(mouse, MotionEvent.ACTION_MOVE, -100, 80);
+        mouseSample(mouse, MotionEvent.ACTION_MOVE, 55, 72);
+        mouseSample(mouse, MotionEvent.ACTION_MOVE, 55, 48);
+        mouseSample(mouse, MotionEvent.ACTION_MOVE, 55, 96);
+        mouseSample(mouse, MotionEvent.ACTION_CANCEL, 55, 96);
+        mouseSample(mouse, MotionEvent.ACTION_UP, 55, 72);
+        require(events.equals(List.of("0,3", "-5,0", "5,0", "0,3", "0,-3")), "wheel tap, clamp, dead zone, reversal and cancel");
         events.clear();
         mouseSample(mouse, MotionEvent.ACTION_DOWN, 92, 94);
         mouseSample(mouse, MotionEvent.ACTION_MOVE, 1200, 1400);

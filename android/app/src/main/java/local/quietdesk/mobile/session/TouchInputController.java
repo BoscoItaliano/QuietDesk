@@ -175,8 +175,12 @@ public final class TouchInputController {
     }
 
     public void rollMouseWheel(int lines) {
+        rollMouseWheel(0, lines);
+    }
+
+    public void rollMouseWheel(int horizontal, int vertical) {
         if (callback.canInjectControl()) {
-            sendWheelScroll(0, lines * 12.0, 0, lines);
+            sendWheelScroll(horizontal * 12.0, vertical * 12.0, horizontal, vertical);
         }
     }
 

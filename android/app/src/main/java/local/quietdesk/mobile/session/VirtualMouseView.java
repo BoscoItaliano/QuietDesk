@@ -18,7 +18,7 @@ final class VirtualMouseView extends View {
         float[] clamp(float x, float y);
         void move(float x, float y, boolean dragging);
         void button(int button, boolean down);
-        void wheel(int lines);
+        void wheel(int horizontal, int vertical);
         void handle(boolean active);
         void close();
     }
@@ -26,7 +26,11 @@ final class VirtualMouseView extends View {
     private final Actions actions;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private int pressed = -1;
-    private int wheel;
+    private boolean wheelPressed, wheelMoved;
+    private int tapLines, wheelX, wheelY;
+    private float thumbX, thumbY;
+    private final Path cross = new Path();
+    private final RectF rail = new RectF();
     private boolean moving;
     private float downRawX;
     private float downRawY;
@@ -37,11 +41,11 @@ final class VirtualMouseView extends View {
             if (id == View.NO_ID) {
                 AccessibilityNodeInfo root = AccessibilityNodeInfo.obtain(VirtualMouseView.this);
                 onInitializeAccessibilityNodeInfo(root);
-                for (int child = 1; child <= 6; child++) root.addChild(VirtualMouseView.this, child);
+                for (int child = 1; child <= 8; child++) root.addChild(VirtualMouseView.this, child);
                 return root;
             }
-            if (id < 1 || id > 6) return null;
-            String[] labels = {"", "虚拟鼠标左键", "虚拟鼠标右键", "虚拟鼠标中键", "滚轮向上", "滚轮向下", "收起虚拟鼠标"};
+            if (id < 1 || id > 8) return null;
+            String[] labels = {"", "虚拟鼠标左键", "虚拟鼠标右键", "虚拟鼠标中键", "滚轮向上", "滚轮向下", "收起虚拟鼠标", "滚轮向左", "滚轮向右"};
             int w = getWidth(), top = SessionWidgets.dp(getContext(), 48), h = getHeight() - top;
             Rect rect = switch (id) {
                 case 1 -> new Rect(0, top, w / 2, top + Math.round(h * .56f));
@@ -49,6 +53,8 @@ final class VirtualMouseView extends View {
                 case 3 -> new Rect(w * 3 / 8, top + h * 45 / 100, w * 5 / 8, top + h * 67 / 100);
                 case 4 -> new Rect(w * 3 / 8, top + h * 6 / 100, w * 5 / 8, top + h * 20 / 100);
                 case 5 -> new Rect(w * 3 / 8, top + h * 20 / 100, w * 5 / 8, top + h * 34 / 100);
+                case 7 -> new Rect(0, top, w * 3 / 8, top + h / 3);
+                case 8 -> new Rect(w * 5 / 8, top, w, top + h / 3);
                 default -> new Rect(w - SessionWidgets.dp(getContext(), 48), 0, w, top);
             };
             AccessibilityNodeInfo node = AccessibilityNodeInfo.obtain();
@@ -70,13 +76,15 @@ final class VirtualMouseView extends View {
         }
 
         @Override public boolean performAction(int id, int action, Bundle arguments) {
-            if (action != AccessibilityNodeInfo.ACTION_CLICK || id < 1 || id > 6) return false;
+            if (action != AccessibilityNodeInfo.ACTION_CLICK || id < 1 || id > 8) return false;
             if (id <= 3) {
                 int button = id == 1 ? 0 : id == 2 ? 1 : 2;
                 actions.button(button, true);
                 actions.button(button, false);
             } else if (id <= 5) {
-                actions.wheel(id == 4 ? 3 : -3);
+                actions.wheel(0, id == 4 ? 3 : -3);
+            } else if (id >= 7) {
+                actions.wheel(id == 7 ? 3 : -3, 0);
             } else {
                 actions.close();
             }
@@ -85,8 +93,8 @@ final class VirtualMouseView extends View {
     };
     private final Runnable repeat = new Runnable() {
         @Override public void run() {
-            if (wheel != 0) {
-                actions.wheel(wheel);
+            if (wheelPressed && (wheelX != 0 || wheelY != 0)) {
+                actions.wheel(wheelX, wheelY);
                 postDelayed(this, 90);
             }
         }
@@ -107,6 +115,10 @@ final class VirtualMouseView extends View {
         super.onDraw(canvas);
         float top = SessionWidgets.dp(getContext(), 48);
         float w = getWidth(), h = getHeight() - top;
+        if (wheelPressed) {
+            drawWheel(canvas, w / 2, top + h * .20f);
+            return;
+        }
         paint.setStyle(Paint.Style.FILL);
         paint.setColor(SessionPalette.LABEL);
         paint.setTextSize(SessionWidgets.dp(getContext(), 22));
@@ -156,6 +168,64 @@ final class VirtualMouseView extends View {
         canvas.restore();
     }
 
+    private void drawWheel(Canvas canvas, float cx, float cy) {
+        canvas.save();
+        canvas.translate(cx, cy);
+        float unit = getResources().getDisplayMetrics().density;
+        canvas.scale(unit, unit);
+        if (cross.isEmpty()) {
+            rail.set(-54, -17, 54, 17);
+            cross.addRoundRect(rail, 7, 7, Path.Direction.CW);
+            Path vertical = new Path();
+            rail.set(-17, -54, 17, 54);
+            vertical.addRoundRect(rail, 7, 7, Path.Direction.CW);
+            cross.op(vertical, Path.Op.UNION);
+        }
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(0x90000000);
+        canvas.drawPath(cross, paint);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(1.5f);
+        paint.setColor(0xE6FFFFFF);
+        canvas.drawPath(cross, paint);
+        paint.setColor(0x99FFFFFF);
+        paint.setStrokeWidth(1);
+        for (int i = 0; i < 4; i++) {
+            canvas.drawLine(-3, -41, 0, -46, paint);
+            canvas.drawLine(0, -46, 3, -41, paint);
+            canvas.drawLine(-3, -41, 3, -41, paint);
+            canvas.rotate(90);
+        }
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(SessionPalette.ACCENT);
+        canvas.drawCircle(thumbX, thumbY, 13, paint);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setColor(SessionPalette.LABEL);
+        paint.setStrokeWidth(2.5f);
+        canvas.drawCircle(thumbX, thumbY, 13, paint);
+        canvas.restore();
+    }
+
+    private void updateWheel(float dx, float dy) {
+        float unit = getResources().getDisplayMetrics().density;
+        boolean horizontal = Math.abs(dx) > Math.abs(dy);
+        float travel = (horizontal ? dx : dy) / unit;
+        if (Math.hypot(dx, dy) > dp(5)) wheelMoved = true;
+        travel = Math.abs(travel) > 5 ? Math.max(-38, Math.min(38, travel)) : 0;
+        thumbX = horizontal ? travel : 0;
+        thumbY = horizontal ? 0 : travel;
+        int lines = travel == 0 ? 0 : Math.max(1, Math.round(Math.abs(travel) / 8)) * (travel > 0 ? -1 : 1);
+        int x = horizontal ? lines : 0, y = horizontal ? 0 : lines;
+        boolean restart = wheelX * x + wheelY * y <= 0;
+        wheelX = x;
+        wheelY = y;
+        if (restart) {
+            removeCallbacks(repeat);
+            if (lines != 0) repeat.run();
+        }
+        invalidate();
+    }
+
     private void drawButton(Canvas canvas, float cx, float cy, float width, float height, boolean active) {
         RectF rect = new RectF(cx - width / 2, cy - height / 2, cx + width / 2, cy + height / 2);
         paint.setColor(active ? SessionPalette.ACCENT : SessionPalette.MOUSE_FILL);
@@ -197,7 +267,9 @@ final class VirtualMouseView extends View {
     }
 
     void cancel() {
-        wheel = 0;
+        wheelPressed = wheelMoved = false;
+        thumbX = thumbY = 0;
+        wheelX = wheelY = 0;
         removeCallbacks(repeat);
         if (pressed >= 0) actions.button(pressed, false);
         pressed = -1;
@@ -231,8 +303,8 @@ final class VirtualMouseView extends View {
                 if (x > w - SessionWidgets.dp(getContext(), 48) && y < 0) {
                     actions.close();
                 } else if (Math.abs(x - w / 2) < w * .12f && y > h * .06f && y < h * .34f) {
-                    wheel = y < h * .20f ? 3 : -3;
-                    repeat.run();
+                    wheelPressed = true;
+                    tapLines = y < h * .20f ? 3 : -3;
                 } else if (Math.abs(x - w / 2) < w * .12f && Math.abs(y - divider) < w * .12f) {
                     touchingHandle = moving = true;
                     actions.handle(true);
@@ -249,7 +321,9 @@ final class VirtualMouseView extends View {
                 cancel();
                 return true;
             case MotionEvent.ACTION_MOVE:
-                if (moving) {
+                if (wheelPressed) {
+                    updateWheel(event.getRawX() - downRawX, event.getRawY() - downRawY);
+                } else if (moving) {
                     float dx = event.getRawX() - downRawX, dy = event.getRawY() - downRawY;
                     if (touchingHandle) {
                         if (!handleMoved && Math.hypot(dx, dy) <= dp(5)) return true;
@@ -259,7 +333,10 @@ final class VirtualMouseView extends View {
                 }
                 return true;
             case MotionEvent.ACTION_UP:
-                if (touchingHandle && !handleMoved
+                if (wheelPressed && !wheelMoved
+                        && Math.hypot(event.getRawX() - downRawX, event.getRawY() - downRawY) <= dp(5)) {
+                    actions.wheel(0, tapLines);
+                } else if (touchingHandle && !handleMoved
                         && Math.hypot(event.getRawX() - downRawX, event.getRawY() - downRawY) <= dp(5)) {
                     actions.button(2, true);
                     actions.button(2, false);
