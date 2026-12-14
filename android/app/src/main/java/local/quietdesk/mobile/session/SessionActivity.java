@@ -914,7 +914,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void buildMouseControls() {
-        pointerControls = new PointerControlsView(this, touchController::clickMouseButton, touchController::rollMouseWheel, () -> {
+        pointerControls = new PointerControlsView(this, touchController, touchController::rollMouseWheel, () -> {
             expandedVirtualMouse = true;
             updateMouseControls();
             virtualMouse.post(virtualMouse::positionPointer);

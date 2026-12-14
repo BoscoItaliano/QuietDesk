@@ -49,6 +49,7 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             onMain(this::keyboardPages);
             onMain(this::modeSelector);
             onMain(this::virtualMouse);
+            onMain(this::pointerButtons);
             result.putString("stream", "\nPASS Android MotionEvent collaboration checks and RWP78 input routes\n");
             finish(Activity.RESULT_OK, result);
         } catch (Throwable error) {
@@ -63,6 +64,30 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             try { action.run(); } catch (Throwable error) { failure.set(error); }
         });
         if (failure.get() != null) throw new AssertionError(failure.get());
+    }
+
+    private void pointerButtons() {
+        Context context = getTargetContext();
+        ArrayList<String> events = new ArrayList<>();
+        PointerControlsView pad = new PointerControlsView(context, new PointerControlsView.ButtonActions() {
+            public void clickMouseButton(int button) { events.add("click"); }
+            public void setMouseButtonDown(int button, boolean down) { events.add(button + (down ? "+" : "-")); }
+            public void moveHeldButton(float x, float y) { events.add(x < 0 ? "left" : "right"); }
+        }, lines -> events.add("scroll"), () -> events.add("expand"));
+        pad.setMode(true, true);
+        require(pad.getChildAt(3).getVisibility() == android.view.View.VISIBLE &&
+                pad.getChildAt(4).getVisibility() == android.view.View.GONE, "only the launcher in touch mode");
+        pad.setMode(false, true);
+        android.view.View right = pad.getChildAt(1);
+        mouseSample(right, MotionEvent.ACTION_DOWN, 24, 24);
+        require(right.isPressed(), "right button immediately darkens");
+        mouseSample(right, MotionEvent.ACTION_MOVE, 92, 24);
+        mouseSample(right, MotionEvent.ACTION_MOVE, -18, 24);
+        mouseSample(right, MotionEvent.ACTION_CANCEL, -18, 24);
+        mouseSample(right, MotionEvent.ACTION_UP, 20, 24);
+        require(!right.isPressed() && events.equals(List.of("1+", "right", "left", "1-")), "paired drag without an extra click");
+        right.performClick();
+        require(events.size() == 5 && events.get(4).equals("click"), "accessibility click remains available");
     }
 
     private void virtualMouse() {

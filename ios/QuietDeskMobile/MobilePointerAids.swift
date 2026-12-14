@@ -44,6 +44,7 @@ struct MobilePointerAids: View {
 
 struct MobilePointerGlyph: View {
     let button: Int
+    let pressed: Bool
 
     var body: some View {
         Canvas { context, size in
@@ -61,7 +62,10 @@ struct MobilePointerGlyph: View {
             }
         }
         .frame(width: button == 2 ? 46 : 52, height: button == 2 ? 46 : 52)
-        .background(MobilePalette.Session.pointerDisc, in: Circle())
+        .background(pressed ? Color.black.opacity(0.78) : MobilePalette.Session.pointerDisc, in: Circle())
+        .overlay {
+            if pressed { Circle().stroke(MobilePalette.Session.accent.opacity(0.8), lineWidth: 1.5) }
+        }
     }
 }
 

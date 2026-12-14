@@ -15,17 +15,23 @@ import java.util.function.IntConsumer;
 import local.quietdesk.mobile.R;
 
 final class PointerControlsView extends FrameLayout {
+    interface ButtonActions {
+        void clickMouseButton(int button);
+        void setMouseButtonDown(int button, boolean down);
+        void moveHeldButton(float dx, float dy);
+    }
+
     private final Disc left;
     private final Disc right;
     private final Disc middle;
     private final ImageView launcher;
     private final Wheel wheel;
 
-    PointerControlsView(Context context, IntConsumer click, IntConsumer scroll, Runnable expandMouse) {
+    PointerControlsView(Context context, ButtonActions buttons, IntConsumer scroll, Runnable expandMouse) {
         super(context);
-        left = new Disc(context, 0, () -> click.accept(0));
-        right = new Disc(context, 1, () -> click.accept(1));
-        middle = new Disc(context, 2, () -> click.accept(2));
+        left = new Disc(context, 0, buttons);
+        right = new Disc(context, 1, buttons);
+        middle = new Disc(context, 2, buttons);
         launcher = SessionWidgets.icon(context, R.drawable.qd_session_mouse, SessionPalette.LABEL);
         launcher.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
         launcher.setContentDescription("展开虚拟鼠标");
@@ -88,17 +94,84 @@ final class PointerControlsView extends FrameLayout {
         private final int button;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
 
-        Disc(Context context, int button, Runnable click) {
+        private final ButtonActions actions;
+        private final int slop;
+        private boolean held, dragging;
+        private float lastX, lastY;
+
+        Disc(Context context, int button, ButtonActions actions) {
             super(context);
             this.button = button;
             setContentDescription(button == 0 ? "鼠标左键" : button == 1 ? "鼠标右键" : "鼠标中键");
-            setOnClickListener(v -> click.run());
+            this.actions = actions;
+            slop = android.view.ViewConfiguration.get(context).getScaledTouchSlop();
+            setOnClickListener(v -> actions.clickMouseButton(button));
+        }
+
+        @Override public boolean onTouchEvent(MotionEvent event) {
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    lastX = event.getX();
+                    lastY = event.getY();
+                    held = true;
+                    dragging = false;
+                    setPressed(true);
+                    invalidate();
+                    actions.setMouseButtonDown(button, true);
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    float dx = event.getX() - lastX, dy = event.getY() - lastY;
+                    if (held && (dragging || Math.hypot(dx, dy) > slop)) {
+                        dragging = true;
+                        lastX = event.getX();
+                        lastY = event.getY();
+                        actions.moveHeldButton(dx, dy);
+                    }
+                    break;
+                case MotionEvent.ACTION_POINTER_DOWN:
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    release();
+                    break;
+            }
+            return true;
+        }
+
+        private void release() {
+            if (!held) return;
+            held = false;
+            setPressed(false);
+            invalidate();
+            actions.setMouseButtonDown(button, false);
+        }
+
+        @Override public void onWindowFocusChanged(boolean focused) {
+            super.onWindowFocusChanged(focused);
+            if (!focused) release();
+        }
+
+        @Override public void onVisibilityAggregated(boolean visible) {
+            super.onVisibilityAggregated(visible);
+            if (!visible) release();
+        }
+
+        @Override protected void onDetachedFromWindow() {
+            release();
+            super.onDetachedFromWindow();
         }
 
         @Override protected void onDraw(Canvas canvas) {
             float cx = getWidth() / 2f, cy = getHeight() / 2f;
-            paint.setColor(SessionPalette.POINTER_DISC);
-            canvas.drawCircle(cx, cy, Math.min(Math.min(cx, cy), SessionWidgets.dp(getContext(), button == 2 ? 23 : 26)), paint);
+            float radius = Math.min(Math.min(cx, cy), SessionWidgets.dp(getContext(), button == 2 ? 23 : 26));
+            paint.setColor(isPressed() ? 0xC7000000 : SessionPalette.POINTER_DISC);
+            canvas.drawCircle(cx, cy, radius, paint);
+            if (isPressed()) {
+                paint.setColor(SessionPalette.ACCENT);
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(SessionWidgets.dp(getContext(), 1.5f));
+                canvas.drawCircle(cx, cy, radius - paint.getStrokeWidth() / 2, paint);
+                paint.setStyle(Paint.Style.FILL);
+            }
             float w = SessionWidgets.dp(getContext(), 22), h = SessionWidgets.dp(getContext(), 30);
             RectF body = new RectF(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2);
             paint.setColor(SessionPalette.POINTER_GLYPH);
@@ -118,12 +191,12 @@ final class PointerControlsView extends FrameLayout {
     private static final class Wheel extends View {
         private final IntConsumer scroll;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private float displacement;
+        private float displacement, origin;
         private boolean dragging;
         private final Runnable repeat = new Runnable() {
             @Override public void run() {
                 if (dragging) {
-                    if (Math.abs(displacement) > 3) {
+                    if (Math.abs(displacement) > SessionWidgets.dp(getContext(), 3)) {
                         int lines = Math.max(1, Math.round(Math.abs(displacement) / SessionWidgets.dp(getContext(), 8)));
                         scroll.accept(displacement < 0 ? lines : -lines);
                     }
@@ -180,15 +253,17 @@ final class PointerControlsView extends FrameLayout {
                     if (event.getY() < getHeight() / 3f) { scroll.accept(3); return true; }
                     if (event.getY() > getHeight() * 2f / 3f) { scroll.accept(-3); return true; }
                     dragging = true;
+                    origin = event.getY();
                     repeat.run();
                     return true;
                 case MotionEvent.ACTION_MOVE:
                     if (dragging) {
                         float max = (getHeight() - SessionWidgets.dp(getContext(), 40)) / 2f;
-                        displacement = Math.max(-max, Math.min(max, event.getY() - getHeight() / 2f));
+                        displacement = Math.max(-max, Math.min(max, event.getY() - origin));
                         invalidate();
                     }
                     return true;
+                case MotionEvent.ACTION_POINTER_DOWN:
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_CANCEL:
                     reset();

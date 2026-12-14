@@ -1107,9 +1107,8 @@ struct MobileMouseButton: View {
     @State private var lastTime: TimeInterval = 0
 
     var body: some View {
-        MobilePointerGlyph(button: button)
-            .contentShape(Rectangle())
-            .opacity(pressed ? 0.75 : 1)
+        MobilePointerGlyph(button: button, pressed: pressed)
+            .contentShape(Circle())
             .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
                 .updating($pressed) { _, state, _ in state = true }
                 .onChanged { drag in

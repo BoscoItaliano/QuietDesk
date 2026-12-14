@@ -15,7 +15,7 @@ import org.json.JSONObject;
  * Translates mobile multi-touch gestures (Trackpad mode & Direct Touch mode), local pinch-zoom (1x..5x),
  * and physical Bluetooth/USB mouse events (including Android Pointer Capture) into `RemoteInput` commands.
  */
-public final class TouchInputController {
+public final class TouchInputController implements PointerControlsView.ButtonActions {
     public static final int MODE_TRACKPAD = 0;
     public static final int MODE_DIRECT_TOUCH = 1;
 
@@ -174,6 +174,18 @@ public final class TouchInputController {
         }
     }
 
+    @Override public void moveHeldButton(float dx, float dy) {
+        if (!callback.canInjectControl() || touchMode != MODE_TRACKPAD || mouseButtonsMask == 0) return;
+        moveTrackpad(dx / zoomScale, dy / zoomScale, true);
+    }
+
+    private void moveTrackpad(float dx, float dy, boolean dragging) {
+        double nx = dx / Math.max(1, cursorView.getWidth());
+        double ny = dy / Math.max(1, cursorView.getHeight());
+        cursorView.setCursorPosition(cursorView.getNormX() + nx, cursorView.getNormY() + ny);
+        sendPointerMotion(dragging, nx * callback.remoteWidth(), ny * callback.remoteHeight(), false);
+    }
+
     public void rollMouseWheel(int lines) {
         rollMouseWheel(0, lines);
     }
@@ -317,10 +329,7 @@ public final class TouchInputController {
             if (!callback.canInjectControl()) {
                 return;
             }
-            double nx = dx / Math.max(1, cursorView.getWidth());
-            double ny = dy / Math.max(1, cursorView.getHeight());
-            cursorView.setCursorPosition(cursorView.getNormX() + nx, cursorView.getNormY() + ny);
-            sendPointerMotion(longPressDragging, nx * callback.remoteWidth(), ny * callback.remoteHeight(), false);
+            moveTrackpad(dx, dy, longPressDragging || mouseButtonsMask != 0);
         } else if (longPressDragging) {
             if (callback.canInjectControl()) {
                 placeCursor(x, y, false);
