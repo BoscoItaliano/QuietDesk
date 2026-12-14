@@ -865,7 +865,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 : new LinearLayout.LayoutParams(-1, 0, 1f));
         dockBox.setLayoutParams(landscape
                 ? new LinearLayout.LayoutParams(dp(largeText ? 126 : 68), -1)
-                : new LinearLayout.LayoutParams(-1, dp(largeText ? 80 : 54)));
+                : new LinearLayout.LayoutParams(-1, LinearLayout.LayoutParams.WRAP_CONTENT));
+        dockTools.setMinimumHeight(landscape ? 0 : dp(largeText ? 80 : 54));
         dockTools.setOrientation(landscape ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
         dockTools.removeAllViews();
         LinearLayout[] orderedTools = landscape
