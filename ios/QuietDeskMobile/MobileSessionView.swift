@@ -26,6 +26,8 @@ struct MobileSessionContainerView: View {
     @State private var virtualMouseExpanded = false
     @State private var showPointerButtons = true
     @State private var operationsVisible = false
+    @State private var operationsClosing = false
+    @State private var operationsRevision = 0
     @State private var screenshot: MobileSessionScreenshot?
     @State private var savingScreenshotID: UUID?
     @State private var gameKeysEnabled = false
@@ -154,6 +156,9 @@ struct MobileSessionContainerView: View {
         }
         .onChange(of: surfaceBlocked) { _, blocked in
             if blocked && connected { session.releaseAllInputs() }
+        }
+        .onChange(of: operationsVisible) { _, visible in
+            if !visible { operationsClosing = false }
         }
         .onChange(of: connected) { _, isConnected in
             if !isConnected { operationsVisible = false; gameKeysEnabled = false }
@@ -357,7 +362,7 @@ struct MobileSessionContainerView: View {
                 connectionStatus
                 if operationsVisible {
                     Color.clear.contentShape(Rectangle())
-                        .onTapGesture { operationsVisible = false }
+                        .onTapGesture { dismissOperations() }
                     MobileOperationsPanel(
                         session: session,
                         showVirtualMouse: $showVirtualMouse,
@@ -377,7 +382,10 @@ struct MobileSessionContainerView: View {
                            height: landscape ? nil : max(300, window.height * 0.36))
                     .frame(maxWidth: .infinity, maxHeight: .infinity,
                            alignment: landscape ? .trailing : .bottom)
-                    .transition(.opacity)
+                    .opacity(operationsClosing ? 0 : 1)
+                    .allowsHitTesting(!operationsClosing)
+                    .accessibilityHidden(operationsClosing)
+                    .transition(.identity)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -633,7 +641,30 @@ struct MobileSessionContainerView: View {
     private var operationButton: some View {
         toolbarButton("操作", symbol: "switch.2", selected: operationsVisible) {
             setKeyboardMode(nil)
-            withAnimation(.easeInOut(duration: 0.15)) { operationsVisible.toggle() }
+            if operationsVisible && !operationsClosing {
+                dismissOperations()
+            } else {
+                operationsRevision &+= 1
+                if operationsClosing {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.10)) { operationsClosing = false }
+                } else {
+                    operationsVisible = true
+                }
+            }
+        }
+    }
+
+    private func dismissOperations() {
+        guard operationsVisible, !operationsClosing else { return }
+        operationsRevision &+= 1
+        let revision = operationsRevision
+        // Keep the input shield in place until the final frame, including interrupted fades.
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18), completionCriteria: .removed) {
+            operationsClosing = true
+        } completion: {
+            guard revision == operationsRevision, operationsClosing else { return }
+            operationsVisible = false
+            operationsClosing = false
         }
     }
 

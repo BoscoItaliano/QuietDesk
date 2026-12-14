@@ -47,6 +47,7 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             onMain(this::checkQuickContacts);
             onMain(this::inputRoutes);
             onMain(this::keyboardPages);
+            onMain(this::modeSelector);
             result.putString("stream", "\nPASS Android MotionEvent collaboration checks and RWP78 input routes\n");
             finish(Activity.RESULT_OK, result);
         } catch (Throwable error) {
@@ -61,6 +62,17 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             try { action.run(); } catch (Throwable error) { failure.set(error); }
         });
         if (failure.get() != null) throw new AssertionError(failure.get());
+    }
+
+    private void modeSelector() {
+        ArrayList<Integer> selected = new ArrayList<>();
+        TouchModeSelector mode = new TouchModeSelector(getTargetContext(), true, selected::add);
+        require(mode.getChildAt(0).isSelected(), "direct touch starts selected");
+        mode.getChildAt(1).performClick();
+        require(!mode.getChildAt(0).isSelected() && mode.getChildAt(1).isSelected(), "mode updates before settling");
+        mode.getChildAt(1).performClick();
+        mode.getChildAt(0).performClick();
+        require(selected.equals(List.of(1, 0)), "mode reversal updates exactly once per change");
     }
 
     private void keyboardPages() {

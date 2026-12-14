@@ -100,6 +100,8 @@ struct SessionTile: View {
 }
 
 struct SessionSegments: View {
+    @Namespace private var indicator
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .body) private var labelSize: CGFloat = 15
     @ScaledMetric(relativeTo: .footnote) private var detailSize: CGFloat = 11
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -121,16 +123,23 @@ struct SessionSegments: View {
                         if parts.count > 1 {
                             Text(String(parts[1])).font(.system(size: detailSize))
                         }
-                        if index == selected {
-                            Capsule().fill(.white).frame(width: 12, height: 3).accessibilityHidden(true)
-                        }
+                        Color.clear.frame(width: 12, height: 3).accessibilityHidden(true)
                     }
                     .multilineTextAlignment(.center)
                     .padding(.vertical, 4)
                     .frame(maxWidth: .infinity, minHeight: height)
                     .foregroundStyle(index == selected ? MobilePalette.Session.label : MobilePalette.Session.segmentIdle)
-                    .background(index == selected ? MobilePalette.Session.accent : .clear,
-                                in: RoundedRectangle(cornerRadius: 8))
+                    .background {
+                        if index == selected {
+                            RoundedRectangle(cornerRadius: 8).fill(MobilePalette.Session.accent)
+                                .overlay(alignment: .bottom) {
+                                    Capsule().fill(.white).frame(width: 12, height: 3)
+                                        .padding(.bottom, 5)
+                                }
+                                .matchedGeometryEffect(id: "selection", in: indicator)
+                                .accessibilityHidden(true)
+                        }
+                    }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -140,6 +149,7 @@ struct SessionSegments: View {
         }
         .padding(3)
         .background(MobilePalette.Session.segmentTrack, in: RoundedRectangle(cornerRadius: 8))
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: selected)
     }
 }
 

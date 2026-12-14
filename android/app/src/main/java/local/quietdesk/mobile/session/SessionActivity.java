@@ -304,6 +304,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private long lastCursorImageSeq = -1;
     private boolean hudExpanded = true;
     private boolean operationsVisible;
+    private boolean operationsClosing;
+    private final java.util.EnumMap<OperationsPage, Integer> operationOffsets = new java.util.EnumMap<>(OperationsPage.class);
+    private int quickActionOffset;
+    private int panelRevision;
     private enum OperationsPage {
         ROOT("", null), DISPLAY("显示", ROOT), RESOLUTION("分辨率", DISPLAY),
         SECURITY("安全", ROOT), MORE("更多", ROOT), SYSTEM("系统快捷操作", ROOT), CONNECTION("连接详情", ROOT);
@@ -457,6 +461,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
             @Override
             public boolean onTouchEvent(MotionEvent event) {
+                if (operationsVisible) return true;
                 return (collaboration != null && collaboration.touch(event))
                         || (touchController != null && touchController.onTouchEvent(event));
             }
@@ -469,6 +474,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
             @Override
             public boolean onGenericMotionEvent(MotionEvent event) {
+                if (operationsVisible) return true;
                 return (touchController != null && touchController.onGenericMotionEvent(event))
                         || super.onGenericMotionEvent(event);
             }
@@ -1628,7 +1634,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         }
         if (canForwardIme()) return super.dispatchKeyEvent(event);
         if (canUseGameKeys() && event.getDeviceId() > 0) return true;
-        if (canInjectControl() && event.getDeviceId() > 0) {
+        if (!operationsVisible && canInjectControl() && event.getDeviceId() > 0) {
             boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
             if (down || event.getAction() == KeyEvent.ACTION_UP) {
                 try {
@@ -2500,6 +2506,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         stageLayout.addView(operationsDismissLayer, new FrameLayout.LayoutParams(-1, -1));
         operationsPanel = SessionWidgets.column(this);
         operationsPanel.setBackgroundColor(SessionPalette.PANEL);
+        operationsPanel.setClickable(true);
         operationsHeader = new LinearLayout(this);
         operationsHeader.setGravity(Gravity.CENTER_VERTICAL);
         operationsPanel.addView(operationsHeader, new LinearLayout.LayoutParams(-1, dp(48)));
@@ -2527,27 +2534,52 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void toggleOperations() {
-        if (operationsVisible) {
+        if (operationsClosing) {
+            operationsPanel.animate().cancel();
+            operationsClosing = false;
+            operationsPanel.bringToFront();
+            operationsPanel.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+            operationsPanel.animate().alpha(1f).setDuration(100).start();
+        } else if (operationsVisible) {
             closeOperations();
         } else if (connected) {
             hideSoftKeyboard();
+            touchController.cancelInteractions();
+            touchController.releasePointerCaptureIfHeld();
+            collaboration.cancelGesture();
+            if (canInjectControl()) sendCommandJson("{\"op\":\"releaseInput\"}");
             operationsVisible = true;
             operationsPage = OperationsPage.ROOT;
+            operationOffsets.clear();
+            quickActionOffset = 0;
             operationsDismissLayer.setVisibility(View.VISIBLE);
             operationsPanel.setVisibility(View.VISIBLE);
+            operationsPanel.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+            operationsPanel.setAlpha(1f);
             refreshOperationsPage(false);
-            operationsPanel.setAlpha(0f);
-            operationsPanel.animate().alpha(1f).setDuration(140).start();
             updateSessionChrome();
         }
     }
 
     private void closeOperations() {
+        if (!operationsVisible || operationsClosing) return;
+        operationsClosing = true;
+        // Keep the shield above the fading controls so the closing touch cannot reach the desktop.
+        operationsDismissLayer.bringToFront();
+        operationsPanel.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        operationsPanel.animate().cancel();
+        operationsPanel.animate().alpha(0f).setDuration(180).withEndAction(this::finishOperationsClose).start();
+    }
+
+    private void finishOperationsClose() {
         if (!operationsVisible) return;
+        operationsPanel.animate().cancel();
+        operationsClosing = false;
         operationsVisible = false;
         operationsPage = OperationsPage.ROOT;
         operationsDismissLayer.setVisibility(View.GONE);
         operationsPanel.setVisibility(View.GONE);
+        operationsPanel.bringToFront();
         panelStatus = null;
         updateSessionChrome();
     }
@@ -2559,6 +2591,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 if (appliedMbps == preset.megabits) customBitrate = false;
             }
         }
+        operationOffsets.put(operationsPage, operationsScroll.getScrollY());
         operationsPage = page;
         refreshOperationsPage(false);
     }
@@ -2568,8 +2601,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void refreshOperationsPage(boolean preserveScroll) {
-        if (!operationsVisible) return;
-        int position = preserveScroll ? operationsScroll.getScrollY() : 0;
+        if (!operationsVisible || operationsClosing) return;
+        int revision = ++panelRevision;
+        int position = preserveScroll ? operationsScroll.getScrollY() : operationOffsets.getOrDefault(operationsPage, 0);
         operationsContent.removeAllViews();
         operationsHeader.removeAllViews();
         panelStatus = null;
@@ -2597,7 +2631,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 default -> {}
             }
         }
-        operationsScroll.post(() -> operationsScroll.scrollTo(0, position));
+        operationsScroll.post(() -> {
+            if (revision == panelRevision && operationsVisible) operationsScroll.scrollTo(0, position);
+        });
     }
 
     private void addBlock(View view) {
@@ -2633,7 +2669,32 @@ public final class SessionActivity extends Activity implements TouchInputControl
         updatePanelStatus();
 
         addSection(getString(R.string.panel_quick_actions));
-        HorizontalScrollView tileScroll = new HorizontalScrollView(this);
+        HorizontalScrollView tileScroll = new HorizontalScrollView(this) {
+            private float downX, downY;
+            private boolean deciding;
+            @Override public boolean dispatchTouchEvent(MotionEvent event) {
+                if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                    downX = event.getX();
+                    downY = event.getY();
+                    deciding = true;
+                    requestDisallowInterceptTouchEvent(true);
+                } else if (deciding && event.getActionMasked() == MotionEvent.ACTION_MOVE) {
+                    float dx = Math.abs(event.getX() - downX), dy = Math.abs(event.getY() - downY);
+                    if (Math.max(dx, dy) > android.view.ViewConfiguration.get(getContext()).getScaledTouchSlop()) {
+                        deciding = false;
+                        requestDisallowInterceptTouchEvent(dx >= dy);
+                    }
+                }
+                return super.dispatchTouchEvent(event);
+            }
+        };
+        int revision = panelRevision;
+        tileScroll.setOnScrollChangeListener((view, x, y, oldX, oldY) -> {
+            if (revision == panelRevision) quickActionOffset = x;
+        });
+        tileScroll.post(() -> {
+            if (revision == panelRevision) tileScroll.scrollTo(quickActionOffset, 0);
+        });
         tileScroll.setHorizontalScrollBarEnabled(false);
         LinearLayout tiles = new LinearLayout(this);
         addTile(tiles, getString(R.string.end_remote), R.drawable.qd_session_exit, false, this::requestDisconnect);
@@ -2677,36 +2738,38 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 syncGameKeys();
             }));
             game.addView(SessionWidgets.row(this, 0, "预览与编辑键位", null, true, this::showGameKeyProfile));
-            addBlock(game);
             LinearLayout card = SessionWidgets.card(this);
             boolean direct = touchController.getTouchMode() == TouchInputController.MODE_DIRECT_TOUCH;
-            LinearLayout segments = SessionWidgets.segments(this, new String[] {
-                    getString(R.string.panel_direct_touch), getString(R.string.panel_pointer)}, direct ? 0 : 1, index -> {
+            LinearLayout virtual = SessionWidgets.switchRow(this, getString(R.string.panel_virtual_mouse),
+                    showVirtualMouse, checked -> {
+                        showVirtualMouse = checked;
+                        if (!checked) { virtualMouse.cancel(); expandedVirtualMouse = false; }
+                        updateMouseControls();
+                    });
+            LinearLayout pointer = SessionWidgets.switchRow(this, getString(R.string.panel_mouse_buttons),
+                    showPointerButtons, checked -> {
+                        showPointerButtons = checked;
+                        updateMouseControls();
+                    });
+            virtual.setVisibility(direct ? View.VISIBLE : View.GONE);
+            pointer.setVisibility(direct ? View.GONE : View.VISIBLE);
+            TouchModeSelector segments = new TouchModeSelector(this, direct, index -> {
                 int mode = index == 0 ? TouchInputController.MODE_DIRECT_TOUCH : TouchInputController.MODE_TRACKPAD;
-                if (mode != touchController.getTouchMode()) {
-                    virtualMouse.cancel();
-                    expandedVirtualMouse = false;
-                    collaboration.cancelGesture();
-                    touchController.setTouchMode(mode);
-                    updateSessionChrome();
-                    refreshOperationsPage(true);
-                }
+                virtualMouse.cancel();
+                expandedVirtualMouse = false;
+                collaboration.cancelGesture();
+                touchController.setTouchMode(mode);
+                virtual.setVisibility(index == 0 ? View.VISIBLE : View.GONE);
+                pointer.setVisibility(index == 1 ? View.VISIBLE : View.GONE);
+                updateSessionChrome();
             });
-            segments.setMinimumHeight(dp(54));
             LinearLayout.LayoutParams segmentParams = new LinearLayout.LayoutParams(-1, -2);
             segmentParams.setMargins(dp(7), dp(7), dp(7), 0);
             card.addView(segments, segmentParams);
-            card.addView(SessionWidgets.switchRow(this, getString(direct ? R.string.panel_virtual_mouse : R.string.panel_mouse_buttons),
-                    direct ? showVirtualMouse : showPointerButtons, checked -> {
-                        if (direct) {
-                            showVirtualMouse = checked;
-                            if (!checked) { virtualMouse.cancel(); expandedVirtualMouse = false; }
-                        } else {
-                            showPointerButtons = checked;
-                        }
-                        updateMouseControls();
-                    }));
+            card.addView(virtual);
+            card.addView(pointer);
             addBlock(card);
+            addBlock(game);
         }
         if (display || security || more || system) addSection(getString(R.string.panel_session_settings));
         if (display || security || more) {
@@ -3557,7 +3620,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         collaborationCapabilities = null;
         touchController.cancelInteractions();
         virtualMouse.cancel();
-        closeOperations();
+        finishOperationsClose();
         connected = false;
         refreshVoicePermissions();
         pictureReady = false;
