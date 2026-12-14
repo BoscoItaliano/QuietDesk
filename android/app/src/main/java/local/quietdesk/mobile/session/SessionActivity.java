@@ -859,13 +859,14 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     private void applySessionOrientation(Configuration configuration) {
         boolean landscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE;
+        boolean largeText = configuration.fontScale > 1.3f;
         sessionRow.setOrientation(landscape ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
         stageLayout.setLayoutParams(landscape
                 ? new LinearLayout.LayoutParams(0, -1, 1f)
                 : new LinearLayout.LayoutParams(-1, 0, 1f));
         dockBox.setLayoutParams(landscape
-                ? new LinearLayout.LayoutParams(dp(84), -1)
-                : new LinearLayout.LayoutParams(-1, dp(configuration.fontScale > 1.3f ? 80 : 58)));
+                ? new LinearLayout.LayoutParams(dp(largeText ? 126 : 68), -1)
+                : new LinearLayout.LayoutParams(-1, dp(largeText ? 80 : 54)));
         dockTools.setOrientation(landscape ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
         dockTools.removeAllViews();
         LinearLayout[] orderedTools = landscape
@@ -1270,8 +1271,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
         item.setOnClickListener(onClick);
         item.setBackground(SessionWidgets.shape(this, SessionPalette.BG, 6));
         item.addView(SessionWidgets.icon(this, icon, SessionPalette.TOOLBAR_ITEM),
-                new LinearLayout.LayoutParams(dp(21), dp(21)));
+                new LinearLayout.LayoutParams(dp(20), dp(20)));
         TextView text = SessionWidgets.text(this, label, 11, SessionPalette.TOOLBAR_ITEM, false);
+        text.setIncludeFontPadding(false);
         text.setGravity(Gravity.CENTER);
         text.setMaxLines(2);
         text.setEllipsize(TextUtils.TruncateAt.END);
