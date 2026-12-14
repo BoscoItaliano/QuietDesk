@@ -259,7 +259,7 @@ impl Main {
                 }
                 self.refresh_tailnet_controls();
             }
-            (SHARED_DISPLAY, CBN_SELCHANGE) => {
+            (SHARED_DISPLAY | SHARING_DISPLAY, CBN_SELCHANGE) => {
                 let choices = shared_display_choices(&self.displays, self.active_display, self.settings.shared_display);
                 if let Ok(index) = usize::try_from(self.message(id, CB_GETCURSEL, 0, 0))
                     && let Some(choice) = choices.get(index)

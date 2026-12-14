@@ -30,6 +30,27 @@ impl HomeGrid {
         self.origin + row + self.extra * weight / 100
     }
 
+    /// Shared rows keep field labels, focus targets and card outlines in sync
+    /// between the compact layout and a tall desktop window.
+    pub(crate) fn sharing(&self, row: i32) -> i32 {
+        let weight = match row {
+            ..=144 => 3,
+            145..=160 => 8,
+            161..=177 => 11,
+            178..=209 => 14,
+            210..=224 => 18,
+            225..=233 => 24,
+            234..=264 => 29,
+            265..=301 => 37,
+            302..=364 => 50,
+            365..=399 => 61,
+            400..=431 => 71,
+            432..=475 => 82,
+            _ => 92,
+        };
+        self.origin + row + self.extra * weight / 100
+    }
+
     /// Split a row without accumulating fractional pixels in the final slot.
     pub(crate) fn slot(width: i32, margin: i32, gap: i32, index: i32, count: i32) -> (i32, i32) {
         let span = (width - 2 * margin + gap).max(0);
@@ -46,6 +67,18 @@ impl HomeGrid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharing_rows_do_not_collapse_at_intermediate_heights() {
+        for height in 492..=1600 {
+            let layout = HomeGrid::new(height);
+            for row in 83..482 {
+                assert!(layout.sharing(row) < layout.sharing(row + 1));
+            }
+            assert!(layout.sharing(482) <= height - 10);
+            assert!(layout.sharing(445) + 29 < layout.sharing(482));
+        }
+    }
 
     #[test]
     fn card_controls_and_tools_fit_at_every_window_height() {

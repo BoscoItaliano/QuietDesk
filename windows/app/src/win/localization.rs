@@ -96,7 +96,15 @@ messages! {
     sharing_display_wait: "正在等待上次共享的显示器，可重新选择显示器。", "Waiting for the previous display. You can select another display.";
     listener_interrupted: "共享监听意外中断", "The sharing listener stopped unexpectedly";
     cancel_share: "取消开启", "Cancel start";
-    first_share_code: "首次开始共享时生成", "Generated when you start sharing";
+    first_share_code: "首次共享时生成", "Created on first share";
+    protect_code: "配对码和二维码仅限可信的人使用。", "Share your code or QR only with someone you trust.";
+    shared_screen: "共享屏幕", "Shared display";
+    choose_display: "选择要共享的屏幕", "Display to share";
+    share_limit: "编码上限", "Encoding limit";
+    shared_quality: "共享画质", "Sharing quality";
+    quality_overview: "设置共享显示器与本机编码上限。", "Choose the shared display and the encoding limit for this PC.";
+    direct_account: "允许本账号设备直接连接", "Allow my devices to connect directly";
+    direct_confirm: "每次连接仍需本机确认", "Confirm each connection on this PC";
     keyboard: "键盘与快捷键", "Keyboard shortcuts";
     connection_defaults: "连接默认项", "Connection defaults";
     keyboard_crumb: "设置  /  键盘与快捷键", "Settings  /  Keyboard shortcuts";
@@ -185,7 +193,7 @@ messages! {
     restart_as_admin: "以管理员身份重启", "Restart as admin";
     running_as_admin: "已是管理员权限", "Running as admin";
     privilege_admin_hint: "管理员权限 · 可远程操作常规窗口与管理员窗口。", "Administrator privileges · Can control standard and elevated windows.";
-    privilege_standard_hint: "普通权限 · 管理员窗口和 UAC 无法远程点击，可点击右上角以管理员身份重启。", "Standard privileges · Elevated windows and UAC ignore remote clicks; restart as admin.";
+    privilege_standard_hint: "普通权限下无法操作管理员窗口和 UAC 提示。", "Standard access cannot control elevated windows or UAC prompts.";
     privilege_uipi_blocked_hint: "检测到远程点击被高权限窗口拦截（UIPI），请点击右上角「以管理员身份重启」。", "Remote clicks were blocked by an elevated window (UIPI). Click Restart as admin.";
     start_share: "开始共享", "Start sharing";
     stop_share: "停止共享", "Stop sharing";

@@ -98,6 +98,8 @@ pub(super) const HOME_PERMISSION: usize = 1763;
 pub(super) const HOME_ENDPOINT: usize = 1764;
 pub(super) const HOME_SHARE: usize = 1765;
 pub(super) const HOME_ID: usize = 1766;
+pub(super) const SHARING_DISPLAY: usize = 1767;
+const CODE_SAFETY: usize = 1768;
 const COLUMN_GAP: i32 = 13;
 const ACCOUNT_MINE_EMPTY: usize = 1695;
 const ACCOUNT_DEVICES_EMPTY: usize = 1696;
@@ -489,7 +491,6 @@ impl Workspace {
         let port_entry = Edit { numeric: true, read_only: false, code: false };
         let code_entry = Edit { numeric: false, read_only: false, code: true };
         let readonly = Edit { numeric: false, read_only: true, code: false };
-        let host_code = Edit { numeric: false, read_only: true, code: true };
         let port = port.to_string();
 
         add(
@@ -592,10 +593,6 @@ impl Workspace {
                 (Button, ACCOUNT_FILES, "文件中心", 230, 155, 100, 28),
                 (Button, ACCOUNT_MAPPING, "TCP 端口映射", 338, 155, 120, 28),
             ],
-        )?;
-        add(
-            Area::AccountSharing,
-            &[(Check, ACCOUNT_DIRECT, "允许本账号设备直接连接", 14, 414, -14, 26), (Check, ACCOUNT_CONFIRM_DIRECT, "每次连接仍需本机确认", 14, 442, -14, 26)],
         )?;
         add(
             Area::DeviceList,
@@ -753,40 +750,49 @@ impl Workspace {
         add(
             Area::Page(Sharing),
             &[
-                (title, 0, L::sharing.text(), 0, 88, -168, 36),
-                (Button, RESTART_AS_ADMIN, L::restart_as_admin.text(), -160, 91, 160, 31),
-                (Label(FontRole::Small, Surface::Canvas, privilege_tone), HOST_PRIVILEGE, L::privilege_standard_hint.text(), 0, 129, 0, 23),
-                (value, HOST_STATUS, L::not_sharing.text(), 32, 165, -152, 22),
-                (Check, HOST_LOCK_NEXT, L::lock_after.text(), 14, 189, -152, 26),
-                (Button, SHARE, L::start_share.text(), -134, 173, 120, 31),
-                (group, 0, L::connection_information.text(), 4, 229, 250, 20),
+                (title, 0, L::this_pc.text(), 0, 83, -168, 36),
+                (Button, RESTART_AS_ADMIN, L::restart_as_admin.text(), -160, 86, 160, 31),
+                (Label(FontRole::Small, Surface::Canvas, privilege_tone), HOST_PRIVILEGE, L::privilege_standard_hint.text(), 0, 121, 0, 21),
+                (value, HOST_STATUS, L::not_sharing.text(), 32, 154, -154, 22),
+                (Check, HOST_LOCK_NEXT, L::lock_after.text(), 14, 180, -154, 26),
+                (Button, SHARE, L::start_share.text(), -144, 164, 130, 34),
             ],
         )?;
         add(
             Area::Left(Sharing),
             &[
-                (value, 0, L::listen_port.text(), 14, 265, -110, 22),
-                (port_entry, HOST_PORT, &port, -100, 262, 86, 29),
-                (value, 0, L::local_code.text(), 14, 307, -14, 22),
-                (host_code, HOST_CODE, "", 14, 332, -83, 29),
-                (Button, HOST_SHOW_CODE, L::show.text(), -75, 332, 61, 29),
-                (Button, HOST_CODE_INFO, L::security_info.text(), 14, 379, 88, 29),
-                (Button, HOST_QR_CODE, L::qr.text(), 110, 379, -14, 29),
+                (section, 0, L::connection_information.text(), 38, 237, -105, 24),
+                (Button, HOST_CODE_INFO, L::security_info.text(), -102, 234, 88, 29),
+                (value, 0, L::listen_port.text(), 14, 274, -110, 22),
+                (port_entry, HOST_PORT, &port, -100, 270, 86, 29),
+                (small, 0, L::local_code.text(), 14, 306, -14, 20),
+                (readonly, HOST_CODE, "", 14, 330, -83, 29),
+                (Button, HOST_SHOW_CODE, L::show.text(), -75, 330, 61, 29),
+                (Button, COPY_CODE, L::copy_code.text(), 14, 365, 118, 29),
+                (Button, NEW_CODE, L::regenerate.text(), 140, 365, -14, 29),
+                (Button, HOST_QR_CODE, L::qr.text(), 14, 400, -14, 29),
+                (multiline, CODE_SAFETY, L::protect_code.text(), 14, 436, -14, 38),
+                (multiline, SHARING_TAILNET, "", 14, 436, -14, 38),
             ],
         )?;
         add(
             Area::Right(Sharing),
             &[
-                (group, 0, L::permissions.text(), 4, 229, -4, 20),
-                (Check, ALLOW_CONTROL, L::allow_control.text(), 14, 258, -14, 34),
-                (multiline, 0, L::allow_control_help.text(), 15, 292, -14, 35),
-                (Button, HOST_SESSION_TOOLS, L::session_tools.text(), 140, 339, 116, 29),
-                (Button, AUTHORIZED_DEVICES, L::authorized.text(), 14, 339, 118, 29),
-                (Button, COPY_CODE, L::copy_code.text(), 14, 373, 118, 29),
-                (Button, NEW_CODE, L::regenerate.text(), 140, 373, 116, 29),
+                (section, 0, L::permissions.text(), 38, 237, -14, 24),
+                (small, 0, L::shared_screen.text(), 14, 270, -14, 20),
+                (Combo, SHARING_DISPLAY, "", 14, 294, -14, 240),
+                (Check, ALLOW_CONTROL, L::allow_control.text(), 14, 325, -14, 27),
+                (multiline, 0, L::allow_control_help.text(), 15, 354, -14, 34),
             ],
         )?;
-        add(Area::Left(Sharing), &[(multiline, SHARING_TAILNET, "", 14, 424, -14, 36)])?;
+        add(
+            Area::AccountSharing,
+            &[(Check, ACCOUNT_DIRECT, L::direct_account.text(), 14, 389, -14, 24), (Check, ACCOUNT_CONFIRM_DIRECT, L::direct_confirm.text(), 14, 415, -14, 24)],
+        )?;
+        add(
+            Area::Right(Sharing),
+            &[(Button, AUTHORIZED_DEVICES, L::authorized.text(), 14, 445, 118, 29), (Button, HOST_SESSION_TOOLS, L::session_tools.text(), 140, 445, -14, 29)],
+        )?;
         add(
             Area::Page(IdSharing),
             &[
@@ -847,15 +853,15 @@ impl Workspace {
                 (small, ID_LIST_STATUS, "", 14, 428, -14, 22),
             ],
         )?;
-        add(Area::Page(HostQuality), &[(title, 0, "默认画质", 0, 88, 0, 36), (subtitle, 0, "设置共享显示器与本机编码上限。", 0, 129, 0, 23)])?;
+        add(Area::Page(HostQuality), &[(title, 0, L::host_quality.text(), 0, 88, 0, 36), (subtitle, 0, L::quality_overview.text(), 0, 129, 0, 23)])?;
         add(
             Area::Page(HostQuality),
             &[
-                (group, 0, "共享显示器", 4, 160, -4, 20),
-                (value, 0, "选择要共享的屏幕", 14, 195, -288, 22),
+                (group, 0, L::shared_screen.text(), 4, 160, -4, 20),
+                (value, 0, L::choose_display.text(), 14, 195, -288, 22),
                 (Combo, SHARED_DISPLAY, "", -274, 193, -14, 240),
-                (group, 0, "编码上限", 4, 242, -4, 20),
-                (value, 0, "共享画质", 14, 277, -288, 22),
+                (group, 0, L::share_limit.text(), 4, 242, -4, 20),
+                (value, 0, L::shared_quality.text(), 14, 277, -288, 22),
                 (Combo, QUALITY_LIMIT, "", -274, 275, -14, 240),
             ],
         )?;
@@ -1439,6 +1445,7 @@ impl Workspace {
                     PORT | ACCOUNT_PORT_LABEL => !account && !relay,
                     CODE | ACCOUNT_PAIRING_LABEL => !account,
                     SHARING_TAILNET => self.sharing_tailnet.get(),
+                    CODE_SAFETY => !self.sharing_tailnet.get(),
                     RECENT => self.record_count.get() != 0,
                     DEVICE_TABLE | OPEN_DEVICE => self.device_count.get() != 0,
                     EMPTY_RECENT => self.record_count.get() == 0,
@@ -1466,6 +1473,20 @@ impl Workspace {
                 if matches!(control.area, Area::Page(Page::Connection) | Area::Left(Page::Connection) | Area::Right(Page::Connection)) {
                     y = grid.y(if control.id == CONNECTION_ROUTE_HINT && account { 268 } else { y });
                 }
+                if matches!(control.area, Area::Page(Page::Sharing) | Area::Left(Page::Sharing) | Area::Right(Page::Sharing) | Area::AccountSharing) {
+                    // Signed-out users have two fewer access rows. Distribute
+                    // that space between the display, permissions and actions.
+                    let spacing = if !signed_in && matches!(control.area, Area::Right(Page::Sharing)) {
+                        match y {
+                            270..=294 => 12,
+                            325..=354 => 36,
+                            _ => 0,
+                        }
+                    } else {
+                        0
+                    };
+                    y = grid.sharing(y) + spacing;
+                }
                 if signed_in && page == Page::Devices && y >= 128 && matches!(control.area, Area::Page(Page::Devices) | Area::DeviceList) {
                     y += ACCOUNT_DEVICES_SHIFT;
                 }
@@ -1487,6 +1508,8 @@ impl Workspace {
                 };
                 let (x, width) = if let Some(index) = [DIRECT_MODE, TAILNET_MODE, SYNCED_RELAY_MODE].iter().position(|&id| id == control.id) {
                     HomeGrid::slot(extent, theme.scale(16), theme.scale(6), index as i32, if signed_in { 3 } else { 2 })
+                } else if let Some(index) = [COPY_CODE, NEW_CODE, AUTHORIZED_DEVICES, HOST_SESSION_TOOLS].iter().position(|&id| id == control.id) {
+                    HomeGrid::slot(extent, theme.scale(14), theme.scale(8), (index % 2) as i32, 2)
                 } else if let Some(index) = [LAN_DISCOVER, LAN_WAKE, MANUAL_RELAY, SYSTEM_CLIENT].iter().position(|&id| id == control.id) {
                     HomeGrid::slot(extent, theme.scale(8), theme.scale(6), index as i32, 4)
                 } else {
@@ -1614,19 +1637,17 @@ impl Workspace {
             }
             Page::DraftDisplay | Page::DraftTransport => full(198, 242),
             Page::Sharing => {
-                full(156, 222);
-                theme.sharing_indicator(dc, left + theme.scale(15), theme.scale(177), self.sharing_active.get());
-                let tailnet = self.sharing_tailnet.get();
-                box_at(Area::Left(page), theme.scale(252), theme.scale(if tailnet { 466 } else { 418 }));
-                box_at(Area::Right(page), theme.scale(252), theme.scale(if signed_in { 474 } else { 408 }));
-                rule_in(Area::Left(page), 299);
-                rule_in(Area::Left(page), 369);
-                if tailnet {
-                    rule_in(Area::Left(page), 416);
+                let grid = self.home_grid(client.bottom);
+                let y = |row| theme.scale(grid.sharing(row));
+                full(grid.sharing(147), grid.sharing(215));
+                theme.sharing_indicator(dc, left + theme.scale(16), y(154) + theme.scale(11), self.sharing_active.get());
+                for (area, icon) in [(Area::Left(page), NavigationIcon::Sharing), (Area::Right(page), NavigationIcon::Ready)] {
+                    box_at(area, y(225), y(482));
+                    let (x, _) = Self::area_geometry(area, &theme, client.right);
+                    theme.draw_icon(dc, icon, x + theme.scale(14), y(237) + theme.scale(4), theme.color(TextTone::Accent));
                 }
-                rule_in(Area::Right(page), 331);
-                if signed_in {
-                    rule_in(Area::Right(page), 408);
+                if !signed_in {
+                    rule_in(Area::Right(page), grid.sharing(433));
                 }
             }
             Page::HostQuality | Page::Keyboard | Page::Defaults => {
@@ -1975,9 +1996,14 @@ mod localization_checks {
                 workspace.show_sharing_tailnet(true);
                 let placed = placed_controls(&workspace, parent, &format!("Sharing with a tailnet summary at {dpi} dpi, signed in {signed_in}"));
                 assert!(placed.iter().any(|(id, _)| *id == SHARING_TAILNET));
+                assert!(!placed.iter().any(|(id, _)| *id == CODE_SAFETY));
                 workspace.show_sharing_tailnet(false);
                 let placed = placed_controls(&workspace, parent, &format!("Sharing without a tailnet summary at {dpi} dpi, signed in {signed_in}"));
                 assert!(placed.iter().all(|(id, _)| *id != SHARING_TAILNET));
+                for expected in [CODE_SAFETY, SHARING_DISPLAY, HOST_CODE, COPY_CODE, NEW_CODE, HOST_QR_CODE, AUTHORIZED_DEVICES] {
+                    assert!(placed.iter().any(|(id, _)| *id == expected));
+                }
+                assert_eq!(placed.iter().any(|(id, _)| *id == ACCOUNT_DIRECT), signed_in);
             }
             unsafe { DestroyWindow(parent) }.unwrap();
         }

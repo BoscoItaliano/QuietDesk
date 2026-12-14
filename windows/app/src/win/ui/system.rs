@@ -436,12 +436,16 @@ impl Main {
 
     pub(super) fn refresh_display_choices(&self) {
         self.refresh_home_access();
-        self.message(SHARED_DISPLAY, CB_RESETCONTENT, 0, 0);
-        for (index, choice) in shared_display_choices(&self.displays, self.active_display, self.settings.shared_display).iter().enumerate() {
-            self.message(SHARED_DISPLAY, CB_ADDSTRING, 0, wide(&choice.label).as_ptr() as isize);
-            if choice.selected {
-                self.message(SHARED_DISPLAY, CB_SETCURSEL, index, 0);
+        let choices = shared_display_choices(&self.displays, self.active_display, self.settings.shared_display);
+        for id in [SHARED_DISPLAY, SHARING_DISPLAY] {
+            self.message(id, CB_RESETCONTENT, 0, 0);
+            for (index, choice) in choices.iter().enumerate() {
+                self.message(id, CB_ADDSTRING, 0, wide(&choice.label).as_ptr() as isize);
+                if choice.selected {
+                    self.message(id, CB_SETCURSEL, index, 0);
+                }
             }
+            let _ = unsafe { EnableWindow(self.item(id), !choices.is_empty()) };
         }
     }
 
