@@ -22,3 +22,6 @@ mod home_layout;
 
 #[cfg(any(windows, test))]
 mod native_inbox;
+
+#[cfg(any(windows, test))]
+mod session_runtime;

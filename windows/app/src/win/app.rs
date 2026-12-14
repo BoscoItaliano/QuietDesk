@@ -1,5 +1,5 @@
 //! The sessions behind the windows: a listener for authenticated viewers, and a viewer connection
-//! with its decode thread. Both run on the network thread's runtime and report through callbacks.
+//! with its decode thread. Both share one I/O pool and report through callbacks.
 
 pub use super::account::verify_helper as verify_account_helper;
 use super::account_host::GrantOrigin;
@@ -17,6 +17,7 @@ use super::session_effects::EndLock;
 pub use super::tailnet::{TailnetRoute, ViewerTarget};
 use super::util::Com;
 use crate::managed_host_access::{Access, LEASE};
+pub use crate::session_runtime::network_runtime;
 use quietdesk_core::clipboard::pdf_print;
 use quietdesk_core::clipboard::{Exchange, Role};
 use quietdesk_core::clipboard_session::SessionClipboard;
@@ -1923,20 +1924,6 @@ async fn viewer_session<S: ViewerSink>(
         end = error.into();
     }
     end
-}
-
-/// The runtime every session of this process runs on, on its own thread.
-pub fn network_runtime() -> tokio::runtime::Handle {
-    let (ready, started) = std::sync::mpsc::channel();
-    std::thread::Builder::new()
-        .name("network".to_string())
-        .spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("the network runtime starts");
-            ready.send(runtime.handle().clone()).expect("the caller waits for the runtime");
-            runtime.block_on(std::future::pending::<()>());
-        })
-        .expect("the network thread starts");
-    started.recv().expect("the network thread reports its runtime")
 }
 
 /// The name viewers see for this PC.
