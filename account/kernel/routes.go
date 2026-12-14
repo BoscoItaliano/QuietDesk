@@ -25,7 +25,8 @@ type Route struct {
 	IP   string `json:"ip,omitempty"`
 	Port int    `json:"port,omitempty"`
 	*wire.RelayRoute
-	UDP *bool `json:"udp,omitempty"`
+	RelayAttempt string `json:"relayAttempt,omitempty"`
+	UDP          *bool  `json:"udp,omitempty"`
 }
 
 type OpenedLine struct {
@@ -278,6 +279,7 @@ func (k *Kernel) routeBatch(ctx context.Context, uuid string, ticketRelay bool, 
 		}
 		result.Routes = []Route{}
 	}
+	k.prepareViewerStartLocked(result.Routes, uuid, "")
 	return result, nil
 }
 

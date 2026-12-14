@@ -642,9 +642,14 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 		var params struct {
 			UUID    string `json:"uuid"`
 			Session string `json:"session"`
+			Attempt string `json:"relayAttempt"`
+			Purpose string `json:"purpose"`
 		}
 		if err := read(request.Params, &params); err != nil {
 			return nil, err
+		}
+		if params.Attempt != "" || params.Purpose != "" {
+			return k.ViewerStartupTicket(ctx, params.UUID, params.Session, params.Attempt, params.Purpose)
 		}
 		return k.ViewerTicket(ctx, params.UUID, params.Session)
 	case "relay.hostStatus":

@@ -199,6 +199,8 @@ public final class RelayTLSChannel: @unchecked Sendable {
     func request(_ message: RelayMessage, credential: RelayAccessCredential, timeout: TimeInterval,
                  completion: @escaping (Result<RelayMessage, Error>) -> Void) {
         switch credential {
+        case .viewerTicket(let provide):
+            request(message, credential: .ticket { try await provide(message.op) }, timeout: timeout, completion: completion)
         case .accessKey(let key):
             var authorized = message
             authorized.accessKey = key

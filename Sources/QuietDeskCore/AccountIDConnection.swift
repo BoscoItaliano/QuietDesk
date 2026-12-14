@@ -162,8 +162,13 @@ public enum AccountIDConnection {
         guard route.kind == .relay, let entry = route.relay else { throw invalidRoute }
         let credentials = TicketTarget(uuid: session == nil ? entry.deviceID.uuidString.lowercased() : nil, session: session)
         let relay = try RelayViewerBridge(endpoint: RelayEndpoint(address: entry.endpoint),
-            credential: .ticket {
-                let reply: RelayTicket = try await bridge.call("relay.viewerTicket", params: credentials)
+            credential: .viewerTicket { operation in
+                var params = credentials
+                if let attempt = route.relayAttempt, [.info, .mux, .connect].contains(operation) {
+                    params.relayAttempt = attempt
+                    params.purpose = operation.rawValue
+                }
+                let reply: RelayTicket = try await bridge.call("relay.viewerTicket", params: params)
                 guard entry.matches(reply.route) else { throw invalidRoute }
                 return reply.ticket
             }, deviceID: entry.deviceID, udpEnabled: route.udp ?? false,
@@ -216,6 +221,8 @@ public enum AccountIDConnection {
     private struct TicketTarget: Encodable {
         let uuid: String?
         let session: String?
+        var relayAttempt: String?
+        var purpose: String?
     }
     private struct Begin: Encodable { let session: String; let role: Role; let route: Route }
     private struct End: Encodable { let session: String; let result: Result; let seconds: Int64 }

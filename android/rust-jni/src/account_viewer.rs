@@ -456,10 +456,14 @@ async fn open_relay(
     let trust = RelayTrust::from_fingerprint(route.cert_sha256.as_deref())?;
     let kernel = kernel.clone();
     let expected = route.clone();
-    let credential = RelayCredential::ticket(move || {
+    let credential = RelayCredential::viewer_ticket(move |purpose| {
         let kernel = kernel.clone();
         let expected = expected.clone();
-        let params = params.clone();
+        let mut params = params.clone();
+        if let (Some(id), Some(op)) = (&expected.relay_attempt, purpose) {
+            params["relayAttempt"] = Value::from(id.clone());
+            params["purpose"] = Value::from(op);
+        }
         async move {
             let ticket = account_session::decode_ticket(
                 account_session::call(&kernel, "relay.viewerTicket", params).await?,

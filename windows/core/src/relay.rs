@@ -592,7 +592,7 @@ async fn read_relay_message_into<S: AsyncRead + Unpin>(stream: &mut S, partial: 
 
 // MARK: - Service TLS Connection, Certificate Probe & Node Inspector
 
-pub type RelayTicketProvider = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<String>> + Send>> + Send + Sync>;
+pub type RelayTicketProvider = Arc<dyn Fn(RelayOp) -> Pin<Box<dyn Future<Output = Result<String>> + Send>> + Send + Sync>;
 
 #[derive(Clone)]
 pub enum RelayCredential {
@@ -607,7 +607,22 @@ impl RelayCredential {
         F: Fn() -> Task + Send + Sync + 'static,
         Task: Future<Output = Result<String>> + Send + 'static,
     {
-        Self::Ticket(Arc::new(move || Box::pin(provider())))
+        Self::Ticket(Arc::new(move |_| Box::pin(provider())))
+    }
+
+    pub fn viewer_ticket<F, Task>(provider: F) -> Self
+    where
+        F: Fn(Option<&'static str>) -> Task + Send + Sync + 'static,
+        Task: Future<Output = Result<String>> + Send + 'static,
+    {
+        Self::Ticket(Arc::new(move |op| {
+            Box::pin(provider(match op {
+                RelayOp::Info => Some("info"),
+                RelayOp::Mux => Some("mux"),
+                RelayOp::Connect => Some("connect"),
+                _ => None,
+            }))
+        }))
     }
 
     fn uses_ticket(&self) -> bool {
@@ -632,8 +647,9 @@ impl RelayCredential {
         match self {
             Self::AccessKey(key) => message.access_key = Some(key.to_vec()),
             Self::Ticket(provider) => {
-                let ticket =
-                    tokio::time::timeout(Duration::from_secs(10), provider()).await.map_err(|_| DeskError::Network("获取账号中继票据超时".into()))??;
+                let ticket = tokio::time::timeout(Duration::from_secs(10), provider(message.op))
+                    .await
+                    .map_err(|_| DeskError::Network("获取账号中继票据超时".into()))??;
                 message.ticket = Some(ticket);
             }
         }

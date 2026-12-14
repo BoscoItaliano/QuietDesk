@@ -231,10 +231,11 @@ public struct RelayCandidate: Codable, Hashable, Sendable {
 public enum RelayAccessCredential: Sendable {
     case accessKey(Data)
     case ticket(@Sendable () async throws -> String)
+    case viewerTicket(@Sendable (RelayMessage.Operation) async throws -> String)
 
     var usesTicket: Bool {
-        if case .ticket = self { return true }
-        return false
+        if case .accessKey = self { return false }
+        return true
     }
 
     func validateConfiguration() throws {

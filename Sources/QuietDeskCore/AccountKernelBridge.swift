@@ -358,11 +358,13 @@ public struct AccountRoutePlan: Codable, Equatable, Sendable {
         public let ip: String?
         public let port: UInt16
         public let relay: AccountRelayRoute?
+        // Ephemeral kernel handle. Never encode it into a saved plan.
+        let relayAttempt: String?
         public let udp: Bool?
 
         public var usesDirectSocket: Bool { kind == .lan || kind == .publicDirect }
 
-        private enum CodingKeys: String, CodingKey { case kind, host, line, ip, port, udp }
+        private enum CodingKeys: String, CodingKey { case kind, host, line, ip, port, udp, relayAttempt }
 
         public init(from decoder: any Decoder) throws {
             let fields = try decoder.container(keyedBy: CodingKeys.self)
@@ -371,6 +373,7 @@ public struct AccountRoutePlan: Codable, Equatable, Sendable {
             line = try fields.decodeIfPresent(String.self, forKey: .line)
             ip = try fields.decodeIfPresent(String.self, forKey: .ip)
             udp = try fields.decodeIfPresent(Bool.self, forKey: .udp)
+            relayAttempt = try fields.decodeIfPresent(String.self, forKey: .relayAttempt)
             if kind == .relay {
                 port = 0
                 relay = try AccountRelayRoute(from: decoder)

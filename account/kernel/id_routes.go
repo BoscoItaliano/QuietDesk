@@ -124,6 +124,7 @@ func (k *Kernel) acceptIDOffer(active session, offer wire.SessionOffer, nid int,
 		}
 	}
 	k.idSessions[offer.Session] = &idSession{routes: stored, nid: nid, expires: offer.ExpiresAt}
+	k.prepareViewerStartLocked(routes, "", offer.Session)
 	return RoutePlan{Mode: "code", Session: offer.Session,
 		Target: ExchangeTarget{NID: nid, Name: offer.Host.Name, Platform: offer.Host.Platform}, Routes: routes}, nil
 }

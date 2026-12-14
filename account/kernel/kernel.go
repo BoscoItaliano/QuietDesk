@@ -56,6 +56,7 @@ type Kernel struct {
 	idWatch            bool
 	idPolicyBlocked    bool
 	hostRelayTicket    *wire.RelayTicketResponse
+	viewerStarts       map[string]*viewerStart
 	platformRelay      *wire.RelayPresence
 	relayConfigs       []wire.RelayConfig
 	relayRefreshEpoch  uint64
@@ -233,6 +234,7 @@ func (k *Kernel) resetWorkLocked() {
 	k.idSessions, k.endedID, k.pendingIDEnds, k.idWatch = nil, nil, nil, false
 	k.idPolicyBlocked = false
 	k.hostRelayTicket, k.platformRelay = nil, nil
+	k.viewerStarts = nil
 	k.relayConfigs = nil
 	k.invalidateLinesLocked()
 	k.pruneExchangesLocked()

@@ -62,8 +62,12 @@ pub(super) async fn viewer_bridge(
     let node = route.clone();
     let (endpoint, trust) = transport(&node)?;
     let params = session.map_or_else(|| json!({"uuid":node.device_id}), |id| json!({"session":id}));
-    let credential = RelayCredential::ticket(move || {
-        let (account, expected, params) = (account.clone(), node.clone(), params.clone());
+    let credential = RelayCredential::viewer_ticket(move |purpose| {
+        let (account, expected, mut params) = (account.clone(), node.clone(), params.clone());
+        if let (Some(id), Some(op)) = (&expected.relay_attempt, purpose) {
+            params["relayAttempt"] = json!(id);
+            params["purpose"] = json!(op);
+        }
         async move {
             let reply = request_ticket(account, "relay.viewerTicket", params).await?;
             if !same_node(&reply.node, &expected) {

@@ -130,6 +130,11 @@ func (k *Kernel) retireIDLocked(id string, now int64) {
 	k.endedID[id] = now + int64(endedSessionLifetime/time.Second)
 	x := k.idSessions[id]
 	delete(k.idSessions, id)
+	for key, start := range k.viewerStarts {
+		if start.session == id {
+			delete(k.viewerStarts, key)
+		}
+	}
 	if x != nil {
 		if x.incoming != nil {
 			for _, visit := range k.state.idSettings().RecentVisitors {

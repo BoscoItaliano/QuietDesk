@@ -152,6 +152,8 @@ pub struct TeamRoutePlan {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AccountRelayRoute {
+    #[serde(rename = "relayAttempt", default, skip_serializing)]
+    pub relay_attempt: Option<String>,
     pub node: String,
     pub endpoint: String,
     #[serde(rename = "certSHA256")]
