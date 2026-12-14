@@ -179,9 +179,47 @@ pub(super) enum DetailOptions {
 }
 
 pub(super) fn window_frame(dpi: u32, width: i32, height: i32) -> RECT {
-    let mut rect = RECT { right: width * dpi as i32 / 96, bottom: height * dpi as i32 / 96, ..Default::default() };
+    let mut rect = RECT { right: (width * dpi as i32 + 48) / 96, bottom: (height * dpi as i32 + 48) / 96, ..Default::default() };
     let _ = unsafe { AdjustWindowRectExForDpi(&mut rect, FRAME_STYLE, false, WINDOW_EX_STYLE(0), dpi) };
     rect
+}
+
+/// The monitor Windows assigns to a new window can have a different scale
+/// from the system DPI. Use its real frame insets, including custom themes.
+fn outer_size(window: HWND, dpi: u32, width: i32, height: i32) -> (i32, i32) {
+    let mut outer = RECT::default();
+    let mut client = RECT::default();
+    if unsafe { GetWindowRect(window, &mut outer).is_ok() && GetClientRect(window, &mut client).is_ok() }
+        && client.right > 0
+        && client.bottom > 0
+        && !unsafe { IsIconic(window).as_bool() }
+    {
+        let inset_x = (outer.right - outer.left - client.right).max(0);
+        let inset_y = (outer.bottom - outer.top - client.bottom).max(0);
+        ((width * dpi as i32 + 48) / 96 + inset_x, (height * dpi as i32 + 48) / 96 + inset_y)
+    } else {
+        let frame = window_frame(dpi, width, height);
+        (frame.right - frame.left, frame.bottom - frame.top)
+    }
+}
+
+pub(super) fn fit_initial_window(window: HWND, dpi: u32) {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let mut initial = RECT::default();
+    unsafe {
+        if !GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool() || GetWindowRect(window, &mut initial).is_err() {
+            return;
+        }
+        let area = monitor.rcWork;
+        let (min_w, min_h) = outer_size(window, dpi, 832, 492);
+        let (w, h) = outer_size(window, dpi, 1056, 662);
+        let w = w.min(area.right - area.left).max(min_w);
+        let h = h.min(area.bottom - area.top).max(min_h);
+        let x = initial.left.min(area.right - w).max(area.left);
+        let y = initial.top.min(area.bottom - h).max(area.top);
+        let _ = SetWindowPos(window, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -732,8 +770,8 @@ impl Workspace {
                 (value, 0, L::local_code.text(), 14, 307, -14, 22),
                 (host_code, HOST_CODE, "", 14, 332, -83, 29),
                 (Button, HOST_SHOW_CODE, L::show.text(), -75, 332, 61, 29),
-                (Button, HOST_CODE_INFO, L::security_info.text(), 14, 379, 72, 29),
-                (Button, HOST_QR_CODE, L::qr.text(), 93, 379, 124, 29),
+                (Button, HOST_CODE_INFO, L::security_info.text(), 14, 379, 88, 29),
+                (Button, HOST_QR_CODE, L::qr.text(), 110, 379, -14, 29),
             ],
         )?;
         add(
@@ -873,8 +911,8 @@ impl Workspace {
             &[
                 (Button, TAB_KEYBOARD, L::keyboard.text(), 0, 40, 157, 33),
                 (Button, TAB_DEFAULTS, L::connection_defaults.text(), 159, 40, 175, 33),
-                (Button, TAB_PRIVACY, L::privacy.text(), 336, 40, 78, 33),
-                (Button, TAB_UPDATES, L::software_updates.text(), 416, 40, 165, 33),
+                (Button, TAB_PRIVACY, L::privacy.text(), 336, 40, 92, 33),
+                (Button, TAB_UPDATES, L::software_updates.text(), 430, 40, 155, 33),
             ],
         )?;
         add(
@@ -904,8 +942,8 @@ impl Workspace {
                 (readonly, TAILSCALE_ADDRESS, "", 14, 365, -104, 30),
                 (Button, TAILSCALE_COPY, "复制地址", -96, 365, -14, 30),
                 (Button, TAILSCALE_LOGIN, "登录官方网络", 14, 418, 114, 31),
-                (Button, TAILSCALE_DISABLE, "停用", 130, 418, 48, 31),
-                (Button, TAILSCALE_LOGOUT, "退出账号", 182, 418, -14, 31),
+                (Button, TAILSCALE_DISABLE, "停用", 130, 418, 54, 31),
+                (Button, TAILSCALE_LOGOUT, "退出账号", 188, 418, -14, 31),
             ],
         )?;
         add(
@@ -920,8 +958,8 @@ impl Workspace {
                 (readonly, HEADSCALE_ADDRESS, "", 14, 365, -104, 30),
                 (Button, HEADSCALE_COPY, "复制地址", -96, 365, -14, 30),
                 (Button, HEADSCALE_LOGIN, "登录自建网络", 14, 418, 114, 31),
-                (Button, HEADSCALE_DISABLE, "停用", 130, 418, 48, 31),
-                (Button, HEADSCALE_LOGOUT, "退出账号", 182, 418, -14, 31),
+                (Button, HEADSCALE_DISABLE, "停用", 130, 418, 54, 31),
+                (Button, HEADSCALE_LOGOUT, "退出账号", 188, 418, -14, 31),
             ],
         )?;
         add(Area::Page(Keyboard), &[(title, 0, "键盘与快捷键", 0, 88, 0, 36), (subtitle, 0, "按本机在远程连接中的角色设置修饰键。", 0, 129, 0, 23)])?;
@@ -1326,8 +1364,8 @@ impl Workspace {
     }
 
     pub(super) fn min_size(&self, info: &mut MINMAXINFO) {
-        let frame = window_frame(self.dpi.get(), 832, 492);
-        info.ptMinTrackSize = POINT { x: frame.right - frame.left, y: frame.bottom - frame.top };
+        let (x, y) = outer_size(self.window, self.dpi.get(), 832, 492);
+        info.ptMinTrackSize = POINT { x, y };
     }
 
     fn client_rect(&self) -> RECT {
@@ -1852,6 +1890,22 @@ mod localization_checks {
     use windows::Win32::Foundation::SIZE;
     use windows::Win32::Graphics::Gdi::{GetDC, GetTextExtentPoint32W, ReleaseDC, RestoreDC, SaveDC, SelectObject};
 
+    fn fixture(dpi: u32, width: i32, height: i32) -> HWND {
+        let parent =
+            unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("QuietDesk layout fixture"), FRAME_STYLE, 0, 0, 832, 492, None, None, None, None) }
+                .unwrap();
+        // A 200% monitor has a 200% caption even when exercising a 100% grid.
+        // Verify the requested client pixels before checking every control.
+        let (w, h) = outer_size(parent, dpi, width, height);
+        let mut rect = RECT::default();
+        unsafe {
+            SetWindowPos(parent, None, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE).unwrap();
+            GetClientRect(parent, &mut rect).unwrap();
+        }
+        assert_eq!((rect.right, rect.bottom), ((width * dpi as i32 + 48) / 96, (height * dpi as i32 + 48) / 96));
+        parent
+    }
+
     #[test]
     fn connection_card_and_sidebar_allow_space_for_navigation_labels() {
         for dpi in [96, 192] {
@@ -1878,10 +1932,13 @@ mod localization_checks {
             let rect = RECT { left: corners[0].x, top: corners[0].y, right: corners[1].x, bottom: corners[1].y };
             let context = format!("control {} on {context}", control.id);
             assert!(rect.right > rect.left && rect.bottom > rect.top, "{context} is empty");
-            assert!(rect.left >= 0 && rect.top >= 0 && rect.right <= client.right && rect.bottom <= client.bottom, "{context} leaves the window");
+            assert!(
+                rect.left >= 0 && rect.top >= 0 && rect.right <= client.right && rect.bottom <= client.bottom,
+                "{context} leaves the window: {rect:?} vs {client:?}"
+            );
             for (other, taken) in &placed {
                 let apart = rect.right <= taken.left || taken.right <= rect.left || rect.bottom <= taken.top || taken.bottom <= rect.top;
-                assert!(apart, "{context} overlaps control {other}");
+                assert!(apart, "{context} overlaps control {other}: {rect:?} vs {taken:?}");
             }
             placed.push((control.id, rect));
         }
@@ -1891,12 +1948,7 @@ mod localization_checks {
     #[test]
     fn sharing_network_and_settings_pages_keep_their_controls_apart_at_the_smallest_window() {
         for (dpi, managed) in [(96, false), (144, false), (192, false), (96, true), (192, true)] {
-            let frame = window_frame(dpi, 832, 492);
-            let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
-            let parent = unsafe {
-                CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("QuietDesk layout fixture"), FRAME_STYLE, 0, 0, width, height, None, None, None, None)
-            }
-            .unwrap();
+            let parent = fixture(dpi, 832, 492);
             let workspace = Workspace::new(parent, dpi, 5908, "", managed).unwrap();
             for signed_in in [false, true] {
                 workspace.show_account(signed_in);
@@ -1933,13 +1985,8 @@ mod localization_checks {
 
     #[test]
     fn the_padding_inside_a_field_frame_belongs_to_its_control() {
-        let frame = window_frame(144, 832, 492);
         use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
-        let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
-        let parent = unsafe {
-            CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("QuietDesk layout fixture"), FRAME_STYLE, 0, 0, width, height, None, None, None, None)
-        }
-        .unwrap();
+        let parent = fixture(144, 832, 492);
         let workspace = Workspace::new(parent, 144, 5908, "", false).unwrap();
         workspace.show_devices(3, 3);
         let mut checked = (0, 0, 0);
@@ -1980,12 +2027,7 @@ mod localization_checks {
     #[test]
     fn device_connection_and_device_id_pages_keep_their_controls_apart_at_the_smallest_window() {
         for dpi in [96, 144, 192] {
-            let frame = window_frame(dpi, 832, 492);
-            let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
-            let parent = unsafe {
-                CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("QuietDesk layout fixture"), FRAME_STYLE, 0, 0, width, height, None, None, None, None)
-            }
-            .unwrap();
+            let parent = fixture(dpi, 832, 492);
             let workspace = Workspace::new(parent, dpi, 5908, "", false).unwrap();
             for (signed_in, devices, draft) in [(false, 0, false), (false, 3, true), (true, 0, true), (true, 3, false)] {
                 workspace.show_account(signed_in);
@@ -2029,24 +2071,7 @@ mod localization_checks {
     #[test]
     fn home_tracks_routes_and_only_reports_a_bound_listener_as_active() {
         for (width, height, dpi) in [(832, 492, 120), (1056, 662, 144), (1600, 900, 192)] {
-            let frame = window_frame(dpi, width, height);
-            let parent = unsafe {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE(0),
-                    w!("STATIC"),
-                    w!("QuietDesk home fixture"),
-                    FRAME_STYLE,
-                    0,
-                    0,
-                    frame.right - frame.left,
-                    frame.bottom - frame.top,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
-            }
-            .unwrap();
+            let parent = fixture(dpi, width, height);
             let workspace = Workspace::new(parent, dpi, 5908, "", false).unwrap();
             assert!(workspace.page() == Page::Connection);
             for (requested, listening) in [(false, false), (true, false), (true, true), (true, false), (false, false)] {
@@ -2101,13 +2126,11 @@ mod localization_checks {
 
     #[test]
     fn every_button_is_wide_enough_for_its_label() {
+        if let Ok(locale) = std::env::var("QUIETDESK_LOCALE_FIXTURE") {
+            super::super::localization::initialize(&locale);
+        }
         for dpi in [96, 144, 192] {
-            let frame = window_frame(dpi, 832, 492);
-            let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
-            let parent = unsafe {
-                CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("QuietDesk layout fixture"), FRAME_STYLE, 0, 0, width, height, None, None, None, None)
-            }
-            .unwrap();
+            let parent = fixture(dpi, 832, 492);
             let workspace = Workspace::new(parent, dpi, 5908, "", false).unwrap();
             workspace.show_devices(3, 3);
             workspace.set_draft_available(true);
@@ -2198,12 +2221,7 @@ mod localization_checks {
     #[test]
     fn account_cards_keep_their_controls_apart_at_the_smallest_window() {
         for dpi in [96, 144, 192] {
-            let frame = window_frame(dpi, 832, 492);
-            let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
-            let parent = unsafe {
-                CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("QuietDesk layout fixture"), FRAME_STYLE, 0, 0, width, height, None, None, None, None)
-            }
-            .unwrap();
+            let parent = fixture(dpi, 832, 492);
             let workspace = Workspace::new(parent, dpi, 5908, "", false).unwrap();
             let row = DeviceRow { name: "Fixture".into(), ..Default::default() };
             for (signed_in, rows, page) in
@@ -2236,24 +2254,7 @@ mod localization_checks {
             _ => panic!("unknown fixture language"),
         };
         super::super::localization::initialize(&locale);
-        let frame = window_frame(192, 980, 630);
-        let parent = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("STATIC"),
-                w!("QuietDesk locale fixture"),
-                FRAME_STYLE,
-                0,
-                0,
-                frame.right - frame.left,
-                frame.bottom - frame.top,
-                None,
-                None,
-                None,
-                None,
-            )
-        }
-        .unwrap();
+        let parent = fixture(192, 980, 630);
         let workspace = Workspace::new(parent, 192, 5908, "", false).unwrap();
         for (page, id, expected) in [
             (Page::Connection, CONNECT, connect),
