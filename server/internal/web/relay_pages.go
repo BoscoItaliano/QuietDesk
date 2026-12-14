@@ -60,7 +60,7 @@ func (w *Web) relayRows(ctx context.Context, currentKey string) ([]relayRow, err
 			endpoint.Port(), w.Relay.ServerID, node.ID)
 		if node.UsageConfigured && strings.HasPrefix(origin, "https://") {
 			urlArgument := "'" + strings.ReplaceAll(origin+protocol.UsagePath, "'", "'\\''") + "'"
-			command += " --usage-url " + urlArgument + " --usage-key-file /path/usage-key.txt"
+			command += " --usage-url " + urlArgument + " --usage-key-file /path/usage-key.txt --update-dir /var/lib/quietdesk-relay/updates"
 		}
 		row := relayRow{Node: node, State: node.State(now), BeatFresh: node.Beat.Fresh(now), CheckCurrentKey: node.Enabled && currentKey != "" && node.Health.SignerKID != currentKey,
 			Command: command, Usage: usage, Version: node.Health.Version, VersionSource: "TLS 探测", VersionAt: node.Health.CheckedAt}
@@ -98,6 +98,9 @@ func (w *Web) relays(response http.ResponseWriter, request *http.Request, sessio
 			enable := action == "enable-auto-update"
 			err = w.Relay.SetAutoUpdate(ctx, id, enable)
 			if enable {
+				if err == nil && w.Relay.Updates != nil {
+					w.Relay.Updates.RequestRefresh()
+				}
 				page.Message = "已开启该节点的自动下发。支持托管更新的节点会在心跳时检查可用版本。"
 			} else {
 				page.Message = "已暂停向该节点下发新的更新。"

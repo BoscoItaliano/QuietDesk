@@ -350,6 +350,14 @@ func (s *Server) ServeDatagrams(listener net.Listener, sockets []net.PacketConn,
 	}
 }
 
+// Called under s.mu. Never take the updater lock here: reconcile acquires
+// these locks in the other order. Coalesce short idle gaps into one heartbeat.
+func (s *Server) notifyUpdateIdleLocked() {
+	if u := s.cfg.Updates; u != nil && !s.closed && len(s.circuits) == 0 && len(s.datagrams) == 0 && u.awaitIdle.CompareAndSwap(true, false) {
+		u.requestRecheck()
+	}
+}
+
 // Commit the idle check and the fence against new TCP/UDP transfers under the same lock.
 func (s *Server) restartWhenIdle() bool {
 	s.mu.Lock()
@@ -1046,7 +1054,13 @@ func (s *Server) connect(conn net.Conn, message Message, hosts map[string]*host,
 	pending := &circuit{host: h, viewer: conn, accepted: make(chan net.Conn), done: make(chan struct{})}
 	s.circuits[id] = pending
 	s.mu.Unlock()
-	defer func() { s.mu.Lock(); delete(s.circuits, id); s.mu.Unlock(); close(pending.done) }()
+	defer func() {
+		s.mu.Lock()
+		delete(s.circuits, id)
+		s.notifyUpdateIdleLocked()
+		s.mu.Unlock()
+		close(pending.done)
+	}()
 	if h.send(Message{Op: "incoming", CircuitID: id, Bulk: message.Bulk}) != nil {
 		return
 	}
@@ -1149,6 +1163,7 @@ func (s *Server) openDatagram(conn net.Conn, message Message, hosts map[string]*
 	defer func() {
 		s.mu.Lock()
 		delete(s.datagrams, id)
+		s.notifyUpdateIdleLocked()
 		current := lease.host
 		s.mu.Unlock()
 		close(lease.done)

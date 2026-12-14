@@ -56,6 +56,7 @@ func updateTestELF() []byte {
 func TestManagedRelayUpdateOnlyDownloadsFromManager(t *testing.T) {
 	image := updateTestELF()
 	u, envelope, asset := mockRelayRelease(t, "1.2.4", image)
+	u.recheck = make(chan struct{}, 1)
 	r := &usageReporter{node: "ra", boot: "fixture", key: make([]byte, 32), updates: u}
 	var downloads int
 	var acknowledgements []string
@@ -97,7 +98,7 @@ func TestManagedRelayUpdateOnlyDownloadsFromManager(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := newFixture(t, Config{})
+	f := newFixture(t, Config{Updates: u})
 	registration, host := f.register(t, deviceA, randomKey(t))
 	viewer := f.dial(t)
 	write(t, viewer, Message{Op: "connect", DeviceID: deviceA, AccessKey: f.access})
@@ -109,6 +110,11 @@ func TestManagedRelayUpdateOnlyDownloadsFromManager(t *testing.T) {
 	tryRestart := f.server.restartWhenIdle
 	u.reconcile(t.Context(), offer, r, tryRestart)
 	u.downloads.Wait()
+	select {
+	case <-u.recheck:
+	default:
+		t.Fatal("completed download did not request fresh authorization")
+	}
 	if u.Status() != "waiting_idle" {
 		t.Fatal(u.Status())
 	}
@@ -134,6 +140,11 @@ func TestManagedRelayUpdateOnlyDownloadsFromManager(t *testing.T) {
 	accepted.Close()
 	registration.Close()
 	until(t, func() bool { return f.server.Snapshot().ActiveTunnels == 0 && f.server.Snapshot().PendingTunnels == 0 })
+	select {
+	case <-u.recheck:
+	case <-time.After(2 * time.Second):
+		t.Fatal("last tunnel closed without waking the update reporter")
+	}
 	u.reconcile(t.Context(), nil, r, tryRestart)
 	if f.server.RestartForUpdate() {
 		t.Fatal("withdrawing the offer still restarted the node")

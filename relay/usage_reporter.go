@@ -56,8 +56,10 @@ const (
 )
 
 func (r *usageReporter) run(ctx context.Context, book *meterBook, load func() Snapshot, restartWhenIdle func() bool) {
+	var recheck <-chan struct{}
 	if r.updates != nil {
 		defer r.updates.downloads.Wait()
+		recheck = r.updates.recheck
 	}
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
@@ -67,6 +69,8 @@ func (r *usageReporter) run(ctx context.Context, book *meterBook, load func() Sn
 		select {
 		case <-ctx.Done():
 			return
+		case <-recheck:
+			beat.Reset(0)
 		case <-beat.C:
 			request, cancel := context.WithTimeout(ctx, 10*time.Second)
 			// An account server that predates heartbeats is asked again only occasionally.
@@ -75,6 +79,8 @@ func (r *usageReporter) run(ctx context.Context, book *meterBook, load func() Sn
 				if r.updates != nil {
 					r.updates.reconcile(ctx, offer, r, restartWhenIdle)
 				}
+				beat.Reset(heartbeatInterval)
+			} else if r.updates != nil && r.updates.Status() == "waiting_idle" {
 				beat.Reset(heartbeatInterval)
 			} else {
 				beat.Reset(heartbeatBackoff)

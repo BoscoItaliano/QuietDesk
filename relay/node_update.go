@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -33,6 +34,8 @@ type NodeUpdates struct {
 	staged     string
 	failed     string
 	retryAfter time.Time
+	recheck    chan struct{}
+	awaitIdle  atomic.Bool
 }
 
 type installedSlots struct {
@@ -56,7 +59,7 @@ func OpenNodeUpdates(directory string) (*NodeUpdates, error) {
 	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 {
 		return nil, errors.New("update-dir must be a private directory")
 	}
-	u := &NodeUpdates{dir: directory, arch: runtime.GOARCH, version: NormalizedServerVersion(), verify: VerifyRelayRelease, status: "ready"}
+	u := &NodeUpdates{dir: directory, arch: runtime.GOARCH, version: NormalizedServerVersion(), verify: VerifyRelayRelease, status: "ready", recheck: make(chan struct{}, 1)}
 	slots, err := u.slots()
 	if err != nil {
 		// The original installation can still serve when its update journal is unavailable.
@@ -129,9 +132,19 @@ func (u *NodeUpdates) Status() string {
 	return u.status
 }
 
+// Wake the reporter, never install on the strength of a cached offer. A fresh
+// authenticated heartbeat must still authorize the pending version.
+func (u *NodeUpdates) requestRecheck() {
+	select {
+	case u.recheck <- struct{}{}:
+	default:
+	}
+}
+
 func (u *NodeUpdates) reconcile(ctx context.Context, envelope json.RawMessage, r *usageReporter, restartWhenIdle func() bool) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	u.awaitIdle.Store(false)
 	if u.status == "downloading" {
 		return
 	}
@@ -157,7 +170,10 @@ func (u *NodeUpdates) reconcile(ctx context.Context, envelope json.RawMessage, r
 	identity := release.Version + "/" + artifact.SHA256
 	if u.staged == identity {
 		u.status = "waiting_idle"
-		restartWhenIdle()
+		u.awaitIdle.Store(true)
+		if restartWhenIdle() {
+			u.awaitIdle.Store(false)
+		}
 		return
 	}
 	u.status = "downloading"
@@ -182,6 +198,7 @@ func (u *NodeUpdates) reconcile(ctx context.Context, envelope json.RawMessage, r
 		}
 		u.staged = identity
 		u.status = "waiting_idle"
+		u.requestRecheck()
 	}()
 }
 

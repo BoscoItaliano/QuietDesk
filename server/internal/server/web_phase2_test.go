@@ -116,7 +116,7 @@ func TestWebPhaseTwoRelayRolesAndKeyRotation(t *testing.T) {
 }
 
 func TestWebRelayUpdatePolicyAndReportedVersion(t *testing.T) {
-	f := newFixture(t, false)
+	f := newFixtureWithOptions(t, false, func(*fixture, *Options) {})
 	f.now.Store(time.Now().Unix())
 	root := phaseBrowser(f, phaseAccount(t, f, "relay-update-root", "superadmin"))
 	admin := phaseBrowser(f, phaseAccount(t, f, "relay-update-admin", "admin"))
@@ -135,6 +135,9 @@ func TestWebRelayUpdatePolicyAndReportedVersion(t *testing.T) {
 	form.Del("csrf")
 	root.post(path, form, http.StatusForbidden)
 	view := phaseRequest(root, path, form, http.StatusOK).body
+	if !strings.Contains(view, "--usage-key-file /path/usage-key.txt --update-dir /var/lib/quietdesk-relay/updates") {
+		t.Fatal("generated relay flags did not enable managed updates")
+	}
 	if !strings.Contains(view, "自动下发：已开启") || !strings.Contains(view, "运行版本未知") || !strings.Contains(view, "等待节点首次心跳") {
 		t.Fatal("saving the management policy should not claim to know the running relay version")
 	}

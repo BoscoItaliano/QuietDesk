@@ -5,9 +5,11 @@
 {{define "relay-badge"}}<span class="badge status-dot {{if eq .State "ready"}}badge-ok{{else if eq .State "disabled"}}badge-neutral{{else if or (eq .State "unchecked") (eq .State "stale") (eq .State "draining")}}badge-warn{{else}}badge-danger{{end}}">{{template "relay-state" .}}</span>{{end}}
 
 {{define "relay-update-state"}}
-{{if not .Beat.At}}等待节点首次心跳
+{{if not .UsageConfigured}}请先配置用量密钥和 HTTPS 心跳
+{{else if not .Beat.At}}等待节点首次心跳
 {{else if not .BeatFresh}}等待节点重新上报
-{{else if not .Beat.ManagedUpdate}}节点尚未启用托管更新
+{{else if not .Beat.ManagedUpdate}}节点尚未启用托管更新，请检查启动参数中的 --update-dir 并重启节点
+{{else if .Beat.Draining}}节点正在下线
 {{else if eq .Beat.UpdateStatus "downloading"}}正在从管理端下载
 {{else if eq .Beat.UpdateStatus "waiting_idle"}}等待现有连接结束
 {{else if eq .Beat.UpdateStatus "download_failed"}}下载失败
