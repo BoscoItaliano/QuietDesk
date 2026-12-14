@@ -216,7 +216,7 @@ struct ScreenWallChecks {
     @MainActor
     private static func checkFocusedPreview(owner: AccountInstallationBinding, peer: UUID) async throws {
         let preview = FocusedDevicePreview()
-        let first = FocusedDevicePreview.Target.account(owner, peer), second = FocusedDevicePreview.Target.record(peer)
+        let first = FocusedDevicePreview.Target.record(peer), second = FocusedDevicePreview.Target.account(owner, peer)
         func jpeg(width: Int) throws -> Data {
             guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: 8, bitsPerSample: 8,
                 samplesPerPixel: 3, hasAlpha: false, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
@@ -227,45 +227,70 @@ struct ScreenWallChecks {
         let image = try AccountRouteRunner.decodePreview(valid)
         guard image.width == 16, image.height == 8, (try? AccountRouteRunner.decodePreview(valid.prefix(12))) == nil,
               (try? AccountRouteRunner.decodePreview(oversized)) == nil else { throw CheckFailure("Invalid preview JPEG accepted") }
-        var authorized = true, attempts: [FocusedDevicePreview.Target?] = [], cancelled = 0
+        var authorized = true, attempts: [FocusedDevicePreview.Target] = [], cancelled = 0
+        var completed = 0
         var pending: [Int: CheckedContinuation<DeviceCardPreview?, Never>] = [:]
         defer { for request in pending.values { request.resume(returning: nil) } }
-        func focus(_ target: FocusedDevicePreview.Target?) {
-            preview.focus(target) {
+        func select(_ target: FocusedDevicePreview.Target, focused: Bool = true) {
+            preview.update(.init(target: target, isFocused: focused)) {
                 let index = attempts.count
                 attempts.append(target)
                 // Deliver even after cancellation to exercise an already in-flight network or decoder callback.
                 let result: DeviceCardPreview? = await withCheckedContinuation { pending[index] = $0 }
+                completed += 1
                 if Task.isCancelled { cancelled += 1 }
                 return result
             }
         }
         let picture = DeviceCardPreview(image: image, isAuthorized: { authorized })
-        focus(first)
-        try await wait("Focused account device was never requested") { pending[0] != nil }
-        focus(first)
-        focus(second)
-        try await wait("Newly selected record was never requested") { pending[1] != nil }
+        let newerImage = try AccountRouteRunner.decodePreview(jpeg(width: 24))
+        let newerPicture = DeviceCardPreview(image: newerImage, isAuthorized: { authorized })
+        select(first)
+        try await wait("Focused record was never requested") { pending[0] != nil }
+        select(first)
+        select(second)
+        try await wait("Newly selected account device was never requested") { pending[1] != nil }
         pending.removeValue(forKey: 1)?.resume(returning: picture)
         try await wait("Focused device did not show its frame") { preview.image(for: second) != nil }
-        pending.removeValue(forKey: 0)?.resume(returning: picture)
+        pending.removeValue(forKey: 0)?.resume(returning: newerPicture)
         try await wait("Switching devices did not cancel the previous request") { cancelled == 1 }
         guard attempts == [first, second], preview.image(for: first) == nil, preview.image(for: second) === image else {
             throw CheckFailure("A duplicate or late response overwrote a different focused device")
         }
+        select(second, focused: false)
+        guard preview.image(for: second) === image else { throw CheckFailure("Losing focus cleared the snapshot") }
+        select(second)
+        select(second)
+        try await wait("Regaining focus did not request a new frame") { pending[2] != nil }
+        guard preview.image(for: second) === image else { throw CheckFailure("Refreshing cleared the previous frame") }
+        select(second, focused: false)
+        pending.removeValue(forKey: 2)?.resume(returning: newerPicture)
+        try await wait("Losing window focus did not cancel in-flight work") { cancelled == 2 }
+        guard attempts == [first, second, second], preview.image(for: second) === image else {
+            throw CheckFailure("A cancelled refresh altered the background snapshot")
+        }
+        select(second)
+        try await wait("Missing retry on focus") { pending[3] != nil }
+        pending.removeValue(forKey: 3)?.resume(returning: newerPicture)
+        try await wait("New snapshot did not replace the old frame") { preview.image(for: second) === newerImage }
+        select(second, focused: false)
+        select(second)
+        try await wait("Missing refresh after successful replacement") { pending[4] != nil }
+        pending.removeValue(forKey: 4)?.resume(returning: nil)
+        try await wait("Refresh failure was never delivered") { completed == 5 }
+        guard preview.image(for: second) === newerImage else { throw CheckFailure("A failed refresh cleared the snapshot") }
+        select(second, focused: false)
         authorized = false
         guard preview.image(for: second) == nil else { throw CheckFailure("Revoked preview remained visible") }
-        focus(nil)
         authorized = true
-        focus(second)
-        try await wait("Regaining focus did not request a new frame") { pending[2] != nil }
-        focus(nil)
-        pending.removeValue(forKey: 2)?.resume(returning: picture)
-        try await wait("Losing window focus did not cancel in-flight work") { cancelled == 2 }
-        guard attempts == [first, second, second], preview.image(for: second) == nil else {
-            throw CheckFailure("An unfocused device retained or fetched another image")
+        select(first, focused: false)
+        select(second, focused: false)
+        await Task.yield()
+        guard attempts == [first, second, second, second, second], preview.image(for: second) == nil else {
+            throw CheckFailure("An inactive selection fetched or kept another device's frame")
         }
-        print("PASS device hero selects one frame per focus, ignores late results and hides revoked content")
+        preview.update(nil)
+        print("PASS device hero keeps the last authorized snapshot across blur, refreshes once per focus and ignores late results")
     }
 
     private static func containsWatermark(_ image: CGImage) -> Bool {

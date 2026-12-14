@@ -118,15 +118,15 @@ struct ConnectionView: View {
 
     var body: some View {
         let selectedPeer = accountDevices?.first { $0.id == selectedAccountDeviceID }
-        let target: FocusedDevicePreview.Target? = {
-            guard windowState == .key, scenePhase == .active else { return nil }
-            if let selectedRecord { return .record(selectedRecord.id) }
+        let selection: FocusedDevicePreview.Selection? = {
+            let isFocused = windowState == .key && scenePhase == .active
+            if let selectedRecord { return .init(target: .record(selectedRecord.id), isFocused: isFocused) }
             if let selectedPeer, let owner = AccountInstallationBinding(snapshot: account.snapshot) {
-                return .account(owner, selectedPeer.id)
+                return .init(target: .account(owner, selectedPeer.id), isFocused: isFocused)
             }
             return nil
         }()
-        let previewImage = devicePreview.image(for: target)
+        let previewImage = devicePreview.image(for: selection?.target)
         ConnectionEntryView(
             records: displayedRecords,
             selectedRecord: selectedRecord,
@@ -309,14 +309,14 @@ struct ConnectionView: View {
             },
             previewImage: previewImage
         )
-        .onChange(of: target, initial: true) { _, focused in
-            devicePreview.focus(focused) { [models, selectedRecord] in
+        .onChange(of: selection, initial: true) { _, selection in
+            devicePreview.update(selection) { [models, selectedRecord] in
                 if let selectedRecord { return await models.devicePreview(for: selectedRecord) }
                 if let selectedPeer { return await models.devicePreview(for: selectedPeer) }
                 return nil
             }
         }
-        .onDisappear { devicePreview.focus(nil) }
+        .onDisappear { devicePreview.update(nil) }
         .safeAreaInset(edge: .top, spacing: 0) {
             HStack {
                 Spacer()

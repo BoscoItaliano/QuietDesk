@@ -8,27 +8,33 @@ final class FocusedDevicePreview: ObservableObject {
         case account(AccountInstallationBinding, UUID)
     }
 
-    private var target: Target?
+    struct Selection: Equatable {
+        let target: Target
+        let isFocused: Bool
+    }
+
+    private var selection: Selection?
     private var request: Task<Void, Never>?
     @Published private var preview: DeviceCardPreview?
 
-    func focus(_ newTarget: Target?, fetch: @escaping @MainActor () async -> DeviceCardPreview? = { nil }) {
-        guard newTarget != target else { return }
+    func update(_ newSelection: Selection?, fetch: @escaping @MainActor () async -> DeviceCardPreview? = { nil }) {
+        guard newSelection != selection else { return }
         request?.cancel()
         request = nil
-        target = newTarget
-        preview = nil
-        guard newTarget != nil else { return }
+        // Keep the current device's authorized frame until a refresh succeeds.
+        if newSelection?.target != selection?.target { preview = nil }
+        selection = newSelection
+        guard newSelection?.isFocused == true else { return }
         request = Task { [weak self] in
             guard !Task.isCancelled else { return }
             let result = await fetch()
-            guard !Task.isCancelled else { return }
-            self?.preview = result
-            self?.request = nil
+            guard !Task.isCancelled, let self else { return }
+            self.request = nil
+            if let result, result.image != nil { self.preview = result }
         }
     }
 
     func image(for visibleTarget: Target?) -> CGImage? {
-        visibleTarget == target ? preview?.image : nil
+        visibleTarget == selection?.target ? preview?.image : nil
     }
 }
