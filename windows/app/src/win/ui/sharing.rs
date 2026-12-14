@@ -128,10 +128,24 @@ impl Main {
         };
         let (commands, queue) = unbounded_channel();
         self.notices = Arc::default();
-        let (notices, window) = (self.notices.clone(), self.window.0 as isize);
+        // A retiring listener must never keep an approval or an input
+        // suspension alive, or wake a later listener using this same HWND.
+        let (notices, window) = (Arc::downgrade(&self.notices), self.window.0 as isize);
         let notify = move |notice: HostNotice| {
-            notices.lock().unwrap().push_back(notice);
-            let _ = unsafe { PostMessageW(Some(HWND(window as _)), WM_HOST_NOTICE, WPARAM(0), LPARAM(0)) };
+            let Some(notices) = notices.upgrade() else { return };
+            notices.send(
+                notice,
+                |previous, next| {
+                    matches!(
+                        (previous, next),
+                        (HostNotice::Participants(_), HostNotice::Participants(_))
+                            | (HostNotice::Session(HostEvent::Streaming(_)), HostNotice::Session(HostEvent::Streaming(_)))
+                            | (HostNotice::Session(HostEvent::RoundTrip(_)), HostNotice::Session(HostEvent::RoundTrip(_)))
+                    )
+                },
+                false,
+                || unsafe { PostMessageW(Some(HWND(window as _)), WM_HOST_NOTICE, WPARAM(0), LPARAM(0)).is_ok() },
+            );
         };
         self.runtime.spawn(serve_host_with_account(
             port,
@@ -174,8 +188,15 @@ impl Main {
     }
 
     pub(super) fn drain_host_notices(&mut self) {
-        let notices = std::mem::take(&mut *self.notices.lock().unwrap());
+        let source = Arc::downgrade(&self.notices);
+        let Ok(notices) = self.notices.take() else {
+            self.stop_sharing(L::inbox_overflow.text());
+            return self.alert(L::inbox_overflow.text());
+        };
         for notice in notices {
+            if !source.ptr_eq(&Arc::downgrade(&self.notices)) {
+                break;
+            }
             self.host_notice(notice);
         }
     }

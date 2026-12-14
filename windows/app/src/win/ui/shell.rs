@@ -300,7 +300,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             share_recovery: None,
             sharing: None,
             end_lock: None,
-            notices: Arc::new(Mutex::new(VecDeque::new())),
+            notices: Arc::default(),
             file_grants: Vec::new(),
             viewers: Vec::new(),
             updater,

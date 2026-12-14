@@ -239,6 +239,7 @@ messages! {
     pin_locked: "密码尝试次数过多，请稍后再试。", "Too many password attempts. Try again later.";
     secret_label: "对方的验证码或固定密码", "Remote verification code or password";
     recent_devices: "最近设备", "Recent devices";
+    inbox_overflow: "界面长时间未响应，为避免遗漏权限变化，已停止本次连接。", "The session stopped because the window could not keep up with permission changes.";
     share_inactive: "共享未开启", "Sharing is off";
     privacy_on: "正在共享 · 本机隐私屏已开启", "Sharing · privacy screen on";
     audio_muted: "正在共享 · 默认播放设备已静音", "Sharing · local sound muted";

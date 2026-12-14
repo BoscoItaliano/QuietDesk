@@ -79,6 +79,7 @@ const TOUCHPAD_TIMER: usize = 4;
 const CONTACT_TIMER: usize = 5;
 const GAMEPAD_TIMER: usize = 6;
 const METRICS_TIMER: usize = 7;
+const MAILBOX_TIMER: usize = 8;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 const MOVE_INTERVAL: Duration = Duration::from_millis(8);
 
@@ -99,7 +100,8 @@ struct Mailbox {
     local_identity: Option<DeviceIdentity>,
     window: isize,
     owner: isize,
-    events: Mutex<VecDeque<Notice>>,
+    events: crate::native_inbox::Inbox<Notice>,
+    missed_end: AtomicBool,
     pin_prompt: Mutex<Option<(bool, tokio::sync::oneshot::Sender<String>)>>,
     screenshot: Mutex<screenshot::Session>,
     records: Arc<Mutex<RecordUpdates>>,
@@ -137,8 +139,24 @@ struct RecordUpdates {
 }
 
 impl Mailbox {
-    fn post(&self, message: u32) {
-        let _ = unsafe { PostMessageW(Some(HWND(self.window as _)), message, WPARAM(0), LPARAM(0)) };
+    fn post(&self, message: u32) -> bool {
+        unsafe { PostMessageW(Some(HWND(self.window as _)), message, WPARAM(0), LPARAM(0)).is_ok() }
+    }
+
+    fn enqueue(&self, notice: Notice) {
+        let retry = matches!(notice, Notice::Retry { .. });
+        self.events.send(
+            notice,
+            |previous, next| {
+                matches!(
+                    (previous, next),
+                    (Notice::Session(ViewerEvent::Cursor(_)), Notice::Session(ViewerEvent::Cursor(_)))
+                        | (Notice::Session(ViewerEvent::RoundTrip(_)), Notice::Session(ViewerEvent::RoundTrip(_)))
+                )
+            },
+            retry,
+            || self.post(WM_SESSION_EVENT),
+        );
     }
 
     fn records_ready(&self) {
@@ -204,13 +222,11 @@ impl ViewerSink for Mailbox {
                 self.records_ready();
             }
         }
-        self.events.lock().unwrap().push_back(Notice::QualitySelection(scenario, applied));
-        self.post(WM_SESSION_EVENT);
+        self.enqueue(Notice::QualitySelection(scenario, applied));
     }
 
     fn system_audio_layout(&self, layout: AudioLayout) {
-        self.events.lock().unwrap().push_back(Notice::AudioLayout(layout));
-        self.post(WM_SESSION_EVENT);
+        self.enqueue(Notice::AudioLayout(layout));
     }
 
     fn event(&self, event: ViewerEvent) {
@@ -229,25 +245,15 @@ impl ViewerSink for Mailbox {
             self.records_ready();
         }
         self.screenshot.lock().unwrap().observe(&event);
-        let mut events = self.events.lock().unwrap();
-        // A newer snapshot includes the previous shape and position. One pending notification suffices.
-        if matches!(event, ViewerEvent::Cursor(_)) && matches!(events.back(), Some(Notice::Session(ViewerEvent::Cursor(_)))) {
-            *events.back_mut().unwrap() = Notice::Session(event);
-            return;
-        }
-        events.push_back(Notice::Session(event));
-        drop(events);
-        self.post(WM_SESSION_EVENT);
+        self.enqueue(Notice::Session(event));
     }
 
     fn pdf_print_event(&self, event: PrintEvent) {
-        self.events.lock().unwrap().push_back(Notice::Print(event));
-        self.post(WM_SESSION_EVENT);
+        self.enqueue(Notice::Print(event));
     }
 
     fn account_route(&self, label: String) {
-        self.events.lock().unwrap().push_back(Notice::AccountRoute(label));
-        self.post(WM_SESSION_EVENT);
+        self.enqueue(Notice::AccountRoute(label));
     }
 
     fn account_identity(&self, device: quietdesk_core::account::AccountDevice, trust: Option<quietdesk_core::account::AccountCredential>) {
@@ -255,13 +261,16 @@ impl ViewerSink for Mailbox {
     }
 
     fn account_tools(&self, route: Option<ViewerToolsRoute>) {
-        self.events.lock().unwrap().push_back(Notice::AccountTools(route));
-        self.post(WM_SESSION_EVENT);
+        self.enqueue(Notice::AccountTools(route));
     }
 
     fn unattended_pin(&self, incorrect: bool, reply: tokio::sync::oneshot::Sender<String>) {
         *self.pin_prompt.lock().unwrap() = Some((incorrect, reply));
-        self.post(WM_UNATTENDED_PIN);
+        if !self.post(WM_UNATTENDED_PIN) {
+            // Closing the reply cancels the request instead of leaving the
+            // connection stuck indefinitely with no prompt to respond to.
+            self.pin_prompt.lock().unwrap().take();
+        }
     }
 
     fn id_secret_required(&self) {
@@ -270,8 +279,7 @@ impl ViewerSink for Mailbox {
 
     fn tailnet_route(&self, route: Option<TailnetRoute>) {
         self.records.lock().unwrap().tailnet = route.as_ref().map(|route| (route.source, route.control_url.clone()));
-        self.events.lock().unwrap().push_back(Notice::TailnetRoute(route));
-        self.post(WM_SESSION_EVENT);
+        self.enqueue(Notice::TailnetRoute(route));
     }
 
     fn retry(&self, status: RetryStatus) {
@@ -287,11 +295,7 @@ impl ViewerSink for Mailbox {
             self.generation.fetch_add(1, Ordering::AcqRel) + 1
         };
         let serial = self.frame.lock().unwrap().serial;
-        let mut events = self.events.lock().unwrap();
-        events.clear();
-        events.push_back(Notice::Retry { status, serial, generation });
-        drop(events);
-        self.post(WM_SESSION_EVENT);
+        self.enqueue(Notice::Retry { status, serial, generation });
     }
 
     fn media_receiving(&self, stream: Option<MediaStreamId>) {
@@ -644,7 +648,8 @@ fn open_window(
             window: window.0 as isize,
             owner: owner.0 as isize,
             pin_prompt: Mutex::new(None),
-            events: Mutex::new(VecDeque::new()),
+            events: Default::default(),
+            missed_end: AtomicBool::new(false),
             screenshot: Mutex::default(),
             records: records.clone(),
             frame: frame.clone(),
@@ -770,6 +775,9 @@ fn open_window(
         canvas.chrome.enable_button(TOOL_DISPLAY, false);
         canvas.layout_chrome();
         SetWindowLongPtrW(window, GWLP_USERDATA, Box::into_raw(canvas) as isize);
+        // A full Win32 message queue can reject even the final session post.
+        // Check only for rejected posts, never replicate delivered messages.
+        SetTimer(Some(window), MAILBOX_TIMER, 1000, None);
         let _ = ShowWindow(window, SW_SHOW);
         runtime.spawn(async move {
             let session = super::app::run_prepared_viewer(launch, quality, enabled, queue, frame, mailbox.clone());
@@ -785,7 +793,9 @@ fn open_window(
             };
             mailbox.screenshot.lock().unwrap().reset();
             *mailbox.ended.lock().unwrap() = Some(end);
-            mailbox.post(WM_SESSION_ENDED);
+            if !mailbox.post(WM_SESSION_ENDED) {
+                mailbox.missed_end.store(true, Ordering::Release);
+            }
         });
         Ok(ViewerWindow { window, records })
     }
@@ -2558,7 +2568,13 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 let _ = PostMessageW(Some(canvas.owner), WM_ID_SECRET_REQUIRED, WPARAM(window.0 as usize), LPARAM(0));
             }
             WM_SESSION_EVENT => {
-                let events = std::mem::take(&mut *canvas.mailbox.events.lock().unwrap());
+                let Ok(events) = canvas.mailbox.events.take() else {
+                    if !canvas.closing {
+                        canvas.disconnect();
+                        MessageBoxW(Some(window), L::inbox_overflow.wide(), w!("QuietDesk"), MB_OK | MB_ICONWARNING);
+                    }
+                    return LRESULT(0);
+                };
                 if !canvas.closing {
                     for event in events {
                         match event {
@@ -2767,6 +2783,15 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 return DefWindowProcW(window, message, wparam, lparam);
             }
             WM_TIMER if wparam.0 == GAMEPAD_TIMER => canvas.poll_gamepads(),
+            WM_TIMER if wparam.0 == MAILBOX_TIMER => {
+                if canvas.mailbox.missed_end.swap(false, Ordering::AcqRel) {
+                    if !canvas.mailbox.post(WM_SESSION_ENDED) {
+                        canvas.mailbox.missed_end.store(true, Ordering::Release);
+                    }
+                } else if !canvas.closing && canvas.mailbox.events.stranded() {
+                    canvas.mailbox.post(WM_SESSION_EVENT);
+                }
+            }
             WM_TIMER if wparam.0 == METRICS_TIMER => canvas.update_session_metrics(),
             WM_TIMER if wparam.0 == CONTACT_TIMER => canvas.contact_heartbeat(),
             WM_MOVE | WM_ENTERSIZEMOVE | WM_ENTERMENULOOP | WM_CANCELMODE
@@ -3039,6 +3064,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 let _ = DestroyWindow(window);
             }
             WM_NCDESTROY => {
+                let _ = KillTimer(Some(window), MAILBOX_TIMER);
                 canvas.diagnostic.ended(false);
                 canvas.disconnect();
                 canvas.release();

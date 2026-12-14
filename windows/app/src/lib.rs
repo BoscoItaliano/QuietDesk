@@ -19,3 +19,6 @@ mod capture_policy;
 
 #[cfg(any(windows, test))]
 mod home_layout;
+
+#[cfg(any(windows, test))]
+mod native_inbox;

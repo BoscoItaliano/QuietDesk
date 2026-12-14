@@ -248,7 +248,7 @@ struct Main {
     /// Present while this PC is shared; closing it stops the listener and ends the session.
     sharing: Option<UnboundedSender<HostCommand>>,
     end_lock: Option<Arc<super::session_effects::EndLock>>,
-    notices: Arc<Mutex<VecDeque<HostNotice>>>,
+    notices: Arc<crate::native_inbox::Inbox<HostNotice>>,
     file_grants: Vec<super::file_viewer::IncomingGrant>,
     viewers: Vec<(canvas::ViewerWindow, Option<ViewerHistory>)>,
     updater: super::update::WindowUpdater,

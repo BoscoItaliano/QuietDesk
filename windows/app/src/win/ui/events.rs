@@ -27,6 +27,9 @@ impl Main {
             }
             WM_TIMER if wparam.0 == TIMER_UPDATE_TICK => self.tick_updater(),
             WM_TIMER if wparam.0 == TIMER_TAILNET_TICK => {
+                if self.notices.stranded() {
+                    self.drain_host_notices();
+                }
                 for source in self.tailnet.tick() {
                     self.set_tailnet_enabled(source, false);
                 }
