@@ -450,6 +450,7 @@ struct DeskView: View {
     @State private var sidebarCollapsed = false
     @State private var dismissedClipboardStatus = ""
     @State private var dismissedReceptionID: UUID?
+    @State private var dismissedShortcutPermission: PermissionGuide.Kind?
     @State private var clipboardNoticeRevision: UInt64 = 0
     @State private var titlebarLeadingInset: CGFloat = 78
 
@@ -1459,6 +1460,14 @@ struct DeskView: View {
         }
         .overlay(alignment: .top) {
             VStack(spacing: 8) {
+                if model.controlling, model.effectiveViewerCanControl, !model.sessionInputSuspended,
+                   let missing = model.missingShortcutPermission, missing != dismissedShortcutPermission {
+                    sessionNotice("\(missing.shortcutStatus)。请到「控制中心 → 键盘与快捷键」设置。", symbol: "keyboard")
+                        .task(id: missing) {
+                            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                            dismissedShortcutPermission = missing
+                        }
+                }
                 if let notice = model.unlockNotice {
                     sessionNotice(notice, symbol: model.unlockWorking ? "lock" : "lock.open")
                 }
@@ -1469,6 +1478,8 @@ struct DeskView: View {
                     sessionNotice(notice, symbol: model.remoteTypingWorking ? "keyboard.badge.ellipsis" : "keyboard")
                 }
             }
+            .onChange(of: model.connectedSince) { dismissedShortcutPermission = nil }
+            .onChange(of: model.missingShortcutPermission) { dismissedShortcutPermission = nil }
             .padding(.top, immersive ? ((fullScreenToolbarVisible && currentFullScreenToolbarEdge == .top) ? fullScreenToolbarBottom + 12 : 24) : 16)
             .allowsHitTesting(false)
         }

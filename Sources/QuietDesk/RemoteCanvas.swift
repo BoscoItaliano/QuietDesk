@@ -726,8 +726,7 @@ final class RemoteCanvas: NSView {
     let capsLockMonitor = CapsLockMonitor()
     private let systemShortcutMonitor = SystemShortcutMonitor()
     private var shortcutSessionActive = false
-    private var shortcutAccessibility = false
-    private var shortcutInputMonitoring = false
+    private var missingShortcutPermission: PermissionGuide.Kind?
     private var shortcutStartAttempted = false
     private var shortcutStatus: (String, Bool)?
     var onSystemShortcutStatus: ((String, Bool) -> Void)? {
@@ -1590,9 +1589,9 @@ final class RemoteCanvas: NSView {
 
     func updateSystemShortcutCapture(sessionActive: Bool, accessibility: Bool, inputMonitoring: Bool, retry: Bool = false) {
         shortcutSessionActive = sessionActive
-        shortcutAccessibility = accessibility
-        shortcutInputMonitoring = inputMonitoring
-        reconcileSystemShortcutCapture(retry: retry)
+        let previous = missingShortcutPermission
+        missingShortcutPermission = .missingKeyboardPermission(accessibility: accessibility, inputMonitoring: inputMonitoring)
+        reconcileSystemShortcutCapture(retry: retry || previous != missingShortcutPermission)
     }
 
     /// System shortcuts are captured in a window as well, not only in full screen; the viewer's choice.
@@ -1618,7 +1617,7 @@ final class RemoteCanvas: NSView {
     private var shortcutScope: SystemShortcutScope {
         SystemShortcutScope(sessionActive: shortcutSessionActive, canControl: canControl,
             fullScreen: window?.styleMask.contains(.fullScreen) == true,
-            keyWindow: NSApp?.isActive == true && window?.isKeyWindow == true,
+            keyWindow: isApplicationActive() && window?.isKeyWindow == true,
             canvasFocused: window?.firstResponder === self,
             capturesInWindow: capturesSystemShortcutsInWindow,
             capturesSystemShortcuts: capturesSystemShortcuts)
@@ -1626,6 +1625,8 @@ final class RemoteCanvas: NSView {
 
     private var shortcutIdleStatus: String {
         guard capturesSystemShortcuts else { return "已关闭：系统快捷键保留在本机执行" }
+        // Opening settings releases focus. Keep the missing permission visible there until it takes effect.
+        if let missingShortcutPermission { return missingShortcutPermission.shortcutStatus }
         let exceptionNote = shortcutPreferences.localExceptions.isEmpty ? "" : "（已配置 \(shortcutPreferences.localExceptions.count) 项例外）"
         return capturesSystemShortcutsInWindow
             ? "控制画面获得焦点后转发系统快捷键\(exceptionNote)"
@@ -1660,11 +1661,11 @@ final class RemoteCanvas: NSView {
             }
             return
         }
-        guard shortcutAccessibility, shortcutInputMonitoring else {
+        if let missingShortcutPermission {
             if systemShortcutMonitor.isRunning { releaseControl() }
             else { systemShortcutMonitor.stop() }
             shortcutStartAttempted = false
-            publishShortcutStatus("系统快捷键转发等待本机辅助功能和输入监控生效，请重新检测", running: false)
+            publishShortcutStatus(missingShortcutPermission.shortcutStatus, running: false)
             return
         }
         guard !SystemShortcutMonitor.secureInputActive else {

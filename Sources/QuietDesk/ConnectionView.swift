@@ -83,9 +83,10 @@ struct ConnectionView: View {
         let capsTitle = !model.capsLockEnabled
             ? "未启用"
             : (model.capsLockRunning ? "已就绪" : "尚未就绪")
-        let shortcutsTitle = model.localAccessibility && model.localInputMonitoring
-            ? "已就绪"
-            : "尚未就绪"
+        let shortcutsTitle: String
+        if !model.forwardsSystemShortcuts { shortcutsTitle = "已关闭" }
+        else if let missing = model.missingShortcutPermission { shortcutsTitle = "本机\(missing.title)未生效" }
+        else { shortcutsTitle = "本机权限已生效" }
         let clipboardTitle = model.clipboardEnabled
             ? "已开启"
             : "已关闭"
@@ -93,7 +94,7 @@ struct ConnectionView: View {
             capsLockTitle: capsTitle,
             capsLockReady: model.capsLockEnabled && model.capsLockRunning,
             shortcutsTitle: shortcutsTitle,
-            shortcutsReady: model.localAccessibility && model.localInputMonitoring,
+            shortcutsReady: model.forwardsSystemShortcuts && model.missingShortcutPermission == nil,
             clipboardTitle: clipboardTitle,
             clipboardReady: model.clipboardEnabled
         )

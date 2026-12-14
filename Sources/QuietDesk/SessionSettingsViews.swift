@@ -309,6 +309,14 @@ private struct ConnectionSettingsActions: View {
     }
 }
 
+private extension DeskModel {
+    var systemShortcutPreferenceDetail: String {
+        if keyboardShortcutOverride == false { return "此设备已设为在本机执行，可在「键盘与快捷键」中更改。" }
+        if keyboardShortcutOverride == true { return "此设备已单独设为转发给远端。" }
+        return "开启后，点按远程画面可转发 ⌘Tab 等组合键。需要本机的辅助功能和输入监控权限。"
+    }
+}
+
 private struct ConnectionOptionsSections: View {
     // Grouped by what a setting affects: what is seen and heard, what is typed, pointed and copied, and how
     // the connection behaves. Each group ends by saying which of its settings outlast this session.
@@ -579,11 +587,14 @@ private struct ConnectionOptionsSections: View {
             VStack(alignment: .leading, spacing: 6) {
                 compactToggleRow(
                     "发送系统快捷键到被控端",
-                    detail: "开启时，系统快捷键（如 Command+Tab）将传给被控端。可通过「配置快捷键」配置例外的按键。",
+                    detail: model.missingShortcutPermission?.shortcutStatus ?? model.systemShortcutPreferenceDetail,
                     isOn: $model.sendSystemShortcutsToRemote
                 )
                 HStack(spacing: 8) {
-                    if !model.shortcutPreferences.localExceptions.isEmpty {
+                    if let missing = model.missingShortcutPermission {
+                        Button("打开\(missing.title)设置…", action: model.openMissingShortcutPermission)
+                            .buttonStyle(DeskButtonStyle(.quiet, compact: true))
+                    } else if !model.shortcutPreferences.localExceptions.isEmpty {
                         Text("已配置 \(model.shortcutPreferences.localExceptions.count) 项例外")
                             .font(.caption)
                             .foregroundStyle(DeskPalette.secondary)
@@ -947,6 +958,12 @@ struct SessionControlsView: View {
     var openDisplayOverview: ((Bool) -> Void)? = nil
     var endSession: (() -> Void)? = nil
 
+    private var keyboardSummary: String {
+        if let missing = model.missingShortcutPermission { return "\(missing.title)未生效" }
+        if !model.capsLockEnabled { return "Caps Lock 关闭" }
+        return model.capsLockRunning ? "Caps Lock 已就绪" : "Caps Lock 待生效"
+    }
+
     private var presentation: SessionToolsPresentation {
         SessionToolsPresentation(connected: model.connected, reconnecting: model.reconnecting,
             hasSession: model.active || model.working || model.reconnecting,
@@ -954,7 +971,7 @@ struct SessionControlsView: View {
             control: SessionControlPresentation(reconnecting: model.reconnecting, sessionPaused: model.sessionPaused,
                 inputSuspended: model.sessionInputSuspended, canControl: model.canControl, controlling: model.controlling,
                 localViewOnly: model.viewerViewOnlyLock),
-            keyboardSummary: "Caps Lock " + (!model.capsLockEnabled ? "关闭" : model.capsLockRunning ? "已就绪" : "待生效"),
+            keyboardSummary: keyboardSummary,
             fileTransferAvailable: model.activeAccountFileTransferTarget != nil || model.selectedFileTransferRecord != nil || model.activeFileTransferDraft != nil,
             standaloneServicesAvailable: !model.isDesktopIDSession)
     }
@@ -1205,8 +1222,7 @@ private struct CapsLockDetails: View {
                     }
                 }
                 Divider()
-                DeskSettingsRow(title: "发送系统快捷键到被控端",
-                                detail: "开启时，系统快捷键（如 Command+Tab）将传给被控端。可通过「配置快捷键」配置例外的按键。") {
+                DeskSettingsRow(title: "发送系统快捷键到被控端", detail: model.systemShortcutPreferenceDetail) {
                     HStack(spacing: 8) {
                         Button("配置快捷键") {
                             model.releaseControlForLocalUI()
@@ -1220,11 +1236,18 @@ private struct CapsLockDetails: View {
                     }
                 }
                 Divider()
-                DeskSettingsRow(title: "系统快捷键状态") {
-                    Text(model.systemShortcutStatus)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(model.systemShortcutsRunning ? DeskPalette.emerald : DeskPalette.secondary)
-                        .multilineTextAlignment(.trailing)
+                if let missing = model.missingShortcutPermission {
+                    DeskSettingsRow(title: "系统快捷键状态", detail: missing.shortcutStatus) {
+                        Button("打开\(missing.title)设置…", action: model.openMissingShortcutPermission)
+                            .buttonStyle(DeskButtonStyle(.secondary, compact: true))
+                    }
+                } else {
+                    DeskSettingsRow(title: "系统快捷键状态") {
+                        Text(model.systemShortcutStatus)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(model.systemShortcutsRunning ? DeskPalette.emerald : DeskPalette.secondary)
+                            .multilineTextAlignment(.trailing)
+                    }
                 }
                 if model.canEditDeviceKeyboardPreset {
                     Divider()

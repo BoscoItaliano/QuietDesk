@@ -1,6 +1,5 @@
 import AppKit
 import Carbon
-import IOKit.hid
 import QuietDeskCore
 
 @MainActor
@@ -17,13 +16,18 @@ final class SystemShortcutMonitor {
     static var secureInputActive: Bool { IsSecureEventInputEnabled() }
     var isRunning: Bool { tap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false }
 
+    private static var unavailableReason: String? {
+        if let missing = PermissionGuide.Kind.missingKeyboardPermission(
+            accessibility: PermissionGuide.Kind.accessibility.isEffective,
+            inputMonitoring: PermissionGuide.Kind.inputMonitoring.isEffective
+        ) { return missing.shortcutStatus }
+        return secureInputActive ? "本机安全输入已开启，系统快捷键转发暂不可用" : nil
+    }
+
     func start() throws {
         if isRunning { return }
         stop()
-        guard AXIsProcessTrusted(), IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted else {
-            throw DeskError.invalid("系统快捷键转发等待本机辅助功能和输入监控生效")
-        }
-        guard !Self.secureInputActive else { throw DeskError.invalid("本机安全输入已开启，系统快捷键转发暂不可用") }
+        if let reason = Self.unavailableReason { throw DeskError.invalid(reason) }
         let mask = (CGEventMask(1) << CGEventType.keyDown.rawValue)
             | (CGEventMask(1) << CGEventType.keyUp.rawValue)
             | (CGEventMask(1) << CGEventType.flagsChanged.rawValue)
@@ -39,10 +43,9 @@ final class SystemShortcutMonitor {
                     }
                     let scope = monitor.scope()
                     guard scope.isActive else { monitor.routing.reset(); return Unmanaged.passUnretained(event) }
-                    guard AXIsProcessTrusted(), IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted,
-                          !SystemShortcutMonitor.secureInputActive else {
+                    if let reason = SystemShortcutMonitor.unavailableReason {
                         monitor.routing.reset()
-                        monitor.onFailure?("系统快捷键转发的权限或安全输入状态已变化，请重新检测")
+                        monitor.onFailure?(reason)
                         return Unmanaged.passUnretained(event)
                     }
                     let kind: RemoteInput.Kind

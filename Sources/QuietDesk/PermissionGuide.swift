@@ -7,6 +7,16 @@ final class PermissionGuide: NSWindowController {
     enum Kind {
         case screenRecording, accessibility, inputMonitoring
 
+        static func missingKeyboardPermission(accessibility: Bool, inputMonitoring: Bool) -> Self? {
+            if !accessibility { return .accessibility }
+            if !inputMonitoring { return .inputMonitoring }
+            return nil
+        }
+
+        var shortcutStatus: String {
+            "本机「\(title)」未生效，系统快捷键仍在本机执行"
+        }
+
         var title: String {
             switch self {
             case .screenRecording: return "屏幕录制"

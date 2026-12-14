@@ -51,7 +51,7 @@ struct PermissionNextStep: Equatable {
                 action: .recheck)
         }
         return Self(title: capsEnabled ? "本机 Caps Lock 监听已就绪" : "本机权限已生效，Caps Lock 转发未开启",
-            detail: "监听状态只代表本机准备情况。实际转发还需对端支持并允许控制；系统快捷键仅在画面聚焦且监听生效时捕获（默认只在全屏），安全输入开启时暂停。",
+            detail: "实际转发还需对端支持并允许控制。窗口和全屏下都要先点按远程画面，系统快捷键监听生效后才会转发。安全输入开启时暂停转发。",
             action: nil)
     }
 

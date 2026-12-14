@@ -391,10 +391,29 @@ final class DeskModel: ObservableObject, Identifiable {
         applyKeyboardShortcutOverride()
     }
 
+    var forwardsSystemShortcuts: Bool { keyboardShortcutOverride ?? sendSystemShortcutsToRemote }
+
+    var missingShortcutPermission: PermissionGuide.Kind? {
+        guard forwardsSystemShortcuts else { return nil }
+        return .missingKeyboardPermission(accessibility: localAccessibility, inputMonitoring: localInputMonitoring)
+    }
+
     private func applyKeyboardShortcutOverride() {
-        let forward = keyboardShortcutOverride ?? sendSystemShortcutsToRemote
-        canvas.capturesSystemShortcuts = forward
-        canvas.capturesSystemShortcutsInWindow = forward
+        canvas.capturesSystemShortcuts = forwardsSystemShortcuts
+        canvas.capturesSystemShortcutsInWindow = forwardsSystemShortcuts
+    }
+
+    func openMissingShortcutPermission() {
+        guard let missing = missingShortcutPermission else { return }
+        releaseControlByChoice()
+        openPermissionSettings(missing)
+    }
+
+    private func refreshSystemShortcutCapture(retry: Bool = false) {
+        canvas.updateSystemShortcutCapture(
+            sessionActive: mode == .viewer && connected && effectiveViewerCanControl && !sessionInputSuspended && !desktopActionWorking,
+            accessibility: localAccessibility, inputMonitoring: localInputMonitoring, retry: retry
+        )
     }
 
     var mediaTCPOnly: Bool {
@@ -2071,8 +2090,7 @@ final class DeskModel: ObservableObject, Identifiable {
             if controlled != sessions.contains(where: { $0.hostSession.canControl }) { publishInboundSessions() }
         }
 
-        canvas.updateSystemShortcutCapture(sessionActive: mode == .viewer && connected && effectiveViewerCanControl && !sessionInputSuspended && !desktopActionWorking,
-            accessibility: accessibility, inputMonitoring: inputMonitoring, retry: retryCapsLock)
+        refreshSystemShortcutCapture(retry: retryCapsLock)
         guard mode == .viewer, capsLockEnabled else {
             canvas.capsLockMonitor.stop()
             canvas.usesCapsLockActions = false
@@ -2200,11 +2218,6 @@ final class DeskModel: ObservableObject, Identifiable {
             }
         }
         refreshViewerControl()
-        canvas.updateSystemShortcutCapture(
-            sessionActive: connected && effectiveViewerCanControl && !sessionInputSuspended && !desktopActionWorking,
-            accessibility: localAccessibility,
-            inputMonitoring: localInputMonitoring
-        )
         canvas.usesCapsLockActions = capsLockRunning && capsLockEnabled && supportsInputActions && effectiveViewerCanControl && !sessionInputSuspended && !desktopActionWorking
         if connected {
             status = locked
@@ -6218,6 +6231,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private func refreshViewerControl() {
         canvas.canControl = effectiveViewerCanControl
         reconcileInputOnly()
+        refreshSystemShortcutCapture()
     }
 
     /// Leaves input-only control as soon as one of its conditions is gone, so the picture comes back.
@@ -8268,8 +8282,7 @@ final class DeskModel: ObservableObject, Identifiable {
             canvas.canControl = effectiveViewerCanControl
             controlStatusUpdatesEnabled = hello.controlStatusUpdates == true
             if controlStatusUpdatesEnabled { peer.send(Message(.controlStatus)) }
-            canvas.updateSystemShortcutCapture(sessionActive: mode == .viewer && connected && effectiveViewerCanControl && !sessionInputSuspended && !desktopActionWorking,
-                accessibility: localAccessibility, inputMonitoring: localInputMonitoring, retry: false)
+            refreshSystemShortcutCapture()
             refreshPermissionsAsync(retryCapsLock: true)
             canvas.remoteSize = CGSize(width: hello.width, height: hello.height)
             resolution = "\(hello.width) × \(hello.height)"
@@ -9898,8 +9911,7 @@ final class DeskModel: ObservableObject, Identifiable {
             sessionPauseWorking = hostSession.pauseTask != nil
             hostSession.serialBridge.accessChanged()
         }
-        canvas.updateSystemShortcutCapture(sessionActive: mode == .viewer && connected && effectiveViewerCanControl && !sessionInputSuspended && !desktopActionWorking,
-            accessibility: localAccessibility, inputMonitoring: localInputMonitoring)
+        refreshSystemShortcutCapture()
         canvas.usesCapsLockActions = capsLockRunning && capsLockEnabled && supportsInputActions && effectiveViewerCanControl && !sessionInputSuspended && !desktopActionWorking
         canvas.pointerInputSuspended = sessionInputSuspended || desktopActionWorking
         if mode == .viewer { viewerSession.audioPlayer?.setPaused(sessionInputSuspended || inputOnlyActive) }

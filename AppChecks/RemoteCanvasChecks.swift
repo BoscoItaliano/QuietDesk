@@ -1039,6 +1039,44 @@ private struct RemoteCanvasChecks {
                         "Capsule status hit-testing leaked or blocked remote canvas")
         }
 
+        run("System shortcuts report the controller's missing permission even after opening settings releases focus") {
+            final class ShortcutCheckWindow: NSWindow {
+                override var isKeyWindow: Bool { true }
+            }
+            let canvas = RemoteCanvas(frame: NSRect(x: 0, y: 0, width: 400, height: 300),
+                                      videoLayer: AVSampleBufferDisplayLayer(), mouseAssociator: SystemMouseCursorAssociator(),
+                                      isApplicationActive: { true })
+            let window = ShortcutCheckWindow(contentRect: canvas.bounds, styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            window.contentView = canvas
+            canvas.canControl = true
+            canvas.capturesSystemShortcutsInWindow = true
+            var status = ""
+            var running = false
+            canvas.onSystemShortcutStatus = { status = $0; running = $1 }
+
+            try require(window.makeFirstResponder(canvas), "Cannot focus the synthetic session")
+            canvas.updateSystemShortcutCapture(sessionActive: true, accessibility: true, inputMonitoring: false)
+            try require(!running && status.contains("输入监控") && !status.contains("辅助功能"),
+                        "The focused session did not identify the missing permission: \(status)")
+            canvas.releaseControl()
+            canvas.updateSystemShortcutCapture(sessionActive: true, accessibility: true, inputMonitoring: false, retry: true)
+            try require(!running && status.contains("输入监控") && !status.contains("辅助功能") && status.contains("本机执行"),
+                        "Opening keyboard settings hid the controller's missing Input Monitoring access: \(status)")
+
+            canvas.updateSystemShortcutCapture(sessionActive: true, accessibility: false, inputMonitoring: true)
+            try require(!running && status.contains("辅助功能") && !status.contains("输入监控"),
+                        "An unfocused permission refresh kept the previous failure: \(status)")
+            canvas.capturesSystemShortcuts = false
+            try require(!running && status.contains("已关闭"), "A disabled shortcut preference asked for access")
+            canvas.capturesSystemShortcuts = true
+            try require(!running && status.contains("辅助功能"), "Re-enabling shortcuts lost the missing permission")
+            canvas.updateSystemShortcutCapture(sessionActive: true, accessibility: true, inputMonitoring: true)
+            try require(!running && status.contains("焦点") && window.firstResponder !== canvas,
+                        "Granting both permissions kept a stale failure or seized the keyboard: \(status)")
+        }
+
         run("Keyboard routing follows the actual first responder and rejects other windows") {
             let canvas = RemoteCanvas(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
             let window = NSWindow(contentRect: canvas.bounds, styleMask: .borderless, backing: .buffered, defer: false)

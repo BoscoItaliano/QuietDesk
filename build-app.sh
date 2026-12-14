@@ -96,7 +96,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSMicrophoneUsageDescription</key><string>仅在你按住说话时，将麦克风语音发送给已获准的会话参与者。</string>
   <key>NSScreenCaptureUsageDescription</key><string>用于将这台 Mac 的屏幕传输到你自己的另一台 Mac。</string>
   <key>NSLocalNetworkUsageDescription</key><string>用于与你自己的另一台 Mac 建立远程桌面连接。</string>
-  <key>NSInputMonitoringUsageDescription</key><string>仅在远程画面聚焦时处理 Caps Lock，并在全屏控制时转发系统快捷键。</string>
+  <key>NSInputMonitoringUsageDescription</key><string>仅在远程画面聚焦时，按你的设置处理 Caps Lock 并转发系统快捷键。</string>
   <key>NSAppleEventsUsageDescription</key><string>仅在你从已配对的控制端手动确认执行“重启电脑”或“关机”时，向系统登录窗口请求正常重启或关机。</string>
 </dict></plist>
 PLIST
