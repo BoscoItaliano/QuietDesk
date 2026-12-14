@@ -97,6 +97,7 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 		features.PlatformRelay, features.IDConnect = false, false
 		if settings.PlatformRelay {
 			features.PlatformRelay, err = services.Relay.Available(ctx)
+			features.RelayReselect = features.PlatformRelay
 		}
 		if err == nil && settings.IDConnect {
 			features.IDConnect = features.PlatformRelay

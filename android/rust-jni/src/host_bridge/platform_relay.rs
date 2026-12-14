@@ -86,6 +86,7 @@ pub(super) async fn run(instance: Arc<MobileHostInstance>, local_port: u16) {
             },
         };
         let node = issued.route.node.clone();
+        let installed = issued.route.clone();
         let (status, mut changes) = watch::channel(RelayHostStatus::Connecting);
         let Ok(registration) = registration(kernel.clone(), issued, status, local_port) else {
             continue;
@@ -93,6 +94,8 @@ pub(super) async fn run(instance: Arc<MobileHostInstance>, local_port: u16) {
         let relay = Arc::new(registration);
         *instance.platform_relay.lock().unwrap() = Some(relay.clone());
         let mut reported = None;
+        let mut refresh = tokio::time::interval(Duration::from_secs(38));
+        refresh.tick().await;
         loop {
             let online = *changes.borrow_and_update() == RelayHostStatus::Online;
             let valid = {
@@ -117,6 +120,13 @@ pub(super) async fn run(instance: Arc<MobileHostInstance>, local_port: u16) {
                 _ = stop.wait_for(|value| *value) => break,
                 updated = states.changed() => if updated.is_err() { break; },
                 changed = changes.changed() => if changed.is_err() { break; },
+                _ = refresh.tick(), if !online => {
+                    if let Ok(next) = ticket(&kernel).await {
+                        if !account_session::same_relay(&installed, &next.route) {
+                            break;
+                        }
+                    }
+                }
             }
         }
         relay.stop();

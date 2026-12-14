@@ -33,6 +33,7 @@ type ServerFeatures struct {
 	Organizations       bool  `json:"organizations,omitempty"`
 	PlatformNetwork     bool  `json:"platformNetwork"`
 	PlatformRelay       bool  `json:"platformRelay"`
+	RelayReselect       bool  `json:"relayReselect,omitempty"`
 	IDConnect           bool  `json:"idConnect"`
 	WakeRelay           bool  `json:"wakeRelay,omitempty"`
 	WakeTestDevices     bool  `json:"wakeTestDevices,omitempty"`

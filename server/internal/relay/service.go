@@ -265,9 +265,22 @@ func (s *Service) SetAutoUpdate(ctx context.Context, id string, enabled bool) er
 // sending fewer to nodes that report more load. A node that announced its shutdown is not usable.
 // A host keeps its node while the usable nodes and their reported load are unchanged.
 func (s *Service) Ready(ctx context.Context, db store.DBTX, preferred, host string) (Node, error) {
+	return s.ready(ctx, db, preferred, host, "")
+}
+
+// Replacement keeps the previous node as a last resort in single-node deployments.
+func (s *Service) Replacement(ctx context.Context, db store.DBTX, host, previous string) (Node, error) {
+	node, err := s.ready(ctx, db, "", host, previous)
+	if errors.Is(err, sql.ErrNoRows) {
+		return s.Ready(ctx, db, previous, host)
+	}
+	return node, err
+}
+
+func (s *Service) ready(ctx context.Context, db store.DBTX, preferred, host, exclude string) (Node, error) {
 	rows, err := db.QueryContext(ctx, `SELECT `+nodeFields+` FROM relay_nodes
 		WHERE enabled=1 AND json_extract(health_json,'$.ticket')=1 AND json_extract(health_json,'$.checkedAt')>?
-		AND (?='' OR id=?) ORDER BY id`, s.Ring.Clock.Now().Add(-healthLifetime).Unix(), preferred, preferred)
+		AND (?='' OR id=?) AND id<>? ORDER BY id`, s.Ring.Clock.Now().Add(-healthLifetime).Unix(), preferred, preferred, exclude)
 	if err != nil {
 		return Node{}, err
 	}

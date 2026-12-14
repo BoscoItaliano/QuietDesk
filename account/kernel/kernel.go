@@ -56,6 +56,8 @@ type Kernel struct {
 	idWatch            bool
 	idPolicyBlocked    bool
 	hostRelayTicket    *wire.RelayTicketResponse
+	hostRetryAt        time.Time
+	hostRetryDelay     time.Duration
 	viewerStarts       map[string]*viewerStart
 	platformRelay      *wire.RelayPresence
 	relayConfigs       []wire.RelayConfig
@@ -234,6 +236,7 @@ func (k *Kernel) resetWorkLocked() {
 	k.idSessions, k.endedID, k.pendingIDEnds, k.idWatch = nil, nil, nil, false
 	k.idPolicyBlocked = false
 	k.hostRelayTicket, k.platformRelay = nil, nil
+	k.hostRetryAt, k.hostRetryDelay = time.Time{}, 0
 	k.viewerStarts = nil
 	k.relayConfigs = nil
 	k.invalidateLinesLocked()
@@ -445,6 +448,7 @@ func (k *Kernel) SetHost(host HostStatus) error {
 		k.host = host
 		if !host.Sharing {
 			k.platformRelay = nil
+			k.hostRetryAt, k.hostRetryDelay = time.Time{}, 0
 		}
 		k.invalidateLinesLocked()
 		k.notifyLocked()

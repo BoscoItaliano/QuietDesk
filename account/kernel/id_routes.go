@@ -202,21 +202,35 @@ func (k *Kernel) HostTicket(ctx context.Context) (HostRelayTicket, error) {
 			return HostRelayTicket{}, err
 		}
 	}
-	if old := k.hostRelayTicket; old != nil && old.Exp-active.client.now().Unix() >= int64((12*time.Hour)/time.Second) {
+	old := k.hostRelayTicket
+	now := active.client.wallClock.Now()
+	reselect := old != nil && k.platformRelay == nil && !k.hostRetryAt.IsZero() && !now.Before(k.hostRetryAt)
+	if old != nil && !reselect && old.Exp-active.client.now().Unix() >= int64((12*time.Hour)/time.Second) {
 		copy := *old
 		copy.RelayRoute = cloneRelayRoute(copy.RelayRoute)
 		result := HostRelayTicket{RelayTicketResponse: copy, OwnerKey: slices.Clone(next.OwnerKey)}
 		k.mu.Unlock()
 		return result, nil
 	}
+	request := wire.RelayTicketRequest{Kind: wire.TicketHost}
+	if reselect {
+		// Reserve the next retry before releasing the lock. Both the native
+		// registration and the route watcher may ask for a ticket concurrently.
+		k.hostRetryDelay = min(5*time.Minute, max(time.Minute, k.hostRetryDelay*2))
+		k.hostRetryAt = now.Add(k.hostRetryDelay)
+		if k.state.Info.Features.RelayReselect {
+			request.AvoidNode = old.Node
+		}
+	}
 	k.mu.Unlock()
 	var reply wire.RelayTicketResponse
-	if err := k.deviceRequest(ctx, active, http.MethodPost, "/relay/tickets", wire.RelayTicketRequest{Kind: wire.TicketHost}, &reply); err != nil {
+	if err := k.deviceRequest(ctx, active, http.MethodPost, "/relay/tickets", request, &reply); err != nil {
 		return HostRelayTicket{}, err
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if !k.sessionCurrentLocked(active) || !k.host.Sharing || !k.state.Info.Features.PlatformRelay {
+	if !k.sessionCurrentLocked(active) || !k.host.Sharing || !k.state.Info.Features.PlatformRelay ||
+		k.hostRelayTicket != old || reselect && (k.platformRelay != nil || k.hostRetryAt.IsZero()) {
 		return HostRelayTicket{}, ErrNotFound
 	}
 	claims, err := k.verifyRelayLocked(&reply.RelayRoute, wire.TicketHost, "", active.client.now())
@@ -317,8 +331,15 @@ func (k *Kernel) RelayHostStatus(node string, online bool) error {
 			return ErrNotFound
 		}
 		k.platformRelay = &wire.RelayPresence{Node: node, Online: true}
-	} else if k.platformRelay != nil && k.platformRelay.Node == node {
+		k.hostRetryAt, k.hostRetryDelay = time.Time{}, 0
+	} else if k.host.Sharing && k.hostRelayTicket != nil && k.hostRelayTicket.Node == node {
 		k.platformRelay = nil
+		// Give transport resume and the node's 30-second retention window priority.
+		if k.hostRetryAt.IsZero() {
+			k.hostRetryAt = k.client.wallClock.Now().Add(35 * time.Second)
+		}
+	} else {
+		return nil
 	}
 	k.signalPresence()
 	return nil

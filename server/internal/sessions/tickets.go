@@ -13,6 +13,9 @@ import (
 )
 
 func (s *Service) Ticket(ctx context.Context, actor auth.Actor, request wire.RelayTicketRequest) (response wire.RelayTicketResponse, err error) {
+	if request.AvoidNode != "" && (request.Kind != wire.TicketHost || !wire.ValidRelayNodeID(request.AvoidNode)) {
+		return response, badRequest
+	}
 	switch request.Kind {
 	case wire.TicketHost:
 		if request.Target != "" || request.Session != "" {
@@ -51,7 +54,15 @@ func (s *Service) Ticket(ctx context.Context, actor auth.Actor, request wire.Rel
 			if !settings.PlatformRelay {
 				return relayUnavailable
 			}
-			if report, visible := lookup(actor.AccountID, actor.DeviceUUID, local.epoch); visible {
+			if request.AvoidNode != "" {
+				node, err = s.Relay.Replacement(ctx, tx, actor.DeviceUUID, request.AvoidNode)
+				if errors.Is(err, sql.ErrNoRows) {
+					return relayUnavailable
+				}
+				if err != nil {
+					return err
+				}
+			} else if report, visible := lookup(actor.AccountID, actor.DeviceUUID, local.epoch); visible {
 				node, err = s.readyRelay(ctx, tx, report)
 				if err != nil && !errors.Is(err, sql.ErrNoRows) {
 					return err

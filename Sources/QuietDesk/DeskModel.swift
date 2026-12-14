@@ -923,6 +923,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private var platformRelayOwner: AccountInstallationBinding?
     private var platformRelayPort: UInt16?
     private var platformRelayStartup: Task<Void, Never>?
+    private var platformRelayOnline = false
     private var relayRegistrationStates: [RelayEndpoint: RelayRegistrationStatus] = [:]
     private var relaySelectedForTarget = false
     private var relayFallbackAttempted = false
@@ -3027,21 +3028,36 @@ final class DeskModel: ObservableObject, Identifiable {
         platformRelayPort = port
         let bridge = services.account.bridge
         platformRelayStartup = Task { [weak self] in
+            var installed: AccountRelayRoute?
             while !Task.isCancelled {
+                if installed != nil {
+                    do { try await Task.sleep(for: .seconds(Int.random(in: 36...42))) }
+                    catch { return }
+                    guard let self, self.platformRelayOwner == owner, self.platformRelayPort == port else { return }
+                    if self.platformRelayOnline { continue }
+                }
                 do {
                     let ticket = try await AccountIDConnection.hostTicket(through: bridge)
                     guard let self, !Task.isCancelled, self.platformRelayOwner == owner,
                           self.platformRelayPort == port, ticket.route.deviceID == owner.installation else { return }
+                    if installed == ticket.route || self.platformRelayOnline { continue }
                     let registration = try AccountIDConnection.hostRegistration(for: ticket, localPort: port,
                         through: bridge, peerAssist: self.relayPeerAssist)
+                    // An offline registration has already had its transport resume grace.
+                    let retired = self.platformRelay
                     self.platformRelay = registration
                     self.platformRelayNode = ticket.route.node
-                    self.platformRelayStartup = nil
+                    installed = ticket.route
+                    retired?.stop()
                     registration.onStatus = { [weak self, weak registration] status in
                         Task { @MainActor in
                             guard let self, let registration, self.platformRelay === registration else { return }
                             let online = if case .online = status { true } else { false }
-                            try? await AccountIDConnection.hostStatus(node: ticket.route.node, online: online, through: bridge)
+                            self.platformRelayOnline = online
+                            do { try await AccountIDConnection.hostStatus(node: ticket.route.node, online: online, through: bridge) }
+                            catch {
+                                if self.platformRelay === registration { self.platformRelayOnline = false }
+                            }
                         }
                     }
                     registration.onPeerPath = { [weak self, weak registration] path in
@@ -3051,7 +3067,6 @@ final class DeskModel: ObservableObject, Identifiable {
                         }
                     }
                     registration.start()
-                    return
                 } catch {
                     try? await Task.sleep(for: .seconds(4))
                 }
@@ -3064,6 +3079,7 @@ final class DeskModel: ObservableObject, Identifiable {
         platformRelayStartup = nil
         platformRelay?.stop()
         platformRelay = nil
+        platformRelayOnline = false
         if let node = platformRelayNode, platformRelayOwner == AccountInstallationBinding(snapshot: services.account.snapshot) {
             let bridge = services.account.bridge
             Task { try? await AccountIDConnection.hostStatus(node: node, online: false, through: bridge) }

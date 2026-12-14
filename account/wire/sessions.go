@@ -82,9 +82,10 @@ type EndSessionRequest struct {
 }
 
 type RelayTicketRequest struct {
-	Kind    TicketKind `json:"kind"`
-	Target  string     `json:"target,omitempty"`
-	Session string     `json:"session,omitempty"`
+	AvoidNode string     `json:"avoidNode,omitempty"`
+	Kind      TicketKind `json:"kind"`
+	Target    string     `json:"target,omitempty"`
+	Session   string     `json:"session,omitempty"`
 }
 
 type RelayTicketResponse struct {

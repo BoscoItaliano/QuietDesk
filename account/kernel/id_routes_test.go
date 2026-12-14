@@ -25,7 +25,6 @@ func idFixtureHTTP(t *testing.T, k *Kernel, handler http.HandlerFunc) {
 
 func TestIDHostTicketRefreshDoesNotRotateTheOwnerKey(t *testing.T) {
 	p := newIDPair(t)
-	node := "rfixture"
 	device := p.host.Snapshot().Device.UUID
 	var requests atomic.Int64
 	idFixtureHTTP(t, p.host, func(response http.ResponseWriter, request *http.Request) {
@@ -33,7 +32,18 @@ func TestIDHostTicketRefreshDoesNotRotateTheOwnerKey(t *testing.T) {
 			http.NotFound(response, request)
 			return
 		}
-		requests.Add(1)
+		var req wire.RelayTicketRequest
+		if json.NewDecoder(request.Body).Decode(&req) != nil {
+			response.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		node := "rfixture"
+		if requests.Add(1) == 3 {
+			if req.AvoidNode != node {
+				t.Error("missing failed node")
+			}
+			node = "rbackup"
+		}
 		exp := p.f.clock.Now().Add(24 * time.Hour).Unix()
 		ticket, err := wire.SignRelayTicket(wire.RelayTicket{Version: 1, KID: "key1", Issuer: fixtureIssuer,
 			Kind: wire.TicketHost, Node: node, DeviceUUID: device, ExpiresAt: exp}, p.f.private)
@@ -49,6 +59,7 @@ func TestIDHostTicketRefreshDoesNotRotateTheOwnerKey(t *testing.T) {
 	})
 	p.host.mu.Lock()
 	p.host.state.Info.Features.PlatformRelay = true
+	p.host.state.Info.Features.RelayReselect = true
 	p.host.state.Info.TicketKeys = []wire.SigningKey{{KID: "key1", Pub: wire.EncodeB64U(p.f.public)}}
 	p.host.mu.Unlock()
 	first, err := p.host.HostTicket(t.Context())
@@ -64,6 +75,29 @@ func TestIDHostTicketRefreshDoesNotRotateTheOwnerKey(t *testing.T) {
 	fresh, err := p.host.HostTicket(t.Context())
 	if err != nil || requests.Load() != 2 || fresh.Exp <= cached.Exp || !slices.Equal(first.OwnerKey, fresh.OwnerKey) {
 		t.Fatal("fresh ticket did not preserve the stable owner key")
+	}
+	report := func(node string, online bool) {
+		if err := p.host.RelayHostStatus(node, online); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report(fresh.Node, true)
+	report(fresh.Node, false)
+	p.f.clock.advance(30 * time.Second)
+	if _, err := p.host.HostTicket(t.Context()); err != nil || requests.Load() != 2 {
+		t.Fatal("short outage bypassed resume grace")
+	}
+	report(fresh.Node, false)
+	p.f.clock.advance(6 * time.Second)
+	next, err := p.host.HostTicket(t.Context())
+	if err != nil || requests.Load() != 3 || next.Node != "rbackup" || !slices.Equal(first.OwnerKey, next.OwnerKey) {
+		t.Fatal("sustained outage did not reselect a node")
+	}
+	report(next.Node, true)
+	report(fresh.Node, false)
+	p.f.clock.advance(5 * time.Minute)
+	if _, err := p.host.HostTicket(t.Context()); err != nil || requests.Load() != 3 {
+		t.Fatal("stale offline callback displaced the replacement")
 	}
 }
 

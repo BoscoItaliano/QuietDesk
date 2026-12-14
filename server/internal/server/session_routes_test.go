@@ -115,7 +115,7 @@ func TestSignedSessionsAndRelayTickets(t *testing.T) {
 	}
 	keys := platformRelay(t, f, "r2")
 	platformRelay(t, f, "r3")
-	if flags := info().Features; !flags.IDConnect || !flags.PlatformRelay {
+	if flags := info().Features; !flags.IDConnect || !flags.PlatformRelay || !flags.RelayReselect {
 		t.Fatal("healthy relay did not activate route features")
 	}
 	hostTicket := signed[wire.RelayTicketResponse](t, host, http.MethodPost, "/relay/tickets", wire.RelayTicketRequest{Kind: wire.TicketHost}, http.StatusOK)
@@ -129,6 +129,12 @@ func TestSignedSessionsAndRelayTickets(t *testing.T) {
 	fail(t, viewerOnly, http.MethodPost, "/relay/tickets", wire.RelayTicketRequest{Kind: wire.TicketHost}, wire.CodeNotAllowed)
 	report.Relay = &wire.RelayPresence{Node: "r3", Online: true}
 	publishPresence(t, host, report)
+	replacement := signed[wire.RelayTicketResponse](t, host, http.MethodPost, "/relay/tickets",
+		wire.RelayTicketRequest{Kind: wire.TicketHost, AvoidNode: "r3"}, http.StatusOK)
+	if replacement.Node != "r2" || replacement.DeviceID != host.Device.UUID {
+		t.Fatal("host did not receive the other healthy node")
+	}
+	fail(t, other, http.MethodPost, "/relay/tickets", wire.RelayTicketRequest{Kind: wire.TicketViewer, Target: host.Device.UUID, AvoidNode: "r3"}, wire.CodeBadRequest)
 	owned := signed[wire.RelayTicketResponse](t, other, http.MethodPost, "/relay/tickets", wire.RelayTicketRequest{Kind: wire.TicketViewer, Target: host.Device.UUID}, http.StatusOK)
 	claims, err = wire.VerifyRelayTicket(owned.Ticket, keys, f.issuer, "r3", f.clock())
 	if err != nil || claims.Target != host.Device.UUID || claims.DeviceUUID != other.Device.UUID || owned.Exp != f.clock().Add(5*time.Minute).Unix() {
