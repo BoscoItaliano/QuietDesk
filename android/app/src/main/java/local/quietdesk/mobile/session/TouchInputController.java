@@ -50,7 +50,7 @@ public final class TouchInputController {
     private static final float MIN_ZOOM = 1.0f;
     private static final float MAX_ZOOM = 5.0f;
 
-    private int touchMode = MODE_TRACKPAD;
+    private int touchMode = MODE_DIRECT_TOUCH;
     private float zoomScale = 1.0f;
     private float panOffsetX = 0f;
     private float panOffsetY = 0f;

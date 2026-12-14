@@ -80,7 +80,7 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             public void onZoomChanged(float scale) {}
             public void onDragChanged(boolean dragging) {}
         });
-        controller.setTouchMode(TouchInputController.MODE_DIRECT_TOUCH);
+        require(controller.getTouchMode() == TouchInputController.MODE_DIRECT_TOUCH, "new session defaults to direct touch");
         surface = new CollaborationSurface(context, controller, () -> inject, text -> commands.add(json(text)));
         surface.geometry(1600, 800);
         surface.capabilities(json("{\"annotation\":true,\"pen\":true,\"touch\":true}"));
