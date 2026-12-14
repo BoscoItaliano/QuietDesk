@@ -43,6 +43,10 @@
         </activity>
 
         <activity
+            android:name="local.quietdesk.mobile.account.DeviceDetailsActivity"
+            android:exported="false" />
+
+        <activity
             android:name="local.quietdesk.mobile.account.AccountActivity"
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />

@@ -54,9 +54,9 @@ struct MobileOperationsPanel: View {
     private let edges = [1280, 1920, 2560, 3840, StreamSettings.nativeLongestEdge]
 
     private var title: String { session.hostName.isEmpty ? QuietDeskText.text("远程桌面") : session.hostName }
-    private var hasUnlockRow: Bool { session.supportsSessionUnlock && session.canControl }
+    private var hasUnlockRow: Bool { session.supportsSessionUnlock && session.effectiveCanControl }
     private var hasSecurityPage: Bool {
-        session.supportsSessionEffects || hasUnlockRow || session.effectiveCanControl
+        (!session.viewOnly && session.supportsSessionEffects) || hasUnlockRow || session.effectiveCanControl
     }
     private var status: String {
         var result = session.mediaPathLabel
@@ -396,7 +396,7 @@ struct MobileOperationsPanel: View {
 
     private var security: some View {
         VStack(spacing: 10) {
-            if session.supportsSessionEffects {
+            if !session.viewOnly && session.supportsSessionEffects {
                 SessionCard {
                     SessionSwitchRow(title: "被控端静音", value: effect(.muted))
                     SessionDivider()

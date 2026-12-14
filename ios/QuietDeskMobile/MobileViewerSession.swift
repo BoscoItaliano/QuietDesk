@@ -986,7 +986,7 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     public func setSessionEffects(_ next: SessionEffectsState) {
-        guard phase == .connected, supportsSessionEffects, let peer = controlPeer else { return }
+        guard !viewOnly, phase == .connected, supportsSessionEffects, let peer = controlPeer else { return }
         sessionEffectsError = nil
         let sanitized = SessionEffectsState(
             muted: next.muted,
@@ -1006,7 +1006,7 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     private func sendUnlock(password: String, saved: Bool) throws {
-        guard phase == .connected, supportsSessionUnlock, canControl, let peer = controlPeer else {
+        guard phase == .connected, supportsSessionUnlock, effectiveCanControl, let peer = controlPeer else {
             throw DeskError.invalid("当前连接不支持远端锁屏解锁或尚未开放控制权限")
         }
         let req = try SessionUnlockRequest(password: password)
@@ -1045,7 +1045,7 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     private func offerAutoUnlockIfLocked() {
-        guard remoteScreenLocked, supportsSessionUnlock, canControl, autoUnlock != .off else { return }
+        guard !viewOnly, remoteScreenLocked, supportsSessionUnlock, canControl, autoUnlock != .off else { return }
         if autoUnlock == .direct { unlockWithSavedPassword() } else { autoUnlockOffered = true }
     }
 
@@ -1966,7 +1966,7 @@ public final class MobileViewerSession: ObservableObject {
                     #endif
                     peer.send(try DisplayControl.subscribe(presentationBinding: needsPresentedFrameBinding).message())
                 }
-                if hello.sessionEffects == true, let remembered = effectsMemory.connectionState {
+                if !viewOnly, hello.sessionEffects == true, let remembered = effectsMemory.connectionState {
                     let supported = SessionEffectsState(
                         muted: remembered.muted,
                         privacy: remembered.privacy,

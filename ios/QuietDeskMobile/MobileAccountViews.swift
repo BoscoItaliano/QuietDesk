@@ -26,6 +26,7 @@ struct MobileAccountDevicesSection: View {
             let peers = state.devices.filter { !$0.isSelf }
             let devices = book.ordered(peers.filter {
                 query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) ||
+                    String($0.nid).contains(query.replacingOccurrences(of: " ", with: "")) ||
                     book.title($0).localizedCaseInsensitiveContains(query) ||
                     book.details($0)?.localizedCaseInsensitiveContains(query) == true
             })
@@ -48,38 +49,8 @@ struct MobileAccountDevicesSection: View {
                                      message: query.isEmpty ? "在另一台设备登录同一账号后即可连接。" : "试试设备名、备注或标签。",
                                      symbol: "desktopcomputer")
                 } else {
-                    VStack(spacing: 0) {
-                        ForEach(devices) { peer in
-                            let connectable = peer.status == .connectable && state.phase == .loggedIn
-                            HStack(spacing: 0) {
-                                Button { onConnect(peer) } label: {
-                                    MobileAccountPeerRow(peer: peer, title: book.title(peer), details: book.details(peer), accessory: connectable ? "arrow.right" : nil)
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(!connectable)
-                                .accessibilityIdentifier("accountDevice-\(peer.nid)")
-                                if connectable {
-                                    Button { fileDevice = peer } label: {
-                                        Image(systemName: "folder").frame(width: 46, height: 44)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel("传输文件至\(peer.name)")
-                                }
-                                if wakeEnabled {
-                                    Button { wakeDevice = peer } label: {
-                                        Image(systemName: "power").frame(width: 44, height: 44)
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .accessibilityLabel("\(peer.name)的唤醒与站点")
-                                }
-                                if book.available { AccountBookDeviceMenu(peer: peer) { editor = $0 } }
-                            }
-                            if peer.id != devices.last?.id {
-                                Rectangle().fill(MobilePalette.line).frame(height: 1)
-                            }
-                        }
-                    }
-                    .mobileCard()
+                    deviceGroup(devices.filter(\.online), title: "在线", state: state, wakeEnabled: wakeEnabled)
+                    deviceGroup(devices.filter { !$0.online }, title: "离线", state: state, wakeEnabled: wakeEnabled)
                 }
                 if let scope = AccountTeamScope(state) {
                     AccountTeamDirectory(bridge: account, scope: scope, currentScope: { AccountTeamScope(account.snapshot) },
@@ -98,6 +69,52 @@ struct MobileAccountDevicesSection: View {
             .sheet(item: $fileDevice) { peer in MobileAccountFilesSheet(account: account, device: peer) }
         }
     }
+
+    @ViewBuilder
+    private func deviceGroup(_ peers: [AccountPeerState], title: String, state: AccountStateSnapshot,
+                             wakeEnabled: Bool) -> some View {
+        if !peers.isEmpty {
+            Text("\(title)（\(peers.count)）")
+                .font(.subheadline.weight(.semibold)).foregroundStyle(MobilePalette.muted)
+                .padding(.top, 6).accessibilityAddTraits(.isHeader)
+            VStack(spacing: 0) {
+                ForEach(peers) { peer in
+                    let route = MobileDeviceRoute(state, peer)
+                    let connectable = route.available(state)
+                    HStack(spacing: 0) {
+                        Button { onConnect(peer) } label: {
+                            MobileAccountPeerRow(peer: peer, title: book.title(peer), details: book.details(peer),
+                                                 accessory: connectable ? "arrow.right" : nil)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!connectable)
+                        .accessibilityIdentifier("accountDevice-\(peer.nid)")
+                        if connectable {
+                            Button { fileDevice = peer } label: {
+                                Image(systemName: "folder").frame(width: 44, height: 44)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("传输文件至\(peer.name)")
+                        } else if wakeEnabled && peer.managedMachine != nil {
+                            Button { wakeDevice = peer } label: {
+                                Image(systemName: "power").frame(width: 44, height: 44)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("\(peer.name)的唤醒与站点")
+                        }
+                        NavigationLink(value: route) {
+                            Image(systemName: "info.circle").frame(width: 44, height: 44)
+                        }
+                        .accessibilityLabel("\(peer.name)的设备详情")
+                        .accessibilityIdentifier("deviceDetails-\(peer.nid)")
+                        if book.available { AccountBookDeviceMenu(peer: peer) { editor = $0 } }
+                    }
+                    if peer.id != peers.last?.id { Rectangle().fill(MobilePalette.line).frame(height: 1) }
+                }
+            }
+            .mobileCard()
+        }
+    }
 }
 
 private struct MobileAccountPeerRow: View {
@@ -107,7 +124,7 @@ private struct MobileAccountPeerRow: View {
     let accessory: String?
 
     var body: some View {
-        MobileEntryRow(title: title, subtitle: [status, details].compactMap { $0 }.joined(separator: " · "), symbol: symbol,
+        MobileEntryRow(title: title, subtitle: [peer.mobilePlatformName, status, details].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "), symbol: peer.mobileDeviceSymbol,
                        available: peer.status == .connectable, accessory: accessory ?? "")
     }
 
@@ -120,13 +137,6 @@ private struct MobileAccountPeerRow: View {
         return peer.status.title
     }
 
-    private var symbol: String {
-        switch peer.platform {
-        case "ios": "iphone"
-        case "android": "smartphone"
-        default: "desktopcomputer"
-        }
-    }
 }
 
 struct MobileAccountSheet: View {

@@ -81,7 +81,19 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
         try await until("host listen") { listenerReady && listener.port != nil }
         guard let port = listener.port?.rawValue else { throw Failure("port") }
 
+        let local = AccountLocalDeviceState(uuid: UUID(), name: "SYNTHETIC iPad")
+        let remote = AccountPeerState(uuid: UUID(), nid: 123456789, name: "SYNTHETIC Mac", platform: "macos", online: true, status: .connectable)
+        func directory(epoch: UInt64 = 1, revoked: [UUID] = [], peers: [AccountPeerState]) -> AccountStateSnapshot {
+            .init(rev: 1, phase: .loggedIn, device: local, devices: peers, revoked: revoked, directoryEpoch: epoch)
+        }
+        let state = directory(peers: [remote])
+        let route = MobileDeviceRoute(state, remote)
+        try require(route.available(state), "online device hidden")
+        try require(!route.available(directory(epoch: 2, peers: [remote])) &&
+                    !route.available(directory(revoked: [remote.uuid], peers: [remote])) &&
+                    !route.available(directory(peers: [])), "stale detail opened a session")
         let viewer = MobileViewerSession(enableHardwareAudioOutput: false)
+        viewer.viewOnly = true
         let stage = window.map { _ in MobileStageViewController(session: viewer) }
         window?.rootViewController = stage
         window?.makeKeyAndVisible()
@@ -132,6 +144,13 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
         let allGrants: SessionPermission = [.view, .input, .annotate, .touch, .pen, .talkToHost, .talkToViewer]
         _ = gate.replace(allGrants)
         try hostPeer?.send(gate.snapshot.message(using: hostCapabilities)!)
+        try await until("control grant received") { viewer.canControl && viewer.sessionTools.allows(.input) }
+        viewer.click()
+        viewer.sendScroll(deltaX: 0, deltaY: 24)
+        try await Task.sleep(for: .milliseconds(75))
+        try require(viewer.viewOnly && !viewer.effectiveCanControl && inputs.isEmpty && !viewer.collaboration.allows(.touch),
+                    "watch-only startup forwarded input after a host permission change")
+        viewer.viewOnly = false
         try await until("native mode grant") { viewer.collaboration.allows(.pen) && viewer.collaboration.allows(.touch) }
         viewer.selectCollaborationMode(.pen)
         let pen = CollaborationPoint(id: 0, x: 2500, y: 7500, pressure: 8000, tiltX: -3000, tiltY: 2000)

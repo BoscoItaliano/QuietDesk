@@ -1,6 +1,7 @@
 package local.quietdesk.mobile.session;
 
 import android.app.Activity;
+import local.quietdesk.mobile.account.DeviceRoute;
 import android.app.Instrumentation;
 import android.content.Context;
 import android.os.Build;
@@ -50,6 +51,7 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             onMain(this::modeSelector);
             onMain(this::virtualMouse);
             onMain(this::pointerButtons);
+            onMain(this::deviceRoutes);
             result.putString("stream", "\nPASS Android MotionEvent collaboration checks and RWP78 input routes\n");
             finish(Activity.RESULT_OK, result);
         } catch (Throwable error) {
@@ -64,6 +66,29 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             try { action.run(); } catch (Throwable error) { failure.set(error); }
         });
         if (failure.get() != null) throw new AssertionError(failure.get());
+    }
+
+    private void deviceRoutes() {
+        JSONObject state = json("""
+                {"phase":"loggedIn","server":{"url":"https://test.invalid"},"account":{"id":"synthetic"},
+                 "device":{"uuid":"local"},"directoryEpoch":3,
+                 "devices":[{"uuid":"remote","nid":123456789,"online":true,"status":"connectable"}]}
+                """);
+        JSONObject live = state.optJSONArray("devices").optJSONObject(0);
+        DeviceRoute route = DeviceRoute.read(DeviceRoute.of(state, live).put(new android.content.Intent()));
+        require(DeviceRoute.available(route.resolve(state)), "current peer unavailable");
+        require(!DeviceRoute.available(json("{\"online\":true,\"status\":\"viewerOnly\"}")), "controller accepted as a host");
+        require(!DeviceRoute.available(json("{\"online\":false,\"status\":\"connectable\"}")), "offline device connected");
+        try {
+            state.put("revoked", new org.json.JSONArray().put("remote"));
+            require(route.resolve(state) == null, "revoked detail reused");
+            state.remove("revoked");
+            state.put("directoryEpoch", 4);
+            require(route.resolve(state) == null, "stale directory reused");
+            state.put("directoryEpoch", 3);
+            live.put("uuid", "other");
+            require(route.resolve(state) == null, "numeric ID was reused for another device");
+        } catch (JSONException error) { throw new AssertionError(error); }
     }
 
     private void pointerButtons() {

@@ -53,6 +53,8 @@ import local.quietdesk.mobile.account.DeviceDirectory;
 import local.quietdesk.mobile.account.SiteWake;
 import local.quietdesk.mobile.account.TeamDirectory;
 import local.quietdesk.mobile.files.AccountFilesActivity;
+import local.quietdesk.mobile.account.DeviceDetailsActivity;
+import local.quietdesk.mobile.account.DeviceRoute;
 import local.quietdesk.mobile.qr.QrScannerActivity;
 import local.quietdesk.mobile.session.SessionActivity;
 import local.quietdesk.mobile.storage.DeviceRecord;
@@ -547,9 +549,9 @@ public final class MainActivity extends Activity {
         Button teams = ui.button("团队设备", false);
         teams.setOnClickListener(view -> teamDirectory.show());
         addSpaced(accountSection, teams, 6);
-        LinearLayout rows = group();
+        LinearLayout onlineRows = group(), offlineRows = group();
+        int online = 0, offline = 0;
         JSONArray devices = state.optJSONArray("devices");
-        long epoch = state.optLong("directoryEpoch");
         if (directory.available()) {
             Button groups = ui.button("地址簿与分组", false);
             groups.setOnClickListener(view -> directory.openGroups(ui, devices));
@@ -587,19 +589,20 @@ public final class MainActivity extends Activity {
             if (retained != null) merged.add(retained.id);
             final DeviceRecord savedRecord = retained;
             String status = AccountActivity.deviceStatus(device);
-            boolean connectable = "connectable".equals(device.optString("status"));
-            String subtitle = (name.equals(title) ? "" : name + " · ") + formatted + " · " + status
+            DeviceRoute route = DeviceRoute.of(state, device);
+            boolean connectable = DeviceRoute.available(device);
+            String recordId = savedRecord != null && AccountAddress.deviceId(savedRecord.address) == nid ? savedRecord.id : null;
+            String platform = DeviceDetailsActivity.platform(device);
+            String subtitle = (name.equals(title) ? "" : name + " · ") + formatted + " · "
+                    + (platform.isEmpty() ? "" : platform + " · ") + status
                     + (labels.isEmpty() ? "" : " · " + labels) + (managed.isEmpty() ? "" : " · 受管机器 " + managed);
             View row = detailRow(Icon.MONITOR, title, subtitle,
                     connectable ? ui.success : ui.muted, Icon.CHEVRON, v -> {
-                        if (epoch != AccountManager.get(this).state().optLong("directoryEpoch")) return;
-                        if (connectable) {
-                            String recordId = savedRecord != null && AccountAddress.deviceId(savedRecord.address) == nid
-                                    ? savedRecord.id : null;
-                            launchAccountSession(nid, title, recordId);
+                        JSONObject live = route.resolve(AccountManager.get(this).state());
+                        if (DeviceRoute.available(live)) {
+                            SessionActivity.launchDevice(this, route, title, recordId, false);
                         } else {
-                            Toast.makeText(this, "needsUpgrade".equals(device.optString("status"))
-                                    ? "对端需升级，可改用配对码连接。" : status, Toast.LENGTH_SHORT).show();
+                            DeviceDetailsActivity.open(this, route, recordId);
                         }
                     });
             if (savedRecord != null) {
@@ -611,23 +614,46 @@ public final class MainActivity extends Activity {
             Button files = ui.button("文件", false);
             files.setEnabled(connectable);
             files.setContentDescription("管理「" + title + "」的文件");
-            files.setOnClickListener(view -> startActivity(new Intent(this, AccountFilesActivity.class)
-                    .putExtra(AccountFilesActivity.EXTRA_PEER, uuid)
-                    .putExtra(AccountFilesActivity.EXTRA_NAME, title)));
-            item.addView(files, new LinearLayout.LayoutParams(WRAP, WRAP));
+            files.setOnClickListener(view -> {
+                if (DeviceRoute.available(route.resolve(AccountManager.get(this).state()))) {
+                    startActivity(route.put(new Intent(this, AccountFilesActivity.class))
+                            .putExtra(AccountFilesActivity.EXTRA_PEER, uuid)
+                            .putExtra(AccountFilesActivity.EXTRA_NAME, title));
+                } else {
+                    Toast.makeText(this, "设备状态已变化，请刷新后重试。", Toast.LENGTH_SHORT).show();
+                }
+            });
+            if (connectable) item.addView(files, new LinearLayout.LayoutParams(WRAP, WRAP));
+            ImageView details = ui.iconButton(Icon.MORE, title + "的设备详情");
+            details.setOnClickListener(view -> DeviceDetailsActivity.open(this, route, recordId));
             if (directory.available() || siteWake.available(device)) {
-                ImageView more = ui.iconButton(Icon.MORE, title + "的设备操作");
-                more.setOnClickListener(view -> {
-                    if (epoch != AccountManager.get(this).state().optLong("directoryEpoch")) return;
-                    if (!directory.available()) { siteWake.open(ui, device); return; }
-                    directory.openDevice(ui, device, siteWake.available(device) ? () -> siteWake.open(ui, device) : null);
+                details.setOnLongClickListener(view -> {
+                    JSONObject live = route.resolve(AccountManager.get(this).state());
+                    if (live == null) return true;
+                    if (directory.available()) {
+                        directory.openDevice(ui, live, siteWake.available(live) ? () -> siteWake.open(ui, live) : null);
+                    } else if (siteWake.available(live)) siteWake.open(ui, live);
+                    return true;
                 });
-                item.addView(more, new LinearLayout.LayoutParams(dp(48), dp(48)));
             }
-            addRow(rows, item);
+            item.addView(details, new LinearLayout.LayoutParams(dp(48), dp(48)));
+            if (device.optBoolean("online")) {
+                addRow(onlineRows, item);
+                online++;
+            } else {
+                addRow(offlineRows, item);
+                offline++;
+            }
         }
-        if (rows.getChildCount() > 0) addSpaced(accountSection, rows, 6);
-        else addSpaced(accountSection, ui.text(query.isEmpty() ? "还没有其他账号设备" : "未找到匹配的账号设备",
+        if (online > 0) {
+            addSpaced(accountSection, sectionTitle("在线（" + online + "）"), 12);
+            addSpaced(accountSection, onlineRows, 6);
+        }
+        if (offline > 0) {
+            addSpaced(accountSection, sectionTitle("离线（" + offline + "）"), 12);
+            addSpaced(accountSection, offlineRows, 6);
+        }
+        if (online + offline == 0) addSpaced(accountSection, ui.text(query.isEmpty() ? "还没有其他账号设备" : "未找到匹配的账号设备",
                 14, ui.muted, false), 10);
         return merged;
     }

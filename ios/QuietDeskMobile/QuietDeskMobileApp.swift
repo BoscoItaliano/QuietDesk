@@ -176,9 +176,13 @@ final class MobileHomeViewModel: ObservableObject {
         session.startTeam(.init(displayTitle: device.name, host: device.reference, port: 5908, key: nil, autoReconnect: false), device: device)
     }
 
-    func connectAccount(_ peer: AccountPeerState, record: ConnectionRecord? = nil) {
+    func connectAccount(_ peer: AccountPeerState, record: ConnectionRecord? = nil, viewOnly: Bool = false) {
         guard account.snapshot?.phase == .loggedIn else {
             alertMessage = "请先登录账号"
+            return
+        }
+        guard let state = account.snapshot, MobileDeviceRoute(state, peer).available(state) else {
+            alertMessage = "设备状态已变化，请刷新后重试。"
             return
         }
         guard let address = try? AccountAddress(nid: peer.nid) else {
@@ -188,6 +192,7 @@ final class MobileHomeViewModel: ObservableObject {
         let preferences = record ?? savedRecords.first(where: { matches($0, to: peer) })
         let session = MobileViewerSession(store: store, tailnet: tailnet, portMappingTraffic: portMappings.traffic,
                                           account: account)
+        session.viewOnly = viewOnly
         activeSession = session
         session.start(MobileViewerSession.Target(
             displayTitle: peer.name, host: address.canonicalAddress, port: 5908, key: nil,

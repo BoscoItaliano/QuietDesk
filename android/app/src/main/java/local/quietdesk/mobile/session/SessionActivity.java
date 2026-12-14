@@ -64,6 +64,7 @@ import local.quietdesk.mobile.DiagnosticReport;
 import local.quietdesk.mobile.R;
 import local.quietdesk.mobile.core.NativeBridge;
 import local.quietdesk.mobile.account.AccountAddress;
+import local.quietdesk.mobile.account.DeviceRoute;
 import local.quietdesk.mobile.account.AccountManager;
 import local.quietdesk.mobile.storage.DeviceRecord;
 import local.quietdesk.mobile.storage.DeviceRecordStore;
@@ -109,6 +110,12 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     private static volatile int activeSessionCount = 0;
     private static volatile long lastSessionEndedElapsedMs = 0L;
+
+    public static void launchDevice(Activity activity, DeviceRoute route, String name, String recordId, boolean viewOnly) {
+        activity.startActivity(route.put(new Intent(activity, SessionActivity.class))
+                .putExtra(EXTRA_ACCOUNT_NID, route.nid()).putExtra(EXTRA_ACCOUNT_NAME, name)
+                .putExtra(EXTRA_RECORD_ID, recordId).putExtra("viewOnly", viewOnly));
+    }
 
     public static void launchAccount(Activity activity, int nid, String name, String recordId, String secret) {
         Intent intent = new Intent(activity, SessionActivity.class)
@@ -401,6 +408,16 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
         store = new DeviceRecordStore(this);
         int nid = getIntent().getIntExtra(EXTRA_ACCOUNT_NID, 0);
+        viewOnly = (savedInstanceState == null ? getIntent().getBooleanExtra("viewOnly", false)
+                : savedInstanceState.getBoolean("viewOnly", getIntent().getBooleanExtra("viewOnly", false)));
+        if (getIntent().hasExtra("directory.uuid")) {
+            DeviceRoute route = DeviceRoute.read(getIntent());
+            if (route.nid() != nid || !DeviceRoute.available(route.resolve(AccountManager.get(this).state()))) {
+                Toast.makeText(this, "设备状态已变化，请刷新后重试。", Toast.LENGTH_SHORT).show();
+                finish();
+                return;
+            }
+        }
         teamOrganization = getIntent().getStringExtra("team_organization");
         teamMachine = getIntent().getStringExtra("team_machine");
         teamOwner = getIntent().getStringExtra("team_owner");
@@ -1940,6 +1957,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     @Override
     protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
+        state.putBoolean("viewOnly", viewOnly);
         state.putStringArrayList("receivedFiles", receivedFiles);
         state.putStringArrayList("exportingFiles", exportingFiles);
     }
@@ -2185,7 +2203,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         updateSessionChrome();
                         if (!accountViewer) store.updateConfirmedHost(record.id, remoteName, remoteId);
                         int rememberedEffects = effectsMemory == null ? 0 : effectsMemory.connectionState();
-                        if (supportsSessionEffects && rememberedEffects != 0) {
+                        if (!viewOnly && supportsSessionEffects && rememberedEffects != 0) {
                             boolean muted = (rememberedEffects & SessionEffectsMemory.MUTED) != 0;
                             boolean privacy = (rememberedEffects & SessionEffectsMemory.PRIVACY) != 0;
                             boolean lock = (rememberedEffects & SessionEffectsMemory.LOCK) != 0 && supportsSessionLock;
@@ -2736,7 +2754,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
         boolean control = canInjectControl();
         boolean display = supportsLiveSettings || !remoteDisplays.isEmpty();
-        boolean security = supportsSessionEffects || (supportsSessionUnlock && hostCanControl) || control;
+        boolean security = !viewOnly && (supportsSessionEffects || (supportsSessionUnlock && hostCanControl) || control);
         boolean more = "macos".equals(hostPlatform) || supportsRecording || supportsChat || receivedFiles != null
                 || supportsClipboardSync || (control && (supportsInputActions || supportsDesktopActions))
                 || touchController.getZoomScale() > 1.02f;
@@ -2955,7 +2973,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void buildSecurityPage() {
-        if (supportsSessionEffects) {
+        if (!viewOnly && supportsSessionEffects) {
             LinearLayout effects = SessionWidgets.card(this);
             SessionWidgets.addRow(effects, SessionWidgets.switchRow(this, "被控端静音", effectMuted,
                     value -> sendEffects(value, effectPrivacy, effectLockOnDisconnect, effectDimBuiltIn)));
@@ -2975,9 +2993,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
             addBlock(effects);
         }
         LinearLayout actions = SessionWidgets.card(this);
-        if (supportsSessionUnlock && hostCanControl) SessionWidgets.addRow(actions,
+        if (supportsSessionUnlock && canInjectControl()) SessionWidgets.addRow(actions,
                 SessionWidgets.row(this, 0, "远端锁屏密码解锁", remoteScreenLocked ? "已锁屏" : null, true, this::showRemoteUnlockDialog));
-        if (supportsSessionUnlock && hostCanControl && deviceMemoryKey != null) {
+        if (supportsSessionUnlock && canInjectControl() && deviceMemoryKey != null) {
             boolean saved = store.secrets.loadUnlockPassword(deviceMemoryKey) != null;
             SessionWidgets.addRow(actions, SessionWidgets.switchRow(this, "自动解锁", saved, enabled -> {
                 if (enabled) {
@@ -2996,6 +3014,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void sendEffects(boolean muted, boolean privacy, boolean lock, boolean dim) {
+        if (viewOnly) return;
         boolean allowedLock = supportsSessionLock && lock;
         boolean allowedDim = supportsDisplayDimming && builtInDisplayDimmable && dim;
         if (effectsMemory != null) {
@@ -3220,6 +3239,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void sendUnlock(String password, boolean saved) {
+        if (!canInjectControl()) return;
         try {
             JSONObject cmd = new JSONObject();
             cmd.put("op", "unlockSession");
@@ -3232,7 +3252,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     /** On a connection that finds the computer locked, unlocks with the saved password or asks first. */
     private void offerSavedUnlock() {
-        if (!remoteScreenLocked || !supportsSessionUnlock || !hostCanControl || deviceMemoryKey == null) return;
+        if (!remoteScreenLocked || !supportsSessionUnlock || !canInjectControl() || deviceMemoryKey == null) return;
         String password = store.secrets.loadUnlockPassword(deviceMemoryKey);
         if (password == null) return;
         if (store.secrets.unlocksWithoutAsking(deviceMemoryKey)) {

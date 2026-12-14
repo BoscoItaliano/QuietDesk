@@ -66,18 +66,25 @@ struct MobileRootView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-
-            switch tab {
-            case .connect: connectionPage
-            case .devices: devicesPage
-            case .settings: settingsPage
+        NavigationStack {
+            VStack(spacing: 0) {
+                header
+                switch tab {
+                case .connect: connectionPage
+                case .devices: devicesPage
+                case .settings: settingsPage
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(MobilePalette.page.ignoresSafeArea())
+            .safeAreaInset(edge: .bottom, spacing: 0) { tabBar }
+            .toolbar(.hidden, for: .navigationBar)
+            .navigationDestination(for: MobileDeviceRoute.self) { route in
+                MobileDeviceDetails(account: account, book: account.addressBook, route: route) { peer, viewOnly in
+                    viewModel.connectAccount(peer, viewOnly: viewOnly)
+                }
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(MobilePalette.page.ignoresSafeArea())
-        .safeAreaInset(edge: .bottom, spacing: 0) { tabBar }
         .tint(MobilePalette.brand)
         .sheet(item: $sheet, onDismiss: sheetDismissed) { item in
             sheetContent(item)
