@@ -105,6 +105,8 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
         } catch {
             throw Failure("connection did not negotiate: viewer=\(viewer.phase), hostClose=\(hostCloseReason ?? "none")")
         }
+        viewer.presentedFirstPicture(connection: viewer.mailbox.activeConnectionToken &- 1)
+        try require(!viewer.hasPresentedDesktop && !viewer.effectiveCanControl, "handshake or stale frame opened the desktop")
         try require(viewer.collaboration.mode == .mouse && !viewer.collaboration.allows(.annotation),
                     "legacy display state enabled surface")
         try require(viewer.collaboration.outboundTalkRevision() != nil, "voice depends on canvas")
@@ -118,7 +120,7 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
         try await Task.sleep(for: .milliseconds(100))
         try require(!viewer.collaboration.allows(.annotation), "obsolete frame opened canvas")
         try offerFrame(viewer, stream: stream(1))
-        try await until("matching frame displayed") { viewer.collaboration.allows(.annotation) }
+        try await until("matching frame displayed") { viewer.hasPresentedDesktop && viewer.collaboration.allows(.annotation) }
 
         if let stage {
             for size in [CGSize(width: 300, height: 500), CGSize(width: 500, height: 300)] {
@@ -325,6 +327,7 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
         try require(viewer.mailbox.offer(pixel, stream: stream), "synthetic sample creation")
         if window == nil, let item = viewer.mailbox.takeLatest() {
             // The headless fixture supplies a synthetic confirmation at the stage boundary.
+            viewer.presentedFirstPicture(connection: viewer.mailbox.activeConnectionToken)
             viewer.presentedCollaborationFrame(width: item.width, height: item.height, stream: item.stream)
         }
     }

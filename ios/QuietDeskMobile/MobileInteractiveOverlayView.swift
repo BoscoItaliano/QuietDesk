@@ -152,6 +152,9 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
         view.addSubview(zoomContainer)
 
         videoView.attach(mailbox: session.mailbox)
+        videoView.onFirstPicture = { [weak session] token in
+            session?.presentedFirstPicture(connection: token)
+        }
         if #available(iOS 17.4, *) {
             videoView.onDisplayedGeometry = { [weak session] width, height, stream in
                 session?.presentedCollaborationFrame(width: width, height: height, stream: stream)

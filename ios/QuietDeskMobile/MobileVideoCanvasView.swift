@@ -134,6 +134,9 @@ final class MobileSampleBufferUIView: UIView {
 
     var sampleLayer: AVSampleBufferDisplayLayer { layer as! AVSampleBufferDisplayLayer }
     var onDisplayedGeometry: ((Int, Int, MediaStreamID?) -> Void)?
+    var onFirstPicture: ((UInt64) -> Void)?
+    private var waitingForPicture = false
+    private var reportedConnection: UInt64?
     private var submittedGeometry: (width: Int, height: Int, stream: MediaStreamID)?
     private var submittedFrames: [(pixel: CVPixelBuffer, time: TimeInterval)] = []
     private var provedGeometry = false
@@ -183,6 +186,20 @@ final class MobileSampleBufferUIView: UIView {
             setExtendedRange(false)
             displayUsesHDR = false
         }
+        if waitingForPicture, let displayConnectionToken, displayConnectionToken == connection {
+            let ready: Bool
+            if #available(iOS 17.4, *) {
+                ready = sampleLayer.isReadyForDisplay
+            } else {
+                // 17.0–17.3 expose renderer status, but no displayed-pixel query.
+                ready = sampleLayer.status == .rendering
+            }
+            if ready {
+                reportedConnection = connection
+                waitingForPicture = false
+                onFirstPicture?(connection)
+            }
+        }
         confirmDisplayedGeometry()
         guard let item = mailbox.takeLatest(), let image = CMSampleBufferGetImageBuffer(item.sample) else { return }
         let hdr = VideoColorProfile.isPQDecoded(image)
@@ -221,11 +238,13 @@ final class MobileSampleBufferUIView: UIView {
     }
 
     private func resetVideoImage() {
+        waitingForPicture = false
         invalidateDisplayedGeometry()
         sampleLayer.flushAndRemoveImage()
     }
 
     private func trackSubmission(_ sample: CMSampleBuffer, width: Int, height: Int, stream: MediaStreamID?) {
+        waitingForPicture = reportedConnection != displayConnectionToken
         guard onDisplayedGeometry != nil else { return }
         guard let stream else {
             invalidateDisplayedGeometry()

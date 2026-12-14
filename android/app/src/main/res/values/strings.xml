@@ -330,6 +330,7 @@
     <string name="zh_view_only_help">当前只允许观看屏幕。要让远端操作，请在系统无障碍设置中启用 QuietDesk。</string>
     <string name="zh_view_recording_request">查看录制请求</string>
     <string name="zh_wait_remote">等待远端连接</string>
+    <string name="wait_picture">正在等待桌面画面</string>
     <string name="zh_wait_response">正在等待远端设备响应。</string>
     <string name="zh_approval_incomplete">被控端未完成确认。</string>
     <string name="zh_host_ended">被控端已结束本次连接</string>

@@ -52,7 +52,7 @@ struct MobileSessionContainerView: View {
     @AccessibilityFocusState private var connectionStatusFocused: Bool
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
-    private var connected: Bool { session.phase == .connected }
+    private var connected: Bool { session.phase == .connected && session.hasPresentedDesktop }
     private var controlsHidden: Bool { connected && immersive }
     private var title: String { session.hostName.isEmpty ? QuietDeskText.text("远程桌面") : session.hostName }
 
@@ -704,7 +704,15 @@ struct MobileSessionContainerView: View {
     @ViewBuilder
     private var connectionStatus: some View {
         switch session.phase {
-        case .idle, .connected: EmptyView()
+        case .idle:
+            connectingCard(QuietDeskText.text("正在建立加密连接"))
+        case .connected:
+            if !session.hasPresentedDesktop { connectingCard(QuietDeskText.text("正在等待桌面画面")) }
+        case .connecting(let attempt) where !session.awaitingIDConfirmation &&
+            !session.requestingConnectionApproval && session.comparisonCode == nil:
+            connectingCard(session.accountLinesReconnecting ? QuietDeskText.text("正在重连账号线路…")
+                : (attempt <= 1 ? QuietDeskText.text("正在建立加密连接")
+                   : QuietDeskText.count(attempt, key: "正在尝试第 %lld 次连接")))
         case .awaitingUnattendedPIN(let incorrect):
             statusCard(title, message: QuietDeskText.text(incorrect ? "无人值守安全密码不正确" : "输入无人值守安全密码"), progress: false) {
                 SecureField(QuietDeskText.text("六位安全密码"), text: $unattendedPIN)
@@ -757,6 +765,32 @@ struct MobileSessionContainerView: View {
                 }
             }
         }
+    }
+
+    private func connectingCard(_ label: String) -> some View {
+        VStack(spacing: 8) {
+            Spacer(minLength: 0)
+            HStack(spacing: 12) {
+                ProgressView().tint(.white).accessibilityHidden(true)
+                Text(label)
+                    .font(.system(size: statusMessageSize, weight: .medium))
+                    .multilineTextAlignment(.center)
+                    .accessibilityFocused($connectionStatusFocused)
+                    .accessibilityIdentifier("mobile.connectionProgress")
+            }
+            .padding(.horizontal, 22).padding(.vertical, 18)
+            .background(MobilePalette.Session.panel, in: RoundedRectangle(cornerRadius: 16))
+            .padding(.top, 36)
+            Spacer(minLength: 0)
+            Button(QuietDeskText.text("取消连接"), role: .cancel, action: onClose)
+                .buttonStyle(SessionStatusButtonStyle(primary: false))
+                .frame(maxWidth: 196).padding(.bottom, 20)
+                .accessibilityIdentifier("mobile.cancelConnection")
+        }
+        .padding(.horizontal, 16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.black)
+        .onChange(of: label, initial: true) { _, _ in connectionStatusFocused = true }
     }
 
     private func statusCard<Actions: View>(_ title: String, message: String, progress: Bool,

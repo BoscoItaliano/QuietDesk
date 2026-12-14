@@ -54,6 +54,7 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             onMain(this::pointerButtons);
             onMain(this::deviceRoutes);
             onMain(this::fileTasks);
+            onMain(this::connectionCover);
             result.putString("stream", "\nPASS Android MotionEvent collaboration checks and RWP78 input routes\n");
             finish(Activity.RESULT_OK, result);
         } catch (Throwable error) {
@@ -68,6 +69,23 @@ public final class AndroidCollaborationChecks extends Instrumentation {
             try { action.run(); } catch (Throwable error) { failure.set(error); }
         });
         if (failure.get() != null) throw new AssertionError(failure.get());
+    }
+
+    private void connectionCover() {
+        int[] cancellations = {0};
+        ConnectionProgressView cover = new ConnectionProgressView(getTargetContext(), () -> cancellations[0]++);
+        int width = android.view.View.MeasureSpec.makeMeasureSpec(840, android.view.View.MeasureSpec.EXACTLY);
+        int height = android.view.View.MeasureSpec.makeMeasureSpec(470, android.view.View.MeasureSpec.EXACTLY);
+        cover.measure(width, height);
+        cover.layout(0, 0, 840, 470);
+        android.view.View cancel = cover.getChildAt(1);
+        int y = cancel.getTop();
+        cover.show(true);
+        cover.measure(width, height);
+        cover.layout(0, 0, 840, 470);
+        require(cover.isClickable() && cancel.getTop() == y && y > 0 && cancel.getBottom() <= 470, "moving cancel target");
+        cancel.performClick();
+        require(cancellations[0] == 1, "first-frame cancellation failed");
     }
 
     private void fileTasks() {

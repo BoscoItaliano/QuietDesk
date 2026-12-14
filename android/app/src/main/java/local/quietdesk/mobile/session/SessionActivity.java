@@ -98,6 +98,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         activity.startActivity(new Intent(activity, SessionActivity.class).putExtra("team_organization", organization)
                 .putExtra("team_machine", machine).putExtra("team_owner", owner).putExtra("team_epoch", epoch)
                 .putExtra(EXTRA_ACCOUNT_NAME, name));
+        activity.overridePendingTransition(R.anim.qd_sheet_in, R.anim.qd_route_hold);
     }
 
     private boolean teamScopeCurrent() {
@@ -115,6 +116,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         activity.startActivity(route.put(new Intent(activity, SessionActivity.class))
                 .putExtra(EXTRA_ACCOUNT_NID, route.nid()).putExtra(EXTRA_ACCOUNT_NAME, name)
                 .putExtra(EXTRA_RECORD_ID, recordId).putExtra("viewOnly", viewOnly));
+        activity.overridePendingTransition(R.anim.qd_sheet_in, R.anim.qd_route_hold);
     }
 
     public static void launchAccount(Activity activity, int nid, String name, String recordId, String secret) {
@@ -130,6 +132,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
             }, 30_000);
         }
         activity.startActivity(intent);
+        activity.overridePendingTransition(R.anim.qd_sheet_in, R.anim.qd_route_hold);
     }
 
     public static boolean isAnySessionActive() {
@@ -251,6 +254,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private Button shiftModBtn;
 
     private android.widget.ScrollView centerOverlay;
+    private ConnectionProgressView connectionProgress;
     private TextView overlayTitle;
     private TextView overlayMessage;
     private Button retryButton;
@@ -478,7 +482,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
             @Override
             public boolean onTouchEvent(MotionEvent event) {
-                if (operationsVisible) return true;
+                if (!pictureReady || operationsVisible) return true;
                 return (collaboration != null && collaboration.touch(event))
                         || (touchController != null && touchController.onTouchEvent(event));
             }
@@ -491,7 +495,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
             @Override
             public boolean onGenericMotionEvent(MotionEvent event) {
-                if (operationsVisible) return true;
+                if (!pictureReady || operationsVisible) return true;
                 return (touchController != null && touchController.onGenericMotionEvent(event))
                         || super.onGenericMotionEvent(event);
             }
@@ -824,7 +828,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void refreshVoicePermissions() {
-        boolean permitted = started && voiceAllowed("talkToHost");
+        boolean permitted = started && pictureReady && voiceAllowed("talkToHost");
         if (!permitted) sessionAudio.stopTalking();
         talkButton.setVisibility(permitted ? View.VISIBLE : View.GONE);
         if (sessionAudio.isListening() && !voiceAllowed("talkToViewer")) sessionAudio.setListening(false);
@@ -1225,8 +1229,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
         boolean expanded = hudExpanded || !connected;
         boolean control = canInjectControl();
         boolean keyboardOpen = expanded && control && keyboardPanelVisible;
-        dockBox.setVisibility(connected && expanded && !keyboardOpen ? View.VISIBLE : View.GONE);
-        restoreToolsBtn.setVisibility(connected && !expanded ? View.VISIBLE : View.GONE);
+        dockBox.setVisibility(connected && pictureReady && expanded && !keyboardOpen ? View.VISIBLE : View.GONE);
+        restoreToolsBtn.setVisibility(connected && pictureReady && !expanded ? View.VISIBLE : View.GONE);
         keyboardPanel.setVisibility(keyboardOpen ? View.VISIBLE : View.GONE);
         computerKeyScroller.setVisibility(keyboardOpen && computerKeyboardSelected ? View.VISIBLE : View.GONE);
         keyboardTabs.select(computerKeyboardSelected ? 1 : 0);
@@ -1371,6 +1375,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
         FrameLayout.LayoutParams overlayParams = new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER);
         overlayParams.setMargins(dp(20), dp(4), dp(20), dp(4));
         stageLayout.addView(centerOverlay, overlayParams);
+        centerOverlay.setVisibility(View.GONE);
+        connectionProgress = new ConnectionProgressView(this, this::finish);
+        stageLayout.addView(connectionProgress, new FrameLayout.LayoutParams(-1, -1));
     }
 
     private JSONObject viewerConfig() throws JSONException {
@@ -1543,22 +1550,20 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void startDecoderIfReady(SurfaceHolder holder) {
-        if (sessionHandle == 0 || decoder != null || !holder.getSurface().isValid()) return;
-        decoder = new VideoSurfaceDecoder(
-                getSystemService(android.os.PowerManager.class),
-                sessionHandle,
-                holder.getSurface(),
-                videoWidth,
-                videoHeight,
-                () -> runOnUiThread(() -> {
-                    if (connected) {
-                        pictureReady = true;
-                        if (decoder != null) diagnosticReport.frame(videoWidth, videoHeight, decoder.currentCodec());
-                        centerOverlay.setVisibility(View.GONE);
-                    }
-                }));
+        if (!connected || sessionHandle == 0 || decoder != null || !holder.getSurface().isValid()) return;
+        decoder = new VideoSurfaceDecoder(getSystemService(android.os.PowerManager.class),
+                sessionHandle, holder.getSurface(), videoWidth, videoHeight, null);
         decoder.setPresentationListener((owner, frame) -> {
-            if (decoder == owner) collaboration.presented(frame);
+            if (decoder != owner || !connected || isFinishing() || isDestroyed()) return;
+            collaboration.presented(frame);
+            if (pictureReady || frame == null || frame.width() <= 0 || frame.height() <= 0) return;
+            pictureReady = true;
+            diagnosticReport.frame(frame.width(), frame.height(), owner.currentCodec());
+            connectionProgress.setVisibility(View.GONE);
+            updateSessionChrome();
+            touchController.updateCursorVisibility();
+            refreshVoicePermissions();
+            offerSavedUnlock();
         });
         decoder.start();
     }
@@ -1878,7 +1883,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     @Override
     public boolean canInjectControl() {
-        return connected && hostCanControl && allows("input") && !viewOnly;
+        return connected && pictureReady && hostCanControl && allows("input") && !viewOnly;
     }
 
     private boolean allows(String permission) {
@@ -2216,13 +2221,14 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         updatePanelStatus();
                         refreshOperationsPage(true);
                         centerOverlay.setVisibility(View.GONE);
+                        if (!pictureReady) connectionProgress.show(true);
+                        startDecoderIfReady(surfaceView.getHolder());
                         if (deviceMemoryKey != null && getSharedPreferences("quietdesk_session_effects", Context.MODE_PRIVATE)
                                 .getBoolean("lock_unconfirmed_" + deviceMemoryKey, false)) {
                             setLockUnconfirmed(false);
                             showTransientMessage(remoteScreenLocked ? "上次断开后的自动锁屏已生效：被控端处于锁屏状态。"
                                     : "上次断开后被控端当前未处于锁屏状态，自动锁屏可能没有生效。", SessionPalette.LABEL, 6000);
                         }
-                        offerSavedUnlock();
                         break;
                     }
                     case "control": {
@@ -3653,6 +3659,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         if (accountPINDialog != null) accountPINDialog.dismiss();
         gameKeysEnabled = false;
         clearGameKeys();
+        stopDecoder();
         collaboration.reset();
         collaborationCapabilities = null;
         touchController.cancelInteractions();
@@ -3704,6 +3711,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     private void showOverlay(String title, String message, String retryLabel,
                              Runnable retry, String returnLabel) {
+        connectionProgress.setVisibility(View.GONE);
         overlayTitle.setText(title);
         overlayMessage.setText(message == null ? "" : message);
         overlayMessage.setVisibility(overlayMessage.length() == 0 ? View.GONE : View.VISIBLE);

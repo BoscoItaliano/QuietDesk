@@ -885,6 +885,7 @@ public final class MainActivity extends Activity {
         Intent intent = new Intent(this, SessionActivity.class);
         intent.putExtra(SessionActivity.EXTRA_RECORD_ID, rec.id);
         startActivity(intent);
+        overridePendingTransition(R.anim.qd_sheet_in, R.anim.qd_route_hold);
     }
 
     private void launchAccountSession(int nid, String name, String recordId) {

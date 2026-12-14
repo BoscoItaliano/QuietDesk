@@ -117,6 +117,13 @@ public final class MobileViewerSession: ObservableObject {
     @Published public private(set) var roundTripMilliseconds: Double?
     public private(set) var decodedFrameCount: Int = 0
     @Published private(set) var hasDecodedVideo = false
+    @Published private(set) var hasPresentedDesktop = false
+
+    func presentedFirstPicture(connection: UInt64) {
+        guard phase == .connected, !hasPresentedDesktop, connection == mailbox.activeConnectionToken else { return }
+        hasPresentedDesktop = true
+        if assistanceInput == nil { offerAutoUnlockIfLocked() }
+    }
     private var diagnosticVideo: (width: Int, height: Int, codec: VideoCodec)?
     @Published public private(set) var isPaused: Bool = false {
         didSet { if isPaused != oldValue { screenshotEpoch &+= 1 } }
@@ -462,7 +469,10 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     public var effectiveCanControl: Bool {
-        phase == .connected && canControl && permitsSessionOperation(.input) && !viewOnly && !isPaused && !isResuming && !isBackgrounded
+        #if os(iOS)
+        guard assistanceInput != nil || hasPresentedDesktop else { return false }
+        #endif
+        return phase == .connected && canControl && permitsSessionOperation(.input) && !viewOnly && !isPaused && !isResuming && !isBackgrounded
     }
 
     func permitsSessionOperation(_ permission: SessionPermission) -> Bool {
@@ -1982,7 +1992,9 @@ public final class MobileViewerSession: ObservableObject {
                     lockReport = hello.screenLocked == true ? "上次断开后的自动锁屏已生效：被控端处于锁屏状态。"
                         : "上次断开后被控端当前未处于锁屏状态，自动锁屏可能没有生效。"
                 }
+                #if !os(iOS)
                 offerAutoUnlockIfLocked()
+                #endif
 
                 if hello.clipboardSync == true {
                     let clip = MobileClipboardCoordinator(baseDirectory: clipboardBaseDirectory) { [weak peer] msg in
@@ -2700,6 +2712,7 @@ public final class MobileViewerSession: ObservableObject {
         lockedScreenshotStream = nil
         newestCanvas = 0
         newestCanvasBinding = nil
+        if hasPresentedDesktop { hasPresentedDesktop = false }
         mailbox.retireConnection()
         let oldExtensions = extensions
         extensions = nil
