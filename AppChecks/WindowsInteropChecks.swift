@@ -2189,13 +2189,26 @@ private func windowsIDCode(_ host: WindowsIDKernel) async throws -> String {
     throw Failure("Real ID host did not publish a temporary code")
 }
 
+private func windowsIDWaitForEnd(_ viewer: WindowsIDKernel, session: String) async throws {
+    let deadline = ContinuousClock.now + .seconds(8)
+    repeat {
+        if try await viewer.state().endedSessions?.contains(session) == true { return }
+        try await Task.sleep(for: .milliseconds(30))
+    } while ContinuousClock.now < deadline
+    throw Failure("Viewer did not receive the real service's session end")
+}
+
 private func windowsIDAttempt(_ viewer: WindowsIDKernel, nid: Int, secret: String) async throws -> AccountExchangeResult {
     let (plan, route) = try await windowsIDRoute(viewer, nid: nid)
     guard plan.mode == .code, let session = plan.session else { throw Failure("Expected a code offer") }
     let (relay, port) = try await AccountIDConnection.openRelay(route, session: session, through: viewer)
     defer { relay.stop() }
     let connection = try accountInteropConnection(port: port, parameters: .tcp)
-    return try await AccountExchange.request(connection: connection, bridge: viewer, target: .code(nid: nid, secret: secret, session: session))
+    let result = try await AccountExchange.request(connection: connection, bridge: viewer, target: .code(nid: nid, secret: secret, session: session))
+    // The denial arrives before the host asynchronously reports the end.
+    // Keep the fixture sequential even when the relay delivers replies immediately.
+    if case .rejected = result { try await windowsIDWaitForEnd(viewer, session: session) }
+    return result
 }
 
 private func windowsIDConnect(_ viewer: WindowsIDKernel, nid: Int, secret: String? = nil,
@@ -2229,12 +2242,7 @@ private func windowsIDConnect(_ viewer: WindowsIDKernel, nid: Int, secret: Strin
     if let sid = plan.session {
         try await AccountIDConnection.begin(sid, role: .viewer, route: .relay, through: viewer)
         try await windowsIDSend(Data([1]), over: control)
-        let deadline = ContinuousClock.now + .seconds(8)
-        repeat {
-            if try await viewer.state().endedSessions?.contains(sid) == true { return credential }
-            try await Task.sleep(for: .milliseconds(30))
-        } while ContinuousClock.now < deadline
-        throw Failure("Viewer did not receive the real service's session end")
+        try await windowsIDWaitForEnd(viewer, session: sid)
     }
     return credential
 }
