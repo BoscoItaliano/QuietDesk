@@ -2668,14 +2668,19 @@ public final class MobileViewerSession: ObservableObject {
         }
     }
 
+    @Published private(set) var cellularPath = false
+
     private func startNetworkMonitor() {
         stopNetworkMonitor()
         let monitor = NWPathMonitor()
         networkMonitor = monitor
-        monitor.pathUpdateHandler = { [weak self] path in
+        monitor.pathUpdateHandler = { [weak self, weak monitor] path in
             let sig = "\(path.status):" + path.availableInterfaces.map { "\($0.type)-\($0.name)" }.joined(separator: ",")
-            Task { @MainActor [weak self] in
-                guard let self else { return }
+            let cellular = path.status == .satisfied && path.usesInterfaceType(.cellular) &&
+                !path.usesInterfaceType(.wifi) && !path.usesInterfaceType(.wiredEthernet)
+            Task { @MainActor [weak self, weak monitor] in
+                guard let self, let monitor, self.networkMonitor === monitor else { return }
+                if self.cellularPath != cellular { self.cellularPath = cellular }
                 let previous = self.lastNetworkSignature
                 self.lastNetworkSignature = sig
                 guard previous != nil, previous != sig, path.status == .satisfied else { return }
@@ -2692,6 +2697,7 @@ public final class MobileViewerSession: ObservableObject {
     private func stopNetworkMonitor() {
         networkMonitor?.cancel()
         networkMonitor = nil
+        if cellularPath { cellularPath = false }
         lastNetworkSignature = nil
     }
 

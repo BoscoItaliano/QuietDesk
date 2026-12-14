@@ -19,6 +19,7 @@ import android.graphics.drawable.InsetDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.net.ConnectivityManager;
 import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -236,8 +237,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private LinearLayout keyboardBtn;
     private LinearLayout overviewBtn;
     private LinearLayout showDesktopBtn;
-    private TextView transientMessage;
-    private final Runnable hideTransientMessage = () -> transientMessage.setVisibility(View.GONE);
+    private SessionNotices notices;
+    private boolean cellularPath;
     private boolean keyboardPanelVisible;
     private boolean computerKeyboardSelected;
     private boolean functionPage;
@@ -1166,35 +1167,37 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void buildTransientMessage() {
-        transientMessage = SessionWidgets.text(this, "", 15, SessionPalette.LABEL, false);
-        transientMessage.setGravity(Gravity.CENTER);
-        transientMessage.setPadding(dp(14), dp(10), dp(14), dp(10));
-        transientMessage.setBackground(SessionWidgets.shape(this, SessionPalette.TOAST, 10));
-        transientMessage.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        params.bottomMargin = dp(12);
-        stageLayout.addView(transientMessage, params);
-        transientMessage.setVisibility(View.GONE);
-
+        LinearLayout stack = SessionWidgets.column(this);
+        FrameLayout.LayoutParams top = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP);
+        top.setMargins(dp(8), dp(8), dp(8), 0);
+        stageLayout.addView(stack, top);
         recordingBadge = SessionWidgets.text(this, "", 14, SessionPalette.LABEL, true);
         recordingBadge.setPadding(dp(12), dp(12), dp(12), dp(12));
         recordingBadge.setBackground(SessionWidgets.shape(this, SessionPalette.TOAST, 10));
         recordingBadge.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         recordingBadge.setOnClickListener(v -> sendCommandJson("{\"op\":\"stopRecording\"}"));
-        FrameLayout.LayoutParams badgeParams = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
-        badgeParams.setMargins(dp(8), dp(8), dp(8), 0);
-        stageLayout.addView(recordingBadge, badgeParams);
+        LinearLayout.LayoutParams badgeParams = new LinearLayout.LayoutParams(-2, -2);
+        badgeParams.gravity = Gravity.END;
+        stack.addView(recordingBadge, badgeParams);
         recordingBadge.setVisibility(View.GONE);
+        notices = new SessionNotices(this);
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-2, -2);
+        params.gravity = Gravity.CENTER_HORIZONTAL;
+        params.topMargin = dp(4);
+        stack.addView(notices, params);
+    }
+
+    private void updateNotices() {
+        if (notices != null) notices.state(started && connected && pictureReady, operationsVisible,
+                connected && effectPrivacy, connected && cellularPath);
     }
 
     private void showTransientMessage(String text, int color, long duration) {
-        uiHandler.removeCallbacks(hideTransientMessage);
-        transientMessage.setMaxWidth(Math.max(dp(48), stageLayout.getWidth() - dp(48)));
-        transientMessage.setText(text);
-        transientMessage.setTextColor(color);
-        transientMessage.setVisibility(View.VISIBLE);
-        transientMessage.bringToFront();
-        uiHandler.postDelayed(hideTransientMessage, duration);
+        if (notices != null) {
+            notices.message(text, color, duration);
+            notices.bringToFront();
+            ((View) notices.getParent()).bringToFront();
+        }
     }
 
     private void toggleModifier(int index) {
@@ -1227,6 +1230,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void updateSessionChrome() {
+        updateNotices();
         boolean expanded = hudExpanded || !connected;
         boolean control = canInjectControl();
         boolean keyboardOpen = expanded && control && keyboardPanelVisible;
@@ -1952,6 +1956,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     protected void onStart() {
         super.onStart();
         started = true;
+        updateNotices();
         refreshVoicePermissions();
         startWhenVisible();
         if (sessionHandle != 0) {
@@ -2019,6 +2024,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     protected void onStop() {
         collaboration.cancelGesture();
         started = false;
+        updateNotices();
         refreshVoicePermissions();
         if (sessionHandle != 0) sendCommandJson("{\"op\":\"stopRecording\"}");
         chat.close();
@@ -2071,15 +2077,34 @@ public final class SessionActivity extends Activity implements TouchInputControl
         networkCallback = new ConnectivityManager.NetworkCallback() {
             @Override
             public void onAvailable(Network network) {
+                if (networkCallback != this) return;
                 String nextKey = network.toString();
                 if (!activeNetworkKey.isEmpty() && !activeNetworkKey.equals(nextKey) && sessionHandle != 0) {
                     uiHandler.post(() -> sendCommandJson("{\"op\":\"networkChanged\"}"));
                 }
                 activeNetworkKey = nextKey;
             }
+
+            @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                if (networkCallback != this || !activeNetworkKey.equals(network.toString())) return;
+                boolean next = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                        && !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                        && !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                        && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN);
+                if (cellularPath != next) {
+                    cellularPath = next;
+                    updateNotices();
+                }
+            }
+
+            @Override public void onLost(Network network) {
+                if (networkCallback != this || !activeNetworkKey.equals(network.toString())) return;
+                cellularPath = false;
+                updateNotices();
+            }
         };
         try {
-            cm.registerDefaultNetworkCallback(networkCallback);
+            cm.registerDefaultNetworkCallback(networkCallback, uiHandler);
         } catch (Exception ignored) {
             networkCallback = null;
         }
@@ -2340,6 +2365,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     case "sessionEffects": {
                         effectMuted = ev.optBoolean("muted", false);
                         effectPrivacy = ev.optBoolean("privacy", false);
+                        updateNotices();
                         updatePanelStatus();
                         effectLockOnDisconnect = ev.optBoolean("lockOnDisconnect", false);
                         effectDimBuiltIn = ev.optBoolean("dimBuiltInDisplay", false);
@@ -2349,7 +2375,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         }
                         String err = ev.isNull("error") ? null : ev.optString("error", null);
                         if (err != null && !err.isEmpty()) {
-                            Toast.makeText(this, "主机模式提示：" + err, Toast.LENGTH_SHORT).show();
+                            showTransientMessage("主机模式提示：" + err, SessionPalette.LABEL, 5000);
                         }
                         refreshOperationsPage(true);
                         break;

@@ -258,6 +258,28 @@ struct SessionBitrateSlider: View {
     }
 }
 
+struct SessionNotices {
+    enum Kind: Int { case cellular, privacy, message }
+    struct Notice: Identifiable {
+        let id = UUID()
+        let kind: Kind
+        let text: String
+        let color: Color
+        let seconds: Double
+    }
+    private(set) var pending: [Notice] = []
+    var current: Notice? { pending.first }
+
+    mutating func add(_ kind: Kind, text: String, color: Color = MobilePalette.Session.label, seconds: Double) {
+        guard !pending.contains(where: { $0.kind == kind && $0.text == text }) else { return }
+        let insertion = pending.firstIndex { $0.kind.rawValue < kind.rawValue } ?? pending.count
+        pending.insert(Notice(kind: kind, text: text, color: color, seconds: seconds), at: insertion)
+        if pending.count > 8 { pending.removeLast() }
+    }
+    mutating func remove(_ kind: Kind) { pending.removeAll { $0.kind == kind } }
+    mutating func finish(_ id: UUID) { if current?.id == id { pending.removeFirst() } }
+}
+
 struct SessionMessage: View {
     @ScaledMetric(relativeTo: .body) private var labelSize: CGFloat = 15
     let text: String

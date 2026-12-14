@@ -105,6 +105,17 @@ final class MobileCollaborationSimulatorChecks: UIResponder, UIApplicationDelega
         } catch {
             throw Failure("connection did not negotiate: viewer=\(viewer.phase), hostClose=\(hostCloseReason ?? "none")")
         }
+        var notices = SessionNotices()
+        notices.add(.cellular, text: "mobile", seconds: 3)
+        let stale = notices.current!.id
+        notices.add(.privacy, text: "confirmed", seconds: 7)
+        notices.add(.privacy, text: "confirmed", seconds: 7)
+        notices.finish(stale)
+        try require(notices.current?.kind == .privacy && notices.pending.count == 2, "notice priority and stale timeout")
+        notices.remove(.privacy)
+        try require(notices.current?.kind == .cellular, "network reminder did not resume")
+        notices.remove(.cellular)
+        try require(notices.current == nil, "network reminder survived a switch")
         let meter = LatestMobileFrameMailbox()
         let packet = VideoPacket(sequence: 1, codec: .hevc, vps: Data(count: 2), sps: Data(count: 3),
                                  pps: Data(count: 4), avcc: Data(count: 5))
