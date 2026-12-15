@@ -17,9 +17,11 @@ final class MacApplicationSharing: ObservableObject {
 
     func scope(unattended: Bool) -> Scope { Scope(mode: mode, unattended: unattended) }
 
+    private static let applicationOnlyKey = "remoteApplicationOnly"
     private static let modeKey = "remoteApplicationSharingMode"
     private static let packagesKey = "remoteApplicationRegistrations"
     private let defaults: UserDefaults
+    @Published private(set) var forceApplicationOnly: Bool
     @Published private(set) var mode: Mode
     @Published private(set) var registrations: [ApprovedApplication]
     @Published private(set) var notice: String?
@@ -30,6 +32,7 @@ final class MacApplicationSharing: ObservableObject {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        forceApplicationOnly = defaults.bool(forKey: Self.applicationOnlyKey)
         mode = Mode(rawValue: defaults.string(forKey: Self.modeKey) ?? "") ?? .off
         registrations = defaults.data(forKey: Self.packagesKey).flatMap {
             try? PropertyListDecoder().decode([ApprovedApplication].self, from: $0)
@@ -49,6 +52,24 @@ final class MacApplicationSharing: ObservableObject {
               source.getIntegerValueField(.eventSourceUnixProcessID) != Int64(getpid()) else {
             notice = "请在这台 Mac 上确认远程应用设置"
             return false
+        }
+        return true
+    }
+
+    func setApplicationOnly(_ value: Bool) {
+        guard value != forceApplicationOnly, locallyConfirmed() else { return }
+        forceApplicationOnly = value
+        defaults.set(value, forKey: Self.applicationOnlyKey)
+        changed()
+    }
+
+    /// Decide once per authenticated connection. A restricted connection can never upgrade in place.
+    func requiresApplicationSelection(requested: Bool, personal: Bool, eligible: Bool,
+                                      unattended: Bool, unlocked: Bool) throws -> Bool {
+        guard requested || (personal && forceApplicationOnly) else { return false }
+        guard #available(macOS 14.2, *), personal, eligible, unlocked,
+              scope(unattended: unattended).available else {
+            throw DeskError.invalid("当前连接不支持仅应用模式，请确认 Mac 已解锁并允许远程应用")
         }
         return true
     }
@@ -118,7 +139,13 @@ struct ApplicationSharingSettings: View {
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
-                    Text(QuietDeskText.text("允许已连接的设备查看窗口标题和预览，并切换到单个应用或窗口。对方仍可返回完整桌面。"))
+                    Text(QuietDeskText.text("允许连接的设备查看窗口标题和预览，并选择单个应用或窗口。"))
+                        .font(.callout).foregroundStyle(.secondary)
+                    Divider()
+                    Toggle(QuietDeskText.text("仅允许应用连接"), isOn: Binding(
+                        get: { sharing.forceApplicationOnly }, set: sharing.setApplicationOnly
+                    ))
+                    Text(QuietDeskText.text("开启后将断开现有个人连接。新连接只能选择应用或窗口，不能查看完整桌面。没有可用共享范围的设备将无法连接。"))
                         .font(.callout).foregroundStyle(.secondary)
                     if sharing.mode == .registered {
                         Divider()

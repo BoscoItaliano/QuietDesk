@@ -65,7 +65,10 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
               inspectRoundTrip: Bool = false, hevc: Bool = false, recoveries: Bool = false,
               deliveryHints: Bool = false, duplicateHints: Bool = false,
               recoveryConfiguration: RecoveryConfigurationCheck = .none, retryHints: Bool = false,
-              schedulingStall: Bool = false, sendBacklog: Bool = false, managedIdle: Bool = false) throws {
+              schedulingStall: Bool = false, sendBacklog: Bool = false, managedIdle: Bool = false,
+              applicationOnly: Bool = false) throws {
+    let pickerRequest = DispatchSemaphore(value: 0), discarded = DispatchSemaphore(value: 0)
+    let pickerTraffic = Box<[MessageKind]>([])
     let key = try PairingKey.generate(), settings = StreamSettings(longestEdge:1920,framesPerSecond:60,megabits:12)
     let queue = DispatchQueue(label:"session.loopback-listener")
     // A random TCP port can already belong to UDP. Reserve both protocols before choosing it.
@@ -124,7 +127,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
             }
             do {
                 let session = try MediaSession.host(control:peer,key:key,port:listener.port!.rawValue,settings:settings,relayRouting:deliveryHints,
-                    hostAllowsSensitiveTraffic: managedIdle ? allowsManagedTraffic : nil)
+                    applicationOnly: applicationOnly, hostAllowsSensitiveTraffic: managedIdle ? allowsManagedTraffic : nil)
                 hostControl.update{$0=peer}
                 hostSession.update{$0=session}
                 session.diagnostics=diagnostics
@@ -160,7 +163,10 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
                     hostResumed.signal()
                 }
                 session.onState={ state in print("HOST",state) }
-                session.onAcknowledged={ seq in print("ACK",seq) }
+                session.onAcknowledged={ seq in
+                    if applicationOnly, seq == 0 { discarded.signal() }
+                    print("ACK",seq)
+                }
                 let receivedData: (Message) -> Void = { message in
                     if message.kind != .clipboardCancel || message.payload != Data([1,2,3]) {
                         errors.update{$0.append("Reliable fixture data changed bytes")}
@@ -171,6 +177,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
                 peer.onMessageHandled={ message,resume in
                     // Before auxiliary binding finishes, reliable data legitimately uses control TCP.
                     if !session.receive(message) { receivedData(message) }
+                    if applicationOnly && message.kind == .mediaControl { pickerRequest.signal() }
                     if pauseResume, resumeResultSeen.get(), message.kind == .mediaControl,
                        (try? MediaControl.read(message.payload))?.operation == .prepare {
                         immediatePrepare.signal()
@@ -314,6 +321,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
             }
             session.onState={ state in states.update{$0.append(state)};if ["UDP 视频","TCP 视频","TCP 兼容模式"].contains(state) { pathStable.signal() };print("VIEWER",state) }
             client.onMessageHandled={ message,resume in
+                if applicationOnly { pickerTraffic.update { $0.append(message.kind) } }
                 if pauseResume, message.kind == .sessionPauseResult, message.payload == resumeResult.payload {
                     resumeResultSeen.update { $0 = true }
                     session.setPaused(false)
@@ -344,6 +352,17 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
     }
     defer { viewerSession.get()?.stop();hostSession.get()?.stop();client.close("test done");peers.get().forEach{$0.close("test done")};listener.cancel() }
     client.start()
+    if applicationOnly {
+        try wait(pickerRequest, "Viewer did not request media while choosing an app")
+        guard let host = hostSession.get() else { throw Failure(message: "Missing picker host") }
+        host.sendVideo(packet(0, idr: true))
+        try wait(discarded, "Pre-selection frame was not discarded")
+        try require(committed.wait(timeout: .now() + .milliseconds(250)) == .timedOut &&
+                    prepared.get() == 0 && pickerTraffic.get().isEmpty,
+                    "Negotiation or unbound video escaped the app picker")
+        host.applicationSelected()
+        host.applicationSelected()
+    }
     if legacy {
         try wait(committed,"Legacy first frame was not delivered")
         let suspended=DispatchSemaphore(value:0)
@@ -857,6 +876,10 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
    run("Local-network classification excludes loopback UDP and reports authenticated RTT") { try exercise(udp:true,auxiliary:true,rejectFirst:false,reconfigure:false,inspectRoundTrip:true) }
    run("Local-network classification excludes loopback TCP and counts a control RTT only in its own window") { try exercise(udp:false,auxiliary:true,rejectFirst:false,reconfigure:false,inspectRoundTrip:true) }
    run("Local-network classification excludes framed shared loopback TCP and samples fresh control RTT") { try exercise(udp:false,auxiliary:false,rejectFirst:false,reconfigure:false,inspectRoundTrip:true) }
+   run("Apps-only defers media, drops legacy frames and binds the first app stream") {
+       try exercise(udp: false, auxiliary: true, rejectFirst: false, reconfigure: true,
+                    prepareHook: .boundStream, applicationOnly: true)
+   }
    run("Optional onPrepareStream binds each exact generation before candidate video and commit") { try exercise(udp:true,auxiliary:true,rejectFirst:false,reconfigure:true,prepareHook:.boundStream) }
    run("Absent onPrepareStream preserves default onPrepareRecovery for candidates and configuration hold") { try exercise(udp:true,auxiliary:true,rejectFirst:false,reconfigure:true,prepareHook:.fallback) }
    run("Legacy peers keep configuration and pause recovery unchanged") { try exercise(udp:false,auxiliary:false,rejectFirst:false,reconfigure:false,legacy:true) }

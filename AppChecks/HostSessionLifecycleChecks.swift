@@ -33,8 +33,71 @@ private struct HostSessionLifecycleChecks {
         try checkInputAndIdentity()
         try checkApplicationScope()
         try checkUnattendedWindows()
+        try await checkApplicationOnly()
         try await checkRapidStopAndRetry()
         try await checkDisplayWindowTeardown()
+    }
+
+    @MainActor
+    private static func checkApplicationOnly() async throws {
+        let suite = "local.quietdesk.checks.host-session.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else { throw CheckFailure("Fixture unavailable") }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let policy = MacApplicationSharing(defaults: defaults)
+        try require(!policy.forceApplicationOnly, "App sharing changed the desktop default")
+        try require(try policy.requiresApplicationSelection(requested: false, personal: true, eligible: true,
+            unattended: false, unlocked: false) == false, "Legacy connection changed")
+        defaults.set(true, forKey: "remoteApplicationOnly")
+        let enforced = MacApplicationSharing(defaults: defaults)
+        for requested in [false, true] {
+            for unlocked in [false, true] {
+                for eligible in [false, true] {
+                    for unattended in [false, true] {
+                        let result = try? enforced.requiresApplicationSelection(requested: requested, personal: true,
+                            eligible: eligible, unattended: unattended, unlocked: unlocked)
+                        try require(result == (unlocked && eligible && unattended ? true : nil),
+                                    "Required app selection was bypassed or an unavailable connection was accepted")
+                    }
+                }
+            }
+        }
+        let verified = try policy.requiresApplicationSelection(requested: true, personal: true, eligible: true,
+            unattended: true, unlocked: true)
+        try require(verified, "A verified unattended viewer was asked to register a window")
+        let org = try? enforced.requiresApplicationSelection(requested: true, personal: false, eligible: true,
+            unattended: true, unlocked: true)
+        try require(org == nil, "An unsupported session fell back to desktop")
+        defaults.set("openWindows", forKey: "remoteApplicationSharingMode")
+        let manual = MacApplicationSharing(defaults: defaults)
+        try require(try manual.requiresApplicationSelection(requested: false, personal: true, eligible: true,
+            unattended: false, unlocked: true), "Explicitly enabled apps not available to an approved viewer")
+
+        let connection = NWConnection(host: "127.0.0.1", port: 5908, using: .tcp)
+        let host = HostSession(peer: Peer(connection: connection), key: try .generate(), applicationOnly: true)
+        host.updateControl(accessibilityGranted: true, locallyAllowed: true)
+        host.syncInput(ready: true, approvalBlocksInput: false)
+        let apps = host.applications
+        try require(apps.needsSelection && apps.scoped && !host.inputGate.snapshot().canInject,
+                    "The picker granted desktop input")
+        try require(apps.accepts(.select) && apps.accepts(.list) && !apps.accepts(.desktop),
+                    "A restricted viewer can return to desktop")
+        for kind: MessageKind in [.desktopActionRequest, .sessionUnlockRequest, .clipboard, .clipboardSettings,
+                                  .sessionEffectsRequest, .audioControl, .cursorControl, .qualityProbeControl] {
+            try require(!apps.acceptsControl(kind), "Unrelated control enabled on an app-only connection")
+        }
+        try require(apps.allowedCapabilities == [.applicationOnly, .remoteApplication, .sessionPermissions, .qualityPreset],
+                    "Unexpected application-only tools")
+        var expired = false
+        apps.waitForSelection(timeout: .milliseconds(10)) { expired = true }
+        try await Task.sleep(for: .milliseconds(60))
+        try require(expired, "An idle picker kept a seat forever")
+        expired = false
+        let cancelled = MacApplicationSources(applicationOnly: true)
+        cancelled.waitForSelection(timeout: .milliseconds(5)) { expired = true }
+        cancelled.end()
+        try await Task.sleep(for: .milliseconds(30))
+        try require(!expired && !cancelled.accepts(.desktop), "A cancelled picker could affect a later connection")
+        print("PASS required app selection, no fallback or pre-selection input, restricted tools and cancellation")
     }
 
     @MainActor

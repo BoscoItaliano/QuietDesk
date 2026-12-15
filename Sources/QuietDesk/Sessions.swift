@@ -107,7 +107,7 @@ final class HostSession {
     var recordingNoticePanel: RecordingNoticePanel?
     var appliedPreset: SessionQualityPreset?
     let inputGate: HostInputGate
-    let applications = MacApplicationSources()
+    let applications: MacApplicationSources
     private let key: PairingKey?
     var authenticatedCredentialID: UUID? { key?.approvedConnectionID }
     private(set) var peer: Peer?
@@ -116,7 +116,8 @@ final class HostSession {
     private(set) var captureCleanup: Task<Void, Never>?
 
     init(peer: Peer? = nil, key: PairingKey? = nil,
-         inputGate: HostInputGate = HostInputGate()) {
+         inputGate: HostInputGate = HostInputGate(), applicationOnly: Bool = false) {
+        applications = MacApplicationSources(applicationOnly: applicationOnly)
         self.peer = peer
         self.key = key
         self.inputGate = inputGate
@@ -226,7 +227,7 @@ final class HostSession {
             let ready = ready && peer != nil
             snapshot.sessionReady = ready
             snapshot.canInject = ready && canControl && !pauseBlocksInput && pauseTask == nil && displayTask == nil && !approvalBlocksInput
-            if applications.awaitingBinding || (applications.scoped && paused) { snapshot.canInject = false }
+            if applications.needsSelection || applications.awaitingBinding || (applications.scoped && paused) { snapshot.canInject = false }
             snapshot.desktopActionRunning = desktopActionTask != nil
             snapshot.permissions = tools?.gate
             snapshot.application = applications.active?.input
@@ -249,7 +250,7 @@ final class HostSession {
         let state = inputGate.snapshot()
         guard state.canInject, inputGate.allowsManagedTraffic(), !state.desktopActionRunning, let gate = state.permissions, let permission,
               gate.perform(permission, requiring: .input, {}), let injector = state.injector else { return nil }
-        guard state.application == nil, input.applicationEpoch == nil else {
+        guard !applications.scoped, state.application == nil, input.applicationEpoch == nil else {
             return InputFeedback(message: "远程应用中不能切换系统输入源", capsLocked: false)
         }
         let task = Task { try await injector.receive(input, validated: true) }

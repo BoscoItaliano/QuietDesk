@@ -62,17 +62,55 @@ final class MacApplicationSources {
         }
     }
 
+    let applicationOnly: Bool
+    private var selectionDeadline: Task<Void, Never>?
+
+    init(applicationOnly: Bool = false) {
+        self.applicationOnly = applicationOnly
+    }
+
+    var needsSelection: Bool { applicationOnly && active == nil }
+    var allowedCapabilities: Set<SessionCapability>? {
+        applicationOnly ? [.applicationOnly, .remoteApplication, .sessionPermissions, .qualityPreset] : nil
+    }
+
+    func accepts(_ operation: RemoteApplicationRequest.Operation) -> Bool {
+        !applicationOnly || operation != .desktop
+    }
+
+    /// Input, media and keepalives are authorized separately on the fast path.
+    func acceptsControl(_ kind: MessageKind) -> Bool {
+        guard applicationOnly else { return true }
+        switch kind {
+        case .capabilityOffer, .remoteApplication, .controlStatus, .displayControl, .sessionPauseRequest,
+             .typeTextRequest, .streamSettingsRequest, .releaseInput, .sessionTermination, .acknowledgement:
+            return true
+        default: return false
+        }
+    }
+
+    func waitForSelection(timeout: Duration = .seconds(180), expired: @escaping @MainActor () -> Void) {
+        guard needsSelection, selectionDeadline == nil else { return }
+        selectionDeadline = Task { [weak self] in
+            do { try await Task.sleep(for: timeout) } catch { return }
+            guard self?.needsSelection == true else { return }
+            expired()
+        }
+    }
+
     private var catalog: [UUID: Entry] = [:]
     private var catalogID: UUID?
     private var catalogRevision: UUID?
     private var catalogScope: MacApplicationSharing.Scope?
     private var catalogTask: Task<Void, Never>?
     private var lastQuery: TimeInterval = -.infinity
-    var active: Active?
+    var active: Active? {
+        didSet { if active != nil { selectionDeadline?.cancel(); selectionDeadline = nil } }
+    }
     var monitor: Task<Void, Never>?
     var switching = false
     var awaitingBinding = false
-    var scoped: Bool { active != nil || switching }
+    var scoped: Bool { applicationOnly || active != nil || switching }
 
     // App and window capture use SDR. Remember the negotiated desktop format across
     // a chain of selections, and honor a later quality change made inside the app.
@@ -110,6 +148,8 @@ final class MacApplicationSources {
     }
 
     func end() {
+        selectionDeadline?.cancel()
+        selectionDeadline = nil
         clearCatalog()
         monitor?.cancel()
         monitor = nil
