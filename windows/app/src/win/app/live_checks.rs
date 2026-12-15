@@ -30,6 +30,7 @@ enum Signal {
     Listening(u16),
     Frame(MediaStreamId),
     Committed(MediaStreamId),
+    Settings(StreamSettings),
     Paused(bool),
     Participants(usize),
     Released,
@@ -47,6 +48,8 @@ impl ViewerSink for View {
     fn event(&self, event: ViewerEvent) {
         let signal = match event {
             ViewerEvent::MediaCommitted(id) => Signal::Committed(id),
+            ViewerEvent::Stream { stream, error: None } => Signal::Settings(stream.settings),
+            ViewerEvent::Stream { error: Some(error), .. } => Signal::Failure(error),
             ViewerEvent::Paused { paused, error: None } => Signal::Paused(paused),
             ViewerEvent::Paused { error: Some(error), .. } => Signal::Failure(error),
             _ => return,
