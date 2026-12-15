@@ -1,10 +1,41 @@
 # Mac remote applications
 
-An ordinary authenticated desktop viewer and a Mac host negotiate capability 25
-and session permissions (2). Message 78 uses JSON over the ordered control
-connection. Neither end sends it on a legacy connection. Selecting an app
-changes the captured source within this desktop session. The existing desktop
-grant is still required. The host separately controls availability and launch.
+Mac hosts and supported viewers negotiate remote applications (25) and session
+permissions (2). Message 78 uses JSON over the ordered control connection.
+Neither end sends it on a legacy connection.
+
+## Choosing the session mode
+
+* An ordinary personal desktop session can switch to an app and back. Without
+  the new fields and with the host restriction off, desktop behavior is unchanged.
+* A viewer requesting apps only offers the TLS role `quietdesk-app/1` for the
+  session. Keep the role across routes, approval and retries. Never retry a
+  rejected apps-only request on a desktop role. A host enforcing apps only may
+  also restrict an incoming personal connection on the normal control role.
+* The host fixes the mode at authentication. A restricted hello sets
+  `applicationOnlyV1` to true, advertises no desktop displays or desktop actions
+  and requires media transport and capability negotiation. A requesting viewer
+  must reject an ordinary hello. Both peers require capabilities 2, 25 and 26
+  for a restricted session. Missing agreement is a connection failure.
+* The initial 640 by 480 size reserves a decoder surface. It describes no
+  captured display. The host may stage video preferences and exchange a
+  catalog, but does not start capture or accept remote input until selection.
+  The viewer must not display a video frame before the selected stream is
+  bound. The host ends an unselected session after 180 seconds. Cancelling the
+  first picker disconnects.
+* A restricted session excludes desktop switching, desktop actions, remote
+  audio, clipboard sync and other desktop tools. Reopening the picker changes
+  the app or window within this mode. Losing the source never enables desktop
+  capture.
+
+## Window access
+
+The Mac host checks its own active, unexpired unattended grant against the
+authenticated connection and same-account device. This permits discovery of
+open application windows even when manual sharing is off or registration-only.
+An ordinary approval or trusted-device connection does not inherit that grant.
+The host rechecks the local sharing revision, owner and permission at selection.
+Only locally registered apps can be launched, with registered sharing enabled.
 
 ## Viewer requests
 
@@ -17,7 +48,8 @@ Each request carries an operation and a UUID id. The limit is 4096 bytes.
   foreground application alone. An entry with no windows is a host-registered
   launch target. Both activation and launch require activate set to true and
   host control permission. A viewer cannot supply a path or arguments.
-* desktop explicitly requests a return to full display capture.
+* desktop explicitly requests a return to full display capture. Both ends
+  reject this operation in an apps-only session.
 
 ## Host replies
 
@@ -28,6 +60,13 @@ exclude control characters. The catalog and its images stay in session memory.
   An entry has an opaque UUID id, name, 32 lowercase hex characters in key for
   favorites, and windows containing UUID id and title. IDs are distinct across
   one catalog, with at most 192 windows in total. Refresh replaces the catalog.
+  A window may set the optional boolean `requiresRestore` to true. Missing or
+  false means the normal visible-window behavior. Only an authorized unattended
+  controller can restore a hidden or minimized window, with activate set to
+  true. An app selection prefers its visible windows. If all are hidden or
+  minimized, it requests restoration of the first eligible window. The host
+  verifies an unambiguous identity and waits for stable on-screen geometry
+  before capture. Discovery alone never activates or restores a window.
 * thumbnail carries the list id, windowID and base64 jpeg of up to 24 KiB.
   Ignore images that no longer match the current catalog. Verify dimensions
   before rendering.
@@ -35,7 +74,9 @@ exclude control characters. The catalog and its images stay in session memory.
   optional windowTitle, and a focused boolean. Only a matching desktop reply
   may omit selection. An unsolicited state has no id and updates an active
   application source. A new source or changed geometry receives a fresh epoch.
-  Display state 37 still carries the actual video dimensions and canvas binding.
+  Display state 37 carries the actual video dimensions and canvas binding.
+  A restricted session exposes one application surface. A matching source
+  epoch, canvas binding and presented frame must precede control.
 * failure echoes the request id and carries a bounded error. Keep the previous
   selection if capture has not changed. If a selected source disappears or the
   host cannot maintain its scope, terminate without restoring the desktop.
