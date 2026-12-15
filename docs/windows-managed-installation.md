@@ -39,6 +39,8 @@ For a different owner device, give the owner the public `reservation` from `stat
 
 ### Check the boot service from another personal device
 
+Select the Windows computer on another device signed in to the same account. While the service lease is active, choose **检查开机服务** in **设备操作** on Windows, **设备工具** or **更多工具** on Mac, or the device's **更多** menu on iOS and Android. You may stop waiting locally. A new check may have to wait for the first one to expire. See the [Windows connection guide](windows.md#重启后何时可以连接).
+
 Servers with migration 047 advertise `windowsBootCheck`. A signed request from another active device belonging to the same account can check an enrolled Windows agent. The server checks the target device, current machine binding, version and online lease. It offers a fresh random challenge to the Windows agent during its next heartbeat. The agent must sign a new report with the matching response. Only the initiating device can read the receipt. The check expires after 45 seconds. Stopping the service, losing the lease, removing the device or revoking the binding invalidates the receipt. If the old agent has no support for this check the request times out.
 
 The check supplies no executable command, screen, Windows account name, input or credentials. It requires no inbound firewall rule. A response confirms that the enrolled boot service can communicate with the account server. Connecting to a desktop still requires an available capture source and separate authorization. Windows logon and secure desktop interaction remain unavailable through this service.
