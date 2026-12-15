@@ -312,7 +312,7 @@ private struct AutoUnlockConfigurationSheet: View {
                 }
                 Button("立即输入密码解锁") { model.unlockNow() }
                     .buttonStyle(DeskButtonStyle(.secondary))
-                    .disabled(!model.connected || !model.supportsSessionUnlock || !model.unlockPasswordSaved || model.unlockWorking)
+                    .disabled(!model.connected || model.viewerApplications.scoped || !model.supportsSessionUnlock || !model.unlockPasswordSaved || model.unlockWorking)
             }
 
             DeskCalloutBox(

@@ -98,7 +98,97 @@ struct AppleSessionExtensionChecks {
         try check(legacyCalls == 1, "Legacy control status depended on the new negotiation")
         try check(!legacy.receive(Message(.clipboard, Data()), reply: { _ in }), "Legacy clipboard lost fallback")
         try checkPermissionSnapshotDispatch()
+        try checkApplicationPicker()
         print("Apple session extensions passed: agreement, two connections, live withdrawal, teardown, reconnect, legacy, permission snapshots")
+    }
+
+    @MainActor
+    private static func checkApplicationPicker() throws {
+        typealias Response = RemoteApplicationResponse
+        let suite = "local.quietdesk.synthetic.remote-apps.\(UUID())"
+        guard let defaults = UserDefaults(suiteName: suite) else { throw Failure(message: "Missing fixture defaults") }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let viewer = AppleSessionExtensions()
+        let apps = RemoteApplicationViewer(defaults: defaults)
+        var sent = [Message]()
+        var launch = false
+        var transitions = [RemoteApplicationViewer.Change]()
+        apps.register(in: viewer, send: { sent.append($0) }, canSwitch: { true }, canLaunch: { launch },
+                      onTimeout: { fatalError("Unexpected timeout") }, change: { transitions.append($0) })
+        apps.permissionsChanged(mayView: true)
+        apps.refresh()
+        try check(!apps.available && sent.isEmpty, "Unnegotiated listing")
+        guard let offer = viewer.beginViewer(hostAdvertised: true, outbound: [.sessionPermissions]) else {
+            throw Failure(message: "Missing viewer offer")
+        }
+        var host = SessionCapabilities.host(local: [.remoteApplication, .sessionPermissions])
+        guard let reply = try host.receive(offer.payload) else { throw Failure(message: "Missing agreement") }
+        _ = try viewer.receive(reply, reply: { _ in })
+        let hostID = UUID()
+        apps.identifyHost(hostID)
+        apps.permissionsChanged(mayView: true)
+        let window = RemoteApplication.Window(title: "Synthetic window")
+        let app = RemoteApplication(name: "Fixture", key: String(repeating: "f", count: 32), windows: [window])
+        let closed = RemoteApplication(name: "Closed", key: String(repeating: "e", count: 32), windows: [])
+        func lastRequest() throws -> RemoteApplicationRequest {
+            guard let last = sent.last else { throw Failure(message: "No app request") }
+            return try .read(last.payload)
+        }
+        func deliver(_ response: Response) throws {
+            try check(viewer.receive(response.message(), reply: { _ in }), "Unrouted application response")
+        }
+        apps.refresh()
+        let old = try lastRequest()
+        apps.refresh()
+        let current = try lastRequest()
+        try deliver(.catalog([app], id: old.id))
+        try check(apps.loading && apps.applications.isEmpty, "Stale list")
+        try deliver(.catalog([app, closed], id: current.id))
+        try deliver(.thumbnail(Data([1, 2, 3]), windowID: window.id, id: current.id))
+        try check(!apps.loading && apps.applications.count == 2 && apps.thumbnails.isEmpty, "Invalid preview")
+        apps.toggleFavorite(app)
+        apps.identifyHost(UUID())
+        try check(apps.favorites.isEmpty, "Shared favorite between hosts")
+        apps.identifyHost(hostID)
+        try check(apps.favorites == [app.key], "Favorite not restored")
+        apps.select(closed)
+        apps.select(app, window: .init(title: "Same looking window"))
+        try check(lastRequest() == current && !apps.switching, "Unauthorized selection")
+        launch = true
+        apps.select(closed)
+        let opening = try lastRequest()
+        try check(apps.blocksInput && opening.applicationID == closed.id, "No activation gate")
+        try deliver(.failure("Fixture", id: opening.id))
+        try check(!apps.scoped && apps.failure == "Fixture", "Failure switched away from desktop")
+        apps.select(app, window: window)
+        let choice = try lastRequest()
+        let selected = RemoteApplicationSelection(name: app.name, windowTitle: window.title, focused: true)
+        try deliver(.state(selected, id: opening.id))
+        try check(apps.switching && apps.selection == nil, "Stale switch")
+        try deliver(.state(selected, id: choice.id))
+        try check(apps.waitingForFrame && apps.blocksInput && apps.applications.isEmpty, "Input before presentation")
+        apps.presented()
+        try check(!apps.blocksInput && apps.selection == selected, "Selection not activated")
+        try deliver(.state(.init(epoch: selected.epoch, name: app.name, windowTitle: window.title, focused: false), id: nil))
+        try check(apps.blocksInput && !apps.waitingForFrame, "Lost focus accepted input")
+        try deliver(.state(.init(name: app.name, windowTitle: window.title, focused: true), id: nil))
+        try check(apps.blocksInput && apps.waitingForFrame, "Resize reused previous geometry")
+        apps.presented()
+        apps.desktop()
+        try deliver(.state(nil, id: lastRequest().id))
+        try check(apps.scoped && apps.blocksInput, "Desktop accepted stale frame")
+        apps.presented()
+        try deliver(.state(selected, id: nil))
+        try check(!apps.scoped && !apps.blocksInput, "Unsolicited app selection")
+        try check(transitions.filter { $0 == .presented }.count == 3, "Unexpected presentation count")
+        apps.refresh()
+        let revoked = try lastRequest()
+        apps.permissionsChanged(mayView: false)
+        try deliver(.catalog([app], id: revoked.id))
+        try check(!apps.available && apps.applications.isEmpty && lastRequest().operation == .dismiss, "Stale grant")
+        viewer.end()
+        try check(apps.favorites.isEmpty && apps.confirmedSwitch == nil, "Connection data retained")
+        print("PASS application picker, launch permission, refresh, stale replies, focus, resize, favorites and presentation gate")
     }
 
     @MainActor

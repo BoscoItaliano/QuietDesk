@@ -357,6 +357,7 @@ extension SessionPauseTransmission {
 
 @MainActor
 final class ViewerSession {
+    let applications = RemoteApplicationViewer()
     let tools = ViewerSessionTools()
     let camera = MacSessionCamera()
     let pdfPrint = MacSessionPDFPrint(host: false)

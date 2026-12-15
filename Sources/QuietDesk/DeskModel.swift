@@ -538,7 +538,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private var sessionPeerAssistOverride: RelayPeerAssistMode?
     var effectiveMediaTCPOnly: Bool { activeRouteBenchmarkOverride?.mediaTCPOnly ?? lastSessionLaunch?.mediaTCPOnly ?? mediaTCPOnly }
     private var effectiveRelayPeerAssist: RelayPeerAssistMode { activeRouteBenchmarkOverride?.relayPeerAssist ?? sessionPeerAssistOverride ?? relayPeerAssist }
-    private var effectiveAutoReconnect: Bool { !viewerInPresentation && screenWallTile == nil && activeRouteBenchmarkOverride == nil && accountAttempt?.destination.teamDevice == nil && autoReconnect }
+    private var effectiveAutoReconnect: Bool { !viewerApplications.scoped && !viewerInPresentation && screenWallTile == nil && activeRouteBenchmarkOverride == nil && accountAttempt?.destination.teamDevice == nil && autoReconnect }
     @Published private(set) var performanceDiagnosticsEnabled = false
     @Published var showFullScreenStatistics = UserDefaults.standard.bool(forKey: "showFullScreenStatistics") {
         didSet { UserDefaults.standard.set(showFullScreenStatistics, forKey: "showFullScreenStatistics") }
@@ -710,7 +710,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private var inputOnlyExitKeyAt: TimeInterval?
     /// Offered on the local network in full screen only: the user watches the host's own display instead of a picture.
     var inputOnlyAvailable: Bool {
-        mode == .viewer && connected && supportsInputOnly && supportsRelativeMouse && supportsSessionPause
+        mode == .viewer && connected && !viewerApplications.scoped && supportsInputOnly && supportsRelativeMouse && supportsSessionPause
             && isFullScreen && localNetworkQuality && effectiveViewerCanControl && viewerMayViewVideo
             && !managedIdleLocked && !idlePolicy.isPaused
     }
@@ -725,10 +725,11 @@ final class DeskModel: ObservableObject, Identifiable {
     private var viewerViewOnlyLockedForLaunch = false
     private var displayOverviewActive = false
     var effectiveViewerCanControl: Bool {
-        !displayOverviewActive && canControl && !viewerViewOnlyLock && !viewerSession.controlHandoff.locallyWithdrawn && viewerSession.reverseShare.phase != .active && viewerPermits(.input) && !displaySwitchWorking && canvas.displayWindowReady
+        !displayOverviewActive && !viewerApplications.blocksInput && canControl && !viewerViewOnlyLock && !viewerSession.controlHandoff.locallyWithdrawn && viewerSession.reverseShare.phase != .active && viewerPermits(.input) && !displaySwitchWorking && canvas.displayWindowReady
     }
     var desktopActionUnavailableReason: String? {
         if !connected { return "连接后可选择远端桌面" }
+        if viewerApplications.scoped { return "请先返回完整桌面再执行桌面操作" }
         if !supportsDesktopActions { return "被控端需更新后才能使用桌面操作" }
         if displayOverviewActive { return "返回会话后可操作远端桌面" }
         if !canControl { return "当前仅观看，需被控端允许控制且辅助功能生效" }
@@ -746,6 +747,8 @@ final class DeskModel: ObservableObject, Identifiable {
     private var remoteTypingNoticeTask: Task<Void, Never>?
     var remoteTypingUnavailableReason: String? {
         if !connected { return "连接后可使用模拟键入" }
+        if viewerApplications.busy { return "正在切换画面…" }
+        if viewerApplications.selection?.focused == false { return "应用已失去焦点，请重新选择" }
         if !supportsRemoteTextTyping { return "被控端需更新后才能使用模拟键入" }
         if displayOverviewActive { return "返回会话后可模拟键入" }
         if !canControl { return "当前仅观看，需被控端允许控制且辅助功能生效" }
@@ -1694,6 +1697,7 @@ final class DeskModel: ObservableObject, Identifiable {
         canvas.scalingMode = canvasScalingMode
         canvas.onDisplayWindowReadyChanged = { [weak self] in
             guard let self else { return }
+            if self.canvas.displayWindowReady { self.viewerApplications.presented() }
             self.refreshViewerControl()
             self.publishSessionPause()
         }
@@ -1722,6 +1726,8 @@ final class DeskModel: ObservableObject, Identifiable {
             }
             var input = value
             input.managedInputEpoch = self.viewerSession.managedInputEpoch
+            input.applicationEpoch = self.viewerApplications.selection?.epoch
+            if self.viewerApplications.scoped && (input.relativeMouse == true || input.kind == .switchInputSource) { return }
             if input.kind == .switchInputSource || input.kind == .toggleCapsLock {
                 guard self.supportsInputActions else { return }
             }
@@ -1799,11 +1805,13 @@ final class DeskModel: ObservableObject, Identifiable {
             guard !self.sessionInputSuspended, !self.desktopActionWorking else { return }
             let interaction = self.canvas.interactionRevision
             let inputEpoch = self.viewerSession.managedInputEpoch
+            let applicationEpoch = self.viewerApplications.selection?.epoch
             self.clipboardStatus = "正在等待剪贴板同步后粘贴…"
             self.clipboardSync?.prepareForPaste { [weak self, weak peer] success in
                 guard let self, let peer, self.peer === peer, self.connected else { return }
                 guard success, !self.sessionInputSuspended, !self.desktopActionWorking, self.canvas.interactionRevision == interaction,
-                      self.viewerSession.managedInputEpoch == inputEpoch,
+                      self.viewerSession.managedInputEpoch == inputEpoch, self.effectiveViewerCanControl,
+                      self.viewerApplications.selection?.epoch == applicationEpoch,
                       self.canvas.window?.firstResponder === self.canvas, self.canvas.window?.isKeyWindow == true else {
                     self.clipboardStatus = "粘贴未执行：同步失败、焦点离开或等待期间进行了其他操作"
                     return
@@ -1812,6 +1820,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     self.clipboardStatus = "剪贴板已就绪，已发送粘贴"
                     var down = input
                     down.managedInputEpoch = inputEpoch
+                    down.applicationEpoch = applicationEpoch
                     if self.canvas.usesCapsLockActions { down.independentCapsLock = true }
                     peer.send(try Wire.json(.input, down))
                     var up = down
@@ -5876,7 +5885,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     var switchablePlatformNode: String? {
-        guard mode == .viewer, connected, !systemSleeping, !viewerInPresentation, !isAwaitingHostUpdateRestart,
+        guard mode == .viewer, connected, !systemSleeping, !viewerInPresentation, !viewerApplications.scoped, !isAwaitingHostUpdateRestart,
               !screenWallViewer, activeRouteBenchmarkOverride == nil, let attempt = accountAttempt,
               attempt.serviceSession == nil, attempt.destination.teamDevice == nil, attempt.destination.matches(services.account.snapshot),
               let cache = attempt.cache, cache.credential.scope == .full,
@@ -6433,7 +6442,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     func setRelativeMouseEnabled(_ enabled: Bool) {
-        let targetValue = enabled && (!connected || supportsRelativeMouse)
+        let targetValue = enabled && (!connected || (supportsRelativeMouse && !viewerApplications.scoped))
         guard relativeMouseEnabled != targetValue else { return }
         relativeMouseEnabled = targetValue
         canvas.relativeMouseEnabled = targetValue
@@ -6989,6 +6998,24 @@ final class DeskModel: ObservableObject, Identifiable {
                 viewer?.tools.allows(.view) == true
             }) { [weak candidate] message in candidate?.send(message) }
             viewer.extensions.registerOutbound(.powerActionOutcome)
+            if displayWindowTarget == nil, accountAttempt?.destination.teamDevice == nil {
+                viewer.applications.register(in: viewer.extensions, send: { [weak candidate] in candidate?.send($0) },
+                    canSwitch: { [weak self] in
+                        guard let self else { return false }
+                        return self.connected && self.viewerMayViewVideo && !self.sessionInputSuspended
+                            && !self.displaySwitchWorking && !self.desktopActionWorking && !self.unlockWorking
+                            && !self.inputOnlyActive && !self.displayOverviewActive && self.viewerReverseShare.phase != .active
+                    }, canLaunch: { [weak self] in
+                        guard let self else { return false }
+                        return self.canControl && self.viewerPermits(.input) && !self.viewerViewOnlyLock
+                            && !self.viewerSession.controlHandoff.locallyWithdrawn
+                    }, onTimeout: { [weak candidate] in
+                        candidate?.close("远程应用画面未就绪，连接已结束", retryable: false)
+                    }, change: { [weak self, weak viewer] change in
+                        guard let self, self.viewerSession === viewer else { return }
+                        self.viewerApplicationChanged(change)
+                    })
+            }
             if displayWindowTarget == nil, accountAttempt?.destination.teamDevice == nil,
                accountAttempt?.destination.discoversByID != true {
                 viewer.serialBridge.register(in: viewer.extensions, allowed: { [weak self, weak viewer] in
@@ -7052,6 +7079,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     self.observedVideoCodec = nil
                 }
                 self.viewerSession.collaboration.updateSnapshot(self.viewerSession.tools.snapshot)
+                viewer.applications.permissionsChanged(mayView: self.supportsDisplaySwitching && viewer.tools.allows(.view))
                 if removed.contains(.input) || !self.effectiveViewerCanControl { self.canvas.releaseControl() }
                 self.refreshViewerControl()
                 if self.viewerMayViewVideo { self.sendNextSessionPause() }
@@ -7185,6 +7213,12 @@ final class DeskModel: ObservableObject, Identifiable {
                 } else { originalReason }
                 if let tile = self.screenWallTile {
                     tile.invalidateImage()
+                    self.stop(reason: reason)
+                    self.connectionError = reason
+                    return
+                }
+                if self.viewerApplications.scoped {
+                    self.recordDisconnect(reason)
                     self.stop(reason: reason)
                     self.connectionError = reason
                     return
@@ -7987,6 +8021,33 @@ final class DeskModel: ObservableObject, Identifiable {
     var viewerCamera: MacSessionCamera { viewerSession.camera }
 
     var viewerSessionTools: ViewerSessionTools { viewerSession.tools }
+    var viewerApplications: RemoteApplicationViewer { viewerSession.applications }
+
+    private func viewerApplicationChanged(_ change: RemoteApplicationViewer.Change) {
+        switch change {
+        case .preparing:
+            canvas.releaseControl()
+            cancelRemoteTypedText()
+            canvas.relativeMouseEnabled = false
+            canvas.requiresDisplayWindowBinding = true
+        case .accepted:
+            previewDisplayBinding = nil
+            canvas.declareAnnotationCanvas(nil)
+            if !viewerApplications.switching { canvas.confirmDisplayWindowSelection() }
+        case .presented, .rejected:
+            if viewerApplications.selection == nil && !viewerApplications.busy {
+                canvas.requiresDisplayWindowBinding = false
+                canvas.relativeMouseEnabled = supportsRelativeMouse && relativeMouseEnabled
+            } else { canvas.confirmDisplayWindowSelection() }
+        case .updated:
+            if viewerApplications.selection?.focused == false {
+                canvas.releaseControl()
+                cancelRemoteTypedText()
+            }
+        }
+        refreshViewerControl()
+        objectWillChange.send()
+    }
 
     func viewerPermits(_ permission: SessionPermission) -> Bool {
         viewerSession.tools.snapshot?.permissions.contains(permission) != false
@@ -8444,6 +8505,7 @@ final class DeskModel: ObservableObject, Identifiable {
             connectionDiagnostics?.anonymousExport?.connected(hello: hello)
             viewerSession.helloReceived = true
             viewerInPresentation = hello.presentationV1 == true
+            viewerApplications.identifyHost(hello.deviceID)
             canvas.setAccessibilityElement(true)
             canvas.setAccessibilityLabel(hello.organizationWatermark == true ? "远端画面，带组织会话水印" : "远端画面")
             if let offer = viewerSession.extensions.beginViewer(
@@ -9031,7 +9093,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     func canSelectRemoteDisplay(_ id: UInt32) -> Bool {
-        connected && supportsDisplaySwitching && !displaySwitchWorking && displayWindowTarget == nil
+        connected && supportsDisplaySwitching && !viewerApplications.scoped && !displaySwitchWorking && displayWindowTarget == nil
             && id != remoteSelectedDisplayID && displayAvailableInWindow?(id) != false
             && remoteDisplays.contains(where: { $0.id == id })
     }
@@ -9333,7 +9395,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func sendUnlockRequest(automatic: Bool) {
-        guard mode == .viewer, connected, supportsSessionUnlock, let peer, viewerSession.unlockRequestID == nil,
+        guard mode == .viewer, connected, !viewerApplications.scoped, supportsSessionUnlock, let peer, viewerSession.unlockRequestID == nil,
               let binding = unlockBinding, !automatic || Self.autoUnlocks(binding.preferenceID) else { return }
         let request: SessionUnlockRequest
         do {
@@ -9566,9 +9628,10 @@ final class DeskModel: ObservableObject, Identifiable {
             return false
         }
         guard let peer else { return false }
-        let request: TypeTextRequest
+        var request: TypeTextRequest
         do {
             request = try TypeTextRequest(text: rawText, submitReturn: submitReturn)
+            request.applicationEpoch = viewerApplications.selection?.epoch
         } catch {
             showRemoteTypingNotice(error.localizedDescription)
             return false
