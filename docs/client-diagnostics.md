@@ -1,5 +1,20 @@
 # 客户端故障诊断
 
+## 检查已发生的 Windows 闪退
+
+如果使用的版本没有「最近一次异常」，或者程序已经打不开，可以单独运行与系统架构匹配的 **QuietDeskCrashReview**。无需启动 QuietDesk 或登录账号。打开工具后默认选中「否」。只有选择「是」才会读取本机最近 14 天的 [Windows 应用程序错误事件 1000](https://learn.microsoft.com/en-us/troubleshoot/windows-server/performance/troubleshoot-application-service-crashing-behavior)，查询限定为 `QuietDesk.exe`。系统日志可能含同一台电脑上其他用户或同名程序的记录。
+
+窗口按时间倒序显示至多五条。每行依次为 UTC 日期、文件版本、模块分类、异常代码和可选的程序内偏移量。仅当故障模块为 QuietDesk 本身时才显示限定范围的相对偏移量。未知模块和未列入白名单的异常代码显示为 `other`。开发者需要同一版本、构建和架构的程序来核对位置。模块分类只能帮助缩小排查范围。
+
+工具只在本机显示结果，不写报告、不访问网络，也不传给故障统计。排查时可记录对应的一行和电脑架构。无需提供整个事件日志、内存转储或桌面截图。Windows 未生成记录、事件已过期、进程被强制关闭、可执行文件更名或只有会话断开时，可能没有匹配项。若读取失败，工具会单独提示。
+
+开发者可以从源码根目录单独构建工具。x64 使用 `amd64`，ARM64 使用 `arm64`。在命令行明确传入 `--json` 会直接查询，并以相同的字段范围输出到标准输出，适合本地测试。
+
+```sh
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go -C account build -trimpath -buildvcs=false -ldflags="-s -w -H=windowsgui" -o ../work/QuietDeskCrashReview-x64.exe ./cmd/quietdesk-crash-review
+go -C account test ./cmd/quietdesk-crash-review/...
+```
+
 ## 在 Windows 上定位闪退
 
 重新打开 QuietDesk，前往 **设置 → 隐私偏好 → 最近一次异常**。点击 **匿名诊断报告…** 可在本地预览和另存 JSON。报告中的 `latestIncident` 记录发生问题的版本、构建号、架构、角色、阶段、类别及固定错误分类。Rust 线程异常还包含由项目内相对路径和行号计算的数字标记，便于开发者在相同版本中归类。
