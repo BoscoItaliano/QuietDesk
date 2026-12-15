@@ -37,6 +37,27 @@ fn stages_restore_and_are_isolated_to_the_worker() {
 }
 
 #[test]
+fn long_running_host_keeps_new_failures_and_expires_old_records_without_a_restart() {
+    let mut state = Journal::default();
+    state.begin(100);
+    state.current.arm([1, 2, 3, 4]);
+    state.begin(101);
+    state.tick(113);
+    assert!(state.recent.read(113).is_some());
+    state.tick(114);
+    assert_eq!(state.recent.status.load(Relaxed), 0);
+    assert_eq!(state.recent.consent(), [0; 4]);
+    state.tick(132);
+    state.current.hosts.store(1, Relaxed);
+    state.current.failure(PANIC, Stage::Input as u32, 0, 9);
+    state.tick(133);
+    state.begin(134);
+    let report = state.recent.read(134).unwrap();
+    assert_eq!((report.role, report.stage, report.kind), ("host", "input", "panic"));
+    assert!(state.recent.read(146).is_none());
+}
+
+#[test]
 fn expiry_unknown_data_and_first_failure() {
     let mut state = Journal::default();
     state.begin(100);

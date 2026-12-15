@@ -68,6 +68,18 @@ fn today() -> u32 {
 }
 
 impl Record {
+    fn erase(&self) {
+        self.status.store(0, Release);
+        for field in [&self.day, &self.arch, &self.build, &self.hosts, &self.viewers, &self.failure_role, &self.stage, &self.reason, &self.site]
+            .into_iter()
+            .chain(&self.version)
+            .chain(&self.consent)
+            .chain([&self.attempted])
+        {
+            field.store(0, Relaxed);
+        }
+    }
+
     fn consent(&self) -> [u32; 4] {
         self.consent.each_ref().map(|part| part.load(Acquire))
     }
@@ -152,6 +164,17 @@ impl Record {
 }
 
 impl Journal {
+    // The tray process may outlive the retention period. Advance only the
+    // running marker, never the day of an already captured incident.
+    fn tick(&self, day: u32) {
+        if self.current.status.load(Acquire) == RUNNING && self.current.day.load(Relaxed) != day {
+            self.current.day.store(day, Relaxed);
+        }
+        if self.recent.status.load(Acquire) != 0 && day.checked_sub(self.recent.day.load(Relaxed)).is_none_or(|age| age >= 14) {
+            self.recent.erase();
+        }
+    }
+
     // Called exactly once, before publishing the mapping to other threads.
     fn begin(&mut self, day: u32) {
         if self.magic.load(Relaxed) != MAGIC {
@@ -267,6 +290,7 @@ pub(super) fn recent() -> Option<Report> {
 
 pub(super) fn observe_consent(revision: &str, online: bool) -> Option<Report> {
     let journal = JOURNAL.get()?;
+    journal.tick(today());
     let consent = consent_words(revision);
     journal.current.arm(consent);
     if online { journal.recent.claim(consent) } else { None }
@@ -281,17 +305,7 @@ fn consent_words(revision: &str) -> [u32; 4] {
 
 pub(super) fn clear() {
     if let Some(journal) = JOURNAL.get() {
-        let record = &journal.recent;
-        record.status.store(0, Release);
-        for field in
-            [&record.day, &record.arch, &record.build, &record.hosts, &record.viewers, &record.failure_role, &record.stage, &record.reason, &record.site]
-                .into_iter()
-                .chain(&record.version)
-                .chain(&record.consent)
-                .chain([&record.attempted])
-        {
-            field.store(0, Relaxed);
-        }
+        journal.recent.erase();
     }
 }
 
