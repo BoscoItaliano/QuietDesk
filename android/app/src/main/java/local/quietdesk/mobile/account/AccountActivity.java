@@ -26,6 +26,7 @@ import java.util.Date;
 import java.util.Locale;
 import local.quietdesk.mobile.MobileUi;
 import local.quietdesk.mobile.core.NativeBridge;
+import local.quietdesk.mobile.host.HostCaptureService;
 import local.quietdesk.mobile.qr.QrScannerActivity;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -42,6 +43,7 @@ public final class AccountActivity extends Activity {
     private TextView status;
     private EditText serverInput, usernameInput, passwordInput, totpInput;
     private String renderKey = "";
+    private boolean changingTelemetry;
     private String draftUsername = "";
     private String draftPassword = "";
     private JSONObject snapshot = new JSONObject();
@@ -91,9 +93,11 @@ public final class AccountActivity extends Activity {
                 error.optString("code") + "|" + login.optString("message") + "|" + login.optString("webURL") + "|" + server.optString("url") + "|" +
                 mailUnavailable(server) + "|" + failure.isEmpty();
         if (phase.equals("loggedIn") || phase.equals("suspended")) {
+            TelemetryPreference preference = TelemetryPreference.from(state);
             key += "|" + state.optJSONArray("devices") + "|" + state.optJSONArray("notices") + "|" +
                     state.optJSONObject("account") + "|" + supportsTemporaryAssistance(server) + "|" +
-                    (SessionNotesScope.from(state) != null);
+                    (SessionNotesScope.from(state) != null) + "|" + (preference == null ? "absent" : preference.enabled()) +
+                    "|" + state.optLong("directoryEpoch", -1);
         }
         if (!key.equals(renderKey)) {
             renderKey = key;
@@ -237,6 +241,7 @@ public final class AccountActivity extends Activity {
             button("添加其他设备", true, this::showEnrollmentQr);
             button("确认其他设备的设备码", false, () -> textDialog("确认另一台设备", "设备码", "", this::lookupCode));
             button("网页管理", false, this::openWebManagement);
+            renderTelemetry(TelemetryPreference.from(snapshot));
             JSONArray notices = snapshot.optJSONArray("notices");
             if (notices != null) {
                 for (int i = 0; i < notices.length(); i++) {
@@ -262,6 +267,42 @@ public final class AccountActivity extends Activity {
         button("退出登录", false, () -> ui.alert().setTitle("退出登录")
                 .setMessage("退出后，此设备将从账号中移除，账号线路停用。手动配对的连接和记录不受影响。")
                 .setNegativeButton("取消", null).setPositiveButton("退出登录", (d, w) -> act("account.logout", new JSONObject())).show());
+    }
+
+    private void renderTelemetry(TelemetryPreference preference) {
+        if (preference == null) return;
+        title("本设备的故障统计");
+        String description = preference.enabled() ? "已开启 · " : "已关闭 · ";
+        add(ui.text(description + preference.server() + "\n只发送故障分类、版本和平台信息。统计按天汇总，保留 14 天。",
+                14, ui.muted, false), 6);
+        button(preference.enabled() ? "关闭故障统计" : "开启故障统计…", false, () -> {
+            if (changingTelemetry) return;
+            if (preference.enabled()) { changeTelemetry(preference); return; }
+            if (HostCaptureService.isRemoteControlAllowed()) {
+                message("请先关闭本机远程控制，再在本机开启故障统计。");
+                return;
+            }
+            ui.alert().setTitle("允许发送本设备的故障统计？")
+                    .setMessage("接收服务器 " + preference.server() +
+                            "\n请求使用设备签名，服务器可识别来源。仅上报版本、平台、架构、角色、阶段及错误分类，不发送画面、输入、剪贴板、连接地址或原始日志。可随时关闭。")
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("允许发送", (d, w) -> changeTelemetry(preference)).show();
+        });
+    }
+
+    private void changeTelemetry(TelemetryPreference reviewed) {
+        if (changingTelemetry || isFinishing() || isDestroyed()) return;
+        if (!reviewed.canChange(TelemetryPreference.from(account.state()), HostCaptureService.isRemoteControlAllowed())) {
+            message("账号或远程控制状态已变化，请重新确认。");
+            return;
+        }
+        changingTelemetry = true;
+        account.call("account.telemetry.set", reviewed.change(), (result, error) -> {
+            changingTelemetry = false;
+            if (!error.isEmpty() || result == null || !reviewed.acknowledged(result.optString("revision"))) {
+                message("未能确认故障统计设置，请刷新后重试。");
+            }
+        });
     }
 
     private void openWebManagement() {
