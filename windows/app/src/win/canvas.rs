@@ -61,6 +61,8 @@ mod gamepad;
 mod mapping;
 mod screenshot;
 mod tools;
+#[cfg(test)]
+mod transition_tests;
 mod unattended_pin;
 
 const CANVAS_CLASS: PCWSTR = w!("QuietDeskCanvas");
@@ -1556,16 +1558,29 @@ impl Canvas {
         }
     }
 
-    unsafe fn draw(&mut self) {
+    fn forget_presentation(&mut self) {
+        self.presented_serial = None;
+        self.presented_at = None;
+        self.presented_stream = None;
+        self.presented_display = None;
+    }
+
+    fn discard_picture(&mut self) {
+        self.forget_presentation();
+        self.bitmap = None;
+        self.uploaded_serial = None;
+        self.uploaded_timing = None;
+        self.uploaded_codec = None;
+        self.uploaded_display = None;
+        self.drawn_stream = None;
+    }
+
+    /// True only after Direct2D accepted this draw at the requested size.
+    /// Callers confirming a picture must also match its stream and serial.
+    unsafe fn draw(&mut self) -> bool {
         unsafe {
             if self.mailbox.picture_retired.load(Ordering::Acquire) {
-                self.bitmap = None;
-                self.uploaded_serial = None;
-                self.uploaded_timing = None;
-                self.uploaded_display = None;
-                self.presented_serial = None;
-                self.presented_stream = None;
-                self.drawn_stream = None;
+                self.discard_picture();
             }
             self.refresh_status_mode();
             let mut client = RECT::default();
@@ -1587,13 +1602,15 @@ impl Canvas {
                     Ok((target, fill))
                 }) {
                     Ok(target) => self.target = Some(target),
-                    Err(error) => return log::error!("the picture cannot be drawn: {error}"),
+                    Err(error) => {
+                        log::error!("the picture cannot be drawn: {error}");
+                        self.discard_picture();
+                        return false;
+                    }
                 }
-                self.bitmap = None;
-                self.uploaded_serial = None;
-                self.uploaded_timing = None;
+                self.discard_picture();
             }
-            let Some((target, chrome_brush)) = self.target.clone() else { return };
+            let Some((target, chrome_brush)) = self.target.clone() else { return false };
             let upload =
                 if self.mailbox.picture_retired.load(Ordering::Acquire) { None } else { self.mailbox.frame.lock().unwrap().for_upload(self.uploaded_serial) };
             if let Some(frame) = upload {
@@ -1617,9 +1634,7 @@ impl Canvas {
             }
             let drawing = Instant::now();
             let current = target.GetPixelSize();
-            if (current.width, current.height) != (size.width, size.height) {
-                let _ = target.Resize(&size);
-            }
+            let sized = (current.width, current.height) == (size.width, size.height) || target.Resize(&size).is_ok();
             target.BeginDraw();
             target.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }));
             if self.full_screen.is_none() {
@@ -1669,12 +1684,10 @@ impl Canvas {
                 log::debug!("could not draw the independent cursor: {error}");
             }
             let ending = Instant::now();
-            if target.EndDraw(None, None).is_err() {
-                self.presented_serial = None;
-                self.presented_at = None;
-                self.presented_stream = None;
+            let completed = target.EndDraw(None, None).is_ok() && sized;
+            if !completed {
                 self.target = None;
-                self.bitmap = None;
+                self.discard_picture();
             } else if painted {
                 self.presented_stream = self.drawn_stream;
                 if let Some((_, width, height)) = self.bitmap.as_ref()
@@ -1699,10 +1712,10 @@ impl Canvas {
                     self.update_pointer();
                 }
             } else {
-                self.presented_serial = None;
-                self.presented_at = None;
+                self.forget_presentation();
             }
             self.last_paint_check = Instant::now();
+            completed
         }
     }
 
@@ -2651,7 +2664,9 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 }
                 return if updated { LRESULT(1) } else { DefWindowProcW(window, message, wparam, lparam) };
             }
-            WM_MOUSELEAVE => canvas.draw(),
+            WM_MOUSELEAVE => {
+                canvas.draw();
+            }
             DM_POINTERHITTEST if canvas.controlling() && canvas.owns_input() => {
                 if let Some(anchor) = canvas.pointer_in_client().and_then(|(x, y)| canvas.fraction(x, y)).filter(|p| Canvas::inside_picture(*p))
                     && let Some(pad) = &mut canvas.touchpad
