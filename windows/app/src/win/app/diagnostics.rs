@@ -67,6 +67,7 @@ pub fn verify_account_host(origin: &str, password: &str) -> std::result::Result<
                 activity.clone(),
                 AccountSlot::fixture(host.clone()),
                 None,
+                None,
                 move |notice| {
                     let _ = events.send(notice);
                 },
@@ -309,6 +310,7 @@ pub fn verify_id_connection(manifest: &str, host_password: &str, viewer_password
                 receiver,
                 Arc::new(HostActivity::default()),
                 host_slot.clone(),
+                None,
                 None,
                 move |notice| {
                     let _ = events.send(notice);

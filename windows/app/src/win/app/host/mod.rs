@@ -13,6 +13,7 @@ use crate::win::approved_connections::ApprovedConnections;
 use crate::win::desktop_session::DesktopLease;
 use crate::win::pipeline::WindowsHost;
 use crate::win::session_effects::EndLock;
+use crate::win::startup::LoginRestore;
 pub use account_failover_check::verify_account_failover;
 use handshakes::Handshakes;
 use policy::{PolicyFailure, apply_host_policy, fetch_host_policy, policy_identity};
@@ -461,6 +462,7 @@ pub async fn serve_host(
         activity,
         crate::win::account::AccountSlot::default(),
         None,
+        None,
         notify,
     )
     .await;
@@ -475,6 +477,7 @@ pub(in crate::win) async fn serve_host_with_account(
     activity: Arc<HostActivity>,
     account: crate::win::account::AccountSlot,
     mut lock_next_session: Option<Arc<EndLock>>,
+    login: Option<LoginRestore>,
     notify: impl Fn(HostNotice) + Clone + Send + Sync + 'static,
 ) {
     let slot = account.clone();
@@ -498,6 +501,13 @@ pub(in crate::win) async fn serve_host_with_account(
     }
     if commands.is_closed() {
         return;
+    }
+    // Policy renewal can run long enough to cross a lock or account change.
+    // Revalidate before binding and again before exposing the listener to relays.
+    if let Some(login) = &login
+        && let Err(reason) = login.check(&account)
+    {
+        return notify(HostNotice::Interrupted(reason.text().into()));
     }
     let port = listen.port();
     let listener = match TcpListener::bind(listen).await {
@@ -523,6 +533,14 @@ pub(in crate::win) async fn serve_host_with_account(
         Ok(acceptor) => acceptor,
         Err(error) => return notify(HostNotice::Failed(error.to_string())),
     };
+    if let Some(login) = login
+        && let Err(reason) = login.check(&account)
+    {
+        return notify(HostNotice::Interrupted(reason.text().into()));
+    }
+    if commands.is_closed() {
+        return;
+    }
     let listener = Arc::new(listener);
     notify(HostNotice::Listening(listener.clone()));
     let share_port = listener.local_addr().ok().map(|local| local.port());

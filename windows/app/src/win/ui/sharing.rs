@@ -78,6 +78,22 @@ impl Main {
         self.displays.iter().any(|display| display.id == id)
     }
 
+    fn login_restore_blocked(&mut self, reason: L) {
+        match reason {
+            L::sharing_desktop_wait | L::login_unavailable if self.sharing.is_none() => self.set_text(HOST_STATUS, reason.text()),
+            L::sharing_desktop_wait | L::login_unavailable => self.clear_listener(reason.text()),
+            L::sharing_login_changed => {
+                // Consent or identity changed outside this window. Do not
+                // overwrite a more recent choice with our stale settings.
+                self.requested_share = None;
+                self.share_recovery = None;
+                self.clear_listener(reason.text());
+                self.refresh_startup();
+            }
+            _ => self.stop_sharing(reason.text()),
+        }
+    }
+
     pub(super) fn resume_sharing(&mut self) {
         if self.sharing.as_ref().is_some_and(UnboundedSender::is_closed) {
             // A terminal policy decision may already be queued before its window message is delivered.
@@ -103,6 +119,11 @@ impl Main {
         }
         if !self.shared_display_available() {
             return self.set_text(HOST_STATUS, L::sharing_display_wait.text());
+        }
+        if let Some(login) = self.share_recovery.as_mut().and_then(|recovery| recovery.login.as_mut())
+            && let Err(reason) = login.prepare(&self.account)
+        {
+            return self.login_restore_blocked(reason);
         }
         let key = if self.requested_share == Some(ShareAccess::Pairing) {
             // Restoring must never create a new pairing code or switch to a different authorization mode.
@@ -157,6 +178,7 @@ impl Main {
             self.host_activity.clone(),
             self.account.clone(),
             self.end_lock.clone(),
+            self.share_recovery.as_ref().and_then(|recovery| recovery.login.clone()),
             notify,
         ));
         let _ = unsafe { EnableWindow(self.item(HOST_LOCK_NEXT), self.end_lock.is_some()) };
@@ -269,6 +291,11 @@ impl Main {
             HostNotice::ModeStatus(status) => self.update_session_status(status),
             HostNotice::DirectFiles(open) => self.extension_tools.direct_files = open,
             HostNotice::Listening(listener) => {
+                if let Some(login) = self.share_recovery.as_ref().and_then(|recovery| recovery.login.as_ref())
+                    && let Err(reason) = login.check(&self.account)
+                {
+                    return self.login_restore_blocked(reason);
+                }
                 self.share_recovery = Some(ShareRecovery::ready());
                 log::info!("host listener ready");
                 let port = listener.local_addr().map_or(self.settings.port, |a| a.port());

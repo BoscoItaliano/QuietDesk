@@ -313,12 +313,18 @@ fn load_device_id(directory: &Path) -> io::Result<Uuid> {
 }
 
 /// Per-user identity on this PC. Roaming the settings to another PC must not copy its device ID.
-pub fn local_device_id() -> Option<Uuid> {
+fn identity_directory() -> Option<PathBuf> {
     let directory = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
-    if !directory.is_absolute() {
-        return None;
-    }
-    load_device_id(&directory.join("QuietDesk")).map_err(|error| log::warn!("local device identity unavailable: {error}")).ok()
+    directory.is_absolute().then(|| directory.join("QuietDesk"))
+}
+
+pub fn local_device_id() -> Option<Uuid> {
+    load_device_id(&identity_directory()?).map_err(|error| log::warn!("local device identity unavailable: {error}")).ok()
+}
+
+/// Rechecking consent must never provision a new identity.
+pub(super) fn existing_device_id() -> Option<Uuid> {
+    read_device_id(&identity_directory()?.join(IDENTITY_FILE)).ok()
 }
 
 impl Settings {

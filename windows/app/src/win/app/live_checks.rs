@@ -130,6 +130,7 @@ fn listen_with_control(
         Arc::default(),
         Default::default(),
         None,
+        None,
         move |notice| {
             let signal = match notice {
                 HostNotice::Listening(socket) => {

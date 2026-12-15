@@ -24,7 +24,7 @@ use super::settings::{
     Connection, LoginSharing, QUALITY_LIMITS, SavedIdTrust, Settings, TailnetSource, VIEWER_QUALITIES, local_device_id, parse_tailnet_address, protect,
     unprotect,
 };
-use super::startup::{self, Startup};
+use super::startup::{self, LoginRestore, Startup};
 use super::tailnet::{Panel as TailnetPanel, ViewerTarget};
 use super::util::{display_label, from_wide, wide};
 use super::workspace::*;
@@ -158,12 +158,7 @@ enum ShareAccess {
 
 impl ShareAccess {
     fn resume(settings: &Settings, device: Option<Uuid>, source: ResumeSource) -> Option<Self> {
-        let saved = match source {
-            ResumeSource::Manual => return None,
-            ResumeSource::Login | ResumeSource::Update => &settings.login_sharing,
-            ResumeSource::ManagedLogin => &settings.managed_login_sharing,
-        };
-        if let Some(saved) = saved {
+        if let Some(saved) = source.saved(settings) {
             if Some(saved.device) != device {
                 return None;
             }
@@ -201,6 +196,7 @@ impl ShareAccess {
     }
 }
 
+#[derive(Clone, Copy)]
 enum ResumeSource {
     Manual,
     Login,
@@ -209,6 +205,14 @@ enum ResumeSource {
 }
 
 impl ResumeSource {
+    fn saved(self, settings: &Settings) -> Option<&LoginSharing> {
+        match self {
+            Self::Manual => None,
+            Self::Login | Self::Update => settings.login_sharing.as_ref(),
+            Self::ManagedLogin => settings.managed_login_sharing.as_ref(),
+        }
+    }
+
     fn for_launch(managed: bool, background: bool, startup: Startup, resume_update: bool) -> Self {
         if !managed && resume_update {
             Self::Update
@@ -224,11 +228,23 @@ impl ResumeSource {
 struct ShareRecovery {
     next_attempt: Instant,
     delay: Duration,
+    login: Option<LoginRestore>,
 }
 
 impl ShareRecovery {
     fn ready() -> Self {
-        Self { next_attempt: Instant::now(), delay: Duration::from_secs(2) }
+        Self { next_attempt: Instant::now(), delay: Duration::from_secs(2), login: None }
+    }
+
+    fn for_launch(source: ResumeSource, settings: &Settings) -> Option<Self> {
+        let login = match source {
+            ResumeSource::Manual => return None,
+            ResumeSource::Login | ResumeSource::ManagedLogin => {
+                Some(LoginRestore::new(matches!(source, ResumeSource::ManagedLogin), source.saved(settings)?, settings))
+            }
+            ResumeSource::Update => None,
+        };
+        Some(Self { login, ..Self::ready() })
     }
 
     fn defer(&mut self, now: Instant) -> Duration {
@@ -712,6 +728,20 @@ mod controller_tests {
             now += expected;
             assert_eq!(recovery.next_attempt, now);
         }
+    }
+
+    #[test]
+    fn login_restore_guards_only_the_first_listener_and_survives_retry() {
+        let mut settings = Settings::default();
+        assert!(ShareRecovery::for_launch(ResumeSource::Login, &settings).is_none());
+        assert!(ShareRecovery::for_launch(ResumeSource::Manual, &settings).is_none());
+        assert!(ShareRecovery::for_launch(ResumeSource::Update, &settings).unwrap().login.is_none());
+        settings.login_sharing = ShareAccess::Pairing.for_login(Uuid::new_v4());
+        assert!(ShareRecovery::for_launch(ResumeSource::ManagedLogin, &settings).is_none());
+        let mut pending = ShareRecovery::for_launch(ResumeSource::Login, &settings).unwrap();
+        pending.defer(Instant::now());
+        assert!(pending.login.is_some());
+        assert!(ShareRecovery::ready().login.is_none());
     }
 
     #[test]
