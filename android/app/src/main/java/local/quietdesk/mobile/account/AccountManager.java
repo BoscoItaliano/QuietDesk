@@ -46,6 +46,7 @@ public final class AccountManager implements Application.ActivityLifecycleCallba
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService commands = Executors.newSingleThreadExecutor();
     private final ExecutorService lifecycle = Executors.newSingleThreadExecutor();
+    private final AndroidExitReports exitReports;
     private final AtomicLong nextID = new AtomicLong(1);
     private final AtomicLong instanceGeneration = new AtomicLong();
     private final Set<Listener> listeners = new HashSet<>();
@@ -73,6 +74,7 @@ public final class AccountManager implements Application.ActivityLifecycleCallba
 
     private AccountManager(Application application) {
         app = application;
+        exitReports = new AndroidExitReports(app, params -> request("account.telemetry.send", params));
         preferences = app.getSharedPreferences("quietdesk_account", Context.MODE_PRIVATE);
         app.registerActivityLifecycleCallbacks(this);
         ConnectivityManager manager = app.getSystemService(ConnectivityManager.class);
@@ -234,6 +236,7 @@ public final class AccountManager implements Application.ActivityLifecycleCallba
                     if (changed) {
                         state = next;
                         revision = next.optLong("rev");
+                        exitReports.observe(next);
                         JSONObject server = next.optJSONObject("server");
                         if (!"loggingIn".equals(next.optString("phase"))) {
                             boolean configured = server != null && !server.optString("url").isEmpty();
@@ -341,6 +344,7 @@ public final class AccountManager implements Application.ActivityLifecycleCallba
         starting = false;
         revision = -1;
         state = new JSONObject();
+        exitReports.observe(state);
         failure = "";
         main.removeCallbacks(poll);
         notifyListeners();

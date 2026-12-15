@@ -1,5 +1,7 @@
 package local.quietdesk.mobile.account;
 
+import android.app.ApplicationExitInfo;
+
 public final class AndroidTelemetryChecks {
     private static final String REVISION = "a".repeat(32);
 
@@ -8,7 +10,7 @@ public final class AndroidTelemetryChecks {
         return TelemetryPreference.checked("loggedIn", server, owner, device, epoch, revision, supported);
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         var off = choice("server", "owner", "device", 5, "", true);
         var on = choice("server", "owner", "device", 5, REVISION, true);
         if (off.enabled() || !on.enabled() || !off.canChange(off, false) || off.canChange(off, true)
@@ -30,5 +32,40 @@ public final class AndroidTelemetryChecks {
             throw new AssertionError("consent scope or receipt");
         }
         System.out.println("PASS Android telemetry scope, local confirmation, withdrawal and receipt checks");
+        byte[] tag = new byte[16];
+        String previous = AndroidExitReports.receipt(tag, REVISION, "1.2.3", 7, "arm64");
+        int crash = ApplicationExitInfo.REASON_CRASH;
+        long now = 1_800_000_000_000L;
+        int[] reasons = {crash, ApplicationExitInfo.REASON_CRASH_NATIVE, ApplicationExitInfo.REASON_ANR,
+                ApplicationExitInfo.REASON_LOW_MEMORY, ApplicationExitInfo.REASON_USER_REQUESTED,
+                ApplicationExitInfo.REASON_EXIT_SELF, ApplicationExitInfo.REASON_SIGNALED, -100};
+        String[] kinds = {"uncaughtException", "nativeCrash", "notResponding", null, null, null, null, null};
+        for (int i = 0; i < reasons.length; i++) {
+            String category = AndroidExitReports.classify(reasons[i], now - 1, now, tag, previous, REVISION, "1.2.3", 7, "arm64");
+            if (!java.util.Objects.equals(category, kinds[i])) throw new AssertionError("exit reason " + reasons[i]);
+        }
+        for (String consent : new String[]{"", "b".repeat(32), "broken"}) {
+            if (AndroidExitReports.classify(crash, now - 1, now, tag, previous, consent, "1.2.3", 7, "arm64") != null)
+                throw new AssertionError("replaced consent");
+        }
+        for (long time : new long[]{-100, 0, now + 1, now - 14 * 86400000L}) {
+            if (AndroidExitReports.classify(crash, time, now, tag, previous, REVISION, "1.2.3", 7, "arm64") != null)
+                throw new AssertionError("stale or future record");
+        }
+        if (AndroidExitReports.classify(crash, now, now, tag, "", REVISION, "1.2.3", 7, "arm64") != null
+                || AndroidExitReports.classify(crash, now, now, tag, previous, REVISION, "2.0.0", 7, "arm64") != null
+                || AndroidExitReports.classify(crash, now, now, tag, previous, REVISION, "1.2.3", 8, "arm64") != null
+                || AndroidExitReports.classify(crash, now, now, tag, previous, REVISION, "1.2.3", 7, "x64") != null)
+            throw new AssertionError("upgraded or different process");
+        tag[0]++;
+        for (byte[] other : new byte[][]{null, new byte[15], tag}) {
+            if (AndroidExitReports.classify(crash, now, now, other, previous, REVISION, "1.2.3", 7, "arm64") != null)
+                throw new AssertionError("missing or already consumed marker");
+        }
+        if (!"arm64".equals(AndroidExitReports.architecture(true, "aarch64"))
+                || !"arm".equals(AndroidExitReports.architecture(false, "armv7l"))
+                || !"x64".equals(AndroidExitReports.architecture(true, "x86_64"))
+                || !"unknown".equals(AndroidExitReports.architecture(true, "other"))) throw new AssertionError("arch");
+        System.out.println("PASS Android previous exit classification, age, release, one-use marker and consent boundaries");
     }
 }

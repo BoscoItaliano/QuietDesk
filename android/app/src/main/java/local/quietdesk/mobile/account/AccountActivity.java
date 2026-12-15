@@ -284,7 +284,7 @@ public final class AccountActivity extends Activity {
             }
             ui.alert().setTitle("允许发送本设备的故障统计？")
                     .setMessage("接收服务器 " + preference.server() +
-                            "\n请求使用设备签名，服务器可识别来源。仅上报版本、平台、架构、角色、阶段及错误分类，不发送画面、输入、剪贴板、连接地址或原始日志。可随时关闭。")
+                            "\n请求使用设备签名，服务器可识别来源。仅上报版本、平台、架构、角色、阶段及错误分类。Android 11 及以上还会在重启应用后检查上次崩溃或无响应的分类。不会发送画面、输入、剪贴板、连接地址、堆栈或原始日志。可随时关闭。")
                     .setNegativeButton("取消", null)
                     .setPositiveButton("允许发送", (d, w) -> changeTelemetry(preference)).show();
         });

@@ -31,7 +31,7 @@ func (e ClientIncident) Valid() bool {
 		return false
 	}
 	switch e.Kind {
-	case "panic", "uncleanExit":
+	case "panic", "uncleanExit", "uncaughtException", "notResponding":
 		return e.Reason == "unknown"
 	case "nativeCrash":
 		return slices.Contains([]string{"accessViolation", "stackOverflow", "illegalInstruction", "divideByZero", "unknown"}, e.Reason)

@@ -3,7 +3,7 @@ package wire
 import "testing"
 
 func TestClientIncidentBoundedVocabulary(t *testing.T) {
-	for _, kind := range []string{"connectFailed", "interrupted", "componentFailed", "nativeCrash", "panic", "uncleanExit"} {
+	for _, kind := range []string{"connectFailed", "interrupted", "componentFailed", "nativeCrash", "panic", "uncleanExit", "uncaughtException", "notResponding"} {
 		e := ClientIncident{Kind: kind, Reason: "unknown", Version: "0.7.105", Arch: "arm64", Role: "host", Stage: "encode"}
 		if !e.Valid() {
 			t.Fatal(kind)
