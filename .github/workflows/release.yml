@@ -181,9 +181,15 @@ jobs:
     if: >-
       !cancelled() && github.ref == 'refs/heads/main'
       && needs.release-version.result == 'success' && needs.release-version.outputs.windows == 'true'
-    runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').windows-portable || 'macos-26-intel' }}
+    # With one general-purpose Mac, its unique runner label queues both builds
+    # on that machine. Separate assignments still build in parallel.
+    runs-on: >-
+      ${{ fromJSON(needs.select-macos.outputs.routes || '{}').windows-portable
+          || fromJSON(needs.select-macos.outputs.routes || '{}').ios-package || 'macos-26-intel' }}
     # A cold Intel build compiles host and cross-target dependencies before the release binaries.
-    timeout-minutes: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').windows-portable && 45 || 90 }}
+    timeout-minutes: >-
+      ${{ (fromJSON(needs.select-macos.outputs.routes || '{}').windows-portable
+           || fromJSON(needs.select-macos.outputs.routes || '{}').ios-package) && 45 || 90 }}
     permissions:
       contents: read
     steps:

@@ -185,11 +185,11 @@ python3 scripts/check-update-tool.py \
 4. 如需在本机打包 Android，确认该账户能使用 JDK 21、Android 平台 `android-37.0` 和 Build Tools `36.0.0` 后，添加 `quietdesk-android` 标签。确认该账户能用现有信任配置完成正式签名和验签后，再添加 `quietdesk-macos-signing` 标签。
 5. 只有能保持图形桌面可见、能让测试窗口实际呈现视频帧的运行器才添加 `quietdesk-gui` 标签。可用 `./scripts/run-input-checks.sh --display-windows` 验证。CI 与正式发布中的完整项目检查优先使用带此标签的空闲 Mac，其他任务仍可使用没有此标签的运行器。
 
-正式发布时，先为图形桌面检查和 Mac 签名分配符合条件的本机。iOS 打包与 Windows 交叉构建同时需要剩余的同一台 Mac 时，优先在本机打包 iOS，Windows 交叉构建使用托管 Intel Mac。
+正式发布时，先为图形桌面检查和 Mac 签名分配符合条件的本机。iOS 打包和 Windows 交叉构建优先使用不同的空闲 Mac 并行执行。若只给 iOS 分到了本机，Windows 会使用同一个运行器的唯一标签，两项作业在这台 Mac 上排队执行，顺序由 GitHub 决定。两项都没有分到本机时，Windows 使用托管 Intel Mac。
 
 正式发布的 `macos-checks` 在本机执行时限为 35 分钟。未分配到本机时，首次使用 GitHub 托管的 `macos-26-intel`，时限为 90 分钟。选择 **Re-run failed jobs** 重试托管检查时，检查会改用 `macos-26`，时限为 45 分钟。两种架构都执行全部检查。独立的 CI 工作流仍使用 `macos-26` 作为备用运行器。
 
-在 **CI** 工作流页面选择 **Run workflow** 启动检查。只有推送到 `main` 或在 `main` 上手动运行工作流时，才会选用本机运行器。每批并行作业中，每个空闲且符合要求的运行器分配一个作业。正式发布中，未分配本机的 Windows 交叉构建和 Mac 通用包使用托管 Intel Mac，iOS 设备包使用托管 ARM64 Mac，Android 使用 Ubuntu 24.04。Mac 通用包与 iOS 包在托管环境重试时切换到另一架构的 Mac。已配置的 Windows 签名作业使用指定的运行器。打包结束后，首次发布会再次查询本机是否可用。如果客户端构建已通过、最终发布作业失败，选择 **Re-run failed jobs** 即可沿用构建产物，在 GitHub 托管 Intel Mac 上重试发布。
+在 **CI** 工作流页面选择 **Run workflow** 启动检查。只有推送到 `main` 或在 `main` 上手动运行工作流时，才会选用本机运行器。每个运行器同一时间只执行一个作业。正式发布中，未分配本机的 Mac 通用包使用托管 Intel Mac，iOS 设备包使用托管 ARM64 Mac，Android 使用 Ubuntu 24.04。Mac 通用包与 iOS 包在托管环境重试时切换到另一架构的 Mac。已配置的 Windows 签名作业使用指定的运行器。打包结束后，首次发布会再次查询本机是否可用。如果客户端构建已通过、最终发布作业失败，选择 **Re-run failed jobs** 即可沿用构建产物，在 GitHub 托管 Intel Mac 上重试发布。
 
 删除 `QUIETDESK_RUNNER_READ_TOKEN` 后，后续运行将使用默认托管环境。如果本机断线或被另一个工作流占用，导致已分配的作业一直排队，可以取消本次运行，再选择 **Re-run all jobs**，让 GitHub 重新选择运行器。
 

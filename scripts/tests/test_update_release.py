@@ -113,9 +113,13 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
         self.assertLess(candidates.index("macos-package:quietdesk-macos-signing"), candidates.index("'ios-package'"))
         self.assertLess(candidates.index("'ios-package'"), candidates.index("'windows-portable'"))
 
-    def test_windows_portable_prefers_its_selected_runner_and_falls_back_to_hosted_intel(self):
-        self.assertIn("runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').windows-portable || 'macos-26-intel' }}",
-                      self.jobs["windows-portable"])
+    def test_windows_prefers_its_own_mac_then_the_local_ios_queue_then_hosted_intel(self):
+        windows = " ".join(self.jobs["windows-portable"].split())
+        route = "fromJSON(needs.select-macos.outputs.routes || '{}')"
+        local = f"{route}.windows-portable || {route}.ios-package"
+        self.assertIn("runs-on: >- ${{ " + local + " || 'macos-26-intel' }}", windows)
+        self.assertIn("timeout-minutes: >- ${{ (" + local + ") && 45 || 90 }}", windows)
+        self.assertIn("needs: [release-version, select-macos]", windows)
 
     def test_hosted_apple_packaging_jobs_use_separate_pools_and_switch_on_retry(self):
         for job, first, retry in (("macos-package", "macos-26-intel", "macos-26"),
