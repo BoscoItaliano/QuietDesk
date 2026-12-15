@@ -56,6 +56,7 @@ pub const USAGE: &str = "\
   sudo quietdesk unattended account server HTTPS_URL [CERT_SHA256]
   sudo quietdesk unattended account login USERNAME
   sudo quietdesk unattended account status
+  sudo quietdesk unattended account telemetry [status|on SERVER_URL|off]
   sudo quietdesk unattended account logout
   sudo quietdesk unattended enable [--x11] [IP:PORT]
   sudo quietdesk unattended password
@@ -909,6 +910,11 @@ pub fn run(arguments: &[&str]) -> Result<()> {
             save_password(&directory())?;
             println!("无人值守密码已更新，此前的连接授权已失效。");
             Ok(())
+        }
+        ["account", rest @ ["telemetry", ..]] => {
+            require_root()?;
+            // Never interrupt a running desktop session to change diagnostics.
+            crate::account_command(rest, &open_account(&directory())?)
         }
         ["account", rest @ ..] => {
             require_root()?;

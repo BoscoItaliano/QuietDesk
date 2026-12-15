@@ -40,6 +40,8 @@ unset password totp
 quietdesk account status
 ```
 
+Run `quietdesk account telemetry` to check the destination and opt-in status. Reports are off by default. To enable them, pass the exact server URL from the status output to `quietdesk account telemetry on https://your-account-server.example`. Run `quietdesk account telemetry off` to withdraw consent. Signed requests identify the device to the account server. The server keeps daily counts for 14 days, grouped by version, platform, role, connection stage and error category. Reports exclude desktop content, addresses, inputs and raw logs.
+
 The account kernel controls the approval deadline. The client allows two minutes for sign-in when approval is unnecessary. The command reports the account kernel's terminal login result. It uses an independent state directory under `$XDG_STATE_HOME/quietdesk` or `~/.local/state/quietdesk` and holds a lock while operating on it. The directory contains both encrypted account state and its local key, protected by the user directory and file permissions. Run the client as the same unprivileged user across upgrades.
 
 LAN probe works without an account or Internet access. Supply the host address and pairing port from QuietDesk and pipe the pairing code.
@@ -109,6 +111,8 @@ sudo quietdesk unattended disable
 ```
 
 The service has its own account sign-in, separate from the one a desktop user makes with `quietdesk account login`, because it runs before anyone signs in to the computer. `unattended account` takes the same `server`, `login`, `status` and `logout` commands as `quietdesk account`. A second device on an account that requires approval of new devices waits for that approval once.
+
+The service also has its own opt-in. Use `sudo quietdesk unattended account telemetry` with the same options when the service is stopped. Diagnostics commands never stop the service and will report a busy account if it is in use.
 
 `enable` asks for a six-digit unattended password, starts `quietdesk-unattended.service` and enables it at boot. From then on this computer appears among the devices of the account. Another device signed in to the same account connects to it by entering the password; nothing is shown or asked on this computer. `password` replaces the password and ends the connections admitted with the old one. `disable` stops the service and discards the password, and leaves the account signed in.
 

@@ -5,6 +5,7 @@ mod desktop;
 mod session_microphone;
 #[cfg(feature = "desktop")]
 mod share;
+mod telemetry;
 #[cfg(feature = "desktop")]
 mod workbench;
 
@@ -25,12 +26,14 @@ QuietDesk for Linux
   quietdesk account server HTTPS_URL [CERT_SHA256]
   quietdesk account login USERNAME
   quietdesk account status
+  quietdesk account telemetry [status|on SERVER_URL|off]
   quietdesk account logout
   quietdesk account probe UUID
 
 LAN probe reads a pairing code from stdin and checks the host handshake.
 Account login reads a password and an optional second line with the TOTP.
 Account probe reads the host's unattended password and checks the handshake with that device.
+Telemetry is off by default. Run account telemetry to review its destination and scope.
 Pipe secrets on stdin to keep them out of process arguments and terminal echo.";
 
 #[derive(Deserialize)]
@@ -189,9 +192,11 @@ fn run(args: &[&str]) -> Result<()> {
         }
         #[cfg(feature = "desktop")]
         ["account", "probe", id] => desktop::probe(id)?,
-        ["account", "server" | "login" | "status" | "logout", ..] => {
-            account_command(&args[1..], &account::Bridge::open()?)?
-        }
+        [
+            "account",
+            "server" | "login" | "status" | "logout" | "telemetry",
+            ..,
+        ] => account_command(&args[1..], &account::Bridge::open()?)?,
         _ => return Err(INVALID.into()),
     }
     Ok(())
@@ -202,6 +207,7 @@ const INVALID: &str = "无效命令。请参阅 quietdesk --help。";
 /// The account commands, on the account `bridge` holds open.
 fn account_command(args: &[&str], bridge: &account::Bridge) -> Result<()> {
     match args {
+        ["telemetry", rest @ ..] => telemetry::command(rest, bridge)?,
         ["server", url] | ["server", url, _] => {
             let fingerprint = args.get(2).unwrap_or(&"");
             let response = bridge.request(
