@@ -54,13 +54,12 @@ impl DesktopLease {
             }
         });
         Self(MONITOR.get().ok_or(DesktopWait::Unavailable).and_then(|monitor| {
-            monitor.state.borrow().authorize().and_then(|generation| {
-                if !monitor.releases.lock().unwrap().is_empty() {
-                    return Err(DesktopWait::Unavailable);
-                }
-                monitor.live_desktop()?;
-                Ok(generation)
-            })
+            let generation = monitor.state.borrow().authorize()?;
+            if !monitor.releases.lock().unwrap().is_empty() {
+                return Err(DesktopWait::Unavailable);
+            }
+            DesktopState::verify_live(&monitor.state, generation, || monitor.live_desktop())?;
+            Ok(generation)
         }))
     }
 
@@ -95,18 +94,18 @@ impl DesktopLease {
     pub(super) fn check(&self) -> Result<(), DesktopWait> {
         let generation = self.0?;
         let monitor = MONITOR.get().expect("a lease belongs to a running monitor");
-        monitor.state.borrow().check(generation)?;
-        if let Err(reason) = monitor.live_desktop() {
-            monitor.observe(Some(reason));
-            return Err(reason);
-        }
-        Ok(())
+        DesktopState::verify_live(&monitor.state, generation, || monitor.live_desktop())
     }
 }
 
 impl Monitor {
     fn observe(&self, reason: Option<DesktopWait>) {
         self.state.send_if_modified(|state| state.observe(reason));
+    }
+
+    fn returned(&self, reason: DesktopWait) {
+        self.state.send_if_modified(|state| state.interrupt_if_active(reason));
+        self.refresh();
     }
 
     fn live_desktop(&self) -> Result<(), DesktopWait> {
@@ -220,10 +219,7 @@ unsafe extern "system" fn desktop_switch(_: HWINEVENTHOOK, _: u32, _: HWND, _: i
         && !ENDING.get()
     {
         // An out-of-context notification can arrive after the desktop has switched back.
-        if monitor.state.borrow().authorize().is_ok() {
-            monitor.observe(Some(DesktopWait::Protected));
-        }
-        monitor.refresh();
+        monitor.returned(DesktopWait::Protected);
     }
 }
 
@@ -241,7 +237,8 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                     WTS_SESSION_LOCK => monitor.observe(Some(DesktopWait::Locked)),
                     WTS_SESSION_LOGOFF => monitor.observe(Some(DesktopWait::SignedOut)),
                     WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT => monitor.observe(Some(DesktopWait::SessionChanged)),
-                    WTS_SESSION_UNLOCK | WTS_SESSION_LOGON | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => monitor.refresh(),
+                    WTS_SESSION_UNLOCK => monitor.returned(DesktopWait::Locked),
+                    WTS_SESSION_LOGON | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT => monitor.returned(DesktopWait::SessionChanged),
                     _ => {}
                 }
                 return LRESULT(0);

@@ -1,4 +1,5 @@
 use quietdesk_core::messages::DesktopWait;
+use tokio::sync::watch;
 
 #[derive(Clone, Copy)]
 pub(super) struct DesktopState {
@@ -33,6 +34,23 @@ impl DesktopState {
             return Err(self.blocked.unwrap_or(self.last_block));
         }
         self.authorize().map(drop)
+    }
+
+    /// The OS query may race a complete desktop switch. Do not hold a watch
+    /// read lock across it, or publish a late failure against a newer desktop.
+    pub(super) fn verify_live(state: &watch::Sender<Self>, authorized: u64, probe: impl FnOnce() -> Result<(), DesktopWait>) -> Result<(), DesktopWait> {
+        state.borrow().check(authorized)?;
+        if let Err(reason) = probe() {
+            state.send_if_modified(|current| current.check(authorized).is_ok() && current.observe(Some(reason)));
+            return Err(reason);
+        }
+        state.borrow().check(authorized)
+    }
+
+    /// An unlock or reconnect can be our only evidence of an interruption.
+    /// Invalidate a still-active lease without replacing a known block reason.
+    pub(super) fn interrupt_if_active(&mut self, reason: DesktopWait) -> bool {
+        self.blocked.is_none() && self.observe(Some(reason))
     }
 }
 
@@ -87,5 +105,54 @@ mod tests {
         state.observe(Some(DesktopWait::Resumed));
         state.observe(None);
         assert_eq!(state.check(old), Err(DesktopWait::Resumed));
+    }
+
+    #[test]
+    fn successful_probe_cannot_revive_a_lease_after_a_complete_switch() {
+        let (active, old) = desktop();
+        let (state, _) = watch::channel(active);
+        let result = DesktopState::verify_live(&state, old, || {
+            state.send_if_modified(|s| s.observe(Some(DesktopWait::Protected)));
+            state.send_if_modified(|s| s.observe(None));
+            Ok(())
+        });
+        assert_eq!(result, Err(DesktopWait::Protected));
+        let fresh = state.borrow().authorize().unwrap();
+        assert_ne!(old, fresh);
+        assert!(DesktopState::verify_live(&state, fresh, || Ok(())).is_ok());
+    }
+
+    #[test]
+    fn stale_failed_probe_cannot_close_the_new_desktop() {
+        let (active, old) = desktop();
+        let (state, _) = watch::channel(active);
+        let result = DesktopState::verify_live(&state, old, || {
+            state.send_if_modified(|s| s.observe(Some(DesktopWait::Locked)));
+            state.send_if_modified(|s| s.observe(None));
+            Err(DesktopWait::Unavailable)
+        });
+        assert!(result.is_err());
+        assert_eq!(state.borrow().check(old), Err(DesktopWait::Locked));
+        assert!(state.borrow().authorize().is_ok());
+    }
+
+    #[test]
+    fn failed_live_probe_blocks_peer_workers_and_skips_further_checks() {
+        let (active, old) = desktop();
+        let (state, mut observer) = watch::channel(active);
+        let failure = Err(DesktopWait::Unavailable);
+        assert_eq!(DesktopState::verify_live(&state, old, || failure), failure);
+        assert!(observer.has_changed().unwrap());
+        assert_eq!(observer.borrow_and_update().authorize(), Err(DesktopWait::Unavailable));
+        assert_eq!(DesktopState::verify_live(&state, old, || panic!("stale lease queried the OS")), failure);
+    }
+
+    #[test]
+    fn return_notification_alone_invalidates_without_overwriting_a_specific_reason() {
+        let (mut state, old) = desktop();
+        assert!(state.interrupt_if_active(DesktopWait::SessionChanged));
+        assert!(!state.interrupt_if_active(DesktopWait::Protected));
+        state.observe(None);
+        assert_eq!(state.check(old), Err(DesktopWait::SessionChanged));
     }
 }

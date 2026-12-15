@@ -1,4 +1,7 @@
 //! QuietDesk for Windows: capture, codecs, input and windows around `quietdesk-core`.
+#[cfg(all(test, not(windows)))]
+#[path = "win/desktop_gate.rs"]
+mod desktop_gate;
 #[cfg(any(windows, test))]
 mod display_modes;
 #[cfg(any(windows, test))]
