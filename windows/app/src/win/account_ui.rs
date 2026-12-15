@@ -104,6 +104,7 @@ pub(super) enum Action {
     Update,
     Team { owner: Membership, epoch: u64, organization: Option<(Uuid, String)> },
     Machine(Membership),
+    Telemetry(Membership),
     TeamRegister(Membership, u64),
     Wake(super::site_wake::Target, &'static str),
     IdSetting,
@@ -186,6 +187,7 @@ impl Ui {
                     Action::IdLists { owner, .. }
                     | Action::IdReport(owner)
                     | Action::Machine(owner)
+                    | Action::Telemetry(owner)
                     | Action::TeamRegister(owner, _)
                     | Action::Team { owner, .. } => Some(owner),
                     _ => None,

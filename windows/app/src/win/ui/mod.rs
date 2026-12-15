@@ -73,6 +73,7 @@ mod network;
 mod sharing;
 mod shell;
 mod system;
+mod telemetry;
 pub use shell::run;
 
 struct TailnetDraft {
@@ -433,6 +434,7 @@ impl Main {
 
     fn initialize_controls(&mut self) {
         self.refresh_incident();
+        self.refresh_telemetry(None);
         self.set_text(HOME_NAME, &self.local_identity.as_ref().map_or_else(computer_name, |identity| identity.name.clone()));
         self.refresh_startup();
         self.account.set_synced_relay_enabled(self.settings.synced_relay_enabled);

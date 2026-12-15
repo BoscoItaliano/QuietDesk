@@ -182,6 +182,7 @@ impl Main {
                 self.refresh_device_list();
             }
             (DIAGNOSTIC_EXPORT, BN_CLICKED) => crate::win::diagnostic_export::preview(self.window),
+            (TELEMETRY, BN_CLICKED) => self.toggle_telemetry(),
             (CLEAR_INCIDENT, BN_CLICKED) => {
                 crate::win::crash_report::clear();
                 self.refresh_incident();

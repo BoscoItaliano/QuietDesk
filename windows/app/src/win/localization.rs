@@ -168,6 +168,10 @@ messages! {
     anonymous_report: "匿名诊断报告…", "Diagnostic report…";
     local_incident: "最近一次异常", "Latest incident";
     clear_incident: "清除记录", "Clear record";
+    telemetry: "向当前账号服务器发送故障统计", "Send failure reports to this account server";
+    telemetry_off: "默认关闭。开启后仅发送此后发生的故障。", "Off by default. Only future incidents are included.";
+    telemetry_wait: "需登录支持故障统计的账号服务器。", "Sign in to an account server with diagnostic reporting.";
+    telemetry_on: "已授权本设备。关闭后停止发送，退出账号会清除授权。", "Enabled for this device. Signing out clears consent.";
     connect: "连接", "Connect";
     connect_device: "连接设备", "Connect to device";
     new_connection: "新建连接", "New connection";

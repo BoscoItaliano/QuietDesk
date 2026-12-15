@@ -113,6 +113,8 @@ pub(super) const LOGIN_START: usize = 1371;
 pub(super) const LOGIN_HINT: usize = 1372;
 pub(super) const INCIDENT_STATUS: usize = 1373;
 pub(super) const CLEAR_INCIDENT: usize = 1374;
+pub(super) const TELEMETRY: usize = 1375;
+pub(super) const TELEMETRY_STATUS: usize = 1376;
 pub(super) const OUTBOUND_PROXY: usize = 1369;
 pub(super) const NAV_NETWORK: usize = 1315;
 pub(super) const TAB_BACKGROUND: usize = 1316;
@@ -1018,6 +1020,8 @@ impl Workspace {
                 (group, 0, L::local_incident.text(), 4, 286, -4, 21),
                 (value, INCIDENT_STATUS, "", 14, 325, -156, 24),
                 (Button, CLEAR_INCIDENT, L::clear_incident.text(), -142, 321, 128, 31),
+                (Check, TELEMETRY, L::telemetry.text(), 14, 382, -14, 26),
+                (small, TELEMETRY_STATUS, "", 14, 413, -14, 24),
             ],
         )?;
         add(
@@ -1758,6 +1762,7 @@ impl Workspace {
                 full(184, 278);
                 rule(231);
                 full(312, 362);
+                full(373, 446);
             }
             Page::Updates if self.managed_install => {
                 full(160, 252);

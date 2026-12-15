@@ -50,6 +50,7 @@ impl Main {
 
     pub(super) fn refresh_account(&mut self) {
         let Some(account) = self.account.get() else {
+            self.refresh_telemetry(None);
             self.refresh_id_connect(None);
             return;
         };
@@ -62,7 +63,8 @@ impl Main {
             }
         }
         let account_reply = self.account_ui.poll();
-        if let Some((Action::IdReport(owner) | Action::Machine(owner), Err(error))) = &account_reply
+        self.refresh_telemetry(Some(&account));
+        if let Some((Action::IdReport(owner) | Action::Machine(owner) | Action::Telemetry(owner), Err(error))) = &account_reply
             && account.snapshot().and_then(|state| state.membership()).as_ref() == Some(owner)
         {
             self.alert(&error.message);
@@ -79,7 +81,7 @@ impl Main {
         }
         if let Some((action, Ok(reply))) = account_reply {
             match action {
-                Action::Update | Action::IdSetting => {}
+                Action::Update | Action::IdSetting | Action::Telemetry(_) => {}
                 Action::Team { owner, epoch, organization } => {
                     self.show_team_directory(account.clone(), owner, epoch, organization, reply);
                 }

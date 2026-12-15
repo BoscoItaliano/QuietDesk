@@ -124,6 +124,7 @@ pub(super) struct Features {
     pub platform_relay: bool,
     pub id_connect: bool,
     pub reports: bool,
+    pub client_incidents: bool,
     pub managed_machines: bool,
     pub address_book: bool,
     pub wake_relay: bool,
@@ -261,6 +262,8 @@ impl Default for Preferences {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub(super) struct Snapshot {
+    #[serde(default, rename = "telemetryRevision")]
+    pub telemetry_revision: String,
     pub rev: u64,
     #[serde(default, rename = "directoryEpoch")]
     pub directory_epoch: u64,

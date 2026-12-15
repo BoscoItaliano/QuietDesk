@@ -36,6 +36,9 @@ struct Record {
     stage: AtomicU32,
     reason: AtomicU32,
     site: AtomicU32,
+    // Local opt-in at event time. Never serialized with a report.
+    consent: [AtomicU32; 4],
+    attempted: AtomicU32,
 }
 
 #[derive(Default)]
@@ -65,6 +68,27 @@ fn today() -> u32 {
 }
 
 impl Record {
+    fn consent(&self) -> [u32; 4] {
+        self.consent.each_ref().map(|part| part.load(Acquire))
+    }
+
+    fn arm(&self, consent: [u32; 4]) {
+        if self.status.load(Acquire) != RUNNING || self.consent() == consent {
+            return;
+        }
+        for (slot, part) in self.consent.iter().zip(consent) {
+            slot.store(part, Release);
+        }
+    }
+
+    fn claim(&self, consent: [u32; 4]) -> Option<Report> {
+        if consent == [0; 4] || self.consent() != consent || self.attempted.load(Acquire) != 0 {
+            return None;
+        }
+        let report = self.read(today())?;
+        self.attempted.compare_exchange(0, 1, AcqRel, Relaxed).ok().map(|_| report)
+    }
+
     fn read(&self, day: u32) -> Option<Report> {
         let status = self.status.load(Acquire);
         let kind = match status {
@@ -241,6 +265,20 @@ pub(super) fn recent() -> Option<Report> {
     JOURNAL.get()?.recent.read(today())
 }
 
+pub(super) fn observe_consent(revision: &str, online: bool) -> Option<Report> {
+    let journal = JOURNAL.get()?;
+    let consent = consent_words(revision);
+    journal.current.arm(consent);
+    if online { journal.recent.claim(consent) } else { None }
+}
+
+fn consent_words(revision: &str) -> [u32; 4] {
+    if revision.len() != 32 || !revision.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+        return [0; 4];
+    }
+    std::array::from_fn(|i| u32::from_str_radix(&revision[i * 8..][..8], 16).unwrap_or_default())
+}
+
 pub(super) fn clear() {
     if let Some(journal) = JOURNAL.get() {
         let record = &journal.recent;
@@ -249,6 +287,8 @@ pub(super) fn clear() {
             [&record.day, &record.arch, &record.build, &record.hosts, &record.viewers, &record.failure_role, &record.stage, &record.reason, &record.site]
                 .into_iter()
                 .chain(&record.version)
+                .chain(&record.consent)
+                .chain([&record.attempted])
         {
             field.store(0, Relaxed);
         }

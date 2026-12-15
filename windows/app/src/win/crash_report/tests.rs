@@ -1,6 +1,27 @@
 use super::*;
 
 #[test]
+fn uploads_require_continuous_consent_and_never_include_the_revision() {
+    let first = consent_words("abcdef01234567890123456789012345");
+    let second = consent_words("abcdef01234567890123456789012346");
+    let mut state = Journal::default();
+    state.begin(today());
+    state.begin(today());
+    assert!(state.recent.claim(first).is_none());
+    state.current.arm(first);
+    state.current.failure(PANIC, 1, 0, 123);
+    state.current.arm(second);
+    state.begin(today());
+    for id in [second, [0; 4], consent_words("a"), consent_words("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz")] {
+        assert!(state.recent.claim(id).is_none());
+    }
+    let e = state.recent.claim(first).unwrap();
+    assert!(!serde_json::to_string(&e).unwrap().contains("abcdef"));
+    assert!(state.recent.claim(first).is_none());
+    assert!(state.recent.read(today()).is_some());
+}
+
+#[test]
 fn stages_restore_and_are_isolated_to_the_worker() {
     assert_eq!(current_stage(), 0);
     {
