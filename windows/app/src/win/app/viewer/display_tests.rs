@@ -60,6 +60,7 @@ fn replacing_a_decode_stream_releases_old_packets_and_keeps_the_last_picture_unt
     let queue = Arc::new(DecodeQueue::new(4 * size));
     let mut viewer = WindowsViewer {
         packets: queue.clone(),
+        frame: Arc::default(),
         hevc_decodable: false,
         main10_pq: false,
         av1_decodable: false,
@@ -95,7 +96,8 @@ fn replacing_a_decode_stream_releases_old_packets_and_keeps_the_last_picture_unt
     assert!(matches!(queue.recv(), Some(DecodeCommand::Packet { receipt: DecodeReceipt::Legacy(2), depth: 1, .. })));
     assert!(matches!(queue.recv(), Some(DecodeCommand::Packet { receipt: DecodeReceipt::Media(id, 6), first: true, depth: 2, .. }) if id == next));
 
-    let frame = Mutex::new(Frame { stream: Some(stream), serial: 1, ..Frame::default() });
+    let frame = viewer.frame.clone();
+    *frame.lock().unwrap() = Frame { stream: Some(stream), serial: 1, ..Frame::default() };
     let mut candidate = Some(next);
     let mut opening = Frame { stream: Some(next), ..Frame::default() };
     assert!(!present_opening(&queue, &frame, &mut candidate, &mut opening, retired).unwrap());
@@ -108,6 +110,12 @@ fn replacing_a_decode_stream_releases_old_packets_and_keeps_the_last_picture_unt
     assert!(present_opening(&queue, &frame, &mut candidate, &mut opening, committed).unwrap());
     let visible = frame.lock().unwrap();
     assert_eq!((visible.stream, visible.serial), (Some(next), 2));
+    drop(visible);
+    viewer.host_ended();
+    assert!(queue.while_open(|| panic!("legacy publication after host end")).is_none());
+    assert!(queue.while_current(next, || panic!("negotiated publication after host end")).is_none());
+    let visible = frame.lock().unwrap();
+    assert!(visible.stream.is_none() && visible.bgra.is_empty() && visible.for_upload(None).is_none());
 }
 
 #[test]
@@ -115,6 +123,7 @@ fn a_late_packet_keeps_the_screen_that_opened_its_stream() {
     let queue = Arc::new(DecodeQueue::new(window::MAX_BUFFERED_BYTES));
     let mut viewer = WindowsViewer {
         packets: queue.clone(),
+        frame: Arc::default(),
         hevc_decodable: false,
         main10_pq: false,
         av1_decodable: false,

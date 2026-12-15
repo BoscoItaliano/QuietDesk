@@ -104,6 +104,7 @@ struct Mailbox {
     owner: isize,
     events: crate::native_inbox::Inbox<Notice>,
     missed_end: AtomicBool,
+    picture_retired: AtomicBool,
     pin_prompt: Mutex<Option<(bool, tokio::sync::oneshot::Sender<String>)>>,
     screenshot: Mutex<screenshot::Session>,
     records: Arc<Mutex<RecordUpdates>>,
@@ -282,6 +283,13 @@ impl ViewerSink for Mailbox {
     fn tailnet_route(&self, route: Option<TailnetRoute>) {
         self.records.lock().unwrap().tailnet = route.as_ref().map(|route| (route.source, route.control_url.clone()));
         self.enqueue(Notice::TailnetRoute(route));
+    }
+
+    fn host_ended(&self) {
+        self.picture_retired.store(true, Ordering::Release);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.screenshot.lock().unwrap().reset();
+        request_paint(HWND(self.window as _));
     }
 
     fn retry(&self, status: RetryStatus) {
@@ -652,6 +660,7 @@ fn open_window(
             pin_prompt: Mutex::new(None),
             events: Default::default(),
             missed_end: AtomicBool::new(false),
+            picture_retired: AtomicBool::new(false),
             screenshot: Mutex::default(),
             records: records.clone(),
             frame: frame.clone(),
@@ -1397,6 +1406,9 @@ impl Canvas {
     }
 
     fn matches_uploaded_display(&self) -> bool {
+        if self.mailbox.picture_retired.load(Ordering::Acquire) {
+            return false;
+        }
         if !self.needs_display_binding {
             return self.displays.shows(self.uploaded_display);
         }
@@ -1546,6 +1558,15 @@ impl Canvas {
 
     unsafe fn draw(&mut self) {
         unsafe {
+            if self.mailbox.picture_retired.load(Ordering::Acquire) {
+                self.bitmap = None;
+                self.uploaded_serial = None;
+                self.uploaded_timing = None;
+                self.uploaded_display = None;
+                self.presented_serial = None;
+                self.presented_stream = None;
+                self.drawn_stream = None;
+            }
             self.refresh_status_mode();
             let mut client = RECT::default();
             let _ = GetClientRect(self.window, &mut client);
@@ -1573,7 +1594,8 @@ impl Canvas {
                 self.uploaded_timing = None;
             }
             let Some((target, chrome_brush)) = self.target.clone() else { return };
-            let upload = self.mailbox.frame.lock().unwrap().for_upload(self.uploaded_serial);
+            let upload =
+                if self.mailbox.picture_retired.load(Ordering::Acquire) { None } else { self.mailbox.frame.lock().unwrap().for_upload(self.uploaded_serial) };
             if let Some(frame) = upload {
                 let started = Instant::now();
                 let pixels = frame.bgra.as_ptr().cast();
@@ -3007,6 +3029,47 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an isolated Windows preview desktop with Direct2D"]
+    fn host_end_retires_the_canvas_before_the_final_window_message() {
+        use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+
+        assert_ne!(env!("QUIETDESK_WINDOWS_APP_ID"), "QuietDesk.Windows");
+        assert_eq!(std::env::var("QUIETDESK_ISOLATED_DESKTOP_CHECK").as_deref(), Ok("1"));
+        unsafe {
+            OleInitialize(None).unwrap();
+            // A parked runtime and synthetic pixels. No remote session or input.
+            let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let (_change, reconnect) = watch::channel(false);
+            let viewer = open(
+                runtime.handle(),
+                HWND::default(),
+                ViewerLaunch::ordinary(("127.0.0.1".into(), 1).into(), None, None),
+                &Settings::default(),
+                None,
+                reconnect,
+            )
+            .unwrap();
+            let pointer = GetWindowLongPtrW(viewer.window, GWLP_USERDATA) as *mut Canvas;
+            assert!(!pointer.is_null());
+            let mailbox = (*pointer).mailbox.clone();
+            *mailbox.frame.lock().unwrap() = Frame { serial: 1, width: 2, height: 2, bgra: Arc::new(vec![128; 16]), ..Frame::default() };
+            (*pointer).draw();
+            assert!((*pointer).bitmap.is_some() && (*pointer).current_generation());
+            assert_eq!((*pointer).uploaded_serial, Some(1));
+            // Exercise the UI fence independently of the decoder clearing its frame.
+            mailbox.host_ended();
+            assert!(!(*pointer).current_generation() && !(*pointer).matches_uploaded_display());
+            assert!(mailbox.ended.lock().unwrap().is_none());
+            mailbox.frame.lock().unwrap().serial += 1;
+            (*pointer).draw();
+            assert!((*pointer).bitmap.is_none());
+            assert!((*pointer).uploaded_serial.is_none() && (*pointer).presented_serial.is_none());
+            DestroyWindow(viewer.window).unwrap();
+            OleUninitialize();
+        }
+    }
 
     #[test]
     fn sustained_input_checks_for_a_starved_paint_without_polling_every_message() {

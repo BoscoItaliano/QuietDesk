@@ -34,6 +34,7 @@ enum Signal {
     Settings(StreamSettings),
     Paused(bool),
     Participants(usize),
+    PictureRetired,
     Released,
     Retry(RetryStatus),
     Failure(String),
@@ -42,6 +43,10 @@ enum Signal {
 struct View(mpsc::UnboundedSender<Signal>);
 
 impl ViewerSink for View {
+    fn host_ended(&self) {
+        let _ = self.0.send(Signal::PictureRetired);
+    }
+
     fn retry(&self, status: RetryStatus) {
         let _ = self.0.send(Signal::Retry(status));
     }
@@ -198,6 +203,70 @@ fn the_second_viewer_keeps_streaming_after_the_first_leaves() {
         assert!(end.host_ended && !end.should_retry(true));
         server.wait("last viewer left", |s| matches!(s, Signal::Participants(0))).await;
         server.wait("host release", |s| matches!(s, Signal::Released)).await;
+        drop(host);
+        timeout(Duration::from_secs(6), listener).await.unwrap().unwrap();
+    });
+}
+
+#[test]
+#[ignore = "requires an isolated, interactive Windows preview desktop and serial execution"]
+fn desktop_interruption_discards_real_pictures_and_requires_a_fresh_connection() {
+    use crate::win::desktop_session::{DesktopLease, invalidate_for_test};
+    use quietdesk_core::messages::DesktopWait;
+
+    isolated();
+    let runtime = network_runtime();
+    runtime.block_on(async {
+        let key = PairingKey::generate().unwrap();
+        let (send, signals) = mpsc::unbounded_channel();
+        let mut server = Monitor { signals, current: None };
+        let (host, listener) = listen(0, key.clone(), &send);
+        let Signal::Listening(port) = server.wait("listener", |s| matches!(s, Signal::Listening(_))).await else { unreachable!() };
+        let frame = Arc::new(Mutex::new(Frame::default()));
+        let mut previous = None;
+        for interrupt in [true, false] {
+            let (commands, queue) = mpsc::unbounded_channel();
+            let (events, signals) = mpsc::unbounded_channel();
+            let mut client = Monitor { signals, current: None };
+            let viewer =
+                runtime.spawn(run_viewer((Ipv4Addr::LOCALHOST.to_string(), port), key.clone(), SETTINGS, true, queue, frame.clone(), Arc::new(View(events))));
+            let Signal::Frame(stream) = client.wait("real picture", |s| matches!(s, Signal::Frame(_))).await else { unreachable!() };
+            assert_ne!(previous, Some(stream.session_id));
+            previous = Some(stream.session_id);
+            assert!(frame.lock().unwrap().for_upload(None).is_some());
+            if interrupt {
+                let old = DesktopLease::acquire();
+                old.check().expect("current desktop");
+                // No change to the Windows desktop, lock state, input or privileges.
+                invalidate_for_test();
+                client.wait("immediate frame retirement", |s| matches!(s, Signal::PictureRetired)).await;
+                {
+                    let retired = frame.lock().unwrap();
+                    assert!(retired.bgra.is_empty() && retired.stream.is_none() && retired.display.is_none() && retired.for_upload(None).is_none());
+                }
+                let end = timeout(Duration::from_secs(8), viewer).await.expect("desktop interruption caused a retry").unwrap();
+                assert!(end.host_ended && !end.local_stop && !end.should_retry(true));
+                assert_eq!(end.reason, DesktopWait::Unavailable.message());
+                assert!(commands.is_closed());
+                while let Ok(event) = client.signals.try_recv() {
+                    assert!(!matches!(event, Signal::Retry(_) | Signal::Frame(_) | Signal::PictureRetired));
+                }
+                timeout(Duration::from_secs(5), async {
+                    while DesktopLease::acquire().initial_status().is_err() {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                })
+                .await
+                .expect("ordinary desktop did not become ready again");
+                assert!(old.check().is_err());
+                assert!(frame.lock().unwrap().bgra.is_empty());
+            } else {
+                commands.send(ViewerCommand::Disconnect.into()).unwrap();
+                let end = timeout(Duration::from_secs(8), viewer).await.unwrap().unwrap();
+                assert!(end.local_stop && !end.should_retry(true));
+            }
+            server.wait("host release", |s| matches!(s, Signal::Released)).await;
+        }
         drop(host);
         timeout(Duration::from_secs(6), listener).await.unwrap().unwrap();
     });

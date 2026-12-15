@@ -28,6 +28,13 @@ static STARTED: OnceLock<()> = OnceLock::new();
 static MODE_EVENTS: AtomicU64 = AtomicU64::new(0);
 static DEVICE_EVENTS: AtomicU64 = AtomicU64::new(0);
 
+/// A negative edge only. Recovery always goes through the normal Windows
+/// notifications, snapshot and live desktop checks, even in a preview.
+#[cfg(test)]
+pub(super) fn invalidate_for_test() {
+    MONITOR.get().expect("a running preview session").observe(Some(DesktopWait::Unavailable));
+}
+
 pub(super) fn display_events() -> DisplayEvents {
     DisplayEvents { mode: MODE_EVENTS.load(Ordering::Acquire), device: DEVICE_EVENTS.load(Ordering::Acquire) }
 }

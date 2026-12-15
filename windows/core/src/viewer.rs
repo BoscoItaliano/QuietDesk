@@ -286,6 +286,11 @@ impl From<DeskError> for ViewerEnd {
 }
 
 pub trait ViewerPlatform {
+    /// The peer explicitly ended this session. Retire its picture and controls
+    /// before waiting for recording, media and transport workers to drain.
+    /// Transient transport loss does not trigger this callback.
+    fn host_ended(&mut self) {}
+
     fn requests_presentation_binding(&self) -> bool {
         false
     }
@@ -721,6 +726,9 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
             break end;
         }
     };
+    if end.host_ended {
+        session.platform.host_ended();
+    }
     let _ = session.stop_talk();
     if let Some(receiver) = &mut session.mobile_collaboration {
         session.platform.collaboration_effects(receiver.configure(None, SessionPermission::default(), 0));
@@ -3345,8 +3353,12 @@ mod tests {
         events.try_send(PeerEvent::Message(Message::new(MessageKind::Video, packet.encode().unwrap()))).unwrap();
         events.try_send(PeerEvent::Message(Message::json(MessageKind::SessionTermination, &termination).unwrap())).unwrap();
 
-        struct FailedDecoder;
+        #[derive(Default)]
+        struct FailedDecoder(usize);
         impl ViewerPlatform for FailedDecoder {
+            fn host_ended(&mut self) {
+                self.0 += 1;
+            }
             fn video(&mut self, _: VideoPacket) -> Result<()> {
                 Err(DeskError::platform("解码已停止"))
             }
@@ -3355,7 +3367,9 @@ mod tests {
             }
             fn event(&mut self, _: ViewerEvent) {}
         }
-        let end = run(peer, incoming, &mut FailedDecoder, quality, commands, acknowledgements).await;
+        let mut decoder = FailedDecoder::default();
+        let end = run(peer, incoming, &mut decoder, quality, commands, acknowledgements).await;
+        assert_eq!(decoder.0, 1);
         assert!(end.host_ended);
         assert!(!end.retryable);
         assert_eq!(end.reason, HOST_ENDED_REASON);

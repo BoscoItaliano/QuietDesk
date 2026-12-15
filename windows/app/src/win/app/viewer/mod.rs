@@ -139,6 +139,8 @@ pub trait ViewerSink: Send + Sync + 'static {
     fn id_secret_required(&self) {}
     fn unattended_pin(&self, _incorrect: bool, _reply: oneshot::Sender<String>) {}
     fn retry(&self, status: RetryStatus);
+    /// A final notice from the host has retired the shared frame.
+    fn host_ended(&self) {}
     fn media_receiving(&self, _stream: Option<MediaStreamId>) {}
     /// `frame` holds a new picture.
     fn frame_ready(&self, stream: Option<MediaStreamId>);
@@ -146,6 +148,7 @@ pub trait ViewerSink: Send + Sync + 'static {
 
 struct WindowsViewer<S: ViewerSink> {
     packets: Arc<DecodeQueue>,
+    frame: Arc<Mutex<Frame>>,
     hevc_decodable: bool,
     main10_pq: bool,
     av1_decodable: bool,
@@ -166,6 +169,14 @@ mod decoder;
 use decoder::present_opening;
 
 impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
+    fn host_ended(&mut self) {
+        // Decoder publications test this queue while holding the frame lock.
+        // Close it first, then release both locks before notifying the UI.
+        self.packets.close();
+        *self.frame.lock().unwrap() = Frame::default();
+        self.sink.host_ended();
+    }
+
     fn requests_presentation_binding(&self) -> bool {
         self.sink.session_tools()
     }
@@ -515,9 +526,9 @@ async fn viewer_session<S: ViewerSink>(
     let (acknowledgements, acknowledged) = mpsc::unbounded_channel();
     let (finished, mut decode_result) = tokio::sync::oneshot::channel();
     let (ready, decode_ready) = tokio::sync::oneshot::channel();
-    let (decode_queue, decode_sink) = (packets.clone(), sink.clone());
+    let (decode_queue, decode_sink, decode_frame) = (packets.clone(), sink.clone(), frame.clone());
     let decoding = std::thread::Builder::new().name("decode".to_string()).spawn(move || {
-        let result = decoder::run(&decode_queue, acknowledgements, frame, decode_sink, ready);
+        let result = decoder::run(&decode_queue, acknowledgements, decode_frame, decode_sink, ready);
         decode_queue.close();
         if let Err(error) = &result {
             log::error!("decoding stopped: {error}");
@@ -552,6 +563,7 @@ async fn viewer_session<S: ViewerSink>(
     let pdf_print = route_allows_print && display_window.is_none() && !crate::managed::is_managed_app();
     let mut platform = WindowsViewer {
         packets,
+        frame,
         hevc_decodable,
         main10_pq,
         av1_decodable,
