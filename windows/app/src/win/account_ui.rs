@@ -47,7 +47,6 @@ pub(super) const ACCOUNT_RESET: usize = 1431;
 pub(super) const ACCOUNT_FILES: usize = 1433;
 pub(super) const ACCOUNT_MAPPING: usize = 1434;
 pub(super) const ACCOUNT_NOTES: usize = 1435;
-pub(super) const ACCOUNT_WINDOWS_LOGIN: usize = 1436;
 pub(super) const ID_OPEN: usize = 1440;
 pub(super) const ID_OPEN_REASON: usize = 1441;
 pub(super) const ID_TARGET: usize = 1442;
@@ -105,7 +104,6 @@ pub(super) enum Action {
     Update,
     Team { owner: Membership, epoch: u64, organization: Option<(Uuid, String)> },
     Machine(Membership),
-    WindowsLogin(super::windows_sign_in::Target, Option<super::windows_sign_in::Destination>),
     Telemetry(Membership),
     TeamRegister(Membership, u64),
     Wake(super::site_wake::Target, &'static str),
@@ -133,7 +131,6 @@ pub(super) struct Ui {
     result: mpsc::Receiver<Done>,
     pub dirty: bool,
     pub revision: Option<(Uuid, u64)>,
-    pub sign_in_expiry: Option<i64>,
     pub pin: Option<(String, String)>,
     pub rows: Vec<Uuid>,
     pub device_rows: Vec<Uuid>,
@@ -155,7 +152,6 @@ impl Default for Ui {
             result,
             dirty: false,
             revision: None,
-            sign_in_expiry: None,
             pin: None,
             rows: Vec::new(),
             device_rows: Vec::new(),
@@ -197,8 +193,7 @@ impl Ui {
                     _ => None,
                 };
                 let stale_wake = matches!(&action, Action::Wake(target, _) if !target.current(&account));
-                let stale_login = matches!(&action, Action::WindowsLogin(target, _) if !target.current(&account));
-                let response = if stale_wake || stale_login || owner.is_some() && account.snapshot().and_then(|state| state.membership()).as_ref() != owner {
+                let response = if stale_wake || owner.is_some() && account.snapshot().and_then(|state| state.membership()).as_ref() != owner {
                     Err(AccountBridgeError { code: "not_logged_in".into(), message: "本机账号会话已更换".into() })
                 } else {
                     match action {

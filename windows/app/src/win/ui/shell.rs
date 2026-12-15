@@ -300,7 +300,6 @@ unsafe fn run_window() -> windows::core::Result<()> {
             draft_tailnet: RefCell::new(None),
             draft_synced_relay: RefCell::new(None),
             synced_probe: None,
-            sign_in: Default::default(),
             table_records: RefCell::new(Vec::new()),
             host_code_visible: false,
             id_code_visible: false,

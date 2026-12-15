@@ -43,15 +43,6 @@ func (k *Kernel) ManageMachine(ctx context.Context, req wire.ManagedMachineOwner
 	if !reply.Valid() || !reply.State.Valid() || reply.ID != req.ID || reply.DeviceUUID != "" && !wire.ValidDeviceUUID(reply.DeviceUUID) {
 		return wire.ManagedMachineStatus{}, ErrInternal
 	}
-	if req.Action == wire.MachineWindowsSignIn {
-		if !reply.WindowsSignIn || reply.State != wire.MachineBound || reply.DeviceUUID != req.DeviceUUID ||
-			reply.DeviceUUID == active.identity.UUID || reply.Version != req.Version || !wire.ValidWindowsSignInAddress(reply.WindowsSignInAddress) ||
-			!reply.ManagedMachinePresence.At(active.client.now().Unix()).WindowsSignIn {
-			return wire.ManagedMachineStatus{}, ErrInternal
-		}
-	} else if reply.WindowsSignInAddress != "" {
-		return wire.ManagedMachineStatus{}, ErrInternal
-	}
 	return reply, nil
 }
 
@@ -70,8 +61,7 @@ func (k *Kernel) ReportMachine(caller context.Context, credential MachineIdentit
 		if _, err := client.request(ctx, http.MethodPost, wire.ManagedMachineRuntimePath, req, &id, &reply); err != nil {
 			return err
 		}
-		if !reply.Valid() || !reply.State.Valid() || reply.ID != credential.UUID || reply.Version != req.Version || reply.DeviceUUID != "" ||
-			reply.WindowsSignInAddress != "" || (reply.CanPublishWindowsSignIn || reply.WindowsSignIn) && reply.State != wire.MachineBound {
+		if !reply.Valid() || !reply.State.Valid() || reply.ID != credential.UUID || reply.Version != req.Version || reply.DeviceUUID != "" {
 			return ErrInternal
 		}
 		return nil

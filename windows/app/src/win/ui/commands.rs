@@ -26,7 +26,6 @@ impl Main {
                 | ACCOUNT_DIRECT
                 | ACCOUNT_CONFIRM_DIRECT
                 | ACCOUNT_CONNECT
-                | ACCOUNT_WINDOWS_LOGIN
                 | ACCOUNT_BOOK_EDIT
                 | ACCOUNT_BOOK_GROUPS
                 | ACCOUNT_TEAM
@@ -274,7 +273,6 @@ impl Main {
                 }
             }
             (LOGIN_START, BN_CLICKED) => self.set_startup(checked(self, id)),
-            (SIGN_IN_SETTINGS | SIGN_IN_CHECK | SIGN_IN_REMOVE, BN_CLICKED) => self.windows_sign_in_command(id),
             (SHARE_PASSWORD, BN_CLICKED) => self.edit_share_password(),
             (AUTO_RECONNECT | DRAFT_RECONNECT, BN_CLICKED) => {
                 let enabled = checked(self, id);

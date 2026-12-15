@@ -15,7 +15,6 @@ import (
 
 	"quietdesk/account/kernel"
 	"quietdesk/account/kernel/bridge"
-	"quietdesk/account/managed/signin"
 	"quietdesk/account/wire"
 )
 
@@ -29,22 +28,19 @@ type Command struct {
 	Version     int64  `json:"version,omitempty"`
 	Site        string `json:"site,omitempty"`
 	Interface   string `json:"interface,omitempty"`
-	ExpiresAt   int64  `json:"expiresAt,omitempty"`
 }
 
 type Status struct {
-	WindowsSignInEnabled bool                             `json:"windowsSignInEnabled,omitempty"`
-	WindowsSignInState   string                           `json:"windowsSignInState,omitempty"`
-	WakeSite             string                           `json:"wakeSite,omitempty"`
-	WakeIssue            string                           `json:"wakeIssue,omitempty"`
-	Command              string                           `json:"command,omitempty"`
-	Reservation          *wire.ManagedMachineOwnerRequest `json:"reservation,omitempty"`
-	Server               string                           `json:"server,omitempty"`
-	Machine              *wire.ManagedMachineStatus       `json:"machine,omitempty"`
-	ReportError          *kernel.Error                    `json:"reportError,omitempty"`
-	Disabled             bool                             `json:"disabled,omitempty"`
-	Retired              bool                             `json:"retired,omitempty"`
-	Error                *kernel.Error                    `json:"error,omitempty"`
+	WakeSite    string                           `json:"wakeSite,omitempty"`
+	WakeIssue   string                           `json:"wakeIssue,omitempty"`
+	Command     string                           `json:"command,omitempty"`
+	Reservation *wire.ManagedMachineOwnerRequest `json:"reservation,omitempty"`
+	Server      string                           `json:"server,omitempty"`
+	Machine     *wire.ManagedMachineStatus       `json:"machine,omitempty"`
+	ReportError *kernel.Error                    `json:"reportError,omitempty"`
+	Disabled    bool                             `json:"disabled,omitempty"`
+	Retired     bool                             `json:"retired,omitempty"`
+	Error       *kernel.Error                    `json:"error,omitempty"`
 }
 
 type windowsWake struct {
@@ -52,15 +48,14 @@ type windowsWake struct {
 }
 
 type enrollment struct {
-	SignInBinding string                          `json:"windowsSignInBinding,omitempty"`
-	Wake          *windowsWake                    `json:"wake,omitempty"`
-	Credential    kernel.MachineIdentity          `json:"credential"`
-	Key           []byte                          `json:"key"`
-	Version       int64                           `json:"version"`
-	Proposal      wire.ManagedMachineOwnerRequest `json:"proposal"`
-	Server        string                          `json:"server"`
-	Command       string                          `json:"command"`
-	Retired       bool                            `json:"retired"`
+	Wake       *windowsWake                    `json:"wake,omitempty"`
+	Credential kernel.MachineIdentity          `json:"credential"`
+	Key        []byte                          `json:"key"`
+	Version    int64                           `json:"version"`
+	Proposal   wire.ManagedMachineOwnerRequest `json:"proposal"`
+	Server     string                          `json:"server"`
+	Command    string                          `json:"command"`
+	Retired    bool                            `json:"retired"`
 }
 
 type Runtime struct {
@@ -68,8 +63,6 @@ type Runtime struct {
 	Seal, Open               func([]byte) ([]byte, error)
 	AllowLoopback            bool
 	WakeBinding              func(string) (string, error)
-	WindowsSignInProbe       func() signin.Status
-	signInAddress            string
 	state                    *enrollment
 	bridge                   *bridge.Bridge
 	status                   Status
@@ -118,7 +111,6 @@ func (r *Runtime) Load() error {
 }
 
 func (r *Runtime) Tick(ctx context.Context) error {
-	r.refreshSignIn()
 	var command Command
 	err := Read(filepath.Join(r.Control, "command.json"), &command)
 	switch {
@@ -128,7 +120,6 @@ func (r *Runtime) Tick(ctx context.Context) error {
 			public := kernel.PublicError(err)
 			r.status.Error = &public
 		}
-		r.refreshSignIn()
 		r.status.Command = command.ID
 		r.publishStatus = true
 	case err == nil || errors.Is(err, fs.ErrNotExist):
@@ -173,9 +164,6 @@ func (r *Runtime) Tick(ctx context.Context) error {
 		}
 	}
 	r.runWake(ctx)
-	if r.status.Retired {
-		r.refreshSignIn()
-	}
 	if r.publishStatus {
 		if err := Write(filepath.Join(r.Public, "status.json"), r.status); err != nil {
 			return err
@@ -186,10 +174,6 @@ func (r *Runtime) Tick(ctx context.Context) error {
 }
 
 func (r *Runtime) Stop(ctx context.Context) error {
-	if r.status.WindowsSignInEnabled {
-		r.status.WindowsSignInState = "stopped"
-		r.publishStatus = true
-	}
 	if r.status.WakeSite != "" {
 		r.status.WakeIssue = "受管服务已停止代发"
 		r.publishStatus = true
@@ -206,8 +190,6 @@ func (r *Runtime) Stop(ctx context.Context) error {
 
 func (r *Runtime) apply(ctx context.Context, command Command) error {
 	switch command.Action {
-	case "windows-sign-in-enable", "windows-sign-in-disable":
-		return r.configureSignIn(ctx, command)
 	case "wake-enable", "wake-disable":
 		return r.configureWake(command)
 	case "provision":
@@ -318,19 +300,10 @@ func (r *Runtime) send(ctx context.Context, version int64, role wire.ManagedMach
 	}
 	var status wire.ManagedMachineStatus
 	request := wire.ManagedMachineRuntimeRequest{Version: version, Role: role, HealthCapable: role == wire.MachineAgent}
-	if role == wire.MachineAgent && r.status.Machine != nil && r.status.Machine.CanPublishWindowsSignIn && r.state.SignInBinding != "" {
-		request.WindowsSignInAddress = r.signInAddress
-	}
 	report := func(status *wire.ManagedMachineStatus) error {
 		return call(ctx, b, "machine.report", map[string]any{"credential": r.state.Credential, "request": request}, status)
 	}
 	err = report(&status)
-	if err != nil && request.WindowsSignInAddress != "" && kernel.PublicError(err).Code == string(wire.CodeBadRequest) {
-		// A server rollback must not interrupt normal presence and wake reports.
-		request.WindowsSignInAddress = ""
-		status = wire.ManagedMachineStatus{}
-		err = report(&status)
-	}
 	if err == nil && status.HealthGrant != nil {
 		request.Health = CollectHealth(r.Private, *status.HealthGrant)
 		if request.Health != nil {

@@ -5,13 +5,6 @@
 "允许发送本设备的故障统计？" = "Allow this device to send error reports?";
 "允许发送" = "Allow reports";
 "接收服务器 %@\n请求使用设备签名，服务器可识别来源。仅上报版本、平台、架构、角色、阶段及错误分类，不发送画面、输入、剪贴板、连接地址或原始日志。可随时关闭。" = "Receiving server %@\nSigned requests identify this device to the server. Reports include the version, platform, architecture, role, stage and error category. They exclude screens, input, clipboard, connection addresses and raw logs. You can turn this off at any time.";
-"Windows 登录…" = "Windows sign-in…";
-"打开 Windows App？" = "Open Windows App?";
-"打开 Windows App" = "Open Windows App";
-"设备 %@ · %@\n仅在可信内网或 VPN 中继续。请先核对电脑证书，再在 Windows App 中输入凭据。登录可能锁定对方的本机桌面。" = "Device %@ · %@\nContinue only on a trusted LAN or VPN. Verify the PC certificate before entering credentials in Windows App. Connecting can lock the local desktop.";
-"无法启动 Windows 登录" = "Windows sign-in unavailable";
-"请检查账号、机器绑定和网络，等待最新心跳后重试。" = "Check your account, PC enrollment and network. Try again after the next status update.";
-"请安装或更新 Microsoft Windows App 后重试。" = "Install or update Microsoft Windows App and try again.";
 "已验证的同账号设备输入密码后可控制桌面、读写共享文件并连接本机 SSH。不改变文件共享范围，不开启系统远程登录，不绕过系统权限或锁屏。" = "Verified devices on your account can use the password to control the desktop, read and write shared files, and connect to local SSH. This does not change the file sharing scope, enable Remote Login, or bypass system permissions or the lock screen.";
 "六位安全密码" = "Six-digit security password";
 "确认安全密码" = "Confirm security password";

@@ -40,7 +40,6 @@ impl Main {
             .and_then(|account| account.snapshot())
             .is_some_and(|state| state.devices.iter().any(|peer| Some(peer.device.uuid) == wanted && peer.status == DeviceStatus::Connectable));
         let _ = unsafe { EnableWindow(self.item(ACCOUNT_CONNECT), ready) };
-        let _ = unsafe { EnableWindow(self.item(ACCOUNT_WINDOWS_LOGIN), !self.account_ui.dirty && self.selected_windows_login().is_some()) };
         let book_ready = self.directory.available() && !self.directory.busy();
         let wake_ready = self.account.get().and_then(|account| account.snapshot()).is_some_and(|state| {
             state.server.features.wake_relay && state.devices.iter().any(|peer| Some(peer.device.uuid) == wanted && peer.managed_machine.is_some())
@@ -65,11 +64,6 @@ impl Main {
         }
         let account_reply = self.account_ui.poll();
         self.refresh_telemetry(Some(&account));
-        if let Some((Action::WindowsLogin(target, approved), Err(_))) = &account_reply
-            && target.current(&account)
-        {
-            self.handle_windows_login(account.clone(), target.clone(), *approved, None);
-        }
         if let Some((Action::IdReport(owner) | Action::Machine(owner) | Action::Telemetry(owner), Err(error))) = &account_reply
             && account.snapshot().and_then(|state| state.membership()).as_ref() == Some(owner)
         {
@@ -87,7 +81,6 @@ impl Main {
         }
         if let Some((action, Ok(reply))) = account_reply {
             match action {
-                Action::WindowsLogin(target, approved) => self.handle_windows_login(account.clone(), target, approved, Some(reply)),
                 Action::Update | Action::IdSetting | Action::Telemetry(_) => {}
                 Action::Team { owner, epoch, organization } => {
                     self.show_team_directory(account.clone(), owner, epoch, organization, reply);
@@ -220,9 +213,7 @@ impl Main {
         let scope_changed = self.directory_member != directory_member;
         self.directory_member = directory_member.clone();
         let book_changed = self.directory.reconcile(&account, directory_member.filter(|_| state.server.features.address_book), state.server.reachable);
-        let now = unix_time();
-        if scope_changed || book_changed || self.account_ui.revision != revision || self.account_ui.sign_in_expiry.is_some_and(|expiry| expiry <= now) {
-            self.account_ui.sign_in_expiry = None;
+        if scope_changed || book_changed || self.account_ui.revision != revision {
             let first_snapshot = self.account_ui.revision.is_none();
             self.account_ui.revision = revision;
             self.refresh_host_code();
@@ -240,16 +231,6 @@ impl Main {
                         peers.sort_by_key(|peer| self.directory.value("personal", peer.device.uuid)["pinned"] != true);
                     }
                     for peer in peers {
-                        let login = if omit_self
-                            && state.server.features.managed_machines
-                            && state.server.reachable
-                            && let Some(expiry) = crate::win::windows_sign_in::listed(peer, now)
-                        {
-                            self.account_ui.sign_in_expiry = Some(self.account_ui.sign_in_expiry.unwrap_or(expiry).min(expiry));
-                            format!(" · {}", L::windows_login_listed.text())
-                        } else {
-                            String::new()
-                        };
                         let offline = if peer.status == DeviceStatus::Offline && peer.last_seen > 0 {
                             format!(" · 最后在线于 {} 分钟前", unix_time().saturating_sub(peer.last_seen).max(0) / 60)
                         } else {
@@ -265,7 +246,7 @@ impl Main {
                             .map(|machine| self.directory.details("machine", machine.id))
                             .unwrap_or_default();
                         let label = format!(
-                            "{} · {} · {} · {}{login}{}{}{}{}",
+                            "{} · {} · {} · {}{}{}{}{}",
                             if omit_self { alias.unwrap_or(&peer.device.name) } else { &peer.device.name },
                             peer.device.platform,
                             peer.device.nid.grouped(),

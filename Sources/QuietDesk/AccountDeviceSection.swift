@@ -14,27 +14,12 @@ struct AccountDeviceSection: View {
     var teamDirectory: AccountTeamDirectory?
     var allPeers: [AccountPeerState] = []
     var wakeControls: WakeControls?
-    var windowsLogin: WindowsLogin?
     var selectedPeer: AccountPeerState?
     var previewImage: CGImage?
 
     struct WakeControls {
         let wake: AccountWake
         let bridge: any AccountKernelBridge
-    }
-
-    struct WindowsLogin {
-        let bridge: any AccountKernelBridge
-        let current: @MainActor (UUID) -> WindowsSignInTarget?
-    }
-
-    @ViewBuilder
-    private func signIn(_ peer: AccountPeerState) -> some View {
-        if let windowsLogin, let target = windowsLogin.current(peer.uuid) {
-            WindowsLoginButton(target: target, controls: windowsLogin)
-                .id(peer.id)
-                .disabled(locked)
-        }
     }
 
     var body: some View {
@@ -89,7 +74,6 @@ struct AccountDeviceSection: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(locked || peer.status != .connectable)
-                    signIn(peer)
                     if peer.status == .offline, wakeControls != nil {
                         Button("唤醒") { wakeDevice = peer }
                             .buttonStyle(DeskButtonStyle(.secondary))
@@ -141,14 +125,11 @@ struct AccountDeviceSection: View {
                 if let details = book.details(peer) {
                     Text(details).font(.footnote)
                 }
-                HStack(spacing: 10) {
-                    Button { openAccountDevice(peer) } label: {
-                        Label(QuietDeskText.text("进入桌面"), systemImage: "arrow.right")
-                    }
-                    .buttonStyle(DeskDeviceHeroButtonStyle(.primary))
-                    .disabled(locked || peer.status != .connectable)
-                    signIn(peer).buttonStyle(DeskDeviceHeroButtonStyle(.primary))
+                Button { openAccountDevice(peer) } label: {
+                    Label(QuietDeskText.text("进入桌面"), systemImage: "arrow.right")
                 }
+                .buttonStyle(DeskDeviceHeroButtonStyle(.primary))
+                .disabled(locked || peer.status != .connectable)
             }
             .padding(22)
             .frame(maxWidth: .infinity, minHeight: 230, alignment: .leading)
@@ -204,63 +185,4 @@ struct AccountDeviceSection: View {
         return QuietDeskText.format("离线 · 最后在线 %@", last.formatted(date: .abbreviated, time: .shortened))
     }
 
-}
-
-@MainActor
-private struct WindowsLoginButton: View {
-    let target: WindowsSignInTarget
-    let controls: AccountDeviceSection.WindowsLogin
-    @State private var lookup: Task<Void, Never>?
-    @State private var address: WindowsSignInAddress?
-    @State private var failure: String?
-
-    var body: some View {
-        Button(QuietDeskText.text("Windows 登录…")) { resolve() }
-            .disabled(lookup != nil)
-            .alert(QuietDeskText.text("打开 Windows App？"), isPresented: .init(
-                get: { address != nil }, set: { if !$0 { address = nil } }
-            ), presenting: address) { candidate in
-                Button(QuietDeskText.text("取消"), role: .cancel) {}
-                Button(QuietDeskText.text("打开 Windows App")) { resolve(confirming: candidate) }
-            } message: { candidate in
-                Text(QuietDeskText.format("设备 %@ · %@\n仅在可信内网或 VPN 中继续。请先核对电脑证书，再在 Windows App 中输入凭据。登录可能锁定对方的本机桌面。",
-                                          String(target.nid), candidate.authority))
-            }
-            .alert(QuietDeskText.text("无法启动 Windows 登录"), isPresented: .init(
-                get: { failure != nil }, set: { if !$0 { failure = nil } }
-            )) {
-                Button(QuietDeskText.text("好"), role: .cancel) {}
-            } message: { Text(failure ?? "") }
-            .onChange(of: target) { _, _ in cancel() }
-            .onDisappear { cancel() }
-    }
-
-    private func cancel() {
-        lookup?.cancel()
-        lookup = nil
-        address = nil
-        failure = nil
-    }
-
-    private func resolve(confirming previous: WindowsSignInAddress? = nil) {
-        guard lookup == nil else { return }
-        let stale = QuietDeskText.text("请检查账号、机器绑定和网络，等待最新心跳后重试。")
-        guard controls.current(target.device) == target else { failure = stale; return }
-        lookup = Task {
-            defer { if !Task.isCancelled { lookup = nil } }
-            do {
-                let value = try await target.resolve(using: controls.bridge, confirming: previous)
-                guard !Task.isCancelled else { return }
-                guard controls.current(target.device) == target, value.isCurrent() else { failure = stale; return }
-                guard previous != nil else { address = value; return }
-                do {
-                    try await SystemClientTarget(windowsSignIn: value).open()
-                } catch {
-                    failure = QuietDeskText.text("请安装或更新 Microsoft Windows App 后重试。")
-                }
-            } catch {
-                if !Task.isCancelled { failure = stale }
-            }
-        }
-    }
 }

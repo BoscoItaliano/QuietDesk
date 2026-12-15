@@ -18,7 +18,6 @@ import (
 	"golang.org/x/sys/windows"
 	"quietdesk/account/kernel"
 	"quietdesk/account/managed"
-	"quietdesk/account/managed/signin"
 	"quietdesk/account/wire"
 )
 
@@ -36,17 +35,15 @@ func main() {
 
 func run(base string, args []string) error {
 	r := managed.Runtime{Private: filepath.Join(base, "Private"), Control: filepath.Join(base, "Control"),
-		Public: filepath.Join(base, "Public"), Seal: protect, Open: unprotect, WakeBinding: kernel.WindowsWakeBinding, WindowsSignInProbe: signin.Probe}
+		Public: filepath.Join(base, "Public"), Seal: protect, Open: unprotect, WakeBinding: kernel.WindowsWakeBinding}
 	if len(args) == 0 {
-		return errors.New("specify provision, prove, status, deployment-status, disable, wake-enable, wake-disable, windows-sign-in-status, windows-sign-in-enable, windows-sign-in-disable, or update")
+		return errors.New("specify provision, prove, status, deployment-status, disable, wake-enable, wake-disable, or update")
 	}
 	switch args[0] {
 	case "--init":
 		return initialize(&r, base)
 	case "--run":
 		return serve(&r)
-	case "windows-sign-in-status":
-		return json.NewEncoder(os.Stdout).Encode(signin.Probe())
 	case "update":
 		return requestUpdate(&r, args[1:])
 	case "deployment-status":
@@ -67,17 +64,6 @@ func run(base string, args []string) error {
 		return err
 	}
 	command := managed.Command{ID: hex.EncodeToString(nonce[:]), Action: args[0]}
-	// The desktop can match the administrator's submitted command to its
-	// public receipt without capturing output from the elevated process.
-	if (command.Action == "windows-sign-in-enable" || command.Action == "windows-sign-in-disable") && len(args) >= 3 && args[len(args)-2] == "--request-id" {
-		id := args[len(args)-1]
-		decoded, err := hex.DecodeString(id)
-		if err != nil || len(decoded) != len(nonce) || hex.EncodeToString(decoded) != id {
-			return errors.New("invalid request ID")
-		}
-		command.ID = id
-		args = args[:len(args)-2]
-	}
 	switch command.Action {
 	case "provision":
 		if len(args) < 3 || len(args) > 4 {
@@ -101,21 +87,6 @@ func run(base string, args []string) error {
 			return errors.New("usage: wake-enable site-UUID interface-name")
 		}
 		command.Site, command.Interface = args[1], args[2]
-	case "windows-sign-in-enable":
-		if len(args) != 4 || !wire.ValidDeviceUUID(args[1]) || !signin.ValidBinding(args[3]) {
-			return errors.New("usage: windows-sign-in-enable machine-UUID version network-binding")
-		}
-		version, err := strconv.ParseInt(args[2], 10, 64)
-		if err != nil || version <= 0 {
-			return errors.New("invalid machine version")
-		}
-		command.Machine, command.Version, command.Interface = args[1], version, args[3]
-		command.ExpiresAt = time.Now().Add(2 * time.Minute).Unix()
-	case "windows-sign-in-disable":
-		if len(args) != 2 || !wire.ValidDeviceUUID(args[1]) {
-			return errors.New("usage: windows-sign-in-disable machine-UUID")
-		}
-		command.Machine = args[1]
 	case "disable", "wake-disable":
 		if len(args) != 1 {
 			return errors.New("usage: " + command.Action)

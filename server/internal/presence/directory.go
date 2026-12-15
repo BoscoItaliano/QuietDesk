@@ -28,8 +28,7 @@ func (s *Service) Directory(ctx context.Context, actor auth.Actor) (wire.Directo
 	rows, err := s.db.QueryContext(ctx, `SELECT a.directory_rev,COALESCE(json_extract(a.perms_json,'$.idConnectIn'),1),
 		COALESCE(json_extract(a.perms_json,'$.idConnectOut'),1),d.uuid,d.nid,d.name,d.platform,d.model,d.app_version,
 		d.caps_json,d.native_device_id,COALESCE(d.last_seen_at,0),d.presence_epoch,n.line_id,n.hs_instance_id,n.ip,
-		COALESCE(m.id,''),COALESCE(m.version,0),COALESCE(m.last_role,''),COALESCE(m.last_seen_at,0),COALESCE(m.online_until,0),
-		EXISTS(SELECT 1 FROM personal_windows_agents p WHERE p.id=m.id AND p.windows_sign_in<>'')
+		COALESCE(m.id,''),COALESCE(m.version,0),COALESCE(m.last_role,''),COALESCE(m.last_seen_at,0),COALESCE(m.online_until,0)
 		FROM accounts a JOIN devices d ON d.account_id=a.id AND d.status='active'
 		LEFT JOIN managed_machines m ON m.account_id=d.account_id AND m.device_uuid=d.uuid AND m.state='bound'
 		LEFT JOIN settings server_settings ON server_settings.key='server'
@@ -69,7 +68,7 @@ func (s *Service) Directory(ctx context.Context, actor auth.Actor) (wire.Directo
 		var line, instanceID, ip sql.NullString
 		if err := rows.Scan(&reply.Rev, &permissions.In, &permissions.Out, &device.UUID, &device.NID, &device.Name, &device.Platform, &device.Model,
 			&device.AppVersion, &caps, &device.NativeDeviceID, &device.LastSeen, &epoch, &line, &instanceID, &ip,
-			&machine.ID, &machine.Version, &machine.LastRole, &machine.LastSeen, &machine.OnlineUntil, &machine.WindowsSignIn); err != nil {
+			&machine.ID, &machine.Version, &machine.LastRole, &machine.LastSeen, &machine.OnlineUntil); err != nil {
 			return wire.DirectoryResponse{}, err
 		}
 		if reply.Permissions == nil {

@@ -25,12 +25,7 @@ impl Main {
                     self.tick_updater();
                 }
             }
-            WM_TIMER if wparam.0 == TIMER_UPDATE_TICK => {
-                self.tick_updater();
-                if self.workspace.page() == Page::Background {
-                    self.refresh_windows_sign_in();
-                }
-            }
+            WM_TIMER if wparam.0 == TIMER_UPDATE_TICK => self.tick_updater(),
             WM_TIMER if wparam.0 == TIMER_TAILNET_TICK => {
                 if self.notices.stranded() {
                     self.drain_host_notices();
@@ -43,7 +38,6 @@ impl Main {
                 self.resume_sharing();
                 self.refresh_privilege_status();
                 self.poll_synced_relay_probe();
-                self.poll_windows_sign_in();
             }
             WM_DISPLAYCHANGE => {
                 self.refresh_displays();

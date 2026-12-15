@@ -46,14 +46,13 @@ public struct AccountServerFeatures: Codable, Equatable, Sendable {
     public let wakeRelay: Bool?
     public let browserHost: Bool?
     public let publicDirect: Bool?
-    public let managedMachines: Bool?
     public let clientIncidents: Bool?
 
     public init(platformNetwork: Bool = false, platformRelay: Bool = false, idConnect: Bool = false,
                 personalLines: Bool = false, publicNodeSelection: Bool? = nil, reports: Bool? = nil,
                 mailConfigured: Bool? = nil, temporaryAssist: Bool? = nil, browserHost: Bool? = nil,
                 addressBook: Bool? = nil, wakeRelay: Bool? = nil, sessionNotes: Bool? = nil, publicDirect: Bool? = nil,
-                clientRouteSwitch: Bool? = nil, managedMachines: Bool? = nil, clientIncidents: Bool? = nil) {
+                clientRouteSwitch: Bool? = nil, clientIncidents: Bool? = nil) {
         self.platformNetwork = platformNetwork
         self.platformRelay = platformRelay
         self.clientRouteSwitch = clientRouteSwitch
@@ -68,7 +67,6 @@ public struct AccountServerFeatures: Codable, Equatable, Sendable {
         self.wakeRelay = wakeRelay
         self.browserHost = browserHost
         self.publicDirect = publicDirect
-        self.managedMachines = managedMachines
         self.clientIncidents = clientIncidents
     }
 }
@@ -207,17 +205,6 @@ public struct AccountPeerState: Codable, Equatable, Identifiable, Sendable {
     public struct ManagedMachine: Codable, Equatable, Sendable {
         public let id: UUID
         public let onlineRole: String?
-        public let version: Int64?
-        public let onlineUntil: Int64?
-        public let windowsSignIn: Bool?
-
-        public init(id: UUID, onlineRole: String?, version: Int64? = nil, onlineUntil: Int64? = nil, windowsSignIn: Bool? = nil) {
-            self.id = id
-            self.onlineRole = onlineRole
-            self.version = version
-            self.onlineUntil = onlineUntil
-            self.windowsSignIn = windowsSignIn
-        }
     }
 
     public let managedMachine: ManagedMachine?

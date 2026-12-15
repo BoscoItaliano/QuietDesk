@@ -75,7 +75,6 @@ mod sharing;
 mod shell;
 mod system;
 mod telemetry;
-mod unattended;
 pub use shell::run;
 
 struct TailnetDraft {
@@ -249,7 +248,6 @@ struct Main {
     draft_tailnet: RefCell<Option<TailnetDraft>>,
     draft_synced_relay: RefCell<Option<RelayReference>>,
     synced_probe: Option<PendingRelayProbe>,
-    sign_in: unattended::Panel,
     table_records: RefCell<Vec<usize>>,
     host_code_visible: bool,
     id_code_visible: bool,
@@ -437,7 +435,6 @@ impl Main {
 
     fn initialize_controls(&mut self) {
         self.refresh_incident();
-        self.refresh_windows_sign_in();
         self.refresh_telemetry(None);
         self.set_text(HOME_NAME, &self.local_identity.as_ref().map_or_else(computer_name, |identity| identity.name.clone()));
         self.refresh_startup();

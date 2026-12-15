@@ -112,15 +112,6 @@ fn open(parent: HWND, target: &Target) -> Result<(), &'static str> {
     }
 }
 
-pub(super) fn windows_login(address: std::net::SocketAddrV4) -> Result<(), &'static str> {
-    Command::new(system_program("mstsc.exe")?)
-        .arg(format!("/v:{address}"))
-        .args(["/public", "/prompt"])
-        .spawn()
-        .map(|_| ())
-        .map_err(|_| "无法打开 Windows 远程桌面连接。请检查是否已安装系统客户端。")
-}
-
 fn system_program(relative: &str) -> Result<PathBuf, &'static str> {
     let mut buffer = [0u16; 260];
     let len = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;

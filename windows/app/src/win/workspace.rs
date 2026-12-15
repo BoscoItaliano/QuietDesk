@@ -115,10 +115,6 @@ pub(super) const INCIDENT_STATUS: usize = 1373;
 pub(super) const CLEAR_INCIDENT: usize = 1374;
 pub(super) const TELEMETRY: usize = 1375;
 pub(super) const TELEMETRY_STATUS: usize = 1376;
-pub(super) const SIGN_IN_STATUS: usize = 1377;
-pub(super) const SIGN_IN_SETTINGS: usize = 1378;
-pub(super) const SIGN_IN_CHECK: usize = 1379;
-pub(super) const SIGN_IN_REMOVE: usize = 1380;
 pub(super) const SHARE_PASSWORD: usize = 1381;
 pub(super) const OUTBOUND_PROXY: usize = 1369;
 pub(super) const NAV_NETWORK: usize = 1315;
@@ -555,8 +551,7 @@ impl Workspace {
         add(
             Area::AccountDevices,
             &[
-                (section, 0, "我的设备 · 个人空间", 14, 131, -286, 22),
-                (Button, ACCOUNT_WINDOWS_LOGIN, L::windows_login.text(), -278, 128, 128, 28),
+                (section, 0, "我的设备 · 个人空间", 14, 131, -156, 22),
                 (Button, ACCOUNT_TEAM, "团队设备", -142, 128, 128, 28),
                 (small, ACCOUNT_MINE_EMPTY, "此账号下暂无其他设备。其他设备登录同一账号后会显示在这里。", 14, 164, -156, 22),
                 (DeviceList, ACCOUNT_MINE, "", 6, 164, -150, 92),
@@ -892,23 +887,14 @@ impl Workspace {
             Area::Page(Background),
             &[
                 (title, 0, "后台与传输", 0, 88, 0, 36),
-                (subtitle, 0, "管理登录后共享、Windows 无人值守和文件接收。", 0, 129, 0, 23),
+                (subtitle, 0, "管理共享期间的剪贴板与文件接收。", 0, 129, 0, 23),
                 (group, 0, "剪贴板与文件接收", 4, 160, -4, 20),
                 (Check, ALLOW_CLIPBOARD, "允许同步剪贴板文字、图片和文件", 14, 193, -14, 26),
                 (Check, LOGIN_START, L::login_start.text(), 14, 252, -172, 26),
                 (Button, SHARE_PASSWORD, L::share_pin_setup.text(), -162, 249, 148, 30),
                 (small, LOGIN_HINT, "", 14, 282, -14, 23),
-                (group, 0, L::windows_unattended.text(), 4, 322, -4, 21),
-                (value, SIGN_IN_STATUS, "", 14, 356, -14, 22),
-                (small, 0, L::sign_in_note.text(), 14, 382, -14, 22),
-                (Button, SIGN_IN_SETTINGS, L::sign_in_settings.text(), 14, 411, 158, 32),
-                (Button, SIGN_IN_CHECK, if managed_install { L::sign_in_manage.text() } else { L::sign_in_check.text() }, 182, 411, 170, 32),
-                (small, 0, L::sign_in_separate.text(), 14, 450, -14, 22),
             ],
         )?;
-        if managed_install {
-            add(Area::Page(Background), &[(Button, SIGN_IN_REMOVE, L::sign_in_remove.text(), 362, 411, 146, 32)])?;
-        }
         add(
             Area::NetworkTabs,
             &[
@@ -1773,7 +1759,6 @@ impl Workspace {
             Page::Background => {
                 full(184, 228);
                 full(243, 314);
-                full(348, 479);
             }
             Page::Privacy => {
                 full(184, 278);
@@ -2014,10 +1999,8 @@ impl Workspace {
             | ID_REFRESH | ID_SET_FIXED | ID_CLEAR_FIXED | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_VISIT_REPORT => {
                 ButtonKind::Secondary
             }
-            ACCOUNT_TEAM | ACCOUNT_WINDOWS_LOGIN | ACCOUNT_BOOK_EDIT | ACCOUNT_BOOK_GROUPS | SHARE_PASSWORD => ButtonKind::Secondary,
-            OUTBOUND_PROXY | APP_LANGUAGE | CLEAR_INCIDENT | SIGN_IN_SETTINGS | SIGN_IN_CHECK | SIGN_IN_REMOVE | MANUAL_RELAY | LAN_DISCOVER | LAN_WAKE => {
-                ButtonKind::Secondary
-            }
+            ACCOUNT_TEAM | ACCOUNT_BOOK_EDIT | ACCOUNT_BOOK_GROUPS | SHARE_PASSWORD => ButtonKind::Secondary,
+            OUTBOUND_PROXY | APP_LANGUAGE | CLEAR_INCIDENT | MANUAL_RELAY | LAN_DISCOVER | LAN_WAKE => ButtonKind::Secondary,
             MACHINE_DISABLE | MACHINE_RESERVE | MACHINE_DEVICE | MACHINE_LOOKUP | MACHINE_CONFIRM | MACHINE_REVOKE => ButtonKind::Secondary,
             _ => return None,
         })

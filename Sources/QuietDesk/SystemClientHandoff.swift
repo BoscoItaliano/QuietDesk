@@ -1,6 +1,5 @@
 import AppKit
 import Network
-import QuietDeskCore
 
 enum SystemClientService: String, CaseIterable, Identifiable {
     case rdp = "RDP"
@@ -38,13 +37,6 @@ struct SystemClientTarget {
     let host: String
     let port: UInt16
     let user: String?
-    private var windowsSignIn = false
-
-    init(windowsSignIn address: WindowsSignInAddress) throws {
-        guard address.isCurrent() else { throw HandoffError("登录地址已过期。") }
-        try self.init(service: .rdp, host: address.host, port: String(address.port), user: "")
-        windowsSignIn = true
-    }
 
     init(service: SystemClientService, host: String, port: String, user: String) throws {
         let address = host.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -117,7 +109,8 @@ struct SystemClientTarget {
             switch service {
             case .rdp:
                 // Foundation cannot open the client's legacy rdp:// address syntax losslessly.
-                try await openDocument("Connection.rdp", contents: rdpSettings, permissions: 0o600, in: application, options: options)
+                let settings = "full address:s:\(authority)\r\nauthentication level:i:2\r\n"
+                try await openDocument("Connection.rdp", contents: settings, permissions: 0o600, in: application, options: options)
             case .vnc:
                 guard let url = URL(string: "vnc://\(authority)") else {
                     throw HandoffError("无法构造客户端连接地址。")
@@ -136,16 +129,6 @@ struct SystemClientTarget {
         } catch {
             throw HandoffError("无法打开\(service.clientName)。请检查系统客户端是否可用。")
         }
-    }
-
-    var rdpSettings: String {
-        let base = "full address:s:\(authority)\r\nauthentication level:i:2\r\n"
-        guard windowsSignIn else { return base }
-        return base + [
-            "enablecredsspsupport:i:1", "prompt for credentials:i:1", "redirectclipboard:i:0",
-            "redirectprinters:i:0", "redirectcomports:i:0", "redirectsmartcards:i:0", "audiocapturemode:i:0",
-            "drivestoredirect:s:", "devicestoredirect:s:", "usbdevicestoredirect:s:", "camerastoredirect:s:", ""
-        ].joined(separator: "\r\n")
     }
 
     @MainActor

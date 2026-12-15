@@ -62,6 +62,5 @@ mod tray;
 pub mod ui;
 pub mod update;
 pub mod util;
-mod windows_sign_in;
 mod workspace;
 mod workspace_style;
