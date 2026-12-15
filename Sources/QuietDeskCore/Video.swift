@@ -17,6 +17,10 @@ public final class VideoEncoder {
     private var refinementBoostActive = false
     private var qualityToRestore: NSNumber?
     private var videoSendBacklogLimited = false
+    private var scrollControl = ScreenScrollRateControl()
+    private var supportsScrollRateChanges = true
+    /// A transient limit in Mbps. The negotiated settings remain authoritative.
+    public private(set) var scrollBitrateLimit: Int?
     public var onOutput: ((Result<VideoPacket, Error>) -> Void)?
     public var onDropped: ((UInt32) -> Void)?
 
@@ -223,6 +227,7 @@ public final class VideoEncoder {
     public func updateBitrate(megabits: Int) throws {
         try updateProperties { try Self.setBitrate(effectiveBitrate(megabits), using: $0) }
         configuredSettings.megabits = megabits
+        resetScrollRate()
     }
 
     public func setVideoSendBacklogLimited(_ limited: Bool) throws {
@@ -231,6 +236,7 @@ public final class VideoEncoder {
         let megabits = limited ? max(1, target / 2) : target
         try updateProperties { try Self.setBitrate(megabits, using: $0) }
         videoSendBacklogLimited = limited
+        resetScrollRate()
     }
 
     private func effectiveBitrate(_ megabits: Int) -> Int {
@@ -246,6 +252,7 @@ public final class VideoEncoder {
             try Self.setKeyFrameInterval(framesPerSecond: settings.framesPerSecond, using: set)
         }
         configuredSettings = settings
+        resetScrollRate()
     }
 
     private static func applyColorSpaceTags(_ colorSpace: VideoColorSpace, using write: (CFString, CFTypeRef) -> Void) {
@@ -299,10 +306,42 @@ public final class VideoEncoder {
         return quality
     }
 
+    // Only clear the applied limit when a settings update or a refinement
+    // takes over rate control. A rejected settings update leaves it in force.
+    private func resetScrollRate() {
+        scrollBitrateLimit = nil
+        scrollControl.reset()
+    }
+
+    private func updateScrollRate(_ buffer: CVPixelBuffer, time: CMTime, previousFrameBytes: Int?) throws {
+        let limit: Int?
+        if let previousFrameBytes, supportsScrollRateChanges, !videoSendBacklogLimited, !main10PQ {
+            limit = scrollControl.limit(for: buffer, at: time.seconds, settings: configuredSettings,
+                                        codec: codec, previousFrameBytes: previousFrameBytes)
+        } else {
+            scrollControl.reset()
+            limit = nil
+        }
+        guard limit != scrollBitrateLimit else { return }
+        do {
+            let rate = limit ?? effectiveBitrate(configuredSettings.megabits)
+            try updateProperties { try Self.setBitrate(rate, using: $0) }
+            scrollBitrateLimit = limit
+        } catch {
+            // After a successful rollback, skip further reductions. If the
+            // rejected change was a restore, retry it on the next submission.
+            guard session != nil else { throw error }
+            supportsScrollRateChanges = false
+        }
+    }
+
+    /// Desktop capture opts into scroll adaptation with the latest completed
+    /// predictive frame size. Other sources keep the configured rate.
     public func encode(_ buffer: CVPixelBuffer, time: CMTime, sequence: UInt32, forceKeyFrame: Bool = false,
-                       refinementPass: Int? = nil) throws {
+                       refinementPass: Int? = nil, previousScreenFrameBytes: Int? = nil) throws {
         guard let session else { throw DeskError.invalid("编码器已停止") }
         if let pass = refinementPass, !forceKeyFrame, !videoSendBacklogLimited {
+            resetScrollRate()
             let boost = Self.refinementParameters(for: configuredSettings, pass: pass)
             _ = writeProperty(session, kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: boost.expectedFPS))
             _ = writeProperty(session, kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: boost.megabits * 1_000_000))
@@ -322,6 +361,8 @@ public final class VideoEncoder {
                 self.qualityToRestore = nil
             }
             refinementBoostActive = false
+        } else {
+            try updateScrollRate(buffer, time: time, previousFrameBytes: forceKeyFrame ? nil : previousScreenFrameBytes)
         }
         let properties = forceKeyFrame ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
         let status = VTCompressionSessionEncodeFrame(session, imageBuffer: buffer, presentationTimeStamp: time,

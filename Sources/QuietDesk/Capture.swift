@@ -151,6 +151,10 @@ struct StaticFrameRefinement {
         schedule(at: now)
     }
 
+    // A scroll can spend less than half the usual budget even on its last
+    // frame. Let the normal stillness timer sharpen the retained picture.
+    mutating func noteScroll() { remaining = Self.delays.count }
+
     /// A pass left the encoder.
     mutating func refined(at now: TimeInterval) {
         remaining = max(0, remaining - 1)
@@ -579,6 +583,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var frameFlow = VideoFrameFlow()
     private var receiverFrameWindow: Int?
     private var refinement = StaticFrameRefinement()
+    private var previousScreenFrameBytes: Int?
     private var refinementTimer: DispatchSourceTimer?
     private var frameDropper = TimeBudgetFrameDropper()
     private var framePacingTimer: DispatchSourceTimer?
@@ -2133,6 +2138,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     // Runs on the capture queue once a frame's output was handed on.
     private func scheduleRefinement(after packet: VideoPacket, isRefinement: Bool) {
         let now = SessionClock.now
+        previousScreenFrameBytes = isRefinement || packet.hasParameterSets ? nil : packet.avcc.count
         if isRefinement {
             refinement.refined(at: now)
         } else {
@@ -2173,6 +2179,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
 
     private func cancelRefinement() {
+        previousScreenFrameBytes = nil
         refinement.cancel()
         if latestIsRefinement { latest = nil; latestIsRefinement = false; latestRefinementPass = nil }
     }
@@ -2321,7 +2328,9 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             let frameBuffer = try watermark?.apply(to: latest.0) ?? latest.0
             try encoder.encode(frameBuffer, time: presentationTime, sequence: frame.sequence,
                                forceKeyFrame: frame.forceKeyFrame,
-                               refinementPass: frame.isRefinement ? (submittedRefinementPass ?? 1) : nil)
+                               refinementPass: frame.isRefinement ? (submittedRefinementPass ?? 1) : nil,
+                               previousScreenFrameBytes: allowsStaticRefinement && qualityProbeUntil == nil ? previousScreenFrameBytes : nil)
+            if encoder.scrollBitrateLimit != nil { refinement.noteScroll() }
             diagnostics?.record(.encodeSubmit, since: submitTiming, kind: .video, identifier: UInt64(frame.sequence))
         } catch {
             diagnostics?.record(.encodeSubmit, since: submitTiming, kind: .video, identifier: UInt64(frame.sequence))

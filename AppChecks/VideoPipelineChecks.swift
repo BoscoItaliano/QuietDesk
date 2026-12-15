@@ -27,6 +27,32 @@ private func cursorSample(_ time: CMTime, width: Int = 64, height: Int = 64) thr
     return sample
 }
 
+// Each row has a reproducible shade, so an offset moves existing pixels and
+// exposes new rows without capturing a real display.
+private func scrollingPixels(offset: Int, width: Int = 3840, height: Int = 2160,
+                             bgra: Bool = false, movingWidth: Int? = nil) throws -> CVPixelBuffer {
+    var made: CVPixelBuffer?
+    let format = bgra ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+    guard CVPixelBufferCreate(nil, width, height, format, [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary,
+                              &made) == kCVReturnSuccess, let image = made,
+          CVPixelBufferLockBaseAddress(image, []) == kCVReturnSuccess else {
+        throw VideoCheckFailure("Could not create synthetic scrolling pixels")
+    }
+    defer { CVPixelBufferUnlockBaseAddress(image, []) }
+    let base = (bgra ? CVPixelBufferGetBaseAddress(image) : CVPixelBufferGetBaseAddressOfPlane(image, 0))!
+    let pitch = bgra ? CVPixelBufferGetBytesPerRow(image) : CVPixelBufferGetBytesPerRowOfPlane(image, 0)
+    if !bgra {
+        memset(CVPixelBufferGetBaseAddressOfPlane(image, 1)!, 128, CVPixelBufferGetBytesPerRowOfPlane(image, 1) * height / 2)
+    }
+    if movingWidth != nil { memset(base, 235, pitch * height) }
+    for y in 0..<height {
+        let line = UInt32(truncatingIfNeeded: y + offset)
+        let shade = 16 + ((line &* 2_654_435_761) >> 24) % 220
+        memset(base + y * pitch, Int32(shade), (movingWidth ?? width) * (bgra ? 4 : 1))
+    }
+    return image
+}
+
 private final class EncodedRecoveryPacket: @unchecked Sendable {
     private let lock = NSLock()
     private var result: Result<VideoPacket, Error>?
@@ -1036,6 +1062,104 @@ private struct VideoPipelineChecks {
             let (frames, errors) = outputs.snapshot
             try require(errors == 0 && frames.first == true && frames.count >= 4 && !frames.dropFirst().contains(true),
                         "A live bitrate change failed or forced a keyframe: \(frames), errors \(errors)")
+        }
+
+        run("Only sustained, costly screen translation earns a temporary rate limit") {
+            let settings = StreamSettings(longestEdge: 3840, framesPerSecond: 60, megabits: 20)
+            var control = ScreenScrollRateControl()
+            var time = 0.0
+            func sample(_ offset: Int, bytes: Int = 40_000, width: Int? = nil,
+                        bgra: Bool = false, rate: StreamSettings? = nil) throws -> Int? {
+                time += 1.0 / 60
+                let pixels = try scrollingPixels(offset: offset, bgra: bgra, movingWidth: width)
+                return control.limit(for: pixels, at: time, settings: rate ?? settings, codec: .hevc, previousFrameBytes: bytes)
+            }
+            for i in 0..<15 {
+                let limit = try sample(32 * i)
+                try require(limit == nil, "A short flick reduced quality")
+            }
+            let fast = try sample(480)
+            let sustained = try sample(528)
+            try require(fast == 10 || sustained == 10, "4K60 HEVC did not keep its 10 Mbps readable floor")
+            let reversed = try sample(496)
+            try require(reversed == nil, "A reversal inherited the previous direction's budget")
+            for step in [0, 5, 32, 250] {
+                control.reset()
+                for i in 0...20 {
+                    let limit = try sample(i * step, bytes: step == 32 ? 8_000 : 40_000)
+                    try require(limit == nil, "Still, slow, inexpensive or unrelated frames were limited")
+                }
+            }
+            for i in 0...20 {
+                let limit = try sample(i * 32, width: 600)
+                try require(limit == nil, "A small moving region counted as scrolling the whole screen")
+            }
+            control.reset()
+            var color: Int?
+            for i in 0...18 { color = try sample(-i * 36, bgra: true) }
+            try require(color == 15, "Full chroma lost its additional bitrate allowance")
+            time += 0.25
+            let resumed = try sample(-19 * 36, bgra: true)
+            try require(resumed == nil, "Idle time counted towards a new scroll")
+            for lower in [StreamSettings(framesPerSecond: 60, megabits: 8), StreamSettings(framesPerSecond: 30, megabits: 20)] {
+                for i in 0...20 {
+                    let limit = try sample(i * 32, rate: lower)
+                    try require(limit == nil, "A low bitrate or low frame rate was limited")
+                }
+            }
+        }
+
+        run("Scroll rate leaves recovery, backlog, live changes and still-frame sharpening independent") {
+            var rates: [Int] = []
+            var rejectLimitsOnce = false
+            let settings = StreamSettings(longestEdge: 2560, framesPerSecond: 60, megabits: 20)
+            let encoder = try VideoEncoder(width: 2560, height: 1440, settings: settings) { session, key, value in
+                if rejectLimitsOnce, key == kVTCompressionPropertyKey_DataRateLimits {
+                    rejectLimitsOnce = false
+                    return kVTParameterErr
+                }
+                if key == kVTCompressionPropertyKey_AverageBitRate, let number = value as? NSNumber {
+                    rates.append(number.intValue / 1_000_000)
+                }
+                return VTSessionSetProperty(session, key: key, value: value)
+            }
+            defer { encoder.stop() }
+            var frame = 0
+            func submit(_ count: Int, force: Bool = false, refine: Bool = false, screen: Bool = true) throws {
+                for _ in 0..<count {
+                    frame += 1
+                    let pixels = try scrollingPixels(offset: 32 * frame, width: 2560, height: 1440)
+                    try encoder.encode(pixels, time: CMTime(value: Int64(frame), timescale: 60), sequence: UInt32(frame),
+                                       forceKeyFrame: force, refinementPass: refine ? 1 : nil,
+                                       previousScreenFrameBytes: screen ? 40_000 : nil)
+                }
+            }
+            try submit(20)
+            try require(rates == [20, 10], "Scroll reconfigured each frame or ignored the negotiated target")
+            try submit(1, force: true)
+            try require(rates.last == 20 && encoder.scrollBitrateLimit == nil, "Recovery IDR kept a scroll limit")
+            try submit(20)
+            try encoder.setVideoSendBacklogLimited(true)
+            try require(rates.last == 10 && encoder.scrollBitrateLimit == nil, "Backlog and scroll reductions stacked")
+            try encoder.updateBitrate(megabits: 30)
+            try encoder.setVideoSendBacklogLimited(false)
+            try require(rates.suffix(2) == [15, 30], "Clearing backlog restored stale settings")
+            try submit(20)
+            try require(encoder.scrollBitrateLimit == 15, "Scroll did not use the new settings")
+            try submit(1, refine: true)
+            try require(rates.last == 54 && encoder.scrollBitrateLimit == nil, "Refinement retained the temporary reduction")
+            try submit(1, screen: false)
+            try require(rates.last == 30, "Regular motion did not regain the selected rate")
+            try submit(20)
+            rejectLimitsOnce = true
+            try submit(1, screen: false)
+            try require(rates.suffix(2) == [30, 15] && encoder.scrollBitrateLimit == 15, "Failed restore lost its rollback")
+            try submit(1, screen: false)
+            try require(rates.last == 30 && encoder.scrollBitrateLimit == nil, "A failed restore left a stale rate in place")
+            var refinement = StaticFrameRefinement()
+            refinement.noteScroll()
+            refinement.encoded(bytes: 500, keyFrame: false, budgetBytes: 60_000, at: 1)
+            try require(refinement.isDue(at: 1.25) && refinement.nextPassNumber == 1, "A small last scroll frame stayed soft")
         }
 
         run("Motion after refinement and a live settings change uses the latest encoder budget") {
