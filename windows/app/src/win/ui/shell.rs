@@ -325,6 +325,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             directory_member: None,
             account_share: ShareState::default(),
         };
+        main.account.share_passwords().replace(&main.settings.share_passwords);
         main.initialize_controls();
         let resume_source = ResumeSource::for_launch(
             managed_install,

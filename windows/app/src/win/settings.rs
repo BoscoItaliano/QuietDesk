@@ -177,6 +177,8 @@ pub struct Settings {
     // Both editions share this settings file. Authorizing one at sign-in must not authorize the other.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) managed_login_sharing: Option<LoginSharing>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(super) share_passwords: super::share_password::Passwords,
     pub allow_control: bool,
     pub clipboard: bool,
     pub quality_limit: usize,
@@ -222,6 +224,7 @@ impl Default for Settings {
             host_code: None,
             login_sharing: None,
             managed_login_sharing: None,
+            share_passwords: Default::default(),
             allow_control: true,
             clipboard: true,
             quality_limit: 1,

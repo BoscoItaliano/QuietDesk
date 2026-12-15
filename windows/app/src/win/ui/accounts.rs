@@ -378,5 +378,6 @@ impl Main {
         let notes = crate::win::session_notes::Scope::from(&state).is_some();
         let _ = unsafe { EnableWindow(self.item(ACCOUNT_NOTES), notes) };
         self.refresh_account_connect();
+        self.refresh_share_password();
     }
 }

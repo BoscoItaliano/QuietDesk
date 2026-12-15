@@ -53,6 +53,7 @@ mod session_effects;
 mod session_notes;
 mod session_tools;
 pub mod settings;
+mod share_password;
 mod site_wake;
 mod startup;
 mod system_client;

@@ -340,6 +340,7 @@ pub(super) struct ShareState {
 
 #[derive(Default)]
 struct Shared {
+    share_passwords: super::share_password::Registry,
     account: Mutex<Option<Account>>,
     share: Mutex<ShareState>,
     synced_relay_enabled: AtomicBool,
@@ -350,6 +351,10 @@ struct Shared {
 pub(super) struct AccountSlot(Arc<Shared>);
 
 impl AccountSlot {
+    pub(super) fn share_passwords(&self) -> &super::share_password::Registry {
+        &self.0.share_passwords
+    }
+
     pub(super) fn for_gui() -> Self {
         Self(Arc::new(Shared { use_default_profile: true, ..Shared::default() }))
     }

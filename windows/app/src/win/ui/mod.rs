@@ -70,6 +70,7 @@ mod directory;
 mod events;
 mod identity;
 mod network;
+mod share_password;
 mod sharing;
 mod shell;
 mod system;

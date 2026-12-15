@@ -72,6 +72,7 @@ impl Main {
     }
 
     pub(super) fn refresh_windows_sign_in(&self) {
+        self.refresh_share_password();
         let busy = self.sign_in.probe.is_some() || self.sign_in.pending.is_some();
         let status = self.managed_install.then(crate::managed::machine_status).flatten();
         let summary = if self.sign_in.probe.is_some() {

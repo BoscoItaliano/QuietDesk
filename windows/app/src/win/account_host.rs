@@ -3,9 +3,10 @@ use super::account_id_ui::PendingVisitor;
 use super::approved_connections::{ApprovedConnections, IdOrigin};
 use super::desktop_session::DesktopLease;
 use super::id_session::IdSession;
+use super::share_password::{Check, Rules};
 use quietdesk_core::PairingKey;
 use quietdesk_core::account::{AccountBridge, AccountBridgeError, AccountCredential, DecisionAction, ExchangeMode, SessionId};
-use quietdesk_core::account_exchange::{self, ExchangeError};
+use quietdesk_core::account_exchange::{self, UnattendedAnswer};
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::organization_session::OrganizationGrant;
 use quietdesk_core::tls::CredentialScope;
@@ -71,6 +72,7 @@ struct Grant {
     epoch: u64,
     deadline: Instant,
     desktop: Option<DesktopLease>,
+    password_rules: Option<Arc<Rules>>,
     origin: GrantOrigin,
 }
 
@@ -216,9 +218,10 @@ impl Host {
         let callback_account = account.clone();
         let bridge = TimedBridge { account: &account, host_step: Mutex::new(Instant::now()) };
         let exchange_clock = &bridge.host_step;
-        let exchanged = account_exchange::serve(tcp, &bridge, |decision| async move {
+        let rules = self.slot.share_passwords().snapshot();
+        let exchanged = account_exchange::serve_unattended(tcp, &bridge, |mut decision| async move {
             let Some(ms) = decision.expires_in_ms.filter(|ms| (1..=MAX_GRANT_MS).contains(ms)) else {
-                return Ok(None);
+                return UnattendedAnswer::Deny;
             };
             let deadline = *exchange_clock.lock().unwrap() + Duration::from_millis(ms);
             let peer = decision.peer.device.uuid;
@@ -226,7 +229,7 @@ impl Host {
                 (ExchangeMode::Account, CredentialScope::Full) if decision.peer.same_account => (GrantOrigin::Account, None),
                 (ExchangeMode::Code, CredentialScope::Desktop) => {
                     let (Some(session), Some(peer_account)) = (decision.session.clone(), decision.peer.account_id) else {
-                        return Ok(None);
+                        return UnattendedAnswer::Deny;
                     };
                     let name = quietdesk_core::messages::device_display_name(&decision.peer.device.name);
                     let label = format!("{name} · {}", decision.peer.device.nid.grouped());
@@ -234,13 +237,25 @@ impl Host {
                 }
                 (ExchangeMode::Organization, CredentialScope::Desktop) if decision.action == DecisionAction::Confirm => {
                     let Some(grant) = OrganizationGrant::new(&decision, Arc::new(callback_account.clone()), deadline) else {
-                        return Ok(None);
+                        return UnattendedAnswer::Deny;
                     };
                     (GrantOrigin::Organization(grant), None)
                 }
-                _ => return Ok(None),
+                _ => return UnattendedAnswer::Deny,
             };
-            let choice = if decision.action == DecisionAction::Confirm {
+            let mut confirm = decision.action == DecisionAction::Confirm;
+            let password_rules = if matches!(origin, GrantOrigin::Account) {
+                match rules.authorize(&membership, peer, decision.unattended_pin.take()).await {
+                    Check::Continue => {}
+                    Check::ConfirmLocally => confirm = true,
+                    Check::Reject(reason) => return UnattendedAnswer::Reject(reason),
+                    Check::Deny => return UnattendedAnswer::Deny,
+                }
+                Some(rules)
+            } else {
+                None
+            };
+            let choice = if confirm {
                 let (reply, answer) = oneshot::channel();
                 notify(Approval {
                     name: decision.peer.device.name.clone(),
@@ -256,15 +271,15 @@ impl Host {
                     },
                     reply,
                 });
-                answer.await.unwrap_or(ApprovalChoice::Deny)
+                tokio::time::timeout(account_exchange::CONFIRM_TIMEOUT, answer).await.ok().and_then(|reply| reply.ok()).unwrap_or(ApprovalChoice::Deny)
             } else {
                 ApprovalChoice::Allow
             };
             if choice == ApprovalChoice::Deny {
-                return Ok(None);
+                return UnattendedAnswer::Deny;
             }
             let (id, key, persistent) = if choice == ApprovalChoice::Trust {
-                let (Some(store), Some(id_origin)) = (store, id_origin) else { return Ok(None) };
+                let (Some(store), Some(id_origin)) = (store, id_origin) else { return UnattendedAnswer::Deny };
                 match store.issue_id(&decision.peer.device.name, id_origin) {
                     Ok(grant) => {
                         issuance.id = Some(grant.id);
@@ -273,11 +288,12 @@ impl Host {
                     }
                     Err(error) => {
                         log::warn!("could not persist ID approval: {error}");
-                        return Ok(None);
+                        return UnattendedAnswer::Deny;
                     }
                 }
             } else {
-                (Uuid::new_v4(), PairingKey::generate().map_err(|_| ExchangeError::InvalidReply)?, false)
+                let Ok(key) = PairingKey::generate() else { return UnattendedAnswer::Deny };
+                (Uuid::new_v4(), key, false)
             };
             let grant = Grant {
                 credential: AccountCredential { id, key, scope: decision.scope, exp: if persistent { 0 } else { decision.exp }, persistent },
@@ -288,12 +304,13 @@ impl Host {
                 epoch,
                 deadline,
                 desktop,
+                password_rules,
                 origin,
             };
             let mut grants = self.grants.lock().unwrap();
             grants.retain(valid);
             if !valid(&grant) || grants.len() >= 128 {
-                return Ok(None);
+                return UnattendedAnswer::Deny;
             }
             if let GrantOrigin::Code(session, _) = &grant.origin {
                 issuance.failure = Some(IdSession::new(callback_account, membership, session.clone()));
@@ -301,7 +318,7 @@ impl Host {
             let credential = grant.credential.clone();
             issuance.id = Some(credential.id);
             grants.push(grant);
-            Ok(Some(credential))
+            UnattendedAnswer::Allow(credential)
         })
         .await;
         if matches!(exchanged, Ok(account_exchange::HostExchangeResult::Approved)) {
@@ -320,6 +337,7 @@ impl Host {
 
 fn valid(grant: &Grant) -> bool {
     grant.deadline > Instant::now()
+        && grant.password_rules.as_ref().is_none_or(|rules| rules.current())
         && grant.desktop.as_ref().is_none_or(|desktop| desktop.check().is_ok())
         && grant.account.snapshot().is_some_and(|state| {
             if state.membership().as_ref() != Some(&grant.membership) {

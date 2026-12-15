@@ -19,7 +19,7 @@ pub const PREFIX: [u8; 5] = *b"QDPX\x01";
 const MAX_FRAME: usize = 8192;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(10);
 const VIEWER_RESULT_TIMEOUT: Duration = Duration::from_secs(75);
-const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
+pub const CONFIRM_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExchangeError {

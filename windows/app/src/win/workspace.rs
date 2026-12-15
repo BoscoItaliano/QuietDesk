@@ -119,6 +119,7 @@ pub(super) const SIGN_IN_STATUS: usize = 1377;
 pub(super) const SIGN_IN_SETTINGS: usize = 1378;
 pub(super) const SIGN_IN_CHECK: usize = 1379;
 pub(super) const SIGN_IN_REMOVE: usize = 1380;
+pub(super) const SHARE_PASSWORD: usize = 1381;
 pub(super) const OUTBOUND_PROXY: usize = 1369;
 pub(super) const NAV_NETWORK: usize = 1315;
 pub(super) const TAB_BACKGROUND: usize = 1316;
@@ -894,7 +895,8 @@ impl Workspace {
                 (subtitle, 0, "管理登录后共享、Windows 无人值守和文件接收。", 0, 129, 0, 23),
                 (group, 0, "剪贴板与文件接收", 4, 160, -4, 20),
                 (Check, ALLOW_CLIPBOARD, "允许同步剪贴板文字、图片和文件", 14, 193, -14, 26),
-                (Check, LOGIN_START, L::login_start.text(), 14, 252, -14, 26),
+                (Check, LOGIN_START, L::login_start.text(), 14, 252, -172, 26),
+                (Button, SHARE_PASSWORD, L::share_pin_setup.text(), -162, 249, 148, 30),
                 (small, LOGIN_HINT, "", 14, 282, -14, 23),
                 (group, 0, L::windows_unattended.text(), 4, 322, -4, 21),
                 (value, SIGN_IN_STATUS, "", 14, 356, -14, 22),
@@ -2012,7 +2014,7 @@ impl Workspace {
             | ID_REFRESH | ID_SET_FIXED | ID_CLEAR_FIXED | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_VISIT_REPORT => {
                 ButtonKind::Secondary
             }
-            ACCOUNT_TEAM | ACCOUNT_WINDOWS_LOGIN | ACCOUNT_BOOK_EDIT | ACCOUNT_BOOK_GROUPS => ButtonKind::Secondary,
+            ACCOUNT_TEAM | ACCOUNT_WINDOWS_LOGIN | ACCOUNT_BOOK_EDIT | ACCOUNT_BOOK_GROUPS | SHARE_PASSWORD => ButtonKind::Secondary,
             OUTBOUND_PROXY | APP_LANGUAGE | CLEAR_INCIDENT | SIGN_IN_SETTINGS | SIGN_IN_CHECK | SIGN_IN_REMOVE | MANUAL_RELAY | LAN_DISCOVER | LAN_WAKE => {
                 ButtonKind::Secondary
             }
