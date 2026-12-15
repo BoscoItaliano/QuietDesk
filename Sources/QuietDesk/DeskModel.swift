@@ -731,6 +731,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
     var desktopActionUnavailableReason: String? {
         if !connected { return "连接后可选择远端桌面" }
+        if viewerApplications.applicationOnly { return "仅应用模式不能切换到桌面" }
         if viewerApplications.scoped { return "请先返回完整桌面再执行桌面操作" }
         if !supportsDesktopActions { return "被控端需更新后才能使用桌面操作" }
         if displayOverviewActive { return "返回会话后可操作远端桌面" }

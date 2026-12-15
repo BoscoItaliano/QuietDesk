@@ -110,7 +110,7 @@ public struct RemoteApplicationPicker: View {
         #if os(macOS)
         .frame(width: 480, height: 550)
         #else
-        .presentationDragIndicator(.visible)
+        .presentationDragIndicator(viewer.needsSelection ? .hidden : .visible)
         #endif
         .interactiveDismissDisabled(viewer.switching || viewer.needsSelection)
         .onAppear { if !viewer.busy { viewer.refresh() } }

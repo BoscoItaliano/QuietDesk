@@ -845,7 +845,7 @@ struct MobileSessionContainerView: View {
             connectingCard(QuietDeskText.text("正在建立加密连接"))
         case .connected:
             if session.remoteApplications.needsSelection {
-                connectingCard(QuietDeskText.text("请选择远程应用"))
+                if !applicationSheet { connectingCard(QuietDeskText.text("请选择远程应用")) }
             } else if !session.hasPresentedDesktop {
                 connectingCard(QuietDeskText.text(session.remoteApplications.applicationOnly ? "正在切换画面…" : "正在等待桌面画面"))
             }
