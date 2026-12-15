@@ -5,6 +5,11 @@ mod diagnostics;
 mod host;
 #[cfg(test)]
 mod live_checks;
+#[test]
+#[ignore = "uses real input in a disposable Windows test VM only"]
+fn isolated_remote_mouse_and_video() {
+    live_checks::input::exercise();
+}
 mod viewer;
 
 pub use super::account::verify_helper as verify_account_helper;

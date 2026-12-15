@@ -1,6 +1,8 @@
 //! Opt-in integration checks for a disposable, isolated Windows desktop.
 //! The test pair shares one process and uses a fresh in-memory key. No
-//! clipboard exchange, input commands, account or saved device identity.
+//! clipboard exchange, account or saved device identity. Input tests also
+//! require a second explicit opt-in and a dedicated foreground window.
+pub(super) mod input;
 use super::{Frame, HostNotice, ViewerSink, network_runtime, run_viewer, serve_host_with_account};
 use quietdesk_core::keymap::MacModifierMapping;
 use quietdesk_core::viewer::ViewerCommand;
@@ -95,10 +97,19 @@ fn isolated() {
 }
 
 fn listen(port: u16, key: PairingKey, send: &mpsc::UnboundedSender<Signal>) -> (mpsc::UnboundedSender<HostCommand>, tokio::task::JoinHandle<()>) {
+    listen_with_control(port, key, send, false)
+}
+
+fn listen_with_control(
+    port: u16,
+    key: PairingKey,
+    send: &mpsc::UnboundedSender<Signal>,
+    allow_control: bool,
+) -> (mpsc::UnboundedSender<HostCommand>, tokio::task::JoinHandle<()>) {
     let options = HostOptions {
         name: "QuietDesk loopback".into(),
         device_id: None,
-        allow_control: false,
+        allow_control,
         clipboard: false,
         preferred: SETTINGS,
         limit: SETTINGS,
@@ -123,7 +134,7 @@ fn listen(port: u16, key: PairingKey, send: &mpsc::UnboundedSender<Signal>) -> (
                     Signal::Listening(address.port())
                 }
                 HostNotice::Failed(message) | HostNotice::Interrupted(message) => Signal::Failure(message),
-                HostNotice::Participants(viewers) if viewers.iter().any(|viewer| viewer.controls) => {
+                HostNotice::Participants(viewers) if !allow_control && viewers.iter().any(|viewer| viewer.controls) => {
                     Signal::Failure("a view-only session acquired input".into())
                 }
                 HostNotice::Participants(viewers) => Signal::Participants(viewers.len()),

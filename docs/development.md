@@ -66,6 +66,13 @@ $env:QUIETDESK_ISOLATED_DESKTOP_CHECK = "1"
 .\Tests.exe --ignored --test-threads=1 live_checks::
 ```
 
+在单屏、可丢弃的 Windows 虚拟机中，可另行验证被控端持续输入。关闭与主机的设备、剪贴板和目录共享，断开虚拟网卡。仅在上述预览配置下额外执行以下命令。测试会创建专用置顶窗口，通过本机回环连接实际发送鼠标事件，核对两次连接中共 120 组点击、滚动及画面更新。测试期间保持该窗口位于前台。
+
+```powershell
+$env:QUIETDESK_ISOLATED_INPUT_CHECK = "1"
+.\Tests.exe --ignored --test-threads=1 isolated_remote_mouse_and_video
+```
+
 - [build-windows.sh](../scripts/build-windows.sh) 接受 `all`、`x64`、`arm64`、`--build-only` 和 `--with-managed-service`。目标分别为 `x86_64-pc-windows-gnullvm` 与 `aarch64-pc-windows-gnullvm`。[windows-toolchain.sh](../scripts/windows-toolchain.sh) 在仓库根目录通过 `source` 加载，校验固定的 llvm-mingw 下载并配置各目标链接器，调用 [windows-cmake.sh](../scripts/windows-cmake.sh) 与 [windows-openssl.sh](../scripts/windows-openssl.sh)。发布脚本重映射 Rust 与 libopus 的源码路径，两种架构使用 Cargo 锁定的 OpenSSL 源码，分开配置编译前缀和实际安装目录。打包前检查可执行文件，发现当前用户目录或工作区路径就停止。交叉 Clippy 可在同一 shell 加载工具链后，从 `windows/` 运行 `cargo clippy --locked --target x86_64-pc-windows-gnullvm -p quietdesk-app -- -D warnings`，ARM64 改用对应目标。
 - 打包模式检查 PE32+ GUI 与机器架构，通过对应 `objdump` 核对 DLL 导入白名单，验证本架构 ZIP，输出 `QuietDesk-<版本>-Windows-x64.zip` 和 `QuietDesk-<版本>-Windows-arm64.zip` 及校验清单。默认输出 `outputs/windows/`，可用 `QUIETDESK_WINDOWS_DIST_DIR` 和 `QUIETDESK_WINDOWS_TARGET_DIR` 隔离输出与 Cargo 缓存。`--build-only` 只编译。
 - [run-windows-interop-checks.sh](../scripts/run-windows-interop-checks.sh) 在 macOS 上运行原生 Rust 与 Swift 的双向回环。传 `--rust-only` 可只运行前置 Rust 检查及 probe 构建。[run-windows-wine-checks.sh](../scripts/run-windows-wine-checks.sh) 需要 Docker，运行 x64 Win32 程序、隔离剪贴板、虚拟音频、GDI/GStreamer 桌面与会话。Wine 结果只覆盖该运行环境。
