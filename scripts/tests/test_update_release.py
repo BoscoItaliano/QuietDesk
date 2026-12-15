@@ -104,8 +104,14 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
     def test_release_checks_switch_hosted_mac_pool_on_retry(self):
         checks = self.jobs["macos-checks"]
         route = "fromJSON(needs.select-macos.outputs.routes || '{}').macos-checks"
-        self.assertIn("runs-on: ${{ " + route + " || (github.run_attempt == '1' && 'macos-26' || 'macos-26-intel') }}", checks)
-        self.assertIn("timeout-minutes: ${{ " + route + " && 35 || (github.run_attempt == '1' && 45 || 90) }}", checks)
+        self.assertIn("runs-on: ${{ " + route + " || (github.run_attempt == '1' && 'macos-26-intel' || 'macos-26') }}", checks)
+        self.assertIn("timeout-minutes: ${{ " + route + " && 35 || (github.run_attempt == '1' && 90 || 45) }}", checks)
+
+    def test_release_prioritizes_ios_for_a_shared_local_mac(self):
+        candidates = self.jobs["select-macos"].split("candidates: >-", 1)[1].split("secrets:", 1)[0]
+        self.assertLess(candidates.index("macos-checks:quietdesk-gui"), candidates.index("'ios-package'"))
+        self.assertLess(candidates.index("macos-package:quietdesk-macos-signing"), candidates.index("'ios-package'"))
+        self.assertLess(candidates.index("'ios-package'"), candidates.index("'windows-portable'"))
 
     def test_windows_portable_prefers_its_selected_runner_and_falls_back_to_hosted_intel(self):
         self.assertIn("runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').windows-portable || 'macos-26-intel' }}",

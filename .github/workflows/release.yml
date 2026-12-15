@@ -82,9 +82,9 @@ jobs:
     with:
       candidates: >-
         ${{ needs.release-version.outputs.macos == 'true' && 'macos-checks:quietdesk-gui macos-package:quietdesk-macos-signing' || '' }}
+        ${{ needs.release-version.outputs.ios == 'true' && 'ios-package' || '' }}
         ${{ needs.release-version.outputs.windows == 'true' && 'windows-portable' || '' }}
         ${{ needs.release-version.outputs.android == 'true' && 'android-package:quietdesk-android' || '' }}
-        ${{ needs.release-version.outputs.ios == 'true' && 'ios-package' || '' }}
     secrets:
       runner_read_token: ${{ secrets.QUIETDESK_RUNNER_READ_TOKEN }}
 
@@ -474,10 +474,10 @@ jobs:
     if: >-
       !cancelled() && github.ref == 'refs/heads/main'
       && needs.release-version.result == 'success' && needs.release-version.outputs.macos == 'true'
-    # Retry on a different hosted pool when arm64 capacity is exhausted.
+    # Keep the initial GUI checks out of the hosted arm64 queue used by iOS.
     # Allow more time for the full suite on hosted Macs, especially Intel.
-    runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').macos-checks || (github.run_attempt == '1' && 'macos-26' || 'macos-26-intel') }}
-    timeout-minutes: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').macos-checks && 35 || (github.run_attempt == '1' && 45 || 90) }}
+    runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').macos-checks || (github.run_attempt == '1' && 'macos-26-intel' || 'macos-26') }}
+    timeout-minutes: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').macos-checks && 35 || (github.run_attempt == '1' && 90 || 45) }}
     permissions:
       contents: read
     steps:
