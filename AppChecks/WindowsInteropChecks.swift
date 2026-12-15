@@ -2506,6 +2506,9 @@ private struct WindowsInteropChecks {
                 try WireSamples.checkHelloLimit()
                 let cases = try JSONDecoder().decode([CapabilityVector].self, from: Data(contentsOf: vectors.appendingPathComponent("vectors.json")))
                 for vector in cases { try vector.check() }
+                let transitions = vectors.deletingLastPathComponent().appendingPathComponent("desktop-transition-v1.json")
+                try JSONDecoder().decode(DesktopTransitionVectors.self, from: Data(contentsOf: transitions)).check()
+                print("PASS Swift verifies shared desktop presentation, clearing and replacement receipts")
                 print("PASS Swift consumes frozen Rust and Swift legacy frames and checks negotiation vectors")
                 try checkCapabilitySessions(probePath: CommandLine.arguments[1], work: CommandLine.arguments[2],
                                             baselineProbe: CommandLine.arguments.dropFirst(4).first)

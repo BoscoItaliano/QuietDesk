@@ -2,6 +2,9 @@
 //! authenticated control connection. No connection, desktop or OS privileges
 //! are obtained here. Neither an OS desktop notification nor a peer message is
 //! a local approval. Ordinary hosts still end on every desktop interruption.
+mod transition;
+pub use transition::{DisplayChange, DisplayRequest, ViewerHandoff, ViewerPhase};
+
 use crate::capabilities::{SessionCapabilities, SessionCapability};
 use crate::media::{MediaFrameHeader, MediaStreamId};
 use crate::messages::DesktopWait;
@@ -12,6 +15,14 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 const REQUIRED: Permission = Permission::VIEW.union(Permission::INPUT);
+
+fn next_stream(previous: Option<MediaStreamId>, stream: MediaStreamId) -> bool {
+    !stream.session_id.is_nil()
+        && stream.transport_epoch > 0
+        && stream.codec_epoch > 0
+        && previous
+            .is_none_or(|old| old.session_id == stream.session_id && old.transport_epoch < stream.transport_epoch && old.codec_epoch < stream.codec_epoch)
+}
 
 /// Supplied only by local authenticated admission. The user identifier is an
 /// opaque local reference, never a user name or Windows credential.
@@ -55,6 +66,7 @@ pub enum Stop {
     TimedOut,
     WrongSource,
     CleanupFailed,
+    Protocol,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -113,6 +125,7 @@ pub struct Handoff {
     lease: Option<LocalLease>,
     stream: Option<MediaStreamId>,
     retired: Option<Uuid>,
+    pending: Option<DisplayRequest>,
 }
 
 impl Handoff {
@@ -122,6 +135,7 @@ impl Handoff {
         let now = Instant::now();
         if !capabilities.is_host()
             || !capabilities.supports(SessionCapability::SessionPermissions)
+            || !capabilities.supports(SessionCapability::DesktopTransitionV1)
             || expires <= now
             || wait_limit.is_zero()
             || approval.machine_version <= 0
@@ -145,6 +159,7 @@ impl Handoff {
             lease: None,
             stream: None,
             retired: None,
+            pending: None,
         })
     }
 
@@ -177,6 +192,7 @@ impl Handoff {
     pub fn stop(&mut self, reason: Stop) {
         if !matches!(self.phase, Phase::Ended(_)) {
             self.permissions.end();
+            self.pending = None;
             self.lease = None;
             self.stream = None;
             self.wait_until = None;
@@ -198,13 +214,7 @@ impl Handoff {
             self.stop(Stop::Expired);
             return false;
         }
-        if stream.session_id.is_nil()
-            || stream.transport_epoch == 0
-            || stream.codec_epoch == 0
-            || self.stream.is_some_and(|old| {
-                old.session_id != stream.session_id || old.transport_epoch >= stream.transport_epoch || old.codec_epoch >= stream.codec_epoch
-            })
-        {
+        if !next_stream(self.stream, stream) {
             return false;
         }
         self.stream = Some(stream);
@@ -282,7 +292,7 @@ impl Handoff {
 
     /// The viewer must have presented this exact keyframe and the local lease
     /// must still be valid. Stale receipts cannot trigger an OS lookup.
-    pub fn presented(&mut self, stamp: Stamp, frame: MediaFrameHeader, verify: impl FnOnce() -> Result<LocalLease, Stop>) -> bool {
+    fn presented(&mut self, stamp: Stamp, frame: MediaFrameHeader, verify: impl FnOnce() -> Result<LocalLease, Stop>) -> bool {
         if self.state().stamp != stamp || self.phase != Phase::AwaitingPresentation(frame) || !self.revalidate(verify()) {
             return false;
         }
@@ -310,7 +320,7 @@ impl Handoff {
         self.phase == Phase::AwaitingClear
     }
 
-    pub fn cleared(&mut self, stamp: Stamp) -> bool {
+    fn cleared(&mut self, stamp: Stamp) -> bool {
         if self.state().stamp != stamp || self.phase != Phase::AwaitingClear {
             return false;
         }

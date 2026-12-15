@@ -15,8 +15,9 @@ fn approval() -> Approval {
 }
 
 fn host() -> SessionCapabilities {
-    let mut host = SessionCapabilities::host(true, &[SessionCapability::SessionPermissions]);
-    let viewer = SessionCapabilities::viewer(true, &[SessionCapability::SessionPermissions]);
+    let caps = &[SessionCapability::SessionPermissions, SessionCapability::DesktopTransitionV1];
+    let mut host = SessionCapabilities::host(true, caps);
+    let viewer = SessionCapabilities::viewer(true, caps);
     host.receive(&viewer.initial_offer().unwrap().payload).unwrap();
     host
 }
@@ -72,7 +73,7 @@ fn requires_local_identity_fresh_authorization_and_negotiated_host_permissions()
     let mut other_host = pending.clone();
     let reply = other_host.receive(&wrong_side.initial_offer().unwrap().payload).unwrap().unwrap();
     wrong_side.receive(&reply.payload).unwrap();
-    for caps in [&pending, &old, &wrong_side] {
+    for caps in [&pending, &old, &wrong_side, &other_host] {
         assert!(Handoff::new(caps, approval, future, timeout).is_none());
     }
     assert!(Handoff::new(&host(), approval, Instant::now(), timeout).is_none());
@@ -262,4 +263,5 @@ fn extra_grants_are_never_enabled_and_receipts_cannot_overrule_a_lost_local_leas
     start(&mut session, new, frame);
 }
 
+mod receipts;
 mod transport;

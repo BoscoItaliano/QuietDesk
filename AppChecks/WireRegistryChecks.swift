@@ -106,3 +106,128 @@ struct CapabilityVector: Decodable {
         }
     }
 }
+
+/// The Rust codec consumes the same records. All identities and display
+/// completions are fixtures, independent of the normal desktop session.
+struct DesktopTransitionVectors: Decodable {
+    let sessionID: UUID
+    let mediaSessionID: UUID
+    let rows: [Row]
+
+    struct Row: Decodable {
+        let surfaceEpoch: UInt64
+        let revision: UInt64
+        let transportEpoch: UInt32?
+        let codecEpoch: UInt32?
+        let requestHex: String
+        let receiptHex: String
+
+        func bytes(_ hex: String) throws -> Data {
+            var bytes = Data()
+            var rest = hex[...]
+            while !rest.isEmpty {
+                guard rest.count >= 2, let byte = UInt8(rest.prefix(2), radix: 16) else {
+                    throw DeskError.invalid("Invalid transition vector")
+                }
+                bytes.append(byte)
+                rest = rest.dropFirst(2)
+            }
+            return bytes
+        }
+    }
+
+    func check() throws {
+        typealias Viewer = DesktopTransitionViewer
+        let both: Set<SessionCapability> = [.sessionPermissions, .desktopTransitionV1]
+        var host = SessionCapabilities.host(local: both)
+        var viewer = SessionCapabilities.viewer(hostAdvertised: true, local: both)
+        let expires = ContinuousClock.now + .seconds(60)
+        func make(_ caps: SessionCapabilities) -> Viewer? {
+            Viewer(capabilities: caps, sessionID: sessionID, expires: expires, waitLimit: .seconds(10))
+        }
+        try checkWire(make(viewer) == nil, "Unnegotiated viewer admitted")
+        guard let offer = viewer.initialOffer(), let reply = try host.receive(offer.payload) else {
+            throw DeskError.invalid("Missing desktop transition offer")
+        }
+        try viewer.receive(reply.payload)
+        try checkWire(make(host) == nil, "A host accepted a viewer role")
+        for only in both {
+            var partial = SessionCapabilities.viewer(hostAdvertised: true, local: [only])
+            try partial.receive(reply.payload)
+            try checkWire(make(partial) == nil, "Partial negotiation admitted")
+        }
+        guard let display = make(viewer), rows.count == 3 else { throw DeskError.invalid("Missing transition fixture") }
+        let binding = SessionPermissionBinding(sessionID: sessionID, actorID: "fixture", targetID: "fixture")
+        let gate = SessionPermissionGate(binding: binding, permissions: [], deadline: expires)
+        func snapshot(_ grants: SessionPermission) throws -> Message {
+            _ = gate.replace(grants)
+            guard let message = try gate.snapshot.message(using: host) else { throw DeskError.invalid("Missing snapshot") }
+            return message
+        }
+        let initial = try snapshot([])
+        try checkWire(try display.receive(initial) == .awaitingSource(1), "Expected a blank first source")
+        var previous: (Viewer.Stamp, MediaStreamID)?
+        var lastClear: Viewer.Request?
+        for row in rows {
+            let observed: Viewer.Change
+            if let transport = row.transportEpoch, let codec = row.codecEpoch {
+                let stream = MediaStreamID(sessionID: mediaSessionID, transportEpoch: transport, codecEpoch: codec)
+                let header = MediaFrameHeader(stream: stream, frameID: 1, isIDR: true)
+                let view = try snapshot(.view)
+                guard case let .viewOnly(stamp) = try display.receive(view) else { throw DeskError.invalid("Expected view only") }
+                try checkWire(!display.allowsInput(stamp, stream: stream), "Input before presentation")
+                if let (_, old) = previous {
+                    let late = MediaFrameHeader(stream: old, frameID: 1, isIDR: true)
+                    try checkWire(!display.committed(stamp, header: late), "Retired media was accepted")
+                } else {
+                    let request = try row.bytes(row.requestHex)
+                    var emptyNonce = request
+                    emptyNonce.replaceSubrange(33..<49, with: Data(count: 16))
+                    for bad in [Data(request.dropLast()), request + Data([0]), emptyNonce, try row.bytes(row.receiptHex)] {
+                        guard let test = make(viewer) else { throw DeskError.invalid("Test admission failed") }
+                        _ = try test.receive(initial)
+                        _ = try test.receive(view)
+                        try checkWire(test.committed(stamp, header: header), "Fixture commit failed")
+                        let unexpected = try? test.receive(Message(.desktopTransition, bad))
+                        try checkWire(unexpected == nil && test.phase == .ended, "Malformed request retained rights")
+                    }
+                }
+                try checkWire(display.committed(stamp, header: header), "Commit failed")
+                observed = .present(header)
+            } else {
+                guard case .clearing = try display.receive(snapshot([])), let (old, stream) = previous else {
+                    throw DeskError.invalid("Expected an explicit clear")
+                }
+                try checkWire(!display.allowsInput(old, stream: stream), "Queued input survived a clear")
+                observed = .clear
+            }
+            let request = Message(.desktopTransition, try row.bytes(row.requestHex))
+            guard case let .confirm(work) = try display.receive(request) else { throw DeskError.invalid("Missing display request") }
+            try checkWire(work.stamp.revision == row.revision && work.stamp.surfaceEpoch == row.surfaceEpoch, "Stamp changed")
+            if let lastClear {
+                try checkWire(display.completed(lastClear, observed: .clear) == nil, "Late callback consumed the request")
+            }
+            if case .present = observed {
+                try checkWire(display.completed(work, observed: .clear) == nil, "Clear confirmed a frame")
+            }
+            guard let message = display.completed(work, observed: observed) else { throw DeskError.invalid("Missing receipt") }
+            let expected = try row.bytes(row.receiptHex)
+            try checkWire(message.kind == .desktopTransition && message.payload == expected, "Receipt bytes changed")
+            try checkWire(display.completed(work, observed: observed) == nil, "Repeated receipt")
+            if case let .present(header) = observed {
+                guard case let .interactive(stamp) = try display.receive(snapshot([.view, .input])) else {
+                    throw DeskError.invalid("Missing input grant")
+                }
+                try checkWire(display.allowsInput(stamp, stream: header.stream), "Current input rejected")
+                if let (retired, stream) = previous {
+                    try checkWire(!display.allowsInput(retired, stream: header.stream), "Stale permission was accepted")
+                    try checkWire(!display.allowsInput(stamp, stream: stream), "Stale stream was accepted")
+                }
+                previous = (stamp, header.stream)
+            } else {
+                lastClear = work
+            }
+        }
+        try checkWire(try display.receive(snapshot([])) == .ended && display.deadline == nil, "End retained input")
+    }
+}

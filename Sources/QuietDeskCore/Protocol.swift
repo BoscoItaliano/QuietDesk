@@ -92,6 +92,7 @@ public enum MessageKind: UInt8, Sendable {
     case serialBridge = 75
     case presentation = 76
     case sessionMicrophone = 77
+    case desktopTransition = 78
 }
 // END WIRE REGISTRY
 

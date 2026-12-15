@@ -83,6 +83,7 @@ pub enum MessageKind {
     GamepadFeedback = 70,
     ControlHandoff = 72,
     SessionMicrophone = 77,
+    DesktopTransition = 78,
 }
 
 impl MessageKind {
@@ -159,6 +160,7 @@ impl MessageKind {
             70 => Some(Self::GamepadFeedback),
             72 => Some(Self::ControlHandoff),
             77 => Some(Self::SessionMicrophone),
+            78 => Some(Self::DesktopTransition),
             _ => None,
         }
     }

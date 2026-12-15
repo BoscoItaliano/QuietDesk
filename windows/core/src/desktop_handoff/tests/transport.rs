@@ -26,12 +26,13 @@ struct Pair {
     host_caps: SessionCapabilities,
     viewer_caps: SessionCapabilities,
     mirror: SessionPermissionMirror,
+    display: ViewerHandoff,
     sender: HostMedia,
     receiver: ViewerMedia,
 }
 
 impl Pair {
-    async fn new() -> Self {
+    async fn new(lease: LocalLease) -> (Self, Handoff) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let key = PairingKey::generate().unwrap();
@@ -39,28 +40,34 @@ impl Pair {
         let (server, client) = tokio::join!(async { acceptor.accept(listener.accept().await.unwrap().0).await }, tls::connect("127.0.0.1", port, &key));
         drop(listener);
         let (mut host, mut viewer) = (server.unwrap(), client.unwrap());
-        let caps = &[SessionCapability::SessionPermissions];
+        let caps = &[SessionCapability::SessionPermissions, SessionCapability::DesktopTransitionV1];
         let mut host_caps = SessionCapabilities::host(true, caps);
         let mut viewer_caps = SessionCapabilities::viewer(true, caps);
         let offer = transfer(&mut viewer, &mut host, viewer_caps.initial_offer().unwrap()).await;
         let reply = host_caps.receive(&offer.payload).unwrap().unwrap();
         let agreed = transfer(&mut host, &mut viewer, reply).await;
         viewer_caps.receive(&agreed.payload).unwrap();
-        Self {
+        let wait = Duration::from_secs(10);
+        let mut session = Handoff::new(&host_caps, lease.approval, lease.expires, wait).unwrap();
+        let display = ViewerHandoff::new(&viewer_caps, session.state().stamp.session_id, lease.expires, wait).unwrap();
+        let pair = Self {
             host,
             viewer,
             host_caps,
             viewer_caps,
             mirror: SessionPermissionMirror::default(),
+            display,
             sender: HostMedia::default(),
             receiver: ViewerMedia::default(),
-        }
+        };
+        (pair, session)
     }
 
     async fn sync(&mut self, session: &mut Handoff, expected: Permission) -> Stamp {
         let state = session.state();
         let message = state.permissions.message(&self.host_caps).unwrap().unwrap();
         let received = transfer(&mut self.host, &mut self.viewer, message).await;
+        self.display.receive(&received).unwrap();
         self.mirror.receive(&received, &self.viewer_caps).unwrap();
         let snapshot = self.mirror.snapshot().unwrap();
         assert_eq!(snapshot, state.permissions);
@@ -68,8 +75,19 @@ impl Pair {
         state.stamp
     }
 
-    // Transmit the ordinary media control exchange in both directions. No new
-    // control kinds or protocol IDs are advertised by this test.
+    async fn confirm(&mut self, session: &mut Handoff, observed: DisplayChange) -> Message {
+        let challenge = session.request_confirmation().unwrap();
+        assert!(session.request_confirmation().is_none());
+        let message = transfer(&mut self.host, &mut self.viewer, challenge).await;
+        let ViewerPhase::Confirm(request) = self.display.receive(&message).unwrap() else { panic!("display confirmation required") };
+        assert_eq!(request.stamp(), session.state().stamp);
+        assert_eq!(request.change(), observed);
+        let reply = self.display.completed(request, observed).unwrap();
+        assert!(self.display.completed(request, observed).is_none());
+        transfer(&mut self.viewer, &mut self.host, reply).await
+    }
+
+    // The media control exchange remains independent of display confirmation.
     async fn exchange(&mut self, to_host: bool, message: Message) {
         let mut pending = VecDeque::from([(to_host, message)]);
         while let Some((to_host, outgoing)) = pending.pop_front() {
@@ -119,6 +137,7 @@ impl Pair {
             }
         ));
         let frame = transfer(&mut self.host, &mut self.viewer, outgoing.unwrap()).await;
+        let received_header = MediaFrame::decode(&frame.payload).unwrap().header;
         let mut decoded = false;
         for event in self.receiver.frame(&frame.payload, Time::now()).unwrap() {
             match event {
@@ -139,19 +158,24 @@ impl Pair {
         }
         assert_eq!(self.sender.committed_canvas(), Some(stream));
         assert_eq!(self.receiver.active(), Some(stream));
+        assert!(self.display.committed(readonly, received_header));
         assert!(session.committed(readonly, header));
+        let receipt = self.confirm(session, DisplayChange::Present(received_header)).await;
         assert!(session.enqueue(readonly, Action::Input).is_none());
-        assert!(session.presented(readonly, header, || Ok(lease)));
-        (self.sync(session, Permission::VIEW | Permission::INPUT).await, header)
+        assert!(!self.display.allows_input(readonly, stream));
+        assert!(session.acknowledge(&receipt, || Ok(lease)));
+        assert!(!session.acknowledge(&receipt, || panic!("repeated receipt")));
+        let active = self.sync(session, Permission::VIEW | Permission::INPUT).await;
+        assert!(self.display.allows_input(active, stream));
+        (active, header)
     }
 }
 
 #[tokio::test]
 async fn one_tls_connection_mirrors_two_media_epochs_with_a_zero_permission_gap() {
     timeout(Duration::from_secs(10), async {
-        let mut pair = Pair::new().await;
         let (_, old, _) = setup();
-        let mut session = Handoff::new(&pair.host_caps, old.approval, old.expires, Duration::from_secs(10)).unwrap();
+        let (mut pair, mut session) = Pair::new(old).await;
         let initial = pair.sync(&mut session, Permission::default()).await;
         pair.exchange(true, ViewerMedia::request().message().unwrap()).await;
         let (first, header) = pair.open(&mut session, old, 1).await;
@@ -163,16 +187,23 @@ async fn one_tls_connection_mirrors_two_media_epochs_with_a_zero_permission_gap(
             recovery.len() == 1
         }));
         let blank = pair.sync(&mut session, Permission::default()).await;
-        assert!(session.cleared(blank));
+        assert_eq!(pair.display.phase(), ViewerPhase::Clearing(blank));
+        assert!(!pair.display.allows_input(first, header.stream));
+        let receipt = pair.confirm(&mut session, DisplayChange::Clear).await;
+        assert_eq!(session.state().phase, Phase::AwaitingClear);
+        assert!(session.acknowledge(&receipt, || panic!("clearing does not attach a source")));
         pair.exchange(false, recovery.remove(0).message().unwrap()).await;
         let (second, second_header) = pair.open(&mut session, new, 2).await;
         assert_eq!(initial.session_id, second.session_id);
         assert_eq!(second_header, expected);
+        assert!(!pair.display.allows_input(first, header.stream));
+        assert!(!pair.display.allows_input(second, header.stream));
         assert!(!session.perform(stale, || panic!("old lease"), |_| panic!("old input")));
         let live = session.enqueue(second, Action::Input).unwrap();
         assert!(session.perform(live, || Ok(new), |action| action == Action::Input));
         session.stop(Stop::Revoked);
         let ended = pair.sync(&mut session, Permission::default()).await;
+        assert_eq!(pair.display.phase(), ViewerPhase::Ended);
         assert!(session.enqueue(ended, Action::Input).is_none());
     })
     .await

@@ -42,6 +42,10 @@ endpoint keeps the capability set of its separate admission path. The fixtures
 exercise the full contracts below. Existing keyboard, clipboard, and standalone
 file paths keep their platform-specific admission and cancellation behavior.
 
+[Desktop transition confirmations](DesktopTransition.md) use capability 25
+and kind 78 on a separately admitted control stream. Ordinary sharing does
+not offer this extension.
+
 ### Updating and checking
 
 Add a new number to the registry and run `python3 scripts/check-wire-registry.py

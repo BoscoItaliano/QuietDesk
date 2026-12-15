@@ -944,6 +944,18 @@
       "requires": "sessionMicrophone + bilateral consent for PCM",
       "max_payload_bytes": 1929,
       "example": "SessionMicrophone.md"
+    },
+    {
+      "id": 78,
+      "swift": "desktopTransition",
+      "rust": "DesktopTransition",
+      "direction": "both",
+      "channels": [
+        "control"
+      ],
+      "requires": "desktopTransitionV1 and sessionPermissions on a separately authenticated, explicitly admitted control connection",
+      "max_payload_bytes": 81,
+      "example": "DesktopTransition.md"
     }
   ],
   "capabilities": [
@@ -1138,6 +1150,14 @@
       "direction": "both",
       "requires": "interactiveTerminal and a host-configured grant for an authenticated device",
       "example": "README.md"
+    },
+    {
+      "id": 25,
+      "swift": "desktopTransitionV1",
+      "rust": "DesktopTransitionV1",
+      "direction": "both",
+      "requires": "sessionPermissions, a dedicated admission path and local presentation or clearing confirmation",
+      "example": "DesktopTransition.md"
     }
   ],
   "fixtures": "fixtures/rwp-01",
