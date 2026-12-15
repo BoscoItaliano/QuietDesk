@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import Network
@@ -12,7 +13,15 @@ private struct CheckFailure: Error, CustomStringConvertible {
 private final class EventLog: @unchecked Sendable {
     private let lock = NSLock()
     private var events: [CGEventType] = []
-    func post(_ event: CGEvent) { lock.withLock { events.append(event.type) } }
+    private var lastWindow: (Int64, CGPoint, Int64)?
+    func post(_ event: CGEvent) {
+        lock.withLock {
+            events.append(event.type)
+            lastWindow = (Int64(NSEvent(cgEvent: event)?.windowNumber ?? 0),
+                          event.location, event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1))
+        }
+    }
+    func target() -> (Int64, CGPoint, Int64)? { lock.withLock { lastWindow } }
     func snapshot() -> [CGEventType] { lock.withLock { events } }
 }
 
@@ -43,6 +52,9 @@ private struct HostSessionLifecycleChecks {
         tap.x = 0.4; tap.y = 0.2
         try require(!group.permits(tap, windows: [a, b, cover]), "A blank area between windows accepted a click")
         try require(!single.permits(tap, windows: [cover, a, b]), "An obscured window accepted a click")
+        try require(single.permits(tap, windows: [cover, a, b], hitTest: { _ in a.id }), "Click-through overlay blocked a verified window")
+        try require(!single.permits(tap, windows: [a, cover], hitTest: { _ in cover.id }), "AppKit hit a foreign window")
+        try require(!single.permits(tap, windows: [a], hitTest: { _ in nil }), "Missing hit fell back to a window rectangle")
         try require(!single.permits(.init(kind: .keyDown), windows: [b, a]), "A sibling received focused keyboard input")
         try require(!single.permits(.init(kind: .switchInputSource), windows: [a]), "Changed global input source")
         let changed = MacApplicationWindow(id: a.id, pid: a.pid, bounds: a.bounds.offsetBy(dx: 1, dy: 0), layer: a.layer)
@@ -81,6 +93,9 @@ private struct HostSessionLifecycleChecks {
         let stale = HostImmediateInputQueue.Item(input: tap, fromDatagram: true, permission: permission)
         _ = try gate.receiveImmediate(stale)
         try require(events.snapshot() == [.leftMouseDown], "Valid mobile tap lost")
+        guard let (target, point, _) = events.target() else { throw CheckFailure("No pointer delivery") }
+        try require(target == Int64(a.id) && abs(point.x - 239.6) < 0.001 && abs(point.y - 79.8) < 0.001,
+                    "Routed mouse event lost its window number or window-local Quartz position")
         gate.update { $0.application = nil }
         _ = try gate.receiveImmediate(stale)
         try require(events.snapshot() == [.leftMouseDown], "An old datagram survived return to the desktop")
@@ -89,6 +104,13 @@ private struct HostSessionLifecycleChecks {
         _ = try gate.receiveImmediate(stale)
         try require(events.snapshot() == [.leftMouseDown], "Revoked input ticket survived")
         gate.snapshot().injector?.releaseAll()
+        permissions.replace([.view, .input])
+        var wheel = RemoteInput(kind: .scroll)
+        wheel.x = 0.2; wheel.y = 0.75; wheel.deltaY = -23; wheel.applicationEpoch = scope.epoch
+        let current = gate.authorizeInput(epoch: nil, applicationEpoch: scope.epoch)
+        _ = try gate.receiveImmediate(.init(input: wheel, fromDatagram: false, permission: current))
+        try require(events.snapshot().last == .scrollWheel && events.target()?.0 == Int64(a.id)
+                    && events.target()?.2 == -23, "Window routing changed the scroll target or distance: \(String(describing: events.target()))")
         let queue = HostImmediateInputQueue()
         var oldMove = RemoteInput(kind: .move)
         oldMove.applicationEpoch = UUID()

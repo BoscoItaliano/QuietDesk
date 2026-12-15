@@ -56,7 +56,11 @@ final class HostInputGate: @unchecked Sendable {
     }
 
     func receiveImmediate(_ item: HostImmediateInputQueue.Item) throws -> InputFeedback? {
-        try lock.withLock {
+        // AppKit hit-testing can need the main thread. Never wait on it inside either
+        // the input lock or the permission gate. Revalidate the session and scope below.
+        let candidate = item.permission != nil && item.input.applicationEpoch != nil ? snapshot().application : nil
+        let destination = candidate?.destination(for: item.input)
+        return try lock.withLock {
             let input = item.input
             guard state.sessionReady, !state.desktopActionRunning else { return nil }
             if (state.unlocker?.typing == true || state.textTyper?.typing == true),
@@ -69,11 +73,13 @@ final class HostInputGate: @unchecked Sendable {
             var feedback: InputFeedback?
             try gate.perform(ticket, requiring: .input) {
                 guard state.application?.epoch == input.applicationEpoch else { return }
-                if let application = state.application, !application.accepts(input) {
+                if let application = state.application, application !== candidate || destination == nil {
                     state.injector?.releaseAllOnInputQueue()
                     return
                 }
-                feedback = try state.injector?.receiveImmediateOnInputQueue(input, validated: true, fromDatagram: item.fromDatagram)
+                let target = destination.map { InputInjector.PointerTarget(id: $0.id, bounds: $0.bounds) }
+                feedback = try state.injector?.receiveImmediateOnInputQueue(input, validated: true, fromDatagram: item.fromDatagram,
+                                                                             target: target)
             }
             return feedback
         }

@@ -31,7 +31,7 @@ final class MacApplicationSources {
         /// Raising an individual window is best effort. The input check still requires a fresh hit test.
         func activate(in layout: MacApplicationLayout) {
             guard !owner.isTerminated else { return }
-            owner.activate(options: [])
+            owner.activate(options: windowID == nil ? [.activateAllWindows] : [])
             guard windowID != nil, AXIsProcessTrusted() else { return }
             let app = AXUIElementCreateApplication(owner.processIdentifier)
             AXUIElementSetMessagingTimeout(app, 0.15)

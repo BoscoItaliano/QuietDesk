@@ -60,17 +60,29 @@ struct MacApplicationLayout: Equatable, Sendable {
         return top.bounds.intersects(display)
     }
 
-    func permits(_ input: RemoteInput, windows: [MacApplicationWindow]) -> Bool {
+    func permits(_ input: RemoteInput, windows: [MacApplicationWindow],
+                 hitTest: ((CGPoint) -> CGWindowID?)? = nil) -> Bool {
+        destination(for: input, windows: windows, hitTest: hitTest) != nil
+    }
+
+    func destination(for input: RemoteInput, windows: [MacApplicationWindow],
+                     hitTest: ((CGPoint) -> CGWindowID?)?) -> MacApplicationWindow? {
         guard input.relativeMouse != true, input.kind != .switchInputSource,
-              Self.resolve(pid: pid, windowID: windowID, display: display, windows: windows) == self else { return false }
+              Self.resolve(pid: pid, windowID: windowID, display: display, windows: windows) == self else { return nil }
         switch input.kind {
         case .keyDown, .keyUp, .flags, .toggleCapsLock:
-            return isFocused(in: windows)
+            guard isFocused(in: windows) else { return nil }
+            return windows.first(where: { $0.pid == pid && $0.layer == 0 })
         default:
             let point = CGPoint(x: bounds.minX + input.x * (bounds.width - 1),
                                 y: bounds.minY + input.y * (bounds.height - 1))
-            guard let top = windows.first(where: { $0.bounds.contains(point) }) else { return false }
-            return top.pid == pid && (windowID == nil || top.id == windowID)
+            // Window bounds alone cannot distinguish a transparent overlay from an
+            // actual occluder. A missing live hit must never fall back to a rectangle.
+            let hit = hitTest?(point)
+            guard let top = windows.first(where: {
+                $0.bounds.contains(point) && (hitTest == nil || $0.id == hit)
+            }), top.pid == pid, windowID == nil || top.id == windowID else { return nil }
+            return top
         }
     }
 }
@@ -81,21 +93,27 @@ final class MacApplicationInput: @unchecked Sendable {
     let layout: MacApplicationLayout
     private let active: @Sendable () -> Bool
     private let visible: @Sendable () -> [MacApplicationWindow]
+    private let hitTest: (@Sendable (CGPoint) -> CGWindowID?)?
     private let deliver: @Sendable (CGEvent) -> Void
 
     init(epoch: UUID = UUID(), layout: MacApplicationLayout, active: @escaping @Sendable () -> Bool,
          visible: @escaping @Sendable () -> [MacApplicationWindow] = { MacApplicationWindow.visible() },
+         hitTest: (@Sendable (CGPoint) -> CGWindowID?)? = nil,
          deliver: @escaping @Sendable (CGEvent) -> Void) {
         self.epoch = epoch
         self.layout = layout
         self.active = active
         self.visible = visible
+        self.hitTest = hitTest
         self.deliver = deliver
     }
 
-    func accepts(_ input: RemoteInput) -> Bool {
-        input.applicationEpoch == epoch && active() && layout.permits(input, windows: visible())
+    func destination(for input: RemoteInput) -> MacApplicationWindow? {
+        guard input.applicationEpoch == epoch, active() else { return nil }
+        return layout.destination(for: input, windows: visible(), hitTest: hitTest)
     }
+
+    func accepts(_ input: RemoteInput) -> Bool { destination(for: input) != nil }
 
     func acceptsKeyboard() -> Bool {
         var input = RemoteInput(kind: .keyDown)
@@ -108,9 +126,20 @@ final class MacApplicationInput: @unchecked Sendable {
     }
 
     @MainActor
+    private static func windowUnderPointer(_ point: CGPoint) -> CGWindowID? {
+        // AppKit starts at the lower-left of the primary display. Quartz starts at its upper-left.
+        let screenPoint = CGPoint(x: point.x, y: CGDisplayBounds(CGMainDisplayID()).height - point.y)
+        let id = NSWindow.windowNumber(at: screenPoint, belowWindowWithWindowNumber: 0)
+        return id > 0 ? CGWindowID(exactly: id) : nil
+    }
+
+    @MainActor
     static func live(owner: NSRunningApplication, layout: MacApplicationLayout) -> MacApplicationInput {
         MacApplicationInput(layout: layout, active: {
             owner.isActive && !owner.isTerminated && ScreenLockState.isUnlockedOnConsole
+        }, hitTest: { point in
+            if Thread.isMainThread { return MainActor.assumeIsolated { windowUnderPointer(point) } }
+            return DispatchQueue.main.sync { windowUnderPointer(point) }
         }, deliver: { event in
             guard !owner.isTerminated, owner.processIdentifier == layout.pid else { return }
             event.postToPid(layout.pid)

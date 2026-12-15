@@ -2425,6 +2425,19 @@ final class InputInjector: @unchecked Sendable {
         54: 0x10, 58: 0x20, 61: 0x40, 62: 0x2000
     ]
 
+    /// Process-directed events bypass the Window Server's normal mouse routing. The
+    /// hit-tested Window Server ID and local coordinates are required for AppKit dispatch.
+    struct PointerTarget: Sendable, Equatable {
+        let id: CGWindowID
+        let bounds: CGRect
+
+        func eventLocation(_ global: CGPoint, primaryHeight: CGFloat) -> CGPoint {
+            // A foreign window does not exist in this process's NSApp. Its NSEvent
+            // bridge flips Y about the primary screen, so supply a window-local Quartz point.
+            CGPoint(x: global.x - bounds.minX, y: primaryHeight - (global.y - bounds.minY))
+        }
+    }
+
     private final class Engine: @unchecked Sendable {
         private var bounds: CGRect
         let inputSources: InputSources
@@ -2455,7 +2468,8 @@ final class InputInjector: @unchecked Sendable {
         private let source = CGEventSource(stateID: .hidSystemState)
         private var remoteCapsLock: Bool?
         private let isTrusted: () -> Bool
-        private let postEvent: (CGEvent) -> Void
+        private let deliverEvent: (CGEvent) -> Void
+        private var pointerTarget: PointerTarget?
         private let capsLockState: () -> Bool
         private let pointerLocation: () -> CGPoint?
 
@@ -2463,10 +2477,58 @@ final class InputInjector: @unchecked Sendable {
              inputSources: InputSources, capsLockState: @escaping () -> Bool, pointerLocation: @escaping () -> CGPoint?) {
             self.bounds = bounds
             self.isTrusted = isTrusted
-            self.postEvent = postEvent
+            self.deliverEvent = postEvent
             self.inputSources = inputSources
             self.capsLockState = capsLockState
             self.pointerLocation = pointerLocation
+        }
+
+        private func postEvent(_ original: CGEvent) {
+            guard let target = pointerTarget, ![.keyDown, .keyUp, .flagsChanged].contains(original.type) else {
+                deliverEvent(original)
+                return
+            }
+            let wheel = original.type == .scrollWheel
+            let gesture = original.type == Self.gestureEventType
+            let type: NSEvent.EventType
+            if wheel || gesture { type = .mouseMoved }
+            else if let mouse = NSEvent.EventType(rawValue: UInt(original.type.rawValue)),
+                    [.leftMouseDown, .leftMouseUp, .leftMouseDragged, .mouseMoved, .rightMouseDown, .rightMouseUp,
+                     .rightMouseDragged, .otherMouseDown, .otherMouseUp, .otherMouseDragged].contains(mouse) { type = mouse }
+            else { return }
+
+            let point = target.eventLocation(original.location, primaryHeight: CGDisplayBounds(CGMainDisplayID()).height)
+            let flags = NSEvent.ModifierFlags(rawValue: UInt(original.flags.rawValue))
+            guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: flags,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: Int(target.id), context: nil,
+                eventNumber: Int(original.getIntegerValueField(.mouseEventNumber)),
+                clickCount: wheel || gesture ? 0 : Int(original.getIntegerValueField(.mouseEventClickState)),
+                pressure: Float(original.getDoubleValueField(.mouseEventPressure)))?.cgEvent else { return }
+            // Setting location after bridging would erase the event's window-relative point.
+            event.type = original.type
+            event.flags = original.flags
+            event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(target.id))
+            event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(target.id))
+            if wheel {
+                for field: CGEventField in [.scrollWheelEventIsContinuous, .scrollWheelEventDeltaAxis1, .scrollWheelEventDeltaAxis2,
+                                            .scrollWheelEventPointDeltaAxis1, .scrollWheelEventPointDeltaAxis2,
+                                            .scrollWheelEventScrollPhase, .scrollWheelEventMomentumPhase] {
+                    event.setIntegerValueField(field, value: original.getIntegerValueField(field))
+                }
+                for field: CGEventField in [.scrollWheelEventFixedPtDeltaAxis1, .scrollWheelEventFixedPtDeltaAxis2] {
+                    event.setDoubleValueField(field, value: original.getDoubleValueField(field))
+                }
+            } else if gesture {
+                for field in [Self.gestureHIDTypeField, Self.gesturePhaseField] {
+                    event.setIntegerValueField(field, value: original.getIntegerValueField(field))
+                }
+                event.setDoubleValueField(Self.gestureValueField, value: original.getDoubleValueField(Self.gestureValueField))
+            } else {
+                for field: CGEventField in [.mouseEventButtonNumber, .mouseEventDeltaX, .mouseEventDeltaY] {
+                    event.setIntegerValueField(field, value: original.getIntegerValueField(field))
+                }
+            }
+            deliverEvent(event)
         }
 
         func currentBounds() -> CGRect {
@@ -2520,7 +2582,8 @@ final class InputInjector: @unchecked Sendable {
             lock.withLock { remoteCapsLock == true }
         }
 
-        func receiveImmediate(_ input: RemoteInput, validated: Bool = false, fromDatagram: Bool = false) throws -> InputFeedback? {
+        func receiveImmediate(_ input: RemoteInput, validated: Bool = false, fromDatagram: Bool = false,
+                              target: PointerTarget? = nil) throws -> InputFeedback? {
             try lock.withLock {
                 if !validated { try input.validate() }
                 guard isTrusted() else { releaseAllUnlocked(); return nil }
@@ -2534,6 +2597,17 @@ final class InputInjector: @unchecked Sendable {
                     } else if pointerSequence > highestPointerSequence {
                         highestPointerSequence = pointerSequence
                     }
+                }
+                if let target, pointerTarget != target, ![.keyDown, .keyUp, .flags, .toggleCapsLock].contains(input.kind) {
+                    if pointerTarget != nil {
+                        endScrollPhasesUnlocked()
+                        endTrackpadGesturesUnlocked()
+                        if !heldButtons.isEmpty {
+                            releaseAllUnlocked()
+                            if input.kind == .up || input.kind == .drag { return nil }
+                        }
+                    }
+                    pointerTarget = target
                 }
                 if input.independentCapsLock == true || input.kind == .switchInputSource || input.kind == .toggleCapsLock {
                     if remoteCapsLock == nil { remoteCapsLock = capsLockState() }
@@ -2999,9 +3073,10 @@ final class InputInjector: @unchecked Sendable {
         try engine.receiveImmediate(input, validated: validated, fromDatagram: fromDatagram)
     }
 
-    nonisolated func receiveImmediateOnInputQueue(_ input: RemoteInput, validated: Bool = false, fromDatagram: Bool = false) throws -> InputFeedback? {
+    nonisolated func receiveImmediateOnInputQueue(_ input: RemoteInput, validated: Bool = false, fromDatagram: Bool = false,
+                                                  target: PointerTarget? = nil) throws -> InputFeedback? {
         precondition(supportsConcurrentQueue)
-        return try engine.receiveImmediate(input, validated: validated, fromDatagram: fromDatagram)
+        return try engine.receiveImmediate(input, validated: validated, fromDatagram: fromDatagram, target: target)
     }
 
     func releaseAll() {
