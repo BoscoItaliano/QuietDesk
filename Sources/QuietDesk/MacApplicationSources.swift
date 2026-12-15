@@ -30,11 +30,16 @@ final class MacApplicationSources {
 
         /// Raising an individual window is best effort. The input check still requires a fresh hit test.
         func activate(in layout: MacApplicationLayout) {
-            guard !owner.isTerminated else { return }
+            guard !owner.isTerminated, owner.processIdentifier == layout.pid,
+                  windowID == layout.windowID, AXIsProcessTrusted() else { return }
             owner.activate(options: windowID == nil ? [.activateAllWindows] : [])
-            guard windowID != nil, AXIsProcessTrusted() else { return }
-            let app = AXUIElementCreateApplication(owner.processIdentifier)
+            let app = AXUIElementCreateApplication(layout.pid)
             AXUIElementSetMessagingTimeout(app, 0.15)
+            // The host can be a background menu-bar app. Request focus once, only for an explicit selection.
+            if !owner.isActive {
+                AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+            }
+            guard windowID != nil else { return }
             var raw: CFTypeRef?
             guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &raw) == .success,
                   let windows = raw as? [AXUIElement] else { return }
