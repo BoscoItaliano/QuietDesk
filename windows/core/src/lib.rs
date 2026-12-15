@@ -23,6 +23,7 @@ pub mod cursor_pixels;
 mod datagram_frames;
 mod datagram_path;
 pub mod datagram_transport;
+pub mod desktop_handoff;
 pub mod display;
 pub mod error;
 pub mod file_transfer;
