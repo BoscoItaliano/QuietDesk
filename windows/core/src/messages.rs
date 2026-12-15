@@ -710,6 +710,8 @@ pub struct TypeTextRequest {
     pub submit_return: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub cancel: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application_epoch: Option<Uuid>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -723,11 +725,11 @@ impl TypeTextRequest {
     pub fn new(text: &str, submit_return: bool) -> Result<Self> {
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
         Self::validate_text(&normalized)?;
-        Ok(Self { id: Uuid::new_v4(), text: normalized, submit_return, cancel: false })
+        Ok(Self { id: Uuid::new_v4(), text: normalized, submit_return, cancel: false, application_epoch: None })
     }
 
     pub fn cancel(id: Uuid) -> Self {
-        Self { id, text: String::new(), submit_return: false, cancel: true }
+        Self { id, text: String::new(), submit_return: false, cancel: true, application_epoch: None }
     }
 
     pub fn validate(&self) -> Result<()> {

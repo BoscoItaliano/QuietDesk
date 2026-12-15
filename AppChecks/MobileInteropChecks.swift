@@ -1554,6 +1554,110 @@ private func checkFirstTypingPermission() throws {
 }
 
 @MainActor
+private func checkAndroidRemoteApplication(_ dylibPath: String) throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("qd-android-apps-" + UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let android = try AndroidNativeDylib(path: dylibPath)
+    let fixture = MacToolsLoopback()
+    fixture.offersApplications = true
+    let key = try PairingKey.generate()
+    let host = try SyntheticMacHost(key: key, packets: encodeSyntheticFrames(), macTools: fixture)
+    defer { host.stop(); fixture.extensions.end() }
+    let handle = try android.startViewer(config: [
+        "host": "127.0.0.1", "port": Int(host.port), "code": key.code, "storageDir": root.path,
+        "autoReconnect": true, "allowUdp": true, "collaboration": true, "remoteApplications": true
+    ])
+    try require(handle != 0, "Missing Android application viewer")
+    defer { android.stopViewer(handle) }
+    var events: [[String: Any]] = []
+    var frames = 0
+    func poll() {
+        events += (try? android.pollEvents(handle)) ?? []
+        while let (frame, _) = android.popFrame(handle) {
+            _ = android.markDecoded(handle, sequence: frame.sequence)
+            frames += 1
+        }
+    }
+    func event(_ kind: String) -> [String: Any]? {
+        events.last { $0["event"] as? String == kind }
+    }
+    func send(_ command: [String: Any]) throws {
+        try require(try android.sendCommand(handle, command) == 0, "Android command rejected")
+    }
+    func request(_ value: RemoteApplicationRequest) throws {
+        try send(["op": "remoteApplication", "request": JSONSerialization.jsonObject(with: value.message().payload)])
+    }
+    func present(_ stream: MediaStreamID) throws {
+        try send(["op": "canvasPresented", "width": 320, "height": 240,
+                  "stream": ["sessionID": stream.sessionID.uuidString,
+                             "transportEpoch": stream.transportEpoch, "codecEpoch": stream.codecEpoch] as [String: Any]])
+    }
+    func response(_ id: UUID) -> [String: Any]? {
+        events.compactMap { $0["response"] as? [String: Any] }.last { ($0["id"] as? String)?.lowercased() == id.uuidString.lowercased() }
+    }
+    func transition(_ requestValue: RemoteApplicationRequest) throws {
+        guard let previous = host.state.get().activeStreamID else { throw MobileCheckFailure("Missing Android stream") }
+        events.removeAll()
+        try request(requestValue)
+        try waitUntil("Android sees a new committed app stream and state") {
+            poll()
+            return response(requestValue.id)?["operation"] as? String == "state" && event("mediaCommitted") != nil
+                && host.state.get().activeStreamID != previous
+        }
+        try present(previous)
+        try send(["op": "typeText", "text": "stale", "submitReturn": false])
+        guard let stream = host.state.get().activeStreamID else { throw MobileCheckFailure("Missing binding") }
+        try present(stream)
+        try waitUntil("Android receives presentation confirmation") {
+            poll()
+            return event("remoteApplicationReady") != nil
+        }
+        try require(!host.state.get().receivedTypeTexts.contains { $0.text == "stale" }, "Android input before presentation")
+    }
+    func list() throws {
+        let query = RemoteApplicationRequest(.list)
+        try request(query)
+        try waitUntil("Android receives a catalog with two Mac windows") {
+            poll()
+            let app = (response(query.id)?["applications"] as? [[String: Any]])?.first
+            return (app?["windows"] as? [[String: Any]])?.count == 2
+        }
+    }
+    try waitUntil("Android negotiates application access") {
+        poll()
+        return event("collaborationCapabilities")?["remoteApplication"] as? Bool == true && event("sessionPermissions") != nil && frames >= 4
+    }
+    try list()
+    let app = fixture.sampleApp
+    try transition(.init(.select, applicationID: app.id, windowID: app.windows[0].id))
+    guard let scope = fixture.selectedApplication, scope.windowTitle == "Fixture A" else {
+        throw MobileCheckFailure("Android selected wrong window")
+    }
+    try send(["op": "androidKey", "keyCode": 31, "down": true, "repeat": false, "metaState": 0, "stickyFlags": 0])
+    try send(["op": "androidKey", "keyCode": 31, "down": false, "repeat": false, "metaState": 0, "stickyFlags": 0])
+    try send(["op": "typeText", "text": "窗口测试", "submitReturn": false])
+    try waitUntil("Android key and text carry the Mac window scope") {
+        poll()
+        let state = host.state.get()
+        return state.receivedInputs.contains { $0.kind == .keyDown && $0.applicationEpoch == scope.epoch }
+            && state.typingEpochs.last == scope.epoch
+    }
+    try transition(.init(.desktop))
+    try require(fixture.selectedApplication == nil, "Android failed to restore desktop")
+    try list()
+    try transition(.init(.select, applicationID: app.id))
+    try require(fixture.selectedApplication?.name == app.name && fixture.selectedApplication?.windowTitle == nil, "Android failed app selection")
+    host.state.get().peer?.close("Synthetic App Closed", retryable: true)
+    try waitUntil("Scoped Android session ends without retry") {
+        poll()
+        return event("ended")?["retryable"] as? Bool == false
+    }
+    try require(event("reconnecting") == nil, "Android silently reconnected to the desktop")
+    print("PASS Android JNI ↔ synthetic Mac TLS app catalog, window, fresh frame gate, key, text, desktop, app and disconnect")
+}
+
+@MainActor
 private func checkMobileRemoteApplication() throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("qd-app-fixture-" + UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -1704,6 +1808,13 @@ private func checkMacToolsFromMobileViewer() throws {
 @main
 private struct MobileInteropChecks {
     static func main() throws {
+        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--remote-apps-only" {
+            try MainActor.assumeIsolated {
+                try checkMobileRemoteApplication()
+                try checkAndroidRemoteApplication(CommandLine.arguments[2])
+            }
+            return
+        }
         if CommandLine.arguments.dropFirst().first == "--mac-tools-only" {
             try MainActor.assumeIsolated {
                 try checkMobileRemoteApplication()
@@ -1866,6 +1977,13 @@ private struct MobileInteropChecks {
             }
             if case .success = result {
                 throw MobileCheckFailure("Wrong pairing key unexpectedly succeeded")
+            }
+        }
+
+        checkCase("Android JNI and iOS switch Mac application and window scopes") {
+            try MainActor.assumeIsolated {
+                try checkMobileRemoteApplication()
+                try checkAndroidRemoteApplication(dylibPath)
             }
         }
 

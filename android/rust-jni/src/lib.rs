@@ -53,6 +53,7 @@ use quietdesk_core::relay::{
     RelayPeerAssistMode, RelayTrust, RelayViewerBridge, RelayViewerConfig,
 };
 use quietdesk_core::reliability::{self, RetryStatus, ViewerControl};
+use quietdesk_core::remote_application::{ApplicationRequest, ApplicationResponse};
 use quietdesk_core::session_chat::SessionChatEvent;
 use quietdesk_core::session_permissions::{SessionPermission, SessionPermissionSnapshot};
 use quietdesk_core::session_recording::RecordingStatus;
@@ -267,6 +268,8 @@ struct StartViewerConfig {
     collaboration: bool,
     #[serde(default)]
     collaboration_mic: bool,
+    #[serde(default)]
+    remote_applications: bool,
     relay_endpoint: Option<String>,
     relay_access_key: Option<String>,
     relay_device_id: Option<String>,
@@ -372,6 +375,9 @@ enum BridgeCommand {
     },
     SelectDisplay {
         display_id: u32,
+    },
+    RemoteApplication {
+        request: ApplicationRequest,
     },
     RemoteAudio {
         enabled: bool,
@@ -617,9 +623,26 @@ impl ViewerPlatform for BridgeViewerPlatform {
             self.shared.shared.lock().unwrap().events.push_back(json!({
                 "event": "collaborationCapabilities", "terminal": enabled(InteractiveTerminal),
                 "annotation": enabled(Annotation), "pen": enabled(PenInput), "touch": enabled(TouchInput),
+                "remoteApplication": enabled(RemoteApplication),
                 "talkToHost": enabled(TalkToHost), "talkToViewer": enabled(TalkToViewer),
             }));
         }
+    }
+
+    fn remote_application(&mut self, response: &ApplicationResponse, waiting: bool) {
+        let mut shared = self.shared.shared.lock().unwrap();
+        if matches!(response, ApplicationResponse::State { .. }) && waiting {
+            shared.screenshot.source_changed();
+        }
+        shared.events.push_back(json!({
+            "event": "remoteApplication", "response": response, "waiting": waiting,
+        }));
+    }
+
+    fn remote_application_ready(&mut self) {
+        self.shared.shared.lock().unwrap().events.push_back(json!({
+            "event": "remoteApplicationReady",
+        }));
     }
 
     fn collaboration_canvas(&mut self, canvas: Option<quietdesk_core::messages::VideoStreamState>) {
@@ -1809,8 +1832,11 @@ fn start_viewer_internal(config_json: &str) -> u64 {
 
     let storage_dir = cfg.storage_dir.as_deref().map(PathBuf::from);
     let (command_tx, command_rx) = mpsc::unbounded_channel();
-    let collaboration =
-        cfg!(target_os = "android") && cfg.collaboration && cfg.storage_dir.is_some();
+    let remote_applications = cfg.remote_applications && team_device.is_none();
+    // The desktop JNI loopback uses the same stream-presentation handshake as Android.
+    let collaboration = (cfg!(target_os = "android") || remote_applications)
+        && cfg.collaboration
+        && cfg.storage_dir.is_some();
     let collaboration_mic = cfg.collaboration_mic;
     let bridge = Arc::new(ViewerBridgeSession {
         voice_slot: collaboration_bridge::sample_slot(),
@@ -2086,6 +2112,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                             SessionCapability::TouchInput,
                             SessionCapability::TalkToViewer,
                         ]).chain(collaboration_mic.then_some(SessionCapability::TalkToHost))
+                          .chain(remote_applications.then_some(SessionCapability::RemoteApplication))
                           .chain((collaboration && tailnet_bridge::terminal_available()).then_some(SessionCapability::InteractiveTerminal)).collect(),
                         #[cfg(target_os = "android")]
                         recorder: recording::VideoRecorder::default(),
@@ -2305,6 +2332,9 @@ fn send_viewer_command_internal(handle: u64, cmd_json: &str) -> i32 {
                 None => ViewerCommand::Quality(settings),
             };
             send_one(command.into())
+        }
+        BridgeCommand::RemoteApplication { request } => {
+            send_one(ViewerCommand::RemoteApplication(request).into())
         }
         BridgeCommand::SelectDisplay { display_id } => {
             send_one(ViewerCommand::SelectDisplay(display_id).into())

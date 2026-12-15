@@ -1,6 +1,7 @@
 //! The viewer side of a session: the role of `DeskModel.handleViewer` in the macOS application, for a
 //! viewer that negotiates its media paths and platform capabilities with the host.
 
+mod application;
 mod quality;
 
 use crate::audio::{self, AudioPacket};
@@ -25,6 +26,7 @@ use crate::messages::{
 };
 use crate::peer::{PeerEvent, PeerHandle, input_echo};
 use crate::reliability::{Attempt, AttemptProgress};
+use crate::remote_application::{ApplicationRequest, ApplicationResponse};
 use crate::session_permissions::SessionPermission;
 use crate::session_recording::{RecordingSample, RecordingStatus, RecordingTrack, RecordingWriter};
 use crate::session_tools::{SessionToolCommand, SessionToolEvent, ViewerTools};
@@ -125,6 +127,7 @@ pub enum ViewerCommand {
     },
     VideoScenario(VideoScenario),
     SelectDisplay(u32),
+    RemoteApplication(ApplicationRequest),
     RemoteAudio(bool),
     SendClipboard(String),
     RequestClipboard,
@@ -297,6 +300,8 @@ pub trait ViewerPlatform {
     fn manages_collaboration(&self) -> bool {
         false
     }
+    fn remote_application(&mut self, _response: &ApplicationResponse, _waiting: bool) {}
+    fn remote_application_ready(&mut self) {}
     fn collaboration_negotiated(&mut self, _capabilities: &SessionCapabilities) {}
     fn collaboration_canvas(&mut self, _canvas: Option<VideoStreamState>) {}
     fn collaboration_effects(&mut self, _effects: Vec<Effect>) {}
@@ -444,6 +449,7 @@ struct ViewerSession<'a, P: ViewerPlatform> {
     display_request: Option<(Uuid, u32, Instant)>,
     display_window: Option<DisplayWindow>,
     display_window_confirmed: bool,
+    application: application::ApplicationViewer,
     pending_settings: Option<SettingsRequest>,
     pending_pause: Option<(Uuid, Instant)>,
     tracks_tool_replies: bool,
@@ -542,6 +548,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         display_request: None,
         display_window,
         display_window_confirmed: false,
+        application: Default::default(),
         pending_settings: None,
         pending_pause: None,
         pending_type_text: None,
@@ -574,6 +581,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         let media_by = session.media.as_ref().and_then(ViewerMedia::deadline);
         let quality_by = session.adaptive.as_ref().and_then(AdaptiveQuality::deadline);
         let cursor_by = session.pending_cursor.map(|(_, deadline)| deadline);
+        let application_by = session.application.deadline;
         let display_by = session.display_request.map(|(_, _, deadline)| deadline);
         let input_by = session.input_reply_deadline;
         let typing_by = session.pending_type_text.filter(|_| session.tracks_tool_replies).map(|(_, deadline)| deadline);
@@ -675,6 +683,9 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
             _ = tokio::time::sleep_until(cursor_by.unwrap_or(hello_by)), if cursor_by.is_some() => {
                 Err(DeskError::Network("光标模式切换超时，重新建立会话".into()))
             }
+            _ = tokio::time::sleep_until(application_by.unwrap_or(hello_by)), if application_by.is_some() => {
+                Err(DeskError::invalid("远程应用画面未就绪，连接已结束"))
+            }
             _ = tokio::time::sleep_until(display_by.unwrap_or(hello_by)), if display_by.is_some() => {
                 if session.display_window.is_some() {
                     Err(DeskError::invalid("分窗显示器切换超时"))
@@ -713,6 +724,10 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
                 {
                     end = ViewerEnd::from(termination);
                 }
+            }
+            if session.application.scoped() {
+                // Reconnecting cannot recover a connection-local window and would expose the desktop.
+                end.retryable = false;
             }
             if session.host_ended {
                 end.host_ended = true;
@@ -895,6 +910,22 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                         self.collaboration = Some(receiver);
                     }
                 }
+            }
+            MessageKind::RemoteApplication if self.capabilities.supports(SessionCapability::RemoteApplication) => {
+                let response = ApplicationResponse::read(&message)?;
+                match self.application.receive(&response)? {
+                    application::Update::Ignore => return Ok(()),
+                    application::Update::Forward => {}
+                    application::Update::Rebind => {
+                        self.canvas = None;
+                        self.platform.collaboration_canvas(None);
+                        self.sync_collaboration();
+                    }
+                }
+                if self.application.blocks_input() && matches!(response, ApplicationResponse::State { .. }) {
+                    self.release_application_input()?;
+                }
+                self.platform.remote_application(&response, self.application.waiting());
             }
             MessageKind::ControlHandoff if self.supports_handoff() => {
                 match message.read_json::<ControlHandoffSignal>()? {
@@ -1256,6 +1287,13 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             .session_capabilities()
             .iter()
             .copied()
+            .filter(|cap| {
+                *cap != SessionCapability::RemoteApplication
+                    || (self.display_window.is_none()
+                        && hello.display_switching_v1 == Some(true)
+                        && hello.media_transport_v1 == Some(true)
+                        && hello.host_platform.as_deref() == Some("macos"))
+            })
             .chain(self.tracks_desktop_action_replies.then_some(SessionCapability::PowerActionOutcome))
             .collect::<Vec<_>>();
         self.capabilities = SessionCapabilities::viewer(hello.capability_negotiation_v1 == Some(true), tool_capabilities);
@@ -1898,6 +1936,40 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         Ok(())
     }
 
+    fn release_application_input(&mut self) -> Result<()> {
+        self.cancel_input_replies(true)?;
+        if let Some((id, _)) = self.pending_type_text.take() {
+            self.peer.send(&Message::json(MessageKind::TypeTextRequest, &TypeTextRequest::cancel(id))?)?;
+            self.platform.event(ViewerEvent::TypeTextResult(TypeTextResult { id, typed_count: 0, cancelled: true, error: None }));
+        }
+        Ok(())
+    }
+
+    fn application_request(&mut self, request: ApplicationRequest) -> Result<()> {
+        if !self.capabilities.supports(SessionCapability::RemoteApplication) || !self.capabilities.supports(SessionCapability::SessionPermissions) {
+            return Ok(());
+        }
+        let available = self.permits(SessionPermission::VIEW)
+            && !self.paused
+            && self.pending_pause.is_none()
+            && self.display_request.is_none()
+            && self.pending_desktop_actions.is_empty();
+        let may_launch = self.hello.as_ref().is_some_and(|hello| hello.can_control) && self.permits(SessionPermission::INPUT);
+        match self.application.begin(&request, available, may_launch) {
+            Ok(true) => {
+                if matches!(request, ApplicationRequest::Select { .. } | ApplicationRequest::Desktop { .. }) {
+                    self.release_application_input()?;
+                }
+                self.peer.send(&request.message()?)
+            }
+            Ok(false) => Ok(()),
+            Err(error) => {
+                self.platform.remote_application(&error, self.application.waiting());
+                Ok(())
+            }
+        }
+    }
+
     fn command(&mut self, command: ViewerCommand) -> Result<()> {
         match command {
             ViewerCommand::CancelPdfPrint(id) => {
@@ -1957,7 +2029,8 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 self.report_handoff();
                 self.peer.send(&Message::json(MessageKind::ControlHandoff, &signal)?)
             }
-            ViewerCommand::SelectDisplay(id) if self.display_window.is_none() => self.select_display(id, false),
+            ViewerCommand::RemoteApplication(request) => self.application_request(request),
+            ViewerCommand::SelectDisplay(id) if self.display_window.is_none() && !self.application.scoped() => self.select_display(id, false),
             ViewerCommand::SelectDisplay(_) => Ok(()),
             ViewerCommand::RemoteAudio(enabled) => {
                 let playing = self.audio.playing();
@@ -1999,11 +2072,16 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 if self.tracks_tool_replies && self.pending_type_text.is_some() {
                     return Ok(());
                 }
-                let available = hello.can_control && !self.paused && hello.type_text_v1 == Some(true) && self.permits(SessionPermission::INPUT);
+                let available = hello.can_control
+                    && !self.application.blocks_input()
+                    && !self.paused
+                    && hello.type_text_v1 == Some(true)
+                    && self.permits(SessionPermission::INPUT);
                 if !available && !self.tracks_tool_replies {
                     return Ok(());
                 }
-                let req = TypeTextRequest::new(&text, submit_return)?;
+                let mut req = TypeTextRequest::new(&text, submit_return)?;
+                req.application_epoch = self.application.epoch();
                 if !available || self.tracks_tool_replies && self.pending_pause.is_some() {
                     self.platform.event(ViewerEvent::TypeTextResult(TypeTextResult {
                         id: req.id,
@@ -2042,7 +2120,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             }
             ViewerCommand::UnlockSession(password) => {
                 let Some(hello) = &self.hello else { return Ok(()) };
-                if hello.session_unlock_v1 != Some(true) || !hello.can_control || self.control_withdrawn {
+                if self.application.scoped() || hello.session_unlock_v1 != Some(true) || !hello.can_control || self.control_withdrawn {
                     return Ok(());
                 }
                 let req = SessionUnlockRequest::new(&password)?;
@@ -2057,7 +2135,8 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     return Ok(());
                 }
                 let req = DesktopActionRequest { id: Uuid::new_v4(), action };
-                let available = hello.can_control && action.supported_by(hello) && self.permits(action.required_session_permissions());
+                let available =
+                    !self.application.scoped() && hello.can_control && action.supported_by(hello) && self.permits(action.required_session_permissions());
                 if !self.tracks_desktop_action_replies && !available {
                     return Ok(());
                 }
@@ -2142,6 +2221,9 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
     fn sync_collaboration(&mut self) {
         let now = self.collaboration_now();
         let canvas = self.visible_canvas().unwrap_or(0);
+        if canvas != 0 && self.application.presented() {
+            self.platform.remote_application_ready();
+        }
         if let Some(receiver) = &mut self.mobile_collaboration {
             let snapshot = self.tools.snapshot();
             let revision = snapshot.map_or(0, |snapshot| snapshot.revision);
@@ -2273,6 +2355,12 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         if !hello.can_control || !self.permits(SessionPermission::INPUT) || self.paused || self.pending_pause.is_some() || self.display_request.is_some() {
             return Ok(());
         }
+        if self.application.blocks_input()
+            || (self.application.scoped() && (input.relative_mouse == Some(true) || input.kind == crate::messages::InputKind::SwitchInputSource))
+        {
+            return Ok(());
+        }
+        input.application_epoch = self.application.epoch();
         if input.relative_mouse == Some(true) && hello.relative_mouse_v1 != Some(true) {
             return Ok(());
         }
@@ -2298,6 +2386,9 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
     }
 
     fn send_input(&mut self, mut input: RemoteInput, flush: bool) -> Result<()> {
+        if self.application.blocks_input() || input.application_epoch != self.application.epoch() {
+            return Ok(());
+        }
         if input.kind.action().is_some() {
             self.input_reply_deadline = Some(Instant::now() + INPUT_REPLY_TIMEOUT);
         }
