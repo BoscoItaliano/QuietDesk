@@ -81,10 +81,10 @@ struct MacApplicationLayout: Equatable, Sendable {
 
     func destination(for input: RemoteInput, windows: [MacApplicationWindow],
                      hitTest: ((CGPoint) -> CGWindowID?)?, confirmFocus: (() -> Bool)? = nil) -> MacApplicationWindow? {
-        guard input.relativeMouse != true, input.kind != .switchInputSource,
+        guard input.relativeMouse != true,
               Self.resolve(pid: pid, windowID: windowID, display: display, windows: windows) == self else { return nil }
         switch input.kind {
-        case .keyDown, .keyUp, .flags, .toggleCapsLock:
+        case .keyDown, .keyUp, .flags, .toggleCapsLock, .switchInputSource:
             return keyboardWindow(in: windows, confirmFocus: confirmFocus)
         default:
             let point = CGPoint(x: bounds.minX + input.x * (bounds.width - 1),

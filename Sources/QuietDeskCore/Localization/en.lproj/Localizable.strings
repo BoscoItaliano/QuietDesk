@@ -163,6 +163,7 @@
 "切到窗口" = "Switch to window";
 "切换窗口与全屏（⌃⌘F），不结束连接" = "Switch between windowed and full screen (⌃⌘F) and keep the session open.";
 "切换远端显示器、桌面空间与调度中心" = "Switch remote displays, Spaces, and Mission Control";
+"中/英" = "ZH/EN";
 "切换远端输入源" = "Switch remote input source";
 "剪贴板" = "Clipboard";
 "剪贴板与文件" = "Clipboard and files";

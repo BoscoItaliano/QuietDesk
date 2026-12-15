@@ -125,7 +125,7 @@
       "channels": [
         "control"
       ],
-      "requires": "inputActions",
+      "requires": "inputActions or applicationInputActionsV1 for an active application selection",
       "max_payload_bytes": 4096,
       "example": "../windows/core/tests/loopback.rs"
     },
@@ -1193,6 +1193,7 @@
     "swift": [
       "presentationV1",
       "applicationOnlyV1",
+      "applicationInputActionsV1",
       "inputActions",
       "clipboardSync",
       "physicalFilePasteV1",
@@ -1248,6 +1249,7 @@
     ],
     "rust": [
       "applicationOnlyV1",
+      "applicationInputActionsV1",
       "capabilityNegotiationV1",
       "deviceID",
       "deviceIdentityExchange",

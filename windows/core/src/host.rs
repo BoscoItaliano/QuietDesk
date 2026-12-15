@@ -1070,6 +1070,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
         let (hello, advertised) = Hello {
             capability_negotiation_v1: None,
             application_only_v1: None,
+            application_input_actions_v1: None,
             version: wire::VERSION,
             name: device_display_name(&self.options.name),
             device_id: self.options.device_id,

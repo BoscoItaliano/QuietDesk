@@ -85,3 +85,16 @@ While a selection is active, input messages carry applicationEpoch. The host
 requires an exact match, including the absence of the field on the desktop.
 A matching epoch grants no permissions. The ordinary input gate, current
 target ownership, focus and the hit-tested window must still permit delivery.
+
+## Switching the Mac input source
+
+A Mac host can advertise `applicationInputActionsV1` in its hello. A restricted
+hello still omits the desktop `inputActions` field for legacy viewers. Without
+the new flag, viewers must not send `switchInputSource` for an app or window.
+
+Send this action on the ordered input channel with the current
+`applicationEpoch` only after presenting the selected stream. The Mac checks
+control permission and the selected keyboard target before changing its
+system input source. It checks them again after input context activation
+before confirming the change through `inputStatus`. The input source belongs
+to the Mac user session and can affect other apps.

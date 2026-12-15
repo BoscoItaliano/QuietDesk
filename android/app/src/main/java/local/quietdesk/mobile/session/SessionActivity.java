@@ -234,6 +234,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private ScrollView computerKeyScroller;
     private Button inputMethodTab;
     private Button computerKeyboardTab;
+    private Button remoteInputSourceButton;
     private PointerControlsView pointerControls;
     private VirtualMouseView virtualMouse;
     private TextView draggingLabel;
@@ -287,6 +288,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private boolean supportsRelativeMouse;
     private boolean supportsTypeText;
     private boolean supportsInputActions;
+    private boolean supportsApplicationInputActions;
     private boolean supportsRemoteAudio;
     private boolean remoteAudioEnabled;
     private boolean supportsClipboardSync;
@@ -1051,6 +1053,11 @@ public final class SessionActivity extends Activity implements TouchInputControl
         computerKeyboardTab.setTextSize(17);
         tabs.addView(inputMethodTab, new LinearLayout.LayoutParams(0, -1, 1f));
         tabs.addView(computerKeyboardTab, new LinearLayout.LayoutParams(0, -1, 1f));
+        remoteInputSourceButton = sessionButton("中/英", v -> switchRemoteInputSource());
+        remoteInputSourceButton.setContentDescription("切换远端输入源");
+        remoteInputSourceButton.setPadding(0, 0, 0, 0);
+        styleSessionButton(remoteInputSourceButton, SessionPalette.KEYBOARD_ACCENT, SessionPalette.KEYBOARD_TABS);
+        tabs.addView(remoteInputSourceButton, new LinearLayout.LayoutParams(dp(56), -1));
         TextView close = SessionWidgets.text(this, "×", 26, SessionPalette.KEYBOARD_TABS, true);
         close.setGravity(Gravity.CENTER);
         close.setIncludeFontPadding(false);
@@ -1313,6 +1320,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
         restoreToolsBtn.setVisibility(connected && pictureReady && !localWindow() && !expanded ? View.VISIBLE : View.GONE);
         keyboardPanel.setVisibility(keyboardOpen ? View.VISIBLE : View.GONE);
         computerKeyScroller.setVisibility(keyboardOpen && computerKeyboardSelected ? View.VISIBLE : View.GONE);
+        remoteInputSourceButton.setVisibility(keyboardOpen && remoteApps.scoped() && canSwitchRemoteInputSource()
+                ? View.VISIBLE : View.GONE);
         keyboardTabs.select(computerKeyboardSelected ? 1 : 0);
         styleKeyboardTab(inputMethodTab, !computerKeyboardSelected);
         styleKeyboardTab(computerKeyboardTab, computerKeyboardSelected);
@@ -1977,6 +1986,14 @@ public final class SessionActivity extends Activity implements TouchInputControl
         return pictureReady && !remoteApps.blocksInput() && mayLaunchApplication();
     }
 
+    private boolean canSwitchRemoteInputSource() {
+        return supportsInputActions && (!remoteApps.scoped() || supportsApplicationInputActions) && canInjectControl();
+    }
+
+    private void switchRemoteInputSource() {
+        if (canSwitchRemoteInputSource()) sendCommandJson("{\"op\":\"inputAction\",\"action\":\"switchInputSource\"}");
+    }
+
     private boolean mayLaunchApplication() {
         return connected && (pictureReady || remoteApps.needsSelection()) && !localWindow()
                 && hostCanControl && allows("input") && !viewOnly;
@@ -2369,6 +2386,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         supportsRelativeMouse = ev.optBoolean("relativeMouse", false);
                         supportsTypeText = ev.optBoolean("typeText", false);
                         supportsInputActions = ev.optBoolean("inputActions", false);
+                        supportsApplicationInputActions = ev.optBoolean("applicationInputActions", false);
                         supportsRemoteAudio = ev.optBoolean("remoteAudio", false);
                         diagnosticReport.connected(hostCanControl, supportsLiveSettings, supportsRemoteAudio);
                         supportsClipboardSync = ev.optBoolean("clipboardSync", false);
@@ -2467,6 +2485,14 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         }
                         if (ev.optBoolean("inDisplay", false)) {
                             touchController.updateHostPosition(ev.optDouble("x", 0.5), ev.optDouble("y", 0.5));
+                        }
+                        break;
+                    }
+                    case "inputStatus":
+                    case "inputActionTimeout": {
+                        if (remoteApps.scoped() && canInjectControl()) {
+                            String message = ev.optString("message", "未收到远端输入源切换结果");
+                            showTransientMessage(message.substring(0, Math.min(message.length(), 160)), SessionPalette.LABEL, 3000);
                         }
                         break;
                     }
@@ -3300,9 +3326,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     receivedFiles.size() + " 项", true, this::chooseReceivedFilesDirectory));
         }
         if (supportsClipboardSync) SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "剪贴板与文件", null, true, this::showClipboardAndFilesDialog));
-        if (!remoteApps.scoped() && supportsInputActions && canInjectControl()) SessionWidgets.addRow(card,
-                SessionWidgets.row(this, 0, "切换远端输入源", null, false,
-                        () -> sendCommandJson("{\"op\":\"inputAction\",\"action\":\"switchInputSource\"}")));
+        if (canSwitchRemoteInputSource()) SessionWidgets.addRow(card,
+                SessionWidgets.row(this, 0, "切换远端输入源", null, false, this::switchRemoteInputSource));
         if (!remoteApps.scoped() && supportsDesktopActions && canInjectControl()) {
             SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "远端桌面空间", null, false, null));
             LinearLayout buttons = new LinearLayout(this);

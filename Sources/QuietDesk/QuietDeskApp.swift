@@ -758,6 +758,13 @@ struct DeskView: View {
                 if model.viewerApplications.available {
                     remoteApplicationsButton
                 }
+                if model.canSwitchApplicationInputSource {
+                    Button(QuietDeskText.text("中/英")) { sessionAction { model.switchApplicationInputSource() } }
+                        .buttonStyle(.borderless)
+                        .font(.system(size: 12, weight: .medium))
+                        .fixedSize()
+                        .help(QuietDeskText.text("切换远端输入源"))
+                }
                 if !model.viewerApplications.scoped { windowedDisplayTabs }
 
                 if model.connected && !model.viewerApplications.scoped {
@@ -1579,6 +1586,12 @@ struct DeskView: View {
                             action: openRemoteApplications
                         )
                         .disabled(model.viewerApplications.busy || model.inputOnlyActive)
+                    }
+                    if model.canSwitchApplicationInputSource {
+                        FullScreenToolbarButton(
+                            title: QuietDeskText.text("中/英"), symbol: "globe",
+                            selected: false, iconOnly: isVertical, help: QuietDeskText.text("切换远端输入源")
+                        ) { sessionAction { model.switchApplicationInputSource() } }
                     }
                     Group {
                         if isVertical {

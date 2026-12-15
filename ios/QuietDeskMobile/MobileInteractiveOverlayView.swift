@@ -1050,7 +1050,7 @@ struct MobileKeyboardAccessoryBar: View {
                              state: $session.stickyModifiers.option)
                 modifierPill("⇧", name: "Shift", state: $session.stickyModifiers.shift)
 
-                if session.supportsInputActions && !session.remoteApplications.scoped {
+                if session.canSwitchInputSource {
                     quickButton("中/英") { session.sendInputAction(.switchInputSource) }
                 }
 

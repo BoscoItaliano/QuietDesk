@@ -258,6 +258,8 @@ public struct Hello: Codable, Sendable {
     public var presentationV1: Bool?
     /// An immutable restriction on this connection, including the time before its first video frame.
     public var applicationOnlyV1: Bool?
+    /// Scoped keyboard actions are independent of the legacy desktop inputActions flag.
+    public var applicationInputActionsV1: Bool?
     public var version: Int = Wire.version
     public let name: String
     public let width: Int

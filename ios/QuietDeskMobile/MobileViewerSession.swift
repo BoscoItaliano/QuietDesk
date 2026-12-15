@@ -885,9 +885,13 @@ public final class MobileViewerSession: ObservableObject {
         if let message = try? Wire.json(.input, input) { peer.send(message) }
     }
 
+    var canSwitchInputSource: Bool {
+        effectiveCanControl && supportsInputActions && remoteApplications.allowsInputSourceSwitch
+    }
+
     public func sendInputAction(_ kind: RemoteInput.Kind) {
         guard effectiveCanControl, supportsInputActions, let peer = inputPeer else { return }
-        guard (kind == .switchInputSource && !remoteApplications.scoped) || kind == .toggleCapsLock else { return }
+        guard (kind == .switchInputSource && canSwitchInputSource) || kind == .toggleCapsLock else { return }
         var input = RemoteInput(kind: kind)
         input.applicationEpoch = remoteApplications.selection?.epoch
         input.independentCapsLock = true
@@ -1993,7 +1997,7 @@ public final class MobileViewerSession: ObservableObject {
                 supportsTypeText = hello.typeTextV1 == true
                 hostSupportsRelativeMouse = hello.relativeMouseV1 == true
                 supportsTrackpadGestures = hello.trackpadGesturesV1 == true
-                supportsInputActions = hello.inputActions == true
+                supportsInputActions = hello.supportsInputActions
                 supportsRemoteAudio = hello.remoteAudioV1 == true
                 supportsDisplaySwitching = hello.displaySwitchingV1 == true
                 displays = hello.displays ?? []
@@ -2447,6 +2451,7 @@ public final class MobileViewerSession: ObservableObject {
             case .inputStatus:
                 let feedback = try Wire.readJSON(InputFeedback.self, message.payload)
                 lastInputFeedback = feedback.message
+                if remoteApplications.selection != nil && effectiveCanControl { typingNotice = String(feedback.message.prefix(160)) }
 
             case .typeTextResult:
                 guard supportsTypeText else { return }

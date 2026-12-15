@@ -77,7 +77,11 @@ final class InputSources: @unchecked Sendable {
     }
 
     @MainActor
-    func toggle() async throws -> String {
+    func toggle(whileFocused: () -> Bool = { true }) async throws -> String {
+        func checkFocus() throws {
+            try Task.checkCancellation()
+            guard whileFocused() else { throw DeskError.invalid("远端输入焦点已改变") }
+        }
         try Task.checkCancellation()
         let sources = try access.enabledSources()
         guard let current = access.currentSource() else { throw DeskError.invalid("无法读取家里 Mac 当前输入法") }
@@ -87,13 +91,16 @@ final class InputSources: @unchecked Sendable {
         let token = UUID()
         lock.withLock { generation = token }
         let contextRefresh = target.isChinese ? access.prepareContextRefresh() : nil
+        try checkFocus()
         try access.select(target)
         try await confirm(target, token: token)
+        try checkFocus()
         if let contextRefresh {
             try await contextRefresh.refresh(onFocusExcursionBegan: {
                 self.requiresKeyboardRefocus = true
             }) { self.lock.withLock { self.generation != token } }
             try await confirm(target, token: token)
+            try checkFocus()
         }
         requiresKeyboardRefocus = false
         return target.name

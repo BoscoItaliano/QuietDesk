@@ -26,6 +26,12 @@ func runRemoteApplicationChecks() {
         let hello = try Wire.readJSON(Hello.self, picker.announceCapabilities().message.payload)
         try hello.validateApplicationMode(requested: true)
         try check(hello.providesDisplayState && hello.displays == nil && hello.displaySwitchingV1 == nil, "Exposed display list")
+        try check(hello.inputActions == nil && hello.supportsInputActions && hello.supportsApplicationInputActions,
+                  "Scoped actions must not advertise legacy desktop input")
+        var legacy = hello
+        legacy.applicationInputActionsV1 = nil
+        try legacy.validate()
+        try check(!legacy.supportsInputActions && !legacy.supportsApplicationInputActions, "Enabled actions on an old picker")
         let ordinary = Hello(name: "Test", width: 800, height: 600, settings: StreamSettings(), canControl: false)
         try ordinary.validateApplicationMode(requested: false)
         try rejects("Accepted a normal hello for a restricted connection") { try ordinary.validateApplicationMode(requested: true) }

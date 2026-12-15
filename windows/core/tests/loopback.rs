@@ -999,6 +999,7 @@ async fn a_session_negotiates_streams_controls_and_ends_as_the_macos_roles_do() 
                     live_settings: true,
                     session_pause: true,
                     input_actions: true,
+                    application_input_actions: false,
                     relative_mouse: false,
                     trackpad_gestures: false,
                     clipboard_sync: false,

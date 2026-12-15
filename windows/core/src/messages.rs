@@ -92,6 +92,8 @@ pub struct Hello {
     pub capability_negotiation_v1: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub application_only_v1: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application_input_actions_v1: Option<bool>,
     pub version: i64,
     pub name: String,
     #[serde(rename = "deviceID", default, with = "uuid::serde::hyphenated::option", skip_serializing_if = "Option::is_none")]
@@ -219,6 +221,14 @@ impl DeviceIdentity {
 }
 
 impl Hello {
+    pub fn supports_application_input_actions(&self) -> bool {
+        self.application_input_actions_v1 == Some(true) && self.host_platform.as_deref() == Some("macos") && self.capability_negotiation_v1 == Some(true)
+    }
+
+    pub fn supports_input_actions(&self) -> bool {
+        self.input_actions == Some(true) || (self.application_only_v1 == Some(true) && self.supports_application_input_actions())
+    }
+
     pub fn announce_capabilities(mut self) -> Result<(wire::Message, bool)> {
         self.capability_negotiation_v1 = Some(true);
         let mut extended = wire::Message::json(wire::MessageKind::Hello, &self)?;
@@ -1062,6 +1072,7 @@ mod tests {
         let hello = Hello {
             capability_negotiation_v1: None,
             application_only_v1: None,
+            application_input_actions_v1: None,
             version: 1,
             name: "PC".into(),
             device_id: None,
@@ -1137,6 +1148,14 @@ mod tests {
         .unwrap();
         hello.validate().unwrap();
         assert_eq!(hello.application_only_v1, Some(true));
+        assert!(!hello.supports_input_actions());
+        hello.application_input_actions_v1 = Some(true);
+        hello.validate().unwrap();
+        assert!(hello.supports_input_actions());
+        assert_eq!(hello.input_actions, None);
+        hello.input_actions = Some(true);
+        assert!(hello.validate().is_err());
+        hello.input_actions = None;
         hello.desktop_actions_v1 = Some(true);
         assert!(hello.validate().is_err());
         hello.desktop_actions_v1 = None;

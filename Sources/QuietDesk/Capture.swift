@@ -3081,12 +3081,16 @@ final class InputInjector: @unchecked Sendable {
         engine.setRelativePointerSpansDisplays(spans)
     }
 
-    func receive(_ input: RemoteInput, validated: Bool = false) async throws -> InputFeedback? {
+    func receive(_ input: RemoteInput, validated: Bool = false,
+                 whileFocused: () -> Bool = { true }) async throws -> InputFeedback? {
         if !validated { try input.validate() }
         guard engine.checkTrustedOrRelease() else { return nil }
+        if input.kind == .switchInputSource && !whileFocused() {
+            return InputFeedback(message: "远端输入焦点已改变", capsLocked: engine.currentCapsLocked())
+        }
         if input.kind == .switchInputSource, engine.prepareSwitchInputSource(input) {
             do {
-                let selected = try await engine.inputSources.toggle()
+                let selected = try await engine.inputSources.toggle(whileFocused: whileFocused)
                 guard engine.checkTrustedOrRelease() else { return nil }
                 return InputFeedback(message: "远端输入源已确认：\(selected)", capsLocked: false)
             } catch is CancellationError {

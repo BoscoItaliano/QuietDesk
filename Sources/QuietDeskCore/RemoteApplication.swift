@@ -18,7 +18,16 @@ extension Hello {
                           typeTextV1: true, videoViewportV1: true, hostPlatform: "macos",
                           capabilityNegotiationV1: true)
         hello.applicationOnlyV1 = true
+        hello.applicationInputActionsV1 = true
         return hello
+    }
+
+    public var supportsApplicationInputActions: Bool {
+        applicationInputActionsV1 == true && hostPlatform == "macos" && capabilityNegotiationV1 == true
+    }
+
+    public var supportsInputActions: Bool {
+        inputActions == true || (applicationOnlyV1 == true && supportsApplicationInputActions)
     }
 
     public var providesDisplayState: Bool { displaySwitchingV1 == true || applicationOnlyV1 == true }

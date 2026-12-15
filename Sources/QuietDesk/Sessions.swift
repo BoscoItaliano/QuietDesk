@@ -10,6 +10,7 @@ final class HostInputGate: @unchecked Sendable {
         var permissions: SessionPermissionGate?
         var injector: InputInjector?
         var application: MacApplicationInput?
+        var switchingApplicationInputSource = false
         var unlocker: HostScreenUnlocker?
         var textTyper: HostTextTyper?
     }
@@ -62,7 +63,9 @@ final class HostInputGate: @unchecked Sendable {
         let destination = candidate?.destination(for: item.input)
         return try lock.withLock {
             let input = item.input
-            guard state.sessionReady, !state.desktopActionRunning else { return nil }
+            // TCP waits for the source switch. Ignore concurrent motion datagrams while
+            // the input-context panel temporarily owns focus, without releasing the keyboard.
+            guard state.sessionReady, !state.desktopActionRunning, !state.switchingApplicationInputSource else { return nil }
             if (state.unlocker?.typing == true || state.textTyper?.typing == true),
                [.keyDown, .keyUp, .flags].contains(input.kind) { return nil }
             if input.kind == .scroll {
@@ -246,18 +249,38 @@ final class HostSession {
         return tasks
     }
 
-    func switchInputSource(_ input: RemoteInput, permission: SessionPermissionTicket?) async throws -> InputFeedback? {
+    func switchInputSource(_ input: RemoteInput, permission: SessionPermissionTicket?,
+                           applicationAllowed: @escaping @MainActor () -> Bool) async throws -> InputFeedback? {
         let state = inputGate.snapshot()
-        guard state.canInject, inputGate.allowsManagedTraffic(), !state.desktopActionRunning, let gate = state.permissions, let permission,
-              gate.perform(permission, requiring: .input, {}), let injector = state.injector else { return nil }
-        guard !applications.scoped, state.application == nil, input.applicationEpoch == nil else {
-            return InputFeedback(message: "远程应用中不能切换系统输入源", capsLocked: false)
+        guard input.kind == .switchInputSource, sourceSwitchTask == nil, let permission,
+              let injector = state.injector, state.application?.epoch == input.applicationEpoch else { return nil }
+        let application = state.application
+        func authorized() -> Bool {
+            let current = inputGate.snapshot()
+            guard current.canInject, !current.desktopActionRunning, inputGate.allowsManagedTraffic(),
+                  current.injector === injector, current.application === application,
+                  current.permissions?.perform(permission, requiring: .input, {}) == true else { return false }
+            if application == nil { return !applications.scoped }
+            return applications.active?.input === application && applications.active?.focused == true
+                && !applications.awaitingBinding && !applications.switching
+                && current.textTyper?.typing != true && current.unlocker?.typing != true && applicationAllowed()
         }
-        let task = Task { try await injector.receive(input, validated: true) }
+        guard authorized() else { return nil }
+        if application != nil { inputGate.update { $0.switchingApplicationInputSource = true } }
+        let task = Task<InputFeedback?, Error> { @MainActor in
+            try Task.checkCancellation()
+            guard authorized() else { return nil }
+            return try await injector.receive(input, validated: true) {
+                authorized() && (application?.accepts(input) ?? true)
+            }
+        }
         sourceSwitchTask = task
-        defer { sourceSwitchTask = nil }
+        defer {
+            sourceSwitchTask = nil
+            if application != nil { inputGate.update { $0.switchingApplicationInputSource = false } }
+        }
         let feedback = try await task.value
-        return inputGate.snapshot().canInject ? feedback : nil
+        return authorized() ? feedback : nil
     }
 
     func suspendInput() {

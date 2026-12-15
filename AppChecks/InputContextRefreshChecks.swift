@@ -72,6 +72,20 @@ private struct InputContextRefreshChecks {
             try require(probe.current == probe.english && probe.captures == 1 && focus.activations == 1,
                         "Switching back to ASCII unexpectedly refreshed focus")
         }
+        await run("The selected window must still own keyboard focus after restoring its application") {
+            let focus = FocusProbe()
+            let refresh = InputSourceContextRefresh(access: focus) { await Task.yield() }
+            let sources = InputSources(access: ContextSourceProbe(refresh: refresh)) { await Task.yield() }
+            let injector = InputInjector(bounds: .zero, isTrusted: { true }, postEvent: { _ in
+                fatalError("Unexpected system key event")
+            }, inputSources: sources, capsLockState: { false })
+            let input = RemoteInput(kind: .switchInputSource)
+            let denied = try await injector.receive(input, whileFocused: { false })
+            try require(denied?.message.contains("焦点") == true && focus.activations == 0, "Inactive window selected a source")
+            let lost = try await injector.receive(input, whileFocused: { focus.restores == 0 })
+            try require(lost?.message.contains("焦点") == true && focus.restores == 1 && sources.requiresKeyboardRefocus,
+                        "Switch succeeded after a sibling took focus")
+        }
         await run("Delayed activation and restoration are observed before completing the switch") {
             let focus = FocusProbe(); focus.activatesImmediately = false; focus.restoresImmediately = false
             var turns = 0

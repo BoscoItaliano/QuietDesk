@@ -474,7 +474,7 @@ struct MobileOperationsPanel: View {
                     SessionRow(title: "剪贴板与文件", chevron: true) { page = .clipboard }
                     SessionDivider()
                 }
-                if session.effectiveCanControl && session.supportsInputActions && !session.remoteApplications.scoped {
+                if session.canSwitchInputSource {
                     SessionRow(title: "切换远端输入源") { session.sendInputAction(.switchInputSource) }
                     SessionDivider()
                 }

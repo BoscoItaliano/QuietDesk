@@ -195,6 +195,7 @@ pub enum ViewerEvent {
         live_settings: bool,
         session_pause: bool,
         input_actions: bool,
+        application_input_actions: bool,
         relative_mouse: bool,
         trackpad_gestures: bool,
         clipboard_sync: bool,
@@ -1158,7 +1159,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 feedback.device.index()?;
                 self.platform.event(ViewerEvent::GamepadFeedback(feedback));
             }
-            MessageKind::InputStatus if hello.input_actions == Some(true) => {
+            MessageKind::InputStatus if hello.supports_input_actions() => {
                 let feedback: InputFeedback = message.read_json()?;
                 if let Some(deadline) = self.input_reply_deadline
                     && !self.waiting_for_input_echo
@@ -1175,7 +1176,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     }
                 }
             }
-            MessageKind::Pong if hello.input_actions == Some(true) => {
+            MessageKind::Pong if hello.supports_input_actions() => {
                 if message.payload == input_echo(self.input_echo_sequence) {
                     self.waiting_for_input_echo = false;
                 }
@@ -1376,7 +1377,8 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             stream,
             live_settings,
             session_pause: hello.session_pause == Some(true),
-            input_actions: hello.input_actions == Some(true),
+            input_actions: hello.supports_input_actions(),
+            application_input_actions: hello.supports_application_input_actions(),
             relative_mouse: hello.relative_mouse_v1 == Some(true),
             trackpad_gestures: hello.trackpad_gestures_v1 == Some(true),
             type_text: hello.type_text_v1 == Some(true),
@@ -1398,7 +1400,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         {
             self.peer.send(&identity.message()?)?;
         }
-        if hello.input_actions == Some(true) {
+        if hello.supports_input_actions() {
             self.peer.order_input_echoes(MessageKind::Pong);
         }
         if hello.session_termination_v1 == Some(true) {
@@ -2413,7 +2415,9 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             return Ok(());
         }
         if self.application.blocks_input()
-            || (self.application.scoped() && (input.relative_mouse == Some(true) || input.kind == crate::messages::InputKind::SwitchInputSource))
+            || (self.application.scoped()
+                && (input.relative_mouse == Some(true)
+                    || (input.kind == crate::messages::InputKind::SwitchInputSource && !hello.supports_application_input_actions())))
         {
             return Ok(());
         }
@@ -2425,7 +2429,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         if input.kind.is_gesture() && hello.trackpad_gestures_v1 != Some(true) {
             return Ok(());
         }
-        if hello.input_actions != Some(true) {
+        if !hello.supports_input_actions() {
             if input.kind.action().is_some() {
                 return Ok(());
             }

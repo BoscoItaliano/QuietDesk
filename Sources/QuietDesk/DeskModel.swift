@@ -1731,7 +1731,11 @@ final class DeskModel: ObservableObject, Identifiable {
             var input = value
             input.managedInputEpoch = self.viewerSession.managedInputEpoch
             input.applicationEpoch = self.viewerApplications.selection?.epoch
-            if self.viewerApplications.scoped && (input.relativeMouse == true || input.kind == .switchInputSource) { return }
+            if self.viewerApplications.scoped && input.relativeMouse == true { return }
+            if input.kind == .switchInputSource && !self.viewerApplications.allowsInputSourceSwitch {
+                self.showRemoteTypingNotice("更新被控 Mac 上的 QuietDesk 后，可在远程应用中切换输入法")
+                return
+            }
             if input.kind == .switchInputSource || input.kind == .toggleCapsLock {
                 guard self.supportsInputActions else { return }
             }
@@ -2157,7 +2161,7 @@ final class DeskModel: ObservableObject, Identifiable {
             }
         }
         if capsLockRunning != canvas.capsLockMonitor.isRunning { capsLockRunning = canvas.capsLockMonitor.isRunning }
-        canvas.usesCapsLockActions = capsLockRunning && supportsInputActions && effectiveViewerCanControl && !sessionInputSuspended && !desktopActionWorking
+        refreshCapsLockActions()
         let outdated = "远端版本较旧，请更新家里 Mac 后使用 Caps Lock 切换输入法"
         if connected, !supportsInputActions, inputStatus != outdated { inputStatus = outdated }
     }
@@ -2258,7 +2262,6 @@ final class DeskModel: ObservableObject, Identifiable {
             }
         }
         refreshViewerControl()
-        canvas.usesCapsLockActions = capsLockRunning && capsLockEnabled && supportsInputActions && effectiveViewerCanControl && !sessionInputSuspended && !desktopActionWorking
         if connected {
             status = locked
                 ? "已连接 · 已开启本机仅观看防误触锁定"
@@ -4616,6 +4619,7 @@ final class DeskModel: ObservableObject, Identifiable {
                             main10EncodeColorV1: streamer.allowsMain10PQ ? .main10PQ : nil,
                             inputOnlyV1: roomID == nil ? true : nil)
                         announcement.presentationV1 = roomID == nil ? nil : true
+                        announcement.applicationInputActionsV1 = roomID == nil ? true : nil
                         let hello = try announcement.announceCapabilities()
                         self.refreshHostToolPermissions()
                         host.extensions.beginHost(advertised: hello.advertised, limitingTo: host.applications.allowedCapabilities)
@@ -4825,7 +4829,10 @@ final class DeskModel: ObservableObject, Identifiable {
                     }
                     do {
                         if let (input, permission) = sourceSwitch {
-                            if let feedback = try await self.hostSession.switchInputSource(input, permission: permission) {
+                            let host = self.hostSession
+                            if let feedback = try await host.switchInputSource(input, permission: permission, applicationAllowed: {
+                                self.applicationAccess(host, control: true)
+                            }) {
                                 candidate.send(try Wire.json(.inputStatus, feedback))
                             }
                         } else if activeInputGate.allowsManagedTraffic() || message.kind == .controlStatus || message.kind == .sessionTermination {
@@ -6532,8 +6539,27 @@ final class DeskModel: ObservableObject, Identifiable {
         }
     }
 
+    var canSwitchApplicationInputSource: Bool {
+        connected && supportsInputActions && viewerApplications.selection != nil
+            && viewerApplications.allowsInputSourceSwitch && effectiveViewerCanControl
+            && !sessionInputSuspended && !remoteTypingWorking && !desktopActionWorking
+    }
+
+    func switchApplicationInputSource() {
+        guard canSwitchApplicationInputSource else { return }
+        var input = RemoteInput(kind: .switchInputSource)
+        input.independentCapsLock = true
+        canvas.onInput?(input)
+    }
+
+    private func refreshCapsLockActions() {
+        canvas.usesCapsLockActions = capsLockRunning && capsLockEnabled && supportsInputActions
+            && effectiveViewerCanControl && !sessionInputSuspended && !desktopActionWorking
+    }
+
     private func refreshViewerControl() {
         canvas.canControl = effectiveViewerCanControl
+        refreshCapsLockActions()
         reconcileInputOnly()
         refreshSystemShortcutCapture()
     }
@@ -7128,8 +7154,6 @@ final class DeskModel: ObservableObject, Identifiable {
             viewer.controlHandoff.register(in: viewer.extensions, viewer: true, changed: { [weak self] in
                 guard let self else { return }
                 self.refreshViewerControl()
-                self.canvas.usesCapsLockActions = self.capsLockRunning && self.capsLockEnabled
-                    && self.supportsInputActions && self.effectiveViewerCanControl && !self.sessionInputSuspended && !self.desktopActionWorking
                 self.objectWillChange.send()
             }, withdrawn: { [weak self] in
                 self?.canvas.releaseControl()
@@ -7159,8 +7183,6 @@ final class DeskModel: ObservableObject, Identifiable {
                 if removed.contains(.input) || !self.effectiveViewerCanControl { self.canvas.releaseControl() }
                 self.refreshViewerControl()
                 if self.viewerMayViewVideo { self.sendNextSessionPause() }
-                self.canvas.usesCapsLockActions = self.capsLockRunning && self.capsLockEnabled
-                    && self.supportsInputActions && self.effectiveViewerCanControl && !self.sessionInputSuspended && !self.desktopActionWorking
                 self.objectWillChange.send()
             })
         }
@@ -8477,7 +8499,6 @@ final class DeskModel: ObservableObject, Identifiable {
             canControl = permission.canControl
             viewerTerminal.accessChanged()
             refreshViewerControl()
-            canvas.usesCapsLockActions = capsLockRunning && capsLockEnabled && supportsInputActions && effectiveViewerCanControl && !sessionInputSuspended && !desktopActionWorking
             if managedIdleLocked { return }
             status = !permission.canControl
                 ? "已连接 · 仅观看（被控端已关闭控制权限或辅助功能未生效）"
@@ -8693,7 +8714,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 clipboardStatus = "对端版本较旧，可使用手动文字同步；图片和文件需两端升级到 0.3.0"
             }
             canControl = hello.canControl
-            supportsInputActions = hello.inputActions == true
+            supportsInputActions = hello.supportsInputActions
             canvas.canControl = effectiveViewerCanControl
             controlStatusUpdatesEnabled = hello.controlStatusUpdates == true
             if controlStatusUpdatesEnabled { peer.send(Message(.controlStatus)) }
@@ -8997,6 +9018,7 @@ final class DeskModel: ObservableObject, Identifiable {
         case .inputStatus:
             guard viewerSession.helloReceived, supportsInputActions else { throw DeskError.invalid("不支持的键盘状态消息") }
             inputStatus = try Wire.readJSON(InputFeedback.self, message.payload).message
+            if viewerApplications.selection != nil { showRemoteTypingNotice(String(inputStatus.prefix(160))) }
         case .streamSettingsResult:
             guard viewerSession.helloReceived, supportsLiveSettings, var tuning = videoTuning else { throw DeskError.invalid("对端不支持动态画质") }
             let result = try Wire.readJSON(StreamSettingsResult.self, message.payload)
@@ -10346,7 +10368,7 @@ final class DeskModel: ObservableObject, Identifiable {
             hostSession.serialBridge.accessChanged()
         }
         refreshSystemShortcutCapture()
-        canvas.usesCapsLockActions = capsLockRunning && capsLockEnabled && supportsInputActions && effectiveViewerCanControl && !sessionInputSuspended && !desktopActionWorking
+        refreshCapsLockActions()
         canvas.pointerInputSuspended = sessionInputSuspended || desktopActionWorking
         if mode == .viewer { viewerSession.audioPlayer?.setPaused(sessionInputSuspended || inputOnlyActive) }
         refreshClipboardFocus()
@@ -10859,6 +10881,9 @@ final class DeskModel: ObservableObject, Identifiable {
                 let updated = MacApplicationLayout.resolve(pid: layout.pid, windowID: layout.windowID,
                                                             display: layout.display, windows: windows)
                 let focused = active.target.owner.isActive && updated == layout && active.input.isFocused(in: windows)
+                // A Chinese input source can need a brief trip through our focus panel.
+                // Window replacement and access revocation must still take effect immediately.
+                if updated == layout && host.inputGate.snapshot().switchingApplicationInputSource { continue }
                 if focused != host.applications.active?.focused {
                     if !focused { host.suspendInput() }
                     host.applications.active?.focused = focused

@@ -467,7 +467,7 @@ final class SyntheticMacHost {
                 self.state.update { $0.peer = peer; $0.media = media; $0.clipboard = hostClip }
                 self.startTimer()
 
-                let hello = applicationOnly ? Hello.applicationPicker(name: "Synthetic Mac", settings: applied.settings,
+                var hello = applicationOnly ? Hello.applicationPicker(name: "Synthetic Mac", settings: applied.settings,
                     canControl: true, deviceID: self.hostDeviceID) : Hello(
                     name: "移动端互通检查主机",
                     width: applied.width,
@@ -508,7 +508,8 @@ final class SyntheticMacHost {
                     hostPlatform: "macos"
                 )
                 if let macTools = self.macTools {
-                    DispatchQueue.main.async {
+                    hello.applicationInputActionsV1 = true
+                    DispatchQueue.main.async { [hello] in
                         macTools.registerApplications(peer: peer, host: self)
                         macTools.begin(peer: peer)
                         if let handshake = try? hello.announceCapabilities() { peer.send(handshake.message) }
@@ -1660,7 +1661,9 @@ private func checkAndroidRemoteApplication(_ dylibPath: String, requested: Bool 
     }
     try require(event("connected")?["applicationOnly"] as? Bool == only && host.state.get().requestedApplicationOnly == requested,
                 "Android used the wrong TLS role or discarded the host restriction")
+    try require(event("connected")?["applicationInputActions"] as? Bool == true, "Android lost scoped keyboard support")
     if only {
+        try send(["op": "inputAction", "action": "switchInputSource"])
         try send(["op": "typeText", "text": "early", "submitReturn": false])
         try send(["op": "androidKey", "keyCode": 31, "down": true, "repeat": false, "metaState": 0, "stickyFlags": 0])
         try send(["op": "pause", "paused": true])
@@ -1680,11 +1683,14 @@ private func checkAndroidRemoteApplication(_ dylibPath: String, requested: Bool 
     }
     try send(["op": "androidKey", "keyCode": 31, "down": true, "repeat": false, "metaState": 0, "stickyFlags": 0])
     try send(["op": "androidKey", "keyCode": 31, "down": false, "repeat": false, "metaState": 0, "stickyFlags": 0])
+    try send(["op": "inputAction", "action": "switchInputSource"])
     try send(["op": "typeText", "text": "窗口测试", "submitReturn": false])
     try waitUntil("Android key and text carry the Mac window scope") {
         poll()
         let state = host.state.get()
         return state.receivedInputs.contains { $0.kind == .keyDown && $0.applicationEpoch == scope.epoch }
+            && state.receivedInputs.contains { $0.kind == .switchInputSource && $0.applicationEpoch == scope.epoch }
+            && event("inputStatus")?["message"] as? String == "ABC"
             && state.typingEpochs.last == scope.epoch
     }
     if only {
@@ -1701,7 +1707,14 @@ private func checkAndroidRemoteApplication(_ dylibPath: String, requested: Bool 
     }
     try list()
     try transition(.init(.select, applicationID: app.id, activate: true))
-    try require(fixture.selectedApplication?.name == app.name && fixture.selectedApplication?.windowTitle == nil, "Android failed app selection")
+    guard let next = fixture.selectedApplication, next.name == app.name, next.windowTitle == nil, next.epoch != scope.epoch else {
+        throw MobileCheckFailure("Android failed app selection")
+    }
+    try send(["op": "inputAction", "action": "switchInputSource"])
+    try waitUntil("Android switches input source using the new app scope") {
+        poll()
+        return host.state.get().receivedInputs.contains { $0.kind == .switchInputSource && $0.applicationEpoch == next.epoch }
+    }
     host.state.get().peer?.close("Synthetic App Closed", retryable: true)
     try waitUntil("Scoped Android session ends without retry") {
         poll()
@@ -1735,6 +1748,7 @@ private func checkMobileRemoteApplication(requested: Bool = false, forced: Bool 
         viewer.setSceneBackgrounded(true)
         viewer.setSceneBackgrounded(false)
         viewer.click(normX: 0.2, normY: 0.3)
+        viewer.sendInputAction(.switchInputSource)
         RunLoop.current.run(until: Date().addingTimeInterval(0.25))
         let before = host.state.get()
         try require(apps.needsSelection && viewer.requiresApplicationOnly && !viewer.effectiveCanControl
@@ -1775,12 +1789,16 @@ private func checkMobileRemoteApplication(requested: Bool = false, forced: Bool 
     guard let scope = apps.selection, let peer = host.state.get().peer else { throw MobileCheckFailure("Missing Mac selection") }
     try require(scope == fixture.selectedApplication && scope.windowTitle == "Fixture B", "Wrong selected window")
     viewer.click(normX: 0.25, normY: 0.75)
+    try require(viewer.canSwitchInputSource, "Missing iOS input source action on focused window")
+    viewer.sendInputAction(.switchInputSource)
     viewer.sendPhysicalKey(keyCode: 0, down: true)
     viewer.sendPhysicalKey(keyCode: 0, down: false)
     viewer.sendCommittedText("窗口测试", composed: true)
     try waitUntil("Mac host receives scoped iOS pointer, key and Chinese input") {
         let state = host.state.get()
         return state.receivedInputs.contains { $0.kind == .down && $0.applicationEpoch == scope.epoch }
+            && state.receivedInputs.contains { $0.kind == .switchInputSource && $0.applicationEpoch == scope.epoch }
+            && viewer.lastInputFeedback == "ABC"
             && state.receivedInputs.contains { $0.kind == .keyDown && $0.applicationEpoch == scope.epoch }
             && state.typingEpochs.last == scope.epoch
     }
@@ -1788,10 +1806,17 @@ private func checkMobileRemoteApplication(requested: Bool = false, forced: Bool 
     peer.send(try RemoteApplicationResponse.state(.init(epoch: scope.epoch, name: scope.name,
         windowTitle: scope.windowTitle, focused: false), id: nil).message())
     try waitUntil("iOS blocks input when the host changes focus") { !viewer.effectiveCanControl }
+    try require(!viewer.canSwitchInputSource, "Unfocused iOS window offered input switching")
     let first = host.state.get().activeStreamID
     try selectApplication(window: false)
     try verifyTransition(first)
-    try require(apps.selection?.windowTitle == nil && apps.selection?.epoch != scope.epoch, "Wrong app scope")
+    guard let next = apps.selection, next.windowTitle == nil, next.epoch != scope.epoch else {
+        throw MobileCheckFailure("Wrong app scope")
+    }
+    viewer.sendInputAction(.switchInputSource)
+    try waitUntil("iOS switches input source using the new app scope") {
+        host.state.get().receivedInputs.contains { $0.kind == .switchInputSource && $0.applicationEpoch == next.epoch }
+    }
     let second = host.state.get().activeStreamID
     apps.desktop()
     if only {

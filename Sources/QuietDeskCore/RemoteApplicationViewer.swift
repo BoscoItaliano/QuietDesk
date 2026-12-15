@@ -44,6 +44,8 @@ public final class RemoteApplicationViewer: ObservableObject {
     public var needsSelection: Bool { applicationOnly && selection == nil }
     public var scoped: Bool { applicationOnly || selection != nil || switching || waitingForFrame }
     public var blocksInput: Bool { needsSelection || switching || waitingForFrame || selection?.focused == false }
+    private var applicationInputActions = false
+    public var allowsInputSourceSwitch: Bool { !blocksInput && (!scoped || applicationInputActions) }
     public var mayLaunch: Bool { canLaunch?() == true }
     public var busy: Bool { switching || waitingForFrame }
 
@@ -66,6 +68,7 @@ public final class RemoteApplicationViewer: ObservableObject {
     /// Called before the capability offer. Both a viewer request and a host policy are binding.
     public func configure(hello: Hello, requested: Bool) throws {
         try hello.validateApplicationMode(requested: requested)
+        applicationInputActions = hello.supportsApplicationInputActions
         if hello.applicationOnlyV1 == true {
             guard let extensions, extensions.capabilities == nil else {
                 throw DeskError.invalid("当前连接不支持仅应用模式")
@@ -268,6 +271,7 @@ public final class RemoteApplicationViewer: ObservableObject {
         agreementTimer?.cancel()
         agreementTimer = nil
         applicationOnly = false
+        applicationInputActions = false
         clearList()
         switchTimer?.cancel()
         switchTimer = nil

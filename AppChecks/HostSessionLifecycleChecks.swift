@@ -25,6 +25,19 @@ private final class EventLog: @unchecked Sendable {
     func snapshot() -> [CGEventType] { lock.withLock { events } }
 }
 
+@MainActor
+private final class ApplicationSourceProbe: InputSourceAccess {
+    let english = KeyboardSource(id: "abc", name: "ABC", isChinese: false, isASCII: true)
+    let chinese = KeyboardSource(id: "pinyin", name: "拼音", isChinese: true, isASCII: false)
+    var selections: [KeyboardSource] = []
+    var afterSelect: (() -> Void)?
+
+    func enabledSources() throws -> [KeyboardSource] { [english, chinese] }
+    func currentSource() -> KeyboardSource? { selections.last ?? english }
+    func select(_ source: KeyboardSource) throws { selections.append(source); afterSelect?() }
+    func prepareContextRefresh() -> InputSourceContextRefresh? { nil }
+}
+
 @main
 private struct HostSessionLifecycleChecks {
     @MainActor
@@ -32,6 +45,7 @@ private struct HostSessionLifecycleChecks {
         try require(Bundle.main.bundleIdentifier == "local.quietdesk.checks.host-session", "Isolated check bundle is missing")
         try checkInputAndIdentity()
         try checkApplicationScope()
+        try await checkApplicationInputSource()
         try checkUnattendedWindows()
         try await checkApplicationOnly()
         try await checkRapidStopAndRetry()
@@ -139,6 +153,56 @@ private struct HostSessionLifecycleChecks {
     }
 
     @MainActor
+    private static func checkApplicationInputSource() async throws {
+        let window = MacApplicationWindow(id: 5, pid: 7, bounds: CGRect(x: 0, y: 0, width: 600, height: 400), layer: 0)
+        let layout = MacApplicationLayout.resolve(pid: 7, windowID: window.id, display: window.bounds, windows: [window])!
+        let host = HostSession(applicationOnly: true)
+        let gate = host.inputGate
+        let permissions = SessionPermissionGate(binding: .init(actorID: "viewer", targetID: "host"), permissions: [.view, .input])
+        let events = EventLog()
+        let scope = MacApplicationInput(layout: layout, active: { true }, visible: { [window] }, deliver: { events.post($0) })
+        let target = MacApplicationSources.Target(owner: .current, name: "Fixture", windowID: window.id, title: "Doc", approval: nil)
+        host.applications.active = .init(target: target, input: scope, displayID: 1, focused: true)
+        let probe = ApplicationSourceProbe()
+        let sources = InputSources(access: probe) { await Task.yield() }
+        gate.update {
+            $0.sessionReady = true
+            $0.canInject = true
+            $0.permissions = permissions
+            $0.application = scope
+            $0.injector = InputInjector(concurrentBounds: window.bounds, isTrusted: { true }, postEvent: { events.post($0) },
+                                        inputSources: sources, capsLockState: { false }, pointerLocation: { nil })
+        }
+        let permission = gate.authorizeInput(epoch: nil, applicationEpoch: scope.epoch)
+        var input = RemoteInput(kind: .switchInputSource)
+        func send(allowed: Bool = true) async throws -> InputFeedback? {
+            try await host.switchInputSource(input, permission: permission, applicationAllowed: { allowed })
+        }
+        try require(try await send() == nil, "Desktop action leaked into a window")
+        input.applicationEpoch = UUID()
+        try require(try await send() == nil, "Stale window changed source")
+        input.applicationEpoch = scope.epoch
+        try require(try await send(allowed: false) == nil, "Revoked window grant changed source")
+        host.applications.active?.focused = false
+        try require(try await send() == nil, "Background window changed source")
+        host.applications.active?.focused = true
+        host.applications.awaitingBinding = true
+        try require(try await send() == nil && probe.selections.isEmpty, "Unbound window changed source")
+        host.applications.awaitingBinding = false
+        var guarded = false
+        probe.afterSelect = { guarded = gate.snapshot().switchingApplicationInputSource }
+        try require(try await send()?.message.contains("拼音") == true, "Window could not select Pinyin")
+        try require(guarded && !gate.snapshot().switchingApplicationInputSource, "Incorrect input focus guard lifetime")
+        try require(try await send()?.message.contains("ABC") == true, "Window could not return to ABC")
+        probe.afterSelect = { permissions.replace(.view) }
+        try require(try await send() == nil, "Confirmed input switch after control was revoked")
+        try require(try await send() == nil && probe.selections == [probe.chinese, probe.english, probe.chinese]
+                    && !gate.snapshot().switchingApplicationInputSource && events.snapshot().isEmpty,
+                    "A revoked grant selected another source or injected a global shortcut")
+        print("PASS scoped input source selection, stale window, focus, pending binding and mid-switch revocation")
+    }
+
+    @MainActor
     private static func checkApplicationScope() throws {
         let screen = CGRect(x: -1800, y: -100, width: 1800, height: 1100)
         let a = MacApplicationWindow(id: 5, pid: 7, bounds: .init(x: -1700, y: 100, width: 600, height: 400), layer: 0)
@@ -185,7 +249,9 @@ private struct HostSessionLifecycleChecks {
         try require(!single.permits(tap, windows: [a, cover], hitTest: { _ in cover.id }), "AppKit hit a foreign window")
         try require(!single.permits(tap, windows: [a], hitTest: { _ in nil }), "Missing hit fell back to a window rectangle")
         try require(!single.permits(.init(kind: .keyDown), windows: [b, a]), "A sibling received focused keyboard input")
-        try require(!single.permits(.init(kind: .switchInputSource), windows: [a]), "Changed global input source")
+        try require(single.permits(.init(kind: .switchInputSource), windows: [a])
+                    && !single.permits(.init(kind: .switchInputSource), windows: [b, a]),
+                    "Input source selection did not follow keyboard focus")
         let controls = MacApplicationWindow(id: 10, pid: 7, bounds: CGRect(x: -1694, y: 106, width: 66, height: 20), layer: 0)
         let outside = MacApplicationWindow(id: 11, pid: 7, bounds: CGRect(x: -450, y: 0, width: 66, height: 20), layer: 0)
         try require(single.keyboardWindow(in: [controls, a], confirmFocus: { true }) == a
