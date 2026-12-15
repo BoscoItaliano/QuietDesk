@@ -32,6 +32,9 @@ public final class DeviceDetailsActivity extends Activity {
     private boolean more;
     private DeviceDirectory directory;
     private SiteWake wake;
+    private WindowsBootCheck boot;
+    private final Runnable expiry = this::render;
+    private boolean resumed;
     private final AccountManager.Listener updates = (state, error) -> {
         directory.reconcile(state);
         wake.reconcile(state);
@@ -57,6 +60,7 @@ public final class DeviceDetailsActivity extends Activity {
         savedRecord = getIntent().getStringExtra(SessionActivity.EXTRA_RECORD_ID);
         directory = new DeviceDirectory(this, this::render);
         wake = new SiteWake(this);
+        boot = new WindowsBootCheck(route, AccountManager.get(this), this::render);
         LinearLayout root = ui.vertical();
         root.setBackgroundColor(ui.page);
         LinearLayout header = ui.horizontal();
@@ -86,11 +90,15 @@ public final class DeviceDetailsActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        resumed = true;
         wake.resume(AccountManager.get(this).state());
         render();
     }
 
     @Override protected void onPause() {
+        resumed = false;
+        content.removeCallbacks(expiry);
+        boot.stop();
         wake.stop();
         super.onPause();
     }
@@ -110,7 +118,9 @@ public final class DeviceDetailsActivity extends Activity {
     }
 
     private void render() {
-        if (isFinishing()) return;
+        if (isFinishing() || !resumed) return;
+        content.removeCallbacks(expiry);
+        WindowsBootCheck.Status service = boot.reconcile();
         JSONObject peer = current();
         content.removeAllViews();
         heading.setText(more ? "更多工具" : peer == null ? "设备详情" : name(peer));
@@ -121,6 +131,12 @@ public final class DeviceDetailsActivity extends Activity {
         boolean available = DeviceRoute.available(peer);
         boolean online = peer.optBoolean("online");
         String status = (online ? "● 在线  ·  " : "○ ") + AccountActivity.deviceStatus(peer);
+        long now = System.currentTimeMillis();
+        long expires = WindowsBootCheck.expires(peer, now / 1000);
+        if (expires > 0) {
+            status = online ? status + "  ·  开机服务在线" : "开机服务在线  ·  桌面离线";
+            content.postDelayed(expiry, Math.max(1, expires * 1000 - now));
+        }
         content.addView(ui.text(status, 15, online ? ui.success : ui.muted, true));
         if (!more) {
             Button desktop = ui.button(available ? "进入桌面  ›" : AccountActivity.deviceStatus(peer), true);
@@ -159,6 +175,16 @@ public final class DeviceDetailsActivity extends Activity {
             action("进入桌面", available, () -> startDesktop(false));
             action("观看模式", available, () -> startDesktop(true));
             action("文件传输", available, this::openFiles);
+            if (service != null) {
+                action(service == WindowsBootCheck.Status.WAITING ? "正在检查开机服务… 取消等待" : "检查开机服务", true, boot::toggle);
+                String result = switch (service) {
+                    case WAITING -> "正在等待 Windows 服务签名回应，最多 45 秒。此检查不会开启共享。";
+                    case RESPONDED -> "开机服务已响应。进入桌面仍需可用的屏幕共享和单独授权。";
+                    case FAILED -> "未确认开机服务响应。请检查 Windows 受管版和账号连接。";
+                    default -> "";
+                };
+                if (!result.isEmpty()) add(ui.text(result, 14, ui.muted, false));
+            }
             if (wake.available(peer)) action("唤醒与站点", true, () -> {
                 JSONObject live = current();
                 if (live != null) wake.open(ui, live);
