@@ -8,6 +8,8 @@ Open **设置 → 软件更新** in the managed edition to see the latest state 
 
 In **本机共享 → 后台与传输**, enable **登录 Windows 后在后台启动** for the Windows user who will share the desktop. Start sharing and wait for the listening status. The next background launch for that user on that PC can restore the same sharing mode. Account-only sharing requires the original account, server and device. Stopping sharing clears that edition's consent. The ordinary and managed editions keep separate consent records and respect each other's startup registrations. Turn off startup in the previous edition before switching.
 
+At sign-in, automatic sharing waits for the original user's unlocked console desktop and a working [Windows session notification registration](https://learn.microsoft.com/en-us/windows/win32/api/wtsapi32/nf-wtsapi32-wtsregistersessionnotification). If registration fails, the desktop app retries with a delay starting at one second and increasing to 30 seconds. Before publishing the restored listener, the app rechecks the startup registration, sharing consent and identity. If they have changed, review the settings and start sharing again. The machine service can respond to a boot check while the desktop is still unavailable.
+
 Before uninstalling, users who enabled sign-in startup should turn it off in their own profile. The uninstaller only removes an exact registration for the managed executable in the Windows account running the uninstaller.
 
 ## Enable a machine identity
@@ -107,6 +109,8 @@ The service accepts stop and shutdown through SCM. Its status file exposes enrol
 ## Desktop interruption and reconnect
 
 The desktop app grants each authenticated desktop connection a lease for its Windows logon on the active physical console. A new connection uses the existing pairing or account authorization checks and takes a fresh desktop lease. RDP sessions and unverified desktops wait. The service continues to report SCM status independently of desktop availability.
+
+When the Windows viewer receives a final host notice it retires the previous input and picture before waiting for transport cleanup. A transient transport failure retains the existing reconnect policy. The experimental [desktop transition protocol](../protocol/DesktopTransition.md) is disabled for ordinary connections. Neither installer enables pre-sign-in control or continuation across sign-in.
 
 | Windows observation | Screen and input | Return path |
 | --- | --- | --- |
