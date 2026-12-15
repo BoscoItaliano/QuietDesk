@@ -159,7 +159,7 @@ final class ApprovalTransportFramer: NWProtocolFramerImplementation {
                     let key = PairingKey(data: saved.data, approvedConnectionID: id, scope: saved.scope)
                     if key.scope == .full {
                         fullKey = key
-                    } else if !installTLS(framer, key: key, roles: [.control, .video, .bulk]) {
+                    } else if !installTLS(framer, key: key, roles: [.control, .video, .bulk, .applicationOnly]) {
                         return fail(framer)
                     }
                 }

@@ -99,6 +99,7 @@ public final class Peer {
     var localNetworkClassification: Bool? { usesProxy ? false : localNetworkStatus.read(connection.currentPath) }
     private let connection: NWConnection
     private let usesProxy: Bool
+    private let requireApplicationOnly: Bool
     private var closed = false
     private var started = false
     private var isMapping = false
@@ -151,10 +152,11 @@ public final class Peer {
         }
     }
 
-    public init(connection: NWConnection, idleTimeout: TimeInterval = 30, handshakeTimeout: TimeInterval = 15, heartbeatInterval: TimeInterval = 5, diagnostics: PerformanceDiagnostics? = nil, transportDiagnosticsSupported: Bool = true, qos: DispatchQoS = .userInteractive, usesProxy: Bool = false) {
+    public init(connection: NWConnection, idleTimeout: TimeInterval = 30, handshakeTimeout: TimeInterval = 15, heartbeatInterval: TimeInterval = 5, diagnostics: PerformanceDiagnostics? = nil, transportDiagnosticsSupported: Bool = true, qos: DispatchQoS = .userInteractive, usesProxy: Bool = false, requireApplicationOnly: Bool = false) {
         queue = DispatchQueue(label: "quietdesk.peer", qos: qos)
         self.connection = connection
         self.usesProxy = usesProxy
+        self.requireApplicationOnly = requireApplicationOnly
         self.idleTimeout = idleTimeout
         self.handshakeTimeout = handshakeTimeout
         self.heartbeatInterval = heartbeatInterval
@@ -215,7 +217,13 @@ public final class Peer {
                         handler(self.connection)
                         return
                     }
-                    self.isScreenWall = MediaSecureTransport.negotiatedRole(on: connection) == .screenWall
+                    let role = MediaSecureTransport.negotiatedRole(on: connection)
+                    // A legacy listener may complete TLS with no ALPN. Stop before reading its first message.
+                    if self.requireApplicationOnly && role != .applicationOnly {
+                        self.finish("对端不支持仅应用模式，已停止连接", retryable: false)
+                        return
+                    }
+                    self.isScreenWall = role == .screenWall
                     self.ready = true
                     self.tlsErrorCode = nil
                     self.lastReceived = SessionClock.uptime

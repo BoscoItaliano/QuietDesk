@@ -55,8 +55,8 @@ public final class AppleSessionExtensions {
         outboundCapabilities.insert(capability)
     }
 
-    public func beginHost(advertised: Bool) {
-        capabilities = .host(advertised: advertised, local: localCapabilities)
+    public func beginHost(advertised: Bool, limitingTo allowed: Set<SessionCapability>? = nil) {
+        capabilities = .host(advertised: advertised, local: allowed.map(localCapabilities.intersection) ?? localCapabilities)
     }
 
     private var localCapabilities: Set<SessionCapability> {

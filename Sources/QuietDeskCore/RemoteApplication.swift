@@ -1,5 +1,40 @@
 import Foundation
 
+extension Hello {
+    /// The bootstrap size only reserves a decoder surface. There is no display or video until the
+    /// first selection. DisplayControl subsequently carries the selected application's real size.
+    public static func applicationPicker(name: String, settings: StreamSettings, canControl: Bool,
+                                         deviceID: UUID?, hevc: Bool = false, hevc444: Bool = false) -> Hello {
+        var hello = Hello(name: name, width: 640, height: 480, settings: settings.legacyCompatible,
+                          canControl: canControl, inputActions: nil, clipboardSync: nil,
+                          preferredSettings: settings.extendedCompatible, deviceID: deviceID,
+                          highRefreshVideoSettings: true, preferredHighRefreshSettings: settings.highRefreshCompatible,
+                          sessionPause: true, mediaTransportV1: true, adaptiveVideoV1: true,
+                          higherFrameRateVideoV1: true, preferredHigherFrameRateSettings: settings,
+                          sessionTerminationV1: true, hevcVideoV1: hevc ? true : nil,
+                          hevc444VideoV1: hevc444 ? true : nil, trackpadGesturesV1: true,
+                          typeTextV1: true, videoViewportV1: true, hostPlatform: "macos",
+                          capabilityNegotiationV1: true)
+        hello.applicationOnlyV1 = true
+        return hello
+    }
+
+    public var providesDisplayState: Bool { displaySwitchingV1 == true || applicationOnlyV1 == true }
+
+    public func validateApplicationMode(requested: Bool) throws {
+        guard !requested || applicationOnlyV1 == true else {
+            throw DeskError.invalid("对端不支持仅应用模式，已停止连接")
+        }
+        try validate()
+    }
+}
+
+extension SessionCapabilities {
+    public var supportsApplicationOnly: Bool {
+        negotiated.isSuperset(of: [.sessionPermissions, .remoteApplication, .applicationOnly])
+    }
+}
+
 /// IDs in a catalog are opaque, local to a connection and replaced on refresh.
 /// The key can only rank favorites. It is never accepted in place of a catalog ID.
 public struct RemoteApplication: Codable, Equatable, Identifiable, Sendable {

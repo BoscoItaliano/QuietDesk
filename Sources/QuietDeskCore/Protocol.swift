@@ -255,6 +255,8 @@ public struct StreamSettings: Codable, Equatable, Sendable {
 
 public struct Hello: Codable, Sendable {
     public var presentationV1: Bool?
+    /// An immutable restriction on this connection, including the time before its first video frame.
+    public var applicationOnlyV1: Bool?
     public var version: Int = Wire.version
     public let name: String
     public let width: Int
@@ -417,6 +419,15 @@ public struct Hello: Codable, Sendable {
               width * height <= 36_000_000,
               (1...60).contains(settings.framesPerSecond), (1...30).contains(settings.megabits) else {
             throw DeskError.invalid("远端版本或画面参数不兼容")
+        }
+        if applicationOnlyV1 == true {
+            guard hostPlatform == "macos", mediaTransportV1 == true, capabilityNegotiationV1 == true,
+                  presentationV1 != true, displays == nil, selectedDisplayID == nil, displaySwitchingV1 != true,
+                  displayWindowsV1 != true, desktopActionsV1 != true, inputOnlyV1 != true, inputActions != true,
+                  clipboardSync != true, sessionUnlockV1 != true, sessionEffects != true, remoteAudioV1 != true,
+                  sessionLockV1 != true, relativeMouseV1 != true, qualityProbeV1 != true else {
+                throw DeskError.invalid("仅应用会话声明无效")
+            }
         }
         try maximumVideoSettings?.validateControlValues()
         if extendedVideoSettings == true, let preferredSettings { try preferredSettings.validateControlValues() }

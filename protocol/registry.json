@@ -1154,7 +1154,15 @@
       "swift": "remoteApplication",
       "rust": "RemoteApplication",
       "direction": "both",
-      "requires": "ordinary Mac desktop session with host-approved application sources",
+      "requires": "Mac session with host-approved application sources",
+      "example": "RemoteApplication.md"
+    },
+    {
+      "id": 26,
+      "swift": "applicationOnly",
+      "rust": "ApplicationOnly",
+      "direction": "both",
+      "requires": "applicationOnlyV1 in Hello, remoteApplication and sessionPermissions",
       "example": "RemoteApplication.md"
     }
   ],
@@ -1164,6 +1172,7 @@
     "encoding": "JSON object with unknown fields ignored",
     "swift": [
       "presentationV1",
+      "applicationOnlyV1",
       "inputActions",
       "clipboardSync",
       "physicalFilePasteV1",
@@ -1218,6 +1227,7 @@
       "relayNodeDigests"
     ],
     "rust": [
+      "applicationOnlyV1",
       "capabilityNegotiationV1",
       "deviceID",
       "deviceIdentityExchange",

@@ -113,7 +113,7 @@ final class AccountCredentialTable: @unchecked Sendable {
             guard let entry = storage[credential]?.entry, entry.deadline > ContinuousClock.now else { return nil }
             if entry.mode == .organization {
                 switch role {
-                case .fileTransfer, .portMapping:
+                case .fileTransfer, .portMapping, .applicationOnly:
                     return nil
                 case .control, .screenWall, nil:
                     guard storage[credential]?.controlConnection == nil else { return nil }

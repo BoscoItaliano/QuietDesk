@@ -21,6 +21,27 @@ func runRemoteApplicationChecks() {
         try check(Wire.readJSON(RemoteInput.self, JSONEncoder().encode(input)).applicationEpoch == id, "Lost epoch")
     }
 
+    run("Remote application only requires explicit consent and never negotiates a desktop fallback") {
+        let picker = Hello.applicationPicker(name: "Test", settings: StreamSettings(), canControl: true, deviceID: nil)
+        let hello = try Wire.readJSON(Hello.self, picker.announceCapabilities().message.payload)
+        try hello.validateApplicationMode(requested: true)
+        try check(hello.providesDisplayState && hello.displays == nil && hello.displaySwitchingV1 == nil, "Exposed display list")
+        let ordinary = Hello(name: "Test", width: 800, height: 600, settings: StreamSettings(), canControl: false)
+        try ordinary.validateApplicationMode(requested: false)
+        try rejects("Accepted a normal hello for a restricted connection") { try ordinary.validateApplicationMode(requested: true) }
+        var invalid = ordinary
+        invalid.applicationOnlyV1 = true
+        try rejects("Accepted conflicting features") { try invalid.validate() }
+        for version in [false, true] {
+            var host = SessionCapabilities.host(local: [.applicationOnly, .sessionPermissions, .remoteApplication])
+            var viewer = SessionCapabilities.viewer(hostAdvertised: true,
+                local: version ? [.applicationOnly, .sessionPermissions, .remoteApplication] : [.sessionPermissions, .remoteApplication])
+            try viewer.receive(host.receive(viewer.initialOffer()!.payload)!.payload)
+            try check(host.supportsApplicationOnly == version && viewer.supportsApplicationOnly == version,
+                      "An ordinary picker cannot acknowledge application-only mode")
+        }
+    }
+
     run("Remote application round-trips catalog, scoped selection and desktop return") {
         for request in [Request(.list), Request(.dismiss, id: id), Request(.select, applicationID: app.id),
                         Request(.select, applicationID: app.id, windowID: window.id, activate: false),

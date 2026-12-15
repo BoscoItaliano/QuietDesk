@@ -299,7 +299,7 @@ struct AccountHostChecks {
             try await closed(channels, label: "Direct disable closes all open channels")
             try reject(try await exchange(), reason: "not_allowed")
             try await assertReject(try HostCheckChannel(initial.pairingKey, endpoint: endpoint, role: .control))
-            print("PASS code-free account host, all five ALPNs, direct disable and legacy rejection")
+            print("PASS code-free account host, all ALPNs, direct disable and legacy rejection")
 
             let pin = String(format: "%06d", Int.random(in: 0...999_999))
             try passwords.save(pin, expiresAt: nil, for: owner)
