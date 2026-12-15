@@ -565,6 +565,7 @@
 "请先返回完整桌面再执行桌面操作" = "Return to the full desktop to use desktop actions.";
 "远程应用画面未就绪，连接已结束" = "The application view timed out. The session was closed.";
 "远程应用" = "Remote apps";
+"通过无人值守验证的同账号设备可以直接选择已打开的窗口，无需登记。下方范围适用于其他个人连接。" = "Same-account devices with verified unattended access can select open windows without registration. The scope below applies to other personal connections.";
 "可列出的应用" = "Available apps";
 "已打开的应用" = "Open apps";
 "仅已登记" = "Registered only";

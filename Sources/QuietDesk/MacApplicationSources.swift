@@ -65,6 +65,7 @@ final class MacApplicationSources {
     private var catalog: [UUID: Entry] = [:]
     private var catalogID: UUID?
     private var catalogRevision: UUID?
+    private var catalogScope: MacApplicationSharing.Scope?
     private var catalogTask: Task<Void, Never>?
     private var lastQuery: TimeInterval = -.infinity
     var active: Active?
@@ -105,6 +106,7 @@ final class MacApplicationSources {
         catalog.removeAll()
         catalogID = nil
         catalogRevision = nil
+        catalogScope = nil
     }
 
     func end() {
@@ -132,7 +134,7 @@ final class MacApplicationSources {
         SHA256.hash(data: Data(identifier.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
-    func list(id: UUID, policy: MacApplicationSharing, allowed: @escaping () -> Bool,
+    func list(id: UUID, policy: MacApplicationSharing, unattended: Bool = false, allowed: @escaping () -> Bool,
               mayLaunch: @escaping () -> Bool, send: @escaping (Reply) -> Void) {
         guard SessionClock.now - lastQuery >= 0.5 else {
             send(.failure("请稍后再刷新", id: id))
@@ -143,6 +145,8 @@ final class MacApplicationSources {
         let revision = policy.revision
         catalogID = id
         catalogRevision = revision
+        let scope = policy.scope(unattended: unattended)
+        catalogScope = scope
         catalogTask = Task { [weak self] in
             guard let self else { return }
             @MainActor func current() -> Bool {
@@ -152,7 +156,7 @@ final class MacApplicationSources {
                 guard current() else { return }
                 let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
                 guard current() else { return }
-                let entries = try await Self.entries(content, policy: policy, mayLaunch: mayLaunch())
+                let entries = try await Self.entries(content, policy: policy, scope: scope, mayLaunch: mayLaunch())
                 guard current() else { return }
                 self.catalog = Dictionary(uniqueKeysWithValues: entries.map { ($0.item.id, $0) })
                 send(.catalog(entries.map(\.item), id: id))
@@ -174,8 +178,8 @@ final class MacApplicationSources {
     }
 
     private static func entries(_ content: SCShareableContent, policy: MacApplicationSharing,
-                                mayLaunch: Bool) async throws -> [Entry] {
-        guard policy.mode != .off else { return [] }
+                                scope: MacApplicationSharing.Scope, mayLaunch: Bool) async throws -> [Entry] {
+        guard scope.available else { return [] }
         let registrations = policy.registrations
         let windows = content.windows.filter {
             $0.isOnScreen && $0.windowLayer == 0 && $0.frame.width >= 32 && $0.frame.height >= 24 &&
@@ -192,7 +196,7 @@ final class MacApplicationSources {
                   let bundleID = owner.bundleIdentifier, bundleID != Bundle.main.bundleIdentifier,
                   group.first?.owningApplication?.bundleIdentifier == bundleID else { continue }
             let approval: ApprovedApplication?
-            if policy.mode == .registered {
+            if !scope.openWindows {
                 guard let registered = registrations.first(where: { $0.bundleID == bundleID }),
                       (try? await registered.validateRunning(owner)) != nil else { continue }
                 approval = registered
@@ -208,9 +212,9 @@ final class MacApplicationSources {
             entries.append(Entry(item: .init(name: name, key: key(bundleID), windows: items),
                                  owner: owner, approval: approval, windows: handles))
         }
-        if policy.mode == .registered, mayLaunch {
+        if scope.registered, mayLaunch {
             for registration in registrations where entries.count < Reply.maximumApplications {
-                guard !entries.contains(where: { $0.approval?.bundleID == registration.bundleID }) else { continue }
+                guard !entries.contains(where: { $0.owner?.bundleIdentifier == registration.bundleID }) else { continue }
                 let name = label(registration.url.deletingPathExtension().lastPathComponent, fallback: "App")
                 let item = RemoteApplication(name: name, key: key(registration.bundleID), windows: [])
                 entries.append(Entry(item: item, owner: nil, approval: registration, windows: [:]))
@@ -235,10 +239,11 @@ final class MacApplicationSources {
         return jpeg
     }
 
-    func resolve(_ request: RemoteApplicationRequest, policy: MacApplicationSharing,
+    func resolve(_ request: RemoteApplicationRequest, policy: MacApplicationSharing, unattended: Bool = false,
                  mayLaunch: @escaping () -> Bool) async throws -> Target {
         guard request.operation == .select, let id = request.applicationID, let entry = catalog[id],
-              policy.revision == catalogRevision, policy.mode != .off else {
+              policy.revision == catalogRevision, let catalogScope, catalogScope.available,
+              catalogScope == policy.scope(unattended: unattended) else {
             throw DeskError.invalid("应用列表已过期，请刷新")
         }
         let window = request.windowID.flatMap { entry.windows[$0] }

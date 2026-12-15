@@ -10507,12 +10507,23 @@ final class DeskModel: ObservableObject, Identifiable {
         }
     }
 
-    // The user's existing desktop grant remains in force. A source selection never elevates it.
+    private func unattendedWindowAccess(_ host: HostSession) -> Bool {
+        guard host.unattendedOperator, !hostRoot.managedMac.recoveryEnabled,
+              let id = host.authenticatedCredentialID, host.accountConnection?.credentialID == id else { return false }
+        return hostRoot.accountHost.credentials.permitsUnattendedWindows(id)
+    }
+
+    private func applicationCatalogAllowed(_ host: HostSession) -> Bool {
+        if host.unattendedOperator { return unattendedWindowAccess(host) }
+        return hostRoot.applicationSharing.scope(unattended: false).available
+    }
+
+    // A source selection never elevates a viewer's existing session permissions.
     private func applicationAccess(_ host: HostSession, control: Bool = false) -> Bool {
         guard connected, host === hostSession, host.peer != nil, host.presentationID == nil,
               !host.screenWall, !host.keepsDisplay, !host.qualityProbeRequested,
               host.extensions.capabilities?.negotiated.contains(.sessionPermissions) == true,
-              hostRoot.applicationSharing.mode != .off, hostRoot.reversePlaybackOwner == nil,
+              applicationCatalogAllowed(host), hostRoot.reversePlaybackOwner == nil,
               host.inputGate.allowsManagedTraffic(), ScreenLockState.isUnlockedOnConsole,
               host.tools?.gate.snapshot.permissions.contains(control ? [.view, .input] : .view) == true
         else { return false }
@@ -10528,7 +10539,7 @@ final class DeskModel: ObservableObject, Identifiable {
             catch { peer.close("无法发送应用信息", retryable: false) }
         }
         if request.operation == .dismiss { sources.clearCatalog(id: request.id); return }
-        guard hostRoot.applicationSharing.mode != .off else {
+        guard applicationCatalogAllowed(host) else {
             send(.failure("请先在远端 Mac 的「本机共享」中开启远程应用", id: request.id))
             return
         }
@@ -10539,7 +10550,7 @@ final class DeskModel: ObservableObject, Identifiable {
         guard !sources.switching else { send(.failure("正在切换画面，请稍后重试", id: request.id)); return }
         switch request.operation {
         case .list:
-            sources.list(id: request.id, policy: hostRoot.applicationSharing, allowed: { [weak self, weak host] in
+            sources.list(id: request.id, policy: hostRoot.applicationSharing, unattended: unattendedWindowAccess(host), allowed: { [weak self, weak host] in
                 guard let self, let host else { return false }
                 return self.applicationAccess(host)
             }, mayLaunch: { [weak self, weak host] in
@@ -10612,7 +10623,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     let target: MacApplicationSources.Target
                     let launch = request.map { sources.requiresLaunch($0) } ?? false
                     if let request {
-                        target = try await sources.resolve(request, policy: policy) {
+                        target = try await sources.resolve(request, policy: policy, unattended: self.unattendedWindowAccess(host)) {
                             current() && self.applicationAccess(host, control: true)
                         }
                     } else if let before {

@@ -6,6 +6,17 @@ import UniformTypeIdentifiers
 @MainActor
 final class MacApplicationSharing: ObservableObject {
     enum Mode: String { case off, openWindows, registered }
+    struct Scope: Equatable {
+        let mode: Mode
+        let unattended: Bool
+
+        var openWindows: Bool { unattended || mode == .openWindows }
+        var registered: Bool { mode == .registered }
+        var available: Bool { openWindows || registered }
+    }
+
+    func scope(unattended: Bool) -> Scope { Scope(mode: mode, unattended: unattended) }
+
     private static let modeKey = "remoteApplicationSharingMode"
     private static let packagesKey = "remoteApplicationRegistrations"
     private let defaults: UserDefaults
@@ -96,6 +107,8 @@ struct ApplicationSharingSettings: View {
             VStack(alignment: .leading, spacing: 10) {
                 DeskWorkspaceCardTitle(title: QuietDeskText.text("远程应用"), symbol: "macwindow.on.rectangle")
                 if #available(macOS 14.2, *) {
+                    Text(QuietDeskText.text("通过无人值守验证的同账号设备可以直接选择已打开的窗口，无需登记。下方范围适用于其他个人连接。"))
+                        .font(.callout).foregroundStyle(.secondary)
                     Picker(QuietDeskText.text("可列出的应用"), selection: Binding(
                         get: { sharing.mode }, set: sharing.setMode
                     )) {

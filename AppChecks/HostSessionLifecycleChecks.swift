@@ -32,8 +32,47 @@ private struct HostSessionLifecycleChecks {
         try require(Bundle.main.bundleIdentifier == "local.quietdesk.checks.host-session", "Isolated check bundle is missing")
         try checkInputAndIdentity()
         try checkApplicationScope()
+        try checkUnattendedWindows()
         try await checkRapidStopAndRetry()
         try await checkDisplayWindowTeardown()
+    }
+
+    @MainActor
+    private static func checkUnattendedWindows() throws {
+        typealias Scope = MacApplicationSharing.Scope
+        for mode in [MacApplicationSharing.Mode.off, .registered, .openWindows] {
+            let regular = Scope(mode: mode, unattended: false)
+            let verified = Scope(mode: mode, unattended: true)
+            try require(regular.available == (mode != .off) && regular.openWindows == (mode == .openWindows),
+                        "An ordinary connection inherited an unattended grant")
+            try require(verified.openWindows && verified.registered == (mode == .registered),
+                        "Unattended access must cover open windows without adding launch rights")
+        }
+        let credentials = AccountCredentialTable()
+        defer { credentials.removeAll(reason: "Fixture cleanup") }
+        func grant(unattended: Bool, sameAccount: Bool = true, mode: String = "account") throws -> UUID {
+            let input: [String: Any] = [
+                "action": "approve", "scope": "full", "mode": mode, "exp": Int64(Date().timeIntervalSince1970) + 120,
+                "expiresInMs": 120_000, "peer": ["uuid": UUID().uuidString, "nid": 210_000_000, "name": "Fixture",
+                    "platform": "ios", "account": "Synthetic", "sameAccount": sameAccount] as [String: Any]
+            ]
+            let decision = try JSONDecoder().decode(AccountExchangeDecision.self, from: JSONSerialization.data(withJSONObject: input))
+            guard let grant = try credentials.register(decision, startedAt: .now, unattended: unattended) else {
+                throw DeskError.invalid("Could not create window fixture")
+            }
+            return grant.credential.id
+        }
+        let verified = try grant(unattended: true)
+        let approved = try grant(unattended: false)
+        let other = try grant(unattended: true, sameAccount: false)
+        let organization = try grant(unattended: true, mode: "organization")
+        try require(credentials.permitsUnattendedWindows(verified) && !credentials.permitsUnattendedWindows(approved)
+                    && !credentials.permitsUnattendedWindows(other) && !credentials.permitsUnattendedWindows(organization),
+                    "Window catalog access was not limited to this verified same-account grant")
+        credentials.removeUnattended()
+        try require(!credentials.permitsUnattendedWindows(verified) && credentials.isCurrent(approved),
+                    "Revocation leaked a window grant or affected a manual connection")
+        print("PASS unattended open windows, registered launch restriction, per-session identity and revocation")
     }
 
     @MainActor
