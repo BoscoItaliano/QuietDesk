@@ -41,7 +41,9 @@ For a different owner device, give the owner the public `reservation` from `stat
 
 This optional feature uses [Windows Remote Desktop with Network Level Authentication](https://learn.microsoft.com/en-us/windows-server/remote/remote-desktop-services/remotepc/remote-desktop-allow-access). It requires a supported Windows host edition (Pro, Enterprise, Education or Server), a Windows account authorized for Remote Desktop and a trusted LAN or VPN available at boot. Windows Home can still use console sharing after sign-in. Keep the RDP port off the public Internet. Windows handles authentication and can lock the local console or reconnect an existing RDP session. QuietDesk does not collect Windows credentials or control the secure desktop.
 
-An administrator first configures Remote Desktop, NLA and network access in Windows. QuietDesk only inspects these settings. After binding the machine, run the following from the same administrator PowerShell as above. Review the interface and address before choosing a binding.
+Open **本机共享 → 后台与传输 → Windows 无人值守 → 系统远程桌面…**. An administrator first configures Remote Desktop, NLA and network access in Windows. QuietDesk only inspects these settings. In the ordinary edition, use **检查登录条件…** to find a private address for a manual RDP connection.
+
+In the managed edition, bind the machine as described above. On the local desktop, sign in as its QuietDesk owner, choose **检查并配置…**, review the adapter and address and approve the request as a Windows administrator. Wait for **已发布登录入口**. To withdraw publication, choose **停止发布…**. You can also use an administrator PowerShell to inspect the interfaces and approve one binding.
 
 ```powershell
 & $machine windows-sign-in-status

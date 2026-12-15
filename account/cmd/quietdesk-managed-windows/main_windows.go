@@ -67,6 +67,17 @@ func run(base string, args []string) error {
 		return err
 	}
 	command := managed.Command{ID: hex.EncodeToString(nonce[:]), Action: args[0]}
+	// The desktop can match the administrator's submitted command to its
+	// public receipt without capturing output from the elevated process.
+	if (command.Action == "windows-sign-in-enable" || command.Action == "windows-sign-in-disable") && len(args) >= 3 && args[len(args)-2] == "--request-id" {
+		id := args[len(args)-1]
+		decoded, err := hex.DecodeString(id)
+		if err != nil || len(decoded) != len(nonce) || hex.EncodeToString(decoded) != id {
+			return errors.New("invalid request ID")
+		}
+		command.ID = id
+		args = args[:len(args)-2]
+	}
 	switch command.Action {
 	case "provision":
 		if len(args) < 3 || len(args) > 4 {

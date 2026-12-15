@@ -2,12 +2,14 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"log"
 	"os"
 
+	"quietdesk/account/managed/signin"
 	"quietdesk/tailnet/internal/browserhost"
 	"quietdesk/tailnet/internal/node"
 
@@ -34,6 +36,12 @@ var (
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "--windows-sign-in-status" {
+		if err := json.NewEncoder(os.Stdout).Encode(signin.Probe()); err != nil {
+			os.Exit(2)
+		}
+		return
+	}
 	if len(os.Args) == 3 && os.Args[1] == "--browser-host" {
 		if err := browserhost.Run(os.Args[2]); err != nil {
 			fmt.Fprintln(os.Stderr, err)

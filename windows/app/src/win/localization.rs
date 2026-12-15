@@ -172,6 +172,13 @@ messages! {
     telemetry_off: "默认关闭。开启后仅发送此后发生的故障。", "Off by default. Only future incidents are included.";
     telemetry_wait: "需登录支持故障统计的账号服务器。", "Sign in to an account server with diagnostic reporting.";
     telemetry_on: "已授权本设备。关闭后停止发送，退出账号会清除授权。", "Enabled for this device. Signing out clears consent.";
+    windows_unattended: "Windows 无人值守", "Unattended Windows access";
+    sign_in_note: "登录前使用 Windows 远程桌面，需内网或 VPN、NLA 和 Windows 登录权限。", "Before sign-in, use Remote Desktop over LAN or VPN with NLA and a Windows account.";
+    sign_in_settings: "系统远程桌面…", "RDP settings…";
+    sign_in_check: "检查登录条件…", "Check access…";
+    sign_in_manage: "检查并配置…", "Check and set up…";
+    sign_in_remove: "停止发布…", "Stop listing…";
+    sign_in_separate: "停止共享或停止发布不会关闭系统远程桌面。家庭版仅支持登录后共享。", "Stopping sharing or listing leaves RDP on. Home supports sharing after sign-in.";
     connect: "连接", "Connect";
     connect_device: "连接设备", "Connect to device";
     new_connection: "新建连接", "New connection";
