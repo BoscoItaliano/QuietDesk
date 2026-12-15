@@ -155,8 +155,15 @@ struct MobileSessionContainerView: View {
                 if let folder { saveScreenshot(request, in: folder) }
             }
         }
-        .sheet(isPresented: $applicationSheet) {
+        .sheet(isPresented: $applicationSheet, onDismiss: {
+            if session.phase == .connected && session.remoteApplications.needsSelection { onClose() }
+        }) {
             RemoteApplicationPicker(viewer: session.remoteApplications) { applicationSheet = false }
+                .presentationDetents([.large])
+        }
+        .onChange(of: session.phase == .connected && session.remoteApplications.needsSelection && session.remoteApplications.available,
+                  initial: true) { _, required in
+            if required { applicationSheet = true }
         }
         .sheet(isPresented: $passwordSheet) { MobileSecurePasswordSheet(session: session) }
         .sheet(isPresented: $gameProfileSheet) { gameProfileEditor }
@@ -428,6 +435,7 @@ struct MobileSessionContainerView: View {
                     MobilePointerAids(session: session, mapping: mapping, landscape: landscape,
                                       expanded: $virtualMouseExpanded, virtualMouse: showVirtualMouse)
                 }
+                if session.remoteApplications.needsSelection { Color.black }
                 connectionStatus
                 if session.remoteApplications.busy {
                     Color.black
@@ -836,7 +844,11 @@ struct MobileSessionContainerView: View {
         case .idle:
             connectingCard(QuietDeskText.text("正在建立加密连接"))
         case .connected:
-            if !session.hasPresentedDesktop { connectingCard(QuietDeskText.text("正在等待桌面画面")) }
+            if session.remoteApplications.needsSelection {
+                connectingCard(QuietDeskText.text("请选择远程应用"))
+            } else if !session.hasPresentedDesktop {
+                connectingCard(QuietDeskText.text(session.remoteApplications.applicationOnly ? "正在切换画面…" : "正在等待桌面画面"))
+            }
         case .connecting(let attempt) where !session.awaitingIDConfirmation &&
             !session.requestingConnectionApproval && session.comparisonCode == nil:
             connectingCard(session.accountLinesReconnecting ? QuietDeskText.text("正在重连账号线路…")

@@ -4,6 +4,27 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+struct MobileApplicationOnlyToggle: View {
+    @Binding var enabled: Bool
+    var compact = false
+
+    var body: some View {
+        Toggle(isOn: $enabled) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(QuietDeskText.text(compact ? "仅应用" : "仅应用模式"))
+                    .font(.subheadline.weight(.medium))
+                if !compact {
+                    Text(QuietDeskText.text("个人连接将直接选择远端 Mac 的应用或窗口，不能切换到完整桌面。"))
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .tint(MobilePalette.brand)
+        .accessibilityIdentifier("mobile.applicationOnly")
+    }
+}
+
 struct MobileRootView: View {
     private enum Tab: String, CaseIterable {
         case connect, devices, settings
@@ -80,7 +101,8 @@ struct MobileRootView: View {
             .safeAreaInset(edge: .bottom, spacing: 0) { tabBar }
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: MobileDeviceRoute.self) { route in
-                MobileDeviceDetails(account: account, book: account.addressBook, route: route) { peer, viewOnly in
+                MobileDeviceDetails(account: account, book: account.addressBook, route: route,
+                                    applicationOnly: $viewModel.applicationOnly) { peer, viewOnly in
                     viewModel.connectAccount(peer, viewOnly: viewOnly)
                 }
             }
@@ -95,6 +117,7 @@ struct MobileRootView: View {
                 MobileSessionContainerView(session: session, onClose: closeSession) {
                     guard let address = session.idAddress else { return }
                     let recordID = session.existingIDRecord
+                    if session.requiresApplicationOnly { viewModel.applicationOnly = true }
                     codeSheetAfterSession = .idConnection(address, recordID: recordID)
                     closeSession()
                 }
@@ -152,7 +175,11 @@ struct MobileRootView: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.65)
                 .foregroundStyle(MobilePalette.ink)
-            Spacer()
+            Spacer(minLength: 0)
+            if tab != .settings {
+                MobileApplicationOnlyToggle(enabled: $viewModel.applicationOnly, compact: true)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
             switch tab {
             case .connect:
                 headerButton(QuietDeskText.text("连接帮助"), symbol: "questionmark.circle") { show(.help) }
@@ -621,7 +648,8 @@ struct MobileRootView: View {
     private func sheetContent(_ item: Sheet) -> some View {
         switch item {
         case .editor:
-            ConnectionEditorSheet(draft: editorDraft, relayNodes: viewModel.relayNodes, onAccountLink: openEnrollment) { draft in
+            ConnectionEditorSheet(draft: editorDraft, applicationOnly: $viewModel.applicationOnly,
+                                  relayNodes: viewModel.relayNodes, onAccountLink: openEnrollment) { draft in
                 try viewModel.saveAndConnect(
                     editingID: draft.editingID,
                     name: draft.name,
@@ -666,7 +694,8 @@ struct MobileRootView: View {
         case .accountLines:
             MobileAccountLinesSheet(account: account, tailnet: viewModel.tailnet)
         case .idConnection(let address, let recordID):
-            MobileIDConnectionSheet(address: address, loggedIn: account.snapshot?.phase == .loggedIn) { address, secret in
+            MobileIDConnectionSheet(address: address, loggedIn: account.snapshot?.phase == .loggedIn,
+                                    applicationOnly: $viewModel.applicationOnly) { address, secret in
                 let record = recordID.flatMap { id in viewModel.savedRecords.first { $0.id == id } }
                 viewModel.connectID(address, secret: secret, record: record)
             }
@@ -828,7 +857,10 @@ private struct MobileIDConnectionSheet: View {
     let loggedIn: Bool
     let onConnect: (AccountAddress, String?) -> Void
 
-    init(address: AccountAddress?, loggedIn: Bool, onConnect: @escaping (AccountAddress, String?) -> Void) {
+    @Binding var applicationOnly: Bool
+
+    init(address: AccountAddress?, loggedIn: Bool, applicationOnly: Binding<Bool>, onConnect: @escaping (AccountAddress, String?) -> Void) {
+        _applicationOnly = applicationOnly
         _deviceID = State(initialValue: address?.displayName ?? "")
         self.loggedIn = loggedIn
         self.onConnect = onConnect
@@ -852,6 +884,7 @@ private struct MobileIDConnectionSheet: View {
                 if let validationMessage {
                     Text(validationMessage).foregroundStyle(.red)
                 }
+                MobileApplicationOnlyToggle(enabled: $applicationOnly)
                 Button(QuietDeskText.text("连接")) { connect() }
                     .disabled(!loggedIn || deviceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
@@ -882,6 +915,7 @@ private struct ConnectionEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State var draft: ConnectionEditorDraft
+    @Binding var applicationOnly: Bool
     let relayNodes: [MobileRelayNodeRecord]
     let onAccountLink: (MobileEnrollmentLink) -> Void
     let onSaveAndConnect: (ConnectionEditorDraft) throws -> Void
@@ -905,6 +939,7 @@ private struct ConnectionEditorSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     MobilePageTitle(title: title)
+                    MobileApplicationOnlyToggle(enabled: $applicationOnly)
                     if let source = draft.importSource {
                         Label(QuietDeskText.format("已填入%@中的连接信息", QuietDeskText.text(source)), systemImage: "checkmark.circle")
                             .font(.footnote)

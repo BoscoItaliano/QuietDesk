@@ -38,6 +38,7 @@ public final class MobileViewerSession: ObservableObject {
         public let accountRelayID: String?
         public let relayPeerAssist: RelayPeerAssistMode
         public let accountDeviceID: UUID?
+        public let applicationOnly: Bool
 
         public init(
             recordID: UUID? = nil,
@@ -56,7 +57,8 @@ public final class MobileViewerSession: ObservableObject {
             relayLeafPin: RelayLeafPin? = nil,
             accountRelayID: String? = nil,
             relayPeerAssist: RelayPeerAssistMode = .automatic,
-            accountDeviceID: UUID? = nil
+            accountDeviceID: UUID? = nil,
+            applicationOnly: Bool = false
         ) {
             self.recordID = recordID
             self.displayTitle = displayTitle
@@ -75,6 +77,7 @@ public final class MobileViewerSession: ObservableObject {
             self.accountRelayID = accountRelayID
             self.relayPeerAssist = relayPeerAssist
             self.accountDeviceID = accountDeviceID
+            self.applicationOnly = applicationOnly
         }
     }
 
@@ -368,6 +371,8 @@ public final class MobileViewerSession: ObservableObject {
     private var lastNetworkSignature: String?
 
     private var target: Target?
+    // Retain a host-enforced restriction across a manual retry or an alternate account route.
+    private(set) var requiresApplicationOnly = false
     private var sessionPairingKey: PairingKey?
     private var approvalTask: Task<Void, Never>?
     private var pendingApprovedConnection: ApprovedConnectionCredential?
@@ -573,6 +578,7 @@ public final class MobileViewerSession: ObservableObject {
         sessionMembership = idAddress == nil ? nil : MobileAccountMembership(account?.snapshot)
         idSecret = secret
         self.target = target
+        requiresApplicationOnly = target.applicationOnly
         self.sessionPairingKey = target.key
         let savedEffects = effectsMemoryKey.flatMap { UserDefaults.standard.data(forKey: $0) }
             .flatMap { try? JSONDecoder().decode(SessionEffectsState.self, from: $0) }
@@ -1276,6 +1282,7 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     private func synchronizeScenePause() {
+        guard !remoteApplications.needsSelection else { return }
         pauseTransmission.choose(paused: isBackgrounded && hostSupportsPause)
         if !isBackgrounded, needsReconnectFrame, !pauseTransmission.inputSuspended {
             pauseTransmission.requireFreshFrame()
@@ -1707,11 +1714,12 @@ public final class MobileViewerSession: ObservableObject {
                 beginConnectionApproval(endpoint: .hostPort(host: NWEndpoint.Host(host), port: nwPort), target: target, generation: generation)
                 return
             }
-            let tlsParams = try MediaSecureTransport.tlsParameters(key: key, roles: [.control])
+            let tlsParams = try MediaSecureTransport.tlsParameters(key: key, roles: [requiresApplicationOnly ? .applicationOnly : .control])
             let endpoint = try directProxy?.endpoint(for: host, port: nwPort, using: tlsParams)
                 ?? .hostPort(host: NWEndpoint.Host(host), port: nwPort)
             let connection = NWConnection(to: endpoint, using: tlsParams)
-            let peer = Peer(connection: connection, handshakeTimeout: handshakeTimeout, usesProxy: directProxy != nil)
+            let peer = Peer(connection: connection, handshakeTimeout: handshakeTimeout, usesProxy: directProxy != nil,
+                            requireApplicationOnly: requiresApplicationOnly)
             self.controlPeer = peer
             let extensions = AppleSessionExtensions()
             extensions.registerLegacy(.controlStatus) { [weak self] message in
@@ -1745,6 +1753,7 @@ public final class MobileViewerSession: ObservableObject {
                             self.releaseAllInputs()
                         }
                         if change == .accepted {
+                            if self.isBackgrounded { self.synchronizeScenePause() }
                             self.screenshotEpoch &+= 1
                             self.updateCollaborationGeometry(nil)
                             self.localCursorX = 0.5
@@ -1756,7 +1765,8 @@ public final class MobileViewerSession: ObservableObject {
             }
             sessionTools.register(in: extensions, send: { [weak peer] in peer?.send($0) }) { [weak self] removed in
                 guard let self else { return }
-                self.remoteApplications.permissionsChanged(mayView: self.supportsDisplaySwitching && self.sessionTools.allows(.view))
+                self.remoteApplications.permissionsChanged(mayView: (self.supportsDisplaySwitching || self.remoteApplications.applicationOnly)
+                    && self.sessionTools.allows(.view))
                 self.refreshCollaboration()
                 if removed.contains(.input) { self.releaseAllInputs() }
                 if removed.contains(.filesToViewer) { self.respondToFileOffer(accept: false) }
@@ -1906,6 +1916,7 @@ public final class MobileViewerSession: ObservableObject {
         do {
             if try extensions?.receive(message, reply: { peer.send($0) }) == true {
                 if message.kind == .capabilityOffer, let capabilities = extensions?.capabilities {
+                    try remoteApplications.validateAgreement()
                     awaitingCapabilityOffer = false
                     collaboration.connect(capabilities) { [weak peer] in peer?.send($0) }
                     #if os(iOS)
@@ -1932,7 +1943,7 @@ public final class MobileViewerSession: ObservableObject {
                     hello = validatedIDHello
                 } else {
                     hello = try Wire.readJSON(Hello.self, message.payload)
-                    try hello.validate()
+                    try hello.validateApplicationMode(requested: requiresApplicationOnly)
                     if let route = activeAccountRoute, let offer = route.offer, phase != .connected {
                         confirmIDControl(message, hello: hello, peer: peer, target: target,
                                          generation: generation, route: route, offer: offer)
@@ -1943,6 +1954,12 @@ public final class MobileViewerSession: ObservableObject {
                    let deviceID = hello.deviceID, deviceID != route.target.uuid,
                    !matchesAccountNativeDeviceID(deviceID, route: route) {
                     throw DeskError.invalid("对端返回的设备身份无效")
+                }
+                try remoteApplications.configure(hello: hello, requested: requiresApplicationOnly)
+                if remoteApplications.applicationOnly {
+                    requiresApplicationOnly = true
+                    needsReconnectFrame = false
+                    mailbox.clear()
                 }
                 var outboundTools: Set<SessionCapability> = hello.liveSettings == true ? [.qualityPreset] : []
                 #if os(iOS)
@@ -1998,7 +2015,6 @@ public final class MobileViewerSession: ObservableObject {
                 supportsShutDownSystem = supportsDesktopActions && hello.shutDownSystemV1 == true
                 lastDesktopActionError = nil
                 hostPlatform = hello.hostPlatform
-                remoteApplications.identifyHost(hello.deviceID)
                 supportsClipboardSync = hello.clipboardSync == true
                 diagnosticExport?.connected(hello: hello)
                 diagnosticVideo = nil
@@ -2036,7 +2052,7 @@ public final class MobileViewerSession: ObservableObject {
                 if hello.controlStatusUpdates == true {
                     peer.send(Message(.controlStatus))
                 }
-                if hello.displaySwitchingV1 == true {
+                if hello.providesDisplayState {
                     let needsPresentedFrameBinding: Bool? = hello.hostPlatform == "macos" ? true : nil
                     peer.send(try DisplayControl.subscribe(presentationBinding: needsPresentedFrameBinding).message())
                 }
@@ -2290,7 +2306,7 @@ public final class MobileViewerSession: ObservableObject {
                 }
 
             case .displayControl:
-                guard supportsDisplaySwitching else { return }
+                guard supportsDisplaySwitching || remoteApplications.applicationOnly, !remoteApplications.needsSelection else { return }
                 let ctrl = try DisplayControl.read(message.payload)
                 if let next = ctrl.videoState?.canvasGeneration {
                     guard next >= newestCanvas else { return }
@@ -2455,6 +2471,7 @@ public final class MobileViewerSession: ObservableObject {
                 }
 
             case .video:
+                guard !requiresApplicationOnly else { throw DeskError.invalid("仅应用模式不能接收未绑定的视频") }
                 let receivedAt = SessionClock.uptime
                 let packet = try VideoPacket.decode(message.payload)
                 let activeDecoder = self.decoder

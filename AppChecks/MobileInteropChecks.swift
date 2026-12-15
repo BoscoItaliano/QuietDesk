@@ -104,6 +104,8 @@ final class MacToolsLoopback {
 
     // Only the remote-app fixture opts into these virtual windows. No capture or host input is used.
     var offersApplications = false
+    private var applicationOnly = false
+    private(set) var desktopRequests = 0
     let sampleApp = RemoteApplication(name: "Synthetic editor", key: String(repeating: "1", count: 32),
                                       windows: [.init(title: "Fixture A"), .init(title: "Fixture B")])
     var selectedApplication: RemoteApplicationSelection?
@@ -112,6 +114,8 @@ final class MacToolsLoopback {
 
     func registerApplications(peer: Peer, host: SyntheticMacHost) {
         guard offersApplications else { return }
+        applicationOnly = host.state.get().applicationOnly
+        if applicationOnly { extensions.registerOutbound(.applicationOnly) }
         extensions.register(.remoteApplication, requiring: .remoteApplication, consent: {
             .init(hostAllows: true, viewerAllows: true)
         }) { [weak self, weak peer, weak host] message in
@@ -122,6 +126,10 @@ final class MacToolsLoopback {
                 peer.send(try RemoteApplicationResponse.catalog([self.sampleApp], id: request.id).message())
             case .dismiss: break
             case .select, .desktop:
+                if request.operation == .desktop {
+                    self.desktopRequests += 1
+                    guard !self.applicationOnly else { throw MobileCheckFailure("Unexpected desktop request") }
+                }
                 try require(request.operation == .desktop || request.activate == true, "Controller lost the activation flag")
                 let window = self.sampleApp.windows.first { $0.id == request.windowID }
                 if request.operation == .select && (self.sampleApp.id != request.applicationID ||
@@ -143,7 +151,12 @@ final class MacToolsLoopback {
                         self.selectedApplication = scope
                         peer.send(ack)
                         peer.send(display)
-                        media.resumeAfterConfiguration()
+                        if state.applicationOnly && !state.applicationSelected {
+                            host.state.update { $0.applicationSelected = true; $0.streaming = true }
+                            media.applicationSelected()
+                        } else {
+                            media.resumeAfterConfiguration()
+                        }
                     }
                 }
             }
@@ -164,8 +177,8 @@ final class MacToolsLoopback {
 
     func begin(peer: Peer) {
         tools.register(in: extensions) { [weak peer] in peer?.send($0) }
-        tools.setPermissions(initialPermissions)
-        extensions.beginHost(advertised: true)
+        tools.setPermissions(applicationOnly ? [.view, .input] : initialPermissions)
+        extensions.beginHost(advertised: true, limitingTo: applicationOnly ? SessionCapabilities.applicationOnlySet : nil)
     }
 
     func receive(_ message: Message, peer: Peer) throws {
@@ -188,6 +201,9 @@ final class SyntheticMacHost {
         var relayRegistration: RelayHostRegistration?
         var applied: VideoStreamState
         var selectedDisplayID: UInt32 = 1
+        var applicationOnly = false
+        var requestedApplicationOnly = false
+        var applicationSelected = false
         var audioEnabled: Bool = false
         var audioRedundant: Bool = false
         var audioTick: UInt64 = 0
@@ -239,11 +255,13 @@ final class SyntheticMacHost {
     private var timer: DispatchSourceTimer?
     private let tempClipboardDir: URL
     private let macTools: MacToolsLoopback?
+    private let forceApplicationOnly: Bool
 
     init(key: PairingKey, packets: [VideoPacket], preferredPort: UInt16? = nil, hostDeviceID: UUID = UUID(),
          width: Int = 320, height: Int = 240, localHost: NWEndpoint.Host = "127.0.0.1",
          accountBridge: (any AccountKernelBridge)? = nil, idAdmission: MobileIDHostAdmission? = nil,
-         macTools: MacToolsLoopback? = nil) throws {
+         macTools: MacToolsLoopback? = nil, forceApplicationOnly: Bool = false) throws {
+        self.forceApplicationOnly = forceApplicationOnly
         self.macTools = macTools
         self.key = key
         self.packets = packets
@@ -386,9 +404,15 @@ final class SyntheticMacHost {
                     media.acceptAuxiliary(peer, role: role)
                     return
                 }
-                guard role == nil || role == .control, self.state.get().peer == nil else {
+                guard role == nil || role == .control || role == .applicationOnly, self.state.get().peer == nil else {
                     peer.close("Busy")
                     return
+                }
+                let applicationOnly = self.forceApplicationOnly || role == .applicationOnly
+                self.state.update {
+                    $0.applicationOnly = applicationOnly
+                    $0.requestedApplicationOnly = role == .applicationOnly
+                    $0.applicationSelected = false
                 }
                 let applied = self.state.get().applied
                 let relayReg = self.state.get().relayRegistration
@@ -397,7 +421,7 @@ final class SyntheticMacHost {
                     key: self.accountBridge == nil ? self.key : (ConnectionApproval.authenticatedKey(on: connection) ?? self.key),
                     port: self.port,
                     settings: applied.settings,
-                    relayRouting: relayReg != nil
+                    relayRouting: relayReg != nil, applicationOnly: applicationOnly
                 )
                 if let relayReg {
                     media.hostDatagramBinding = { [weak relayReg] endpoint in
@@ -443,7 +467,8 @@ final class SyntheticMacHost {
                 self.state.update { $0.peer = peer; $0.media = media; $0.clipboard = hostClip }
                 self.startTimer()
 
-                let hello = Hello(
+                let hello = applicationOnly ? Hello.applicationPicker(name: "Synthetic Mac", settings: applied.settings,
+                    canControl: true, deviceID: self.hostDeviceID) : Hello(
                     name: "移动端互通检查主机",
                     width: applied.width,
                     height: applied.height,
@@ -558,6 +583,7 @@ final class SyntheticMacHost {
                     switch ctrl.operation {
                     case .subscribe:
                         let s = self.state.get()
+                        guard !s.applicationOnly else { return }
                         peer.send(try DisplayControl.state(
                             displays: self.displays,
                             selectedDisplayID: s.selectedDisplayID,
@@ -720,7 +746,8 @@ final class SyntheticMacHost {
                 }
             }
             let limit = s.receiverLimit ?? 6
-            guard s.streaming, !s.paused, !s.holdVideo, s.prepared == recovery, let media = s.media,
+            guard !s.applicationOnly || s.applicationSelected,
+                  s.streaming, !s.paused, !s.holdVideo, s.prepared == recovery, let media = s.media,
                   s.waiting.count < limit else {
                 return
             }
@@ -1659,22 +1686,44 @@ private func checkAndroidRemoteApplication(_ dylibPath: String) throws {
 }
 
 @MainActor
-private func checkMobileRemoteApplication() throws {
+private func checkMobileRemoteApplication(requested: Bool = false, forced: Bool = false, cancel: Bool = false) throws {
+    let only = requested || forced
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("qd-app-fixture-" + UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
     let store = MobileDeviceStore(directory: root, secrets: InMemoryMobileSecretStore())
     let fixture = MacToolsLoopback()
     fixture.offersApplications = true
     let key = try PairingKey.generate()
-    let host = try SyntheticMacHost(key: key, packets: encodeSyntheticFrames(), macTools: fixture)
+    let host = try SyntheticMacHost(key: key, packets: encodeSyntheticFrames(), macTools: fixture, forceApplicationOnly: forced)
     defer { host.stop(); fixture.extensions.end() }
     let viewer = MobileViewerSession(store: store, enableHardwareAudioOutput: false)
     defer { viewer.disconnect() }
     let apps = viewer.remoteApplications
     viewer.start(.init(recordID: nil, displayTitle: "Synthetic apps", host: "127.0.0.1",
-                       port: host.port, key: key, autoReconnect: true))
+                       port: host.port, key: key, autoReconnect: true, applicationOnly: requested))
     try waitUntil("iOS negotiates application and session grants") {
-        viewer.effectiveCanControl && apps.available && viewer.decodedFrameCount >= 4
+        apps.available && (only || (viewer.effectiveCanControl && viewer.decodedFrameCount >= 4))
+    }
+    try require(host.state.get().requestedApplicationOnly == requested && apps.applicationOnly == only, "Wrong TLS role")
+    if only {
+        viewer.setSceneBackgrounded(true)
+        viewer.setSceneBackgrounded(false)
+        viewer.click(normX: 0.2, normY: 0.3)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        let before = host.state.get()
+        try require(apps.needsSelection && viewer.requiresApplicationOnly && !viewer.effectiveCanControl
+                    && !viewer.supportsDisplaySwitching && viewer.displays.isEmpty && !viewer.supportsClipboardSync
+                    && viewer.decodedFrameCount == 0 && before.sequence == 0 && before.activeStreamID == nil
+                    && before.receivedInputs.isEmpty && before.pauseRequests.isEmpty, "iOS picker exposed desktop or input")
+        if cancel {
+            apps.refresh()
+            try waitUntil("iOS sees apps before cancelling") { !apps.applications.isEmpty }
+            viewer.disconnect()
+            try waitUntil("Cancelling the first picker releases the connection") { host.state.get().peer == nil }
+            try require(!apps.available && !apps.scoped && host.state.get().sequence == 0, "Picker cancellation leaked media")
+            print("PASS iOS cancelling app-only selection disconnects before any video")
+            return
+        }
     }
     func selectApplication(window: Bool) throws {
         apps.refresh()
@@ -1719,8 +1768,13 @@ private func checkMobileRemoteApplication() throws {
     try require(apps.selection?.windowTitle == nil && apps.selection?.epoch != scope.epoch, "Wrong app scope")
     let second = host.state.get().activeStreamID
     apps.desktop()
-    try verifyTransition(second)
-    try require(!apps.scoped && viewer.supportsDesktopAction(.missionControl), "Desktop permission not restored")
+    if only {
+        try require(!apps.busy && apps.scoped && !viewer.supportsDesktopAction(.missionControl)
+                    && fixture.desktopRequests == 0, "Desktop action escaped iOS app-only mode")
+    } else {
+        try verifyTransition(second)
+        try require(!apps.scoped && viewer.supportsDesktopAction(.missionControl), "Desktop permission not restored")
+    }
     let last = host.state.get().activeStreamID
     try selectApplication(window: true)
     try verifyTransition(last)
@@ -1729,7 +1783,7 @@ private func checkMobileRemoteApplication() throws {
         if case .ended = viewer.phase { return !apps.scoped && !apps.available }
         return false
     }
-    print("PASS iOS ↔ synthetic Mac TLS application catalog, window, app, input, focus, desktop, stream changes and disconnect")
+    print("PASS iOS ↔ synthetic Mac TLS catalog, window, app, input, focus, stream changes and disconnect (apps requested=\(requested) enforced=\(forced))")
 }
 
 @MainActor
@@ -1812,6 +1866,9 @@ private struct MobileInteropChecks {
         if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--remote-apps-only" {
             try MainActor.assumeIsolated {
                 try checkMobileRemoteApplication()
+                try checkMobileRemoteApplication(requested: true)
+                try checkMobileRemoteApplication(forced: true)
+                try checkMobileRemoteApplication(requested: true, cancel: true)
                 try checkAndroidRemoteApplication(CommandLine.arguments[2])
             }
             return

@@ -58,6 +58,7 @@ struct MobileDeviceDetails: View {
     @ObservedObject var account: MobileAccountManager
     @ObservedObject var book: AccountAddressBook
     let route: MobileDeviceRoute
+    @Binding var applicationOnly: Bool
     let connect: (AccountPeerState, Bool) -> Void
     @State private var files = false
     @State private var wake = false
@@ -76,12 +77,14 @@ struct MobileDeviceDetails: View {
                         Text(peer.online ? "在线" : "离线").font(.headline)
                         Text(peer.status.connectionMessage).foregroundStyle(MobilePalette.muted)
                     }
+                    MobileApplicationOnlyToggle(enabled: $applicationOnly)
                     VStack(spacing: 0) {
                         Button { start(false) } label: {
                             VStack(spacing: 16) {
                                 Image(systemName: peer.mobileDeviceSymbol)
                                     .font(.system(size: 56, weight: .light)).accessibilityHidden(true)
-                                Label(available ? "进入桌面" : peer.status.title, systemImage: available ? "arrow.right.circle" : "info.circle")
+                                Label(available ? (applicationOnly ? QuietDeskText.text("请选择远程应用") : "进入桌面") : peer.status.title,
+                                      systemImage: available ? "arrow.right.circle" : "info.circle")
                                     .font(.headline)
                             }
                             .foregroundStyle(.white)
