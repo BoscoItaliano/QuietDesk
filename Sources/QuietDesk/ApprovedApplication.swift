@@ -3,12 +3,12 @@ import MachO.dyld.utils
 import QuietDeskCore
 import Security
 
-struct ApprovedApplication: Sendable {
+struct ApprovedApplication: Codable, Sendable {
     let url: URL
     let bundleID: String
     private let slices: [Architecture: Data]
 
-    private struct Architecture: Hashable, Sendable {
+    private struct Architecture: Codable, Hashable, Sendable {
         let cpu: Int
         let subtype: cpu_subtype_t
     }
@@ -33,9 +33,10 @@ struct ApprovedApplication: Sendable {
     }
 
     @MainActor
-    func launch() async throws -> NSRunningApplication {
+    func launch(ifAuthorized: () -> Bool = { true }) async throws -> NSRunningApplication {
         try await validateRegistration()
         try Task.checkCancellation()
+        guard ifAuthorized() else { throw DeskError.invalid("当前不允许打开登记的 App") }
 
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.allowsRunningApplicationSubstitution = false

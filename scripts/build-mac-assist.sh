@@ -51,7 +51,7 @@ for arch in arm64 x86_64; do
     "${swift_build[@]}" --target QuietDeskCore
     bin="$("${swift_build[@]}" --show-bin-path)"
     swiftc -j 2 -parse-as-library -target "$arch-apple-macosx14.0" -I "$bin/Modules" \
-        "$bin"/QuietDeskCore.build/*.swift.o Sources/QuietDesk/{Capture,CaptureLifecycle,OrganizationWatermark,InputSources,InputSourceContext}.swift \
+        "$bin"/QuietDeskCore.build/*.swift.o Sources/QuietDesk/{ApprovedApplication,Capture,CaptureLifecycle,OrganizationWatermark,InputSources,InputSourceContext}.swift \
         Sources/QuietDeskAssist/*.swift ${brand_sources[@]+"${brand_sources[@]}"} -o "$stage/guest-$arch"
 
     go_arch="$arch"

@@ -76,7 +76,9 @@ enum MacAssistanceChecks {
     }
 
     private static func approvedApp(at url: URL, changedSliceAt variant: URL, thinAt thin: URL) async throws {
-        let application = try await ApprovedApplication(at: url)
+        let original = try await ApprovedApplication(at: url)
+        let application = try PropertyListDecoder().decode(ApprovedApplication.self, from: PropertyListEncoder().encode(original))
+        try await expectInvalidApp { _ = try await application.launch(ifAuthorized: { false }) }
         let copy = try copyApp(at: url, into: "second-installation")
         defer { try? FileManager.default.removeItem(at: copy) }
         let registeredCopy = try await ApprovedApplication(at: copy)
