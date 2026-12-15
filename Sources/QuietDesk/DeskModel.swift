@@ -11187,8 +11187,11 @@ final class DeskModel: ObservableObject, Identifiable {
         let session = viewerSession
         let permission = session.tools.snapshot
         let display = remoteSelectedDisplayID
+        let application = session.applications.selection?.epoch
         let authorized = { @MainActor [weak self, weak session] in
             guard let self, let session, self.viewerSession === session, self.screenshotSessionVisible,
+                  !session.applications.busy, !session.applications.needsSelection,
+                  session.applications.selection?.epoch == application,
                   !self.viewerInPresentation, !self.screenWallViewer, self.activeRouteBenchmarkOverride == nil,
                   self.remoteSelectedDisplayID == display, self.viewerPermits(.view),
                   session.tools.snapshot == permission else { return false }
@@ -11200,6 +11203,8 @@ final class DeskModel: ObservableObject, Identifiable {
             let snapshot = RemoteFrameSnapshot(frame: frame)
             image = await Task.detached(priority: .userInitiated) { snapshot.previewImage() }.value
         } else {
+            // The account preview endpoint captures a display. Never substitute it for an app frame.
+            guard !usesApplicationOnly, !session.applications.scoped else { return nil }
             image = await fallback?()
         }
         guard !Task.isCancelled, authorized(), let image else { return nil }

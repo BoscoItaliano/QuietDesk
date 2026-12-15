@@ -10,8 +10,12 @@ private struct CheckFailure: LocalizedError {
     init(_ text: String) { errorDescription = text }
 }
 
-private struct OfflineBridge: AccountKernelBridge {
-    func request(_ json: Data) async throws -> Data { throw CheckFailure("Fixture has no account server") }
+private actor OfflineBridge: AccountKernelBridge {
+    private(set) var routeRequests = 0
+    func request(_ json: Data) async throws -> Data {
+        if String(decoding: json, as: UTF8.self).contains("account.routes") { routeRequests += 1 }
+        throw CheckFailure("Fixture has no account server")
+    }
 }
 
 @main
@@ -35,10 +39,19 @@ struct ScreenWallChecks {
         let snapshot = AccountStateSnapshot(rev: 1, phase: .loggedIn, server: .init(url: "https://screen-wall.invalid"),
             account: .init(id: UUID(), username: "fixture", displayName: "Synthetic Account"),
             device: .init(uuid: UUID(), name: "Synthetic Viewer"), devices: [first, second])
-        let services = DeskServices(account: AccountModel(bridge: OfflineBridge(), remembersConfiguration: false,
+        let bridge = OfflineBridge()
+        let services = DeskServices(account: AccountModel(bridge: bridge, remembersConfiguration: false,
                                                           snapshot: snapshot))
         try await checkFocusedPreview(owner: AccountInstallationBinding(snapshot: snapshot)!, peer: first.uuid)
         let models = DeskModels(services: services)
+        models.viewer.viewerApplicationOnly = true
+        guard await models.devicePreview(for: first) == nil, await bridge.routeRequests == 0 else {
+            throw CheckFailure("Apps-only mode attempted to fetch a separate desktop preview")
+        }
+        models.viewer.viewerApplicationOnly = false
+        _ = await models.devicePreview(for: first)
+        guard await bridge.routeRequests == 1 else { throw CheckFailure("Ordinary preview route disabled") }
+        print("PASS apps-only bypasses the account desktop preview, ordinary devices keep the existing route")
         models.screenWall.add(first, models: models)
         models.screenWall.add(second, models: models)
         models.screenWall.add(first, models: models)

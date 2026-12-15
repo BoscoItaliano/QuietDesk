@@ -302,12 +302,12 @@ final class DeskModels: ObservableObject {
 
     func devicePreview(for peer: AccountPeerState,
                        while recordIsCurrent: @escaping @MainActor () -> Bool = { true }) async -> DeviceCardPreview? {
-        guard !Task.isCancelled, let target = try? viewer.accountDestination(for: peer) else { return nil }
+        guard !viewer.viewerApplicationOnly, !Task.isCancelled, let target = try? viewer.accountDestination(for: peer) else { return nil }
         let account = services.account
         let membership = account.addressBook.generation
         let cutoff = account.snapshot?.revocationCutoffs[peer.uuid] ?? 0
-        let authorized = { @MainActor [weak account] in
-            guard let account, account.addressBook.generation == membership, let state = account.snapshot,
+        let authorized = { @MainActor [weak account, weak viewer] in
+            guard viewer?.viewerApplicationOnly == false, let account, account.addressBook.generation == membership, let state = account.snapshot,
                   target.matches(state), (state.revocationCutoffs[peer.uuid] ?? 0) == cutoff,
                   state.devices.contains(where: { $0.uuid == peer.uuid && $0.nid == peer.nid && $0.status == .connectable }) else { return false }
             return recordIsCurrent()
@@ -319,13 +319,18 @@ final class DeskModels: ObservableObject {
         if let session = ([viewer] + viewerSessions).first(where: { $0.devicePreviewAccountID == peer.uuid }) {
             return await session.deviceCardPreview(while: authorized, fallback: fetch)
         }
-        guard authorized(), let image = await fetch(), !Task.isCancelled, authorized() else { return nil }
-        return DeviceCardPreview(image: image, isAuthorized: authorized)
+        // Invalidate an independent desktop preview if this device has since acquired a live source.
+        let standalone = { @MainActor [weak self] in
+            guard let self, authorized() else { return false }
+            return !([self.viewer] + self.viewerSessions).contains { $0.devicePreviewAccountID == peer.uuid }
+        }
+        guard standalone(), let image = await fetch(), !Task.isCancelled, standalone() else { return nil }
+        return DeviceCardPreview(image: image, isAuthorized: standalone)
     }
 
     func devicePreview(for record: ConnectionRecord) async -> DeviceCardPreview? {
         let current = { @MainActor [weak viewer] in
-            viewer?.connections.contains { $0.id == record.id && $0.deviceID == record.deviceID
+            viewer?.viewerApplicationOnly == false && viewer?.connections.contains { $0.id == record.id && $0.deviceID == record.deviceID
                 && $0.address == record.address && $0.port == record.port && $0.relay == record.relay } == true
         }
         if let address = try? AccountAddress.parsed(record.address) {
