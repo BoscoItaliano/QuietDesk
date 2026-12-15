@@ -1,3 +1,11 @@
+"检查开机服务" = "Check boot service";
+"开机服务已响应" = "Boot service responded";
+"未确认开机服务响应" = "Boot service unconfirmed";
+"机器身份已验证。进入桌面仍需可用的屏幕共享和单独授权。" = "Machine identity verified. Desktop connections require screen sharing and separate authorization.";
+"请检查 Windows 受管版、账号连接和服务状态。旧版本可能无法回应。" = "Check the Windows managed installation, account connection and service. Older versions may not respond.";
+"正在检查开机服务…" = "Checking boot service…";
+"正在等待 Windows 服务签名回应，最多 45 秒。此检查不会开启共享。" = "Waiting up to 45 seconds for a signed Windows service response. Sharing stays unchanged.";
+"取消等待" = "Stop waiting";
 "桌面离线" = "Desktop offline";
 "开机服务在线" = "Boot service online";
 "未能确认故障统计设置，请刷新后重试。" = "Could not confirm the setting. Refresh and try again.";

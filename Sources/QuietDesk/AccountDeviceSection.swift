@@ -6,6 +6,7 @@ struct AccountDeviceSection: View {
     @ObservedObject var book: AccountAddressBook
     @State private var editor: AccountDeviceReference?
     @State private var wakeDevice: AccountPeerState?
+    @State private var bootCheck: WindowsBootCheck?
     let locked: Bool
     let openAccountDevice: (AccountPeerState) -> Void
     let openFileTransfer: (AccountPeerState) -> Void
@@ -14,6 +15,7 @@ struct AccountDeviceSection: View {
     var teamDirectory: AccountTeamDirectory?
     var allPeers: [AccountPeerState] = []
     var wakeControls: WakeControls?
+    var account: AccountModel?
     var selectedPeer: AccountPeerState?
     var previewImage: CGImage?
 
@@ -40,7 +42,13 @@ struct AccountDeviceSection: View {
                 }
             }
         }
+        .sheet(item: $bootCheck) { check in
+            if let account {
+                WindowsBootCheckView(check, through: account.bridge) { account.snapshot }
+            }
+        }
         .onChange(of: book.generation) { _, _ in editor = nil }
+        .onChange(of: AccountTeamScope(account?.snapshot)) { _, _ in bootCheck = nil }
     }
 
     private var directory: some View {
@@ -83,6 +91,7 @@ struct AccountDeviceSection: View {
                     Menu {
                         Button("文件传输") { openFileTransfer(peer) }
                             .disabled(locked || peer.status != .connectable)
+                        checkBootAction(peer)
                         if wakeControls != nil, peer.status != .offline {
                             Button("站点") { wakeDevice = peer }
                         }
@@ -154,6 +163,7 @@ struct AccountDeviceSection: View {
                             .buttonStyle(DeskButtonStyle(.secondary))
                     }
                     Menu {
+                        checkBootAction(peer)
                         if let openPortMapping {
                             Button(QuietDeskText.text("配置 TCP 端口映射…")) { openPortMapping(peer) }
                                 .disabled(peer.status != .connectable)
@@ -177,6 +187,15 @@ struct AccountDeviceSection: View {
         case "android": return "iphone"
         case "windows": return "desktopcomputer"
         default: return "laptopcomputer"
+        }
+    }
+
+    @ViewBuilder
+    private func checkBootAction(_ peer: AccountPeerState) -> some View {
+        if WindowsBootCheck(snapshot: account?.snapshot, peer: peer) != nil {
+            Button(QuietDeskText.text("检查开机服务")) {
+                bootCheck = WindowsBootCheck(snapshot: account?.snapshot, peer: peer)
+            }.disabled(locked)
         }
     }
 

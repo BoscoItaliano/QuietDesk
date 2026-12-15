@@ -47,12 +47,13 @@ public struct AccountServerFeatures: Codable, Equatable, Sendable {
     public let browserHost: Bool?
     public let publicDirect: Bool?
     public let clientIncidents: Bool?
+    public let windowsBootCheck: Bool?
 
     public init(platformNetwork: Bool = false, platformRelay: Bool = false, idConnect: Bool = false,
                 personalLines: Bool = false, publicNodeSelection: Bool? = nil, reports: Bool? = nil,
                 mailConfigured: Bool? = nil, temporaryAssist: Bool? = nil, browserHost: Bool? = nil,
                 addressBook: Bool? = nil, wakeRelay: Bool? = nil, sessionNotes: Bool? = nil, publicDirect: Bool? = nil,
-                clientRouteSwitch: Bool? = nil, clientIncidents: Bool? = nil) {
+                clientRouteSwitch: Bool? = nil, clientIncidents: Bool? = nil, windowsBootCheck: Bool? = nil) {
         self.platformNetwork = platformNetwork
         self.platformRelay = platformRelay
         self.clientRouteSwitch = clientRouteSwitch
@@ -68,6 +69,7 @@ public struct AccountServerFeatures: Codable, Equatable, Sendable {
         self.browserHost = browserHost
         self.publicDirect = publicDirect
         self.clientIncidents = clientIncidents
+        self.windowsBootCheck = windowsBootCheck
     }
 }
 
@@ -207,12 +209,14 @@ public struct AccountPeerState: Codable, Equatable, Identifiable, Sendable {
         public let onlineRole: String?
         public let lastSeen: Int64?
         public let onlineUntil: Int64?
+        public let version: Int64?
 
-        public init(id: UUID, onlineRole: String?, lastSeen: Int64? = nil, onlineUntil: Int64? = nil) {
+        public init(id: UUID, onlineRole: String?, lastSeen: Int64? = nil, onlineUntil: Int64? = nil, version: Int64? = nil) {
             self.id = id
             self.onlineRole = onlineRole
             self.lastSeen = lastSeen
             self.onlineUntil = onlineUntil
+            self.version = version
         }
     }
 

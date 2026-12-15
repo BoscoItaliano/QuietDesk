@@ -61,6 +61,7 @@ struct MobileDeviceDetails: View {
     let connect: (AccountPeerState, Bool) -> Void
     @State private var files = false
     @State private var wake = false
+    @State private var bootCheck: WindowsBootCheck?
     @State private var editor: AccountDeviceReference?
     @Environment(\.dynamicTypeSize) private var typeSize
 
@@ -179,6 +180,11 @@ struct MobileDeviceDetails: View {
                 if account.snapshot?.server.features.wakeRelay == true && peer.managedMachine != nil && account.snapshot?.phase == .loggedIn {
                     Button { wake = true } label: { Label("唤醒与站点", systemImage: "power") }
                 }
+                if WindowsBootCheck(snapshot: account.snapshot, peer: peer) != nil {
+                    Button { bootCheck = WindowsBootCheck(snapshot: account.snapshot, peer: peer) } label: {
+                        Label(QuietDeskText.text("检查开机服务"), systemImage: "server.rack")
+                    }
+                }
                 if book.available {
                     Button { editor = peer.bookReference } label: { Label("编辑设备资料", systemImage: "pencil") }
                     if let machine = peer.managedMachine {
@@ -190,6 +196,10 @@ struct MobileDeviceDetails: View {
             }
         }
         .navigationTitle("更多工具")
+        .sheet(item: $bootCheck) { check in
+            WindowsBootCheckView(check, through: account) { account.snapshot }
+        }
+        .onChange(of: AccountTeamScope(account.snapshot)) { _, _ in bootCheck = nil }
         .sheet(isPresented: $wake) {
             if let peer, let state = account.snapshot {
                 NavigationStack { AccountWakeView(wake: account.wake, peer: peer, peers: state.devices, bridge: account) }
