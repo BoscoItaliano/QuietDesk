@@ -165,7 +165,15 @@ func (b *Bridge) Dispatch(ctx context.Context, request Request) Response {
 		result, err := dispatchMachine(ctx, current, request)
 		return reply(request.ID, result, err)
 	}
+	var consent string
+	switch request.Op {
+	case "account.routes", "account.line.open", "relay.viewerTicket", "qdax.viewer.start", "session.begin", "relay.hostTicket", "qdax.host.start":
+		consent = current.DiagnosticConsent()
+	}
 	result, err := dispatch(ctx, current, request)
+	if consent != "" && err != nil && ctx.Err() == nil {
+		current.NoteConnectionFailure(consent, request.Op, err)
+	}
 	return reply(request.ID, result, err)
 }
 
@@ -740,6 +748,24 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 		k.CancelExchange(params.Session)
 		return ok{true}, nil
 
+	case "account.telemetry.set":
+		var params kernel.TelemetryPreference
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return k.SetTelemetry(params)
+	case "account.telemetry.send":
+		var params struct {
+			Revision string              `json:"revision"`
+			Incident wire.ClientIncident `json:"incident"`
+		}
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		if err := k.SendIncident(ctx, params.Revision, params.Incident); err != nil {
+			return nil, err
+		}
+		return ok{true}, nil
 	case "report.submit":
 		var params wire.ReportRequest
 		if err := read(request.Params, &params); err != nil {

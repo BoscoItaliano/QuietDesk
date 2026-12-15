@@ -204,6 +204,8 @@ type Notice struct {
 }
 
 type Snapshot struct {
+	TelemetryRevision string `json:"telemetryRevision,omitempty"`
+
 	DirectoryEpoch uint64                      `json:"directoryEpoch"`
 	Rev            uint64                      `json:"rev"`
 	Phase          Phase                       `json:"phase"`

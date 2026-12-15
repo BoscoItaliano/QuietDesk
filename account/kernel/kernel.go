@@ -21,6 +21,7 @@ const maximumCertificateLifetime = 30 * 24 * time.Hour
 const visibleRevocations = 24 * time.Hour
 
 type Kernel struct {
+	telemetry    telemetryState
 	mu           sync.Mutex
 	usageSamples sync.Mutex
 	workers      sync.WaitGroup
@@ -230,6 +231,7 @@ func (k *Kernel) startLocked(run func()) {
 }
 
 func (k *Kernel) resetWorkLocked() {
+	k.telemetry.stop()
 	k.cancelWork()
 	if k.stopMaint != nil {
 		k.stopMaint()
@@ -334,6 +336,9 @@ func (k *Kernel) refreshLocked() {
 		next.Account = &AccountSnapshot{ID: s.Account.ID, Username: s.Account.Username, DisplayName: s.Account.DisplayName}
 		next.Device.NID, next.Device.Name, next.Device.CertExp = s.Device.NID, s.Device.Name, s.CertExp
 		next.Settings.AccountDirect = k.directAllowedLocked()
+		if k.phase == LoggedIn && !k.loggingOut && !k.closed {
+			next.TelemetryRevision = s.TelemetryRevision
+		}
 		next.IDConnect = k.idConnectSnapshotLocked(now.Unix())
 		next.Incoming, next.EndedSessions = k.idSnapshotsLocked(now.Unix())
 		if s.Info.Features.ClientRouteSwitch && k.host.Sharing && k.switchHost {
