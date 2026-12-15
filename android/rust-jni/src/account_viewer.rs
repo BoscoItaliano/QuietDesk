@@ -1191,9 +1191,18 @@ mod tests {
 
     #[tokio::test]
     async fn rejected_proxy_does_not_dial_the_device_or_release_the_route_fence() {
+        struct ResetProxy;
+        impl Drop for ResetProxy {
+            fn drop(&mut self) {
+                outbound_proxy::configure(&json!({}));
+            }
+        }
+
+        let _routes = crate::TEST_PROXY_ROUTES.lock().await;
         let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let endpoint = target.local_addr().unwrap();
         let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let reset = ResetProxy;
         outbound_proxy::configure(&json!({
             "direct": {"protocol": "connect", "host": "127.0.0.1", "port": proxy.local_addr().unwrap().port()}
         }));
@@ -1233,7 +1242,7 @@ mod tests {
             viewer.ranked(&plan),
             vec![(plan[1].clone(), Reason::ConfiguredOrder)]
         );
-        outbound_proxy::configure(&json!({}));
+        drop(reset);
         assert!(viewer.ranked(&plan).is_empty());
     }
 }

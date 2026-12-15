@@ -3588,12 +3588,18 @@ mod video_queue_tests {
     }
 }
 
+// The mock proxy changes process-wide routes, including those used by approval
+// tasks on RUNTIME. Only tests that share these routes need to take this lock.
+#[cfg(test)]
+static TEST_PROXY_ROUTES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod approval_tests {
     use super::*;
 
     #[test]
     fn approval_status_keeps_the_comparison_when_the_host_approves_immediately() {
+        let _routes = TEST_PROXY_ROUTES.blocking_lock();
         let (listener, port) = RUNTIME.block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
