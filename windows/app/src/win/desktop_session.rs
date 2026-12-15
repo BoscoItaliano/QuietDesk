@@ -1,4 +1,4 @@
-use super::desktop_gate::DesktopState;
+use super::desktop_gate::{DesktopState, Notifications};
 use crate::display_modes::DisplayEvents;
 use quietdesk_core::messages::DesktopWait;
 use std::cell::Cell;
@@ -6,7 +6,7 @@ use std::mem::{size_of, size_of_val};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -32,6 +32,7 @@ pub(super) fn display_events() -> DisplayEvents {
     DisplayEvents { mode: MODE_EVENTS.load(Ordering::Acquire), device: DEVICE_EVENTS.load(Ordering::Acquire) }
 }
 thread_local! {
+    static NOTIFICATIONS: Cell<Notifications> = const { Cell::new(Notifications::Inactive) };
     static LOGON: Cell<Option<i64>> = const { Cell::new(None) };
     static ENDING: Cell<bool> = const { Cell::new(false) };
 }
@@ -162,7 +163,7 @@ impl Monitor {
     }
 
     fn refresh(&self) {
-        if !ENDING.get() {
+        if NOTIFICATIONS.get().registered() && !ENDING.get() {
             let reason = self.snapshot().err();
             if reason.is_none() {
                 for release in self.releases.lock().unwrap().drain(..) {
@@ -186,16 +187,32 @@ impl Monitor {
             })()
         };
         let Ok(window) = initialized else { return };
-        let registered = unsafe { WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION) }.is_ok();
         let hook = unsafe { SetWinEventHook(EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH, None, Some(desktop_switch), 0, 0, WINEVENT_OUTOFCONTEXT) };
-        if registered && !hook.is_invalid() && unsafe { SetTimer(Some(window), 1, 250, None) } != 0 {
-            self.refresh();
-            let _ = ready.send(());
+        if !hook.is_invalid() && unsafe { SetTimer(Some(window), 1, 250, None) } != 0 {
+            // WTS may still be starting. Keep pumping messages and tell the
+            // caller about the first attempt without blocking the UI on retries.
+            NOTIFICATIONS.set(Notifications::start(Instant::now()));
             let mut msg = MSG::default();
-            while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+            let mut initial = Some(ready);
+            loop {
+                let current = NOTIFICATIONS.get();
+                if !current.registered() && !ENDING.get() {
+                    let next = current.poll(Instant::now(), || unsafe { WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION) }.is_ok());
+                    NOTIFICATIONS.set(next);
+                    if next.registered() {
+                        self.refresh();
+                    }
+                }
+                if let Some(ready) = initial.take() {
+                    let _ = ready.send(());
+                }
+                if unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 <= 0 {
+                    break;
+                }
                 unsafe { DispatchMessageW(&msg) };
             }
         }
+        let registered = NOTIFICATIONS.replace(Notifications::Inactive).registered();
         self.observe(Some(DesktopWait::Unavailable));
         if !hook.is_invalid() {
             let _ = unsafe { UnhookWinEvent(hook) };

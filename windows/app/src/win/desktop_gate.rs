@@ -1,5 +1,38 @@
 use quietdesk_core::messages::DesktopWait;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
+
+/// Session notifications may not be available at sign-in. A timer tick or
+/// desktop-switch event on its own must never make a lease available.
+#[derive(Clone, Copy)]
+pub(super) enum Notifications {
+    Inactive,
+    Waiting { next: Instant, delay: Duration },
+    Registered,
+}
+
+impl Notifications {
+    pub(super) fn start(now: Instant) -> Self {
+        Self::Waiting { next: now, delay: Duration::from_secs(1) }
+    }
+
+    pub(super) fn registered(self) -> bool {
+        matches!(self, Self::Registered)
+    }
+
+    pub(super) fn poll(self, now: Instant, register: impl FnOnce() -> bool) -> Self {
+        match self {
+            Self::Waiting { next, delay } if now >= next => {
+                if register() {
+                    Self::Registered
+                } else {
+                    Self::Waiting { next: now + delay, delay: (delay * 2).min(Duration::from_secs(30)) }
+                }
+            }
+            _ => self,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct DesktopState {
@@ -57,6 +90,32 @@ impl DesktopState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notifications_retry_only_after_setup_and_stop_after_registration() {
+        let now = Instant::now();
+        assert!(!Notifications::Inactive.poll(now, || panic!("window is not ready")).registered());
+        let mut state = Notifications::start(now).poll(now, || false);
+        assert!(!state.registered());
+        state = state.poll(now + Duration::from_millis(999), || panic!("retried too soon"));
+        assert!(!state.registered());
+        state = state.poll(now + Duration::from_secs(1), || true);
+        assert!(state.registered());
+        assert!(state.poll(now + Duration::from_secs(60), || panic!("duplicate registration")).registered());
+    }
+
+    #[test]
+    fn missing_notifications_remain_blocked_and_retry_at_most_every_thirty_seconds_after_backoff() {
+        let mut now = Instant::now();
+        let mut state = Notifications::start(now);
+        for wait in [1, 2, 4, 8, 16, 30, 30] {
+            state = state.poll(now, || false);
+            assert!(!state.registered());
+            now += Duration::from_secs(wait);
+            state = state.poll(now - Duration::from_millis(1), || panic!("retried too soon"));
+        }
+        assert!(state.poll(now, || true).registered());
+    }
 
     fn desktop() -> (DesktopState, u64) {
         let mut state = DesktopState::new();
