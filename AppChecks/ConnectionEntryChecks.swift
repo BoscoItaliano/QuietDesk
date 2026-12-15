@@ -1,5 +1,6 @@
 import Foundation
 import QuietDeskCore
+@testable import QuietDesk
 
 private struct EntryCheckFailure: Error, CustomStringConvertible {
     let description: String
