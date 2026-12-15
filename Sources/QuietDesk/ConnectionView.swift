@@ -119,6 +119,7 @@ struct ConnectionView: View {
     var body: some View {
         let selectedPeer = accountDevices?.first { $0.id == selectedAccountDeviceID }
         let selection: FocusedDevicePreview.Selection? = {
+            guard !model.viewerApplicationOnly else { return nil }
             let isFocused = windowState == .key && scenePhase == .active
             if let selectedRecord { return .init(target: .record(selectedRecord.id), isFocused: isFocused) }
             if let selectedPeer, let owner = AccountInstallationBinding(snapshot: account.snapshot) {
@@ -140,6 +141,7 @@ struct ConnectionView: View {
             retryDraft: { model.hubConnectionDraft },
             nodePicker: RelayNodePicker(model: model),
             showOptions: $showOptions,
+            applicationOnly: $model.viewerApplicationOnly,
             options: { columns, benchmark in
                 ConnectionSettingsView(
                     model: model,

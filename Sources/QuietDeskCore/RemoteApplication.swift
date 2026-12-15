@@ -4,12 +4,14 @@ extension Hello {
     /// The bootstrap size only reserves a decoder surface. There is no display or video until the
     /// first selection. DisplayControl subsequently carries the selected application's real size.
     public static func applicationPicker(name: String, settings: StreamSettings, canControl: Bool,
-                                         deviceID: UUID?, hevc: Bool = false, hevc444: Bool = false) -> Hello {
+                                         deviceID: UUID?, relayDeviceID: UUID? = nil,
+                                         hevc: Bool = false, hevc444: Bool = false) -> Hello {
         var hello = Hello(name: name, width: 640, height: 480, settings: settings.legacyCompatible,
                           canControl: canControl, inputActions: nil, clipboardSync: nil,
                           preferredSettings: settings.extendedCompatible, deviceID: deviceID,
                           highRefreshVideoSettings: true, preferredHighRefreshSettings: settings.highRefreshCompatible,
-                          sessionPause: true, mediaTransportV1: true, adaptiveVideoV1: true,
+                          sessionPause: true, mediaTransportV1: true, relayTransportV1: true,
+                          relayDeviceID: relayDeviceID, adaptiveVideoV1: true,
                           higherFrameRateVideoV1: true, preferredHigherFrameRateSettings: settings,
                           sessionTerminationV1: true, hevcVideoV1: hevc ? true : nil,
                           hevc444VideoV1: hevc444 ? true : nil, trackpadGesturesV1: true,
@@ -30,6 +32,10 @@ extension Hello {
 }
 
 extension SessionCapabilities {
+    public static let applicationOnlySet: Set<SessionCapability> = [
+        .applicationOnly, .remoteApplication, .sessionPermissions, .qualityPreset
+    ]
+
     public var supportsApplicationOnly: Bool {
         negotiated.isSuperset(of: [.sessionPermissions, .remoteApplication, .applicationOnly])
     }

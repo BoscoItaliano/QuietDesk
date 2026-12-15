@@ -19,6 +19,8 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published var address = UserDefaults.standard.string(forKey: "remoteAddress") ?? ""
     @Published var port = UserDefaults.standard.string(forKey: "remotePort") ?? "5908"
     @Published var viewerCode = ""
+    @Published var viewerApplicationOnly = false
+    var usesApplicationOnly: Bool { viewerApplications.applicationOnly || lastSessionLaunch?.applicationOnly == true }
     @Published private(set) var relayEnabled = UserDefaults.standard.bool(forKey: "relayEnabled")
     /// Relay nodes this Mac registers on while sharing and may connect through. The first is also kept
     /// under the single-node key, so an older version still finds a node.
@@ -658,7 +660,7 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published private(set) var supportsDisplayWindows = false
     private(set) var displayWindowTarget: UInt32?
     var displayWindowLaunch: SessionLaunch? {
-        guard let launch = repeatedLaunch else { return nil }
+        guard !usesApplicationOnly, let launch = repeatedLaunch else { return nil }
         if case .account(let account) = launch.destination, account.peer == nil, account.teamDevice == nil {
             guard let recordID = account.recordID, let trusted = try? TrustedIDHost.load(record: recordID),
                   trusted.owner == AccountInstallationBinding(snapshot: services.account.snapshot),
@@ -1477,6 +1479,7 @@ final class DeskModel: ObservableObject, Identifiable {
         let viewerCode: String
         var mediaTCPOnly: Bool
         var benchmarkKind: RouteBenchmarkKind?
+        var applicationOnly = false
     }
     private var lastSessionLaunch: SessionLaunch?
     private var repeatedLaunch: SessionLaunch? {
@@ -4407,6 +4410,8 @@ final class DeskModel: ObservableObject, Identifiable {
                         let picker = applicationOnly ? Hello.applicationPicker(
                             name: Host.current().localizedName ?? "Mac", settings: preferredSettings,
                             canControl: self.canControl, deviceID: self.trafficHistoryStore.localDeviceID,
+                            relayDeviceID: platformRelayed ? relayRegistration?.deviceID
+                                : (self.relayEnabled ? UUID(uuidString: self.relayDeviceID) : nil),
                             hevc: VideoEncoder.hardwareHEVCAvailable, hevc444: VideoEncoder.hardwareHEVC444Available) : nil
                         let capture = applicationOnly ? nil : ScreenStreamer.prepareCapture(display: display, settings: settings)
                         guard let width = picker?.width ?? capture?.width,
@@ -5671,7 +5676,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 targetRelayDeviceID: self.targetRelayDeviceID,
                 selectedConnectionID: self.selectedConnectionID,
                 viewerCode: self.viewerCode,
-                mediaTCPOnly: self.mediaTCPOnly
+                mediaTCPOnly: self.mediaTCPOnly, applicationOnly: viewerApplicationOnly
             )
         } catch {
             recordDiagnosticFailure(.connectionFailed, error: error)
@@ -5710,7 +5715,8 @@ final class DeskModel: ObservableObject, Identifiable {
     private func accountLaunch(_ account: AccountLaunchTarget) -> SessionLaunch {
         SessionLaunch(destination: .account(account), identity: account.identity,
                       address: account.address, port: "5908", relayStrategy: .direct, targetRelayDeviceID: "",
-                      selectedConnectionID: account.recordID, viewerCode: "", mediaTCPOnly: mediaTCPOnly)
+                      selectedConnectionID: account.recordID, viewerCode: "", mediaTCPOnly: mediaTCPOnly,
+                      applicationOnly: viewerApplicationOnly && account.teamDevice == nil)
     }
 
     func prepareIDLaunch(_ address: AccountAddress, save: Bool) -> SessionLaunch? {
@@ -5731,10 +5737,11 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         stopLANScan()
         lastSessionLaunch = launch
+        viewerApplicationOnly = launch.applicationOnly
         displayWindowTarget = displayWindow
         displayWindowHostID = displayHostID
         displayWindowConfirmed = false
-        canvas.requiresDisplayWindowBinding = displayWindow != nil
+        canvas.requiresDisplayWindowBinding = displayWindow != nil || launch.applicationOnly
         address = launch.address
         port = launch.port
         relayStrategy = launch.relayStrategy
@@ -6988,6 +6995,7 @@ final class DeskModel: ObservableObject, Identifiable {
         let diagnostics = PerformanceDiagnostics(enabled: performanceDiagnosticsEnabled)
         let accountLine = accountAttempt?.lease?.route.kind == .line
         let wallTile = screenWallTile
+        let applicationOnly = wallTile == nil && lastSessionLaunch?.applicationOnly == true
         let parameters: NWParameters
         if wallTile != nil {
             guard let wallParameters = try? MediaSecureTransport.tlsParameters(key: target.key, roles: [.screenWall]) else {
@@ -6996,6 +7004,14 @@ final class DeskModel: ObservableObject, Identifiable {
                 return
             }
             parameters = wallParameters
+        } else if applicationOnly {
+            do {
+                parameters = try MediaSecureTransport.tlsParameters(key: target.key, roles: [.applicationOnly])
+            } catch {
+                stop(reason: error.localizedDescription)
+                connectionError = error.localizedDescription
+                return
+            }
         } else {
             parameters = SecureTransport.parameters(key: target.key, responsiveAcknowledgements: true)
         }
@@ -7017,7 +7033,7 @@ final class DeskModel: ObservableObject, Identifiable {
         let candidate = Peer(connection: connection, idleTimeout: wallTile == nil ? 30 : 8, handshakeTimeout: handshakeTimeout,
                              heartbeatInterval: wallTile == nil ? 5 : 2, diagnostics: diagnostics,
                              transportDiagnosticsSupported: !viaRelay && target.tailnetHost == nil && !accountLine && directProxy == nil,
-                             usesProxy: directProxy != nil)
+                             usesProxy: directProxy != nil, requireApplicationOnly: applicationOnly)
         attachPerformanceDiagnostics(diagnostics, role: .viewer)
         DiagnosticLog.shared.record(.connectionStarted, role: .viewer, state: .requested)
         trafficSession = makeTrafficSession(for: candidate, endpoint: target.trafficEndpoint)
@@ -7130,7 +7146,8 @@ final class DeskModel: ObservableObject, Identifiable {
                     self.observedVideoCodec = nil
                 }
                 self.viewerSession.collaboration.updateSnapshot(self.viewerSession.tools.snapshot)
-                viewer.applications.permissionsChanged(mayView: self.supportsDisplaySwitching && viewer.tools.allows(.view))
+                viewer.applications.permissionsChanged(mayView: (self.supportsDisplaySwitching || viewer.applications.applicationOnly)
+                    && viewer.tools.allows(.view))
                 if removed.contains(.input) || !self.effectiveViewerCanControl { self.canvas.releaseControl() }
                 self.refreshViewerControl()
                 if self.viewerMayViewVideo { self.sendNextSessionPause() }
@@ -7558,7 +7575,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     port: target.port, relayDeviceID: target.relay?.deviceID),
                 address: saved.address, port: String(saved.port), relayStrategy: saved.relay?.strategy ?? .direct,
                 targetRelayDeviceID: saved.effectiveRelayDeviceID?.uuidString.lowercased() ?? "",
-                selectedConnectionID: saved.id, viewerCode: "", mediaTCPOnly: mediaTCPOnly
+                selectedConnectionID: saved.id, viewerCode: "", mediaTCPOnly: mediaTCPOnly, applicationOnly: viewerApplicationOnly
             )
         } catch {
             connectionError = error.localizedDescription
@@ -8086,10 +8103,13 @@ final class DeskModel: ObservableObject, Identifiable {
             canvas.declareAnnotationCanvas(nil)
             if !viewerApplications.switching { canvas.confirmDisplayWindowSelection() }
         case .presented, .rejected:
-            if viewerApplications.selection == nil && !viewerApplications.busy {
+            if !viewerApplications.scoped {
                 canvas.requiresDisplayWindowBinding = false
                 canvas.relativeMouseEnabled = supportsRelativeMouse && relativeMouseEnabled
-            } else { canvas.confirmDisplayWindowSelection() }
+            } else if !viewerApplications.needsSelection {
+                canvas.confirmDisplayWindowSelection()
+                if let name = viewerApplications.selection?.name { status = "远程应用 · \(name)" }
+            }
         case .updated:
             if viewerApplications.selection?.focused == false {
                 canvas.releaseControl()
@@ -8459,6 +8479,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private func handleViewer(_ message: Message, peer: Peer) throws {
         if try viewerSession.extensions.receive(message, reply: { peer.send($0) }) {
             if message.kind == .capabilityOffer {
+                try viewerApplications.validateAgreement()
                 viewerSession.reverseShare.negotiated()
                 viewerSession.controlHandoff.negotiated()
                 viewerSession.collaboration.negotiated()
@@ -8536,7 +8557,14 @@ final class DeskModel: ObservableObject, Identifiable {
         case .hello:
             guard !viewerSession.helloReceived else { throw DeskError.invalid("重复的会话信息") }
             let hello = try Wire.readJSON(Hello.self, message.payload)
-            try hello.validate()
+            try viewerApplications.configure(hello: hello, requested: lastSessionLaunch?.applicationOnly == true)
+            if viewerApplications.applicationOnly {
+                // Preserve a host-enforced restriction across retry, even if host settings change.
+                lastSessionLaunch?.applicationOnly = true
+                viewerApplicationOnly = true
+                canvas.requiresDisplayWindowBinding = true
+                dataChannel?.requireBoundVideo()
+            }
             let expectedRelayID = accountAttempt?.lease?.route.relay?.deviceID ?? target?.relay?.deviceID
             viewerSession.relayTargetVerified = hello.relayTransportV1 == true && expectedRelayID == hello.relayDeviceID && hello.relayDeviceID != nil
             if viewerSession.usesRelayControl, !viewerSession.relayTargetVerified {
@@ -8569,7 +8597,6 @@ final class DeskModel: ObservableObject, Identifiable {
             connectionDiagnostics?.anonymousExport?.connected(hello: hello)
             viewerSession.helloReceived = true
             viewerInPresentation = hello.presentationV1 == true
-            viewerApplications.identifyHost(hello.deviceID)
             canvas.setAccessibilityElement(true)
             canvas.setAccessibilityLabel(hello.organizationWatermark == true ? "远端画面，带组织会话水印" : "远端画面")
             if let offer = viewerSession.extensions.beginViewer(
@@ -8651,6 +8678,8 @@ final class DeskModel: ObservableObject, Identifiable {
             if supportsClipboard {
                 clipboardSession = UUID()
                 try sendClipboardPreference(to: peer)
+            } else if viewerApplications.applicationOnly {
+                clipboardStatus = "仅应用模式不支持剪贴板同步"
             } else {
                 clipboardStatus = "对端版本较旧，可使用手动文字同步；图片和文件需两端升级到 0.3.0"
             }
@@ -8662,14 +8691,15 @@ final class DeskModel: ObservableObject, Identifiable {
             refreshSystemShortcutCapture()
             refreshPermissionsAsync(retryCapsLock: true)
             canvas.remoteSize = CGSize(width: hello.width, height: hello.height)
-            resolution = "\(hello.width) × \(hello.height)"
+            resolution = viewerApplications.needsSelection ? "" : "\(hello.width) × \(hello.height)"
             status = !hello.canControl
                 ? "已连接 · 仅观看（被控端未允许控制或辅助功能未生效）"
                 : (viewerViewOnlyLock ? "已连接 · 已开启本机仅观看防误触锁定" : "已连接 · 点击画面开始操作")
+            if viewerApplications.needsSelection { status = "请选择远程应用" }
             let state = VideoStreamState(settings: hello.settings, width: hello.width, height: hello.height)
             activeVideoState = state
             canvas.setPointerFrameRate(state.settings.framesPerSecond)
-            recordVideoConfiguration(state)
+            if !viewerApplications.needsSelection { recordVideoConfiguration(state) }
             supportsLiveSettings = hello.liveSettings == true
             supportsExtendedVideoSettings = supportsLiveSettings && hello.extendedVideoSettings == true
             supportsHighRefreshVideoSettings = supportsExtendedVideoSettings && hello.highRefreshVideoSettings == true
@@ -8691,9 +8721,10 @@ final class DeskModel: ObservableObject, Identifiable {
             supportsShutDownSystem = supportsDesktopActions && hello.shutDownSystemV1 == true
             supportsRemoteTextTyping = hello.typeTextV1 == true
             configureRemoteDisplays(from: hello)
-            if supportsDisplaySwitching {
+            if hello.providesDisplayState {
                 viewerSession.displayUpdatesSubscribed = true
-                peer.send(try DisplayControl.subscribe(presentationBinding: supportsDisplayWindows ? true : nil).message())
+                let bind = supportsDisplayWindows || viewerApplications.applicationOnly
+                peer.send(try DisplayControl.subscribe(presentationBinding: bind ? true : nil).message())
             }
             refreshUnlockStateAsync(peer: peer, screenLocked: hello.screenLocked == true)
             if supportsLiveSettings {
@@ -9022,7 +9053,8 @@ final class DeskModel: ObservableObject, Identifiable {
             sendNextVideoSettings()
             if !viewerSession.cursorConfigured { sendCursorRequest() }
         case .displayControl:
-            guard viewerSession.helloReceived, supportsDisplaySwitching, viewerSession.displayUpdatesSubscribed else {
+            guard viewerSession.helloReceived, supportsDisplaySwitching || viewerApplications.applicationOnly,
+                  !viewerApplications.needsSelection, viewerSession.displayUpdatesSubscribed else {
                 throw DeskError.invalid("当前连接未启用多显示器切换")
             }
             let control = try DisplayControl.read(message.payload)
@@ -11050,10 +11082,10 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     func pushClipboard() {
-        if let peer, connected, viewerPermits(.clipboardToHost) { sendClipboard(to: peer) }
+        if let peer, connected, !viewerApplications.applicationOnly, viewerPermits(.clipboardToHost) { sendClipboard(to: peer) }
     }
     func pullClipboard() {
-        guard connected, viewerPermits(.clipboardToViewer), let peer else { return }
+        guard connected, !viewerApplications.applicationOnly, viewerPermits(.clipboardToViewer), let peer else { return }
         let viewer = viewerSession
         viewer.clipboardPullTimeout?.cancel()
         viewer.clipboardPullPending = true
@@ -11883,7 +11915,7 @@ final class DeskModel: ObservableObject, Identifiable {
         remoteDisplays = []
         remoteSelectedDisplayID = 0
         supportsDisplayWindows = false
-        canvas.requiresDisplayWindowBinding = displayWindowTarget != nil
+        canvas.requiresDisplayWindowBinding = displayWindowTarget != nil || usesApplicationOnly
         displayWindowConfirmed = false
         pendingRemoteDisplayID = nil
         displaySwitchWorking = false
@@ -12477,7 +12509,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     port: target.port, relayDeviceID: relay?.deviceID),
                 address: draft.address, port: draft.port, relayStrategy: draft.strategy, targetRelayDeviceID: draft.deviceID,
                 selectedConnectionID: draft.recordID, viewerCode: draft.code, mediaTCPOnly: candidate.kind.mediaTCPOnly,
-                benchmarkKind: candidate.kind)
+                benchmarkKind: candidate.kind, applicationOnly: viewerApplicationOnly)
         } catch {
             connectionError = error.localizedDescription
             return nil

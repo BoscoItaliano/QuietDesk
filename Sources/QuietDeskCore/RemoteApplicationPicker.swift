@@ -33,7 +33,7 @@ public struct RemoteApplicationPicker: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 14) {
-                Label(title("远程应用"), systemImage: "square.grid.2x2")
+                Label(title(viewer.applicationOnly ? "仅应用模式" : "远程应用"), systemImage: "square.grid.2x2")
                     .font(.headline)
                 Spacer()
                 Button { viewer.refresh() } label: {
@@ -42,7 +42,7 @@ public struct RemoteApplicationPicker: View {
                 .accessibilityLabel(title("刷新应用列表"))
                 .help(title("刷新应用列表"))
                 .disabled(viewer.busy || viewer.loading)
-                Button(title("关闭"), action: close)
+                Button(title(viewer.needsSelection ? "断开连接" : "关闭"), action: close)
                     .keyboardShortcut(.cancelAction)
                     .disabled(viewer.switching)
             }
@@ -58,8 +58,10 @@ public struct RemoteApplicationPicker: View {
                         }
                     }
                     Spacer(minLength: 4)
-                    Button(title("返回完整桌面")) { viewer.desktop() }
-                        .disabled(viewer.busy)
+                    if !viewer.applicationOnly {
+                        Button(title("返回完整桌面")) { viewer.desktop() }
+                            .disabled(viewer.busy)
+                    }
                 }
                 .font(.callout)
                 .padding(10)
@@ -110,7 +112,7 @@ public struct RemoteApplicationPicker: View {
         #else
         .presentationDragIndicator(.visible)
         #endif
-        .interactiveDismissDisabled(viewer.switching)
+        .interactiveDismissDisabled(viewer.switching || viewer.needsSelection)
         .onAppear { if !viewer.busy { viewer.refresh() } }
         .onDisappear { viewer.dismiss() }
         .onChange(of: viewer.confirmedSwitch) { _, id in if id != nil { close() } }

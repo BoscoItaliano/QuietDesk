@@ -11,6 +11,7 @@ public final class RemoteApplicationViewer: ObservableObject {
         case preparing, accepted, rejected, presented, updated
     }
 
+    @Published public private(set) var applicationOnly = false
     @Published public private(set) var available = false
     @Published public private(set) var selection: RemoteApplicationSelection?
     @Published public private(set) var loading = false
@@ -27,6 +28,7 @@ public final class RemoteApplicationViewer: ObservableObject {
     private var favoritesKey: String?
     private var listID: UUID?
     private var pending: RemoteApplicationRequest?
+    private var agreementTimer: Task<Void, Never>?
     private var listTimer: Task<Void, Never>?
     private var switchTimer: Task<Void, Never>?
     private var send: ((Message) -> Void)?
@@ -39,8 +41,9 @@ public final class RemoteApplicationViewer: ObservableObject {
         self.defaults = defaults
     }
 
-    public var scoped: Bool { selection != nil || switching || waitingForFrame }
-    public var blocksInput: Bool { switching || waitingForFrame || selection?.focused == false }
+    public var needsSelection: Bool { applicationOnly && selection == nil }
+    public var scoped: Bool { applicationOnly || selection != nil || switching || waitingForFrame }
+    public var blocksInput: Bool { needsSelection || switching || waitingForFrame || selection?.focused == false }
     public var mayLaunch: Bool { canLaunch?() == true }
     public var busy: Bool { switching || waitingForFrame }
 
@@ -60,6 +63,30 @@ public final class RemoteApplicationViewer: ObservableObject {
         }
     }
 
+    /// Called before the capability offer. Both a viewer request and a host policy are binding.
+    public func configure(hello: Hello, requested: Bool) throws {
+        try hello.validateApplicationMode(requested: requested)
+        if hello.applicationOnlyV1 == true {
+            guard let extensions, extensions.capabilities == nil else {
+                throw DeskError.invalid("当前连接不支持仅应用模式")
+            }
+            applicationOnly = true
+            extensions.registerOutbound(.applicationOnly)
+            agreementTimer = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                guard let self, self.needsSelection, !self.available else { return }
+                self.onTimeout?()
+            }
+        }
+        identifyHost(hello.deviceID)
+    }
+
+    public func validateAgreement() throws {
+        guard !applicationOnly || extensions?.capabilities?.supportsApplicationOnly == true else {
+            throw DeskError.invalid("对端不支持仅应用模式，已停止连接")
+        }
+    }
+
     public func identifyHost(_ id: UUID?) {
         favoritesKey = id.map {
             "remoteAppFavorites." + SHA256.hash(data: Data($0.uuidString.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
@@ -70,6 +97,8 @@ public final class RemoteApplicationViewer: ObservableObject {
     public func permissionsChanged(mayView: Bool) {
         let negotiated = extensions?.capabilities?.negotiated ?? []
         let enabled = mayView && negotiated.isSuperset(of: [.sessionPermissions, .remoteApplication])
+            && (!applicationOnly || negotiated.contains(.applicationOnly))
+        if enabled { agreementTimer?.cancel(); agreementTimer = nil }
         guard available != enabled else { return }
         available = enabled
         if !enabled { dismiss() }
@@ -115,7 +144,7 @@ public final class RemoteApplicationViewer: ObservableObject {
     }
 
     public func desktop() {
-        guard selection != nil else { return }
+        guard !applicationOnly, selection != nil else { return }
         begin(.init(.desktop))
     }
 
@@ -181,6 +210,9 @@ public final class RemoteApplicationViewer: ObservableObject {
             } else { return }
             failure = reply.error
         case .state:
+            guard !applicationOnly || reply.selection != nil else {
+                throw DeskError.invalid("仅应用模式不能切换到桌面")
+            }
             let explicit = reply.id != nil
             if let id = reply.id {
                 guard let pending, pending.id == id else { return }
@@ -233,6 +265,9 @@ public final class RemoteApplicationViewer: ObservableObject {
     }
 
     private func reset() {
+        agreementTimer?.cancel()
+        agreementTimer = nil
+        applicationOnly = false
         clearList()
         switchTimer?.cancel()
         switchTimer = nil

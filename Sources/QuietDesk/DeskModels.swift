@@ -281,8 +281,9 @@ final class DeskModels: ObservableObject {
         viewerSessions.first { $0.sessionID == id }
     }
 
-    func existingSession(matching identity: RemoteSessionTargetIdentity) -> DeskModel? {
-        let candidates = viewerSessions.map { (id: $0.sessionID, target: $0.sessionTargetIdentity) }
+    func existingSession(matching identity: RemoteSessionTargetIdentity, applicationOnly: Bool? = nil) -> DeskModel? {
+        let requested = applicationOnly ?? viewer.viewerApplicationOnly
+        let candidates = viewerSessions.filter { $0.usesApplicationOnly == requested }.map { (id: $0.sessionID, target: $0.sessionTargetIdentity) }
         guard let matchedID = MultiSessionPolicy.existingSessionID(matching: identity, in: candidates) else {
             return nil
         }
@@ -410,10 +411,11 @@ final class DeskModels: ObservableObject {
     @discardableResult
     func connectSavedRecord(_ record: ConnectionRecord, viaRelayNode nodeAddress: String?) -> DeskModel? {
         guard let launch = viewer.prepareSavedRouteLaunch(record, viaRelayNode: nodeAddress) else { return nil }
-        let exactSession = viewerSessions.first { $0.sessionTargetIdentity.recordID == record.id }
+        let compatible = viewerSessions.filter { $0.usesApplicationOnly == launch.applicationOnly }
+        let exactSession = compatible.first { $0.sessionTargetIdentity.recordID == record.id }
         let expectedHost = launch.target?.expectedSavedHostID
         let verifiedRecordIDs = Set(viewer.connections.filter { expectedHost != nil && $0.deviceID == expectedHost }.map(\.id))
-        let sameMacSession = viewerSessions.first {
+        let sameMacSession = compatible.first {
             guard let id = $0.sessionTargetIdentity.recordID else { return false }
             return verifiedRecordIDs.contains(id)
         }
@@ -455,7 +457,7 @@ final class DeskModels: ObservableObject {
     private func activateOrSpawnViewerSession(
         with launch: DeskModel.SessionLaunch, idSecret: String? = nil, startViewOnly: Bool = false
     ) -> DeskModel {
-        if let existing = existingSession(matching: launch.identity) {
+        if let existing = existingSession(matching: launch.identity, applicationOnly: launch.applicationOnly) {
             let restarting = !existing.active && !existing.working && !existing.reconnecting
             if restarting || startViewOnly { existing.applyInitialViewerViewOnly(startViewOnly) }
             if restarting {
@@ -526,6 +528,7 @@ final class DeskModels: ObservableObject {
         session.idCodeRequested = { [weak self, weak session] nid in
             guard let self, let session else { return }
             self.workspaceSection = .connect
+            self.viewer.viewerApplicationOnly = session.usesApplicationOnly
             self.requestedIDCode = IDCodeRequest(nid: nid, startViewOnly: session.viewerViewOnlyLock)
             self.mainWindow?.makeKeyAndOrderFront(nil)
         }

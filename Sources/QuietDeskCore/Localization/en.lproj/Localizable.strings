@@ -1,4 +1,10 @@
 "已验证的同账号设备输入密码后可控制桌面、读写共享文件并连接本机 SSH。不改变文件共享范围，不开启系统远程登录，不绕过系统权限或锁屏。" = "Verified devices on your account can use the password to control the desktop, read and write shared files, and connect to local SSH. This does not change the file sharing scope, enable Remote Login, or bypass system permissions or the lock screen.";
+"仅应用" = "Apps only";
+"个人连接将直接选择远端 Mac 的应用或窗口，不能切换到完整桌面。" = "Choose an app or window on the remote Mac when connecting to a personal device. The desktop stays unavailable.";
+"对端不支持仅应用模式，已停止连接" = "The remote device does not support apps-only mode. Connection stopped.";
+"当前连接不支持仅应用模式" = "Apps-only mode is unavailable for this connection.";
+"请选择远程应用" = "Choose a remote app";
+"仅应用模式不支持剪贴板同步" = "Clipboard sync is unavailable in apps-only mode.";
 "允许连接的设备查看窗口标题和预览，并选择单个应用或窗口。" = "Viewers can see window titles and previews and select an app or a window.";
 "仅允许应用连接" = "Require apps-only connections";
 "开启后将断开现有个人连接。新连接只能选择应用或窗口，不能查看完整桌面。没有可用共享范围的设备将无法连接。" = "Turning this on ends current personal sessions. New viewers can select apps or windows but cannot see the desktop. Devices without access to apps cannot connect.";

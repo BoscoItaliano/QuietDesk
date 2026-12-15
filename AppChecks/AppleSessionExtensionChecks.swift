@@ -99,7 +99,55 @@ struct AppleSessionExtensionChecks {
         try check(!legacy.receive(Message(.clipboard, Data()), reply: { _ in }), "Legacy clipboard lost fallback")
         try checkPermissionSnapshotDispatch()
         try checkApplicationPicker()
+        try checkApplicationOnly()
         print("Apple session extensions passed: agreement, two connections, live withdrawal, teardown, reconnect, legacy, permission snapshots")
+    }
+
+    @MainActor
+    private static func checkApplicationOnly() throws {
+        for requested in [false, true] {
+            let viewer = AppleSessionExtensions()
+            let apps = RemoteApplicationViewer()
+            var sent = [Message]()
+            apps.register(in: viewer, send: { sent.append($0) }, canSwitch: { true }, canLaunch: { true },
+                          onTimeout: { fatalError("Unexpected timeout") }, change: { _ in })
+            let relay = UUID()
+            let hello = Hello.applicationPicker(name: "Fixture", settings: .init(), canControl: true,
+                                                 deviceID: nil, relayDeviceID: relay)
+            try apps.configure(hello: hello, requested: requested)
+            try check(hello.relayDeviceID == relay && hello.relayTransportV1 == true, "Missing relay identity")
+            try check(apps.needsSelection && apps.scoped && apps.blocksInput, "Initial picker exposed a desktop")
+            guard let offer = viewer.beginViewer(hostAdvertised: true, outbound: [.sessionPermissions]) else {
+                throw Failure(message: "Missing app-only offer")
+            }
+            var host = SessionCapabilities.host(local: [.remoteApplication, .sessionPermissions, .applicationOnly])
+            guard let reply = try host.receive(offer.payload) else { throw Failure(message: "Missing agreement") }
+            _ = try viewer.receive(reply, reply: { _ in })
+            try apps.validateAgreement()
+            apps.permissionsChanged(mayView: true)
+            apps.refresh()
+            let list = try RemoteApplicationRequest.read(sent[0].payload)
+            let app = RemoteApplication(name: "Fixture", key: String(repeating: "a", count: 32),
+                                        windows: [.init(title: "Window")])
+            func deliver(_ response: RemoteApplicationResponse) throws {
+                try check(viewer.receive(response.message(), reply: { _ in }), "Unrouted app-only response")
+            }
+            try deliver(.catalog([app], id: list.id))
+            apps.select(app)
+            let request = try RemoteApplicationRequest.read(sent[1].payload)
+            try deliver(.state(.init(name: app.name, windowTitle: nil, focused: true), id: request.id))
+            try check(!apps.needsSelection && apps.blocksInput, "Selection alone was enough to inject")
+            apps.presented()
+            apps.desktop()
+            try check(!apps.blocksInput && apps.scoped && sent.count == 2, "Sent a desktop request")
+            do {
+                try deliver(.state(nil, id: UUID()))
+                throw Failure(message: "Accepted desktop in app-only session")
+            } catch is DeskError {}
+            viewer.end()
+            try check(!apps.applicationOnly && !apps.scoped && !apps.available, "App-only mode survived teardown")
+        }
+        print("PASS requested and host-enforced app picker, relay identity, first frame and desktop refusal")
     }
 
     @MainActor

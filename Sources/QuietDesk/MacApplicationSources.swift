@@ -71,7 +71,7 @@ final class MacApplicationSources {
 
     var needsSelection: Bool { applicationOnly && active == nil }
     var allowedCapabilities: Set<SessionCapability>? {
-        applicationOnly ? [.applicationOnly, .remoteApplication, .sessionPermissions, .qualityPreset] : nil
+        applicationOnly ? SessionCapabilities.applicationOnlySet : nil
     }
 
     func accepts(_ operation: RemoteApplicationRequest.Operation) -> Bool {

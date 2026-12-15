@@ -202,6 +202,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
     let retryDraft: () -> ConnectionEntryDraft
     let nodePicker: NodePicker
     @Binding var showOptions: Bool
+    @Binding var applicationOnly: Bool
     let options: (_ columns: Bool, _ benchmark: @escaping () -> Void) -> Options
     let connect: (ConnectionEntryDraft) -> ConnectionEntryAttemptFailure?
     let cancel: () -> Void
@@ -450,11 +451,26 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
         .frame(minHeight: 45)
     }
 
+    private var applicationOnlyToggle: some View {
+        Toggle(isOn: $applicationOnly) {
+            Label(QuietDeskText.text("仅应用"), systemImage: "square.grid.2x2")
+                .font(.callout.weight(.medium))
+        }
+        .toggleStyle(.switch)
+        .controlSize(.small)
+        .disabled(locked)
+        .help(QuietDeskText.text("个人连接将直接选择远端 Mac 的应用或窗口，不能切换到完整桌面。"))
+        .accessibilityLabel(QuietDeskText.text("仅应用模式"))
+    }
+
     private var devicesHeading: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(selectedRecord == nil && records.isEmpty ? QuietDeskText.text("第一次使用 QuietDesk") : QuietDeskText.text("全部设备"))
-                .font(.system(size: 26, weight: .bold))
-                .accessibilityAddTraits(.isHeader)
+            HStack(spacing: 16) {
+                Text(selectedRecord == nil && records.isEmpty ? QuietDeskText.text("第一次使用 QuietDesk") : QuietDeskText.text("全部设备"))
+                    .font(.system(size: 26, weight: .bold))
+                    .accessibilityAddTraits(.isHeader)
+                applicationOnlyToggle
+            }
             if selectedRecord == nil, !records.isEmpty {
                 Text(QuietDeskText.count(records.count, key: "%lld 条本机连接记录"))
                     .font(.system(size: 12))
@@ -1246,10 +1262,16 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
 
     private var connectionSheet: some View {
         VStack(alignment: .leading, spacing: 0) {
-            sheetHeading(
-                showOptions ? "连接选项" : draftTitle == nil ? "新建连接" : "编辑连接",
-                detail: showOptions ? "对所有连接生效" : draftTitle
-            )
+            HStack {
+                sheetHeading(
+                    showOptions ? "连接选项" : draftTitle == nil ? "新建连接" : "编辑连接",
+                    detail: showOptions ? "对所有连接生效" : draftTitle
+                )
+                if !showOptions && connectionMode != .systemClient {
+                    Spacer()
+                    applicationOnlyToggle
+                }
+            }
             .padding(24)
 
             if showOptions {

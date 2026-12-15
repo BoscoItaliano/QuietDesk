@@ -573,8 +573,14 @@ struct DeskView: View {
         .sheet(isPresented: $showCapsSettings) {
             CapsLockSettingsView(model: model, done: { showCapsSettings = false })
         }
-        .sheet(isPresented: $showRemoteApplications) {
+        .sheet(isPresented: $showRemoteApplications, onDismiss: {
+            if model.connected && model.viewerApplications.needsSelection { endCurrentSessionAction() }
+        }) {
             RemoteApplicationPicker(viewer: model.viewerApplications) { showRemoteApplications = false }
+        }
+        .onChange(of: model.connected && model.viewerApplications.needsSelection && model.viewerApplications.available,
+                  initial: true) { _, required in
+            if required { openRemoteApplications() }
         }
         .sheet(isPresented: $showDisplayOverview, onDismiss: { model.setDisplayOverviewActive(false) }) {
             DisplayOverview(models: models, source: model, stitched: $stitchDisplays) { showDisplayOverview = false }
@@ -622,7 +628,7 @@ struct DeskView: View {
             showSessionEffects = false
             showPortMapping = false
             showTypeTextSheet = false
-            showRemoteApplications = false
+            if !model.viewerApplications.needsSelection { showRemoteApplications = false }
             showNewConnection = false
             recordToRename = nil
             routeBenchmarkRunner?.shutdown()
@@ -1082,7 +1088,7 @@ struct DeskView: View {
                 Label(QuietDeskText.text("远程应用"), systemImage: "square.grid.2x2")
             }
             .disabled(model.viewerApplications.busy || model.inputOnlyActive)
-            if model.viewerApplications.selection != nil {
+            if !model.viewerApplications.applicationOnly, model.viewerApplications.selection != nil {
                 Button(QuietDeskText.text("返回完整桌面")) { model.viewerApplications.desktop() }
                     .disabled(model.viewerApplications.busy)
             }
