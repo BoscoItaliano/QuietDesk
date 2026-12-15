@@ -3,6 +3,7 @@ import importlib.util
 from pathlib import Path
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -26,6 +27,48 @@ def synthetic_pe(machine: int, subsystem: int = 2, pe32_plus: bool = True) -> by
     struct.pack_into("<H", opt, 0, 0x20B if pe32_plus else 0x10B)
     struct.pack_into("<H", opt, 68, subsystem)
     return bytes(mz) + b"PE\x00\x00" + coff + bytes(opt) + b"\x00" * 64
+
+
+class WindowsReleasePathTests(unittest.TestCase):
+    def run_paths(self, directory, command):
+        # Load only the packaging helpers, without installing cross-compilers.
+        script = (ROOT / "scripts/windows-toolchain.sh").read_text()
+        helpers = script[script.index("quietdesk_windows_arm64_unwind() {"):]
+        return subprocess.run(["bash", "-eu", "-c", helpers + "\n" + command],
+                              cwd=directory, capture_output=True, text=True)
+
+    def test_arm64_maps_only_the_pinned_assertion_in_a_private_linker_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "aarch64-w64-mingw32/lib/libunwind.a"
+            source.parent.mkdir(parents=True)
+            original = b"/Users/runner/work/llvm-mingw/llvm-mingw/"
+            mapped = b"/build/quietdesk/lib/llvm-mingw-20261104/"
+            suffix = b"llvm-project/libunwind/src/Registers.hpp\0trailer"
+            data = b"header\0" + original + suffix
+            source.write_bytes(data)
+            result = self.run_paths(tmp, """
+                toolchain_directory="$PWD"
+                toolchain_release=20261104
+                CARGO_TARGET_DIR="$PWD/target"
+                quietdesk_windows_release_paths arm64
+                echo "${CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_RUSTFLAGS##* -Lnative=}"
+            """)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            linked = Path(result.stdout.strip()) / source.name
+            self.assertEqual(source.read_bytes(), data)
+            self.assertEqual(linked.read_bytes(), b"header\0" + mapped + suffix)
+            self.assertEqual(linked.stat().st_size, len(data))
+
+    def test_other_runner_and_local_paths_still_block_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "QuietDesk.exe"
+            for root in ("/Users/runner/work/QuietDesk", str(Path(tmp).resolve())):
+                for codec in ("utf-8", "utf-16le"):
+                    with self.subTest(root=root, codec=codec):
+                        exe.write_bytes((root + "/source.rs").encode(codec))
+                        result = self.run_paths(tmp, "quietdesk_verify_windows_paths QuietDesk.exe")
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("contains a local build path", result.stderr)
 
 
 class WindowsInstallerPackagingTests(unittest.TestCase):

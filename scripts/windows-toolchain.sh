@@ -55,6 +55,28 @@ if [[ "${QUIETDESK_SKIP_ARM64_OPENSSL:-0}" != "1" ]]; then
     export AARCH64_PC_WINDOWS_GNULLVM_OPENSSL_DIR="$openssl_arm64_dir"
 fi
 
+# llvm-mingw's precompiled ARM64 libunwind embeds its producer's GitHub
+# runner path in an assertion. Compiler prefix maps cannot reach that string.
+# Remap only that filename in a private linker input, preserving COFF offsets.
+quietdesk_windows_arm64_unwind() {
+    python3 - "$toolchain_directory/aarch64-w64-mingw32/lib/libunwind.a" "$1" "$toolchain_release" <<'PY'
+import pathlib, sys, tempfile
+source, directory = map(pathlib.Path, sys.argv[1:3])
+filename = b"llvm-project/libunwind/src/Registers.hpp\0"
+original = b"/Users/runner/work/llvm-mingw/llvm-mingw/" + filename
+mapped = f"/build/quietdesk/lib/llvm-mingw-{sys.argv[3]}/".encode() + filename
+if len(original) != len(mapped):
+    raise SystemExit("Invalid libunwind path mapping length")
+data = source.read_bytes().replace(original, mapped)
+directory.mkdir(parents=True, exist_ok=True)
+target = directory / source.name
+if not target.exists() or target.read_bytes() != data:
+    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as temp:
+        temp.write(data)
+    pathlib.Path(temp.name).replace(target)
+PY
+}
+
 # Absolute paths from file!(), libopus assertions and OpenSSL configuration
 # would otherwise disclose the build account in stripped Windows binaries.
 quietdesk_windows_release_paths() {
@@ -66,6 +88,11 @@ quietdesk_windows_release_paths() {
     done
     export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS="${CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS:-}$rust_flags"
     export CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_RUSTFLAGS="${CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_RUSTFLAGS:-}$rust_flags"
+    if [[ "$arch" != x64 ]]; then
+        local unwind_dir="$CARGO_TARGET_DIR/quietdesk-arm64-unwind-$toolchain_release"
+        quietdesk_windows_arm64_unwind "$unwind_dir" || return 1
+        export CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_RUSTFLAGS+=" -Lnative=$unwind_dir"
+    fi
     export TARGET_CFLAGS="${TARGET_CFLAGS:-}$c_flags"
     export TARGET_CXXFLAGS="${TARGET_CXXFLAGS:-}$c_flags"
     if [[ "$arch" != arm64 && -z "${X86_64_PC_WINDOWS_GNULLVM_OPENSSL_DIR:-}" ]]; then
@@ -80,7 +107,7 @@ quietdesk_windows_release_paths() {
 quietdesk_verify_windows_paths() {
     python3 - "$@" <<'PY'
 import os, pathlib, sys
-roots = {pathlib.Path.home(), pathlib.Path.cwd()}
+roots = {pathlib.Path.home(), pathlib.Path.cwd(), pathlib.Path("/Users/runner")}
 if os.environ.get("CARGO_HOME"):
     roots.add(pathlib.Path(os.environ["CARGO_HOME"]).resolve())
 for name in sys.argv[1:]:
