@@ -183,7 +183,9 @@ python3 scripts/check-update-tool.py \
 2. 在 Apple 芯片的 Mac 上使用独立的 macOS 标准账户。确认 Xcode 和 iOS SDK 已就绪，并且该账户能通过 `PATH` 找到 Git、Python 3、Rustup 和 GitHub CLI。在 **Settings → Actions → Runners** 下载当前的 macOS ARM64 运行器，在页面生成的注册命令末尾添加 `--name quietdesk-mac-1 --labels quietdesk-mac-1`。保留默认平台标签，每个运行器使用唯一的名称及与其同名的标签。
 3. 创建仅授权给本仓库的细粒度 GitHub 访问令牌，授予 **Administration: Read** 权限，再保存为 Actions 密钥 `QUIETDESK_RUNNER_READ_TOKEN`。工作流用它查询 fork 审批策略和运行器是否可用。使用运行器账户执行 `./run.sh` 启动运行器，也可以在该账户下安装运行器服务。
 4. 如需在本机打包 Android，确认该账户能使用 JDK 21、Android 平台 `android-37.0` 和 Build Tools `36.0.0` 后，添加 `quietdesk-android` 标签。确认该账户能用现有信任配置完成正式签名和验签后，再添加 `quietdesk-macos-signing` 标签。
-5. 只有能保持图形桌面可见、能让测试窗口实际呈现视频帧的运行器才添加 `quietdesk-gui` 标签。可用 `./scripts/run-input-checks.sh --display-windows` 验证。CI 与正式发布中的完整项目检查优先使用带此标签的空闲 Mac，找不到时使用 GitHub 托管的 `macos-26`。其他任务仍可使用没有此标签的运行器。
+5. 只有能保持图形桌面可见、能让测试窗口实际呈现视频帧的运行器才添加 `quietdesk-gui` 标签。可用 `./scripts/run-input-checks.sh --display-windows` 验证。CI 与正式发布中的完整项目检查优先使用带此标签的空闲 Mac，其他任务仍可使用没有此标签的运行器。
+
+正式发布的 `macos-checks` 在本机执行时限为 35 分钟。未分配到本机时，首次使用 GitHub 托管的 `macos-26`，时限为 45 分钟。若托管 Mac 一直未接到作业，选择 **Re-run failed jobs** 后，检查会改用 `macos-26-intel`，时限为 90 分钟。两种架构都执行全部检查。独立的 CI 工作流仍使用 `macos-26` 作为备用运行器。
 
 在 **CI** 工作流页面选择 **Run workflow** 启动检查。只有推送到 `main` 或在 `main` 上手动运行工作流时，才会选用本机运行器。每批并行作业中，每个空闲且符合要求的运行器分配一个作业。正式发布中，未分配本机的 Windows 交叉构建和 Mac 通用包使用托管 Intel Mac，iOS 设备包使用托管 ARM64 Mac，Android 使用 Ubuntu 24.04。Mac 通用包与 iOS 包在托管环境重试时切换到另一架构的 Mac。已配置的 Windows 签名作业使用指定的运行器。打包结束后，首次发布会再次查询本机是否可用。如果客户端构建已通过、最终发布作业失败，选择 **Re-run failed jobs** 即可沿用构建产物，在 GitHub 托管 Intel Mac 上重试发布。
 

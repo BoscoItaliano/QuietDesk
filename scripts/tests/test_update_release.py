@@ -96,9 +96,16 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
         for jobs, job in ((self.jobs, "macos-checks"), (ci_jobs, "check")):
             with self.subTest(job=job):
                 self.assertIn(f"{job}:quietdesk-gui", jobs["select-macos"])
-                self.assertIn(f".{job} || 'macos-26'", jobs[job])
+                self.assertIn("runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}')." + job + " || ", jobs[job])
                 self.assertIn("run: ./scripts/run-all-checks.sh", jobs[job])
                 self.assertNotIn("continue-on-error:", jobs[job])
+        self.assertIn(".check || 'macos-26'", ci_jobs["check"])
+
+    def test_release_checks_switch_hosted_mac_pool_on_retry(self):
+        checks = self.jobs["macos-checks"]
+        route = "fromJSON(needs.select-macos.outputs.routes || '{}').macos-checks"
+        self.assertIn("runs-on: ${{ " + route + " || (github.run_attempt == '1' && 'macos-26' || 'macos-26-intel') }}", checks)
+        self.assertIn("timeout-minutes: ${{ " + route + " && 35 || (github.run_attempt == '1' && 45 || 90) }}", checks)
 
     def test_windows_portable_prefers_its_selected_runner_and_falls_back_to_hosted_intel(self):
         self.assertIn("runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').windows-portable || 'macos-26-intel' }}",

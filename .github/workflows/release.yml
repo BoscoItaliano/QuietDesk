@@ -474,8 +474,10 @@ jobs:
     if: >-
       !cancelled() && github.ref == 'refs/heads/main'
       && needs.release-version.result == 'success' && needs.release-version.outputs.macos == 'true'
-    runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').macos-checks || 'macos-26' }}
-    timeout-minutes: 35
+    # Retry on a different hosted pool when arm64 capacity is exhausted.
+    # Allow more time for the full suite on hosted Macs, especially Intel.
+    runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').macos-checks || (github.run_attempt == '1' && 'macos-26' || 'macos-26-intel') }}
+    timeout-minutes: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').macos-checks && 35 || (github.run_attempt == '1' && 45 || 90) }}
     permissions:
       contents: read
     steps:
