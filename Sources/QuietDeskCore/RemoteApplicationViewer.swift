@@ -108,9 +108,10 @@ public final class RemoteApplicationViewer: ObservableObject {
     }
 
     public func select(_ app: RemoteApplication, window: RemoteApplication.Window? = nil) {
+        let activate = mayLaunch
         guard applications.contains(app), window.map(app.windows.contains) != false,
-              !app.requiresLaunch || mayLaunch else { return }
-        begin(.init(.select, applicationID: app.id, windowID: window?.id))
+              !app.requiresLaunch || activate else { return }
+        begin(.init(.select, applicationID: app.id, windowID: window?.id, activate: activate))
     }
 
     public func desktop() {

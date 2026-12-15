@@ -225,7 +225,7 @@ final class MacApplicationSources {
         if let running = entry.owner {
             owner = running
         } else {
-            guard let approval = entry.approval, policy.mode == .registered, mayLaunch() else {
+            guard request.activate == true, let approval = entry.approval, policy.mode == .registered, mayLaunch() else {
                 throw DeskError.invalid("打开登记的应用需要控制权限")
             }
             let revision = policy.revision

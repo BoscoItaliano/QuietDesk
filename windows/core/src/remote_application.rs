@@ -22,6 +22,8 @@ pub enum ApplicationRequest {
         application: Uuid,
         #[serde(rename = "windowID", skip_serializing_if = "Option::is_none")]
         window: Option<Uuid>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        activate: Option<bool>,
     },
     Desktop {
         id: Uuid,
@@ -123,9 +125,14 @@ mod tests {
         let id = Uuid::new_v4();
         let app = Uuid::new_v4();
         let window = Uuid::new_v4();
-        let message = ApplicationRequest::Select { id, application: app, window: Some(window) }.message().unwrap();
+        let message = ApplicationRequest::Select { id, application: app, window: Some(window), activate: None }.message().unwrap();
         assert_eq!(message.read_json::<serde_json::Value>().unwrap(), json!({"operation":"select","id":id,"applicationID":app,"windowID":window}));
         assert!(ApplicationResponse::read(&message).is_err());
+        for activate in [true, false] {
+            let value = json!({"operation":"select","id":id,"applicationID":app,"activate":activate});
+            let request: ApplicationRequest = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(request.message().unwrap().read_json::<serde_json::Value>().unwrap(), value);
+        }
         let read = |value| ApplicationResponse::read(&Message::json(MessageKind::RemoteApplication, &value).unwrap());
         let application = json!({"id":app, "name":"示例","key":"a".repeat(32),"windows":[{"id":window,"title":"窗口一"}]});
         assert!(read(json!({"operation":"catalog","id":id,"applications":[application]})).is_ok());

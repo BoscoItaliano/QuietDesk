@@ -13,8 +13,10 @@ Each request carries an operation and a UUID id. The limit is 4096 bytes.
 * list asks for a fresh catalog. dismiss cancels previews for the matching list id.
 * select refers to the current catalog by applicationID and optionally windowID.
   Omitting windowID selects all eligible windows of that app on the chosen screen.
-  An app listed with no windows is a host-registered launch target. Launch
-  requires control permission. A viewer cannot supply a path or arguments.
+  The optional boolean activate requests focus. False or absent leaves the
+  foreground application alone. An entry with no windows is a host-registered
+  launch target. Both activation and launch require activate set to true and
+  host control permission. A viewer cannot supply a path or arguments.
 * desktop explicitly requests a return to full display capture.
 
 ## Host replies

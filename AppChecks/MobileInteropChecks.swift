@@ -122,6 +122,7 @@ final class MacToolsLoopback {
                 peer.send(try RemoteApplicationResponse.catalog([self.sampleApp], id: request.id).message())
             case .dismiss: break
             case .select, .desktop:
+                try require(request.operation == .desktop || request.activate == true, "Controller lost the activation flag")
                 let window = self.sampleApp.windows.first { $0.id == request.windowID }
                 if request.operation == .select && (self.sampleApp.id != request.applicationID ||
                     (request.windowID != nil && window == nil)) {
@@ -1630,7 +1631,7 @@ private func checkAndroidRemoteApplication(_ dylibPath: String) throws {
     }
     try list()
     let app = fixture.sampleApp
-    try transition(.init(.select, applicationID: app.id, windowID: app.windows[0].id))
+    try transition(.init(.select, applicationID: app.id, windowID: app.windows[0].id, activate: true))
     guard let scope = fixture.selectedApplication, scope.windowTitle == "Fixture A" else {
         throw MobileCheckFailure("Android selected wrong window")
     }
@@ -1646,7 +1647,7 @@ private func checkAndroidRemoteApplication(_ dylibPath: String) throws {
     try transition(.init(.desktop))
     try require(fixture.selectedApplication == nil, "Android failed to restore desktop")
     try list()
-    try transition(.init(.select, applicationID: app.id))
+    try transition(.init(.select, applicationID: app.id, activate: true))
     try require(fixture.selectedApplication?.name == app.name && fixture.selectedApplication?.windowTitle == nil, "Android failed app selection")
     host.state.get().peer?.close("Synthetic App Closed", retryable: true)
     try waitUntil("Scoped Android session ends without retry") {

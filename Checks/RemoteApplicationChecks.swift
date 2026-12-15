@@ -23,7 +23,8 @@ func runRemoteApplicationChecks() {
 
     run("Remote application round-trips catalog, scoped selection and desktop return") {
         for request in [Request(.list), Request(.dismiss, id: id), Request(.select, applicationID: app.id),
-                        Request(.select, applicationID: app.id, windowID: window.id), Request(.desktop)] {
+                        Request(.select, applicationID: app.id, windowID: window.id, activate: false),
+                        Request(.select, applicationID: app.id, activate: true), Request(.desktop)] {
             let message = try request.message()
             try check(message.kind == .remoteApplication && Request.read(message.payload) == request, "Request mismatch")
             try rejects("Accepted request as host response") { _ = try Response.read(message.payload) }
@@ -38,6 +39,7 @@ func runRemoteApplicationChecks() {
     }
 
     run("Remote application rejects invalid references, ambiguous state and oversized content") {
+        try rejects("Unexpected activation") { _ = try Request(.list, activate: true).message() }
         try rejects("Missing app") { _ = try Request(.select, windowID: window.id).message() }
         try rejects("Mixed modes") { _ = try Request(.desktop, applicationID: id).message() }
         try rejects("Unsolicited return") { _ = try Response.state(nil, id: nil).message() }

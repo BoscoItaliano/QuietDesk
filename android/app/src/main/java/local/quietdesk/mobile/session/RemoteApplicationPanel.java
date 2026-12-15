@@ -250,7 +250,7 @@ final class RemoteApplicationPanel {
     private boolean request(String operation, String id, JSONObject app, JSONObject window) {
         try {
             JSONObject req = new JSONObject().put("operation", operation).put("id", id);
-            if (app != null) req.put("applicationID", app.getString("id"));
+            if (app != null) req.put("applicationID", app.getString("id")).put("activate", mayLaunch.getAsBoolean());
             if (window != null) req.put("windowID", window.getString("id"));
             return send.test(new JSONObject().put("op", "remoteApplication").put("request", req).toString());
         } catch (JSONException e) { return false; }

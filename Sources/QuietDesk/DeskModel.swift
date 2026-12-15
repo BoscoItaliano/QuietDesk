@@ -10618,7 +10618,7 @@ final class DeskModel: ObservableObject, Identifiable {
                         viewport: host.videoViewport, waitForLaunch: launch)
                     next = prepared.0
                     plan = prepared.1
-                    if request != nil, current(), self.applicationAccess(host, control: true) {
+                    if request?.activate == true, current(), policy.revision == revision, self.applicationAccess(host, control: true) {
                         target.activate(in: prepared.0.input.layout)
                     }
                 }

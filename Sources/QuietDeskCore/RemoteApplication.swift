@@ -49,15 +49,20 @@ public struct RemoteApplicationRequest: Codable, Equatable, Sendable {
     public let applicationID: UUID?
     public let windowID: UUID?
 
-    public init(_ operation: Operation, id: UUID = UUID(), applicationID: UUID? = nil, windowID: UUID? = nil) {
+    /// Only a controller may explicitly request focus or launch. A view-only selection is passive.
+    public let activate: Bool?
+
+    public init(_ operation: Operation, id: UUID = UUID(), applicationID: UUID? = nil, windowID: UUID? = nil,
+                activate: Bool? = nil) {
         self.operation = operation
         self.id = id
         self.applicationID = applicationID
         self.windowID = windowID
+        self.activate = activate
     }
 
     private func validate() throws {
-        guard operation == .select ? applicationID != nil : applicationID == nil && windowID == nil else {
+        guard operation == .select ? applicationID != nil : applicationID == nil && windowID == nil && activate == nil else {
             throw DeskError.invalid("远程应用请求字段无效")
         }
     }

@@ -67,9 +67,10 @@ impl ApplicationViewer {
                 self.list = Some(id);
                 return Ok(true);
             }
-            Request::Select { application, window, .. } => {
+            Request::Select { application, window, activate, .. } => {
+                let can_open = may_launch && activate == Some(true);
                 let valid = self.catalog.iter().any(|item| {
-                    item.id == application && (may_launch || !item.windows.is_empty()) && window.is_none_or(|id| item.windows.iter().any(|w| w.id == id))
+                    item.id == application && (can_open || !item.windows.is_empty()) && window.is_none_or(|id| item.windows.iter().any(|w| w.id == id))
                 });
                 if !valid {
                     return Err(Reply::Failure { id, error: "应用列表已过期，请刷新".into() });
@@ -154,14 +155,17 @@ mod tests {
         let id = Uuid::new_v4();
         let application = Uuid::new_v4();
         let window = Uuid::new_v4();
-        let select = Request::Select { id, application, window: Some(window) };
+        let select = Request::Select { id, application, window: Some(window), activate: Some(false) };
         assert!(v.begin(&select, true, true).is_err());
         let list = Uuid::new_v4();
         assert!(v.begin(&Request::List { id: list }, true, false).unwrap());
         let mut app = RemoteApplication { id: application, key: "f".repeat(32), name: "Editor".into(), windows: vec![] };
         let catalog = |app| Reply::Catalog { id: list, applications: vec![app] };
         v.receive(&catalog(app.clone())).unwrap();
-        assert!(v.begin(&Request::Select { id, application, window: None }, true, false).is_err());
+        let closed = |activate| Request::Select { id, application, window: None, activate };
+        assert!(v.begin(&closed(Some(true)), true, false).is_err());
+        assert!(v.begin(&closed(None), true, true).is_err());
+        assert!(v.begin(&closed(Some(false)), true, true).is_err());
         app.windows.push(ApplicationWindow { id: window, title: "A".into() });
         v.receive(&catalog(app)).unwrap();
         assert!(v.begin(&select, true, false).unwrap());
