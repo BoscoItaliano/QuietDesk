@@ -18,6 +18,8 @@ public final class VideoEncoder {
     private var qualityToRestore: NSNumber?
     private var videoSendBacklogLimited = false
     private var scrollControl = ScreenScrollRateControl()
+    private var scrollPatches = ScreenScrollPatchEncoder()
+    public var needsScrollReference: Bool { scrollPatches.needsReference }
     private var supportsScrollRateChanges = true
     /// A transient limit in Mbps. The negotiated settings remain authoritative.
     public private(set) var scrollBitrateLimit: Int?
@@ -311,13 +313,15 @@ public final class VideoEncoder {
     private func resetScrollRate() {
         scrollBitrateLimit = nil
         scrollControl.reset()
+        scrollPatches = ScreenScrollPatchEncoder()
     }
 
     private func updateScrollRate(_ buffer: CVPixelBuffer, time: CMTime, previousFrameBytes: Int?) throws {
         let limit: Int?
         if let previousFrameBytes, supportsScrollRateChanges, !videoSendBacklogLimited, !main10PQ {
             limit = scrollControl.limit(for: buffer, at: time.seconds, settings: configuredSettings,
-                                        codec: codec, previousFrameBytes: previousFrameBytes)
+                                        codec: codec, previousFrameBytes: previousFrameBytes,
+                                        continuingPatches: scrollPatches.canContinue(at: time.seconds))
         } else {
             scrollControl.reset()
             limit = nil
@@ -338,7 +342,8 @@ public final class VideoEncoder {
     /// Desktop capture opts into scroll adaptation with the latest completed
     /// predictive frame size. Other sources keep the configured rate.
     public func encode(_ buffer: CVPixelBuffer, time: CMTime, sequence: UInt32, forceKeyFrame: Bool = false,
-                       refinementPass: Int? = nil, previousScreenFrameBytes: Int? = nil) throws {
+                       refinementPass: Int? = nil, previousScreenFrameBytes: Int? = nil,
+                       scrollReferenceSequence: UInt32? = nil) throws {
         guard let session else { throw DeskError.invalid("编码器已停止") }
         if let pass = refinementPass, !forceKeyFrame, !videoSendBacklogLimited {
             resetScrollRate()
@@ -364,6 +369,19 @@ public final class VideoEncoder {
         } else {
             try updateScrollRate(buffer, time: time, previousFrameBytes: forceKeyFrame ? nil : previousScreenFrameBytes)
         }
+        if let scrollReferenceSequence, let hint = scrollControl.patchHint, supportsScrollRateChanges,
+           !forceKeyFrame, refinementPass == nil, codec == .hevc, chromaSubsampling == .yuv420, !main10PQ {
+            if let patch = scrollPatches.submit(buffer, sequence: sequence, completed: scrollReferenceSequence,
+                                                shift: hint.shift, frameBudget: hint.frameBudget,
+                                                fastTime: scrollBitrateLimit == nil ? nil : time.seconds) {
+                // No VT submission for this frame. Both native reference chains
+                // still end on the same last HEVC picture when motion resumes.
+                onOutput?(.success(VideoPacket(sequence: sequence, scrollPatch: patch)))
+                return
+            }
+        } else {
+            scrollPatches = ScreenScrollPatchEncoder()
+        }
         let properties = forceKeyFrame ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
         let status = VTCompressionSessionEncodeFrame(session, imageBuffer: buffer, presentationTimeStamp: time,
             duration: .invalid, frameProperties: properties,
@@ -372,6 +390,7 @@ public final class VideoEncoder {
     }
 
     public func stop() {
+        scrollPatches = ScreenScrollPatchEncoder()
         guard let session else { return }
         VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
         VTCompressionSessionInvalidate(session)

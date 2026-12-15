@@ -16,6 +16,8 @@ struct ScreenScrollRateControl {
     private var sampledSeconds = 0.0
     private var sampledBytes = 0.0
     private var active = false
+    private var peakShift = 0
+    private(set) var patchHint: (shift: Int, frameBudget: Int)?
 
     mutating func reset() {
         lastTime = nil
@@ -23,10 +25,12 @@ struct ScreenScrollRateControl {
         sampledSeconds = 0
         sampledBytes = 0
         active = false
+        peakShift = 0
+        patchHint = nil
     }
 
     mutating func limit(for image: CVPixelBuffer, at time: Double, settings: StreamSettings,
-                        codec: VideoCodec, previousFrameBytes: Int) -> Int? {
+                        codec: VideoCodec, previousFrameBytes: Int, continuingPatches: Bool = false) -> Int? {
         let width = CVPixelBufferGetWidth(image), height = CVPixelBufferGetHeight(image)
         let fps = settings.framesPerSecond
         guard time.isFinite, fps >= 60, height >= Self.rows * 2, width * height >= 2560 * 1440 else {
@@ -39,7 +43,7 @@ struct ScreenScrollRateControl {
         let factor = codec == .hevc && format != kCVPixelFormatType_32BGRA ? 1.0 : 1.5
         let floor = Double(width * height) * Double(fps) * MediaQualityPolicy.minimumBitsPerPixel * factor / 1_000_000
         let target = max((settings.megabits + 1) / 2, Int(ceil(floor)))
-        guard target < settings.megabits, active || previousFrameBytes >= 4_096,
+        guard target < settings.megabits, active || continuingPatches || previousFrameBytes >= 4_096,
               sample(image, format: format, width: width, height: height) else {
             reset()
             return nil
@@ -53,15 +57,22 @@ struct ScreenScrollRateControl {
             return nil
         }
         let shift = translation()
+        let frameBudget = target * 125_000 / fps
         // At 4K60 this is 16 pixels per frame. Slow reading keeps full detail.
         let elapsed = time - lastTime
         let threshold = max(8, Int(Double(height) * elapsed * 0.45))
         guard abs(shift) >= threshold else {
             reset()
+            // Preserve the last few small movements at full precision. A
+            // stand-alone slow scroll never enters this path.
+            if continuingPatches { patchHint = (shift, frameBudget) }
             return nil
         }
         if direction != shift.signum() { reset() }
         direction = shift.signum()
+        peakShift = max(peakShift, abs(shift))
+        // A reversal during an established run still has a verified base.
+        if continuingPatches { active = true }
         if !active {
             // On short flicks or cheap frames, the extra work to sharpen the
             // final picture can cost more than we save. Measure before limiting.
@@ -73,6 +84,10 @@ struct ScreenScrollRateControl {
             sampledSeconds = 0
             sampledBytes = 0
         }
+        // Check the entire gesture, not just a momentarily inexpensive line.
+        // The text fixture costs roughly one compressed byte per 11 new
+        // pixels. Leave faster motion to HEVC; real patches still have to fit.
+        patchHint = active && peakShift * width <= 11 * frameBudget ? (shift, frameBudget) : nil
         return active ? target : nil
     }
 

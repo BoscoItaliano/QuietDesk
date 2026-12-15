@@ -72,17 +72,18 @@ public struct MediaFrame: Sendable {
     let packetBytes: Data
 
     public init(header: MediaFrameHeader, packet: VideoPacket) throws {
-        try self.init(header: header, packet: packet, packetBytes: packet.encode())
+        try self.init(header: header, packet: packet, packetBytes: packet.scrollPatch?.encode(sequence: packet.sequence) ?? packet.encode())
     }
 
     init(header: MediaFrameHeader, packetBytes: Data) throws {
-        try self.init(header: header, packet: VideoPacket.decode(packetBytes), packetBytes: packetBytes)
+        try self.init(header: header, packet: ScreenScrollPatch.decodeMedia(packetBytes), packetBytes: packetBytes)
     }
 
     private init(header: MediaFrameHeader, packet: VideoPacket, packetBytes: Data) throws {
         guard packetBytes.count <= Self.maximumPacketBytes else { throw DeskError.invalid("媒体帧超过协议上限") }
         // AV1 keyframe and sequence-header agreement was validated by VideoPacket.
-        let idr = try packet.codec == .av1 ? packet.hasParameterSets : Self.containsIDR(packet.avcc, codec: packet.codec)
+        let idr = try packet.codec == .av1 ? packet.hasParameterSets
+            : !packet.isScrollPatch && Self.containsIDR(packet.avcc, codec: packet.codec)
         guard header.isIDR == idr else { throw DeskError.invalid("媒体关键帧标志与视频内容不符") }
         if idr {
             switch packet.codec {

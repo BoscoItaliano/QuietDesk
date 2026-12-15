@@ -23,10 +23,26 @@ public final class VideoDecoder {
     private var hardwareChecked = false
     private var hardware: Bool?
 
-    public init(diagnostics: PerformanceDiagnostics? = nil, maximumWidth: Int32 = 8192, maximumHeight: Int32 = 8192) {
+    // Only the latest submission can become a patch reference. A late VT
+    // callback fills its own slot and cannot replace a newer picture.
+    private final class ScrollReference: @unchecked Sendable {
+        let sequence: UInt32
+        private let lock = NSLock()
+        private var image: CVPixelBuffer?
+        init(_ sequence: UInt32) { self.sequence = sequence }
+        func store(_ value: CVPixelBuffer) { lock.withLock { image = value } }
+        func load() -> CVPixelBuffer? { lock.withLock { image } }
+    }
+    private let allowsScrollPatches: Bool
+    private var scrollReference: ScrollReference?
+    private var scrollPool: CVPixelBufferPool?
+
+    public init(diagnostics: PerformanceDiagnostics? = nil, maximumWidth: Int32 = 8192, maximumHeight: Int32 = 8192,
+                allowsScrollPatches: Bool = false) {
         self.diagnostics = diagnostics
         self.maximumWidth = maximumWidth
         self.maximumHeight = maximumHeight
+        self.allowsScrollPatches = allowsScrollPatches
     }
 
     /// A viewer asks for HEVC only when it decodes it in hardware; software decoding would cost the frame rate HEVC buys.
@@ -125,6 +141,25 @@ public final class VideoDecoder {
             }
             var main10PQ = false
             do {
+                if let patch = packet.scrollPatch {
+                    let reference = scrollReference
+                    scrollReference = nil
+                    guard allowsScrollPatches, let session, let reference, reference.sequence &+ 1 == packet.sequence else {
+                        throw DeskError.invalid("滚动画面缺少连续参考帧")
+                    }
+                    if reference.load() == nil { VTDecompressionSessionWaitForAsynchronousFrames(session) }
+                    guard let old = reference.load() else { throw DeskError.invalid("滚动画面参考帧尚未解码") }
+                    let image = try patch.apply(to: old, pool: &scrollPool)
+                    scrollReference = ScrollReference(packet.sequence)
+                    scrollReference?.store(image)
+                    if let timingID {
+                        diagnostics?.record(.decode, since: timingLock.withLock { timings.removeValue(forKey: timingID) },
+                                            kind: .video, identifier: UInt64(packet.sequence))
+                    }
+                    completion(.success(image))
+                    return
+                }
+                scrollReference = nil
                 let sample = try samples.sample(for: packet)
                 guard let description = CMSampleBufferGetFormatDescription(sample) else { throw DeskError.invalid("缺少视频格式") }
                 let isHDR = packet.codec == .hevc && VideoColorProfile.hasPQTransfer(description)
@@ -137,6 +172,7 @@ public final class VideoDecoder {
                     if let session { VTDecompressionSessionWaitForAsynchronousFrames(session); VTDecompressionSessionInvalidate(session) }
                     session = nil
                     format = nil
+                    scrollPool = nil
                     if main10PQ {
                         guard Self.hardwareMain10PQAvailable, VideoColorProfile.matchesFormat(description) else {
                             throw DeskError.invalid("不支持此 HDR 视频格式")
@@ -175,6 +211,8 @@ public final class VideoDecoder {
                         if timings[timingID] != nil { timings[timingID] = token }
                     }
                 }
+                let reference = allowsScrollPatches && packet.codec == .hevc && !isHDR ? ScrollReference(packet.sequence) : nil
+                scrollReference = reference
                 let result = VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample,
                     flags: [._EnableAsynchronousDecompression], infoFlagsOut: nil) { [weak self] status, _, image, _, _ in
                         if let self, let timingID {
@@ -184,7 +222,10 @@ public final class VideoDecoder {
                         if status == noErr, let image {
                             if isHDR && !VideoColorProfile.isPQDecoded(image) {
                                 completion(.failure(VideoHDRDecodeError(underlying: DeskError.invalid("HDR 解码未保留位深和色彩标签"))))
-                            } else { completion(.success(image)) }
+                            } else {
+                                reference?.store(image)
+                                completion(.success(image))
+                            }
                         }
                         else {
                             let error = DeskError.system("视频解码失败", status)
@@ -216,6 +257,8 @@ public final class VideoDecoder {
         timingLock.withLock { timingStopped = true; timings.removeAll() }
         queue.async { [self] in
             stopped = true
+            scrollReference = nil
+            scrollPool = nil
             if let session { VTDecompressionSessionWaitForAsynchronousFrames(session); VTDecompressionSessionInvalidate(session) }
             session = nil
         }

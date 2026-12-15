@@ -143,10 +143,20 @@ struct StaticFrameRefinement {
     static let delays: [TimeInterval] = [0.25, 0.25, 0.5, 1]
     private(set) var remaining = 0
     private(set) var dueAt: TimeInterval?
+    private var scrollDistance = 0
 
     /// A captured frame left the encoder. A keyframe, or one using at least half the per-frame budget, earns a
     /// full set of passes; a small change keeps the passes left and only waits for stillness again.
-    mutating func encoded(bytes: Int, keyFrame: Bool, budgetBytes: Int, at now: TimeInterval) {
+    mutating func encoded(bytes: Int, keyFrame: Bool, budgetBytes: Int, at now: TimeInterval,
+                          scrollDisplacement: Int? = nil, height: Int = 0) {
+        // Once a full viewport has scrolled through, the newly exposed text
+        // is already sharp. Re-encoding a stale HEVC reference would blur it.
+        if let scrollDisplacement, height > 0 {
+            if abs(scrollDistance) < height { scrollDistance += scrollDisplacement }
+            if abs(scrollDistance) >= height { remaining = 0; dueAt = nil; return }
+        } else {
+            scrollDistance = 0
+        }
         if keyFrame || bytes >= max(1, budgetBytes / 2) { remaining = Self.delays.count }
         schedule(at: now)
     }
@@ -175,7 +185,7 @@ struct StaticFrameRefinement {
     /// A pass was handed to the encoder, or a new capture replaced the picture; its output schedules the next.
     mutating func wait() { dueAt = nil }
 
-    mutating func cancel() { remaining = 0; dueAt = nil }
+    mutating func cancel() { remaining = 0; dueAt = nil; scrollDistance = 0 }
 
     private mutating func schedule(at now: TimeInterval) {
         dueAt = remaining > 0 && now.isFinite ? now + Self.delays[Self.delays.count - remaining] : nil
@@ -583,7 +593,9 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var frameFlow = VideoFrameFlow()
     private var receiverFrameWindow: Int?
     private var refinement = StaticFrameRefinement()
-    private var previousScreenFrameBytes: Int?
+    private var previousScreenFrame: (bytes: Int, sequence: UInt32)?
+    private var scrollPatchesNegotiated = false
+    private var recordingRequested = false
     private var refinementTimer: DispatchSourceTimer?
     private var frameDropper = TimeBudgetFrameDropper()
     private var framePacingTimer: DispatchSourceTimer?
@@ -919,7 +931,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 }
                 guard frameFlow.encoded(frame.sequence, at: SessionClock.now) else { return }
                 if let encodedAt = result.diagnostic { acknowledgements[packet.sequence] = encodedAt }
-                diagnostics?.recordValue(.encodedBytes, packet.avcc.count, kind: .video, identifier: UInt64(packet.sequence))
+                diagnostics?.recordValue(.encodedBytes, packet.payloadBytes, kind: .video, identifier: UInt64(packet.sequence))
                 if !packet.sps.isEmpty { diagnostics?.recordValue(.keyframeBytes, packet.avcc.count, kind: .video, identifier: UInt64(packet.sequence)) }
                 onFrame?(packet)
                 scheduleRefinement(after: packet, isRefinement: frame.isRefinement)
@@ -1918,6 +1930,16 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
     }
 
+    func enableScrollPatches() {
+        queue.async { [weak self] in self?.scrollPatchesNegotiated = true }
+    }
+
+    /// Movies consume the native bitstream. Stop making patches as soon as a
+    /// recording request arrives, before consent and the recording IDR.
+    func setRecordingRequested(_ requested: Bool) {
+        queue.async { [weak self] in self?.recordingRequested = requested }
+    }
+
     /// A viewer that starts recording mid-session needs parameter sets; continuous motion never emits them unasked.
     func requestKeyFrame() {
         queue.async { [weak self] in
@@ -2138,12 +2160,13 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     // Runs on the capture queue once a frame's output was handed on.
     private func scheduleRefinement(after packet: VideoPacket, isRefinement: Bool) {
         let now = SessionClock.now
-        previousScreenFrameBytes = isRefinement || packet.hasParameterSets ? nil : packet.avcc.count
+        previousScreenFrame = isRefinement || packet.hasParameterSets ? nil : (packet.payloadBytes, packet.sequence)
         if isRefinement {
             refinement.refined(at: now)
         } else {
             let budget = currentSettings.megabits * 125_000 / max(1, min(currentSettings.framesPerSecond, 60))
-            refinement.encoded(bytes: packet.avcc.count, keyFrame: !packet.sps.isEmpty, budgetBytes: budget, at: now)
+            refinement.encoded(bytes: packet.payloadBytes, keyFrame: !packet.sps.isEmpty, budgetBytes: budget, at: now,
+                               scrollDisplacement: packet.isScrollPatch ? packet.scrollDisplacement : nil, height: outputHeight)
         }
         armRefinementTimer()
     }
@@ -2179,7 +2202,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
 
     private func cancelRefinement() {
-        previousScreenFrameBytes = nil
+        previousScreenFrame = nil
         refinement.cancel()
         if latestIsRefinement { latest = nil; latestIsRefinement = false; latestRefinementPass = nil }
     }
@@ -2289,7 +2312,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             return
         }
         guard let encoder else { return }
-        let encodes = currentSettings.framesPerSecond >= 60 ? 2 : 1
+        let encodes = currentSettings.framesPerSecond >= 60 && !encoder.needsScrollReference ? 2 : 1
         let credits = VideoFrameFlow.maximumOutstandingFrames(for: currentSettings, receiverLimit: receiverFrameWindow)
         guard let frame = frameFlow.begin(at: now, maximumConcurrentEncodes: encodes, maximumOutstandingFrames: credits,
                                           isRefinement: latestIsRefinement) else {
@@ -2326,10 +2349,12 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let submitTiming = diagnostics?.start()
         do {
             let frameBuffer = try watermark?.apply(to: latest.0) ?? latest.0
+            let previous = allowsStaticRefinement && qualityProbeUntil == nil ? previousScreenFrame : nil
             try encoder.encode(frameBuffer, time: presentationTime, sequence: frame.sequence,
                                forceKeyFrame: frame.forceKeyFrame,
                                refinementPass: frame.isRefinement ? (submittedRefinementPass ?? 1) : nil,
-                               previousScreenFrameBytes: allowsStaticRefinement && qualityProbeUntil == nil ? previousScreenFrameBytes : nil)
+                               previousScreenFrameBytes: previous?.bytes,
+                               scrollReferenceSequence: scrollPatchesNegotiated && !recordingRequested ? previous?.sequence : nil)
             if encoder.scrollBitrateLimit != nil { refinement.noteScroll() }
             diagnostics?.record(.encodeSubmit, since: submitTiming, kind: .video, identifier: UInt64(frame.sequence))
         } catch {

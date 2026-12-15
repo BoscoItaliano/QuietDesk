@@ -619,6 +619,22 @@ public struct VideoPacket: Sendable {
     public let sps: Data
     public let pps: Data
     public let avcc: Data
+    // A scroll patch is only serialized by the negotiated media transport.
+    // Leave avcc empty so it can never be mistaken for a movie sample or a NAL.
+    let scrollPatch: ScreenScrollPatch?
+    public var isScrollPatch: Bool { scrollPatch != nil }
+    public var scrollDisplacement: Int { scrollPatch?.shift ?? 0 }
+    public var payloadBytes: Int { scrollPatch?.byteCount ?? avcc.count }
+
+    init(sequence: UInt32, scrollPatch: ScreenScrollPatch) {
+        self.sequence = sequence
+        codec = .hevc
+        vps = Data()
+        sps = Data()
+        pps = Data()
+        avcc = Data()
+        self.scrollPatch = scrollPatch
+    }
 
     public init(sequence: UInt32, sps: Data, pps: Data, avcc: Data) {
         self.init(sequence: sequence, codec: .h264, vps: Data(), sps: sps, pps: pps, avcc: avcc)
@@ -631,6 +647,7 @@ public struct VideoPacket: Sendable {
         self.sps = sps
         self.pps = pps
         self.avcc = avcc
+        scrollPatch = nil
     }
 
     /// Every parameter set the codec needs to start decoding is present.

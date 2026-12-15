@@ -79,6 +79,10 @@ public final class MediaSession: @unchecked Sendable {
     public var onHostStreamPrepared: ((MediaStreamID) -> Void)?
     public var onProduceRecoveryFrame: (() -> Void)?
     public var onResumeFrames: (() -> Void)?
+    /// Set before start. Only a viewer with a patch-aware renderer advertises
+    /// support. Only a host with a registered capture callback may confirm it.
+    public var acceptsScrollPatches = false
+    public var onScrollPatchesNegotiated: (() -> Void)?
     public var onAcknowledged: ((UInt32) -> Void)?
     public var onState: ((String) -> Void)?
     // Viewer only, on the media queue: a new transaction moves video to another path (labels match onState).
@@ -221,6 +225,7 @@ public final class MediaSession: @unchecked Sendable {
     private var fecFragmentLimit = BlockFECPlanner.legacyProtectedFrameFragments
     private var datagramAudioNegotiated = false
     private var fastRecoveryNegotiated = false
+    private var scrollPatchesNegotiated = false
     private var advertisedReceiveFrameWindow: Int?
     private var lastReportedReceiveWindow: Int?
     private var hasMeasuredRoundTrip = false
@@ -405,6 +410,7 @@ public final class MediaSession: @unchecked Sendable {
                                               blockFEC: true, datagramAudio: true,
                                               fecFragmentLimit: BlockFECPlanner.maximumProtectedFrameFragments,
                                               fastRecovery: true,
+                                              scrollPatchV1: self.acceptsScrollPatches ? true : nil,
                                               peerAssistV1: self.relayRoutingEnabled && self.udpEnabled ? true : nil))
                 self.onState?("正在优化传输")
             }
@@ -818,6 +824,7 @@ public final class MediaSession: @unchecked Sendable {
                 ?? BlockFECPlanner.legacyProtectedFrameFragments
             datagramAudioNegotiated = value.datagramAudio == true
             fastRecoveryNegotiated = value.fastRecovery == true
+            scrollPatchesNegotiated = value.scrollPatchV1 == true && onScrollPatchesNegotiated != nil
             advertisedReceiveFrameWindow = value.receiveFrameWindow
             let identifier = UUID(), token = try randomBytes(32), sessionKey = try randomBytes(32)
             sessionID = identifier; bindingToken = token; datagramKey = sessionKey
@@ -849,6 +856,7 @@ public final class MediaSession: @unchecked Sendable {
             blockFECNegotiated = value.blockFEC == true
             datagramAudioNegotiated = value.datagramAudio == true
             fastRecoveryNegotiated = value.fastRecovery == true
+            scrollPatchesNegotiated = value.scrollPatchV1 == true && acceptsScrollPatches
             refreshInteractiveDatagramAvailability()
             fallbackAt = SessionClock.now + 1.5
             // Give a healthy relay a head start without waiting out the entire DTLS probe.
@@ -972,6 +980,7 @@ public final class MediaSession: @unchecked Sendable {
             active = (stream, path, pending.localNetwork); transaction = nil; recoveryHold = false
             refreshInteractiveDatagramAvailability()
             recordTransport(path)
+            if scrollPatchesNegotiated { onScrollPatchesNegotiated?() }
             onState?(stateLabel(path)); onResumeFrames?()
         case .abort:
             guard transaction?.id == id, transaction?.stream == stream else { return }
@@ -1044,6 +1053,7 @@ public final class MediaSession: @unchecked Sendable {
         active = (pending.stream, pending.path, pending.localNetwork); transaction = nil; recoveryHold = false
         refreshInteractiveDatagramAvailability()
         recordTransport(pending.path)
+        if scrollPatchesNegotiated { onScrollPatchesNegotiated?() }
         onState?(stateLabel(pending.path)); onResumeFrames?()
     }
 
@@ -1119,6 +1129,7 @@ public final class MediaSession: @unchecked Sendable {
                                  blockFEC: blockFECNegotiated ? true : nil,
                                  datagramAudio: datagramAudioNegotiated ? true : nil,
                                  fastRecovery: fastRecoveryNegotiated ? true : nil,
+                                 scrollPatchV1: scrollPatchesNegotiated ? true : nil,
                                  peerAssistV1: peerAssistV1Negotiated ? true : nil))
     }
 
@@ -1669,6 +1680,10 @@ public final class MediaSession: @unchecked Sendable {
         observeLocalScheduling()
         guard !paused, !configurationSuspended, hostAllowsSensitiveTraffic?() ?? true else { onAcknowledged?(packet.sequence); return }
         if recoveryHold, transaction == nil { onAcknowledged?(packet.sequence); requestRecovery(); return }
+        if packet.isScrollPatch && (!scrollPatchesNegotiated || active == nil || transaction != nil) {
+            onAcknowledged?(packet.sequence)
+            return
+        }
         guard negotiated, let target = transaction.map({ ($0.stream, $0.path) }) ?? active.map({ ($0.stream, $0.path) }) else {
             // Never use legacy unbound video when a selection and its display binding are required.
             if applicationOnly { onAcknowledged?(packet.sequence); return }
@@ -1679,7 +1694,7 @@ public final class MediaSession: @unchecked Sendable {
         }
         if let pending = transaction, pending.stage != .producing { onAcknowledged?(packet.sequence); return }
         do {
-            let isIDR = try MediaFrame.containsIDR(packet.avcc, codec: packet.codec)
+            let isIDR = try !packet.isScrollPatch && MediaFrame.containsIDR(packet.avcc, codec: packet.codec)
             if transaction != nil, !isIDR { abortTransaction(retry: true); onAcknowledged?(packet.sequence); return }
             if !isIDR { noteVideoSendBacklog() }
             if cache?.stream != target.0 {
@@ -1745,6 +1760,10 @@ public final class MediaSession: @unchecked Sendable {
             switch event {
             case .frameReady(let frame):
                 guard frame.header.stream == expectedStream, let onVideo else { continue }
+                guard !frame.packet.isScrollPatch || scrollPatchesNegotiated else {
+                    control.close("收到未协商的滚动画面", retryable: false)
+                    return
+                }
                 if transaction?.fast == true, transaction?.hostReady == false, transaction?.stream == frame.header.stream {
                     transaction?.heldFrame = frame
                     continue

@@ -66,7 +66,8 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
               deliveryHints: Bool = false, duplicateHints: Bool = false,
               recoveryConfiguration: RecoveryConfigurationCheck = .none, retryHints: Bool = false,
               schedulingStall: Bool = false, sendBacklog: Bool = false, managedIdle: Bool = false,
-              applicationOnly: Bool = false) throws {
+              applicationOnly: Bool = false, patchHost: Bool = false, patchViewer: Bool = false) throws {
+    let patchesAgreed = Box(false)
     let pickerRequest = DispatchSemaphore(value: 0), discarded = DispatchSemaphore(value: 0)
     let pickerTraffic = Box<[MessageKind]>([])
     let key = try PairingKey.generate(), settings = StreamSettings(longestEdge:1920,framesPerSecond:60,megabits:12)
@@ -131,6 +132,9 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
                 hostControl.update{$0=peer}
                 hostSession.update{$0=session}
                 session.diagnostics=diagnostics
+                if patchHost {
+                    session.onScrollPatchesNegotiated = { patchesAgreed.update { $0 = true } }
+                }
                 if sendBacklog {
                     session.onVideoSendBacklog = { limited in
                         backlogChanges.update { $0.append(limited) }
@@ -219,6 +223,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
         }
         do {
             let session=try MediaSession.viewer(control:client,key:key,host:"127.0.0.1",port:listener.port!.rawValue,settings:settings,udpEnabled:udp,relayRouting:deliveryHints)
+            session.acceptsScrollPatches = patchViewer
             viewerSession.update{$0=session}
             session.diagnostics=diagnostics
             if inspectRoundTrip {
@@ -401,6 +406,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
     try wait(committed,"No committed media stream; states \(states.get()), errors \(errors.get())",seconds:10)
     try wait(pathStable,"Committed path state was not published")
     try wait(hostResumed,"Initial host commit did not resume")
+    try require(patchesAgreed.get() == (patchHost && patchViewer), "Scroll patch negotiation did not match both endpoints")
     Thread.sleep(forTimeInterval:0.1)
     let expected = udp ? "UDP 视频" : auxiliary ? "TCP 视频" : "TCP 兼容模式"
     try require(states.get().contains(expected),"wrong selected path \(states.get())")
@@ -910,10 +916,10 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
    run("A bitrate-only change keeps the TCP stream and reports host frame delivery") { try exercise(udp:false,auxiliary:true,rejectFirst:false,reconfigure:false,liveBitrate:true) }
    run("Persistent UDP send backlog brakes within a second and drains on the same stream") { try exercise(udp:true,auxiliary:true,rejectFirst:false,reconfigure:false,largeIDR:true,sendBacklog:true) }
    run("Stopped candidates reject late decode completion") { try exercise(udp:true,auxiliary:true,rejectFirst:false,reconfigure:false,stopCandidate:true) }
-   run("HEVC frames cross UDP fragments, a configuration cutover and the decode window") { try exercise(udp:true,auxiliary:true,rejectFirst:false,reconfigure:true,hevc:true) }
+   run("HEVC frames cross UDP fragments, a configuration cutover and the decode window") { try exercise(udp:true,auxiliary:true,rejectFirst:false,reconfigure:true,hevc:true,patchHost:true,patchViewer:true) }
    run("A 512 KiB HEVC IDR is paced, reassembled and committed byte-for-byte") { try exercise(udp:true,auxiliary:true,rejectFirst:false,reconfigure:false,largeIDR:true,hevc:true) }
-   run("HEVC frames cross the independent TCP media connection") { try exercise(udp:false,auxiliary:true,rejectFirst:false,reconfigure:false,hevc:true) }
-   run("HEVC frames cross framed shared TCP") { try exercise(udp:false,auxiliary:false,rejectFirst:false,reconfigure:false,hevc:true) }
+   run("HEVC frames cross the independent TCP media connection") { try exercise(udp:false,auxiliary:true,rejectFirst:false,reconfigure:false,hevc:true,patchHost:true) }
+   run("HEVC frames cross framed shared TCP") { try exercise(udp:false,auxiliary:false,rejectFirst:false,reconfigure:false,hevc:true,patchViewer:true) }
    run("HEVC packets keep their codec on the legacy video message") { try exercise(udp:false,auxiliary:false,rejectFirst:false,reconfigure:false,legacy:true,hevc:true) }
    run("Authenticated UDP interactive fast lane delivers cursor positions and sequenced pointer moves with TCP fallback") {
        let key = try PairingKey.generate()

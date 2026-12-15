@@ -2,6 +2,19 @@ import Foundation
 import QuietDeskCore
 
 func runMediaSessionProtocolChecks() {
+    run("Screen scroll patches require explicit request and offer and leave legacy messages unchanged") {
+        let legacy = try MediaControl(.request).message()
+        try check(MediaControl.read(legacy.payload).scrollPatchV1 == nil
+                  && !String(decoding: legacy.payload, as: UTF8.self).contains("scrollPatchV1"), "Legacy opted into patches")
+        let request = try MediaControl(.request, scrollPatchV1: true).message()
+        try check(MediaControl.read(request.payload).scrollPatchV1 == true, "Missing patch request")
+        let key = Data(repeating: 0, count: 32)
+        let offer = try MediaControl(.offer, sessionID: UUID(), token: key, datagramKey: key, scrollPatchV1: true).message()
+        try check(MediaControl.read(offer.payload).scrollPatchV1 == true, "Missing patch offer")
+        try rejects("Patch negotiation outside request/offer") {
+            try MediaControl(.stats, sessionID: UUID(), encodeMilliseconds: 1, scrollPatchV1: true).validate()
+        }
+    }
     run("Mapping activity is optional and confined to host media stats") {
         struct LegacyStats: Decodable {
             let operation: String

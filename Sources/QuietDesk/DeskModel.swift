@@ -4431,6 +4431,7 @@ final class DeskModel: ObservableObject, Identifiable {
                         let streamer = ScreenStreamer(diagnostics: diagnostics, sharedCapture: applicationOnly ? nil : self.hostRoot.sharedHostCapture,
                             requiresOrganizationWatermark: host.organizationPolicy?.requireWatermark == true)
                         host.streamer = streamer
+                        streamer.setRecordingRequested(host.tools?.recordingNotice != nil)
                         let idleSeconds = host.organizationPolicy?.dataRules?.idleLockSeconds ?? 0
                         let allowsSensitiveTraffic: (@Sendable () -> Bool)?
                         if idleSeconds > 0 {
@@ -4556,6 +4557,9 @@ final class DeskModel: ObservableObject, Identifiable {
                             }
                         }
                         media.onProduceRecoveryFrame = { [weak streamer] in streamer?.produceMediaRecoveryFrame() }
+                        if !applicationOnly, roomID == nil {
+                            media.onScrollPatchesNegotiated = { [weak streamer] in streamer?.enableScrollPatches() }
+                        }
                         media.onResumeFrames = { [weak streamer] in streamer?.resumeMediaFrames() }
                         media.onAcknowledged = { [weak streamer] in streamer?.acknowledge($0) }
                         streamer.onEncodeDuration = { [weak media] seconds in
@@ -6066,11 +6070,12 @@ final class DeskModel: ObservableObject, Identifiable {
             self.fallbackFromHDR()
         }, clearRetainedImage: { [weak self] in
             self?.managedIdleCanvasCovered == true
-        })
+        }, makeDecoder: { VideoDecoder(diagnostics: $0, allowsScrollPatches: true) })
         let media = try MediaSession.viewer(control: peer, key: target.key, host: viewer.transportHost ?? target.address, port: viewer.transportPort ?? target.port,
                                             settings: settings, udpEnabled: !effectiveMediaTCPOnly && (!viewer.usesRelayControl || viewer.relayBridge?.datagramsAvailable == true),
                                             relayRouting: relayRouting,
                                             relayedDatagram: viewer.usesRelayControl, outboundProxy: viewer.directProxy)
+        media.acceptsScrollPatches = true
         media.diagnostics = performanceDiagnostics
         if let diagnostics = connectionDiagnostics {
             media.onDiagnosticVideoPath = { diagnostics.setVideoPath($0, on: channel) }
@@ -6142,8 +6147,10 @@ final class DeskModel: ObservableObject, Identifiable {
                         if let self, let viewer, self.viewerSession === viewer, frame.header.isIDR {
                             self.recordObservedAV1Codec(frame.packet.codec)
                         }
-                        viewer?.tools.record(frame.packet, stream: frame.header.stream,
-                                             frameID: frame.header.frameID, receivedAt: receivedAt)
+                        if !frame.packet.isScrollPatch {
+                            viewer?.tools.record(frame.packet, stream: frame.header.stream,
+                                                 frameID: frame.header.frameID, receivedAt: receivedAt)
+                        }
                     }
                 }
                 completion(succeeded)
@@ -8127,6 +8134,7 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published private(set) var previousRecordingTools: ViewerSessionTools?
 
     private func updateHostRecordingNotice(_ notice: MacHostSessionTools.RecordingNotice?, host: HostSession) {
+        host.streamer?.setRecordingRequested(notice != nil)
         hostRoot.refreshHostApprovalInputGate()
         guard let notice else {
             host.recordingNoticePanel?.dismiss()

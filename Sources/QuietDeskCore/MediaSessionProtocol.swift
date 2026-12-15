@@ -45,6 +45,8 @@ public struct MediaControl: Codable, Sendable {
     // Negotiated over request/offer: a recovery that keeps the video path may skip the ready round trip
     // and commit when the viewer decoded its keyframe.
     public let fastRecovery: Bool?
+    /// Both endpoints must opt into predictive NV12 screen updates.
+    public let scrollPatchV1: Bool?
     // Prepare only, after fastRecovery was negotiated: this transaction uses that shorter exchange.
     public let fast: Bool?
     // Exchanged on the desktop control connection after both peers advertise the capability.
@@ -59,7 +61,7 @@ public struct MediaControl: Codable, Sendable {
                 deliveryMilliseconds: Double? = nil, receiveFrameWindow: Int? = nil, markedRepairs: Bool? = nil,
                 encodeIdle: Bool? = nil, datagramInteractive: Bool? = nil, dynamicFrameWindow: Bool? = nil, decodeWindowV1: Bool? = nil,
                 parityFEC: Bool? = nil, blockFEC: Bool? = nil, datagramAudio: Bool? = nil, mappedTransfer: MappedTransferState? = nil,
-                fecFragmentLimit: Int? = nil, fastRecovery: Bool? = nil, fast: Bool? = nil,
+                fecFragmentLimit: Int? = nil, fastRecovery: Bool? = nil, scrollPatchV1: Bool? = nil, fast: Bool? = nil,
                 peerAssistV1: Bool? = nil, peerDatagramID: Data? = nil, peerCandidates: [RelayCandidate]? = nil) {
         self.operation = operation; self.sessionID = sessionID; self.token = token
         self.datagramKey = datagramKey; self.role = role; self.transactionID = transactionID
@@ -78,6 +80,7 @@ public struct MediaControl: Codable, Sendable {
         self.datagramAudio = datagramAudio
         self.fecFragmentLimit = fecFragmentLimit
         self.fastRecovery = fastRecovery
+        self.scrollPatchV1 = scrollPatchV1
         self.fast = fast
         self.peerAssistV1 = peerAssistV1
         self.peerDatagramID = peerDatagramID
@@ -99,6 +102,7 @@ public struct MediaControl: Codable, Sendable {
               datagramAudio == nil || operation == .request || operation == .offer,
               fecFragmentLimit.map({ operation == .request && $0 > 0 }) ?? true,
               fastRecovery == nil || operation == .request || operation == .offer,
+              scrollPatchV1 == nil || operation == .request || operation == .offer,
               fast == nil || operation == .prepare,
               peerAssistV1 == nil || operation == .request || operation == .offer,
               peerDatagramID == nil || operation == .peerCandidates,

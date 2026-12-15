@@ -1064,6 +1064,169 @@ private struct VideoPipelineChecks {
                         "A live bitrate change failed or forced a keyframe: \(frames), errors \(errors)")
         }
 
+        run("Scroll patches preserve stationary edges, changed pixels, chroma and odd shifts without touching padding") {
+            let width = 1058, height = 384
+            func withSidebars(_ offset: Int) throws -> CVPixelBuffer {
+                let image = try scrollingPixels(offset: offset, width: width, height: height)
+                CVPixelBufferLockBaseAddress(image, [])
+                defer { CVPixelBufferUnlockBaseAddress(image, []) }
+                for row in 0..<height {
+                    let start = CVPixelBufferGetBaseAddressOfPlane(image, 0)! + row * CVPixelBufferGetBytesPerRowOfPlane(image, 0)
+                    memset(start, Int32(row % 200), 122)
+                    memset(start + 650, Int32(row % 180), width - 650)
+                }
+                return image
+            }
+            let first = try withSidebars(0)
+            var pool: CVPixelBufferPool?
+            for delta in [33, -19, 0] {
+                let next = try withSidebars(delta)
+                CVPixelBufferLockBaseAddress(next, [])
+                let y = CVPixelBufferGetBaseAddressOfPlane(next, 0)!.assumingMemoryBound(to: UInt8.self)
+                y[53 * CVPixelBufferGetBytesPerRowOfPlane(next, 0) + 148] = 37
+                let uv = CVPixelBufferGetBaseAddressOfPlane(next, 1)!.assumingMemoryBound(to: UInt8.self)
+                uv[24 * CVPixelBufferGetBytesPerRowOfPlane(next, 1) + 1057] = 198
+                CVPixelBufferUnlockBaseAddress(next, [])
+                for exact in [true, false] {
+                    guard let patch = ScreenScrollPatch.make(previous: first, current: next, shift: delta,
+                                                             budget: 32_000, preserveLuma: exact) else {
+                        throw VideoCheckFailure("Expected inexpensive patch")
+                    }
+                    let packet = VideoPacket(sequence: 2, scrollPatch: patch)
+                    let stream = MediaStreamID(sessionID: UUID(), transportEpoch: 1, codecEpoch: 1)
+                    let header = MediaFrameHeader(stream: stream, frameID: 2, isIDR: false)
+                    let encoded = try MediaFrame(header: header, packet: packet).encode()
+                    let roundTrip = try MediaFrame.decode(encoded)
+                    try require(roundTrip.packet.scrollDisplacement == delta && !roundTrip.packet.hasParameterSets,
+                                "Patch displacement or frame type changed")
+                    try require((try? packet.encode()) == nil && (try? VideoPacket.decode(roundTrip.packetBytes)) == nil,
+                                "A patch escaped into a legacy packet")
+                    guard let decoded = roundTrip.packet.scrollPatch else { throw VideoCheckFailure("Lost scroll patch") }
+                    let image = try decoded.apply(to: first, pool: &pool)
+                    CVPixelBufferLockBaseAddress(next, .readOnly)
+                    CVPixelBufferLockBaseAddress(image, .readOnly)
+                    defer {
+                        CVPixelBufferUnlockBaseAddress(image, .readOnly)
+                        CVPixelBufferUnlockBaseAddress(next, .readOnly)
+                    }
+                    for plane in 0...1 {
+                        let source = CVPixelBufferGetBaseAddressOfPlane(next, plane)!.assumingMemoryBound(to: UInt8.self)
+                        let output = CVPixelBufferGetBaseAddressOfPlane(image, plane)!.assumingMemoryBound(to: UInt8.self)
+                        let sourcePitch = CVPixelBufferGetBytesPerRowOfPlane(next, plane)
+                        let outputPitch = CVPixelBufferGetBytesPerRowOfPlane(image, plane)
+                        for line in 0..<(height >> plane) {
+                            for x in 0..<width {
+                                let difference = abs(Int(source[line * sourcePitch + x]) - Int(output[line * outputPitch + x]))
+                                if difference > (plane == 0 && !exact ? 8 : 0) { throw VideoCheckFailure("Incorrect patch pixel") }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        run("Scroll patches reject malformed geometry, over-budget literals, wrong bases and recovery flags") {
+            let first = try scrollingPixels(offset: 0, width: 512, height: 512)
+            let next = try scrollingPixels(offset: 48, width: 512, height: 512)
+            var pipeline = ScreenScrollPatchEncoder()
+            try require(pipeline.submit(first, sequence: 1, completed: 0, shift: 48, frameBudget: 16_000) == nil,
+                        "Initial scroll picture needs native video")
+            try require(pipeline.submit(next, sequence: 2, completed: 0, shift: 48, frameBudget: 16_000) == nil,
+                        "A dropped/in-flight reference became a patch")
+            guard let patch = pipeline.submit(first, sequence: 3, completed: 2, shift: -48, frameBudget: 16_000)
+            else { throw VideoCheckFailure("Consecutive reference rejected") }
+            let data = patch.encode(sequence: 3)
+            try require(ScreenScrollPatch.make(previous: first, current: next, shift: 48, budget: 19) == nil,
+                        "Used an oversized patch instead of HEVC")
+            let header = MediaFrameHeader(stream: MediaStreamID(sessionID: UUID(), transportEpoch: 1, codecEpoch: 1),
+                                          frameID: 1, isIDR: true)
+            try require((try? MediaFrame(header: header, packetBytes: data)) == nil, "Accepted patch as recovery keyframe")
+            for range in [8..<10, 10..<12, 12..<14, 14..<18] {
+                var bad = data
+                for i in range { bad[i] = 0 }
+                if range.lowerBound == 12 { bad[13] = 193 }
+                try require((try? ScreenScrollPatch.decodeMedia(bad)) == nil, "Invalid geometry or length allowed")
+            }
+            var pool: CVPixelBufferPool?
+            let wrong = try scrollingPixels(offset: 0, width: 256, height: 512)
+            try require((try? patch.apply(to: wrong, pool: &pool)) == nil, "Wrong canvas accepted")
+            var damaged = data
+            damaged[18] ^= 0xff
+            let corrupt = try ScreenScrollPatch.decodeMedia(damaged)
+            try require((try? corrupt.scrollPatch?.apply(to: first, pool: &pool)) == nil, "Invalid compression accepted")
+            var refinement = StaticFrameRefinement()
+            for shift in [128, -128, 128, -128] {
+                refinement.noteScroll()
+                refinement.encoded(bytes: 420, keyFrame: false, budgetBytes: 20_000, at: 0, scrollDisplacement: shift, height: 512)
+            }
+            try require(refinement.isDue(at: 0.25), "Back-and-forth motion incorrectly counted as a full viewport")
+            for n in 1...4 {
+                refinement.noteScroll()
+                refinement.encoded(bytes: 420, keyFrame: false, budgetBytes: 20_000, at: Double(n), scrollDisplacement: -128, height: 512)
+                try require((refinement.dueAt == nil) == (n == 4), "Re-encoded an already replenished screen or stopped too early")
+            }
+            refinement.encoded(bytes: 20_000, keyFrame: true, budgetBytes: 20_000, at: 5)
+            try require(refinement.isDue(at: 5.25), "Native sharpening failed to resume")
+        }
+
+        if VideoEncoder.hardwareHEVCAvailable {
+            run("Native HEVC resumes after screen reuse, rejects missing patch bases and recovers from an IDR") {
+                let encoder = try VideoEncoder(width: 2560, height: 1440,
+                    settings: StreamSettings(longestEdge: 2560, framesPerSecond: 60, megabits: 20), codec: .hevc)
+                let decoder = VideoDecoder(allowsScrollPatches: true)
+                let interrupted = VideoDecoder(allowsScrollPatches: true)
+                let legacy = VideoDecoder()
+                defer { encoder.stop(); decoder.stop(); interrupted.stop(); legacy.stop() }
+                let ready = DispatchSemaphore(value: 0)
+                var output: Result<VideoPacket, Error>?
+                encoder.onOutput = { output = $0; ready.signal() }
+                encoder.onDropped = { _ in output = nil; ready.signal() }
+                func decode(_ packet: VideoPacket, on decoder: VideoDecoder) throws -> Bool {
+                    var succeeded = false
+                    decoder.decode(packet) { result in
+                        if case .success(let image) = result {
+                            succeeded = CVPixelBufferGetWidth(image) == 2560 && CVPixelBufferGetHeight(image) == 1440
+                        }
+                        ready.signal()
+                    }
+                    try require(ready.wait(timeout: .now() + 5) == .success, "Missing decode callback")
+                    return succeeded
+                }
+                var reused = 0
+                for i in 1...28 {
+                    let offset = i < 22 ? i * 32 : 21 * 32 + (i == 22 ? 4 : 4 - (i - 23) * 32)
+                    let image = try scrollingPixels(offset: offset, width: 2560, height: 1440)
+                    let idr = i == 1 || i == 28
+                    try encoder.encode(image, time: CMTime(value: Int64(i), timescale: 60), sequence: UInt32(i),
+                                       forceKeyFrame: idr, previousScreenFrameBytes: 40_000,
+                                       scrollReferenceSequence: i == 26 ? nil : UInt32(i - 1))
+                    guard ready.wait(timeout: .now() + 5) == .success, let packet = try output?.get() else {
+                        throw VideoCheckFailure("Native encoder dropped a test frame")
+                    }
+                    let displayed = try decode(packet, on: decoder)
+                    try require(displayed && packet.hasParameterSets == idr, "Unexpected keyframe or broken native reference chain")
+                    if idr {
+                        let recovered = try decode(packet, on: interrupted)
+                        let supported = try decode(packet, on: legacy)
+                        try require(recovered && supported, "Failed to recover native video")
+                    }
+                    if (22...25).contains(i) {
+                        try require(packet.isScrollPatch, "Deceleration, stillness or reversal lost a valid patch base")
+                    }
+                    if i == 26 { try require(!packet.isScrollPatch, "Opt-out kept sending patches") }
+                    if packet.isScrollPatch {
+                        reused += 1
+                        if reused == 1 {
+                            let acceptedGap = try decode(packet, on: interrupted)
+                            let acceptedLegacy = try decode(packet, on: legacy)
+                            try require(!acceptedGap && !acceptedLegacy, "Decoded a gap or an unnegotiated patch")
+                        }
+                    }
+                }
+                try require(reused >= 3 && !encoder.needsScrollReference, "Missing consecutive patches or retained pre-IDR reference")
+            }
+        }
+
         run("Only sustained, costly screen translation earns a temporary rate limit") {
             let settings = StreamSettings(longestEdge: 3840, framesPerSecond: 60, megabits: 20)
             var control = ScreenScrollRateControl()
@@ -1081,6 +1244,10 @@ private struct VideoPipelineChecks {
             let fast = try sample(480)
             let sustained = try sample(528)
             try require(fast == 10 || sustained == 10, "4K60 HEVC did not keep its 10 Mbps readable floor")
+            try require(control.patchHint?.shift == 48, "Normal scroll did not qualify for reuse")
+            _ = try sample(644)
+            let cooled = try sample(676)
+            try require(cooled == 10 && control.patchHint == nil, "A fast gesture entered reuse on a single cheap line")
             let reversed = try sample(496)
             try require(reversed == nil, "A reversal inherited the previous direction's budget")
             for step in [0, 5, 32, 250] {
