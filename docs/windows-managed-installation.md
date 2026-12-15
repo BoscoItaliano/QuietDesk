@@ -37,6 +37,23 @@ For a different owner device, give the owner the public `reservation` from `stat
 
 **停用机器身份…** asks for local Windows administrator approval. The worker removes the local identity and attempts an offline report. If the service is stopped, the request is processed on the next start before renewing the heartbeat. If the server is unreachable, the last heartbeat expires after at most 90 seconds. For permanent revocation, use **查询 → 永久撤销…** with the machine's owner account. This retires the credential on the server even when the Windows machine is offline. Revoke an old binding before enrolling a replacement for the same personal device. The user-level pairing workflow remains available according to its current per-user policy.
 
+### Sign in before a console user starts the app
+
+This optional feature uses [Windows Remote Desktop with Network Level Authentication](https://learn.microsoft.com/en-us/windows-server/remote/remote-desktop-services/remotepc/remote-desktop-allow-access). It requires a supported Windows host edition (Pro, Enterprise, Education or Server), a Windows account authorized for Remote Desktop and a trusted LAN or VPN available at boot. Windows Home can still use console sharing after sign-in. Keep the RDP port off the public Internet. Windows handles authentication and can lock the local console or reconnect an existing RDP session. QuietDesk does not collect Windows credentials or control the secure desktop.
+
+An administrator first configures Remote Desktop, NLA and network access in Windows. QuietDesk only inspects these settings. After binding the machine, run the following from the same administrator PowerShell as above. Review the interface and address before choosing a binding.
+
+```powershell
+& $machine windows-sign-in-status
+& $machine status
+& $machine windows-sign-in-enable '<machine-uuid>' '<binding-version>' '<network-binding>'
+& $machine status
+```
+
+Match the submitted command ID and check for an error. The approval expires in two minutes if the service has not processed it. `windowsSignInEnabled` indicates local consent. An active `machine.windowsSignIn` lease indicates the last server acknowledgement. A local check cannot establish remote firewall reachability or permission for a particular Windows account. The service follows private IPv4 address changes on the approved adapter and network. A change of adapter, network identity or listener port requires a fresh approval.
+
+To stop discovery, run `& $machine windows-sign-in-disable '<machine-uuid>'` and check `status`. A disconnected service may leave a lease visible for up to 90 seconds. Stopping console sharing and withdrawing discovery are separate controls. Neither turns off Windows Remote Desktop or closes an existing Windows session. Disable Remote Desktop in Windows Settings to remove that access.
+
 ### Windows sign-in discovery protocol
 
 An account server with migration 046 can advertise `canPublishWindowsSignIn` in the signed machine workflow for a bound personal Windows device. An eligible agent can then include one optional `windowsSignInAddress` in a heartbeat. The value must be a canonical private IPv4 address and TCP port, including addresses on a private overlay in 100.64.0.0/10. The directory carries only a `windowsSignIn` flag within the existing machine presence. The ordinary desktop's online and sharing states remain independent.
