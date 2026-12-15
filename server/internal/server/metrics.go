@@ -12,21 +12,27 @@ import (
 
 func (s *Services) mountMetrics(mux *http.ServeMux) {
 	options := s.options
-	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		local := !options.Proxy.Enabled && options.Proxy.SourceIP(r).IsLoopback()
-		raw, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		requested := sha256.Sum256([]byte(raw))
-		authorized := bearer && len(options.MetricsTokenDigest) == sha256.Size &&
-			subtle.ConstantTimeCompare(requested[:], options.MetricsTokenDigest) == 1
-		if !local && !authorized {
-			http.Error(w, "访问受限", http.StatusForbidden)
-			return
+	protect := func(next http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-store")
+			local := !options.Proxy.Enabled && options.Proxy.SourceIP(r).IsLoopback()
+			raw, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+			requested := sha256.Sum256([]byte(raw))
+			authorized := bearer && len(options.MetricsTokenDigest) == sha256.Size &&
+				subtle.ConstantTimeCompare(requested[:], options.MetricsTokenDigest) == 1
+			if !local && !authorized {
+				http.Error(w, "访问受限", http.StatusForbidden)
+				return
+			}
+			next(w, r)
 		}
+	}
+	mux.HandleFunc("GET /metrics/client-incidents", protect(s.clientIncidentCounts))
+	mux.HandleFunc("GET /metrics", protect(func(w http.ResponseWriter, r *http.Request) {
 		if err := s.collectMetrics(w, r); err != nil {
 			http.Error(w, "指标暂不可用", http.StatusServiceUnavailable)
 		}
-	})
+	}))
 }
 
 func (s *Services) collectMetrics(w http.ResponseWriter, r *http.Request) error {

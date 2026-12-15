@@ -52,6 +52,7 @@ type ServerFeatures struct {
 	PublicDirect        bool  `json:"publicDirect,omitempty"`
 	RelayConfigs        bool  `json:"relayConfigs,omitempty"`
 	Reports             bool  `json:"reports,omitempty"`
+	ClientIncidents     bool  `json:"clientIncidents,omitempty"`
 	MailConfigured      *bool `json:"mailConfigured,omitempty"`
 
 	OrganizationIdleLock bool `json:"organizationIdleLock,omitempty"`

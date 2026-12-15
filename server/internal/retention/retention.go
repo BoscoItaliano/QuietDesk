@@ -116,7 +116,12 @@ func pruneSessions(ctx context.Context, tx *sql.Tx, now time.Time, settings conf
 }
 
 func pruneEvents(ctx context.Context, tx *sql.Tx, now time.Time, settings config.Settings) (int64, error) {
-	return events.Retain(ctx, tx, now.Unix()-int64(settings.EventHours)*3600)
+	old, err := remove(ctx, tx, "DELETE FROM client_incident_counts WHERE day<=?", now.Unix()/86400-14)
+	if err != nil {
+		return 0, err
+	}
+	n, err := events.Retain(ctx, tx, now.Unix()-int64(settings.EventHours)*3600)
+	return old + n, err
 }
 
 func pruneMachineHealth(ctx context.Context, tx *sql.Tx, now time.Time, _ config.Settings) (int64, error) {
