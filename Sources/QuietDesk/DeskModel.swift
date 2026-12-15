@@ -10394,7 +10394,7 @@ final class DeskModel: ObservableObject, Identifiable {
         let chroma: VideoChromaSubsampling = codec == .hevc
             && request.chromaSubsampling == .yuv444
             && VideoEncoder.hardwareHEVC444Available ? .yuv444 : .yuv420
-        let main10PQ = codec == .hevc && chroma == .yuv420 && streamer.allowsMain10PQ
+        let requestedMain10PQ = codec == .hevc && chroma == .yuv420 && streamer.allowsMain10PQ
             && request.main10DecodeColorV1 == .main10PQ
         let reply = { [weak self] (state: VideoStreamState, error: String?, restartsStream: Bool?) -> StreamSettingsResult in
             StreamSettingsResult(id: request.id, state: state, error: error,
@@ -10420,8 +10420,9 @@ final class DeskModel: ObservableObject, Identifiable {
         let viewportMatchesRunningOutput = request.viewport == host.videoViewport
             || (host.captureTask == nil && host.pauseTask == nil && host.displayTask == nil
                 && streamer.matchesOutputDimensions(request.settings, viewport: request.viewport))
-        if request.settings == state.settings, codec == activeVideoCodec, chroma == activeVideoChroma,
-           viewportMatchesRunningOutput, main10PQ == streamer.sendsMain10PQ {
+        if !host.applications.switching, request.settings == state.settings, codec == activeVideoCodec, chroma == activeVideoChroma,
+           viewportMatchesRunningOutput, host.applications.effectiveMain10PQ(requested: requestedMain10PQ) == streamer.sendsMain10PQ {
+            host.applications.appliedSettings(requestedMain10PQ: requestedMain10PQ)
             host.videoViewport = request.viewport
             if let preset {
                 host.appliedPreset = preset
@@ -10456,6 +10457,7 @@ final class DeskModel: ObservableObject, Identifiable {
                       host.settingsRequestID == request.id, !Task.isCancelled,
                       host.tools?.gate.snapshot.permissions.contains(.view) != false else { return }
                 // Same-size, same-codec, same-chroma changes (bitrate and/or frame rate) update the running encoder in place.
+                let main10PQ = host.applications.effectiveMain10PQ(requested: requestedMain10PQ)
                 let inPlace: VideoStreamState?
                 if self.activeVideoState != nil, codec == self.activeVideoCodec, chroma == self.activeVideoChroma, main10PQ == streamer.sendsMain10PQ {
                     inPlace = try? await streamer.updateEncodingParameters(request.settings, viewport: request.viewport,
@@ -10464,6 +10466,7 @@ final class DeskModel: ObservableObject, Identifiable {
                           host.settingsRequestID == request.id, !Task.isCancelled else { return }
                 } else { inPlace = nil }
                 if let updated = inPlace {
+                    host.applications.appliedSettings(requestedMain10PQ: requestedMain10PQ)
                     host.videoViewport = request.viewport
                     if updated.settings != state.settings || preset != nil { host.appliedPreset = preset }
                     self.activeVideoState = updated
@@ -10480,6 +10483,7 @@ final class DeskModel: ObservableObject, Identifiable {
                                                              codec: codec, chromaSubsampling: chroma, main10PQ: main10PQ)
                 guard self.generation == token, self.peer === peer, self.hostSession === host, host.streamer === streamer,
                       host.settingsRequestID == request.id, !Task.isCancelled else { return }
+                host.applications.appliedSettings(requestedMain10PQ: requestedMain10PQ)
                 host.videoViewport = request.viewport
                 if updated.settings != state.settings || preset != nil { host.appliedPreset = preset }
                 self.activeVideoState = updated
@@ -10627,10 +10631,11 @@ final class DeskModel: ObservableObject, Identifiable {
                 guard self.applicationAccess(host), revision == policy.revision else { throw DeskError.invalid("应用授权已变化") }
                 let codec = streamer.videoCodec, chroma = streamer.videoChromaSubsampling
                 let cursor = streamer.currentCursorIncluded ?? !host.cursorEnabled
-                let hdr = streamer.sendsMain10PQ
+                let desktopHDR = streamer.sendsMain10PQ
                 await self.suspendMediaForConfiguration(host.media)
                 guard current() else { return }
                 replaced = true
+                let hdr = sources.beginCapture(desktop: next == nil, currentMain10PQ: desktopHDR)
                 host.cursorSampler?.stop()
                 host.audioSender?.setPaused(true)
                 await streamer.stop()

@@ -73,6 +73,27 @@ final class MacApplicationSources {
     var awaitingBinding = false
     var scoped: Bool { active != nil || switching }
 
+    // App and window capture use SDR. Remember the negotiated desktop format across
+    // a chain of selections, and honor a later quality change made inside the app.
+    private var desktopMain10PQ: Bool?
+
+    func beginCapture(desktop: Bool, currentMain10PQ: Bool) -> Bool {
+        if desktop {
+            defer { desktopMain10PQ = nil }
+            return desktopMain10PQ ?? currentMain10PQ
+        }
+        if desktopMain10PQ == nil { desktopMain10PQ = currentMain10PQ }
+        return false
+    }
+
+    func effectiveMain10PQ(requested: Bool) -> Bool {
+        desktopMain10PQ == nil && requested
+    }
+
+    func appliedSettings(requestedMain10PQ: Bool) {
+        if desktopMain10PQ != nil { desktopMain10PQ = requestedMain10PQ }
+    }
+
     func stopPreviews() {
         catalogTask?.cancel()
         catalogTask = nil
@@ -91,6 +112,7 @@ final class MacApplicationSources {
         monitor?.cancel()
         monitor = nil
         active = nil
+        desktopMain10PQ = nil
         switching = false
         awaitingBinding = false
     }
