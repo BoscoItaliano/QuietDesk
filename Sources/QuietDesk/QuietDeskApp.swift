@@ -2032,7 +2032,7 @@ struct DeskView: View {
                         .foregroundStyle(model.controlling ? DeskPalette.emerald : DeskPalette.ink)
                         .help(model.status)
                         .lineLimit(1)
-                    if model.connected {
+                    if model.connected && !model.viewerApplications.needsSelection {
                         if !shortTransportLabel.isEmpty {
                             Text("·").foregroundStyle(DeskPalette.hairline)
                             Text(shortTransportLabel)
@@ -2081,7 +2081,9 @@ struct DeskView: View {
                    let releaseCombo = model.shortcutPreferences.combo(for: .releaseControl) {
                     Text("\(releaseCombo.displayString) 释放键鼠").fixedSize()
                 }
-                SessionMetricsPopover(arrowEdge: .top) { SessionMetricsContent { metrics } }
+                if !model.viewerApplications.needsSelection {
+                    SessionMetricsPopover(arrowEdge: .top) { SessionMetricsContent { metrics } }
+                }
             } else {
                 if models.viewer.working {
                     ProgressView().controlSize(.mini)
@@ -2116,6 +2118,7 @@ struct DeskView: View {
     }
 
     private var sessionStatusHeadline: String {
+        if model.connected && model.viewerApplications.needsSelection { return QuietDeskText.text("请选择远程应用") }
         if model.relativeMouseCaptured { return "相对鼠标锁定" }
         if model.connected {
             if model.sessionInputSuspended {

@@ -96,8 +96,8 @@ public final class DiagnosticExportRecorder: @unchecked Sendable {
             $0.canControl = hello.canControl
             $0.liveSettings = hello.liveSettings == true
             $0.remoteAudio = hello.remoteAudioV1 == true
-            $0.width = hello.width
-            $0.height = hello.height
+            $0.width = hello.applicationOnlyV1 == true ? nil : hello.width
+            $0.height = hello.applicationOnlyV1 == true ? nil : hello.height
         }
     }
 

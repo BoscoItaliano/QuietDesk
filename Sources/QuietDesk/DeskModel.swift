@@ -9006,9 +9006,10 @@ final class DeskModel: ObservableObject, Identifiable {
             activeVideoState = result.state
             canvas.setPointerFrameRate(result.state.settings.framesPerSecond)
             activeVideoCodec = tuning.appliedCodec
+            let hasSource = !viewerApplications.needsSelection
             connectionDiagnostics?.anonymousExport?.update {
-                $0.width = result.state.width
-                $0.height = result.state.height
+                $0.width = hasSource ? result.state.width : nil
+                $0.height = hasSource ? result.state.height : nil
                 $0.codec = tuning.appliedCodec
             }
             activeVideoChroma = tuning.appliedChroma
@@ -9033,9 +9034,12 @@ final class DeskModel: ObservableObject, Identifiable {
                     || adjustment == .sustainedSize && viewerSession.mediaQuality?.leftTrueColor == true)
                 automaticQualityNote = Self.qualityNote(adjustment, applied: result.state.settings, withoutTrueColor: withoutTrueColor)
             }
-            recordVideoConfiguration(result.state, succeeded: result.error == nil, adjustment: adjustment)
-            canvas.remoteSize = CGSize(width: result.state.width, height: result.state.height)
-            resolution = "\(result.state.width) × \(result.state.height)"
+            // Before an app is selected, the reply only acknowledges staged quality settings.
+            if hasSource {
+                recordVideoConfiguration(result.state, succeeded: result.error == nil, adjustment: adjustment)
+                canvas.remoteSize = CGSize(width: result.state.width, height: result.state.height)
+                resolution = "\(result.state.width) × \(result.state.height)"
+            }
             if let error = result.error { videoSettingsStatus = "调整失败：\(error)" }
             else {
                 videoSettingsStatus = "已生效：\(result.state.settings.summary)" + activeVideoFormatSuffix
@@ -9151,7 +9155,7 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func applyViewerDisplayVideoState(_ videoState: VideoStreamState) throws {
         canvas.declareAnnotationCanvas(videoState)
-        if videoState.canvasBinding != nil,
+        if videoState.canvasBinding != nil, !resolution.isEmpty,
            activeVideoState?.width == videoState.width, activeVideoState?.height == videoState.height,
            activeVideoState?.settings == videoState.settings { return }
         activeVideoState = videoState
@@ -9165,6 +9169,10 @@ final class DeskModel: ObservableObject, Identifiable {
                                                            size: (videoState.width, videoState.height),
                                                            now: SessionClock.now)
         recordVideoConfiguration(videoState)
+        connectionDiagnostics?.anonymousExport?.update {
+            $0.width = videoState.width
+            $0.height = videoState.height
+        }
         canvas.remoteSize = CGSize(width: videoState.width, height: videoState.height)
         resolution = "\(videoState.width) × \(videoState.height)"
         videoSettingsStatus = "已生效：\(videoState.settings.summary)" + activeVideoFormatSuffix
