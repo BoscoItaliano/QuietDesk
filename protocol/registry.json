@@ -944,6 +944,16 @@
       "requires": "sessionMicrophone + bilateral consent for PCM",
       "max_payload_bytes": 1929,
       "example": "SessionMicrophone.md"
+    },
+    {
+      "id": 78,
+      "swift": "remoteApplication",
+      "rust": "RemoteApplication",
+      "direction": "both",
+      "channels": ["control"],
+      "requires": "remoteApplication + sessionPermissions + local host policy",
+      "max_payload_bytes": 196608,
+      "example": "RemoteApplication.md"
     }
   ],
   "capabilities": [
@@ -1138,6 +1148,14 @@
       "direction": "both",
       "requires": "interactiveTerminal and a host-configured grant for an authenticated device",
       "example": "README.md"
+    },
+    {
+      "id": 25,
+      "swift": "remoteApplication",
+      "rust": "RemoteApplication",
+      "direction": "both",
+      "requires": "ordinary Mac desktop session with host-approved application sources",
+      "example": "RemoteApplication.md"
     }
   ],
   "fixtures": "fixtures/rwp-01",

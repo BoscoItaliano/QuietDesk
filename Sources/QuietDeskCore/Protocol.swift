@@ -92,6 +92,7 @@ public enum MessageKind: UInt8, Sendable {
     case serialBridge = 75
     case presentation = 76
     case sessionMicrophone = 77
+    case remoteApplication = 78
 }
 // END WIRE REGISTRY
 
@@ -487,6 +488,8 @@ public struct RemoteInput: Codable, Sendable {
     public var clicks: Int = 1
     public var isRepeat: Bool = false
     public var managedInputEpoch: UUID?
+    /// Only after negotiating remoteApplication, while a non-desktop source is active.
+    public var applicationEpoch: UUID?
     public var independentCapsLock: Bool?
     // Scroll detail for hosts that apply it; older hosts ignore it and inject deltaX/deltaY as pixels.
     // A wheel without precise deltas sends its line deltas; a trackpad or similar device sends its phases.

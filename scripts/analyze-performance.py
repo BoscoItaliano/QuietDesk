@@ -102,6 +102,7 @@ MESSAGE_KINDS = {
     75: "serialBridge",
     76: "presentation",
     77: "sessionMicrophone",
+    78: "remoteApplication",
 }
 # END WIRE REGISTRY
 OTHER_EVENTS = set((

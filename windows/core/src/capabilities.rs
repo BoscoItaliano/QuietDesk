@@ -25,6 +25,7 @@ pub enum SessionCapability {
     SessionPrintQueue = 19,
     SessionMicrophone = 22,
     SurroundSystemAudio = 23,
+    RemoteApplication = 25,
 }
 
 const MAXIMUM_CAPABILITY_OFFER_BYTES: usize = 128;
