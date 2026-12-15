@@ -37,6 +37,12 @@ For a different owner device, give the owner the public `reservation` from `stat
 
 **停用机器身份…** asks for local Windows administrator approval. The worker removes the local identity and attempts an offline report. If the service is stopped, the request is processed on the next start before renewing the heartbeat. If the server is unreachable, the last heartbeat expires after at most 90 seconds. For permanent revocation, use **查询 → 永久撤销…** with the machine's owner account. This retires the credential on the server even when the Windows machine is offline. Revoke an old binding before enrolling a replacement for the same personal device. The user-level pairing workflow remains available according to its current per-user policy.
 
+### Check the boot service from another personal device
+
+Servers with migration 047 advertise `windowsBootCheck`. A signed request from another active device belonging to the same account can check an enrolled Windows agent. The server checks the target device, current machine binding, version and online lease. It offers a fresh random challenge to the Windows agent during its next heartbeat. The agent must sign a new report with the matching response. Only the initiating device can read the receipt. The check expires after 45 seconds. Stopping the service, losing the lease, removing the device or revoking the binding invalidates the receipt. If the old agent has no support for this check the request times out.
+
+The check supplies no executable command, screen, Windows account name, input or credentials. It requires no inbound firewall rule. A response confirms that the enrolled boot service can communicate with the account server. Connecting to a desktop still requires an available capture source and separate authorization. Windows logon and secure desktop interaction remain unavailable through this service.
+
 ## Upgrade, remove, and return to the ordinary edition
 
 1. Use **QuietDesk 受管版更新** in Start, or visit the official Releases page for installations that do not have this shortcut yet. Choose the signed `QuietDesk-<version>-Windows-<arch>-Managed-Setup.exe` for the Windows machine's native architecture.

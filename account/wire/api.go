@@ -43,6 +43,7 @@ type ServerFeatures struct {
 	SessionNotes        bool  `json:"sessionNotes,omitempty"`
 	AddressBook         bool  `json:"addressBook,omitempty"`
 	ManagedMachines     bool  `json:"managedMachines,omitempty"`
+	WindowsBootCheck    bool  `json:"windowsBootCheck,omitempty"`
 	ScopedAssist        bool  `json:"scopedAssist,omitempty"`
 	TemporaryAssist     bool  `json:"temporaryAssist,omitempty"`
 	PersonalLines       bool  `json:"personalLines"`

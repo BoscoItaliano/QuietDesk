@@ -32,9 +32,21 @@ func (m MachineIdentity) valid() bool {
 }
 
 func (k *Kernel) ManageMachine(ctx context.Context, req wire.ManagedMachineOwnerRequest) (wire.ManagedMachineStatus, error) {
-	active, err := k.activeSession()
+	check := req.Action == wire.MachineCheckBoot || req.Action == wire.MachineReadBootCheck
+	k.mu.Lock()
+	active, err := k.activeSessionLocked()
+	supported := k.state.Info.Features.WindowsBootCheck
+	k.mu.Unlock()
 	if err != nil {
 		return wire.ManagedMachineStatus{}, err
+	}
+	if check {
+		if !supported || !wire.ValidDeviceUUID(req.ID) || req.Version <= 0 || !wire.ValidDeviceUUID(req.CheckID) ||
+			!wire.ValidDeviceUUID(req.DeviceUUID) || req.DeviceUUID == active.identity.UUID || req.SignPub != "" {
+			return wire.ManagedMachineStatus{}, ErrInvalid
+		}
+	} else if req.CheckID != "" {
+		return wire.ManagedMachineStatus{}, ErrInvalid
 	}
 	var reply wire.ManagedMachineStatus
 	if err := k.deviceRequest(ctx, active, http.MethodPost, wire.ManagedMachineOwnerPath, req, &reply); err != nil {
@@ -42,6 +54,19 @@ func (k *Kernel) ManageMachine(ctx context.Context, req wire.ManagedMachineOwner
 	}
 	if !reply.Valid() || !reply.State.Valid() || reply.ID != req.ID || reply.DeviceUUID != "" && !wire.ValidDeviceUUID(reply.DeviceUUID) {
 		return wire.ManagedMachineStatus{}, ErrInternal
+	}
+	if reply.BootChallenge != "" || check != (reply.BootCheck != nil) {
+		return wire.ManagedMachineStatus{}, ErrInternal
+	}
+	if result := reply.BootCheck; result != nil {
+		now := active.client.now().Unix()
+		if result.ID != req.CheckID || reply.DeviceUUID != req.DeviceUUID || reply.Version != req.Version ||
+			reply.State != wire.MachineBound || reply.OnlineRole != wire.MachineAgent ||
+			result.ExpiresAt <= now || result.ExpiresAt > now+50 || reply.OnlineUntil <= now ||
+			result.RespondedAt < 0 || result.RespondedAt >= result.ExpiresAt ||
+			result.RespondedAt > reply.LastSeen || result.RespondedAt != 0 && result.ExpiresAt-result.RespondedAt > 45 {
+			return wire.ManagedMachineStatus{}, ErrInternal
+		}
 	}
 	return reply, nil
 }
@@ -62,6 +87,10 @@ func (k *Kernel) ReportMachine(caller context.Context, credential MachineIdentit
 			return err
 		}
 		if !reply.Valid() || !reply.State.Valid() || reply.ID != credential.UUID || reply.Version != req.Version || reply.DeviceUUID != "" {
+			return ErrInternal
+		}
+		if reply.BootCheck != nil || reply.BootChallenge != "" && (req.Role != wire.MachineAgent ||
+			reply.State != wire.MachineBound || !wire.ValidServerID(reply.BootChallenge)) {
 			return ErrInternal
 		}
 		return nil

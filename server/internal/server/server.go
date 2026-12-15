@@ -87,6 +87,7 @@ func Routes(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logger) *h
 		features.DeviceRecordID = true
 		features.PublicDirect = true
 		features.ManagedMachines = true
+		features.WindowsBootCheck = true
 		features.WakeRelay = true
 		features.AddressBook = true
 		features.SessionNotes = true

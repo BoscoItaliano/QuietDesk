@@ -48,7 +48,8 @@ func machineRevoked() error {
 
 func (s *Service) ManageMachine(ctx context.Context, actor auth.Actor, req wire.ManagedMachineOwnerRequest) (wire.ManagedMachineStatus, error) {
 	var key ed25519.PublicKey
-	if !wire.ValidDeviceUUID(req.ID) {
+	checking := req.Action == wire.MachineCheckBoot || req.Action == wire.MachineReadBootCheck
+	if !wire.ValidDeviceUUID(req.ID) || !checking && req.CheckID != "" {
 		return wire.ManagedMachineStatus{}, badRegistration()
 	}
 	switch req.Action {
@@ -60,6 +61,10 @@ func (s *Service) ManageMachine(ctx context.Context, actor auth.Actor, req wire.
 		}
 	case wire.MachineInspect:
 		if req.Version != 0 || req.DeviceUUID != "" || req.SignPub != "" {
+			return wire.ManagedMachineStatus{}, badRegistration()
+		}
+	case wire.MachineCheckBoot, wire.MachineReadBootCheck:
+		if !wire.ValidDeviceUUID(req.CheckID) || !wire.ValidDeviceUUID(req.DeviceUUID) || req.Version <= 0 || req.SignPub != "" {
 			return wire.ManagedMachineStatus{}, badRegistration()
 		}
 	case wire.MachineConfirm, wire.MachineUnlink, wire.MachineRevoke:
@@ -89,6 +94,11 @@ func (s *Service) ManageMachine(ctx context.Context, actor auth.Actor, req wire.
 		}
 		if m.account != actor.AccountID {
 			return notFound()
+		}
+		if checking {
+			reply = m.status(now)
+			reply.BootCheck, err = checkBoot(ctx, tx, actor, m, req, now)
+			return err
 		}
 		before, target := m.State, m.DeviceUUID
 		switch req.Action {
@@ -233,6 +243,7 @@ func activeMachine(ctx context.Context, tx *sql.Tx, id string, key ed25519.Publi
 
 func (s *Service) ReportMachine(ctx context.Context, id string, key ed25519.PublicKey, req wire.ManagedMachineRuntimeRequest) (wire.ManagedMachineStatus, error) {
 	if req.Version <= 0 || req.Role != "" && req.Role != wire.MachineOffline && !req.Role.Live() ||
+		req.BootProof != "" && (req.Role != wire.MachineAgent || !wire.ValidServerID(req.BootProof)) ||
 		req.WakeProof != "" && (!req.Role.Live() || !wire.ValidDeviceUUID(req.WakeProof)) {
 		return wire.ManagedMachineStatus{}, badRegistration()
 	}
@@ -264,6 +275,17 @@ func (s *Service) ReportMachine(ctx context.Context, id string, key ed25519.Publ
 			m.OnlineUntil = 0
 		}
 		reply = m.status(now)
+		if previousUntil > 0 && previousUntil <= now {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM windows_boot_checks WHERE machine_id=?`, id); err != nil {
+				return err
+			}
+		}
+		if req.Role == wire.MachineAgent {
+			reply.BootChallenge, err = bootChallenge(ctx, tx, m, req.BootProof, now)
+			if err != nil {
+				return err
+			}
+		}
 		if req.Role.Live() && previousUntil > 0 && previousUntil <= now {
 			if _, err := tx.ExecContext(ctx, `UPDATE organization_machine_health SET epoch=? WHERE machine_id=?`, rand.Text(), id); err != nil {
 				return err
@@ -307,10 +329,14 @@ func (s *Service) SweepManagedMachines(ctx context.Context) error {
 	now := s.Clock.Now().Unix()
 	var expired bool
 	if err := s.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM managed_machines
-		WHERE online_until>0 AND online_until<=?)`, now).Scan(&expired); err != nil || !expired {
+		WHERE online_until>0 AND online_until<=?) OR EXISTS(SELECT 1 FROM windows_boot_checks
+		WHERE expires_at<=?)`, now, now).Scan(&expired); err != nil || !expired {
 		return err
 	}
 	return store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM windows_boot_checks WHERE expires_at<=?`, now); err != nil {
+			return err
+		}
 		rows, err := tx.QueryContext(ctx, `UPDATE managed_machines SET online_until=0
 			WHERE online_until>0 AND online_until<=? RETURNING id,account_id`, now)
 		if err != nil {

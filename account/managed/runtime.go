@@ -304,6 +304,16 @@ func (r *Runtime) send(ctx context.Context, version int64, role wire.ManagedMach
 		return call(ctx, b, "machine.report", map[string]any{"credential": r.state.Credential, "request": request}, status)
 	}
 	err = report(&status)
+	if err == nil && role == wire.MachineAgent && status.State == wire.MachineBound && wire.ValidServerID(status.BootChallenge) {
+		// Only return the server's random check in a signed machine heartbeat.
+		// Never run a command from the viewer or publish the challenge locally.
+		request.BootProof = status.BootChallenge
+		var next wire.ManagedMachineStatus
+		if err = report(&next); err == nil {
+			status = next
+		}
+		request.BootProof = ""
+	}
 	if err == nil && status.HealthGrant != nil {
 		request.Health = CollectHealth(r.Private, *status.HealthGrant)
 		if request.Health != nil {
@@ -315,6 +325,8 @@ func (r *Runtime) send(ctx context.Context, version int64, role wire.ManagedMach
 	}
 	status.HealthGrant = nil
 	status.WakeChallenge = ""
+	status.BootChallenge = ""
+	status.BootCheck = nil
 	return &status, err
 }
 

@@ -10,11 +10,13 @@ const (
 type ManagedMachineAction string
 
 const (
-	MachineReserve ManagedMachineAction = "reserve"
-	MachineInspect ManagedMachineAction = "inspect"
-	MachineConfirm ManagedMachineAction = "confirm"
-	MachineUnlink  ManagedMachineAction = "unlink"
-	MachineRevoke  ManagedMachineAction = "revoke"
+	MachineReserve       ManagedMachineAction = "reserve"
+	MachineInspect       ManagedMachineAction = "inspect"
+	MachineConfirm       ManagedMachineAction = "confirm"
+	MachineUnlink        ManagedMachineAction = "unlink"
+	MachineRevoke        ManagedMachineAction = "revoke"
+	MachineCheckBoot     ManagedMachineAction = "checkBoot"
+	MachineReadBootCheck ManagedMachineAction = "readBootCheck"
 )
 
 type ManagedMachineState string
@@ -95,6 +97,7 @@ type ManagedMachineOwnerRequest struct {
 	Version    int64                `json:"version,omitempty"`
 	DeviceUUID string               `json:"deviceUUID,omitempty"`
 	SignPub    string               `json:"signPub,omitempty"`
+	CheckID    string               `json:"checkID,omitempty"`
 }
 
 func (r ManagedMachineOwnerRequest) PublicKey() (ed25519.PublicKey, error) {
@@ -102,6 +105,7 @@ func (r ManagedMachineOwnerRequest) PublicKey() (ed25519.PublicKey, error) {
 }
 
 type ManagedMachineRuntimeRequest struct {
+	BootProof     string               `json:"bootProof,omitempty"`
 	Version       int64                `json:"version"`
 	Role          ManagedMachineRole   `json:"role,omitempty"`
 	WakeProof     string               `json:"wakeProof,omitempty"`
@@ -111,9 +115,19 @@ type ManagedMachineRuntimeRequest struct {
 
 type ManagedMachineStatus struct {
 	ManagedMachinePresence
+	BootChallenge string              `json:"bootChallenge,omitempty"`
+	BootCheck     *WindowsBootCheck   `json:"bootCheck,omitempty"`
 	State         ManagedMachineState `json:"state"`
 	DeviceUUID    string              `json:"deviceUUID,omitempty"`
 	ExpiresAt     int64               `json:"expiresAt,omitempty"`
 	HealthGrant   *ManagedHealthGrant `json:"healthGrant,omitempty"`
 	WakeChallenge string              `json:"wakeChallenge,omitempty"`
+}
+
+// This receipt proves a response by the bound machine agent. It does not
+// authorize a desktop, convey a user identity or imply video/input readiness.
+type WindowsBootCheck struct {
+	ID          string `json:"id"`
+	ExpiresAt   int64  `json:"expiresAt"`
+	RespondedAt int64  `json:"respondedAt,omitempty"`
 }
