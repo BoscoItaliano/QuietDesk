@@ -353,6 +353,7 @@ struct MobileSessionToolsChecks {
                     try encoder.encode(pixelBuffer, time: CMTime(value: Int64(index), timescale: 30),
                                        sequence: UInt32(index + 1), forceKeyFrame: index == 0)
                 }
+                encoder.stop()
             } catch {
                 collector.receive(.failure(error))
             }

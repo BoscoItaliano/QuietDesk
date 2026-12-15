@@ -1,7 +1,7 @@
 import Foundation
 import Network
 import VideoToolbox
-import QuietDeskCore
+@testable import QuietDeskCore
 import ImageIO
 import CoreGraphics
 
@@ -318,6 +318,7 @@ func runReliabilityChecks() {
         defer { encoder.stop(); decoder.stop() }
         for index in UInt32(1)...10 {
             try encoder.encode(pixel, time: CMTime(value: Int64(index), timescale: 15), sequence: index, forceKeyFrame: index == 1)
+            try encoder.completePendingFrames()
             try wait(ack, "Background decode did not acknowledge")
             try check(error.read() == nil, error.read() ?? "Decode failed")
         }

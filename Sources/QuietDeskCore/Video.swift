@@ -389,10 +389,18 @@ public final class VideoEncoder {
         guard status == noErr else { throw DeskError.system("提交视频帧失败", status) }
     }
 
+    /// Finish a finite batch without invalidating the reference chain. A software
+    /// compressor may otherwise wait for more input before delivering its first frame.
+    func completePendingFrames() throws {
+        guard let session else { throw DeskError.invalid("编码器已停止") }
+        let status = VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+        guard status == noErr else { throw DeskError.system("完成视频帧编码失败", status) }
+    }
+
     public func stop() {
         scrollPatches = ScreenScrollPatchEncoder()
         guard let session else { return }
-        VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+        try? completePendingFrames()
         VTCompressionSessionInvalidate(session)
         self.session = nil
     }

@@ -55,6 +55,7 @@ private func encodedPackets(framesPerSecond: Int = 15, codec: VideoCodec = .h264
     for sequence in UInt32(1)...count {
         try encoder.encode(buffer, time: CMTime(value: Int64(sequence), timescale: Int32(framesPerSecond)),
                            sequence: sequence, forceKeyFrame: sequence == 1)
+        try encoder.completePendingFrames()
         try require(ready.wait(timeout: .now() + 10) == .success, "Synthetic encoder did not finish")
         guard let output = result.get() else { throw SampleCheckFailure("No synthetic output") }
         packets.append(try VideoPacket.decode(output.get().encode()))

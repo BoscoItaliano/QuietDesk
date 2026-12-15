@@ -1,6 +1,6 @@
 import Foundation
 import VideoToolbox
-import QuietDeskCore
+@testable import QuietDeskCore
 
 func runLiveSettingsChecks() {
     let initial = VideoStreamState(settings: .init(), width: 1920, height: 1080)
@@ -787,6 +787,7 @@ func runLiveSettingsChecks() {
             for index in 0..<2 {
                 sequence &+= 1
                 try encoder.encode(pixel, time: CMTime(value: Int64(sequence), timescale: 30), sequence: sequence, forceKeyFrame: index == 0)
+                try encoder.completePendingFrames()
                 try wait(completed, "New encoder did not produce a decodable frame")
                 try check(error.read() == nil, error.read() ?? "Codec switch failed")
             }

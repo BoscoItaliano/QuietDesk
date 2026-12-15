@@ -952,10 +952,10 @@ private struct VideoPipelineChecks {
                 defer { encoder.stop() }
                 output.begin(encoderID: encoderID, sequence: sequence)
                 try encoder.encode(pixelBuffer, time: CMTime(value: 1, timescale: 60), sequence: sequence, forceKeyFrame: true)
+                encoder.stop()
                 guard done.wait(timeout: .now() + 10) == .success else {
                     throw VideoCheckFailure("Fresh encoder did not output the retained recovery frame")
                 }
-                encoder.stop()
                 let observation = output.get()
                 guard let result = observation.result else { throw VideoCheckFailure("Native recovery frame was dropped") }
                 let packet = try result.get()
@@ -1003,11 +1003,13 @@ private struct VideoPipelineChecks {
             encoder.onDropped = { outputs.dropped($0); done.signal() }
             defer { encoder.stop() }
             try encoder.encode(pixelBuffer, time: CMTime(value: 1, timescale: 60), sequence: 1, forceKeyFrame: true)
+            try encoder.completePendingFrames()
             try require(done.wait(timeout: .now() + 10) == .success, "Initial native keyframe did not complete")
             for first: UInt32 in [2, 4] {
                 try encoder.encode(pixelBuffer, time: CMTime(value: Int64(first), timescale: 60), sequence: first)
                 if first == 2 { try encoder.updateBitrate(megabits: 4) }
                 try encoder.encode(pixelBuffer, time: CMTime(value: Int64(first + 1), timescale: 60), sequence: first + 1)
+                try encoder.completePendingFrames()
                 for _ in 0..<2 { try require(done.wait(timeout: .now() + 10) == .success, "An overlapping native submission did not terminate") }
             }
             let (sequences, packets, errors) = outputs.snapshot
@@ -1057,6 +1059,7 @@ private struct VideoPipelineChecks {
                 CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
                 if index == 3 { try encoder.updateBitrate(megabits: 4) }
                 try encoder.encode(pixelBuffer, time: CMTime(value: Int64(index), timescale: 60), sequence: UInt32(index), forceKeyFrame: index == 1)
+                try encoder.completePendingFrames()
                 guard done.wait(timeout: .now() + 10) == .success else { throw VideoCheckFailure("Encoder produced no output") }
             }
             let (frames, errors) = outputs.snapshot
@@ -1486,6 +1489,7 @@ private struct VideoPipelineChecks {
                     let time = forceKeyFrame ? capturedAt : CMTime(value: 10 + Int64(sequence), timescale: 60)
                     try encoder.encode(pixelBuffer, time: try timeline.next(encoderID: encoderID, time: time),
                                        sequence: sequence, forceKeyFrame: forceKeyFrame)
+                    try encoder.completePendingFrames()
                     guard done.wait(timeout: deadline) == .success else { throw VideoCheckFailure("Encoder callback timed out") }
                     let (packets, errors) = outputs.snapshot
                     try require(errors == 0, "Encoder failed during recovery")
@@ -1554,6 +1558,7 @@ private struct VideoPipelineChecks {
                                sequence: inFlight.sequence, forceKeyFrame: true)
             try encoder.encode(pixelBuffer, time: try timeline.next(encoderID: encoderID, time: capturedAt),
                                sequence: recovery.sequence, forceKeyFrame: recovery.forceKeyFrame)
+            try encoder.completePendingFrames()
             for _ in 0..<2 {
                 guard done.wait(timeout: .now() + 10) == .success else { throw VideoCheckFailure("Encoder callback timed out") }
             }

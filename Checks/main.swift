@@ -1,7 +1,7 @@
 import Foundation
 import Network
 import VideoToolbox
-import QuietDeskCore
+@testable import QuietDeskCore
 
 struct CheckFailure: Error, CustomStringConvertible {
     let description: String
@@ -262,6 +262,7 @@ run("H.264 keyframe and predicted frame encode / packet / decode") {
     for sequence in UInt32(1)...2 {
         try encoder.encode(pixelBuffer, time: CMTime(value: Int64(sequence), timescale: 15),
                            sequence: sequence, forceKeyFrame: sequence == 1)
+        try encoder.completePendingFrames()
         try wait(encoded, "No encoded frame")
         guard let result = packet.read() else { throw CheckFailure("Missing encoded output") }
         let value = try result.get()

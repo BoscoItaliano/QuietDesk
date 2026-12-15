@@ -105,6 +105,7 @@ struct DiagnosticExportChecks {
         }
         CVPixelBufferUnlockBaseAddress(buffer, [])
         try encoder.encode(buffer, time: .zero, sequence: 1, forceKeyFrame: true)
+        encoder.stop()
         guard ready.wait(timeout: .now() + 5) == .success, let packet else { throw CheckError.timedOut }
         return try packet.get()
     }

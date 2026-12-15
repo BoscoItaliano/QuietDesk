@@ -1,7 +1,7 @@
 import Foundation
 import CoreMedia
 import CoreVideo
-import QuietDeskCore
+@testable import QuietDeskCore
 
 func runKeyFrameChecks() {
     for codec in VideoEncoder.hardwareHEVCAvailable ? [VideoCodec.h264, .hevc] : [.h264] {
@@ -38,6 +38,7 @@ func runKeyFrameChecks() {
         for sequence in UInt32(1)...600 {
             try encoder.encode(frames[Int(sequence) % frames.count], time: CMTime(value: Int64(sequence), timescale: 60),
                                sequence: sequence, forceKeyFrame: sequence == 1 || sequence == 450)
+            try encoder.completePendingFrames()
             try wait(done, "Encoder produced no result for frame \(sequence)")
         }
         try check(failure.read() == nil, failure.read() ?? "Encoding failed")
