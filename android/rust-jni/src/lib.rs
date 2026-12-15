@@ -3643,12 +3643,17 @@ mod video_queue_tests {
     }
 }
 
+// The proxy fixture changes process-wide routing. Keep local approval handshakes on their own listener.
+#[cfg(test)]
+static DIRECT_ROUTE_FIXTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod approval_tests {
     use super::*;
 
     #[test]
     fn approval_status_keeps_the_comparison_when_the_host_approves_immediately() {
+        let _route = DIRECT_ROUTE_FIXTURE.blocking_lock();
         let (listener, port) = RUNTIME.block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();

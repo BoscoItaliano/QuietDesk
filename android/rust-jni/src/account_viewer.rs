@@ -1211,6 +1211,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejected_proxy_does_not_dial_the_device_or_release_the_route_fence() {
+        let _route = crate::DIRECT_ROUTE_FIXTURE.lock().await;
         let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let endpoint = target.local_addr().unwrap();
         let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
