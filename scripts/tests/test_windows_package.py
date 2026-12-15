@@ -84,6 +84,9 @@ class WindowsInstallerPackagingTests(unittest.TestCase):
         self.assertIn('ValueData: """{app}\\QuietDesk.exe"" --background"; Check: EnableAutostart', text)
         self.assertIn('if WizardSilent and not ExplicitTasks then', text)
         self.assertIn('(CurUninstallStep = usUninstall) and OwnsStartup', text)
+        self.assertIn("RegQueryStringValue(HKCU, UserRunKey, 'QuietDesk', StartupCommand)", text)
+        self.assertIn('CompareText(StartupCommand, ExpandConstant(\'"{app}\\QuietDesk-Managed.exe" --background\')) = 0', text)
+        self.assertIn("RegDeleteValue(HKCU, UserRunKey, 'QuietDesk')", text)
         self.assertIn("skipifsilent", text)
 
     def test_packages_x64_and_arm64_installers_and_checksums(self):

@@ -885,11 +885,10 @@ impl Workspace {
                 (subtitle, 0, "管理共享期间的剪贴板与文件接收。", 0, 129, 0, 23),
                 (group, 0, "剪贴板与文件接收", 4, 160, -4, 20),
                 (Check, ALLOW_CLIPBOARD, "允许同步剪贴板文字、图片和文件", 14, 193, -14, 26),
+                (Check, LOGIN_START, L::login_start.text(), 14, 252, -14, 26),
+                (small, LOGIN_HINT, "", 14, 282, -14, 23),
             ],
         )?;
-        if !managed_install {
-            add(Area::Page(Background), &[(Check, LOGIN_START, L::login_start.text(), 14, 252, -14, 26), (small, LOGIN_HINT, "", 14, 282, -14, 23)])?;
-        }
         add(
             Area::NetworkTabs,
             &[
@@ -1748,9 +1747,7 @@ impl Workspace {
             }
             Page::Background => {
                 full(184, 228);
-                if !self.managed_install {
-                    full(243, 314);
-                }
+                full(243, 314);
             }
             Page::Privacy => {
                 full(184, 278);
@@ -2134,7 +2131,12 @@ mod localization_checks {
                         continue;
                     }
                     workspace.select(page);
-                    placed_controls(&workspace, parent, &format!("{} at {dpi} dpi, signed in {signed_in}, managed {managed}", page.crumb()));
+                    let controls = placed_controls(&workspace, parent, &format!("{} at {dpi} dpi, signed in {signed_in}, managed {managed}", page.crumb()));
+                    if page == Page::Background {
+                        for expected in [LOGIN_START, LOGIN_HINT] {
+                            assert!(controls.iter().any(|(id, _)| *id == expected));
+                        }
+                    }
                 }
                 workspace.select(Page::Sharing);
                 workspace.show_sharing_tailnet(true);

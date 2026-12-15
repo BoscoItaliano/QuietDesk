@@ -155,11 +155,13 @@ enum ShareAccess {
 }
 
 impl ShareAccess {
-    fn resume(settings: &Settings, device: Option<Uuid>, at_login: bool, after_update: bool) -> Option<Self> {
-        if !at_login && !after_update {
-            return None;
-        }
-        if let Some(saved) = &settings.login_sharing {
+    fn resume(settings: &Settings, device: Option<Uuid>, source: ResumeSource) -> Option<Self> {
+        let saved = match source {
+            ResumeSource::Manual => return None,
+            ResumeSource::Login | ResumeSource::Update => &settings.login_sharing,
+            ResumeSource::ManagedLogin => &settings.managed_login_sharing,
+        };
+        if let Some(saved) = saved {
             if Some(saved.device) != device {
                 return None;
             }
@@ -168,7 +170,7 @@ impl ShareAccess {
                 None => Self::Pairing,
             });
         }
-        if !after_update {
+        if !matches!(source, ResumeSource::Update) {
             return None;
         }
         if settings.host_code.is_some() { Some(Self::Pairing) } else { settings.account_configured.then_some(Self::Account(None)) }
@@ -194,6 +196,25 @@ impl ShareAccess {
         }
         *expected = Some(member);
         Ok(true)
+    }
+}
+
+enum ResumeSource {
+    Manual,
+    Login,
+    ManagedLogin,
+    Update,
+}
+
+impl ResumeSource {
+    fn for_launch(managed: bool, background: bool, startup: Startup, resume_update: bool) -> Self {
+        if !managed && resume_update {
+            Self::Update
+        } else if background && startup.enabled() {
+            if managed { Self::ManagedLogin } else { Self::Login }
+        } else {
+            Self::Manual
+        }
     }
 }
 
@@ -686,16 +707,37 @@ mod controller_tests {
     fn login_requires_a_previous_listener_on_this_pc_and_an_enabled_startup() {
         let device = Uuid::new_v4();
         let mut settings = Settings::default();
-        assert_eq!(ShareAccess::resume(&settings, Some(device), true, false), None);
-        assert_eq!(ShareAccess::resume(&settings, Some(device), false, true), None);
+        assert_eq!(ShareAccess::resume(&settings, Some(device), ResumeSource::Login), None);
+        assert_eq!(ShareAccess::resume(&settings, Some(device), ResumeSource::Update), None);
         settings.host_code = Some("test-only".into());
-        assert_eq!(ShareAccess::resume(&settings, Some(device), true, false), None);
-        assert_eq!(ShareAccess::resume(&settings, Some(device), false, true), Some(ShareAccess::Pairing));
+        assert_eq!(ShareAccess::resume(&settings, Some(device), ResumeSource::Login), None);
+        assert_eq!(ShareAccess::resume(&settings, Some(device), ResumeSource::Update), Some(ShareAccess::Pairing));
         settings.login_sharing = ShareAccess::Pairing.for_login(device);
-        assert_eq!(ShareAccess::resume(&settings, Some(device), false, false), None);
-        assert_eq!(ShareAccess::resume(&settings, None, true, false), None);
-        assert_eq!(ShareAccess::resume(&settings, Some(Uuid::new_v4()), true, false), None);
-        assert_eq!(ShareAccess::resume(&settings, Some(device), true, false), Some(ShareAccess::Pairing));
+        assert_eq!(ShareAccess::resume(&settings, Some(device), ResumeSource::Manual), None);
+        assert_eq!(ShareAccess::resume(&settings, None, ResumeSource::Login), None);
+        assert_eq!(ShareAccess::resume(&settings, Some(Uuid::new_v4()), ResumeSource::Login), None);
+        assert_eq!(ShareAccess::resume(&settings, Some(device), ResumeSource::Login), Some(ShareAccess::Pairing));
+    }
+
+    #[test]
+    fn managed_login_needs_its_own_consent_and_startup_entry() {
+        let device = Uuid::new_v4();
+        let mut settings = Settings::default();
+        settings.host_code = Some("test-only".into());
+        let launch = |settings: &Settings, managed, background, startup| {
+            ShareAccess::resume(settings, Some(device), ResumeSource::for_launch(managed, background, startup, false))
+        };
+        settings.login_sharing = ShareAccess::Pairing.for_login(device);
+        assert_eq!(launch(&settings, true, true, Startup::User), None);
+        settings.managed_login_sharing = settings.login_sharing.take();
+        assert_eq!(launch(&settings, false, true, Startup::User), None);
+        assert_eq!(launch(&settings, true, false, Startup::User), None);
+        for startup in [Startup::Off, Startup::OtherCopy, Startup::Unavailable] {
+            assert_eq!(launch(&settings, true, true, startup), None);
+        }
+        assert_eq!(launch(&settings, true, true, Startup::User), Some(ShareAccess::Pairing));
+        assert_eq!(ShareAccess::resume(&settings, Some(Uuid::new_v4()), ResumeSource::ManagedLogin), None);
+        assert_eq!(ShareAccess::resume(&settings, Some(device), ResumeSource::for_launch(true, false, Startup::User, true)), None);
     }
 
     #[test]
@@ -706,12 +748,12 @@ mod controller_tests {
         state.account = Some(super::super::account::Profile { id: Uuid::new_v4(), username: "user".into(), name: "User".into() });
         let mut settings = Settings::default();
         settings.account_configured = true;
-        let mut restored = ShareAccess::resume(&settings, Some(device), false, true).unwrap();
+        let mut restored = ShareAccess::resume(&settings, Some(device), ResumeSource::Update).unwrap();
         assert!(restored.for_login(device).is_none());
         assert!(matches!(restored.account_ready(Some(&state)), Ok(true)));
         settings.login_sharing = restored.for_login(device);
         settings.host_code = Some("test-only".into());
-        let mut access = ShareAccess::resume(&settings, Some(device), true, false).unwrap();
+        let mut access = ShareAccess::resume(&settings, Some(device), ResumeSource::Login).unwrap();
         assert_eq!(access, restored);
         assert!(matches!(access.account_ready(None), Ok(false)));
         state.phase = Phase::LoggingIn;

@@ -4,6 +4,12 @@
 
 Open **设置 → 软件更新** in the managed edition to see the latest state from the Windows Service Control Manager (SCM). The page refreshes about every five seconds and also has **刷新状态**. In Windows Services, an administrator can stop or start **QuietDesk Managed Service**. It starts at boot and SCM attempts one restart five seconds after an unexpected process exit. A manual stop leaves it stopped until an administrator starts it or Windows next boots. SCM status reports the local service. **受管机器** shows the last server-acknowledged machine lease and the current Windows desktop status separately. The signed desktop application runs in the signed-in user's session and handles remote connections, screen capture, and input there.
 
+### Resume the console desktop at Windows sign-in
+
+In **本机共享 → 后台与传输**, enable **登录 Windows 后在后台启动** for the Windows user who will share the desktop. Start sharing and wait for the listening status. The next background launch for that user on that PC can restore the same sharing mode. Account-only sharing requires the original account, server and device. Stopping sharing clears that edition's consent. The ordinary and managed editions keep separate consent records and respect each other's startup registrations. Turn off startup in the previous edition before switching.
+
+Before uninstalling, users who enabled sign-in startup should turn it off in their own profile. The uninstaller only removes an exact registration for the managed executable in the Windows account running the uninstaller.
+
 ## Enable a machine identity
 
 Machine identity is opt-in. Start with a managed installation running on a server that advertises managed machines. In the signed-in Windows owner's QuietDesk app, open **设置 → 软件更新 → 受管机器 → 本机设备 UUID…**. The installation administrator and the QuietDesk account owner may be different people. If machine status remains unavailable just after installation while SCM reports the service running, restart Windows so the service SID can take effect. Then retry **刷新状态**.

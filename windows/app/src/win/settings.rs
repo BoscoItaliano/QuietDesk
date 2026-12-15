@@ -174,6 +174,9 @@ pub struct Settings {
     pub host_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) login_sharing: Option<LoginSharing>,
+    // Both editions share this settings file. Authorizing one at sign-in must not authorize the other.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) managed_login_sharing: Option<LoginSharing>,
     pub allow_control: bool,
     pub clipboard: bool,
     pub quality_limit: usize,
@@ -218,6 +221,7 @@ impl Default for Settings {
             port: 5908,
             host_code: None,
             login_sharing: None,
+            managed_login_sharing: None,
             allow_control: true,
             clipboard: true,
             quality_limit: 1,
@@ -751,6 +755,7 @@ mod tests {
         let json = r#"{"port":49123,"hostCode":"test-host","connections":[{"address":"example.invalid","port":49124,"name":"测试电脑","code":"test-code"}]}"#;
         let mut settings: Settings = serde_json::from_str(json).unwrap();
         assert!(settings.login_sharing.is_none());
+        assert!(settings.managed_login_sharing.is_none());
         assert!(settings.auto_reconnect);
         assert!(!settings.tailscale_enabled);
         assert!(!settings.headscale_enabled);
@@ -784,6 +789,28 @@ mod tests {
         other.clipboard = false;
         other.save_to(&path).unwrap();
         assert!(Settings::load_from(&path).login_sharing.is_none());
+    }
+
+    #[test]
+    fn the_editions_do_not_replace_each_others_sign_in_consent() {
+        let directory = TemporaryDirectory::new();
+        let path = directory.0.join("settings.json");
+        let ordinary_consent = LoginSharing { device: Uuid::new_v4(), account: None };
+        let mut ordinary = Settings::load_from(&path);
+        ordinary.login_sharing = Some(ordinary_consent.clone());
+        ordinary.save_to(&path).unwrap();
+        let mut managed = Settings::load_from(&path);
+        assert!(managed.managed_login_sharing.is_none());
+        managed.managed_login_sharing = Some(LoginSharing { device: Uuid::new_v4(), account: None });
+        managed.save_to(&path).unwrap();
+        let restored = Settings::load_from(&path);
+        assert_eq!(restored.login_sharing, Some(ordinary_consent.clone()));
+        assert_eq!(restored.managed_login_sharing, managed.managed_login_sharing);
+        managed.managed_login_sharing = None;
+        managed.save_to(&path).unwrap();
+        let stopped = Settings::load_from(&path);
+        assert!(stopped.managed_login_sharing.is_none());
+        assert_eq!(stopped.login_sharing, Some(ordinary_consent));
     }
 
     #[test]

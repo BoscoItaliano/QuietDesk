@@ -382,9 +382,6 @@ impl Main {
     }
 
     pub(super) fn refresh_startup(&mut self) {
-        if self.managed_install {
-            return;
-        }
         self.startup = Startup::current();
         let hint = match self.startup {
             Startup::AllUsers => L::login_all,
@@ -398,9 +395,6 @@ impl Main {
     }
 
     pub(super) fn set_startup(&mut self, enabled: bool) {
-        if self.managed_install {
-            return;
-        }
         let result = startup::set(enabled);
         self.refresh_startup();
         if let Err(error) = result {
@@ -414,7 +408,7 @@ impl Main {
     }
 
     pub(super) fn remember_login_sharing(&mut self) {
-        if self.managed_install || self.startup == Startup::Unavailable && self.requested_share.is_some() {
+        if self.startup == Startup::Unavailable && self.requested_share.is_some() {
             return;
         }
         let saved = if self.startup.enabled() && self.account_share.sharing {
@@ -422,8 +416,9 @@ impl Main {
         } else {
             None
         };
-        if self.settings.login_sharing != saved {
-            self.settings.login_sharing = saved;
+        let consent = if self.managed_install { &mut self.settings.managed_login_sharing } else { &mut self.settings.login_sharing };
+        if *consent != saved {
+            *consent = saved;
             self.save();
         }
     }

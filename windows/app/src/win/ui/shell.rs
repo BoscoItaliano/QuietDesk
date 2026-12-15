@@ -323,12 +323,13 @@ unsafe fn run_window() -> windows::core::Result<()> {
             account_share: ShareState::default(),
         };
         main.initialize_controls();
-        main.requested_share = ShareAccess::resume(
-            &main.settings,
-            main.local_identity.as_ref().map(|device| device.id),
-            background && main.startup.enabled(),
+        let resume_source = ResumeSource::for_launch(
+            managed_install,
+            background,
+            main.startup,
             post_update_options.as_ref().is_some_and(|options| options.resume_host_sharing),
         );
+        main.requested_share = ShareAccess::resume(&main.settings, main.local_identity.as_ref().map(|device| device.id), resume_source);
         if main.requested_share.is_some() {
             main.share_recovery = Some(ShareRecovery::ready());
             let _ = EnableWindow(main.item(HOST_LOCK_NEXT), false);

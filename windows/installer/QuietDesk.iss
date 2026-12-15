@@ -259,6 +259,7 @@ const
   ManagedServiceKey = 'SYSTEM\CurrentControlSet\Services\QuietDeskManaged';
   ManagedUninstallKey = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{DC14E38B-0AEA-4711-9F83-CBB691E6AB6D}_is1';
   ManagedSetupKey = 'SOFTWARE\QuietDesk\ManagedSetup';
+  UserRunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
   ManagedServiceExe = 'QuietDeskManagedService.exe';
   ManagedWorkerExe = 'QuietDeskMachine.exe';
   PackageAppExe = 'QuietDesk.exe';
@@ -541,6 +542,8 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  StartupCommand: String;
 begin
   if CurUninstallStep = usUninstall then
   begin
@@ -551,6 +554,10 @@ begin
     if (FileExists(ExpandConstant('{app}\' + ManagedServiceExe)) or RegKeyExists(HKLM, ManagedServiceKey)) and
        not RunServiceSetup(ExpandConstant('{app}'), '--uninstall') then
       RaiseException('无法停止或移除受管服务。安装文件已保留，请让管理员处理服务冲突后重试卸载。');
+    { Only this user's exact opt-in. Other editions and Windows profiles are independent. }
+    if RegQueryStringValue(HKCU, UserRunKey, 'QuietDesk', StartupCommand) and
+       (CompareText(StartupCommand, ExpandConstant('"{app}\QuietDesk-Managed.exe" --background')) = 0) then
+      RegDeleteValue(HKCU, UserRunKey, 'QuietDesk');
   end;
   if CurUninstallStep = usPostUninstall then
     ClearFirstInstallMarker;
