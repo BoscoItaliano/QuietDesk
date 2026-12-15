@@ -10567,7 +10567,8 @@ final class DeskModel: ObservableObject, Identifiable {
         let policy = hostRoot.applicationSharing
         let revision = policy.revision
         let before = sources.active
-        sources.stopPreviews()
+        // An automatic geometry change does not invalidate the open picker on the viewer.
+        if request != nil { sources.stopPreviews() }
         sources.switching = true
         host.displayTask = Task { [weak self, weak host, weak peer] in
             guard let self, let host, let peer else { return }
@@ -10643,9 +10644,10 @@ final class DeskModel: ObservableObject, Identifiable {
                     throw DeskError.invalid("应用或授权已失效")
                 }
                 let state = VideoStreamState(settings: settings, width: plan.width, height: plan.height)
+                if let input = next?.input { next?.focused = input.acceptsKeyboard() }
                 sources.active = next
                 sources.awaitingBinding = true
-                sources.clearCatalog()
+                if request != nil { sources.clearCatalog() }
                 host.injector = next?.input.injector() ?? InputInjector(displayID: desktop.id)
                 host.publishesDisplayBinding = true
                 self.activeVideoState = state
