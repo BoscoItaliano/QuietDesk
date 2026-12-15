@@ -183,6 +183,7 @@ class PathClassificationTests(unittest.TestCase):
             "scripts/tests/test_version.py",
             "scripts/run-video-checks.sh",
             "scripts/run-windows-account-failover-check.sh",
+            "scripts/locate-windows-panic.py",
             "scripts/run-quality-preset-media-checks.py",
             "scripts/release-changes.py",
             "scripts/select-macos-runners.py",

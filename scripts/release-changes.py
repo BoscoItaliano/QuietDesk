@@ -161,6 +161,7 @@ IGNORED_EXACT_FILES = frozenset({
     "scripts/check-windows-account-interop.py",
     "scripts/run-windows-account-failover-check.sh",
     "scripts/analyze-performance.py",
+    "scripts/locate-windows-panic.py",
     "scripts/check-cargo-lock-age.py",
     "scripts/export-ci-cert.sh",
     "scripts/setup-cert.sh",
