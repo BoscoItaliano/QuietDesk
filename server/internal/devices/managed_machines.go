@@ -16,20 +16,27 @@ import (
 )
 
 const machineProposalLifetime = 5 * time.Minute
-const machineOnlineLifetime = 90 * time.Second
+const machineOnlineLifetime = wire.MachineLeaseSeconds * time.Second
 
 const machineStatusColumns = `id,version,state,COALESCE(device_uuid,''),expires_at,last_role,last_seen_at,online_until`
 
 type machineRecord struct {
 	wire.ManagedMachineStatus
-	account string
-	key     []byte
+	account       string
+	key           []byte
+	signInAddress string
 }
 
 func readMachine(ctx context.Context, db store.DBTX, id string) (machineRecord, error) {
 	var m machineRecord
-	err := db.QueryRowContext(ctx, `SELECT `+machineStatusColumns+`,account_id,sign_pub FROM managed_machines WHERE id=?`, id).
-		Scan(&m.ID, &m.Version, &m.State, &m.DeviceUUID, &m.ExpiresAt, &m.LastRole, &m.LastSeen, &m.OnlineUntil, &m.account, &m.key)
+	var address sql.NullString
+	err := db.QueryRowContext(ctx, `SELECT `+machineStatusColumns+`,account_id,sign_pub,
+		(SELECT windows_sign_in FROM personal_windows_agents p WHERE p.id=managed_machines.id)
+		FROM managed_machines WHERE id=?`, id).
+		Scan(&m.ID, &m.Version, &m.State, &m.DeviceUUID, &m.ExpiresAt, &m.LastRole, &m.LastSeen, &m.OnlineUntil, &m.account, &m.key, &address)
+	m.CanPublishWindowsSignIn = address.Valid
+	m.signInAddress = address.String
+	m.WindowsSignIn = wire.ValidWindowsSignInAddress(m.signInAddress)
 	return m, err
 }
 
@@ -60,6 +67,10 @@ func (s *Service) ManageMachine(ctx context.Context, actor auth.Actor, req wire.
 		}
 	case wire.MachineInspect:
 		if req.Version != 0 || req.DeviceUUID != "" || req.SignPub != "" {
+			return wire.ManagedMachineStatus{}, badRegistration()
+		}
+	case wire.MachineWindowsSignIn:
+		if req.Version <= 0 || !wire.ValidDeviceUUID(req.DeviceUUID) || req.SignPub != "" || actor.DeviceUUID == req.DeviceUUID {
 			return wire.ManagedMachineStatus{}, badRegistration()
 		}
 	case wire.MachineConfirm, wire.MachineUnlink, wire.MachineRevoke:
@@ -103,6 +114,11 @@ func (s *Service) ManageMachine(ctx context.Context, actor auth.Actor, req wire.
 			if err := confirmMachine(ctx, tx, &m, req.Version, now); err != nil {
 				return err
 			}
+		case wire.MachineWindowsSignIn:
+			if m.Version != req.Version || m.DeviceUUID != req.DeviceUUID || !m.status(now).WindowsSignIn {
+				return auth.Reject(wire.CodeNotAllowed, "Windows 登录入口已不可用，请刷新设备状态")
+			}
+			m.WindowsSignInAddress = m.signInAddress
 		case wire.MachineUnlink, wire.MachineRevoke:
 			if err := retireMachine(ctx, tx, &m, req); err != nil {
 				return err
@@ -233,6 +249,7 @@ func activeMachine(ctx context.Context, tx *sql.Tx, id string, key ed25519.Publi
 
 func (s *Service) ReportMachine(ctx context.Context, id string, key ed25519.PublicKey, req wire.ManagedMachineRuntimeRequest) (wire.ManagedMachineStatus, error) {
 	if req.Version <= 0 || req.Role != "" && req.Role != wire.MachineOffline && !req.Role.Live() ||
+		req.WindowsSignInAddress != "" && (req.Role != wire.MachineAgent || !wire.ValidWindowsSignInAddress(req.WindowsSignInAddress)) ||
 		req.WakeProof != "" && (!req.Role.Live() || !wire.ValidDeviceUUID(req.WakeProof)) {
 		return wire.ManagedMachineStatus{}, badRegistration()
 	}
@@ -244,6 +261,7 @@ func (s *Service) ReportMachine(ctx context.Context, id string, key ed25519.Publ
 		}
 		now := s.Clock.Now().Unix()
 		previousUntil, previousRole := m.OnlineUntil, m.LastRole
+		previousAddress := m.signInAddress
 		switch {
 		case m.State != wire.MachineBound:
 			if m.ExpiresAt <= now {
@@ -262,6 +280,13 @@ func (s *Service) ReportMachine(ctx context.Context, id string, key ed25519.Publ
 			m.LastRole, m.LastSeen, m.OnlineUntil = req.Role, now, now+int64(machineOnlineLifetime/time.Second)
 		case req.Role == wire.MachineOffline:
 			m.OnlineUntil = 0
+		}
+		if req.Role != "" {
+			m.signInAddress = ""
+			if m.CanPublishWindowsSignIn && req.Role == wire.MachineAgent {
+				m.signInAddress = req.WindowsSignInAddress
+			}
+			m.WindowsSignIn = m.signInAddress != ""
 		}
 		reply = m.status(now)
 		if req.Role.Live() && previousUntil > 0 && previousUntil <= now {
@@ -284,8 +309,8 @@ func (s *Service) ReportMachine(ctx context.Context, id string, key ed25519.Publ
 		if req.Role == "" {
 			return nil
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE managed_machines SET last_role=?,last_seen_at=?,online_until=? WHERE id=?`,
-			m.LastRole, m.LastSeen, m.OnlineUntil, id); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE managed_machines SET last_role=?,last_seen_at=?,online_until=?,windows_sign_in=? WHERE id=?`,
+			m.LastRole, m.LastSeen, m.OnlineUntil, m.signInAddress, id); err != nil {
 			return err
 		}
 		if (previousUntil > 0) != (m.OnlineUntil > 0) {
@@ -293,7 +318,7 @@ func (s *Service) ReportMachine(ctx context.Context, id string, key ed25519.Publ
 				return err
 			}
 		}
-		if previousUntil != m.OnlineUntil || previousRole != m.LastRole {
+		if previousUntil != m.OnlineUntil || previousRole != m.LastRole || previousAddress != m.signInAddress {
 			return s.changed(ctx, tx, m.account)
 		}
 		return nil

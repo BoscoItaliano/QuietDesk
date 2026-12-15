@@ -1,20 +1,25 @@
 package wire
 
-import "crypto/ed25519"
+import (
+	"crypto/ed25519"
+	"net/netip"
+)
 
 const (
 	ManagedMachineOwnerPath   = "/managed-machines/owner"
 	ManagedMachineRuntimePath = "/managed-machines/runtime"
+	MachineLeaseSeconds       = 90
 )
 
 type ManagedMachineAction string
 
 const (
-	MachineReserve ManagedMachineAction = "reserve"
-	MachineInspect ManagedMachineAction = "inspect"
-	MachineConfirm ManagedMachineAction = "confirm"
-	MachineUnlink  ManagedMachineAction = "unlink"
-	MachineRevoke  ManagedMachineAction = "revoke"
+	MachineReserve       ManagedMachineAction = "reserve"
+	MachineInspect       ManagedMachineAction = "inspect"
+	MachineConfirm       ManagedMachineAction = "confirm"
+	MachineUnlink        ManagedMachineAction = "unlink"
+	MachineRevoke        ManagedMachineAction = "revoke"
+	MachineWindowsSignIn ManagedMachineAction = "windowsSignIn"
 )
 
 type ManagedMachineState string
@@ -67,6 +72,9 @@ type ManagedMachinePresence struct {
 	LastRole    ManagedMachineRole `json:"lastRole,omitempty"`
 	LastSeen    int64              `json:"lastSeen,omitempty"`
 	OnlineUntil int64              `json:"onlineUntil,omitempty"`
+	// An owner can explicitly request a fresh Windows sign-in address. This does
+	// not imply that the user's desktop or any QuietDesk permission is available.
+	WindowsSignIn bool `json:"windowsSignIn,omitempty"`
 }
 
 func (m ManagedMachinePresence) Reference() DeviceReference {
@@ -79,11 +87,15 @@ func (m ManagedMachinePresence) At(now int64) ManagedMachinePresence {
 	} else {
 		m.OnlineRole, m.OnlineUntil = "", 0
 	}
+	if m.OnlineRole != MachineAgent || m.OnlineUntil-now > MachineLeaseSeconds {
+		m.WindowsSignIn = false
+	}
 	return m
 }
 
 func (m ManagedMachinePresence) Valid() bool {
 	return ValidDeviceUUID(m.ID) && m.Version > 0 && m.LastSeen >= 0 &&
+		(!m.WindowsSignIn || m.OnlineRole == MachineAgent && m.OnlineUntil-m.LastSeen <= MachineLeaseSeconds) &&
 		(m.LastRole == "" || m.LastRole.Live()) &&
 		(m.OnlineRole == "" && m.OnlineUntil == 0 ||
 			m.OnlineRole.Live() && m.OnlineRole == m.LastRole && m.OnlineUntil > m.LastSeen)
@@ -107,13 +119,32 @@ type ManagedMachineRuntimeRequest struct {
 	WakeProof     string               `json:"wakeProof,omitempty"`
 	HealthCapable bool                 `json:"healthCapable,omitempty"`
 	Health        *ManagedHealthSample `json:"health,omitempty"`
+	// Offered only after a server has acknowledged support. Omission on an
+	// agent heartbeat withdraws the previous announcement.
+	WindowsSignInAddress string `json:"windowsSignInAddress,omitempty"`
 }
 
 type ManagedMachineStatus struct {
 	ManagedMachinePresence
-	State         ManagedMachineState `json:"state"`
-	DeviceUUID    string              `json:"deviceUUID,omitempty"`
-	ExpiresAt     int64               `json:"expiresAt,omitempty"`
-	HealthGrant   *ManagedHealthGrant `json:"healthGrant,omitempty"`
-	WakeChallenge string              `json:"wakeChallenge,omitempty"`
+	State                   ManagedMachineState `json:"state"`
+	DeviceUUID              string              `json:"deviceUUID,omitempty"`
+	ExpiresAt               int64               `json:"expiresAt,omitempty"`
+	HealthGrant             *ManagedHealthGrant `json:"healthGrant,omitempty"`
+	WakeChallenge           string              `json:"wakeChallenge,omitempty"`
+	CanPublishWindowsSignIn bool                `json:"canPublishWindowsSignIn,omitempty"`
+	WindowsSignInAddress    string              `json:"windowsSignInAddress,omitempty"`
+}
+
+// ValidWindowsSignInAddress accepts only a canonical, private IPv4 socket.
+// Neither names nor arbitrary client arguments may come from the directory.
+func ValidWindowsSignInAddress(address string) bool {
+	if len(address) > 21 {
+		return false
+	}
+	endpoint, err := netip.ParseAddrPort(address)
+	if err != nil || endpoint.Port() == 0 || !endpoint.Addr().Is4() || endpoint.String() != address {
+		return false
+	}
+	ip := endpoint.Addr()
+	return ip.IsPrivate() || netip.MustParsePrefix("100.64.0.0/10").Contains(ip)
 }
