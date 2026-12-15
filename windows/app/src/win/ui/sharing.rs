@@ -147,8 +147,10 @@ impl Main {
                 || unsafe { PostMessageW(Some(HWND(window as _)), WM_HOST_NOTICE, WPARAM(0), LPARAM(0)).is_ok() },
             );
         };
+        // The isolated window integration test uses a real GUI listener.
+        let address = if cfg!(test) { [127, 0, 0, 1] } else { [0; 4] };
         self.runtime.spawn(serve_host_with_account(
-            std::net::SocketAddr::from(([0; 4], port)),
+            std::net::SocketAddr::from((address, port)),
             key,
             Arc::new(Mutex::new(options)),
             queue,

@@ -88,23 +88,33 @@ impl Drop for Preview {
     fn drop(&mut self) {
         unsafe {
             let _ = DestroyWindow(self.0);
+            if let Ok(module) = GetModuleHandleW(None) {
+                let _ = UnregisterClassW(w!("QuietDesk.IsolatedInputTest"), Some(HINSTANCE(module.0)));
+            }
         }
     }
 }
 
-pub(in crate::win::app) fn exercise() {
+pub(in crate::win::app) fn exercise(separate_host: bool) {
     isolated();
     assert_eq!(std::env::var("QUIETDESK_ISOLATED_INPUT_CHECK").as_deref(), Ok("1"));
+    let key = PairingKey::generate().unwrap();
+    let mut window = separate_host.then(|| super::window::WindowHost::launch(&key));
     let preview = Preview::open();
     let mut counts = Received::default();
     preview.poll(&mut counts);
     let runtime = network_runtime();
     runtime.block_on(async {
-        let key = PairingKey::generate().unwrap();
         let (send, signals) = mpsc::unbounded_channel();
         let mut monitor = Monitor { signals, current: None };
-        let (host, listener) = listen_with_control(0, key.clone(), &send, true);
-        let Signal::Listening(port) = monitor.wait("listener", |s| matches!(s, Signal::Listening(_))).await else { unreachable!() };
+        let mut local = None;
+        let port = if let Some(gui) = window.as_ref() {
+            gui.port
+        } else {
+            local = Some(listen_with_control(0, key.clone(), &send, true));
+            let Signal::Listening(port) = monitor.wait("listener", |s| matches!(s, Signal::Listening(_))).await else { unreachable!() };
+            port
+        };
         let frame = Arc::new(Mutex::new(Frame::default()));
         for _ in 0..2 {
             monitor.current = None;
@@ -170,14 +180,27 @@ pub(in crate::win::app) fn exercise() {
                 let serial = frame.lock().unwrap().serial;
                 preview.repaint(round % 2 == 0);
                 monitor.wait("picture after input", |s| matches!(s, Signal::Frame(_)) && frame.lock().unwrap().serial > serial).await;
+                if let Some(gui) = window.as_mut() {
+                    gui.ping();
+                }
             }
             commands.send(ViewerCommand::Disconnect.into()).unwrap();
             assert!(timeout(Duration::from_secs(5), session).await.unwrap().unwrap().local_stop);
-            monitor.wait("release", |s| matches!(s, Signal::Released)).await;
+            if let Some(gui) = window.as_mut() {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                gui.ping();
+            } else {
+                monitor.wait("release", |s| matches!(s, Signal::Released)).await;
+            }
         }
         assert_eq!(counts.reliable, [120; 5]);
         assert!(counts.drags >= 12);
-        drop(host);
-        timeout(Duration::from_secs(5), listener).await.unwrap().unwrap();
+        if let Some((host, listener)) = local {
+            drop(host);
+            timeout(Duration::from_secs(5), listener).await.unwrap().unwrap();
+        }
     });
+    if let Some(gui) = window {
+        gui.finish();
+    }
 }

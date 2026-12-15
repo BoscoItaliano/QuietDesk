@@ -8,7 +8,12 @@ mod live_checks;
 #[test]
 #[ignore = "uses real input in a disposable Windows test VM only"]
 fn isolated_remote_mouse_and_video() {
-    live_checks::input::exercise();
+    live_checks::input::exercise(false);
+}
+#[test]
+#[ignore = "uses a separate preview host and real input in a disposable Windows test VM only"]
+fn isolated_remote_window_host() {
+    live_checks::window::exercise();
 }
 mod viewer;
 

@@ -293,6 +293,11 @@ pub(super) fn normal_exit() {
     }
 }
 
+#[cfg(test)]
+pub(super) fn clean_test_exit() -> bool {
+    JOURNAL.get().is_some_and(|journal| journal.current.status.load(Acquire) == 0 && journal.recent.status.load(Acquire) == 0)
+}
+
 pub(super) fn recent() -> Option<Report> {
     JOURNAL.get()?.recent.read(today())
 }

@@ -1,0 +1,128 @@
+//! Run the window, tray, event dispatch and host in a temporary profile in a
+//! child test process. The viewer must keep the preview host responsive.
+use super::{Duration, Ipv4Addr, PairingKey, input, isolated};
+use crate::win::{settings, tray, ui, workspace};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::thread::sleep;
+use std::time::Instant;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::PCWSTR;
+
+const CHILD: &str = "QUIETDESK_WINDOW_HOST_FIXTURE";
+
+pub(in crate::win::app) fn exercise() {
+    isolated();
+    assert_eq!(std::env::var("QUIETDESK_ISOLATED_INPUT_CHECK").as_deref(), Ok("1"));
+    assert_eq!(std::env::var("QUIETDESK_ISOLATED_WINDOW_CHECK").as_deref(), Ok("1"));
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(root);
+        assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
+        assert!(root.file_name().unwrap().to_string_lossy().starts_with("qd-preview-host-"));
+        for folder in ["APPDATA", "LOCALAPPDATA"] {
+            assert_eq!(std::env::var_os(folder).unwrap(), root.join(folder));
+        }
+        ui::run();
+        assert!(crate::win::crash_report::clean_test_exit(), "expected a clean exit marker and no background panic");
+        return;
+    }
+    input::exercise(true);
+}
+
+pub(super) struct WindowHost {
+    child: Child,
+    root: PathBuf,
+    pub(super) port: u16,
+}
+
+impl WindowHost {
+    pub(super) fn launch(key: &PairingKey) -> Self {
+        let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+        let root = std::env::temp_dir().join(format!("qd-preview-host-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let profile = root.join("APPDATA").join("QuietDesk");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::create_dir(root.join("LOCALAPPDATA")).unwrap();
+        let data = serde_json::json!({"port":port,"hostCode":settings::protect(&key.code()).unwrap(),
+            "allowControl":true,"clipboard":false,"autoCheckUpdates":false,"autoInstallUpdates":false});
+        std::fs::write(profile.join("settings.json"), serde_json::to_vec(&data).unwrap()).unwrap();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "win::app::isolated_remote_window_host", "--test-threads=1"])
+            .env(CHILD, &root)
+            .env("APPDATA", root.join("APPDATA"))
+            .env("LOCALAPPDATA", root.join("LOCALAPPDATA"))
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut host = Self { child, root, port };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            host.running();
+            if host.window().is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "preview host did not display its window");
+            sleep(Duration::from_millis(50));
+        }
+        host.send(WM_COMMAND, workspace::SHARE);
+        while TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), Duration::from_millis(150)).is_err() {
+            host.running();
+            assert!(Instant::now() < deadline, "preview host did not open the listener");
+            sleep(Duration::from_millis(100));
+        }
+        host
+    }
+
+    fn running(&mut self) {
+        if let Some(status) = self.child.try_wait().unwrap() {
+            panic!("window host exited before Quit ({status})");
+        }
+    }
+
+    fn window(&self) -> Option<HWND> {
+        let class = crate::win::util::wide(concat!(env!("QUIETDESK_WINDOWS_APP_ID"), ".Main"));
+        unsafe {
+            let window = FindWindowW(PCWSTR(class.as_ptr()), None).ok()?;
+            let mut pid = 0;
+            GetWindowThreadProcessId(window, Some(&mut pid));
+            (pid == self.child.id() && IsWindowVisible(window).as_bool()).then_some(window)
+        }
+    }
+
+    fn send(&mut self, message: u32, value: usize) {
+        self.running();
+        let window = self.window().expect("lost the preview host window");
+        let ok = unsafe { SendMessageTimeoutW(window, message, WPARAM(value), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 5000, None) };
+        assert_ne!(ok.0, 0, "preview host did not respond to a window message");
+    }
+
+    pub(super) fn ping(&mut self) {
+        self.send(WM_NULL, 0);
+    }
+
+    pub(super) fn finish(mut self) {
+        self.send(WM_COMMAND, workspace::SHARE);
+        self.send(WM_SYSCOMMAND, tray::EXIT);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                assert!(status.success(), "preview host failed on Quit ({status})");
+                break;
+            }
+            assert!(Instant::now() < deadline, "preview host did not quit");
+            sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for WindowHost {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}

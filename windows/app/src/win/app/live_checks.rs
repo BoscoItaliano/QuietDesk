@@ -3,6 +3,7 @@
 //! clipboard exchange, account or saved device identity. Input tests also
 //! require a second explicit opt-in and a dedicated foreground window.
 pub(super) mod input;
+pub(super) mod window;
 use super::{Frame, HostNotice, ViewerSink, network_runtime, run_viewer, serve_host_with_account};
 use quietdesk_core::keymap::MacModifierMapping;
 use quietdesk_core::viewer::ViewerCommand;
