@@ -73,8 +73,12 @@ struct MobileDeviceDetails: View {
                 VStack(alignment: .leading, spacing: 18) {
                     HStack(spacing: 8) {
                         Circle().fill(peer.online ? MobilePalette.success : MobilePalette.muted).frame(width: 9, height: 9)
-                        Text(peer.online ? "在线" : "离线").font(.headline)
-                        Text(peer.status.connectionMessage).foregroundStyle(MobilePalette.muted)
+                        AccountDesktopStatus(peer: peer, fallback: peer.online ? "在线" : "离线") { label in
+                            Text(label).font(.headline)
+                        }
+                        if peer.status != .offline {
+                            Text(peer.status.connectionMessage).foregroundStyle(MobilePalette.muted)
+                        }
                     }
                     VStack(spacing: 0) {
                         Button { start(false) } label: {

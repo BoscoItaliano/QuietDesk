@@ -124,8 +124,10 @@ private struct MobileAccountPeerRow: View {
     let accessory: String?
 
     var body: some View {
-        MobileEntryRow(title: title, subtitle: [peer.mobilePlatformName, status, details].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "), symbol: peer.mobileDeviceSymbol,
-                       available: peer.status == .connectable, accessory: accessory ?? "")
+        AccountDesktopStatus(peer: peer, fallback: status) { label in
+            MobileEntryRow(title: title, subtitle: [peer.mobilePlatformName, label, details].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "), symbol: peer.mobileDeviceSymbol,
+                           available: peer.status == .connectable, accessory: accessory ?? "")
+        }
     }
 
     private var status: String {

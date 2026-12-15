@@ -205,6 +205,25 @@ public struct AccountPeerState: Codable, Equatable, Identifiable, Sendable {
     public struct ManagedMachine: Codable, Equatable, Sendable {
         public let id: UUID
         public let onlineRole: String?
+        public let lastSeen: Int64?
+        public let onlineUntil: Int64?
+
+        public init(id: UUID, onlineRole: String?, lastSeen: Int64? = nil, onlineUntil: Int64? = nil) {
+            self.id = id
+            self.onlineRole = onlineRole
+            self.lastSeen = lastSeen
+            self.onlineUntil = onlineUntil
+        }
+    }
+
+    /// Signed agent presence is independent of the user desktop and can never authorize a session.
+    public func windowsServiceExpiry(at now: Date) -> Date? {
+        guard !isSelf, platform.lowercased() == "windows", let machine = managedMachine,
+              machine.id != UUID(uuidString: "00000000-0000-0000-0000-000000000000"),
+              machine.onlineRole == "agent", let seen = machine.lastSeen, let end = machine.onlineUntil,
+              seen > 0, seen < end, end - seen <= 90,
+              Double(seen) <= now.timeIntervalSince1970, now.timeIntervalSince1970 < Double(end) else { return nil }
+        return Date(timeIntervalSince1970: Double(end))
     }
 
     public let managedMachine: ManagedMachine?

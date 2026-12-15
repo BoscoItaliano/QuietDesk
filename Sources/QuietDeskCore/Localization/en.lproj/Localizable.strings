@@ -1,3 +1,5 @@
+"桌面离线" = "Desktop offline";
+"开机服务在线" = "Boot service online";
 "未能确认故障统计设置，请刷新后重试。" = "Could not confirm the setting. Refresh and try again.";
 "发送本设备的故障统计" = "Send error reports from this device";
 "只发送故障分类、版本和平台信息。统计按天汇总，保留 14 天。" = "Send only error categories, version and platform details. Daily counts are kept for 14 days.";

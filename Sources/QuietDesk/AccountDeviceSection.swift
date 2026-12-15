@@ -62,7 +62,8 @@ struct AccountDeviceSection: View {
                                 Text(book.title(peer)).font(.system(size: 13, weight: .semibold))
                                     .lineLimit(1).truncationMode(.middle)
                                     .help("\(book.title(peer)) · \(peer.nid)")
-                                Text(accountDeviceStatus(peer)).font(.system(size: 12)).foregroundStyle(DeskPalette.secondary)
+                                AccountDesktopStatus(peer: peer, fallback: accountDeviceStatus(peer)) { Text($0) }
+                                    .font(.system(size: 12)).foregroundStyle(DeskPalette.secondary)
                                 if let details = book.details(peer) {
                                     Text(details).font(.footnote).foregroundStyle(DeskPalette.secondary)
                                 }
@@ -120,7 +121,7 @@ struct AccountDeviceSection: View {
                 Text(book.title(peer))
                     .font(.system(size: 34, weight: .bold))
                     .accessibilityAddTraits(.isHeader)
-                Text(accountDeviceStatus(peer))
+                AccountDesktopStatus(peer: peer, fallback: accountDeviceStatus(peer)) { Text($0) }
                     .font(.system(size: 13))
                 if let details = book.details(peer) {
                     Text(details).font(.footnote)
