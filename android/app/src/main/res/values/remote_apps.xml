@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item type="string" name="remote_apps_restore">@string/zh_remote_apps_restore</item>
+    <string name="zh_remote_apps_restore">还原窗口</string>
+    <item type="string" name="remote_apps_no_restore">@string/zh_remote_apps_no_restore</item>
+    <string name="zh_remote_apps_no_restore">仅可由控制者还原</string>
+    <item type="string" name="remote_apps_only">@string/zh_remote_apps_only</item>
+    <string name="zh_remote_apps_only">仅应用</string>
+    <item type="string" name="remote_apps_only_hint">@string/zh_remote_apps_only_hint</item>
+    <string name="zh_remote_apps_only_hint">连接 Mac 后直接选择应用或窗口，无法切回桌面。</string>
+    <item type="string" name="remote_apps_choose">@string/zh_remote_apps_choose</item>
+    <string name="zh_remote_apps_choose">选择应用或窗口</string>
+    <item type="string" name="remote_apps_only_required">@string/zh_remote_apps_only_required</item>
+    <string name="zh_remote_apps_only_required">此连接需要仅应用模式。请更新被控 Mac 上的 QuietDesk。</string>
+    <item type="string" name="remote_apps">@string/zh_remote_apps</item>
+    <string name="zh_remote_apps">远程应用</string>
+    <item type="string" name="remote_apps_refresh">@string/zh_remote_apps_refresh</item>
+    <string name="zh_remote_apps_refresh">刷新</string>
+    <item type="string" name="remote_apps_close">@string/zh_remote_apps_close</item>
+    <string name="zh_remote_apps_close">关闭</string>
+    <item type="string" name="remote_apps_desktop">@string/zh_remote_apps_desktop</item>
+    <string name="zh_remote_apps_desktop">返回完整桌面</string>
+    <item type="string" name="remote_apps_search">@string/zh_remote_apps_search</item>
+    <string name="zh_remote_apps_search">搜索应用或窗口</string>
+    <item type="string" name="remote_apps_list">@string/zh_remote_apps_list</item>
+    <string name="zh_remote_apps_list">应用</string>
+    <item type="string" name="remote_apps_window">@string/zh_remote_apps_window</item>
+    <string name="zh_remote_apps_window">单个窗口</string>
+    <item type="string" name="remote_apps_favorites">@string/zh_remote_apps_favorites</item>
+    <string name="zh_remote_apps_favorites">收藏</string>
+    <item type="string" name="remote_apps_window_hint">@string/zh_remote_apps_window_hint</item>
+    <string name="zh_remote_apps_window_hint">仅显示所选窗口。其他窗口和独立弹窗不会跟随。</string>
+    <item type="string" name="remote_apps_hint">@string/zh_remote_apps_hint</item>
+    <string name="zh_remote_apps_hint">显示应用在同一屏幕上的窗口。控制时需保持应用在前台。</string>
+    <item type="string" name="remote_apps_failed">@string/zh_remote_apps_failed</item>
+    <string name="zh_remote_apps_failed">请求未发送，请重新选择</string>
+    <item type="string" name="remote_apps_timeout">@string/zh_remote_apps_timeout</item>
+    <string name="zh_remote_apps_timeout">读取应用列表超时，请刷新</string>
+    <item type="string" name="remote_apps_loading">@string/zh_remote_apps_loading</item>
+    <string name="zh_remote_apps_loading">正在读取窗口…</string>
+    <item type="string" name="remote_apps_confirm">@string/zh_remote_apps_confirm</item>
+    <string name="zh_remote_apps_confirm">在远端 Mac 打开应用？</string>
+    <item type="string" name="remote_apps_launch">@string/zh_remote_apps_launch</item>
+    <string name="zh_remote_apps_launch">打开应用</string>
+    <item type="string" name="remote_apps_switching">@string/zh_remote_apps_switching</item>
+    <string name="zh_remote_apps_switching">正在切换画面…</string>
+    <item type="string" name="remote_apps_enable">@string/zh_remote_apps_enable</item>
+    <string name="zh_remote_apps_enable">请先在远端 Mac 的「本机共享」中开启远程应用</string>
+    <item type="string" name="remote_apps_not_found">@string/zh_remote_apps_not_found</item>
+    <string name="zh_remote_apps_not_found">没有匹配的应用或窗口</string>
+    <item type="string" name="remote_apps_star_hint">@string/zh_remote_apps_star_hint</item>
+    <string name="zh_remote_apps_star_hint">点按应用旁的星标来收藏</string>
+    <item type="string" name="remote_apps_empty">@string/zh_remote_apps_empty</item>
+    <string name="zh_remote_apps_empty">暂无可共享的窗口</string>
+    <item type="string" name="remote_apps_count">@string/zh_remote_apps_count</item>
+    <string name="zh_remote_apps_count">%1$d 个窗口</string>
+    <item type="string" name="remote_apps_no_launch">@string/zh_remote_apps_no_launch</item>
+    <string name="zh_remote_apps_no_launch">仅可由控制者打开</string>
+    <item type="string" name="remote_apps_remove">@string/zh_remote_apps_remove</item>
+    <string name="zh_remote_apps_remove">取消收藏应用</string>
+    <item type="string" name="remote_apps_star">@string/zh_remote_apps_star</item>
+    <string name="zh_remote_apps_star">收藏应用</string>
+    <item type="string" name="remote_apps_focus">@string/zh_remote_apps_focus</item>
+    <string name="zh_remote_apps_focus">应用已失去焦点，请重新选择</string>
+</resources>

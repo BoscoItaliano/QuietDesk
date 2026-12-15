@@ -347,11 +347,11 @@ public final class MediaSession: @unchecked Sendable {
     private var lastDecodedAt: TimeInterval?
 
     public static func host(control: Peer, key: PairingKey, port: UInt16, settings: StreamSettings,
-                            relayRouting: Bool = false, udpEnabled: Bool = true,
+                            relayRouting: Bool = false, udpEnabled: Bool = true, applicationOnly: Bool = false,
                             hostAllowsSensitiveTraffic: (@Sendable () -> Bool)? = nil) throws -> MediaSession {
         try MediaSession(control: control, key: key, side: .host, host: nil, port: port, settings: settings,
                          udpEnabled: udpEnabled, relayRouting: relayRouting, relayedDatagram: false,
-                         hostAllowsSensitiveTraffic: hostAllowsSensitiveTraffic)
+                         applicationOnly: applicationOnly, hostAllowsSensitiveTraffic: hostAllowsSensitiveTraffic)
     }
 
     public static func viewer(control: Peer, key: PairingKey, host: String, port: UInt16,
@@ -365,11 +365,14 @@ public final class MediaSession: @unchecked Sendable {
 
     private init(control: Peer, key: PairingKey, side: Side, host: String?, port: UInt16,
                  settings: StreamSettings, udpEnabled: Bool, relayRouting: Bool, relayedDatagram: Bool,
-                 outboundProxy: OutboundProxy? = nil, hostAllowsSensitiveTraffic: (@Sendable () -> Bool)? = nil) throws {
+                 outboundProxy: OutboundProxy? = nil, applicationOnly: Bool = false,
+                 hostAllowsSensitiveTraffic: (@Sendable () -> Bool)? = nil) throws {
         try settings.validateControlValues()
         guard port > 0 else { throw DeskError.invalid("媒体端口无效") }
         self.control = control; self.key = key; self.side = side; self.host = host
         self.outboundProxy = outboundProxy
+        self.applicationOnly = applicationOnly
+        awaitingApplication = applicationOnly
         self.hostAllowsSensitiveTraffic = hostAllowsSensitiveTraffic
         self.port = port; self.settings = settings; self.udpEnabled = udpEnabled
         relayRoutingEnabled = relayRouting
@@ -425,6 +428,24 @@ public final class MediaSession: @unchecked Sendable {
             self.receiveMessage(message, auxiliary: nil)
         }
         return true
+    }
+
+    // The viewer can spend minutes in the picker. Delay the initial stream transaction and
+    // its keyframe deadline until the host has selected and started an application filter.
+    private let applicationOnly: Bool
+    private var awaitingApplication: Bool
+    private var pendingApplicationRequest: MediaControl?
+
+    public func applicationSelected() {
+        queue.async { [weak self] in
+            guard let self, !self.stopped, self.awaitingApplication else { return }
+            self.awaitingApplication = false
+            if let request = self.pendingApplicationRequest {
+                self.pendingApplicationRequest = nil
+                do { try self.receiveControl(request) }
+                catch { self.control.close(error.localizedDescription, retryable: false) }
+            }
+        }
     }
 
     private let hostAllowsSensitiveTraffic: (@Sendable () -> Bool)?
@@ -775,6 +796,11 @@ public final class MediaSession: @unchecked Sendable {
     }
 
     private func receiveControl(_ value: MediaControl) throws {
+        if awaitingApplication {
+            guard value.operation == .request else { throw DeskError.invalid("请先选择远程应用") }
+            if pendingApplicationRequest == nil { pendingApplicationRequest = value }
+            return
+        }
         if value.operation == .request {
             guard side == .host else { throw DeskError.invalid("媒体能力请求方向无效") }
             if sessionID != nil { if offerSent { sendOffer() }; return }
@@ -1644,6 +1670,8 @@ public final class MediaSession: @unchecked Sendable {
         guard !paused, !configurationSuspended, hostAllowsSensitiveTraffic?() ?? true else { onAcknowledged?(packet.sequence); return }
         if recoveryHold, transaction == nil { onAcknowledged?(packet.sequence); requestRecovery(); return }
         guard negotiated, let target = transaction.map({ ($0.stream, $0.path) }) ?? active.map({ ($0.stream, $0.path) }) else {
+            // Never use legacy unbound video when a selection and its display binding are required.
+            if applicationOnly { onAcknowledged?(packet.sequence); return }
             if !negotiated, packet.sps.isEmpty { noteVideoSendBacklog() }
             do { control.send(Message(.video, try packet.encode())); onFrameSent?() }
             catch { control.close(error.localizedDescription) }

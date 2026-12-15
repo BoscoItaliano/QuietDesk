@@ -956,6 +956,16 @@
       "requires": "desktopTransitionV1 and sessionPermissions on a separately authenticated, explicitly admitted control connection",
       "max_payload_bytes": 81,
       "example": "DesktopTransition.md"
+    },
+    {
+      "id": 79,
+      "swift": "remoteApplication",
+      "rust": "RemoteApplication",
+      "direction": "both",
+      "channels": ["control"],
+      "requires": "remoteApplication + sessionPermissions + local host policy",
+      "max_payload_bytes": 196608,
+      "example": "RemoteApplication.md"
     }
   ],
   "capabilities": [
@@ -1158,6 +1168,22 @@
       "direction": "both",
       "requires": "sessionPermissions, a dedicated admission path and local presentation or clearing confirmation",
       "example": "DesktopTransition.md"
+    },
+    {
+      "id": 26,
+      "swift": "remoteApplication",
+      "rust": "RemoteApplication",
+      "direction": "both",
+      "requires": "Mac session with host-approved application sources",
+      "example": "RemoteApplication.md"
+    },
+    {
+      "id": 27,
+      "swift": "applicationOnly",
+      "rust": "ApplicationOnly",
+      "direction": "both",
+      "requires": "applicationOnlyV1 in Hello, remoteApplication and sessionPermissions",
+      "example": "RemoteApplication.md"
     }
   ],
   "fixtures": "fixtures/rwp-01",
@@ -1166,6 +1192,7 @@
     "encoding": "JSON object with unknown fields ignored",
     "swift": [
       "presentationV1",
+      "applicationOnlyV1",
       "inputActions",
       "clipboardSync",
       "physicalFilePasteV1",
@@ -1220,6 +1247,7 @@
       "relayNodeDigests"
     ],
     "rust": [
+      "applicationOnlyV1",
       "capabilityNegotiationV1",
       "deviceID",
       "deviceIdentityExchange",

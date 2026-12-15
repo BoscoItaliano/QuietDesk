@@ -293,6 +293,28 @@ private struct MediaTransportChecks {
                         clientParameters: MediaSecureTransport.tlsParameters(key: key, roles: [role]), role: role)
                 }
             }
+            run("An application-only viewer rejects a legacy peer before delivering a single message") {
+                let key = try PairingKey.generate()
+                let listener = try mediaListener(SecureTransport.parameters(key: key), queue: DispatchQueue(label: "checks.legacy"))
+                let accepted = MediaTransportBox<Peer?>(nil), received = MediaTransportBox(false)
+                let closed = DispatchSemaphore(value: 0)
+                listener.newConnectionHandler = { connection in
+                    let server = Peer(connection: connection)
+                    accepted.update { $0 = server }
+                    server.onReady = { [weak server] in server?.send(Message(.video, Data([1]))) }
+                    server.start()
+                }
+                let connection = NWConnection(host: "127.0.0.1", port: listener.port!,
+                    using: try MediaSecureTransport.tlsParameters(key: key, roles: [.applicationOnly]))
+                let client = Peer(connection: connection, requireApplicationOnly: true)
+                defer { client.close(); accepted.read()?.close(); listener.cancel() }
+                client.onReady = { received.update { $0 = true } }
+                client.onMessage = { _ in received.update { $0 = true } }
+                client.onClose = { _ in closed.signal() }
+                client.start()
+                try awaitMedia(closed, "Application-only viewer did not reject a legacy listener")
+                try requireMedia(!received.read() && !client.closeIsRetryable, "Legacy listener was usable or retried")
+            }
             run("New ALPN listener accepts a legacy client without a negotiated role") {
                 let key = try PairingKey.generate()
                 try exerciseTLS(serverParameters: MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.desktopRoles),

@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item type="string" name="remote_apps_restore">@string/zh_remote_apps_restore</item>
+    <item type="string" name="remote_apps_no_restore">@string/zh_remote_apps_no_restore</item>
+    <item type="string" name="remote_apps_only">@string/zh_remote_apps_only</item>
+    <item type="string" name="remote_apps_only_hint">@string/zh_remote_apps_only_hint</item>
+    <item type="string" name="remote_apps_choose">@string/zh_remote_apps_choose</item>
+    <item type="string" name="remote_apps_only_required">@string/zh_remote_apps_only_required</item>
+    <item type="string" name="remote_apps">@string/zh_remote_apps</item>
+    <item type="string" name="remote_apps_refresh">@string/zh_remote_apps_refresh</item>
+    <item type="string" name="remote_apps_close">@string/zh_remote_apps_close</item>
+    <item type="string" name="remote_apps_desktop">@string/zh_remote_apps_desktop</item>
+    <item type="string" name="remote_apps_search">@string/zh_remote_apps_search</item>
+    <item type="string" name="remote_apps_list">@string/zh_remote_apps_list</item>
+    <item type="string" name="remote_apps_window">@string/zh_remote_apps_window</item>
+    <item type="string" name="remote_apps_favorites">@string/zh_remote_apps_favorites</item>
+    <item type="string" name="remote_apps_window_hint">@string/zh_remote_apps_window_hint</item>
+    <item type="string" name="remote_apps_hint">@string/zh_remote_apps_hint</item>
+    <item type="string" name="remote_apps_failed">@string/zh_remote_apps_failed</item>
+    <item type="string" name="remote_apps_timeout">@string/zh_remote_apps_timeout</item>
+    <item type="string" name="remote_apps_loading">@string/zh_remote_apps_loading</item>
+    <item type="string" name="remote_apps_confirm">@string/zh_remote_apps_confirm</item>
+    <item type="string" name="remote_apps_launch">@string/zh_remote_apps_launch</item>
+    <item type="string" name="remote_apps_switching">@string/zh_remote_apps_switching</item>
+    <item type="string" name="remote_apps_enable">@string/zh_remote_apps_enable</item>
+    <item type="string" name="remote_apps_not_found">@string/zh_remote_apps_not_found</item>
+    <item type="string" name="remote_apps_star_hint">@string/zh_remote_apps_star_hint</item>
+    <item type="string" name="remote_apps_empty">@string/zh_remote_apps_empty</item>
+    <item type="string" name="remote_apps_count">@string/zh_remote_apps_count</item>
+    <item type="string" name="remote_apps_no_launch">@string/zh_remote_apps_no_launch</item>
+    <item type="string" name="remote_apps_remove">@string/zh_remote_apps_remove</item>
+    <item type="string" name="remote_apps_star">@string/zh_remote_apps_star</item>
+    <item type="string" name="remote_apps_focus">@string/zh_remote_apps_focus</item>
+</resources>

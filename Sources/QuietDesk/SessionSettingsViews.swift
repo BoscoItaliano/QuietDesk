@@ -621,7 +621,7 @@ private struct ConnectionOptionsSections: View {
                     "相对鼠标 · 3D 视角",
                     detail: model.relativeMouseCaptured ? "已锁定 · 按 ⌃⌥Esc 释放" : nil,
                     isOn: Binding(get: { model.relativeMouseEnabled }, set: model.setRelativeMouseEnabled),
-                    disabled: !model.connected || !model.supportsRelativeMouse || !model.effectiveViewerCanControl
+                    disabled: !model.connected || model.viewerApplications.scoped || !model.supportsRelativeMouse || !model.effectiveViewerCanControl
                 )
             }
             Divider()

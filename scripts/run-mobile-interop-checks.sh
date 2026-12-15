@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 python3 scripts/check-wire-registry.py
 mac_tools_only=0
-if [[ "${1:-}" == "--mac-tools-only" ]]; then mac_tools_only=1; fi
+if [[ "${1:-}" == "--mac-tools-only" || "${1:-}" == "--remote-apps-only" ]]; then mac_tools_only=1; fi
 account_only=0
 if [[ "${1:-}" == "--account-only" ]]; then account_only=1; fi
 if [[ "$mac_tools_only" == 0 && "${1:-}" != "--run-only" ]]; then
@@ -91,8 +91,15 @@ if [[ "${1:-}" != "--run-only" ]]; then
 <key>CFBundlePackageType</key><string>APPL</string>
 </dict></plist>
 PLIST
-        CFFIXED_USER_HOME="$check_root/mobile-tools-fixture-home" \
-            "$test_bundle/MacOS/MobileInteropChecks" --mac-tools-only
+        if [[ "${1:-}" == "--remote-apps-only" ]]; then
+            export PATH="$(bash scripts/windows-cmake.sh):$PATH"
+            (cd windows && cargo build --locked -p quietdesk-mobile-jni)
+            CFFIXED_USER_HOME="$check_root/mobile-tools-fixture-home" \
+                "$test_bundle/MacOS/MobileInteropChecks" --remote-apps-only "$dylib"
+        else
+            CFFIXED_USER_HOME="$check_root/mobile-tools-fixture-home" \
+                "$test_bundle/MacOS/MobileInteropChecks" --mac-tools-only
+        fi
         exit 0
     fi
     swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \

@@ -17,6 +17,8 @@ final class SessionDataChannel: @unchecked Sendable {
     private let firstFrameClock: (() -> TimeInterval)?
     private var firstFrameAt: TimeInterval?
     private var valid = true
+    private var requiresBoundVideo = false
+    func requireBoundVideo() { lock.withLock { requiresBoundVideo = true } }
     private var video: VideoReceiver?
     private var acknowledgement: ((UInt32) -> Void)?
     private var clipboard: ((Message) -> Void)?
@@ -119,7 +121,7 @@ final class SessionDataChannel: @unchecked Sendable {
 
     func receive(_ message: Message) throws -> Bool {
         let handlers = lock.withLock {
-            (valid, video, acknowledgement, clipboard, freshFrameRequiresEnqueue ? nil : freshFrameToken, media)
+            (valid, requiresBoundVideo ? nil : video, acknowledgement, clipboard, freshFrameRequiresEnqueue ? nil : freshFrameToken, media)
         }
         guard handlers.0 else { return true }
         if handlers.5?(message) == true { return true }

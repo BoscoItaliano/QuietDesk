@@ -254,7 +254,7 @@ private struct AccountExchangeChecks {
         print("PASS viewer and host frame deadlines, alternate-line classification")
 
         try await checkSecureChannels()
-        print("PASS full credential across five ALPNs, all three baseline routes, unknown ID and isolated file PSK")
+        print("PASS full credential across all ALPNs, all three baseline routes, unknown ID and isolated file PSK")
     }
 
     private static var fixtureDeadlines: AccountExchange.Deadlines {
@@ -491,12 +491,16 @@ private struct AccountExchangeChecks {
         }
 
         for key in [legacy, desktop.key] {
-            let accepted = Task { try await loopback.next() }
-            let viewer = try await loopback.connect(parameters: MediaSecureTransport.tlsParameters(key: key, roles: [.control]))
-            let host = try await accepted.value
-            defer { viewer.cancel(); host.cancel() }
-            try require(ConnectionApproval.authenticatedKey(on: host)?.data == key.data, "Legacy or trusted desktop route changed")
-            try require(ConnectionApproval.authenticatedCredential(on: host)?.id == key.approvedConnectionID, "Wrong desktop route attribution")
+            for role in [MediaChannelRole.control, .applicationOnly] {
+                let accepted = Task { try await loopback.next() }
+                let viewer = try await loopback.connect(parameters: MediaSecureTransport.tlsParameters(key: key, roles: [role]))
+                let host = try await accepted.value
+                defer { viewer.cancel(); host.cancel() }
+                try require(MediaSecureTransport.negotiatedRole(on: viewer) == role && MediaSecureTransport.negotiatedRole(on: host) == role,
+                            "Unexpected application or desktop role")
+                try require(ConnectionApproval.authenticatedKey(on: host)?.data == key.data, "Legacy or trusted desktop route changed")
+                try require(ConnectionApproval.authenticatedCredential(on: host)?.id == key.approvedConnectionID, "Wrong desktop route attribution")
+            }
         }
 
         let approval = Task {

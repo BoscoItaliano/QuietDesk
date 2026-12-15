@@ -219,7 +219,7 @@ final class MobileSampleBufferUIView: UIView {
         setExtendedRange(hdr)
         let useHDR = hdr && (window?.windowScene?.screen.currentEDRHeadroom ?? 1) > 1
         guard let sample = hdr && !useHDR ? toneMapper.sample(for: item.sample) : item.sample else { return }
-        if useHDR != displayUsesHDR {
+        if useHDR != displayUsesHDR || (submittedGeometry != nil && submittedGeometry?.stream != item.stream) {
             resetVideoImage()
             displayUsesHDR = useHDR
         }
@@ -280,7 +280,13 @@ final class MobileSampleBufferUIView: UIView {
     }
 
     private func confirmDisplayedGeometry() {
-        guard !provedGeometry, let geometry = submittedGeometry, confirmedDisplayedFrame() != nil else { return }
+        guard !provedGeometry, let geometry = submittedGeometry else { return }
+        if #available(iOS 17.4, *) {
+            guard confirmedDisplayedFrame() != nil else { return }
+        } else {
+            // Older iOS exposes renderer status only. On stream changes we flush before the first enqueue.
+            guard !submittedFrames.isEmpty, sampleLayer.status == .rendering else { return }
+        }
         provedGeometry = true
         onDisplayedGeometry?(geometry.width, geometry.height, geometry.stream)
     }

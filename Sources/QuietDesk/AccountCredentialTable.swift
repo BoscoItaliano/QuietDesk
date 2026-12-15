@@ -71,6 +71,15 @@ final class AccountCredentialTable: @unchecked Sendable {
         lock.withLock { storage[id].map { $0.entry.deadline > ContinuousClock.now } ?? false }
     }
 
+    /// Only the host's authenticated, unexpired grant can expand a window catalog.
+    func permitsUnattendedWindows(_ id: UUID) -> Bool {
+        lock.withLock {
+            guard let entry = storage[id]?.entry else { return false }
+            return entry.unattended && entry.mode == .account && entry.peer.sameAccount
+                && entry.deadline > ContinuousClock.now
+        }
+    }
+
     func key(for id: UUID) -> PairingKey? {
         lock.withLock {
             guard let entry = storage[id]?.entry, entry.deadline > ContinuousClock.now else { return nil }
@@ -113,7 +122,7 @@ final class AccountCredentialTable: @unchecked Sendable {
             guard let entry = storage[credential]?.entry, entry.deadline > ContinuousClock.now else { return nil }
             if entry.mode == .organization {
                 switch role {
-                case .fileTransfer, .portMapping:
+                case .fileTransfer, .portMapping, .applicationOnly:
                     return nil
                 case .control, .screenWall, nil:
                     guard storage[credential]?.controlConnection == nil else { return nil }

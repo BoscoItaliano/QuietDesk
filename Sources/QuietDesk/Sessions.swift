@@ -9,6 +9,7 @@ final class HostInputGate: @unchecked Sendable {
         var desktopActionRunning = false
         var permissions: SessionPermissionGate?
         var injector: InputInjector?
+        var application: MacApplicationInput?
         var unlocker: HostScreenUnlocker?
         var textTyper: HostTextTyper?
     }
@@ -44,9 +45,10 @@ final class HostInputGate: @unchecked Sendable {
         lock.withLock { state }
     }
 
-    func authorizeInput(epoch: UUID?) -> SessionPermissionTicket? {
+    func authorizeInput(epoch: UUID?, applicationEpoch: UUID? = nil) -> SessionPermissionTicket? {
         lock.withLock {
-            guard state.canInject, !state.desktopActionRunning, let gate = state.permissions,
+            guard state.canInject, !state.desktopActionRunning, state.application?.epoch == applicationEpoch,
+                  let gate = state.permissions,
                   let ticket = gate.authorize(.input, for: gate.binding),
                   idleLock?.recordInput(at: .now, epoch: epoch) ?? true else { return nil }
             return ticket
@@ -54,7 +56,11 @@ final class HostInputGate: @unchecked Sendable {
     }
 
     func receiveImmediate(_ item: HostImmediateInputQueue.Item) throws -> InputFeedback? {
-        try lock.withLock {
+        // AppKit hit-testing can need the main thread. Never wait on it inside either
+        // the input lock or the permission gate. Revalidate the session and scope below.
+        let candidate = item.permission != nil && item.input.applicationEpoch != nil ? snapshot().application : nil
+        let destination = candidate?.destination(for: item.input)
+        return try lock.withLock {
             let input = item.input
             guard state.sessionReady, !state.desktopActionRunning else { return nil }
             if (state.unlocker?.typing == true || state.textTyper?.typing == true),
@@ -66,7 +72,14 @@ final class HostInputGate: @unchecked Sendable {
             guard state.canInject, idleLock?.evaluate(at: .now) ?? true, let gate = state.permissions, let ticket = item.permission else { return nil }
             var feedback: InputFeedback?
             try gate.perform(ticket, requiring: .input) {
-                feedback = try state.injector?.receiveImmediateOnInputQueue(input, validated: true, fromDatagram: item.fromDatagram)
+                guard state.application?.epoch == input.applicationEpoch else { return }
+                if let application = state.application, application !== candidate || destination == nil {
+                    state.injector?.releaseAllOnInputQueue()
+                    return
+                }
+                let target = destination.map { InputInjector.PointerTarget(id: $0.id, bounds: $0.bounds) }
+                feedback = try state.injector?.receiveImmediateOnInputQueue(input, validated: true, fromDatagram: item.fromDatagram,
+                                                                             target: target)
             }
             return feedback
         }
@@ -94,6 +107,7 @@ final class HostSession {
     var recordingNoticePanel: RecordingNoticePanel?
     var appliedPreset: SessionQualityPreset?
     let inputGate: HostInputGate
+    let applications: MacApplicationSources
     private let key: PairingKey?
     var authenticatedCredentialID: UUID? { key?.approvedConnectionID }
     private(set) var peer: Peer?
@@ -102,7 +116,8 @@ final class HostSession {
     private(set) var captureCleanup: Task<Void, Never>?
 
     init(peer: Peer? = nil, key: PairingKey? = nil,
-         inputGate: HostInputGate = HostInputGate()) {
+         inputGate: HostInputGate = HostInputGate(), applicationOnly: Bool = false) {
+        applications = MacApplicationSources(applicationOnly: applicationOnly)
         self.peer = peer
         self.key = key
         self.inputGate = inputGate
@@ -212,8 +227,10 @@ final class HostSession {
             let ready = ready && peer != nil
             snapshot.sessionReady = ready
             snapshot.canInject = ready && canControl && !pauseBlocksInput && pauseTask == nil && displayTask == nil && !approvalBlocksInput
+            if applications.needsSelection || applications.awaitingBinding || (applications.scoped && paused) { snapshot.canInject = false }
             snapshot.desktopActionRunning = desktopActionTask != nil
             snapshot.permissions = tools?.gate
+            snapshot.application = applications.active?.input
             snapshot.injector = injector
             snapshot.unlocker = unlocker
             snapshot.textTyper = textTyper
@@ -233,6 +250,9 @@ final class HostSession {
         let state = inputGate.snapshot()
         guard state.canInject, inputGate.allowsManagedTraffic(), !state.desktopActionRunning, let gate = state.permissions, let permission,
               gate.perform(permission, requiring: .input, {}), let injector = state.injector else { return nil }
+        guard !applications.scoped, state.application == nil, input.applicationEpoch == nil else {
+            return InputFeedback(message: "远程应用中不能切换系统输入源", capsLocked: false)
+        }
         let task = Task { try await injector.receive(input, validated: true) }
         sourceSwitchTask = task
         defer { sourceSwitchTask = nil }
@@ -253,6 +273,7 @@ final class HostSession {
         guard peer != nil else { return }
         peer = nil
         inputGate.close()
+        applications.end()
         managedIdleTask?.cancel()
         canControl = false
         suspendInput()
@@ -343,6 +364,7 @@ extension SessionPauseTransmission {
 
 @MainActor
 final class ViewerSession {
+    let applications = RemoteApplicationViewer()
     let tools = ViewerSessionTools()
     let camera = MacSessionCamera()
     let pdfPrint = MacSessionPDFPrint(host: false)

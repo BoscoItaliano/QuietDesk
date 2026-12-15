@@ -24,7 +24,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 PLIST
 export QUIETDESK_ASSIST_TEST_MAC="$app/Contents/MacOS/MacAssistanceChecks"
 swiftc -j 2 -parse-as-library -target "$(uname -m)-apple-macosx14.0" -I "$bin/Modules" \
-    "$bin"/QuietDeskCore.build/*.swift.o Sources/QuietDeskAssist/{GuestSession,GuestHelper,AssistBrand,ApprovedApplication}.swift \
+    "$bin"/QuietDeskCore.build/*.swift.o Sources/QuietDeskAssist/{GuestSession,GuestHelper,AssistBrand}.swift Sources/QuietDesk/ApprovedApplication.swift \
     Sources/QuietDeskAssistSDK/AssistanceHost.swift \
     AppChecks/MacAssistanceChecks.swift -o "$QUIETDESK_ASSIST_TEST_MAC"
 codesign --force --sign - "$app"

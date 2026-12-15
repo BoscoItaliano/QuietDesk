@@ -55,8 +55,8 @@ public final class AppleSessionExtensions {
         outboundCapabilities.insert(capability)
     }
 
-    public func beginHost(advertised: Bool) {
-        capabilities = .host(advertised: advertised, local: localCapabilities)
+    public func beginHost(advertised: Bool, limitingTo allowed: Set<SessionCapability>? = nil) {
+        capabilities = .host(advertised: advertised, local: allowed.map(localCapabilities.intersection) ?? localCapabilities)
     }
 
     private var localCapabilities: Set<SessionCapability> {
@@ -65,7 +65,8 @@ public final class AppleSessionExtensions {
 
     /// Outbound tools can use an existing response handler, as live quality settings do.
     public func beginViewer(hostAdvertised: Bool, outbound: Set<SessionCapability> = []) -> Message? {
-        let local = localCapabilities.union(outbound)
+        var local = localCapabilities.union(outbound)
+        if local.contains(.applicationOnly) { local.formIntersection(SessionCapabilities.applicationOnlySet) }
         capabilities = .viewer(hostAdvertised: hostAdvertised, local: local)
         return capabilities?.initialOffer()
     }

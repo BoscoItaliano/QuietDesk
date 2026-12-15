@@ -93,6 +93,7 @@ public enum MessageKind: UInt8, Sendable {
     case presentation = 76
     case sessionMicrophone = 77
     case desktopTransition = 78
+    case remoteApplication = 79
 }
 // END WIRE REGISTRY
 
@@ -255,6 +256,8 @@ public struct StreamSettings: Codable, Equatable, Sendable {
 
 public struct Hello: Codable, Sendable {
     public var presentationV1: Bool?
+    /// An immutable restriction on this connection, including the time before its first video frame.
+    public var applicationOnlyV1: Bool?
     public var version: Int = Wire.version
     public let name: String
     public let width: Int
@@ -418,6 +421,15 @@ public struct Hello: Codable, Sendable {
               (1...60).contains(settings.framesPerSecond), (1...30).contains(settings.megabits) else {
             throw DeskError.invalid("远端版本或画面参数不兼容")
         }
+        if applicationOnlyV1 == true {
+            guard hostPlatform == "macos", mediaTransportV1 == true, capabilityNegotiationV1 == true,
+                  presentationV1 != true, displays == nil, selectedDisplayID == nil, displaySwitchingV1 != true,
+                  displayWindowsV1 != true, desktopActionsV1 != true, inputOnlyV1 != true, inputActions != true,
+                  clipboardSync != true, sessionUnlockV1 != true, sessionEffects != true, remoteAudioV1 != true,
+                  sessionLockV1 != true, relativeMouseV1 != true, qualityProbeV1 != true else {
+                throw DeskError.invalid("仅应用会话声明无效")
+            }
+        }
         try maximumVideoSettings?.validateControlValues()
         if extendedVideoSettings == true, let preferredSettings { try preferredSettings.validateControlValues() }
         if highRefreshVideoSettings == true, let preferredHighRefreshSettings { try preferredHighRefreshSettings.validateControlValues() }
@@ -488,6 +500,8 @@ public struct RemoteInput: Codable, Sendable {
     public var clicks: Int = 1
     public var isRepeat: Bool = false
     public var managedInputEpoch: UUID?
+    /// Only after negotiating remoteApplication, while a non-desktop source is active.
+    public var applicationEpoch: UUID?
     public var independentCapsLock: Bool?
     // Scroll detail for hosts that apply it; older hosts ignore it and inject deltaX/deltaY as pixels.
     // A wheel without precise deltas sends its line deltas; a trackpad or similar device sends its phases.

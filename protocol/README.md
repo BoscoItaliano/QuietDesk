@@ -252,3 +252,5 @@ registered IDs and the cross-language fixtures are shared by those endpoints.
 | 21 | [Read-only presentation membership and raised hands](Presentation.md) |
 | 22 | [Linux session microphone](SessionMicrophone.md) |
 | 23 | [Windows system-audio surround](#windows-system-audio-surround) |
+| 25 | [Desktop transition confirmations](DesktopTransition.md) |
+| 26, 27 | [Mac remote applications, windows and apps-only sessions](RemoteApplication.md) |

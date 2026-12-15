@@ -430,6 +430,7 @@ struct DeskView: View {
     @AppStorage("fullScreenToolbarPosition") private var fullScreenToolbarPosition = 0.5
     @State private var showTrafficStatistics = false
     @State private var showDisplayOverview = false
+    @State private var showRemoteApplications = false
     @State private var stitchDisplays = false
     @State private var showSessionEffects = false
     @State private var showPortMapping = false
@@ -462,6 +463,7 @@ struct DeskView: View {
     private var sessionLayout: Bool { isDedicatedSessionWindow || (model.mode == .viewer && viewerHasSession) }
     private var immersive: Bool { sessionLayout && model.isFullScreen }
     private var remoteTitle: String {
+        if let app = model.viewerApplications.selection { return "\(app.name) · \(model.sessionWindowTitle)" }
         guard let id = model.displayWindowTarget,
               let display = model.remoteDisplays.first(where: { $0.id == id }) else { return model.sessionWindowTitle }
         return "\(model.sessionWindowTitle) · \(display.name)"
@@ -571,6 +573,15 @@ struct DeskView: View {
         .sheet(isPresented: $showCapsSettings) {
             CapsLockSettingsView(model: model, done: { showCapsSettings = false })
         }
+        .sheet(isPresented: $showRemoteApplications, onDismiss: {
+            if model.connected && model.viewerApplications.needsSelection { endCurrentSessionAction() }
+        }) {
+            RemoteApplicationPicker(viewer: model.viewerApplications) { showRemoteApplications = false }
+        }
+        .onChange(of: model.connected && model.viewerApplications.needsSelection && model.viewerApplications.available,
+                  initial: true) { _, required in
+            if required { openRemoteApplications() }
+        }
         .sheet(isPresented: $showDisplayOverview, onDismiss: { model.setDisplayOverviewActive(false) }) {
             DisplayOverview(models: models, source: model, stitched: $stitchDisplays) { showDisplayOverview = false }
         }
@@ -617,6 +628,7 @@ struct DeskView: View {
             showSessionEffects = false
             showPortMapping = false
             showTypeTextSheet = false
+            if !model.viewerApplications.needsSelection { showRemoteApplications = false }
             showNewConnection = false
             recordToRename = nil
             routeBenchmarkRunner?.shutdown()
@@ -628,6 +640,7 @@ struct DeskView: View {
             showSessionEffects = false
             showPortMapping = false
             showTypeTextSheet = false
+            showRemoteApplications = false
             showEndSessionConfirmation = false
             showNewConnection = false
             recordToRename = nil
@@ -668,7 +681,7 @@ struct DeskView: View {
                 }
             }
         }
-        .onChange(of: showOptions || showCapsSettings || showTrafficStatistics || showSessionEffects || showPortMapping || showTypeTextSheet || showFullScreenMenu || showEndSessionConfirmation || showNewConnection || recordToRename != nil || routeBenchmarkRunner != nil) { _, presented in
+        .onChange(of: showOptions || showRemoteApplications || showCapsSettings || showTrafficStatistics || showSessionEffects || showPortMapping || showTypeTextSheet || showFullScreenMenu || showEndSessionConfirmation || showNewConnection || recordToRename != nil || routeBenchmarkRunner != nil) { _, presented in
             updates.interfacePromptVisible = presented
             if !presented { model.resumeControlAfterLocalUI() }
         }
@@ -742,9 +755,12 @@ struct DeskView: View {
                 .background { WindowTitlebarDragArea() }
                 .help("端到端加密连接（拖动此处可移动窗口）")
 
-                windowedDisplayTabs
+                if model.viewerApplications.available {
+                    remoteApplicationsButton
+                }
+                if !model.viewerApplications.scoped { windowedDisplayTabs }
 
-                if model.connected {
+                if model.connected && !model.viewerApplications.scoped {
                     Menu {
                         if model.supportsDisplayWindows, model.displayWindowLaunch != nil, model.remoteDisplays.count > 1 {
                             Section("在新窗口打开") {
@@ -999,7 +1015,38 @@ struct DeskView: View {
         .frame(height: 36, alignment: .bottom)
     }
 
+    private func openRemoteApplications() {
+        guard model.viewerApplications.available, !model.viewerApplications.busy else { return }
+        model.releaseControlForLocalUI()
+        showRemoteApplications = true
+    }
+
+    private var remoteApplicationsButton: some View {
+        let apps = model.viewerApplications
+        let selection = apps.selection
+        let label = selection?.windowTitle ?? selection?.name ?? QuietDeskText.text("远程应用")
+        return Button(action: openRemoteApplications) {
+            HStack(spacing: 5) {
+                if apps.busy { ProgressView().controlSize(.small) }
+                else {
+                    Image(systemName: selection?.focused == false ? "pause.circle" : "square.grid.2x2")
+                }
+                Text(verbatim: label).lineLimit(1).truncationMode(.middle)
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+            }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(selection?.focused == false ? Color.orange : DeskPalette.accent)
+            .padding(.horizontal, 9)
+            .frame(maxWidth: selection == nil ? 105 : 224, minHeight: 26)
+            .background(DeskPalette.accent.opacity(selection == nil ? 0.07 : 0.14), in: RoundedRectangle(cornerRadius: 7))
+        }
+        .buttonStyle(.plain)
+        .disabled(apps.busy || !model.connected || model.inputOnlyActive)
+        .help(QuietDeskText.text(selection?.focused == false ? "应用已失去焦点，请重新选择" : "远程应用"))
+    }
+
     private func openDisplayOverview(stitched: Bool) {
+        guard !model.viewerApplications.scoped else { return }
         model.setDisplayOverviewActive(true)
         stitchDisplays = stitched
         showDisplayOverview = true
@@ -1007,6 +1054,7 @@ struct DeskView: View {
 
     private func sessionScreenAndSpacesMenu(compact: Bool = false) -> some View {
         let selectedDisplayTitle: String = {
+            if let selection = model.viewerApplications.selection { return selection.name }
             if model.supportsDisplaySwitching, !model.remoteDisplays.isEmpty {
                 if let index = model.remoteDisplays.firstIndex(where: { $0.id == model.remoteSelectedDisplayID }) {
                     return model.remoteDisplays.count > 1 ? "屏幕 \(index + 1)" : model.remoteDisplays[index].name
@@ -1035,7 +1083,18 @@ struct DeskView: View {
 
     @ViewBuilder
     private var sessionScreenAndSpacesMenuItems: some View {
-        if model.supportsDisplaySwitching, !model.remoteDisplays.isEmpty {
+        if model.viewerApplications.available {
+            Button(action: openRemoteApplications) {
+                Label(QuietDeskText.text("远程应用"), systemImage: "square.grid.2x2")
+            }
+            .disabled(model.viewerApplications.busy || model.inputOnlyActive)
+            if !model.viewerApplications.applicationOnly, model.viewerApplications.selection != nil {
+                Button(QuietDeskText.text("返回完整桌面")) { model.viewerApplications.desktop() }
+                    .disabled(model.viewerApplications.busy)
+            }
+            Divider()
+        }
+        if !model.viewerApplications.scoped, model.supportsDisplaySwitching, !model.remoteDisplays.isEmpty {
             Section("多屏观看") {
                 Button(QuietDeskText.text("缩略图…")) { openDisplayOverview(stitched: false) }
                 Button(QuietDeskText.text("拼接观看…")) { openDisplayOverview(stitched: true) }
@@ -1168,7 +1227,7 @@ struct DeskView: View {
                 )
             }
 
-            if model.supportsRelativeMouse {
+            if model.supportsRelativeMouse && !model.viewerApplications.scoped {
                 Button {
                     // The pointer is captured by the click on the picture that follows, not by this menu item.
                     model.releaseControlByChoice()
@@ -1510,6 +1569,17 @@ struct DeskView: View {
                     }
                 ) { activeEdge in
                     let isVertical = activeEdge.isVertical
+                    if model.viewerApplications.available {
+                        FullScreenToolbarButton(
+                            title: QuietDeskText.text("远程应用"),
+                            symbol: model.viewerApplications.selection?.focused == false ? "pause.circle" : "square.grid.2x2",
+                            selected: model.viewerApplications.scoped, iconOnly: true,
+                            help: QuietDeskText.text(model.viewerApplications.selection?.focused == false
+                                ? "应用已失去焦点，请重新选择" : "远程应用"),
+                            action: openRemoteApplications
+                        )
+                        .disabled(model.viewerApplications.busy || model.inputOnlyActive)
+                    }
                     Group {
                         if isVertical {
                             sessionScreenAndSpacesMenu(compact: true)
@@ -1962,7 +2032,7 @@ struct DeskView: View {
                         .foregroundStyle(model.controlling ? DeskPalette.emerald : DeskPalette.ink)
                         .help(model.status)
                         .lineLimit(1)
-                    if model.connected {
+                    if model.connected && !model.viewerApplications.needsSelection {
                         if !shortTransportLabel.isEmpty {
                             Text("·").foregroundStyle(DeskPalette.hairline)
                             Text(shortTransportLabel)
@@ -2011,7 +2081,9 @@ struct DeskView: View {
                    let releaseCombo = model.shortcutPreferences.combo(for: .releaseControl) {
                     Text("\(releaseCombo.displayString) 释放键鼠").fixedSize()
                 }
-                SessionMetricsPopover(arrowEdge: .top) { SessionMetricsContent { metrics } }
+                if !model.viewerApplications.needsSelection {
+                    SessionMetricsPopover(arrowEdge: .top) { SessionMetricsContent { metrics } }
+                }
             } else {
                 if models.viewer.working {
                     ProgressView().controlSize(.mini)
@@ -2046,6 +2118,7 @@ struct DeskView: View {
     }
 
     private var sessionStatusHeadline: String {
+        if model.connected && model.viewerApplications.needsSelection { return QuietDeskText.text("请选择远程应用") }
         if model.relativeMouseCaptured { return "相对鼠标锁定" }
         if model.connected {
             if model.sessionInputSuspended {

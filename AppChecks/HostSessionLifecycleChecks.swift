@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import Network
@@ -12,7 +13,15 @@ private struct CheckFailure: Error, CustomStringConvertible {
 private final class EventLog: @unchecked Sendable {
     private let lock = NSLock()
     private var events: [CGEventType] = []
-    func post(_ event: CGEvent) { lock.withLock { events.append(event.type) } }
+    private var lastWindow: (Int64, CGPoint, Int64)?
+    func post(_ event: CGEvent) {
+        lock.withLock {
+            events.append(event.type)
+            lastWindow = (Int64(NSEvent(cgEvent: event)?.windowNumber ?? 0),
+                          event.location, event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1))
+        }
+    }
+    func target() -> (Int64, CGPoint, Int64)? { lock.withLock { lastWindow } }
     func snapshot() -> [CGEventType] { lock.withLock { events } }
 }
 
@@ -22,8 +31,255 @@ private struct HostSessionLifecycleChecks {
     static func main() async throws {
         try require(Bundle.main.bundleIdentifier == "local.quietdesk.checks.host-session", "Isolated check bundle is missing")
         try checkInputAndIdentity()
+        try checkApplicationScope()
+        try checkUnattendedWindows()
+        try await checkApplicationOnly()
         try await checkRapidStopAndRetry()
         try await checkDisplayWindowTeardown()
+    }
+
+    @MainActor
+    private static func checkApplicationOnly() async throws {
+        let suite = "local.quietdesk.checks.host-session.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else { throw CheckFailure("Fixture unavailable") }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let policy = MacApplicationSharing(defaults: defaults)
+        try require(!policy.forceApplicationOnly, "App sharing changed the desktop default")
+        try require(try policy.requiresApplicationSelection(requested: false, personal: true, eligible: true,
+            unattended: false, unlocked: false) == false, "Legacy connection changed")
+        defaults.set(true, forKey: "remoteApplicationOnly")
+        let enforced = MacApplicationSharing(defaults: defaults)
+        for requested in [false, true] {
+            for unlocked in [false, true] {
+                for eligible in [false, true] {
+                    for unattended in [false, true] {
+                        let result = try? enforced.requiresApplicationSelection(requested: requested, personal: true,
+                            eligible: eligible, unattended: unattended, unlocked: unlocked)
+                        try require(result == (unlocked && eligible && unattended ? true : nil),
+                                    "Required app selection was bypassed or an unavailable connection was accepted")
+                    }
+                }
+            }
+        }
+        let verified = try policy.requiresApplicationSelection(requested: true, personal: true, eligible: true,
+            unattended: true, unlocked: true)
+        try require(verified, "A verified unattended viewer was asked to register a window")
+        let org = try? enforced.requiresApplicationSelection(requested: true, personal: false, eligible: true,
+            unattended: true, unlocked: true)
+        try require(org == nil, "An unsupported session fell back to desktop")
+        defaults.set("openWindows", forKey: "remoteApplicationSharingMode")
+        let manual = MacApplicationSharing(defaults: defaults)
+        try require(try manual.requiresApplicationSelection(requested: false, personal: true, eligible: true,
+            unattended: false, unlocked: true), "Explicitly enabled apps not available to an approved viewer")
+
+        let connection = NWConnection(host: "127.0.0.1", port: 5908, using: .tcp)
+        let host = HostSession(peer: Peer(connection: connection), key: try .generate(), applicationOnly: true)
+        host.updateControl(accessibilityGranted: true, locallyAllowed: true)
+        host.syncInput(ready: true, approvalBlocksInput: false)
+        let apps = host.applications
+        try require(apps.needsSelection && apps.scoped && !host.inputGate.snapshot().canInject,
+                    "The picker granted desktop input")
+        try require(apps.accepts(.select) && apps.accepts(.list) && !apps.accepts(.desktop),
+                    "A restricted viewer can return to desktop")
+        for kind: MessageKind in [.desktopActionRequest, .sessionUnlockRequest, .clipboard, .clipboardSettings,
+                                  .sessionEffectsRequest, .audioControl, .cursorControl, .qualityProbeControl] {
+            try require(!apps.acceptsControl(kind), "Unrelated control enabled on an app-only connection")
+        }
+        try require(apps.allowedCapabilities == [.applicationOnly, .remoteApplication, .sessionPermissions, .qualityPreset],
+                    "Unexpected application-only tools")
+        var expired = false
+        apps.waitForSelection(timeout: .milliseconds(10)) { expired = true }
+        try await Task.sleep(for: .milliseconds(60))
+        try require(expired, "An idle picker kept a seat forever")
+        expired = false
+        let cancelled = MacApplicationSources(applicationOnly: true)
+        cancelled.waitForSelection(timeout: .milliseconds(5)) { expired = true }
+        cancelled.end()
+        try await Task.sleep(for: .milliseconds(30))
+        try require(!expired && !cancelled.accepts(.desktop), "A cancelled picker could affect a later connection")
+        print("PASS required app selection, no fallback or pre-selection input, restricted tools and cancellation")
+    }
+
+    @MainActor
+    private static func checkUnattendedWindows() throws {
+        typealias Scope = MacApplicationSharing.Scope
+        for mode in [MacApplicationSharing.Mode.off, .registered, .openWindows] {
+            let regular = Scope(mode: mode, unattended: false)
+            let verified = Scope(mode: mode, unattended: true)
+            try require(regular.available == (mode != .off) && regular.openWindows == (mode == .openWindows),
+                        "An ordinary connection inherited an unattended grant")
+            try require(verified.openWindows && verified.registered == (mode == .registered),
+                        "Unattended access must cover open windows without adding launch rights")
+        }
+        let credentials = AccountCredentialTable()
+        defer { credentials.removeAll(reason: "Fixture cleanup") }
+        func grant(unattended: Bool, sameAccount: Bool = true, mode: String = "account") throws -> UUID {
+            let input: [String: Any] = [
+                "action": "approve", "scope": "full", "mode": mode, "exp": Int64(Date().timeIntervalSince1970) + 120,
+                "expiresInMs": 120_000, "peer": ["uuid": UUID().uuidString, "nid": 210_000_000, "name": "Fixture",
+                    "platform": "ios", "account": "Synthetic", "sameAccount": sameAccount] as [String: Any]
+            ]
+            let decision = try JSONDecoder().decode(AccountExchangeDecision.self, from: JSONSerialization.data(withJSONObject: input))
+            guard let grant = try credentials.register(decision, startedAt: .now, unattended: unattended) else {
+                throw DeskError.invalid("Could not create window fixture")
+            }
+            return grant.credential.id
+        }
+        let verified = try grant(unattended: true)
+        let approved = try grant(unattended: false)
+        let other = try grant(unattended: true, sameAccount: false)
+        let organization = try grant(unattended: true, mode: "organization")
+        try require(credentials.permitsUnattendedWindows(verified) && !credentials.permitsUnattendedWindows(approved)
+                    && !credentials.permitsUnattendedWindows(other) && !credentials.permitsUnattendedWindows(organization),
+                    "Window catalog access was not limited to this verified same-account grant")
+        credentials.removeUnattended()
+        try require(!credentials.permitsUnattendedWindows(verified) && credentials.isCurrent(approved),
+                    "Revocation leaked a window grant or affected a manual connection")
+        print("PASS unattended open windows, registered launch restriction, per-session identity and revocation")
+    }
+
+    @MainActor
+    private static func checkApplicationScope() throws {
+        let screen = CGRect(x: -1800, y: -100, width: 1800, height: 1100)
+        let a = MacApplicationWindow(id: 5, pid: 7, bounds: .init(x: -1700, y: 100, width: 600, height: 400), layer: 0)
+        let b = MacApplicationWindow(id: 6, pid: 7, bounds: .init(x: -800, y: 350, width: 900, height: 450), layer: 0)
+        let cover = MacApplicationWindow(id: 9, pid: 99, bounds: a.bounds, layer: 0)
+        typealias AX = MacApplicationWindowAccess
+        var restoration = AX.Restoration()
+        try require(!restoration.settled(b.bounds, at: 0)
+                    && !restoration.settled(b.bounds, at: 0.32)
+                    && !restoration.settled(a.bounds, at: 0.4)
+                    && !restoration.settled(nil, at: 0.5)
+                    && !restoration.settled(a.bounds, at: 0.9)
+                    && restoration.settled(a.bounds, at: 1.4),
+                    "Do not capture intermediate or disappearing frames during restoration")
+        let doc = AX.Identity(title: "Doc", bounds: a.bounds)
+        let other = AX.Identity(title: "Other", bounds: a.bounds)
+        let mini = AX.State(identity: doc, minimized: true, canUnminimize: true)
+        let fixed = AX.State(identity: doc, minimized: true, canUnminimize: false)
+        let open = AX.State(identity: doc, minimized: false, canUnminimize: false)
+        let sibling = AX.State(identity: other, minimized: false, canUnminimize: false)
+        try require(AX.restorationIndex(for: doc, candidates: [doc, other], windows: [sibling, mini], hidden: false) == 1
+                    && AX.restorationIndex(for: doc, candidates: [doc], windows: [open], hidden: true) == 0,
+                    "Restore target did not match the unique minimized or hidden window")
+        try require(AX.restorationIndex(for: doc, candidates: [doc], windows: [open], hidden: false) == nil
+                    && AX.restorationIndex(for: doc, candidates: [doc], windows: [fixed], hidden: true) == nil
+                    && AX.restorationIndex(for: doc, candidates: [doc], windows: [mini, mini], hidden: false) == nil
+                    && AX.restorationIndex(for: doc, candidates: [doc, doc], windows: [mini], hidden: false) == nil
+                    && AX.restorationIndex(for: doc, candidates: [other], windows: [mini], hidden: false) == nil,
+                    "Ambiguous, inaccessible or stale restore target")
+        try require(AX.raiseIndex(bounds: a.bounds, title: "Doc", windows: [sibling, open]) == 1
+                    && AX.raiseIndex(bounds: a.bounds, title: "Doc", windows: [open, open]) == nil,
+                    "Raising overlapping documents must require a unique match")
+        let group = MacApplicationLayout.resolve(pid: 7, windowID: nil, display: screen, windows: [a, b, cover])!
+        let single = MacApplicationLayout.resolve(pid: 7, windowID: 5, display: screen, windows: [a, b])!
+        try require(group.crop == CGRect(x: 100, y: 200, width: 1700, height: 700), "Incorrect display-local union or clipping")
+        try require(single.bounds == a.bounds && single.crop == nil, "Window scope accidentally bound to a display crop")
+        try require(MacApplicationLayout.resolve(pid: 7, windowID: 5, display: screen, windows: [b, cover]) == nil,
+                    "A sibling or foreign window replaced a closed target")
+        var tap = RemoteInput(kind: .down)
+        tap.x = 0.4; tap.y = 0.2
+        try require(!group.permits(tap, windows: [a, b, cover]), "A blank area between windows accepted a click")
+        try require(!single.permits(tap, windows: [cover, a, b]), "An obscured window accepted a click")
+        try require(single.permits(tap, windows: [cover, a, b], hitTest: { _ in a.id }), "Click-through overlay blocked a verified window")
+        try require(!single.permits(tap, windows: [a, cover], hitTest: { _ in cover.id }), "AppKit hit a foreign window")
+        try require(!single.permits(tap, windows: [a], hitTest: { _ in nil }), "Missing hit fell back to a window rectangle")
+        try require(!single.permits(.init(kind: .keyDown), windows: [b, a]), "A sibling received focused keyboard input")
+        try require(!single.permits(.init(kind: .switchInputSource), windows: [a]), "Changed global input source")
+        let controls = MacApplicationWindow(id: 10, pid: 7, bounds: CGRect(x: -1694, y: 106, width: 66, height: 20), layer: 0)
+        let outside = MacApplicationWindow(id: 11, pid: 7, bounds: CGRect(x: -450, y: 0, width: 66, height: 20), layer: 0)
+        try require(single.keyboardWindow(in: [controls, a], confirmFocus: { true }) == a
+                    && single.keyboardWindow(in: [controls, a], confirmFocus: nil) == nil
+                    && single.keyboardWindow(in: [controls, a], confirmFocus: { false }) == nil
+                    && single.keyboardWindow(in: [controls, b, a], confirmFocus: { true }) == nil
+                    && single.keyboardWindow(in: [outside, a], confirmFocus: { true }) == nil,
+                    "An overlay needs a real focused document, without skipping a sibling")
+        try require(!single.permits(tap, windows: [controls, a], hitTest: { _ in controls.id }),
+                    "A title-bar decoration received a click meant for the document")
+        let changed = MacApplicationWindow(id: a.id, pid: a.pid, bounds: a.bounds.offsetBy(dx: 1, dy: 0), layer: a.layer)
+        try require(!single.permits(tap, windows: [changed]), "A stale frame mapped to a moved window")
+        try require(!group.permits(tap, windows: [a]), "A stale group retained input after a sibling closed")
+        let noOverlay = ["X": Double.infinity, "Y": Double.infinity, "Width": 0, "Height": 0]
+        try require(!ScreenStreamer.hasPresenterOverlay(nil) && !ScreenStreamer.hasPresenterOverlay(CGRect.zero)
+                    && !ScreenStreamer.hasPresenterOverlay(noOverlay), "Null presenter metadata blocked an ordinary frame")
+        try require(ScreenStreamer.hasPresenterOverlay(a.bounds.dictionaryRepresentation)
+                    && ScreenStreamer.hasPresenterOverlay(["Width": 0]) && ScreenStreamer.hasPresenterOverlay("unknown"),
+                    "A presenter or malformed overlay could cross the selected window")
+        let groupConfig = ScreenStreamer.configuration(width: 1000, height: 800, settings: .init(),
+                                                        framing: .application(group.crop!))
+        let windowConfig = ScreenStreamer.configuration(width: 800, height: 600, settings: .init(), framing: .window)
+        try require(groupConfig.sourceRect == group.crop && windowConfig.ignoreGlobalClipSingleWindow &&
+                    windowConfig.ignoreShadowsSingleWindow && windowConfig.scalesToFit, "Capture geometry changed")
+        let events = EventLog()
+        let scope = MacApplicationInput(layout: single, active: { true }, visible: { [a] }, deliver: { events.post($0) })
+        tap.applicationEpoch = scope.epoch
+        try require(scope.accepts(tap) && scope.acceptsKeyboard(), "Current selection refused valid input")
+        let background = MacApplicationInput(epoch: scope.epoch, layout: single, active: { false },
+                                             visible: { [a] }, deliver: { events.post($0) })
+        try require(!background.accepts(tap) && !background.acceptsKeyboard(), "Inactive app accepted input")
+        let gate = HostInputGate()
+        let permissions = SessionPermissionGate(binding: .init(actorID: "viewer", targetID: "host"), permissions: [.view, .input])
+        gate.update {
+            $0.sessionReady = true
+            $0.canInject = true
+            $0.permissions = permissions
+            $0.application = scope
+            $0.injector = InputInjector(concurrentBounds: a.bounds, isTrusted: { true }, postEvent: { events.post($0) },
+                                        capsLockState: { false }, pointerLocation: { nil })
+        }
+        let permission = gate.authorizeInput(epoch: nil, applicationEpoch: scope.epoch)
+        try require(permission != nil && gate.authorizeInput(epoch: nil) == nil, "Unscoped desktop input was authorized")
+        let stale = HostImmediateInputQueue.Item(input: tap, fromDatagram: true, permission: permission)
+        _ = try gate.receiveImmediate(stale)
+        try require(events.snapshot() == [.leftMouseDown], "Valid mobile tap lost")
+        guard let (target, point, _) = events.target() else { throw CheckFailure("No pointer delivery") }
+        try require(target == Int64(a.id) && abs(point.x - 239.6) < 0.001 && abs(point.y - 79.8) < 0.001,
+                    "Routed mouse event lost its window number or window-local Quartz position")
+        gate.update { $0.application = nil }
+        _ = try gate.receiveImmediate(stale)
+        try require(events.snapshot() == [.leftMouseDown], "An old datagram survived return to the desktop")
+        gate.update { $0.application = scope }
+        permissions.replace(.view)
+        _ = try gate.receiveImmediate(stale)
+        try require(events.snapshot() == [.leftMouseDown], "Revoked input ticket survived")
+        gate.snapshot().injector?.releaseAll()
+        permissions.replace([.view, .input])
+        var wheel = RemoteInput(kind: .scroll)
+        wheel.x = 0.2; wheel.y = 0.75; wheel.deltaY = -23; wheel.applicationEpoch = scope.epoch
+        let current = gate.authorizeInput(epoch: nil, applicationEpoch: scope.epoch)
+        _ = try gate.receiveImmediate(.init(input: wheel, fromDatagram: false, permission: current))
+        try require(events.snapshot().last == .scrollWheel && events.target()?.0 == Int64(a.id)
+                    && events.target()?.2 == -23, "Window routing changed the scroll target or distance: \(String(describing: events.target()))")
+        let queue = HostImmediateInputQueue()
+        var oldMove = RemoteInput(kind: .move)
+        oldMove.applicationEpoch = UUID()
+        _ = queue.enqueue(oldMove, permission: permission) {}
+        oldMove.applicationEpoch = scope.epoch
+        _ = queue.enqueue(oldMove, permission: permission) {}
+        try require(queue.drainItems().items.count == 2, "Pointer moves coalesced across source changes")
+        var typed = try TypeTextRequest(text: "合成文字")
+        typed.applicationEpoch = scope.epoch
+        let decoded = try Wire.readJSON(TypeTextRequest.self, JSONEncoder().encode(typed))
+        try require(decoded.applicationEpoch == scope.epoch, "Scoped typing lost its source")
+        let fallback = MacApplicationSources.label("\n\u{202e}", fallback: "窗口")
+        let bounded = MacApplicationSources.label(String(repeating: "💻", count: 300), fallback: "窗口")
+        try require(fallback == "窗口" && bounded.utf8.count == 256, "Catalog title normalization failed")
+        let sources = MacApplicationSources()
+        try require(sources.effectiveMain10PQ(requested: true), "Desktop HDR was suppressed")
+        try require(!sources.beginCapture(desktop: false, currentMain10PQ: true)
+                    && !sources.beginCapture(desktop: false, currentMain10PQ: false)
+                    && !sources.effectiveMain10PQ(requested: true), "Scoped capture negotiated HDR")
+        try require(sources.beginCapture(desktop: true, currentMain10PQ: false), "A resize lost desktop HDR")
+        _ = sources.beginCapture(desktop: false, currentMain10PQ: true)
+        sources.appliedSettings(requestedMain10PQ: false)
+        try require(!sources.beginCapture(desktop: true, currentMain10PQ: false), "Restored a revoked HDR preference")
+        _ = sources.beginCapture(desktop: false, currentMain10PQ: false)
+        sources.appliedSettings(requestedMain10PQ: true)
+        try require(sources.beginCapture(desktop: true, currentMain10PQ: false), "Lost a new desktop HDR preference")
+        sources.end()
+        let sharing = MacApplicationSharing()
+        try require(sharing.mode == .off && sharing.registrations.isEmpty, "Fresh installation published a catalog")
+        print("PASS synthetic application/window bounds, focus, occlusion, stale input, typing, permission withdrawal and defaults")
     }
 
     private static func require(_ condition: Bool, _ message: String) throws {

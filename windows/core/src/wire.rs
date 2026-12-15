@@ -84,6 +84,7 @@ pub enum MessageKind {
     ControlHandoff = 72,
     SessionMicrophone = 77,
     DesktopTransition = 78,
+    RemoteApplication = 79,
 }
 
 impl MessageKind {
@@ -161,6 +162,7 @@ impl MessageKind {
             72 => Some(Self::ControlHandoff),
             77 => Some(Self::SessionMicrophone),
             78 => Some(Self::DesktopTransition),
+            79 => Some(Self::RemoteApplication),
             _ => None,
         }
     }

@@ -10,6 +10,7 @@ public struct TypeTextRequest: Codable, Equatable, Sendable {
     public let text: String
     public let submitReturn: Bool
     public let cancel: Bool
+    public var applicationEpoch: UUID?
 
     public init(id: UUID = UUID(), text: String, submitReturn: Bool = false) throws {
         let normalized = Self.normalizeLineEndings(text)
@@ -32,7 +33,7 @@ public struct TypeTextRequest: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, text, submitReturn, cancel
+        case id, text, submitReturn, cancel, applicationEpoch
     }
 
     public init(from decoder: Decoder) throws {
@@ -48,6 +49,7 @@ public struct TypeTextRequest: Codable, Equatable, Sendable {
             self.init(cancelID: id)
         } else {
             try self.init(id: id, text: rawText, submitReturn: submitReturn)
+            applicationEpoch = try values.decodeIfPresent(UUID.self, forKey: .applicationEpoch)
         }
     }
 
@@ -56,6 +58,7 @@ public struct TypeTextRequest: Codable, Equatable, Sendable {
         try container.encode(id, forKey: .id)
         if !cancel {
             try container.encode(text, forKey: .text)
+            try container.encodeIfPresent(applicationEpoch, forKey: .applicationEpoch)
         }
         if submitReturn {
             try container.encode(true, forKey: .submitReturn)

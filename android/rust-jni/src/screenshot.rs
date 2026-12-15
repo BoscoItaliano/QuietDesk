@@ -32,6 +32,11 @@ impl Screenshot {
         self.revision += 1;
     }
 
+    pub(super) fn source_changed(&mut self) {
+        self.canvas = None;
+        self.invalidate();
+    }
+
     pub(super) fn reset(&mut self) {
         *self = Self {
             revision: self.revision + 1,
@@ -196,6 +201,11 @@ mod tests {
         let first = state.token(stream, 1280, 720);
         assert_ne!(first, 0);
         assert_eq!(state.token(stream, 1278, 720), 0);
+        state.source_changed();
+        assert_eq!(state.token(stream, 1280, 720), 0);
+        state.observe(&canvas(stream, 1, None));
+        assert_ne!(state.token(stream, 1280, 720), first);
+        assert_ne!(state.token(stream, 1280, 720), 0);
 
         state.permission(permission(2, false));
         assert_eq!(state.token(stream, 1280, 720), 0);

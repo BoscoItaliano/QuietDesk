@@ -50,11 +50,11 @@ final class ConnectionProgressView extends LinearLayout {
                 android.content.res.ColorStateList.valueOf(0x339CB9FF), SessionWidgets.shape(context, SessionPalette.PANEL, 12), null));
         cancel.setOnClickListener(v -> onCancel.run());
         addView(cancel, new LayoutParams(49 * unit, -2));
-        show(false);
+        show(R.string.connect_secure);
     }
 
-    void show(boolean waitingForPicture) {
-        message.setText(waitingForPicture ? R.string.wait_picture : R.string.connect_secure);
+    void show(int messageId) {
+        message.setText(messageId);
         setVisibility(VISIBLE);
     }
 }

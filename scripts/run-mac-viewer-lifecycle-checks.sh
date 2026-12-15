@@ -13,10 +13,12 @@ bin="$("${swift_build[@]}" --show-bin-path)"
 fixture="$(mktemp -d "$root/viewer-check.XXXXXXXX")"
 app="$fixture/MacViewerLifecycleChecks.app"
 mkdir -p "$app/Contents/MacOS" "$fixture/viewer-home/Library"
-cat > "$app/Contents/Info.plist" <<'PLIST'
+# macOS can cache standard preferences by bundle ID across CFFIXED_USER_HOME directories.
+bundle="local.quietdesk.checks.viewer-lifecycle.$(uuidgen)"
+cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>local.quietdesk.checks.viewer-lifecycle</string>
+<key>CFBundleIdentifier</key><string>$bundle</string>
 <key>CFBundleExecutable</key><string>MacViewerLifecycleChecks</string>
 <key>CFBundleName</key><string>QuietDesk Synthetic Viewer Lifecycle Checks</string>
 <key>CFBundlePackageType</key><string>APPL</string>

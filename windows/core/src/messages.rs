@@ -90,6 +90,8 @@ impl StreamSettings {
 pub struct Hello {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capability_negotiation_v1: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application_only_v1: Option<bool>,
     pub version: i64,
     pub name: String,
     #[serde(rename = "deviceID", default, with = "uuid::serde::hyphenated::option", skip_serializing_if = "Option::is_none")]
@@ -234,6 +236,29 @@ impl Hello {
         let size = (2..=8192).contains(&self.width) && (2..=8192).contains(&self.height) && self.width * self.height <= StreamSettings::MAXIMUM_PIXELS as i64;
         if self.version != wire::VERSION || !size || !(1..=60).contains(&self.settings.frames_per_second) || !(1..=30).contains(&self.settings.megabits) {
             return Err(DeskError::invalid("远端版本或画面参数不兼容"));
+        }
+        if self.application_only_v1 == Some(true)
+            && (self.host_platform.as_deref() != Some("macos")
+                || self.media_transport_v1 != Some(true)
+                || self.capability_negotiation_v1 != Some(true)
+                || self.displays.is_some()
+                || self.selected_display_id.is_some()
+                || [
+                    self.display_switching_v1,
+                    self.display_windows_v1,
+                    self.desktop_actions_v1,
+                    self.input_only_v1,
+                    self.input_actions,
+                    self.clipboard_sync,
+                    self.session_unlock_v1,
+                    self.session_effects,
+                    self.remote_audio_v1,
+                    self.session_lock_v1,
+                    self.relative_mouse_v1,
+                ]
+                .contains(&Some(true)))
+        {
+            return Err(DeskError::invalid("仅应用会话声明无效"));
         }
         if let Some(limit) = self.maximum_video_settings {
             limit.validate_control_values()?;
@@ -707,6 +732,8 @@ pub struct TypeTextRequest {
     pub submit_return: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub cancel: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application_epoch: Option<Uuid>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -720,11 +747,11 @@ impl TypeTextRequest {
     pub fn new(text: &str, submit_return: bool) -> Result<Self> {
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
         Self::validate_text(&normalized)?;
-        Ok(Self { id: Uuid::new_v4(), text: normalized, submit_return, cancel: false })
+        Ok(Self { id: Uuid::new_v4(), text: normalized, submit_return, cancel: false, application_epoch: None })
     }
 
     pub fn cancel(id: Uuid) -> Self {
-        Self { id, text: String::new(), submit_return: false, cancel: true }
+        Self { id, text: String::new(), submit_return: false, cancel: true, application_epoch: None }
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -1034,6 +1061,7 @@ mod tests {
     fn hello_omits_unset_capabilities_and_reads_unknown_fields() {
         let hello = Hello {
             capability_negotiation_v1: None,
+            application_only_v1: None,
             version: 1,
             name: "PC".into(),
             device_id: None,
@@ -1097,6 +1125,23 @@ mod tests {
         assert_eq!(parsed.session_termination_v1, Some(true));
         assert_eq!(parsed.live_settings, None);
         parsed.validate().unwrap();
+    }
+
+    #[test]
+    fn application_only_requires_negotiation_and_rejects_desktop_features() {
+        let mut hello: Hello = serde_json::from_str(
+            r#"{"version":1,"name":"Mac","width":640,"height":480,"canControl":true,"hostPlatform":"macos",
+                "settings":{"megabits":12,"longestEdge":1920,"framesPerSecond":30},
+                "mediaTransportV1":true,"capabilityNegotiationV1":true,"applicationOnlyV1":true}"#,
+        )
+        .unwrap();
+        hello.validate().unwrap();
+        assert_eq!(hello.application_only_v1, Some(true));
+        hello.desktop_actions_v1 = Some(true);
+        assert!(hello.validate().is_err());
+        hello.desktop_actions_v1 = None;
+        hello.capability_negotiation_v1 = None;
+        assert!(hello.validate().is_err());
     }
 
     #[test]

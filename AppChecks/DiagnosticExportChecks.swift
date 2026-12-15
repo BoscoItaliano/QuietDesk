@@ -21,6 +21,15 @@ struct DiagnosticExportChecks {
             }
         }
         guard !inconsistent.withLock({ $0 }) else { throw CheckError.invalidExport }
+        for platform in [DiagnosticExport.Platform.macOS, .iOS] {
+            let session = DiagnosticExportRecorder.begin(platform: platform, environment: .loopback)
+            session.connected(hello: Hello(name: "Test", width: 640, height: 480, settings: StreamSettings(), canControl: false))
+            let desktop = DiagnosticExportRecorder.snapshot(platform: platform)
+            guard desktop.width == 640, desktop.height == 480 else { throw CheckError.invalidExport }
+            session.connected(hello: .applicationPicker(name: "Test", settings: StreamSettings(), canControl: true, deviceID: nil))
+            let picker = DiagnosticExportRecorder.snapshot(platform: platform)
+            guard picker.state == .connected, picker.width == nil, picker.height == nil else { throw CheckError.invalidExport }
+        }
         let syntheticWindow = PerformanceSummary(metric: .decode, unit: .microseconds,
                                                  count: 1, minimum: 1, maximum: 1, mean: 1, p95UpperBound: 1,
                                                  worstIdentifier: 987654321, windowMilliseconds: 5)

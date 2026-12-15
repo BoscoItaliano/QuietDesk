@@ -29,6 +29,7 @@ struct MobileOperationsPanel: View {
     let onFullscreen: () -> Void
     let onCompact: () -> Void
     let onPassword: () -> Void
+    let onApplications: () -> Void
     let onSystemAction: (RemoteDesktopAction) -> Void
     let onMessage: (String) -> Void
     let onScreenshot: (() -> Void)?
@@ -56,7 +57,7 @@ struct MobileOperationsPanel: View {
     private let edges = [1280, 1920, 2560, 3840, StreamSettings.nativeLongestEdge]
 
     private var title: String { session.hostName.isEmpty ? QuietDeskText.text("远程桌面") : session.hostName }
-    private var hasUnlockRow: Bool { session.supportsSessionUnlock && session.effectiveCanControl }
+    private var hasUnlockRow: Bool { !session.remoteApplications.scoped && session.supportsSessionUnlock && session.effectiveCanControl }
     private var hasSecurityPage: Bool {
         (!session.viewOnly && session.supportsSessionEffects) || hasUnlockRow || session.effectiveCanControl
     }
@@ -198,6 +199,13 @@ struct MobileOperationsPanel: View {
             .accessibilityLabel(QuietDeskText.format("%@：%@", QuietDeskText.text("连接详情"), title))
             .accessibilityValue(status + "，" + usage)
             .accessibilityIdentifier("连接详情")
+            if session.remoteApplications.available {
+                SessionCard {
+                    SessionRow(title: "远程应用", value: session.remoteApplications.selection?.name ?? "", chevron: true,
+                               action: onApplications)
+                        .disabled(session.remoteApplications.busy)
+                }
+            }
             section("快捷操作")
             ScrollView(.horizontal) {
                 HStack(spacing: 9) {
@@ -323,10 +331,10 @@ struct MobileOperationsPanel: View {
                     }
                 }
             }
-            if !session.displays.isEmpty || session.hostSupportsLiveSettings {
+            if !session.remoteApplications.scoped && !session.displays.isEmpty || session.hostSupportsLiveSettings {
                 section("多显示屏管理")
                 SessionCard {
-                    ForEach(Array(session.displays.enumerated()), id: \.element.id) { index, display in
+                    ForEach(Array((session.remoteApplications.scoped ? [] : session.displays).enumerated()), id: \.element.id) { index, display in
                         if index > 0 { SessionDivider() }
                         SessionRadioRow(title: QuietDeskText.format("显示屏 %lld（%@）", Int64(index + 1), display.name),
                                         selected: display.id == session.selectedDisplayID) {
@@ -334,7 +342,7 @@ struct MobileOperationsPanel: View {
                         }
                     }
                     if session.hostSupportsLiveSettings {
-                        if !session.displays.isEmpty { SessionDivider() }
+                        if !session.remoteApplications.scoped && !session.displays.isEmpty { SessionDivider() }
                         SessionRow(title: "分辨率", value: "\(session.videoWidth) × \(session.videoHeight)", chevron: true) {
                             page = .resolution
                         }
@@ -466,7 +474,7 @@ struct MobileOperationsPanel: View {
                     SessionRow(title: "剪贴板与文件", chevron: true) { page = .clipboard }
                     SessionDivider()
                 }
-                if session.effectiveCanControl && session.supportsInputActions {
+                if session.effectiveCanControl && session.supportsInputActions && !session.remoteApplications.scoped {
                     SessionRow(title: "切换远端输入源") { session.sendInputAction(.switchInputSource) }
                     SessionDivider()
                 }

@@ -10,9 +10,11 @@ private struct OfflineBridge: AccountKernelBridge {
 @MainActor
 private struct MacViewerLifecycleChecks {
     static func main() throws {
-        let bundle = "local.quietdesk.checks.viewer-lifecycle"
+        let prefix = "local.quietdesk.checks.viewer-lifecycle."
         let home = Bundle.main.bundleURL.deletingLastPathComponent().appending(path: "viewer-home")
-        guard Bundle.main.bundleIdentifier == bundle, AppDataLocation.folderName() == "QuietDesk-" + bundle,
+        guard let bundle = Bundle.main.bundleIdentifier, bundle.hasPrefix(prefix),
+              UUID(uuidString: String(bundle.dropFirst(prefix.count))) != nil,
+              AppDataLocation.folderName() == "QuietDesk-" + bundle,
               URL.applicationSupportDirectory.resolvingSymlinksInPath().path.hasPrefix(home.resolvingSymlinksInPath().path + "/") else {
             throw DeskError.invalid("Viewer checks require their isolated fixture bundle and home")
         }
@@ -33,6 +35,7 @@ private struct MacViewerLifecycleChecks {
                                                           snapshot: snapshot))
         let models = DeskModels(services: services)
         try checkDisplayRetry(models, peer: peer)
+        try checkApplicationRetry(models, peer: peer)
         try checkTransportPreferences(models, peer: peer, endpoint: node.endpoint())
         try checkFileReview(models, peer: peer)
         try checkAccountRecordRecency(models, peer: peer)
@@ -76,6 +79,25 @@ private struct MacViewerLifecycleChecks {
         let notice = idle.viewerPausePresentation(mayView: true, status: idle.viewerAcknowledgedPauseStatus)
         try require(notice.title == "空闲暂停" && notice.canResume, "A true idle pause lost its resume action")
         print("PASS input-only withdrawal, late acknowledgement, permission notices, idle action and fresh-frame gate")
+    }
+
+    private static func checkApplicationRetry(_ models: DeskModels, peer: AccountPeerState) throws {
+        let hub = models.viewer
+        hub.viewerApplicationOnly = true
+        let launch = hub.prepareAccountLaunch(peer)
+        hub.viewerApplicationOnly = false
+        guard let launch, launch.applicationOnly, hub.prepareAccountLaunch(peer)?.applicationOnly == false else {
+            throw DeskError.invalid("Missing per-launch app-only setting")
+        }
+        let viewer = DeskModel(mode: .viewer, services: models.services)
+        viewer.startLaunchedSession(launch)
+        viewer.stop(reason: "Synthetic interruption")
+        viewer.viewerApplicationOnly = false
+        viewer.retryLastSessionLaunch()
+        try require(viewer.usesApplicationOnly && viewer.canvas.requiresDisplayWindowBinding
+                    && viewer.displayWindowLaunch == nil, "Retry downgraded to a desktop")
+        viewer.stop(reason: "Synthetic cleanup")
+        print("PASS app-only account launch, isolation, retry and display-window restriction")
     }
 
     private static func checkDisplayRetry(_ models: DeskModels, peer: AccountPeerState) throws {

@@ -1,6 +1,7 @@
 //! The viewer side of a session: the role of `DeskModel.handleViewer` in the macOS application, for a
 //! viewer that negotiates its media paths and platform capabilities with the host.
 
+mod application;
 mod quality;
 
 use crate::audio::{self, AudioPacket};
@@ -25,6 +26,7 @@ use crate::messages::{
 };
 use crate::peer::{PeerEvent, PeerHandle, input_echo};
 use crate::reliability::{Attempt, AttemptProgress};
+use crate::remote_application::{ApplicationRequest, ApplicationResponse};
 use crate::session_permissions::SessionPermission;
 use crate::session_recording::{RecordingSample, RecordingStatus, RecordingTrack, RecordingWriter};
 use crate::session_tools::{SessionToolCommand, SessionToolEvent, ViewerTools};
@@ -63,6 +65,11 @@ fn initial_hello(message: &Message) -> Result<Hello> {
 
 /// Confirms the first application message before an embedded-node attempt commits to its route.
 pub async fn read_initial_hello<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> Result<Message> {
+    read_viewer_hello(stream, false).await
+}
+
+/// Verify the requested scope before committing to a direct, relay or account route.
+pub async fn read_viewer_hello<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S, require_application_only: bool) -> Result<Message> {
     tokio::time::timeout(HELLO_TIMEOUT, async {
         loop {
             let message = wire::read_message(stream).await?.ok_or_else(|| DeskError::Network("对方已断开连接".into()))?;
@@ -73,7 +80,10 @@ pub async fn read_initial_hello<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut 
                 }
                 MessageKind::Pong => {}
                 _ => {
-                    initial_hello(&message)?;
+                    let hello = initial_hello(&message)?;
+                    if require_application_only && hello.application_only_v1 != Some(true) {
+                        return Err(DeskError::invalid("对端不支持仅应用模式，已停止连接"));
+                    }
                     return Ok(message);
                 }
             }
@@ -125,6 +135,7 @@ pub enum ViewerCommand {
     },
     VideoScenario(VideoScenario),
     SelectDisplay(u32),
+    RemoteApplication(ApplicationRequest),
     RemoteAudio(bool),
     SendClipboard(String),
     RequestClipboard,
@@ -176,6 +187,7 @@ pub enum CollaborationCommand {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ViewerEvent {
     Connected {
+        application_only: bool,
         name: String,
         device_id: Option<Uuid>,
         can_control: bool,
@@ -302,6 +314,8 @@ pub trait ViewerPlatform {
     fn manages_collaboration(&self) -> bool {
         false
     }
+    fn remote_application(&mut self, _response: &ApplicationResponse, _waiting: bool) {}
+    fn remote_application_ready(&mut self) {}
     fn collaboration_negotiated(&mut self, _capabilities: &SessionCapabilities) {}
     fn collaboration_canvas(&mut self, _canvas: Option<VideoStreamState>) {}
     fn collaboration_effects(&mut self, _effects: Vec<Effect>) {}
@@ -449,6 +463,7 @@ struct ViewerSession<'a, P: ViewerPlatform> {
     display_request: Option<(Uuid, u32, Instant)>,
     display_window: Option<DisplayWindow>,
     display_window_confirmed: bool,
+    application: application::ApplicationViewer,
     pending_settings: Option<SettingsRequest>,
     pending_pause: Option<(Uuid, Instant)>,
     tracks_tool_replies: bool,
@@ -457,7 +472,7 @@ struct ViewerSession<'a, P: ViewerPlatform> {
     pending_desktop_actions: VecDeque<(DesktopActionRequest, Instant)>,
     paused: bool,
     input_reply_deadline: Option<Instant>,
-    queued_input: VecDeque<(RemoteInput, bool)>,
+    queued_input: VecDeque<(RemoteInput, bool, Option<Uuid>)>,
     input_echo_sequence: u32,
     pointer_sequence: u64,
     waiting_for_input_echo: bool,
@@ -547,6 +562,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         display_request: None,
         display_window,
         display_window_confirmed: false,
+        application: Default::default(),
         pending_settings: None,
         pending_pause: None,
         pending_type_text: None,
@@ -579,6 +595,7 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
         let media_by = session.media.as_ref().and_then(ViewerMedia::deadline);
         let quality_by = session.adaptive.as_ref().and_then(AdaptiveQuality::deadline);
         let cursor_by = session.pending_cursor.map(|(_, deadline)| deadline);
+        let application_by = session.application.deadline;
         let display_by = session.display_request.map(|(_, _, deadline)| deadline);
         let input_by = session.input_reply_deadline;
         let typing_by = session.pending_type_text.filter(|_| session.tracks_tool_replies).map(|(_, deadline)| deadline);
@@ -680,6 +697,9 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
             _ = tokio::time::sleep_until(cursor_by.unwrap_or(hello_by)), if cursor_by.is_some() => {
                 Err(DeskError::Network("光标模式切换超时，重新建立会话".into()))
             }
+            _ = tokio::time::sleep_until(application_by.unwrap_or(hello_by)), if application_by.is_some() => {
+                Err(DeskError::invalid("远程应用画面未就绪，连接已结束"))
+            }
             _ = tokio::time::sleep_until(display_by.unwrap_or(hello_by)), if display_by.is_some() => {
                 if session.display_window.is_some() {
                     Err(DeskError::invalid("分窗显示器切换超时"))
@@ -718,6 +738,10 @@ pub(crate) async fn run_attempt<P: ViewerPlatform>(
                 {
                     end = ViewerEnd::from(termination);
                 }
+            }
+            if session.application.scoped() {
+                // Reconnecting cannot recover a connection-local window and would expose the desktop.
+                end.retryable = false;
             }
             if session.host_ended {
                 end.host_ended = true;
@@ -880,6 +904,13 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             }
             MessageKind::CapabilityOffer => {
                 self.capabilities.receive(&message.payload)?;
+                if self.application.application_only
+                    && ![SessionCapability::ApplicationOnly, SessionCapability::SessionPermissions, SessionCapability::RemoteApplication]
+                        .iter()
+                        .all(|cap| self.capabilities.supports(*cap))
+                {
+                    return Err(DeskError::invalid("对端不支持仅应用模式，已停止连接"));
+                }
                 if self.scenario.is_some() && self.capabilities.supports(SessionCapability::QualityPreset) {
                     // Hello may have required an immediate numeric answer while the offer was in flight.
                     self.negotiated_preset_due = true;
@@ -903,6 +934,22 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                         self.collaboration = Some(receiver);
                     }
                 }
+            }
+            MessageKind::RemoteApplication if self.capabilities.supports(SessionCapability::RemoteApplication) => {
+                let response = ApplicationResponse::read(&message)?;
+                match self.application.receive(&response)? {
+                    application::Update::Ignore => return Ok(()),
+                    application::Update::Forward => {}
+                    application::Update::Rebind => {
+                        self.canvas = None;
+                        self.platform.collaboration_canvas(None);
+                        self.sync_collaboration();
+                    }
+                }
+                if self.application.blocks_input() && matches!(response, ApplicationResponse::State { .. }) {
+                    self.release_application_input()?;
+                }
+                self.platform.remote_application(&response, self.application.waiting());
             }
             MessageKind::ControlHandoff if self.supports_handoff() => {
                 match message.read_json::<ControlHandoffSignal>()? {
@@ -940,6 +987,12 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     };
                     self.platform.event(ViewerEvent::Tool(event));
                     if let Some(grants) = permissions {
+                        if self.application.application_only {
+                            if !self.tools.allowed(SessionPermission::VIEW) {
+                                return Err(DeskError::invalid("应用观看授权已结束"));
+                            }
+                            self.application.access_granted();
+                        }
                         if !self.print_allowed() {
                             let effects = self.pdf_print.close(pdf_print::Outcome::Cancelled, true);
                             self.print_effects(effects)?;
@@ -966,6 +1019,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 let notice = self.tools.receive_recording(&message, self.peer, |track| self.platform.open_recording(track));
                 self.report_recording(notice)?;
             }
+            MessageKind::Video if self.application.application_only => return Err(DeskError::invalid("仅应用模式不能接收未绑定的视频")),
             MessageKind::Video => {
                 let packet = VideoPacket::decode(&message.payload)?;
                 if let Some(media) = &mut self.media {
@@ -996,7 +1050,11 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 }
                 self.update_media(|media| media.control(&control, Instant::now()))?;
             }
-            MessageKind::DisplayControl if hello.display_switching_v1 == Some(true) => self.receive_displays(DisplayControl::read(&message)?)?,
+            MessageKind::DisplayControl if hello.display_switching_v1 == Some(true) || self.application.application_only => {
+                if !self.application.needs_selection() {
+                    self.receive_displays(DisplayControl::read(&message)?)?;
+                }
+            }
             MessageKind::MediaFrame => self.update_media(|media| media.frame(&message.payload, Instant::now()))?,
             MessageKind::CursorControl | MessageKind::CursorPosition | MessageKind::CursorShape
                 if hello.independent_cursor_v1 == Some(true) && self.media.is_some() =>
@@ -1111,9 +1169,9 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     }
                     self.input_reply_deadline = None;
                     self.platform.event(ViewerEvent::InputStatus(feedback));
-                    while self.queued_input.front().is_some_and(|(next, _)| self.input_reply_deadline.is_none() || next.kind.action().is_none()) {
-                        let (input, flush) = self.queued_input.pop_front().unwrap();
-                        self.send_input(input, flush)?;
+                    while self.queued_input.front().is_some_and(|(next, ..)| self.input_reply_deadline.is_none() || next.kind.action().is_none()) {
+                        let (input, flush, epoch) = self.queued_input.pop_front().unwrap();
+                        self.send_input(input, flush, epoch)?;
                     }
                 }
             }
@@ -1259,12 +1317,37 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 return Err(DeskError::invalid("对端无法共享所选分窗显示器"));
             }
         }
+        let application_only = hello.application_only_v1 == Some(true);
+        if application_only {
+            self.application.require_selection();
+        }
+        if application_only
+            && (self.display_window.is_some()
+                || !self.platform.requests_presentation_binding()
+                || !self.platform.session_capabilities().contains(&SessionCapability::ApplicationOnly))
+        {
+            return Err(DeskError::invalid("当前连接不支持仅应用模式"));
+        }
         let tool_capabilities: &[SessionCapability] = &self
             .platform
             .session_capabilities()
             .iter()
             .copied()
-            .chain(self.tracks_desktop_action_replies.then_some(SessionCapability::PowerActionOutcome))
+            .filter(|cap| {
+                if application_only {
+                    use SessionCapability::*;
+                    return matches!(cap, ApplicationOnly | SessionPermissions | RemoteApplication | QualityPreset);
+                }
+                if *cap == SessionCapability::ApplicationOnly {
+                    return false;
+                }
+                *cap != SessionCapability::RemoteApplication
+                    || (self.display_window.is_none()
+                        && hello.display_switching_v1 == Some(true)
+                        && hello.media_transport_v1 == Some(true)
+                        && hello.host_platform.as_deref() == Some("macos"))
+            })
+            .chain((!application_only && self.tracks_desktop_action_replies).then_some(SessionCapability::PowerActionOutcome))
             .collect::<Vec<_>>();
         self.capabilities = SessionCapabilities::viewer(hello.capability_negotiation_v1 == Some(true), tool_capabilities);
         if let Some(offer) = self.capabilities.initial_offer() {
@@ -1283,6 +1366,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             self.confirmed_quality = (self.desired, self.scenario);
         }
         self.platform.event(ViewerEvent::Connected {
+            application_only,
             remote_audio: self.audio.supported,
             clipboard_sync: self.clipboard.is_some(),
             name: device_display_name(&hello.name),
@@ -1324,10 +1408,10 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         if hello.control_status_updates == Some(true) {
             self.peer.send(&Message::empty(MessageKind::ControlStatus))?;
         }
-        if hello.display_switching_v1 == Some(true) {
+        if hello.display_switching_v1 == Some(true) || application_only {
             self.displays = hello.displays.take().unwrap_or_default();
             self.selected_display = hello.selected_display_id.or_else(|| self.displays.first().map(|display| display.id));
-            if self.display_window.is_none() {
+            if self.display_window.is_none() && !application_only {
                 self.display_event(None);
             }
             let subscription = if self.platform.requests_presentation_binding() && hello.host_platform.as_deref() == Some("macos") {
@@ -1436,7 +1520,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         if self.display_window_confirmed && self.display_window.map(|display| display.id) != Some(selected) {
             return Err(DeskError::invalid("分窗显示器已变化"));
         }
-        if self.mobile_collaboration.is_some()
+        if (self.mobile_collaboration.is_some() || self.application.application_only)
             && let Some(state) = state
             && let Some(generation) = state.canvas_generation
         {
@@ -1730,7 +1814,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
     }
 
     fn accepts_packet(&mut self, packet: &VideoPacket, opening: bool) -> Result<bool> {
-        if self.awaiting_h264 {
+        if self.awaiting_h264 || self.application.needs_selection() {
             return Ok(false);
         }
         // The first media keyframe can arrive before the initial settings result.
@@ -1906,6 +1990,40 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         Ok(())
     }
 
+    fn release_application_input(&mut self) -> Result<()> {
+        self.cancel_input_replies(true)?;
+        if let Some((id, _)) = self.pending_type_text.take() {
+            self.peer.send(&Message::json(MessageKind::TypeTextRequest, &TypeTextRequest::cancel(id))?)?;
+            self.platform.event(ViewerEvent::TypeTextResult(TypeTextResult { id, typed_count: 0, cancelled: true, error: None }));
+        }
+        Ok(())
+    }
+
+    fn application_request(&mut self, request: ApplicationRequest) -> Result<()> {
+        if !self.capabilities.supports(SessionCapability::RemoteApplication) || !self.capabilities.supports(SessionCapability::SessionPermissions) {
+            return Ok(());
+        }
+        let available = self.permits(SessionPermission::VIEW)
+            && !self.paused
+            && self.pending_pause.is_none()
+            && self.display_request.is_none()
+            && self.pending_desktop_actions.is_empty();
+        let may_launch = self.hello.as_ref().is_some_and(|hello| hello.can_control) && self.permits(SessionPermission::INPUT);
+        match self.application.begin(&request, available, may_launch) {
+            Ok(true) => {
+                if matches!(request, ApplicationRequest::Select { .. } | ApplicationRequest::Desktop { .. }) {
+                    self.release_application_input()?;
+                }
+                self.peer.send(&request.message()?)
+            }
+            Ok(false) => Ok(()),
+            Err(error) => {
+                self.platform.remote_application(&error, self.application.waiting());
+                Ok(())
+            }
+        }
+    }
+
     fn command(&mut self, command: ViewerCommand) -> Result<()> {
         match command {
             ViewerCommand::CancelPdfPrint(id) => {
@@ -1965,7 +2083,8 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 self.report_handoff();
                 self.peer.send(&Message::json(MessageKind::ControlHandoff, &signal)?)
             }
-            ViewerCommand::SelectDisplay(id) if self.display_window.is_none() => self.select_display(id, false),
+            ViewerCommand::RemoteApplication(request) => self.application_request(request),
+            ViewerCommand::SelectDisplay(id) if self.display_window.is_none() && !self.application.scoped() => self.select_display(id, false),
             ViewerCommand::SelectDisplay(_) => Ok(()),
             ViewerCommand::RemoteAudio(enabled) => {
                 let playing = self.audio.playing();
@@ -1990,6 +2109,9 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 self.peer.send(&Message::empty(MessageKind::RequestClipboard))
             }
             ViewerCommand::Pause(paused) => {
+                if self.application.needs_selection() {
+                    return Ok(());
+                }
                 if !self.hello.as_ref().is_some_and(|hello| hello.session_pause == Some(true)) || self.pending_pause.is_some() {
                     return Ok(());
                 }
@@ -2007,11 +2129,16 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 if self.tracks_tool_replies && self.pending_type_text.is_some() {
                     return Ok(());
                 }
-                let available = hello.can_control && !self.paused && hello.type_text_v1 == Some(true) && self.permits(SessionPermission::INPUT);
+                let available = hello.can_control
+                    && !self.application.blocks_input()
+                    && !self.paused
+                    && hello.type_text_v1 == Some(true)
+                    && self.permits(SessionPermission::INPUT);
                 if !available && !self.tracks_tool_replies {
                     return Ok(());
                 }
-                let req = TypeTextRequest::new(&text, submit_return)?;
+                let mut req = TypeTextRequest::new(&text, submit_return)?;
+                req.application_epoch = self.application.epoch();
                 if !available || self.tracks_tool_replies && self.pending_pause.is_some() {
                     self.platform.event(ViewerEvent::TypeTextResult(TypeTextResult {
                         id: req.id,
@@ -2050,7 +2177,7 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             }
             ViewerCommand::UnlockSession(password) => {
                 let Some(hello) = &self.hello else { return Ok(()) };
-                if hello.session_unlock_v1 != Some(true) || !hello.can_control || self.control_withdrawn {
+                if self.application.scoped() || hello.session_unlock_v1 != Some(true) || !hello.can_control || self.control_withdrawn {
                     return Ok(());
                 }
                 let req = SessionUnlockRequest::new(&password)?;
@@ -2065,7 +2192,8 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                     return Ok(());
                 }
                 let req = DesktopActionRequest { id: Uuid::new_v4(), action };
-                let available = hello.can_control && action.supported_by(hello) && self.permits(action.required_session_permissions());
+                let available =
+                    !self.application.scoped() && hello.can_control && action.supported_by(hello) && self.permits(action.required_session_permissions());
                 if !self.tracks_desktop_action_replies && !available {
                     return Ok(());
                 }
@@ -2150,6 +2278,9 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
     fn sync_collaboration(&mut self) {
         let now = self.collaboration_now();
         let canvas = self.visible_canvas().unwrap_or(0);
+        if canvas != 0 && self.application.presented() {
+            self.platform.remote_application_ready();
+        }
         if let Some(receiver) = &mut self.mobile_collaboration {
             let snapshot = self.tools.snapshot();
             let revision = snapshot.map_or(0, |snapshot| snapshot.revision);
@@ -2281,6 +2412,13 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
         if !hello.can_control || !self.permits(SessionPermission::INPUT) || self.paused || self.pending_pause.is_some() || self.display_request.is_some() {
             return Ok(());
         }
+        if self.application.blocks_input()
+            || (self.application.scoped() && (input.relative_mouse == Some(true) || input.kind == crate::messages::InputKind::SwitchInputSource))
+        {
+            return Ok(());
+        }
+        // Scope belongs to this session's queue, never to the platform's generic input event.
+        let epoch = self.application.epoch();
         if input.relative_mouse == Some(true) && hello.relative_mouse_v1 != Some(true) {
             return Ok(());
         }
@@ -2298,14 +2436,17 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
             if self.queued_input.len() == crate::input::INPUT_QUEUE_CAPACITY {
                 return self.input_timeout();
             }
-            self.queued_input.push_back((input, flush));
+            self.queued_input.push_back((input, flush, epoch));
             Ok(())
         } else {
-            self.send_input(input, flush)
+            self.send_input(input, flush, epoch)
         }
     }
 
-    fn send_input(&mut self, mut input: RemoteInput, flush: bool) -> Result<()> {
+    fn send_input(&mut self, mut input: RemoteInput, flush: bool, epoch: Option<Uuid>) -> Result<()> {
+        if self.application.blocks_input() || epoch != self.application.epoch() {
+            return Ok(());
+        }
         if input.kind.action().is_some() {
             self.input_reply_deadline = Some(Instant::now() + INPUT_REPLY_TIMEOUT);
         }
@@ -2315,7 +2456,18 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 self.pointer_sequence = sequence;
             }
         }
-        let message = Message::json(MessageKind::Input, &input)?;
+        let message = if let Some(epoch) = epoch {
+            #[derive(serde::Serialize)]
+            struct ScopedInput<'a> {
+                #[serde(flatten)]
+                input: &'a RemoteInput,
+                #[serde(rename = "applicationEpoch")]
+                epoch: Uuid,
+            }
+            Message::json(MessageKind::Input, &ScopedInput { input: &input, epoch })?
+        } else {
+            Message::json(MessageKind::Input, &input)?
+        };
         if !flush
             && input.is_sequenced_motion()
             && message.payload.len() < crate::datagram_transport::MAX_DATAGRAM
@@ -2375,6 +2527,22 @@ mod tests {
                 PeerEvent::Message(message) => return message,
                 PeerEvent::RoundTrip(_) | PeerEvent::AssistanceInput(..) => {}
                 PeerEvent::Closed(error) => panic!("session ended before expected message: {error}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn application_only_requires_a_matching_hello_before_route_confirmation() {
+        for requested in [true, false] {
+            for enforced in [true, false] {
+                let (mut stream, mut viewer) = tokio::io::duplex(2048);
+                let hello = serde_json::json!({
+                    "version":1, "name":"Synthetic Mac", "width":640, "height":480, "canControl":true, "hostPlatform":"macos",
+                    "settings":{"megabits":12,"longestEdge":1920,"framesPerSecond":30},
+                    "mediaTransportV1":true, "capabilityNegotiationV1":true, "applicationOnlyV1":enforced
+                });
+                stream.write_all(&Message::json(MessageKind::Hello, &hello).unwrap().framed().unwrap()).await.unwrap();
+                assert_eq!(read_viewer_hello(&mut viewer, requested).await.is_ok(), !requested || enforced);
             }
         }
     }

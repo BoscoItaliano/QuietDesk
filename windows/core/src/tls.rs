@@ -25,6 +25,7 @@ const FILE_IDENTITY: &[u8] = b"quietdesk-files-v1";
 const CIPHER_SUITE: &str = "PSK-AES128-GCM-SHA256";
 /// The role a viewer may name for its control connection; a connection without ALPN is a control connection too.
 const CONTROL_PROTOCOL: &[u8] = b"\x13quietdesk-control/1";
+const APPLICATION_PROTOCOL: &[u8] = b"\x0fquietdesk-app/1";
 const MAPPING_PROTOCOL: &[u8] = b"\x13quietdesk-mapping/1";
 const FILE_PROTOCOL: &[u8] = b"\x11quietdesk-files/1";
 
@@ -124,6 +125,26 @@ pub async fn dial_device(host: &str, port: u16, key: &PairingKey, approved: Opti
         Some(id) => connect_trusted_on(tcp, id, key).await,
         None => connect_on(tcp, key).await,
     }
+}
+
+/// Connect over an already resolved local bridge, without applying a second proxy.
+pub async fn connect_application(host: &str, port: u16, key: &PairingKey, approved: Option<Uuid>) -> Result<SecureStream> {
+    connect_application_on(dial((host, port)).await?, key, approved).await
+}
+
+/// An explicitly requested app-only connection never retries with the ordinary desktop role.
+pub async fn connect_application_on(tcp: TcpStream, key: &PairingKey, approved: Option<Uuid>) -> Result<SecureStream> {
+    let stream = if let Some(id) = approved {
+        let context = client_context(key, Some(APPLICATION_PROTOCOL), approved_identity(id).as_bytes())?;
+        connect_prefixed(tcp, id, &context).await?
+    } else {
+        let context = client_context(key, Some(APPLICATION_PROTOCOL), IDENTITY)?;
+        handshake(&context, tcp, false).await?
+    };
+    if stream.ssl().selected_alpn_protocol() != Some(&APPLICATION_PROTOCOL[1..]) {
+        return Err(DeskError::invalid("对端不支持仅应用模式，已停止连接"));
+    }
+    Ok(stream)
 }
 
 /// Proves the existing pairing key on an established TCP transport.
@@ -463,6 +484,25 @@ mod tests {
             acceptor.accept(tcp).await
         };
         tokio::join!(server, connect("127.0.0.1", port, client_key))
+    }
+
+    #[tokio::test]
+    async fn application_only_does_not_fall_back_to_a_legacy_control_connection() {
+        let key = PairingKey::generate().unwrap();
+        for supported in [false, true] {
+            let mut server = Acceptor::server_context_with_identity(&key, IDENTITY).unwrap();
+            if supported {
+                server.set_alpn_select_callback(|_, offered| openssl::ssl::select_next_proto(APPLICATION_PROTOCOL, offered).ok_or(AlpnError::ALERT_FATAL));
+            }
+            let server = server.build();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let host = async { handshake(&server, listener.accept().await.unwrap().0, true).await };
+            let client = async { connect_application_on(TcpStream::connect(address).await.unwrap(), &key, None).await };
+            let (host, client) = tokio::join!(host, client);
+            assert!(host.is_ok());
+            assert_eq!(client.is_ok(), supported);
+        }
     }
 
     #[tokio::test]

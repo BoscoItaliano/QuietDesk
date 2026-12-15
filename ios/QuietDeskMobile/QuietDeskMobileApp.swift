@@ -25,6 +25,7 @@ final class MobileHomeViewModel: ObservableObject {
     @Published var searchText: String = ""
     @Published var alertMessage: String?
     @Published var activeSession: MobileViewerSession?
+    @Published var applicationOnly = false
 
     let store: MobileDeviceStore
     let relayStore: MobileRelayStore
@@ -146,7 +147,7 @@ final class MobileHomeViewModel: ObservableObject {
             relayCertificate: relayCredentials?.certificate,
             relayLeafPin: relayCredentials?.leafPin,
             accountRelayID: record.accountRelayID ?? relayCredentials?.accountRelayID,
-            relayPeerAssist: relayAssist
+            relayPeerAssist: relayAssist, applicationOnly: applicationOnly
         ))
     }
 
@@ -165,7 +166,7 @@ final class MobileHomeViewModel: ObservableObject {
             host: address.canonicalAddress, port: 5908, key: nil,
             preferredSettings: preferences?.videoSettings, preferredChroma: preferences?.chromaSubsampling,
             udpEnabled: preferences.map { !store.isTCPOnly($0.id) } ?? true,
-            autoReconnect: true
+            autoReconnect: true, applicationOnly: applicationOnly
         ), address: address, secret: secret)
     }
 
@@ -197,7 +198,8 @@ final class MobileHomeViewModel: ObservableObject {
         session.start(MobileViewerSession.Target(
             displayTitle: peer.name, host: address.canonicalAddress, port: 5908, key: nil,
             preferredSettings: preferences?.videoSettings, preferredChroma: preferences?.chromaSubsampling,
-            udpEnabled: preferences.map { !store.isTCPOnly($0.id) } ?? true, accountDeviceID: peer.uuid
+            udpEnabled: preferences.map { !store.isTCPOnly($0.id) } ?? true, accountDeviceID: peer.uuid,
+            applicationOnly: applicationOnly
         ))
     }
 

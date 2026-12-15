@@ -109,20 +109,23 @@ public final class SessionActivity extends Activity implements TouchInputControl
                 && java.util.Objects.equals(teamOwner, owner.optString("id")) && teamEpoch == state.optLong("directoryEpoch");
     }
     public static final String EXTRA_RECORD_ID = "record_id";
+    public static final String EXTRA_APPLICATION_ONLY = "application_only";
 
     private static volatile int activeSessionCount = 0;
     private static volatile long lastSessionEndedElapsedMs = 0L;
 
-    public static void launchDevice(Activity activity, DeviceRoute route, String name, String recordId, boolean viewOnly) {
+    public static void launchDevice(Activity activity, DeviceRoute route, String name, String recordId, boolean viewOnly, boolean applicationOnly) {
         activity.startActivity(route.put(new Intent(activity, SessionActivity.class))
                 .putExtra(EXTRA_ACCOUNT_NID, route.nid()).putExtra(EXTRA_ACCOUNT_NAME, name)
-                .putExtra(EXTRA_RECORD_ID, recordId).putExtra("viewOnly", viewOnly));
+                .putExtra(EXTRA_RECORD_ID, recordId).putExtra("viewOnly", viewOnly)
+                .putExtra(EXTRA_APPLICATION_ONLY, applicationOnly));
         activity.overridePendingTransition(R.anim.qd_sheet_in, R.anim.qd_route_hold);
     }
 
-    public static void launchAccount(Activity activity, int nid, String name, String recordId, String secret) {
+    public static void launchAccount(Activity activity, int nid, String name, String recordId, String secret, boolean applicationOnly) {
         Intent intent = new Intent(activity, SessionActivity.class)
-                .putExtra(EXTRA_ACCOUNT_NID, nid).putExtra(EXTRA_ACCOUNT_NAME, name).putExtra(EXTRA_RECORD_ID, recordId);
+                .putExtra(EXTRA_ACCOUNT_NID, nid).putExtra(EXTRA_ACCOUNT_NAME, name).putExtra(EXTRA_RECORD_ID, recordId)
+                .putExtra(EXTRA_APPLICATION_ONLY, applicationOnly);
         if (secret != null) {
             String token = java.util.UUID.randomUUID().toString();
             idLaunch.set(new IDLaunch(token, secret));
@@ -274,7 +277,12 @@ public final class SessionActivity extends Activity implements TouchInputControl
     private double latestRttMs = -1;
     private boolean connected;
     private boolean hostCanControl;
+    private TextView applicationCover;
+    private boolean applicationFocusLost;
+    private final RemoteApplicationPanel remoteApps = new RemoteApplicationPanel(
+            this, this::sendApplicationRequest, this::mayLaunchApplication, this::applicationChanged);
     private boolean viewOnly;
+    private boolean applicationOnly;
     private boolean supportsLiveSettings;
     private boolean supportsRelativeMouse;
     private boolean supportsTypeText;
@@ -424,6 +432,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
         store = new DeviceRecordStore(this);
         int nid = getIntent().getIntExtra(EXTRA_ACCOUNT_NID, 0);
+        applicationOnly = getIntent().getBooleanExtra(EXTRA_APPLICATION_ONLY, false)
+                || (savedInstanceState != null && savedInstanceState.getBoolean(EXTRA_APPLICATION_ONLY));
         viewOnly = (savedInstanceState == null ? getIntent().getBooleanExtra("viewOnly", false)
                 : savedInstanceState.getBoolean("viewOnly", getIntent().getBooleanExtra("viewOnly", false)));
         if (getIntent().hasExtra("directory.uuid")) {
@@ -937,6 +947,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     @Override
     public void onConfigurationChanged(Configuration configuration) {
         super.onConfigurationChanged(configuration);
+        remoteApps.resize();
         if (sessionRow != null) {
             discardImeText();
             clearGameKeys();
@@ -1309,7 +1320,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         keyboardBtn.setAlpha(control ? 1 : 0.46f);
         keyboardBtn.setBackground(SessionWidgets.shape(this, keyboardOpen ? SessionPalette.TOOLBAR_ACTIVE : SessionPalette.BG, 6));
         operationsBtn.setBackground(SessionWidgets.shape(this, operationsVisible ? SessionPalette.TOOLBAR_ACTIVE : SessionPalette.BG, 6));
-        overviewBtn.setVisibility(control && supportsDesktopActions ? View.VISIBLE : View.GONE);
+        overviewBtn.setVisibility(control && supportsDesktopActions && !remoteApps.scoped() ? View.VISIBLE : View.GONE);
         showDesktopBtn.setVisibility(control && supportsShowDesktop ? View.VISIBLE : View.GONE);
         updateMouseControls();
         syncGameKeys();
@@ -1444,6 +1455,12 @@ public final class SessionActivity extends Activity implements TouchInputControl
         centerOverlay.addView(content);
         FrameLayout.LayoutParams overlayParams = new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER);
         overlayParams.setMargins(dp(20), dp(4), dp(20), dp(4));
+        applicationCover = SessionWidgets.text(this, getString(R.string.remote_apps_switching), 16, SessionPalette.LABEL, false);
+        applicationCover.setGravity(Gravity.CENTER);
+        applicationCover.setBackgroundColor(SessionPalette.BG);
+        applicationCover.setVisibility(View.GONE);
+        applicationCover.setClickable(true);
+        stageLayout.addView(applicationCover, new FrameLayout.LayoutParams(-1, -1));
         stageLayout.addView(centerOverlay, overlayParams);
         centerOverlay.setVisibility(View.GONE);
         connectionProgress = new ConnectionProgressView(this, this::finish);
@@ -1455,6 +1472,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         cfg.put("host", record.address);
         cfg.put("port", record.port);
         cfg.put("allowUdp", !record.tcpOnly);
+        cfg.put("applicationOnly", applicationOnly);
         JSONObject accountDevice = accountViewer ? AccountManager.get(this).state().optJSONObject("device") : null;
         cfg.put("deviceId", accountDevice != null ? accountDevice.optString("uuid") : store.viewerDeviceId());
         cfg.put("deviceName", accountDevice != null ? accountDevice.optString("name") : store.viewerDeviceName());
@@ -1701,6 +1719,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
             cfg.put("videoCapabilities", videoCapabilities);
             cfg.put("storageDir", clipStorage.getAbsolutePath());
             cfg.put("collaboration", true);
+            cfg.put("remoteApplications", teamOrganization == null);
             cfg.put("collaborationMic", getPackageManager().hasSystemFeature(android.content.pm.PackageManager.FEATURE_MICROPHONE));
 
             sessionHandle = NativeBridge.viewerStart(cfg.toString());
@@ -1955,7 +1974,54 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     @Override
     public boolean canInjectControl() {
-        return connected && pictureReady && !localWindow() && hostCanControl && allows("input") && !viewOnly;
+        return pictureReady && !remoteApps.blocksInput() && mayLaunchApplication();
+    }
+
+    private boolean mayLaunchApplication() {
+        return connected && (pictureReady || remoteApps.needsSelection()) && !localWindow()
+                && hostCanControl && allows("input") && !viewOnly;
+    }
+
+    private boolean remoteApplicationsAvailable() {
+        return connected && (pictureReady || remoteApps.needsSelection())
+                && teamOrganization == null && sessionPermissions != null && allows("view")
+                && collaborationCapabilities != null && collaborationCapabilities.optBoolean("remoteApplication");
+    }
+
+    private void showRequiredApplicationPicker() {
+        if (started && remoteApps.needsSelection() && remoteApplicationsAvailable() && !isDestroyed() && !isFinishing()) {
+            remoteApps.show();
+        }
+    }
+
+    private boolean sendApplicationRequest(String command) {
+        return sessionHandle != 0 && NativeBridge.viewerCommand(sessionHandle, command) == 0;
+    }
+
+    private void applicationChanged() {
+        if (!connected || isDestroyed() || isFinishing()) return;
+        if (remoteApps.blocksInput()) {
+            screenshot.invalidate();
+            discardImeText();
+            clearGameKeys();
+            collaboration.cancelGesture();
+            touchController.cancelInteractions();
+            touchController.releasePointerCaptureIfHeld();
+            pointerControls.cancel();
+            virtualMouse.cancel();
+            clearAllStickyModifiers();
+        }
+        if (remoteApps.busy() && applicationCover.getVisibility() != View.VISIBLE) touchController.resetZoom();
+        applicationCover.setVisibility(remoteApps.busy() ? View.VISIBLE : View.GONE);
+        if (remoteApps.unfocused() && !applicationFocusLost && mayLaunchApplication()) {
+            Toast.makeText(this, R.string.remote_apps_focus, Toast.LENGTH_LONG).show();
+        }
+        applicationFocusLost = remoteApps.unfocused();
+        showRequiredApplicationPicker();
+        touchController.updateCursorVisibility();
+        updateSessionChrome();
+        updateWindowDescription();
+        refreshOperationsPage(true);
     }
 
     private boolean allows(String permission) {
@@ -2004,7 +2070,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     @Override
     public boolean supportsRelativeMouse() {
-        return supportsRelativeMouse;
+        return supportsRelativeMouse && !remoteApps.scoped();
     }
 
     @Override
@@ -2026,7 +2092,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
         updateNotices();
         refreshVoicePermissions();
         startWhenVisible();
-        if (sessionHandle != 0) {
+        showRequiredApplicationPicker();
+        if (sessionHandle != 0 && !remoteApps.needsSelection()) {
             sendCommandJson("{\"op\":\"idle\",\"idle\":false}");
             sendCommandJson("{\"op\":\"pause\",\"paused\":false}");
         }
@@ -2036,6 +2103,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         state.putBoolean("viewOnly", viewOnly);
+        state.putBoolean(EXTRA_APPLICATION_ONLY, applicationOnly);
         state.putStringArrayList("receivedFiles", receivedFiles);
         state.putStringArrayList("exportingFiles", exportingFiles);
     }
@@ -2105,13 +2173,14 @@ public final class SessionActivity extends Activity implements TouchInputControl
         refreshVoicePermissions();
         if (sessionHandle != 0) sendCommandJson("{\"op\":\"stopRecording\"}");
         chat.close();
+        remoteApps.hide();
         closeSystemSummary();
         if (touchController != null) {
             touchController.cancelInteractions();
             touchController.releasePointerCaptureIfHeld();
             clearAllStickyModifiers();
         }
-        if (sessionHandle != 0 && !isFinishing()) {
+        if (sessionHandle != 0 && !isFinishing() && !remoteApps.needsSelection()) {
             sendCommandJson("{\"op\":\"releaseInput\"}");
             sendCommandJson("{\"op\":\"pause\",\"paused\":true}");
             sendCommandJson("{\"op\":\"idle\",\"idle\":true}");
@@ -2121,6 +2190,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     @Override
     protected void onDestroy() {
+        remoteApps.reset();
         terminalPanel.close();
         if (systemPicture != null) systemPicture.close();
         if (accountPINDialog != null) accountPINDialog.dismiss();
@@ -2240,10 +2310,15 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     case "terminalFrame":
                         terminal.receive(ev);
                         break;
+                    case "remoteApplication":
+                    case "remoteApplicationReady":
+                        remoteApps.receive(ev);
+                        break;
                     case "collaborationCapabilities":
                         collaborationCapabilities = ev;
                         if (!terminal.allowed()) terminalPanel.close();
                         collaboration.capabilities(ev);
+                        showRequiredApplicationPicker();
                         refreshVoicePermissions();
                         refreshOperationsPage(true);
                         break;
@@ -2255,8 +2330,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     case "collaborationClear": collaboration.clearPeer(); break;
                     case "sessionPermissions": {
                         sessionPermissions = ev.isNull("sessionID") ? null : ev;
+                        remoteApps.permissionChanged(sessionPermissions != null && allows("view"));
                         if (!terminal.allowed()) terminalPanel.close();
                         collaboration.permissions(sessionPermissions);
+                        showRequiredApplicationPicker();
                         sessionAudio.stopTalking();
                         refreshVoicePermissions();
                         chat.permission(sessionPermissions != null && allows("chat"));
@@ -2271,6 +2348,12 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         break;
                     }
                     case "connected": {
+                        if (applicationOnly && !ev.optBoolean("applicationOnly")) {
+                            Toast.makeText(this, R.string.remote_apps_only_required, Toast.LENGTH_LONG).show();
+                            finish();
+                            return;
+                        }
+                        applicationOnly = ev.optBoolean("applicationOnly");
                         terminalPanel.close();
                         collaborationCapabilities = null;
                         sessionPermissions = null;
@@ -2311,6 +2394,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         appliedMbps = ev.optLong("megabits", appliedMbps);
                         String remoteName = ev.optString("name", "");
                         String remoteId = ev.isNull("deviceId") ? "" : ev.optString("deviceId", "");
+                        remoteApps.identify(remoteId, applicationOnly);
+                        applicationFocusLost = false;
+                        applicationCover.setVisibility(View.GONE);
                         videoWidth = Math.max(2, ev.optInt("width", videoWidth));
                         videoHeight = Math.max(2, ev.optInt("height", videoHeight));
                         cursorView.setRemoteDimensions(videoWidth, videoHeight);
@@ -2337,7 +2423,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                         updatePanelStatus();
                         refreshOperationsPage(true);
                         centerOverlay.setVisibility(View.GONE);
-                        if (!pictureReady) connectionProgress.show(true);
+                        if (!pictureReady) connectionProgress.show(applicationOnly ? R.string.remote_apps_loading : R.string.wait_picture);
                         startDecoderIfReady(surfaceView.getHolder());
                         if (deviceMemoryKey != null && getSharedPreferences("quietdesk_session_effects", Context.MODE_PRIVATE)
                                 .getBoolean("lock_unconfirmed_" + deviceMemoryKey, false)) {
@@ -2353,6 +2439,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
                             touchController.cancelInteractions();
                         }
                         hostCanControl = ev.optBoolean("canControl", false);
+                        remoteApps.permissionChanged(sessionPermissions != null && allows("view"));
                         if (!terminal.allowed()) terminalPanel.close();
                         touchController.updateCursorVisibility();
                         if (!canInjectControl()) {
@@ -2829,6 +2916,18 @@ public final class SessionActivity extends Activity implements TouchInputControl
         operationsContent.addView(identity, new LinearLayout.LayoutParams(-1, -2));
         updatePanelStatus();
 
+        if (remoteApplicationsAvailable()) {
+            LinearLayout chooser = SessionWidgets.card(this);
+            String applicationName = TextUtils.ellipsize(remoteApps.name(), panelStatus.getPaint(), dp(92), TextUtils.TruncateAt.END).toString();
+            SessionWidgets.addRow(chooser, SessionWidgets.row(this, R.drawable.qd_session_window,
+                    getString(R.string.remote_apps), applicationName, true, () -> {
+                        if (!remoteApplicationsAvailable() || remoteApps.busy()) return;
+                        finishOperationsClose();
+                        remoteApps.show();
+                        applicationChanged();
+                    }));
+            addBlock(chooser);
+        }
         addSection(getString(R.string.panel_quick_actions));
         HorizontalScrollView tileScroll = new HorizontalScrollView(this) {
             private float downX, downY;
@@ -2885,7 +2984,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
         boolean more = "macos".equals(hostPlatform) || supportsRecording || supportsChat || receivedFiles != null
                 || supportsClipboardSync || (control && (supportsInputActions || supportsDesktopActions))
                 || touchController.getZoomScale() > 1.02f;
-        boolean system = control && allows("power") && (supportsLockScreenAction || supportsRestartSystem || supportsShutDownSystem);
+        boolean system = !remoteApps.scoped() && control && allows("power") && (supportsLockScreenAction || supportsRestartSystem || supportsShutDownSystem);
         if (control) {
             addSection(getString(R.string.panel_input_mode));
             LinearLayout game = SessionWidgets.card(this);
@@ -3025,10 +3124,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
             addBlock(SessionWidgets.text(this, "使用流量时，预估消耗：约 " + Math.round(appliedMbps * 60.0 / 8 / 1.048576) + " MB/分钟",
                     14, SessionPalette.SECONDARY, false));
         }
-        if (!remoteDisplays.isEmpty() || supportsLiveSettings) {
+        if ((!remoteApps.scoped() && !remoteDisplays.isEmpty()) || supportsLiveSettings) {
             addSection("多显示屏管理");
             LinearLayout screens = SessionWidgets.card(this);
-            for (int i = 0; i < remoteDisplays.size(); i++) {
+            for (int i = 0; !remoteApps.scoped() && i < remoteDisplays.size(); i++) {
                 DisplayItem display = remoteDisplays.get(i);
                 LinearLayout row = radioRow("显示屏 " + (i + 1) + "（" + display.name + "）", display.id == selectedDisplayId,
                         () -> selectDisplay(display.id));
@@ -3089,6 +3188,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void selectDisplay(long id) {
+        if (remoteApps.scoped()) return;
         screenshot.invalidate();
         collaboration.pendingDisplay(true);
         try {
@@ -3120,9 +3220,9 @@ public final class SessionActivity extends Activity implements TouchInputControl
             addBlock(effects);
         }
         LinearLayout actions = SessionWidgets.card(this);
-        if (supportsSessionUnlock && canInjectControl()) SessionWidgets.addRow(actions,
+        if (!remoteApps.scoped() && supportsSessionUnlock && canInjectControl()) SessionWidgets.addRow(actions,
                 SessionWidgets.row(this, 0, "远端锁屏密码解锁", remoteScreenLocked ? "已锁屏" : null, true, this::showRemoteUnlockDialog));
-        if (supportsSessionUnlock && canInjectControl() && deviceMemoryKey != null) {
+        if (!remoteApps.scoped() && supportsSessionUnlock && canInjectControl() && deviceMemoryKey != null) {
             boolean saved = store.secrets.loadUnlockPassword(deviceMemoryKey) != null;
             SessionWidgets.addRow(actions, SessionWidgets.switchRow(this, "自动解锁", saved, enabled -> {
                 if (enabled) {
@@ -3200,10 +3300,10 @@ public final class SessionActivity extends Activity implements TouchInputControl
                     receivedFiles.size() + " 项", true, this::chooseReceivedFilesDirectory));
         }
         if (supportsClipboardSync) SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "剪贴板与文件", null, true, this::showClipboardAndFilesDialog));
-        if (supportsInputActions && canInjectControl()) SessionWidgets.addRow(card,
+        if (!remoteApps.scoped() && supportsInputActions && canInjectControl()) SessionWidgets.addRow(card,
                 SessionWidgets.row(this, 0, "切换远端输入源", null, false,
                         () -> sendCommandJson("{\"op\":\"inputAction\",\"action\":\"switchInputSource\"}")));
-        if (supportsDesktopActions && canInjectControl()) {
+        if (!remoteApps.scoped() && supportsDesktopActions && canInjectControl()) {
             SessionWidgets.addRow(card, SessionWidgets.row(this, 0, "远端桌面空间", null, false, null));
             LinearLayout buttons = new LinearLayout(this);
             buttons.setPadding(dp(12), 0, dp(12), dp(12));
@@ -3361,6 +3461,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private boolean sendDesktopAction(String action) {
+        if (remoteApps.scoped()) return false;
         boolean supported = switch (action) {
             case "showDesktop" -> supportsShowDesktop;
             case "lockScreen" -> supportsLockScreenAction && allows("power");
@@ -3381,7 +3482,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void sendUnlock(String password, boolean saved) {
-        if (!canInjectControl()) return;
+        if (remoteApps.scoped() || !canInjectControl()) return;
         try {
             JSONObject cmd = new JSONObject();
             cmd.put("op", "unlockSession");
@@ -3394,7 +3495,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
 
     /** On a connection that finds the computer locked, unlocks with the saved password or asks first. */
     private void offerSavedUnlock() {
-        if (!remoteScreenLocked || !supportsSessionUnlock || !canInjectControl() || deviceMemoryKey == null) return;
+        if (remoteApps.scoped() || !remoteScreenLocked || !supportsSessionUnlock || !canInjectControl() || deviceMemoryKey == null) return;
         String password = store.secrets.loadUnlockPassword(deviceMemoryKey);
         if (password == null) return;
         if (store.secrets.unlocksWithoutAsking(deviceMemoryKey)) {
@@ -3795,6 +3896,8 @@ public final class SessionActivity extends Activity implements TouchInputControl
     }
 
     private void clearDisconnectedSessionUi() {
+        remoteApps.reset();
+        applicationCover.setVisibility(View.GONE);
         terminalPanel.close();
         if (accountPINDialog != null) accountPINDialog.dismiss();
         gameKeysEnabled = false;

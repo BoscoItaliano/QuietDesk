@@ -281,8 +281,9 @@ final class DeskModels: ObservableObject {
         viewerSessions.first { $0.sessionID == id }
     }
 
-    func existingSession(matching identity: RemoteSessionTargetIdentity) -> DeskModel? {
-        let candidates = viewerSessions.map { (id: $0.sessionID, target: $0.sessionTargetIdentity) }
+    func existingSession(matching identity: RemoteSessionTargetIdentity, applicationOnly: Bool? = nil) -> DeskModel? {
+        let requested = applicationOnly ?? viewer.viewerApplicationOnly
+        let candidates = viewerSessions.filter { $0.usesApplicationOnly == requested }.map { (id: $0.sessionID, target: $0.sessionTargetIdentity) }
         guard let matchedID = MultiSessionPolicy.existingSessionID(matching: identity, in: candidates) else {
             return nil
         }
@@ -301,12 +302,12 @@ final class DeskModels: ObservableObject {
 
     func devicePreview(for peer: AccountPeerState,
                        while recordIsCurrent: @escaping @MainActor () -> Bool = { true }) async -> DeviceCardPreview? {
-        guard !Task.isCancelled, let target = try? viewer.accountDestination(for: peer) else { return nil }
+        guard !viewer.viewerApplicationOnly, !Task.isCancelled, let target = try? viewer.accountDestination(for: peer) else { return nil }
         let account = services.account
         let membership = account.addressBook.generation
         let cutoff = account.snapshot?.revocationCutoffs[peer.uuid] ?? 0
-        let authorized = { @MainActor [weak account] in
-            guard let account, account.addressBook.generation == membership, let state = account.snapshot,
+        let authorized = { @MainActor [weak account, weak viewer] in
+            guard viewer?.viewerApplicationOnly == false, let account, account.addressBook.generation == membership, let state = account.snapshot,
                   target.matches(state), (state.revocationCutoffs[peer.uuid] ?? 0) == cutoff,
                   state.devices.contains(where: { $0.uuid == peer.uuid && $0.nid == peer.nid && $0.status == .connectable }) else { return false }
             return recordIsCurrent()
@@ -318,13 +319,18 @@ final class DeskModels: ObservableObject {
         if let session = ([viewer] + viewerSessions).first(where: { $0.devicePreviewAccountID == peer.uuid }) {
             return await session.deviceCardPreview(while: authorized, fallback: fetch)
         }
-        guard authorized(), let image = await fetch(), !Task.isCancelled, authorized() else { return nil }
-        return DeviceCardPreview(image: image, isAuthorized: authorized)
+        // Invalidate an independent desktop preview if this device has since acquired a live source.
+        let standalone = { @MainActor [weak self] in
+            guard let self, authorized() else { return false }
+            return !([self.viewer] + self.viewerSessions).contains { $0.devicePreviewAccountID == peer.uuid }
+        }
+        guard standalone(), let image = await fetch(), !Task.isCancelled, standalone() else { return nil }
+        return DeviceCardPreview(image: image, isAuthorized: standalone)
     }
 
     func devicePreview(for record: ConnectionRecord) async -> DeviceCardPreview? {
         let current = { @MainActor [weak viewer] in
-            viewer?.connections.contains { $0.id == record.id && $0.deviceID == record.deviceID
+            viewer?.viewerApplicationOnly == false && viewer?.connections.contains { $0.id == record.id && $0.deviceID == record.deviceID
                 && $0.address == record.address && $0.port == record.port && $0.relay == record.relay } == true
         }
         if let address = try? AccountAddress.parsed(record.address) {
@@ -410,10 +416,11 @@ final class DeskModels: ObservableObject {
     @discardableResult
     func connectSavedRecord(_ record: ConnectionRecord, viaRelayNode nodeAddress: String?) -> DeskModel? {
         guard let launch = viewer.prepareSavedRouteLaunch(record, viaRelayNode: nodeAddress) else { return nil }
-        let exactSession = viewerSessions.first { $0.sessionTargetIdentity.recordID == record.id }
+        let compatible = viewerSessions.filter { $0.usesApplicationOnly == launch.applicationOnly }
+        let exactSession = compatible.first { $0.sessionTargetIdentity.recordID == record.id }
         let expectedHost = launch.target?.expectedSavedHostID
         let verifiedRecordIDs = Set(viewer.connections.filter { expectedHost != nil && $0.deviceID == expectedHost }.map(\.id))
-        let sameMacSession = viewerSessions.first {
+        let sameMacSession = compatible.first {
             guard let id = $0.sessionTargetIdentity.recordID else { return false }
             return verifiedRecordIDs.contains(id)
         }
@@ -455,7 +462,7 @@ final class DeskModels: ObservableObject {
     private func activateOrSpawnViewerSession(
         with launch: DeskModel.SessionLaunch, idSecret: String? = nil, startViewOnly: Bool = false
     ) -> DeskModel {
-        if let existing = existingSession(matching: launch.identity) {
+        if let existing = existingSession(matching: launch.identity, applicationOnly: launch.applicationOnly) {
             let restarting = !existing.active && !existing.working && !existing.reconnecting
             if restarting || startViewOnly { existing.applyInitialViewerViewOnly(startViewOnly) }
             if restarting {
@@ -526,6 +533,7 @@ final class DeskModels: ObservableObject {
         session.idCodeRequested = { [weak self, weak session] nid in
             guard let self, let session else { return }
             self.workspaceSection = .connect
+            self.viewer.viewerApplicationOnly = session.usesApplicationOnly
             self.requestedIDCode = IDCodeRequest(nid: nid, startViewOnly: session.viewerViewOnlyLock)
             self.mainWindow?.makeKeyAndOrderFront(nil)
         }

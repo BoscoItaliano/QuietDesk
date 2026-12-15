@@ -87,6 +87,7 @@ struct SharingView: View {
                         } trailing: {
                             approvedConnections
                         }
+                        ApplicationSharingSettings(sharing: model.applicationSharing)
                         presentationControls
                         if model.presentationRoom == nil {
                             BrowserHostView(blocked: locked, account: model.services.account)

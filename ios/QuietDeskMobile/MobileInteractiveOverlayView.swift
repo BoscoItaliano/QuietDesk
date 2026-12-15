@@ -155,10 +155,8 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
         videoView.onFirstPicture = { [weak session] token in
             session?.presentedFirstPicture(connection: token)
         }
-        if #available(iOS 17.4, *) {
-            videoView.onDisplayedGeometry = { [weak session] width, height, stream in
-                session?.presentedCollaborationFrame(width: width, height: height, stream: stream)
-            }
+        videoView.onDisplayedGeometry = { [weak session] width, height, stream in
+            session?.presentedCollaborationFrame(width: width, height: height, stream: stream)
         }
         zoomContainer.addSubview(videoView)
         inkLayer.strokeColor = UIColor.systemYellow.cgColor
@@ -1052,7 +1050,7 @@ struct MobileKeyboardAccessoryBar: View {
                              state: $session.stickyModifiers.option)
                 modifierPill("⇧", name: "Shift", state: $session.stickyModifiers.shift)
 
-                if session.supportsInputActions {
+                if session.supportsInputActions && !session.remoteApplications.scoped {
                     quickButton("中/英") { session.sendInputAction(.switchInputSource) }
                 }
 
