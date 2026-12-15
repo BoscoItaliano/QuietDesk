@@ -1055,6 +1055,9 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             if encoder.main10PQ || selectedWindow {
                 let deadline = SessionClock.now + (selectedWindow ? 10 : 2)
                 while !queue.sync(execute: { self.stream === stream && lastCapture != nil }) {
+                    guard queue.sync(execute: { self.stream === stream && running }) else {
+                        throw DeskError.invalid("采集已停止")
+                    }
                     guard SessionClock.now < deadline else {
                         throw DeskError.invalid(selectedWindow ? "所选窗口未提供可共享的画面" : "HDR 采集格式未就绪")
                     }
@@ -2047,6 +2050,19 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
     }
 
+    /// Some macOS versions attach CGRect.null to every normal frame. Reject a real
+    /// presenter overlay or an unknown value, but allow a missing or explicitly empty rect.
+    static func hasPresenterOverlay(_ value: Any?) -> Bool {
+        guard let value else { return false }
+        let rect: CGRect
+        if let raw = value as? [String: Any], let decoded = CGRect(dictionaryRepresentation: raw as CFDictionary) {
+            rect = decoded
+        } else if let decoded = value as? CGRect {
+            rect = decoded
+        } else { return true }
+        return !(rect.size == .zero && (rect.isNull || (rect.origin.x.isFinite && rect.origin.y.isFinite)))
+    }
+
     private func endSelectedWindow(_ reason: String) {
         guard running, windowCaptureSignalAt != nil else { return }
         running = false
@@ -2066,7 +2082,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
               let info = attachments.first,
               let status = info[.status] as? Int else { return }
         if windowCaptureSignalAt != nil {
-            if #available(macOS 14.2, *), info[.presenterOverlayContentRect] != nil {
+            if #available(macOS 14.2, *), Self.hasPresenterOverlay(info[.presenterOverlayContentRect]) {
                 endSelectedWindow("所选窗口的共享画面启用了视频效果")
                 return
             }

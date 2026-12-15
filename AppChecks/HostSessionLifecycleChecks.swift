@@ -48,6 +48,12 @@ private struct HostSessionLifecycleChecks {
         let changed = MacApplicationWindow(id: a.id, pid: a.pid, bounds: a.bounds.offsetBy(dx: 1, dy: 0), layer: a.layer)
         try require(!single.permits(tap, windows: [changed]), "A stale frame mapped to a moved window")
         try require(!group.permits(tap, windows: [a]), "A stale group retained input after a sibling closed")
+        let noOverlay = ["X": Double.infinity, "Y": Double.infinity, "Width": 0, "Height": 0]
+        try require(!ScreenStreamer.hasPresenterOverlay(nil) && !ScreenStreamer.hasPresenterOverlay(CGRect.zero)
+                    && !ScreenStreamer.hasPresenterOverlay(noOverlay), "Null presenter metadata blocked an ordinary frame")
+        try require(ScreenStreamer.hasPresenterOverlay(a.bounds.dictionaryRepresentation)
+                    && ScreenStreamer.hasPresenterOverlay(["Width": 0]) && ScreenStreamer.hasPresenterOverlay("unknown"),
+                    "A presenter or malformed overlay could cross the selected window")
         let groupConfig = ScreenStreamer.configuration(width: 1000, height: 800, settings: .init(),
                                                         framing: .application(group.crop!))
         let windowConfig = ScreenStreamer.configuration(width: 800, height: 600, settings: .init(), framing: .window)
