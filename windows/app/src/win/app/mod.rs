@@ -29,6 +29,8 @@ pub(super) use host::{acquire_local_consent, serve_host_with_account};
 use quietdesk_core::clipboard::{Exchange, Role};
 use quietdesk_core::clipboard_session::SessionClipboard;
 use std::sync::Arc;
+#[cfg(test)]
+pub(super) use viewer::PreviewDecoder;
 pub use viewer::{DisplayGeometry, Frame, ViewerSink, run_viewer};
 pub(super) use viewer::{ViewerLaunch, run_prepared_viewer};
 

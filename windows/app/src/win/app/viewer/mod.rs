@@ -166,7 +166,11 @@ type DecodeCommand = crate::playback::Command<DisplayGeometry>;
 type DecodeQueue = crate::playback::Queue<DisplayGeometry>;
 mod decoder;
 #[cfg(test)]
+mod preview_decoder;
+#[cfg(test)]
 use decoder::present_opening;
+#[cfg(test)]
+pub(in crate::win) use preview_decoder::PreviewDecoder;
 
 impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
     fn host_ended(&mut self) {
