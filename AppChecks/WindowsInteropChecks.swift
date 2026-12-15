@@ -2405,11 +2405,31 @@ private func runWindowsIDChecks(probePath: String, port: UInt16) async throws {
 
 @main
 private struct WindowsInteropChecks {
+    private static func checkDesktopTransition(probePath: String, recording: String, work: String) throws {
+        let replacement = work + "/transition.h264"
+        _ = try writeRecording(encodeFrames(width: 320, height: 240, count: 1), to: replacement)
+        let key = try PairingKey.generate()
+        let probe = try Probe(probePath, ["desktop-transition-fixture", "--recording", recording, "--second-recording", replacement])
+        defer { probe.stop() }
+        try probe.send(["code": key.code])
+        guard let number = try probe.next("listening")["port"] as? Int, let port = UInt16(exactly: number) else {
+            throw Failure("Transition fixture did not report its port")
+        }
+        let id = try DesktopTransitionInterop.run(port: port, key: key)
+        try probe.send(["finished": true])
+        guard let actual = try probe.next("completed")["session"] as? String,
+              UUID(uuidString: actual) == id, try probe.exitStatus() == 0 else {
+            throw Failure("Rust and Swift did not finish the same transition session")
+        }
+        print("PASS Rust host and Swift viewer committed and painted two H.264 sources on one TLS connection")
+    }
+
     private static func checkCapabilitySessions(probePath: String, work: String, baselineProbe: String?) throws {
         let size = (width: 640, height: 360)
         let packets = try encodeFrames(width: size.width, height: size.height, count: 8)
         let recording = work + "/capabilities.h264"
         _ = try writeRecording(packets, to: recording)
+        try checkDesktopTransition(probePath: probePath, recording: recording, work: work)
         let key = try PairingKey.generate()
         let quality = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: 8)
 

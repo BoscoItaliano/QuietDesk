@@ -8,6 +8,7 @@ mod account_fixture;
 mod assistance_fixture;
 mod audio;
 mod clipboard;
+mod desktop_transition;
 mod host_listener;
 mod id_fixture;
 
@@ -925,6 +926,7 @@ fn main() -> ExitCode {
     let result = runtime.block_on(async {
         match role.as_str() {
             "assistance-fixture" => assistance_fixture::run().await.map(|()| ExitCode::SUCCESS),
+            "desktop-transition-fixture" => desktop_transition::run(&options).await.map(|()| ExitCode::SUCCESS),
             "host" => run_host(&options).await.map(|()| ExitCode::SUCCESS),
             "viewer" => run_viewer(&options).await,
             "qr-invitation" => run_qr_invitation(&options),

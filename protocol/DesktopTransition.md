@@ -76,3 +76,19 @@ use. Signal termination and close even if permissions were already zero.
 Never infer a planned switch solely from a zero snapshot or desktop event.
 A terminal close supersedes every pending receipt. No later callback may
 restore a previous frame, permission or connection.
+
+## Checking interoperability
+
+On macOS, run `bash scripts/run-windows-interop-checks.sh --capabilities-only`.
+The [Rust test host](../windows/probe/src/desktop_transition.rs) closes its
+loopback listener after accepting a single TLS connection. It replays two
+synthetic H.264 keyframes of different sizes, both numbered one. The
+[Swift viewer](../AppChecks/DesktopTransitionInterop.swift) checks the
+permission snapshots, decodes with VideoToolbox and draws to an in-memory
+bitmap. It checks the bitmap is empty before acknowledging the clear and
+compares the final control session ID with the host's. The test also rejects
+stale input tickets and requires a final revocation.
+
+This check covers the shared TLS path with the full media commit exchange.
+It uses no system desktop or real input. It cannot establish Windows
+pre-sign-in access, physical presentation or continuity across a real logon.
