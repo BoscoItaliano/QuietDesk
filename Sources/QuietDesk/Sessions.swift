@@ -9,6 +9,7 @@ final class HostInputGate: @unchecked Sendable {
         var desktopActionRunning = false
         var permissions: SessionPermissionGate?
         var injector: InputInjector?
+        var application: MacApplicationInput?
         var unlocker: HostScreenUnlocker?
         var textTyper: HostTextTyper?
     }
@@ -44,9 +45,10 @@ final class HostInputGate: @unchecked Sendable {
         lock.withLock { state }
     }
 
-    func authorizeInput(epoch: UUID?) -> SessionPermissionTicket? {
+    func authorizeInput(epoch: UUID?, applicationEpoch: UUID? = nil) -> SessionPermissionTicket? {
         lock.withLock {
-            guard state.canInject, !state.desktopActionRunning, let gate = state.permissions,
+            guard state.canInject, !state.desktopActionRunning, state.application?.epoch == applicationEpoch,
+                  let gate = state.permissions,
                   let ticket = gate.authorize(.input, for: gate.binding),
                   idleLock?.recordInput(at: .now, epoch: epoch) ?? true else { return nil }
             return ticket
@@ -66,6 +68,11 @@ final class HostInputGate: @unchecked Sendable {
             guard state.canInject, idleLock?.evaluate(at: .now) ?? true, let gate = state.permissions, let ticket = item.permission else { return nil }
             var feedback: InputFeedback?
             try gate.perform(ticket, requiring: .input) {
+                guard state.application?.epoch == input.applicationEpoch else { return }
+                if let application = state.application, !application.accepts(input) {
+                    state.injector?.releaseAllOnInputQueue()
+                    return
+                }
                 feedback = try state.injector?.receiveImmediateOnInputQueue(input, validated: true, fromDatagram: item.fromDatagram)
             }
             return feedback
@@ -94,6 +101,7 @@ final class HostSession {
     var recordingNoticePanel: RecordingNoticePanel?
     var appliedPreset: SessionQualityPreset?
     let inputGate: HostInputGate
+    let applications = MacApplicationSources()
     private let key: PairingKey?
     var authenticatedCredentialID: UUID? { key?.approvedConnectionID }
     private(set) var peer: Peer?
@@ -212,8 +220,10 @@ final class HostSession {
             let ready = ready && peer != nil
             snapshot.sessionReady = ready
             snapshot.canInject = ready && canControl && !pauseBlocksInput && pauseTask == nil && displayTask == nil && !approvalBlocksInput
+            if applications.awaitingBinding || (applications.scoped && paused) { snapshot.canInject = false }
             snapshot.desktopActionRunning = desktopActionTask != nil
             snapshot.permissions = tools?.gate
+            snapshot.application = applications.active?.input
             snapshot.injector = injector
             snapshot.unlocker = unlocker
             snapshot.textTyper = textTyper
@@ -233,6 +243,9 @@ final class HostSession {
         let state = inputGate.snapshot()
         guard state.canInject, inputGate.allowsManagedTraffic(), !state.desktopActionRunning, let gate = state.permissions, let permission,
               gate.perform(permission, requiring: .input, {}), let injector = state.injector else { return nil }
+        guard state.application == nil, input.applicationEpoch == nil else {
+            return InputFeedback(message: "远程应用中不能切换系统输入源", capsLocked: false)
+        }
         let task = Task { try await injector.receive(input, validated: true) }
         sourceSwitchTask = task
         defer { sourceSwitchTask = nil }
@@ -253,6 +266,7 @@ final class HostSession {
         guard peer != nil else { return }
         peer = nil
         inputGate.close()
+        applications.end()
         managedIdleTask?.cancel()
         canControl = false
         suspendInput()

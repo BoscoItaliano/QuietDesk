@@ -1,0 +1,119 @@
+import AppKit
+import ApplicationServices
+import QuietDeskCore
+
+/// Window-server coordinates are in global Quartz points, including for a Retina or portrait display.
+struct MacApplicationWindow: Equatable, Sendable {
+    let id: CGWindowID
+    let pid: pid_t
+    let bounds: CGRect
+    let layer: Int
+
+    static func visible() -> [Self] {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+        guard let rows = list as? [[String: Any]] else { return [] }
+        return rows.compactMap { row in
+            guard let id = row[kCGWindowNumber as String] as? CGWindowID, id != 0,
+                  let pid = row[kCGWindowOwnerPID as String] as? pid_t, pid > 0,
+                  let layer = row[kCGWindowLayer as String] as? Int, layer >= 0,
+                  (row[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+                  let rect = row[kCGWindowBounds as String] as? [String: Any],
+                  let bounds = CGRect(dictionaryRepresentation: rect as CFDictionary), usable(bounds) else { return nil }
+            return Self(id: id, pid: pid, bounds: bounds, layer: layer)
+        }
+    }
+
+    static func usable(_ rect: CGRect) -> Bool {
+        !rect.isNull && rect.minX.isFinite && rect.minY.isFinite &&
+            (1...65_535).contains(rect.width) && (1...65_535).contains(rect.height)
+    }
+}
+
+struct MacApplicationLayout: Equatable, Sendable {
+    let pid: pid_t
+    let windowID: CGWindowID?
+    let display: CGRect
+    let bounds: CGRect
+
+    static func resolve(pid: pid_t, windowID: CGWindowID?, display: CGRect,
+                        windows: [MacApplicationWindow]) -> Self? {
+        let owned = windows.filter { $0.pid == pid && MacApplicationWindow.usable($0.bounds) }
+        let rect: CGRect
+        if let windowID {
+            guard let window = owned.first(where: { $0.id == windowID && $0.layer == 0 }) else { return nil }
+            rect = window.bounds
+        } else {
+            guard owned.contains(where: { $0.layer == 0 && $0.bounds.intersects(display) }) else { return nil }
+            rect = owned.reduce(CGRect.null) { $0.union($1.bounds.intersection(display)) }.integral.intersection(display)
+        }
+        guard MacApplicationWindow.usable(rect), rect.width >= 2, rect.height >= 2 else { return nil }
+        return Self(pid: pid, windowID: windowID, display: display, bounds: rect)
+    }
+
+    var crop: CGRect? {
+        windowID == nil ? bounds.offsetBy(dx: -display.minX, dy: -display.minY) : nil
+    }
+
+    func isFocused(in windows: [MacApplicationWindow]) -> Bool {
+        guard let top = windows.first(where: { $0.pid == pid && $0.layer == 0 }) else { return false }
+        if let windowID { return top.id == windowID && top.bounds == bounds }
+        return top.bounds.intersects(display)
+    }
+
+    func permits(_ input: RemoteInput, windows: [MacApplicationWindow]) -> Bool {
+        guard input.relativeMouse != true, input.kind != .switchInputSource,
+              Self.resolve(pid: pid, windowID: windowID, display: display, windows: windows) == self else { return false }
+        switch input.kind {
+        case .keyDown, .keyUp, .flags, .toggleCapsLock:
+            return isFocused(in: windows)
+        default:
+            let point = CGPoint(x: bounds.minX + input.x * (bounds.width - 1),
+                                y: bounds.minY + input.y * (bounds.height - 1))
+            guard let top = windows.first(where: { $0.bounds.contains(point) }) else { return false }
+            return top.pid == pid && (windowID == nil || top.id == windowID)
+        }
+    }
+}
+
+/// Bound to one activated process and one capture geometry. Never post through the global HID tap.
+final class MacApplicationInput: @unchecked Sendable {
+    let epoch: UUID
+    let layout: MacApplicationLayout
+    private let active: @Sendable () -> Bool
+    private let visible: @Sendable () -> [MacApplicationWindow]
+    private let deliver: @Sendable (CGEvent) -> Void
+
+    init(epoch: UUID = UUID(), layout: MacApplicationLayout, active: @escaping @Sendable () -> Bool,
+         visible: @escaping @Sendable () -> [MacApplicationWindow] = { MacApplicationWindow.visible() },
+         deliver: @escaping @Sendable (CGEvent) -> Void) {
+        self.epoch = epoch
+        self.layout = layout
+        self.active = active
+        self.visible = visible
+        self.deliver = deliver
+    }
+
+    func accepts(_ input: RemoteInput) -> Bool {
+        input.applicationEpoch == epoch && active() && layout.permits(input, windows: visible())
+    }
+
+    func acceptsKeyboard() -> Bool {
+        var input = RemoteInput(kind: .keyDown)
+        input.applicationEpoch = epoch
+        return accepts(input)
+    }
+
+    func injector() -> InputInjector {
+        InputInjector(concurrentBounds: layout.bounds, postEvent: deliver)
+    }
+
+    @MainActor
+    static func live(owner: NSRunningApplication, layout: MacApplicationLayout) -> MacApplicationInput {
+        MacApplicationInput(layout: layout, active: {
+            owner.isActive && !owner.isTerminated && ScreenLockState.isUnlockedOnConsole
+        }, deliver: { event in
+            guard !owner.isTerminated, owner.processIdentifier == layout.pid else { return }
+            event.postToPid(layout.pid)
+        })
+    }
+}

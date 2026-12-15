@@ -22,8 +22,84 @@ private struct HostSessionLifecycleChecks {
     static func main() async throws {
         try require(Bundle.main.bundleIdentifier == "local.quietdesk.checks.host-session", "Isolated check bundle is missing")
         try checkInputAndIdentity()
+        try checkApplicationScope()
         try await checkRapidStopAndRetry()
         try await checkDisplayWindowTeardown()
+    }
+
+    @MainActor
+    private static func checkApplicationScope() throws {
+        let screen = CGRect(x: -1800, y: -100, width: 1800, height: 1100)
+        let a = MacApplicationWindow(id: 5, pid: 7, bounds: .init(x: -1700, y: 100, width: 600, height: 400), layer: 0)
+        let b = MacApplicationWindow(id: 6, pid: 7, bounds: .init(x: -800, y: 350, width: 900, height: 450), layer: 0)
+        let cover = MacApplicationWindow(id: 9, pid: 99, bounds: a.bounds, layer: 0)
+        let group = MacApplicationLayout.resolve(pid: 7, windowID: nil, display: screen, windows: [a, b, cover])!
+        let single = MacApplicationLayout.resolve(pid: 7, windowID: 5, display: screen, windows: [a, b])!
+        try require(group.crop == CGRect(x: 100, y: 200, width: 1700, height: 700), "Incorrect display-local union or clipping")
+        try require(single.bounds == a.bounds && single.crop == nil, "Window scope accidentally bound to a display crop")
+        try require(MacApplicationLayout.resolve(pid: 7, windowID: 5, display: screen, windows: [b, cover]) == nil,
+                    "A sibling or foreign window replaced a closed target")
+        var tap = RemoteInput(kind: .down)
+        tap.x = 0.4; tap.y = 0.2
+        try require(!group.permits(tap, windows: [a, b, cover]), "A blank area between windows accepted a click")
+        try require(!single.permits(tap, windows: [cover, a, b]), "An obscured window accepted a click")
+        try require(!single.permits(.init(kind: .keyDown), windows: [b, a]), "A sibling received focused keyboard input")
+        try require(!single.permits(.init(kind: .switchInputSource), windows: [a]), "Changed global input source")
+        let changed = MacApplicationWindow(id: a.id, pid: a.pid, bounds: a.bounds.offsetBy(dx: 1, dy: 0), layer: a.layer)
+        try require(!single.permits(tap, windows: [changed]), "A stale frame mapped to a moved window")
+        try require(!group.permits(tap, windows: [a]), "A stale group retained input after a sibling closed")
+        let groupConfig = ScreenStreamer.configuration(width: 1000, height: 800, settings: .init(),
+                                                        framing: .application(group.crop!))
+        let windowConfig = ScreenStreamer.configuration(width: 800, height: 600, settings: .init(), framing: .window)
+        try require(groupConfig.sourceRect == group.crop && windowConfig.ignoreGlobalClipSingleWindow &&
+                    windowConfig.ignoreShadowsSingleWindow && windowConfig.scalesToFit, "Capture geometry changed")
+        let events = EventLog()
+        let scope = MacApplicationInput(layout: single, active: { true }, visible: { [a] }, deliver: { events.post($0) })
+        tap.applicationEpoch = scope.epoch
+        try require(scope.accepts(tap) && scope.acceptsKeyboard(), "Current selection refused valid input")
+        let background = MacApplicationInput(epoch: scope.epoch, layout: single, active: { false },
+                                             visible: { [a] }, deliver: { events.post($0) })
+        try require(!background.accepts(tap) && !background.acceptsKeyboard(), "Inactive app accepted input")
+        let gate = HostInputGate()
+        let permissions = SessionPermissionGate(binding: .init(actorID: "viewer", targetID: "host"), permissions: [.view, .input])
+        gate.update {
+            $0.sessionReady = true
+            $0.canInject = true
+            $0.permissions = permissions
+            $0.application = scope
+            $0.injector = InputInjector(concurrentBounds: a.bounds, isTrusted: { true }, postEvent: { events.post($0) },
+                                        capsLockState: { false }, pointerLocation: { nil })
+        }
+        let permission = gate.authorizeInput(epoch: nil, applicationEpoch: scope.epoch)
+        try require(permission != nil && gate.authorizeInput(epoch: nil) == nil, "Unscoped desktop input was authorized")
+        let stale = HostImmediateInputQueue.Item(input: tap, fromDatagram: true, permission: permission)
+        _ = try gate.receiveImmediate(stale)
+        try require(events.snapshot() == [.leftMouseDown], "Valid mobile tap lost")
+        gate.update { $0.application = nil }
+        _ = try gate.receiveImmediate(stale)
+        try require(events.snapshot() == [.leftMouseDown], "An old datagram survived return to the desktop")
+        gate.update { $0.application = scope }
+        permissions.replace(.view)
+        _ = try gate.receiveImmediate(stale)
+        try require(events.snapshot() == [.leftMouseDown], "Revoked input ticket survived")
+        gate.snapshot().injector?.releaseAll()
+        let queue = HostImmediateInputQueue()
+        var oldMove = RemoteInput(kind: .move)
+        oldMove.applicationEpoch = UUID()
+        _ = queue.enqueue(oldMove, permission: permission) {}
+        oldMove.applicationEpoch = scope.epoch
+        _ = queue.enqueue(oldMove, permission: permission) {}
+        try require(queue.drainItems().items.count == 2, "Pointer moves coalesced across source changes")
+        var typed = try TypeTextRequest(text: "合成文字")
+        typed.applicationEpoch = scope.epoch
+        let decoded = try Wire.readJSON(TypeTextRequest.self, JSONEncoder().encode(typed))
+        try require(decoded.applicationEpoch == scope.epoch, "Scoped typing lost its source")
+        let fallback = MacApplicationSources.label("\n\u{202e}", fallback: "窗口")
+        let bounded = MacApplicationSources.label(String(repeating: "💻", count: 300), fallback: "窗口")
+        try require(fallback == "窗口" && bounded.utf8.count == 256, "Catalog title normalization failed")
+        let sharing = MacApplicationSharing()
+        try require(sharing.mode == .off && sharing.registrations.isEmpty, "Fresh installation published a catalog")
+        print("PASS synthetic application/window bounds, focus, occlusion, stale input, typing, permission withdrawal and defaults")
     }
 
     private static func require(_ condition: Bool, _ message: String) throws {

@@ -521,6 +521,14 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             }
         }
     }
+    // SCStreamConfiguration.backgroundColor is unretained.
+    private static let applicationBackground = CGColor(gray: 0.09, alpha: 1)
+
+    enum ApplicationFraming: Equatable {
+        case window
+        case application(CGRect)
+    }
+
     struct CapturePlan {
         fileprivate let filter: SCContentFilter
         fileprivate let displayID: CGDirectDisplayID?
@@ -531,6 +539,8 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let width: Int
         let height: Int
         let colorSpace: VideoColorSpace
+        fileprivate var applicationFraming: ApplicationFraming?
+        fileprivate var exclusions: Set<CGWindowID> = []
     }
 
     let queue = DispatchQueue(label: "quietdesk.capture", qos: .userInteractive)
@@ -557,6 +567,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var encoderID = UUID()
     private var displayID: CGDirectDisplayID?
     private var windowCaptureSignalAt: TimeInterval?
+    private var applicationFraming: ApplicationFraming?
     private var currentSettings = StreamSettings()
     private var videoSendBacklogLimited = false
     private var outputWidth = 0
@@ -710,7 +721,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let (width, height) = settings.dimensions(width: source.width, height: source.height, viewport: viewport)
         return CapturePlan(filter: filter, displayID: display.displayID, sourceWidth: source.width,
                            sourceHeight: source.height, settings: settings, viewport: viewport, width: width, height: height,
-                           colorSpace: displayColorSpace(display.displayID))
+                           colorSpace: displayColorSpace(display.displayID), exclusions: Set(excludingWindows.map(\.windowID)))
     }
 
     @available(macOS 14.2, *)
@@ -730,6 +741,33 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                            settings: settings, viewport: nil, width: outputWidth, height: outputHeight, colorSpace: .sRGB)
     }
 
+    /// A scoped capture owns a separate SCStream. A desktop source in the pool can never supply its frames.
+    @available(macOS 14.2, *)
+    static func prepareApplication(window: SCWindow, display: SCDisplay, crop: CGRect?,
+                                   settings: StreamSettings, viewport: VideoViewport?) throws -> CapturePlan {
+        let filter: SCContentFilter
+        if let crop {
+            guard let owner = window.owningApplication, !crop.isEmpty,
+                  CGRect(origin: .zero, size: display.frame.size).contains(crop) else {
+                throw DeskError.invalid("应用窗口范围不可用")
+            }
+            filter = SCContentFilter(display: display, including: [owner], exceptingWindows: [])
+            filter.includeMenuBar = false
+        } else {
+            filter = SCContentFilter(desktopIndependentWindow: window)
+        }
+        let rect = crop ?? filter.contentRect
+        let scale = CGFloat(filter.pointPixelScale)
+        let w = rect.width * scale, h = rect.height * scale
+        guard (2...65535).contains(w), (2...65535).contains(h) else {
+            throw DeskError.invalid("应用窗口尺寸不可用")
+        }
+        let (width, height) = settings.dimensions(width: Int(w), height: Int(h), viewport: viewport)
+        return CapturePlan(filter: filter, displayID: nil, sourceWidth: Int(w), sourceHeight: Int(h), settings: settings,
+                           viewport: viewport, width: width, height: height, colorSpace: .sRGB,
+                           applicationFraming: crop.map(ApplicationFraming.application) ?? .window)
+    }
+
     private static func sourceDimensions(filter: SCContentFilter, displayID: CGDirectDisplayID) -> (width: Int, height: Int) {
         let fallback = displaySnapshot(displayID)
         // SCK reports the desktop rectangle in points, including on Retina displays.
@@ -741,7 +779,8 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     static func configuration(width: Int, height: Int, settings: StreamSettings, includesCursor: Bool = true,
                               chromaSubsampling: VideoChromaSubsampling = .yuv420,
                               colorSpace: VideoColorSpace = .sRGB,
-                              capturesAudio: Bool = false, main10PQ: Bool = false) -> SCStreamConfiguration {
+                              capturesAudio: Bool = false, main10PQ: Bool = false,
+                              framing: ApplicationFraming? = nil) -> SCStreamConfiguration {
         let configuration: SCStreamConfiguration
         if #available(macOS 15, *), main10PQ {
             configuration = SCStreamConfiguration(preset: .captureHDRStreamCanonicalDisplay)
@@ -751,6 +790,18 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         configuration.width = width
         configuration.height = height
         configuration.captureResolution = .best
+        switch framing {
+        case .application(let crop):
+            configuration.sourceRect = crop
+            configuration.backgroundColor = applicationBackground
+            if #available(macOS 14.2, *) { configuration.includeChildWindows = true }
+        case .window:
+            configuration.ignoreGlobalClipSingleWindow = true
+            configuration.ignoreShadowsSingleWindow = true
+            configuration.scalesToFit = true
+            if #available(macOS 14.2, *) { configuration.includeChildWindows = false }
+        case nil: break
+        }
         let targetFPS = TimeBudgetFrameDropper.normalizedFramesPerSecond(settings.framesPerSecond)
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: Int32(targetFPS))
         // Two retained encoder inputs plus the newest capture still leave producer buffers available.
@@ -901,7 +952,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                capturesAudio: Bool = false,
                includesCursor: Bool = true, main10PQ: Bool = false) async throws {
         let wantsHDR = capture.displayID != nil && main10PQ && allowsMain10PQ
-        let capturesAudio = capture.displayID != nil && capturesAudio
+        let capturesAudio = (capture.displayID != nil || capture.applicationFraming != nil) && capturesAudio
         do {
             try await startCapture(capture, codec: codec, chromaSubsampling: chromaSubsampling,
                                    capturesAudio: capturesAudio, includesCursor: includesCursor, main10PQ: wantsHDR)
@@ -921,7 +972,8 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                                       chromaSubsampling: chromaSubsampling, colorSpace: capture.colorSpace, id: id, main10PQ: main10PQ)
         let configuration = Self.configuration(width: width, height: height, settings: settings,
             includesCursor: includesCursor, chromaSubsampling: encoder.chromaSubsampling,
-            colorSpace: capture.colorSpace, capturesAudio: capturesAudio, main10PQ: encoder.main10PQ)
+            colorSpace: capture.colorSpace, capturesAudio: capturesAudio, main10PQ: encoder.main10PQ,
+            framing: capture.applicationFraming)
         let source: HostCapturePool.Source?
         let stream: SCStream
         let lifecycle: CaptureLifecycle
@@ -930,14 +982,14 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             let format = HostCapturePool.Format(display: displayID, width: width, height: height,
                 fps: settings.framesPerSecond, cursor: includesCursor, chroma: encoder.chromaSubsampling,
                 color: capture.colorSpace, main10PQ: encoder.main10PQ)
-            let attached = try sharedCapture.attach(self, format: capturesAudio ? nil : format,
+            let attached = try sharedCapture.attach(self, format: capturesAudio || !capture.exclusions.isEmpty ? nil : format,
                                                     filter: capture.filter, configuration: configuration)
             source = attached
             stream = attached.stream
             lifecycle = attached.lifecycle
         } else {
             source = nil
-            if capture.displayID == nil {
+            if capture.displayID == nil, capture.applicationFraming == nil {
                 configuration.ignoreGlobalClipSingleWindow = true
                 if #available(macOS 14.2, *) { configuration.includeChildWindows = false }
             }
@@ -966,7 +1018,8 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             self.lifecycle = lifecycle
             self.sharedSource = source
             activeFilter = capture.filter
-            excludedWindowIDs = []
+            excludedWindowIDs = capture.exclusions
+            applicationFraming = capture.applicationFraming
             displayID = capture.displayID
             windowCaptureSignalAt = capture.displayID == nil ? SessionClock.now : nil
             outputWidth = width
@@ -1115,7 +1168,8 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                                                                   settings: currentSettings, includesCursor: included,
                                                                   chromaSubsampling: currentChroma,
                                                                   colorSpace: currentColorSpace,
-                                                                  capturesAudio: capturesAudio, main10PQ: encoder?.main10PQ == true)
+                                                                  capturesAudio: capturesAudio, main10PQ: encoder?.main10PQ == true,
+                                                                  framing: applicationFraming)
                     activeStream.updateConfiguration(updatedConfiguration, completionHandler: { [weak self] error in
                             self?.queue.async { [weak self] in
                                 guard let self, self.running, self.stream.map(ObjectIdentifier.init) == expectedStreamID,
@@ -1158,7 +1212,8 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 let configuration = Self.configuration(width: self.outputWidth, height: self.outputHeight,
                     settings: self.currentSettings, includesCursor: includesCursor,
                     chromaSubsampling: self.encoder?.chromaSubsampling ?? .yuv420,
-                    colorSpace: self.captureColorSpace, capturesAudio: false, main10PQ: self.encoder?.main10PQ == true)
+                    colorSpace: self.captureColorSpace, capturesAudio: false, main10PQ: self.encoder?.main10PQ == true,
+                    framing: self.applicationFraming)
                 SCScreenshotManager.captureSampleBuffer(contentFilter: currentFilter, configuration: configuration) { [weak self] sample, _ in
                     struct StaticScreenshotSample: @unchecked Sendable {
                         let image: CVPixelBuffer
@@ -1296,7 +1351,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 if let sharedSource { try sharedCapture?.requireExclusive(sharedSource) }
                 func configuration(for value: StreamSettings) -> SCStreamConfiguration {
                     Self.configuration(width: width, height: height, settings: value, includesCursor: cursorGate.included,
-                        chromaSubsampling: encoder.chromaSubsampling, colorSpace: captureColorSpace, capturesAudio: capturesAudio, main10PQ: encoder.main10PQ)
+                        chromaSubsampling: encoder.chromaSubsampling, colorSpace: captureColorSpace, capturesAudio: capturesAudio, main10PQ: encoder.main10PQ, framing: applicationFraming)
                 }
                 let change = CaptureFrameRateChange(previous: configuration(for: currentSettings), requested: configuration(for: settings))
                 return (state, (stream, encoder, change))
@@ -1330,8 +1385,8 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     func reconfigure(_ settings: StreamSettings, viewport: VideoViewport? = nil, codec: VideoCodec? = nil,
                      chromaSubsampling: VideoChromaSubsampling? = nil, main10PQ: Bool? = nil) async throws -> VideoStreamState {
         try settings.validateControlValues()
-        let snapshot = try queue.sync { () throws -> (SCStream, Int, Int, Int, Int, StreamSettings, Bool, VideoCodec, VideoChromaSubsampling, VideoColorSpace, SCContentFilter?, Bool, Bool, main10PQ: Bool) in
-            guard running, captureStarted, let stream, displayID != nil else { throw DeskError.invalid("屏幕采集尚未就绪，请稍后调整") }
+        let snapshot = try queue.sync { () throws -> (SCStream, Int, Int, Int, Int, StreamSettings, Bool, VideoCodec, VideoChromaSubsampling, VideoColorSpace, SCContentFilter?, Bool, Bool, main10PQ: Bool, framing: ApplicationFraming?) in
+            guard running, captureStarted, let stream, displayID != nil || applicationFraming != nil else { throw DeskError.invalid("屏幕采集尚未就绪，请稍后调整") }
             if let operation = cursorOperationID { cancelCursorOperation(operation); throw DeskError.invalid("光标采集正在更新，请稍后调整画质") }
             if let waiter = cursorFrameWaiter {
                 cancelCursorRequest(waiter.id)
@@ -1340,12 +1395,12 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             if let sharedSource { try sharedCapture?.requireExclusive(sharedSource) }
             return (stream, sourceWidth, sourceHeight, outputWidth, outputHeight, currentSettings, cursorGate.included,
                     encoder?.codec ?? .h264, encoder?.chromaSubsampling ?? .yuv420, captureColorSpace, activeFilter,
-                    encoder != nil && !frameFlow.encodingFailed, capturesAudio, encoder?.main10PQ == true)
+                    encoder != nil && !frameFlow.encodingFailed, capturesAudio, encoder?.main10PQ == true, applicationFraming)
         }
         let (width, height) = settings.dimensions(width: snapshot.1, height: snapshot.2, viewport: viewport)
         let targetCodec = codec ?? snapshot.7
         let requestedChroma: VideoChromaSubsampling = targetCodec == .hevc ? (chromaSubsampling ?? snapshot.8) : .yuv420
-        let requestedHDR = (main10PQ ?? snapshot.main10PQ) && allowsMain10PQ && targetCodec == .hevc && requestedChroma == .yuv420
+        let requestedHDR = snapshot.framing == nil && (main10PQ ?? snapshot.main10PQ) && allowsMain10PQ && targetCodec == .hevc && requestedChroma == .yuv420
         let canUpdateInPlace = requestedHDR == snapshot.main10PQ && snapshot.11 && width == snapshot.3 && height == snapshot.4
             && targetCodec == snapshot.7 && requestedChroma == snapshot.8
         let id = UUID()
@@ -1356,10 +1411,10 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let effectiveHDR = replacement?.main10PQ ?? snapshot.main10PQ
         let nextConfiguration = Self.configuration(width: width, height: height, settings: settings,
                                                    includesCursor: snapshot.6, chromaSubsampling: effectiveChroma,
-                                                   colorSpace: snapshot.9, capturesAudio: snapshot.12, main10PQ: effectiveHDR)
+                                                   colorSpace: snapshot.9, capturesAudio: snapshot.12, main10PQ: effectiveHDR, framing: snapshot.framing)
         let screenshotConfiguration = Self.configuration(width: width, height: height, settings: settings,
                                                          includesCursor: snapshot.6, chromaSubsampling: effectiveChroma,
-                                                         colorSpace: snapshot.9, capturesAudio: false, main10PQ: effectiveHDR)
+                                                         colorSpace: snapshot.9, capturesAudio: false, main10PQ: effectiveHDR, framing: snapshot.framing)
         do { try await pauseAtFrameBoundary() }
         catch { replacement?.stop(); throw error }
         do {
@@ -1426,7 +1481,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 do {
                     try await snapshot.0.updateConfiguration(Self.configuration(width: snapshot.3, height: snapshot.4,
                         settings: snapshot.5, includesCursor: snapshot.6,
-                        chromaSubsampling: snapshot.8, colorSpace: snapshot.9, capturesAudio: snapshot.12, main10PQ: snapshot.main10PQ))
+                        chromaSubsampling: snapshot.8, colorSpace: snapshot.9, capturesAudio: snapshot.12, main10PQ: snapshot.main10PQ, framing: snapshot.framing))
                     queue.sync {
                         guard running, stream === snapshot.0 else { return }
                         frameFlow.requestKeyFrame()
@@ -1670,7 +1725,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 includesCursor: cursorGate.included,
                 chromaSubsampling: encoder?.chromaSubsampling ?? .yuv420,
                 colorSpace: captureColorSpace,
-                capturesAudio: enabled, main10PQ: encoder?.main10PQ == true
+                capturesAudio: enabled, main10PQ: encoder?.main10PQ == true, framing: applicationFraming
             )
             return (stream, nextConfig, newlyAttached)
         }
@@ -1706,6 +1761,12 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     /// QuietDesk's own included, stays visible to the viewer. An empty list captures everything.
     func setExcludedWindows(_ windowIDs: [CGWindowID]) async throws {
         let wanted = Set(windowIDs)
+        // The inclusion filter already omits our curtain. Retain the IDs for an explicit desktop return.
+        if queue.sync(execute: {
+            guard running, applicationFraming != nil else { return false }
+            excludedWindowIDs = wanted
+            return true
+        }) { return }
         // A cursor change in progress finishes first; cancelling it would force a rollback that
         // needs yet another fresh frame, which a still screen may never deliver.
         var snapshot: (SCStream, CGDirectDisplayID)?
@@ -1945,6 +2006,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             syncAudioDeliveryState()
             activeFilter = nil
             windowCaptureSignalAt = nil
+            applicationFraming = nil
             displayChangeTime = nil
             stream = nil
             lifecycle = nil
@@ -2325,6 +2387,7 @@ final class HostImmediateInputQueue: @unchecked Sendable {
 
     private static func canCoalesce(previous: Item, next: Item) -> Bool {
         guard previous.fromDatagram == next.fromDatagram, previous.permission == next.permission,
+              previous.input.applicationEpoch == next.input.applicationEpoch,
               previous.input.flags == next.input.flags,
               previous.input.independentCapsLock == next.input.independentCapsLock,
               previous.input.relativeMouse == next.input.relativeMouse else { return false }

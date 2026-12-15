@@ -1,0 +1,280 @@
+import AppKit
+import ApplicationServices
+import CryptoKit
+import QuietDeskCore
+import ScreenCaptureKit
+
+@MainActor
+final class MacApplicationSources {
+    typealias Reply = RemoteApplicationResponse
+    private struct Entry {
+        let item: RemoteApplication
+        let owner: NSRunningApplication?
+        let approval: ApprovedApplication?
+        let windows: [UUID: SCWindow]
+    }
+
+    @MainActor
+    struct Target {
+        let owner: NSRunningApplication
+        let name: String
+        let windowID: CGWindowID?
+        let title: String?
+        let approval: ApprovedApplication?
+
+        func validate() async throws {
+            guard !owner.isTerminated, owner == NSRunningApplication(processIdentifier: owner.processIdentifier)
+            else { throw DeskError.invalid("所选应用已经退出") }
+            if let approval { try await approval.validateRunning(owner) }
+        }
+
+        /// Raising an individual window is best effort. The input check still requires a fresh hit test.
+        func activate(in layout: MacApplicationLayout) {
+            guard !owner.isTerminated else { return }
+            owner.activate(options: [])
+            guard windowID != nil, AXIsProcessTrusted() else { return }
+            let app = AXUIElementCreateApplication(owner.processIdentifier)
+            AXUIElementSetMessagingTimeout(app, 0.15)
+            var raw: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &raw) == .success,
+                  let windows = raw as? [AXUIElement] else { return }
+            let matches = windows.filter { window in
+                var position: CFTypeRef?, size: CFTypeRef?
+                var origin = CGPoint.zero, dimensions = CGSize.zero
+                guard AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &position) == .success,
+                      AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &size) == .success,
+                      let position, let size, CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID(),
+                      AXValueGetValue(position as! AXValue, .cgPoint, &origin),
+                      AXValueGetValue(size as! AXValue, .cgSize, &dimensions) else { return false }
+                return CGRect(origin: origin, size: dimensions) == layout.bounds
+            }
+            if matches.count == 1 { AXUIElementPerformAction(matches[0], kAXRaiseAction as CFString) }
+        }
+    }
+
+    struct Active {
+        let target: Target
+        let input: MacApplicationInput
+        let displayID: CGDirectDisplayID
+        var focused: Bool
+        var selection: RemoteApplicationSelection {
+            .init(epoch: input.epoch, name: target.name, windowTitle: target.title, focused: focused)
+        }
+    }
+
+    private var catalog: [UUID: Entry] = [:]
+    private var catalogID: UUID?
+    private var catalogRevision: UUID?
+    private var catalogTask: Task<Void, Never>?
+    private var lastQuery: TimeInterval = -.infinity
+    var active: Active?
+    var monitor: Task<Void, Never>?
+    var switching = false
+    var awaitingBinding = false
+    var scoped: Bool { active != nil || switching }
+
+    func stopPreviews() {
+        catalogTask?.cancel()
+        catalogTask = nil
+    }
+
+    func clearCatalog(id: UUID? = nil) {
+        guard id == nil || catalogID == id else { return }
+        stopPreviews()
+        catalog.removeAll()
+        catalogID = nil
+        catalogRevision = nil
+    }
+
+    func end() {
+        clearCatalog()
+        monitor?.cancel()
+        monitor = nil
+        active = nil
+        switching = false
+        awaitingBinding = false
+    }
+
+    nonisolated static func label(_ value: String?, fallback: String) -> String {
+        let text = (value ?? "").components(separatedBy: .controlCharacters).joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        var result = ""
+        for character in text {
+            guard result.utf8.count + character.utf8.count <= Reply.maximumLabelBytes else { break }
+            result.append(character)
+        }
+        return result.isEmpty ? fallback : result
+    }
+
+    nonisolated static func key(_ identifier: String) -> String {
+        SHA256.hash(data: Data(identifier.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
+    func list(id: UUID, policy: MacApplicationSharing, allowed: @escaping () -> Bool,
+              mayLaunch: @escaping () -> Bool, send: @escaping (Reply) -> Void) {
+        guard SessionClock.now - lastQuery >= 0.5 else {
+            send(.failure("请稍后再刷新", id: id))
+            return
+        }
+        lastQuery = SessionClock.now
+        clearCatalog()
+        let revision = policy.revision
+        catalogID = id
+        catalogRevision = revision
+        catalogTask = Task { [weak self] in
+            guard let self else { return }
+            @MainActor func current() -> Bool {
+                !Task.isCancelled && self.catalogID == id && revision == policy.revision && allowed()
+            }
+            do {
+                guard current() else { return }
+                let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+                guard current() else { return }
+                let entries = try await Self.entries(content, policy: policy, mayLaunch: mayLaunch())
+                guard current() else { return }
+                self.catalog = Dictionary(uniqueKeysWithValues: entries.map { ($0.item.id, $0) })
+                send(.catalog(entries.map(\.item), id: id))
+                // Send one representative per application first. Each snapshot comes from its own window.
+                let previewIDs = entries.compactMap { $0.item.windows.first?.id }
+                    + entries.flatMap { $0.item.windows.dropFirst().map(\.id) }
+                for preview in previewIDs {
+                    guard current() else { return }
+                    guard let entry = entries.first(where: { $0.windows[preview] != nil }),
+                          let owner = entry.owner, !owner.isTerminated, let window = entry.windows[preview],
+                          let jpeg = try? await Self.thumbnail(window), !owner.isTerminated, current() else { continue }
+                    send(.thumbnail(jpeg, windowID: preview, id: id))
+                    try await Task.sleep(for: .milliseconds(45))
+                }
+            } catch {
+                if current() { send(.failure("无法读取可共享的窗口，请检查屏幕录制权限后刷新", id: id)) }
+            }
+        }
+    }
+
+    private static func entries(_ content: SCShareableContent, policy: MacApplicationSharing,
+                                mayLaunch: Bool) async throws -> [Entry] {
+        guard policy.mode != .off else { return [] }
+        let registrations = policy.registrations
+        let windows = content.windows.filter {
+            $0.isOnScreen && $0.windowLayer == 0 && $0.frame.width >= 32 && $0.frame.height >= 24 &&
+                $0.owningApplication != nil && MacApplicationWindow.usable($0.frame)
+        }
+        let groups = Dictionary(grouping: windows, by: { $0.owningApplication?.processID ?? 0 })
+        var entries: [Entry] = []
+        var remaining = Reply.maximumWindows
+        for (pid, group) in groups.sorted(by: { $0.key < $1.key }) {
+            try Task.checkCancellation()
+            guard entries.count < Reply.maximumApplications, remaining > 0 else { break }
+            guard pid > 0, pid != getpid(), let owner = NSRunningApplication(processIdentifier: pid),
+                  !owner.isTerminated, owner.activationPolicy == .regular,
+                  let bundleID = owner.bundleIdentifier, bundleID != Bundle.main.bundleIdentifier,
+                  group.first?.owningApplication?.bundleIdentifier == bundleID else { continue }
+            let approval: ApprovedApplication?
+            if policy.mode == .registered {
+                guard let registered = registrations.first(where: { $0.bundleID == bundleID }),
+                      (try? await registered.validateRunning(owner)) != nil else { continue }
+                approval = registered
+            } else { approval = nil }
+            let name = label(owner.localizedName, fallback: "App")
+            var handles: [UUID: SCWindow] = [:]
+            let items = group.prefix(remaining).enumerated().map { index, window in
+                let item = RemoteApplication.Window(title: label(window.title, fallback: "窗口 \(index + 1)"))
+                handles[item.id] = window
+                return item
+            }
+            remaining -= items.count
+            entries.append(Entry(item: .init(name: name, key: key(bundleID), windows: items),
+                                 owner: owner, approval: approval, windows: handles))
+        }
+        if policy.mode == .registered, mayLaunch {
+            for registration in registrations where entries.count < Reply.maximumApplications {
+                guard !entries.contains(where: { $0.approval?.bundleID == registration.bundleID }) else { continue }
+                let name = label(registration.url.deletingPathExtension().lastPathComponent, fallback: "App")
+                let item = RemoteApplication(name: name, key: key(registration.bundleID), windows: [])
+                entries.append(Entry(item: item, owner: nil, approval: registration, windows: [:]))
+            }
+        }
+        return entries.sorted { $0.item.name.localizedStandardCompare($1.item.name) == .orderedAscending }
+    }
+
+    private static func thumbnail(_ window: SCWindow) async throws -> Data {
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        let scale = min(1, 288 / max(window.frame.width, window.frame.height))
+        let configuration = SCStreamConfiguration()
+        configuration.width = max(1, Int(window.frame.width * scale))
+        configuration.height = max(1, Int(window.frame.height * scale))
+        configuration.showsCursor = false
+        configuration.ignoreShadowsSingleWindow = true
+        if #available(macOS 14.2, *) { configuration.includeChildWindows = false }
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+        guard image.width <= 320, image.height <= 320,
+              let jpeg = NSBitmapImageRep(cgImage: image).representation(using: .jpeg, properties: [.compressionFactor: 0.58]),
+              jpeg.count <= Reply.maximumThumbnailBytes else { throw DeskError.invalid("窗口预览不可用") }
+        return jpeg
+    }
+
+    func resolve(_ request: RemoteApplicationRequest, policy: MacApplicationSharing,
+                 mayLaunch: @escaping () -> Bool) async throws -> Target {
+        guard request.operation == .select, let id = request.applicationID, let entry = catalog[id],
+              policy.revision == catalogRevision, policy.mode != .off else {
+            throw DeskError.invalid("应用列表已过期，请刷新")
+        }
+        let window = request.windowID.flatMap { entry.windows[$0] }
+        guard request.windowID == nil || window != nil else { throw DeskError.invalid("所选窗口不在该应用中") }
+        let owner: NSRunningApplication
+        if let running = entry.owner {
+            owner = running
+        } else {
+            guard let approval = entry.approval, policy.mode == .registered, mayLaunch() else {
+                throw DeskError.invalid("打开登记的应用需要控制权限")
+            }
+            let revision = policy.revision
+            do {
+                owner = try await approval.launch { policy.revision == revision && mayLaunch() }
+            } catch { throw DeskError.invalid("应用未能启动，请检查本机登记和签名") }
+        }
+        let title = entry.item.windows.first(where: { $0.id == request.windowID })?.title
+        let target = Target(owner: owner, name: entry.item.name, windowID: window?.windowID,
+                            title: title, approval: entry.approval)
+        try await target.validate()
+        return target
+    }
+
+    @available(macOS 14.2, *)
+    static func prepare(_ target: Target, preferredDisplay: CGDirectDisplayID, settings: StreamSettings,
+                        viewport: VideoViewport?, waitForLaunch: Bool) async throws -> (Active, ScreenStreamer.CapturePlan) {
+        let pid = target.owner.processIdentifier
+        let deadline = SessionClock.now + (waitForLaunch ? 8 : 0)
+        repeat {
+            try Task.checkCancellation()
+            let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+            guard !target.owner.isTerminated else { throw DeskError.invalid("应用已经退出") }
+            let windows = MacApplicationWindow.visible()
+            let candidates = content.windows.filter {
+                $0.isOnScreen && $0.windowLayer == 0 && $0.owningApplication?.processID == pid &&
+                $0.owningApplication?.bundleIdentifier == target.owner.bundleIdentifier &&
+                (target.windowID == nil || $0.windowID == target.windowID)
+            }
+            let displays = content.displays.filter { display in
+                candidates.contains { $0.frame.intersects(display.frame) }
+            }
+            if let display = displays.first(where: { $0.displayID == preferredDisplay }) ?? displays.first,
+               let window = candidates.first(where: { $0.frame.intersects(display.frame) }),
+               let layout = MacApplicationLayout.resolve(pid: pid, windowID: target.windowID,
+                                                        display: display.frame, windows: windows) {
+                let plan = try ScreenStreamer.prepareApplication(window: window, display: display, crop: layout.crop, settings: settings, viewport: viewport)
+                let input = MacApplicationInput.live(owner: target.owner, layout: layout)
+                let active = Active(target: target, input: input, displayID: display.displayID,
+                                    focused: target.owner.isActive && layout.isFocused(in: windows))
+                return (active, plan)
+            }
+            guard SessionClock.now < deadline else { break }
+            try await Task.sleep(for: .milliseconds(240))
+        } while !Task.isCancelled
+        throw DeskError.invalid("找不到可共享的窗口，请打开或还原窗口后刷新")
+    }
+
+    func requiresLaunch(_ request: RemoteApplicationRequest) -> Bool {
+        request.applicationID.flatMap { catalog[$0]?.item.requiresLaunch } == true
+    }
+}

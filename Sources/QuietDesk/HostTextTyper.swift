@@ -31,12 +31,13 @@ final class HostTextTyper: @unchecked Sendable {
         isTrusted: @escaping () -> Bool = { AXIsProcessTrusted() },
         canInject: @escaping () -> Bool = { true },
         keys: TextKeyTyping? = nil,
+        targetPID: pid_t? = nil,
         pause: @escaping (Duration) async -> Void = { try? await Task.sleep(for: $0) }
     ) {
         self.isLocked = isLocked
         self.isTrusted = isTrusted
         self.canInject = canInject
-        self.keys = keys ?? SystemTextKeys()
+        self.keys = keys ?? SystemTextKeys(targetPID: targetPID)
         self.pause = pause
     }
 
@@ -152,6 +153,9 @@ final class HostTextTyper: @unchecked Sendable {
 
 @MainActor
 private final class SystemTextKeys: TextKeyTyping {
+    private let targetPID: pid_t?
+    init(targetPID: pid_t?) { self.targetPID = targetPID }
+
     private let source = CGEventSource(stateID: .hidSystemState)
     private var layout: [Character: (code: CGKeyCode, flags: CGEventFlags)] = [:]
 
@@ -187,7 +191,8 @@ private final class SystemTextKeys: TextKeyTyping {
             }
             event.flags = flags
             event.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: utf16)
-            event.post(tap: .cghidEventTap)
+            if let targetPID { event.postToPid(targetPID) }
+            else { event.post(tap: .cghidEventTap) }
         }
         return true
     }
