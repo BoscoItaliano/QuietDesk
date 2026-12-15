@@ -1,3 +1,10 @@
+"未能确认故障统计设置，请刷新后重试。" = "Could not confirm the setting. Refresh and try again.";
+"发送本设备的故障统计" = "Send error reports from this device";
+"只发送故障分类、版本和平台信息。统计按天汇总，保留 14 天。" = "Send only error categories, version and platform details. Daily counts are kept for 14 days.";
+"请先结束本机被控会话，再在本机开启。" = "End remote control of this device before enabling reports locally.";
+"允许发送本设备的故障统计？" = "Allow this device to send error reports?";
+"允许发送" = "Allow reports";
+"接收服务器 %@\n请求使用设备签名，服务器可识别来源。仅上报版本、平台、架构、角色、阶段及错误分类，不发送画面、输入、剪贴板、连接地址或原始日志。可随时关闭。" = "Receiving server %@\nSigned requests identify this device to the server. Reports include the version, platform, architecture, role, stage and error category. They exclude screens, input, clipboard, connection addresses and raw logs. You can turn this off at any time.";
 "Windows 登录…" = "Windows sign-in…";
 "打开 Windows App？" = "Open Windows App?";
 "打开 Windows App" = "Open Windows App";

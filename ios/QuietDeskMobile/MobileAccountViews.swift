@@ -424,6 +424,20 @@ struct MobileAccountSheet: View {
                 Button("网页管理") { run { openURL(try await account.webLink()) } }
                     .buttonStyle(MobileActionStyle()).disabled(busy || state.phase == .suspended)
             }
+            if let preference = AccountTelemetry(state) {
+                AccountTelemetryToggle(preference) { reviewed, enabled in
+                    run {
+                        guard AccountTelemetry(account.snapshot) == reviewed else {
+                            throw DeskError.invalid(QuietDeskText.text("未能确认故障统计设置，请刷新后重试。"))
+                        }
+                        try await reviewed.setEnabled(enabled, through: account)
+                        try await account.refresh()
+                    }
+                }
+                .disabled(busy)
+                .padding(14)
+                .mobileCard()
+            }
             if let scope = AccountSessionNotes(state) {
                 NavigationLink {
                     MobileSessionNotesView(account: account, scope: scope)

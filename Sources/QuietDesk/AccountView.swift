@@ -16,6 +16,7 @@ struct AccountView: View {
     }
 
     @ObservedObject var model: AccountModel
+    @ObservedObject var host: DeskModel
     let openFileTransfer: (AccountPeerState) -> Void
     @State private var method: LoginMethod
     @State private var isEditingServer = false
@@ -31,8 +32,9 @@ struct AccountView: View {
     @State private var deviceToRemove: AccountPeerState?
     @State private var newName = ""
 
-    init(model: AccountModel, initialMethod: LoginMethod = .password, openFileTransfer: @escaping (AccountPeerState) -> Void) {
+    init(model: AccountModel, host: DeskModel, initialMethod: LoginMethod = .password, openFileTransfer: @escaping (AccountPeerState) -> Void) {
         self.model = model
+        self.host = host
         self.openFileTransfer = openFileTransfer
         _method = State(initialValue: initialMethod)
     }
@@ -260,6 +262,15 @@ struct AccountView: View {
                 Button("退出登录") { showLogout = true }.buttonStyle(DeskButtonStyle(.secondary))
             }.disabled(model.busy)
         }.accountCard()
+
+        if let preference = AccountTelemetry(state) {
+            AccountTelemetryToggle(preference, canEnable: { !host.hasInboundController }) { reviewed, enabled in
+                model.updateTelemetry(reviewed, enabled: enabled, canEnable: { !host.hasInboundController })
+            }
+            .toggleStyle(.switch)
+            .disabled(model.busy)
+            .accountCard()
+        }
 
         if let scope = AccountSessionNotes(state) {
             SessionNotesView(model: model, scope: scope)

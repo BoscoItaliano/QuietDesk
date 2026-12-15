@@ -1868,7 +1868,7 @@ struct DeskView: View {
                 }
             )
         case .account:
-            AccountView(model: models.services.account, openFileTransfer: models.openFileTransfer)
+            AccountView(model: models.services.account, host: models.host, openFileTransfer: models.openFileTransfer)
         case .preferences:
             PreferencesWorkspaceView(
                 viewer: models.viewer,

@@ -487,6 +487,15 @@ final class AccountModel: ObservableObject {
         }
     }
 
+    func updateTelemetry(_ reviewed: AccountTelemetry, enabled: Bool, canEnable: @escaping () -> Bool) {
+        perform { owner in
+            guard reviewed == AccountTelemetry(owner.snapshot), !enabled || canEnable() else {
+                throw DeskError.invalid("账号或本机控制状态已变化")
+            }
+            try await reviewed.setEnabled(enabled, through: owner.bridge)
+        }
+    }
+
     func updateIDConnect(_ patch: AccountIDConnectPatch) {
         perform { owner in _ = try await AccountIDConnection.set(patch, through: owner.bridge) }
     }
