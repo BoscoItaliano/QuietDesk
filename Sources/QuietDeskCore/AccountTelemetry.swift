@@ -71,7 +71,7 @@ public struct AccountTelemetryToggle: View {
             ))
             .accessibilityIdentifier("clientIncidentConsent")
             .disabled(!preference.enabled && !canEnable())
-            Text(QuietDeskText.text("只发送故障分类、版本和平台信息。统计按天汇总，保留 14 天。"))
+            Text(QuietDeskText.text("统计连接失败、系统报告的崩溃和卡顿。按天汇总，保留 14 天。"))
                 .font(.footnote).foregroundStyle(.secondary)
             Text(verbatim: preference.server).font(.footnote).foregroundStyle(.secondary)
             if !preference.enabled && !canEnable() {

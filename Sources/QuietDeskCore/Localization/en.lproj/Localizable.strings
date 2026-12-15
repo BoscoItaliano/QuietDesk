@@ -10,7 +10,7 @@
 "开机服务在线" = "Boot service online";
 "未能确认故障统计设置，请刷新后重试。" = "Could not confirm the setting. Refresh and try again.";
 "发送本设备的故障统计" = "Send error reports from this device";
-"只发送故障分类、版本和平台信息。统计按天汇总，保留 14 天。" = "Send only error categories, version and platform details. Daily counts are kept for 14 days.";
+"统计连接失败、系统报告的崩溃和卡顿。按天汇总，保留 14 天。" = "Count connection failures and system-reported crashes and hangs. Daily counts are kept for 14 days.";
 "请先结束本机被控会话，再在本机开启。" = "End remote control of this device before enabling reports locally.";
 "允许发送本设备的故障统计？" = "Allow this device to send error reports?";
 "允许发送" = "Allow reports";

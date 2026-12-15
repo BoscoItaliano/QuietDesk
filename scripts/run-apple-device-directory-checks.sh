@@ -11,7 +11,7 @@ build_directory="$("${swift_build[@]}" --show-bin-path)"
 core_objects=("$build_directory"/QuietDeskCore.build/*.swift.o)
 checks=("$@")
 if [[ ${#checks[@]} -eq 0 ]]; then
-    checks=(AccountAddressBookChecks AccountWakeChecks AccountTelemetryChecks AccountDesktopStatusChecks WindowsBootServiceChecks)
+    checks=(AccountAddressBookChecks AccountWakeChecks AccountTelemetryChecks AppleIncidentChecks AccountDesktopStatusChecks WindowsBootServiceChecks)
 fi
 for check in "${checks[@]}"; do
     swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \

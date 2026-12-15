@@ -188,6 +188,7 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
     private let loadKey: @Sendable () throws -> Data
     private let defaultServer: String
     private let defaults: UserDefaults?
+    private let incidentMonitor: AppleIncidentMonitor?
     private let device: Startup.Device
     private static let resumeKey = "local.quietdesk.mobile.account.resume"
     private lazy var executor = MobileAccountRouteExecutor(bridge: self)
@@ -219,6 +220,7 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
         self.stateDirectory = directory
         self.defaultServer = defaultServer
         self.defaults = defaults
+        self.incidentMonitor = defaults.map { AppleIncidentMonitor(defaults: $0) }
         self.addressBook = AccountAddressBook(defaults: defaults ?? UserDefaults(suiteName: directory.path) ?? .standard)
         self.device = device
         self.loadKey = loadKey
@@ -356,6 +358,7 @@ public final class MobileAccountManager: ObservableObject, AccountKernelBridge {
         addressBook.reconcile(next, through: transport)
         wake.reconcile(next)
         snapshot = next
+        incidentMonitor?.reconcile(next, through: transport)
         defaults?.set(!next.server.url.isEmpty || next.account != nil, forKey: Self.resumeKey)
     }
 

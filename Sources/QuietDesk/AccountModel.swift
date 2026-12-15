@@ -82,6 +82,7 @@ final class AccountModel: ObservableObject {
     private var requestSequence: UInt64 = 0
     private var appliedSequence: UInt64 = 0
     private var revision: UInt64?
+    private var incidentMonitor: AppleIncidentMonitor?
     private static let configuredKey = "account.kernel.serverConfigured"
 
     convenience init(nativeDeviceID: UUID? = nil) {
@@ -95,6 +96,7 @@ final class AccountModel: ObservableObject {
             try AccountKernelStart.desktop(defaultServer: bundled, nativeDeviceID: nativeDeviceID)
         }
         self.init(bridge: process, defaultServer: bundled, preferences: defaults)
+        incidentMonitor = AppleIncidentMonitor(defaults: defaults)
     }
 
     init(bridge: any AccountKernelBridge, defaultServer: String = "", preferences: UserDefaults = .standard,
@@ -247,6 +249,7 @@ final class AccountModel: ObservableObject {
             switch result {
             case .changed(let state):
                 snapshot = state
+                incidentMonitor?.reconcile(state, through: bridge)
                 reconcileManagedHostIdentity()
                 revision = state.rev
                 if remembersConfiguration {
