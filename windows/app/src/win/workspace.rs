@@ -111,6 +111,8 @@ const DEVICE_ROW_HEIGHT: i32 = 46;
 pub(super) const APP_LANGUAGE: usize = 1370;
 pub(super) const LOGIN_START: usize = 1371;
 pub(super) const LOGIN_HINT: usize = 1372;
+pub(super) const INCIDENT_STATUS: usize = 1373;
+pub(super) const CLEAR_INCIDENT: usize = 1374;
 pub(super) const OUTBOUND_PROXY: usize = 1369;
 pub(super) const NAV_NETWORK: usize = 1315;
 pub(super) const TAB_BACKGROUND: usize = 1316;
@@ -1013,6 +1015,9 @@ impl Workspace {
                 (Button, PRIVACY_SHARING, L::open_sharing.text(), -137, 192, 123, 31),
                 (Button, APP_LANGUAGE, L::language.text(), 178, 239, 190, 31),
                 (Button, DIAGNOSTIC_EXPORT, L::anonymous_report.text(), 14, 239, 153, 31),
+                (group, 0, L::local_incident.text(), 4, 286, -4, 21),
+                (value, INCIDENT_STATUS, "", 14, 325, -156, 24),
+                (Button, CLEAR_INCIDENT, L::clear_incident.text(), -142, 321, 128, 31),
             ],
         )?;
         add(
@@ -1752,6 +1757,7 @@ impl Workspace {
             Page::Privacy => {
                 full(184, 278);
                 rule(231);
+                full(312, 362);
             }
             Page::Updates if self.managed_install => {
                 full(160, 252);
@@ -1987,7 +1993,7 @@ impl Workspace {
                 ButtonKind::Secondary
             }
             ACCOUNT_TEAM | ACCOUNT_BOOK_EDIT | ACCOUNT_BOOK_GROUPS => ButtonKind::Secondary,
-            OUTBOUND_PROXY | APP_LANGUAGE | MANUAL_RELAY | LAN_DISCOVER | LAN_WAKE => ButtonKind::Secondary,
+            OUTBOUND_PROXY | APP_LANGUAGE | CLEAR_INCIDENT | MANUAL_RELAY | LAN_DISCOVER | LAN_WAKE => ButtonKind::Secondary,
             MACHINE_DISABLE | MACHINE_RESERVE | MACHINE_DEVICE | MACHINE_LOOKUP | MACHINE_CONFIRM | MACHINE_REVOKE => ButtonKind::Secondary,
             _ => return None,
         })

@@ -815,6 +815,7 @@ pub(in crate::win) async fn serve_host_with_account(
                         // Detached readers retain a handle even if this future never resumes.
                         let transport = crate::session_runtime::Transport(peer);
                         let rescan = session_commands.clone();
+                        let _activity = crate::win::crash_report::hosting();
                         let mut platform = WindowsHost::start_shared(
                             current.preferred_display, desktop.clone(), shared_capture,
                             move || rescan.send(HostCommand::RefreshDisplays).is_ok(),

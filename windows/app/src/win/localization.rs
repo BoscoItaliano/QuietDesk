@@ -166,6 +166,8 @@ messages! {
     pairing_storage: "配对码由当前 Windows 账户加密保护。", "Your Windows account encrypts the pairing code.";
     open_sharing: "打开本机共享", "Open sharing";
     anonymous_report: "匿名诊断报告…", "Diagnostic report…";
+    local_incident: "最近一次异常", "Latest incident";
+    clear_incident: "清除记录", "Clear record";
     connect: "连接", "Connect";
     connect_device: "连接设备", "Connect to device";
     new_connection: "新建连接", "New connection";

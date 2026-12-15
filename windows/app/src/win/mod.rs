@@ -20,6 +20,7 @@ mod clipboard_ole;
 pub mod clipboard_session;
 pub mod clipboard_storage;
 pub mod codec;
+mod crash_report;
 mod desktop_gate;
 mod desktop_session;
 mod device_directory;

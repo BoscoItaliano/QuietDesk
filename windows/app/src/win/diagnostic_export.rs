@@ -288,6 +288,8 @@ struct Export<'a> {
     platform: &'static str,
     environment: &'static str,
     gpu_utilization: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latest_incident: Option<super::crash_report::Report>,
     #[serde(flatten)]
     observation: &'a Observation,
 }
@@ -302,7 +304,7 @@ pub(super) fn preview(owner: HWND) {
         message(owner, "无法生成诊断报告。");
         return;
     };
-    let preview = wide(&format!("最近一次主控连接。GPU 使用率为未知。可在文件资源管理器中删除已保存的报告。\n\n{report}\n\n确定后选择保存位置。"));
+    let preview = wide(&format!("最近一次主控连接及本机异常记录（如有）。GPU 使用率未知。\n\n{report}\n\n确定后选择保存位置。导出的文件需单独删除。"));
     if unsafe { MessageBoxW(Some(owner), PCWSTR(preview.as_ptr()), w!("匿名诊断报告"), MB_OKCANCEL | MB_ICONINFORMATION) } != IDOK {
         return;
     }
@@ -324,7 +326,14 @@ fn report_json(observation: &Observation) -> serde_json::Result<String> {
         }
     }
     let mut bytes = Vec::new();
-    let report = Export { schema_version: 1, platform: "windows", environment: "unknown", gpu_utilization: "unknown", observation };
+    let report = Export {
+        schema_version: 1,
+        platform: "windows",
+        environment: "unknown",
+        gpu_utilization: "unknown",
+        latest_incident: super::crash_report::recent(),
+        observation,
+    };
     report.serialize(&mut serde_json::Serializer::with_formatter(&mut bytes, OneLinePerField))?;
     Ok(String::from_utf8(bytes).expect("JSON reports are UTF-8"))
 }

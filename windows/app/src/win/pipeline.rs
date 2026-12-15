@@ -999,6 +999,7 @@ impl HostPlatform for WindowsHost {
     }
 
     fn inject(&mut self, operations: &[InjectOp]) -> bool {
+        let _stage = super::crash_report::Stage::Input.enter();
         if self.desktop.check().is_err() {
             return false;
         }

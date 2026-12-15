@@ -190,6 +190,7 @@ impl CursorWorker {
         let thread = thread::Builder::new()
             .name("cursor".into())
             .spawn(move || {
+                let _stage = super::crash_report::Stage::Cursor.enter();
                 let mut sampler = match CursorSampler::new(output, target, &read_cursor) {
                     Ok(sampler) => sampler,
                     Err(error) => {

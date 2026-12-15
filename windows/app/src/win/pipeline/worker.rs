@@ -384,6 +384,7 @@ impl Worker {
     }
 
     fn pump(&mut self) -> Result<()> {
+        use crate::win::crash_report::Stage;
         if !self.active() {
             if let Some(stream) = &mut self.stream {
                 stream.stats = None;
@@ -407,6 +408,7 @@ impl Worker {
         let stream = self.stream.as_mut().ok_or_else(stopped)?;
         let now = Instant::now();
         stream.stats.get_or_insert_with(|| VideoStats::new(now, screen.backend())).report_if_due(now, screen.backend());
+        let _encoding = Stage::Encode.enter();
         match stream.poll(&mut self.frames, &mut self.hardware) {
             Ok(true) => {}
             Ok(false) => {
@@ -422,7 +424,10 @@ impl Worker {
         if !stream.can_capture() || !stream.cadence.take_slot(Instant::now()) {
             return Ok(());
         }
-        let frame = stream.sample(screen, &mut self.subscription, self.cursor.is_some(), self.owner.assist.as_deref())?;
+        let frame = {
+            let _sampling = Stage::Capture.enter();
+            stream.sample(screen, &mut self.subscription, self.cursor.is_some(), self.owner.assist.as_deref())?
+        };
         if self.stop.load(Ordering::Acquire) || self.owner.desktop.check().is_err() || !screen.display.still_on_surface() {
             return Err(stopped());
         }

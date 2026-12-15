@@ -328,6 +328,7 @@ unsafe extern "system" fn dialog_event(hwnd: HWND, msg: TASKDIALOG_NOTIFICATIONS
 }
 
 fn sta(shared: Arc<Shared>, commands: mpsc::Receiver<Command>, started: mpsc::SyncSender<Result<usize>>, seed: bool) {
+    let _stage = super::crash_report::Stage::Clipboard.enter();
     if let Err(e) = unsafe { OleInitialize(None) } {
         let _ = started.send(Err(failed("初始化 OLE 剪贴板")(e)));
         return;

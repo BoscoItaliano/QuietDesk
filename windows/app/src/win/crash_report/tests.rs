@@ -1,0 +1,102 @@
+use super::*;
+
+#[test]
+fn stages_restore_and_are_isolated_to_the_worker() {
+    assert_eq!(current_stage(), 0);
+    {
+        let _input = Stage::Input.enter();
+        assert_eq!(std::thread::spawn(current_stage).join().unwrap(), 0);
+        {
+            let _encoding = Stage::Encode.enter();
+            assert_eq!(current_stage(), 3);
+        }
+        assert_eq!(current_stage(), 1);
+    }
+    assert_eq!(current_stage(), 0);
+}
+
+#[test]
+fn expiry_unknown_data_and_first_failure() {
+    let mut state = Journal::default();
+    state.begin(100);
+    assert!(state.recent.read(100).is_none());
+    state.current.hosts.store(2, Relaxed);
+    state.current.failure(EXCEPTION, Stage::Capture as u32, native_reason(0xc0000005), 0);
+    state.current.hosts.store(0, Relaxed);
+    state.current.failure(PANIC, Stage::Input as u32, 0, 12);
+    state.begin(101);
+    let report = state.recent.read(101).unwrap();
+    assert_eq!((report.role, report.stage, report.kind, report.reason), ("host", "capture", "nativeCrash", "accessViolation"));
+    assert!(report.site.is_none());
+    assert!(state.recent.read(99).is_none());
+    assert!(state.recent.read(113).is_some());
+    assert!(state.recent.read(114).is_none());
+    state.recent.arch.store(1000, Relaxed);
+    assert!(state.recent.read(101).is_none());
+    state.magic.store(0, Relaxed);
+    state.begin(102);
+    assert!(state.recent.read(102).is_none());
+    assert_eq!(site_id(r"C:\Private\code.rs", 44), site_id("/other/src/code.rs", 44));
+    assert_ne!(site_id("code.rs", 44), site_id("code.rs", 48));
+    assert_eq!(native_reason(0x12345678), 0);
+}
+
+#[test]
+fn exit_marker_round_trip() {
+    // Exercise actual mapping, process lifetime and panic hook in a child
+    // without replacing the parent test runner's logging/exception hooks.
+    const MODE: &str = "QUIETDESK_EXIT_JOURNAL_FIXTURE";
+    if let Ok(mode) = std::env::var(MODE) {
+        let local = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
+        assert_eq!(local.parent(), Some(std::env::temp_dir().as_path()));
+        assert!(local.file_name().unwrap().to_string_lossy().starts_with("qd-exit-fixture-"));
+        install();
+        assert!(JOURNAL.get().is_some());
+        match mode.as_str() {
+            "first" => {
+                assert!(recent().is_none());
+                normal_exit();
+            }
+            "unfinished" => {
+                assert!(recent().is_none());
+                let guard = viewing();
+                std::mem::forget(guard);
+            }
+            "thread" => {
+                let r = recent().unwrap();
+                assert_eq!((r.role, r.kind), ("viewer", "uncleanExit"));
+                let _ = std::panic::catch_unwind(|| {
+                    let _role = hosting();
+                    let _input = Stage::Input.enter();
+                    panic!("private_test_payload");
+                });
+                normal_exit();
+            }
+            "review" => {
+                let r = recent().unwrap();
+                assert_eq!((r.role, r.stage, r.kind), ("host", "input", "panic"));
+                assert!(r.site.is_some());
+                let text = serde_json::to_string(&r).unwrap();
+                for field in ["private_test_payload", "tests.rs", "qd-exit-fixture", "personal", "message", "address"] {
+                    assert!(!text.contains(field));
+                }
+                clear();
+                assert!(recent().is_none());
+                normal_exit();
+            }
+            _ => unreachable!(),
+        }
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("qd-exit-fixture-{}", uuid::Uuid::new_v4()));
+    for mode in ["first", "unfinished", "thread", "review", "first"] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "win::crash_report::tests::exit_marker_round_trip", "--test-threads=1"])
+            .env("LOCALAPPDATA", &root)
+            .env(MODE, mode)
+            .output()
+            .unwrap();
+        assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"), "unexpected child result at {mode}: {output:?}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

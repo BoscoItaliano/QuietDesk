@@ -182,6 +182,10 @@ impl Main {
                 self.refresh_device_list();
             }
             (DIAGNOSTIC_EXPORT, BN_CLICKED) => crate::win::diagnostic_export::preview(self.window),
+            (CLEAR_INCIDENT, BN_CLICKED) => {
+                crate::win::crash_report::clear();
+                self.refresh_incident();
+            }
             (PRIVACY_SHARING, BN_CLICKED) => self.workspace.select(Page::Sharing),
             (APP_LANGUAGE, BN_CLICKED) => self.choose_language(),
             (ABOUT, BN_CLICKED) => {

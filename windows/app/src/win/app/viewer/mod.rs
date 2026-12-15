@@ -352,6 +352,7 @@ pub(in crate::win) async fn run_prepared_viewer<S: ViewerSink>(
     frame: Arc<Mutex<Frame>>,
     sink: Arc<S>,
 ) -> ViewerEnd {
+    let _activity = crate::win::crash_report::viewing();
     let ViewerLaunch { target, key, display_window, .. } = launch;
     reliability::run(
         quality,

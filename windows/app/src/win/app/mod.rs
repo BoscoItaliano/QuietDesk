@@ -57,6 +57,6 @@ pub fn start_logging() {
         Ok(handle) => std::mem::forget(handle),
         Err(error) => eprintln!("logging is unavailable: {error}"),
     }
-    std::panic::set_hook(Box::new(|panic| log::error!("unexpected failure: {panic}")));
+    super::crash_report::install();
     log::info!("QuietDesk for Windows {} (build {})", env!("QUIETDESK_VERSION"), env!("QUIETDESK_BUILD_NUMBER"));
 }

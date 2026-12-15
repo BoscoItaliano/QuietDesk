@@ -424,7 +424,15 @@ impl Main {
         }
     }
 
+    fn refresh_incident(&self) {
+        self.set_text(INCIDENT_STATUS, &crate::win::crash_report::summary());
+        unsafe {
+            let _ = EnableWindow(self.item(CLEAR_INCIDENT), crate::win::crash_report::recent().is_some());
+        }
+    }
+
     fn initialize_controls(&mut self) {
+        self.refresh_incident();
         self.set_text(HOME_NAME, &self.local_identity.as_ref().map_or_else(computer_name, |identity| identity.name.clone()));
         self.refresh_startup();
         self.account.set_synced_relay_enabled(self.settings.synced_relay_enabled);

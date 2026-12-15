@@ -120,6 +120,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             }
             WM_SYSCOMMAND if wparam.0 & 0xfff0 == tray::EXIT => PostQuitMessage(0),
             WM_ENDSESSION if wparam.0 != 0 => {
+                crate::win::crash_report::normal_exit();
                 state.tray.remove();
                 return default();
             }
@@ -217,6 +218,7 @@ pub fn run() {
     if apartment.is_ok() {
         unsafe { windows::Win32::System::Ole::OleUninitialize() };
     }
+    crate::win::crash_report::normal_exit();
 }
 
 unsafe fn run_window() -> windows::core::Result<()> {

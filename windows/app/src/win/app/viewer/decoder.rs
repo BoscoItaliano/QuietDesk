@@ -63,6 +63,7 @@ impl<S: ViewerSink> Output<'_, S> {
     }
 
     fn legacy(&mut self, transform: &mut Transform, input: &Input, opening: bool) -> Result<()> {
+        let _stage = crate::win::crash_report::Stage::Decode.enter();
         let mut decoded = false;
         let packet = &input.packet;
         transform.decoder.decode(&packet.decoder_bytes()?, &packet.sps, |picture| {
@@ -86,6 +87,7 @@ impl<S: ViewerSink> Output<'_, S> {
     }
 
     fn media(&mut self, lane: &mut Media, input: &Input, opening: bool) -> Result<()> {
+        let _stage = crate::win::crash_report::Stage::Decode.enter();
         let packet = &input.packet;
         let bytes = packet.decoder_bytes()?;
         let decoder = &mut lane.transform.decoder;
