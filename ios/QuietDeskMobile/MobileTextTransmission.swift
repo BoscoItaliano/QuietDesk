@@ -29,7 +29,12 @@ final class MobileTextTransmission {
 
     var busy: Bool { pending != nil }
 
-    func enqueue(_ text: String, submitReturn: Bool, peer: Peer, hostPlatform: String?) throws {
+    func enqueue(_ text: String, submitReturn: Bool, peer: Peer, hostPlatform: String?, applicationEpoch: UUID? = nil) throws {
+        func step(_ part: String, submit: Bool = false) throws -> Step {
+            var request = try TypeTextRequest(text: part, submitReturn: submit)
+            request.applicationEpoch = applicationEpoch
+            return .text(request)
+        }
         guard pending?.secure != true else { throw DeskError.invalid("请等待上一次安全键入完成") }
         guard text.utf8.count <= 32_768 else { throw DeskError.invalid("文字太长，未发送，请分段输入") }
         let normalized = TypeTextRequest.normalizeLineEndings(text)
@@ -44,14 +49,14 @@ final class MobileTextTransmission {
             }
             if scalarCount + scalars > TypeTextRequest.maximumCharacterCount ||
                 chunk.utf8.count + value.utf8.count > TypeTextRequest.maximumUTF8Bytes {
-                steps.append(.text(try TypeTextRequest(text: chunk)))
+                steps.append(try step(chunk))
                 chunk = ""
                 scalarCount = 0
             }
             chunk.append(character)
             scalarCount += scalars
         }
-        steps.append(.text(try TypeTextRequest(text: chunk, submitReturn: submitReturn)))
+        steps.append(try step(chunk, submit: submitReturn))
         guard steps.count + queue.count <= Self.maximumQueuedSteps else {
             throw DeskError.invalid("待输入的文字过多，本次未发送")
         }

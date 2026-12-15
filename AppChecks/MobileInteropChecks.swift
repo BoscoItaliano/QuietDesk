@@ -102,6 +102,65 @@ final class MacToolsLoopback {
         .init(osVersion: "Synthetic Mac", logicalProcessors: 4)
     }
 
+    // Only the remote-app fixture opts into these virtual windows. No capture or host input is used.
+    var offersApplications = false
+    let sampleApp = RemoteApplication(name: "Synthetic editor", key: String(repeating: "1", count: 32),
+                                      windows: [.init(title: "Fixture A"), .init(title: "Fixture B")])
+    var selectedApplication: RemoteApplicationSelection?
+    private var canvas: UInt32 = 0
+    private var publishesCanvas = false
+
+    func registerApplications(peer: Peer, host: SyntheticMacHost) {
+        guard offersApplications else { return }
+        extensions.register(.remoteApplication, requiring: .remoteApplication, consent: {
+            .init(hostAllows: true, viewerAllows: true)
+        }) { [weak self, weak peer, weak host] message in
+            guard let self, let peer, let host else { return }
+            let request = try RemoteApplicationRequest.read(message.payload)
+            switch request.operation {
+            case .list:
+                peer.send(try RemoteApplicationResponse.catalog([self.sampleApp], id: request.id).message())
+            case .dismiss: break
+            case .select, .desktop:
+                let window = self.sampleApp.windows.first { $0.id == request.windowID }
+                if request.operation == .select && (self.sampleApp.id != request.applicationID ||
+                    (request.windowID != nil && window == nil)) {
+                    peer.send(try RemoteApplicationResponse.failure("Unknown window", id: request.id).message())
+                    return
+                }
+                let scope: RemoteApplicationSelection? = request.operation == .desktop ? nil :
+                    .init(name: self.sampleApp.name, windowTitle: window?.title, focused: true)
+                let ack = try RemoteApplicationResponse.state(scope, id: request.id).message()
+                let state = host.state.get()
+                let display = try DisplayControl.state(displays: host.displays, selectedDisplayID: state.selectedDisplayID,
+                                                       videoState: state.applied).message()
+                guard let media = state.media else { throw MobileCheckFailure("Missing application media") }
+                media.suspendForConfiguration { [weak media, weak peer, weak self] in
+                    DispatchQueue.main.async {
+                        guard let self, let peer, let media else { return }
+                        self.publishesCanvas = true
+                        self.selectedApplication = scope
+                        peer.send(ack)
+                        peer.send(display)
+                        media.resumeAfterConfiguration()
+                    }
+                }
+            }
+        }
+    }
+
+    func commit(_ stream: MediaStreamID, host: SyntheticMacHost, peer: Peer) {
+        guard publishesCanvas else { return }
+        canvas &+= 1
+        let state = host.state.get()
+        let bound = VideoStreamState(settings: state.applied.settings, width: state.applied.width, height: state.applied.height,
+                                     canvasGeneration: canvas, canvasBinding: CursorStreamBinding(stream))
+        if let message = try? DisplayControl.state(displays: host.displays, selectedDisplayID: state.selectedDisplayID,
+                                                  videoState: bound).message() {
+            peer.send(message)
+        }
+    }
+
     func begin(peer: Peer) {
         tools.register(in: extensions) { [weak peer] in peer?.send($0) }
         tools.setPermissions(initialPermissions)
@@ -156,6 +215,7 @@ final class SyntheticMacHost {
         var receivedTypeTexts: [(text: String, submitReturn: Bool)] = []
         var holdTyping = false
         var typingRequests: [UUID] = []
+        var typingEpochs: [UUID] = []
         var typingCancellations: [UUID] = []
         var advertiseTyping = true
         var failures: [String] = []
@@ -355,6 +415,14 @@ final class SyntheticMacHost {
                     state.update { $0.prepared = true; $0.activeStreamID = streamID; $0.waiting.removeAll() }
                     done(true)
                 }
+                if let macTools = self.macTools {
+                    media.onHostStreamPrepared = { [weak self, weak peer] stream in
+                        DispatchQueue.main.async {
+                            guard let self, let peer else { return }
+                            macTools.commit(stream, host: self, peer: peer)
+                        }
+                    }
+                }
                 media.onReceiveFrameWindow = { [state = self.state] limit in state.update { $0.receiverLimit = limit } }
                 media.onProduceRecoveryFrame = { [weak self] in self?.emitFrame(recovery: true) }
                 media.onResumeFrames = { [state = self.state] in state.update { $0.prepared = false; $0.commits += 1 } }
@@ -415,6 +483,7 @@ final class SyntheticMacHost {
                 )
                 if let macTools = self.macTools {
                     DispatchQueue.main.async {
+                        macTools.registerApplications(peer: peer, host: self)
                         macTools.begin(peer: peer)
                         if let handshake = try? hello.announceCapabilities() { peer.send(handshake.message) }
                     }
@@ -450,7 +519,7 @@ final class SyntheticMacHost {
             guard let self, let peer else { return }
             if let macTools = self.macTools {
                 switch message.kind {
-                case .capabilityOffer, .sessionChat, .sessionSystemSummaryRequest, .recordingRequest, .recordingStop:
+                case .capabilityOffer, .sessionChat, .sessionSystemSummaryRequest, .recordingRequest, .recordingStop, .remoteApplication:
                     DispatchQueue.main.async {
                         do { try macTools.receive(message, peer: peer) }
                         catch { peer.close(error.localizedDescription) }
@@ -604,6 +673,7 @@ final class SyntheticMacHost {
                             state.typingCancellations.append(req.id)
                         } else {
                             state.typingRequests.append(req.id)
+                            if let epoch = req.applicationEpoch { state.typingEpochs.append(epoch) }
                             state.receivedTypeTexts.append((req.text, req.submitReturn))
                         }
                         return state.holdTyping
@@ -1484,6 +1554,80 @@ private func checkFirstTypingPermission() throws {
 }
 
 @MainActor
+private func checkMobileRemoteApplication() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("qd-app-fixture-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = MobileDeviceStore(directory: root, secrets: InMemoryMobileSecretStore())
+    let fixture = MacToolsLoopback()
+    fixture.offersApplications = true
+    let key = try PairingKey.generate()
+    let host = try SyntheticMacHost(key: key, packets: encodeSyntheticFrames(), macTools: fixture)
+    defer { host.stop(); fixture.extensions.end() }
+    let viewer = MobileViewerSession(store: store, enableHardwareAudioOutput: false)
+    defer { viewer.disconnect() }
+    let apps = viewer.remoteApplications
+    viewer.start(.init(recordID: nil, displayTitle: "Synthetic apps", host: "127.0.0.1",
+                       port: host.port, key: key, autoReconnect: true))
+    try waitUntil("iOS negotiates application and session grants") {
+        viewer.effectiveCanControl && apps.available && viewer.decodedFrameCount >= 4
+    }
+    func selectApplication(window: Bool) throws {
+        apps.refresh()
+        try waitUntil("iOS receives live Mac windows") { apps.applications == [fixture.sampleApp] }
+        apps.select(fixture.sampleApp, window: window ? fixture.sampleApp.windows[1] : nil)
+    }
+    func verifyTransition(_ before: MediaStreamID?) throws {
+        try require(!viewer.effectiveCanControl && apps.busy, "iOS allowed input during source switch")
+        try waitUntil("iOS receives the scoped Mac acknowledgement") { apps.waitingForFrame }
+        viewer.presentedCollaborationFrame(width: 320, height: 240, stream: before)
+        try require(!viewer.effectiveCanControl, "iOS accepted a stale presented frame")
+        try waitUntil("iOS renders the new H.264 stream and binds controls") {
+            if let frame = viewer.mailbox.takeLatest(), let stream = frame.stream, stream != before {
+                viewer.presentedCollaborationFrame(width: frame.width, height: frame.height, stream: stream)
+            }
+            return viewer.effectiveCanControl && !apps.busy
+        }
+    }
+
+    let desktop = host.state.get().activeStreamID
+    try selectApplication(window: true)
+    try verifyTransition(desktop)
+    guard let scope = apps.selection, let peer = host.state.get().peer else { throw MobileCheckFailure("Missing Mac selection") }
+    try require(scope == fixture.selectedApplication && scope.windowTitle == "Fixture B", "Wrong selected window")
+    viewer.click(normX: 0.25, normY: 0.75)
+    viewer.sendPhysicalKey(keyCode: 0, down: true)
+    viewer.sendPhysicalKey(keyCode: 0, down: false)
+    viewer.sendCommittedText("窗口测试", composed: true)
+    try waitUntil("Mac host receives scoped iOS pointer, key and Chinese input") {
+        let state = host.state.get()
+        return state.receivedInputs.contains { $0.kind == .down && $0.applicationEpoch == scope.epoch }
+            && state.receivedInputs.contains { $0.kind == .keyDown && $0.applicationEpoch == scope.epoch }
+            && state.typingEpochs.last == scope.epoch
+    }
+    try require(!viewer.sendDesktopAction(.missionControl) && !viewer.supportsRelativeMouse, "Scoped desktop action")
+    peer.send(try RemoteApplicationResponse.state(.init(epoch: scope.epoch, name: scope.name,
+        windowTitle: scope.windowTitle, focused: false), id: nil).message())
+    try waitUntil("iOS blocks input when the host changes focus") { !viewer.effectiveCanControl }
+    let first = host.state.get().activeStreamID
+    try selectApplication(window: false)
+    try verifyTransition(first)
+    try require(apps.selection?.windowTitle == nil && apps.selection?.epoch != scope.epoch, "Wrong app scope")
+    let second = host.state.get().activeStreamID
+    apps.desktop()
+    try verifyTransition(second)
+    try require(!apps.scoped && viewer.supportsDesktopAction(.missionControl), "Desktop permission not restored")
+    let last = host.state.get().activeStreamID
+    try selectApplication(window: true)
+    try verifyTransition(last)
+    peer.close("Synthetic application closed", retryable: true)
+    try waitUntil("iOS ends a scoped connection instead of reconnecting to desktop") {
+        if case .ended = viewer.phase { return !apps.scoped && !apps.available }
+        return false
+    }
+    print("PASS iOS ↔ synthetic Mac TLS application catalog, window, app, input, focus, desktop, stream changes and disconnect")
+}
+
+@MainActor
 private func checkMacToolsFromMobileViewer() throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("qd-mac-tools-" + UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -1562,6 +1706,7 @@ private struct MobileInteropChecks {
     static func main() throws {
         if CommandLine.arguments.dropFirst().first == "--mac-tools-only" {
             try MainActor.assumeIsolated {
+                try checkMobileRemoteApplication()
                 try checkMacToolsFromMobileViewer()
                 try checkSceneRecovery()
                 try checkMobileTyping()

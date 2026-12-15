@@ -169,7 +169,8 @@ public final class MobileViewerSession: ObservableObject {
     @Published public private(set) var localCursorX: Double = 0.5
     @Published public private(set) var localCursorY: Double = 0.5
     @Published public private(set) var supportsTypeText: Bool = false
-    @Published public private(set) var supportsRelativeMouse: Bool = false
+    @Published private var hostSupportsRelativeMouse = false
+    public var supportsRelativeMouse: Bool { hostSupportsRelativeMouse && !remoteApplications.scoped }
     @Published public private(set) var supportsTrackpadGestures: Bool = false
     @Published public private(set) var supportsInputActions: Bool = false
     @Published public private(set) var lastInputFeedback: String?
@@ -285,7 +286,7 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     var switchablePlatformNode: String? {
-        guard phase == .connected, !isBackgrounded, teamDevice == nil, hostUpdateRestartStartedAt == nil,
+        guard phase == .connected, !remoteApplications.scoped, !isBackgrounded, teamDevice == nil, hostUpdateRestartStartedAt == nil,
               relaySwitchAllowed, let route = activeAccountRoute, route.offer == nil, route.credential.scope == .full,
               route.kind == .relay, accountTargetID == route.target.uuid,
               account?.snapshot?.allowsRelaySwitch(toDevice: route.target.uuid) == true else { return nil }
@@ -391,6 +392,7 @@ public final class MobileViewerSession: ObservableObject {
     private var newestCanvas: UInt32 = 0
     private var newestCanvasBinding: CursorStreamBinding?
     let sessionTools = ViewerSessionTools()
+    let remoteApplications = RemoteApplicationViewer()
     @Published private var awaitingCapabilityOffer = false
     private var toolsObservation: AnyCancellable?
     private var queuedQualityPresetID: String?
@@ -495,7 +497,7 @@ public final class MobileViewerSession: ObservableObject {
         #if os(iOS)
         guard assistanceInput != nil || hasPresentedDesktop else { return false }
         #endif
-        return phase == .connected && canControl && permitsSessionOperation(.input) && !compactViewing && !viewOnly && !isPaused && !isResuming && !isBackgrounded
+        return phase == .connected && !remoteApplications.blocksInput && canControl && permitsSessionOperation(.input) && !compactViewing && !viewOnly && !isPaused && !isResuming && !isBackgrounded
     }
 
     func permitsSessionOperation(_ permission: SessionPermission) -> Bool {
@@ -509,7 +511,7 @@ public final class MobileViewerSession: ObservableObject {
     #if os(iOS)
     var screenshotContext: MobileScreenshotContext? {
         guard #available(iOS 17.4, *), assistanceInput == nil, hostPlatform == "macos",
-              phase == .connected, !isPaused, !isResuming, !isBackgrounded, !remoteScreenLocked, !managedScreenshotLocked, pendingDisplayRequestID == nil,
+              phase == .connected, !isPaused, !isResuming, !isBackgrounded, !remoteScreenLocked, !managedScreenshotLocked, pendingDisplayRequestID == nil, !remoteApplications.busy,
               tuning?.pending == nil, let permission = sessionTools.snapshot,
               permission.permissions.contains([.view, .screenshot]),
               let display = selectedDisplayID, let geometry = collaborationGeometry,
@@ -801,6 +803,7 @@ public final class MobileViewerSession: ObservableObject {
             return
         }
         var input = RemoteInput(kind: down ? .keyDown : .keyUp)
+        input.applicationEpoch = remoteApplications.selection?.epoch
         input.keyCode = keyCode
         input.isRepeat = down && isRepeat
         input.flags = activeModifierFlags() | extraFlags | MobileKeyMap.intrinsicFlags(for: keyCode)
@@ -819,6 +822,7 @@ public final class MobileViewerSession: ObservableObject {
 
     private func sendKeyEdge(_ code: UInt16, down: Bool, flags: UInt64, peer: Peer) {
         var input = RemoteInput(kind: down ? .keyDown : .keyUp)
+        input.applicationEpoch = remoteApplications.selection?.epoch
         input.keyCode = code
         input.flags = MobileKeyMap.intrinsicFlags(for: code) | flags
         if let message = try? Wire.json(.input, input) { peer.send(message) }
@@ -869,6 +873,7 @@ public final class MobileViewerSession: ObservableObject {
 
     private func sendModifierFlags(keyCode: UInt16, flags: UInt64, peer: Peer) {
         var input = RemoteInput(kind: .flags)
+        input.applicationEpoch = remoteApplications.selection?.epoch
         input.keyCode = keyCode
         input.flags = flags
         if let message = try? Wire.json(.input, input) { peer.send(message) }
@@ -876,8 +881,9 @@ public final class MobileViewerSession: ObservableObject {
 
     public func sendInputAction(_ kind: RemoteInput.Kind) {
         guard effectiveCanControl, supportsInputActions, let peer = inputPeer else { return }
-        guard kind == .switchInputSource || kind == .toggleCapsLock else { return }
+        guard (kind == .switchInputSource && !remoteApplications.scoped) || kind == .toggleCapsLock else { return }
         var input = RemoteInput(kind: kind)
+        input.applicationEpoch = remoteApplications.selection?.epoch
         input.independentCapsLock = true
         if let msg = try? Wire.json(.input, input) {
             peer.send(msg)
@@ -905,7 +911,8 @@ public final class MobileViewerSession: ObservableObject {
 
         if supportsTypeText {
             do {
-                try textTransmission.enqueue(text, submitReturn: submitReturn, peer: peer, hostPlatform: hostPlatform)
+                try textTransmission.enqueue(text, submitReturn: submitReturn, peer: peer, hostPlatform: hostPlatform,
+                                             applicationEpoch: remoteApplications.selection?.epoch)
                 stickyModifiers.consumeOneShot()
             } catch { typingNotice = error.localizedDescription }
             return
@@ -936,7 +943,8 @@ public final class MobileViewerSession: ObservableObject {
             throw DeskError.invalid("当前会话尚未就绪或处于仅观看模式")
         }
         if supportsTypeText {
-            let req = try TypeTextRequest(text: password, submitReturn: submitReturn)
+            var req = try TypeTextRequest(text: password, submitReturn: submitReturn)
+            req.applicationEpoch = remoteApplications.selection?.epoch
             try textTransmission.sendSecure(req, peer: peer, hostPlatform: hostPlatform)
             return
         }
@@ -969,7 +977,7 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     public func selectDisplay(_ displayID: UInt32) {
-        guard phase == .connected, supportsDisplaySwitching, selectedDisplayID != displayID, let peer = controlPeer else { return }
+        guard phase == .connected, !remoteApplications.scoped, supportsDisplaySwitching, selectedDisplayID != displayID, let peer = controlPeer else { return }
         releaseAllInputs()
         let reqID = UUID()
         screenshotEpoch &+= 1
@@ -1040,7 +1048,7 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     private func sendUnlock(password: String, saved: Bool) throws {
-        guard phase == .connected, supportsSessionUnlock, effectiveCanControl, let peer = controlPeer else {
+        guard phase == .connected, !remoteApplications.scoped, supportsSessionUnlock, effectiveCanControl, let peer = controlPeer else {
             throw DeskError.invalid("当前连接不支持远端锁屏解锁或尚未开放控制权限")
         }
         let req = try SessionUnlockRequest(password: password)
@@ -1084,7 +1092,7 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     public func supportsDesktopAction(_ action: RemoteDesktopAction) -> Bool {
-        guard supportsDesktopActions else { return false }
+        guard !remoteApplications.scoped, supportsDesktopActions else { return false }
         switch action {
         case .previousSpace, .nextSpace, .missionControl: return true
         case .showDesktop: return supportsShowDesktop
@@ -1095,7 +1103,7 @@ public final class MobileViewerSession: ObservableObject {
     }
 
     public var supportsAnySystemQuickAction: Bool {
-        supportsLockScreenAction || supportsRestartSystem || supportsShutDownSystem
+        !remoteApplications.scoped && (supportsLockScreenAction || supportsRestartSystem || supportsShutDownSystem)
     }
 
     @discardableResult
@@ -1174,6 +1182,7 @@ public final class MobileViewerSession: ObservableObject {
         guard let peer = inputPeer else { return }
         pointerSequence &+= 1
         var input = base
+        input.applicationEpoch = remoteApplications.selection?.epoch
         input.pointerSequence = pointerSequence
         guard (try? input.validate()) != nil else { return }
 
@@ -1200,6 +1209,7 @@ public final class MobileViewerSession: ObservableObject {
         if pendingDisplayRequestID == nil, let geometry = collaborationGeometry, let frame = presentedFrame,
            frame.stream == geometry.canvasBinding?.stream, frame.width == geometry.width,
            frame.height == geometry.height, frame.width == videoWidth, frame.height == videoHeight {
+            remoteApplications.presented()
             canvas = geometry.canvasGeneration ?? 0
         }
         collaboration.configure(snapshot: sessionTools.snapshot, available: local, canvas: canvas)
@@ -1718,8 +1728,35 @@ public final class MobileViewerSession: ObservableObject {
                 self.canControl = status.canControl
                 self.refreshCollaboration()
             }
+            if teamDevice == nil && assistanceInput == nil {
+                remoteApplications.register(in: extensions, send: { [weak peer] in peer?.send($0) },
+                    canSwitch: { [weak self] in
+                        guard let self else { return false }
+                        return self.phase == .connected && !self.isPaused && !self.isResuming && !self.isBackgrounded
+                            && !self.compactViewing && self.pendingDisplayRequestID == nil && self.sessionTools.allows(.view)
+                    }, canLaunch: { [weak self] in
+                        guard let self else { return false }
+                        return self.canControl && !self.viewOnly && self.sessionTools.allows(.input)
+                    }, onTimeout: { [weak peer] in
+                        peer?.close("远程应用画面未就绪，连接已结束", retryable: false)
+                    }, change: { [weak self] change in
+                        guard let self else { return }
+                        if change == .preparing || self.remoteApplications.selection?.focused == false {
+                            self.releaseAllInputs()
+                        }
+                        if change == .accepted {
+                            self.screenshotEpoch &+= 1
+                            self.updateCollaborationGeometry(nil)
+                            self.localCursorX = 0.5
+                            self.localCursorY = 0.5
+                        }
+                        self.objectWillChange.send()
+                        self.refreshCollaboration()
+                    })
+            }
             sessionTools.register(in: extensions, send: { [weak peer] in peer?.send($0) }) { [weak self] removed in
                 guard let self else { return }
+                self.remoteApplications.permissionsChanged(mayView: self.supportsDisplaySwitching && self.sessionTools.allows(.view))
                 self.refreshCollaboration()
                 if removed.contains(.input) { self.releaseAllInputs() }
                 if removed.contains(.filesToViewer) { self.respondToFileOffer(accept: false) }
@@ -1762,6 +1799,10 @@ public final class MobileViewerSession: ObservableObject {
                 let proxyFailure = peer?.closeOutboundProxyFailure
                 DispatchQueue.main.async { [weak self, weak peer] in
                     guard let self, let peer, self.attemptGeneration == generation, self.controlPeer === peer else { return }
+                    if self.remoteApplications.scoped {
+                        self.handlePeerClosed(reason: reason, peerRetryable: false)
+                        return
+                    }
                     if self.handleAccountControlFailure(reason: reason, retryable: retryable, authenticated: authenticated,
                                                         allowsAlternate: allowsAlternate, securityFailure: securityFailure,
                                                         proxyFailure: proxyFailure, handshakeTimedOut: handshakeTimedOut) { return }
@@ -1933,7 +1974,7 @@ public final class MobileViewerSession: ObservableObject {
                 hostSupportsLiveSettings = hello.liveSettings == true
                 hostSupportsIndependentCursor = hello.independentCursorV1 == true && hello.mediaTransportV1 == true
                 supportsTypeText = hello.typeTextV1 == true
-                supportsRelativeMouse = hello.relativeMouseV1 == true
+                hostSupportsRelativeMouse = hello.relativeMouseV1 == true
                 supportsTrackpadGestures = hello.trackpadGesturesV1 == true
                 supportsInputActions = hello.inputActions == true
                 supportsRemoteAudio = hello.remoteAudioV1 == true
@@ -1957,6 +1998,7 @@ public final class MobileViewerSession: ObservableObject {
                 supportsShutDownSystem = supportsDesktopActions && hello.shutDownSystemV1 == true
                 lastDesktopActionError = nil
                 hostPlatform = hello.hostPlatform
+                remoteApplications.identifyHost(hello.deviceID)
                 supportsClipboardSync = hello.clipboardSync == true
                 diagnosticExport?.connected(hello: hello)
                 diagnosticVideo = nil
@@ -1995,13 +2037,7 @@ public final class MobileViewerSession: ObservableObject {
                     peer.send(Message(.controlStatus))
                 }
                 if hello.displaySwitchingV1 == true {
-                    #if os(iOS)
-                    let needsPresentedFrameBinding: Bool? = if #available(iOS 17.4, *), hello.hostPlatform == "macos" {
-                        true
-                    } else { nil }
-                    #else
-                    let needsPresentedFrameBinding: Bool? = nil
-                    #endif
+                    let needsPresentedFrameBinding: Bool? = hello.hostPlatform == "macos" ? true : nil
                     peer.send(try DisplayControl.subscribe(presentationBinding: needsPresentedFrameBinding).message())
                 }
                 if !viewOnly, hello.sessionEffects == true, let remembered = effectsMemory.connectionState {
@@ -2580,6 +2616,7 @@ public final class MobileViewerSession: ObservableObject {
         if let connectedSince = connectedAtUptime, SessionClock.uptime - connectedSince >= 30 {
             backoff.reset()
         }
+        let applicationWasActive = remoteApplications.scoped
         let hadEstablishedSession = connectedAtUptime != nil
         let failedDirectAutomaticAttempt = !hadEstablishedSession
             && !usingRelayTransport
@@ -2593,6 +2630,11 @@ public final class MobileViewerSession: ObservableObject {
         let usesAccountRouteSelection = activeAccountRoute?.desktop != nil
         teardownActiveTransport(result: hostEndedExplicitly ? "ok" : "failed", reason: reason)
 
+        if applicationWasActive {
+            mailbox.clear()
+            phase = .ended(reason: hostEndReason ?? reason)
+            return
+        }
         if !hadEstablishedSession, reusedAccountCredential, !usesAccountRouteSelection, let id = accountTargetID {
             account?.invalidateCredential(for: id)
             if !isBackgrounded {

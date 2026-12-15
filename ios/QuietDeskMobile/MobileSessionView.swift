@@ -39,6 +39,7 @@ struct MobileSessionContainerView: View {
     @State private var gameProfileText = MobileGameKeyProfile.defaultText
     @State private var heldGameKeys: Set<UInt16> = []
     @State private var passwordSheet = false
+    @State private var applicationSheet = false
     @State private var unattendedPIN = ""
     @State private var orientationMessage: String?
     @State private var disconnectConfirmation = false
@@ -57,10 +58,10 @@ struct MobileSessionContainerView: View {
     private var connected: Bool { session.phase == .connected && session.hasPresentedDesktop }
     private var compact: Bool { connected && session.compactViewing }
     private var controlsHidden: Bool { connected && (immersive || compact) }
-    private var title: String { session.hostName.isEmpty ? QuietDeskText.text("远程桌面") : session.hostName }
+    private var title: String { session.remoteApplications.selection?.name ?? (session.hostName.isEmpty ? QuietDeskText.text("远程桌面") : session.hostName) }
 
     private var surfaceBlocked: Bool {
-        !connected || compact || resizingWindow || scenePhase != .active || operationsVisible || passwordSheet || gameProfileSheet ||
+        !connected || compact || resizingWindow || scenePhase != .active || operationsVisible || applicationSheet || session.remoteApplications.busy || passwordSheet || gameProfileSheet ||
             screenshot != nil || disconnectConfirmation || restartConfirmation || shutdownConfirmation ||
             orientationMessage != nil || session.pendingFileOffer != nil || session.autoUnlockOffered
     }
@@ -154,6 +155,9 @@ struct MobileSessionContainerView: View {
                 if let folder { saveScreenshot(request, in: folder) }
             }
         }
+        .sheet(isPresented: $applicationSheet) {
+            RemoteApplicationPicker(viewer: session.remoteApplications) { applicationSheet = false }
+        }
         .sheet(isPresented: $passwordSheet) { MobileSecurePasswordSheet(session: session) }
         .sheet(isPresented: $gameProfileSheet) { gameProfileEditor }
         .confirmationDialog(QuietDeskText.text("结束远控会话？"), isPresented: $disconnectConfirmation, titleVisibility: .visible) {
@@ -218,6 +222,7 @@ struct MobileSessionContainerView: View {
         }
         .onChange(of: connected) { _, isConnected in
             if !isConnected {
+                applicationSheet = false
                 operationsVisible = false
                 gameKeysEnabled = false
                 resizingWindow = false
@@ -235,6 +240,9 @@ struct MobileSessionContainerView: View {
         }
         .onChange(of: keyboardPresented) { _, presented in
             if !presented && keyboardMode == .inputMethod { setKeyboardMode(nil) }
+        }
+        .onChange(of: session.remoteApplications.confirmedSwitch) { _, id in
+            if id != nil { zoomScale = 1 }
         }
         .onChange(of: session.touchMode) { _, _ in virtualMouseExpanded = false }
         .onChange(of: showVirtualMouse) { _, enabled in
@@ -421,6 +429,10 @@ struct MobileSessionContainerView: View {
                                       expanded: $virtualMouseExpanded, virtualMouse: showVirtualMouse)
                 }
                 connectionStatus
+                if session.remoteApplications.busy {
+                    Color.black
+                    ProgressView(QuietDeskText.text("正在切换画面…")).tint(.white).foregroundStyle(.white)
+                }
                 if operationsVisible {
                     Color.clear.contentShape(Rectangle())
                         .onTapGesture { dismissOperations() }
@@ -436,6 +448,11 @@ struct MobileSessionContainerView: View {
                         onFullscreen: { operationsVisible = false; immersive = true },
                         onCompact: { resizeWindow(true) },
                         onPassword: { operationsVisible = false; passwordSheet = true },
+                        onApplications: {
+                            operationsVisible = false
+                            setKeyboardMode(nil)
+                            applicationSheet = true
+                        },
                         onSystemAction: systemAction,
                         onMessage: { showMessage($0, seconds: 5) },
                         onScreenshot: session.screenshotContext != nil && savingScreenshotID == nil ? prepareScreenshot : nil
@@ -523,6 +540,14 @@ struct MobileSessionContainerView: View {
 
     private var stageNotices: some View {
         VStack(spacing: 0) {
+            if session.remoteApplications.selection?.focused == false && session.canControl && !session.viewOnly
+                && !operationsVisible && !session.remoteApplications.busy {
+                Button { applicationSheet = true } label: {
+                    Label(QuietDeskText.text("应用已失去焦点，请重新选择"), systemImage: "pause.circle")
+                        .font(.caption.weight(.medium)).padding(10).background(.regularMaterial, in: Capsule())
+                }
+                .padding(.top, 6)
+            }
             HStack(alignment: .top, spacing: 0) {
                 let state = session.sessionTools.recordingState
                 if state.canStop || state == .finalizing, let status = state.label {
