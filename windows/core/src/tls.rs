@@ -127,6 +127,11 @@ pub async fn dial_device(host: &str, port: u16, key: &PairingKey, approved: Opti
     }
 }
 
+/// Connect over an already resolved local bridge, without applying a second proxy.
+pub async fn connect_application(host: &str, port: u16, key: &PairingKey, approved: Option<Uuid>) -> Result<SecureStream> {
+    connect_application_on(dial((host, port)).await?, key, approved).await
+}
+
 /// An explicitly requested app-only connection never retries with the ordinary desktop role.
 pub async fn connect_application_on(tcp: TcpStream, key: &PairingKey, approved: Option<Uuid>) -> Result<SecureStream> {
     let stream = if let Some(id) = approved {

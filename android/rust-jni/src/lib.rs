@@ -65,7 +65,7 @@ use quietdesk_core::tls;
 use quietdesk_core::video::VideoPacket;
 use quietdesk_core::viewer::{
     CollaborationCommand, TerminalFrame, ViewerCommand, ViewerEvent, ViewerPlatform,
-    ViewerVideoCapabilities, read_initial_hello,
+    ViewerVideoCapabilities, read_viewer_hello,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -270,6 +270,8 @@ struct StartViewerConfig {
     collaboration_mic: bool,
     #[serde(default)]
     remote_applications: bool,
+    #[serde(default)]
+    application_only: bool,
     relay_endpoint: Option<String>,
     relay_access_key: Option<String>,
     relay_device_id: Option<String>,
@@ -892,6 +894,7 @@ impl ViewerPlatform for BridgeViewerPlatform {
             | ViewerEvent::ControlHandoff { .. }
             | ViewerEvent::ManagedIdleLocked(_) => return,
             ViewerEvent::Connected {
+                application_only,
                 name,
                 device_id,
                 can_control,
@@ -919,6 +922,7 @@ impl ViewerPlatform for BridgeViewerPlatform {
                 display_windows: _,
             } => json!({
                 "event": "connected",
+                "applicationOnly": application_only,
                 "name": name,
                 "deviceId": device_id.map(|id| id.to_string()),
                 "canControl": can_control,
@@ -1789,7 +1793,11 @@ async fn connect_viewer_tls(
     port: u16,
     key: &PairingKey,
     approved_id: Option<Uuid>,
+    application_only: bool,
 ) -> quietdesk_core::error::Result<tls::SecureStream> {
+    if application_only {
+        return tls::connect_application(host, port, key, approved_id).await;
+    }
     match approved_id {
         Some(id) => tls::connect_trusted(host, port, id, key).await,
         None => tls::connect(host, port, key).await,
@@ -1801,6 +1809,9 @@ fn start_viewer_internal(config_json: &str) -> u64 {
         return 0;
     };
     if let Some(invitation) = cfg.assistance {
+        if cfg.application_only {
+            return 0;
+        }
         return assistance::start(invitation);
     }
     let Ok(account_target) = parse_account_address(&cfg.host) else {
@@ -1837,6 +1848,10 @@ fn start_viewer_internal(config_json: &str) -> u64 {
     let collaboration = (cfg!(target_os = "android") || remote_applications)
         && cfg.collaboration
         && cfg.storage_dir.is_some();
+    let application_only = cfg.application_only;
+    if application_only && !(remote_applications && collaboration) {
+        return 0;
+    }
     let collaboration_mic = cfg.collaboration_mic;
     let bridge = Arc::new(ViewerBridgeSession {
         voice_slot: collaboration_bridge::sample_slot(),
@@ -1917,7 +1932,8 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                     }
                     if let Some((nid, account_routes)) = account_routes {
                         let (stream, hello, mut route) = account_viewer::viewer(
-                            nid, account_routes, account_secret.as_deref(), account_approved.as_deref(), allow_udp,
+                            nid, account_routes, account_secret.as_deref(), account_approved.as_deref(),
+                            account_viewer::ViewerTransport { allow_udp, application_only },
                             || ev_ref.shared.lock().unwrap().events.push_back(json!({"event":"accountWaiting"})),
                             |invalid| ev_ref.shared.lock().unwrap().request_unattended_pin(invalid),
                         ).await?;
@@ -1939,8 +1955,8 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                             })
                             .await
                             .map_err(|_| quietdesk_core::DeskError::platform("Tailscale 拨号线程中断"))??;
-                            match connect_viewer_tls("127.0.0.1", opened.local_port, &dial_key, approved_id).await {
-                                Ok(mut stream) => match read_initial_hello(&mut stream).await {
+                            match connect_viewer_tls("127.0.0.1", opened.local_port, &dial_key, approved_id, application_only).await {
+                                Ok(mut stream) => match read_viewer_hello(&mut stream, application_only).await {
                                     Ok(hello) => {
                                         ev_sink.shared.lock().unwrap().events.push_back(json!({
                                             "event": "relayPath",
@@ -1961,8 +1977,13 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                                 }
                             }
                         } else {
-                            let mut stream = tls::dial_device(&target_host, target_port, &dial_key, approved_id).await?;
-                            let hello = read_initial_hello(&mut stream).await?;
+                            let mut stream = if application_only {
+                                let tcp = outbound_proxy::connect(ProxyScope::Direct, &target_host, target_port, tls::HANDSHAKE_TIMEOUT).await?;
+                                tls::connect_application_on(tcp, &dial_key, approved_id).await?
+                            } else {
+                                tls::dial_device(&target_host, target_port, &dial_key, approved_id).await?
+                            };
+                            let hello = read_viewer_hello(&mut stream, application_only).await?;
                             if outbound_proxy::required(ProxyScope::Direct) {
                                 ev_sink.shared.lock().unwrap().events.push_back(json!({
                                     "event": "relayPath", "state": "directProxy", "viaRelay": false,
@@ -2031,6 +2052,9 @@ fn start_viewer_internal(config_json: &str) -> u64 {
 
                     let secure = async {
                         let tcp = rb.connect_tcp().await?;
+                        if application_only {
+                            return tls::connect_application_on(tcp, &key, approved_id).await;
+                        }
                         match approved_id {
                             Some(id) => tls::connect_trusted_on(tcp, id, &key).await,
                             None => tls::connect_on(tcp, &key).await,
@@ -2038,7 +2062,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                     }.await;
                     match secure {
                         Ok(mut stream) => {
-                            let hello = read_initial_hello(&mut stream).await?;
+                            let hello = read_viewer_hello(&mut stream, application_only).await?;
                             ev_ref.shared.lock().unwrap().events.push_back(json!({
                                 "event": "relayPath",
                                 "state": if mandatory_relay { "relayProxy" } else { "relay" },
@@ -2113,6 +2137,7 @@ fn start_viewer_internal(config_json: &str) -> u64 {
                             SessionCapability::TalkToViewer,
                         ]).chain(collaboration_mic.then_some(SessionCapability::TalkToHost))
                           .chain(remote_applications.then_some(SessionCapability::RemoteApplication))
+                          .chain(remote_applications.then_some(SessionCapability::ApplicationOnly))
                           .chain((collaboration && tailnet_bridge::terminal_available()).then_some(SessionCapability::InteractiveTerminal)).collect(),
                         #[cfg(target_os = "android")]
                         recorder: recording::VideoRecorder::default(),

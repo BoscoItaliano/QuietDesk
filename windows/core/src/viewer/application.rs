@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 #[derive(Default)]
 pub(super) struct ApplicationViewer {
+    pub(super) application_only: bool,
     list: Option<Uuid>,
     catalog: Vec<RemoteApplication>,
     pending: Option<(Uuid, Target)>,
@@ -30,12 +31,27 @@ pub(super) enum Update {
 }
 
 impl ApplicationViewer {
+    pub(super) fn require_selection(&mut self) {
+        self.application_only = true;
+        self.deadline = Some(Instant::now() + Duration::from_secs(15));
+    }
+
+    pub(super) fn access_granted(&mut self) {
+        if self.needs_selection() && self.pending.is_none() {
+            self.deadline = None;
+        }
+    }
+
+    pub(super) fn needs_selection(&self) -> bool {
+        self.application_only && self.selection.is_none()
+    }
+
     pub(super) fn scoped(&self) -> bool {
-        self.selection.is_some() || self.deadline.is_some()
+        self.application_only || self.selection.is_some() || self.deadline.is_some()
     }
 
     pub(super) fn blocks_input(&self) -> bool {
-        self.deadline.is_some() || self.selection.as_ref().is_some_and(|s| !s.focused)
+        self.needs_selection() || self.deadline.is_some() || self.selection.as_ref().is_some_and(|s| !s.focused)
     }
 
     pub(super) fn epoch(&self) -> Option<Uuid> {
@@ -77,6 +93,7 @@ impl ApplicationViewer {
                 }
                 if window.is_some() { Target::Window } else { Target::Application }
             }
+            Request::Desktop { .. } if self.application_only => return Err(Reply::Failure { id, error: "仅应用模式不能切换到桌面".into() }),
             Request::Desktop { .. } if self.selection.is_some() => Target::Desktop,
             _ => return Ok(false),
         };
@@ -99,6 +116,7 @@ impl ApplicationViewer {
                 }
             }
             Reply::Failure { id, .. } if self.list == Some(*id) => self.clear_catalog(),
+            Reply::State { selection: None, .. } if self.application_only => return Err(DeskError::invalid("仅应用模式不能切换到桌面")),
             Reply::State { id, selection } => {
                 if let Some(id) = id {
                     let Some((pending, target)) = self.pending else { return Ok(Update::Ignore) };
@@ -148,6 +166,30 @@ impl ApplicationViewer {
 mod tests {
     use super::*;
     use crate::remote_application::ApplicationWindow;
+
+    #[test]
+    fn application_only_disallows_desktop_and_requires_an_exact_presentation() {
+        let mut viewer = ApplicationViewer::default();
+        viewer.require_selection();
+        assert!(viewer.deadline.is_some());
+        viewer.access_granted();
+        assert!(viewer.deadline.is_none());
+        let id = Uuid::new_v4();
+        assert!(viewer.needs_selection() && viewer.blocks_input() && viewer.scoped());
+        assert!(viewer.begin(&Request::Desktop { id }, true, true).is_err());
+        let application = Uuid::new_v4();
+        let item = RemoteApplication { id: application, key: "a".repeat(32), name: "Editor".into(), windows: vec![] };
+        assert!(viewer.begin(&Request::List { id }, true, true).unwrap());
+        viewer.receive(&Reply::Catalog { id, applications: vec![item] }).unwrap();
+        let id = Uuid::new_v4();
+        assert!(viewer.begin(&Request::Select { id, application, window: None, activate: Some(true) }, true, true).unwrap());
+        let selected = ApplicationSelection { epoch: Uuid::new_v4(), name: "Editor".into(), window_title: None, focused: true };
+        assert_eq!(viewer.receive(&Reply::State { id: Some(id), selection: Some(selected) }).unwrap(), Update::Rebind);
+        assert!(viewer.blocks_input() && viewer.presented() && !viewer.blocks_input());
+        assert!(viewer.begin(&Request::Desktop { id }, true, true).is_err());
+        assert!(viewer.receive(&Reply::State { id: None, selection: None }).is_err());
+        assert!(viewer.scoped() && viewer.epoch().is_some());
+    }
 
     #[test]
     fn scoped_viewer_tracks_focus_and_blocks_stale_selections() {

@@ -1582,7 +1582,8 @@ private func checkFirstTypingPermission() throws {
 }
 
 @MainActor
-private func checkAndroidRemoteApplication(_ dylibPath: String) throws {
+private func checkAndroidRemoteApplication(_ dylibPath: String, requested: Bool = false, forced: Bool = false) throws {
+    let only = requested || forced
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("qd-android-apps-" + UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: root) }
@@ -1590,11 +1591,11 @@ private func checkAndroidRemoteApplication(_ dylibPath: String) throws {
     let fixture = MacToolsLoopback()
     fixture.offersApplications = true
     let key = try PairingKey.generate()
-    let host = try SyntheticMacHost(key: key, packets: encodeSyntheticFrames(), macTools: fixture)
+    let host = try SyntheticMacHost(key: key, packets: encodeSyntheticFrames(), macTools: fixture, forceApplicationOnly: forced)
     defer { host.stop(); fixture.extensions.end() }
     let handle = try android.startViewer(config: [
         "host": "127.0.0.1", "port": Int(host.port), "code": key.code, "storageDir": root.path,
-        "autoReconnect": true, "allowUdp": true, "collaboration": true, "remoteApplications": true
+        "autoReconnect": true, "allowUdp": true, "collaboration": true, "remoteApplications": true, "applicationOnly": requested
     ])
     try require(handle != 0, "Missing Android application viewer")
     defer { android.stopViewer(handle) }
@@ -1625,7 +1626,7 @@ private func checkAndroidRemoteApplication(_ dylibPath: String) throws {
         events.compactMap { $0["response"] as? [String: Any] }.last { ($0["id"] as? String)?.lowercased() == id.uuidString.lowercased() }
     }
     func transition(_ requestValue: RemoteApplicationRequest) throws {
-        guard let previous = host.state.get().activeStreamID else { throw MobileCheckFailure("Missing Android stream") }
+        let previous = host.state.get().activeStreamID
         events.removeAll()
         try request(requestValue)
         try waitUntil("Android sees a new committed app stream and state") {
@@ -1633,7 +1634,7 @@ private func checkAndroidRemoteApplication(_ dylibPath: String) throws {
             return response(requestValue.id)?["operation"] as? String == "state" && event("mediaCommitted") != nil
                 && host.state.get().activeStreamID != previous
         }
-        try present(previous)
+        try present(previous ?? MediaStreamID(sessionID: UUID(), transportEpoch: 1, codecEpoch: 1))
         try send(["op": "typeText", "text": "stale", "submitReturn": false])
         guard let stream = host.state.get().activeStreamID else { throw MobileCheckFailure("Missing binding") }
         try present(stream)
@@ -1654,7 +1655,22 @@ private func checkAndroidRemoteApplication(_ dylibPath: String) throws {
     }
     try waitUntil("Android negotiates application access") {
         poll()
-        return event("collaborationCapabilities")?["remoteApplication"] as? Bool == true && event("sessionPermissions") != nil && frames >= 4
+        return event("collaborationCapabilities")?["remoteApplication"] as? Bool == true && event("sessionPermissions") != nil
+            && (only || frames >= 4)
+    }
+    try require(event("connected")?["applicationOnly"] as? Bool == only && host.state.get().requestedApplicationOnly == requested,
+                "Android used the wrong TLS role or discarded the host restriction")
+    if only {
+        try send(["op": "typeText", "text": "early", "submitReturn": false])
+        try send(["op": "androidKey", "keyCode": 31, "down": true, "repeat": false, "metaState": 0, "stickyFlags": 0])
+        try send(["op": "pause", "paused": true])
+        try send(["op": "selectDisplay", "displayId": 2])
+        RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+        poll()
+        let before = host.state.get()
+        try require(before.activeStreamID == nil && before.sequence == 0 && frames == 0 && before.receivedInputs.isEmpty
+                    && before.receivedTypeTexts.isEmpty && before.pauseRequests.isEmpty && before.selectedDisplayID == 1,
+                    "Android sent early input, selected a display or saw desktop video")
     }
     try list()
     let app = fixture.sampleApp
@@ -1671,8 +1687,18 @@ private func checkAndroidRemoteApplication(_ dylibPath: String) throws {
         return state.receivedInputs.contains { $0.kind == .keyDown && $0.applicationEpoch == scope.epoch }
             && state.typingEpochs.last == scope.epoch
     }
-    try transition(.init(.desktop))
-    try require(fixture.selectedApplication == nil, "Android failed to restore desktop")
+    if only {
+        let desktop = RemoteApplicationRequest(.desktop)
+        try request(desktop)
+        try waitUntil("Android rejects desktop locally") {
+            poll()
+            return response(desktop.id)?["operation"] as? String == "failure"
+        }
+        try require(fixture.desktopRequests == 0 && fixture.selectedApplication == scope, "Android left app-only mode")
+    } else {
+        try transition(.init(.desktop))
+        try require(fixture.selectedApplication == nil, "Android failed to restore desktop")
+    }
     try list()
     try transition(.init(.select, applicationID: app.id, activate: true))
     try require(fixture.selectedApplication?.name == app.name && fixture.selectedApplication?.windowTitle == nil, "Android failed app selection")
@@ -1682,7 +1708,7 @@ private func checkAndroidRemoteApplication(_ dylibPath: String) throws {
         return event("ended")?["retryable"] as? Bool == false
     }
     try require(event("reconnecting") == nil, "Android silently reconnected to the desktop")
-    print("PASS Android JNI ↔ synthetic Mac TLS app catalog, window, fresh frame gate, key, text, desktop, app and disconnect")
+    print("PASS Android JNI ↔ synthetic Mac TLS catalog, window, frame gate, key, text, app and disconnect (apps requested=\(requested) enforced=\(forced))")
 }
 
 @MainActor
@@ -1870,6 +1896,8 @@ private struct MobileInteropChecks {
                 try checkMobileRemoteApplication(forced: true)
                 try checkMobileRemoteApplication(requested: true, cancel: true)
                 try checkAndroidRemoteApplication(CommandLine.arguments[2])
+                try checkAndroidRemoteApplication(CommandLine.arguments[2], requested: true)
+                try checkAndroidRemoteApplication(CommandLine.arguments[2], forced: true)
             }
             return
         }

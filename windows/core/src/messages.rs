@@ -600,8 +600,6 @@ pub struct RemoteInput {
     pub is_repeat: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub independent_caps_lock: Option<bool>,
-    #[serde(rename = "applicationEpoch", skip_serializing_if = "Option::is_none")]
-    pub application_epoch: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relative_mouse: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -649,7 +647,6 @@ impl RemoteInput {
             clicks: 1,
             is_repeat: false,
             independent_caps_lock: None,
-            application_epoch: None,
             relative_mouse: None,
             pointer_delta_x: None,
             pointer_delta_y: None,

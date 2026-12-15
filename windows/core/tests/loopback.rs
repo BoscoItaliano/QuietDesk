@@ -991,6 +991,7 @@ async fn a_session_negotiates_streams_controls_and_ends_as_the_macos_roles_do() 
             assert_eq!(
                 log.events[0],
                 ViewerEvent::Connected {
+                    application_only: false,
                     name: "检查用电脑".to_string(),
                     device_id: None,
                     can_control: true,

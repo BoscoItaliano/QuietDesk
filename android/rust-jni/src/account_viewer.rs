@@ -17,7 +17,7 @@ use quietdesk_core::relay::{
 use quietdesk_core::route_history::{History, Reason, RoundTripObserver};
 use quietdesk_core::tls::{self, CredentialScope, SecureStream};
 use quietdesk_core::unattended_password::{PIN_INVALID, PIN_REQUIRED};
-use quietdesk_core::viewer::{ViewerEnd, read_initial_hello};
+use quietdesk_core::viewer::{ViewerEnd, read_viewer_hello};
 use quietdesk_core::wire::Message;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -312,16 +312,25 @@ impl RouteSocket {
         .await
     }
 
-    async fn control(&self, credential: &AccountCredential) -> Result<(SecureStream, Message)> {
-        Self::authenticate(self.dial().await?, credential).await
+    async fn control(
+        &self,
+        credential: &AccountCredential,
+        application_only: bool,
+    ) -> Result<(SecureStream, Message)> {
+        Self::authenticate(self.dial().await?, credential, application_only).await
     }
 
     async fn authenticate(
         tcp: TcpStream,
         credential: &AccountCredential,
+        application_only: bool,
     ) -> Result<(SecureStream, Message)> {
-        let mut stream = tls::connect_trusted_on(tcp, credential.id, &credential.key).await?;
-        let hello = read_initial_hello(&mut stream).await?;
+        let mut stream = if application_only {
+            tls::connect_application_on(tcp, &credential.key, Some(credential.id)).await?
+        } else {
+            tls::connect_trusted_on(tcp, credential.id, &credential.key).await?
+        };
+        let hello = read_viewer_hello(&mut stream, application_only).await?;
         Ok((stream, hello))
     }
 }
@@ -623,12 +632,18 @@ fn rejection_result(rejection: &ExchangeRejection) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct ViewerTransport {
+    pub allow_udp: bool,
+    pub application_only: bool,
+}
+
 pub async fn viewer(
     nid: DeviceId,
     viewer: Arc<ViewerRoutes>,
     secret: Option<&str>,
     saved: Option<&SavedCredential>,
-    allow_udp: bool,
+    transport: ViewerTransport,
     waiting: impl Fn(),
     request_pin: impl Fn(bool) -> tokio::sync::oneshot::Receiver<String>,
 ) -> Result<(SecureStream, Message, AuthorizedRoute)> {
@@ -646,7 +661,7 @@ pub async fn viewer(
             let kernel = plan.kernel.clone();
             let owner = plan.owner;
             let authorize_account = async {
-                match connect_account(plan, &viewer, peer, cutoff, allow_udp, &pin).await {
+                match connect_account(plan, &viewer, peer, cutoff, transport, &pin).await {
                     Ok(connected) => Ok(Some(connected)),
                     Err(AttemptError::Peer(reason))
                         if matches!(reason.reason.as_str(), PIN_REQUIRED | PIN_INVALID) =>
@@ -669,7 +684,7 @@ pub async fn viewer(
                 Err(error) => Err(error),
             }
         } else {
-            authorize(plan, true, secret, saved, allow_udp, &waiting)
+            authorize(plan, Some(transport), secret, saved, &waiting)
                 .await
                 .and_then(|(route, connected)| {
                     let (stream, hello) =
@@ -689,7 +704,7 @@ async fn connect_account(
     viewer: &ViewerRoutes,
     peer: Uuid,
     cutoff: i64,
-    allow_udp: bool,
+    transport: ViewerTransport,
     pin: &str,
 ) -> std::result::Result<(SecureStream, Message, AuthorizedRoute), AttemptError> {
     let Plan {
@@ -728,10 +743,12 @@ async fn connect_account(
 
         let started = Instant::now();
         let attempt = async {
-            let socket = open(&kernel, &route, None, allow_udp).await?;
+            let socket = open(&kernel, &route, None, transport.allow_udp).await?;
             if let Some(grant) = cached.as_ref().filter(|grant| grant.route == route) {
                 let tcp = socket.dial().await?;
-                match RouteSocket::authenticate(tcp, &grant.credential).await {
+                match RouteSocket::authenticate(tcp, &grant.credential, transport.application_only)
+                    .await
+                {
                     Ok((stream, hello)) => {
                         return Ok((socket, grant.credential.clone(), stream, hello));
                     }
@@ -742,7 +759,9 @@ async fn connect_account(
             let tcp = socket.dial().await?;
             let (credential, _, _, _) =
                 exchange(&kernel, tcp, Some(peer), nid, None, Some(pin), &|| {}).await?;
-            let (stream, hello) = socket.control(&credential).await?;
+            let (stream, hello) = socket
+                .control(&credential, transport.application_only)
+                .await?;
             Ok((socket, credential, stream, hello))
         }
         .await;
@@ -876,7 +895,7 @@ pub async fn viewer_team(
                 }
                 Err(error) => return Err(DeskError::invalid(error.to_string())),
             };
-        let (stream, hello) = socket.control(&credential).await?;
+        let (stream, hello) = socket.control(&credential, false).await?;
         let state = kernel.states();
         if state.borrow().owner() != Some(owner)
             || state.borrow().directory_epoch != team.directory_epoch
@@ -910,10 +929,10 @@ pub async fn viewer_team(
 async fn tools(destination: Destination) -> Result<AuthorizedRoute> {
     let plan = get_plan(destination, None, true).await?;
     let retry = retries_without_public_direct(&plan);
-    let mut result = authorize(plan, false, None, None, false, || {}).await;
+    let mut result = authorize(plan, None, None, None, || {}).await;
     if retry(&result) {
         let plan = get_plan(destination, None, false).await?;
-        result = authorize(plan, false, None, None, false, || {}).await;
+        result = authorize(plan, None, None, None, || {}).await;
     }
     result.map(|(route, _)| route)
 }
@@ -928,12 +947,13 @@ pub async fn files(peer: Uuid) -> Result<FileRoute> {
 
 async fn authorize(
     plan: Plan,
-    connect_control: bool,
+    transport: Option<ViewerTransport>,
     secret: Option<&str>,
     saved: Option<&SavedCredential>,
-    allow_udp: bool,
     waiting: impl Fn(),
 ) -> Result<(AuthorizedRoute, Option<(SecureStream, Message)>)> {
+    let allow_udp = transport.is_some_and(|t| t.allow_udp);
+    let application_only = transport.is_some_and(|t| t.application_only);
     let Plan {
         nid,
         kernel,
@@ -977,7 +997,7 @@ async fn authorize(
             }))
         });
         let reused = if let Some((actual, credential)) = manual_trust {
-            match socket.control(&credential).await {
+            match socket.control(&credential, application_only).await {
                 Ok(connected) => Some((credential, actual, Some(connected), false)),
                 Err(_) if secret.is_none() => {
                     last_network_error = Some(DeskError::Pairing(
@@ -1031,8 +1051,8 @@ async fn authorize(
         if matches!(&route, AccountRoute::Relay(relay) if relay.device_id != actual_peer) {
             return Err(DeskError::Pairing("账号握手返回了错误的目标设备".into()));
         }
-        let connected = match (connected, connect_control) {
-            (None, true) => Some(socket.control(&credential).await?),
+        let connected = match (connected, transport) {
+            (None, Some(_)) => Some(socket.control(&credential, application_only).await?),
             (connected, _) => connected,
         };
         if let Some(lease) = &mut id_session {
