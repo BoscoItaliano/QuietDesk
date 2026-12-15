@@ -98,9 +98,26 @@ pub(super) struct DirectoryDevice {
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct ManagedMachine {
     pub id: Uuid,
+    #[serde(rename = "onlineRole")]
+    online_role: Option<String>,
+    #[serde(rename = "onlineUntil")]
+    online_until: Option<i64>,
+    #[serde(rename = "lastSeen")]
+    last_seen: Option<i64>,
 }
 
 impl DirectoryDevice {
+    /// The service can report before a desktop exists. Its short lease never
+    /// confers permission to connect or changes the personal device status.
+    pub fn boot_service_until(&self, now: i64) -> Option<i64> {
+        let m = self.managed_machine.as_ref()?;
+        if self.local || !self.device.platform.eq_ignore_ascii_case("windows") || m.id.is_nil() || m.online_role.as_deref() != Some("agent") {
+            return None;
+        }
+        let (seen, end) = (m.last_seen?, m.online_until?);
+        (seen > 0 && seen <= now && now < end && end.saturating_sub(seen) <= 90).then_some(end)
+    }
+
     pub fn matches_saved_device_id(&self, id: Option<Uuid>) -> bool {
         id.is_some_and(|id| id == self.device.uuid || Some(id) == self.native_device_id)
     }
@@ -896,6 +913,35 @@ pub fn verify_helper() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn boot_service_lease_never_grants_a_desktop() {
+        use super::{DeviceStatus, DirectoryDevice};
+        let value = serde_json::json!({
+            "uuid": uuid::Uuid::new_v4(), "nid": 123456789, "name": "Test", "platform": "windows",
+            "self": false, "lastSeen": 1, "status": "offline",
+            "managedMachine": {"id": uuid::Uuid::new_v4(), "onlineRole":"agent", "lastSeen": 17, "onlineUntil":107}
+        });
+        let mut peer: DirectoryDevice = serde_json::from_value(value).unwrap();
+        assert_eq!(peer.boot_service_until(16), None);
+        assert_eq!(peer.boot_service_until(17), Some(107));
+        assert_eq!(peer.boot_service_until(106), Some(107));
+        assert_eq!(peer.boot_service_until(107), None);
+        assert_eq!(peer.status, DeviceStatus::Offline);
+        peer.local = true;
+        assert_eq!(peer.boot_service_until(50), None);
+        peer.local = false;
+        peer.device.platform = "macos".into();
+        assert_eq!(peer.boot_service_until(50), None);
+        peer.device.platform = "Windows".into();
+        for invalid in [None, Some(0), Some(108), Some(i64::MAX)] {
+            peer.managed_machine.as_mut().unwrap().online_until = invalid;
+            assert_eq!(peer.boot_service_until(50), None);
+        }
+        peer.managed_machine.as_mut().unwrap().online_until = Some(107);
+        peer.managed_machine.as_mut().unwrap().online_role = Some("host".into());
+        assert_eq!(peer.boot_service_until(50), None);
+    }
+
     #[test]
     fn account_check_waits_for_an_exclusive_file_handle_to_be_released() {
         use std::os::windows::fs::OpenOptionsExt;

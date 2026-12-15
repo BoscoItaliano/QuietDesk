@@ -213,7 +213,9 @@ impl Main {
         let scope_changed = self.directory_member != directory_member;
         self.directory_member = directory_member.clone();
         let book_changed = self.directory.reconcile(&account, directory_member.filter(|_| state.server.features.address_book), state.server.reachable);
-        if scope_changed || book_changed || self.account_ui.revision != revision {
+        let now = unix_time();
+        if scope_changed || book_changed || self.account_ui.revision != revision || self.account_ui.next_service_expiry.is_some_and(|end| now >= end) {
+            self.account_ui.next_service_expiry = state.devices.iter().filter_map(|peer| peer.boot_service_until(now)).min();
             let first_snapshot = self.account_ui.revision.is_none();
             self.account_ui.revision = revision;
             self.refresh_host_code();
@@ -231,7 +233,11 @@ impl Main {
                         peers.sort_by_key(|peer| self.directory.value("personal", peer.device.uuid)["pinned"] != true);
                     }
                     for peer in peers {
-                        let offline = if peer.status == DeviceStatus::Offline && peer.last_seen > 0 {
+                        let service = peer.boot_service_until(now).is_some();
+                        let status = if service && peer.status == DeviceStatus::Offline { L::boot_desktop_offline.text() } else { peer.status.label() };
+                        let offline = if service {
+                            format!(" · {}", L::boot_service.text())
+                        } else if peer.status == DeviceStatus::Offline && peer.last_seen > 0 {
                             format!(" · 最后在线于 {} 分钟前", unix_time().saturating_sub(peer.last_seen).max(0) / 60)
                         } else {
                             String::new()
@@ -250,7 +256,7 @@ impl Main {
                             if omit_self { alias.unwrap_or(&peer.device.name) } else { &peer.device.name },
                             peer.device.platform,
                             peer.device.nid.grouped(),
-                            peer.status.label(),
+                            status,
                             offline,
                             if record.is_some() { " · 已有连接记录" } else { "" },
                             if details.is_empty() { String::new() } else { format!(" · {details}") },
@@ -259,11 +265,11 @@ impl Main {
                         self.message(list, LB_ADDSTRING, 0, wide(&label).as_ptr() as isize);
                         rows.push(peer.device.uuid);
                         let name = if omit_self { alias.unwrap_or(&peer.device.name) } else { &peer.device.name };
-                        let after_status = label[name.len()..].split_once(&format!(" · {}", peer.status.label())).map_or("", |(_, rest)| rest);
+                        let after_status = label[name.len()..].split_once(&format!(" · {status}")).map_or("", |(_, rest)| rest);
                         drawn.push(DeviceRow {
                             name: name.into(),
                             detail: format!("{} · {}{after_status}", peer.device.platform, peer.device.nid.grouped()),
-                            status: peer.status.label().into(),
+                            status: status.into(),
                             tone: match peer.status {
                                 DeviceStatus::Connectable => Some(TextTone::Emerald),
                                 DeviceStatus::Offline => None,

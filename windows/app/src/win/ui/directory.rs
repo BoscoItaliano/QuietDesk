@@ -25,6 +25,7 @@ impl Main {
             && peer.status != DeviceStatus::Connectable
         {
             let reason = match peer.status {
+                DeviceStatus::Offline if peer.boot_service_until(unix_time()).is_some() => L::boot_wait.text(),
                 DeviceStatus::NeedsUpgrade => "对端需升级，可改用配对码连接。",
                 status => status.label(),
             };

@@ -107,6 +107,9 @@ messages! {
     share_pin_save: "保存", "Save";
     share_pin_warning: "移除共享密码？同账号设备将按当前直连设置连接。如果未开启每次确认，连接时无需再输入密码或在本机批准。", "Remove this PIN? Same-account devices will follow your existing direct access settings. Without local approval, they can connect without entering a PIN.";
     login_start: "登录 Windows 后在后台启动", "Start in the background at Windows sign-in";
+    boot_service: "开机服务在线", "Boot service online";
+    boot_desktop_offline: "桌面离线", "Desktop offline";
+    boot_wait: "开机服务在线，桌面尚不可用。请等到桌面共享就绪再连接。", "Boot service online. Wait until the desktop is available to connect.";
     login_all: "管理员为所有用户启用了登录自启。", "An administrator enabled startup for all users.";
     login_other: "另一份 QuietDesk 已登记自启，请先在该版本中关闭。", "Turn off startup in the other copy of QuietDesk first.";
     login_unavailable: "无法读取 Windows 启动项。", "Could not read Windows startup settings.";
