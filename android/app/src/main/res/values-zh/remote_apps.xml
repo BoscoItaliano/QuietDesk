@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <item type="string" name="remote_apps_restore">@string/zh_remote_apps_restore</item>
+    <item type="string" name="remote_apps_no_restore">@string/zh_remote_apps_no_restore</item>
     <item type="string" name="remote_apps_only">@string/zh_remote_apps_only</item>
     <item type="string" name="remote_apps_only_hint">@string/zh_remote_apps_only_hint</item>
     <item type="string" name="remote_apps_choose">@string/zh_remote_apps_choose</item>

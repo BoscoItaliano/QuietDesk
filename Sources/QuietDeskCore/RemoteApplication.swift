@@ -47,10 +47,13 @@ public struct RemoteApplication: Codable, Equatable, Identifiable, Sendable {
     public struct Window: Codable, Equatable, Identifiable, Sendable {
         public let id: UUID
         public let title: String
+        /// Only present for a running window that needs an explicit activation to become visible.
+        public let requiresRestore: Bool?
 
-        public init(id: UUID = UUID(), title: String) {
+        public init(id: UUID = UUID(), title: String, requiresRestore: Bool = false) {
             self.id = id
             self.title = title
+            self.requiresRestore = requiresRestore ? true : nil
         }
     }
 
@@ -60,6 +63,11 @@ public struct RemoteApplication: Codable, Equatable, Identifiable, Sendable {
     public let windows: [Window]
     /// A locally registered application without an open window can be launched by a controller.
     public var requiresLaunch: Bool { windows.isEmpty }
+
+    public func requiresRestore(_ window: Window?) -> Bool {
+        if let window { return window.requiresRestore == true }
+        return !windows.isEmpty && windows.allSatisfy { $0.requiresRestore == true }
+    }
 
     public init(id: UUID = UUID(), name: String, key: String, windows: [Window]) {
         self.id = id

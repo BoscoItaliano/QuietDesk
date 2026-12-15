@@ -40,6 +40,8 @@ impl ApplicationRequest {
 pub struct ApplicationWindow {
     pub id: Uuid,
     pub title: String,
+    #[serde(rename = "requiresRestore", skip_serializing_if = "Option::is_none")]
+    pub requires_restore: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -135,7 +137,13 @@ mod tests {
         }
         let read = |value| ApplicationResponse::read(&Message::json(MessageKind::RemoteApplication, &value).unwrap());
         let application = json!({"id":app, "name":"示例","key":"a".repeat(32),"windows":[{"id":window,"title":"窗口一"}]});
-        assert!(read(json!({"operation":"catalog","id":id,"applications":[application]})).is_ok());
+        let legacy = json!({"operation":"catalog","id":id,"applications":[application]});
+        assert_eq!(serde_json::to_value(read(legacy.clone()).unwrap()).unwrap(), legacy);
+        let mut minimized = legacy;
+        minimized["applications"][0]["windows"][0]["requiresRestore"] = json!(true);
+        assert_eq!(serde_json::to_value(read(minimized.clone()).unwrap()).unwrap(), minimized);
+        minimized["applications"][0]["windows"][0]["requiresRestore"] = json!("true");
+        assert!(read(minimized).is_err());
         assert!(read(json!({"operation":"catalog","id":id,"applications":[application,application]})).is_err());
         assert!(read(json!({"operation":"thumbnail","id":id,"windowID":window,"jpeg":"YQ=="})).is_ok());
         assert!(read(json!({"operation":"thumbnail","id":id,"windowID":window,"jpeg":"a".repeat(32772)})).is_err());

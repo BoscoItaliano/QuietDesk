@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <item type="string" name="remote_apps_restore">@string/zh_remote_apps_restore</item>
+    <string name="zh_remote_apps_restore">还原窗口</string>
+    <item type="string" name="remote_apps_no_restore">@string/zh_remote_apps_no_restore</item>
+    <string name="zh_remote_apps_no_restore">仅可由控制者还原</string>
     <item type="string" name="remote_apps_only">@string/zh_remote_apps_only</item>
     <string name="zh_remote_apps_only">仅应用</string>
     <item type="string" name="remote_apps_only_hint">@string/zh_remote_apps_only_hint</item>

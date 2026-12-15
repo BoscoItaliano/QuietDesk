@@ -139,7 +139,7 @@ public final class RemoteApplicationViewer: ObservableObject {
     public func select(_ app: RemoteApplication, window: RemoteApplication.Window? = nil) {
         let activate = mayLaunch
         guard applications.contains(app), window.map(app.windows.contains) != false,
-              !app.requiresLaunch || activate else { return }
+              activate || (!app.requiresLaunch && !app.requiresRestore(window)) else { return }
         begin(.init(.select, applicationID: app.id, windowID: window?.id, activate: activate))
     }
 

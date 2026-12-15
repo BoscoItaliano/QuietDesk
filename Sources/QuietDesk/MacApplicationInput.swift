@@ -23,6 +23,10 @@ struct MacApplicationWindow: Equatable, Sendable {
         }
     }
 
+    static func documentSize(_ rect: CGRect) -> Bool {
+        rect.width >= 32 && rect.height >= 24
+    }
+
     static func usable(_ rect: CGRect) -> Bool {
         !rect.isNull && rect.minX.isFinite && rect.minY.isFinite &&
             (1...65_535).contains(rect.width) && (1...65_535).contains(rect.height)
@@ -54,10 +58,20 @@ struct MacApplicationLayout: Equatable, Sendable {
         windowID == nil ? bounds.offsetBy(dx: -display.minX, dy: -display.minY) : nil
     }
 
-    func isFocused(in windows: [MacApplicationWindow]) -> Bool {
-        guard let top = windows.first(where: { $0.pid == pid && $0.layer == 0 }) else { return false }
-        if let windowID { return top.id == windowID && top.bounds == bounds }
-        return top.bounds.intersects(display)
+    func keyboardWindow(in windows: [MacApplicationWindow], confirmFocus: (() -> Bool)?) -> MacApplicationWindow? {
+        var hasDecoration = false
+        for window in windows where window.pid == pid && window.layer == 0 {
+            guard let windowID else { return window.bounds.intersects(display) ? window : nil }
+            if window.id == windowID {
+                guard window.bounds == bounds, !hasDecoration || confirmFocus?() == true else { return nil }
+                return window
+            }
+            // A restored window can acquire separate title-bar controls. Never skip another
+            // document, and require independent focus confirmation even for a small overlay.
+            guard !MacApplicationWindow.documentSize(window.bounds), bounds.contains(window.bounds) else { return nil }
+            hasDecoration = true
+        }
+        return nil
     }
 
     func permits(_ input: RemoteInput, windows: [MacApplicationWindow],
@@ -66,13 +80,12 @@ struct MacApplicationLayout: Equatable, Sendable {
     }
 
     func destination(for input: RemoteInput, windows: [MacApplicationWindow],
-                     hitTest: ((CGPoint) -> CGWindowID?)?) -> MacApplicationWindow? {
+                     hitTest: ((CGPoint) -> CGWindowID?)?, confirmFocus: (() -> Bool)? = nil) -> MacApplicationWindow? {
         guard input.relativeMouse != true, input.kind != .switchInputSource,
               Self.resolve(pid: pid, windowID: windowID, display: display, windows: windows) == self else { return nil }
         switch input.kind {
         case .keyDown, .keyUp, .flags, .toggleCapsLock:
-            guard isFocused(in: windows) else { return nil }
-            return windows.first(where: { $0.pid == pid && $0.layer == 0 })
+            return keyboardWindow(in: windows, confirmFocus: confirmFocus)
         default:
             let point = CGPoint(x: bounds.minX + input.x * (bounds.width - 1),
                                 y: bounds.minY + input.y * (bounds.height - 1))
@@ -93,27 +106,34 @@ final class MacApplicationInput: @unchecked Sendable {
     let layout: MacApplicationLayout
     private let active: @Sendable () -> Bool
     private let visible: @Sendable () -> [MacApplicationWindow]
+    private let confirmFocus: (@Sendable () -> Bool)?
     private let hitTest: (@Sendable (CGPoint) -> CGWindowID?)?
     private let deliver: @Sendable (CGEvent) -> Void
 
     init(epoch: UUID = UUID(), layout: MacApplicationLayout, active: @escaping @Sendable () -> Bool,
          visible: @escaping @Sendable () -> [MacApplicationWindow] = { MacApplicationWindow.visible() },
+         confirmFocus: (@Sendable () -> Bool)? = nil,
          hitTest: (@Sendable (CGPoint) -> CGWindowID?)? = nil,
          deliver: @escaping @Sendable (CGEvent) -> Void) {
         self.epoch = epoch
         self.layout = layout
         self.active = active
         self.visible = visible
+        self.confirmFocus = confirmFocus
         self.hitTest = hitTest
         self.deliver = deliver
     }
 
     func destination(for input: RemoteInput) -> MacApplicationWindow? {
         guard input.applicationEpoch == epoch, active() else { return nil }
-        return layout.destination(for: input, windows: visible(), hitTest: hitTest)
+        return layout.destination(for: input, windows: visible(), hitTest: hitTest, confirmFocus: confirmFocus)
     }
 
     func accepts(_ input: RemoteInput) -> Bool { destination(for: input) != nil }
+
+    func isFocused(in windows: [MacApplicationWindow]) -> Bool {
+        layout.keyboardWindow(in: windows, confirmFocus: confirmFocus) != nil
+    }
 
     func acceptsKeyboard() -> Bool {
         var input = RemoteInput(kind: .keyDown)
@@ -134,9 +154,11 @@ final class MacApplicationInput: @unchecked Sendable {
     }
 
     @MainActor
-    static func live(owner: NSRunningApplication, layout: MacApplicationLayout) -> MacApplicationInput {
+    static func live(owner: NSRunningApplication, layout: MacApplicationLayout, title: String?) -> MacApplicationInput {
         MacApplicationInput(layout: layout, active: {
             owner.isActive && !owner.isTerminated && ScreenLockState.isUnlockedOnConsole
+        }, confirmFocus: {
+            MacApplicationWindowAccess.confirmsFocus(pid: layout.pid, bounds: layout.bounds, title: title)
         }, hitTest: { point in
             if Thread.isMainThread { return MainActor.assumeIsolated { windowUnderPointer(point) } }
             return DispatchQueue.main.sync { windowUnderPointer(point) }

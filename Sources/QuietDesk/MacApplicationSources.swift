@@ -40,20 +40,7 @@ final class MacApplicationSources {
                 AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
             }
             guard windowID != nil else { return }
-            var raw: CFTypeRef?
-            guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &raw) == .success,
-                  let windows = raw as? [AXUIElement] else { return }
-            let matches = windows.filter { window in
-                var position: CFTypeRef?, size: CFTypeRef?
-                var origin = CGPoint.zero, dimensions = CGSize.zero
-                guard AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &position) == .success,
-                      AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &size) == .success,
-                      let position, let size, CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID(),
-                      AXValueGetValue(position as! AXValue, .cgPoint, &origin),
-                      AXValueGetValue(size as! AXValue, .cgSize, &dimensions) else { return false }
-                return CGRect(origin: origin, size: dimensions) == layout.bounds
-            }
-            if matches.count == 1 { AXUIElementPerformAction(matches[0], kAXRaiseAction as CFString) }
+            MacApplicationWindowAccess.raise(pid: layout.pid, bounds: layout.bounds, title: title)
         }
     }
 
@@ -199,10 +186,15 @@ final class MacApplicationSources {
             }
             do {
                 guard current() else { return }
-                let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+                let includeRestorable = scope.unattended && mayLaunch()
+                let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: !includeRestorable)
                 guard current() else { return }
                 let entries = try await Self.entries(content, policy: policy, scope: scope, mayLaunch: mayLaunch())
                 guard current() else { return }
+                guard !includeRestorable || mayLaunch() else {
+                    send(.failure("应用授权已变化", id: id))
+                    return
+                }
                 self.catalog = Dictionary(uniqueKeysWithValues: entries.map { ($0.item.id, $0) })
                 send(.catalog(entries.map(\.item), id: id))
                 // Send one representative per application first. Each snapshot comes from its own window.
@@ -211,7 +203,7 @@ final class MacApplicationSources {
                 for preview in previewIDs {
                     guard current() else { return }
                     guard let entry = entries.first(where: { $0.windows[preview] != nil }),
-                          let owner = entry.owner, !owner.isTerminated, let window = entry.windows[preview],
+                          let owner = entry.owner, !owner.isTerminated, let window = entry.windows[preview], window.isOnScreen,
                           let jpeg = try? await Self.thumbnail(window), !owner.isTerminated, current() else { continue }
                     send(.thumbnail(jpeg, windowID: preview, id: id))
                     try await Task.sleep(for: .milliseconds(45))
@@ -226,8 +218,10 @@ final class MacApplicationSources {
                                 scope: MacApplicationSharing.Scope, mayLaunch: Bool) async throws -> [Entry] {
         guard scope.available else { return [] }
         let registrations = policy.registrations
+        let includeRestorable = scope.unattended && mayLaunch
+        let discoveryDeadline = SessionClock.now + 1.5
         let windows = content.windows.filter {
-            $0.isOnScreen && $0.windowLayer == 0 && $0.frame.width >= 32 && $0.frame.height >= 24 &&
+            ($0.isOnScreen || (includeRestorable && $0.title?.isEmpty == false)) && $0.windowLayer == 0 && MacApplicationWindow.documentSize($0.frame) &&
                 $0.owningApplication != nil && MacApplicationWindow.usable($0.frame)
         }
         let groups = Dictionary(grouping: windows, by: { $0.owningApplication?.processID ?? 0 })
@@ -246,10 +240,21 @@ final class MacApplicationSources {
                       (try? await registered.validateRunning(owner)) != nil else { continue }
                 approval = registered
             } else { approval = nil }
+            var listed = group.filter(\.isOnScreen)
+            if includeRestorable, listed.count < group.count, SessionClock.now < discoveryDeadline {
+                let states = await MacApplicationWindowAccess.states(pid: pid, deadline: discoveryDeadline)
+                let candidates = group.map(identity)
+                listed += group.filter {
+                    !$0.isOnScreen && MacApplicationWindowAccess.restorationIndex(
+                        for: identity($0), candidates: candidates, windows: states, hidden: owner.isHidden) != nil
+                }
+            }
+            guard !listed.isEmpty, !owner.isTerminated else { continue }
             let name = label(owner.localizedName, fallback: "App")
             var handles: [UUID: SCWindow] = [:]
-            let items = group.prefix(remaining).enumerated().map { index, window in
-                let item = RemoteApplication.Window(title: label(window.title, fallback: "窗口 \(index + 1)"))
+            let items = listed.prefix(remaining).enumerated().map { index, window in
+                let item = RemoteApplication.Window(title: label(window.title, fallback: "窗口 \(index + 1)"),
+                                                    requiresRestore: !window.isOnScreen)
                 handles[item.id] = window
                 return item
             }
@@ -284,6 +289,43 @@ final class MacApplicationSources {
         return jpeg
     }
 
+    private static func identity(_ window: SCWindow) -> MacApplicationWindowAccess.Identity {
+        .init(title: window.title ?? "", bounds: window.frame)
+    }
+
+    /// A window can be closed, replaced or restored between discovery and selection.
+    private static func restore(_ window: SCWindow, target: Target, allowed: () -> Bool) async throws {
+        guard allowed() else { throw DeskError.invalid("还原窗口需要控制权限") }
+        let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
+        try await target.validate()
+        guard allowed() else { throw DeskError.invalid("还原窗口需要控制权限") }
+        let candidates = content.windows.filter {
+            $0.windowLayer == 0 && $0.owningApplication?.processID == target.owner.processIdentifier
+                && $0.owningApplication?.bundleIdentifier == target.owner.bundleIdentifier
+        }
+        // An application selection uses its visible windows first. Never expand its other documents.
+        if target.windowID == nil && candidates.contains(where: \.isOnScreen) { return }
+        let stale = DeskError.invalid("所选窗口已变化或无法还原，请刷新")
+        guard let current = candidates.first(where: { $0.windowID == window.windowID }) else { throw stale }
+        if !current.isOnScreen {
+            guard identity(current) == identity(window),
+                  MacApplicationWindowAccess.restore(identity(current), candidates: candidates.map(identity),
+                                                     owner: target.owner, allowed: allowed) else { throw stale }
+        }
+        let pid = target.owner.processIdentifier, id = current.windowID
+        let deadline = SessionClock.now + 5
+        var restoration = MacApplicationWindowAccess.Restoration()
+        repeat {
+            try await Task.sleep(for: .milliseconds(100))
+            let frame = await Task.detached(priority: .userInitiated) {
+                MacApplicationWindow.visible().first { $0.pid == pid && $0.id == id && $0.layer == 0 }?.bounds
+            }.value
+            guard !target.owner.isTerminated, allowed() else { throw stale }
+            if restoration.settled(frame, at: SessionClock.now) { return }
+        } while SessionClock.now < deadline
+        throw stale
+    }
+
     func resolve(_ request: RemoteApplicationRequest, policy: MacApplicationSharing, unattended: Bool = false,
                  mayLaunch: @escaping () -> Bool) async throws -> Target {
         guard request.operation == .select, let id = request.applicationID, let entry = catalog[id],
@@ -309,6 +351,15 @@ final class MacApplicationSources {
         let target = Target(owner: owner, name: entry.item.name, windowID: window?.windowID,
                             title: title, approval: entry.approval)
         try await target.validate()
+        if entry.item.requiresRestore(entry.item.windows.first { $0.id == request.windowID }) {
+            guard catalogScope.unattended, request.activate == true,
+                  let restore = window ?? entry.item.windows.first.flatMap({ entry.windows[$0.id] }) else {
+                throw DeskError.invalid("还原窗口需要控制权限")
+            }
+            try await Self.restore(restore, target: target) {
+                self.catalog[id] != nil && self.catalogRevision == policy.revision && mayLaunch()
+            }
+        }
         return target
     }
 
@@ -335,9 +386,9 @@ final class MacApplicationSources {
                let layout = MacApplicationLayout.resolve(pid: pid, windowID: target.windowID,
                                                         display: display.frame, windows: windows) {
                 let plan = try ScreenStreamer.prepareApplication(window: window, display: display, crop: layout.crop, settings: settings, viewport: viewport)
-                let input = MacApplicationInput.live(owner: target.owner, layout: layout)
+                let input = MacApplicationInput.live(owner: target.owner, layout: layout, title: target.title)
                 let active = Active(target: target, input: input, displayID: display.displayID,
-                                    focused: target.owner.isActive && layout.isFocused(in: windows))
+                                    focused: target.owner.isActive && input.isFocused(in: windows))
                 return (active, plan)
             }
             guard SessionClock.now < deadline else { break }

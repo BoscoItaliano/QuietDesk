@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="remote_apps_restore">Restore window</string>
+    <string name="remote_apps_no_restore">Control required to restore</string>
     <string name="remote_apps_only">Apps only</string>
     <string name="remote_apps_only_hint">Pick an app or window on the Mac without opening the full desktop.</string>
     <string name="remote_apps_choose">Choose app or window</string>

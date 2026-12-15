@@ -86,7 +86,11 @@ impl ApplicationViewer {
             Request::Select { application, window, activate, .. } => {
                 let can_open = may_launch && activate == Some(true);
                 let valid = self.catalog.iter().any(|item| {
-                    item.id == application && (can_open || !item.windows.is_empty()) && window.is_none_or(|id| item.windows.iter().any(|w| w.id == id))
+                    item.id == application
+                        && match window {
+                            Some(id) => item.windows.iter().any(|w| w.id == id && (can_open || w.requires_restore != Some(true))),
+                            None => can_open || item.windows.iter().any(|w| w.requires_restore != Some(true)),
+                        }
                 });
                 if !valid {
                     return Err(Reply::Failure { id, error: "应用列表已过期，请刷新".into() });
@@ -208,7 +212,16 @@ mod tests {
         assert!(v.begin(&closed(Some(true)), true, false).is_err());
         assert!(v.begin(&closed(None), true, true).is_err());
         assert!(v.begin(&closed(Some(false)), true, true).is_err());
-        app.windows.push(ApplicationWindow { id: window, title: "A".into() });
+        let minimized = Uuid::new_v4();
+        app.windows.push(ApplicationWindow { id: minimized, title: "B".into(), requires_restore: Some(true) });
+        v.receive(&catalog(app.clone())).unwrap();
+        let restore = |activate| Request::Select { id, application, window: Some(minimized), activate: Some(activate) };
+        assert!(v.begin(&restore(true), true, false).is_err());
+        assert!(v.begin(&restore(false), true, true).is_err());
+        assert!(v.begin(&closed(Some(true)), true, false).is_err());
+        assert!(v.begin(&restore(true), true, true).unwrap());
+        assert_eq!(v.receive(&Reply::Failure { id, error: "stale".into() }).unwrap(), Update::Forward);
+        app.windows.push(ApplicationWindow { id: window, title: "A".into(), requires_restore: None });
         v.receive(&catalog(app)).unwrap();
         assert!(v.begin(&select, true, false).unwrap());
         assert!(v.blocks_input());

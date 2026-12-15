@@ -144,6 +144,33 @@ private struct HostSessionLifecycleChecks {
         let a = MacApplicationWindow(id: 5, pid: 7, bounds: .init(x: -1700, y: 100, width: 600, height: 400), layer: 0)
         let b = MacApplicationWindow(id: 6, pid: 7, bounds: .init(x: -800, y: 350, width: 900, height: 450), layer: 0)
         let cover = MacApplicationWindow(id: 9, pid: 99, bounds: a.bounds, layer: 0)
+        typealias AX = MacApplicationWindowAccess
+        var restoration = AX.Restoration()
+        try require(!restoration.settled(b.bounds, at: 0)
+                    && !restoration.settled(b.bounds, at: 0.32)
+                    && !restoration.settled(a.bounds, at: 0.4)
+                    && !restoration.settled(nil, at: 0.5)
+                    && !restoration.settled(a.bounds, at: 0.9)
+                    && restoration.settled(a.bounds, at: 1.4),
+                    "Do not capture intermediate or disappearing frames during restoration")
+        let doc = AX.Identity(title: "Doc", bounds: a.bounds)
+        let other = AX.Identity(title: "Other", bounds: a.bounds)
+        let mini = AX.State(identity: doc, minimized: true, canUnminimize: true)
+        let fixed = AX.State(identity: doc, minimized: true, canUnminimize: false)
+        let open = AX.State(identity: doc, minimized: false, canUnminimize: false)
+        let sibling = AX.State(identity: other, minimized: false, canUnminimize: false)
+        try require(AX.restorationIndex(for: doc, candidates: [doc, other], windows: [sibling, mini], hidden: false) == 1
+                    && AX.restorationIndex(for: doc, candidates: [doc], windows: [open], hidden: true) == 0,
+                    "Restore target did not match the unique minimized or hidden window")
+        try require(AX.restorationIndex(for: doc, candidates: [doc], windows: [open], hidden: false) == nil
+                    && AX.restorationIndex(for: doc, candidates: [doc], windows: [fixed], hidden: true) == nil
+                    && AX.restorationIndex(for: doc, candidates: [doc], windows: [mini, mini], hidden: false) == nil
+                    && AX.restorationIndex(for: doc, candidates: [doc, doc], windows: [mini], hidden: false) == nil
+                    && AX.restorationIndex(for: doc, candidates: [other], windows: [mini], hidden: false) == nil,
+                    "Ambiguous, inaccessible or stale restore target")
+        try require(AX.raiseIndex(bounds: a.bounds, title: "Doc", windows: [sibling, open]) == 1
+                    && AX.raiseIndex(bounds: a.bounds, title: "Doc", windows: [open, open]) == nil,
+                    "Raising overlapping documents must require a unique match")
         let group = MacApplicationLayout.resolve(pid: 7, windowID: nil, display: screen, windows: [a, b, cover])!
         let single = MacApplicationLayout.resolve(pid: 7, windowID: 5, display: screen, windows: [a, b])!
         try require(group.crop == CGRect(x: 100, y: 200, width: 1700, height: 700), "Incorrect display-local union or clipping")
@@ -159,6 +186,16 @@ private struct HostSessionLifecycleChecks {
         try require(!single.permits(tap, windows: [a], hitTest: { _ in nil }), "Missing hit fell back to a window rectangle")
         try require(!single.permits(.init(kind: .keyDown), windows: [b, a]), "A sibling received focused keyboard input")
         try require(!single.permits(.init(kind: .switchInputSource), windows: [a]), "Changed global input source")
+        let controls = MacApplicationWindow(id: 10, pid: 7, bounds: CGRect(x: -1694, y: 106, width: 66, height: 20), layer: 0)
+        let outside = MacApplicationWindow(id: 11, pid: 7, bounds: CGRect(x: -450, y: 0, width: 66, height: 20), layer: 0)
+        try require(single.keyboardWindow(in: [controls, a], confirmFocus: { true }) == a
+                    && single.keyboardWindow(in: [controls, a], confirmFocus: nil) == nil
+                    && single.keyboardWindow(in: [controls, a], confirmFocus: { false }) == nil
+                    && single.keyboardWindow(in: [controls, b, a], confirmFocus: { true }) == nil
+                    && single.keyboardWindow(in: [outside, a], confirmFocus: { true }) == nil,
+                    "An overlay needs a real focused document, without skipping a sibling")
+        try require(!single.permits(tap, windows: [controls, a], hitTest: { _ in controls.id }),
+                    "A title-bar decoration received a click meant for the document")
         let changed = MacApplicationWindow(id: a.id, pid: a.pid, bounds: a.bounds.offsetBy(dx: 1, dy: 0), layer: a.layer)
         try require(!single.permits(tap, windows: [changed]), "A stale frame mapped to a moved window")
         try require(!group.permits(tap, windows: [a]), "A stale group retained input after a sibling closed")

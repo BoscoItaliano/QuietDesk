@@ -162,9 +162,18 @@ public struct RemoteApplicationPicker: View {
     private func row(_ app: RemoteApplication, window: RemoteApplication.Window?) -> some View {
         let favorite = viewer.favorites.contains(app.key)
         let image = (window ?? app.windows.first).flatMap { viewer.thumbnails[$0.id] }
-        let detail = window != nil ? app.name : app.requiresLaunch
-            ? title(viewer.mayLaunch ? "打开应用" : "仅可由控制者打开")
-            : QuietDeskText.count(app.windows.count, key: "%lld 个窗口")
+        let restore = app.requiresRestore(window)
+        let detail: String
+        if restore {
+            let action = title(viewer.mayLaunch ? "还原窗口" : "仅可由控制者还原")
+            detail = window == nil ? action : action + " · " + app.name
+        } else if window != nil {
+            detail = app.name
+        } else if app.requiresLaunch {
+            detail = title(viewer.mayLaunch ? "打开应用" : "仅可由控制者打开")
+        } else {
+            detail = QuietDeskText.count(app.windows.count, key: "%lld 个窗口")
+        }
         return HStack(spacing: 4) {
             Button {
                 if app.requiresLaunch { launch = app }
@@ -193,7 +202,7 @@ public struct RemoteApplicationPicker: View {
                 .padding(.vertical, 7)
                 .contentShape(Rectangle())
             }
-            .disabled(app.requiresLaunch && !viewer.mayLaunch)
+            .disabled((app.requiresLaunch || restore) && !viewer.mayLaunch)
             if window == nil {
                 Button { viewer.toggleFavorite(app) } label: {
                     Image(systemName: favorite ? "star.fill" : "star")

@@ -42,6 +42,18 @@ func runRemoteApplicationChecks() {
         }
     }
 
+    run("Remote application restoration is optional and never applied to a visible group") {
+        let minimized = RemoteApplication.Window(title: "缩小", requiresRestore: true)
+        let mixed = RemoteApplication(name: "示例", key: key, windows: [window, minimized])
+        let hidden = RemoteApplication(name: "隐藏", key: key, windows: [minimized])
+        try check(!mixed.requiresRestore(nil) && mixed.requiresRestore(minimized) && hidden.requiresRestore(nil),
+                    "Restoring a mixed group would change an unselected window")
+        let legacy = try Response.catalog([app], id: id).message()
+        try check(!String(decoding: legacy.payload, as: UTF8.self).contains("requiresRestore"), "Default window changed on wire")
+        let restored = try Response.catalog([mixed], id: id).message()
+        try check(Response.read(restored.payload).applications == [mixed], "Missing restoration indication")
+    }
+
     run("Remote application round-trips catalog, scoped selection and desktop return") {
         for request in [Request(.list), Request(.dismiss, id: id), Request(.select, applicationID: app.id),
                         Request(.select, applicationID: app.id, windowID: window.id, activate: false),

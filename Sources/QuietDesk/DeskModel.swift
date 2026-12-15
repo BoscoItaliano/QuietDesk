@@ -10842,7 +10842,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 guard !host.applications.switching else { continue }
                 let updated = MacApplicationLayout.resolve(pid: layout.pid, windowID: layout.windowID,
                                                             display: layout.display, windows: windows)
-                let focused = active.target.owner.isActive && updated?.isFocused(in: windows) == true
+                let focused = active.target.owner.isActive && updated == layout && active.input.isFocused(in: windows)
                 if focused != host.applications.active?.focused {
                     if !focused { host.suspendInput() }
                     host.applications.active?.focused = focused

@@ -44,7 +44,18 @@ import org.json.JSONObject;
 
 /** All live window IDs, labels and images belong to one in-memory catalog. */
 final class RemoteApplicationPanel {
-    private record Row(JSONObject app, JSONObject window) {}
+    private record Row(JSONObject app, JSONObject window) {
+        boolean requiresRestore() {
+            if (window != null) return window.optBoolean("requiresRestore");
+            JSONArray windows = app.optJSONArray("windows");
+            if (windows == null || windows.length() == 0) return false;
+            for (int i = 0; i < windows.length(); i++) {
+                JSONObject item = windows.optJSONObject(i);
+                if (item == null || !item.optBoolean("requiresRestore")) return false;
+            }
+            return true;
+        }
+    }
 
     private final Activity context;
     private final Predicate<String> send;
@@ -294,6 +305,7 @@ final class RemoteApplicationPanel {
     }
 
     private void select(Row row) {
+        if (row.requiresRestore() && !mayLaunch.getAsBoolean()) return;
         if (row.app().optJSONArray("windows").length() > 0) {
             choose(row.app(), row.window());
             return;
@@ -483,7 +495,8 @@ final class RemoteApplicationPanel {
         @Override public long getItemId(int position) { return position; }
         @Override public boolean areAllItemsEnabled() { return false; }
         @Override public boolean isEnabled(int position) {
-            return !busy() && (mayLaunch.getAsBoolean() || getItem(position).app().optJSONArray("windows").length() > 0);
+            Row row = getItem(position);
+            return !busy() && (mayLaunch.getAsBoolean() || (!row.requiresRestore() && row.app().optJSONArray("windows").length() > 0));
         }
         @Override public View getView(int position, View reusable, ViewGroup parent) {
             Holder h = reusable == null ? new Holder() : (Holder) reusable.getTag();
@@ -502,9 +515,14 @@ final class RemoteApplicationPanel {
                 h.image.setImageBitmap(image);
             }
             h.name.setText(window == null ? app.optString("name") : window.optString("title"));
-            h.detail.setText(window != null ? app.optString("name") : windows.length() > 0
-                    ? context.getString(R.string.remote_apps_count, windows.length())
-                    : text(mayLaunch.getAsBoolean() ? R.string.remote_apps_launch : R.string.remote_apps_no_launch));
+            if (row.requiresRestore()) {
+                String action = text(mayLaunch.getAsBoolean() ? R.string.remote_apps_restore : R.string.remote_apps_no_restore);
+                h.detail.setText(window == null ? action : action + " · " + app.optString("name"));
+            } else {
+                h.detail.setText(window != null ? app.optString("name") : windows.length() > 0
+                        ? context.getString(R.string.remote_apps_count, windows.length())
+                        : text(mayLaunch.getAsBoolean() ? R.string.remote_apps_launch : R.string.remote_apps_no_launch));
+            }
             h.star.setVisibility(window != null ? View.GONE : View.VISIBLE);
             String key = app.optString("key");
             boolean selected = favorites.contains(key);
