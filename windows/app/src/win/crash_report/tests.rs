@@ -79,6 +79,12 @@ fn expiry_unknown_data_and_first_failure() {
     state.begin(102);
     assert!(state.recent.read(102).is_none());
     assert_eq!(site_id(r"C:\Private\code.rs", 44), site_id("/other/src/code.rs", 44));
+    // Same fixture as scripts/tests/test_windows_panic.py.
+    assert_eq!(site_id("code.rs", 44), 0xaa2a1d59);
+    assert_eq!(site_id(r"C:\private\app\src\code.rs", 44), 0x59dd14a8);
+    assert_eq!(site_id("/build/quietdesk/windows/core/src/demo/code.rs", 44), 0xd40a66ca);
+    assert_eq!(site_id("otherapp/src/code.rs", 44), 0xaa2a1d59);
+    assert_eq!(site_id(file!(), 44), 0xbf138956);
     assert_ne!(site_id("code.rs", 44), site_id("code.rs", 48));
     assert_eq!(native_reason(0x12345678), 0);
 }

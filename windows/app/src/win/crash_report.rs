@@ -252,7 +252,16 @@ pub(super) fn install() {
 }
 
 fn site_id(file: &str, line: u32) -> u32 {
-    file.rsplit(['/', '\\']).next().unwrap_or("").bytes().chain(line.to_le_bytes()).fold(2166136261, |hash, b| (hash ^ u32::from(b)).wrapping_mul(16777619))
+    // Retain only a project-relative suffix to distinguish the many mod.rs
+    // files. An external crate may contain the build user's absolute path.
+    // Do not allocate in the panic hook.
+    let name = ["app/src/", "app\\src\\", "core/src/", "core\\src\\"]
+        .into_iter()
+        .filter_map(|prefix| file.rfind(prefix))
+        .filter(|&i| i == 0 || matches!(file.as_bytes()[i - 1], b'/' | b'\\'))
+        .max()
+        .map_or_else(|| file.rsplit(['/', '\\']).next().unwrap_or(""), |i| &file[i..]);
+    name.bytes().map(|b| if b == b'\\' { b'/' } else { b }).chain(line.to_le_bytes()).fold(2166136261, |hash, b| (hash ^ u32::from(b)).wrapping_mul(16777619))
 }
 
 fn native_reason(code: u32) -> u32 {

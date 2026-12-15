@@ -8,7 +8,7 @@ import (
 const ClientIncidentPath = "/diagnostics/incidents"
 
 // No free text, identifiers, addresses, precise timestamps, or raw errors.
-// A panic site is a build-local hash of source file basename and line.
+// A panic site is a build-local hash of a source suffix and line.
 type ClientIncident struct {
 	Version string `json:"version"`
 	Build   uint32 `json:"build,omitempty"`
