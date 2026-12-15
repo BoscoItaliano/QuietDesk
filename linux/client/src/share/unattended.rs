@@ -911,10 +911,10 @@ pub fn run(arguments: &[&str]) -> Result<()> {
             println!("无人值守密码已更新，此前的连接授权已失效。");
             Ok(())
         }
-        ["account", rest @ ["telemetry", ..]] => {
+        ["account", "telemetry", ..] => {
             require_root()?;
             // Never interrupt a running desktop session to change diagnostics.
-            crate::account_command(rest, &open_account(&directory())?)
+            crate::account_command(&arguments[1..], &open_account(&directory())?)
         }
         ["account", rest @ ..] => {
             require_root()?;
