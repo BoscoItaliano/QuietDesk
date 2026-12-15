@@ -554,7 +554,8 @@ impl Workspace {
         add(
             Area::AccountDevices,
             &[
-                (section, 0, "我的设备 · 个人空间", 14, 131, -156, 22),
+                (section, 0, "我的设备 · 个人空间", 14, 131, -286, 22),
+                (Button, ACCOUNT_WINDOWS_LOGIN, L::windows_login.text(), -278, 128, 128, 28),
                 (Button, ACCOUNT_TEAM, "团队设备", -142, 128, 128, 28),
                 (small, ACCOUNT_MINE_EMPTY, "此账号下暂无其他设备。其他设备登录同一账号后会显示在这里。", 14, 164, -156, 22),
                 (DeviceList, ACCOUNT_MINE, "", 6, 164, -150, 92),
@@ -2011,7 +2012,7 @@ impl Workspace {
             | ID_REFRESH | ID_SET_FIXED | ID_CLEAR_FIXED | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_VISIT_REPORT => {
                 ButtonKind::Secondary
             }
-            ACCOUNT_TEAM | ACCOUNT_BOOK_EDIT | ACCOUNT_BOOK_GROUPS => ButtonKind::Secondary,
+            ACCOUNT_TEAM | ACCOUNT_WINDOWS_LOGIN | ACCOUNT_BOOK_EDIT | ACCOUNT_BOOK_GROUPS => ButtonKind::Secondary,
             OUTBOUND_PROXY | APP_LANGUAGE | CLEAR_INCIDENT | SIGN_IN_SETTINGS | SIGN_IN_CHECK | SIGN_IN_REMOVE | MANUAL_RELAY | LAN_DISCOVER | LAN_WAKE => {
                 ButtonKind::Secondary
             }

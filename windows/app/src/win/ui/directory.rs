@@ -192,6 +192,9 @@ impl Main {
     }
 
     pub(super) fn account_command(&mut self, id: usize) {
+        if id == ACCOUNT_WINDOWS_LOGIN {
+            return self.request_windows_login();
+        }
         if id == ACCOUNT_NOTES {
             if let Some(account) = self.account.get() {
                 self.modal_prompt_open.store(true, Ordering::Release);

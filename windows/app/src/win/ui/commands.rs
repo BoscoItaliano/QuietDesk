@@ -26,6 +26,7 @@ impl Main {
                 | ACCOUNT_DIRECT
                 | ACCOUNT_CONFIRM_DIRECT
                 | ACCOUNT_CONNECT
+                | ACCOUNT_WINDOWS_LOGIN
                 | ACCOUNT_BOOK_EDIT
                 | ACCOUNT_BOOK_GROUPS
                 | ACCOUNT_TEAM

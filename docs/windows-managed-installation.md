@@ -56,6 +56,12 @@ Match the submitted command ID and check for an error. The approval expires in t
 
 To stop discovery, run `& $machine windows-sign-in-disable '<machine-uuid>'` and check `status`. A disconnected service may leave a lease visible for up to 90 seconds. Stopping console sharing and withdrawing discovery are separate controls. Neither turns off Windows Remote Desktop or closes an existing Windows session. Disable Remote Desktop in Windows Settings to remove that access.
 
+### Connect from another personal device
+
+On another Windows device, sign in to the same QuietDesk account. In **我的设备**, select the Windows host and click **Windows 登录…**. The ordinary sharing row can be offline while the machine is available for Windows sign-in. Check the device ID and private address. QuietDesk fetches the address again after confirmation and refuses a changed or expired destination. Windows opens [Remote Desktop Connection](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/mstsc) with `/public /prompt`. Verify the remote computer's certificate independently before sharing credentials. Cancel on a mismatch.
+
+If a reboot, sign-out or network change ends your remote session, wait for the agent to reconnect and request a fresh address. To return to the console desktop through QuietDesk, wait for the user to sign in and unlock it with sharing active. The normal connect button and double-click continue to use QuietDesk.
+
 ### Windows sign-in discovery protocol
 
 An account server with migration 046 can advertise `canPublishWindowsSignIn` in the signed machine workflow for a bound personal Windows device. An eligible agent can then include one optional `windowsSignInAddress` in a heartbeat. The value must be a canonical private IPv4 address and TCP port, including addresses on a private overlay in 100.64.0.0/10. The directory carries only a `windowsSignIn` flag within the existing machine presence. The ordinary desktop's online and sharing states remain independent.

@@ -96,8 +96,17 @@ pub(super) struct DirectoryDevice {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct ManagedMachine {
     pub id: Uuid,
+    #[serde(default)]
+    pub version: i64,
+    #[serde(default)]
+    pub online_role: String,
+    #[serde(default)]
+    pub online_until: i64,
+    #[serde(default)]
+    pub windows_sign_in: bool,
 }
 
 impl DirectoryDevice {

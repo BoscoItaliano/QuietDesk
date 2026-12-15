@@ -1,9 +1,10 @@
 //! Windows authenticates Remote Desktop connections. QuietDesk only publishes
 //! an approved private listener and opens the OS client on explicit request.
-use super::account::{Snapshot, unix_time};
+use super::account::{Account, DirectoryDevice, Membership, Snapshot, unix_time};
 use super::tailnet::{helper_root, spawn_helper};
+use quietdesk_core::account::DeviceId;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::io::{self, Read};
 use std::net::SocketAddrV4;
 use std::time::{Duration, Instant};
@@ -18,6 +19,97 @@ pub(super) fn endpoint(value: &str) -> Option<SocketAddrV4> {
 
 pub(super) fn live(until: i64, now: i64) -> bool {
     until > now && until <= now.saturating_add(90)
+}
+
+pub(super) fn listed(peer: &DirectoryDevice, now: i64) -> Option<i64> {
+    let machine = peer.managed_machine.as_ref()?;
+    (!peer.local
+        && peer.device.platform.eq_ignore_ascii_case("windows")
+        && !machine.id.is_nil()
+        && machine.version > 0
+        && machine.online_role == "agent"
+        && machine.windows_sign_in
+        && live(machine.online_until, now))
+    .then_some(machine.online_until)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Target {
+    owner: Membership,
+    epoch: u64,
+    generation: u64,
+    pub device: Uuid,
+    pub nid: DeviceId,
+    machine: Uuid,
+    version: i64,
+}
+
+/// The first lookup is for display. Resolve a second time after the user confirms
+/// so a withdrawn or reassigned address cannot be used from a stale dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Destination {
+    pub address: SocketAddrV4,
+    pub until: i64,
+}
+
+impl Destination {
+    pub fn confirms(self, fresh: Self, now: i64) -> bool {
+        live(self.until, now) && live(fresh.until, now) && fresh.address == self.address
+    }
+}
+
+impl Target {
+    pub fn selected(state: &Snapshot, device: Uuid, now: i64) -> Option<Self> {
+        if !state.server.reachable || !state.server.features.managed_machines || device.is_nil() || device == state.device.uuid {
+            return None;
+        }
+        let peer = state.devices.iter().find(|p| p.device.uuid == device)?;
+        listed(peer, now)?;
+        let machine = peer.managed_machine.as_ref()?;
+        let nid = peer.device.nid;
+        if state.device.nid == u32::from(nid)
+            || state
+                .devices
+                .iter()
+                .filter(|p| p.device.uuid == device || p.device.nid == nid || p.managed_machine.as_ref().is_some_and(|m| m.id == machine.id))
+                .count()
+                != 1
+        {
+            return None;
+        }
+        Some(Self {
+            owner: state.membership()?,
+            epoch: state.directory_epoch,
+            generation: state.helper_generation,
+            device,
+            nid,
+            machine: machine.id,
+            version: machine.version,
+        })
+    }
+
+    pub fn current(&self, account: &Account) -> bool {
+        account.current_snapshot().and_then(|s| Self::selected(&s, self.device, unix_time())).as_ref() == Some(self)
+    }
+
+    pub fn params(&self) -> Value {
+        json!({"action":"windowsSignIn","id":self.machine, "version":self.version, "deviceUUID":self.device})
+    }
+
+    pub fn resolve(&self, reply: &Value, now: i64) -> Option<Destination> {
+        let until = reply["onlineUntil"].as_i64()?;
+        if reply["id"] != self.machine.to_string()
+            || reply["deviceUUID"] != self.device.to_string()
+            || reply["version"] != self.version
+            || reply["state"] != "bound"
+            || reply["windowsSignIn"] != true
+            || reply["onlineRole"] != "agent"
+            || !live(until, now)
+        {
+            return None;
+        }
+        Some(Destination { address: endpoint(reply["windowsSignInAddress"].as_str()?)?, until })
+    }
 }
 
 #[derive(Deserialize)]
@@ -151,7 +243,84 @@ pub(super) fn summary(status: &Value, running: bool, now: i64) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+
+    fn viewer() -> (Snapshot, Uuid, Value) {
+        let mut state = crate::win::account_lines::verification_snapshot();
+        state.server.features.managed_machines = true;
+        let uuid = Uuid::new_v4();
+        let machine = json!({"id":Uuid::new_v4(),"version":12,"onlineUntil":160,"onlineRole":"agent","windowsSignIn":true});
+        state.devices.push(
+            serde_json::from_value(json!({
+                "uuid":uuid,"nid":987654321,"name":"Test","platform":"Windows","self":false,
+                "status":"offline","lastSeen":0,"managedMachine":machine
+            }))
+            .unwrap(),
+        );
+        let mut reply = machine;
+        reply["state"] = json!("bound");
+        reply["deviceUUID"] = json!(uuid);
+        reply["windowsSignInAddress"] = json!("192.168.4.1:3389");
+        (state, uuid, reply)
+    }
+
+    #[test]
+    fn windows_sign_in_uses_an_unambiguous_personal_agent_even_without_a_user_desktop() {
+        let (state, uuid, reply) = viewer();
+        let target = Target::selected(&state, uuid, 100).unwrap();
+        assert_eq!(target.params(), json!({"id":reply["id"],"deviceUUID":uuid,"version":12,"action":"windowsSignIn"}));
+        assert!(Target::selected(&state, uuid, 160).is_none());
+        assert!(Target::selected(&state, uuid, 69).is_none());
+        for i in 0..12 {
+            let mut s = state.clone();
+            match i {
+                0 => s.device.uuid = uuid,
+                1 => s.devices[0].local = true,
+                2 => s.devices[0].device.platform = "linux".into(),
+                3 => s.server.reachable = false,
+                4 => s.server.features.managed_machines = false,
+                5 => s.devices[0].managed_machine = None,
+                6 => s.devices[0].managed_machine.as_mut().unwrap().windows_sign_in = false,
+                7 => s.devices.push(s.devices[0].clone()),
+                8 => s.devices[0].managed_machine.as_mut().unwrap().version += 1,
+                9 => s.helper_generation += 1,
+                10 => s.directory_epoch += 1,
+                _ => s.account.as_mut().unwrap().id = Uuid::new_v4(),
+            }
+            assert_ne!(Target::selected(&s, uuid, 100).as_ref(), Some(&target));
+        }
+        let old: super::super::account::ManagedMachine = serde_json::from_value(json!({"id":reply["id"]})).unwrap();
+        assert!(!old.windows_sign_in);
+    }
+
+    #[test]
+    fn windows_sign_in_revalidates_the_confirmed_address_and_lease() {
+        let (state, uuid, reply) = viewer();
+        let target = Target::selected(&state, uuid, 100).unwrap();
+        let approved = target.resolve(&reply, 100).unwrap();
+        for (key, value) in [
+            ("id", json!(Uuid::new_v4())),
+            ("deviceUUID", json!(state.device.uuid)),
+            ("version", json!(11)),
+            ("state", json!("revoked")),
+            ("onlineUntil", json!(100)),
+            ("onlineUntil", json!(191)),
+            ("onlineRole", json!("host")),
+            ("windowsSignIn", json!(false)),
+            ("windowsSignInAddress", json!("192.168.4.1:3389 /admin")),
+            ("windowsSignInAddress", json!("0.0.0.0:8")),
+        ] {
+            let mut bad = reply.clone();
+            bad[key] = value;
+            assert!(target.resolve(&bad, 100).is_none(), "{key}");
+        }
+        let mut renewed = reply;
+        renewed["onlineUntil"] = json!(180);
+        let fresh = target.resolve(&renewed, 120).unwrap();
+        assert!(approved.confirms(fresh, 120));
+        assert!(!approved.confirms(fresh, 160));
+        renewed["windowsSignInAddress"] = json!("192.168.4.2:3389");
+        assert!(!approved.confirms(target.resolve(&renewed, 120).unwrap(), 120));
+    }
 
     #[test]
     fn windows_sign_in_requires_fresh_owner_and_approved_network() {

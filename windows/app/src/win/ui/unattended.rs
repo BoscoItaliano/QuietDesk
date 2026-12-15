@@ -10,6 +10,67 @@ pub(super) struct Panel {
 }
 
 impl Main {
+    pub(super) fn selected_windows_login(&self) -> Option<login::Target> {
+        let state = self.account.get()?.current_snapshot()?;
+        if self.directory_member != Some((state.membership()?, state.directory_epoch)) {
+            return None;
+        }
+        login::Target::selected(&state, self.account_selected(ACCOUNT_MINE)?, unix_time())
+    }
+
+    pub(super) fn request_windows_login(&mut self) {
+        if self.account_ui.dirty || self.workspace.page() != Page::Devices {
+            return;
+        }
+        let Some(account) = self.account.get() else { return };
+        let Some(target) = self.selected_windows_login() else {
+            return self.alert("请选择已发布有效登录入口的同账号 Windows 设备。");
+        };
+        let Some(_local) = self.host_activity.begin_account_consent() else {
+            return self.alert("请先结束本机被控会话。");
+        };
+        self.account_ui.begin(account, "account.machines.manage", target.params(), Action::WindowsLogin(target, None));
+        self.refresh_account_connect();
+    }
+
+    pub(super) fn handle_windows_login(&mut self, account: Account, target: login::Target, approved: Option<login::Destination>, reply: Option<Value>) {
+        let selected =
+            || self.workspace.page() == Page::Devices && !self.window_is_minimized_or_hidden() && self.account_selected(ACCOUNT_MINE) == Some(target.device);
+        if !selected() {
+            return;
+        }
+        let activity = self.host_activity.clone();
+        let Some(_local) = activity.begin_account_consent() else {
+            return self.alert("请先结束本机被控会话。");
+        };
+        let stale = "无法确认登录入口。请检查账号、机器绑定和网络，等待最新心跳后重试。";
+        let Some(destination) = reply.and_then(|v| target.resolve(&v, unix_time())) else { return self.alert(stale) };
+        if self.selected_windows_login().as_ref() != Some(&target) {
+            return self.alert(stale);
+        }
+        if let Some(expect) = approved {
+            if !expect.confirms(destination, unix_time()) {
+                return self.alert("登录地址已改变或过期，请重新核对。");
+            }
+            if let Err(message) = crate::win::system_client::windows_login(destination.address) {
+                self.alert(message);
+            }
+            return;
+        }
+        let prompt = format!(
+            "要打开系统远程桌面登录设备 {} 吗？\n\n地址  {}\n\n仅在可信内网或 VPN 中继续。请先核对远程计算机证书，再在系统客户端中输入 Windows 凭据。如果地址或证书不符，请取消。登录可能锁定对方的本机桌面。",
+            target.nid.grouped(),
+            destination.address
+        );
+        if !self.confirm_account_action(&prompt) {
+            return;
+        }
+        if !selected() || !target.current(&account) || !login::live(destination.until, unix_time()) {
+            return self.alert(stale);
+        }
+        self.account_ui.begin(account, "account.machines.manage", target.params(), Action::WindowsLogin(target, Some(destination)));
+    }
+
     pub(super) fn refresh_windows_sign_in(&self) {
         let busy = self.sign_in.probe.is_some() || self.sign_in.pending.is_some();
         let status = self.managed_install.then(crate::managed::machine_status).flatten();

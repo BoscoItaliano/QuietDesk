@@ -173,6 +173,8 @@ messages! {
     telemetry_wait: "需登录支持故障统计的账号服务器。", "Sign in to an account server with diagnostic reporting.";
     telemetry_on: "已授权本设备。关闭后停止发送，退出账号会清除授权。", "Enabled for this device. Signing out clears consent.";
     windows_unattended: "Windows 无人值守", "Unattended Windows access";
+    windows_login: "Windows 登录…", "Windows login…";
+    windows_login_listed: "可请求 Windows 登录", "Windows login listed";
     sign_in_note: "登录前使用 Windows 远程桌面，需内网或 VPN、NLA 和 Windows 登录权限。", "Before sign-in, use Remote Desktop over LAN or VPN with NLA and a Windows account.";
     sign_in_settings: "系统远程桌面…", "RDP settings…";
     sign_in_check: "检查登录条件…", "Check access…";
