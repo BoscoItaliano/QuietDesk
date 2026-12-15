@@ -10,9 +10,11 @@ private struct OfflineBridge: AccountKernelBridge {
 @MainActor
 private struct MacViewerLifecycleChecks {
     static func main() throws {
-        let bundle = "local.quietdesk.checks.viewer-lifecycle"
+        let prefix = "local.quietdesk.checks.viewer-lifecycle."
         let home = Bundle.main.bundleURL.deletingLastPathComponent().appending(path: "viewer-home")
-        guard Bundle.main.bundleIdentifier == bundle, AppDataLocation.folderName() == "QuietDesk-" + bundle,
+        guard let bundle = Bundle.main.bundleIdentifier, bundle.hasPrefix(prefix),
+              UUID(uuidString: String(bundle.dropFirst(prefix.count))) != nil,
+              AppDataLocation.folderName() == "QuietDesk-" + bundle,
               URL.applicationSupportDirectory.resolvingSymlinksInPath().path.hasPrefix(home.resolvingSymlinksInPath().path + "/") else {
             throw DeskError.invalid("Viewer checks require their isolated fixture bundle and home")
         }
