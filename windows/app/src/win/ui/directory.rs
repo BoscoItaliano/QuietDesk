@@ -238,8 +238,19 @@ impl Main {
                     if state.server.features.wake_relay {
                         labels.push("站点唤醒");
                     }
+                    let target = crate::win::boot_check::Target::from_device(&state, peer, unix_time());
+                    if let Some(target) = &target {
+                        let pending = self.account_ui.boot_check.as_ref().is_some_and(|check| check.pending_for(target));
+                        labels.push(if pending { L::boot_cancel.text() } else { L::boot_check.text() });
+                    }
                     let choice = (!labels.is_empty()).then(|| crate::win::device_directory::choose(self.window, "设备操作", &labels)).flatten();
                     match choice.map(|index| labels[index]) {
+                        Some(label) if label == L::boot_check.text() || label == L::boot_cancel.text() => {
+                            if let Some(target) = target {
+                                crate::win::boot_check::Check::toggle(&mut self.account_ui.boot_check, target, &account);
+                                self.account_ui.next_service_expiry = Some(0);
+                            }
+                        }
                         Some("个人设备资料") => self.directory.edit(self.window, &account, "personal", uuid),
                         Some("受管机器资料") => self.directory.edit(self.window, &account, "machine", machine.id),
                         Some("站点唤醒") => {

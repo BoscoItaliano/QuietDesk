@@ -12,6 +12,7 @@ mod approved_connections;
 #[cfg(feature = "portable-assistance")]
 pub mod assistance;
 mod audio;
+mod boot_check;
 pub mod canvas;
 pub mod capture;
 pub mod clipboard;

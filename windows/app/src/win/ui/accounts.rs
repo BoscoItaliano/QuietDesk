@@ -41,15 +41,20 @@ impl Main {
             .is_some_and(|state| state.devices.iter().any(|peer| Some(peer.device.uuid) == wanted && peer.status == DeviceStatus::Connectable));
         let _ = unsafe { EnableWindow(self.item(ACCOUNT_CONNECT), ready) };
         let book_ready = self.directory.available() && !self.directory.busy();
-        let wake_ready = self.account.get().and_then(|account| account.snapshot()).is_some_and(|state| {
-            state.server.features.wake_relay && state.devices.iter().any(|peer| Some(peer.device.uuid) == wanted && peer.managed_machine.is_some())
+        let machine_actions = self.account.get().and_then(|account| account.current_snapshot()).is_some_and(|state| {
+            state.devices.iter().any(|peer| {
+                Some(peer.device.uuid) == wanted
+                    && peer.managed_machine.is_some()
+                    && (state.server.features.wake_relay || crate::win::boot_check::Target::from_device(&state, peer, unix_time()).is_some())
+            })
         });
-        let _ = unsafe { EnableWindow(self.item(ACCOUNT_BOOK_EDIT), (book_ready || wake_ready) && wanted.is_some()) };
+        let _ = unsafe { EnableWindow(self.item(ACCOUNT_BOOK_EDIT), (book_ready || machine_actions) && wanted.is_some()) };
         let _ = unsafe { EnableWindow(self.item(ACCOUNT_BOOK_GROUPS), book_ready) };
     }
 
     pub(super) fn refresh_account(&mut self) {
         let Some(account) = self.account.get() else {
+            self.account_ui.boot_check = None;
             self.refresh_telemetry(None);
             self.refresh_id_connect(None);
             return;
@@ -183,6 +188,7 @@ impl Main {
             }
         }
         let Some(state) = account.snapshot() else {
+            self.account_ui.boot_check = None;
             let error = account.error().unwrap_or_else(|| "正在启动账号辅助程序…".into());
             self.set_text(ACCOUNT_STATUS, &error);
             self.refresh_id_connect(None);
@@ -214,7 +220,13 @@ impl Main {
         self.directory_member = directory_member.clone();
         let book_changed = self.directory.reconcile(&account, directory_member.filter(|_| state.server.features.address_book), state.server.reachable);
         let now = unix_time();
-        if scope_changed || book_changed || self.account_ui.revision != revision || self.account_ui.next_service_expiry.is_some_and(|end| now >= end) {
+        let probe_changed = crate::win::boot_check::Check::refresh(&mut self.account_ui.boot_check, &state, now);
+        if probe_changed
+            || scope_changed
+            || book_changed
+            || self.account_ui.revision != revision
+            || self.account_ui.next_service_expiry.is_some_and(|end| now >= end)
+        {
             self.account_ui.next_service_expiry = state.devices.iter().filter_map(|peer| peer.boot_service_until(now)).min();
             let first_snapshot = self.account_ui.revision.is_none();
             self.account_ui.revision = revision;
@@ -236,7 +248,9 @@ impl Main {
                         let service = peer.boot_service_until(now).is_some();
                         let status = if service && peer.status == DeviceStatus::Offline { L::boot_desktop_offline.text() } else { peer.status.label() };
                         let offline = if service {
-                            format!(" · {}", L::boot_service.text())
+                            let label =
+                                self.account_ui.boot_check.as_ref().and_then(|check| check.label(peer.device.uuid)).unwrap_or_else(|| L::boot_service.text());
+                            format!(" · {label}")
                         } else if peer.status == DeviceStatus::Offline && peer.last_seen > 0 {
                             format!(" · 最后在线于 {} 分钟前", unix_time().saturating_sub(peer.last_seen).max(0) / 60)
                         } else {

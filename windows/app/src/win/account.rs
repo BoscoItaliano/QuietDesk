@@ -98,6 +98,7 @@ pub(super) struct DirectoryDevice {
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct ManagedMachine {
     pub id: Uuid,
+    pub version: Option<i64>,
     #[serde(rename = "onlineRole")]
     online_role: Option<String>,
     #[serde(rename = "onlineUntil")]
@@ -143,6 +144,7 @@ pub(super) struct Features {
     pub reports: bool,
     pub client_incidents: bool,
     pub managed_machines: bool,
+    pub windows_boot_check: bool,
     pub address_book: bool,
     pub wake_relay: bool,
     pub session_notes: bool,

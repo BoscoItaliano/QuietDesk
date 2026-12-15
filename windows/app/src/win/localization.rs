@@ -108,6 +108,11 @@ messages! {
     share_pin_warning: "移除共享密码？同账号设备将按当前直连设置连接。如果未开启每次确认，连接时无需再输入密码或在本机批准。", "Remove this PIN? Same-account devices will follow your existing direct access settings. Without local approval, they can connect without entering a PIN.";
     login_start: "登录 Windows 后在后台启动", "Start in the background at Windows sign-in";
     boot_service: "开机服务在线", "Boot service online";
+    boot_check: "检查开机服务", "Check boot service";
+    boot_cancel: "取消等待回应", "Stop waiting";
+    boot_pending: "正在检查开机服务…", "Checking boot service…";
+    boot_reply: "开机服务已响应", "Boot service responded";
+    boot_failed: "未确认开机服务响应", "Boot service unconfirmed";
     boot_desktop_offline: "桌面离线", "Desktop offline";
     boot_wait: "开机服务在线，桌面尚不可用。请等到桌面共享就绪再连接。", "Boot service online. Wait until the desktop is available to connect.";
     login_all: "管理员为所有用户启用了登录自启。", "An administrator enabled startup for all users.";
