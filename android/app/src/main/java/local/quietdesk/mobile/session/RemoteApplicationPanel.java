@@ -59,6 +59,7 @@ final class RemoteApplicationPanel {
     private String listId, pending;
     private JSONObject selection;
     private boolean waiting;
+    private boolean applicationOnly;
     private JSONArray catalog;
     private Dialog dialog;
     private AlertDialog launchPrompt;
@@ -88,20 +89,23 @@ final class RemoteApplicationPanel {
         return context.getSharedPreferences("quietdesk_remote_app_favorites", Context.MODE_PRIVATE);
     }
 
-    void identify(String hostId) {
+    void identify(String hostId, boolean only) {
         reset();
+        applicationOnly = only;
         if (hostId.isEmpty()) return;
         favoriteKey = UUID.nameUUIDFromBytes(hostId.getBytes(StandardCharsets.UTF_8)).toString();
         favorites.addAll(preferences().getStringSet(favoriteKey, java.util.Collections.emptySet()));
     }
 
-    boolean scoped() { return selection != null || busy(); }
+    boolean needsSelection() { return applicationOnly && selection == null; }
+    boolean scoped() { return applicationOnly || selection != null || busy(); }
     boolean busy() { return pending != null || waiting; }
     boolean unfocused() { return selection != null && !selection.optBoolean("focused"); }
-    boolean blocksInput() { return busy() || unfocused() || dialog != null; }
+    boolean blocksInput() { return needsSelection() || busy() || unfocused() || dialog != null; }
     String name() { return selection == null ? "" : selection.optString("name"); }
 
     void reset() {
+        applicationOnly = false;
         pending = null;
         selection = null;
         waiting = false;
@@ -150,18 +154,28 @@ final class RemoteApplicationPanel {
         root.setBackground(SessionWidgets.shape(context, 0xff202025, 20));
         LinearLayout top = new LinearLayout(context);
         top.setGravity(Gravity.CENTER_VERTICAL);
-        TextView heading = SessionWidgets.text(context, text(R.string.remote_apps), 18, SessionPalette.LABEL, true);
+        TextView heading = SessionWidgets.text(context, text(applicationOnly ? R.string.remote_apps_only : R.string.remote_apps),
+                18, SessionPalette.LABEL, true);
         heading.setAccessibilityHeading(true);
         top.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
         refresh = action(R.string.remote_apps_refresh, this::refresh);
-        close = action(R.string.remote_apps_close, panel::dismiss);
+        if (needsSelection()) {
+            // User cancellation ends the connection. Programmatic dismissal on selection or backgrounding does not.
+            panel.setCanceledOnTouchOutside(false);
+            panel.setOnCancelListener(ignored -> {
+                if (dialog == panel && needsSelection()) context.finish();
+            });
+            close = action(R.string.disconnect, panel::cancel);
+        } else {
+            close = action(R.string.remote_apps_close, panel::dismiss);
+        }
         top.addView(refresh);
         top.addView(close);
         root.addView(top);
 
         desktop = action(R.string.remote_apps_desktop, () -> choose(null, null));
         desktop.setBackground(SessionWidgets.shape(context, SessionPalette.SEGMENT_TRACK, 10));
-        desktop.setVisibility(selection == null ? View.GONE : View.VISIBLE);
+        desktop.setVisibility(applicationOnly || selection == null ? View.GONE : View.VISIBLE);
         root.addView(desktop, new LinearLayout.LayoutParams(-1, -2));
         tabs = SessionWidgets.column(context);
         tabs.setPadding(0, dp(8), 0, dp(6));
@@ -296,7 +310,7 @@ final class RemoteApplicationPanel {
     }
 
     private void choose(JSONObject app, JSONObject window) {
-        if (busy() || dialog == null) return;
+        if (busy() || dialog == null || (applicationOnly && app == null)) return;
         pending = UUID.randomUUID().toString();
         if (!request(app == null ? "desktop" : "select", pending, app, window)) {
             pending = null;
@@ -309,11 +323,11 @@ final class RemoteApplicationPanel {
 
     private void updateBusy() {
         if (dialog == null) return;
-        dialog.setCancelable(pending == null);
+        dialog.setCancelable(needsSelection() || pending == null);
         refresh.setEnabled(!busy());
         desktop.setEnabled(!busy());
         list.setEnabled(!busy());
-        close.setEnabled(pending == null);
+        close.setEnabled(needsSelection() || pending == null);
         if (busy()) showStatus(R.string.remote_apps_switching);
     }
 

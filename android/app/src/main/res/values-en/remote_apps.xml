@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="remote_apps_only">Apps only</string>
+    <string name="remote_apps_only_hint">Pick an app or window on the Mac without opening the full desktop.</string>
+    <string name="remote_apps_choose">Choose app or window</string>
+    <string name="remote_apps_only_required">This connection requires Apps only. Update QuietDesk on the remote Mac.</string>
     <string name="remote_apps">Remote apps</string>
     <string name="remote_apps_refresh">Refresh</string>
     <string name="remote_apps_close">Close</string>

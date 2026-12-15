@@ -166,6 +166,19 @@ public final class MobileUi {
         return header;
     }
 
+    public android.widget.Switch applicationOnlySwitch(boolean checked, Consumer<Boolean> change) {
+        android.widget.Switch toggle = new android.widget.Switch(activity);
+        toggle.setText(R.string.remote_apps_only);
+        toggle.setTextColor(text);
+        toggle.setTextSize(14);
+        toggle.setSwitchPadding(dp(6));
+        toggle.setMinHeight(dp(48));
+        toggle.setChecked(checked);
+        toggle.setTooltipText(activity.getString(R.string.remote_apps_only_hint));
+        toggle.setOnCheckedChangeListener((button, enabled) -> change.accept(enabled));
+        return toggle;
+    }
+
     public LinearLayout bar(String selected, Consumer<String> select) {
         String[] keys = {"connect", "devices", "share", "settings"};
         String[] labels = {activity.getString(R.string.connect), activity.getString(R.string.devices), activity.getString(R.string.sharing), activity.getString(R.string.settings)};

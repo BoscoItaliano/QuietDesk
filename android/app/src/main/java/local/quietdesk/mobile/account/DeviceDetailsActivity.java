@@ -30,6 +30,7 @@ public final class DeviceDetailsActivity extends Activity {
     private DeviceRoute route;
     private String savedRecord;
     private boolean more;
+    private boolean applicationOnly;
     private DeviceDirectory directory;
     private SiteWake wake;
     private final AccountManager.Listener updates = (state, error) -> {
@@ -38,9 +39,10 @@ public final class DeviceDetailsActivity extends Activity {
         render();
     };
 
-    public static void open(Activity activity, DeviceRoute route, String record) {
+    public static void open(Activity activity, DeviceRoute route, String record, boolean applicationOnly) {
         Intent intent = route.put(new Intent(activity, DeviceDetailsActivity.class));
         intent.putExtra(SessionActivity.EXTRA_RECORD_ID, record);
+        intent.putExtra(SessionActivity.EXTRA_APPLICATION_ONLY, applicationOnly);
         activity.startActivity(intent);
         activity.overridePendingTransition(R.anim.qd_route_in, R.anim.qd_route_hold);
     }
@@ -54,6 +56,8 @@ public final class DeviceDetailsActivity extends Activity {
         ui = new MobileUi(this);
         route = DeviceRoute.read(getIntent());
         more = getIntent().getBooleanExtra("more", false);
+        applicationOnly = state == null ? getIntent().getBooleanExtra(SessionActivity.EXTRA_APPLICATION_ONLY, false)
+                : state.getBoolean(SessionActivity.EXTRA_APPLICATION_ONLY);
         savedRecord = getIntent().getStringExtra(SessionActivity.EXTRA_RECORD_ID);
         directory = new DeviceDirectory(this, this::render);
         wake = new SiteWake(this);
@@ -68,6 +72,10 @@ public final class DeviceDetailsActivity extends Activity {
         heading.setMaxLines(2);
         heading.setEllipsize(android.text.TextUtils.TruncateAt.END);
         header.addView(heading, new LinearLayout.LayoutParams(0, -2, 1));
+        header.addView(ui.applicationOnlySwitch(applicationOnly, enabled -> {
+            applicationOnly = enabled;
+            render();
+        }));
         root.addView(header);
         ScrollView scroll = new ScrollView(this);
         content = ui.vertical();
@@ -77,6 +85,11 @@ public final class DeviceDetailsActivity extends Activity {
         root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         setContentView(root);
         ui.applySystemInsets(root, ui.page, ui.page);
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putBoolean(SessionActivity.EXTRA_APPLICATION_ONLY, applicationOnly);
     }
 
     @Override protected void onStart() {
@@ -122,8 +135,9 @@ public final class DeviceDetailsActivity extends Activity {
         boolean online = peer.optBoolean("online");
         String status = (online ? "● 在线  ·  " : "○ ") + AccountActivity.deviceStatus(peer);
         content.addView(ui.text(status, 15, online ? ui.success : ui.muted, true));
+        String connectTitle = applicationOnly ? getString(R.string.remote_apps_choose) : "进入桌面";
         if (!more) {
-            Button desktop = ui.button(available ? "进入桌面  ›" : AccountActivity.deviceStatus(peer), true);
+            Button desktop = ui.button(available ? connectTitle + "  ›" : AccountActivity.deviceStatus(peer), true);
             desktop.setTextSize(18);
             desktop.setCompoundDrawablesWithIntrinsicBounds(null, ui.icon(Icon.MONITOR, 62, Color.WHITE), null, null);
             desktop.setCompoundDrawablePadding(ui.dp(14));
@@ -142,7 +156,8 @@ public final class DeviceDetailsActivity extends Activity {
             tool(tools, "文件传输", Icon.SHARE, available, this::openFiles);
             tool(tools, "观看模式", Icon.EYE, available, () -> startDesktop(true));
             tool(tools, "更多", Icon.MORE, true, () -> {
-                startActivity(new Intent(getIntent()).putExtra("more", true));
+                startActivity(new Intent(getIntent()).putExtra("more", true)
+                        .putExtra(SessionActivity.EXTRA_APPLICATION_ONLY, applicationOnly));
                 overridePendingTransition(R.anim.qd_route_in, R.anim.qd_route_hold);
             });
             add(tools);
@@ -156,7 +171,7 @@ public final class DeviceDetailsActivity extends Activity {
             fact(facts, "地址簿", directory.details("personal", route.uuid()));
             add(facts);
         } else {
-            action("进入桌面", available, () -> startDesktop(false));
+            action(connectTitle, available, () -> startDesktop(false));
             action("观看模式", available, () -> startDesktop(true));
             action("文件传输", available, this::openFiles);
             if (wake.available(peer)) action("唤醒与站点", true, () -> {
@@ -183,7 +198,7 @@ public final class DeviceDetailsActivity extends Activity {
     private void startDesktop(boolean viewOnly) {
         JSONObject peer = current();
         if (!DeviceRoute.available(peer)) { unavailable(); return; }
-        SessionActivity.launchDevice(this, route, name(peer), savedRecord, viewOnly);
+        SessionActivity.launchDevice(this, route, name(peer), savedRecord, viewOnly, applicationOnly);
     }
 
     private void openFiles() {

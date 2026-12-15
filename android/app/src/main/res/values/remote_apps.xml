@@ -1,5 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <item type="string" name="remote_apps_only">@string/zh_remote_apps_only</item>
+    <string name="zh_remote_apps_only">仅应用</string>
+    <item type="string" name="remote_apps_only_hint">@string/zh_remote_apps_only_hint</item>
+    <string name="zh_remote_apps_only_hint">连接 Mac 后直接选择应用或窗口，无法切回桌面。</string>
+    <item type="string" name="remote_apps_choose">@string/zh_remote_apps_choose</item>
+    <string name="zh_remote_apps_choose">选择应用或窗口</string>
+    <item type="string" name="remote_apps_only_required">@string/zh_remote_apps_only_required</item>
+    <string name="zh_remote_apps_only_required">此连接需要仅应用模式。请更新被控 Mac 上的 QuietDesk。</string>
     <item type="string" name="remote_apps">@string/zh_remote_apps</item>
     <string name="zh_remote_apps">远程应用</string>
     <item type="string" name="remote_apps_refresh">@string/zh_remote_apps_refresh</item>

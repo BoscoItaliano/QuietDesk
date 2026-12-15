@@ -81,6 +81,8 @@ public final class MainActivity extends Activity {
     private String searchQuery = "";
     private String page = CONNECT;
     private boolean showNearby;
+    private boolean applicationOnly;
+    private android.widget.Switch applicationMode;
 
     private MobileUi ui;
     private ScrollView scroll;
@@ -119,6 +121,7 @@ public final class MainActivity extends Activity {
         if (savedInstanceState != null) {
             page = pageFrom(savedInstanceState.getString(EXTRA_PAGE));
             showNearby = savedInstanceState.getBoolean("nearby");
+            applicationOnly = savedInstanceState.getBoolean(SessionActivity.EXTRA_APPLICATION_ONLY);
             searchQuery = savedInstanceState.getString("search", "");
         } else {
             page = pageFrom(getIntent().getStringExtra(EXTRA_PAGE));
@@ -146,6 +149,7 @@ public final class MainActivity extends Activity {
         diagnosticExport.saveState(out);
         out.putString(EXTRA_PAGE, page);
         out.putBoolean("nearby", showNearby);
+        out.putBoolean(SessionActivity.EXTRA_APPLICATION_ONLY, applicationOnly);
         out.putString("search", searchQuery);
     }
 
@@ -240,6 +244,11 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void setApplicationOnly(boolean enabled) {
+        applicationOnly = enabled;
+        if (applicationMode != null) applicationMode.setChecked(enabled);
+    }
+
     private void renderPage() {
         scroll.removeAllViews();
         navigation.removeAllViews();
@@ -257,6 +266,11 @@ public final class MainActivity extends Activity {
                 WRAP, Gravity.CENTER_HORIZONTAL));
 
         LinearLayout header = ui.brandHeader();
+        applicationMode = null;
+        if (CONNECT.equals(page) || DEVICES.equals(page)) {
+            applicationMode = ui.applicationOnlySwitch(applicationOnly, this::setApplicationOnly);
+            header.addView(applicationMode);
+        }
         if (CONNECT.equals(page)) {
             ImageView help = ui.iconButton(Icon.HELP, getString(R.string.connect_help));
             help.setOnClickListener(view -> ui.alert()
@@ -600,9 +614,9 @@ public final class MainActivity extends Activity {
                     connectable ? ui.success : ui.muted, Icon.CHEVRON, v -> {
                         JSONObject live = route.resolve(AccountManager.get(this).state());
                         if (DeviceRoute.available(live)) {
-                            SessionActivity.launchDevice(this, route, title, recordId, false);
+                            SessionActivity.launchDevice(this, route, title, recordId, false, applicationOnly);
                         } else {
-                            DeviceDetailsActivity.open(this, route, recordId);
+                            DeviceDetailsActivity.open(this, route, recordId, applicationOnly);
                         }
                     });
             if (savedRecord != null) {
@@ -623,7 +637,7 @@ public final class MainActivity extends Activity {
             });
             if (connectable) item.addView(files, new LinearLayout.LayoutParams(WRAP, WRAP));
             ImageView details = ui.iconButton(Icon.MORE, title + "的设备详情");
-            details.setOnClickListener(view -> DeviceDetailsActivity.open(this, route, recordId));
+            details.setOnClickListener(view -> DeviceDetailsActivity.open(this, route, recordId, applicationOnly));
             if (directory.available() || siteWake.available(device)) {
                 details.setOnLongClickListener(view -> {
                     JSONObject live = route.resolve(AccountManager.get(this).state());
@@ -884,12 +898,13 @@ public final class MainActivity extends Activity {
         }
         Intent intent = new Intent(this, SessionActivity.class);
         intent.putExtra(SessionActivity.EXTRA_RECORD_ID, rec.id);
+        intent.putExtra(SessionActivity.EXTRA_APPLICATION_ONLY, applicationOnly);
         startActivity(intent);
         overridePendingTransition(R.anim.qd_sheet_in, R.anim.qd_route_hold);
     }
 
     private void launchAccountSession(int nid, String name, String recordId) {
-        SessionActivity.launchAccount(this, nid, name, recordId, null);
+        SessionActivity.launchAccount(this, nid, name, recordId, null, applicationOnly);
     }
 
     private JSONObject accountDevice(int nid) {
@@ -940,6 +955,7 @@ public final class MainActivity extends Activity {
         if (android.os.Build.VERSION.SDK_INT >= 26) secret.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
         content.addView(field("设备 ID", nid));
         addSpaced(content, field("验证码", secret), 8);
+        addSpaced(content, ui.applicationOnlySwitch(applicationOnly, this::setApplicationOnly), 8);
         CheckBox save = new CheckBox(this);
         save.setText("保存为设备记录");
         save.setChecked(record != null);
@@ -968,7 +984,7 @@ public final class MainActivity extends Activity {
                 String recordId = null;
                 if (save.isChecked()) recordId = store.saveAccount(record == null ? null : record.id, parsed, name, record != null && record.tcpOnly).id;
                 dialog.dismiss();
-                SessionActivity.launchAccount(this, parsed, name, recordId, input.isEmpty() ? null : input);
+                SessionActivity.launchAccount(this, parsed, name, recordId, input.isEmpty() ? null : input, applicationOnly);
                 renderLists();
             } catch (Exception error) {
                 nid.setError("无法保存设备记录");
@@ -1106,6 +1122,7 @@ public final class MainActivity extends Activity {
         back.setOnClickListener(view -> dialog.dismiss());
         toolbar.addView(back, new LinearLayout.LayoutParams(dp(48), dp(48)));
         toolbar.addView(new View(this), new LinearLayout.LayoutParams(0, 0, 1f));
+        toolbar.addView(ui.applicationOnlySwitch(applicationOnly, this::setApplicationOnly));
         ImageView importInvite = ui.iconButton(Icon.CLIPBOARD, getString(R.string.import_invite));
         toolbar.addView(importInvite, new LinearLayout.LayoutParams(dp(48), dp(48)));
         root.addView(toolbar, new LinearLayout.LayoutParams(MATCH, WRAP));
