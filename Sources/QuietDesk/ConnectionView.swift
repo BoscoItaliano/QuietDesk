@@ -291,6 +291,10 @@ struct ConnectionView: View {
                     allPeers: account.snapshot?.devices ?? devices,
                     wakeControls: account.snapshot?.phase == .loggedIn && account.snapshot?.server.features.wakeRelay == true
                         ? .init(wake: account.wake, bridge: account.bridge) : nil,
+                    windowsLogin: .init(bridge: account.bridge) { device in
+                        guard !locked, !models.host.hasInboundController, account.active, account.transportError == nil else { return nil }
+                        return WindowsSignInTarget(account.snapshot, device: device)
+                    },
                     selectedPeer: selectedPeer, previewImage: previewImage
                 )
             },

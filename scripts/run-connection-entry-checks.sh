@@ -21,6 +21,11 @@ swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
 "$build_directory/ConnectionEntryChecks"
 swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
     -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
+    "${core_objects[@]}" Sources/QuietDesk/SystemClientHandoff.swift AppChecks/WindowsSignInChecks.swift \
+    -o "$build_directory/WindowsSignInChecks"
+"$build_directory/WindowsSignInChecks"
+swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
+    -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
     "${core_objects[@]}" Sources/QuietDesk/AppDataLocation.swift Sources/QuietDesk/EmbeddedTailnet.swift AppChecks/EmbeddedTailnetChecks.swift \
     -o "$build_directory/EmbeddedTailnetChecks"
 "$build_directory/EmbeddedTailnetChecks"

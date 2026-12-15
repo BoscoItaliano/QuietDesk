@@ -60,6 +60,8 @@ To stop discovery, run `& $machine windows-sign-in-disable '<machine-uuid>'` and
 
 On another Windows device, sign in to the same QuietDesk account. In **我的设备**, select the Windows host and click **Windows 登录…**. The ordinary sharing row can be offline while the machine is available for Windows sign-in. Check the device ID and private address. QuietDesk fetches the address again after confirmation and refuses a changed or expired destination. Windows opens [Remote Desktop Connection](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/mstsc) with `/public /prompt`. Verify the remote computer's certificate independently before sharing credentials. Cancel on a mismatch.
 
+On macOS, install Microsoft's Windows App. Choose **Windows 登录…** on the account device row or the selected device card, verify the device ID and address, then confirm. The Mac repeats the owner lookup and passes a temporary private RDP file to Windows App. It includes no credentials and requests no drive, clipboard, printer, microphone or camera redirection. Check the system client's own settings and certificate prompts before connecting.
+
 If a reboot, sign-out or network change ends your remote session, wait for the agent to reconnect and request a fresh address. To return to the console desktop through QuietDesk, wait for the user to sign in and unlock it with sharing active. The normal connect button and double-click continue to use QuietDesk.
 
 ### Windows sign-in discovery protocol
