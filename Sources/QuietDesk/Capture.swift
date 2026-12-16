@@ -2621,6 +2621,20 @@ final class InputInjector: @unchecked Sendable {
             try lock.withLock {
                 if !validated { try input.validate() }
                 guard isTrusted() else { releaseAllUnlocked(); return nil }
+                if let text = input.applicationText {
+                    // This is one completed IME commit, not a held physical key. Keep it on the
+                    // ordered input queue so a following Return or click cannot overtake it.
+                    guard target != nil, !fromDatagram, !inputSources.requiresKeyboardRefocus,
+                          let down = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+                          let up = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else { return nil }
+                    let units = Array(text.utf16)
+                    for event in [down, up] {
+                        event.flags = []
+                        event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+                        postEvent(event)
+                    }
+                    return nil
+                }
                 if fromDatagram, input.kind == .drag, !heldButtons.contains(input.button) {
                     return nil
                 }

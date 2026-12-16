@@ -99,6 +99,23 @@ system input source. It checks them again after input context activation
 before confirming the change through `inputStatus`. The input source belongs
 to the Mac user session and can affect other apps.
 
+## Local composition in a single window
+
+A Mac viewer and host can negotiate `applicationText` (30) with
+`remoteApplication` and `sessionPermissions`. For a single window only,
+the controller runs its own text input context. Marked text and candidate
+selection stay local. A commit uses ordered input with kind `keyDown`,
+keyCode and flags zero, isRepeat false, independentCapsLock absent, the
+current applicationEpoch and an optional `applicationText` string of 1 to
+20 UTF-16 units without control characters. Split longer text at Unicode
+scalar boundaries. There is no separate key-up for the commit.
+
+The host checks the negotiated capability, input permission, focused window
+and epoch on its ordinary input queue. It posts a Unicode key pair only to
+that process. Decline datagrams, other scopes and stale epochs. Unhandled
+physical keys and shortcuts keep their existing semantics. Without agreement,
+omit the field and use the previous keyboard path.
+
 ## Input method candidates
 
 Mac peers can negotiate capability 29 (`applicationCandidates`). The host

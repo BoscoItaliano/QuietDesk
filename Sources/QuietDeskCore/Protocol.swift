@@ -506,6 +506,9 @@ public struct RemoteInput: Codable, Sendable {
     public var managedInputEpoch: UUID?
     /// Only after negotiating remoteApplication, while a non-desktop source is active.
     public var applicationEpoch: UUID?
+    /// Committed local input only, never preedit text. Requires capability 30 and a single window.
+    public var applicationText: String?
+    public static let maximumApplicationTextUnits = 20
     public var independentCapsLock: Bool?
     // Scroll detail for hosts that apply it; older hosts ignore it and inject deltaX/deltaY as pixels.
     // A wheel without precise deltas sends its line deltas; a trackpad or similar device sends its phases.
@@ -549,6 +552,13 @@ public struct RemoteInput: Codable, Sendable {
               (0...Self.maximumButtonNumber).contains(button), keyCode <= 127, (0...3).contains(clicks),
               deltaX.isFinite, deltaY.isFinite, abs(deltaX) <= 3000, abs(deltaY) <= 3000 else {
             throw DeskError.invalid("远端输入参数无效")
+        }
+        if let applicationText {
+            guard kind == .keyDown, keyCode == 0, flags == 0, !isRepeat, independentCapsLock == nil,
+                  applicationEpoch != nil, !applicationText.isEmpty,
+                  applicationText.utf16.count <= Self.maximumApplicationTextUnits,
+                  !applicationText.unicodeScalars.contains(where: { $0.properties.generalCategory == .control })
+            else { throw DeskError.invalid("独立窗口输入无效") }
         }
         let isPointerOrGestureKind = [.move, .drag, .down, .up, .scroll, .magnify, .rotate, .smartMagnify].contains(kind)
         if let pointerSequence {

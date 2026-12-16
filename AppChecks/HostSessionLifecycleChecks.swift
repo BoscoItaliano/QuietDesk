@@ -13,10 +13,17 @@ private struct CheckFailure: Error, CustomStringConvertible {
 private final class EventLog: @unchecked Sendable {
     private let lock = NSLock()
     private var events: [CGEventType] = []
+    private var text = [String]()
+    func committed() -> [String] { lock.withLock { text } }
     private var lastWindow: (Int64, CGPoint, Int64)?
     func post(_ event: CGEvent) {
         lock.withLock {
             events.append(event.type)
+            if event.type == .keyDown {
+                var units = [UniChar](repeating: 0, count: 32), length = 0
+                event.keyboardGetUnicodeString(maxStringLength: units.count, actualStringLength: &length, unicodeString: &units)
+                if length > 0 { text.append(String(decoding: units.prefix(length), as: UTF16.self)) }
+            }
             lastWindow = (Int64(NSEvent(cgEvent: event)?.windowNumber ?? 0),
                           event.location, event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1))
         }
@@ -47,6 +54,7 @@ private struct HostSessionLifecycleChecks {
         try checkApplicationScope()
         try await checkApplicationInputSource()
         try await checkInputCandidates()
+        try checkApplicationText()
         try checkPasteFocus()
         try await checkDirectPaste()
         try checkUnattendedWindows()
@@ -102,7 +110,7 @@ private struct HostSessionLifecycleChecks {
                                   .sessionEffectsRequest, .audioControl, .cursorControl, .qualityProbeControl] {
             try require(!apps.acceptsControl(kind), "Unrelated control enabled on an app-only connection")
         }
-        try require(apps.allowedCapabilities == [.applicationOnly, .remoteApplication, .sessionPermissions, .qualityPreset, .directPaste, .applicationCandidates],
+        try require(apps.allowedCapabilities == [.applicationOnly, .remoteApplication, .sessionPermissions, .qualityPreset, .directPaste, .applicationCandidates, .applicationText],
                     "Unexpected application-only tools")
         var expired = false
         apps.waitForSelection(timeout: .milliseconds(10)) { expired = true }
@@ -153,6 +161,62 @@ private struct HostSessionLifecycleChecks {
         try require(!credentials.permitsUnattendedWindows(verified) && credentials.isCurrent(approved),
                     "Revocation leaked a window grant or affected a manual connection")
         print("PASS unattended open windows, registered launch restriction, per-session identity and revocation")
+    }
+
+    @MainActor
+    private static func checkApplicationText() throws {
+        let doc = MacApplicationWindow(id: 19, pid: 11, bounds: .init(x: 0, y: 0, width: 600, height: 400), layer: 0)
+        let layout = MacApplicationLayout.resolve(pid: doc.pid, windowID: doc.id, display: doc.bounds, windows: [doc])!
+        let events = EventLog()
+        let scope = MacApplicationInput(layout: layout, active: { true }, visible: { [doc] }, deliver: { events.post($0) })
+        let gate = HostInputGate()
+        let permissions = SessionPermissionGate(binding: .init(actorID: "viewer", targetID: "host"), permissions: [.view, .input])
+        gate.update {
+            $0.sessionReady = true
+            $0.canInject = true
+            $0.permissions = permissions
+            $0.application = scope
+            $0.injector = InputInjector(concurrentBounds: doc.bounds, isTrusted: { true }, postEvent: { events.post($0) },
+                                        capsLockState: { false }, pointerLocation: { nil })
+        }
+        let ticket = gate.authorizeInput(epoch: nil, applicationEpoch: scope.epoch)
+        var text = RemoteInput(kind: .keyDown)
+        text.applicationText = "选字完成"
+        text.applicationEpoch = scope.epoch
+        let packet = try Wire.json(.input, text)
+        let read = try Wire.readJSON(RemoteInput.self, packet.payload)
+        try read.validate()
+        try require(read.applicationText == text.applicationText, "Ordered keyboard packet lost committed text")
+        for value in ["", "a\n", String(repeating: "码", count: 21)] {
+            var bad = read
+            bad.applicationText = value
+            try require((try? bad.validate()) == nil, "Invalid committed text")
+        }
+        var bad = read
+        bad.applicationEpoch = nil
+        try require((try? bad.validate()) == nil, "Desktop accepted IME commit")
+        bad = read
+        bad.kind = .drag
+        try require((try? bad.validate()) == nil, "Pointer event accepted IME commit")
+        bad = read
+        bad.flags = CGEventFlags.maskCommand.rawValue
+        try require((try? bad.validate()) == nil, "Commit accepted a keyboard shortcut")
+        func send(_ input: RemoteInput, datagram: Bool = false) throws {
+            _ = try gate.receiveImmediate(.init(input: input, fromDatagram: datagram, permission: ticket))
+        }
+        try send(read)
+        gate.update { $0.allowsApplicationText = true }
+        try send(read, datagram: true)
+        text.applicationEpoch = UUID()
+        try send(text)
+        try require(events.snapshot().isEmpty, "Unnegotiated, datagram or stale IME commit reached the host")
+        try send(read)
+        try require(events.snapshot() == [.keyDown, .keyUp] && events.committed() == ["选字完成"],
+                    "Scoped Unicode input was not delivered exactly once")
+        permissions.replace(.view)
+        try send(read)
+        try require(events.snapshot().count == 2, "Revoked window received committed text")
+        print("PASS single-window ordered Unicode commit, exact content, negotiated scope and permission withdrawal")
     }
 
     @MainActor

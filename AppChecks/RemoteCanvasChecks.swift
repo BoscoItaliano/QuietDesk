@@ -1096,6 +1096,64 @@ private struct RemoteCanvasChecks {
             try require(!canvas.isInputTarget(of: otherWindow), "Another window's input reached the canvas")
         }
 
+        run("Independent windows compose locally, transmit only commitments and discard stale marked input") {
+            final class TextWindow: NSWindow {
+                override var isKeyWindow: Bool { true }
+            }
+            let canvas = RemoteCanvas(frame: NSRect(x: 0, y: 0, width: 500, height: 300))
+            let window = TextWindow(contentRect: canvas.bounds, styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            window.contentView = canvas
+            canvas.canControl = true
+            let epoch = UUID()
+            canvas.localInputEpoch = epoch
+            try require(window.makeFirstResponder(canvas) && canvas.inputContext != nil, "Missing native input context")
+            var inputs = [RemoteInput]()
+            canvas.onInput = { inputs.append($0) }
+            let none = NSRange(location: NSNotFound, length: 0)
+            @MainActor func key(_ code: UInt16, _ value: String) throws -> NSEvent {
+                guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                    windowNumber: window.windowNumber, context: nil, characters: value, charactersIgnoringModifiers: value,
+                    isARepeat: false, keyCode: code) else { throw CanvasCheckFailure("Missing local input event") }
+                return event
+            }
+            let letter = try key(45, "n"), enter = try key(36, "\r")
+            @MainActor func spell() -> Bool {
+                canvas.processLocalInput(letter) { _ in
+                    canvas.setMarkedText("ni", selectedRange: NSRange(location: 2, length: 0), replacementRange: none)
+                    return true
+                }
+            }
+            try require(spell() && canvas.hasMarkedText() && inputs.isEmpty && canvas.markedRange().length == 2
+                        && canvas.selectedRange().location == 2, "Spelling was forwarded before selection")
+            try require(canvas.processLocalInput(enter) { _ in
+                canvas.insertText(NSAttributedString(string: "你"), replacementRange: none)
+                return true
+            } && inputs.count == 1 && inputs.first?.applicationText == "你" && inputs.first?.applicationEpoch == epoch
+                        && !canvas.hasMarkedText(), "IME Return leaked or the selected character was lost")
+            try require(!canvas.processLocalInput(enter) { _ in true }, "Ordinary Return must reach the application")
+            let longText = String(repeating: "\u{1F680}安", count: 18)
+            try require(canvas.processLocalInput(letter) { _ in
+                canvas.insertText(longText, replacementRange: none)
+                return true
+            }, "Commit missing")
+            let chunks = inputs.dropFirst().compactMap(\.applicationText)
+            try require(chunks.joined() == longText && chunks.allSatisfy { $0.utf16.count <= 20 }, "Unicode split incorrectly")
+            for input in inputs { try input.validate() }
+            let count = inputs.count
+            _ = spell()
+            canvas.localInputEpoch = UUID()
+            canvas.insertText("过期", replacementRange: none)
+            try require(!canvas.hasMarkedText() && inputs.count == count, "Composition moved to another window")
+            _ = spell()
+            canvas.releaseControl()
+            canvas.insertText("失焦", replacementRange: none)
+            try require(!canvas.hasMarkedText() && inputs.count == count, "Release committed marked text")
+            canvas.localInputEpoch = nil
+            try require(canvas.inputContext == nil, "Desktop acquired a local input context")
+        }
+
         run("⌘V reaches the remote as ordinary keys unless a copy made here is still sending") {
             let canvas = RemoteCanvas(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
             let window = NSWindow(contentRect: canvas.bounds, styleMask: .borderless, backing: .buffered, defer: false)

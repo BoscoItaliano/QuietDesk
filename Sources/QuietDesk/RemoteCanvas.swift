@@ -708,6 +708,7 @@ final class RemoteCanvas: NSView {
     var pointerInputSuspended = false {
         didSet {
             if pointerInputSuspended {
+                cancelComposition()
                 collaboration?.endPen()
                 disengageRelativeMouseCapture()
                 cancelPointerMoves()
@@ -723,6 +724,35 @@ final class RemoteCanvas: NSView {
         }
     }
     private var localShortcutKeys = Set<UInt16>()
+    let composition = ApplicationWindowInput()
+    var localInputEpoch: UUID? {
+        willSet {
+            if newValue != localInputEpoch {
+                cancelComposition()
+                composition.anchor = nil
+            }
+        }
+        didSet {
+            if oldValue != localInputEpoch { reconcileSystemShortcutCapture() }
+        }
+    }
+
+    override var inputContext: NSTextInputContext? {
+        localInputEpoch == nil ? nil : super.inputContext
+    }
+
+    override func doCommand(by selector: Selector) {
+        if composition.handling != nil {
+            composition.command = true
+            return
+        }
+        super.doCommand(by: selector)
+    }
+
+    override func insertText(_ string: Any) {
+        guard localInputEpoch != nil else { super.insertText(string); return }
+        insertText(string, replacementRange: NSRange(location: NSNotFound, length: 0))
+    }
     let capsLockMonitor = CapsLockMonitor()
     private let systemShortcutMonitor = SystemShortcutMonitor()
     private var shortcutSessionActive = false
@@ -790,6 +820,7 @@ final class RemoteCanvas: NSView {
     var canControl = false {
         didSet {
             if !canControl {
+                cancelComposition()
                 collaboration?.endPen()
                 disengageRelativeMouseCapture()
                 cancelPointerMoves()
@@ -1438,6 +1469,7 @@ final class RemoteCanvas: NSView {
     }
 
     func reset() {
+        localInputEpoch = nil
         displayLink?.invalidate()
         displayLink = nil
         lastPresentedAt = 0
@@ -1491,6 +1523,7 @@ final class RemoteCanvas: NSView {
     }
 
     func releaseControl() {
+        cancelComposition()
         collaboration?.endPen()
         disengageRelativeMouseCapture()
         cancelPointerMoves()
@@ -1518,6 +1551,7 @@ final class RemoteCanvas: NSView {
         return true
     }
     override func resignFirstResponder() -> Bool {
+        cancelComposition()
         collaboration?.endPen()
         disengageRelativeMouseCapture()
         cancelPointerMoves()
@@ -1621,7 +1655,7 @@ final class RemoteCanvas: NSView {
             keyWindow: isApplicationActive() && window?.isKeyWindow == true,
             canvasFocused: window?.firstResponder === self,
             capturesInWindow: capturesSystemShortcutsInWindow,
-            capturesSystemShortcuts: capturesSystemShortcuts)
+            capturesSystemShortcuts: capturesSystemShortcuts && localInputEpoch == nil)
     }
 
     private var shortcutIdleStatus: String {
@@ -1719,6 +1753,10 @@ final class RemoteCanvas: NSView {
 
     private func pointer(_ event: NSEvent, _ kind: RemoteInput.Kind) {
         guard canControl, !pointerInputSuspended, !annotationDrawing, window?.attachedSheet == nil else { return }
+        if kind == .down, localInputEpoch != nil {
+            cancelComposition()
+            composition.anchor = convert(event.locationInWindow, from: nil)
+        }
         if kind == .move {
             flushDragPacerOnly()
         } else if kind == .drag {
@@ -1992,6 +2030,7 @@ final class RemoteCanvas: NSView {
         var input = RemoteInput(kind: kind)
         input.keyCode = event.keyCode
         input.flags = UInt64(event.modifierFlags.rawValue)
+        if localInputEpoch != nil { input.flags &= ~UInt64(NSEvent.ModifierFlags.capsLock.rawValue) }
         if kind == .keyDown { input.isRepeat = event.isARepeat }
         onInput?(input)
     }
@@ -2038,6 +2077,7 @@ final class RemoteCanvas: NSView {
             return
         }
         let modifiers = event.modifierFlags.intersection([.control, .command, .option, .shift])
+        if localInputEpoch != nil, modifiers.contains(.command) { cancelComposition() }
         if canControl, !pointerInputSuspended, !remoteHostUsesControlPaste, modifiers == [.command],
            event.keyCode == 9, window?.firstResponder === self {
             if localShortcutKeys.contains(9) { return }
@@ -2062,17 +2102,25 @@ final class RemoteCanvas: NSView {
            window?.firstResponder === self, !event.isARepeat {
             onRemoteCopyOrCut?()
         }
-        if usesCapsLockActions && event.keyCode == 57 { return }
+        if (usesCapsLockActions || localInputEpoch != nil) && event.keyCode == 57 { return }
+        if localInputEpoch != nil, !modifiers.contains(.command), !modifiers.contains(.control) {
+            flushPointerMoves()
+            if processLocalInput(event) {
+                localShortcutKeys.insert(event.keyCode)
+                return
+            }
+        }
         keyboard(event, .keyDown)
     }
     override func keyUp(with event: NSEvent) {
         if localShortcutKeys.remove(event.keyCode) != nil { return }
-        if usesCapsLockActions && event.keyCode == 57 { return }
+        if (usesCapsLockActions || localInputEpoch != nil) && event.keyCode == 57 { return }
         keyboard(event, .keyUp)
     }
     override func flagsChanged(with event: NSEvent) {
         onUserActivity?()
-        if usesCapsLockActions && event.keyCode == 57 { return }
+        if localInputEpoch != nil { _ = inputContext?.handleEvent(event) }
+        if (usesCapsLockActions || localInputEpoch != nil) && event.keyCode == 57 { return }
         keyboard(event, .flags)
     }
     override func performKeyEquivalent(with event: NSEvent) -> Bool {

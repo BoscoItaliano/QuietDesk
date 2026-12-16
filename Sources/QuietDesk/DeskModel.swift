@@ -1731,6 +1731,10 @@ final class DeskModel: ObservableObject, Identifiable {
                 return
             }
             var input = value
+            if input.applicationText != nil {
+                guard let epoch = self.canvas.localInputEpoch, epoch == input.applicationEpoch,
+                      self.viewerApplications.selection?.epoch == epoch else { return }
+            }
             input.managedInputEpoch = self.viewerSession.managedInputEpoch
             input.applicationEpoch = self.viewerApplications.selection?.epoch
             if self.viewerApplications.scoped && input.relativeMouse == true { return }
@@ -4265,6 +4269,7 @@ final class DeskModel: ObservableObject, Identifiable {
                    host.accountConnection?.organization != true, !root.managedMac.recoveryEnabled {
                     if applicationOnly { host.extensions.registerOutbound(.applicationOnly) }
                     host.extensions.registerOutbound(.applicationCandidates)
+                    host.extensions.registerOutbound(.applicationText)
                     host.inputGate.update { state in
                         state.onApplicationKey = { [weak owner, weak host, weak candidate] epoch in
                             guard let owner, let host, owner.hostSession === host, let candidate,
@@ -6584,13 +6589,17 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func refreshCapsLockActions() {
-        canvas.usesCapsLockActions = capsLockRunning && capsLockEnabled && supportsInputActions
-            && effectiveViewerCanControl && !sessionInputSuspended && !desktopActionWorking
+        let acceptsKeys = effectiveViewerCanControl && !sessionInputSuspended && !desktopActionWorking
+        let selection = viewerApplications.selection
+        let localInput = acceptsKeys && selection?.windowTitle != nil
+            && viewerSession.extensions.capabilities?.negotiated.isSuperset(of: [.applicationText, .remoteApplication, .sessionPermissions]) == true
+        canvas.localInputEpoch = localInput ? selection?.epoch : nil
+        if !acceptsKeys || localInput { clearApplicationCandidates() }
+        canvas.usesCapsLockActions = !localInput && capsLockRunning && capsLockEnabled && supportsInputActions && acceptsKeys
     }
 
     private func refreshViewerControl() {
         canvas.canControl = effectiveViewerCanControl
-        if !effectiveViewerCanControl { clearApplicationCandidates() }
         refreshCapsLockActions()
         reconcileInputOnly()
         refreshSystemShortcutCapture()
@@ -7137,11 +7146,12 @@ final class DeskModel: ObservableObject, Identifiable {
                 self.showRemoteTypingNotice(message)
             }
             if displayWindowTarget == nil, accountAttempt?.destination.teamDevice == nil {
+                viewer.extensions.registerOutbound(.applicationText)
                 viewer.extensions.register(.applicationCandidates, requiring: .applicationCandidates, consent: {
                     .init(hostAllows: true, viewerAllows: true)
                 }) { [weak self, weak viewer] message in
                     guard let self, self.viewerSession === viewer, self.controlling, self.effectiveViewerCanControl,
-                          !self.sessionInputSuspended, !self.viewerApplications.blocksInput,
+                          !self.sessionInputSuspended, !self.viewerApplications.blocksInput, self.canvas.localInputEpoch == nil,
                           let epoch = self.viewerApplications.selection?.epoch,
                           MacApplicationCandidates.matches(message.payload, epoch: epoch) else { return }
                     self.updateApplicationCandidates(MacApplicationCandidates.decode(message.payload, for: epoch))

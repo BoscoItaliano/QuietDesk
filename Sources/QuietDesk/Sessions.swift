@@ -11,6 +11,7 @@ final class HostInputGate: @unchecked Sendable {
         var permissions: SessionPermissionGate?
         var injector: InputInjector?
         var application: MacApplicationInput?
+        var allowsApplicationText = false
         var onApplicationKey: (@MainActor @Sendable (UUID) -> Void)?
         var switchingApplicationInputSource = false
         var unlocker: HostScreenUnlocker?
@@ -82,10 +83,14 @@ final class HostInputGate: @unchecked Sendable {
                     state.injector?.releaseAllOnInputQueue()
                     return
                 }
+                if input.applicationText != nil {
+                    guard state.allowsApplicationText, state.application?.layout.windowID != nil, !item.fromDatagram else { return }
+                }
                 let target = destination.map { InputInjector.PointerTarget(id: $0.id, bounds: $0.bounds) }
                 feedback = try state.injector?.receiveImmediateOnInputQueue(input, validated: true, fromDatagram: item.fromDatagram,
                                                                              target: target)
-                if input.kind == .keyDown, let epoch = input.applicationEpoch,
+                if input.kind == .keyDown, input.applicationText == nil, let epoch = input.applicationEpoch,
+                   !(state.allowsApplicationText && state.application?.layout.windowID != nil),
                    CGEventFlags(rawValue: input.flags).intersection([.maskCommand, .maskControl]).isEmpty,
                    let notify = state.onApplicationKey, state.injector != nil {
                     Task { @MainActor in notify(epoch) }
@@ -243,6 +248,9 @@ final class HostSession {
             snapshot.desktopActionRunning = desktopActionTask != nil
             snapshot.permissions = tools?.gate
             snapshot.application = applications.active?.input
+            snapshot.allowsApplicationText = extensions.capabilities?.negotiated.isSuperset(of: [
+                .sessionPermissions, .remoteApplication, .applicationText
+            ]) == true
             snapshot.injector = injector
             snapshot.unlocker = unlocker
             snapshot.textTyper = textTyper

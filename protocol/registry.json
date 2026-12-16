@@ -1220,6 +1220,14 @@
       "direction": "host",
       "requires": "Mac application selection, candidate panel of current input source and active keyboard control",
       "example": "RemoteApplication.md"
+    },
+    {
+      "id": 30,
+      "swift": "applicationText",
+      "rust": null,
+      "direction": "viewer",
+      "requires": "Committed keyboard text for the selected single Mac window with remoteApplication and sessionPermissions",
+      "example": "RemoteApplication.md"
     }
   ],
   "fixtures": "fixtures/rwp-01",
