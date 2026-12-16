@@ -134,8 +134,9 @@ impl Host {
     }
 
     /// Whether the unattended password stood in for the person at this PC when `id` was issued.
+    /// Never on the boot host: it offers the screen and input only, so nothing is approved there.
     pub(super) fn unattended(&self, id: Uuid) -> bool {
-        self.grants.lock().unwrap().iter().any(|grant| grant.credential.id == id && grant.unattended && valid(grant))
+        !super::unattended::active() && self.grants.lock().unwrap().iter().any(|grant| grant.credential.id == id && grant.unattended && valid(grant))
     }
 
     pub(super) fn file_sender_namespace(&self, id: Uuid) -> Option<Uuid> {
