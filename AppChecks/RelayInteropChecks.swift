@@ -8,7 +8,10 @@ final class RelayBox<T>: @unchecked Sendable {
     func read() -> T { lock.withLock { value } }
     func update(_ body: (inout T) -> Void) { lock.withLock { body(&value) } }
 }
-private struct RelayCheckFailure: Error { let message: String }
+private struct RelayCheckFailure: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
 private func requireRelay(_ value: Bool, _ message: String) throws { if !value { throw RelayCheckFailure(message: message) } }
 private func waitRelay(_ semaphore: DispatchSemaphore, _ message: @autoclosure () -> String, seconds: Double = 10) throws {
     if semaphore.wait(timeout: .now() + seconds) != .success {
@@ -111,8 +114,13 @@ private func exerciseNodeInspection(_ fixture: Fixture) throws {
     }
 }
 
-func exerciseRelay(_ fixture: Fixture, udp: Bool, blocked: Bool = false, wrongPairing: Bool = false,
+enum RelayUDPCheck {
+    case disabled, available, reconfigure, late, blocked, rejected
+}
+
+func exerciseRelay(_ fixture: Fixture, udp: RelayUDPCheck, wrongPairing: Bool = false,
                    pinned: Bool = false, testMapping: Bool = false, ticketCredentials: RelayAssistedCredentials? = nil) throws {
+    let expectUDP = udp == .available || udp == .reconfigure || udp == .late
     let queue = DispatchQueue(label: "checks.relay.host-listener")
     let key = try PairingKey.generate(), device = ticketCredentials?.deviceID ?? UUID()
     let settings = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: ticketCredentials == nil ? 8 : 1)
@@ -125,6 +133,7 @@ func exerciseRelay(_ fixture: Fixture, udp: Bool, blocked: Bool = false, wrongPa
     let committed = DispatchSemaphore(value: 0), predicted = DispatchSemaphore(value: 0), data = DispatchSemaphore(value: 0), closed = DispatchSemaphore(value: 0)
     let hostMedia = RelayBox<MediaSession?>(nil), viewerMedia = RelayBox<MediaSession?>(nil), peers = RelayBox<[Peer]>([])
     let errors = RelayBox<[String]>([]), states = RelayBox<[String]>([]), sequence = RelayBox<UInt32>(0), bridgePort = RelayBox<UInt16?>(nil)
+    let switches = RelayBox<[MediaSwitchCause]>([])
     let bridgeInfo = RelayBox<(String?, Set<String>)>((nil, []))
     let hostAgent = RelayBox<RelayHostRegistration?>(nil), hostReady = RelayBox(false), verifiedSource = RelayBox(false)
     let shuttingDown = RelayBox(false)
@@ -145,6 +154,7 @@ func exerciseRelay(_ fixture: Fixture, udp: Bool, blocked: Bool = false, wrongPa
             do {
                 let media = try MediaSession.host(control: peer, key: key, port: hostPort.read(), settings: settings, relayRouting: true)
                 hostMedia.update { $0 = media }
+                media.hostDatagramBinding = { hostAgent.read()?.datagramBinding(for: $0) }
                 media.onPrepareRecovery = { $0(true) }
                 media.onProduceRecoveryFrame = { [weak media] in
                     sequence.update { $0 += 1 }; media?.sendVideo(relayPacket(sequence.read(), idr: true, payloadBytes: keyframeBytes))
@@ -176,12 +186,13 @@ func exerciseRelay(_ fixture: Fixture, udp: Bool, blocked: Bool = false, wrongPa
     agent.start()
     let bridge = try RelayViewerBridge(endpoint: fixture.endpoint,
         credential: ticketCredentials?.viewer ?? .accessKey(fixture.accessKey), deviceID: device,
-        udpEnabled: udp, certificateAuthorities: authorities, trustedCertificate: certificate, leafPin: ticketCredentials?.leafPin)
+        udpEnabled: udp != .disabled, certificateAuthorities: authorities, trustedCertificate: certificate, leafPin: ticketCredentials?.leafPin)
     bridge.onServerInfo = { version, capabilities in bridgeInfo.update { $0 = (version, Set(capabilities)) } }
     bridge.onReady = { port in bridgePort.update { $0 = port }; localReady.signal() }
     bridge.onClose = { error in if !shuttingDown.read() && !wrongPairing { errors.update { $0.append("Bridge failed: \(error.localizedDescription)") } } }
     bridge.onDatagramFailure = { error in
-        if !shuttingDown.read() && udp && !blocked { errors.update { $0.append("Datagram route failed: \(error.localizedDescription)") } }
+        viewerMedia.read()?.networkPathChanged()
+        if !shuttingDown.read() && expectUDP { errors.update { $0.append("Datagram route failed: \(error.localizedDescription)") } }
     }
     defer {
         shuttingDown.update { $0 = true }; viewerMedia.read()?.stop(); hostMedia.read()?.stop()
@@ -198,18 +209,27 @@ func exerciseRelay(_ fixture: Fixture, udp: Bool, blocked: Bool = false, wrongPa
     client.onReady = {
         do {
             let media = try MediaSession.viewer(control: client, key: key, host: "127.0.0.1", port: bridgePort.read()!,
-                                                settings: settings, udpEnabled: udp, relayRouting: true, relayedDatagram: true)
+                                                settings: settings, udpEnabled: udp != .disabled, relayRouting: true, relayedDatagram: true)
             let started = ProcessInfo.processInfo.systemUptime
             viewerMedia.update { $0 = media }
             media.onVideo = { frame, complete in complete(true); if !frame.header.isIDR { predicted.signal() } }
             media.onCommitStream = { _, _ in
-                if blocked && ProcessInfo.processInfo.systemUptime - started >= 3 {
+                if udp == .blocked && ProcessInfo.processInfo.systemUptime - started >= 3 {
                     errors.update { $0.append("First frame waited for the blocked five-second UDP probe") }
                 }
                 committed.signal()
             }
             media.onState = { state in states.update { $0.append(state) } }
-            client.onMessageHandled = { message, resume in _ = media.receive(message); resume() }
+            media.onDatagramPathRetired = { [weak bridge] in bridge?.retireDatagramPath() }
+            media.onPathSwitch = { _, cause in switches.update { $0.append(cause) } }
+            client.onMessageHandled = { message, resume in
+                _ = media.receive(message)
+                if udp == .reconfigure, message.kind == .mediaControl,
+                   (try? MediaControl.read(message.payload).operation) == .offer {
+                    media.suspendForConfiguration { media.resumeAfterConfiguration() }
+                }
+                resume()
+            }
             media.start()
         } catch { errors.update { $0.append("Viewer media setup failed") } }
     }
@@ -224,10 +244,25 @@ func exerciseRelay(_ fixture: Fixture, udp: Bool, blocked: Bool = false, wrongPa
     viewerMedia.read()?.sendReliableData(Message(.clipboardCancel, Data([1, 7, 255])))
     try waitRelay(data, "Relay bulk channel did not preserve reliable payload")
     try requireRelay(verifiedSource.read(), "Relayed host source was mistaken for an ordinary loopback client")
-    let expected = udp && !blocked ? "中继 UDP 视频" : "TCP 视频"
-    for _ in 0..<100 where !states.read().contains(expected) { Thread.sleep(forTimeInterval: 0.01) }
-    try requireRelay(states.read().contains(expected), "Wrong committed relay transport: \(states.read())")
-    if udp && !blocked {
+    let expected = expectUDP ? "中继 UDP 视频" : "TCP 视频"
+    for _ in 0..<(udp == .late ? 500 : 100) where !states.read().contains(expected) { Thread.sleep(forTimeInterval: 0.01) }
+    try requireRelay(states.read().contains(expected), "Wrong committed relay transport for \(udp): \(states.read()), \(switches.read())")
+    let firstVideo = states.read().first { ["中继 UDP 视频", "TCP 视频", "TCP 兼容模式"].contains($0) }
+    if udp == .late || udp == .blocked {
+        try requireRelay(switches.read().first == .relayHandshakeTimeout,
+                         "TCP started before the relay handshake timed out: \(switches.read())")
+    }
+    if udp == .rejected {
+        try requireRelay(switches.read().first == .policy(.probeFailed),
+                         "UDP lease refusal failed to trigger TCP fallback: \(switches.read())")
+    } else if udp == .late {
+        try requireRelay(firstVideo == "TCP 视频" && switches.read().dropFirst().first == .policy(.initialProbe),
+                         "Late UDP did not replace the initial TCP fallback: \(states.read()), \(switches.read())")
+    } else if expectUDP {
+        try requireRelay(switches.read().first == .policy(.initialProbe) && firstVideo == expected,
+                         "Healthy UDP lost the first frame to TCP: \(states.read()), \(switches.read())")
+    }
+    if expectUDP {
         let (version, capabilities) = bridgeInfo.read()
         try requireRelay(version?.isEmpty == false && capabilities.isSuperset(of: ["tcp", "info", "udp", "assist"]),
                          "Datagram readiness did not publish node metadata")
@@ -811,13 +846,13 @@ private func exerciseSessionResume(_ fixture: Fixture) throws {
             } else if CommandLine.arguments.contains("--mixed-blocked") {
                 run("Failed direct TCP and blocked relay UDP preserve the old frame and request bounded reliable fallback") { try exerciseMixedRelay(fixture, drop: true, blocked: true) }
             } else if CommandLine.arguments.contains("--udp-blocked") {
-                run("Blocked relay UDP still commits independent end-to-end TCP video and reliable bulk") { try exerciseRelay(fixture, udp: true, blocked: true, pinned: true) }
+                run("Blocked relay UDP still commits independent end-to-end TCP video and reliable bulk") { try exerciseRelay(fixture, udp: .blocked, pinned: true) }
             } else if CommandLine.arguments.contains("--ipv6-udp") {
                 run("An IPv4 UDP blackhole falls back to the IPv6 node for relayed DTLS and peer assistance") {
                     try exerciseAssistedRelay(fixture)
                 }
             } else if CommandLine.arguments.contains("--private-udp-port") {
-                run("A private node listen port cannot redirect public-endpoint DTLS forwarding") { try exerciseRelay(fixture, udp: true, pinned: true) }
+                run("A private node listen port cannot redirect public-endpoint DTLS forwarding") { try exerciseRelay(fixture, udp: .available, pinned: true) }
             } else {
             run("Authenticated relay inspection reads node version and capabilities and follows device registration") {
                 try exerciseNodeInspection(fixture)
@@ -870,17 +905,17 @@ private func exerciseSessionResume(_ fixture: Fixture) throws {
                                  "Interrupted handshake bypassed failure or stopped retries: \(failures.read())")
             }
             run("Desktop TLS, video and bulk work through the Go relay; independent mapping survives desktop disconnect") {
-                try exerciseRelay(fixture, udp: false, testMapping: true)
+                try exerciseRelay(fixture, udp: .disabled, testMapping: true)
             }
-            run("Native endpoints preserve inner desktop DTLS media through authenticated Go datagram routing") { try exerciseRelay(fixture, udp: true) }
+            run("Native endpoints preserve inner desktop DTLS media through authenticated Go datagram routing") { try exerciseRelay(fixture, udp: .available) }
             run("Assisted relay UDP punches a direct path, keeps DTLS video flowing and returns to the node when turned off") {
                 try exerciseAssistedRelay(fixture)
             }
             run("Hot enabling assistance on a relay-only UDP lease advertises interface ports and punches using desktop control candidates") {
                 try exerciseAssistedRelay(fixture, hotEnable: true)
             }
-            run("A confirmed node certificate covers registration, control, TCP bulk and DTLS routes") { try exerciseRelay(fixture, udp: true, pinned: true) }
-            run("Relay access credentials cannot bypass a wrong desktop pairing key") { try exerciseRelay(fixture, udp: false, wrongPairing: true) }
+            run("A confirmed node certificate covers registration, control, TCP bulk and DTLS routes") { try exerciseRelay(fixture, udp: .available, pinned: true) }
+            run("Relay access credentials cannot bypass a wrong desktop pairing key") { try exerciseRelay(fixture, udp: .disabled, wrongPairing: true) }
             run("Incorrect node access credentials are explicit and nonretryable") { try rejectedRelay(fixture, wrongKey: true) }
             run("An offline device is never advertised as a connected desktop") { try rejectedRelay(fixture, wrongKey: false) }
             run("System certificate validation rejects an untrusted synthetic node without installing trust") {

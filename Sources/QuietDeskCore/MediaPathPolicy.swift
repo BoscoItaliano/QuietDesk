@@ -16,7 +16,7 @@ public enum MediaPathReason: String, Sendable {
 
 // Why the viewer moved video to another path. Diagnostic logs keep only the stable numeric code.
 public enum MediaSwitchCause: Equatable, Sendable {
-    case initial, recovery, retry, auxiliaryClosed
+    case initial, recovery, retry, auxiliaryClosed, relayHandshakeTimeout
     case policy(MediaPathReason)
 
     public var diagnosticCode: Int {
@@ -25,6 +25,7 @@ public enum MediaSwitchCause: Equatable, Sendable {
         case .recovery: return 2
         case .retry: return 3
         case .auxiliaryClosed: return 4
+        case .relayHandshakeTimeout: return 5
         case .policy(let reason):
             switch reason {
             case .initialProbe: return 10

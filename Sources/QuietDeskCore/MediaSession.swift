@@ -303,8 +303,9 @@ public final class MediaSession: @unchecked Sendable {
     private var nextFrameID: UInt64 = 1
     private var transportEpoch: UInt32 = 0
     private var codecEpoch: UInt32 = 0
+    private static let initialVideoTimeout: TimeInterval = 1.5
     private var fallbackAt: TimeInterval = 0
-    private var relayFirstFrameAt: TimeInterval = .infinity
+    private var relayHandshakeDeadline: TimeInterval = .infinity
     private var retryAt: TimeInterval = 0
     private var retryPath: Path?
     private var requestedRecoveryAt: TimeInterval = 0
@@ -314,6 +315,7 @@ public final class MediaSession: @unchecked Sendable {
     private var pendingDatagramBytes = 0
     private var pacingCredit: Double = 0
     private var pacingUpdatedAt: TimeInterval = 0
+    private var retryRelayKeyframeAtTargetRate = false
     private var pacingScheduled = false
     private var pacingTimer: DispatchSourceTimer?
     private var pacingGeneration: UInt64 = 0
@@ -733,6 +735,9 @@ public final class MediaSession: @unchecked Sendable {
         handleActions(policy.setPaused(paused, now: mediaTime))
         if !paused {
             requestedRecoveryAt = 0
+            // Before the first frame there is no active stream to recover. Keep
+            // the relay's initial probe in charge of selecting the first path.
+            if side == .viewer, initialDatagramRelayed, udpAvailable, active == nil { return }
             requestRecovery()
         }
     }
@@ -858,9 +863,7 @@ public final class MediaSession: @unchecked Sendable {
             fastRecoveryNegotiated = value.fastRecovery == true
             scrollPatchesNegotiated = value.scrollPatchV1 == true && acceptsScrollPatches
             refreshInteractiveDatagramAvailability()
-            fallbackAt = SessionClock.now + 1.5
-            // Give a healthy relay a head start without waiting out the entire DTLS probe.
-            if initialDatagramRelayed && udpAvailable { relayFirstFrameAt = mediaTime + 0.35 }
+            fallbackAt = SessionClock.now + Self.initialVideoTimeout
             openAuxiliary(.video); openAuxiliary(.bulk)
             if udpAvailable { handleActions(policy.tick(now: mediaTime)) }
             return
@@ -978,6 +981,7 @@ public final class MediaSession: @unchecked Sendable {
             guard side == .host, let pending = transaction, pending.id == id,
                   pending.stream == stream, pending.path == path, pending.stage == .decoded else { return }
             active = (stream, path, pending.localNetwork); transaction = nil; recoveryHold = false
+            retryRelayKeyframeAtTargetRate = false
             refreshInteractiveDatagramAvailability()
             recordTransport(path)
             if scrollPatchesNegotiated { onScrollPatchesNegotiated?() }
@@ -1239,6 +1243,7 @@ public final class MediaSession: @unchecked Sendable {
 
     private func installDatagram(_ peer: BoundedDatagramPeer, hostBinding: ((Data) -> Void)? = nil, start: Bool = true, release: @escaping () -> Void = {}) {
         if side == .host { hostAssist = hostBinding; udpRelayed = hostBinding != nil }
+        retryRelayKeyframeAtTargetRate = false
         udpPeer = peer; udpVerified = false; receivedChallenge = false; challenges.clear(); lastPongAt = 0
         lastAnsweredChallengeAt = 0
         observedDeliveryRoundTrip = nil
@@ -1248,6 +1253,8 @@ public final class MediaSession: @unchecked Sendable {
         peer.onReady = { [weak self, weak peer] in
             release()
             guard let self, let peer, !self.stopped, self.udpPeer === peer else { return }
+            // Once DTLS is up, let the challenge finish within the full probe budget.
+            self.relayHandshakeDeadline = .infinity
             self.sendPing()
         }
         peer.onDatagram = { [weak self, weak peer] data in
@@ -1289,6 +1296,9 @@ public final class MediaSession: @unchecked Sendable {
                 maximumDatagramBytes: MediaFragment.maximumDatagramBytes + 1,
                 handshakeTimeout: alternateEndpoint != nil || initialDatagramRelayed ? 5 : 1.5, queue: queue)
             udpRelayed = alternateEndpoint != nil || initialDatagramRelayed
+            if initialDatagramRelayed, policy.phase == .probingUDP {
+                relayHandshakeDeadline = mediaTime + Self.initialVideoTimeout
+            }
             installDatagram(peer)
         } catch {
             if let probe = policy.probeID { handleActions(policy.probeFailed(id: probe, now: mediaTime)) }
@@ -1512,6 +1522,9 @@ public final class MediaSession: @unchecked Sendable {
 
     private func abortTransaction(retry: Bool, notify: Bool = true, mediaFailure: Bool = false) {
         guard let pending = transaction else { return }
+        if side == .host, udpRelayed, pending.path == .udp, active?.path != .udp, pending.frameSubmitted, mediaFailure {
+            retryRelayKeyframeAtTargetRate = true
+        }
         if notify { sendTransaction(.abort, pending, mediaFailure: mediaFailure ? true : nil) }
         transaction = nil; clearDatagrams()
         refreshInteractiveDatagramAvailability()
@@ -1713,7 +1726,7 @@ public final class MediaSession: @unchecked Sendable {
             // The frame leaves together with its parity, after what the pacer already holds. Waiting there
             // must not use up the delivery deadline; it still shows in the delivery estimate, where
             // sustained queueing behind earlier frames is load the quality policy lowers.
-            let paced = Self.udpPacingSpan(payloadBytes: bytes, megabits: settings.megabits, parityShards: parityShards)
+            let paced = Self.udpPacingSpan(payloadBytes: bytes, rate: bytesPerSecond, parityShards: parityShards)
             let queued = target.1 == .udp ? Double(pendingDatagramBytes) / bytesPerSecond : 0
             let budget = target.1 != .udp ? 5
                 : isIDR ? max(1, queued + paced + udpDeliveryRoundTrip * 2 + 0.2) : max(0.25, queued + paced + udpDeliveryRoundTrip * 3 + 0.08)
@@ -2058,20 +2071,35 @@ public final class MediaSession: @unchecked Sendable {
     }
 
     public static func udpPacingBurstBytes(megabits: Int) -> Double {
-        let rate = udpPacingBytesPerSecond(megabits: megabits)
-        return min(32_768.0, max(Double(MediaFragment.maximumDatagramBytes + 1) * 4, rate * 0.008))
+        udpPacingBurstBytes(rate: udpPacingBytesPerSecond(megabits: megabits))
+    }
+
+    private static func udpPacingBurstBytes(rate: Double) -> Double {
+        min(32_768.0, max(Double(MediaFragment.maximumDatagramBytes + 1) * 4, rate * 0.008))
     }
 
     /// Time the pacer needs for a frame and the parity shards sent with it.
     public static func udpPacingSpan(payloadBytes: Int, megabits: Int, parityShards: Int = 0) -> TimeInterval {
+        udpPacingSpan(payloadBytes: payloadBytes, rate: udpPacingBytesPerSecond(megabits: megabits), parityShards: parityShards)
+    }
+
+    private static func udpPacingSpan(payloadBytes: Int, rate: Double, parityShards: Int) -> TimeInterval {
         guard payloadBytes > 0 else { return 0 }
         let fragments = max(1, (payloadBytes + MediaFragment.maximumPayloadBytes - 1) / MediaFragment.maximumPayloadBytes)
         let wireBytes = payloadBytes + fragments * (1 + MediaFragment.encodedHeaderBytes)
             + max(0, parityShards) * (1 + MediaFrameFECShard.encodedHeaderBytes + MediaFragment.maximumPayloadBytes)
-        return Double(wireBytes) / udpPacingBytesPerSecond(megabits: megabits)
+        return Double(wireBytes) / rate
     }
 
-    private var bytesPerSecond: Double { Self.udpPacingBytesPerSecond(megabits: settings.megabits) }
+    private var bytesPerSecond: Double {
+        // A metered relay drops packets above its burst allowance. After a failed
+        // opening IDR, retry without the 2 Mbps floor or burst multiplier and
+        // reserve 10% of the video target for DTLS overhead and other traffic.
+        if retryRelayKeyframeAtTargetRate, transaction?.path == .udp {
+            return Double(max(1, settings.megabits)) * 125_000 * 0.9
+        }
+        return Self.udpPacingBytesPerSecond(megabits: settings.megabits)
+    }
 
     private static let videoBacklogThreshold: TimeInterval = 0.10
 
@@ -2116,7 +2144,7 @@ public final class MediaSession: @unchecked Sendable {
 
     private func pumpDatagrams() {
         guard !stopped, !paused, let peer = udpPeer, udpVerified else { return }
-        let now = SessionClock.now, burst = Self.udpPacingBurstBytes(megabits: settings.megabits)
+        let now = SessionClock.now, burst = Self.udpPacingBurstBytes(rate: bytesPerSecond)
         pacingCredit = min(burst, pacingCredit + max(0, now - pacingUpdatedAt) * bytesPerSecond)
         pacingUpdatedAt = now
         while datagramOffset < pendingDatagrams.count {
@@ -2231,6 +2259,32 @@ public final class MediaSession: @unchecked Sendable {
 
     private var hasDeliveryFailureEvidence: Bool { !schedulingClock.hasRecentGap }
 
+    private func startInitialVideoIfReady(now: TimeInterval) {
+        if initialDatagramRelayed, udpAvailable {
+            if policy.phase == .probingUDP {
+                // Keep the probe alive after the startup timeout. A slow relay
+                // can still take over after the first reliable frame.
+                if videoBound, mediaTime >= relayHandshakeDeadline {
+                    relayHandshakeDeadline = .infinity
+                    beginReliableSwitch(cause: .relayHandshakeTimeout)
+                }
+                return
+            }
+            if policy.targetPath == .udp {
+                // A pause or configuration change may have aborted the first IDR.
+                if udpVerified { beginSwitch(.udp, cause: .retry) }
+                return
+            }
+            if policy.probeID == nil, let reason = policy.lastReason, reason == .probeFailed || reason == .probeTimeout {
+                beginReliableSwitch(cause: .policy(reason))
+                return
+            }
+        }
+        if policy.probeID == nil, (videoBound && !udpAvailable || now >= fallbackAt) {
+            beginReliableSwitch(cause: .initial)
+        }
+    }
+
     private func tick() {
         guard !stopped else { return }
         observeLocalScheduling()
@@ -2286,11 +2340,8 @@ public final class MediaSession: @unchecked Sendable {
                     retryAt = 0; retryPath = nil
                     if retry == .udp, udpVerified { beginSwitch(.udp, cause: .retry) }
                     else { beginReliableSwitch(cause: .retry) }
-                } else if active == nil, videoBound, policy.probeID != nil, mediaTime >= relayFirstFrameAt {
-                    relayFirstFrameAt = .infinity
-                    beginReliableSwitch(cause: .initial)
-                } else if active == nil, (videoBound && !udpAvailable || now >= fallbackAt), policy.probeID == nil {
-                    beginReliableSwitch(cause: .initial)
+                } else if active == nil {
+                    startInitialVideoIfReady(now: now)
                 }
             }
             handleReceiveEvents(receiver?.poll() ?? [])

@@ -151,7 +151,7 @@ private enum RelayTicketChecks {
     static func main() async {
         do {
             try await run()
-            let count = ProcessInfo.processInfo.environment["QUIETDESK_RELAY_QUOTA_INTEROP"] == "1" ? 6 : 5
+            let count = ProcessInfo.processInfo.environment["QUIETDESK_RELAY_QUOTA_INTEROP"] == "1" ? 7 : 6
             print("Relay ticket checks: \(count) groups passed")
         } catch {
             print("FAIL Relay ticket checks: \(error.localizedDescription)")
@@ -188,9 +188,22 @@ private enum RelayTicketChecks {
             let mediaFixture = Fixture(address: fixture.address, accessKey: Data(), authorities: [])
             try exerciseAssistedRelay(mediaFixture, ticketCredentials: assist)
             print("PASS actual ticket UDP lease and authenticated peer assistance")
+            // Vary only the UDP lease. Control and reliable video bind at full speed.
+            for scenario: RelayUDPCheck in [.available, .late, .rejected, .reconfigure] {
+                try await waitUnregistered(endpoint: endpoint, pin: pin, hostID: hostID, credential: sources.viewer)
+                let scoped = RelayAssistedCredentials(host: sources.host, viewer: .viewerTicket { operation in
+                    if operation == .datagram {
+                        if scenario == .rejected { throw TicketCheckError("Synthetic UDP lease refusal") }
+                        try await Task.sleep(for: .milliseconds(scenario == .late ? 2_000 : 650))
+                    }
+                    return tickets.fresh
+                }, deviceID: hostID, leafPin: pin)
+                try exerciseRelay(mediaFixture, udp: scenario, ticketCredentials: scoped)
+            }
+            print("PASS ticket relay UDP first, late promotion, explicit lease refusal and startup reconfiguration")
             if env["QUIETDESK_RELAY_QUOTA_INTEROP"] == "1" {
                 try await waitUnregistered(endpoint: endpoint, pin: pin, hostID: hostID, credential: sources.viewer)
-                try exerciseRelay(mediaFixture, udp: false, ticketCredentials: assist)
+                try exerciseRelay(mediaFixture, udp: .disabled, ticketCredentials: assist)
                 print("PASS 1000 kbps ticket carried synthetic TCP video and reliable data")
             }
         } catch {

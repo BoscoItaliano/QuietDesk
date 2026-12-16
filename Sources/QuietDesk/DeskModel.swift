@@ -6311,6 +6311,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 }
             }
             let controlBridge = viewer.relayBridge
+            controlBridge?.onDatagramFailure = { [weak media] _ in media?.networkPathChanged() }
             media.onDatagramPathRetired = { [weak controlBridge] in controlBridge?.retireDatagramPath() }
             media.onReliablePathFailure = { [weak self, weak viewer, weak peer] in
                 DispatchQueue.main.async {
@@ -6445,7 +6446,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func recordMediaRoute(_ value: String, role: DiagnosticLog.Role, relayed: Bool) {
-        guard relayEnabled, let path = Self.mediaPathCode(value) else { return }
+        guard relayEnabled || relayed, let path = Self.mediaPathCode(value) else { return }
         DiagnosticLog.shared.record(.mediaRouteChanged, role: role, state: .ready,
                                     values: [.relayControl: relayed ? 1 : 0, .relayVideo: relayed || value == "中继 UDP 视频" ? 1 : 0, .videoPath: path])
     }
@@ -8922,8 +8923,10 @@ final class DeskModel: ObservableObject, Identifiable {
                     } else {
                         sustained = nil
                     }
+                    // Platform routes hold the verified relay on the account lease, outside Target.relay.
+                    let relayRouting = hello.relayTransportV1 == true && (viewerSession.usesRelayControl || target?.relay != nil)
                     try configureViewerMedia(peer: peer, settings: state.settings, hostDefault: hostDefault, preferred: preferred,
-                                             relayRouting: hello.relayTransportV1 == true && target?.relay != nil, sustained: sustained)
+                                             relayRouting: relayRouting, sustained: sustained)
                     // A reconnect soon after a session on this route starts from the bitrate that session settled at.
                     // Route benchmarks neither read nor update that memory, so their runs stay comparable.
                     viewerSession.startingBitrateRoute = activeRouteBenchmarkOverride == nil ? startingBitrateRoute : nil
