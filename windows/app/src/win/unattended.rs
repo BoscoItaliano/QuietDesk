@@ -59,6 +59,43 @@ pub(super) fn follow_input_desktop() -> bool {
     })
 }
 
+/// Ctrl and Alt as the peer currently holds them.
+static CHORD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Tracks the peer's keys and returns true when `key` completed Ctrl+Alt+Del and was
+/// replaced by a secure attention request. Windows does not accept that chord as injected
+/// input. Ctrl+Alt+End is accepted too, because a Windows peer cannot send Ctrl+Alt+Del.
+pub(super) fn secure_attention(key: quietdesk_core::keymap::PcKey, down: bool) -> bool {
+    use quietdesk_core::keymap::PcKey::{Scan, Virtual};
+    if !active() {
+        return false;
+    }
+    let modifier = match key {
+        Scan { code: 0x1D, .. } | Virtual(0x11 | 0xA2 | 0xA3) => 1,
+        Scan { code: 0x38, .. } | Virtual(0x12 | 0xA4 | 0xA5) => 2,
+        Scan { code: 0x53 | 0x4F, extended: true } | Virtual(0x2E | 0x23) => return down && CHORD.load(Ordering::Acquire) == 3 && send_secure_attention(),
+        _ => return false,
+    };
+    if down {
+        CHORD.fetch_or(modifier, Ordering::AcqRel);
+    } else {
+        CHORD.fetch_and(!modifier, Ordering::AcqRel);
+    }
+    false
+}
+
+fn send_secure_attention() -> bool {
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    use windows::core::{s, w};
+    // sas.dll is absent from some Windows editions.
+    let Ok(library) = (unsafe { LoadLibraryExW(w!("sas.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }) else { return false };
+    let Some(send) = (unsafe { GetProcAddress(library, s!("SendSAS")) }) else { return false };
+    let send: unsafe extern "system" fn(i32) = unsafe { std::mem::transmute(send) };
+    // FALSE: the caller is a LocalSystem process, not an application of the signed-in user.
+    unsafe { send(0) };
+    true
+}
+
 static MACHINE_PROFILE: AtomicBool = AtomicBool::new(false);
 pub(super) const HOST: &str = "--unattended-host";
 
@@ -266,7 +303,7 @@ fn enable(request: &std::path::Path) -> Outcome {
         slot.stop();
         enrolled
     })();
-    let installed = enrolled.and_then(|()| super::unattended_service::install());
+    let installed = enrolled.and_then(|()| Ok(crate::managed::allow_secure_attention()?)).and_then(|()| super::unattended_service::install());
     if installed.is_err() {
         let _ = crate::managed::remove_unattended();
     }

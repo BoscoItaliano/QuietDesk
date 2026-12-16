@@ -133,6 +133,62 @@ impl Drop for UnattendedPause {
     }
 }
 
+mod secure_attention {
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
+    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, REG_DWORD, RRF_RT_REG_DWORD, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW};
+    use windows::core::{PCWSTR, w};
+
+    const KEY: PCWSTR = w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System");
+    const NAME: PCWSTR = w!("SoftwareSASGeneration");
+    /// The policy bit that lets services request Ctrl+Alt+Del.
+    const SERVICES: u32 = 1;
+    /// Holds the policy value from before unattended access changed it; empty when it was not set.
+    const PREVIOUS: &str = "secure-attention-policy";
+
+    fn read() -> std::io::Result<Option<u32>> {
+        let mut value = 0u32;
+        let mut size = size_of::<u32>() as u32;
+        let status = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, KEY, NAME, RRF_RT_REG_DWORD, None, Some((&raw mut value).cast()), Some(&mut size)) };
+        if matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+            return Ok(None);
+        }
+        status.ok()?;
+        Ok(Some(value))
+    }
+
+    fn write(value: u32) -> std::io::Result<()> {
+        Ok(unsafe { RegSetKeyValueW(HKEY_LOCAL_MACHINE, KEY, NAME, REG_DWORD.0, Some((&raw const value).cast()), size_of::<u32>() as u32) }.ok()?)
+    }
+
+    /// Windows ignores a service's Ctrl+Alt+Del request unless this policy allows it.
+    pub fn allow(state: &std::path::Path) -> std::io::Result<()> {
+        let previous = read()?;
+        if previous.is_some_and(|value| value & SERVICES != 0) {
+            return Ok(());
+        }
+        std::fs::write(state.join(PREVIOUS), previous.map(|value| value.to_string()).unwrap_or_default())?;
+        write(previous.unwrap_or(0) | SERVICES)
+    }
+
+    /// Puts the policy back unless someone changed it after `allow`.
+    pub fn restore(state: &std::path::Path) -> std::io::Result<()> {
+        let Ok(previous) = std::fs::read_to_string(state.join(PREVIOUS)) else { return Ok(()) };
+        let previous = previous.parse::<u32>().ok();
+        if read()? != Some(previous.unwrap_or(0) | SERVICES) {
+            return Ok(());
+        }
+        match previous {
+            Some(value) => write(value),
+            None => Ok(unsafe { RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, KEY, NAME) }.ok()?),
+        }
+    }
+}
+
+/// Lets the unattended host request Ctrl+Alt+Del. Requires an administrator.
+pub(crate) fn allow_secure_attention() -> std::io::Result<()> {
+    secure_attention::allow(&unattended_state_directory().ok_or(std::io::ErrorKind::NotFound)?)
+}
+
 /// Removes the boot service and the machine sign-in it used. Requires an administrator.
 pub fn remove_unattended() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(service) = unattended_service(ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE)? {
@@ -140,6 +196,7 @@ pub fn remove_unattended() -> Result<(), Box<dyn std::error::Error>> {
         service.delete()?;
     }
     let Some(state) = unattended_state_directory() else { return Ok(()) };
+    secure_attention::restore(&state)?;
     match std::fs::symlink_metadata(&state) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),

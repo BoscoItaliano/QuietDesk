@@ -609,7 +609,11 @@ pub(super) fn inject(operations: &[InjectOp], display: Option<RECT>, buttons: &m
             continue;
         }
         match *operation {
-            InjectOp::Key { key: pressed, down } => inputs.push(key(pressed, down)),
+            InjectOp::Key { key: pressed, down } => {
+                if !super::unattended::secure_attention(pressed, down) {
+                    inputs.push(key(pressed, down));
+                }
+            }
             InjectOp::Move { x, y } => {
                 let point = display_point(rect, x, y);
                 let moved = cursor_clip().and_then(|clip| absolute_move(point, rect, clip));
@@ -679,7 +683,10 @@ pub(super) fn release_keys(operations: &[InjectOp]) {
     let mut keys = operations
         .iter()
         .filter_map(|op| match *op {
-            InjectOp::Key { key: pressed, down: false } => Some(key(pressed, false)),
+            InjectOp::Key { key: pressed, down: false } => {
+                super::unattended::secure_attention(pressed, false);
+                Some(key(pressed, false))
+            }
             _ => None,
         })
         .collect();
