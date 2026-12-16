@@ -31,6 +31,10 @@ impl AssistScope {
         Self { binding, gate }
     }
 
+    pub fn session_id(&self) -> Uuid {
+        self.binding.session_id
+    }
+
     pub(crate) fn grants(allow_control: bool) -> SessionPermission {
         if allow_control { SessionPermission::VIEW | SessionPermission::INPUT } else { SessionPermission::VIEW }
     }
