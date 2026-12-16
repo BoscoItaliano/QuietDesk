@@ -225,6 +225,33 @@ func TestMultiPublicNodesWebAdminAndSessionRouting(t *testing.T) {
 		t.Fatalf("directory did not expose peer latencyMs for multi-node line: %+v", dir.Devices)
 	}
 
+	// An explicit empty set withdraws even the last registered node. A client
+	// omitting this field must retain the old discovery behavior.
+	report := hostReport()
+	report.Caps = host.Device.Caps
+	report.Lines = []wire.PresenceLine{}
+	publishPresence(t, host, report)
+	lookup := func() wire.DirectoryDevice {
+		return directoryMember(t, signed[wire.DirectoryResponse](t, peerSame, http.MethodGet, "/devices", nil, http.StatusOK), hostLogin.Device.UUID)
+	}
+	if device := lookup(); !device.Online || len(device.Lines) != 0 {
+		t.Fatal("a host with all public nodes off still advertised a route")
+	}
+	fail(t, viewer, http.MethodPost, "/sessions", wire.CreateSessionRequest{Target: hostLogin.Device.NID, PreferredLine: westLine}, wire.CodeNoRoute)
+	report.Lines = nil
+	publishPresence(t, host, report)
+	if len(lookup().Lines) != 2 {
+		t.Fatal("omitting the presence line list did not preserve registered addresses")
+	}
+	viewerReport := wire.PresenceRequest{Caps: viewer.Device.Caps, Lines: []wire.PresenceLine{}}
+	publishPresence(t, viewer, viewerReport)
+	fail(t, viewer, http.MethodPost, "/sessions", wire.CreateSessionRequest{Target: hostLogin.Device.NID}, wire.CodeNoRoute)
+	viewerReport.Lines = []wire.PresenceLine{
+		{Line: eastLine, IP: "100.64.10.3", State: "running"},
+		{Line: westLine, IP: "100.64.20.3", State: "running"},
+	}
+	publishPresence(t, viewer, viewerReport)
+
 	// Verify Web Admin console /admin/networks updates routing mode & locks client override.
 	browser := newBrowser(f)
 	loginPage := browser.get("/login", http.StatusOK)

@@ -73,10 +73,10 @@ func (s *Service) ReserveSessionGrant(ctx context.Context, tx *sql.Tx, session s
 		if sel.LegacyOnly && c.lineID != Platform {
 			continue
 		}
-		if len(sel.ViewerRunning) > 0 && !sel.ViewerRunning[c.id] {
+		if sel.ViewerRunning != nil && !sel.ViewerRunning[c.id] {
 			continue
 		}
-		if len(sel.HostRunning) > 0 && !sel.HostRunning[c.id] {
+		if sel.HostRunning != nil && !sel.HostRunning[c.id] {
 			continue
 		}
 		raw = append(raw, c)

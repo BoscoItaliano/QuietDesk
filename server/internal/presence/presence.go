@@ -93,7 +93,8 @@ func normalize(request wire.PresenceRequest) (wire.PresenceRequest, error) {
 	request.Caps = append([]string{}, request.Caps...)
 	slices.Sort(request.Caps)
 	request.Caps = slices.Compact(request.Caps)
-	request.Lines = append([]wire.PresenceLine{}, request.Lines...)
+	// Preserve the distinction between omitted legacy reports and an explicit empty set.
+	request.Lines = slices.Clone(request.Lines)
 	for i := range request.Lines {
 		line := &request.Lines[i]
 		ip, err := netip.ParseAddr(line.IP)
@@ -177,7 +178,8 @@ func presenceChanged(before, next wire.PresenceRequest) bool {
 		!reflect.DeepEqual(before.PublicDirect, next.PublicDirect) {
 		return true
 	}
-	if len(before.Lines) != len(next.Lines) {
+	if len(before.Lines) != len(next.Lines) ||
+		(before.Lines == nil) != (next.Lines == nil) && slices.Contains(next.Caps, wire.CapPublicNodes) {
 		return true
 	}
 	for i := range before.Lines {
