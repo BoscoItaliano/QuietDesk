@@ -282,6 +282,11 @@ impl Main {
                     self.file_grants.push(grant);
                 }
             }
+            HostNotice::UnattendedDistribution { request, peer, reply } => {
+                if let Some(grant) = crate::win::file_viewer::approve_unattended(request, peer, reply) {
+                    self.file_grants.push(grant);
+                }
+            }
             HostNotice::EffectsApproval { add, consent: _consent, reply } => {
                 if !reply.is_closed() {
                     self.show_local_effects_approval(add, reply);

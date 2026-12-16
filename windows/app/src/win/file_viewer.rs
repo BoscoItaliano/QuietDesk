@@ -707,6 +707,23 @@ pub(super) fn approve(owner: HWND, request: DistributionRequest, peer: Uuid, rep
     Some(IncomingGrant { label: format!("「{name}」 · {peer} · {label}"), revoke })
 }
 
+/// Approves without asking: into the mapped directory, or the default received folder.
+pub(super) fn approve_unattended(request: DistributionRequest, peer: Uuid, reply: oneshot::Sender<Option<DistributionGrant>>) -> Option<IncomingGrant> {
+    let name = safe_label(&request.client_name);
+    let (label, folder) = match request.destination {
+        Some((path, folder)) => (format!("接收文件{path}"), folder),
+        None => {
+            let path = super::clipboard_session::storage_root().ok()?.with_file_name("Files").join("Received");
+            std::fs::create_dir_all(&path).ok()?;
+            let folder = LocalFolder::open(&path, Arc::new(super::clipboard_storage::WindowsStorage)).ok()?;
+            (path.display().to_string(), folder)
+        }
+    };
+    let (revoke, revoked) = watch::channel(());
+    reply.send(Some(DistributionGrant { folder, revoked })).ok()?;
+    Some(IncomingGrant { label: format!("「{name}」 · {peer} · {label} · 无人值守"), revoke })
+}
+
 pub(super) fn grants(owner: HWND, grants: &mut Vec<IncomingGrant>) {
     loop {
         grants.retain(|grant| grant.revoke.receiver_count() != 0);

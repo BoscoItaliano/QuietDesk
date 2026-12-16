@@ -553,6 +553,7 @@ pub struct WindowsHost {
     desktop: DesktopLease,
     session_tool_identity: Option<(String, String)>,
     effects_dialog: Option<EffectsDialog>,
+    effects_preapproved: bool,
     fine_input: super::gesture_host::FineInput,
     annotation: Option<Box<dyn Fn(AnnotationUpdate) + Send + Sync>>,
     local_mute: Option<super::local_mute::Lease>,
@@ -646,6 +647,7 @@ impl WindowsHost {
             desktop,
             session_tool_identity: None,
             effects_dialog: None,
+            effects_preapproved: false,
             annotation: None,
             fine_input: Default::default(),
             local_mute: None,
@@ -655,6 +657,11 @@ impl WindowsHost {
 
     pub(super) fn bind_session_tools(&mut self, actor: String, target: String) {
         self.session_tool_identity = Some((actor, target));
+    }
+
+    /// The unattended password admitted this viewer, so its effect requests ask nobody.
+    pub(super) fn approve_effects_unattended(&mut self) {
+        self.effects_preapproved = true;
     }
 
     pub(super) fn bind_effects_dialog(
@@ -745,6 +752,11 @@ impl HostPlatform for WindowsHost {
             return Err(local_privacy::unavailable());
         }
         let dialog = self.effects_dialog.as_ref().ok_or_else(|| DeskError::platform("当前会话无本机确认窗口"))?;
+        if self.effects_preapproved {
+            let (reply, decision) = oneshot::channel();
+            let _ = reply.send(true);
+            return Ok(decision);
+        }
         let consent = super::app::acquire_local_consent(&self.input_suspended).ok_or_else(|| DeskError::platform("本机正在确认另一项请求"))?;
         let (reply, decision) = oneshot::channel();
         dialog(add, consent, reply);

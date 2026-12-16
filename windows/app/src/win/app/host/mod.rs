@@ -55,6 +55,12 @@ pub enum HostNotice {
         consent: MappingConsent,
         reply: oneshot::Sender<bool>,
     },
+    /// A distribution from a viewer the unattended password admitted; nothing is asked.
+    UnattendedDistribution {
+        request: quietdesk_core::file_transfer::DistributionRequest,
+        peer: Uuid,
+        reply: oneshot::Sender<Option<quietdesk_core::file_transfer::DistributionGrant>>,
+    },
     DistributionApproval {
         request: quietdesk_core::file_transfer::DistributionRequest,
         peer: Uuid,
@@ -182,10 +188,16 @@ fn serve_standalone(
         stream,
         role,
         id,
-        move || matches!(account.lookup(id), Some((_, _, _, CredentialScope::Full))),
+        {
+            let account = account.clone();
+            move || matches!(account.lookup(id), Some((_, _, _, CredentialScope::Full)))
+        },
         move |target| {
             let (reply, decision) = oneshot::channel();
-            if let Some(consent) = acquire_local_consent(&input_suspended) {
+            if account.unattended(id) {
+                // The unattended password already answered for the person at this PC.
+                let _ = reply.send(true);
+            } else if let Some(consent) = acquire_local_consent(&input_suspended) {
                 notify(HostNotice::MappingApproval { target, consent, reply });
             }
             decision
@@ -580,9 +592,10 @@ pub(in crate::win) async fn serve_host_with_account(
         .map(|host| {
             host.with_sender_namespace(move |id| file_namespace.file_sender_namespace(id)).with_distribution(move |request| {
                 let (reply, decision) = oneshot::channel();
-                if let Some(peer) = file_account.file_peer(request.credential)
-                    && let Some(consent) = acquire_local_consent(&file_consent)
-                {
+                let Some(peer) = file_account.file_peer(request.credential) else { return decision };
+                if file_account.unattended(request.credential) {
+                    file_notices(HostNotice::UnattendedDistribution { request, peer, reply });
+                } else if let Some(consent) = acquire_local_consent(&file_consent) {
                     file_notices(HostNotice::DistributionApproval { request, peer, consent, reply });
                 }
                 decision
@@ -854,6 +867,9 @@ pub(in crate::win) async fn serve_host_with_account(
                         platform.bind_annotation(move |update| annotations(HostNotice::Annotation(id, update)));
                         platform.suspend_input_while(input_suspended.clone());
                         let effects = report.clone();
+                        if credential.is_some_and(|id| account.unattended(id)) {
+                            platform.approve_effects_unattended();
+                        }
                         platform.bind_effects_dialog(move |add, consent, reply| effects(HostNotice::EffectsApproval { add, consent, reply }));
                         let relay_assist = registration.map(|relay| Arc::new(move |secret| relay.enable_peer_assist(secret)) as Arc<dyn Fn([u8; 32]) + Send + Sync>);
                         let notes = id_session.as_ref().and_then(|session| {

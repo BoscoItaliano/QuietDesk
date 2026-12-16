@@ -73,6 +73,8 @@ struct Grant {
     deadline: Instant,
     desktop: Option<DesktopLease>,
     password_rules: Option<Arc<Rules>>,
+    /// The viewer proved the unattended password and nobody here confirmed the connection.
+    unattended: bool,
     origin: GrantOrigin,
 }
 
@@ -129,6 +131,11 @@ impl Host {
             .find(|grant| grant.credential.id == id)
             .filter(|grant| valid(grant))
             .map(|grant| (grant.credential.key.clone(), grant.origin.clone(), grant.credential.persistent, grant.credential.scope))
+    }
+
+    /// Whether the unattended password stood in for the person at this PC when `id` was issued.
+    pub(super) fn unattended(&self, id: Uuid) -> bool {
+        self.grants.lock().unwrap().iter().any(|grant| grant.credential.id == id && grant.unattended && valid(grant))
     }
 
     pub(super) fn file_sender_namespace(&self, id: Uuid) -> Option<Uuid> {
@@ -250,7 +257,9 @@ impl Host {
                 return UnattendedAnswer::Deny;
             }
             let mut confirm = decision.action == DecisionAction::Confirm && !unattended;
+            let mut by_password = false;
             let password_rules = if matches!(origin, GrantOrigin::Account) {
+                by_password = rules.protects(&membership) && decision.unattended_pin.is_some();
                 match rules.authorize(&membership, peer, decision.unattended_pin.take()).await {
                     Check::Continue => {}
                     Check::ConfirmLocally if unattended => return UnattendedAnswer::Deny,
@@ -312,6 +321,7 @@ impl Host {
                 deadline,
                 desktop,
                 password_rules,
+                unattended: by_password && !confirm,
                 origin,
             };
             let mut grants = self.grants.lock().unwrap();
