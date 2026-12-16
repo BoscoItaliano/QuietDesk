@@ -718,6 +718,9 @@ async fn run_viewer(arguments: &HashMap<String, String>) -> Result<ExitCode> {
     let identity = device_id(arguments)?.map(|id| DeviceIdentity { id, name: arguments.get("name").cloned().unwrap_or_else(|| "QuietDesk Probe".to_string()) });
     let required = |name: &str| arguments.get(name).ok_or_else(|| DeskError::invalid(format!("缺少参数 --{name}")));
     let key = PairingKey::parse(required("code")?)?;
+    // An account-issued credential: `--code` is its key and this is its ID.
+    let credential: Option<Uuid> =
+        arguments.get("credential-id").map(|value| value.parse().map_err(|_| DeskError::invalid("--credential-id 应为 UUID"))).transpose()?;
     let port: u16 = required("port")?.parse().map_err(|_| DeskError::invalid("端口无效"))?;
     let quality = parse_settings(arguments.get("quality").map_or("1920,30,8", String::as_str))?;
     let mapping = if arguments.contains_key("control-as-command") { PcModifierMapping::ControlAsCommand } else { PcModifierMapping::Standard };
@@ -825,7 +828,10 @@ async fn run_viewer(arguments: &HashMap<String, String>) -> Result<ExitCode> {
         },
         || async {
             let result: Result<_> = async {
-                let mut stream = tls::connect(host, port, &key).await?;
+                let mut stream = match credential {
+                    Some(id) => tls::connect_trusted(host, port, id, &key).await?,
+                    None => tls::connect(host, port, &key).await?,
+                };
                 let hello = if arguments.contains_key("preflight-hello") { Some(read_initial_hello(&mut stream).await?) } else { None };
                 Ok((stream, hello))
             }
@@ -836,7 +842,10 @@ async fn run_viewer(arguments: &HashMap<String, String>) -> Result<ExitCode> {
         |(stream, hello), attempt| {
             let attempt = match stream.get_ref().peer_addr() {
                 Ok(addr) if !arguments.contains_key("no-auxiliary") => {
-                    let attempt = attempt.with_auxiliary(addr, key.clone());
+                    let attempt = match credential {
+                        Some(id) => attempt.with_trusted_auxiliary(addr, id, key.clone()),
+                        None => attempt.with_auxiliary(addr, key.clone()),
+                    };
                     if arguments.contains_key("no-udp") { attempt } else { attempt.with_datagrams(addr) }
                 }
                 _ => attempt,
