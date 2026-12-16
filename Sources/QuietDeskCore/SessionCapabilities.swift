@@ -29,6 +29,7 @@ public enum SessionCapability: UInt16, CaseIterable, Sendable {
     case desktopTransitionV1 = 25
     case remoteApplication = 26
     case applicationOnly = 27
+    case directPaste = 28
 }
 
 private let maximumCapabilityOfferBytes = 128

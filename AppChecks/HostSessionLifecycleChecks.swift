@@ -46,6 +46,7 @@ private struct HostSessionLifecycleChecks {
         try checkInputAndIdentity()
         try checkApplicationScope()
         try await checkApplicationInputSource()
+        try await checkDirectPaste()
         try checkUnattendedWindows()
         try await checkApplicationOnly()
         try await checkRapidStopAndRetry()
@@ -99,7 +100,7 @@ private struct HostSessionLifecycleChecks {
                                   .sessionEffectsRequest, .audioControl, .cursorControl, .qualityProbeControl] {
             try require(!apps.acceptsControl(kind), "Unrelated control enabled on an app-only connection")
         }
-        try require(apps.allowedCapabilities == [.applicationOnly, .remoteApplication, .sessionPermissions, .qualityPreset],
+        try require(apps.allowedCapabilities == [.applicationOnly, .remoteApplication, .sessionPermissions, .qualityPreset, .directPaste],
                     "Unexpected application-only tools")
         var expired = false
         apps.waitForSelection(timeout: .milliseconds(10)) { expired = true }
@@ -150,6 +151,100 @@ private struct HostSessionLifecycleChecks {
         try require(!credentials.permitsUnattendedWindows(verified) && credentials.isCurrent(approved),
                     "Revocation leaked a window grant or affected a manual connection")
         print("PASS unattended open windows, registered launch restriction, per-session identity and revocation")
+    }
+
+    @MainActor
+    private static func checkDirectPaste() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("window-paste-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = NSPasteboard.withUniqueName(), target = NSPasteboard.withUniqueName()
+        defer { source.releaseGlobally(); target.releaseGlobally() }
+        let sender = SystemClipboardPasteboard(pasteboard: source)
+        let receiver = SystemClipboardPasteboard(pasteboard: target)
+        let url = root.appendingPathComponent("测试文档.bin")
+        let content = Data(repeating: 17, count: 640_123)
+        try content.write(to: url)
+        let viewer = MacDirectPaste(host: false, storage: root, board: { sender })
+        let host = MacDirectPaste(host: true, storage: root, board: { receiver })
+        let incoming = AppleSessionExtensions(), outgoing = AppleSessionExtensions()
+        defer { outgoing.end(); incoming.end() }
+        var epoch: UUID?, available = true, rejectCommit = false
+        var posts = [CGEventType](), errors = [String]()
+        var lastCommit: Message?
+        let record: (Message, AppleSessionExtensions) -> Void = { message, session in
+            do {
+                guard try session.receive(message, reply: { _ in }) else { throw CheckFailure("Paste frame not routed") }
+            } catch { errors.append(String(describing: error)) }
+        }
+        host.register(in: incoming, destination: { token in
+            guard token.epoch == epoch, available else { return nil }
+            return .init(isCurrent: { token.epoch == epoch && available }, paste: {
+                MacDirectPaste.postPaste(to: 987) { event, pid in
+                    if pid != 987 || event.getIntegerValueField(.keyboardEventKeycode) != 9
+                        || (event.type == .keyDown && !event.flags.contains(.maskCommand)) { errors.append("Wrong key or target") }
+                    posts.append(event.type)
+                }
+            })
+        }) { record($0, outgoing) }
+        viewer.register(in: outgoing) { message in
+            if let (_, action) = try? MacDirectPaste.Action.decode(message.payload, host: true), case .commit = action {
+                lastCommit = message
+                if rejectCommit { epoch = UUID() }
+            }
+            record(message, incoming)
+        }
+        try require(!viewer.paste(epoch: nil, allowed: { _ in true }), "Legacy session sent the new paste")
+        for pair in [incoming, outgoing] {
+            pair.registerOutbound(.remoteApplication)
+            pair.registerOutbound(.sessionPermissions)
+            pair.registerOutbound(.applicationOnly)
+        }
+        incoming.beginHost(advertised: true, limitingTo: SessionCapabilities.applicationOnlySet)
+        let offer = outgoing.beginViewer(hostAdvertised: true)!
+        _ = try incoming.receive(offer, reply: { record($0, outgoing) })
+        try require(host.supported && viewer.supported, "Restricted paste was not negotiated")
+        func settle() async throws {
+            for _ in 0..<600 where viewer.busy || host.busy { try await Task.sleep(for: .milliseconds(10)) }
+            try require(!viewer.busy && !host.busy && errors.isEmpty, "Paste failed or stalled: \(errors)")
+        }
+        for scope in [nil, UUID(), UUID()] as [UUID?] {
+            epoch = scope
+            source.clearContents()
+            try require(source.writeObjects([url as NSURL]), "Failed to stage test file")
+            posts = []
+            try require(viewer.paste(epoch: scope, allowed: { $0 }), "File gesture not handled")
+            try await settle()
+            try require(posts == [.keyDown, .keyUp], "One paste did not produce exactly one Command-V")
+            guard let delivered = receiver.fileURLs?.first else { throw CheckFailure("Missing file URLs") }
+            try require(delivered != url && delivered.lastPathComponent == url.lastPathComponent
+                        && (try Data(contentsOf: delivered)) == content, "Receiver did not have complete local files before paste")
+            if let lastCommit { record(lastCommit, incoming) }
+            try require(posts.count == 2, "Duplicate commit pasted again")
+        }
+        source.clearContents()
+        source.setString("候选词与文字", forType: .string)
+        posts = []
+        try require(viewer.paste(epoch: epoch, allowed: { !$0 }), "Scoped text not handled")
+        try await settle()
+        try require(receiver.text == "候选词与文字" && posts.count == 2, "Scoped text missing")
+        let change = receiver.changeCount
+        posts = []
+        rejectCommit = true
+        _ = viewer.paste(epoch: epoch, allowed: { _ in true })
+        try await settle()
+        available = false
+        _ = viewer.paste(epoch: epoch, allowed: { _ in true })
+        try await settle()
+        try require(posts.isEmpty && change == receiver.changeCount, "Stale or revoked paste changed the pasteboard")
+        viewer.copiedRemotely()
+        try require(!viewer.paste(epoch: epoch, allowed: { _ in true }), "Remote copy was replaced with old local data")
+        let token = MacDirectPaste.Token(serial: 1, epoch: epoch, files: true)
+        for kind in [MessageKind.input, .clipboardPull, .clipboardManifest, .clipboardReceipt] {
+            let bad = MacDirectPaste.Action.transfer(Message(kind, Data([0]))).encode(token)
+            try require((try? MacDirectPaste.Action.decode(bad.payload, host: true)) == nil, "Unexpected tunneled message")
+        }
+        print("PASS single Command-V, materialized multiple chunks, desktop and scoped epochs, focus loss and no readback")
     }
 
     @MainActor

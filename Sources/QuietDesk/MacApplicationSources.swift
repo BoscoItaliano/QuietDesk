@@ -75,7 +75,7 @@ final class MacApplicationSources {
         guard applicationOnly else { return true }
         switch kind {
         case .capabilityOffer, .remoteApplication, .controlStatus, .displayControl, .sessionPauseRequest,
-             .typeTextRequest, .streamSettingsRequest, .releaseInput, .sessionTermination, .acknowledgement:
+             .typeTextRequest, .directPaste, .streamSettingsRequest, .releaseInput, .sessionTermination, .acknowledgement:
             return true
         default: return false
         }

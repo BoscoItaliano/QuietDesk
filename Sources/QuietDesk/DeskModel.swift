@@ -1806,7 +1806,11 @@ final class DeskModel: ObservableObject, Identifiable {
             self?.peer?.close(message, retryable: true)
         }
         canvas.holdsPaste = { [weak self] in self?.clipboardSync?.holdsPaste == true }
-        canvas.onRemoteCopyOrCut = { [weak self] in self?.clipboardSync?.discardPendingLocalCopy() }
+        canvas.onRemoteCopyOrCut = { [weak self] in
+            self?.viewerSession.directPaste.copiedRemotely()
+            self?.clipboardSync?.discardPendingLocalCopy()
+        }
+        canvas.onDirectPaste = { [weak self] in self?.pasteIntoCurrentWindow() == true }
         canvas.onPaste = { [weak self] input in
             guard let self, let peer = self.peer, self.connected else { return }
             self.recordSessionActivity()
@@ -4247,6 +4251,13 @@ final class DeskModel: ObservableObject, Identifiable {
                     self.updateHostRecordingNotice(notice, host: host)
                 }
                 tools.register(in: host.extensions) { [weak candidate] message in candidate?.send(message) }
+                if roomID == nil, host.organizationPolicy == nil, host.accountConnection?.organization != true,
+                   !root.managedMac.recoveryEnabled {
+                    host.directPaste.register(in: host.extensions, destination: { [weak owner, weak host] token in
+                        guard let owner, let host else { return nil }
+                        return owner.pasteDestination(host, token: token)
+                    }) { [weak candidate] in candidate?.send($0) }
+                }
                 if #available(macOS 14.2, *), roomID == nil, host.organizationPolicy == nil,
                    host.accountConnection?.organization != true, !root.managedMac.recoveryEnabled {
                     if applicationOnly { host.extensions.registerOutbound(.applicationOnly) }
@@ -7099,6 +7110,11 @@ final class DeskModel: ObservableObject, Identifiable {
                 viewer?.tools.allows(.view) == true
             }) { [weak candidate] message in candidate?.send(message) }
             viewer.extensions.registerOutbound(.powerActionOutcome)
+            viewer.directPaste.register(in: viewer.extensions) { [weak candidate] in candidate?.send($0) }
+            viewer.directPaste.notice = { [weak self, weak viewer] message in
+                guard let self, self.viewerSession === viewer else { return }
+                self.showRemoteTypingNotice(message)
+            }
             if displayWindowTarget == nil, accountAttempt?.destination.teamDevice == nil {
                 viewer.applications.register(in: viewer.extensions, send: { [weak candidate] in candidate?.send($0) },
                     canSwitch: { [weak self] in
@@ -8198,7 +8214,15 @@ final class DeskModel: ObservableObject, Identifiable {
             return
         }
         if hostSession.applications.applicationOnly {
-            tools.setPermissions(hostSession.canControl ? [.view, .input] : [.view], screenshotEligible: false)
+            var grants: SessionPermission = hostSession.canControl ? [.view, .input] : [.view]
+            // Only the negotiated, one-way paste channel is reachable here.
+            // Desktop clipboard settings, automatic sync and readback remain disabled.
+            if hostSession.canControl, hostSession.directPaste.supported, hostSession.applications.active != nil,
+               clipboardEnabled, !hostRoot.inboundControl.requiresExplicitGrant || holdsInboundControl {
+                if hostClipboardPolicy.receiveFiles { grants.insert(.filesToHost) }
+                if hostClipboardPolicy.receiveClipboard { grants.insert(.clipboardToHost) }
+            }
+            tools.setPermissions(grants, screenshotEligible: false)
             return
         }
         let presenting = hostSession.presentationID != nil
@@ -10826,6 +10850,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 if let input = next?.input { next?.focused = input.acceptsKeyboard() }
                 sources.active = next
                 sources.awaitingBinding = true
+                self.refreshHostToolPermissions()
                 if request != nil { sources.clearCatalog() }
                 if let next { host.injector = next.input.injector() }
                 else if !sources.applicationOnly { host.injector = InputInjector(displayID: desktop.id) }
@@ -11259,6 +11284,10 @@ final class DeskModel: ObservableObject, Identifiable {
     func setClipboardEnabled(_ enabled: Bool) {
         guard clipboardEnabled != enabled else { return }
         clipboardEnabled = enabled
+        if !enabled {
+            hostSession.directPaste.cancel()
+            viewerSession.directPaste.cancel()
+        }
         viewerSession.pdfPrint.accessChanged()
         UserDefaults.standard.set(enabled, forKey: "clipboardEnabled")
         for other in services.otherModels(excluding: self) + Array(inboundModels.values) {
@@ -11335,6 +11364,55 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         remoteReceivesAutomaticClipboard = preference.receivesAutomaticUpdates ?? true
         remoteClipboardFocusAware = preference.receivesAutomaticUpdates != nil
+    }
+
+    private func pasteIntoCurrentWindow() -> Bool {
+        let viewer = viewerSession
+        guard mode == .viewer, connected, effectiveViewerCanControl, clipboardEnabled,
+              !viewerApplications.blocksInput, !sessionInputSuspended, !desktopActionWorking,
+              viewer.directPaste.supported else { return false }
+        let epoch = viewerApplications.selection?.epoch
+        let interaction = canvas.interactionRevision
+        let managed = viewer.managedInputEpoch
+        return viewer.directPaste.paste(epoch: epoch) { [weak self, weak viewer] files in
+            guard let self, let viewer, self.viewerSession === viewer else { return false }
+            return self.connected && self.clipboardEnabled && self.effectiveViewerCanControl
+                && !self.sessionInputSuspended && !self.desktopActionWorking && !self.remoteTypingWorking
+                && self.viewerApplications.selection?.epoch == epoch && viewer.managedInputEpoch == managed
+                && (self.viewerApplications.applicationOnly || self.remoteClipboardEnabled)
+                && viewer.tools.allows(files ? .filesToHost : .clipboardToHost)
+                && self.canvas.interactionRevision == interaction
+                && self.canvas.window?.firstResponder === self.canvas && self.canvas.window?.isKeyWindow == true
+        }
+    }
+
+    private func pasteDestination(_ host: HostSession, token: MacDirectPaste.Token) -> MacDirectPaste.Destination? {
+        let application = host.applications.active?.input
+        guard host === hostSession, application?.epoch == token.epoch, host.applications.scoped == (application != nil),
+              let owner = NSWorkspace.shared.frontmostApplication, owner.processIdentifier != getpid(),
+              let window = MacDirectPaste.focusedWindow(owner: owner, application: application),
+              let gate = host.tools?.gate,
+              let permission = gate.authorize(token.files ? [.view, .input, .filesToHost] : [.view, .input, .clipboardToHost],
+                                              for: gate.binding) else { return nil }
+        let current = { @MainActor [weak self, weak host] in
+            guard let self, let host, self.connected, self.hostSession === host, host.peer != nil,
+                  self.clipboardEnabled, host.directPaste.supported, host.canControl, !host.paused,
+                  host.inputGate.snapshot().canInject, host.inputGate.allowsManagedTraffic(),
+                  !self.hostApprovalSuspendsInput, host.desktopActionTask == nil, host.typeTextTask == nil,
+                  host.displayTask == nil, !host.applications.awaitingBinding, !host.applications.switching,
+                  host.applications.active?.input === application, host.tools?.gate === gate,
+                  gate.perform(permission, requiring: token.files ? [.view, .input, .filesToHost] : [.view, .input, .clipboardToHost], {}),
+                  ScreenLockState.isUnlockedOnConsole, AXIsProcessTrusted() else { return false }
+            if application != nil && !self.applicationAccess(host, control: true) { return false }
+            return MacDirectPaste.focusedWindow(owner: owner, application: application) == window
+        }
+        let write: (@MainActor (ClipboardPayload) -> Bool)? = clipboardSync.map { sync in
+            { [weak sync] payload in sync?.applyDirectPaste(payload) == true }
+        }
+        return .init(isCurrent: current, write: write, paste: {
+            guard current() else { return false }
+            return MacDirectPaste.postPaste(to: owner.processIdentifier)
+        })
     }
 
     func canSendDroppedFiles(_ urls: [URL]) -> Bool {

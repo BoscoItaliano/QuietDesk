@@ -24,7 +24,7 @@ Neither end sends it on a legacy connection.
   bound. The host ends an unselected session after 180 seconds. Cancelling the
   first picker disconnects.
 * A restricted session excludes desktop switching, desktop actions, remote
-  audio, clipboard sync and other desktop tools. Reopening the picker changes
+  audio, automatic clipboard sync, clipboard readback and other desktop tools. Reopening the picker changes
   the app or window within this mode. Losing the source never enables desktop
   capture.
 
@@ -98,3 +98,24 @@ control permission and the selected keyboard target before changing its
 system input source. It checks them again after input context activation
 before confirming the change through `inputStatus`. The input source belongs
 to the Mac user session and can affect other apps.
+
+## Explicit paste
+
+Mac peers can negotiate directPaste (28) on the ordered control channel.
+Message 80 carries a nonzero increasing UInt64 gesture number in big endian,
+a flags byte (bit 0 for files, bit 1 for an application epoch), the optional
+16-byte UUID of the active selection, and an action byte. A zero action aborts.
+Actions 1 and 2 signal ready from host and commit from viewer respectively.
+All three have no body. Otherwise the action is the existing clipboard message
+kind and the remaining bytes are its payload. Only begin, entry, chunk and end
+flow to the host. Receipts flow to the viewer and cancellation can flow either
+way. Manifests, pulls and other messages are forbidden.
+
+The controller starts one transfer per explicit Command-V. This authorizes
+that paste within the host's current control and file or clipboard grant.
+The receiver materializes all items, asks the viewer to confirm its original
+focus and checks the selection, foreground window, clipboard generation and
+permission ticket again before writing the Mac pasteboard and posting one
+Command-V to that process. Stop on cancellation, a new copy, lost focus,
+timeout or session end. Never automatically retry. Ordinary clipboard transfers
+and drag-and-drop retain their own approval policy.

@@ -735,6 +735,7 @@ final class RemoteCanvas: NSView {
     var onInput: ((RemoteInput) -> Void)?
     var onUserActivity: (() -> Void)?
     var onPaste: ((RemoteInput) -> Void)?
+    var onDirectPaste: (() -> Bool)?
     var onRemoteCopyOrCut: (() -> Void)?
     var synchronizesClipboard = false
     /// Windows / Linux / Android 被控端以 Ctrl+V / Ctrl+C / Ctrl+X 为粘贴和复制快捷键。
@@ -2037,6 +2038,14 @@ final class RemoteCanvas: NSView {
             return
         }
         let modifiers = event.modifierFlags.intersection([.control, .command, .option, .shift])
+        if canControl, !pointerInputSuspended, !remoteHostUsesControlPaste, modifiers == [.command],
+           event.keyCode == 9, window?.firstResponder === self {
+            if localShortcutKeys.contains(9) { return }
+            if !event.isARepeat, onDirectPaste?() == true {
+                localShortcutKeys.insert(9)
+                return
+            }
+        }
         if synchronizesClipboard, isRemotePasteShortcut(keyCode: event.keyCode, modifiers: modifiers),
            window?.firstResponder === self,
            localShortcutKeys.contains(9) || (!event.isARepeat && holdsPaste?() != false) {
@@ -2049,7 +2058,7 @@ final class RemoteCanvas: NSView {
             }
             return
         }
-        if synchronizesClipboard, isRemoteCopyOrCutShortcut(keyCode: event.keyCode, modifiers: modifiers),
+        if synchronizesClipboard || onDirectPaste != nil, isRemoteCopyOrCutShortcut(keyCode: event.keyCode, modifiers: modifiers),
            window?.firstResponder === self, !event.isARepeat {
             onRemoteCopyOrCut?()
         }

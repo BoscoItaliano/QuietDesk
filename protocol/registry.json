@@ -966,6 +966,16 @@
       "requires": "remoteApplication + sessionPermissions + local host policy",
       "max_payload_bytes": 196608,
       "example": "RemoteApplication.md"
+    },
+    {
+      "id": 80,
+      "swift": "directPaste",
+      "rust": null,
+      "direction": "both",
+      "channels": ["control"],
+      "requires": "Mac controller paste gesture, session input and one-way clipboard or file grant, matching applicationEpoch",
+      "max_payload_bytes": 266240,
+      "example": "RemoteApplication.md"
     }
   ],
   "capabilities": [
@@ -1183,6 +1193,14 @@
       "rust": "ApplicationOnly",
       "direction": "both",
       "requires": "applicationOnlyV1 in Hello, remoteApplication and sessionPermissions",
+      "example": "RemoteApplication.md"
+    },
+    {
+      "id": 28,
+      "swift": "directPaste",
+      "rust": null,
+      "direction": "both",
+      "requires": "Mac controller paste gesture, session input and one-way clipboard or file grant, matching applicationEpoch",
       "example": "RemoteApplication.md"
     }
   ],

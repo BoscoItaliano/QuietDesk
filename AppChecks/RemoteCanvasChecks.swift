@@ -1127,6 +1127,16 @@ private struct RemoteCanvasChecks {
             canvas.keyDown(with: try paste(.keyDown, repeating: true))
             canvas.keyUp(with: try paste(.keyUp))
             try require(pastes == 1 && inputs.isEmpty, "A held paste leaked its repeat or release to the remote")
+            var direct = 0
+            canvas.onDirectPaste = { direct += 1; return true }
+            for desktopSync in [false, true] {
+                canvas.synchronizesClipboard = desktopSync
+                holds = true
+                canvas.keyDown(with: try paste(.keyDown))
+                canvas.keyDown(with: try paste(.keyDown, repeating: true))
+                canvas.keyUp(with: try paste(.keyUp))
+            }
+            try require(direct == 2 && pastes == 1 && inputs.isEmpty, "Explicit window paste repeated or fell through")
         }
 
         run("Remote copy/cut notifications and Windows/Linux Ctrl+V paste interception match host platform") {

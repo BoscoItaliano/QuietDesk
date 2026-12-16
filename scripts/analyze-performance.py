@@ -104,6 +104,7 @@ MESSAGE_KINDS = {
     77: "sessionMicrophone",
     78: "desktopTransition",
     79: "remoteApplication",
+    80: "directPaste",
 }
 # END WIRE REGISTRY
 OTHER_EVENTS = set((

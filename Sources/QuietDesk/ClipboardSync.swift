@@ -1866,6 +1866,12 @@ final class ClipboardSync {
         }
     }
 
+    // Record a direct paste as received, so the normal sync never offers it back as a new copy.
+    func applyDirectPaste(_ payload: ClipboardPayload) -> Bool {
+        guard receivingFileChange == nil, pendingFileOffer == nil, waiters.isEmpty else { return false }
+        return apply(payload)
+    }
+
     private func apply(_ payload: ClipboardPayload, contentMarker: String? = nil) -> Bool {
         guard running, sessionAuthorized() else { return false }
         let summary = diagnosticSummary(for: payload)

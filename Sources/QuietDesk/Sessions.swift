@@ -96,6 +96,7 @@ final class HostInputGate: @unchecked Sendable {
 // These resources belong to one connection. Reconnect intent and UI state live in DeskModel.
 @MainActor
 final class HostSession {
+    let directPaste = MacDirectPaste(host: true)
     let extensions = AppleSessionExtensions()
     let collaboration = MacCollaboration()
     let controlHandoff = MacControlHandoff()
@@ -284,6 +285,7 @@ final class HostSession {
     }
 
     func suspendInput() {
+        directPaste.cancel()
         sourceSwitchTask?.cancel()
         desktopActionTask?.cancel()
         desktopActions?.cancel()
@@ -387,6 +389,7 @@ extension SessionPauseTransmission {
 
 @MainActor
 final class ViewerSession {
+    let directPaste = MacDirectPaste(host: false)
     let applications = RemoteApplicationViewer()
     let tools = ViewerSessionTools()
     let camera = MacSessionCamera()
