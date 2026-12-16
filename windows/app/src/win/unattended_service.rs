@@ -129,6 +129,51 @@ impl Drop for Host {
     }
 }
 
+const SECURE_ATTENTION: PCWSTR = windows::core::w!("Global\\QuietDeskUnattendedSecureAttention");
+
+/// Asks the boot service for Ctrl+Alt+Del. Windows ignores the request of a process outside
+/// session 0, which is where the host runs.
+pub(super) fn request_secure_attention() -> bool {
+    use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
+    let Ok(event) = (unsafe { OpenEventW(EVENT_MODIFY_STATE, false, SECURE_ATTENTION) }) else { return false };
+    let signalled = unsafe { SetEvent(event) }.is_ok();
+    let _ = unsafe { CloseHandle(event) };
+    signalled
+}
+
+/// Sends Ctrl+Alt+Del to the console session each time the host asks.
+fn serve_secure_attention() {
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HLOCAL, LocalFree};
+    use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+    use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    use windows::Win32::System::Threading::{CreateEventW, INFINITE};
+    use windows::core::{s, w};
+    // sas.dll is absent from some Windows editions.
+    let Ok(library) = (unsafe { LoadLibraryExW(w!("sas.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }) else { return };
+    let Some(send) = (unsafe { GetProcAddress(library, s!("SendSAS")) }) else { return };
+    let send: unsafe extern "system" fn(i32) = unsafe { std::mem::transmute(send) };
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // Only LocalSystem, which the host runs as, may signal the event.
+    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(w!("D:P(A;;GA;;;SY)"), SDDL_REVISION_1, &mut descriptor, None) }.is_err() {
+        return;
+    }
+    let attributes = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: descriptor.0, bInheritHandle: false.into() };
+    let event = unsafe { CreateEventW(Some(&attributes), false, false, SECURE_ATTENTION) };
+    // An event that already existed was not created with this access list.
+    let foreign = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    let _ = unsafe { LocalFree(Some(HLOCAL(descriptor.0))) };
+    let Ok(event) = event else { return };
+    if foreign {
+        log::warn!("unattended secure attention event already exists");
+        return;
+    }
+    while unsafe { WaitForSingleObject(event, INFINITE) } == WAIT_OBJECT_0 {
+        // FALSE: the caller is a service, not an application of the signed-in user.
+        unsafe { send(0) };
+    }
+}
+
 fn serve() -> windows_service::Result<()> {
     let (stop, stopped) = std::sync::mpsc::sync_channel(1);
     let status = service_control_handler::register(SERVICE_NAME, move |control| match control {
@@ -149,6 +194,7 @@ fn serve() -> windows_service::Result<()> {
         process_id: None,
     };
     status.set_service_status(state.clone())?;
+    std::thread::spawn(serve_secure_attention);
     let mut host: Option<Host> = None;
     let mut next_start = Instant::now();
     while stopped.recv_timeout(Duration::from_millis(500)).is_err() {

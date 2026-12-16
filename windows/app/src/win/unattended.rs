@@ -73,7 +73,9 @@ pub(super) fn secure_attention(key: quietdesk_core::keymap::PcKey, down: bool) -
     let modifier = match key {
         Scan { code: 0x1D, .. } | Virtual(0x11 | 0xA2 | 0xA3) => 1,
         Scan { code: 0x38, .. } | Virtual(0x12 | 0xA4 | 0xA5) => 2,
-        Scan { code: 0x53 | 0x4F, extended: true } | Virtual(0x2E | 0x23) => return down && CHORD.load(Ordering::Acquire) == 3 && send_secure_attention(),
+        Scan { code: 0x53 | 0x4F, extended: true } | Virtual(0x2E | 0x23) => {
+            return down && CHORD.load(Ordering::Acquire) == 3 && super::unattended_service::request_secure_attention();
+        }
         _ => return false,
     };
     if down {
@@ -82,18 +84,6 @@ pub(super) fn secure_attention(key: quietdesk_core::keymap::PcKey, down: bool) -
         CHORD.fetch_and(!modifier, Ordering::AcqRel);
     }
     false
-}
-
-fn send_secure_attention() -> bool {
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
-    use windows::core::{s, w};
-    // sas.dll is absent from some Windows editions.
-    let Ok(library) = (unsafe { LoadLibraryExW(w!("sas.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }) else { return false };
-    let Some(send) = (unsafe { GetProcAddress(library, s!("SendSAS")) }) else { return false };
-    let send: unsafe extern "system" fn(i32) = unsafe { std::mem::transmute(send) };
-    // FALSE: the caller is a LocalSystem process, not an application of the signed-in user.
-    unsafe { send(0) };
-    true
 }
 
 static MACHINE_PROFILE: AtomicBool = AtomicBool::new(false);
