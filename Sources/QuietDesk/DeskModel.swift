@@ -1057,7 +1057,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private var usesInboundClipboard: Bool {
-        mode != .host || (!hostSession.applications.applicationOnly && hostSession.presentationID == nil && (!hostRoot.inboundControl.requiresExplicitGrant || holdsInboundControl))
+        mode != .host || (!LoginWindowHost.active && !hostSession.applications.applicationOnly && hostSession.presentationID == nil && (!hostRoot.inboundControl.requiresExplicitGrant || holdsInboundControl))
     }
 
     private func refreshInboundClipboard() {
@@ -3424,7 +3424,7 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func refreshFileTransferHost() {
         guard mode == .host else { return }
-        guard listener != nil, FileTransferHostIngress.permits(
+        guard !LoginWindowHost.active, listener != nil, FileTransferHostIngress.permits(
             enabled: hostFileTransferEnabled, desktopSharing: active, standalone: fileTransferHosting
         ) else { disableFileTransferHost(); return }
         guard fileTransferIngress.host == nil else { return }
@@ -4658,7 +4658,8 @@ final class DeskModel: ObservableObject, Identifiable {
                         announcement.applicationInputActionsV1 = roomID == nil ? true : nil
                         let hello = try announcement.announceCapabilities()
                         self.refreshHostToolPermissions()
-                        host.extensions.beginHost(advertised: hello.advertised, limitingTo: host.applications.allowedCapabilities)
+                        host.extensions.beginHost(advertised: hello.advertised,
+                            limitingTo: LoginWindowHost.active ? LoginWindowHost.capabilities : host.applications.allowedCapabilities)
                         candidate.send(hello.message)
                         self.hostRoot.publishInboundSessions()
                         candidate.setVideoPacing(VideoSendPacing(megabits: settings.megabits))
@@ -6713,7 +6714,7 @@ final class DeskModel: ObservableObject, Identifiable {
             await display?.value
             guard self.generation == token, self.hostSession === host, self.peer === peer,
                   host.streamer === streamer, !Task.isCancelled else { return }
-            if request.enabled {
+            if request.enabled && !LoginWindowHost.active {
                 guard host.audioEpoch < UInt32.max else {
                     if let reply = try? RemoteAudioControl.status(
                         requestID: requestID,

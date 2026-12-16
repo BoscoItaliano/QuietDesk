@@ -403,6 +403,12 @@ final class AccountModel: ObservableObject {
         }
     }
 
+    /// A one-time link that signs this Mac's login window in as its own device of this account.
+    func loginWindowEnrollmentLink() async throws -> String {
+        let invite: EnrollmentLink = try await bridge.call("account.enroll.createLink", params: Empty())
+        return invite.link
+    }
+
     func createEnrollmentLink() {
         perform { owner in
             owner.enrollmentLink = try await owner.bridge.call("account.enroll.createLink", params: Empty())

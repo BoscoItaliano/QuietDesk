@@ -1229,6 +1229,9 @@ private struct UnattendedSharingSettings: View {
     @State private var expiresAt = Date().addingTimeInterval(86400)
     @State private var notice: String?
     @State private var existing: UnattendedPassword.Policy?
+    @State private var loginWindowEnabled = LoginWindowHost.enabled
+    @State private var loginWindowBusy = false
+    @State private var loginWindowNotice: String?
 
     private var owner: AccountInstallationBinding? {
         AccountInstallationBinding(snapshot: account.snapshot)
@@ -1264,6 +1267,19 @@ private struct UnattendedSharingSettings: View {
                             .disabled(existing == nil)
                     }
                     if let notice { Text(text(notice)).font(.caption) }
+                    Divider()
+                    Text(text("开机无人值守")).font(.headline).accessibilityAddTraits(.isHeader)
+                    Text(text("重启后无人登录时，同账号设备输入上面的六位密码即可查看并操作登录窗口；只提供画面和键鼠。需要管理员密码，本机会作为另一台设备加入账号。不保存也不代填 macOS 密码；已开启文件保险箱的 Mac 冷启动后须先在本机解锁磁盘。"))
+                        .font(.caption)
+                        .foregroundStyle(DeskPalette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Button(text(loginWindowEnabled ? "更新开机无人值守" : "启用开机无人值守")) { setLoginWindow(true) }
+                            .disabled(loginWindowBusy || !UnattendedPassword.valid(pin) || pin != confirmation)
+                        Button(text("停用开机无人值守"), role: .destructive) { setLoginWindow(false) }
+                            .disabled(loginWindowBusy || !loginWindowEnabled)
+                    }
+                    if let loginWindowNotice { Text(text(loginWindowNotice)).font(.caption) }
                 }
                 .padding(.vertical, 12)
             }
@@ -1290,6 +1306,27 @@ private struct UnattendedSharingSettings: View {
         }
         expiring = existing?.expiresAt != nil
         expiresAt = existing?.expiresAt ?? Date().addingTimeInterval(86400)
+    }
+
+    private func setLoginWindow(_ enable: Bool) {
+        let pin = pin
+        loginWindowBusy = true
+        loginWindowNotice = nil
+        Task { @MainActor in
+            defer {
+                loginWindowBusy = false
+                loginWindowEnabled = LoginWindowHost.enabled
+            }
+            guard enable else {
+                loginWindowNotice = await LoginWindowHost.disable() ? "已停用开机无人值守" : "未能停用开机无人值守"
+                return
+            }
+            do {
+                let link = try await account.loginWindowEnrollmentLink()
+                loginWindowNotice = await LoginWindowHost.enable(link: link, pin: pin)
+                    ? "已启用开机无人值守" : "未能启用开机无人值守，请确认管理员密码和账号网络"
+            } catch { loginWindowNotice = error.localizedDescription }
+        }
     }
 
     private func save(revoke: Bool) {

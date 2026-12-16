@@ -626,3 +626,12 @@
 "应用列表已过期，请刷新" = "Refresh the list to choose an app.";
 "应用未能启动，请检查本机登记和签名" = "The app could not start. Check the signature and registration on the Mac.";
 "找不到可共享的窗口，请打开或还原窗口后刷新" = "Open or restore a window on the Mac and refresh the list.";
+"开机无人值守" = "Unattended access after restart";
+"重启后无人登录时，同账号设备输入上面的六位密码即可查看并操作登录窗口；只提供画面和键鼠。需要管理员密码，本机会作为另一台设备加入账号。不保存也不代填 macOS 密码；已开启文件保险箱的 Mac 冷启动后须先在本机解锁磁盘。" = "After a restart with nobody signed in, devices on this account can view and operate the login window with the six-digit password above. Only the screen, keyboard and pointer are shared. This needs an administrator password and adds this Mac to the account as another device. No macOS password is stored or typed for you. A Mac with FileVault on must have its disk unlocked at the Mac after a cold start.";
+"更新开机无人值守" = "Update access after restart";
+"启用开机无人值守" = "Enable access after restart";
+"停用开机无人值守" = "Disable access after restart";
+"已停用开机无人值守" = "Access after restart is off";
+"未能停用开机无人值守" = "Access after restart could not be turned off";
+"已启用开机无人值守" = "Access after restart is on";
+"未能启用开机无人值守，请确认管理员密码和账号网络" = "Access after restart could not be turned on. Check the administrator password and the account connection.";

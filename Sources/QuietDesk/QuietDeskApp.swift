@@ -10,6 +10,7 @@ enum QuietDeskEntry {
         if UpdateInstaller.runInstallerIfRequested() { return }
         if HostSessionEffects.runWatchdogIfRequested() { return }
         if SystemQuitHandler.runReopenHelperIfRequested() { return }
+        if LoginWindowHost.prepare() { return }
         DiagnosticLog.shared.record(.applicationStarted)
         QuietDeskApp.main()
     }
@@ -364,6 +365,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         launchedAtLogin = launchedAtLogin || NSAppleEventManager.shared().currentAppleEvent?
             .paramDescriptor(forKeyword: AEKeyword(keyAELaunchedAsLogInItem))?.booleanValue == true
         models?.initialLaunch(atLogin: launchedAtLogin)
+        if LoginWindowHost.active {
+            if let models { LoginWindowHost.start(models) }
+            return
+        }
         updates?.start()
     }
     func applicationDidBecomeActive(_ notification: Notification) {
