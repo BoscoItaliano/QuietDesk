@@ -66,7 +66,8 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
               deliveryHints: Bool = false, duplicateHints: Bool = false,
               recoveryConfiguration: RecoveryConfigurationCheck = .none, retryHints: Bool = false,
               schedulingStall: Bool = false, sendBacklog: Bool = false, managedIdle: Bool = false,
-              applicationOnly: Bool = false, patchHost: Bool = false, patchViewer: Bool = false) throws {
+              applicationOnly: Bool = false, patchHost: Bool = false, patchViewer: Bool = false,
+              interruptVideoBinding: Bool = false) throws {
     let patchesAgreed = Box(false)
     let pickerRequest = DispatchSemaphore(value: 0), discarded = DispatchSemaphore(value: 0)
     let pickerTraffic = Box<[MessageKind]>([])
@@ -84,6 +85,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
     let backlogEngaged = DispatchSemaphore(value: 0), backlogReleased = DispatchSemaphore(value: 0)
     let backlogChanges = Box<[Bool]>([])
     let hostSession = Box<MediaSession?>(nil), viewerSession = Box<MediaSession?>(nil), peers = Box<[Peer]>([])
+    let videoAttempts = Box(0)
     let states=Box<[String]>([]), errors=Box<[String]>([]), decoded=Box<[UInt64]>([]), sequence=Box<UInt32>(0), prepared=Box(0), committedCount=Box(0)
     let rejectedCandidate = Box(false), candidateSeen = DispatchSemaphore(value:0)
     let lateDecode = Box<((Bool)->Void)?>(nil)
@@ -122,6 +124,14 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
         peer.onReady = { [weak peer] in
             guard let peer else { return }
             if let role=MediaSecureTransport.negotiatedRole(on:connection),role != .control {
+                if role == .video {
+                    let attempt = videoAttempts.modify { $0 += 1; return $0 }
+                    if interruptVideoBinding && attempt == 1 {
+                        // Lose the authenticated socket before the host consumes its one-use role grant.
+                        peer.onMessageHandled = { [weak peer] _, _ in peer?.close("test interrupted first video bind") }
+                        return
+                    }
+                }
                 if auxiliary { hostSession.get()?.acceptAuxiliary(peer,role:role) } else { peer.close("test rejected auxiliary") }
                 peers.update { $0.removeAll { $0 === peer } }
                 return
@@ -409,7 +419,13 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
     try require(patchesAgreed.get() == (patchHost && patchViewer), "Scroll patch negotiation did not match both endpoints")
     Thread.sleep(forTimeInterval:0.1)
     let expected = udp ? "UDP 视频" : auxiliary ? "TCP 视频" : "TCP 兼容模式"
-    try require(states.get().contains(expected),"wrong selected path \(states.get())")
+    try require(states.get().contains(expected),
+                "wrong selected path \(states.get()), switches \(pathSwitches.get()), video attempts \(videoAttempts.get()), errors \(errors.get())")
+    if interruptVideoBinding {
+        try require(videoAttempts.get() == 2 && pathSwitches.get().count == 1,
+                    "Interrupted video binding did not recover in exactly one retry")
+    }
+    if !auxiliary { try require(videoAttempts.get() <= 2, "Unavailable video channel retried more than once") }
     let firstCause: MediaSwitchCause = udp ? .policy(.initialProbe) : .initial
     try require(pathSwitches.get().contains{ $0.0 == expected && $0.1 == firstCause },"Initial path switch did not report its cause \(pathSwitches.get())")
     try require(!decoded.get().isEmpty,"No decoded media frame")
@@ -919,6 +935,9 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
    run("HEVC frames cross UDP fragments, a configuration cutover and the decode window") { try exercise(udp:true,auxiliary:true,rejectFirst:false,reconfigure:true,hevc:true,patchHost:true,patchViewer:true) }
    run("A 512 KiB HEVC IDR is paced, reassembled and committed byte-for-byte") { try exercise(udp:true,auxiliary:true,rejectFirst:false,reconfigure:false,largeIDR:true,hevc:true) }
    run("HEVC frames cross the independent TCP media connection") { try exercise(udp:false,auxiliary:true,rejectFirst:false,reconfigure:false,hevc:true,patchHost:true) }
+   run("HEVC frames recover an interrupted independent TCP video binding") {
+       try exercise(udp:false,auxiliary:true,rejectFirst:false,reconfigure:false,hevc:true,patchHost:true,interruptVideoBinding:true)
+   }
    run("HEVC frames cross framed shared TCP") { try exercise(udp:false,auxiliary:false,rejectFirst:false,reconfigure:false,hevc:true,patchViewer:true) }
    run("HEVC packets keep their codec on the legacy video message") { try exercise(udp:false,auxiliary:false,rejectFirst:false,reconfigure:false,legacy:true,hevc:true) }
    run("Authenticated UDP interactive fast lane delivers cursor positions and sequenced pointer moves with TCP fallback") {

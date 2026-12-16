@@ -289,6 +289,7 @@ public final class MediaSession: @unchecked Sendable {
     private var videoPeer: Peer?
     private var bulkPeer: Peer?
     private var videoBound = false
+    private var retriedVideoBinding = false
     private var bulkBound = false
     private var pendingAuxiliary: [ObjectIdentifier: Peer] = [:]
     private var timer: DispatchSourceTimer?
@@ -1183,12 +1184,16 @@ public final class MediaSession: @unchecked Sendable {
         peer.onClose = { [weak self, weak peer] reason in
             previousClose?(reason)
             guard let self, let peer else { return }
+            let retryable = peer.closeIsRetryable && !peer.closeIsSecurityFailure && peer.closeOutboundProxyFailure == nil
             self.queue.async { [weak self, weak peer] in
                 guard let self, let peer, !self.stopped else { return }
                 self.pendingAuxiliary.removeValue(forKey: ObjectIdentifier(peer))
                 if self.videoPeer === peer {
+                    let interruptedBind = !self.videoBound && retryable
                     self.videoPeer = nil; self.videoBound = false
-                    if self.side == .viewer, self.active?.path == .tcp || self.transaction?.path == .tcp {
+                    if self.side == .viewer, interruptedBind, self.transportEpoch == 0 {
+                        self.retryInitialVideoBinding()
+                    } else if self.side == .viewer, self.active?.path == .tcp || self.transaction?.path == .tcp {
                         self.abortTransaction(retry: false); self.beginSwitch(.shared, cause: .auxiliaryClosed)
                     } else if self.side == .host { self.requestRecovery() }
                 }
@@ -1219,6 +1224,20 @@ public final class MediaSession: @unchecked Sendable {
                     peer.close("媒体通道绑定超时")
                 }
             }
+        }
+    }
+
+    // A short-lived socket can close before the host binds the video role.
+    // Reuse the existing startup budget and the original one-use grant. Never
+    // reopen a bound role or hold up a verified UDP path for the retry.
+    private func retryInitialVideoBinding() {
+        let remaining = fallbackAt - SessionClock.now
+        guard remaining > 0, !retriedVideoBinding, !paused, !configurationSuspended else { return }
+        retriedVideoBinding = true
+        openAuxiliary(.video)
+        queue.asyncAfter(deadline: .now() + remaining) { [weak self] in
+            guard let self, !self.stopped, !self.videoBound else { return }
+            self.videoPeer?.close("媒体通道重新绑定超时")
         }
     }
 
