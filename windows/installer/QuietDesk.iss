@@ -552,6 +552,7 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   StartupCommand: String;
+  ExitCode: Integer;
 begin
   if CurUninstallStep = usUninstall then
   begin
@@ -559,6 +560,11 @@ begin
       RaiseException('另一个受管安装或卸载正在进行，请稍后重试。');
     if not ManagedPathIsSafe or FileExists(ExpandConstant('{app}\.managed-update\pending.json')) then
       RaiseException('安装状态需要恢复。请先运行签名的受管版安装包，再重试卸载。');
+    { Best effort: removes this computer from the account's devices. The service helper
+      deletes the local sign-in either way. }
+    if DirExists(ExpandConstant('{app}\UnattendedState')) then
+      Exec(ExpandConstant('{app}\{#AppExe}'), '--unattended-setup disable', ExpandConstant('{app}'),
+           SW_HIDE, ewWaitUntilTerminated, ExitCode);
     if (FileExists(ExpandConstant('{app}\' + ManagedServiceExe)) or RegKeyExists(HKLM, ManagedServiceKey)) and
        not RunServiceSetup(ExpandConstant('{app}'), '--uninstall') then
       RaiseException('无法停止或移除受管服务。安装文件已保留，请让管理员处理服务冲突后重试卸载。');
