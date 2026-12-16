@@ -521,6 +521,19 @@ private struct HostSessionLifecycleChecks {
                     "Raising overlapping documents must require a unique match")
         let group = MacApplicationLayout.resolve(pid: 7, windowID: nil, display: screen, windows: [a, b, cover])!
         let single = MacApplicationLayout.resolve(pid: 7, windowID: 5, display: screen, windows: [a, b])!
+        var geometry = MacApplicationSources.CaptureGeometry()
+        let border = MacApplicationLayout(pid: a.pid, windowID: a.id, display: screen, bounds: a.bounds.insetBy(dx: -1, dy: -1))
+        try require(!geometry.ready(border, captureFrame: border.bounds)
+                    && !geometry.ready(single, captureFrame: a.bounds)
+                    && !geometry.ready(single, captureFrame: border.bounds)
+                    && !geometry.ready(single, captureFrame: a.bounds)
+                    && geometry.ready(single, captureFrame: a.bounds),
+                    "An activating browser bound input to an animation frame or mismatched video")
+        try require(!geometry.ready(nil, captureFrame: .zero)
+                    && !geometry.ready(single, captureFrame: a.bounds)
+                    && !geometry.ready(group, captureFrame: b.bounds)
+                    && geometry.ready(group, captureFrame: a.bounds),
+                    "A missing window or a switch to the application crop reused stale geometry")
         try require(group.crop == CGRect(x: 100, y: 200, width: 1700, height: 700), "Incorrect display-local union or clipping")
         try require(single.bounds == a.bounds && single.crop == nil, "Window scope accidentally bound to a display crop")
         try require(MacApplicationLayout.resolve(pid: 7, windowID: 5, display: screen, windows: [b, cover]) == nil,

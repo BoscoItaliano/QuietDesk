@@ -10875,12 +10875,12 @@ final class DeskModel: ObservableObject, Identifiable {
                     } else { return }
                     let prepared = try await MacApplicationSources.prepare(target,
                         preferredDisplay: before?.displayID ?? desktop.id, settings: settings,
-                        viewport: host.videoViewport, waitForLaunch: launch)
+                        viewport: host.videoViewport, waitForLaunch: launch) {
+                            request?.activate == true && current() && policy.revision == revision
+                                && self.applicationAccess(host, control: true)
+                        }
                     next = prepared.0
                     plan = prepared.1
-                    if request?.activate == true, current(), policy.revision == revision, self.applicationAccess(host, control: true) {
-                        target.activate(in: prepared.0.input.layout)
-                    }
                 }
                 guard current() else { return }
                 guard self.applicationAccess(host), revision == policy.revision else { throw DeskError.invalid("应用授权已变化") }
