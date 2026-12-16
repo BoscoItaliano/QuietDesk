@@ -5,22 +5,24 @@ import QuietDeskCore
 
 /// Whether this login session is the one on the display and its screen is locked.
 enum ScreenLockState {
+    /// Set once at launch by the login-window host.
+    nonisolated(unsafe) static var atLoginWindow = false
     // The login window is the console and has no lock of its own; only the unattended password admits anyone there.
     static var isLockedOnConsole: Bool {
-        if LoginWindowHost.active { return false }
+        if atLoginWindow { return false }
         let session = CGSessionCopyCurrentDictionary() as? [String: Any]
         return isLocked(session) && session?["kCGSSessionOnConsoleKey"] as? Bool == true
     }
 
     static var isUnlockedOnConsole: Bool {
-        if LoginWindowHost.active { return true }
+        if atLoginWindow { return true }
         let session = CGSessionCopyCurrentDictionary() as? [String: Any]
         return session?["kCGSSessionOnConsoleKey"] as? Bool == true && !isLocked(session)
     }
 
     /// This login session owns the display, locked or not; false after Fast User Switching to another user.
     static var isOnConsole: Bool {
-        if LoginWindowHost.active { return true }
+        if atLoginWindow { return true }
         return (CGSessionCopyCurrentDictionary() as? [String: Any])?["kCGSSessionOnConsoleKey"] as? Bool == true
     }
 
