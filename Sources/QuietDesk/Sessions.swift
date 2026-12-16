@@ -244,7 +244,8 @@ final class HostSession {
             let ready = ready && peer != nil
             snapshot.sessionReady = ready
             snapshot.canInject = ready && canControl && !pauseBlocksInput && pauseTask == nil && displayTask == nil && !approvalBlocksInput
-            if applications.needsSelection || applications.awaitingBinding || (applications.scoped && paused) { snapshot.canInject = false }
+            if applications.needsSelection || applications.awaitingBinding || applications.active?.focused == false
+                || (applications.scoped && paused) { snapshot.canInject = false }
             snapshot.desktopActionRunning = desktopActionTask != nil
             snapshot.permissions = tools?.gate
             snapshot.application = applications.active?.input

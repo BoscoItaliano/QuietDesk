@@ -104,6 +104,18 @@ private struct HostSessionLifecycleChecks {
         let apps = host.applications
         try require(apps.needsSelection && apps.scoped && !host.inputGate.snapshot().canInject,
                     "The picker granted desktop input")
+        let rect = CGRect(x: 0, y: 0, width: 800, height: 480)
+        let layout = MacApplicationLayout(pid: 7, windowID: 42, display: rect, bounds: rect)
+        let scope = MacApplicationInput(layout: layout, active: { true }, deliver: { _ in })
+        let target = MacApplicationSources.Target(owner: .current, name: "Fixture", windowID: 42, title: "Chat", approval: nil)
+        apps.active = .init(target: target, input: scope, displayID: 1, focused: true)
+        for focused in [true, false, true] {
+            apps.active?.focused = focused
+            host.syncInput(ready: true, approvalBlocksInput: false)
+            try require(host.inputGate.snapshot().canInject == focused, "Host input did not follow the selected window's focus")
+        }
+        apps.active = nil
+        host.syncInput(ready: true, approvalBlocksInput: false)
         try require(apps.accepts(.select) && apps.accepts(.list) && !apps.accepts(.desktop),
                     "A restricted viewer can return to desktop")
         for kind: MessageKind in [.desktopActionRequest, .sessionUnlockRequest, .clipboard, .clipboardSettings,
@@ -551,12 +563,27 @@ private struct HostSessionLifecycleChecks {
                     "Input source selection did not follow keyboard focus")
         let controls = MacApplicationWindow(id: 10, pid: 7, bounds: CGRect(x: -1694, y: 106, width: 66, height: 20), layer: 0)
         let outside = MacApplicationWindow(id: 11, pid: 7, bounds: CGRect(x: -450, y: 0, width: 66, height: 20), layer: 0)
-        try require(single.keyboardWindow(in: [controls, a], confirmFocus: { true }) == a
+        try require(single.keyboardWindow(in: [controls, a], confirmFocus: { $0 == [controls.bounds] }) == a
                     && single.keyboardWindow(in: [controls, a], confirmFocus: nil) == nil
-                    && single.keyboardWindow(in: [controls, a], confirmFocus: { false }) == nil
-                    && single.keyboardWindow(in: [controls, b, a], confirmFocus: { true }) == nil
-                    && single.keyboardWindow(in: [outside, a], confirmFocus: { true }) == nil,
+                    && single.keyboardWindow(in: [controls, a], confirmFocus: { _ in false }) == nil
+                    && single.keyboardWindow(in: [controls, b, a], confirmFocus: { _ in true }) == nil
+                    && single.keyboardWindow(in: [outside, a], confirmFocus: { _ in true }) == nil,
                     "An overlay needs a real focused document, without skipping a sibling")
+        let panel = MacApplicationWindow(id: 12, pid: 7, bounds: a.bounds.insetBy(dx: 60, dy: 48), layer: 0)
+        let coincident = MacApplicationWindow(id: 13, pid: 7, bounds: a.bounds, layer: 0)
+        let dialog = AX.State(identity: .init(title: "Dialog", bounds: panel.bounds), minimized: false, canUnminimize: false)
+        for title in ["Chat A", "Chat B", "New tab - Browser", ""] {
+            let focused = AX.State(identity: .init(title: title, bounds: a.bounds), minimized: false, canUnminimize: false)
+            try require(single.keyboardWindow(in: [panel, controls, a], confirmFocus: { overlays in
+                AX.focusIndex(bounds: a.bounds, overlays: overlays, windows: [focused]) == 0
+            }) == a, "A title change or decoration invalidated the focused document")
+            try require(AX.focusIndex(bounds: a.bounds, overlays: [panel.bounds], windows: [focused, dialog]) == nil
+                        && AX.focusIndex(bounds: a.bounds, overlays: [controls.bounds], windows: [focused, sibling]) == nil
+                        && single.keyboardWindow(in: [controls, a, coincident], confirmFocus: { _ in true }) == nil,
+                        "A sibling or a real dialog bypassed window isolation")
+        }
+        try require(!single.permits(tap, windows: [panel, a], hitTest: { _ in panel.id }),
+                    "Keyboard focus allowed a pointer event through an overlay")
         try require(!single.permits(tap, windows: [controls, a], hitTest: { _ in controls.id }),
                     "A title-bar decoration received a click meant for the document")
         let changed = MacApplicationWindow(id: a.id, pid: a.pid, bounds: a.bounds.offsetBy(dx: 1, dy: 0), layer: a.layer)

@@ -411,7 +411,7 @@ final class MacApplicationSources {
                 if geometry.ready(layout, captureFrame: window.frame) {
                     let plan = try ScreenStreamer.prepareApplication(window: window, display: display, crop: layout.crop,
                                                                      settings: settings, viewport: viewport)
-                    let input = MacApplicationInput.live(owner: target.owner, layout: layout, title: target.title)
+                    let input = MacApplicationInput.live(owner: target.owner, layout: layout)
                     let active = Active(target: target, input: input, displayID: display.displayID,
                                         focused: target.owner.isActive && input.isFocused(in: windows))
                     return (active, plan)

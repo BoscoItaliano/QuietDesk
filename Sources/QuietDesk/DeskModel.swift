@@ -10965,20 +10965,24 @@ final class DeskModel: ObservableObject, Identifiable {
                 guard !host.applications.switching else { continue }
                 let updated = MacApplicationLayout.resolve(pid: layout.pid, windowID: layout.windowID,
                                                             display: layout.display, windows: windows)
+                // A new capture binding suspends input itself. A move or resize is not evidence
+                // of a focus change, and the new binding will report its own verified focus.
+                if updated != layout, !host.applications.awaitingBinding, host.displayTask == nil, host.pauseTask == nil, !host.paused {
+                    self.switchHostApplication(nil, peer: peer)
+                    continue
+                }
                 let focused = active.target.owner.isActive && updated == layout && active.input.isFocused(in: windows)
                 // A Chinese input source can need a brief trip through our focus panel.
                 // Window replacement and access revocation must still take effect immediately.
                 if updated == layout && host.inputGate.snapshot().switchingApplicationInputSource { continue }
                 if focused != host.applications.active?.focused {
-                    if !focused { host.suspendInput() }
                     host.applications.active?.focused = focused
+                    self.syncHostInputGate(host)
+                    if !focused { host.suspendInput() }
                     if let selection = host.applications.active?.selection,
                        let message = try? RemoteApplicationResponse.state(selection, id: nil).message() {
                         peer.send(message)
                     }
-                }
-                if updated != layout, !host.applications.awaitingBinding, host.displayTask == nil, host.pauseTask == nil, !host.paused {
-                    self.switchHostApplication(nil, peer: peer)
                 }
             }
         }
