@@ -77,7 +77,7 @@ func (s *Service) CheckInstance(ctx context.Context, id string) (Instance, error
 			return err
 		}
 		if wasAvailable != s.available(item.Instance) {
-			return s.changed(ctx, tx, id)
+			return s.changed(ctx, tx, id, false)
 		}
 		return nil
 	})

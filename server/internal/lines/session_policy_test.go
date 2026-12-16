@@ -12,7 +12,7 @@ func TestPolicyJournalPromotesReadBackBeforeStagingNextWrite(t *testing.T) {
 	item := install(t, s, head, 4, 8)
 	owner := addDevice(t, db, 1)
 	enroll(t, s, owner)
-	users, err := s.userNames(t.Context(), item.ID)
+	users, err := s.policyUsers(t.Context(), item)
 	if err != nil {
 		t.Fatal(err)
 	}

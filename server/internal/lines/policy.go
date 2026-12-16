@@ -55,10 +55,14 @@ func makePolicy(isolation string, users []string, grants []Grant) string {
 	return string(data)
 }
 
-func (s *Service) userNames(ctx context.Context, id string) ([]string, error) {
+func (s *Service) policyUsers(ctx context.Context, item Instance) ([]string, error) {
+	// Retain assignments for re-enabling, but revoke even same-account access while disabled.
+	if !item.Enabled {
+		return nil, nil
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT hs_user_name FROM account_hs WHERE instance_id=?1 AND hs_user_id NOT LIKE 'pending:%'
 		UNION SELECT user_name FROM hs_migrations WHERE source_id=?1 AND active=1
-		UNION SELECT user_name FROM hs_migrations WHERE target_id=?1 AND active=0 AND target_user_id NOT LIKE 'pending:%' ORDER BY 1`, id)
+		UNION SELECT user_name FROM hs_migrations WHERE target_id=?1 AND active=0 AND target_user_id NOT LIKE 'pending:%' ORDER BY 1`, item.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -123,7 +127,7 @@ func (s *Service) SetGrants(ctx context.Context, id string, grants []Grant) (uin
 	if err != nil {
 		return 0, err
 	}
-	if len(grants) > 0 && (!item.GrantsEnabled || len(grants) > item.MaxActiveGrants) {
+	if len(grants) > 0 && (!item.Enabled || !item.GrantsEnabled || len(grants) > item.MaxActiveGrants) {
 		return 0, errors.New("Headscale temporary authorizations are unavailable")
 	}
 	sorted := slices.Clone(grants)
@@ -235,7 +239,7 @@ func (s *Service) applyPolicy(ctx context.Context, id string, grants []Grant) ([
 	if err != nil {
 		return nil, err
 	}
-	users, err := s.userNames(ctx, id)
+	users, err := s.policyUsers(ctx, item.Instance)
 	if err != nil {
 		return nil, err
 	}

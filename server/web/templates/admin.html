@@ -102,7 +102,7 @@
 <button class="danger" name="action" value="delete" data-confirm="删除账号、关联设备及其拥有的组织？">删除账号</button></form></section></div>{{end}}
 {{define "networks"}}{{$d:=.Data}}
 {{template "headscale-docker-enrollment" .}}
-{{if $d.Instances}}<section class="panel">
+{{if $d.Instances}}<section class="panel" id="network-routing">
 <div class="panel-head">
   <div><h2>节点调度模式</h2><p class="panel-sub">支持接入多个自建 Headscale 节点；自动模式按主控与被控双端实测延迟自动选最优节点，固定模式指定使用单个节点</p></div>
   <span class="badge {{if eq $d.RoutingMode "fixed"}}badge-accent{{else}}badge-ok{{end}}">{{if eq $d.RoutingMode "fixed"}}固定节点{{else}}自动择优{{end}}</span>
@@ -120,7 +120,7 @@
 <div class="check-row span-all"><label class="checkbox">
 <input type="checkbox" name="allowClientOverride"{{if $d.AllowClientOverride}} checked{{end}}>允许客户端在「账号线路」中单独切换自动 / 固定节点</label></div>
 <div class="form-actions"><span class="foot-note">保存后将实时推送至在线客户端；关闭客户端自选后所有设备统一遵循此模式。</span><button name="action" value="routing">保存调度模式</button></div></form></section>{{end}}
-<section class="panel record-panel"><div class="panel-head"><div><h2>公共组网实例</h2><p class="panel-sub">查看账号分配、节点容量与健康。</p></div><a class="btn-secondary btn-sm" href="/admin/networks#edit-network">接入 Headscale</a></div>
+<section class="panel record-panel"><div class="panel-head"><div><h2>公共组网实例</h2><p class="panel-sub">停止新分配后，已有账号仍可使用。停用实例会阻止所有账号通过该实例互通，并保留账号和节点记录。</p></div><a class="btn-secondary btn-sm" href="/admin/networks#edit-network">接入 Headscale</a></div>
 <div class="table-wrap inset-table" tabindex="0" role="region" aria-label="公共组网实例">
 <table class="networks-table has-actions">
 <thead>
@@ -130,8 +130,10 @@
 <th>健康与密钥</th>
 <th class="col-actions">操作</th></tr></thead>
 <tbody>{{range $instance := $d.Instances}}
+{{$fixed := and (eq $d.RoutingMode "fixed") (eq $d.FixedNodeID .ID)}}
 <tr>
-<td><strong>{{.Name}}</strong><small class="mono">{{.ControlURL}}</small>{{if and (eq $d.RoutingMode "fixed") (eq $d.FixedNodeID .ID)}}<small class="badge badge-accent">{{if $d.AllowClientOverride}}默认固定节点{{else}}强制固定节点{{end}}</small>{{end}}{{if .Drain}}<small class="badge badge-warn">已停止分配</small>{{end}}</td>
+<td><strong>{{.Name}}</strong><small class="mono">{{.ControlURL}}</small>{{if $fixed}}<small class="badge badge-accent">{{if $d.AllowClientOverride}}默认固定节点{{else}}强制固定节点{{end}}</small>{{end}}
+{{if not .Enabled}}<small>已保留账号和节点记录{{if .Drain}}，启用后仍停止新分配{{end}}</small>{{else if .Drain}}<small class="badge badge-warn">仅限已分配账号</small>{{end}}</td>
 <td class="capacity-cell"><div class="cap-line"><span>{{.OccupiedAccounts}} / {{.MaxAccounts}} 账号</span></div>
 <progress class="meter{{if ge .OccupiedAccounts .MaxAccounts}} meter-danger{{else if .CapacityWarning}} meter-warn{{end}}" value="{{.OccupiedAccounts}}" max="{{.MaxAccounts}}" aria-label="{{.Name}}账号容量"></progress>{{if .ReservedAccounts}}<small>其中迁移保留 {{.ReservedAccounts}}</small>{{end}}<div class="cap-line"><span>{{.Health.Nodes}} / {{.MaxNodes}} 节点</span></div>
 <progress class="meter{{if ge .Health.Nodes .MaxNodes}} meter-danger{{else if .CapacityWarning}} meter-warn{{end}}" value="{{.Health.Nodes}}" max="{{.MaxNodes}}" aria-label="{{.Name}}节点容量"></progress>{{if or (ge .OccupiedAccounts .MaxAccounts) (ge .Health.Nodes .MaxNodes)}}<small class="badge badge-danger">容量已满</small>{{end}}<small>{{if .GrantsEnabled}}有效互通授权 {{index $d.GrantCounts .ID}} / {{.MaxActiveGrants}}{{else}}临时互通授权已关闭{{end}}</small></td>
@@ -141,7 +143,11 @@
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
 <input type="hidden" name="id" value="{{.ID}}"><a class="btn-secondary btn-sm" href="/admin/networks?id={{.ID}}#edit-network">编辑</a>
 <button class="secondary btn-sm" name="action" value="check">自检</button>
-{{if .Drain}}<button class="secondary btn-sm" name="action" value="resume">恢复分配</button>{{else}}<button class="secondary btn-sm" name="action" value="drain">停止分配</button>{{end}}
+{{if .Enabled}}
+{{if .Drain}}<button class="secondary btn-sm" name="action" value="resume">恢复新分配</button>{{else}}<button class="secondary btn-sm" name="action" value="drain">停止新分配</button>{{end}}
+{{if $fixed}}<a class="btn-secondary btn-sm" href="#network-routing">停用前先更改固定节点</a>{{else}}
+<button class="secondary btn-sm" name="action" value="disable" data-confirm="停用「{{.Name}}」？所有账号都将无法通过此实例互通，现有连接可能中断。账号和节点记录会保留。">停用实例</button>{{end}}
+{{else}}<button class="secondary btn-sm" name="action" value="enable" data-confirm="启用「{{.Name}}」？{{if .Drain}}将仅恢复已分配账号的访问。{{else}}将恢复已有账号的访问和新账号分配。{{end}}">启用实例</button>{{end}}
 <button class="danger btn-sm" name="action" value="delete" data-confirm="删除此公共网络实例？">删除</button></form></td></tr>
 {{range .Health.Orphans}}
 <tr>
@@ -178,7 +184,7 @@
 <label>临时放行上限
 <input type="number" name="maxActiveGrants" min="0" value="{{$d.Form.MaxActiveGrants}}" required></label>
 <div class="check-row span-all"><label class="checkbox">
-<input type="checkbox" name="enabled"{{if $d.Form.Enabled}} checked{{end}}>启用实例</label>
+<input type="checkbox" name="enabled"{{if $d.Form.Enabled}} checked{{end}}>启用实例（取消后所有账号均无法通过此实例互通）</label>
 <label class="checkbox">
 <input type="checkbox" name="grantsEnabled"{{if $d.Form.GrantsEnabled}} checked{{end}}>允许临时互通授权</label>
 <label class="checkbox">

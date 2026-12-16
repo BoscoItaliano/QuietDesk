@@ -191,4 +191,30 @@ func TestMultiPublicNodesWebAdminAndSessionRouting(t *testing.T) {
 	}
 	signed[wire.OKResponse](t, viewer, http.MethodPost, "/sessions/"+offerLocked.Session+"/end",
 		wire.EndSessionRequest{Result: wire.SessionOK}, http.StatusOK)
+
+	// A rejected change to the fixed instance must leave the upstream ACL intact.
+	before := headWest.Policy()
+	disable := func(id string) string {
+		t.Helper()
+		return phaseRequest(browser, "/admin/networks", url.Values{"action": {"disable"}, "id": {id}}, http.StatusOK).body
+	}
+	if !strings.Contains(disable(instWest.ID), "请先更改调度模式") || headWest.Policy() != before {
+		t.Fatal("attempt to disable the fixed instance was not rejected before changing its policy")
+	}
+	phaseRequest(browser, "/admin/networks", url.Values{"action": {"routing"}, "routingMode": {"auto"}}, http.StatusOK)
+	for _, id := range []string{instEast.ID, instWest.ID} {
+		if !strings.Contains(disable(id), "实例已停用") {
+			t.Fatal("failed to disable public instance")
+		}
+	}
+	// Both devices still advertise the old addresses. Neither may be returned to a peer.
+	after := signed[wire.DirectoryResponse](t, peerSame, http.MethodGet, "/devices", nil, http.StatusOK)
+	if after.Rev <= dir.Rev {
+		t.Fatal("no directory revision after disabling the public instances")
+	}
+	for _, device := range after.Devices {
+		if len(device.Lines) != 0 {
+			t.Fatalf("disabled public lines remained in the directory: %+v", device.Lines)
+		}
+	}
 }

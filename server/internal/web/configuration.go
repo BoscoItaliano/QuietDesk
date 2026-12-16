@@ -71,6 +71,7 @@ func (w *Web) networks(response http.ResponseWriter, request *http.Request, sess
 		action := request.PostForm.Get("action")
 		var err error
 		var committed bool
+		message := "网络操作已完成"
 		switch action {
 		case "save":
 			var cfg lines.InstanceConfig
@@ -81,7 +82,14 @@ func (w *Web) networks(response http.ResponseWriter, request *http.Request, sess
 				saved, err = w.Lines.UpsertInstance(ctx, cfg, request.PostForm.Has("confirmPolicy"))
 				if err == nil {
 					id = saved.ID
+					message = instanceStatusMessage(saved)
 				}
+			}
+		case "enable", "disable":
+			var saved lines.Instance
+			saved, err = w.Lines.SetInstanceEnabled(ctx, id, action == "enable")
+			if err == nil {
+				message = instanceStatusMessage(saved)
 			}
 		case "check":
 			var checked lines.Instance
@@ -102,6 +110,11 @@ func (w *Web) networks(response http.ResponseWriter, request *http.Request, sess
 			err = w.Lines.ClearOrphan(ctx, id, collected(request, "node"))
 		case "drain", "resume":
 			err = w.Lines.SetDrain(ctx, id, action == "drain")
+			if action == "drain" {
+				message = "已停止分配新账号，已分配的账号仍可使用此实例。"
+			} else {
+				message = "已恢复分配新账号。"
+			}
 		case "routing":
 			allow := request.PostForm.Has("allowClientOverride")
 			actor := auth.Actor{AccountID: session.Account.ID, IP: w.ClientIP(request)}
@@ -116,7 +129,9 @@ func (w *Web) networks(response http.ResponseWriter, request *http.Request, sess
 		default:
 			err = badInput("请选择线路操作")
 		}
-		if errors.Is(err, lines.ErrPolicyConfirmation) {
+		if errors.Is(err, lines.ErrPolicyConfirmation) && (action == "enable" || action == "disable") {
+			page.Problem = "实例已有其他策略，启用状态未更改。请在「编辑」中核对策略后再保存。"
+		} else if errors.Is(err, lines.ErrPolicyConfirmation) {
 			data.RequiresConfirmation = true
 			page.Problem = "实例已有策略。确认覆盖后重新提交，新增实例时需要重新输入 API Key。"
 		} else if err != nil && !committed {
@@ -131,7 +146,7 @@ func (w *Web) networks(response http.ResponseWriter, request *http.Request, sess
 			} else if action == "migrate-batch" {
 				page.Message = "批量迁移已加入队列"
 			} else {
-				page.Message = "网络操作已完成"
+				page.Message = message
 			}
 		}
 	}
@@ -173,6 +188,16 @@ func (w *Web) networks(response http.ResponseWriter, request *http.Request, sess
 	}
 	page.Data = data
 	w.render(response, request, http.StatusOK, page)
+}
+
+func instanceStatusMessage(item lines.Instance) string {
+	if !item.Enabled {
+		return "实例已停用，所有账号均无法通过此实例互通。账号和节点记录已保留。"
+	}
+	if item.Drain {
+		return "实例已启用，仅限已分配的账号使用。"
+	}
+	return "实例已启用。"
 }
 
 type limitForm struct {

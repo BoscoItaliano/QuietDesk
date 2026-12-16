@@ -24,6 +24,69 @@ func addPublicNodesDevice(t *testing.T, db *sql.DB, n int) auth.Actor {
 	return actor
 }
 
+func TestDisabledPublicInstanceWithdrawsExistingAccess(t *testing.T) {
+	s, db := serviceFixture(t)
+	ctx := t.Context()
+	head := fakeInstance(t)
+	item := install(t, s, head, 8, 16)
+	multi, legacy := addPublicNodesDevice(t, db, 1), addDevice(t, db, 2)
+	for _, actor := range []auth.Actor{multi, legacy} {
+		enroll(t, s, actor)
+	}
+	allow := head.Policy()
+	if allow == `{"acls":[]}` {
+		t.Fatal("missing initial same-account access")
+	}
+	if err := s.SetDrain(ctx, item.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.EnrollInstance(ctx, addPublicNodesDevice(t, db, 3), item.ID); err == nil {
+		t.Fatal("a new account enrolled during drain")
+	}
+	if _, err := s.EnrollInstance(ctx, multi, item.ID); err != nil || head.Policy() != allow {
+		t.Fatalf("drain affected existing access: %v", err)
+	}
+	directoryRev := func() int64 {
+		t.Helper()
+		var rev int64
+		if err := db.QueryRowContext(ctx, "SELECT directory_rev FROM accounts WHERE id=?", multi.AccountID).Scan(&rev); err != nil {
+			t.Fatal(err)
+		}
+		return rev
+	}
+	before := directoryRev()
+	item.Enabled = false
+	if _, err := s.UpsertInstance(ctx, InstanceConfig{Instance: item}, false); err != nil {
+		t.Fatal(err)
+	}
+	if head.Policy() != `{"acls":[]}` {
+		t.Error("disabled instance still permits same-account traffic")
+	}
+	if directoryRev() <= before {
+		t.Error("assigned devices did not receive a directory change")
+	}
+	for _, actor := range []auth.Actor{multi, legacy} {
+		list, err := s.List(ctx, actor)
+		if err != nil || len(list.Lines) != 1 || list.Lines[0].Available || list.Lines[0].Reason != "disabled" {
+			t.Fatalf("disabled instance still offered: %+v %v", list, err)
+		}
+	}
+	if _, err := s.EnrollInstance(ctx, multi, item.ID); err == nil {
+		t.Fatal("multi-node device re-enrolled on disabled instance")
+	}
+	if _, err := s.Enroll(ctx, legacy); err == nil {
+		t.Fatal("legacy device re-enrolled on disabled instance")
+	}
+	if err := s.WaitForPolicy(ctx, item.ID, s.schedule(item.ID, nil, false)); err != nil || head.Policy() != `{"acls":[]}` {
+		t.Errorf("background policy refresh left access enabled: %v", err)
+	}
+	item.Enabled = true
+	restored, err := s.UpsertInstance(ctx, InstanceConfig{Instance: item}, false)
+	if err != nil || !restored.Drain || restored.AccountCount != 2 || head.Policy() != allow {
+		t.Fatalf("re-enabling did not restore original assignments, rules and drain: %v", err)
+	}
+}
+
 func TestMultiPublicNodesEnrollPolicyAndDualEndpointGrantSelection(t *testing.T) {
 	s, db := serviceFixture(t)
 	viewer := addPublicNodesDevice(t, db, 10)

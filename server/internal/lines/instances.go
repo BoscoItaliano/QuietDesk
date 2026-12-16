@@ -249,6 +249,33 @@ func (s *Service) UpsertInstance(ctx context.Context, cfg InstanceConfig, confir
 		rand.Read(id[:])
 		cfg.ID = hex.EncodeToString(id[:])
 	}
+	return s.saveInstanceLocked(ctx, cfg, old, confirmReplacePolicy)
+}
+
+// SetInstanceEnabled changes only availability, preserving the current settings and drain state.
+func (s *Service) SetInstanceEnabled(ctx context.Context, id string, enabled bool) (Instance, error) {
+	s.changes.Lock()
+	defer s.changes.Unlock()
+	old, err := instance(ctx, s.db, id)
+	if err != nil {
+		return Instance{}, err
+	}
+	cfg := InstanceConfig{Instance: old.Instance}
+	cfg.Enabled = enabled
+	return s.saveInstanceLocked(ctx, cfg, old, false)
+}
+
+func (s *Service) saveInstanceLocked(ctx context.Context, cfg InstanceConfig, old storedInstance, confirmReplacePolicy bool) (Instance, error) {
+	// SetPublicNetworkPolicy holds the same lock. Reject before changing upstream access.
+	if !cfg.Enabled && old.ID != "" {
+		settings, err := config.Read(ctx, s.db)
+		if err != nil {
+			return Instance{}, err
+		}
+		if settings.PublicNetwork.Mode == wire.PublicNetworkModeFixed && settings.PublicNetwork.FixedNodeID == cfg.ID {
+			return Instance{}, auth.Reject(wire.CodeNotAllowed, "该实例已设为公共网络固定节点，请先更改调度模式后再停用")
+		}
+	}
 	var duplicate bool
 	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM hs_instances
 		WHERE id<>? AND (control_url=? OR coalesce(management_url,control_url)=?))`,
@@ -291,7 +318,7 @@ func (s *Service) UpsertInstance(ctx context.Context, cfg InstanceConfig, confir
 			return Instance{}, ErrPolicyConfirmation
 		}
 	}
-	users, err := s.userNames(ctx, cfg.ID)
+	users, err := s.policyUsers(ctx, cfg.Instance)
 	if err != nil {
 		return Instance{}, err
 	}
@@ -330,15 +357,6 @@ func (s *Service) UpsertInstance(ctx context.Context, cfg InstanceConfig, confir
 		return Instance{}, err
 	}
 	err = store.Transaction(ctx, s.db, func(tx *sql.Tx) error {
-		if !cfg.Enabled {
-			settings, readErr := config.Read(ctx, tx)
-			if readErr != nil {
-				return readErr
-			}
-			if settings.PublicNetwork.Mode == wire.PublicNetworkModeFixed && settings.PublicNetwork.FixedNodeID == cfg.ID {
-				return auth.Reject(wire.CodeNotAllowed, "该实例已设为公共网络固定节点，请先更改调度模式后再停用")
-			}
-		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO hs_instances
 			(id,name,control_url,management_url,api_key,api_key_expires_at,max_accounts,max_nodes,
 			isolation,grants_enabled,max_active_grants,enabled,health_json,policy_hash)
@@ -353,7 +371,7 @@ func (s *Service) UpsertInstance(ctx context.Context, cfg InstanceConfig, confir
 		if err != nil {
 			return err
 		}
-		return s.changed(ctx, tx, cfg.ID)
+		return s.changed(ctx, tx, cfg.ID, old.Enabled != cfg.Enabled)
 	})
 	if err == nil && (!cfg.GrantsEnabled || !cfg.Enabled) {
 		s.schedule(cfg.ID, nil, true)
@@ -403,7 +421,7 @@ func (s *Service) DeleteInstance(ctx context.Context, id string) error {
 		} else if rows == 0 {
 			return sql.ErrNoRows
 		}
-		return s.changed(ctx, tx, id)
+		return s.changed(ctx, tx, id, false)
 	})
 }
 
@@ -419,23 +437,27 @@ func resourcesInUse(ctx context.Context, db store.DBTX, id string) (bool, error)
 	return used, err
 }
 
-func (s *Service) changed(ctx context.Context, tx *sql.Tx, id string) error {
+func (s *Service) changed(ctx context.Context, tx *sql.Tx, id string, refreshDirectory bool) error {
 	revision, err := bumpRevision(ctx, tx)
-	if err != nil {
+	if err != nil || s.events == nil {
 		return err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT account_id FROM account_hs WHERE instance_id=?
-		UNION SELECT a.id FROM accounts a
-		WHERE a.status='active' AND COALESCE(json_extract(a.perms_json,'$.platformNetwork'),1)=1
+	rows, err := tx.QueryContext(ctx, `SELECT a.id,h.instance_id IS NOT NULL FROM accounts a
+		LEFT JOIN account_hs h ON h.account_id=a.id AND h.instance_id=?
+		WHERE h.instance_id IS NOT NULL OR (a.status='active' AND COALESCE(json_extract(a.perms_json,'$.platformNetwork'),1)=1
 			AND EXISTS(SELECT 1 FROM devices d WHERE d.account_id=a.id AND d.status='active'
-				AND EXISTS(SELECT 1 FROM json_each(d.caps_json) WHERE value=?))`, id, wire.CapPublicNodes)
+				AND EXISTS(SELECT 1 FROM json_each(d.caps_json) WHERE value=?)))`, id, wire.CapPublicNodes)
 	if err != nil {
 		return err
 	}
-	var accounts []string
+	type recipient struct {
+		id       string
+		assigned bool
+	}
+	var accounts []recipient
 	for rows.Next() {
-		var account string
-		if err := rows.Scan(&account); err != nil {
+		var account recipient
+		if err := rows.Scan(&account.id, &account.assigned); err != nil {
 			rows.Close()
 			return err
 		}
@@ -447,8 +469,11 @@ func (s *Service) changed(ctx context.Context, tx *sql.Tx, id string) error {
 		return err
 	}
 	for _, account := range accounts {
-		if s.events != nil {
-			if err := s.events.Publish(ctx, tx, events.Notification{AccountID: account, Type: wire.EventLinesChanged, Data: wire.RevisionEvent{Rev: revision}}); err != nil {
+		if err := s.events.Publish(ctx, tx, events.Notification{AccountID: account.id, Type: wire.EventLinesChanged, Data: wire.RevisionEvent{Rev: revision}}); err != nil {
+			return err
+		}
+		if refreshDirectory && account.assigned {
+			if err := s.events.Publish(ctx, tx, events.Notification{AccountID: account.id, Type: wire.EventDirectoryChanged}); err != nil {
 				return err
 			}
 		}

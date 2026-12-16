@@ -45,10 +45,29 @@ func TestRealHeadscaleInstanceMigration(t *testing.T) {
 	if err := f.db.QueryRowContext(ctx, "SELECT hs_user_name FROM account_hs WHERE account_id=? AND instance_id=?", account.ID, source.ID).Scan(&oldUser); err != nil {
 		t.Fatal(err)
 	}
-	target := installMigrationNetwork(t, f, "Migration target", targetURL, targetKey)
 	if err := f.service.Lines.SetDrain(ctx, source.ID, true); err != nil {
 		t.Fatal(err)
 	}
+	cached := awaitLinePlan(t, viewer, hostBefore.Device.UUID, "platform").Routes[0]
+	assertPersonalEcho(t, viewer, hostBefore.Device.UUID, cached, echoes)
+	if _, err := f.service.Lines.SetInstanceEnabled(ctx, source.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, app := range []*nativeProcess{host, viewer} {
+		awaitNative(t, app, func(s kernel.Snapshot) bool {
+			return len(s.Lines) == 1 && s.Lines[0].State == "unavailable" && s.Lines[0].IP == ""
+		})
+	}
+	err = viewer.call("account.line.open", map[string]any{"line": cached.Line, "ip": cached.IP, "port": cached.Port}, nil)
+	if failure, ok := err.(kernel.Error); !ok || failure.Code != "no_route" {
+		t.Fatalf("expected no route to the cached endpoint on the disabled instance, got %v", err)
+	}
+	if restored, err := f.service.Lines.SetInstanceEnabled(ctx, source.ID, true); err != nil || !restored.Drain {
+		t.Fatal("failed to restore the drained instance", err)
+	}
+	assertPersonalEcho(t, viewer, hostBefore.Device.UUID, awaitLinePlan(t, viewer, hostBefore.Device.UUID, "platform").Routes[0], echoes)
+	t.Log("Drain kept existing connectivity, disable blocked the cached route, and re-enable restored authenticated traffic")
+	target := installMigrationNetwork(t, f, "Migration target", targetURL, targetKey)
 	const otherOwner = "migration-isolation"
 	otherAccount, err := f.service.Accounts.CreateAdmin(ctx, accounts.NewAccount{Username: otherOwner, Password: password})
 	if err != nil {

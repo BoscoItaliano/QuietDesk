@@ -262,8 +262,31 @@ func TestOpsConsoleProtectsDrainAndRetentionActions(t *testing.T) {
 	action := url.Values{"action": {"drain"}, "id": {net.ID}}
 	admin.post("/admin/networks", action, http.StatusForbidden)
 	root.post("/admin/networks", action, http.StatusForbidden)
-	if page := phaseRequest(root, "/admin/networks", action, http.StatusOK); !strings.Contains(page.body, "已停止分配") {
-		t.Fatal("draining assignment did not update the networks page")
+	page := phaseRequest(root, "/admin/networks", action, http.StatusOK)
+	if !strings.Contains(page.body, "已分配的账号仍可使用此实例") || !strings.Contains(page.body, "仅限已分配账号") ||
+		!strings.Contains(page.body, `value="disable" data-confirm=`) {
+		t.Fatal("drain did not distinguish existing access from disabling the instance")
+	}
+	signed[wire.LineEnrollResponse](t, client, http.MethodPost, "/lines/platform/enroll", wire.EmptyRequest{}, http.StatusOK)
+
+	disable := url.Values{"action": {"disable"}, "id": {net.ID}}
+	admin.post("/admin/networks", disable, http.StatusForbidden)
+	root.post("/admin/networks", disable, http.StatusForbidden)
+	upstream.FailWrites(1)
+	page = phaseRequest(root, "/admin/networks", disable, http.StatusOK)
+	if strings.Contains(page.body, "实例已停用") || !strings.Contains(page.body, "仅限已分配账号") {
+		t.Fatal("unsuccessful policy update was presented as a completed disable")
+	}
+	page = phaseRequest(root, "/admin/networks", disable, http.StatusOK)
+	if !strings.Contains(page.body, "实例已停用") || !strings.Contains(page.body, `value="enable"`) ||
+		strings.Contains(page.body, `value="resume"`) || !strings.Contains(page.body, "1 / 1 账号") {
+		t.Fatal("disabled instance did not retain its assignment or offered the wrong action")
+	}
+	fail(t, client, http.MethodPost, "/lines/platform/enroll", wire.EmptyRequest{}, wire.CodeLineUnavailable)
+	enable := url.Values{"action": {"enable"}, "id": {net.ID}}
+	page = phaseRequest(root, "/admin/networks", enable, http.StatusOK)
+	if !strings.Contains(page.body, "实例已启用，仅限已分配的账号使用") || !strings.Contains(page.body, `value="resume"`) {
+		t.Fatal("re-enabling an instance lost its drain setting")
 	}
 	signed[wire.LineEnrollResponse](t, client, http.MethodPost, "/lines/platform/enroll", wire.EmptyRequest{}, http.StatusOK)
 

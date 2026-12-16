@@ -58,6 +58,18 @@ func TestHeadscaleIntegration(t *testing.T) {
 	if err != nil || policy.Text != desired {
 		t.Fatal("combined self-isolation and temporary rule did not round trip", err)
 	}
+	if _, err := s.SetInstanceEnabled(ctx, i.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if policy, err := client.Policy(ctx); err != nil || policy.Text != `{"acls":[]}` || s.SessionGrantApplied(i.ID, "fixture") {
+		t.Fatal("disabling failed to remove self-access and the temporary grant", err)
+	}
+	if _, err := s.SetInstanceEnabled(ctx, i.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	if policy, err := client.Policy(ctx); err != nil || policy.Text != `{"acls":[{"action":"accept","src":["autogroup:member"],"dst":["autogroup:self:*"]}]}` {
+		t.Fatal("re-enabling must restore self-access without restoring the temporary grant", err)
+	}
 	if _, err := db.ExecContext(ctx, "DELETE FROM accounts WHERE id=?", device.AccountID); err != nil {
 		t.Fatal(err)
 	}
