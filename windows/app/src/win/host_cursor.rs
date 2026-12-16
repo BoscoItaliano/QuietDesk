@@ -191,6 +191,8 @@ impl CursorWorker {
             .name("cursor".into())
             .spawn(move || {
                 let _stage = super::crash_report::Stage::Cursor.enter();
+                // The first sample fails on a thread that is not on the input desktop yet.
+                crate::win::unattended::follow_input_desktop();
                 let mut sampler = match CursorSampler::new(output, target, &read_cursor) {
                     Ok(sampler) => sampler,
                     Err(error) => {
