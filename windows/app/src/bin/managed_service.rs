@@ -83,6 +83,16 @@ mod platform {
                 let _lock = setup::lock(&directory)?;
                 setup::apply(&directory, &std::env::current_exe()?)?;
             }
+            (Some("--setup-pause-unattended"), None) => {
+                // Restart Manager cannot close the boot service or its host, and Setup stops when it fails.
+                if quietdesk_windows::managed::pause_unattended()?.keep() {
+                    std::fs::write(unattended_marker()?, [])?;
+                }
+            }
+            (Some("--setup-resume-unattended"), None) => {
+                let _ = std::fs::remove_file(unattended_marker()?);
+                quietdesk_windows::managed::resume_unattended()?;
+            }
             (Some("--uninstall"), None) => {
                 let executable = installed_service_path(&std::env::current_exe()?)?;
                 let directory = executable.parent().ok_or("Missing managed installation directory")?;
@@ -94,6 +104,11 @@ mod platform {
             _ => return Err("Unknown managed service operation".into()),
         }
         Ok(())
+    }
+
+    /// Tells Setup that it stopped the unattended service and has to start it again.
+    fn unattended_marker() -> Result<std::path::PathBuf> {
+        Ok(std::env::current_exe()?.parent().ok_or("Missing setup directory")?.join("unattended-paused"))
     }
 
     fn service_main(_: Vec<OsString>) {

@@ -108,6 +108,22 @@ pub fn pause_unattended() -> windows_service::Result<UnattendedPause> {
     Ok(UnattendedPause(stop_unattended(&service)?.then_some(service)))
 }
 
+impl UnattendedPause {
+    /// Leaves the service stopped and reports whether this pause stopped it.
+    pub fn keep(mut self) -> bool {
+        self.0.take().is_some()
+    }
+}
+
+/// Starts the boot service again after `UnattendedPause::keep`.
+pub fn resume_unattended() -> windows_service::Result<()> {
+    let Some(service) = unattended_service(ServiceAccess::QUERY_STATUS | ServiceAccess::START)? else { return Ok(()) };
+    if service.query_status()?.current_state == ServiceState::Stopped {
+        service.start::<&str>(&[])?;
+    }
+    Ok(())
+}
+
 impl Drop for UnattendedPause {
     fn drop(&mut self) {
         if let Some(service) = &self.0 {

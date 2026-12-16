@@ -497,6 +497,11 @@ begin
     Result := '发现没有匹配服务注册的受管文件。请从“已安装的应用”卸载旧版或让管理员检查。';
     Exit;
   end;
+  { The unattended service and its host run from the desktop executable. Restart Manager
+    cannot close them, so stop the service before Setup looks for files in use. }
+  Result := '无法暂停开机无人值守服务。请稍后重试。';
+  if not RunServiceSetup(ExpandConstant('{tmp}'), '--setup-pause-unattended') then
+    Exit;
   if not RegKeyExists(HKLM64, ManagedUninstallKey) then
   begin
     Result := '无法登记受管版首次安装的恢复状态。';
@@ -509,6 +514,9 @@ end;
 
 procedure DeinitializeSetup;
 begin
+  { Also runs when Setup stops early, so a failed upgrade does not leave the computer unreachable. }
+  if FileExists(ExpandConstant('{tmp}\unattended-paused')) then
+    RunServiceSetup(ExpandConstant('{tmp}'), '--setup-resume-unattended');
   if FirstInstallMarked and not DirExists(ExpandConstant('{app}')) then
     ClearFirstInstallMarker;
 end;
