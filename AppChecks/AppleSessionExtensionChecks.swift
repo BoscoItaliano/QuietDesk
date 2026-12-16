@@ -184,6 +184,9 @@ struct AppleSessionExtensionChecks {
         let window = RemoteApplication.Window(title: "Synthetic window")
         let app = RemoteApplication(name: "Fixture", key: String(repeating: "f", count: 32), windows: [window])
         let closed = RemoteApplication(name: "Closed", key: String(repeating: "e", count: 32), windows: [])
+        let multiple = RemoteApplication(name: app.name, key: app.key, windows: [window, .init(title: "Second")])
+        try check(closed.pickerAction == .confirmLaunch && app.pickerAction == .open(window)
+                  && multiple.pickerAction == .chooseWindow, "Mac application row did not select the right scope")
         func lastRequest() throws -> RemoteApplicationRequest {
             guard let last = sent.last else { throw Failure(message: "No app request") }
             return try .read(last.payload)

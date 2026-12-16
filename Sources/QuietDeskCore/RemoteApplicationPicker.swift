@@ -8,6 +8,7 @@ public struct RemoteApplicationPicker: View {
     @State private var query = ""
     @State private var filter: Filter = .apps
     @State private var launch: RemoteApplication?
+    @State private var expandedID: UUID?
     private let close: () -> Void
 
     public init(viewer: RemoteApplicationViewer, close: @escaping () -> Void) {
@@ -28,6 +29,15 @@ public struct RemoteApplicationPicker: View {
     private func matches(_ text: String) -> Bool {
         let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return search.isEmpty || text.localizedStandardContains(search)
+    }
+
+    private var scopeHint: String {
+        if filter == .windows { return title("仅显示所选窗口。其他窗口和独立弹窗不会跟随。") }
+        #if os(macOS)
+        return title("点按应用打开独立窗口。多个窗口时可选其中一个或查看全部。")
+        #else
+        return title("显示应用在同一屏幕上的窗口。控制时需保持应用在前台。")
+        #endif
     }
 
     public var body: some View {
@@ -100,9 +110,7 @@ public struct RemoteApplicationPicker: View {
                     Text(title("正在切换画面…"))
                 }.font(.callout)
             } else {
-                Text(title(filter == .windows
-                           ? "仅显示所选窗口。其他窗口和独立弹窗不会跟随。"
-                           : "显示应用在同一屏幕上的窗口。控制时需保持应用在前台。"))
+                Text(scopeHint)
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -115,6 +123,8 @@ public struct RemoteApplicationPicker: View {
         .interactiveDismissDisabled(viewer.switching || viewer.needsSelection)
         .onAppear { if !viewer.busy { viewer.refresh() } }
         .onDisappear { viewer.dismiss() }
+        .onChange(of: filter) { _, _ in expandedID = nil }
+        .onChange(of: viewer.loading) { _, loading in if loading { expandedID = nil } }
         .onChange(of: viewer.confirmedSwitch) { _, id in if id != nil { close() } }
         .onChange(of: viewer.available) { _, value in if !value { close() } }
         .alert(title("在远端 Mac 打开应用？"), isPresented: Binding(
@@ -150,7 +160,25 @@ public struct RemoteApplicationPicker: View {
                             ForEach(app.windows.filter { matches(app.name) || matches($0.title) }) { window in
                                 row(app, window: window)
                             }
-                        } else { row(app, window: nil) }
+                        } else {
+                            row(app, window: nil)
+                            #if os(macOS)
+                            if expandedID == app.id {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    ForEach(app.windows) { window in row(app, window: window) }
+                                    Button { viewer.select(app) } label: {
+                                        Label(title("查看全部窗口"), systemImage: "rectangle.on.rectangle")
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .disabled(app.requiresRestore(nil) && !viewer.mayLaunch)
+                                    .padding(.vertical, 8)
+                                }
+                                .padding(.leading, 24)
+                                .padding(.trailing, 8)
+                                .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 9))
+                            }
+                            #endif
+                        }
                     }
                 }
             }
@@ -176,8 +204,17 @@ public struct RemoteApplicationPicker: View {
         }
         return HStack(spacing: 4) {
             Button {
+                if let window { viewer.select(app, window: window); return }
+                #if os(macOS)
+                switch app.pickerAction {
+                case .confirmLaunch: launch = app
+                case .open(let single): viewer.select(app, window: single)
+                case .chooseWindow: expandedID = expandedID == app.id ? nil : app.id
+                }
+                #else
                 if app.requiresLaunch { launch = app }
-                else { viewer.select(app, window: window) }
+                else { viewer.select(app) }
+                #endif
             } label: {
                 HStack(spacing: 12) {
                     ZStack {
@@ -197,7 +234,8 @@ public struct RemoteApplicationPicker: View {
                         Text(verbatim: detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
                     Spacer(minLength: 0)
-                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                    Image(systemName: expandedID == app.id && window == nil ? "chevron.down" : "chevron.right")
+                        .font(.caption).foregroundStyle(.tertiary)
                 }
                 .padding(.vertical, 7)
                 .contentShape(Rectangle())

@@ -73,6 +73,17 @@ public struct RemoteApplication: Codable, Equatable, Identifiable, Sendable {
     /// A locally registered application without an open window can be launched by a controller.
     public var requiresLaunch: Bool { windows.isEmpty }
 
+    #if os(macOS)
+    public enum PickerAction: Equatable {
+        case confirmLaunch, open(Window), chooseWindow
+    }
+
+    public var pickerAction: PickerAction {
+        if let only = windows.first, windows.count == 1 { return .open(only) }
+        return windows.isEmpty ? .confirmLaunch : .chooseWindow
+    }
+    #endif
+
     public func requiresRestore(_ window: Window?) -> Bool {
         if let window { return window.requiresRestore == true }
         return !windows.isEmpty && windows.allSatisfy { $0.requiresRestore == true }

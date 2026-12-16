@@ -187,7 +187,16 @@ private struct FocusedViewerSessionKey: FocusedValueKey {
     typealias Value = DeskModel
 }
 
+private struct FocusedAppPickerKey: FocusedValueKey {
+    typealias Value = () -> Void
+}
+
 private extension FocusedValues {
+    var appPicker: (() -> Void)? {
+        get { self[FocusedAppPickerKey.self] }
+        set { self[FocusedAppPickerKey.self] = newValue }
+    }
+
     var viewerSession: DeskModel? {
         get { self[FocusedViewerSessionKey.self] }
         set { self[FocusedViewerSessionKey.self] = newValue }
@@ -228,6 +237,7 @@ private struct RemoteControlCommands: Commands {
     @ObservedObject var models: DeskModels
     @ObservedObject var host: DeskModel
     @FocusedValue(\.viewerSession) private var focusedSession
+    @FocusedValue(\.appPicker) private var appPicker
 
     private var activeViewer: DeskModel {
         focusedSession ?? models.preferredCommandViewer
@@ -235,6 +245,9 @@ private struct RemoteControlCommands: Commands {
 
     var body: some Commands {
         CommandMenu("远程控制") {
+            if let appPicker {
+                Button(QuietDeskText.text("切换远程应用或窗口…"), action: appPicker)
+            }
             Button("释放控制") {
                 activeViewer.cancelRemoteTypedText()
                 activeViewer.releaseControlByChoice()
@@ -463,6 +476,8 @@ struct DeskView: View {
     }
     private var sessionLayout: Bool { isDedicatedSessionWindow || (model.mode == .viewer && viewerHasSession) }
     private var immersive: Bool { sessionLayout && model.isFullScreen }
+    private var independentWindow: Bool { sessionLayout && model.connected && model.viewerApplications.selection?.windowTitle != nil }
+    private var showsSessionBars: Bool { !immersive && !independentWindow }
     private var remoteTitle: String {
         if let app = model.viewerApplications.selection { return "\(app.name) · \(model.sessionWindowTitle)" }
         guard let id = model.displayWindowTarget,
@@ -499,14 +514,14 @@ struct DeskView: View {
                                           keptInFolder: keptInFolder)
     }
 
-    var body: some View {
+    private var sessionSurface: some View {
         Group {
             if sessionLayout {
                 VStack(spacing: 0) {
-                    if !immersive { windowedSessionToolbar }
-                    if updates.showBanner && !immersive { UpdateBanner(controller: updates) }
+                    if showsSessionBars { windowedSessionToolbar }
+                    if updates.showBanner && showsSessionBars { UpdateBanner(controller: updates) }
                     remoteContent
-                    if !immersive {
+                    if showsSessionBars {
                         Divider()
                         statusBar
                     }
@@ -525,6 +540,7 @@ struct DeskView: View {
         .background(
             WindowReader(
                 sessionChrome: sessionLayout && !immersive,
+                independentWindow: independentWindow,
                 immersiveFullScreen: sessionLayout,
                 restorable: !isDedicatedSessionWindow,
                 windowTitle: sessionLayout ? remoteTitle : "",
@@ -557,8 +573,25 @@ struct DeskView: View {
             .frame(width: 0, height: 0)
         )
         .focusedSceneValue(\.viewerSession, isDedicatedSessionWindow ? model : nil)
-        .frame(minWidth: 700, minHeight: 560)
+        .focusedSceneValue(\.appPicker, pickerAction)
+        .frame(minWidth: independentWindow ? 320 : 700, minHeight: independentWindow ? 200 : 560)
+        .onChange(of: independentWindow) { _, _ in model.refitAfterWindowModeChange() }
         .ignoresSafeArea(.all, edges: immersive ? .all : (sessionLayout ? .top : []))
+    }
+
+    private var pickerAction: (() -> Void)? {
+        guard sessionLayout, model.viewerApplications.available else { return nil }
+        return { openRemoteApplications() }
+    }
+
+    private var localUIPresented: Bool {
+        showOptions || showRemoteApplications || showCapsSettings || showTrafficStatistics || showSessionEffects
+            || showPortMapping || showTypeTextSheet || showFullScreenMenu || showEndSessionConfirmation
+            || showNewConnection || recordToRename != nil || routeBenchmarkRunner != nil
+    }
+
+    var body: some View {
+        sessionSurface
         .onChange(of: viewerHasSession) { _, activeSession in
             if activeSession, models.workspaceSection != .connect {
                 models.workspaceSection = .connect
@@ -682,7 +715,7 @@ struct DeskView: View {
                 }
             }
         }
-        .onChange(of: showOptions || showRemoteApplications || showCapsSettings || showTrafficStatistics || showSessionEffects || showPortMapping || showTypeTextSheet || showFullScreenMenu || showEndSessionConfirmation || showNewConnection || recordToRename != nil || routeBenchmarkRunner != nil) { _, presented in
+        .onChange(of: localUIPresented) { _, presented in
             updates.interfacePromptVisible = presented
             if !presented { model.resumeControlAfterLocalUI() }
         }
@@ -1338,10 +1371,12 @@ struct DeskView: View {
                     }
                 }
             }
-            Divider()
-            Button("高级设置…") {
-                model.releaseControlForLocalUI()
-                if immersive { showFullScreenMenu = true } else { showOptions = true }
+            if !independentWindow {
+                Divider()
+                Button("高级设置…") {
+                    model.releaseControlForLocalUI()
+                    if immersive { showFullScreenMenu = true } else { showOptions = true }
+                }
             }
         } label: {
             if compact {
@@ -1391,7 +1426,7 @@ struct DeskView: View {
     }
     /// The picture whose docked edge reveals the full-screen toolbar while auto-hide is enabled.
     private var fullScreenToolbarCanvas: ObjectIdentifier? {
-        immersive && !fullScreenToolbarAlwaysVisible ? ObjectIdentifier(model.canvas) : nil
+        immersive && !independentWindow && !fullScreenToolbarAlwaysVisible ? ObjectIdentifier(model.canvas) : nil
     }
 
     private var endCurrentSessionAction: () -> Void {
@@ -1522,10 +1557,10 @@ struct DeskView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay {
-            if model.controlling && !immersive { Rectangle().strokeBorder(DeskPalette.accent, lineWidth: 1).allowsHitTesting(false) }
+            if model.controlling && showsSessionBars { Rectangle().strokeBorder(DeskPalette.accent, lineWidth: 1).allowsHitTesting(false) }
         }
         .overlay {
-            if immersive && model.showFullScreenStatistics && !integratesCompactFullScreenMetricsInToolbar {
+            if immersive && !independentWindow && model.showFullScreenStatistics && !integratesCompactFullScreenMetricsInToolbar {
                 FullScreenStatusOverlay(
                     position: $model.fullScreenStatusPosition,
                     backgroundOpacity: model.fullScreenStatusBackgroundOpacity,
@@ -1598,7 +1633,7 @@ struct DeskView: View {
             .padding(12)
         }
         .overlay {
-            if immersive && fullScreenToolbarVisible {
+            if immersive && !independentWindow && fullScreenToolbarVisible {
                 FullScreenToolbarDock(
                     pinned: fullScreenToolbarAlwaysVisible,
                     reduceTransparency: reduceTransparency,
@@ -1753,6 +1788,22 @@ struct DeskView: View {
         }
         .onChange(of: fullScreenToolbarPosition, initial: true) { _, pos in
             fullScreenToolbar.position = pos
+        }
+        .modifier(ApplicationWindowControls(enabled: independentWindow, fullScreen: immersive) {
+            if model.supportsLiveSettings {
+                sessionQualityMenu(compact: true)
+                    .menuIndicator(.hidden)
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .accessibilityLabel(QuietDeskText.text("画质"))
+            }
+        })
+        .overlay(alignment: .center) {
+            if independentWindow, model.viewerApplications.selection?.focused == false, !model.viewerApplications.busy {
+                Button(QuietDeskText.text("应用已失去焦点，请重新选择"), action: openRemoteApplications)
+                    .padding(12)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+            }
         }
         .overlay(alignment: .topTrailing) {
             if showClipboardActivity {
@@ -3246,8 +3297,9 @@ private struct TrayView: View {
     }
 }
 
-private struct WindowReader: NSViewRepresentable {
+struct WindowReader: NSViewRepresentable {
     let sessionChrome: Bool
+    var independentWindow = false
     var immersiveFullScreen: Bool = false
     var restorable: Bool = true
     var windowTitle: String = ""
@@ -3258,6 +3310,7 @@ private struct WindowReader: NSViewRepresentable {
     func makeNSView(context: Context) -> Probe {
         let view = Probe()
         view.sessionChrome = sessionChrome
+        view.independentWindow = independentWindow
         view.immersiveFullScreen = immersiveFullScreen
         view.restorable = restorable
         view.windowTitle = windowTitle
@@ -3269,10 +3322,12 @@ private struct WindowReader: NSViewRepresentable {
     }
     func updateNSView(_ view: Probe, context: Context) {
         let propsChanged = view.sessionChrome != sessionChrome
+            || view.independentWindow != independentWindow
             || view.immersiveFullScreen != immersiveFullScreen
             || view.restorable != restorable
             || view.windowTitle != windowTitle
         view.sessionChrome = sessionChrome
+        view.independentWindow = independentWindow
         view.immersiveFullScreen = immersiveFullScreen
         view.restorable = restorable
         view.windowTitle = windowTitle
@@ -3289,6 +3344,7 @@ private struct WindowReader: NSViewRepresentable {
     }
     final class Probe: NSView {
         var sessionChrome = false
+        var independentWindow = false
         var immersiveFullScreen = false
         var restorable = true
         var windowTitle = ""
@@ -3299,8 +3355,13 @@ private struct WindowReader: NSViewRepresentable {
         private var enteringFullScreen = false
         private var observers: [NSObjectProtocol] = []
 
+        private var minimumSize: NSSize {
+            independentWindow ? NSSize(width: 320, height: 200) : NSSize(width: 720, height: 580)
+        }
+
         var needsChromeSync: Bool {
             guard let window else { return false }
+            if window.minSize != minimumSize { return true }
             if window.isRestorable != restorable { return true }
             if !windowTitle.isEmpty, window.title != windowTitle { return true }
             let inFullScreen = enteringFullScreen || window.styleMask.contains(.fullScreen)
@@ -3312,7 +3373,8 @@ private struct WindowReader: NSViewRepresentable {
                     || window.toolbar?.isVisible == true)
             }
             if sessionChrome {
-                return !window.styleMask.contains(.fullSizeContentView)
+                return window.standardWindowButton(.closeButton)?.isHidden != independentWindow
+                    || !window.styleMask.contains(.fullSizeContentView)
                     || !window.titlebarAppearsTransparent
                     || window.titleVisibility != .hidden
                     || window.titlebarSeparatorStyle != .none
@@ -3336,6 +3398,7 @@ private struct WindowReader: NSViewRepresentable {
 
         func applyWindowChrome() {
             guard let window else { return }
+            if window.minSize != minimumSize { window.minSize = minimumSize }
             if window.isRestorable != restorable { window.isRestorable = restorable }
             if !windowTitle.isEmpty, window.title != windowTitle { window.title = windowTitle }
             let inFullScreen = enteringFullScreen || window.styleMask.contains(.fullScreen)
@@ -3379,8 +3442,8 @@ private struct WindowReader: NSViewRepresentable {
             }
             for buttonType: NSWindow.ButtonType in [.closeButton, .miniaturizeButton, .zoomButton] {
                 if let button = window.standardWindowButton(buttonType) {
-                    if button.isHidden { button.isHidden = false }
-                    if button.superview?.isHidden == true { button.superview?.isHidden = false }
+                    if button.isHidden != independentWindow { button.isHidden = independentWindow }
+                    if !independentWindow && button.superview?.isHidden == true { button.superview?.isHidden = false }
                 }
             }
             reportLeadingInset(for: window)
@@ -3390,7 +3453,6 @@ private struct WindowReader: NSViewRepresentable {
             for observer in observers { NotificationCenter.default.removeObserver(observer) }
             observers.removeAll()
             guard let window else { return }
-            window.minSize = NSSize(width: 720, height: 580)
             enteringFullScreen = window.styleMask.contains(.fullScreen)
             applyWindowChrome()
             DispatchQueue.main.async { [weak self] in

@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 import QuietDeskCore
 @testable import QuietDesk
 
@@ -20,6 +21,7 @@ private struct MacViewerLifecycleChecks {
         }
         try checkInputOnlyWithdrawal()
         _ = NSApplication.shared
+        try checkIndependentWindow()
         UserDefaults.standard.set(false, forKey: "mediaTCPOnly")
         UserDefaults.standard.set(true, forKey: "autoReconnect")
         UserDefaults.standard.set(true, forKey: "relayEnabled")
@@ -43,6 +45,34 @@ private struct MacViewerLifecycleChecks {
 
     private static func require(_ condition: Bool, _ message: String) throws {
         if !condition { throw DeskError.invalid(message) }
+    }
+
+    private static func checkIndependentWindow() throws {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 650),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let probe = WindowReader.Probe()
+        probe.sessionChrome = true
+        window.contentView?.addSubview(probe)
+        let buttons: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+        for independent in [false, true, false] {
+            probe.independentWindow = independent
+            probe.applyWindowChrome()
+            try require(window.styleMask.contains(.fullSizeContentView) && window.titlebarAppearsTransparent
+                        && window.toolbar == nil && window.titleVisibility == .hidden
+                        && buttons.allSatisfy { window.standardWindowButton($0)?.isHidden == independent }
+                        && window.minSize.width == (independent ? 320 : 720),
+                        "Switching between a desktop and an independent window left stale chrome")
+        }
+        typealias Handle = ApplicationWindowControls<EmptyView>
+        let point = CGPoint(x: 180, y: 32)
+        try require(!Handle.showsHandle(at: point, previouslyVisible: false)
+                    && Handle.showsHandle(at: CGPoint(x: 150, y: 2), previouslyVisible: false)
+                    && Handle.showsHandle(at: point, previouslyVisible: true)
+                    && !Handle.showsHandle(at: nil, previouslyVisible: true),
+                    "The hidden quality handle should only open on the top edge")
+        print("PASS independent application chrome, window size, hover handle and desktop restoration")
     }
 
     private static func checkInputOnlyWithdrawal() throws {

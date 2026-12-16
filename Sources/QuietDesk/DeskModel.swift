@@ -11657,6 +11657,14 @@ final class DeskModel: ObservableObject, Identifiable {
         sessionWindowFit.attach(window: window, canvas: canvas, fitNow: connected)
     }
 
+    func refitAfterWindowModeChange() {
+        // Let the canvas take the space previously reserved for the bars before fitting its aspect.
+        DispatchQueue.main.async { [weak self] in
+            self?.canvas.window?.layoutIfNeeded()
+            self?.sessionWindowFit.pictureChanged()
+        }
+    }
+
     func attachWindow(_ window: NSWindow) {
         if mainWindow !== window, mode == .viewer {
             for observer in sessionFocusObservers { NotificationCenter.default.removeObserver(observer) }
