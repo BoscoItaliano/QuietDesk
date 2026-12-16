@@ -1453,6 +1453,9 @@ final class DeskModel: ObservableObject, Identifiable {
     private var remoteProvidesFileRootNames = false
     private var remoteReceivesAutomaticClipboard = true
     private var remoteClipboardFocusAware = false
+    private var remoteWantsCopyNotice = false
+    private var remoteLocalCopySerial: UInt64?
+    private var heldLocalCopySerial: UInt64 = 0
     private var lastClipboardReceivePreference: Bool?
     private var clipboardHandoffTask: Task<Void, Never>?
     private var clipboardFilePrompt: ClipboardFilePrompt?
@@ -11402,7 +11405,9 @@ final class DeskModel: ObservableObject, Identifiable {
         let receives = enabled && clipboardReceivesAutomaticUpdates
         peer.send(try Wire.json(.clipboardSettings, ClipboardPreference(enabled: enabled,
             session: clipboardSession, receivesAutomaticUpdates: receives, physicalFilePasteV1: remotePhysicalFilePaste ? true : nil,
-            fileRootNamesV1: remotePhysicalFilePaste ? true : nil)))
+            fileRootNamesV1: remotePhysicalFilePaste ? true : nil,
+            copyNoticeV1: mode == .viewer ? true : nil,
+            localCopySerial: mode != .viewer && heldLocalCopySerial > 0 ? heldLocalCopySerial : nil)))
         lastClipboardReceivePreference = receives
     }
 
@@ -11431,6 +11436,13 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         remoteReceivesAutomaticClipboard = preference.receivesAutomaticUpdates ?? true
         remoteClipboardFocusAware = preference.receivesAutomaticUpdates != nil
+        remoteWantsCopyNotice = preference.copyNoticeV1 == true
+        if mode == .viewer, let serial = preference.localCopySerial, serial != remoteLocalCopySerial {
+            // 被控端在本机操作远端期间有了更新的复制，之前在本机复制的旧内容不再覆盖它。
+            remoteLocalCopySerial = serial
+            viewerSession.directPaste.copiedRemotely()
+            clipboardSync?.discardLocalCopyOlderThanRemoteCopy()
+        }
     }
 
     private func pasteIntoCurrentWindow() -> Bool {
@@ -11565,6 +11577,12 @@ final class DeskModel: ObservableObject, Identifiable {
             sync.onDiagnostic = { [weak self, weak sync] event in
                 guard let self, let sync, self.clipboardSync === sync else { return }
                 self.recordClipboardDiagnostic(event)
+            }
+            sync.onHeldLocalCopy = { [weak self, weak sync, weak peer] in
+                guard let self, let sync, let peer, self.clipboardSync === sync, self.mode != .viewer,
+                      self.remoteWantsCopyNotice, self.connected else { return }
+                self.heldLocalCopySerial &+= 1
+                try? self.sendClipboardPreference(to: peer)
             }
             sync.onStatus = { [weak self, weak sync] message in
                 guard let self, let sync, self.clipboardSync === sync else { return }
@@ -12217,6 +12235,9 @@ final class DeskModel: ObservableObject, Identifiable {
         remoteProvidesFileRootNames = false
         remoteReceivesAutomaticClipboard = true
         remoteClipboardFocusAware = false
+        remoteWantsCopyNotice = false
+        remoteLocalCopySerial = nil
+        heldLocalCopySerial = 0
         endClipboardHandoff()
         lastClipboardReceivePreference = nil
         clipboardSession = nil

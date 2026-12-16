@@ -112,6 +112,11 @@ struct Preference {
     file_root_names_v1: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     provides_file_root_names_v1: Option<bool>,
+    /// 主控端声明：不接收自动更新期间也要得知被控端有了新的复制（只通知，不带内容）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copy_notice_v1: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_copy_serial: Option<u64>,
 }
 pub fn file_root_names(paths: &[PathBuf]) -> Option<Vec<String>> {
     if !(1..=MAX_PROMISED_FILE_ROOTS).contains(&paths.len()) {
@@ -230,6 +235,7 @@ struct State {
     local: Option<(u64, Kind)>,
     counting: Option<(u64, bool)>,
     published_token: Option<u64>,
+    copy_serial: u64,
     deferred_local: bool,
     local_manifest: Option<Manifest>,
     remote_manifest: Option<Manifest>,
@@ -258,6 +264,7 @@ impl State {
             local: None,
             counting: None,
             published_token: None,
+            copy_serial: 0,
             deferred_local: false,
             local_manifest: None,
             remote_manifest: None,
@@ -311,6 +318,8 @@ impl State {
                     physical_file_paste_v1: Some(true),
                     file_root_names_v1: None,
                     provides_file_root_names_v1: Some(true),
+                    copy_notice_v1: None,
+                    local_copy_serial: (self.copy_serial > 0).then_some(self.copy_serial),
                 },
             );
         }
@@ -411,6 +420,11 @@ impl State {
                 self.published_token = None;
                 if !self.active() {
                     return;
+                }
+                if kind.is_some() && self.role == Role::Host && !self.remote_receives() && self.remote.as_ref().is_some_and(|p| p.copy_notice_v1 == Some(true))
+                {
+                    self.copy_serial += 1;
+                    self.greet();
                 }
                 if self.incoming.as_ref().is_some_and(|t| t.begin.kind == Kind::Files && !t.waiting)
                     || self.applying.as_ref().is_some_and(|t| t.kind == Kind::Files)

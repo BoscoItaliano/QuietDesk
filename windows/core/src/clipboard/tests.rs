@@ -474,3 +474,40 @@ fn stale_or_unrequested_file_transfers_cannot_create_a_prompt_after_disable() {
     state.handle(begin(Revision { counter: m.counter + 2, origin: m.origin }, request.request_id));
     assert!(state.incoming.is_none() && state.effects.is_empty());
 }
+#[test]
+fn host_copy_is_announced_without_content_while_the_viewer_holds_automatic_updates() {
+    let root = std::env::temp_dir().join(format!("quietdesk-clipboard-test-{}", Uuid::new_v4()));
+    let mut host = State::new(Role::Host, root, true, true, Arc::new(storage::PortableStorage));
+    let session = Uuid::new_v4();
+    let settings = |notice: bool| {
+        let mut fields = json!({"session":session,"enabled":true,"fileApproval":true,"onDemandClipboard":true,"receivesAutomaticUpdates":false});
+        if notice {
+            fields["copyNoticeV1"] = json!(true);
+        }
+        raw(M::ClipboardSettings, fields)
+    };
+    let serials = |host: &mut State| -> Vec<Option<u64>> {
+        std::mem::take(&mut host.effects)
+            .into_iter()
+            .filter_map(|o| match o {
+                Output::Send(m) => {
+                    assert_eq!(m.kind, M::ClipboardSettings, "copy content must not leave the host");
+                    Some(m.read_json::<Value>().unwrap().get("localCopySerial").and_then(Value::as_u64))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    host.handle(settings(false));
+    assert_eq!(serials(&mut host), [None]);
+    host.handle(Input::LocalChanged { token: 1, kind: Some(Kind::Text) });
+    assert!(serials(&mut host).is_empty(), "peers that did not ask keep the old behaviour");
+    host.handle(settings(true));
+    host.handle(Input::LocalChanged { token: 2, kind: Some(Kind::Text) });
+    assert_eq!(serials(&mut host), [Some(1)]);
+    host.handle(Input::LocalChanged { token: 2, kind: Some(Kind::Text) });
+    host.handle(Input::LocalChanged { token: 3, kind: None });
+    assert!(serials(&mut host).is_empty());
+    host.handle(Input::LocalChanged { token: 4, kind: Some(Kind::Png) });
+    assert_eq!(serials(&mut host), [Some(2)]);
+}

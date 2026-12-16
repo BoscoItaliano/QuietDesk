@@ -485,6 +485,8 @@ final class ClipboardSync {
         .appendingPathComponent("\(AppDataLocation.folderName())/Clipboard", isDirectory: true)
     static let keptFilesNotice = "接收的文件已保存到接收目录，未放入剪贴板；保留了新的本机复制内容"
     var onStatus: ((String) -> Void)?
+    /// 对端暂不接收自动更新期间本机发生了新的复制；只用于通知对端，不读取内容。
+    var onHeldLocalCopy: (() -> Void)?
     var onFileTransferStarted: (() -> Void)?
     var onFileResult: ((ClipboardFileResult, Bool) -> Void)?
     var onFileOffer: ((ClipboardFileOffer?) -> Void)?
@@ -532,6 +534,7 @@ final class ClipboardSync {
     private var initialSeedChange: Int?
     // A copy made before taking control may still be waiting for activation or session resume.
     private var pendingLocalChange: Int?
+    private var noticedHeldChange: Int?
     private var pendingFileOffer: (id: UUID, change: Int, explicitDrop: Bool, source: ClipboardRevision?)?
     private var receivingFileID: UUID?
     private var receivingFileChange: Int?
@@ -867,13 +870,29 @@ final class ClipboardSync {
         forgetLocalCopy()
     }
 
+    /// 对端通知它那边有了更新的复制：本机更早、尚未粘贴过去的复制不再补发，粘贴使用对端自己的剪贴板。
+    func discardLocalCopyOlderThanRemoteCopy() {
+        guard running else { return }
+        let change = pasteboard.changeCount
+        initialSeedChange = nil
+        pendingLocalChange = nil
+        if change != deferredLocalChange { observedChange = change }
+        forgetLocalCopy()
+    }
+
     /// 本机明确发起的复制（截取远端画面）在操作远端期间也照常发送。
     func sendLocalCopy() {
         guard running else { return }
         let change = pasteboard.changeCount
         guard change != observedChange, change != deferredLocalChange else { return }
         pendingLocalChange = change
-        guard allowsAutomaticSending else { return }
+        guard allowsAutomaticSending else {
+            if noticedHeldChange != change {
+                noticedHeldChange = change
+                if !pasteboard.isRelayedFromOtherDevice { onHeldLocalCopy?() }
+            }
+            return
+        }
         sendCurrent()
     }
 

@@ -133,9 +133,14 @@ public struct ClipboardPreference: Codable {
     public let physicalFilePasteV1: Bool?
     public let fileRootNamesV1: Bool?
     public let providesFileRootNamesV1: Bool?
+    /// 主控端声明：操作远端期间也要得知被控端发生了新的复制（只通知，不带内容）。
+    public let copyNoticeV1: Bool?
+    /// 被控端在对方不接收自动更新期间每发生一次本机复制就递增。
+    public let localCopySerial: UInt64?
     public init(enabled: Bool, session: UUID? = nil, fileApproval: Bool? = true, receivesAutomaticUpdates: Bool? = nil,
                 chunkWindow: Bool? = true, decoupledFileTransfer: Bool? = true, onDemandClipboard: Bool? = true,
-                physicalFilePasteV1: Bool? = nil, fileRootNamesV1: Bool? = nil) {
+                physicalFilePasteV1: Bool? = nil, fileRootNamesV1: Bool? = nil,
+                copyNoticeV1: Bool? = nil, localCopySerial: UInt64? = nil) {
         self.enabled = enabled; self.session = session; self.fileApproval = fileApproval
         self.receivesAutomaticUpdates = receivesAutomaticUpdates
         self.chunkWindow = chunkWindow
@@ -144,6 +149,8 @@ public struct ClipboardPreference: Codable {
         self.physicalFilePasteV1 = physicalFilePasteV1
         self.fileRootNamesV1 = fileRootNamesV1
         self.providesFileRootNamesV1 = nil
+        self.copyNoticeV1 = copyNoticeV1
+        self.localCopySerial = localCopySerial
     }
 }
 

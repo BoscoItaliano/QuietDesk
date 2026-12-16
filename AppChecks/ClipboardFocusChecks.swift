@@ -3127,6 +3127,45 @@ private struct ClipboardFocusChecks {
                             "Paste after remote copy/cut clobbered remote clipboard")
             }
 
+            // 2b. A copy made on the host by any means (menu, mouse, screenshot tool) while the viewer holds
+            //     automatic updates is announced without content, and the older viewer copy no longer replaces it.
+            do {
+                let viewerPB = MemoryPasteboard()
+                let hostPB = MemoryPasteboard()
+                viewerPB.copy(.text(Data("copied-at-8-00".utf8)))
+                hostPB.copy(.text(Data("host-original".utf8)))
+                let p = makePasteOnlyPair(name: "host-copy-notice", viewerPB: viewerPB, hostPB: hostPB, controllingAtInit: true)
+                defer { p.viewer.stop(); p.host.stop() }
+                var notices = 0
+                p.host.onHeldLocalCopy = { [weak viewer = p.viewer] in
+                    notices += 1
+                    viewer?.discardLocalCopyOlderThanRemoteCopy()
+                }
+                pump(for: 0.7)
+                try require(notices == 0 && p.viewer.holdsPaste, "Host announced a copy that predates the session")
+
+                hostPB.copy(.text(Data("copied-at-8-01".utf8)))
+                try eventually("Host did not announce its newer copy") { notices == 1 }
+                pump(for: 0.7)
+                try require(notices == 1 && p.hostMsgs.snapshot().isEmpty && hostPB.reads == 0,
+                            "Host repeated the notice or sent clipboard content while updates are held")
+                try require(!p.viewer.holdsPaste, "Newer host copy did not discard the older viewer copy")
+                var paste: Bool?
+                p.viewer.prepareForPaste { paste = $0 }
+                pump(for: 0.1)
+                try require(paste == true && p.viewerMsgs.snapshot().isEmpty && viewerPB.reads == 0 && hostPB.copiedText == "copied-at-8-01",
+                            "Paste replaced the newer host copy with the older viewer copy")
+
+                // A viewer copy made after the host copy is the newest again and is sent on paste.
+                p.viewer.setControllingRemote(false)
+                viewerPB.copy(.text(Data("copied-at-8-03".utf8)))
+                p.viewer.setControllingRemote(true)
+                var later: Bool?
+                p.viewer.prepareForPaste { later = $0 }
+                try eventually("Newer viewer copy was not sent on paste") { later == true }
+                try require(hostPB.copiedText == "copied-at-8-03" && notices == 1, "Host did not receive the newer viewer copy")
+            }
+
             // 3. Sensitive item copied during session blocks sync once and clears pending state so later remote pastes do not wedge.
             do {
                 let viewerPB = MemoryPasteboard()
