@@ -56,6 +56,8 @@ type multiNodeFixture struct {
 	peerDirectoryRev  int64
 	fastProbeCalls    atomic.Int32
 	slowProbeCalls    atomic.Int32
+	denyPublic        atomic.Bool
+	failCatalog       atomic.Bool
 	crossAccountNID   int
 	crossAccountReply string
 }
@@ -118,10 +120,20 @@ func (f *multiNodeFixture) serve(w http.ResponseWriter, r *http.Request) {
 			},
 		}}
 	case "/api/v1/lines":
+		if f.failCatalog.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		f.mu.Lock()
 		policy := f.policy
 		urlA, urlB := f.nodeAURL, f.nodeBURL
 		f.mu.Unlock()
+		if f.denyPublic.Load() {
+			value = wire.LinesResponse{Rev: 3, PublicNetwork: &policy, Lines: []wire.Line{
+				{ID: "platform", Kind: "platform", Name: "公共网络", Enrollment: "managed", Reason: "disabled"},
+			}}
+			break
+		}
 		value = wire.LinesResponse{
 			Rev:           2,
 			PublicNetwork: &policy,
@@ -197,7 +209,8 @@ func (f *multiNodeFixture) serve(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 
-func TestKernelMultiPublicNodesAutoOptimalFixedAndRealLatencyProbe(t *testing.T) {
+func multiNodeOptions(t *testing.T) (*multiNodeFixture, kernel.Options) {
+	t.Helper()
 	public, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -245,7 +258,7 @@ func TestKernelMultiPublicNodesAutoOptimalFixedAndRealLatencyProbe(t *testing.T)
 	}
 	stateDir := filepath.Join(t.TempDir(), "state")
 
-	k, err := kernel.Open(kernel.Options{
+	return f, kernel.Options{
 		StateDir:          stateDir,
 		StorageKey:        storage[:],
 		DefaultServer:     server.URL,
@@ -258,15 +271,136 @@ func TestKernelMultiPublicNodesAutoOptimalFixedAndRealLatencyProbe(t *testing.T)
 			Name: "MultiViewer", Platform: "macos", AppVersion: "0.9.0",
 			Caps: []string{"host", "viewer", "qdax1", wire.CapPublicNodes},
 		},
-	})
+	}
+}
+
+func loginMultiNode(t *testing.T, options kernel.Options) *kernel.Kernel {
+	t.Helper()
+	k, err := kernel.Open(options)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer k.Close()
-
+	t.Cleanup(k.Close)
 	if err := k.LoginPassword(kernel.PasswordLogin{Username: "fixture", Password: "synthetic-password"}); err != nil {
 		t.Fatal(err)
 	}
+	return k
+}
+
+func TestPublicPermissionStopsNodesAndInFlightProbes(t *testing.T) {
+	f, options := multiNodeOptions(t)
+	started := make(chan string, 4)
+	stopped := make(chan string, 4)
+	options.ProbeLatency = func(ctx context.Context, line wire.Line) (int, bool) {
+		started <- line.ID
+		<-ctx.Done()
+		if ctx.Err() == context.Canceled {
+			stopped <- line.ID
+		}
+		return 70, true // A late probe result must not be published.
+	}
+	k := loginMultiNode(t, options)
+	f.nodes.SetPeer(netip.MustParseAddr("100.64.2.51"), true)
+	var forward kernel.OpenedLine
+	waitLineCheck(t, "forward on node b before revocation", func() bool {
+		var err error
+		forward, err = k.LineOpen("pf_nodeb", "100.64.2.51", 5908)
+		return err == nil
+	})
+	waitLineCheck(t, "both public probes in flight", func() bool { return len(started) == 2 })
+	waitForStop := func(id string) {
+		t.Helper()
+		select {
+		case got := <-stopped:
+			if got != id {
+				t.Fatalf("stopped probe %s instead of %s", got, id)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("probe for %s continued after shutdown", id)
+		}
+	}
+	if err := k.SetLineEnabled("pf_nodea", false); err != nil {
+		t.Fatal(err)
+	}
+	waitForStop("pf_nodea")
+	waitLineCheck(t, "local node disabled", func() bool {
+		a, _ := snapshotLine(k, "pf_nodea")
+		return a.State == "disabled"
+	})
+	f.denyPublic.Store(true)
+	f.clock.advance(16 * time.Second)
+	waitForStop("pf_nodeb")
+	waitLineCheck(t, "public nodes and presence withdrawn", func() bool {
+		line, ok := snapshotLine(k, "platform")
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return ok && line.State == "unavailable" && len(f.presenceLines) == 0
+	})
+	if _, err := k.LineOpen("pf_nodeb", "100.64.2.51", 5908); err == nil {
+		t.Fatal("disabled public address still accepts forwards")
+	}
+	if _, err := k.LinePath(int(forward.LocalPort)); err != kernel.ErrNotFound {
+		t.Fatal("disabled public node kept a live forward")
+	}
+	stops := map[string]int{}
+	for _, call := range f.nodes.Calls() {
+		switch call.Operation {
+		case "stop":
+			stops[call.Line]++
+		case "logout", "remove", "stopAll":
+			t.Fatalf("temporary permission suspension triggered %s for %s", call.Operation, call.Line)
+		}
+	}
+	if stops["pf_nodea"] != 1 || stops["pf_nodeb"] != 1 {
+		t.Fatalf("unexpected public shutdowns: %v", stops)
+	}
+	f.denyPublic.Store(false)
+	f.clock.advance(16 * time.Second)
+	waitLineCheck(t, "only locally enabled node resumed", func() bool {
+		a, _ := snapshotLine(k, "pf_nodea")
+		b, _ := snapshotLine(k, "pf_nodeb")
+		return a.State == "disabled" && b.State == "running" && b.LatencyMs == 0
+	})
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.enrolledNodes["pf_nodea"] != 1 || f.enrolledNodes["pf_nodeb"] != 1 {
+		t.Fatal("restoring public permission requested a new registration")
+	}
+}
+
+func TestRestartWaitsForCurrentPublicPolicy(t *testing.T) {
+	f, options := multiNodeOptions(t)
+	k := loginMultiNode(t, options)
+	waitLineCheck(t, "cached public nodes", func() bool { return lineState(k) == "running" })
+	k.Close()
+	f.failCatalog.Store(true)
+	before := len(f.nodes.Calls())
+	reopened, err := kernel.Open(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	waitLineCheck(t, "first catalog refresh", func() bool { return lineState(reopened) != "" })
+	if lineState(reopened) != "unavailable" {
+		t.Fatal("restarted public nodes from stale settings before confirming current permissions")
+	}
+	f.denyPublic.Store(true)
+	f.failCatalog.Store(false)
+	f.clock.advance(16 * time.Second)
+	waitLineCheck(t, "current permission denial", func() bool {
+		line, ok := snapshotLine(reopened, "platform")
+		return ok && line.State == "unavailable"
+	})
+	for _, call := range f.nodes.Calls()[before:] {
+		if call.Operation == "ensure" || call.Operation == "login" || call.Operation == "logout" {
+			t.Fatalf("stale public node contacted during %s", call.Operation)
+		}
+	}
+}
+
+func TestKernelMultiPublicNodesAutoOptimalFixedAndRealLatencyProbe(t *testing.T) {
+	f, options := multiNodeOptions(t)
+	k := loginMultiNode(t, options)
 
 	// Wait for both public nodes to enroll, run, and complete real HTTP latency probes.
 	waitLineCheck(t, "both public nodes running with measured latency", func() bool {
@@ -414,7 +548,7 @@ func TestKernelMultiPublicNodesAutoOptimalFixedAndRealLatencyProbe(t *testing.T)
 	f.policy = wire.PublicNetworkPolicy{Mode: wire.PublicNetworkModeAuto, AllowClientOverride: &allowTrue2}
 	f.mu.Unlock()
 	b := bridge.New(kernel.Options{
-		StateDir:          stateDir,
+		StateDir:          options.StateDir,
 		AllowLoopbackHTTP: true,
 		Clock:             &f.clock,
 		Nodes:             f.nodes,
@@ -423,8 +557,8 @@ func TestKernelMultiPublicNodesAutoOptimalFixedAndRealLatencyProbe(t *testing.T)
 	defer b.Close()
 	fg := true
 	if _, err := b.Start(bridge.StartParams{
-		StorageKey:    encodeBase64Key(storage[:]),
-		DefaultServer: server.URL,
+		StorageKey:    encodeBase64Key(options.StorageKey),
+		DefaultServer: options.DefaultServer,
 		Foreground:    &fg,
 		Device: kernel.DeviceMetadata{
 			Name: "MultiViewer", Platform: "macos", AppVersion: "0.9.0",

@@ -24,7 +24,7 @@ type lineLatencyState struct {
 	controlURL string
 	ms         int
 	probedAt   time.Time
-	probing    bool
+	cancel     context.CancelFunc
 }
 
 func (k *Kernel) hasPlatformNodeLocked(nodeID string) bool {
@@ -153,14 +153,22 @@ func isInactiveFixedPlatform(pass linePass, line wire.Line) bool {
 		line.NodeID != pass.publicNetwork.FixedNodeID
 }
 
+func (k *Kernel) forgetLineProbeLocked(id string) {
+	if cancel := k.lineLatencies[id].cancel; cancel != nil {
+		cancel()
+	}
+	delete(k.lineLatencies, id)
+}
+
 func (k *Kernel) applyAndScheduleProbesLocked(pass linePass, update *lineUpdate) {
 	if pass.active.ctx == nil {
-		k.lineLatencies = nil
+		for id := range k.lineLatencies {
+			k.forgetLineProbeLocked(id)
+		}
 		return
 	}
 	activeIDs := make(map[string]bool)
 	now := k.clock.Now()
-	probeSession := k.sessionLocked(k.work)
 	lineByID := make(map[string]wire.Line, len(pass.lines))
 	for _, line := range pass.lines {
 		lineByID[line.ID] = line
@@ -179,6 +187,7 @@ func (k *Kernel) applyAndScheduleProbesLocked(pass linePass, update *lineUpdate)
 		}
 		st := k.lineLatencies[view.ID]
 		if st.controlURL != view.ControlURL {
+			k.forgetLineProbeLocked(view.ID)
 			st = lineLatencyState{controlURL: view.ControlURL}
 		}
 		if st.ms > 0 {
@@ -193,8 +202,10 @@ func (k *Kernel) applyAndScheduleProbesLocked(pass linePass, update *lineUpdate)
 		if st.ms == 0 {
 			interval = latencyProbeRetryInterval
 		}
-		if !st.probing && (st.probedAt.IsZero() || !now.Before(st.probedAt.Add(interval))) {
-			st.probing = true
+		if st.cancel == nil && (st.probedAt.IsZero() || !now.Before(st.probedAt.Add(interval))) {
+			ctx, cancel := context.WithCancel(k.work)
+			probeSession := k.sessionLocked(ctx)
+			st.cancel = cancel
 			k.lineLatencies[view.ID] = st
 			line, ok := lineByID[view.ID]
 			if !ok {
@@ -204,14 +215,17 @@ func (k *Kernel) applyAndScheduleProbesLocked(pass linePass, update *lineUpdate)
 			if probeFn == nil {
 				probeFn = k.defaultProbeLatency
 			}
-			k.startLocked(func() { k.runLineProbe(probeSession, line, probeFn) })
+			k.startLocked(func() {
+				defer cancel()
+				k.runLineProbe(probeSession, line, probeFn)
+			})
 		} else {
 			k.lineLatencies[view.ID] = st
 		}
 	}
 	for id := range k.lineLatencies {
 		if !activeIDs[id] {
-			delete(k.lineLatencies, id)
+			k.forgetLineProbeLocked(id)
 		}
 	}
 }
@@ -230,7 +244,7 @@ func (k *Kernel) runLineProbe(active session, line wire.Line, probeFn func(conte
 	if !exists || st.controlURL != line.ControlURL {
 		return
 	}
-	st.probing = false
+	st.cancel = nil
 	st.probedAt = k.clock.Now()
 	previous := st.ms
 	if ok && ms > 0 {
