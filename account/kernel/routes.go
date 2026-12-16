@@ -302,7 +302,9 @@ func (k *Kernel) routeBatch(ctx context.Context, uuid string, ticketRelay bool, 
 			}
 		}
 		if err == nil && ticket.Node == target.Relay.Node {
-			result.Routes = append(result.Routes, Route{Kind: "relay", RelayRoute: &ticket.RelayRoute, UDP: target.UDP})
+			// The host may only bind DTLS after this plan has been used. Only the
+			// selected node can advertise relay UDP. Older services leave it unknown.
+			result.Routes = append(result.Routes, Route{Kind: "relay", RelayRoute: &ticket.RelayRoute, UDP: ticket.UDP})
 		} else if serviceCode(err) == wire.CodeQuotaExceeded {
 			relayQuota = err
 		}

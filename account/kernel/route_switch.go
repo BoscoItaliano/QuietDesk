@@ -97,7 +97,7 @@ func (k *Kernel) SwitchRelay(ctx context.Context, uuid, node string) (RoutePlan,
 		return RoutePlan{}, ErrNotFound
 	}
 	plan := RoutePlan{Mode: "account", Target: ExchangeTarget{UUID: uuid, NID: target.NID, Name: target.Name, Platform: target.Platform},
-		Routes: []Route{{Kind: "relay", RelayRoute: &ticket.RelayRoute, UDP: target.UDP, SelectedNode: node}}}
+		Routes: []Route{{Kind: "relay", RelayRoute: &ticket.RelayRoute, UDP: ticket.UDP, SelectedNode: node}}}
 	k.prepareViewerStartLocked(plan.Routes, uuid, "")
 	return plan, nil
 }

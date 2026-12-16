@@ -229,6 +229,10 @@ public enum AccountIDConnection {
         if let node = route.selectedNode, session != nil || node != entry.node { throw invalidRoute }
         let credentials = TicketTarget(uuid: session == nil ? entry.deviceID.uuidString.lowercased() : nil,
                                        session: session, node: route.selectedNode)
+        // Older account servers omit the node hint on same-account tickets.
+        // The bridge can still discover UDP from authenticated node metadata.
+        // ID offers carry their own permission and retain the TCP-only legacy default.
+        let allowDatagramProbe = route.udp ?? (session == nil)
         let relay = try RelayViewerBridge(endpoint: RelayEndpoint(address: entry.endpoint),
             credential: .viewerTicket { operation in
                 var params = credentials
@@ -239,7 +243,7 @@ public enum AccountIDConnection {
                 let reply: RelayTicket = try await bridge.call("relay.viewerTicket", params: params)
                 guard entry.matches(reply.route) else { throw invalidRoute }
                 return reply.ticket
-            }, deviceID: entry.deviceID, udpEnabled: route.udp ?? false,
+            }, deviceID: entry.deviceID, udpEnabled: allowDatagramProbe,
             leafPin: RelayLeafPin(sha256: entry.certSHA256), peerAssist: peerAssist, muxHint: route.muxHint)
         do {
             let port: UInt16 = try await CallbackOperation.run { finish in

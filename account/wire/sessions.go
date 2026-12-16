@@ -93,6 +93,8 @@ type RelayTicketResponse struct {
 	RelayRoute
 	Exp         int64           `json:"exp"`
 	Alternative *RelayCandidate `json:"alternative,omitempty"`
+	// Platform viewer hint, independent of the host's transient media listener.
+	UDP *bool `json:"udp,omitempty"`
 }
 
 // RelayCandidate carries no credentials. Only the account service suggests endpoints.

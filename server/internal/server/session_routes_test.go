@@ -152,6 +152,9 @@ func TestSignedSessionsAndRelayTickets(t *testing.T) {
 	if !wire.ValidSessionID(offer.Session) || len(offer.Routes) != 1 || offer.Routes[0].Kind != wire.SessionRelay || offer.Routes[0].Node != "r3" || offer.ExpiresAt != f.clock().Add(120*time.Second).Unix() {
 		t.Fatal("wrong relay offer")
 	}
+	if owned.UDP == nil || *owned.UDP || offer.Routes[0].UDP == nil || *offer.Routes[0].UDP || hostTicket.UDP != nil {
+		t.Fatal("the TCP-only node must explicitly disable UDP for both viewer routes")
+	}
 	offered := decodeResponse[wire.EventsResponse](t, receivePoll(t, poll, 2*time.Second), http.StatusOK)
 	if len(offered.Events) != 1 || offered.Events[0].Type != wire.EventSessionIncoming {
 		t.Fatal("wrong host incoming event")

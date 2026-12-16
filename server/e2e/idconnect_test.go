@@ -101,6 +101,7 @@ func TestKernelsCompleteIDSessionWithLiveServiceAndRelay(t *testing.T) {
 		plan.Routes[0].RelayRoute == nil || plan.Routes[0].DeviceID != device.UUID || !plan.Routes[0].Mux1 || plan.Routes[0].RelayAttempt == "" {
 		t.Fatal("server did not produce a scoped relay offer")
 	}
+	requireRelayUDP(t, plan, ticket.Node)
 	renewed, err := viewer.ViewerTicket(t.Context(), "", plan.Session)
 	if err != nil || renewed.DeviceID != device.UUID || renewed.Node != ticket.Node {
 		t.Fatal("session relay ticket did not preserve target binding")
@@ -321,6 +322,15 @@ func namedAccountRelay(t *testing.T, f fixture, node string) (string, *tls.Confi
 	return address, trust
 }
 
+func requireRelayUDP(t *testing.T, plan kernel.RoutePlan, node string) {
+	t.Helper()
+	// The fixture publishes UDP=false until media negotiation, just like an idle desktop.
+	if len(plan.Routes) != 1 || plan.Routes[0].Kind != "relay" || plan.Routes[0].RelayRoute == nil ||
+		plan.Routes[0].Node != node || plan.Routes[0].UDP == nil || !*plan.Routes[0].UDP {
+		t.Fatal("a UDP-capable relay must allow a probe before the host binds its media socket")
+	}
+}
+
 func TestSameAccountRelaySwitchKeepsOriginalRegistration(t *testing.T) {
 	f := runServer(t)
 	if err := config.Update(t.Context(), f.db, func(s *config.Settings) error {
@@ -387,6 +397,16 @@ func TestSameAccountRelaySwitchKeepsOriginalRegistration(t *testing.T) {
 		list, err := viewer.RelayNodes(t.Context(), target)
 		return err == nil && len(list.Nodes) == 2
 	})
+	regular, err := viewer.RouteBatch(t.Context(), target, true, "relay")
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireRelayUDP(t, regular, primary.Node)
+	numeric, err := viewer.RoutesByNID(t.Context(), host.Snapshot().Device.NID, true)
+	if err != nil || numeric.Mode != "account" {
+		t.Fatalf("same-account numeric ID did not resolve to an account route: %v", err)
+	}
+	requireRelayUDP(t, numeric, primary.Node)
 	other := "ra"
 	if primary.Node == other {
 		other = "rb"
@@ -413,6 +433,7 @@ func TestSameAccountRelaySwitchKeepsOriginalRegistration(t *testing.T) {
 	if switched.err != nil || len(switched.plan.Routes) != 1 || switched.plan.Routes[0].SelectedNode != other {
 		t.Fatalf("missing selected relay: %v", switched.err)
 	}
+	requireRelayUDP(t, switched.plan, other)
 	start := switched.plan.Routes[0]
 	connect := func(h kernel.HostRelayTicket, registration net.Conn, ready protocol.Message, ticket wire.RelayTicketResponse) {
 		client, accepted := dial(h.Node), dial(h.Node)

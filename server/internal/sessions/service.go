@@ -245,7 +245,7 @@ func (s *Service) CreateWithOptions(ctx context.Context, actor auth.Actor, targe
 				var failure auth.Failure
 				switch {
 				case err == nil:
-					routes = append(routes, wire.SessionRoute{Kind: wire.SessionRelay, RelayRoute: &ticket.RelayRoute, UDP: &node.Health.UDP})
+					routes = append(routes, wire.SessionRoute{Kind: wire.SessionRelay, RelayRoute: &ticket.RelayRoute, UDP: ticket.UDP})
 					nodeID = sql.NullString{String: node.ID, Valid: true}
 				case !errors.As(err, &failure):
 					return err

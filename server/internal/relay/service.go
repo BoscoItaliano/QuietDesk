@@ -409,8 +409,12 @@ func (s *Service) Issue(ctx context.Context, tx *sql.Tx, node Node, kind wire.Ti
 		ticket, _, err := s.issue(ctx, tx, node, kind, actor.DeviceUUID, target.DeviceUUID)
 		return ticket, err
 	}
-	return s.issueViewer(ctx, tx, node, actor.AccountID, actor.DeviceUUID, target.DeviceUUID, target.AccountID, defaults,
+	ticket, err := s.issueViewer(ctx, tx, node, actor.AccountID, actor.DeviceUUID, target.DeviceUUID, target.AccountID, defaults,
 		s.Ring.Clock.Now().Add(viewerTicketTTL).Unix())
+	if err == nil {
+		ticket.UDP = &node.Health.UDP
+	}
+	return ticket, err
 }
 
 // IssueAssist signs both roles for an isolated relay address while billing the technician's account.

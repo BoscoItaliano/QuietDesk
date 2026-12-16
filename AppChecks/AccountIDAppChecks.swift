@@ -85,6 +85,46 @@ private final class IDHost {
         listener.cancel()
     }
 
+    // Keep publishing udp=false. Like an idle host, bind DTLS only after the
+    // viewer has obtained its route and completed the desktop handshake.
+    func checkRelayDatagrams(_ lease: AccountRouteLease) async throws {
+        guard let port = listener.port, let bridgePort = NWEndpoint.Port(rawValue: lease.port),
+              lease.route.udp == true, lease.relay?.datagramsAvailable == true else {
+            throw CheckError("Relay route disabled UDP before the host bound its media socket")
+        }
+        let key = try PairingKey.generate().data, id = Data(UUID().uuidString.utf8)
+        let parameters = try MediaSecureTransport.dtlsParameters(sessionKey: key, identity: id)
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: port)
+        let echo = try NWListener(using: parameters)
+        let client = NWConnection(host: "127.0.0.1", port: bridgePort,
+                                  using: try MediaSecureTransport.dtlsParameters(sessionKey: key, identity: id))
+        defer { echo.cancel(); client.cancel() }
+        let queue = DispatchQueue(label: "checks.account.dtls")
+        let marker = Data(UUID().uuidString.utf8)
+        let reply: Data? = try await CallbackOperation.run { finish in
+            echo.newConnectionHandler = { connection in
+                connection.start(queue: queue)
+                connection.receiveMessage { bytes, _, _, _ in
+                    guard bytes == marker else { connection.cancel(); return }
+                    connection.send(content: bytes, completion: .contentProcessed { _ in connection.cancel() })
+                }
+            }
+            echo.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    client.start(queue: queue)
+                    client.send(content: marker, completion: .contentProcessed { if let error = $0 { finish(.failure(error)) } })
+                    client.receiveMessage { bytes, _, _, _ in finish(.success(bytes)) }
+                case .failed(let error): finish(.failure(error))
+                default: break
+                }
+            }
+            echo.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + 6) { finish(.failure(CheckError("Ticket relay DTLS timed out"))) }
+        }
+        try check(reply == marker, "Ticket relay did not carry authenticated UDP in both directions")
+    }
+
     private func serve(_ connection: NWConnection) async {
         defer { connection.cancel() }
         do {
@@ -235,6 +275,8 @@ private struct AccountIDAppChecks {
                   "ID connection did not choose the signed platform relay and desktop scope")
         try await control(first, kernel: viewer)
         print("TIMING AC-09 Swift viewer to Swift host route request to authenticated QDPT: \(started.duration(to: .now))")
+        try await endpoint.checkRelayDatagrams(first.lease)
+        print("PASS cross-account device ID relay DTLS with delayed host bind")
         for role: MediaChannelRole in [.portMapping, .fileTransfer] {
             let prohibited = try? MediaSecureTransport.tlsParameters(key: first.cache.credential.pairingKey, roles: [role])
             try check(prohibited == nil, "Desktop credentials enabled a standalone service")
@@ -311,7 +353,20 @@ private struct AccountIDAppChecks {
         defer { ownRoute.lease.close() }
         try check(ownRoute.session == nil && ownRoute.cache.credential.scope == .full, "Same-account ID did not use the account mode")
         try await control(ownRoute, kernel: own)
-        print("PASS typed same-account ID uses the full account handshake through the signed relay")
+        try await endpoint.checkRelayDatagrams(ownRoute.lease)
+        print("PASS typed same-account ID uses the full account handshake and relay DTLS with delayed host bind")
+
+        // Simulate a pre-hint account service and an explicit TCP-only route
+        // against the same authenticated, UDP-capable ticket node.
+        var fields = try JSONSerialization.jsonObject(with: JSONEncoder().encode(ownRoute.lease.route)) as! [String: Any]
+        for hint: Bool? in [nil, false] {
+            fields["udp"] = hint
+            let route = try JSONDecoder().decode(AccountRoutePlan.Route.self, from: JSONSerialization.data(withJSONObject: fields))
+            let opened = try await AccountIDConnection.openRelay(route, session: nil, through: own)
+            defer { opened.bridge.stop() }
+            try check(opened.bridge.datagramsAvailable == (hint == nil), "Incorrect legacy or TCP-only relay probe policy")
+        }
+        print("PASS authenticated legacy node discovery and explicit TCP-only relay route")
         await own.stop()
         await lockout.stop()
         await viewer.stop()

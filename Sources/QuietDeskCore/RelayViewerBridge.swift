@@ -28,7 +28,7 @@ public final class RelayViewerBridge: @unchecked Sendable {
                             trustedCertificate: trustedCertificate, leafPin: leafPin)
     }
     private let muxHint: Bool
-    private let udpEnabled: Bool
+    private var udpEnabled: Bool
     private let preferredLoopbackPort: UInt16?
     private var bindAttempts = 0
     private var lightCircuits: Set<UUID> = []
@@ -168,14 +168,18 @@ public final class RelayViewerBridge: @unchecked Sendable {
                 $0.endpoint == endpoint && $0.authorities == authorities && $0.certificate == trustedCertificate && $0.leafPin == leafPin
             }
             guard let index else { return nil }
-            return forget ? Self.ticketSupport.remove(at: index) : Self.ticketSupport[index]
+            // A previous TCP-only inspection must not mask a node upgraded to UDP.
+            if forget || (udpEnabled && !Self.ticketSupport[index].capabilities.contains("udp")) {
+                Self.ticketSupport.remove(at: index)
+                return nil
+            }
+            return Self.ticketSupport[index]
         }
     }
 
     private func confirmTicketSupport() {
         if let known = knownTicketSupport() {
-            onServerInfo?(known.serverVersion, known.capabilities)
-            startTCPListener()
+            startTicketListeners(version: known.serverVersion, capabilities: known.capabilities)
             return
         }
         if muxHint {
@@ -221,7 +225,14 @@ public final class RelayViewerBridge: @unchecked Sendable {
                 Self.ticketSupport.append(entry)
             }
         }
-        onServerInfo?(reply.serverVersion, reply.capabilities ?? [])
+        startTicketListeners(version: reply.serverVersion, capabilities: reply.capabilities ?? [])
+    }
+
+    private func startTicketListeners(version: String?, capabilities: [String]) {
+        // Neither the ticket nor the node can override TCP-only policy. DTLS
+        // still has to prove reachability before the viewer selects UDP.
+        udpEnabled = udpEnabled && capabilities.contains("udp")
+        onServerInfo?(version, capabilities)
         startTCPListener()
     }
 
