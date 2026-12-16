@@ -575,6 +575,8 @@ pub(in crate::win) async fn serve_host_with_account(
             )
         })
         .ok()
+        // The unattended host offers the screen and input only.
+        .filter(|_| !crate::win::unattended::active())
         .map(|host| {
             host.with_sender_namespace(move |id| file_namespace.file_sender_namespace(id)).with_distribution(move |request| {
                 let (reply, decision) = oneshot::channel();

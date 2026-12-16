@@ -67,6 +67,7 @@ pub(super) fn run(commands: Receiver<Command>, preferred: Option<u32>, lost: imp
         if !worker.live() {
             return;
         }
+        crate::win::unattended::follow_input_desktop();
         match command {
             Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return,
             Ok(command) => worker.dispatch(command),

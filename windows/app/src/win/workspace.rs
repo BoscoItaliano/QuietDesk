@@ -70,6 +70,7 @@ pub(super) const MACHINE_REVOKE: usize = 1210;
 pub(super) const MACHINE_ID: usize = 1211;
 pub(super) const MACHINE_OWNER: usize = 1212;
 pub(super) const MACHINE_DEVICE: usize = 1213;
+pub(super) const MACHINE_UNATTENDED: usize = 1214;
 pub(super) const AUTO_CHECK_UPDATES: usize = 1204;
 pub(super) const AUTO_INSTALL_UPDATES: usize = 1205;
 pub(super) const NEW_CONNECTION: usize = 1301;
@@ -1053,6 +1054,7 @@ impl Workspace {
                     (Button, MACHINE_LOOKUP, "查询", 14, 438, 66, 28),
                     (Button, MACHINE_CONFIRM, "确认绑定…", 90, 438, 98, 28),
                     (Button, MACHINE_REVOKE, "永久撤销…", 198, 438, 98, 28),
+                    (Button, MACHINE_UNATTENDED, "开机无人值守…", 306, 438, 133, 28),
                     (label, MACHINE_OWNER, "登录机器所在服务器的所有者账号。", 14, 468, -14, 21),
                 ],
             )?;
@@ -2001,7 +2003,9 @@ impl Workspace {
             }
             ACCOUNT_TEAM | ACCOUNT_BOOK_EDIT | ACCOUNT_BOOK_GROUPS | SHARE_PASSWORD => ButtonKind::Secondary,
             OUTBOUND_PROXY | APP_LANGUAGE | CLEAR_INCIDENT | MANUAL_RELAY | LAN_DISCOVER | LAN_WAKE => ButtonKind::Secondary,
-            MACHINE_DISABLE | MACHINE_RESERVE | MACHINE_DEVICE | MACHINE_LOOKUP | MACHINE_CONFIRM | MACHINE_REVOKE => ButtonKind::Secondary,
+            MACHINE_DISABLE | MACHINE_RESERVE | MACHINE_DEVICE | MACHINE_LOOKUP | MACHINE_CONFIRM | MACHINE_REVOKE | MACHINE_UNATTENDED => {
+                ButtonKind::Secondary
+            }
             _ => return None,
         })
     }

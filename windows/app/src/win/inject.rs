@@ -270,6 +270,7 @@ fn send_keys(events: &[(VIRTUAL_KEY, bool)]) -> usize {
             key(pressed, down)
         })
         .collect();
+    super::unattended::follow_input_desktop();
     unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize }
 }
 
@@ -351,6 +352,7 @@ pub(super) fn type_text(text: &str, submit_return: bool) -> Result<usize> {
     if modifiers_held() || Focus::current() != Some(focus) {
         return Err(DeskError::platform("远端输入位置已改变或有修饰键尚未松开"));
     }
+    super::unattended::follow_input_desktop();
     let accepted = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) } as usize;
     if accepted == inputs.len() {
         return Ok(text.chars().count());
@@ -688,6 +690,7 @@ fn send(inputs: &mut Vec<INPUT>) -> bool {
     if inputs.is_empty() {
         return true;
     }
+    super::unattended::follow_input_desktop();
     let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) } as usize;
     let complete = sent == inputs.len();
     if !complete {

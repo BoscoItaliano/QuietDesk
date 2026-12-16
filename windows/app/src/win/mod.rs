@@ -61,6 +61,8 @@ mod system_client;
 mod tailnet;
 mod tray;
 pub mod ui;
+pub mod unattended;
+pub mod unattended_service;
 pub mod update;
 pub mod util;
 mod workspace;

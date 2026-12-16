@@ -687,10 +687,16 @@ async fn display_topology(commands: &Sender<Command>) -> Result<HostDisplays> {
 
 impl HostPlatform for WindowsHost {
     fn start_voice_capture(&mut self, epoch: NonZeroU32) -> Result<quietdesk_core::audio_session::AudioCapture> {
+        if super::unattended::active() {
+            return Err(DeskError::platform("无人值守模式不提供语音"));
+        }
         super::audio::start_microphone(epoch)
     }
 
     fn start_voice_playback(&mut self, epoch: NonZeroU32) -> Result<quietdesk_core::audio_session::AudioPlayback> {
+        if super::unattended::active() {
+            return Err(DeskError::platform("无人值守模式不提供语音"));
+        }
         super::audio::start_playback(epoch, false)
     }
 
@@ -723,7 +729,7 @@ impl HostPlatform for WindowsHost {
     }
 
     fn offers_session_effects(&self) -> bool {
-        self.effects_dialog.is_some()
+        self.effects_dialog.is_some() && !super::unattended::active()
     }
 
     fn session_effects(&self) -> SessionEffectsState {
@@ -776,7 +782,10 @@ impl HostPlatform for WindowsHost {
 
     fn session_capabilities(&self) -> &[quietdesk_core::capabilities::SessionCapability] {
         use quietdesk_core::capabilities::SessionCapability;
-        if self.session_tool_identity.is_some() {
+        if super::unattended::active() {
+            // Sign-in and lock screens get the picture and input only.
+            &[SessionCapability::QualityPreset]
+        } else if self.session_tool_identity.is_some() {
             &[
                 SessionCapability::SessionPermissions,
                 SessionCapability::Annotation,
@@ -797,14 +806,14 @@ impl HostPlatform for WindowsHost {
     }
 
     fn session_tool_binding(&self) -> Option<(String, String)> {
-        self.session_tool_identity.clone()
+        self.session_tool_identity.clone().filter(|_| !super::unattended::active())
     }
 
     fn system_summary(&mut self) -> quietdesk_core::session_system_summary::SessionSummaryOutcome {
         super::session_tools::system_summary()
     }
     fn supports_audio_capture(&self) -> bool {
-        true
+        !super::unattended::active()
     }
     fn start_system_audio_capture(
         &mut self,
@@ -816,7 +825,7 @@ impl HostPlatform for WindowsHost {
         super::audio::start_capture(epoch, redundant, paused, offered)
     }
     fn open_clipboard(&mut self, enabled: bool) -> Option<quietdesk_core::clipboard_session::SessionClipboard> {
-        super::app::open_clipboard(quietdesk_core::clipboard::Role::Host, enabled)
+        super::app::open_clipboard(quietdesk_core::clipboard::Role::Host, enabled && !super::unattended::active())
     }
 
     fn supports_trackpad_gestures(&self) -> bool {
@@ -1027,10 +1036,16 @@ impl HostPlatform for WindowsHost {
     }
 
     fn clipboard_text(&mut self) -> Option<String> {
+        if super::unattended::active() {
+            return None;
+        }
         clipboard::text()
     }
 
     fn set_clipboard_text(&mut self, text: &str) -> Result<()> {
+        if super::unattended::active() {
+            return Err(DeskError::platform("无人值守模式不提供剪贴板"));
+        }
         clipboard::set_text(text)
     }
 

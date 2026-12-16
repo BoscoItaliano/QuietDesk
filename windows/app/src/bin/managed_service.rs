@@ -88,6 +88,7 @@ mod platform {
                 let directory = executable.parent().ok_or("Missing managed installation directory")?;
                 let _lock = setup::lock(directory)?;
                 setup::cleanup_for_uninstall(directory)?;
+                quietdesk_windows::managed::remove_unattended()?;
                 uninstall(&executable)?;
             }
             _ => return Err("Unknown managed service operation".into()),

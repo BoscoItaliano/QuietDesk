@@ -319,7 +319,7 @@ impl Drop for Main {
     }
 }
 
-fn local_addresses() -> Vec<std::net::IpAddr> {
+pub(super) fn local_addresses() -> Vec<std::net::IpAddr> {
     std::net::UdpSocket::bind("0.0.0.0:0")
         .and_then(|socket| {
             // Choosing the local route does not send a datagram.

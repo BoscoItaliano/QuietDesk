@@ -243,10 +243,17 @@ impl Host {
                 }
                 _ => return UnattendedAnswer::Deny,
             };
-            let mut confirm = decision.action == DecisionAction::Confirm;
+            // Nobody is present at the unattended host. Only the account's own devices
+            // may connect, and the password stands in for the local confirmation.
+            let unattended = super::unattended::active();
+            if unattended && (!matches!(origin, GrantOrigin::Account) || !rules.protects(&membership) || decision.unattended_pin.is_none()) {
+                return UnattendedAnswer::Deny;
+            }
+            let mut confirm = decision.action == DecisionAction::Confirm && !unattended;
             let password_rules = if matches!(origin, GrantOrigin::Account) {
                 match rules.authorize(&membership, peer, decision.unattended_pin.take()).await {
                     Check::Continue => {}
+                    Check::ConfirmLocally if unattended => return UnattendedAnswer::Deny,
                     Check::ConfirmLocally => confirm = true,
                     Check::Reject(reason) => return UnattendedAnswer::Reject(reason),
                     Check::Deny => return UnattendedAnswer::Deny,

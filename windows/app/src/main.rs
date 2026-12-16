@@ -6,6 +6,12 @@ fn main() {
     if quietdesk_windows::win::local_mute::run_guard_if_requested() {
         return;
     }
+    if quietdesk_windows::win::unattended_service::run_service_if_requested()
+        || quietdesk_windows::win::unattended::run_host_if_requested()
+        || quietdesk_windows::win::unattended::run_setup_if_requested()
+    {
+        return;
+    }
     if !quietdesk_windows::managed::is_managed_app() && quietdesk_windows::win::update::run_special_mode_if_requested() {
         return;
     }

@@ -218,6 +218,8 @@ pub(super) fn apply(root: &Path, installer_component: &Path) -> Result<()> {
     move_durable(&transaction.join("write.json"), &transaction.join(JOURNAL))?;
 
     let switched = (|| {
+        // The unattended host runs from the desktop entry; it returns when this closure ends.
+        let _unattended = quietdesk_windows::managed::pause_unattended()?;
         if let Some(service) = &service {
             pause(service)?;
         }

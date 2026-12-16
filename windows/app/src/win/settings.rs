@@ -17,7 +17,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
-use windows::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData};
+use windows::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_LOCAL_MACHINE, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData};
 use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
 use windows::core::PCWSTR;
 
@@ -482,7 +482,10 @@ unsafe fn transform(input: &[u8], protect: bool) -> windows::core::Result<Vec<u8
         let source = CRYPT_INTEGER_BLOB { cbData: input.len() as u32, pbData: input.as_ptr().cast_mut() };
         let mut output = CRYPT_INTEGER_BLOB::default();
         if protect {
-            CryptProtectData(&source, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut output)?;
+            // The machine profile is written by an administrator and read by SYSTEM.
+            // Its directory is closed to everyone else, so the machine scope adds no reader.
+            let scope = if super::unattended::machine_profile() { CRYPTPROTECT_LOCAL_MACHINE } else { 0 };
+            CryptProtectData(&source, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN | scope, &mut output)?;
         } else {
             CryptUnprotectData(&source, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut output)?;
         }

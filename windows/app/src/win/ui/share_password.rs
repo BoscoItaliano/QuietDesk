@@ -75,6 +75,45 @@ impl Main {
     }
 }
 
+impl Main {
+    /// Turns sign-in screen access on or off. An administrator approves either change.
+    pub(super) fn configure_unattended(&mut self) {
+        use quietdesk_core::account::AccountBridge;
+        if crate::managed::unattended_enabled() {
+            if self.confirm_account_action("停用开机无人值守？本机将从账号设备中移除，重启后需有人登录 Windows 才能连接。")
+                && !crate::win::unattended::request_disable(self.window)
+            {
+                self.alert("未能停用开机无人值守。请由本机管理员确认 Windows 授权。");
+            }
+            return;
+        }
+        let Some(account) = self.account.get().filter(|account| account.current_snapshot().is_some_and(|state| state.membership().is_some())) else {
+            return self.alert("请先登录 QuietDesk 账号。开机无人值守只接受该账号下的设备。");
+        };
+        if !self.confirm_account_action(
+            "启用后，本机开机即可被当前账号的其他设备连接，包括 Windows 登录界面和锁屏。\n\n连接需要输入接下来设置的六位无人值守密码；QuietDesk 不保存也不代填 Windows 密码。继续吗？",
+        ) {
+            return;
+        }
+        self.modal_prompt_open.store(true, Ordering::Release);
+        let result = prompt(self.window, false, L::share_pin_automatic);
+        self.modal_prompt_open.store(false, Ordering::Release);
+        let Some(Change::Set(mut digits)) = result else { return };
+        // The link enrolls this computer as its own device of the same account.
+        let enabled = account.request("account.enroll.createLink", serde_json::json!({})).ok().is_some_and(|reply| {
+            reply["link"]
+                .as_str()
+                .is_some_and(|link| crate::win::unattended::request_enable(self.window, link, std::str::from_utf8(&digits).unwrap_or_default()))
+        });
+        digits.fill(0);
+        self.alert(if enabled {
+            "开机无人值守已启用。"
+        } else {
+            "未能启用开机无人值守。请确认账号在线，并由本机管理员确认 Windows 授权。"
+        });
+    }
+}
+
 enum Change {
     Set([u8; 6]),
     Remove,

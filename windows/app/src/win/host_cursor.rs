@@ -202,6 +202,7 @@ impl CursorWorker {
                     return;
                 }
                 loop {
+                    crate::win::unattended::follow_input_desktop();
                     let command = match target {
                         CursorTarget::Active(bounds) => match incoming.recv_timeout(sampler.next_poll.saturating_duration_since(Instant::now())) {
                             Err(RecvTimeoutError::Timeout) => {

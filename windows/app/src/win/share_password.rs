@@ -59,6 +59,11 @@ impl Rules {
         !self.retired.load(Ordering::Acquire)
     }
 
+    /// Whether this account has a password at all. The unattended host never shares without one.
+    pub fn protects(&self, member: &Membership) -> bool {
+        self.current() && self.passwords.contains_key(&scope(member))
+    }
+
     pub async fn authorize(self: &Arc<Self>, member: &Membership, peer: Uuid, pin: Option<String>) -> Check {
         let owner = scope(member);
         if !self.current() || peer.is_nil() {

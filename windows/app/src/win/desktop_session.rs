@@ -112,6 +112,9 @@ impl Monitor {
     }
 
     fn returned(&self, reason: DesktopWait) {
+        if super::unattended::active() {
+            return self.refresh();
+        }
         self.state.send_if_modified(|state| state.interrupt_if_active(reason));
         self.refresh();
     }
@@ -124,6 +127,10 @@ impl Monitor {
             .map_err(|error| if error.code() == windows::Win32::Foundation::E_ACCESSDENIED { DesktopWait::Protected } else { DesktopWait::Unavailable })?;
         let default = is_default(desktop);
         let _ = unsafe { CloseDesktop(desktop) };
+        if super::unattended::active() {
+            // The unattended host runs as SYSTEM and follows whichever desktop has input.
+            return Ok(());
+        }
         if default? && is_default(unsafe { GetThreadDesktop(GetCurrentThreadId()) }.map_err(|_| DesktopWait::Unavailable)?)? {
             Ok(())
         } else {
@@ -146,6 +153,14 @@ impl Monitor {
         };
         unsafe { WTSFreeMemory(buffer.0.cast()) };
         let info = info.ok_or(DesktopWait::Unavailable)?;
+        if super::unattended::active() {
+            // The console shows the sign-in screen as a connected session without a user.
+            return if info.SessionId == self.session && (info.SessionState == WTSActive || info.SessionState == WTSConnected) {
+                self.live_desktop()
+            } else {
+                Err(DesktopWait::SessionChanged)
+            };
+        }
         if info.SessionId != self.session || info.SessionState != WTSActive {
             return Err(DesktopWait::SessionChanged);
         }
@@ -241,6 +256,7 @@ fn is_default(desktop: HDESK) -> Result<bool, DesktopWait> {
 unsafe extern "system" fn desktop_switch(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
     if let Some(monitor) = MONITOR.get()
         && !ENDING.get()
+        && !super::unattended::active()
     {
         // An out-of-context notification can arrive after the desktop has switched back.
         monitor.returned(DesktopWait::Protected);
@@ -258,6 +274,7 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
             }
             WM_WTSSESSION_CHANGE if lparam.0 == monitor.session as isize && !ENDING.get() => {
                 match wparam.0 as u32 {
+                    WTS_SESSION_LOCK | WTS_SESSION_LOGOFF if super::unattended::active() => monitor.refresh(),
                     WTS_SESSION_LOCK => monitor.observe(Some(DesktopWait::Locked)),
                     WTS_SESSION_LOGOFF => monitor.observe(Some(DesktopWait::SignedOut)),
                     WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT => monitor.observe(Some(DesktopWait::SessionChanged)),
@@ -272,6 +289,10 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
                     monitor.refresh();
                 }
                 return LRESULT(0);
+            }
+            WM_QUERYENDSESSION if super::unattended::active() && lparam.0 as u32 & ENDSESSION_LOGOFF != 0 => {
+                // A user signing out returns the console to the sign-in screen.
+                return LRESULT(1);
             }
             WM_QUERYENDSESSION => {
                 ENDING.set(true);

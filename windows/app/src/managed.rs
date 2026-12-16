@@ -6,7 +6,7 @@ pub const SERVICE_NAME: &str = "QuietDeskManaged";
 
 const WORKER: &str = "QuietDeskMachine.exe";
 
-fn install_directory() -> Option<std::path::PathBuf> {
+pub(crate) fn install_directory() -> Option<std::path::PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
@@ -56,5 +56,79 @@ pub fn status_text() -> &'static str {
         },
         Err(windows_service::Error::Winapi(error)) if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST.0 as i32) => "受管服务未安装",
         Err(_) => "无法读取受管服务状态",
+    }
+}
+
+pub const UNATTENDED_SERVICE: &str = "QuietDeskUnattended";
+const UNATTENDED_STATE: &str = "UnattendedState";
+
+pub(crate) fn unattended_state_directory() -> Option<std::path::PathBuf> {
+    install_directory().map(|directory| directory.join(UNATTENDED_STATE))
+}
+
+fn unattended_service(access: ServiceAccess) -> windows_service::Result<Option<windows_service::service::Service>> {
+    match ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?.open_service(UNATTENDED_SERVICE, access) {
+        Ok(service) => Ok(Some(service)),
+        Err(windows_service::Error::Winapi(error)) if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST.0 as i32) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn unattended_enabled() -> bool {
+    matches!(unattended_service(ServiceAccess::QUERY_STATUS), Ok(Some(_)))
+}
+
+fn stop_unattended(service: &windows_service::service::Service) -> windows_service::Result<bool> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut was_running = false;
+    loop {
+        match service.query_status()?.current_state {
+            ServiceState::Stopped => return Ok(was_running),
+            ServiceState::StopPending => {}
+            _ => {
+                was_running = true;
+                // The service may finish stopping between the query and this request.
+                let _ = service.stop();
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(windows_service::Error::Winapi(std::io::Error::from(std::io::ErrorKind::TimedOut)));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// Keeps the unattended host out of the installed files while setup replaces them.
+pub struct UnattendedPause(Option<windows_service::service::Service>);
+
+pub fn pause_unattended() -> windows_service::Result<UnattendedPause> {
+    let Some(service) = unattended_service(ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::START)? else {
+        return Ok(UnattendedPause(None));
+    };
+    Ok(UnattendedPause(stop_unattended(&service)?.then_some(service)))
+}
+
+impl Drop for UnattendedPause {
+    fn drop(&mut self) {
+        if let Some(service) = &self.0 {
+            // A failed start is retried by Windows at the next boot.
+            let _ = service.start::<&str>(&[]);
+        }
+    }
+}
+
+/// Removes the boot service and the machine sign-in it used. Requires an administrator.
+pub fn remove_unattended() -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(service) = unattended_service(ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE)? {
+        stop_unattended(&service)?;
+        service.delete()?;
+    }
+    let Some(state) = unattended_state_directory() else { return Ok(()) };
+    match std::fs::symlink_metadata(&state) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+        // A link is removed without following it.
+        Ok(metadata) if !metadata.file_type().is_dir() => Ok(std::fs::remove_file(&state)?),
+        Ok(_) => Ok(std::fs::remove_dir_all(&state)?),
     }
 }
