@@ -47,6 +47,7 @@ private struct HostSessionLifecycleChecks {
         try checkApplicationScope()
         try await checkApplicationInputSource()
         try await checkInputCandidates()
+        try checkPasteFocus()
         try await checkDirectPaste()
         try checkUnattendedWindows()
         try await checkApplicationOnly()
@@ -235,6 +236,22 @@ private struct HostSessionLifecycleChecks {
                     && host.capabilities?.negotiated.contains(.applicationCandidates) == false,
                     "Older app-only client required or negotiated a candidate channel")
         print("PASS synthetic IME panel owner, geometry, burst, epoch, image limits, in-flight revocation and legacy negotiation")
+    }
+
+    @MainActor
+    private static func checkPasteFocus() throws {
+        let doc = MacApplicationWindow(id: 31, pid: 11, bounds: .init(x: 0, y: 0, width: 700, height: 500), layer: 0)
+        let layout = MacApplicationLayout.resolve(pid: doc.pid, windowID: doc.id, display: doc.bounds, windows: [doc])!
+        let closed = MacApplicationInput(layout: layout, active: { true }, visible: { [] }, deliver: { _ in })
+        let selected = MacApplicationInput(layout: layout, active: { true }, visible: { [doc] }, deliver: { _ in })
+        func focus(_ finder: Bool, _ application: MacApplicationInput?, _ windows: [MacApplicationWindow]) -> MacDirectPaste.Focus? {
+            MacDirectPaste.focus(pid: doc.pid, finder: finder, application: application, windows: { windows })
+        }
+        try require(focus(true, nil, []) == .finderDesktop && focus(false, nil, []) == nil
+                    && focus(true, nil, [doc]) == .window(doc.id) && focus(true, selected, []) == .window(doc.id)
+                    && focus(true, closed, []) == nil && focus(true, closed, [doc]) == nil,
+                    "Desktop paste requires Finder, full desktop and no ordinary focused document")
+        print("PASS Finder desktop, document and closed scoped target stay distinct during file paste")
     }
 
     @MainActor

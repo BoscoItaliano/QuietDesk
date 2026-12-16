@@ -70,17 +70,33 @@ final class MacDirectPaste {
         }
     }
 
-    static func focusedWindow(owner: NSRunningApplication, application: MacApplicationInput?) -> CGWindowID? {
+    enum Focus: Equatable {
+        case window(CGWindowID)
+        case finderDesktop
+    }
+
+    static func focusedWindow(owner: NSRunningApplication, application: MacApplicationInput?) -> Focus? {
         guard !owner.isTerminated, owner.isActive else { return nil }
+        return focus(pid: owner.processIdentifier, finder: owner.bundleIdentifier == "com.apple.finder",
+                     application: application, windows: MacApplicationWindow.visible)
+    }
+
+    static func focus(pid: pid_t, finder: Bool, application: MacApplicationInput?,
+                      windows: () -> [MacApplicationWindow]) -> Focus? {
         if let application {
-            guard owner.processIdentifier == application.layout.pid else { return nil }
+            guard pid == application.layout.pid else { return nil }
             var key = RemoteInput(kind: .keyDown)
             key.applicationEpoch = application.epoch
-            return application.destination(for: key)?.id
+            guard let window = application.destination(for: key) else { return nil }
+            return .window(window.id)
         }
-        return MacApplicationWindow.visible().first {
-            $0.pid == owner.processIdentifier && $0.layer == 0 && MacApplicationWindow.documentSize($0.bounds)
-        }?.id
+        if let window = windows().first(where: {
+            $0.pid == pid && $0.layer == 0 && MacApplicationWindow.documentSize($0.bounds)
+        }) { return .window(window.id) }
+
+        // The desktop is excluded from the document list. Only the active Finder
+        // in a full session can accept a file paste without a visible document.
+        return finder ? .finderDesktop : nil
     }
 
     static func postPaste(to pid: pid_t, post: (CGEvent, pid_t) -> Void = { $0.postToPid($1) }) -> Bool {
