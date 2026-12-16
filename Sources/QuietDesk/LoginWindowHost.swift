@@ -134,7 +134,8 @@ enum LoginWindowHost {
         models.services.account.logout()
         try? await Task.sleep(for: .seconds(3))
         try? FileManager.default.removeItem(at: stateDirectory)
-        for domain in ["Library/Preferences/\(Bundle.main.bundleIdentifier ?? "QuietDesk").plist"] {
+        for domain in ["Library/Preferences/\(Bundle.main.bundleIdentifier ?? "QuietDesk").plist",
+                       "Library/Logs/\(AppDataLocation.folderName())"] {
             try? FileManager.default.removeItem(atPath: "/var/root/" + domain)
         }
     }
