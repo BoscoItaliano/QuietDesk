@@ -353,9 +353,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationWillFinishLaunching(_ notification: Notification) {
         launchedAtLogin = NSAppleEventManager.shared().currentAppleEvent?
             .paramDescriptor(forKeyword: AEKeyword(keyAELaunchedAsLogInItem))?.booleanValue == true
+        if LoginWindowHost.active { NSApp.setActivationPolicy(.prohibited) }
         quitHandler.install()
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        // The login window process hides every window and must keep running without one.
+        if LoginWindowHost.active { return false }
         guard let models else { return true }
         let host = models.host
         return !(models.hasActiveViewerSession || host.active || host.working || host.autoStartSharing || host.mappingHosting
