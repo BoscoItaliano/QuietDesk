@@ -105,6 +105,7 @@ MESSAGE_KINDS = {
     78: "desktopTransition",
     79: "remoteApplication",
     80: "directPaste",
+    81: "applicationCandidates",
 }
 # END WIRE REGISTRY
 OTHER_EVENTS = set((

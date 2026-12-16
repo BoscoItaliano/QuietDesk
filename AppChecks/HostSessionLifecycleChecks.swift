@@ -46,6 +46,7 @@ private struct HostSessionLifecycleChecks {
         try checkInputAndIdentity()
         try checkApplicationScope()
         try await checkApplicationInputSource()
+        try await checkInputCandidates()
         try await checkDirectPaste()
         try checkUnattendedWindows()
         try await checkApplicationOnly()
@@ -100,7 +101,7 @@ private struct HostSessionLifecycleChecks {
                                   .sessionEffectsRequest, .audioControl, .cursorControl, .qualityProbeControl] {
             try require(!apps.acceptsControl(kind), "Unrelated control enabled on an app-only connection")
         }
-        try require(apps.allowedCapabilities == [.applicationOnly, .remoteApplication, .sessionPermissions, .qualityPreset, .directPaste],
+        try require(apps.allowedCapabilities == [.applicationOnly, .remoteApplication, .sessionPermissions, .qualityPreset, .directPaste, .applicationCandidates],
                     "Unexpected application-only tools")
         var expired = false
         apps.waitForSelection(timeout: .milliseconds(10)) { expired = true }
@@ -151,6 +152,89 @@ private struct HostSessionLifecycleChecks {
         try require(!credentials.permitsUnattendedWindows(verified) && credentials.isCurrent(approved),
                     "Revocation leaked a window grant or affected a manual connection")
         print("PASS unattended open windows, registered launch restriction, per-session identity and revocation")
+    }
+
+    @MainActor
+    private static func checkInputCandidates() async throws {
+        typealias Candidates = MacApplicationCandidates
+        let provider = Candidates.Provider(bundleID: "com.apple.inputmethod.SCIM", sourceID: "fixture")
+        let executable = URL(fileURLWithPath: "/System/Library/Input Methods/SCIM.app/Contents/PlugIns/SCIM_Extension.appex/Contents/MacOS/SCIM_Extension")
+        try require(provider.owns(bundle: provider.bundleID, executable: executable)
+                    && !provider.owns(bundle: "unrelated", executable: executable)
+                    && !provider.owns(bundle: provider.bundleID, executable: URL(fileURLWithPath: "/tmp/SCIM.app/Contents/MacOS/SCIM")),
+                    "Candidate provider did not require both a matching input source and an input method path")
+        let doc = MacApplicationWindow(id: 21, pid: 7, bounds: .init(x: 0, y: 100, width: 640, height: 360), layer: 0)
+        let layout = MacApplicationLayout.resolve(pid: 7, windowID: doc.id, display: doc.bounds, windows: [doc])!
+        let rect = CGRect(x: 24, y: 180, width: 300, height: 60)
+        let panel = MacApplicationWindow(id: 22, pid: 8, bounds: rect, layer: 24)
+        let sibling = MacApplicationWindow(id: 23, pid: 8, bounds: rect, layer: 25)
+        let other = MacApplicationWindow(id: 24, pid: 9, bounds: rect, layer: 24)
+        let normal = MacApplicationWindow(id: 25, pid: 8, bounds: rect, layer: 0)
+        let far = MacApplicationWindow(id: 26, pid: 8, bounds: rect.offsetBy(dx: 1024, dy: 0), layer: 24)
+        func candidate(_ windows: [MacApplicationWindow]) -> MacApplicationWindow? {
+            Candidates.panel(in: windows, layout: layout, belongsToProvider: { $0 == panel.pid })
+        }
+        try require(candidate([doc, other, panel]) == panel && candidate([panel, sibling]) == nil
+                    && candidate([doc, normal, other, far]) == nil, "Ambiguous, ordinary, distant or unrelated candidate panel")
+
+        func jpeg(width: Int) throws -> Data {
+            guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: 60, bitsPerSample: 8,
+                                                samplesPerPixel: 3, hasAlpha: false, isPlanar: false, colorSpaceName: .deviceRGB,
+                                                bytesPerRow: 0, bitsPerPixel: 0),
+                  let bytes = bitmap.bitmapData else { throw CheckFailure("Missing synthetic surface") }
+            memset(bytes, 128, bitmap.bytesPerRow * bitmap.pixelsHigh)
+            guard let data = bitmap.representation(using: .jpeg, properties: [:]) else { throw CheckFailure("Missing panel JPEG") }
+            return data
+        }
+        let epoch = UUID()
+        let image = try jpeg(width: 300)
+        let frame = Candidates.message(epoch: epoch, jpeg: image)
+        let clear = Candidates.message(epoch: epoch, jpeg: nil)
+        let wide = Candidates.message(epoch: epoch, jpeg: try jpeg(width: 1801))
+        try require(frame.kind == .applicationCandidates && Candidates.decode(frame.payload, for: epoch)?.width == 300
+                    && Candidates.decode(frame.payload, for: UUID()) == nil && Candidates.decode(wide.payload, for: epoch) == nil
+                    && Candidates.decode(clear.payload, for: epoch) == nil
+                    && Candidates.decode(clear.payload + Data(repeating: 0, count: 8), for: epoch) == nil
+                    && Candidates.decode(frame.payload + Data(count: Candidates.maximumBytes), for: epoch) == nil,
+                    "Candidate decoder accepted stale, oversized, invalid or cleared image")
+        let input = MacApplicationInput(epoch: epoch, layout: layout, active: { true },
+                                        visible: { [panel, doc] }, deliver: { _ in })
+        var received = [Message](), granted = true, captured = 0, revokeDuringCapture = false
+        let candidates = Candidates(currentProvider: { provider }, owns: { $0 == provider && $1 == panel.pid },
+                                    screenshot: { window, source in
+            guard window == panel, source == provider else { throw CheckFailure("Unexpected capture target") }
+            captured += 1
+            if revokeDuringCapture { granted = false }
+            return image
+        })
+        defer { candidates.stop() }
+        func key() {
+            candidates.key(input, allowed: { granted }, send: { received.append($0) })
+        }
+        for _ in 0..<5 { key() }
+        for _ in 0..<100 where received.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        try require(received.count == 1 && received.first?.payload == frame.payload && captured == 1,
+                    "Rapid scoped typing did not send one current candidate image")
+        revokeDuringCapture = true
+        key()
+        for _ in 0..<100 where received.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        try require(captured == 2 && received.count == 2 && received.last?.payload == clear.payload,
+                    "Revocation during capture leaked an image or left stale candidates")
+        let legacy = AppleSessionExtensions(), host = AppleSessionExtensions()
+        defer { legacy.end(); host.end() }
+        host.registerOutbound(.applicationCandidates)
+        for peer in [legacy, host] {
+            peer.registerOutbound(.applicationOnly)
+            peer.registerOutbound(.remoteApplication)
+            peer.registerOutbound(.sessionPermissions)
+        }
+        host.beginHost(advertised: true, limitingTo: SessionCapabilities.applicationOnlySet)
+        let offer = legacy.beginViewer(hostAdvertised: true)!
+        _ = try host.receive(offer, reply: { _ in })
+        try require(host.capabilities?.supportsApplicationOnly == true
+                    && host.capabilities?.negotiated.contains(.applicationCandidates) == false,
+                    "Older app-only client required or negotiated a candidate channel")
+        print("PASS synthetic IME panel owner, geometry, burst, epoch, image limits, in-flight revocation and legacy negotiation")
     }
 
     @MainActor
@@ -294,6 +378,30 @@ private struct HostSessionLifecycleChecks {
         try require(try await send() == nil && probe.selections == [probe.chinese, probe.english, probe.chinese]
                     && !gate.snapshot().switchingApplicationInputSource && events.snapshot().isEmpty,
                     "A revoked grant selected another source or injected a global shortcut")
+        var notified = [UUID]()
+        gate.update { $0.onApplicationKey = { notified.append($0) } }
+        permissions.replace([.view, .input])
+        let grant = gate.authorizeInput(epoch: nil, applicationEpoch: scope.epoch)
+        var key = RemoteInput(kind: .keyDown)
+        key.keyCode = 0
+        func type() throws {
+            _ = try gate.receiveImmediate(.init(input: key, fromDatagram: false, permission: grant))
+        }
+        try type()
+        key.applicationEpoch = UUID()
+        try type()
+        key.applicationEpoch = scope.epoch
+        key.flags = CGEventFlags.maskCommand.rawValue
+        try type()
+        key.flags = 0
+        try type()
+        key.kind = .keyUp
+        try type()
+        permissions.replace(.view)
+        key.kind = .keyDown
+        try type()
+        for _ in 0..<100 where notified.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        try require(notified == [scope.epoch], "Only active scoped typing can request a candidate panel")
         print("PASS scoped input source selection, stale window, focus, pending binding and mid-switch revocation")
     }
 

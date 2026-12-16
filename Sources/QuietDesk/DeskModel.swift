@@ -748,6 +748,8 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published private(set) var remoteTypingStatus = ""
     @Published private(set) var remoteTypingNotice: String?
     private var remoteTypingNoticeTask: Task<Void, Never>?
+    @Published private(set) var applicationCandidates: CGImage?
+    private var candidateTimeout: Task<Void, Never>?
     var remoteTypingUnavailableReason: String? {
         if !connected { return "连接后可使用模拟键入" }
         if viewerApplications.busy { return "正在切换画面…" }
@@ -1779,6 +1781,7 @@ final class DeskModel: ObservableObject, Identifiable {
         canvas.onFocus = { [weak self] focused in
             guard let self else { return }
             if self.controlling, !focused { self.beginClipboardHandoff() } else if focused { self.endClipboardHandoff() }
+            if !focused { self.clearApplicationCandidates() }
             self.controlling = focused
             // The picture has the keyboard again, by the hand-back or a click; nothing is left to hand back.
             if focused { self.controlResumption.cancel() }
@@ -4261,6 +4264,23 @@ final class DeskModel: ObservableObject, Identifiable {
                 if #available(macOS 14.2, *), roomID == nil, host.organizationPolicy == nil,
                    host.accountConnection?.organization != true, !root.managedMac.recoveryEnabled {
                     if applicationOnly { host.extensions.registerOutbound(.applicationOnly) }
+                    host.extensions.registerOutbound(.applicationCandidates)
+                    host.inputGate.update { state in
+                        state.onApplicationKey = { [weak owner, weak host, weak candidate] epoch in
+                            guard let owner, let host, owner.hostSession === host, let candidate,
+                                  host.peer === candidate, host.applications.active?.input.epoch == epoch,
+                                  host.extensions.capabilities?.negotiated.contains(.applicationCandidates) == true,
+                                  let input = host.applications.active?.input else { return }
+                            host.candidates.key(input, allowed: { [weak owner, weak host] in
+                                guard let owner, let host else { return false }
+                                let state = host.inputGate.snapshot()
+                                return state.canInject && state.application === input && !state.switchingApplicationInputSource
+                                    && !host.applications.awaitingBinding && !host.applications.switching
+                                    && host.applications.active?.input === input && host.applications.active?.focused == true
+                                    && owner.applicationAccess(host, control: true)
+                            }, send: { [weak candidate] in candidate?.send($0) })
+                        }
+                    }
                     host.extensions.register(.remoteApplication, requiring: .remoteApplication, consent: {
                         .init(hostAllows: true, viewerAllows: true)
                     }) { [weak owner, weak candidate, weak host] message in
@@ -6570,6 +6590,7 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func refreshViewerControl() {
         canvas.canControl = effectiveViewerCanControl
+        if !effectiveViewerCanControl { clearApplicationCandidates() }
         refreshCapsLockActions()
         reconcileInputOnly()
         refreshSystemShortcutCapture()
@@ -7116,6 +7137,15 @@ final class DeskModel: ObservableObject, Identifiable {
                 self.showRemoteTypingNotice(message)
             }
             if displayWindowTarget == nil, accountAttempt?.destination.teamDevice == nil {
+                viewer.extensions.register(.applicationCandidates, requiring: .applicationCandidates, consent: {
+                    .init(hostAllows: true, viewerAllows: true)
+                }) { [weak self, weak viewer] message in
+                    guard let self, self.viewerSession === viewer, self.controlling, self.effectiveViewerCanControl,
+                          !self.sessionInputSuspended, !self.viewerApplications.blocksInput,
+                          let epoch = self.viewerApplications.selection?.epoch,
+                          MacApplicationCandidates.matches(message.payload, epoch: epoch) else { return }
+                    self.updateApplicationCandidates(MacApplicationCandidates.decode(message.payload, for: epoch))
+                }
                 viewer.applications.register(in: viewer.extensions, send: { [weak candidate] in candidate?.send($0) },
                     canSwitch: { [weak self] in
                         guard let self else { return false }
@@ -8137,9 +8167,26 @@ final class DeskModel: ObservableObject, Identifiable {
     var viewerSessionTools: ViewerSessionTools { viewerSession.tools }
     var viewerApplications: RemoteApplicationViewer { viewerSession.applications }
 
+    private func clearApplicationCandidates() {
+        candidateTimeout?.cancel()
+        candidateTimeout = nil
+        if applicationCandidates != nil { applicationCandidates = nil }
+    }
+
+    private func updateApplicationCandidates(_ image: CGImage?) {
+        guard let image else { clearApplicationCandidates(); return }
+        candidateTimeout?.cancel()
+        applicationCandidates = image
+        candidateTimeout = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(2.5)) } catch { return }
+            self?.clearApplicationCandidates()
+        }
+    }
+
     private func viewerApplicationChanged(_ change: RemoteApplicationViewer.Change) {
         switch change {
         case .preparing:
+            clearApplicationCandidates()
             canvas.releaseControl()
             cancelRemoteTypedText()
             canvas.relativeMouseEnabled = false
@@ -12033,6 +12080,7 @@ final class DeskModel: ObservableObject, Identifiable {
         supportsRemoteTextTyping = false
         remoteTypingWorking = false
         remoteTypingStatus = ""
+        clearApplicationCandidates()
         remoteTypingNoticeTask?.cancel()
         remoteTypingNotice = nil
         supportsDisplaySwitching = false

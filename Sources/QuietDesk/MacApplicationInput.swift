@@ -135,10 +135,15 @@ final class MacApplicationInput: @unchecked Sendable {
         layout.keyboardWindow(in: windows, confirmFocus: confirmFocus) != nil
     }
 
-    func acceptsKeyboard() -> Bool {
-        var input = RemoteInput(kind: .keyDown)
-        input.applicationEpoch = epoch
-        return accepts(input)
+    func acceptsKeyboard() -> Bool { windowsForKeyboard() != nil }
+
+    /// Use one snapshot to check keyboard focus and locate any associated IME panel.
+    func windowsForKeyboard() -> [MacApplicationWindow]? {
+        guard active() else { return nil }
+        let windows = visible()
+        guard layout.destination(for: .init(kind: .keyDown), windows: windows,
+                                 hitTest: nil, confirmFocus: confirmFocus) != nil else { return nil }
+        return windows
     }
 
     func injector() -> InputInjector {

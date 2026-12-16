@@ -1446,12 +1446,26 @@ private struct CapsLockDetails: View {
 
 struct RemoteTypeTextSheet: View {
     @ObservedObject var model: DeskModel
+    let applicationEpoch: UUID?
     let done: () -> Void
     @State private var text = ""
-    @State private var concealed = true
+    @State private var concealed: Bool
     @State private var submitReturn = false
     @State private var localError: String?
     @FocusState private var secretFocused: Bool
+    @FocusState private var editorFocused: Bool
+
+    init(model: DeskModel, applicationEpoch: UUID? = nil, done: @escaping () -> Void) {
+        self.model = model
+        self.applicationEpoch = applicationEpoch
+        self.done = done
+        _concealed = State(initialValue: applicationEpoch == nil)
+    }
+
+    private var targetAvailable: Bool {
+        guard let applicationEpoch else { return true }
+        return model.effectiveViewerCanControl && model.viewerApplications.selection?.epoch == applicationEpoch
+    }
 
     private var normalizedText: String {
         TypeTextRequest.normalizeLineEndings(text)
@@ -1465,7 +1479,7 @@ struct RemoteTypeTextSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
             VStack(alignment: .leading, spacing: 5) {
-                Text(concealed ? "模拟键入文字 / 密码" : "明文多行模拟键入")
+                Text(applicationEpoch != nil ? QuietDeskText.text("本机选词") : (concealed ? "模拟键入文字 / 密码" : "明文多行模拟键入"))
                     .font(.system(size: 20, weight: .bold))
                     .accessibilityAddTraits(.isHeader)
                 Text("先在远端点选目标输入框。逐字符模拟键盘，不写入远端剪贴板。")
@@ -1473,13 +1487,15 @@ struct RemoteTypeTextSheet: View {
                     .foregroundStyle(DeskPalette.secondary)
             }
 
-            Picker("输入模式", selection: $concealed) {
-                Text("隐藏输入（密码 / 令牌）").tag(true)
-                Text("明文多行文字").tag(false)
+            if applicationEpoch == nil {
+                Picker("输入模式", selection: $concealed) {
+                    Text("隐藏输入（密码 / 令牌）").tag(true)
+                    Text("明文多行文字").tag(false)
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .labelsHidden()
-            .pickerStyle(.menu)
-            .frame(maxWidth: .infinity, alignment: .leading)
 
             if concealed {
                 SecureField("输入密码、sudo 口令或一次性验证码", text: $text)
@@ -1489,6 +1505,7 @@ struct RemoteTypeTextSheet: View {
                     .onSubmit { submit() }
             } else {
                 TextEditor(text: $text)
+                    .focused($editorFocused)
                     .font(.system(size: 13, design: .monospaced))
                     .frame(height: 120)
                     .padding(8)
@@ -1507,13 +1524,15 @@ struct RemoteTypeTextSheet: View {
                 .monospacedDigit()
                 .foregroundStyle(overLimit ? DeskPalette.coral : DeskPalette.secondary)
 
-            Toggle("键入完成后自动按回车提交", isOn: $submitReturn)
-                .toggleStyle(.checkbox)
-                .font(.system(size: 13))
+            if applicationEpoch == nil {
+                Toggle("键入完成后自动按回车提交", isOn: $submitReturn)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 13))
 
-            Text("默认不提交；发送前可取消，键入过程中提供「停止」，取消不自动补发回车。")
-                .font(.system(size: 12))
-                .foregroundStyle(DeskPalette.secondary)
+                Text("默认不提交；发送前可取消，键入过程中提供「停止」，取消不自动补发回车。")
+                    .font(.system(size: 12))
+                    .foregroundStyle(DeskPalette.secondary)
+            }
 
             if let errorMessage = localError ?? model.remoteTypingUnavailableReason {
                 DeskCalloutBox(message: errorMessage, symbol: "exclamationmark.circle", tone: .danger)
@@ -1528,12 +1547,12 @@ struct RemoteTypeTextSheet: View {
                 .buttonStyle(DeskButtonStyle(.secondary))
                 .keyboardShortcut(.cancelAction)
 
-                Button("开始模拟键入") {
+                Button(applicationEpoch == nil ? "开始模拟键入" : QuietDeskText.text("输入到远端")) {
                     submit()
                 }
                 .buttonStyle(DeskButtonStyle(.primary))
                 .keyboardShortcut(.defaultAction)
-                .disabled(normalizedText.isEmpty || overLimit || model.remoteTypingUnavailableReason != nil)
+                .disabled(!targetAvailable || normalizedText.isEmpty || overLimit || model.remoteTypingUnavailableReason != nil)
             }
             .padding(.top, 4)
         }
@@ -1541,13 +1560,18 @@ struct RemoteTypeTextSheet: View {
         .padding(26)
         .frame(width: 490)
         .deskSurface()
-        .onAppear { if concealed { secretFocused = true } }
+        .onAppear {
+            if concealed { secretFocused = true } else { editorFocused = true }
+        }
+        .onChange(of: targetAvailable) { _, available in
+            if !available { done() }
+        }
         .onChange(of: text) { _, _ in localError = nil }
         .onDisappear { text = "" }
     }
 
     private func submit() {
-        guard !normalizedText.isEmpty, !overLimit else { return }
+        guard targetAvailable, !normalizedText.isEmpty, !overLimit else { return }
         if model.sendRemoteTypedText(text, submitReturn: submitReturn) {
             text = ""
             done()

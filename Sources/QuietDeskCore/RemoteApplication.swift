@@ -42,7 +42,7 @@ extension Hello {
 
 extension SessionCapabilities {
     public static let applicationOnlySet: Set<SessionCapability> = [
-        .applicationOnly, .remoteApplication, .sessionPermissions, .qualityPreset, .directPaste
+        .applicationOnly, .remoteApplication, .sessionPermissions, .qualityPreset, .directPaste, .applicationCandidates
     ]
 
     public var supportsApplicationOnly: Bool {

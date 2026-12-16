@@ -976,6 +976,16 @@
       "requires": "Mac controller paste gesture, session input and one-way clipboard or file grant, matching applicationEpoch",
       "max_payload_bytes": 266240,
       "example": "RemoteApplication.md"
+    },
+    {
+      "id": 81,
+      "swift": "applicationCandidates",
+      "rust": null,
+      "direction": "host",
+      "channels": ["control"],
+      "requires": "Mac application selection, candidate panel of current input source and active keyboard control",
+      "max_payload_bytes": 98320,
+      "example": "RemoteApplication.md"
     }
   ],
   "capabilities": [
@@ -1201,6 +1211,14 @@
       "rust": null,
       "direction": "both",
       "requires": "Mac controller paste gesture, session input and one-way clipboard or file grant, matching applicationEpoch",
+      "example": "RemoteApplication.md"
+    },
+    {
+      "id": 29,
+      "swift": "applicationCandidates",
+      "rust": null,
+      "direction": "host",
+      "requires": "Mac application selection, candidate panel of current input source and active keyboard control",
       "example": "RemoteApplication.md"
     }
   ],

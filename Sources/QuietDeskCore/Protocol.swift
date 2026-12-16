@@ -95,6 +95,7 @@ public enum MessageKind: UInt8, Sendable {
     case desktopTransition = 78
     case remoteApplication = 79
     case directPaste = 80
+    case applicationCandidates = 81
 }
 // END WIRE REGISTRY
 

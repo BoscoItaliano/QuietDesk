@@ -435,6 +435,7 @@ struct DeskView: View {
     @State private var showSessionEffects = false
     @State private var showPortMapping = false
     @State private var showTypeTextSheet = false
+    @State private var localCompositionEpoch: UUID?
     @State private var routeBenchmarkRunner: RouteQualityBenchmarkRunner?
     @State private var networkSubTab: NetworkWorkspaceSubTab = .overview
     @State private var diagnosticsSubTab: DiagnosticsWorkspaceSubTab = .benchmark
@@ -592,8 +593,8 @@ struct DeskView: View {
         .sheet(isPresented: $showSessionEffects) {
             SessionEffectsView(model: model, done: { showSessionEffects = false })
         }
-        .sheet(isPresented: $showTypeTextSheet) {
-            RemoteTypeTextSheet(model: model, done: { showTypeTextSheet = false })
+        .sheet(isPresented: $showTypeTextSheet, onDismiss: { localCompositionEpoch = nil }) {
+            RemoteTypeTextSheet(model: model, applicationEpoch: localCompositionEpoch) { showTypeTextSheet = false }
         }
         .sheet(item: $recordToRename) { record in
             DeviceRenameSheet(name: ConnectionEntryPresentation.title(record)) { name in
@@ -764,6 +765,13 @@ struct DeskView: View {
                         .font(.system(size: 12, weight: .medium))
                         .fixedSize()
                         .help(QuietDeskText.text("切换远端输入源"))
+                }
+                if canComposeLocally {
+                    Button(QuietDeskText.text("本机选词"), action: composeLocally)
+                        .buttonStyle(.borderless)
+                        .font(.system(size: 12, weight: .medium))
+                        .fixedSize()
+                        .help(QuietDeskText.text("用本机输入法选词，再输入到远端"))
                 }
                 if !model.viewerApplications.scoped { windowedDisplayTabs }
 
@@ -1020,6 +1028,18 @@ struct DeskView: View {
             }
         }
         .frame(height: 36, alignment: .bottom)
+    }
+
+    private var canComposeLocally: Bool {
+        model.viewerApplications.selection != nil && model.effectiveViewerCanControl
+            && model.remoteTypingUnavailableReason == nil
+    }
+
+    private func composeLocally() {
+        guard canComposeLocally, let epoch = model.viewerApplications.selection?.epoch else { return }
+        model.releaseControlForLocalUI()
+        localCompositionEpoch = epoch
+        showTypeTextSheet = true
     }
 
     private func openRemoteApplications() {
@@ -1549,6 +1569,25 @@ struct DeskView: View {
             .padding(.top, immersive ? ((fullScreenToolbarVisible && currentFullScreenToolbarEdge == .top) ? fullScreenToolbarBottom + 12 : 24) : 16)
             .allowsHitTesting(false)
         }
+        .overlay(alignment: .bottom) {
+            if let image = model.applicationCandidates, model.controlling, model.effectiveViewerCanControl {
+                VStack(spacing: 5) {
+                    Image(decorative: image, scale: 2)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFit()
+                        .frame(maxWidth: CGFloat(image.width) * 0.75, maxHeight: 230)
+                    Text(QuietDeskText.text("数字键选词 · 空格确认"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(8)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+                .contentShape(Rectangle())
+                .onTapGesture { } // Do not click through to the remote app under the panel.
+                .padding(12)
+            }
+        }
         .overlay(alignment: .bottomLeading) {
             VStack(alignment: .leading, spacing: 8) {
                 MacSerialBridgeRequestNotice(bridge: model.viewerSerialBridge, open: model.openViewerSerialBridge)
@@ -1592,6 +1631,13 @@ struct DeskView: View {
                             title: QuietDeskText.text("中/英"), symbol: "globe",
                             selected: false, iconOnly: isVertical, help: QuietDeskText.text("切换远端输入源")
                         ) { sessionAction { model.switchApplicationInputSource() } }
+                    }
+                    if canComposeLocally {
+                        FullScreenToolbarButton(
+                            title: QuietDeskText.text("本机选词"), symbol: "character.bubble",
+                            selected: false, iconOnly: isVertical, help: QuietDeskText.text("用本机输入法选词，再输入到远端"),
+                            action: composeLocally
+                        )
                     }
                     Group {
                         if isVertical {

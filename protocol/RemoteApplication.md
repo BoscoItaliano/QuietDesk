@@ -99,6 +99,22 @@ system input source. It checks them again after input context activation
 before confirming the change through `inputStatus`. The input source belongs
 to the Mac user session and can affect other apps.
 
+## Input method candidates
+
+Mac peers can negotiate capability 29 (`applicationCandidates`). The host
+sends message 81 on the ordered control channel. The first 16 bytes are the
+current selection UUID in network order. A UUID alone clears the panel.
+Otherwise the remaining bytes contain one JPEG up to 96 KiB, 1800 pixels
+wide and 640 pixels tall. Ignore other epochs and expire inactive panels.
+
+Only scoped keyboard input can start capture. Require view and input permission,
+an active foreground target and one nearby floating window verified against
+the active input method. Check the window, source and focus again after
+capture. Capture this window independently, without the desktop, child
+windows or pointer. Selection keys follow the ordinary input path. If the
+panel is unavailable, viewers can compose locally and send confirmed text
+using the existing application-scoped typing request.
+
 ## Explicit paste
 
 Mac peers can negotiate directPaste (28) on the ordered control channel.

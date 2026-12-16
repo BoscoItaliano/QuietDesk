@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import QuietDeskCore
 
@@ -10,6 +11,7 @@ final class HostInputGate: @unchecked Sendable {
         var permissions: SessionPermissionGate?
         var injector: InputInjector?
         var application: MacApplicationInput?
+        var onApplicationKey: (@MainActor @Sendable (UUID) -> Void)?
         var switchingApplicationInputSource = false
         var unlocker: HostScreenUnlocker?
         var textTyper: HostTextTyper?
@@ -83,6 +85,11 @@ final class HostInputGate: @unchecked Sendable {
                 let target = destination.map { InputInjector.PointerTarget(id: $0.id, bounds: $0.bounds) }
                 feedback = try state.injector?.receiveImmediateOnInputQueue(input, validated: true, fromDatagram: item.fromDatagram,
                                                                              target: target)
+                if input.kind == .keyDown, let epoch = input.applicationEpoch,
+                   CGEventFlags(rawValue: input.flags).intersection([.maskCommand, .maskControl]).isEmpty,
+                   let notify = state.onApplicationKey, state.injector != nil {
+                    Task { @MainActor in notify(epoch) }
+                }
             }
             return feedback
         }
@@ -97,6 +104,7 @@ final class HostInputGate: @unchecked Sendable {
 @MainActor
 final class HostSession {
     let directPaste = MacDirectPaste(host: true)
+    let candidates = MacApplicationCandidates()
     let extensions = AppleSessionExtensions()
     let collaboration = MacCollaboration()
     let controlHandoff = MacControlHandoff()
@@ -267,7 +275,10 @@ final class HostSession {
                 && current.textTyper?.typing != true && current.unlocker?.typing != true && applicationAllowed()
         }
         guard authorized() else { return nil }
-        if application != nil { inputGate.update { $0.switchingApplicationInputSource = true } }
+        if application != nil {
+            candidates.stop()
+            inputGate.update { $0.switchingApplicationInputSource = true }
+        }
         let task = Task<InputFeedback?, Error> { @MainActor in
             try Task.checkCancellation()
             guard authorized() else { return nil }
@@ -285,6 +296,7 @@ final class HostSession {
     }
 
     func suspendInput() {
+        candidates.stop()
         directPaste.cancel()
         sourceSwitchTask?.cancel()
         desktopActionTask?.cancel()
