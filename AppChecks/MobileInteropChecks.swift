@@ -3431,8 +3431,12 @@ private struct MobileInteropChecks {
                 deviceID: hostDeviceUUID,
                 strategy: .relay
             )
+            let records = MobileDeviceStore(directory: tmpDir.appendingPathComponent("viewer-records"),
+                                            secrets: InMemoryMobileSecretStore())
+            let saved = try records.upsert(address: "127.0.0.1", port: 5908, name: "Android relay", code: hostPairingKey.code)
             let viewer = MainActor.assumeIsolated {
                 MobileViewerSession(
+                    store: records,
                     enableHardwareAudioOutput: false,
                     clipboardBaseDirectory: tmpDir.appendingPathComponent("ios_viewer", isDirectory: true)
                 )
@@ -3441,6 +3445,7 @@ private struct MobileInteropChecks {
 
             MainActor.assumeIsolated {
                 viewer.start(MobileViewerSession.Target(
+                    recordID: saved.id,
                     displayTitle: "Pixel 9 Pro 被控端",
                     host: "",
                     port: 5908,
@@ -3461,6 +3466,9 @@ private struct MobileInteropChecks {
                         && viewer.decodedFrameCount >= 4
                 }
             }
+
+            try require(records.records().first?.knownRelayDeviceID == hostDeviceUUID,
+                        "Android Hello omitted or mismatched the manual relay registration")
 
             // Enable 48kHz Opus system audio from Android Host -> iOS Viewer
             MainActor.assumeIsolated { viewer.setRemoteAudioEnabled(true) }
