@@ -2499,8 +2499,8 @@ final class InputInjector: @unchecked Sendable {
         private static let hidTypeRotate: Int64 = 5
         private static let hidTypeMagnify: Int64 = 8
         private static let hidTypeSmartMagnify: Int64 = 22
-        // At the login window an HID-state source blocks forever; events there go through LoginWindowInput.
-        private let source = LoginWindowHost.active ? nil : CGEventSource(stateID: .hidSystemState)
+        // At the login window an HID-state source blocks forever; events there go through loginWindowPost.
+        private let source = InputInjector.loginWindowPost == nil ? CGEventSource(stateID: .hidSystemState) : nil
         private var remoteCapsLock: Bool?
         private let isTrusted: () -> Bool
         private let deliverEvent: (CGEvent) -> Void
@@ -3061,9 +3061,12 @@ final class InputInjector: @unchecked Sendable {
     nonisolated let supportsConcurrentQueue: Bool
     private let engine: Engine
 
+    /// Set once at launch by the login-window host, before any injector exists.
+    nonisolated(unsafe) static var loginWindowPost: ((CGEvent) -> Void)?
+
     convenience init(displayID: CGDirectDisplayID) {
-        if LoginWindowHost.active {
-            self.init(concurrentBounds: CGDisplayBounds(displayID), postEvent: { LoginWindowInput.post($0) })
+        if let post = Self.loginWindowPost {
+            self.init(concurrentBounds: CGDisplayBounds(displayID), postEvent: post)
         } else {
             self.init(concurrentBounds: CGDisplayBounds(displayID))
         }

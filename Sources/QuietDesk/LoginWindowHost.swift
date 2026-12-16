@@ -42,6 +42,7 @@ enum LoginWindowHost {
         setenv("CFFIXED_USER_HOME", "/var/root", 1)
         if arguments[1] == hostArgument {
             mode = .host
+            InputInjector.loginWindowPost = { LoginWindowInput.post($0) }
             return false
         }
         do {
