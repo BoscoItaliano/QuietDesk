@@ -34,6 +34,7 @@ enum LoginWindowHost {
 
     /// Returns true when the process was started for the login window and must not continue as the normal app.
     static func prepare(_ arguments: [String] = CommandLine.arguments) -> Bool {
+        if arguments.count > 1, arguments[1] == LoginWindowInput.helperArgument { LoginWindowInput.runHelper() }
         guard arguments.count > 1, [hostArgument, setupArgument].contains(arguments[1]) else { return false }
         guard geteuid() == 0 else { return true }
         // Root keeps its own account sign-in and settings, whichever session started it.
