@@ -66,6 +66,11 @@ impl WindowHost {
             assert!(Instant::now() < deadline, "preview host did not display its window");
             sleep(Duration::from_millis(50));
         }
+        // Keep the owner-drawn display picker visible while each viewer
+        // connects and disconnects, so rebuilding its list actually paints.
+        host.send(WM_COMMAND, workspace::NAV_SHARING);
+        let display = unsafe { GetDlgItem(host.window(), workspace::SHARING_DISPLAY as i32) }.unwrap();
+        assert!(unsafe { IsWindowVisible(display) }.as_bool());
         host.send(WM_COMMAND, workspace::SHARE);
         while TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), Duration::from_millis(150)).is_err() {
             host.running();

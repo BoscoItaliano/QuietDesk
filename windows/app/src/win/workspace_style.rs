@@ -466,6 +466,9 @@ impl Theme {
     // DrawText can select a fallback glyph for the menu triangle. Measure
     // with the same formatter used to paint it, including in Latin labels.
     pub(super) fn button_text_width(dc: HDC, label: &mut [u16]) -> i32 {
+        if label.is_empty() {
+            return 0;
+        }
         let mut bounds = RECT::default();
         unsafe { DrawTextW(dc, label, &mut bounds, DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX) };
         bounds.right - bounds.left
@@ -476,6 +479,11 @@ impl Theme {
         let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
         let highlighted = item.itemState.0 & ODS_SELECTED.0 != 0 && !disabled;
         self.fill(item.hDC, &bounds, if highlighted { Surface::Selection } else { Surface::Card });
+        // CB_RESETCONTENT can synchronously draw an empty selection. Erase the
+        // old label, but never pass an empty Vec's pointer to DrawTextW.
+        if label.is_empty() {
+            return;
+        }
         bounds.left += 4;
         let mut text: Vec<u16> = label.encode_utf16().collect();
         unsafe {
@@ -571,23 +579,23 @@ impl Theme {
             }
             let left = tile.right + self.scale(10);
             let single = row.detail.is_empty();
-            let mut name: Vec<u16> = row.name.encode_utf16().collect();
-            let mut name_bounds = if single {
-                RECT { left, top: bounds.top, right, bottom: bounds.bottom }
-            } else {
-                RECT { left, top: middle - self.scale(18), right, bottom: middle }
-            };
-            if name_bounds.right > name_bounds.left {
+            if right > left && !row.name.is_empty() {
+                let mut name: Vec<u16> = row.name.encode_utf16().collect();
+                let mut name_bounds = if single {
+                    RECT { left, top: bounds.top, right, bottom: bounds.bottom }
+                } else {
+                    RECT { left, top: middle - self.scale(18), right, bottom: middle }
+                };
                 SelectObject(dc, self.font(FontRole::Emphasis).into());
                 SetTextColor(dc, plain(TextTone::Ink));
                 DrawTextW(dc, &mut name, &mut name_bounds, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
-                if !single {
-                    let mut detail: Vec<u16> = row.detail.encode_utf16().collect();
-                    let mut detail_bounds = RECT { left, top: middle, right, bottom: middle + self.scale(17) };
-                    SelectObject(dc, self.font(FontRole::Small).into());
-                    SetTextColor(dc, plain(TextTone::Secondary));
-                    DrawTextW(dc, &mut detail, &mut detail_bounds, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
-                }
+            }
+            if right > left && !single {
+                let mut detail: Vec<u16> = row.detail.encode_utf16().collect();
+                let mut detail_bounds = RECT { left, top: middle, right, bottom: middle + self.scale(17) };
+                SelectObject(dc, self.font(FontRole::Small).into());
+                SetTextColor(dc, plain(TextTone::Secondary));
+                DrawTextW(dc, &mut detail, &mut detail_bounds, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
             }
             if focused {
                 let inset = self.scale(4);
@@ -940,6 +948,40 @@ fn round_box(dc: HDC, rect: &RECT, diameter: i32, fill: COLORREF, outline: COLOR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_labels_clear_the_selection_without_hiding_other_text() {
+        let theme = Theme::new(96);
+        let background = theme.surface_color(Surface::Card);
+        unsafe {
+            let screen = GetDC(None);
+            let dc = CreateCompatibleDC(Some(screen));
+            let bitmap = CreateCompatibleBitmap(screen, 160, 44);
+            ReleaseDC(None, screen);
+            let previous = SelectObject(dc, bitmap.into());
+            let mut item = DRAWITEMSTRUCT { hDC: dc, rcItem: RECT { left: 0, top: 0, right: 160, bottom: 44 }, ..Default::default() };
+            let has_ink = |left, top, bottom| (top..bottom).any(|y| (left..160).any(|x| GetPixel(dc, x, y) != background));
+
+            theme.draw_policy_choice(&item, "Display A");
+            let before = has_ink(0, 0, 44);
+            item.itemID = u32::MAX;
+            theme.draw_policy_choice(&item, "");
+            let cleared = !has_ink(0, 0, 44);
+            item.itemID = 0;
+            theme.draw_policy_choice(&item, "Display B");
+            let after = has_ink(0, 0, 44);
+
+            let width = Theme::button_text_width(dc, &mut []);
+            theme.draw_device_row(&item, &DeviceRow { detail: "Online".into(), ..Default::default() });
+            let detail = has_ink(50, 22, 39);
+            SelectObject(dc, previous);
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(dc);
+            assert!(before && cleared && after, "expected text, a clear background, then text again");
+            assert_eq!(width, 0);
+            assert!(detail, "an empty device name must not suppress its detail");
+        }
+    }
 
     #[test]
     fn palettes_match_macos_desk_palette_tokens() {
