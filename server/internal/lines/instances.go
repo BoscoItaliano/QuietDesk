@@ -330,7 +330,7 @@ func (s *Service) saveInstanceLocked(ctx context.Context, cfg InstanceConfig, ol
 	} else if len(grants) > cfg.MaxActiveGrants {
 		return Instance{}, ErrInstanceInUse
 	}
-	desired := makePolicy(cfg.Isolation, users, grants)
+	desired := users.makePolicy(grants)
 	if old.ID == "" || old.origin() != cfg.origin() || current.Text != desired {
 		if old.ID != "" && old.origin() == cfg.origin() {
 			var observed string

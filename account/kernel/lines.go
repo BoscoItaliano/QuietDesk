@@ -207,6 +207,9 @@ func (k *Kernel) SetLineEnabled(line string, enabled bool) error {
 	if err := k.storeLocked(next); err != nil {
 		return err
 	}
+	if !enabled {
+		k.forgetLineProbeLocked(line)
+	}
 	delete(k.lineLogins, line)
 	k.invalidateLinesLocked()
 	k.notifyLocked()
@@ -225,6 +228,7 @@ func (k *Kernel) watchLines() {
 	var previousOwner lineOwner
 	var fetchAt time.Time
 	activePreviously := false
+	catalogConfirmed := false
 	settlingPasses := 0
 	defer k.nodes.stopAll()
 	for {
@@ -267,6 +271,8 @@ func (k *Kernel) watchLines() {
 				r.interactiveStarted = false
 			}
 			activePreviously = false
+			catalogConfirmed = false
+			fetchAt = time.Time{}
 		}
 		if pass.owner != previousOwner {
 			clear(runtime)
@@ -295,15 +301,29 @@ func (k *Kernel) watchLines() {
 				fetchAt = k.clock.Now().Add(lineInterval)
 				if lines, policy, err := k.fetchLines(pass.active); err == nil {
 					if k.cacheLines(pass, lines, policy) {
+						catalogConfirmed = true
 						pass.lines = lines
 						k.mu.Lock()
 						pass.publicNetwork, pass.hasPublicNetwork = k.effectivePublicNetworkLocked()
 						k.mu.Unlock()
+					} else if pass.active.ctx.Err() == nil {
+						// A storage error must not leave a previously allowed public node online.
+						catalogConfirmed = false
 					}
 				} else if pass.active.ctx.Err() != nil {
 					fetchAt = time.Time{}
 				} else {
 					k.lineFetchFailed(pass)
+				}
+			}
+			// A cached assignment can outlive its permission. After startup or
+			// suspension wait for one valid catalog before starting public nodes.
+			// A transient refresh failure must not tear down a live session.
+			if !catalogConfirmed {
+				for i, line := range pass.lines {
+					if line.Kind == "platform" && line.Available {
+						pass.lines[i].Available, pass.lines[i].Reason = false, "pending_policy"
+					}
 				}
 			}
 			k.publishLineUpdate(pass, k.reconcileLines(pass, runtime))
@@ -461,6 +481,13 @@ func (k *Kernel) cacheLines(pass linePass, lines []wire.Line, policy *wire.Publi
 	if reflect.DeepEqual(lines, k.state.Lines) && reflect.DeepEqual(policy, k.state.PublicNetworkPolicy) {
 		return true
 	}
+	for id, probe := range k.lineLatencies {
+		if !slices.ContainsFunc(lines, func(line wire.Line) bool {
+			return line.ID == id && line.Available && line.ControlURL == probe.controlURL
+		}) {
+			k.forgetLineProbeLocked(id)
+		}
+	}
 	next := k.state
 	next.Lines = lines
 	next.PublicNetworkPolicy = policy
@@ -487,6 +514,8 @@ func newLineView(line wire.Line, enabled bool) LineSnapshot {
 
 func lineReason(line wire.Line) string {
 	switch line.Reason {
+	case "pending_policy":
+		return "等待账号服务确认公共网络权限"
 	case "capacity":
 		return "公共网络容量已满"
 	case "disabled":
@@ -518,12 +547,16 @@ func (k *Kernel) linePassCurrent(pass linePass) bool {
 func (k *Kernel) reconcileLines(pass linePass, runtime map[string]*lineRuntime) lineUpdate {
 	var update lineUpdate
 	var lifecycleError bool
+	publicDenied := false
 	known := make(map[string]bool, len(pass.lines))
 	for _, line := range pass.lines {
 		if !k.linePassCurrent(pass) {
 			return update
 		}
 		known[line.ID] = true
+		if line.ID == "platform" && !line.Available && line.Reason == "disabled" && line.ControlURL == "" {
+			publicDenied = true
+		}
 		r := runtime[line.ID]
 		if r == nil {
 			r = &lineRuntime{}
@@ -558,6 +591,18 @@ func (k *Kernel) reconcileLines(pass linePass, runtime map[string]*lineRuntime) 
 	}
 	for id, r := range runtime {
 		if !known[id] {
+			// An account denial replaces all individual nodes with one disabled
+			// entry. Stop them without logging out (which can restart a stopped node).
+			if publicDenied && r.line.Kind == "platform" {
+				r.line.Available, r.line.Reason = false, "disabled"
+				r.view = newLineView(r.line, !pass.disabled[id])
+				k.reconcileLine(pass, r)
+				if r.view.State == "error" {
+					lifecycleError = true
+					update.views = append(update.views, r.view)
+				}
+				continue
+			}
 			k.takeLineLogin(pass, r.line)
 			if err := k.removeLine(id); err != nil {
 				lifecycleError = true
@@ -874,6 +919,9 @@ func (k *Kernel) publishLineUpdate(pass linePass, update lineUpdate) {
 }
 
 func (k *Kernel) resetLineStateLocked() error {
+	for id := range k.lineLatencies {
+		k.forgetLineProbeLocked(id)
+	}
 	k.lineViews, k.lineRoutes, k.linePresence, k.lineLatencies = nil, nil, nil, nil
 	clear(k.lineLogins)
 	if k.nodes != nil {

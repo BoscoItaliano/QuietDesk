@@ -41,13 +41,13 @@ class MacOSRunnerTests(unittest.TestCase):
         })
 
     def test_headless_runner_remains_available_for_non_gui_work(self):
-        jobs = ["macos-checks:quietdesk-gui", "windows-portable"]
+        jobs = ["check:quietdesk-gui", "windows-cross"]
         headless = runner("standard")
         routes = scheduler.allocate(jobs, [headless])
-        self.assertEqual(routes, {"windows-portable": ["self-hosted", "macos", "arm64", "quietdesk-mac-standard"]})
+        self.assertEqual(routes, {"windows-cross": ["self-hosted", "macos", "arm64", "quietdesk-mac-standard"]})
         routes = scheduler.allocate(jobs, [runner("desktop", "quietdesk-gui"), headless])
-        self.assertEqual(routes["macos-checks"][-2:], ["quietdesk-mac-desktop", "quietdesk-gui"])
-        self.assertEqual(routes["windows-portable"][-1], "quietdesk-mac-standard")
+        self.assertEqual(routes["check"][-2:], ["quietdesk-mac-desktop", "quietdesk-gui"])
+        self.assertEqual(routes["windows-cross"][-1], "quietdesk-mac-standard")
 
     def test_busy_or_missing_capability_uses_hosted(self):
         inventory = [{"runners": [runner("standard"), runner("android", "quietdesk-android", busy=True)]}]

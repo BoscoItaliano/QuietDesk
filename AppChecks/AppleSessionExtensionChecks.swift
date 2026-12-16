@@ -146,6 +146,32 @@ struct AppleSessionExtensionChecks {
             try check(apps.allowsInputSourceSwitch, "Restoring focus did not restore input source selection")
             apps.desktop()
             try check(!apps.blocksInput && apps.scoped && sent.count == 2, "Sent a desktop request")
+            let second = RemoteApplication(name: "Second", key: String(repeating: "b", count: 32),
+                                           windows: [.init(title: "Conversation")])
+            func lastRequest() throws -> RemoteApplicationRequest {
+                try RemoteApplicationRequest.read(sent.last!.payload)
+            }
+            apps.refresh()
+            try deliver(.catalog([second], id: lastRequest().id))
+            apps.dismiss()
+            try check(lastRequest().operation == .dismiss && apps.selection == selected && !apps.blocksInput,
+                      "Cancelling a switch ended the current app")
+            apps.refresh()
+            try deliver(.catalog([second], id: lastRequest().id))
+            apps.select(second, window: second.windows[0])
+            try check(apps.blocksInput && lastRequest().windowID == second.windows[0].id, "Switch did not isolate input")
+            try deliver(.failure("Unavailable", id: lastRequest().id))
+            try check(!apps.blocksInput && apps.selection == selected && apps.applicationOnly, "Failed switch lost the original app")
+            apps.select(second, window: second.windows[0])
+            let replacement = RemoteApplicationSelection(name: second.name, windowTitle: second.windows[0].title, focused: true)
+            try deliver(.state(replacement, id: lastRequest().id))
+            try deliver(.state(selected, id: request.id))
+            try check(apps.selection == replacement && apps.waitingForFrame && apps.blocksInput, "Stale selection or premature input")
+            apps.presented()
+            let count = sent.count
+            apps.desktop()
+            try check(!apps.blocksInput && apps.selection?.epoch != selected.epoch && sent.count == count,
+                      "Switch lost its new input binding or opened desktop access")
             do {
                 try deliver(.state(nil, id: UUID()))
                 throw Failure(message: "Accepted desktop in app-only session")

@@ -35,6 +35,7 @@ func (s *Service) Directory(ctx context.Context, actor auth.Actor) (wire.Directo
 		LEFT JOIN device_nodes n ON n.device_uuid=d.uuid AND n.account_id=d.account_id AND (
 			(
 				n.hs_instance_id IS NOT NULL AND n.verified=1
+				AND COALESCE(json_extract(a.perms_json,'$.platformNetwork'),1)=1
 				AND EXISTS(SELECT 1 FROM account_hs h WHERE h.account_id=d.account_id AND h.instance_id=n.hs_instance_id)
 				AND EXISTS(SELECT 1 FROM hs_instances i WHERE i.id=n.hs_instance_id AND i.enabled=1)
 			)
@@ -152,25 +153,34 @@ func (s *Service) Directory(ctx context.Context, actor auth.Actor) (wire.Directo
 	return reply, nil
 }
 
+// RunningPublicNodes returns nil when the device did not report per-instance
+// availability. An empty non-nil map means no public route may be offered.
+func RunningPublicNodes(multi bool, reported []wire.PresenceLine) map[string]bool {
+	if !multi || reported == nil {
+		return nil
+	}
+	running := make(map[string]bool)
+	for _, line := range reported {
+		if id, ok := wire.PlatformInstanceID(line.Line); ok && line.State == "running" {
+			running[id] = true
+		}
+	}
+	return running
+}
+
 func projectDirectoryLines(nodes []rawDeviceNode, state wire.PresenceRequest, requesterPublicNodes bool, legacyInstance string) []wire.DirectoryLine {
-	peerSupportsPublicNodes := slices.Contains(state.Caps, wire.CapPublicNodes)
-	runningPlatform := make(map[string]bool)
+	runningPlatform := RunningPublicNodes(slices.Contains(state.Caps, wire.CapPublicNodes), state.Lines)
 	latencies := make(map[string]int, len(state.Lines))
 	for _, reported := range state.Lines {
 		if reported.LatencyMs > 0 {
 			latencies[reported.Line] = reported.LatencyMs
-		}
-		if reported.State == "running" {
-			if instanceID, ok := wire.PlatformInstanceID(reported.Line); ok {
-				runningPlatform[instanceID] = true
-			}
 		}
 	}
 	seen := make(map[string]bool, len(nodes))
 	var out []wire.DirectoryLine
 	for _, node := range nodes {
 		if node.instanceID != "" {
-			if peerSupportsPublicNodes && len(runningPlatform) > 0 && !runningPlatform[node.instanceID] {
+			if runningPlatform != nil && !runningPlatform[node.instanceID] {
 				continue
 			}
 			lineID := "platform"

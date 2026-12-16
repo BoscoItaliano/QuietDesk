@@ -344,6 +344,12 @@ impl HostRelay {
             .find(|entry| entry.relay.owns_local_endpoint(peer) && entry.valid(&member, &snapshot.relay_configs))
             .map(|entry| entry.relay.clone())
     }
+
+    pub fn device_id(&self) -> Option<Uuid> {
+        let snapshot = self.slot.get()?.snapshot()?;
+        let member = snapshot.membership()?;
+        self.active.lock().unwrap().iter().find(|entry| entry.valid(&member, &snapshot.relay_configs)).map(|entry| entry.relay.device_id())
+    }
 }
 
 impl Drop for HostRelay {

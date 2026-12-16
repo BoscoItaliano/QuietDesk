@@ -169,6 +169,8 @@
 "查看全部窗口" = "View all windows";
 "拖动本机窗口" = "Drag the local window";
 "切换远程应用或窗口…" = "Switch remote app or window…";
+"切换应用" = "Switch App";
+"等待应用回到前台" = "Waiting for app focus";
 "用本机输入法选词，再输入到远端" = "Compose locally, then type into the remote window";
 "数字键选词 · 空格确认" = "Number keys to select · Space to confirm";
 "输入到远端" = "Type into window";

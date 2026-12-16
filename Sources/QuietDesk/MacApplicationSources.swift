@@ -363,14 +363,33 @@ final class MacApplicationSources {
         return target
     }
 
+    /// An activating browser can briefly grow a border, even though its window ID stays the same.
+    /// Bind the video and input together only after two matching snapshots across the animation.
+    struct CaptureGeometry {
+        private var previous: MacApplicationLayout?
+
+        mutating func ready(_ layout: MacApplicationLayout?, captureFrame: CGRect) -> Bool {
+            guard let layout, layout.windowID == nil || captureFrame == layout.bounds else {
+                previous = nil
+                return false
+            }
+            defer { previous = layout }
+            return layout == previous
+        }
+    }
+
     @available(macOS 14.2, *)
     static func prepare(_ target: Target, preferredDisplay: CGDirectDisplayID, settings: StreamSettings,
-                        viewport: VideoViewport?, waitForLaunch: Bool) async throws -> (Active, ScreenStreamer.CapturePlan) {
+                        viewport: VideoViewport?, waitForLaunch: Bool, activateIfAllowed: () -> Bool = { false })
+        async throws -> (Active, ScreenStreamer.CapturePlan) {
         let pid = target.owner.processIdentifier
-        let deadline = SessionClock.now + (waitForLaunch ? 8 : 0)
+        let deadline = SessionClock.now + (waitForLaunch ? 8 : 2)
+        var geometry = CaptureGeometry()
+        var requestedActivation = false
         repeat {
             try Task.checkCancellation()
             let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+            try Task.checkCancellation()
             guard !target.owner.isTerminated else { throw DeskError.invalid("应用已经退出") }
             let windows = MacApplicationWindow.visible()
             let candidates = content.windows.filter {
@@ -385,14 +404,23 @@ final class MacApplicationSources {
                let window = candidates.first(where: { $0.frame.intersects(display.frame) }),
                let layout = MacApplicationLayout.resolve(pid: pid, windowID: target.windowID,
                                                         display: display.frame, windows: windows) {
-                let plan = try ScreenStreamer.prepareApplication(window: window, display: display, crop: layout.crop, settings: settings, viewport: viewport)
-                let input = MacApplicationInput.live(owner: target.owner, layout: layout, title: target.title)
-                let active = Active(target: target, input: input, displayID: display.displayID,
-                                    focused: target.owner.isActive && input.isFocused(in: windows))
-                return (active, plan)
+                if !requestedActivation, activateIfAllowed() {
+                    requestedActivation = true
+                    target.activate(in: layout)
+                }
+                if geometry.ready(layout, captureFrame: window.frame) {
+                    let plan = try ScreenStreamer.prepareApplication(window: window, display: display, crop: layout.crop,
+                                                                     settings: settings, viewport: viewport)
+                    let input = MacApplicationInput.live(owner: target.owner, layout: layout)
+                    let active = Active(target: target, input: input, displayID: display.displayID,
+                                        focused: target.owner.isActive && input.isFocused(in: windows))
+                    return (active, plan)
+                }
+            } else {
+                geometry = CaptureGeometry()
             }
             guard SessionClock.now < deadline else { break }
-            try await Task.sleep(for: .milliseconds(240))
+            try await Task.sleep(for: .milliseconds(150))
         } while !Task.isCancelled
         throw DeskError.invalid("找不到可共享的窗口，请打开或还原窗口后刷新")
     }

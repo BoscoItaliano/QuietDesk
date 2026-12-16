@@ -227,6 +227,14 @@ mod tests {
                     .await
                     .unwrap();
                 event(handle, "viewerConnected").await;
+                let hello: quietdesk_core::messages::Hello =
+                    quietdesk_core::viewer::read_initial_hello(&mut control)
+                        .await
+                        .unwrap()
+                        .read_json()
+                        .unwrap();
+                assert_eq!(hello.relay_transport_v1, Some(true));
+                assert_eq!(hello.relay_device_id, None);
                 let cmd = json!({"cmd":"revokePairing","id":grant.id});
                 let reply: Value =
                     serde_json::from_str(&host_command_json(handle, &cmd.to_string())).unwrap();

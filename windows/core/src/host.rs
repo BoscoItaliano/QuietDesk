@@ -682,6 +682,7 @@ struct HostSession<'a, P: HostPlatform> {
     lock_on_disconnect: bool,
     last_effects: SessionEffectsState,
     pending_effects: Option<(SessionEffectsRequest, SessionEffectsState, oneshot::Receiver<bool>, Instant)>,
+    relay_device_id: Option<Uuid>,
     peer_assist_observer: Option<Arc<dyn Fn([u8; 32]) + Send + Sync>>,
 }
 
@@ -692,6 +693,7 @@ pub struct HostConnections {
     pub routed_auxiliary: Option<RoutedAuxiliary>,
     pub datagram: Option<std::net::SocketAddr>,
     pub datagram_observer: Option<crate::datagram_transport::HostSocketObserver>,
+    pub relay_device_id: Option<Uuid>,
 }
 
 impl From<Option<Accepted>> for HostConnections {
@@ -755,7 +757,8 @@ pub async fn run_temporary_assistance<P: HostPlatform>(
     events: impl Fn(HostEvent),
     scope: &AssistScope,
 ) -> DeskError {
-    run_session(peer, incoming, platform, options, commands, events, None.into(), None, Some(scope)).await
+    let connections = HostConnections { relay_device_id: Some(scope.session_id()), ..Default::default() };
+    run_session(peer, incoming, platform, options, commands, events, connections, None, Some(scope)).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -853,6 +856,7 @@ async fn run_session<P: HostPlatform>(
         lock_on_disconnect: false,
         last_effects: SessionEffectsState::default(),
         pending_effects: None,
+        relay_device_id: connections.relay_device_id,
         peer_assist_observer,
     };
     session.datagrams.host_observer = connections.datagram_observer;
@@ -1101,6 +1105,8 @@ impl<P: HostPlatform> HostSession<'_, P> {
             session_pause: Some(true),
             media_transport_v1: self.assist.is_none().then_some(true),
             independent_cursor_v1: self.platform.supports_independent_cursor().then_some(true),
+            relay_transport_v1: Some(true),
+            relay_device_id: self.relay_device_id,
             initial_cursor_negotiation_v1: None,
             session_termination_v1: Some(true),
             initial_stream_negotiation_v1: Some(true),

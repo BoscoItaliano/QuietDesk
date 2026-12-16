@@ -114,8 +114,8 @@ func checkAndroidIDConnect(rustLibrary: String, tailnetLibrary: String, packets:
     func closeAndroidAccount() {
         _ = try? android.rawAccountRequest(Data(#"{"id":1,"op":"account.stop","params":{}}"#.utf8))
     }
-    func waitForNode(_ bridge: any AccountKernelBridge, uuid: UUID) async throws {
-        let _: AccountRelayRoute = try await pollAndroidAccountHost("registered device appears in account relay presence") {
+    func waitForNode(_ bridge: any AccountKernelBridge, uuid: UUID) async throws -> AccountRelayRoute {
+        try await pollAndroidAccountHost("registered device appears in account relay presence") {
             try? await bridge.call("relay.viewerTicket", params: ["uuid": uuid.uuidString.lowercased()])
         }
     }
@@ -151,7 +151,7 @@ func checkAndroidIDConnect(rustLibrary: String, tailnetLibrary: String, packets:
         registration.start()
         let _: Bool = try await pollAndroidAccountHost("Swift host registered on TLS relay") { registered.get() ? true : nil }
         try await AccountIDConnection.hostStatus(node: ticket.route.node, online: true, through: host)
-        try await waitForNode(host, uuid: swiftState.device.uuid)
+        _ = try await waitForNode(host, uuid: swiftState.device.uuid)
 
         try await begin(android, name: "Synthetic Android viewer", platform: "android", caps: ["viewer", "qdax1"])
         defer { closeAndroidAccount() }
@@ -237,7 +237,7 @@ func checkAndroidIDConnect(rustLibrary: String, tailnetLibrary: String, packets:
         let _: IDAcknowledgement = try await android.call("account.host.set", params: IDPresence(port: port))
         _ = try await AccountIDConnection.set(.init(permission: .confirm, rotate: .afterSession), through: android)
         let before = try await hostSettings(android).code
-        try await waitForNode(android, uuid: host.device.uuid)
+        let registered = try await waitForNode(android, uuid: host.device.uuid)
 
         let viewer = try MobileAccountManager(dylibPath: tailnetLibrary, directory: directory.appendingPathComponent("swift-viewer"),
                                               storageKey: PairingKey.generate().data)
@@ -291,15 +291,19 @@ func checkAndroidIDConnect(rustLibrary: String, tailnetLibrary: String, packets:
               credential.scope == .desktop, !credential.persistent else {
             throw MobileCheckFailure("Android did not issue a temporary desktop credential after confirmation")
         }
-        let session = MobileViewerSession(enableHardwareAudioOutput: false, clipboardBaseDirectory: directory.appendingPathComponent("id-clipboard"))
+        let records = MobileDeviceStore(directory: directory.appendingPathComponent("id-records"), secrets: InMemoryMobileSecretStore())
+        let saved = try records.upsert(address: "127.0.0.1", port: localPort, name: "Android ID host", code: credential.pairingKey.code)
+        let session = MobileViewerSession(store: records, enableHardwareAudioOutput: false, clipboardBaseDirectory: directory.appendingPathComponent("id-clipboard"))
         defer { session.disconnect() }
-        session.start(.init(displayTitle: "Android ID host", host: "127.0.0.1", port: localPort, key: credential.pairingKey,
+        session.start(.init(recordID: saved.id, displayTitle: "Android ID host", host: "127.0.0.1", port: localPort, key: credential.pairingKey,
                             udpEnabled: false, autoReconnect: false, handshakeTimeout: 6))
         try await AccountIDConnection.begin(sid, role: .viewer, route: .relay, through: viewer)
         var noteEvent: [String: Any]?
         try await receiveAndroidHostVideo(session, android: android, handle: handle, frames: try framesForAndroidHost(packets)) { events in
             noteEvent = events.first { $0["event"] as? String == "sessionNoteConsent" } ?? noteEvent
         }
+        try require(records.records().first?.knownRelayDeviceID == registered.deviceID,
+                    "Android ID Hello did not identify the registered platform relay target")
         guard let noteParams = noteEvent?["scope"] as? [String: Any],
               noteParams["session"] as? String == sid,
               (noteParams["account"] as? String).flatMap(UUID.init(uuidString:)) == host.account?.id,

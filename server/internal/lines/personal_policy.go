@@ -13,7 +13,14 @@ import (
 	"quietdesk/server/internal/store"
 )
 
-func (s *Service) PersonalPermissionChanged(ctx context.Context, tx *sql.Tx, account string) error {
+// Publish a single catalog and directory revision when both switches change together.
+func (s *Service) LinePermissionsChanged(ctx context.Context, tx *sql.Tx, account string, personal, public bool) error {
+	if !personal {
+		if !public {
+			return nil
+		}
+		return s.accountLinesChanged(ctx, tx, []string{account})
+	}
 	result, err := tx.ExecContext(ctx, "UPDATE account_lines SET revision=revision+1 WHERE account_id=?", account)
 	if err != nil {
 		return err
@@ -22,7 +29,7 @@ func (s *Service) PersonalPermissionChanged(ctx context.Context, tx *sql.Tx, acc
 	if err != nil {
 		return err
 	}
-	if changed == 0 {
+	if changed == 0 && !public {
 		var hasRelay bool
 		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM account_relay_configs WHERE account_id=?)",
 			account).Scan(&hasRelay); err != nil {
@@ -37,7 +44,7 @@ func (s *Service) PersonalPermissionChanged(ctx context.Context, tx *sql.Tx, acc
 		AND line_id IN (SELECT id FROM account_lines WHERE account_id=?)`, account, account); err != nil {
 		return err
 	}
-	return s.personalChanged(ctx, tx, []string{account})
+	return s.accountLinesChanged(ctx, tx, []string{account})
 }
 
 func (s *Service) SetPersonalPolicy(ctx context.Context, actor auth.Actor, enabled bool, allowlist []string) error {
@@ -99,7 +106,7 @@ func (s *Service) SetPersonalPolicy(ctx context.Context, actor auth.Actor, enabl
 		if err != nil {
 			return err
 		}
-		if err := s.personalChanged(ctx, tx, accounts); err != nil {
+		if err := s.accountLinesChanged(ctx, tx, accounts); err != nil {
 			return err
 		}
 		return (audit.Log{Clock: s.clock}).Write(ctx, tx, audit.Entry{ActorKind: "admin",

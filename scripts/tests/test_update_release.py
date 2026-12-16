@@ -91,25 +91,26 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
                     self.assertIn("cache: ${{ runner.environment == 'github-hosted' }}",
                                   [line.strip() for line in step.splitlines()])
 
-    def test_canvas_checks_require_a_visible_desktop_on_local_macs(self):
-        ci_jobs = self.workflow_jobs((ROOT / ".github/workflows/ci.yml").read_text())
-        for jobs, job in ((self.jobs, "macos-checks"), (ci_jobs, "check")):
-            with self.subTest(job=job):
-                self.assertIn(f"{job}:quietdesk-gui", jobs["select-macos"])
-                self.assertIn("runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}')." + job + " || ", jobs[job])
-                self.assertIn("run: ./scripts/run-all-checks.sh", jobs[job])
-                self.assertNotIn("continue-on-error:", jobs[job])
-        self.assertIn(".check || 'macos-26'", ci_jobs["check"])
+    def test_manual_ci_runs_full_checks_with_a_visible_desktop(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        triggers = re.search(r"(?ms)^on:\n(.*?)(?=^\S)", ci)
+        self.assertIsNotNone(triggers)
+        self.assertEqual(re.findall(r"(?m)^  ([\w-]+):", triggers.group(1)), ["workflow_dispatch"])
+        jobs = self.workflow_jobs(ci)
+        self.assertIn("check:quietdesk-gui", jobs["select-macos"])
+        self.assertIn("needs: select-macos", jobs["check"])
+        self.assertIn("runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').check || 'macos-26' }}", jobs["check"])
+        self.assertIn("run: ./scripts/run-all-checks.sh", jobs["check"])
+        self.assertNotIn("continue-on-error:", jobs["check"])
 
-    def test_release_checks_switch_hosted_mac_pool_on_retry(self):
-        checks = self.jobs["macos-checks"]
-        route = "fromJSON(needs.select-macos.outputs.routes || '{}').macos-checks"
-        self.assertIn("runs-on: ${{ " + route + " || (github.run_attempt == '1' && 'macos-26-intel' || 'macos-26') }}", checks)
-        self.assertIn("timeout-minutes: ${{ " + route + " && 35 || (github.run_attempt == '1' && 90 || 45) }}", checks)
+    def test_release_does_not_schedule_full_mac_regression(self):
+        self.assertNotIn("macos-checks", self.workflow)
+        self.assertNotIn("quietdesk-gui", self.workflow)
+        self.assertNotIn("run-all-checks.sh", self.workflow)
+        self.assertNotIn("workflows/ci.yml", self.workflow)
 
     def test_release_prioritizes_ios_for_a_shared_local_mac(self):
         candidates = self.jobs["select-macos"].split("candidates: >-", 1)[1].split("secrets:", 1)[0]
-        self.assertLess(candidates.index("macos-checks:quietdesk-gui"), candidates.index("'ios-package'"))
         self.assertLess(candidates.index("macos-package:quietdesk-macos-signing"), candidates.index("'ios-package'"))
         self.assertLess(candidates.index("'ios-package'"), candidates.index("'windows-portable'"))
 
@@ -135,24 +136,17 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
         self.assertNotIn("secrets.QUIETDESK_ANDROID_KEYSTORE", setup)
         self.assertIn("secrets.QUIETDESK_ANDROID_KEYSTORE_BASE64", signing)
 
-    def test_macos_checks_run_independently_and_gate_publishing(self):
-        checks = self.jobs["macos-checks"]
+    def test_publishing_waits_for_selected_packages_and_service_checks(self):
+        required = [
+            "release-version", "relay-docker", "account-server", "linux-packages", "linux-client",
+            "windows-installer", "macos-package", "ios-package", "android-package",
+        ]
+        for name, expected in (("select-publish", required), ("release", required + ["select-publish"])):
+            with self.subTest(job=name):
+                dependencies = re.search(r"(?m)^    needs: \[([^\]]+)\]$", self.jobs[name])
+                self.assertIsNotNone(dependencies)
+                self.assertCountEqual([job.strip() for job in dependencies.group(1).split(",")], expected)
         release = self.jobs["release"]
-        self.assertRegex(checks, r"(?m)^    needs: \[release-version, select-macos\]$")
-        self.assertIn("!cancelled() && github.ref == 'refs/heads/main'", checks)
-        self.assertIn("needs.release-version.result == 'success' && needs.release-version.outputs.macos == 'true'", checks)
-        self.assertNotIn("secrets.", checks)
-        self.assertNotIn("continue-on-error:", checks)
-        self.assertIn("ref: ${{ github.sha }}", checks)
-        self.assertIn("run: ./scripts/run-all-checks.sh", checks)
-        self.assertNotIn("run: ./scripts/run-all-checks.sh", release)
-        dependencies = re.search(r"(?m)^    needs: \[([^\]]+)\]$", release)
-        self.assertIsNotNone(dependencies)
-        self.assertCountEqual(
-            [job.strip() for job in dependencies.group(1).split(",")],
-            ["release-version", "relay-docker", "account-server", "linux-packages", "linux-client", "windows-installer",
-             "macos-checks", "macos-package", "ios-package", "android-package", "select-publish"],
-        )
         self.assertIn("github.ref == 'refs/heads/main'", release)
         self.assertIn("!cancelled()", release)
         self.assertIn("needs.release-version.result == 'success'", release)
@@ -161,7 +155,7 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
             ("relay-docker", "relay"),
             ("account-server", "server"),
             ("windows-installer", "windows"),
-            ("macos-checks", "macos"),
+            ("linux-client", "linux"),
             ("macos-package", "macos"),
             ("ios-package", "ios"),
             ("android-package", "android"),

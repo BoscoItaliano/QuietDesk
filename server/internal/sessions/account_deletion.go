@@ -50,7 +50,7 @@ func (s *Service) EndAccountTx(ctx context.Context, tx *sql.Tx, account string) 
 	return dirty, nil
 }
 
-func (s *Service) RevokeAccountGrants(ctx context.Context, instances []string) {
+func (s *Service) SyncAccountPolicies(ctx context.Context, instances []string) {
 	for _, id := range instances {
 		s.scheduleCleanup(ctx, id)
 	}

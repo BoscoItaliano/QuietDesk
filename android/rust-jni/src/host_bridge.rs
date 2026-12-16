@@ -650,25 +650,38 @@ impl MobileHostInstance {
         }
     }
 
-    fn account_route(&self, peer: SocketAddr) -> Option<RouteKind> {
-        if self
+    // The platform ticket and the manual relay can identify different devices.
+    // Bind the account route and Hello identity to the same live forward.
+    fn session_route(&self, peer: SocketAddr) -> (Option<RouteKind>, Option<Uuid>) {
+        if let Some(relay) = self
             .platform_relay
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|relay| relay.owns_local_endpoint(peer))
+            .filter(|relay| relay.owns_local_endpoint(peer))
         {
-            return Some(RouteKind::Relay);
+            return (Some(RouteKind::Relay), Some(relay.device_id()));
         }
-        (peer.ip().is_loopback() && !self.is_manual_relay(peer)).then_some(RouteKind::Line)
+        if !peer.ip().is_loopback() {
+            return (None, None);
+        }
+        match self.manual_relay_id(peer) {
+            Some(id) => (None, Some(id)),
+            None => (Some(RouteKind::Line), None),
+        }
     }
 
-    fn is_manual_relay(&self, peer: SocketAddr) -> bool {
+    fn manual_relay_id(&self, peer: SocketAddr) -> Option<Uuid> {
         self.relays
             .lock()
             .unwrap()
             .iter()
-            .any(|relay| relay.registration.owns_local_endpoint(peer))
+            .find(|relay| relay.registration.owns_local_endpoint(peer))
+            .map(|relay| relay.registration.device_id())
+    }
+
+    fn account_route(&self, peer: SocketAddr) -> Option<RouteKind> {
+        self.session_route(peer).0
     }
 
     fn emit(&self, event: Value) {
@@ -1186,7 +1199,7 @@ impl Ingress {
                             tls::ChannelRole::Media(role) => return (Some(role), stream, authorization),
                             tls::ChannelRole::Mapping | tls::ChannelRole::Files => {
                                 if let Authorization::Account(grant) = authorization
-                                    && stream.get_ref().peer_addr().is_ok_and(|peer| !instance.is_manual_relay(peer))
+                                    && stream.get_ref().peer_addr().is_ok_and(|peer| instance.manual_relay_id(peer).is_none())
                                 {
                                     let instance = instance.clone();
                                     self.standalone.accept(stream, role, grant.id, move || grant.valid(), move |target| instance.approve_mapping(target));
@@ -1259,18 +1272,16 @@ async fn serve_mobile_host(
             }
         };
         ingress.reset_transports();
+        let (route, relay_device_id) = stream
+            .get_ref()
+            .peer_addr()
+            .map(|peer| instance.session_route(peer))
+            .unwrap_or_default();
         let mut id_session = match &authorization {
-            Authorization::Account(grant) => {
-                let route = stream
-                    .get_ref()
-                    .peer_addr()
-                    .ok()
-                    .and_then(|peer| instance.account_route(peer));
-                match grant.begin_id(route).await {
-                    Ok(session) if grant.valid() && !*stop_rx.borrow() => session,
-                    _ => continue,
-                }
-            }
+            Authorization::Account(grant) => match grant.begin_id(route).await {
+                Ok(session) if grant.valid() && !*stop_rx.borrow() => session,
+                _ => continue,
+            },
             _ => None,
         };
 
@@ -1303,6 +1314,7 @@ async fn serve_mobile_host(
         let observed_udp = instance.clone();
         let connections = HostConnections {
             auxiliary: Some(aux_rx),
+            relay_device_id,
             deny_control: authorization.deny_control(),
             routed_auxiliary: None,
             datagram: local_addr,

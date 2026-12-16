@@ -154,7 +154,7 @@ func (s *Service) CreateWithOptions(ctx context.Context, actor auth.Actor, targe
 			return err
 		}
 		viewerOnline, _ := lookup(viewer.actor.AccountID, viewer.actor.DeviceUUID, viewer.epoch)
-		selection := buildGrantSelection(settings.PublicNetwork, preferredLine, viewer.publicNodes, viewerOnline.Lines, status.Lines)
+		selection := buildGrantSelection(settings.PublicNetwork, preferredLine, viewer.publicNodes, host.publicNodes, viewerOnline.Lines, status.Lines)
 		grantInstance, err = s.Lines.ReserveSessionGrant(ctx, tx, id, actor, host.actor, status.Port, expires, selection)
 		return err
 	})
@@ -299,7 +299,7 @@ func (s *Service) CreateWithOptions(ctx context.Context, actor auth.Actor, targe
 	return offer, declined
 }
 
-func buildGrantSelection(policy wire.PublicNetworkPolicy, preferredLine string, viewerPublicNodes bool, viewerLines, hostLines []wire.PresenceLine) lines.GrantSelection {
+func buildGrantSelection(policy wire.PublicNetworkPolicy, preferredLine string, viewerPublicNodes, hostPublicNodes bool, viewerLines, hostLines []wire.PresenceLine) lines.GrantSelection {
 	mode, fixedNodeID, allowOverride := policy.Effective()
 	sel := lines.GrantSelection{LegacyOnly: !viewerPublicNodes}
 	switch {
@@ -312,30 +312,24 @@ func buildGrantSelection(policy wire.PublicNetworkPolicy, preferredLine string, 
 	case mode == wire.PublicNetworkModeFixed && !viewerPublicNodes && fixedNodeID != "":
 		sel.ForcedInstanceID = fixedNodeID
 	}
-	sel.ViewerLatencies, sel.ViewerRunning = extractLineSignals(viewerLines)
-	sel.HostLatencies, sel.HostRunning = extractLineSignals(hostLines)
+	sel.ViewerRunning = presence.RunningPublicNodes(viewerPublicNodes, viewerLines)
+	sel.HostRunning = presence.RunningPublicNodes(hostPublicNodes, hostLines)
+	sel.ViewerLatencies = publicLatencies(viewerLines)
+	sel.HostLatencies = publicLatencies(hostLines)
 	return sel
 }
 
-func extractLineSignals(reported []wire.PresenceLine) (map[string]int, map[string]bool) {
+func publicLatencies(reported []wire.PresenceLine) map[string]int {
 	if len(reported) == 0 {
-		return nil, nil
+		return nil
 	}
 	latencies := make(map[string]int)
-	running := make(map[string]bool)
 	for _, item := range reported {
-		instanceID, ok := wire.PlatformInstanceID(item.Line)
-		if !ok {
-			continue
-		}
-		if item.State == "running" {
-			running[instanceID] = true
-		}
-		if item.LatencyMs > 0 {
+		if instanceID, ok := wire.PlatformInstanceID(item.Line); ok && item.LatencyMs > 0 {
 			latencies[instanceID] = item.LatencyMs
 		}
 	}
-	return latencies, running
+	return latencies
 }
 
 func (s *Service) failure(operation string, err error) {

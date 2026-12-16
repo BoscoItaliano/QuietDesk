@@ -58,18 +58,24 @@ struct MacApplicationLayout: Equatable, Sendable {
         windowID == nil ? bounds.offsetBy(dx: -display.minX, dy: -display.minY) : nil
     }
 
-    func keyboardWindow(in windows: [MacApplicationWindow], confirmFocus: (() -> Bool)?) -> MacApplicationWindow? {
-        var hasDecoration = false
+    func keyboardWindow(in windows: [MacApplicationWindow], confirmFocus: (([CGRect]) -> Bool)?) -> MacApplicationWindow? {
+        var overlays: [CGRect] = []
         for window in windows where window.pid == pid && window.layer == 0 {
             guard let windowID else { return window.bounds.intersects(display) ? window : nil }
             if window.id == windowID {
-                guard window.bounds == bounds, !hasDecoration || confirmFocus?() == true else { return nil }
+                guard window.bounds == bounds else { return nil }
+                if !overlays.isEmpty {
+                    // AX has no public Window Server ID. Never infer which of two coincident
+                    // documents is focused, even when their titles happen to differ.
+                    guard !windows.contains(where: { $0.pid == pid && $0.layer == 0 && $0.id != windowID && $0.bounds == bounds }),
+                          confirmFocus?(overlays) == true else { return nil }
+                }
                 return window
             }
-            // A restored window can acquire separate title-bar controls. Never skip another
-            // document, and require independent focus confirmation even for a small overlay.
-            guard !MacApplicationWindow.documentSize(window.bounds), bounds.contains(window.bounds) else { return nil }
-            hasDecoration = true
+            // Title-bar controls and in-window overlays can be larger than a catalog thumbnail.
+            // They must be contained, absent from the AX document list and never receive clicks.
+            guard window.bounds != bounds, bounds.contains(window.bounds) else { return nil }
+            overlays.append(window.bounds)
         }
         return nil
     }
@@ -80,7 +86,7 @@ struct MacApplicationLayout: Equatable, Sendable {
     }
 
     func destination(for input: RemoteInput, windows: [MacApplicationWindow],
-                     hitTest: ((CGPoint) -> CGWindowID?)?, confirmFocus: (() -> Bool)? = nil) -> MacApplicationWindow? {
+                     hitTest: ((CGPoint) -> CGWindowID?)?, confirmFocus: (([CGRect]) -> Bool)? = nil) -> MacApplicationWindow? {
         guard input.relativeMouse != true,
               Self.resolve(pid: pid, windowID: windowID, display: display, windows: windows) == self else { return nil }
         switch input.kind {
@@ -106,13 +112,13 @@ final class MacApplicationInput: @unchecked Sendable {
     let layout: MacApplicationLayout
     private let active: @Sendable () -> Bool
     private let visible: @Sendable () -> [MacApplicationWindow]
-    private let confirmFocus: (@Sendable () -> Bool)?
+    private let confirmFocus: (@Sendable ([CGRect]) -> Bool)?
     private let hitTest: (@Sendable (CGPoint) -> CGWindowID?)?
     private let deliver: @Sendable (CGEvent) -> Void
 
     init(epoch: UUID = UUID(), layout: MacApplicationLayout, active: @escaping @Sendable () -> Bool,
          visible: @escaping @Sendable () -> [MacApplicationWindow] = { MacApplicationWindow.visible() },
-         confirmFocus: (@Sendable () -> Bool)? = nil,
+         confirmFocus: (@Sendable ([CGRect]) -> Bool)? = nil,
          hitTest: (@Sendable (CGPoint) -> CGWindowID?)? = nil,
          deliver: @escaping @Sendable (CGEvent) -> Void) {
         self.epoch = epoch
@@ -159,11 +165,11 @@ final class MacApplicationInput: @unchecked Sendable {
     }
 
     @MainActor
-    static func live(owner: NSRunningApplication, layout: MacApplicationLayout, title: String?) -> MacApplicationInput {
+    static func live(owner: NSRunningApplication, layout: MacApplicationLayout) -> MacApplicationInput {
         MacApplicationInput(layout: layout, active: {
             owner.isActive && !owner.isTerminated && ScreenLockState.isUnlockedOnConsole
-        }, confirmFocus: {
-            MacApplicationWindowAccess.confirmsFocus(pid: layout.pid, bounds: layout.bounds, title: title)
+        }, confirmFocus: { overlays in
+            MacApplicationWindowAccess.confirmsFocus(pid: layout.pid, bounds: layout.bounds, overlays: overlays)
         }, hitTest: { point in
             if Thread.isMainThread { return MainActor.assumeIsolated { windowUnderPointer(point) } }
             return DispatchQueue.main.sync { windowUnderPointer(point) }

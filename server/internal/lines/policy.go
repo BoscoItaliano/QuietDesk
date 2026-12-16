@@ -28,20 +28,25 @@ type acl struct {
 	Destination []string `json:"dst"`
 }
 
-func makePolicy(isolation string, users []string, grants []Grant) string {
-	if len(users) == 0 {
+type policyMembers struct {
+	isolation string
+	users     []string
+}
+
+func (m policyMembers) makePolicy(grants []Grant) string {
+	if len(m.users) == 0 {
 		grants = nil
 	}
-	rules := make([]acl, 0, len(users)+len(grants))
+	rules := make([]acl, 0, len(m.users)+len(grants))
 	add := func(src, dst string) {
 		rules = append(rules, acl{Action: "accept", Source: []string{src}, Destination: []string{dst}})
 	}
-	if isolation == AutogroupSelf {
-		if len(users) > 0 {
+	if m.isolation == AutogroupSelf {
+		if len(m.users) > 0 {
 			add("autogroup:member", "autogroup:self:*")
 		}
 	} else {
-		for _, name := range users {
+		for _, name := range m.users {
 			add(name+"@", name+"@:*")
 		}
 	}
@@ -55,27 +60,63 @@ func makePolicy(isolation string, users []string, grants []Grant) string {
 	return string(data)
 }
 
-func (s *Service) policyUsers(ctx context.Context, item Instance) ([]string, error) {
+func (s *Service) policyUsers(ctx context.Context, item Instance) (policyMembers, error) {
+	members := policyMembers{isolation: item.Isolation}
 	// Retain assignments for re-enabling, but revoke even same-account access while disabled.
 	if !item.Enabled {
-		return nil, nil
+		return members, nil
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT hs_user_name FROM account_hs WHERE instance_id=?1 AND hs_user_id NOT LIKE 'pending:%'
-		UNION SELECT user_name FROM hs_migrations WHERE source_id=?1 AND active=1
-		UNION SELECT user_name FROM hs_migrations WHERE target_id=?1 AND active=0 AND target_user_id NOT LIKE 'pending:%' ORDER BY 1`, item.ID)
+	rows, err := s.db.QueryContext(ctx, `WITH members(account_id,name) AS (
+		SELECT account_id,hs_user_name FROM account_hs WHERE instance_id=?1 AND hs_user_id NOT LIKE 'pending:%'
+		UNION SELECT account_id,user_name FROM hs_migrations WHERE source_id=?1 AND active=1
+		UNION SELECT account_id,user_name FROM hs_migrations WHERE target_id=?1 AND active=0 AND target_user_id NOT LIKE 'pending:%'
+	) SELECT m.name,COALESCE(json_extract(a.perms_json,'$.platformNetwork'),1)
+		FROM members m JOIN accounts a ON a.id=m.account_id ORDER BY m.name`, item.ID)
+	if err != nil {
+		return policyMembers{}, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var user string
+		var enabled bool
+		if err := rows.Scan(&user, &enabled); err != nil {
+			return policyMembers{}, err
+		}
+		if !enabled {
+			// autogroup:member also includes retained registrations of disabled accounts.
+			members.isolation = Explicit
+			continue
+		}
+		members.users = append(members.users, user)
+	}
+	return members, rows.Err()
+}
+
+// PlatformPermissionChanged returns the policies to refresh after commit. Keep the
+// assignment on both sides of a migration, but never revive a revoked session grant.
+func (s *Service) PlatformPermissionChanged(ctx context.Context, tx *sql.Tx, account string, enabled bool) ([]string, error) {
+	if !enabled {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM hs_grants WHERE EXISTS
+			(SELECT 1 FROM sessions WHERE id=hs_grants.id AND (viewer_account=?1 OR host_account=?1))`, account); err != nil {
+			return nil, err
+		}
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT instance_id FROM account_hs WHERE account_id=?1
+		UNION SELECT source_id FROM hs_migrations WHERE account_id=?1
+		UNION SELECT target_id FROM hs_migrations WHERE account_id=?1`, account)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var users []string
+	var instances []string
 	for rows.Next() {
-		var user string
-		if err := rows.Scan(&user); err != nil {
+		var id string
+		if err := rows.Scan(&id); err != nil {
 			return nil, err
 		}
-		users = append(users, user)
+		instances = append(instances, id)
 	}
-	return users, rows.Err()
+	return instances, rows.Err()
 }
 
 type policyWorker struct {
@@ -246,7 +287,7 @@ func (s *Service) applyPolicy(ctx context.Context, id string, grants []Grant) ([
 	if !item.GrantsEnabled || !item.Enabled {
 		grants = nil
 	}
-	want := makePolicy(item.Isolation, users, grants)
+	want := users.makePolicy(grants)
 	current, err := client.Policy(ctx)
 	if err != nil && !errors.Is(err, headscale.ErrPolicyMissing) {
 		return nil, err

@@ -54,19 +54,27 @@ enum MacApplicationWindowAccess {
         }.value
     }
 
-    /// Only used when a small window decoration sits above a document in the layer-zero list.
-    static func confirmsFocus(pid: pid_t, bounds: CGRect, title: String?) -> Bool {
-        guard let title, !title.isEmpty else { return false }
+    /// AX titles can include an app suffix or change with each tab or conversation. A decoration
+    /// is safe to ignore for keyboard focus only when AX still identifies the selected document.
+    static func focusIndex(bounds: CGRect, overlays: [CGRect], windows: [State]) -> Int? {
+        // Capturing a window can also put its traffic-light controls in the AX window list.
+        // They are smaller than a document and do not take keyboard focus. A document-sized
+        // AX window still blocks the selection, even if it fits inside the original bounds.
+        let possibleDocuments = overlays.filter(MacApplicationWindow.documentSize)
+        guard let index = raiseIndex(bounds: bounds, title: nil, windows: windows),
+              !windows.contains(where: { !$0.minimized && possibleDocuments.contains($0.identity.bounds) }) else { return nil }
+        return index
+    }
+
+    static func confirmsFocus(pid: pid_t, bounds: CGRect, overlays: [CGRect]) -> Bool {
         let windows = read(pid: pid, deadline: SessionClock.now + 0.1)
-        let key = Identity(title: title, bounds: bounds)
-        let matches = windows.filter { !$0.state.minimized && $0.state.identity == key }
-        guard matches.count == 1, let document = matches.first else { return false }
+        guard let index = focusIndex(bounds: bounds, overlays: overlays, windows: windows.map(\.state)) else { return false }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.05)
         var focused: CFTypeRef?
         guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &focused) == .success,
               let focused else { return false }
-        return CFEqual(focused, document.element)
+        return CFEqual(focused, windows[index].element)
     }
 
     @MainActor

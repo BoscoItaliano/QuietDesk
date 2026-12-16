@@ -10878,12 +10878,12 @@ final class DeskModel: ObservableObject, Identifiable {
                     } else { return }
                     let prepared = try await MacApplicationSources.prepare(target,
                         preferredDisplay: before?.displayID ?? desktop.id, settings: settings,
-                        viewport: host.videoViewport, waitForLaunch: launch)
+                        viewport: host.videoViewport, waitForLaunch: launch) {
+                            request?.activate == true && current() && policy.revision == revision
+                                && self.applicationAccess(host, control: true)
+                        }
                     next = prepared.0
                     plan = prepared.1
-                    if request?.activate == true, current(), policy.revision == revision, self.applicationAccess(host, control: true) {
-                        target.activate(in: prepared.0.input.layout)
-                    }
                 }
                 guard current() else { return }
                 guard self.applicationAccess(host), revision == policy.revision else { throw DeskError.invalid("应用授权已变化") }
@@ -10968,20 +10968,24 @@ final class DeskModel: ObservableObject, Identifiable {
                 guard !host.applications.switching else { continue }
                 let updated = MacApplicationLayout.resolve(pid: layout.pid, windowID: layout.windowID,
                                                             display: layout.display, windows: windows)
+                // A new capture binding suspends input itself. A move or resize is not evidence
+                // of a focus change, and the new binding will report its own verified focus.
+                if updated != layout, !host.applications.awaitingBinding, host.displayTask == nil, host.pauseTask == nil, !host.paused {
+                    self.switchHostApplication(nil, peer: peer)
+                    continue
+                }
                 let focused = active.target.owner.isActive && updated == layout && active.input.isFocused(in: windows)
                 // A Chinese input source can need a brief trip through our focus panel.
                 // Window replacement and access revocation must still take effect immediately.
                 if updated == layout && host.inputGate.snapshot().switchingApplicationInputSource { continue }
                 if focused != host.applications.active?.focused {
-                    if !focused { host.suspendInput() }
                     host.applications.active?.focused = focused
+                    self.syncHostInputGate(host)
+                    if !focused { host.suspendInput() }
                     if let selection = host.applications.active?.selection,
                        let message = try? RemoteApplicationResponse.state(selection, id: nil).message() {
                         peer.send(message)
                     }
-                }
-                if updated != layout, !host.applications.awaitingBinding, host.displayTask == nil, host.pauseTask == nil, !host.paused {
-                    self.switchHostApplication(nil, peer: peer)
                 }
             }
         }

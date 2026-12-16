@@ -97,7 +97,7 @@ func NewServices(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logge
 					return nil, err
 				}
 				return sessionService.EndAccountTx(ctx, tx, account)
-			}, RevokeGrantsOnDelete: sessionService.RevokeAccountGrants},
+			}, RevokeGrantsOnDelete: sessionService.SyncAccountPolicies},
 		Devices: deviceService, Abuse: abuseService,
 		Guard: auth.NewGuard(db, ring.Clock, limits, options.Proxy), Proofs: proofs, Limiter: limits, Events: eventSink, Mail: sender,
 		EventStream: eventStream, Presence: presenceService, Lines: lineService, Relay: relayService,

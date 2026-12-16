@@ -222,7 +222,7 @@ func TestPersonalWriteAuthorizationPolicyAndEvents(t *testing.T) {
 		if _, err := tx.ExecContext(ctx, `UPDATE accounts SET perms_json='{"personalLines":false,"platformNetwork":false}' WHERE id=?`, owner.AccountID); err != nil {
 			return err
 		}
-		return s.PersonalPermissionChanged(ctx, tx, owner.AccountID)
+		return s.LinePermissionsChanged(ctx, tx, owner.AccountID, true, true)
 	})
 	if err != nil {
 		t.Fatal(err)
