@@ -5,7 +5,10 @@ import QuietDeskCore
 
 enum KeyStore {
     static var credentialsDirectory: URL { directory }
-    private static let directory = FileManager.default.homeDirectoryForCurrentUser
+    // root's home is reached through the `/var` symbolic link, which the store refuses to follow.
+    private static let home = geteuid() == 0 ? URL(fileURLWithPath: "/private/var/root", isDirectory: true)
+        : FileManager.default.homeDirectoryForCurrentUser
+    private static let directory = home
         .appendingPathComponent("Library/Application Support/\(AppDataLocation.folderName())/Credentials", isDirectory: true)
     private static let store = LocalCredentialStore(directory: directory)
     // Other secrets live in their own file: older versions reject a pairing-code file holding anything else.
