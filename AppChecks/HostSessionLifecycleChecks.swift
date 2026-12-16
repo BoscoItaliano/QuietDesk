@@ -572,11 +572,15 @@ private struct HostSessionLifecycleChecks {
         let panel = MacApplicationWindow(id: 12, pid: 7, bounds: a.bounds.insetBy(dx: 60, dy: 48), layer: 0)
         let coincident = MacApplicationWindow(id: 13, pid: 7, bounds: a.bounds, layer: 0)
         let dialog = AX.State(identity: .init(title: "Dialog", bounds: panel.bounds), minimized: false, canUnminimize: false)
+        let trafficLights = AX.State(identity: .init(title: "", bounds: controls.bounds), minimized: false, canUnminimize: false)
         for title in ["Chat A", "Chat B", "New tab - Browser", ""] {
             let focused = AX.State(identity: .init(title: title, bounds: a.bounds), minimized: false, canUnminimize: false)
             try require(single.keyboardWindow(in: [panel, controls, a], confirmFocus: { overlays in
                 AX.focusIndex(bounds: a.bounds, overlays: overlays, windows: [focused]) == 0
             }) == a, "A title change or decoration invalidated the focused document")
+            try require(single.keyboardWindow(in: [controls, a], confirmFocus: { overlays in
+                AX.focusIndex(bounds: a.bounds, overlays: overlays, windows: [trafficLights, focused]) == 1
+            }) == a, "Window capture exposed title-bar controls as a second AX window")
             try require(AX.focusIndex(bounds: a.bounds, overlays: [panel.bounds], windows: [focused, dialog]) == nil
                         && AX.focusIndex(bounds: a.bounds, overlays: [controls.bounds], windows: [focused, sibling]) == nil
                         && single.keyboardWindow(in: [controls, a, coincident], confirmFocus: { _ in true }) == nil,
