@@ -44,7 +44,7 @@ private final class IDHost {
         listener = try NWListener(using: parameters)
     }
 
-    func start() async throws {
+    func start(observedBy accountPeer: AccountKernelProcess) async throws {
         listener.newConnectionHandler = { [weak self] connection in
             Task { @MainActor in
                 guard let self else { connection.cancel(); return }
@@ -78,6 +78,18 @@ private final class IDHost {
             relay.start()
         }
         try await AccountIDConnection.hostStatus(node: ticket.route.node, online: true, through: kernel)
+        // hostStatus queues a presence update. A local ID code may already exist
+        // while the service still has no relay route for this host.
+        let deadline = ContinuousClock.now + .seconds(15)
+        while ContinuousClock.now < deadline {
+            let directory = try await snapshot(accountPeer)
+            if directory.devices.contains(where: { $0.uuid == owner.installation && $0.status == .connectable }) {
+                let plan = try await AccountIDConnection.routes(for: owner.installation, through: accountPeer, stage: .relay)
+                if plan.routes.contains(where: { $0.kind == .relay && $0.relay?.node == ticket.route.node }) { return }
+            }
+            try await Task.sleep(for: .milliseconds(80))
+        }
+        throw CheckError("The service did not publish the registered host relay")
     }
 
     func stop() {
@@ -262,7 +274,7 @@ private struct AccountIDAppChecks {
         let hostState = try await snapshot(host)
         let endpoint = try IDHost(kernel: host, snapshot: hostState, directory: root.appendingPathComponent("trusted"))
         defer { endpoint.stop() }
-        try await endpoint.start()
+        try await endpoint.start(observedBy: own)
         let current = try await waitForSnapshot(host) { $0.idConnect?.available == true && $0.idConnect?.code.isEmpty == false }
         guard let id = current.idConnect else { throw CheckError("Host did not publish ID settings") }
         let address = current.device.nid
@@ -291,7 +303,7 @@ private struct AccountIDAppChecks {
         let otherHostSnapshot = try await snapshot(otherHost)
         let otherEndpoint = try IDHost(kernel: otherHost, snapshot: otherHostSnapshot, directory: root.appendingPathComponent("trusted-other"))
         defer { otherEndpoint.stop() }
-        try await otherEndpoint.start()
+        try await otherEndpoint.start(observedBy: own)
         let otherState = try await waitForSnapshot(otherHost) { $0.idConnect?.available == true && $0.idConnect?.code.isEmpty == false }
         guard let otherCode = otherState.idConnect?.code else { throw CheckError("Secondary confirmation code missing") }
         // Use another real target for one-time consent, keeping the six-per-target limit in effect.
@@ -349,6 +361,15 @@ private struct AccountIDAppChecks {
 
         let same = try await waitForSnapshot(own) { $0.devices.contains { $0.nid == address && $0.status == .connectable } }
         let ownRunner = AccountRouteRunner(bridge: own)
+        var listTarget = try makeTarget(same, nid: address)
+        listTarget.discoversByID = false
+        let listed = try await ownRunner.connect(listTarget, cached: nil)
+        try check(listed.session == nil && listed.cache.credential.scope == .full, "Directory selection did not use the account mode")
+        try await control(listed, kernel: own)
+        try await endpoint.checkRelayDatagrams(listed.lease)
+        listed.lease.close()
+        print("PASS same-account device list uses relay DTLS with delayed host bind")
+
         let ownRoute = try await ownRunner.connect(makeTarget(same, nid: address), cached: nil)
         defer { ownRoute.lease.close() }
         try check(ownRoute.session == nil && ownRoute.cache.credential.scope == .full, "Same-account ID did not use the account mode")
@@ -358,7 +379,9 @@ private struct AccountIDAppChecks {
 
         // Simulate a pre-hint account service and an explicit TCP-only route
         // against the same authenticated, UDP-capable ticket node.
-        var fields = try JSONSerialization.jsonObject(with: JSONEncoder().encode(ownRoute.lease.route)) as! [String: Any]
+        guard var fields = try JSONSerialization.jsonObject(with: JSONEncoder().encode(ownRoute.lease.route)) as? [String: Any] else {
+            throw CheckError("Expected a relay route object")
+        }
         for hint: Bool? in [nil, false] {
             fields["udp"] = hint
             let route = try JSONDecoder().decode(AccountRoutePlan.Route.self, from: JSONSerialization.data(withJSONObject: fields))
