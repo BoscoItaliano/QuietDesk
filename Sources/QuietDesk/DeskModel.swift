@@ -9939,7 +9939,9 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         let rejection: String?
         let application = host.applications.active?.input
-        if host.applications.needsSelection || host.displayTask != nil || host.applications.awaitingBinding || application?.epoch != request.applicationEpoch || application?.acceptsKeyboard() == false {
+        if LoginWindowHost.active {
+            rejection = "登录窗口阶段不支持模拟键入，请直接用键盘输入"
+        } else if host.applications.needsSelection || host.displayTask != nil || host.applications.awaitingBinding || application?.epoch != request.applicationEpoch || application?.acceptsKeyboard() == false {
             rejection = "应用窗口或焦点已变化，请重新选择"
         } else if !canControl || host.injector == nil {
             rejection = "被控端当前不允许接收键盘输入"
