@@ -519,6 +519,9 @@ struct DeskView: View {
             if sessionLayout {
                 VStack(spacing: 0) {
                     if showsSessionBars { windowedSessionToolbar }
+                    if independentWindow, let selection = model.viewerApplications.selection {
+                        applicationWindowToolbar(selection)
+                    }
                     if updates.showBanner && showsSessionBars { UpdateBanner(controller: updates) }
                     remoteContent
                     if showsSessionBars {
@@ -952,17 +955,13 @@ struct DeskView: View {
                         title: model.viewerInPresentation ? "退出演示" : QuietDeskText.text("断开"),
                         symbol: SessionToolAction.endSession.symbol(),
                         destructive: true,
-                        iconOnly: true
+                        iconOnly: !model.viewerApplications.scoped
                     ) {
                         if model.viewerInPresentation { endCurrentSessionAction() }
-                        else {
-                            model.releaseControlForLocalUI()
-                            showEndSessionConfirmation = true
-                        }
+                        else { requestDisconnect() }
                     }
                     .confirmationDialog(QuietDeskText.text("断开远程会话？"), isPresented: $showEndSessionConfirmation, titleVisibility: .visible) {
-                        Button(QuietDeskText.text("断开连接"), role: .destructive, action: endCurrentSessionAction)
-                        Button(QuietDeskText.text("取消"), role: .cancel) {}
+                        disconnectActions
                     }
                 }
                 .fixedSize(horizontal: true, vertical: false)
@@ -1081,10 +1080,40 @@ struct DeskView: View {
         showRemoteApplications = true
     }
 
+    private func requestDisconnect() {
+        model.releaseControlForLocalUI()
+        showEndSessionConfirmation = true
+    }
+
+    @ViewBuilder private var disconnectActions: some View {
+        Button(QuietDeskText.text("断开连接"), role: .destructive, action: endCurrentSessionAction)
+        Button(QuietDeskText.text("取消"), role: .cancel) {}
+    }
+
+    private func applicationWindowToolbar(_ selection: RemoteApplicationSelection) -> some View {
+        let apps = model.viewerApplications
+        return ApplicationWindowControls(
+            selection: selection, fullScreen: immersive, busy: apps.busy, mayControl: apps.mayLaunch,
+            canSwitch: apps.available && !model.inputOnlyActive,
+            switchApplication: openRemoteApplications, requestDisconnect: requestDisconnect
+        ) {
+            if model.supportsLiveSettings {
+                sessionQualityMenu(compact: true)
+                    .menuIndicator(.hidden)
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .accessibilityLabel(QuietDeskText.text("画质"))
+            }
+        }
+        .confirmationDialog(QuietDeskText.text("断开远程会话？"), isPresented: $showEndSessionConfirmation, titleVisibility: .visible) {
+            disconnectActions
+        }
+    }
+
     private var remoteApplicationsButton: some View {
         let apps = model.viewerApplications
         let selection = apps.selection
-        let label = selection?.windowTitle ?? selection?.name ?? QuietDeskText.text("远程应用")
+        let label = selection.map { $0.name + " · " + QuietDeskText.text("切换应用") } ?? QuietDeskText.text("远程应用")
         return Button(action: openRemoteApplications) {
             HStack(spacing: 5) {
                 if apps.busy { ProgressView().controlSize(.small) }
@@ -1652,9 +1681,9 @@ struct DeskView: View {
                     let isVertical = activeEdge.isVertical
                     if model.viewerApplications.available {
                         FullScreenToolbarButton(
-                            title: QuietDeskText.text("远程应用"),
+                            title: QuietDeskText.text(model.viewerApplications.scoped ? "切换应用" : "远程应用"),
                             symbol: model.viewerApplications.selection?.focused == false ? "pause.circle" : "square.grid.2x2",
-                            selected: model.viewerApplications.scoped, iconOnly: true,
+                            selected: model.viewerApplications.scoped, iconOnly: !model.viewerApplications.scoped || isVertical,
                             help: QuietDeskText.text(model.viewerApplications.selection?.focused == false
                                 ? "应用已失去焦点，请重新选择" : "远程应用"),
                             action: openRemoteApplications
@@ -1788,22 +1817,6 @@ struct DeskView: View {
         }
         .onChange(of: fullScreenToolbarPosition, initial: true) { _, pos in
             fullScreenToolbar.position = pos
-        }
-        .modifier(ApplicationWindowControls(enabled: independentWindow, fullScreen: immersive) {
-            if model.supportsLiveSettings {
-                sessionQualityMenu(compact: true)
-                    .menuIndicator(.hidden)
-                    .menuStyle(.borderlessButton)
-                    .fixedSize()
-                    .accessibilityLabel(QuietDeskText.text("画质"))
-            }
-        })
-        .overlay(alignment: .center) {
-            if independentWindow, model.viewerApplications.selection?.focused == false, !model.viewerApplications.busy {
-                Button(QuietDeskText.text("应用已失去焦点，请重新选择"), action: openRemoteApplications)
-                    .padding(12)
-                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-            }
         }
         .overlay(alignment: .topTrailing) {
             if showClipboardActivity {

@@ -65,14 +65,62 @@ private struct MacViewerLifecycleChecks {
                         && window.minSize.width == (independent ? 320 : 720),
                         "Switching between a desktop and an independent window left stale chrome")
         }
-        typealias Handle = ApplicationWindowControls<EmptyView>
-        let point = CGPoint(x: 180, y: 32)
-        try require(!Handle.showsHandle(at: point, previouslyVisible: false)
-                    && Handle.showsHandle(at: CGPoint(x: 150, y: 2), previouslyVisible: false)
-                    && Handle.showsHandle(at: point, previouslyVisible: true)
-                    && !Handle.showsHandle(at: nil, previouslyVisible: true),
-                    "The hidden quality handle should only open on the top edge")
-        print("PASS independent application chrome, window size, hover handle and desktop restoration")
+        for (width, fullScreen, busy) in [(320, false, false), (900, false, false), (320, true, true), (580, true, false)] {
+            try checkApplicationControls(width: width, fullScreen: fullScreen, busy: busy)
+        }
+        print("PASS independent application controls, tab strip hit testing, window size and desktop restoration")
+    }
+
+    private static func checkApplicationControls(width: Int, fullScreen: Bool, busy: Bool) throws {
+        let frame = NSRect(x: 0, y: 0, width: width, height: 230)
+        let window = NSWindow(contentRect: frame, styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let canvas = RemoteCanvas(frame: frame)
+        var switches = 0, disconnects = 0
+        let hosted = NSHostingView(rootView: VStack(spacing: 0) {
+            ApplicationWindowControls(
+                selection: .init(name: "Synthetic browser with a long app name", windowTitle: "Fixture", focused: true),
+                fullScreen: fullScreen, busy: busy, mayControl: true, canSwitch: true,
+                switchApplication: { switches += 1 }, requestDisconnect: { disconnects += 1 }
+            ) {
+                Menu { Button("Fixture") {} } label: { Image(systemName: "dial.medium").frame(width: 28, height: 28) }
+                    .menuIndicator(.hidden).menuStyle(.borderlessButton).fixedSize()
+            }
+            CanvasView(canvas: canvas)
+        }.frame(maxWidth: .infinity, maxHeight: .infinity).ignoresSafeArea(.all, edges: .top))
+        window.contentView = hosted
+        let probe = WindowReader.Probe()
+        probe.sessionChrome = true
+        probe.independentWindow = true
+        hosted.addSubview(probe)
+        window.setFrame(frame, display: true)
+        window.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
+        window.orderFrontRegardless()
+        window.layoutIfNeeded()
+        hosted.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.15))
+        try require(canvas.bounds.width == frame.width && canvas.bounds.height == frame.height - 36,
+                    "The app controls overlap the video or force the minimum window wider")
+        guard let root = hosted.superview else { throw DeskError.invalid("No synthetic content view") }
+        for x in [12.0, frame.midX, frame.width - 12] {
+            let point = canvas.convert(CGPoint(x: x, y: 4), to: root.superview)
+            try require(root.hitTest(point) === canvas, "The local toolbar stole a remote tab click")
+        }
+        // Click both local controls in the synthetic window, including at minimum width.
+        var number = 0
+        for offset in [145.0, 34.0] {
+            for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
+                number += 1
+                guard let event = NSEvent.mouseEvent(with: type, location: CGPoint(x: frame.width - offset, y: frame.height - 18),
+                    modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, eventNumber: number, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1)
+                else { throw DeskError.invalid("No synthetic local click") }
+                window.sendEvent(event)
+                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.04))
+            }
+        }
+        try require(switches == (busy ? 0 : 1) && disconnects == 1, "Switch and disconnect controls did not route independently")
     }
 
     private static func checkInputOnlyWithdrawal() throws {
