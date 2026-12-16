@@ -29,6 +29,13 @@ impl Drop for Bound {
 
 thread_local! {
     static BOUND: RefCell<Option<Bound>> = const { RefCell::new(None) };
+    static MOVES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Changes each time the calling thread moves to another desktop. A screen device context
+/// keeps reading the desktop it was opened on, which is blank once that desktop is left.
+pub(super) fn desktop_moves() -> u32 {
+    MOVES.get()
 }
 
 pub(super) fn desktop_name(desktop: HDESK) -> Option<Vec<u16>> {
@@ -55,6 +62,7 @@ pub(super) fn follow_input_desktop() -> bool {
         }
         // The previous handle is closed only after the thread has left it.
         *bound = Some(next);
+        MOVES.set(MOVES.get().wrapping_add(1));
         true
     })
 }

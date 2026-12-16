@@ -96,6 +96,8 @@ fn finite_half(word: u16) -> f32 {
 struct Gdi {
     screen: HDC,
     surface: DibSurface,
+    /// `unattended::desktop_moves` when `screen` was opened.
+    desktop: u32,
 }
 
 impl Gdi {
@@ -105,10 +107,19 @@ impl Gdi {
         if screen.is_invalid() {
             return Err(DeskError::platform("无法获取桌面设备上下文"));
         }
-        Ok(Self { screen, surface })
+        Ok(Self { screen, surface, desktop: super::unattended::desktop_moves() })
     }
 
     fn copy_desktop(&mut self, display: &Display) -> Result<()> {
+        let desktop = super::unattended::desktop_moves();
+        if desktop != self.desktop {
+            let screen = unsafe { GetDC(None) };
+            if screen.is_invalid() {
+                return Err(DeskError::platform("无法获取桌面设备上下文"));
+            }
+            unsafe { ReleaseDC(None, self.screen) };
+            (self.screen, self.desktop) = (screen, desktop);
+        }
         let bounds = display.bounds;
         unsafe {
             BitBlt(
