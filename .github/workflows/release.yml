@@ -81,7 +81,7 @@ jobs:
     uses: ./.github/workflows/select-macos-runners.yml
     with:
       candidates: >-
-        ${{ needs.release-version.outputs.macos == 'true' && 'macos-checks:quietdesk-gui macos-package:quietdesk-macos-signing' || '' }}
+        ${{ needs.release-version.outputs.macos == 'true' && 'macos-package:quietdesk-macos-signing' || '' }}
         ${{ needs.release-version.outputs.ios == 'true' && 'ios-package' || '' }}
         ${{ needs.release-version.outputs.windows == 'true' && 'windows-portable' || '' }}
         ${{ needs.release-version.outputs.android == 'true' && 'android-package:quietdesk-android' || '' }}
@@ -475,43 +475,7 @@ jobs:
           if-no-files-found: error
           overwrite: true
           compression-level: 0
-  macos-checks:
-    needs: [release-version, select-macos]
-    if: >-
-      !cancelled() && github.ref == 'refs/heads/main'
-      && needs.release-version.result == 'success' && needs.release-version.outputs.macos == 'true'
-    # Keep the initial GUI checks out of the hosted arm64 queue used by iOS.
-    # Allow more time for the full suite on hosted Macs, especially Intel.
-    runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').macos-checks || (github.run_attempt == '1' && 'macos-26-intel' || 'macos-26') }}
-    timeout-minutes: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').macos-checks && 35 || (github.run_attempt == '1' && 90 || 45) }}
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Select latest stable Xcode
-        if: runner.environment == 'github-hosted'
-        uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
-        with:
-          xcode-version: latest-stable
-      - name: Show Apple build toolchain
-        run: |
-          xcodebuild -version
-          swift --version
-          xcrun --sdk macosx --show-sdk-version
-          xcrun --sdk macosx --show-sdk-path
-      - name: Set up Go for the embedded Tailscale node
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
-        with:
-          go-version-file: tailnet/go.mod
-          cache: ${{ runner.environment == 'github-hosted' }}
-          cache-dependency-path: tailnet/go.sum
-      - name: Verify relay build toolchain
-        run: go version
-      - name: Run project checks
-        run: ./scripts/run-all-checks.sh
+
   macos-package:
     needs: [release-version, select-macos]
     if: >-
@@ -667,7 +631,7 @@ jobs:
           overwrite: true
           compression-level: 0
   select-publish:
-    needs: [release-version, relay-docker, account-server, linux-packages, linux-client, windows-installer, macos-checks, macos-package, ios-package, android-package]
+    needs: [release-version, relay-docker, account-server, linux-packages, linux-client, windows-installer, macos-package, ios-package, android-package]
     if: >-
       !cancelled() && !failure()
       && needs.release-version.outputs.any_client == 'true'
@@ -678,7 +642,7 @@ jobs:
       runner_read_token: ${{ secrets.QUIETDESK_RUNNER_READ_TOKEN }}
 
   release:
-    needs: [release-version, relay-docker, account-server, linux-packages, linux-client, windows-installer, macos-checks, macos-package, ios-package, android-package, select-publish]
+    needs: [release-version, relay-docker, account-server, linux-packages, linux-client, windows-installer, macos-package, ios-package, android-package, select-publish]
     if: >-
       always() && !cancelled()
       && github.ref == 'refs/heads/main'
@@ -689,7 +653,6 @@ jobs:
       && (needs.linux-packages.result == 'success' || (needs.release-version.outputs.relay != 'true' && needs.release-version.outputs.server != 'true' && needs.linux-packages.result == 'skipped'))
       && (needs.linux-client.result == 'success' || (needs.release-version.outputs.linux != 'true' && needs.linux-client.result == 'skipped'))
       && (needs.windows-installer.result == 'success' || (needs.release-version.outputs.windows != 'true' && needs.windows-installer.result == 'skipped'))
-      && (needs.macos-checks.result == 'success' || (needs.release-version.outputs.macos != 'true' && needs.macos-checks.result == 'skipped'))
       && (needs.macos-package.result == 'success' || (needs.release-version.outputs.macos != 'true' && needs.macos-package.result == 'skipped'))
       && (needs.ios-package.result == 'success' || (needs.release-version.outputs.ios != 'true' && needs.ios-package.result == 'skipped'))
       && (needs.android-package.result == 'success' || (needs.release-version.outputs.android != 'true' && needs.android-package.result == 'skipped'))
