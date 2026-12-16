@@ -2659,6 +2659,8 @@ async fn temporary_assistance_starts_in_view_only_and_cancellation_releases_inpu
         let hello: Hello = next_assist_message(&mut incoming, MessageKind::Hello).await.read_json().unwrap();
         let mut capabilities = SessionCapabilities::viewer(hello.capability_negotiation_v1 == Some(true), &[SessionCapability::SessionPermissions]);
         assert!(!hello.can_control);
+        assert_eq!(hello.relay_transport_v1, Some(true));
+        assert_eq!(hello.relay_device_id, Some(scope.session_id()));
         let too_early = tokio::time::timeout(Duration::from_millis(300), async {
             while let Some(event) = incoming.recv().await {
                 if matches!(event, PeerEvent::Message(message) if message.kind == MessageKind::Video) {
@@ -3024,4 +3026,26 @@ async fn rwp46_gamepad_snapshots_follow_focus_permission_and_device_lifetimes_ov
     let observed = log.lock().unwrap();
     assert_eq!(observed.last(), Some(&(0, None)));
     assert!(!observed.iter().any(|(slot, _)| *slot == 2));
+}
+
+#[tokio::test]
+async fn host_hello_announces_relay_target_identity() {
+    let relay_id = uuid::Uuid::new_v4();
+    let host_log = Arc::new(Mutex::new(HostLog::default()));
+    let sink = Arc::new(Mutex::new(None));
+    let mut platform = FakeHost { log: host_log, sink };
+    let (client, server) = tokio::io::duplex(65536);
+    let (host_peer, host_incoming) = peer::spawn(server, PeerConfig::default());
+    let (viewer, mut incoming) = peer::spawn(client, PeerConfig::default());
+    let (_control, commands) = mpsc::unbounded_channel();
+    let connections = host::HostConnections { relay_device_id: Some(relay_id), ..Default::default() };
+
+    let host = host::run_with_auxiliary(host_peer, host_incoming, &mut platform, host_options(), commands, |_| {}, connections);
+    let verify = async {
+        let hello: Hello = next_message(&mut incoming).await.read_json().unwrap();
+        assert_eq!(hello.relay_transport_v1, Some(true));
+        assert_eq!(hello.relay_device_id, Some(relay_id));
+        viewer.abort();
+    };
+    let _ = tokio::join!(host, verify);
 }

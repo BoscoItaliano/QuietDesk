@@ -2521,6 +2521,7 @@ enum HostLeaseSignal {
 }
 
 pub struct RelayHostRegistration {
+    device_id: Uuid,
     ctrl_tx: mpsc::UnboundedSender<HostControlSignal>,
     stop_tx: watch::Sender<bool>,
     status: Arc<Mutex<RelayHostStatus>>,
@@ -2529,6 +2530,7 @@ pub struct RelayHostRegistration {
 
 impl RelayHostRegistration {
     pub fn start(config: RelayHostConfig) -> Self {
+        let device_id = config.device_id;
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let status = Arc::new(Mutex::new(RelayHostStatus::Connecting));
@@ -2592,7 +2594,11 @@ impl RelayHostRegistration {
             routes.close();
         });
 
-        Self { ctrl_tx, stop_tx, status, local_endpoints }
+        Self { device_id, ctrl_tx, stop_tx, status, local_endpoints }
+    }
+
+    pub fn device_id(&self) -> Uuid {
+        self.device_id
     }
 
     pub fn status(&self) -> RelayHostStatus {

@@ -736,6 +736,11 @@ pub(in crate::win) async fn serve_host_with_account(
                 if via_sync && registration.is_none() {
                     continue;
                 }
+                let relay_device_id = registration
+                    .as_ref()
+                    .map(|relay| relay.device_id())
+                    .or_else(|| platform_relay.as_ref().and_then(PlatformRelay::device_id))
+                    .or_else(|| synced_relay.as_ref().and_then(HostRelay::device_id));
                 let id_route = if via_sync {
                     None
                 } else if registration.is_some() {
@@ -824,6 +829,7 @@ pub(in crate::win) async fn serve_host_with_account(
                             datagram_observer: address.filter(|a| !via_sync && a.ip() == std::net::Ipv4Addr::LOCALHOST).map(|_| {
                                 Arc::new(move |active, socket| media_report(HostNotice::MediaSocket(active, socket))) as quietdesk_core::datagram_transport::HostSocketObserver
                             }),
+                            relay_device_id,
                             ..Default::default()
                         };
                         let lock_choice = lock_after_session.as_deref();

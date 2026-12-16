@@ -127,6 +127,10 @@ impl PlatformRelay {
     pub fn registration_for(&self, endpoint: SocketAddr) -> Option<Arc<RelayHostRegistration>> {
         self.current.lock().unwrap().as_ref().filter(|entry| entry.native.owns_local_endpoint(endpoint)).map(|entry| entry.native.clone())
     }
+
+    pub fn device_id(&self) -> Option<Uuid> {
+        self.current.lock().unwrap().as_ref().map(|entry| entry.native.device_id())
+    }
 }
 
 impl Drop for PlatformRelay {

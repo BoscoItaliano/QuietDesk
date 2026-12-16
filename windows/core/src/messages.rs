@@ -149,6 +149,10 @@ pub struct Hello {
     pub media_transport_v1: Option<bool>,
     #[serde(rename = "independentCursorV1", default, skip_serializing_if = "Option::is_none")]
     pub independent_cursor_v1: Option<bool>,
+    #[serde(rename = "relayTransportV1", default, skip_serializing_if = "Option::is_none")]
+    pub relay_transport_v1: Option<bool>,
+    #[serde(rename = "relayDeviceID", default, with = "uuid::serde::hyphenated::option", skip_serializing_if = "Option::is_none")]
+    pub relay_device_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_termination_v1: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1103,6 +1107,8 @@ mod tests {
             session_pause: None,
             media_transport_v1: None,
             independent_cursor_v1: None,
+            relay_transport_v1: None,
+            relay_device_id: None,
             session_termination_v1: None,
             initial_stream_negotiation_v1: None,
             initial_cursor_negotiation_v1: None,
@@ -1130,12 +1136,18 @@ mod tests {
             r#"{"version":1,"name":"PC","width":1920,"height":1080,"settings":{"longestEdge":1920,"framesPerSecond":30,"megabits":8},"canControl":true,"liveSettings":true}"#
         );
         let from_mac = r#"{"version":1,"name":"Mac","width":2,"height":2,"canControl":false,"mediaTransportV1":true,
+            "relayTransportV1":true,"relayDeviceID":"11111111-2222-3333-4444-555555555555",
             "settings":{"megabits":3,"longestEdge":1920,"framesPerSecond":15},"displays":[{"id":1,"name":"外接屏","width":1920,"height":1080,"isMain":true}],"sessionTerminationV1":true}"#;
         let parsed: Hello = serde_json::from_str(from_mac).unwrap();
         assert_eq!(parsed.media_transport_v1, Some(true));
+        assert_eq!(parsed.relay_transport_v1, Some(true));
+        assert_eq!(parsed.relay_device_id, Some(Uuid::parse_str("11111111-2222-3333-4444-555555555555").unwrap()));
         assert_eq!(parsed.session_termination_v1, Some(true));
         assert_eq!(parsed.live_settings, None);
         parsed.validate().unwrap();
+        let roundtrip = serde_json::to_string(&parsed).unwrap();
+        assert!(roundtrip.contains(r#""relayTransportV1":true"#));
+        assert!(roundtrip.contains(r#""relayDeviceID":"11111111-2222-3333-4444-555555555555""#));
     }
 
     #[test]
