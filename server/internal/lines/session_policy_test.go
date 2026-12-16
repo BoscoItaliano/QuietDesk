@@ -16,11 +16,11 @@ func TestPolicyJournalPromotesReadBackBeforeStagingNextWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	base := makePolicy(Explicit, users, nil)
+	base := users.makePolicy(nil)
 	grant := Grant{ID: "fixture", Source: netip.MustParseAddr("100.64.0.2"), Target: netip.MustParseAddr("100.64.0.3"), Port: 5908}
-	accepted := makePolicy(Explicit, users, []Grant{grant})
+	accepted := users.makePolicy([]Grant{grant})
 	grant.Port = 5909
-	next := makePolicy(Explicit, users, []Grant{grant})
+	next := users.makePolicy([]Grant{grant})
 	if err := s.stagePolicy(t.Context(), item.ID, policyHash(base), policyHash(accepted)); err != nil {
 		t.Fatal(err)
 	}

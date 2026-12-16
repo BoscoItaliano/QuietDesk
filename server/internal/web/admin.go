@@ -220,11 +220,13 @@ func (w *Web) updateAccount(request *http.Request, session *Session, item accoun
 	if err != nil {
 		return err
 	}
-	return store.Transaction(ctx, w.DB, func(tx *sql.Tx) error {
-		var priorIn, priorOut, priorPersonal bool
+	var instances []string
+	err = store.Transaction(ctx, w.DB, func(tx *sql.Tx) error {
+		var priorIn, priorOut, priorPersonal, priorPublic bool
 		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(json_extract(perms_json,'$.idConnectIn'),1),
-			COALESCE(json_extract(perms_json,'$.idConnectOut'),1), COALESCE(json_extract(perms_json,'$.personalLines'),1)
-			FROM accounts WHERE id=?`, item.ID).Scan(&priorIn, &priorOut, &priorPersonal); err != nil {
+			COALESCE(json_extract(perms_json,'$.idConnectOut'),1), COALESCE(json_extract(perms_json,'$.personalLines'),1),
+			COALESCE(json_extract(perms_json,'$.platformNetwork'),1)
+			FROM accounts WHERE id=?`, item.ID).Scan(&priorIn, &priorOut, &priorPersonal, &priorPublic); err != nil {
 			return err
 		}
 		res, err := tx.ExecContext(ctx, `UPDATE accounts SET role=?,max_devices=?,perms_json=json_patch(perms_json,?),updated_at=? WHERE id=? AND role=?`,
@@ -239,10 +241,15 @@ func (w *Web) updateAccount(request *http.Request, session *Session, item accoun
 		if count == 0 {
 			return badInput("账号已更新，请刷新页面后重试")
 		}
-		if priorPersonal != permissions.PersonalLines {
-			if err := w.Lines.PersonalPermissionChanged(ctx, tx, item.ID); err != nil {
+		publicChanged := priorPublic != permissions.PlatformNetwork
+		if publicChanged {
+			instances, err = w.Lines.PlatformPermissionChanged(ctx, tx, item.ID, permissions.PlatformNetwork)
+			if err != nil {
 				return err
 			}
+		}
+		if err := w.Lines.LinePermissionsChanged(ctx, tx, item.ID, priorPersonal != permissions.PersonalLines, publicChanged); err != nil {
+			return err
 		}
 		if priorIn != permissions.IDConnectIn || priorOut != permissions.IDConnectOut {
 			if err := w.Events.Publish(ctx, tx, events.Notification{AccountID: item.ID, Type: wire.EventPolicyChanged}); err != nil {
@@ -251,6 +258,10 @@ func (w *Web) updateAccount(request *http.Request, session *Session, item accoun
 		}
 		return w.record(ctx, tx, session, request, "admin.account.settings", item.ID)
 	})
+	if err == nil && len(instances) > 0 {
+		w.Sessions.SyncAccountPolicies(ctx, instances)
+	}
+	return err
 }
 
 func (w *Web) adminDevices(response http.ResponseWriter, request *http.Request, session *Session) {

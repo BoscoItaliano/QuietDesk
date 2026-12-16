@@ -515,7 +515,7 @@ func (s *Service) recordPersonalChange(ctx context.Context, tx *sql.Tx, actor au
 	}); err != nil {
 		return err
 	}
-	return s.personalChanged(ctx, tx, []string{actor.AccountID})
+	return s.accountLinesChanged(ctx, tx, []string{actor.AccountID})
 }
 
 func (s *Service) auditPersonal(ctx context.Context, db store.DBTX, actor auth.Actor, item PersonalLine, action string, detail map[string]any) error {
@@ -528,7 +528,7 @@ func (s *Service) auditPersonal(ctx context.Context, db store.DBTX, actor auth.A
 	})
 }
 
-func (s *Service) personalChanged(ctx context.Context, tx *sql.Tx, accounts []string) error {
+func (s *Service) accountLinesChanged(ctx context.Context, tx *sql.Tx, accounts []string) error {
 	if len(accounts) == 0 {
 		return nil
 	}

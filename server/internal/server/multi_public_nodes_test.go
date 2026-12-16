@@ -6,12 +6,92 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"quietdesk/account/wire"
 	"quietdesk/server/internal/lines"
 	"quietdesk/server/internal/testclient"
 	"quietdesk/server/internal/testheadscale"
 )
+
+func TestAccountPublicNetworkPermissionWithdrawsLiveRoutes(t *testing.T) {
+	f := newFixture(t, false)
+	admin := phaseBrowser(f, phaseAccount(t, f, "network-admin", "superadmin"))
+	head, instance := sessionHeadscale(t, f, 2)
+	owner := phaseAccount(t, f, "network-owner", "user")
+	host, peer := f.device(), f.device()
+	login := f.logIn(host, owner.Username)
+	f.logIn(peer, owner.Username)
+	other, caller := sessionDevice(f, "network-other")
+	verifiedNode(t, f, head, host, login, "100.64.0.2")
+	verifiedNode(t, f, head, other, caller, "100.64.0.3")
+	var otherUser string
+	if err := f.db.QueryRow("SELECT hs_user_name FROM account_hs WHERE account_id=?", caller.Account.ID).Scan(&otherUser); err != nil {
+		t.Fatal(err)
+	}
+	publishPresence(t, host, hostReport())
+	instance.Isolation = lines.AutogroupSelf
+	if _, err := f.service.Lines.UpsertInstance(t.Context(), lines.InstanceConfig{Instance: instance}, false); err != nil {
+		t.Fatal(err)
+	}
+	original := head.Policy()
+	offer := signed[wire.SessionOffer](t, other, http.MethodPost, "/sessions",
+		wire.CreateSessionRequest{Target: login.Device.NID}, http.StatusOK)
+	if len(offer.Routes) != 1 || !strings.Contains(head.Policy(), "100.64.0.2:5908") {
+		t.Fatal("missing initial temporary access")
+	}
+	directory := func(want int) {
+		t.Helper()
+		dir := signed[wire.DirectoryResponse](t, peer, http.MethodGet, "/devices", nil, http.StatusOK)
+		for _, device := range dir.Devices {
+			if device.UUID == login.Device.UUID && device.Online && len(device.Lines) == want {
+				return
+			}
+		}
+		t.Fatalf("expected online host with %d public addresses", want)
+	}
+	directory(1)
+	change := func(enabled bool) {
+		t.Helper()
+		form := url.Values{"action": {"details"}, "role": {"user"}, "maxDevices": {"10"},
+			"personalLines": {"on"}, "idConnectIn": {"on"}, "idConnectOut": {"on"}}
+		if enabled {
+			form.Set("platformNetwork", "on")
+		}
+		phaseRequest(admin, "/admin/accounts/"+owner.ID, form, http.StatusSeeOther)
+	}
+	for _, enabled := range []bool{false, true} {
+		cursor := currentCursor(t, peer)
+		poll := startPoll(t, peer, cursor, 25)
+		waitForPolls(t, f.service.EventStream, 1)
+		change(enabled)
+		response := decodeResponse[wire.EventsResponse](t, receivePoll(t, poll, 3*time.Second), http.StatusOK)
+		if len(response.Events) != 2 || response.Events[0].Type != wire.EventLinesChanged || response.Events[1].Type != wire.EventDirectoryChanged {
+			t.Fatal("expected one line and directory change for the affected account")
+		}
+		catalog := signed[wire.LinesResponse](t, peer, http.MethodGet, "/lines", nil, http.StatusOK)
+		if len(catalog.Lines) != 1 || catalog.Lines[0].Available != enabled {
+			t.Fatal("catalog did not reflect account permission")
+		}
+		if !enabled {
+			directory(0) // The host is still advertising its old presence.
+			waitForPolicyText(t, head, "autogroup:member", false)
+			if policy := head.Policy(); strings.Contains(policy, "100.64.0.2:5908") || strings.Count(policy, "@:*") != 1 || !strings.Contains(policy, otherUser+"@:*") {
+				t.Fatal("permission change must withdraw temporary and same-account access for this account only")
+			}
+			change(false)
+			if events := signed[wire.EventsResponse](t, peer, http.MethodGet, eventPath(response.Cursor, 0), nil, http.StatusOK); len(events.Events) != 0 {
+				t.Fatal("unchanged permissions emitted another notification")
+			}
+		} else {
+			directory(1)
+			waitForPolicyText(t, head, "autogroup:member", true)
+			if head.Policy() != original {
+				t.Fatal("restoring the account revived a withdrawn grant")
+			}
+		}
+	}
+}
 
 func TestMultiPublicNodesWebAdminAndSessionRouting(t *testing.T) {
 	f := newFixture(t, false)

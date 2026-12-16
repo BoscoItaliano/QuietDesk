@@ -35,6 +35,7 @@ func (s *Service) Directory(ctx context.Context, actor auth.Actor) (wire.Directo
 		LEFT JOIN device_nodes n ON n.device_uuid=d.uuid AND n.account_id=d.account_id AND (
 			(
 				n.hs_instance_id IS NOT NULL AND n.verified=1
+				AND COALESCE(json_extract(a.perms_json,'$.platformNetwork'),1)=1
 				AND EXISTS(SELECT 1 FROM account_hs h WHERE h.account_id=d.account_id AND h.instance_id=n.hs_instance_id)
 				AND EXISTS(SELECT 1 FROM hs_instances i WHERE i.id=n.hs_instance_id AND i.enabled=1)
 			)
