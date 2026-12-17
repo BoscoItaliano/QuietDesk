@@ -1616,6 +1616,12 @@ struct DeskView: View {
                 }
             }
         }
+        .alert(QuietDeskText.text("远端电脑已锁屏"), isPresented: $model.unlockOffered) {
+            Button(QuietDeskText.text("取消"), role: .cancel) {}
+            Button(QuietDeskText.text("解锁")) { model.unlockNow() }
+        } message: {
+            Text(QuietDeskText.text("是否使用保存的锁屏密码解锁？"))
+        }
         .overlay(alignment: .top) {
             VStack(spacing: 8) {
                 if model.controlling, model.effectiveViewerCanControl, !model.sessionInputSuspended,

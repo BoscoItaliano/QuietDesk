@@ -769,6 +769,8 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published private(set) var unlockWorking = false
     /// Shown over the remote picture while and after the host types the password.
     @Published private(set) var unlockNotice: String?
+    /// The host was locked at connection and a password is saved without automatic entry; the user decides.
+    @Published var unlockOffered = false
     @Published private(set) var unlockStatus = ""
     @Published private(set) var unlockPasswordSaved = false
     @Published private(set) var autoUnlockEnabled = false
@@ -9547,6 +9549,9 @@ final class DeskModel: ObservableObject, Identifiable {
             if self.activeRouteBenchmarkOverride == nil, self.supportsSessionUnlock,
                screenLocked, self.autoUnlockEnabled {
                 self.scheduleAutoUnlock(peer: peer)
+            } else if self.activeRouteBenchmarkOverride == nil, self.supportsSessionUnlock, screenLocked,
+                      self.unlockPasswordSaved, !self.viewerApplications.scoped {
+                self.unlockOffered = true
             }
         }
     }
@@ -12158,6 +12163,7 @@ final class DeskModel: ObservableObject, Identifiable {
         unlockWorking = false
         unlockNoticeTask?.cancel()
         unlockNotice = nil
+        unlockOffered = false
         unlockStatus = ""
         if let effects = oldHost.effects {
             let token = generation
