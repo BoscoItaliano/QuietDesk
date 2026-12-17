@@ -657,10 +657,13 @@ final class RemoteCanvas: NSView {
     private var observers: [NSObjectProtocol] = []
     private var movePacer = PointerMovePacer()
     private var dragPacer = PointerMovePacer(allowsDrag: true)
+    private var scrollPacer = ScrollInputPacer()
     private var moveTimer: Timer?
     private var dragTimer: Timer?
+    private var scrollTimer: Timer?
     private var moveGeneration = UUID()
     private var dragGeneration = UUID()
+    private var scrollGeneration = UUID()
     private(set) var isFlushingPointerMoves = false
     private var activeScroll: RemoteInput?
     private var activeMagnify: RemoteInput?
@@ -1206,8 +1209,10 @@ final class RemoteCanvas: NSView {
         let interval = PointerMovePacer.interval(forFramesPerSecond: framesPerSecond)
         movePacer.setInterval(interval)
         dragPacer.setInterval(interval)
+        scrollPacer.setInterval(ScrollInputPacer.interval(forFramesPerSecond: framesPerSecond))
         if moveTimer != nil { moveTimer?.invalidate(); moveTimer = nil; moveGeneration = UUID(); schedulePointerMove() }
         if dragTimer != nil { dragTimer?.invalidate(); dragTimer = nil; dragGeneration = UUID(); schedulePointerDrag() }
+        if scrollTimer != nil { scrollTimer?.invalidate(); scrollTimer = nil; scrollGeneration = UUID(); scheduleScroll() }
     }
 
     private func schedulePointerMove() {
@@ -1246,6 +1251,24 @@ final class RemoteCanvas: NSView {
         RunLoop.main.add(timer, forMode: .common)
     }
 
+    private func scheduleScroll() {
+        guard scrollTimer == nil, let delay = scrollPacer.nextDelay(now: SessionClock.now) else { return }
+        let token = scrollGeneration
+        let timer = Timer(timeInterval: max(0.0001, delay), repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.scrollGeneration == token else { return }
+                self.scrollTimer = nil
+                if let input = self.scrollPacer.takeDue(now: SessionClock.now), self.canControl, !self.pointerInputSuspended {
+                    self.onInput?(input)
+                }
+                self.scheduleScroll()
+            }
+        }
+        timer.tolerance = 0.001
+        scrollTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
     private func emitFlushedPointer(_ input: RemoteInput?) {
         guard let input, canControl, !pointerInputSuspended else { return }
         let previous = isFlushingPointerMoves
@@ -1264,14 +1287,23 @@ final class RemoteCanvas: NSView {
         emitFlushedPointer(dragPacer.flush(now: SessionClock.now))
     }
 
+    private func flushScrollPacerOnly() {
+        scrollTimer?.invalidate(); scrollTimer = nil; scrollGeneration = UUID()
+        if let input = scrollPacer.flush(now: SessionClock.now), canControl, !pointerInputSuspended {
+            onInput?(input)
+        }
+    }
+
     private func flushPointerMoves() {
         flushMovePacerOnly()
         flushDragPacerOnly()
+        flushScrollPacerOnly()
     }
 
     private func cancelPointerMoves() {
         moveTimer?.invalidate(); moveTimer = nil; moveGeneration = UUID(); movePacer.cancel()
         dragTimer?.invalidate(); dragTimer = nil; dragGeneration = UUID(); dragPacer.cancel()
+        scrollTimer?.invalidate(); scrollTimer = nil; scrollGeneration = UUID(); scrollPacer.cancel()
     }
 
     func makeVideoReceiver(diagnostics: PerformanceDiagnostics? = nil,
@@ -1484,6 +1516,7 @@ final class RemoteCanvas: NSView {
         setFileDropTargeted(false)
         movePacer.setInterval(PointerMovePacer.interval)
         dragPacer.setInterval(PointerMovePacer.interval)
+        scrollPacer.setInterval(ScrollInputPacer.interval)
         cursorState = CursorPresentationState(); cursorImage = nil; localCursor = .arrow
         cursorPublished = nil; localPointerInside = false; lastInvalidatedCursorRect = .null
         refreshCursorImage()
@@ -1761,6 +1794,10 @@ final class RemoteCanvas: NSView {
             flushDragPacerOnly()
         } else if kind == .drag {
             flushMovePacerOnly()
+            flushScrollPacerOnly()
+        } else if kind == .scroll {
+            flushMovePacerOnly()
+            flushDragPacerOnly()
         } else {
             flushPointerMoves()
         }
@@ -1849,6 +1886,9 @@ final class RemoteCanvas: NSView {
             }
             if let ready = dragPacer.offer(input, now: SessionClock.now) { onInput?(ready) }
             schedulePointerDrag()
+        } else if kind == .scroll {
+            for ready in scrollPacer.offer(input, now: SessionClock.now) { onInput?(ready) }
+            scheduleScroll()
         } else { onInput?(input) }
     }
 
@@ -2140,6 +2180,7 @@ final class RemoteCanvas: NSView {
         displayLink?.invalidate()
         moveTimer?.invalidate()
         dragTimer?.invalidate()
+        scrollTimer?.invalidate()
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
     }
 }

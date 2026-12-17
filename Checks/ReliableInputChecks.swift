@@ -173,4 +173,50 @@ func runReliableInputChecks() {
         receiver.accept(RemoteInput(kind: .keyDown)) { _ in applied.append(0) }
         try check(applied.count == 5, "An unsequenced input was applied")
     }
+
+    run("High-rate scroll bursts emit one datagram per send without starving the newest input or fourth-packet repairs") {
+        var sender = ReliableInputSender(maximumDatagramBytes: 1_100)
+        let receiver = ReliableInputReceiver()
+        var now: TimeInterval = 200
+        var sentDatagrams = 0
+        var immediateTailDelivered: [Int] = []
+
+        // 24 scroll inputs at 120 Hz (8 ms apart) all within one 200 ms WAN RTT:
+        // earlier 3-packet head truncation starved inputs #16..#24 and emitted 3 datagrams per send.
+        for step in 1...24 {
+            now += 0.008
+            var scroll = RemoteInput(kind: .scroll)
+            scroll.x = 0.5; scroll.y = 0.5
+            scroll.deltaY = -Double(step)
+            scroll.scrollPhase = .changed
+            let outputs = try sender.send(scroll, now: now, datagramsAvailable: true)
+            try check(outputs.count == 1, "High-rate scroll send fanned out into \(outputs.count) datagrams")
+            guard case .datagram(let body) = outputs[0] else {
+                throw CheckFailure("High-rate scroll unexpectedly left on control connection")
+            }
+            sentDatagrams += 1
+            let decoded = try ReliableInputDatagram.decode(body)
+            try check(Int(decoded.last?.deltaY.rounded() ?? 0) == -step,
+                      "Newest scroll #\(step) was starved behind older unacknowledged inputs")
+            immediateTailDelivered.append(step)
+        }
+        try check(sentDatagrams == 24 && immediateTailDelivered.count == 24,
+                  "Expected 1 datagram per scroll input, got \(sentDatagrams)")
+
+        // Simulate complete loss of those 24 initial packets: tick() must retransmit the first 3 datagrams,
+        // and the very next tick must retransmit the remaining overdue tail rather than blocking on oldest.lastSent.
+        now += 0.08
+        let firstRepair = sender.tick(now: now, datagramsAvailable: true, roundTrip: 0.04)
+        try check(firstRepair.count == 3, "Expected 3 repair datagrams on first tick, got \(firstRepair.count)")
+        now += 0.01
+        let secondRepair = sender.tick(now: now, datagramsAvailable: true, roundTrip: 0.04)
+        try check(!secondRepair.isEmpty, "Fourth repair datagram starved behind refreshed oldest.lastSent")
+        for output in firstRepair + secondRepair {
+            guard case .datagram(let body) = output else { throw CheckFailure("Expected datagram repair") }
+            for input in try ReliableInputDatagram.decode(body) {
+                receiver.accept(input) { _ in }
+            }
+        }
+        try check(receiver.acknowledged == 24, "Multi-batch repair only recovered up to \(receiver.acknowledged) of 24")
+    }
 }

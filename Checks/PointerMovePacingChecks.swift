@@ -200,4 +200,55 @@ func runPointerMovePacingChecks() {
         try check(coalesced.x == 0.4 && coalesced.pointerDeltaX == 10.75 && coalesced.pointerDeltaY == 2.0,
                   "Coalesced move lost accumulated relative deltas: (\(String(describing: coalesced.pointerDeltaX)), \(String(describing: coalesced.pointerDeltaY)))")
     }
+
+    run("Scroll pacing coalesces 120 Hz continuous phases while preserving phase boundaries, modifiers and overflow splits") {
+        func phasedScroll(dy: Double, phase: RemoteInput.ScrollPhase? = nil,
+                          momentum: RemoteInput.MomentumPhase? = nil, x: Double = 0.5, flags: UInt64 = 0) -> RemoteInput {
+            var input = RemoteInput(kind: .scroll)
+            input.x = x; input.y = 0.5; input.deltaY = dy; input.flags = flags
+            input.scrollPhase = phase; input.momentumPhase = momentum
+            return input
+        }
+
+        var pacer = ScrollInputPacer(interval: 1.0 / 60)
+        var emitted: [RemoteInput] = []
+        emitted += pacer.offer(phasedScroll(dy: 0, phase: .began), now: 0)
+        // First .changed after .began leaves immediately with zero latency.
+        emitted += pacer.offer(phasedScroll(dy: -4, phase: .changed, x: 0.2), now: 0.001)
+        try check(emitted.count == 2 && emitted[0].scrollPhase == .began && emitted[1].deltaY == -4,
+                  "Opening scroll phase or first changed sample was delayed")
+
+        // Three 120 Hz samples inside the 16.67 ms window coalesce into one pending delta (-5 - 7 - 9 = -21).
+        try check(pacer.offer(phasedScroll(dy: -5, phase: .changed, x: 0.3), now: 0.005).isEmpty, "Early scroll bypassed pacing")
+        try check(pacer.offer(phasedScroll(dy: -7, phase: .changed, x: 0.4), now: 0.009).isEmpty, "Second early scroll bypassed pacing")
+        try check(pacer.offer(phasedScroll(dy: -9, phase: .changed, x: 0.6), now: 0.013).isEmpty, "Third early scroll bypassed pacing")
+        guard let due = pacer.takeDue(now: 0.001 + ScrollInputPacer.interval) else {
+            throw CheckFailure("Coalesced scroll was not emitted at slot deadline")
+        }
+        try check(due.deltaY == -21 && due.x == 0.6 && due.scrollPhase == .changed,
+                  "Coalesced scroll lost total pixels or latest pointer coordinate: \(due.deltaY) @ \(due.x)")
+        emitted.append(due)
+
+        // Ending flushes any pending changed motion before the .ended boundary, and momentum .began/.changed stay ordered.
+        try check(pacer.offer(phasedScroll(dy: -6, phase: .changed), now: 0.020).isEmpty, "Pending before end was not queued")
+        let endBatch = pacer.offer(phasedScroll(dy: 0, phase: .ended), now: 0.024)
+        try check(endBatch.count == 2 && endBatch[0].scrollPhase == .changed && endBatch[0].deltaY == -6
+                  && endBatch[1].scrollPhase == .ended && endBatch[1].deltaY == 0,
+                  "Phase ending overtook or dropped pending changed motion")
+
+        // Overflow past +/-3000 splits cleanly into two valid events instead of clamping away pixels.
+        _ = pacer.offer(phasedScroll(dy: -10, momentum: .changed), now: 1.0)
+        try check(pacer.offer(phasedScroll(dy: -2_000, momentum: .changed), now: 1.004).isEmpty, "First large momentum was not held")
+        let split = pacer.offer(phasedScroll(dy: -1_800, momentum: .changed), now: 1.008)
+        try check(split.count == 1 && split[0].deltaY == -2_000, "Overflow split did not flush the first chunk")
+        try check(pacer.flush(now: 1.009)?.deltaY == -1_800, "Overflow split lost the second chunk")
+
+        // Modifier changes flush the prior unmodified scroll instead of merging across flags.
+        _ = pacer.offer(phasedScroll(dy: -3, phase: .changed, flags: 0), now: 2.0)
+        _ = pacer.offer(phasedScroll(dy: -8, phase: .changed, flags: 0), now: 2.004)
+        let modSplit = pacer.offer(phasedScroll(dy: -5, phase: .changed, flags: 0x40_000), now: 2.008)
+        try check(modSplit.count == 1 && modSplit[0].flags == 0 && modSplit[0].deltaY == -8,
+                  "Modifier change merged across modifier flags")
+        try check(pacer.flush(now: 2.009)?.flags == 0x40_000, "Modified scroll after split was lost")
+    }
 }

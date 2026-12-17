@@ -58,6 +58,8 @@ public struct ReliableInputSender {
     public static let maximumCooldown: TimeInterval = 60
     private static let maximumUnacknowledged = 128
     private static let maximumDatagramsPerSend = 3
+    // Minimum age before an in-flight input is piggybacked into a newer input's single datagram.
+    private static let piggybackAge: TimeInterval = 0.015
 
     private let maximumDatagramBytes: Int
     private var nextSequence: UInt64 = 1
@@ -84,7 +86,7 @@ public struct ReliableInputSender {
         guard usesDatagrams, data.count + 2 <= maximumDatagramBytes else { return handOff() + [.control(data)] }
         unacknowledged.append(Entry(sequence: input.reliableSequence!, data: data, firstSent: now, lastSent: now))
         if unacknowledged.count > Self.maximumUnacknowledged { return fallBack(now: now) }
-        return datagrams(now: now)
+        return freshDatagram(now: now)
     }
 
     public mutating func acknowledge(_ sequence: UInt64, now: TimeInterval) -> [Output] {
@@ -106,11 +108,7 @@ public struct ReliableInputSender {
         guard datagramsAvailable else { return handOff() }
         if now - oldest.firstSent >= max(0.3, roundTrip * 6) { return fallBack(now: now) }
         let timeout = min(0.2, max(0.02, roundTrip * 1.5 + 0.01))
-        guard now - oldest.lastSent >= timeout else { return [] }
-        for index in unacknowledged.indices where now - unacknowledged[index].lastSent >= timeout {
-            unacknowledged[index].repeated = true
-        }
-        return datagrams(now: now)
+        return overdueDatagrams(now: now, timeout: timeout)
     }
 
     /// Moves everything unacknowledged to the control connection, ahead of a message that must follow it there.
@@ -135,20 +133,73 @@ public struct ReliableInputSender {
         return handOff()
     }
 
-    // Every send repeats what is still unacknowledged, so one lost datagram rarely costs a timeout.
-    private mutating func datagrams(now: TimeInterval) -> [Output] {
-        var outputs: [Output] = [], batch: [Data] = [], bytes = 0
-        for index in unacknowledged.indices {
-            let size = unacknowledged[index].data.count + 2
-            if bytes + size > maximumDatagramBytes {
-                outputs.append(.datagram(ReliableInputDatagram.encode(batch)))
-                batch.removeAll(); bytes = 0
-                if outputs.count == Self.maximumDatagramsPerSend { return outputs }
+    // Sends the newest input immediately in a single datagram, piggybacking aged unacknowledged
+    // entries only into spare bytes of that datagram so high-rate scrolling neither fans out into
+    // multi-packet O(N^2) bursts nor starves the tail behind an older 3-datagram window.
+    private mutating func freshDatagram(now: TimeInterval) -> [Output] {
+        guard let newestIndex = unacknowledged.indices.last else { return [] }
+        var selected: [Int] = [newestIndex]
+        var bytes = unacknowledged[newestIndex].data.count + 2
+        if newestIndex > 0 {
+            let candidates = (0..<newestIndex)
+                .filter { now - unacknowledged[$0].lastSent >= Self.piggybackAge }
+                .sorted {
+                    let lhs = unacknowledged[$0].lastSent, rhs = unacknowledged[$1].lastSent
+                    return lhs == rhs ? $0 < $1 : lhs < rhs
+                }
+            for index in candidates {
+                let size = unacknowledged[index].data.count + 2
+                guard bytes + size <= maximumDatagramBytes else { continue }
+                selected.append(index)
+                bytes += size
             }
-            batch.append(unacknowledged[index].data); bytes += size
+            selected.sort()
+        }
+        var batch: [Data] = []
+        batch.reserveCapacity(selected.count)
+        for index in selected {
+            batch.append(unacknowledged[index].data)
             unacknowledged[index].lastSent = now
         }
-        if !batch.isEmpty { outputs.append(.datagram(ReliableInputDatagram.encode(batch))) }
+        return [.datagram(ReliableInputDatagram.encode(batch))]
+    }
+
+    // Retransmits only entries whose individual timer expired, oldest lastSent first, updating
+    // `lastSent` and `repeated` solely for entries actually emitted so overflow beyond three
+    // datagrams is sent on the next tick instead of starving behind the head's refreshed timestamp.
+    private mutating func overdueDatagrams(now: TimeInterval, timeout: TimeInterval) -> [Output] {
+        let overdue = unacknowledged.indices
+            .filter { now - unacknowledged[$0].lastSent >= timeout }
+            .sorted {
+                let lhs = unacknowledged[$0].lastSent, rhs = unacknowledged[$1].lastSent
+                return lhs == rhs ? $0 < $1 : lhs < rhs
+            }
+        guard !overdue.isEmpty else { return [] }
+        var outputs: [Output] = [], batchIndices: [Int] = [], bytes = 0
+        func emitBatch() {
+            guard !batchIndices.isEmpty else { return }
+            batchIndices.sort()
+            var batch: [Data] = []
+            batch.reserveCapacity(batchIndices.count)
+            for index in batchIndices {
+                unacknowledged[index].repeated = true
+                unacknowledged[index].lastSent = now
+                batch.append(unacknowledged[index].data)
+            }
+            outputs.append(.datagram(ReliableInputDatagram.encode(batch)))
+            batchIndices.removeAll(keepingCapacity: true)
+            bytes = 0
+        }
+        for index in overdue {
+            let size = unacknowledged[index].data.count + 2
+            if bytes + size > maximumDatagramBytes {
+                emitBatch()
+                if outputs.count == Self.maximumDatagramsPerSend { return outputs }
+            }
+            batchIndices.append(index)
+            bytes += size
+        }
+        emitBatch()
         return outputs
     }
 }

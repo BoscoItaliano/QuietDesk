@@ -532,6 +532,39 @@ public struct RemoteInput: Codable, Sendable {
 
     public init(kind: Kind) { self.kind = kind }
 
+    public var isContinuousPhasedScroll: Bool {
+        guard kind == .scroll, lineDeltaX == nil, lineDeltaY == nil else { return false }
+        return (scrollPhase == .changed && momentumPhase == nil)
+            || (scrollPhase == nil && momentumPhase == .changed)
+    }
+
+    public func accumulatingScrollDelta(from earlier: RemoteInput) -> RemoteInput? {
+        guard isContinuousPhasedScroll, earlier.isContinuousPhasedScroll,
+              scrollPhase == earlier.scrollPhase,
+              momentumPhase == earlier.momentumPhase,
+              button == earlier.button,
+              clicks == earlier.clicks,
+              flags == earlier.flags,
+              independentCapsLock == earlier.independentCapsLock,
+              relativeMouse == earlier.relativeMouse,
+              applicationEpoch == earlier.applicationEpoch,
+              managedInputEpoch == earlier.managedInputEpoch else {
+            return nil
+        }
+        if let prevSeq = earlier.pointerSequence, let nextSeq = pointerSequence, nextSeq <= prevSeq {
+            return nil
+        }
+        let dx = earlier.deltaX + deltaX
+        let dy = earlier.deltaY + deltaY
+        guard dx.isFinite, dy.isFinite, abs(dx) <= 3000, abs(dy) <= 3000 else {
+            return nil
+        }
+        var merged = self
+        merged.deltaX = dx
+        merged.deltaY = dy
+        return merged
+    }
+
     public func accumulatingPointerDelta(from earlier: RemoteInput?) -> RemoteInput {
         guard let earlier,
               earlier.pointerDeltaX != nil || earlier.pointerDeltaY != nil

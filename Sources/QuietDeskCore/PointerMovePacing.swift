@@ -98,3 +98,114 @@ public struct PointerMovePacer: Sendable {
         return next.isFinite && next > now
     }
 }
+
+// Coalesces 120 Hz continuous trackpad/momentum `.changed` scroll events to the frame cadence while
+// delivering discrete line-wheel ticks and gesture/momentum phase boundaries immediately in order.
+public struct ScrollInputPacer: Sendable {
+    public static let interval: TimeInterval = 1.0 / 60
+    public static let minimumInterval: TimeInterval = 1.0 / 90
+    public static let maximumInterval: TimeInterval = 1.0 / 30
+
+    public static func interval(forFramesPerSecond framesPerSecond: Int) -> TimeInterval {
+        1.0 / Double(min(90, max(60, framesPerSecond)))
+    }
+
+    public private(set) var currentInterval: TimeInterval
+    private var pending: RemoteInput?
+    private var lastObservedAt: TimeInterval?
+    private var lastSentAt: TimeInterval?
+    private var nextDueAt: TimeInterval?
+
+    public init(interval: TimeInterval = Self.interval) {
+        if interval.isFinite, interval > 0 {
+            self.currentInterval = min(Self.maximumInterval, max(Self.minimumInterval, interval))
+        } else {
+            self.currentInterval = Self.interval
+        }
+    }
+
+    public mutating func setInterval(_ value: TimeInterval) {
+        guard value.isFinite, value > 0 else { return }
+        let previousInterval = currentInterval
+        let clamped = min(Self.maximumInterval, max(Self.minimumInterval, value))
+        currentInterval = clamped
+        if let due = nextDueAt {
+            let base = lastSentAt ?? (due - previousInterval)
+            nextDueAt = min(due, base + clamped)
+        }
+    }
+
+    public mutating func offer(_ input: RemoteInput, now: TimeInterval) -> [RemoteInput] {
+        guard input.kind == .scroll, (try? input.validate()) != nil, validTime(now) else { return [] }
+        lastObservedAt = now
+        guard input.isContinuousPhasedScroll else {
+            let flushed = pending
+            pending = nil
+            lastSentAt = nil
+            nextDueAt = nil
+            return flushed.map { [$0, input] } ?? [input]
+        }
+        if let existing = pending {
+            if let merged = input.accumulatingScrollDelta(from: existing) {
+                pending = merged
+                if let ready = takeDue(now: now) { return [ready] }
+                return []
+            }
+            pending = nil
+            if nextDueAt.map({ now >= $0 }) ?? true {
+                lastSentAt = now
+                nextDueAt = now + currentInterval
+                return [existing, input]
+            }
+            pending = input
+            return [existing]
+        }
+        if nextDueAt.map({ now >= $0 }) ?? true {
+            lastSentAt = now
+            nextDueAt = now + currentInterval
+            return [input]
+        }
+        pending = input
+        return []
+    }
+
+    public func nextDelay(now: TimeInterval) -> TimeInterval? {
+        guard pending != nil, validTime(now) else { return nil }
+        return max(0, (nextDueAt ?? now) - now)
+    }
+
+    public mutating func takeDue(now: TimeInterval) -> RemoteInput? {
+        guard validTime(now) else { return nil }
+        lastObservedAt = now
+        guard let pending, nextDueAt.map({ now >= $0 }) ?? true else { return nil }
+        self.pending = nil
+        lastSentAt = now
+        nextDueAt = now + currentInterval
+        return pending
+    }
+
+    public mutating func flush(now: TimeInterval) -> RemoteInput? {
+        let input = pending
+        pending = nil
+        guard validTime(now) else { return nil }
+        lastObservedAt = now
+        if input != nil {
+            lastSentAt = now
+            nextDueAt = now + currentInterval
+        }
+        return input
+    }
+
+    public mutating func cancel() {
+        pending = nil
+        lastObservedAt = nil
+        lastSentAt = nil
+        nextDueAt = nil
+    }
+
+    private func validTime(_ now: TimeInterval) -> Bool {
+        guard now.isFinite, now >= 0, lastObservedAt.map({ now >= $0 }) ?? true else { return false }
+        let next = now + currentInterval
+        return next.isFinite && next > now
+    }
+}

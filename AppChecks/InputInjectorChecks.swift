@@ -611,6 +611,21 @@ private struct InputInjectorChecks {
                         && drained[1].relativeMouse == true
                         && drained[1].pointerDeltaX == 20 && drained[1].pointerDeltaY == 10,
                         "HostImmediateInputQueue merged across relativeMouse boundary or dropped coalesced deltas: \(drained)")
+
+            let scrollQueue = HostImmediateInputQueue(capacity: 8)
+            var sBegan = phased(.began); sBegan.pointerSequence = 10
+            var s1 = phased(.changed, dy: -12.5); s1.pointerSequence = 11
+            var s2 = phased(.changed, dy: -17.5); s2.pointerSequence = 12; s2.x = 0.7
+            var sEnd = phased(.ended); sEnd.pointerSequence = 13
+            for item in [sBegan, s1, s2, sEnd] { _ = scrollQueue.enqueue(item) {} }
+            let coalescedScrolls = scrollQueue.drain().inputs
+            try require(coalescedScrolls.count == 3
+                        && coalescedScrolls[0].scrollPhase == .began
+                        && coalescedScrolls[1].scrollPhase == .changed
+                        && coalescedScrolls[1].deltaY == -30
+                        && coalescedScrolls[1].x == 0.7
+                        && coalescedScrolls[2].scrollPhase == .ended,
+                        "HostImmediateInputQueue did not coalesce consecutive changed scrolls or crossed phase boundaries")
         }
 
         await run("Trackpad magnify, rotate and smartMagnify replay as native AppKit gesture events and close on release") {

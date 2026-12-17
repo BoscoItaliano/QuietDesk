@@ -2387,8 +2387,8 @@ final class HostImmediateInputQueue: @unchecked Sendable {
     func enqueue(_ input: RemoteInput, permission: SessionPermissionTicket? = nil, resume: @escaping () -> Void) -> Bool {
         let item = Item(input: input, fromDatagram: false, permission: permission)
         let result = lock.withLock { () -> (resumeNow: Bool, scheduleFlush: Bool) in
-            if let last = pending.last, Self.canCoalesce(previous: last, next: item) {
-                pending[pending.count - 1] = Item(input: item.input.accumulatingPointerDelta(from: last.input), fromDatagram: false, permission: permission)
+            if let last = pending.last, let coalesced = Self.coalesce(previous: last, next: item) {
+                pending[pending.count - 1] = Item(input: coalesced, fromDatagram: false, permission: permission)
             } else {
                 pending.append(item)
             }
@@ -2407,8 +2407,8 @@ final class HostImmediateInputQueue: @unchecked Sendable {
     func enqueueDatagram(_ input: RemoteInput, permission: SessionPermissionTicket? = nil) -> Bool {
         let item = Item(input: input, fromDatagram: true, permission: permission)
         return lock.withLock { () -> Bool in
-            if let last = pending.last, Self.canCoalesce(previous: last, next: item) {
-                pending[pending.count - 1] = Item(input: item.input.accumulatingPointerDelta(from: last.input), fromDatagram: true, permission: permission)
+            if let last = pending.last, let coalesced = Self.coalesce(previous: last, next: item) {
+                pending[pending.count - 1] = Item(input: coalesced, fromDatagram: true, permission: permission)
             } else if pending.count < capacity {
                 pending.append(item)
             } else {
@@ -2436,19 +2436,25 @@ final class HostImmediateInputQueue: @unchecked Sendable {
         return (drained.items.map(\.input), drained.resumes)
     }
 
-    private static func canCoalesce(previous: Item, next: Item) -> Bool {
+    private static func coalesce(previous: Item, next: Item) -> RemoteInput? {
         guard previous.fromDatagram == next.fromDatagram, previous.permission == next.permission,
               previous.input.applicationEpoch == next.input.applicationEpoch,
+              previous.input.managedInputEpoch == next.input.managedInputEpoch,
               previous.input.flags == next.input.flags,
               previous.input.independentCapsLock == next.input.independentCapsLock,
-              previous.input.relativeMouse == next.input.relativeMouse else { return false }
+              previous.input.relativeMouse == next.input.relativeMouse else { return nil }
         if let prevSeq = previous.input.pointerSequence, let nextSeq = next.input.pointerSequence, nextSeq <= prevSeq {
-            return false
+            return nil
         }
         switch (previous.input.kind, next.input.kind) {
-        case (.move, .move): return true
-        case (.drag, .drag): return previous.input.button == next.input.button
-        default: return false
+        case (.move, .move):
+            return next.input.accumulatingPointerDelta(from: previous.input)
+        case (.drag, .drag) where previous.input.button == next.input.button:
+            return next.input.accumulatingPointerDelta(from: previous.input)
+        case (.scroll, .scroll):
+            return next.input.accumulatingScrollDelta(from: previous.input)
+        default:
+            return nil
         }
     }
 }
