@@ -131,6 +131,17 @@ public final class MediaFrameReassembler {
     private var lateFragments = 0
     var onSettledFragments: ((_ settled: Int, _ lost: Int) -> Void)?
 
+    // Interleaving exposes holes at block parity, often the very instant
+    // they are repaired. Keep only their indices through the reorder window,
+    // even if the picture has already been delivered to the decoder.
+    private struct RecoveredFrame {
+        let count: Int
+        let late: Int
+        let deadline: TimeInterval
+        var originals: [Int: TimeInterval]
+    }
+    private var recoveredFrames: [MediaFrameHeader: RecoveredFrame] = [:]
+
     private final class Assembly {
         let header: MediaFrameHeader
         let totalBytes: Int
@@ -143,6 +154,7 @@ public final class MediaFrameReassembler {
         // Completed with a retransmission, a NACK in flight or FEC rather than by plain arrival.
         var repaired = false
         var interleaved = false
+        var recoveredEarly: [Int: TimeInterval] = [:]
         var firstOriginal: (sent: UInt64, arrived: TimeInterval)?
         var lastOriginal: (sent: UInt64, arrived: TimeInterval)?
         var bytes: Data
@@ -241,8 +253,10 @@ public final class MediaFrameReassembler {
             exposedCount = max(exposedCount, start + count)
         }
 
-        func markReceived(_ index: Int, at now: TimeInterval, reorderDelay: TimeInterval) {
-            if let since = missingSince.removeValue(forKey: index), now >= since + reorderDelay { late[index] = true }
+        func markReceived(_ index: Int, at now: TimeInterval, reorderDelay: TimeInterval, viaFEC: Bool = false) {
+            let since = missingSince.removeValue(forKey: index)
+            if let since, now >= since + reorderDelay { late[index] = true }
+            else if viaFEC && interleaved { recoveredEarly[index] = (since ?? now) + reorderDelay }
             received[index] = true
             receivedCount += 1
             // A later column is still in the pacer. The group's parity (or
@@ -290,8 +304,34 @@ public final class MediaFrameReassembler {
 
     /// Returns and clears the fragment counts since the previous call.
     public func takeFragmentCounts() -> (settled: Int, lost: Int) {
+        settleRecoveries(at: currentTime())
         defer { settledFragments = 0; lateFragments = 0 }
         return (settledFragments, lateFragments)
+    }
+
+    private func settleCompleted(_ assembly: Assembly, at now: TimeInterval) {
+        let lost = assembly.late.lazy.filter { $0 }.count
+        guard let deadline = assembly.recoveredEarly.values.max() else {
+            settleFragments(assembly.fragmentCount, lost: lost)
+            return
+        }
+        settleRecoveries(at: now)
+        // A flood of tiny frames cannot grow a second unbounded receive queue.
+        if recoveredFrames.count >= MediaBufferLimits.maximumDynamicFrameWindow {
+            settleFragments(assembly.fragmentCount, lost: lost)
+        } else {
+            recoveredFrames[assembly.header] = RecoveredFrame(count: assembly.fragmentCount, late: lost,
+                                                               deadline: deadline, originals: assembly.recoveredEarly)
+        }
+        assembly.recoveredEarly.removeAll()
+    }
+
+    private func settleRecoveries(at now: TimeInterval, retiring: Bool = false) {
+        for (header, record) in recoveredFrames where retiring || now >= record.deadline {
+            recoveredFrames.removeValue(forKey: header)
+            let missed = record.originals.values.lazy.filter { now >= $0 }.count
+            settleFragments(record.count, lost: record.late + missed)
+        }
     }
 
     private func settleFragments(_ count: Int, lost: Int) {
@@ -304,6 +344,7 @@ public final class MediaFrameReassembler {
     /// requested fragments and a stalled tail count as lost; a tail that may still be arriving does not.
     public func abandon() {
         let now = currentTime()
+        settleRecoveries(at: now, retiring: true)
         for assembly in assemblies.values where assembly.fragmented && assembly.frame == nil {
             let end = now - assembly.lastProgressAt >= limits.reorderDelay ? assembly.fragmentCount : assembly.exposedCount
             settleFragments(end, lost: (0..<end).lazy.filter { !assembly.received[$0] || assembly.late[$0] }.count)
@@ -321,6 +362,7 @@ public final class MediaFrameReassembler {
     }
 
     public func replaceStream(_ stream: MediaStreamID, firstFrameID: UInt64 = 1) {
+        settleRecoveries(at: currentTime(), retiring: true)
         // A fresh epoch starts at an IDR. Keep the previous valid image outside this reassembler.
         self.stream = stream
         expectedFrameID = firstFrameID
@@ -352,6 +394,10 @@ public final class MediaFrameReassembler {
         let now = currentTime()
         var events = expire(at: now)
         guard !requiresRecovery else { return events }
+        let index = Int(fragment.fragmentIndex)
+        if !isRepair, let deadline = recoveredFrames[fragment.header]?.originals[index], now < deadline {
+            recoveredFrames[fragment.header]?.originals.removeValue(forKey: index)
+        }
         if fragment.header.frameID < expectedFrameID {
             if let lastDecoded { events.append(.feedback(try MediaFeedback(kind: .decoded, header: lastDecoded))) }
             return events
@@ -384,13 +430,15 @@ public final class MediaFrameReassembler {
             assemblies[fragment.header.frameID] = assembly
             bufferedBytes += fragment.frameBytes
         }
-        let index = Int(fragment.fragmentIndex)
         let start = index * MediaFragment.maximumPayloadBytes
         let range = start..<(start + fragment.payload.count)
         if assembly.received[index] {
             guard assembly.bytes.subdata(in: range) == fragment.payload else {
                 _ = invalidate(at: fragment.header)
                 throw DeskError.invalid("重复媒体分片内容冲突")
+            }
+            if !isRepair, let deadline = assembly.recoveredEarly[index], now < deadline {
+                assembly.recoveredEarly.removeValue(forKey: index)
             }
         } else {
             assembly.bytes.replaceSubrange(range, with: fragment.payload)
@@ -411,7 +459,7 @@ public final class MediaFrameReassembler {
                 do {
                     assembly.frame = try MediaFrame(header: assembly.header, packetBytes: assembly.bytes)
                     assembly.completedAt = now
-                    settleFragments(assembly.fragmentCount, lost: assembly.late.lazy.filter { $0 }.count)
+                    settleCompleted(assembly, at: now)
                 } catch {
                     _ = invalidate(at: fragment.header)
                     throw error
@@ -512,7 +560,7 @@ public final class MediaFrameReassembler {
         do {
             assembly.frame = try MediaFrame(header: assembly.header, packetBytes: assembly.bytes)
             assembly.completedAt = now
-            settleFragments(assembly.fragmentCount, lost: assembly.late.lazy.filter { $0 }.count)
+            settleCompleted(assembly, at: now)
         } catch {
             _ = invalidate(at: assembly.header)
             throw error
@@ -648,7 +696,7 @@ public final class MediaFrameReassembler {
                 throw DeskError.invalid("媒体分块纠错恢复尾部非零")
             }
             assembly.bytes.replaceSubrange(byteStart..<(byteStart + expectedLength), with: fullBytes.prefix(expectedLength))
-            assembly.markReceived(fragmentIndex, at: now, reorderDelay: limits.reorderDelay)
+            assembly.markReceived(fragmentIndex, at: now, reorderDelay: limits.reorderDelay, viaFEC: true)
             assembly.repaired = true
         }
 
@@ -656,7 +704,7 @@ public final class MediaFrameReassembler {
             do {
                 assembly.frame = try MediaFrame(header: assembly.header, packetBytes: assembly.bytes)
                 assembly.completedAt = now
-                settleFragments(assembly.fragmentCount, lost: assembly.late.lazy.filter { $0 }.count)
+                settleCompleted(assembly, at: now)
             } catch {
                 _ = invalidate(at: assembly.header)
                 throw error
@@ -759,6 +807,7 @@ public final class MediaFrameReassembler {
 
     public func poll() -> [MediaReceiveEvent] {
         let now = currentTime()
+        settleRecoveries(at: now)
         var events = expire(at: now)
         guard !requiresRecovery else { return events }
         let candidateIDs = Set(assemblies.keys).union(missingFrames.keys).sorted()

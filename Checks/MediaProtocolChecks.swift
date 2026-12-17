@@ -882,7 +882,27 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
             }
             try require(frames.count == 1 && frames.first?.encode() == picture.encode(),
                         "Interleaved FEC did not recover a burst at \(drop)")
+            let erased = order[drop..<(drop + 4)].filter { if case .original = $0 { return true }; return false }.count
+            time.now += 0.020
+            _ = receiver.poll()
+            try require(receiver.takeFragmentCounts() == (parts.count, erased),
+                        "Fast FEC masked original losses or counted parity at \(drop)")
         }
+        // A delayed original can arrive after decode but before reorder expiry.
+        let clock = MediaCheckClock()
+        let receiver = try MediaFrameReassembler(stream: stream, clock: { clock.now })
+        for item in order {
+            switch item {
+            case .original(let index, _):
+                if index != 0 { _ = try receiver.receive(parts[index], interleaved: true) }
+            case .parity(let block, let shard): _ = try receiver.receive(blocks[block].shards[shard])
+            }
+        }
+        _ = receiver.decoded(picture.header, success: true)
+        clock.now += 0.001
+        _ = try receiver.receive(parts[0], interleaved: true)
+        clock.now += 0.020
+        try require(receiver.takeFragmentCounts() == (parts.count, 0), "A reordered original was counted after decode")
     }
 
     run("Adaptive XOR parity FEC recovers any single missing fragment in 0 RTT regardless of arrival order") {
