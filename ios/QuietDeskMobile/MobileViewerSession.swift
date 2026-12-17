@@ -428,6 +428,8 @@ public final class MobileViewerSession: ObservableObject {
     private var hostEndedExplicitly: Bool { hostEndReason != nil }
     private var hostUpdateRestartStartedAt: TimeInterval?
     @Published private var isBackgrounded = false
+    /// The system picture-in-picture window is showing this session outside the app.
+    public var pictureFloating = false
     private var deferredReconnectReason: String?
 
     public init(

@@ -182,12 +182,20 @@ final class MobileSampleBufferUIView: UIView {
     func detach() {
         displayLink?.invalidate()
         displayLink = nil
+        picture.end()
         invalidateDisplayedGeometry()
         if #available(iOS 18.0, *) {
             sampleLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
         } else {
             sampleLayer.flushAndRemoveImage()
         }
+    }
+
+    private(set) lazy var picture = MobilePictureInPicture(view: self)
+
+    /// Frames while the scene is in the background, where the display link does not run.
+    func showNewestFrame() {
+        if window?.windowScene?.activationState != .foregroundActive { stepDisplayLink() }
     }
 
     @objc private func stepDisplayLink() {

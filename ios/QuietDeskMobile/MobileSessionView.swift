@@ -216,7 +216,7 @@ struct MobileSessionContainerView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { setKeyboardMode(nil) }
             if phase == .background { session.sessionTools.stopRecording(reason: "应用已进入后台，录制已停止") }
-            session.setSceneBackgrounded(phase != .active)
+            session.setSceneBackgrounded(phase != .active && !session.pictureFloating)
         }
         .onChange(of: session.effectiveCanControl) { _, canControl in
             if !canControl { setKeyboardMode(nil) }

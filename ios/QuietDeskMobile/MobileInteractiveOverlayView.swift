@@ -44,6 +44,7 @@ struct MobileInteractiveStageRepresentable: UIViewControllerRepresentable {
     func updateUIViewController(_ vc: MobileStageViewController, context: Context) {
         vc.syncSessionState(virtualMouseExpanded: virtualMouseExpanded, surfaceBlocked: surfaceBlocked, gameKeysActive: gameKeysActive)
         vc.setKeyboardPresented(keyboardPresented)
+        vc.setFloatingAllowed(session.compactViewing)
         if zoomScale == 1.0 && vc.currentZoomScale > 1.01 {
             vc.resetZoom()
         }
@@ -83,6 +84,8 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
     func screenshotFrame(for context: MobileScreenshotContext) -> CVPixelBuffer? {
         videoView.screenshotFrame(for: context)
     }
+
+    func setFloatingAllowed(_ allowed: Bool) { videoView.picture.setAllowed(allowed) }
     private let cursorImageView = UIImageView()
     private let handleCursor = UIImageView(image: UIImage(systemName: "arrow.up.and.down.and.arrow.left.and.right"))
     private var movingHandle = false
@@ -152,6 +155,11 @@ final class MobileStageViewController: UIViewController, UITextFieldDelegate, UI
         view.addSubview(zoomContainer)
 
         videoView.attach(mailbox: session.mailbox)
+        videoView.picture.onActiveChange = { [weak session] floating in
+            guard let session else { return }
+            session.pictureFloating = floating
+            session.setSceneBackgrounded(!floating && UIApplication.shared.applicationState != .active)
+        }
         videoView.onFirstPicture = { [weak session] token in
             session?.presentedFirstPicture(connection: token)
         }
