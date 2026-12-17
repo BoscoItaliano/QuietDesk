@@ -264,6 +264,40 @@ public enum BlockFECPlanner {
         }
     }
 
+    package enum Transmission {
+        case original(index: Int, submittedPrefix: Int)
+        case parity(block: Int, shard: Int)
+    }
+
+    /// Round-robin a bounded group. A short block's first parity follows the
+    /// longer blocks' final data in the same round. Only then is the entire
+    /// group eligible for repair, even if a high fragment index left earlier.
+    package static func interleave(_ blocks: [BlockDescriptor]) -> [Transmission] {
+        var order: [Transmission] = []
+        var start = 0
+        while start < blocks.count {
+            // Avoid leaving an unprotected one-block group at the end.
+            let end = blocks.count - start < 8 ? blocks.count : start + 4
+            let group = blocks[start..<end]
+            let longest = blocks[start].dataCount
+            let lastLong = group.lastIndex { $0.dataCount == longest } ?? start
+            let prefix = blocks[end - 1].start + blocks[end - 1].dataCount
+            for row in 0..<(longest + maximumParityCount) {
+                for index in group.indices {
+                    let block = blocks[index]
+                    if row < block.dataCount {
+                        let complete = row + 1 == longest && index == lastLong
+                        order.append(.original(index: block.start + row, submittedPrefix: complete ? prefix : 0))
+                    } else if row - block.dataCount < block.parityCount {
+                        order.append(.parity(block: index, shard: row - block.dataCount))
+                    }
+                }
+            }
+            start = end
+        }
+        return order
+    }
+
     /// Splits `fragmentCount` (`2...maximumProtectedFrameFragments`) into balanced blocks of at most `maximumBlockDataCount` fragments.
     public static func partition(fragmentCount: Int, parityPerBlock: Int) -> [BlockDescriptor] {
         guard (2...maximumProtectedFrameFragments).contains(fragmentCount),

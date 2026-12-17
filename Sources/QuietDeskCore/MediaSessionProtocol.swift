@@ -39,6 +39,7 @@ public struct MediaControl: Codable, Sendable {
     public let parityFEC: Bool?
     // Negotiated over request/offer so UDP video streams can protect large P-frames and IDR keyframes with multi-shard Cauchy Reed-Solomon block FEC.
     public let blockFEC: Bool?
+    public let interleavedFECV1: Bool?
     // Negotiated over request/offer to allow authenticated DTLS datagrams for low-latency Opus remote audio packets.
     public let datagramAudio: Bool?
     // Advertised by the viewer in its request: the most fragments a frame may have for the viewer to accept
@@ -67,7 +68,7 @@ public struct MediaControl: Codable, Sendable {
                 parityFEC: Bool? = nil, blockFEC: Bool? = nil, datagramAudio: Bool? = nil, mappedTransfer: MappedTransferState? = nil,
                 fecFragmentLimit: Int? = nil, fastRecovery: Bool? = nil, scrollPatchV1: Bool? = nil, fast: Bool? = nil,
                 peerAssistV1: Bool? = nil, peerDatagramID: Data? = nil, peerCandidates: [RelayCandidate]? = nil,
-                reliableInputV1: Bool? = nil, timedFragmentsV1: Bool? = nil) {
+                reliableInputV1: Bool? = nil, timedFragmentsV1: Bool? = nil, interleavedFECV1: Bool? = nil) {
         self.operation = operation; self.sessionID = sessionID; self.token = token
         self.datagramKey = datagramKey; self.role = role; self.transactionID = transactionID
         self.transportEpoch = transportEpoch; self.codecEpoch = codecEpoch; self.path = path
@@ -83,6 +84,7 @@ public struct MediaControl: Codable, Sendable {
         self.decodeWindowV1 = decodeWindowV1
         self.parityFEC = parityFEC
         self.blockFEC = blockFEC
+        self.interleavedFECV1 = interleavedFECV1
         self.datagramAudio = datagramAudio
         self.fecFragmentLimit = fecFragmentLimit
         self.fastRecovery = fastRecovery
@@ -107,6 +109,7 @@ public struct MediaControl: Codable, Sendable {
               decodeWindowV1 == nil || (operation == .request && dynamicFrameWindow == true),
               parityFEC == nil || operation == .request || operation == .offer,
               blockFEC == nil || operation == .request || operation == .offer,
+              interleavedFECV1 == nil || blockFEC == true,
               datagramAudio == nil || operation == .request || operation == .offer,
               fecFragmentLimit.map({ operation == .request && $0 > 0 }) ?? true,
               fastRecovery == nil || operation == .request || operation == .offer,

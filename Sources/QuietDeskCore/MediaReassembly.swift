@@ -142,6 +142,7 @@ public final class MediaFrameReassembler {
         var requestedThroughTail = false
         // Completed with a retransmission, a NACK in flight or FEC rather than by plain arrival.
         var repaired = false
+        var interleaved = false
         var firstOriginal: (sent: UInt64, arrived: TimeInterval)?
         var lastOriginal: (sent: UInt64, arrived: TimeInterval)?
         var bytes: Data
@@ -223,18 +224,30 @@ public final class MediaFrameReassembler {
             completedAt = now
         }
 
-        // Originals are sent in index order, followed by parity. Each newly exposed gap starts its own timer.
+        // Each newly exposed gap starts its own timer.
         func exposeFragments(upTo end: Int, at now: TimeInterval) {
             guard end > exposedCount else { return }
             for index in exposedCount..<end where !received[index] { missingSince[index] = now }
             exposedCount = end
         }
 
+        func exposeBlock(start: Int, count: Int, at now: TimeInterval) {
+            guard interleaved else { exposeFragments(upTo: start + count, at: now); return }
+            // A shorter block can send parity before its neighbours. Start
+            // only its own timers, leaving the others time for their parity.
+            for index in start..<(start + count) where !received[index] && missingSince[index] == nil {
+                missingSince[index] = now
+            }
+            exposedCount = max(exposedCount, start + count)
+        }
+
         func markReceived(_ index: Int, at now: TimeInterval, reorderDelay: TimeInterval) {
             if let since = missingSince.removeValue(forKey: index), now >= since + reorderDelay { late[index] = true }
             received[index] = true
             receivedCount += 1
-            exposeFragments(upTo: index + 1, at: now)
+            // A later column is still in the pacer. The group's parity (or
+            // the normal idle-tail timeout if it was lost) exposes its holes.
+            if !interleaved { exposeFragments(upTo: index + 1, at: now) }
             while firstMissingIndex < fragmentCount, received[firstMissingIndex] { firstMissingIndex += 1 }
             lastProgressAt = now
         }
@@ -322,7 +335,7 @@ public final class MediaFrameReassembler {
         lastAcknowledgementAt = nil
     }
 
-    public func receive(_ fragment: MediaFragment, isRepair: Bool = false) throws -> [MediaReceiveEvent] {
+    public func receive(_ fragment: MediaFragment, isRepair: Bool = false, interleaved: Bool = false) throws -> [MediaReceiveEvent] {
         guard fragment.header.stream == stream, !requiresRecovery else { return [] }
         let now = currentTime()
         var events = expire(at: now)
@@ -369,6 +382,7 @@ public final class MediaFrameReassembler {
             }
         } else {
             assembly.bytes.replaceSubrange(range, with: fragment.payload)
+            if interleaved { assembly.interleaved = true }
             assembly.markReceived(index, at: now, reorderDelay: limits.reorderDelay)
             if isRepair {
                 assembly.repaired = true
@@ -533,7 +547,7 @@ public final class MediaFrameReassembler {
                 } else {
                     block.parityPayloads[parityIndex] = shard.parityPayload
                     existing.fecBlocks[blockStart] = block
-                    existing.exposeFragments(upTo: blockStart + blockDataCount, at: now)
+                    existing.exposeBlock(start: blockStart, count: blockDataCount, at: now)
                     existing.lastProgressAt = now
                 }
             } else {
@@ -552,7 +566,7 @@ public final class MediaFrameReassembler {
                 var block = Assembly.FECBlock(blockStart: blockStart, blockDataCount: blockDataCount, parityCount: parityCount)
                 block.parityPayloads[parityIndex] = shard.parityPayload
                 existing.fecBlocks[blockStart] = block
-                existing.exposeFragments(upTo: blockStart + blockDataCount, at: now)
+                existing.exposeBlock(start: blockStart, count: blockDataCount, at: now)
                 existing.lastProgressAt = now
             }
             assembly = existing

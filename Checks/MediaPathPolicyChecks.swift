@@ -1898,6 +1898,7 @@ func runMediaPathPolicyChecks() {
                   "UDP pacing span omitted wire header overhead")
 
         var jitter = MediaJitterEstimator()
+        try check(jitter.reorderDelay == 0.003, "Initial reorder window changed")
         jitter.observeRoundTrip(0.010)
         try check(jitter.takeWindowMilliseconds() == nil, "Single RTT sample produced jitter")
         jitter.observeRoundTrip(0.010)
@@ -1917,7 +1918,9 @@ func runMediaPathPolicyChecks() {
         try check(sample(jitter: sustained).showsPathStress && !sample(jitter: spikeJitter).showsPathStress
                   && sample(jitter: sustained).networkCondition == .healthy,
                   "Measured UDP jitter did not mark path stress, or was taken for congestion")
+        try check(jitter.reorderDelay == 0.015, "High jitter did not reach the bounded reorder window")
         jitter.reset()
+        try check(jitter.reorderDelay == 0.003, "Reorder delay survived a path reset")
         try check(jitter.takeWindowMilliseconds() == nil, "Reset jitter estimator retained old samples")
     }
 

@@ -828,6 +828,44 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
                     "Repaired mid-stream IDR did not enter decode")
     }
 
+    run("Interleaved FEC repairs every four-packet burst across an uneven multi-group frame without NACK") {
+        try rejects { try MediaControl(.request, interleavedFECV1: true).validate() }
+        try MediaControl(.request, blockFEC: true, interleavedFECV1: true).validate()
+        let picture = try frame(1, idr: true, bytes: 92_000)
+        let parts = try MediaFragment.fragment(frame: picture)
+        let blocks = try MediaFrameFECShard.makeBlocks(header: picture.header, frameBytes: parts[0].frameBytes,
+                                                        fragments: parts, parityPerBlock: 1)
+        let order = BlockFECPlanner.interleave(blocks.map(\.descriptor))
+        var sent = Set<Int>(), prefixes = [Int]()
+        for case .original(let index, let prefix) in order {
+            try require(sent.insert(index).inserted, "Duplicate scheduled fragment")
+            if prefix > 0 {
+                try require(sent == Set(0..<prefix), "Unsent fragment became repairable")
+                prefixes.append(prefix)
+            }
+        }
+        try require(prefixes.last == parts.count && prefixes.count == 2, "Incorrect tail probe boundary")
+        for drop in 0...(order.count - 4) {
+            let time = MediaCheckClock()
+            let receiver = try MediaFrameReassembler(stream: stream, clock: { time.now })
+            var frames: [MediaFrame] = []
+            for (position, item) in order.enumerated() {
+                time.now += 0.001
+                if !(drop..<(drop + 4)).contains(position) {
+                    let events: [MediaReceiveEvent]
+                    switch item {
+                    case .original(let index, _): events = try receiver.receive(parts[index], interleaved: true)
+                    case .parity(let block, let shard): events = try receiver.receive(blocks[block].shards[shard])
+                    }
+                    frames += ready(events)
+                }
+                try require(feedback(receiver.poll(), .nack).isEmpty, "False NACK during stripe at \(position)")
+            }
+            try require(frames.count == 1 && frames.first?.encode() == picture.encode(),
+                        "Interleaved FEC did not recover a burst at \(drop)")
+        }
+    }
+
     run("Adaptive XOR parity FEC recovers any single missing fragment in 0 RTT regardless of arrival order") {
         let time = MediaCheckClock()
         let first = try frame(1, idr: true, bytes: 3_500)

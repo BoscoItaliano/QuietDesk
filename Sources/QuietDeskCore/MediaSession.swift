@@ -191,6 +191,7 @@ public final class MediaSession: @unchecked Sendable {
         let repair: Bool
         // The last original fragment of its frame: once it left, the viewer's word about the frame is due.
         var completesOriginals = false
+        var submittedPrefix = 0
     }
     private struct PathFingerprint: Equatable {
         let status: NWPath.Status
@@ -231,6 +232,7 @@ public final class MediaSession: @unchecked Sendable {
     private var decodeWindow = MediaDecodeWindow()
     private var parityFECNegotiated = false
     private var blockFECNegotiated = false
+    private var interleavedFEC = false
     // Host only: the largest frame, in fragments, the viewer accepts block FEC shards for.
     private var fecFragmentLimit = BlockFECPlanner.legacyProtectedFrameFragments
     private var datagramAudioNegotiated = false
@@ -252,6 +254,7 @@ public final class MediaSession: @unchecked Sendable {
     private static let recoveryRequestDatagramKind: UInt8 = 11
     private static let reliableInputDatagramKind: UInt8 = 12
     private static let reliableInputAcknowledgementDatagramKind: UInt8 = 13
+    private static let interleavedFragmentKind: UInt8 = 14
     private var reliableInputNegotiated = false
     private var reliableInputEnabled = false // Guarded by interactiveDatagramLock.
     private var reliableInputSender = ReliableInputSender(maximumDatagramBytes: MediaFragment.maximumDatagramBytes)
@@ -431,7 +434,7 @@ public final class MediaSession: @unchecked Sendable {
                                               fastRecovery: true,
                                               scrollPatchV1: self.acceptsScrollPatches ? true : nil,
                                               peerAssistV1: self.relayRoutingEnabled && self.udpEnabled ? true : nil,
-                                              reliableInputV1: true, timedFragmentsV1: true))
+                                              reliableInputV1: true, timedFragmentsV1: true, interleavedFECV1: true))
                 self.onState?("正在优化传输")
             }
         }
@@ -888,6 +891,7 @@ public final class MediaSession: @unchecked Sendable {
             #endif
             parityFECNegotiated = value.parityFEC == true
             blockFECNegotiated = value.blockFEC == true
+            interleavedFEC = blockFECNegotiated && value.interleavedFECV1 == true
             fecFragmentLimit = value.fecFragmentLimit.map { min(BlockFECPlanner.maximumProtectedFrameFragments, max(2, $0)) }
                 ?? BlockFECPlanner.legacyProtectedFrameFragments
             datagramAudioNegotiated = value.datagramAudio == true
@@ -925,6 +929,7 @@ public final class MediaSession: @unchecked Sendable {
             dynamicFrameWindowNegotiated = value.dynamicFrameWindow == true
             parityFECNegotiated = value.parityFEC == true
             blockFECNegotiated = value.blockFEC == true
+            interleavedFEC = blockFECNegotiated && value.interleavedFECV1 == true
             datagramAudioNegotiated = value.datagramAudio == true
             fastRecoveryNegotiated = value.fastRecovery == true
             scrollPatchesNegotiated = value.scrollPatchV1 == true && acceptsScrollPatches
@@ -1207,7 +1212,8 @@ public final class MediaSession: @unchecked Sendable {
                                  fastRecovery: fastRecoveryNegotiated ? true : nil,
                                  scrollPatchV1: scrollPatchesNegotiated ? true : nil,
                                  peerAssistV1: peerAssistV1Negotiated ? true : nil,
-                                 reliableInputV1: reliableInputNegotiated ? true : nil, timedFragmentsV1: timedFragments ? true : nil))
+                                 reliableInputV1: reliableInputNegotiated ? true : nil, timedFragmentsV1: timedFragments ? true : nil,
+                                 interleavedFECV1: interleavedFEC ? true : nil))
     }
 
     private func openAuxiliary(_ role: MediaChannelRole) {
@@ -1442,12 +1448,13 @@ public final class MediaSession: @unchecked Sendable {
                 onAuthenticatedUDPPong?(SessionClock.now)
                 if receivedChallenge { verifiedUDP() }
                 if transaction?.awaitingLiveness == true { produceFastKeyFrame() }
-            case 3, Self.repairedFragmentKind:
-                guard side == .viewer, udpVerified else { return }
+            case 3, Self.repairedFragmentKind, Self.interleavedFragmentKind:
+                let striped = kind == Self.interleavedFragmentKind
+                guard side == .viewer, udpVerified, !striped || interleavedFEC else { return }
                 let fragment = try MediaFragment.decode(Data(data.dropFirst()))
                 guard fragment.header.stream == expectedStream else { return }
                 samplePackets += 1; sampleBytes += data.count; lastVideoAt = SessionClock.now
-                handleReceiveEvents(try receiver?.receive(fragment, isRepair: kind == Self.repairedFragmentKind) ?? [])
+                handleReceiveEvents(try receiver?.receive(fragment, isRepair: kind == Self.repairedFragmentKind, interleaved: striped) ?? [])
                 scheduleReceiverPoll()
             case Self.parityDatagramKind:
                 guard side == .viewer, parityFECNegotiated, udpVerified else { return }
@@ -1726,7 +1733,7 @@ public final class MediaSession: @unchecked Sendable {
         }
         return MediaBufferLimits(maximumFrames: maximumFrames,
                                  frameTimeToLive: (transaction?.path ?? active?.path) == .udp ? max(0.25, udpDeliveryRoundTrip * 3 + 0.08) : 5,
-                                 keyFrameTimeToLive: 5, completedFrameTimeToLive: 5)
+                                 keyFrameTimeToLive: 5, reorderDelay: udpJitter.reorderDelay, completedFrameTimeToLive: 5)
     }
 
     private func recentNackedFragmentCount(at now: TimeInterval) -> Int {
@@ -1743,13 +1750,13 @@ public final class MediaSession: @unchecked Sendable {
         // Frames queued behind the pacer are the large ones of a scroll or a video. On a path that is
         // losing they need parity most, so a short backlog keeps one step less of it instead of none.
         let backlogged = pendingDatagramBytes > 0
-        if backlogged, !recentLoss || Double(pendingDatagramBytes) > bytesPerSecond * 0.1 { return 0 }
+        if Double(pendingDatagramBytes) > bytesPerSecond * 0.1 { return 0 }
         let rawParity: Int
         if recentMissing >= 6 {
             rawParity = backlogged ? 2 : 3
         } else if recentLoss {
             rawParity = backlogged ? 1 : 2
-        } else if isIDR || settings.framesPerSecond >= 60 || roundTrip >= 0.015 {
+        } else if isIDR || fragmentCount > BlockFECPlanner.maximumBlockDataCount || settings.framesPerSecond >= 60 || roundTrip >= 0.015 {
             rawParity = 1
         } else {
             return 0
@@ -1764,7 +1771,8 @@ public final class MediaSession: @unchecked Sendable {
             let blocks = BlockFECPlanner.partition(fragmentCount: fragmentCount, parityPerBlock: candidate)
             let totalShards = blocks.reduce(0) { $0 + $1.parityCount }
             let totalBytes = payloadBytes + totalShards * MediaFragment.maximumPayloadBytes
-            if Double(totalBytes) <= perFrameBudget * budgetScale || (recentLoss && candidate == 1) {
+            if Double(totalBytes) <= perFrameBudget * budgetScale
+                || (candidate == 1 && (recentLoss || fragmentCount > BlockFECPlanner.maximumBlockDataCount)) {
                 return candidate
             }
         }
@@ -2130,34 +2138,43 @@ public final class MediaSession: @unchecked Sendable {
             data.append(payload)
             return data
         }
-        var shardsByEndIndex: [Int: [(MediaFrameHeader, Data)]] = [:]
-        var totalFECBytes = 0
-        for entry in fecBlocks {
-            let triggerAfterIndex = entry.descriptor.start + entry.descriptor.dataCount - 1
-            for shard in entry.shards {
-                let payload = shard.encode()
-                var data = Data(capacity: 1 + payload.count)
-                data.append(Self.blockFECDatagramKind)
-                data.append(payload)
-                totalFECBytes += data.count
-                shardsByEndIndex[triggerAfterIndex, default: []].append((shard.header, data))
-            }
-        }
+        let shardCount = fecBlocks.reduce(0) { $0 + $1.shards.count }
         let bytes = fragments.reduce(0) { $0 + 1 + MediaFragment.encodedHeaderBytes + $1.payload.count }
             + (encodedParity?.count ?? 0)
-            + totalFECBytes
+            + shardCount * (1 + MediaFrameFECShard.encodedHeaderBytes + MediaFragment.maximumPayloadBytes)
         guard bytes <= 32 * 1024 * 1024 - pendingDatagramBytes else { requestRecovery(); return }
         var encoded: [Datagram] = []
-        encoded.reserveCapacity(fragments.count + (encodedParity == nil ? 0 : 1) + fecBlocks.reduce(0) { $0 + $1.shards.count })
-        for (idx, fragment) in fragments.enumerated() {
+        encoded.reserveCapacity(fragments.count + (encodedParity == nil ? 0 : 1) + shardCount)
+        let striped = !repair && interleavedFEC && fecBlocks.count > 1
+        func appendOriginal(_ fragment: MediaFragment, prefix: Int) {
             var data = Data(capacity: 1 + MediaFragment.encodedHeaderBytes + fragment.payload.count)
-            data.append(kindByte)
+            data.append(striped ? Self.interleavedFragmentKind : kindByte)
             data.append(fragment.encode())
             encoded.append(Datagram(header: fragment.header, fragmentIndex: fragment.fragmentIndex, data: data, repair: repair,
-                                    completesOriginals: !repair && Int(fragment.fragmentIndex) + 1 == Int(fragment.fragmentCount)))
-            if !repair, let blockShards = shardsByEndIndex[idx] {
-                for (shardHeader, shardData) in blockShards {
-                    encoded.append(Datagram(header: shardHeader, fragmentIndex: nil, data: shardData, repair: false))
+                                    completesOriginals: !repair && prefix == Int(fragment.fragmentCount), submittedPrefix: prefix))
+        }
+        func appendParity(_ shard: MediaFrameFECShard) {
+            var data = Data([Self.blockFECDatagramKind])
+            data.append(shard.encode())
+            encoded.append(Datagram(header: shard.header, fragmentIndex: nil, data: data, repair: false))
+        }
+        if striped {
+            for item in BlockFECPlanner.interleave(fecBlocks.map(\.descriptor)) {
+                switch item {
+                case .original(let index, let prefix): appendOriginal(fragments[index], prefix: prefix)
+                case .parity(let block, let shard): appendParity(fecBlocks[block].shards[shard])
+                }
+            }
+        } else {
+            var block = 0
+            for (index, fragment) in fragments.enumerated() {
+                appendOriginal(fragment, prefix: index + 1)
+                if block < fecBlocks.count {
+                    let descriptor = fecBlocks[block].descriptor
+                    if index + 1 == descriptor.start + descriptor.dataCount {
+                        fecBlocks[block].shards.forEach(appendParity)
+                        block += 1
+                    }
                 }
             }
         }
@@ -2279,8 +2296,8 @@ public final class MediaSession: @unchecked Sendable {
                 return
             }
             guard sendDatagram(item.data, using: peer, repair: item.repair) else { schedulePacing(after: 0.001); return }
-            if !item.repair, let fragmentIndex = item.fragmentIndex {
-                originalSubmittedCounts[item.header] = max(originalSubmittedCounts[item.header] ?? 0, Int(fragmentIndex) + 1)
+            if !item.repair, item.submittedPrefix > 0 {
+                originalSubmittedCounts[item.header] = max(originalSubmittedCounts[item.header] ?? 0, item.submittedPrefix)
             }
             if item.completesOriginals { cache?.originalsSubmitted(item.header) }
             pacingCredit -= Double(item.data.count); pendingDatagramBytes -= item.data.count; datagramOffset += 1

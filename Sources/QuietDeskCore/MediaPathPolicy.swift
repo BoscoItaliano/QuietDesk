@@ -256,6 +256,12 @@ public struct MediaJitterEstimator: Sendable {
         previousSeconds = seconds
     }
 
+    // RTT variation includes both directions. Add half to the local reorder
+    // budget, independently of when the diagnostics window is consumed.
+    package var reorderDelay: TimeInterval {
+        min(0.015, 0.003 + smoothedSeconds * 0.5)
+    }
+
     public mutating func takeWindowMilliseconds() -> Double? {
         defer { windowSamples = 0 }
         guard hasEstimate, windowSamples > 0 else { return nil }
