@@ -2413,6 +2413,8 @@ final class HostImmediateInputQueue: @unchecked Sendable {
     private var pending: [Item] = []
     private var backpressureResumes: [() -> Void] = []
     private var flushScheduled = false
+    private var lastScroll: (item: Item, at: TimeInterval)?
+    private var scrollTimer: UUID?
     let capacity: Int
 
     init(capacity: Int = 256) {
@@ -2431,9 +2433,7 @@ final class HostImmediateInputQueue: @unchecked Sendable {
             if !resumeNow {
                 backpressureResumes.append(resume)
             }
-            let scheduleFlush = !flushScheduled
-            flushScheduled = true
-            return (resumeNow, scheduleFlush)
+            return (resumeNow, needsFlushLocked())
         }
         if result.resumeNow { resume() }
         return result.scheduleFlush
@@ -2449,15 +2449,48 @@ final class HostImmediateInputQueue: @unchecked Sendable {
             } else {
                 return false
             }
-            let scheduleFlush = !flushScheduled
-            flushScheduled = true
-            return scheduleFlush
+            return needsFlushLocked()
         }
     }
 
-    func drainItems() -> (items: [Item], resumes: [() -> Void]) {
+    private func needsFlushLocked() -> Bool {
+        // A phase boundary, click or incompatible permission must preempt the timer.
+        if scrollTimer != nil, pending.count > 1 {
+            scrollTimer = nil
+            return true
+        }
+        defer { flushScheduled = true }
+        return !flushScheduled
+    }
+
+    // Most events have already been paced by the viewer. Hold only a burst
+    // that arrived within one 120 Hz interval of the previous changed event.
+    func deferScrollFlush(at now: TimeInterval) -> (delay: TimeInterval, token: UUID)? {
+        lock.withLock {
+            guard scrollTimer == nil, pending.count == 1, let item = pending.first,
+                  item.input.isContinuousPhasedScroll, let lastScroll, now >= lastScroll.at,
+                  Self.coalesce(previous: lastScroll.item, next: item) != nil else { return nil }
+            let delay = lastScroll.at + 1.0 / 120 - now
+            guard delay > 0 else { return nil }
+            let token = UUID()
+            scrollTimer = token
+            return (delay, token)
+        }
+    }
+
+    func scheduleFlush(on queue: DispatchQueue, flush: @escaping @Sendable () -> Void) {
+        guard let timer = deferScrollFlush(at: SessionClock.now) else { queue.async(execute: flush); return }
+        queue.asyncAfter(deadline: .now() + timer.delay) { [weak self] in
+            guard let self, self.lock.withLock({ self.scrollTimer == timer.token }) else { return }
+            flush()
+        }
+    }
+
+    func drainItems(at now: TimeInterval = SessionClock.now) -> (items: [Item], resumes: [() -> Void]) {
         lock.withLock {
             flushScheduled = false
+            scrollTimer = nil
+            if let last = pending.last { lastScroll = last.input.isContinuousPhasedScroll ? (last, now) : nil }
             let items = pending
             let resumes = backpressureResumes
             pending.removeAll(keepingCapacity: true)

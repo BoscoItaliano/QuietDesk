@@ -4016,6 +4016,13 @@ final class DeskModel: ObservableObject, Identifiable {
                 return false
             }
         }
+        let scheduleImmediateInputs: @Sendable () -> Void = {
+            if activeInputGate.snapshot().sessionReady {
+                immediateInputs.scheduleFlush(on: inputQueue) { _ = flushImmediateInputsOnInputQueue() }
+            } else {
+                DispatchQueue.main.async { inputQueue.async { _ = flushImmediateInputsOnInputQueue() } }
+            }
+        }
         pending[id] = candidate
         candidate.onUnsecuredReady = { [weak self, weak candidate] connection in
             reservation.takeRaw()
@@ -4576,18 +4583,14 @@ final class DeskModel: ObservableObject, Identifiable {
                         media.onInteractiveInput = { input in
                             guard let permission = activeInputGate.authorizeInput(epoch: input.managedInputEpoch, applicationEpoch: input.applicationEpoch) else { return }
                             if immediateInputs.enqueueDatagram(input, permission: permission) {
-                                inputQueue.async { _ = flushImmediateInputsOnInputQueue() }
+                                immediateInputs.scheduleFlush(on: inputQueue) { _ = flushImmediateInputsOnInputQueue() }
                             }
                         }
                         media.reliableInputReceiver = reliableInputs
                         media.onReliableInput = { input in
                             let permission = activeInputGate.authorizeInput(epoch: input.managedInputEpoch, applicationEpoch: input.applicationEpoch)
                             guard immediateInputs.enqueue(input, permission: permission, resume: {}) else { return }
-                            if activeInputGate.snapshot().sessionReady {
-                                inputQueue.async { _ = flushImmediateInputsOnInputQueue() }
-                            } else {
-                                DispatchQueue.main.async { inputQueue.async { _ = flushImmediateInputsOnInputQueue() } }
-                            }
+                            scheduleImmediateInputs()
                         }
                         media.onReceiveFrameWindow = { [weak streamer] limit in streamer?.setReceiverFrameWindow(limit) }
                         media.onPrepareRecovery = { [weak self, weak streamer, weak host, weak candidate] completion in
@@ -4893,11 +4896,7 @@ final class DeskModel: ObservableObject, Identifiable {
                         if immediateInputs.enqueue(input, permission: permission, resume: {}) { scheduleFlush = true }
                     }
                     if scheduleFlush {
-                        if activeInputGate.snapshot().sessionReady {
-                            inputQueue.async { _ = flushImmediateInputsOnInputQueue() }
-                        } else {
-                            DispatchQueue.main.async { inputQueue.async { _ = flushImmediateInputsOnInputQueue() } }
-                        }
+                        scheduleImmediateInputs()
                     }
                     resume()
                     return
@@ -4905,13 +4904,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 let permission = activeInputGate.authorizeInput(epoch: decodedInput.managedInputEpoch, applicationEpoch: decodedInput.applicationEpoch)
                 if decodedInput.kind != .switchInputSource {
                     if immediateInputs.enqueue(decodedInput, permission: permission, resume: resume) {
-                        if activeInputGate.snapshot().sessionReady {
-                            inputQueue.async { _ = flushImmediateInputsOnInputQueue() }
-                        } else {
-                            DispatchQueue.main.async {
-                                inputQueue.async { _ = flushImmediateInputsOnInputQueue() }
-                            }
-                        }
+                        scheduleImmediateInputs()
                     }
                     return
                 }

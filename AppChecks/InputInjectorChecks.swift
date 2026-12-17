@@ -390,6 +390,26 @@ private struct InputInjectorChecks {
                         "Immediate Caps Lock or pointer event did not post synchronously")
         }
 
+        await run("Host scroll pacing merges a burst and releases phase boundaries without another interval") {
+            let queue = HostImmediateInputQueue()
+            func offer(_ value: RemoteInput) -> Bool { queue.enqueue(value, resume: {}) }
+            try require(offer(phased(.changed, dy: -5)) && queue.deferScrollFlush(at: 1) == nil, "First change was held")
+            _ = queue.drainItems(at: 1)
+            try require(offer(phased(.changed, dy: -8)), "Missing scheduled change")
+            let timer = queue.deferScrollFlush(at: 1.002)
+            try require(abs((timer?.delay ?? 0) - (1.0 / 120 - 0.002)) < 0.000001, "Wrong scroll deadline")
+            try require(!offer(phased(.changed, dy: -12)), "Merged change scheduled a second flush")
+            try require(offer(phased(.ended)) && queue.deferScrollFlush(at: 1.004) == nil, "Ending waited on a timer")
+            let drained = queue.drainItems(at: 1.004).items
+            try require(drained.count == 2 && drained[0].input.deltaY == -20 && drained[1].input.scrollPhase == .ended,
+                        "A phase boundary swallowed or duplicated scroll distance")
+            try require(offer(phased(momentum: .changed, dy: -3)) && queue.deferScrollFlush(at: 1.005) == nil,
+                        "A new momentum run inherited the finger phase timer")
+            _ = queue.drainItems(at: 1.005)
+            try require(offer(phased(momentum: .changed, dy: -7)) && queue.deferScrollFlush(at: 1.016) == nil,
+                        "Already paced changes were delayed again")
+        }
+
         await run("Immediate input queue coalesces trailing move and drag events while preserving click barriers and backpressure") {
             let queue = HostImmediateInputQueue(capacity: 3)
             var resumed = 0
