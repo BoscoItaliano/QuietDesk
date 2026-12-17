@@ -211,6 +211,16 @@ pub struct Settings {
     pub synced_relay_enabled: bool,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub outbound_proxies: std::collections::BTreeMap<String, String>,
+    #[serde(default = "default_true")]
+    pub show_network_hud: bool,
+    #[serde(default)]
+    pub default_view_only: bool,
+    #[serde(default)]
+    pub privacy_curtain: bool,
+    #[serde(default)]
+    pub lock_on_disconnect: bool,
+    #[serde(default = "default_true")]
+    pub forward_system_shortcuts: bool,
     pub connections: Vec<Connection>,
     #[serde(skip)]
     saved_snapshot: RefCell<Option<serde_json::Value>>,
@@ -246,6 +256,11 @@ impl Default for Settings {
             account_configured: false,
             synced_relay_enabled: false,
             outbound_proxies: Default::default(),
+            show_network_hud: true,
+            default_view_only: false,
+            privacy_curtain: false,
+            lock_on_disconnect: false,
+            forward_system_shortcuts: true,
             connections: Vec::new(),
             saved_snapshot: RefCell::default(),
         }

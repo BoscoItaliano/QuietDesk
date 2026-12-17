@@ -18,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCWSTR, w};
 
 #[derive(Clone, Copy)]
-pub(super) enum Surface {
+pub enum Surface {
     Canvas,
     Sidebar,
     Card,
@@ -30,7 +30,7 @@ pub(super) enum Surface {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum TextTone {
+pub enum TextTone {
     Ink,
     Secondary,
     Muted,
@@ -40,7 +40,7 @@ pub(super) enum TextTone {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum FontRole {
+pub enum FontRole {
     Body,
     Emphasis,
     PageTitle,
@@ -50,7 +50,7 @@ pub(super) enum FontRole {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum NavigationIcon {
+pub enum NavigationIcon {
     Devices,
     Sharing,
     Settings,
@@ -96,7 +96,7 @@ pub(crate) enum NavigationIcon {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CaptionButton {
+pub enum CaptionButton {
     Minimize,
     Maximize,
     Close,
@@ -308,7 +308,7 @@ pub(super) struct DeviceRow {
     pub handheld: bool,
 }
 
-pub(super) struct Theme {
+pub struct Theme {
     dpi: u32,
     fonts: [HFONT; 6],
     palette: Palette,
@@ -316,7 +316,7 @@ pub(super) struct Theme {
 }
 
 impl Theme {
-    pub(super) fn new(dpi: u32) -> Self {
+    pub fn new(dpi: u32) -> Self {
         let font = |height, weight: FONT_WEIGHT, family: PCWSTR| unsafe {
             CreateFontW(
                 -scale(dpi, height),
