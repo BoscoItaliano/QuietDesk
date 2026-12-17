@@ -36,6 +36,9 @@ public final class VideoEncoder {
     public let main10PQ: Bool
     private var configuredSettings: StreamSettings
     private let screenRateLimits: Bool
+    private let lowLatencyScreenHEVC: Bool
+    private var motionQPToRestore: NSNumber?
+    private var supportsMotionQP = true
     private var shortWindowAccepted = false
     private var lastDataRateLimits: CFTypeRef?
     private var refinementBoostActive = false
@@ -183,6 +186,8 @@ public final class VideoEncoder {
             throw DeskError.invalid("HDR 需要 HEVC Main10 4:2:0")
         }
         self.screenRateLimits = screenRateLimits
+        lowLatencyScreenHEVC = screenRateLimits && lowLatencyRateControl && codec == .hevc
+            && chromaSubsampling == .yuv420 && !main10PQ
         self.main10PQ = main10PQ
         self.codec = codec
         self.chromaSubsampling = chromaSubsampling
@@ -328,14 +333,45 @@ public final class VideoEncoder {
     public func setVideoSendBacklogLimited(_ limited: Bool) throws {
         guard limited != videoSendBacklogLimited else { return }
         let target = configuredSettings.megabits
-        let megabits = limited ? max(1, target / 2) : target
+        let megabits = limited ? backlogBitrate(target) : target
         try updateProperties { try self.setBitrate(megabits, using: $0) }
         videoSendBacklogLimited = limited
         resetScrollRate()
     }
 
     private func effectiveBitrate(_ megabits: Int) -> Int {
-        videoSendBacklogLimited ? max(1, megabits / 2) : megabits
+        videoSendBacklogLimited ? backlogBitrate(megabits) : megabits
+    }
+
+    private func backlogBitrate(_ megabits: Int) -> Int {
+        // An abrupt 5 -> 2 Mbps cut can exhaust the hardware rate window
+        // for the next several pictures. Still reduce every target above 1.
+        if lowLatencyScreenHEVC && (3...5).contains(megabits) { return min(3, megabits - 1) }
+        return max(1, megabits / 2)
+    }
+
+    // Under a tight rate window VT can drop a long run of pictures rather
+    // than use a coarser QP. Keep rate control and LTR enabled. Only relax
+    // the automatic limit, never an explicit ceiling, and restore it before
+    // the next still pass, forced picture, recording or higher-rate frame.
+    private func updateMotionQP(_ session: VTCompressionSession, moving: Bool) throws {
+        let key = kVTCompressionPropertyKey_MaxAllowedFrameQP
+        guard moving, lowLatencyScreenHEVC, configuredSettings.megabits <= 6 else {
+            if let previous = motionQPToRestore {
+                try set(key, previous, on: session)
+                motionQPToRestore = nil
+            }
+            return
+        }
+        guard motionQPToRestore == nil, supportsMotionQP else { return }
+        var stored: Unmanaged<CFTypeRef>?
+        guard VTSessionCopyProperty(session, key: key, allocator: nil, valueOut: &stored) == noErr,
+              let previous = stored?.takeRetainedValue() as? NSNumber, previous.intValue == -1,
+              writeProperty(session, key, NSNumber(value: 50)) == noErr else {
+            supportsMotionQP = false
+            return
+        }
+        motionQPToRestore = previous
     }
 
     public func updateEncodingParameters(settings: StreamSettings) throws {
@@ -503,6 +539,7 @@ public final class VideoEncoder {
         let fps = configuredSettings.framesPerSecond
         let paceMotion = paceScreenMotion && screenRateLimits && codec == .hevc && !main10PQ && fps >= 30
             && !forceKeyFrame && !refreshReference && CVPixelBufferGetWidth(buffer) * CVPixelBufferGetHeight(buffer) >= 1920 * 1080
+        try updateMotionQP(session, moving: paceMotion && refinementPass == nil)
         if let pass = refinementPass, !forceKeyFrame, !videoSendBacklogLimited {
             resetScrollRate()
             if paceMotion {

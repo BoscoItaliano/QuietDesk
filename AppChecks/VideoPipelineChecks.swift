@@ -1438,6 +1438,43 @@ private struct VideoPipelineChecks {
             }
         }
 
+        run("Low-rate screen HEVC preserves live rate limits and restores motion QP on stillness") {
+            guard VideoEncoder.hardwareHEVCAvailable else { return }
+            for reject in [false, true] {
+                var rates = [Int](), changes = [Int]()
+                guard let encoder = try? VideoEncoder(width: 1920, height: 1080,
+                    settings: .init(framesPerSecond: 30, megabits: 5), codec: .hevc,
+                    lowLatencyRateControl: true, screenRateLimits: true, writeProperty: { session, key, value in
+                        if let number = value as? NSNumber {
+                            if key == kVTCompressionPropertyKey_AverageBitRate { rates.append(number.intValue / 1_000_000) }
+                            if key == kVTCompressionPropertyKey_MaxAllowedFrameQP {
+                                changes.append(number.intValue)
+                                if reject { return kVTPropertyNotSupportedErr }
+                            }
+                        }
+                        return VTSessionSetProperty(session, key: key, value: value)
+                    }) else { continue } // Some hardware only supports the profile encoder.
+                defer { encoder.stop() }
+                try encoder.setVideoSendBacklogLimited(true)
+                try encoder.updateBitrate(megabits: 3)
+                try encoder.updateBitrate(megabits: 5)
+                try encoder.setVideoSendBacklogLimited(false)
+                try require(rates.suffix(4) == [3, 2, 3, 5], "The low-rate brake lost the negotiated target")
+                for i in 0...5 {
+                    let image = try scrollingPixels(offset: min(i, 2) * 36, width: 1920, height: 1080)
+                    if i == 5 { try encoder.updateBitrate(megabits: 12) }
+                    try encoder.encode(image, time: CMTime(value: Int64(i), timescale: 30), sequence: UInt32(i + 1),
+                                       forceKeyFrame: i == 0, refinementPass: i == 3 ? 1 : nil, paceScreenMotion: true)
+                    try encoder.completePendingFrames()
+                    if i == 0 { try require(changes.isEmpty, "Initial IDR was altered") }
+                }
+                if !changes.isEmpty {
+                    try require(changes == (reject ? [50] : [50, -1, 50, -1]),
+                                "Motion QP leaked into refinement or was retried after rejection")
+                }
+            }
+        }
+
         run("The sender brake changes the running encoder and restores the latest bitrate target") {
             var bitrates: [Int] = []
             let encoder = try VideoEncoder(width: 64, height: 64, settings: .init(megabits: 12)) { session, key, value in
