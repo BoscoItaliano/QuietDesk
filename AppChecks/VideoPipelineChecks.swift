@@ -1502,6 +1502,61 @@ private struct VideoPipelineChecks {
             try require(bytes == 1_800_000 && encoder.scrollBitrateLimit == nil, "Stop did not restore the original allowance")
         }
 
+        run("Large full-chroma predictions bound the next burst across backlog and release on stop or recovery") {
+            guard VideoEncoder.hardwareHEVC444Available else { return }
+            var rate = 0
+            let encoder = try VideoEncoder(width: 1920, height: 1080, settings: .init(framesPerSecond: 30, megabits: 12),
+                                           codec: .hevc, chromaSubsampling: .yuv444, screenRateLimits: true) { session, key, value in
+                let status = VTSessionSetProperty(session, key: key, value: value)
+                if status == noErr, key == kVTCompressionPropertyKey_AverageBitRate {
+                    rate = (value as? NSNumber)?.intValue ?? 0
+                }
+                return status
+            }
+            defer { encoder.stop() }
+            let image = try scrollingPixels(offset: 0, width: 1920, height: 1080, bgra: true)
+            func submit(_ i: Int, _ bytes: Int?, motion: Bool = true, recover: Bool = false, refine: Bool = false) throws {
+                try encoder.encode(image, time: CMTime(value: Int64(i), timescale: 30), sequence: UInt32(i + 1),
+                                   forceKeyFrame: recover, refinementPass: refine ? 1 : nil, previousScreenFrameBytes: bytes,
+                                   recoveryFrame: recover, paceScreenMotion: motion)
+            }
+            try submit(0, nil, refine: true)
+            try submit(1, nil)
+            try submit(2, 175_000)
+            try require(rate == 12_000_000, "A modest picture lost full detail")
+            try submit(3, 375_000)
+            try require(rate == 4_000_000, "A large prediction left the full burst available")
+            try encoder.setVideoSendBacklogLimited(true)
+            try submit(4, nil)
+            try require(rate == 4_000_000, "Backlog multiplied or removed the burst limit")
+            try encoder.setVideoSendBacklogLimited(false)
+            try submit(10, 8_000)
+            try require(rate == 4_000_000, "Releasing credit reopened the burst")
+            try submit(19, 8_000)
+            try require(rate == 12_000_000, "Burst deadline did not expire")
+            try submit(20, 450_000)
+            try require(rate == 12_000_000, "Later large frames restarted the onset window")
+            try submit(21, nil, refine: true)
+            try submit(22, nil)
+            try submit(23, 450_000)
+            try submit(24, nil, recover: true)
+            try require(rate == 4_000_000 && encoder.scrollBitrateLimit == nil, "Recovery inherited a motion cap")
+            try submit(25, nil)
+            try submit(26, 450_000, motion: false)
+            try require(rate == 12_000_000, "Recovery or non-screen output retained a cap")
+            try submit(27, nil, refine: true)
+            try submit(28, nil)
+            try submit(29, 450_000)
+            try encoder.updateBitrate(megabits: 9)
+            try submit(30, 5_000)
+            try require(rate == 9_000_000, "Live bitrate update retained an old cap")
+            try submit(31, nil, refine: true)
+            try submit(32, nil)
+            try submit(33, 450_000)
+            try submit(34, nil, refine: true)
+            try require(rate > 9_000_000 && encoder.scrollBitrateLimit == nil, "Burst suppressed detail after stop")
+        }
+
         run("Scroll rate leaves recovery, backlog, live changes and still-frame sharpening independent") {
             var rates: [Int] = []
             var rejectLimitsOnce = false

@@ -47,6 +47,8 @@ public final class VideoEncoder {
     private var qualityToRestore: NSNumber?
     private var compressionClock = ScreenCompressionClock()
     private var recoveryRateActive = false
+    private var fullChromaOnset: Double?
+    private var fullChromaBurstUntil: Double?
     private var recoveryQPToRestore: NSNumber?
     private var videoSendBacklogLimited = false
     private var scrollControl = ScreenScrollRateControl()
@@ -338,7 +340,7 @@ public final class VideoEncoder {
         let megabits = limited ? backlogBitrate(target) : target
         try updateProperties { try self.setBitrate(megabits, using: $0) }
         videoSendBacklogLimited = limited
-        resetScrollRate()
+        resetScrollRate(keepBurstDeadline: true)
     }
 
     private func effectiveBitrate(_ megabits: Int) -> Int {
@@ -465,15 +467,47 @@ public final class VideoEncoder {
 
     // Only clear the applied limit when a settings update or a refinement
     // takes over rate control. A rejected settings update leaves it in force.
-    private func resetScrollRate() {
+    private func resetScrollRate(keepBurstDeadline: Bool = false) {
+        if !keepBurstDeadline {
+            fullChromaOnset = nil
+            fullChromaBurstUntil = nil
+        }
         recoveryRateActive = false
         scrollBitrateLimit = nil
         scrollControl.reset()
         scrollPatches = ScreenScrollPatchEncoder()
     }
 
-    private func updateScrollRate(_ buffer: CVPixelBuffer, time: CMTime, previousFrameBytes: Int?) throws {
-        let limit: Int?
+    // A single predictive 4:4:4 picture can consume several hundred ms of the
+    // target. Waiting until an IDR is requested is too late for VT's rate window.
+    // Absorb the burst across credit waits, without multiplying backlog cuts.
+    private func fullChromaBurstRate(_ buffer: CVPixelBuffer, at time: Double, previousBytes: Int?, moving: Bool) -> Int? {
+        guard moving, supportsScrollRateChanges, time.isFinite else {
+            fullChromaOnset = nil
+            fullChromaBurstUntil = nil
+            return nil
+        }
+        let target = configuredSettings.megabits
+        // Spend this allowance once after stillness. A backlog transition may
+        // clear the previous frame size but must not reopen or cancel the window.
+        if let start = fullChromaOnset, time >= start, time - start < 0.3,
+           let previousBytes, previousBytes >= 128_000 {
+            let cost = Double(previousBytes) / (125_000 * Double(target))
+            if cost >= 0.12 {
+                fullChromaOnset = nil
+                fullChromaBurstUntil = time + min(0.6, max(0.3, 2 * cost))
+            }
+        }
+        guard let until = fullChromaBurstUntil, time < until else { return nil }
+        let pixels = CVPixelBufferGetWidth(buffer) * CVPixelBufferGetHeight(buffer)
+        let floor = Double(pixels) * Double(configuredSettings.framesPerSecond)
+            * MediaQualityPolicy.minimumBitsPerPixel * 1.5 / 1_000_000
+        let rate = max((target + 2) / 3, Int(ceil(floor)))
+        return rate < effectiveBitrate(target) ? rate : nil
+    }
+
+    private func updateScrollRate(_ buffer: CVPixelBuffer, time: CMTime, previousFrameBytes: Int?, paceMotion: Bool) throws {
+        var limit: Int?
         if let previousFrameBytes, supportsScrollRateChanges, !videoSendBacklogLimited, !main10PQ {
             limit = scrollControl.limit(for: buffer, at: time.seconds, settings: configuredSettings,
                                         codec: codec, previousFrameBytes: previousFrameBytes,
@@ -482,13 +516,15 @@ public final class VideoEncoder {
             scrollControl.reset()
             limit = nil
         }
+        let burst = fullChromaBurstRate(buffer, at: time.seconds, previousBytes: previousFrameBytes, moving: paceMotion)
+        if let burst { limit = min(burst, limit ?? burst) }
         guard limit != scrollBitrateLimit else { return }
         do {
             let rate = limit ?? effectiveBitrate(configuredSettings.megabits)
-            // Only the short post-refinement phase can request less than half.
             // Full chroma can spend almost an entire second of credit at once.
-            // Keep the average target, but halve that credit during onset.
-            let onset = limit != nil && chromaSubsampling == .yuv444 && rate < (configuredSettings.megabits + 1) / 2
+            // Halve that credit only for the short post-refinement phase.
+            let onset = limit != nil && limit != burst && chromaSubsampling == .yuv444
+                && rate < (configuredSettings.megabits + 1) / 2
             try updateProperties { set in
                 if onset {
                     try set(kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: rate * 1_000_000))
@@ -582,12 +618,14 @@ public final class VideoEncoder {
             }
             refinementBoostActive = false
             if paceMotion && !videoSendBacklogLimited {
+                if chromaSubsampling == .yuv444 { fullChromaOnset = time.seconds }
                 scrollControl.prime(buffer, at: time.seconds, fps: fps, still: false)
             } else {
                 scrollControl.reset()
             }
         } else {
-            try updateScrollRate(buffer, time: time, previousFrameBytes: forceKeyFrame || refreshReference ? nil : previousScreenFrameBytes)
+            try updateScrollRate(buffer, time: time, previousFrameBytes: forceKeyFrame || refreshReference ? nil : previousScreenFrameBytes,
+                                 paceMotion: paceMotion)
         }
         if let scrollReferenceSequence, let hint = scrollControl.patchHint, supportsScrollRateChanges,
            !forceKeyFrame, refinementPass == nil, codec == .hevc, chromaSubsampling == .yuv420, !main10PQ {
