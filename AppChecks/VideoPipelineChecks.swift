@@ -1230,7 +1230,7 @@ private struct VideoPipelineChecks {
             }
         }
 
-        run("Only sustained, costly screen translation earns a temporary rate limit") {
+        run("Two consistent costly screen translations earn a temporary rate limit") {
             let settings = StreamSettings(longestEdge: 3840, framesPerSecond: 60, megabits: 20)
             var control = ScreenScrollRateControl()
             var time = 0.0
@@ -1240,18 +1240,18 @@ private struct VideoPipelineChecks {
                 let pixels = try scrollingPixels(offset: offset, bgra: bgra, movingWidth: width)
                 return control.limit(for: pixels, at: time, settings: rate ?? settings, codec: .hevc, previousFrameBytes: bytes)
             }
-            for i in 0..<15 {
+            for i in 0..<2 {
                 let limit = try sample(32 * i)
-                try require(limit == nil, "A short flick reduced quality")
+                try require(limit == nil, "A single jump reduced quality")
             }
-            let fast = try sample(480)
-            let sustained = try sample(528)
-            try require(fast == 10 || sustained == 10, "4K60 HEVC did not keep its 10 Mbps readable floor")
+            let fast = try sample(64)
+            let sustained = try sample(112)
+            try require(fast == 10 && sustained == 10, "4K60 HEVC missed early motion or its readable floor")
             try require(control.patchHint?.shift == 48, "Normal scroll did not qualify for reuse")
-            _ = try sample(644)
-            let cooled = try sample(676)
+            _ = try sample(228)
+            let cooled = try sample(260)
             try require(cooled == 10 && control.patchHint == nil, "A fast gesture entered reuse on a single cheap line")
-            let reversed = try sample(496)
+            let reversed = try sample(80)
             try require(reversed == nil, "A reversal inherited the previous direction's budget")
             for step in [0, 5, 32, 250] {
                 control.reset()
@@ -1271,10 +1271,23 @@ private struct VideoPipelineChecks {
             time += 0.25
             let resumed = try sample(-19 * 36, bgra: true)
             try require(resumed == nil, "Idle time counted towards a new scroll")
-            for lower in [StreamSettings(framesPerSecond: 60, megabits: 8), StreamSettings(framesPerSecond: 30, megabits: 20)] {
+            for lower in [StreamSettings(framesPerSecond: 60, megabits: 8), StreamSettings(framesPerSecond: 24, megabits: 20)] {
                 for i in 0...20 {
                     let limit = try sample(i * 32, rate: lower)
                     try require(limit == nil, "A low bitrate or low frame rate was limited")
+                }
+            }
+        }
+
+        run("1080p30 scroll limits the third picture in both chroma modes and clears on a stop") {
+            for bgra in [false, true] {
+                let settings = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: 12)
+                var control = ScreenScrollRateControl()
+                for (i, offset) in [0, 24, 48, 48].enumerated() {
+                    let image = try scrollingPixels(offset: offset, width: 1920, height: 1080, bgra: bgra)
+                    let limit = control.limit(for: image, at: Double(i) / 30, settings: settings, codec: .hevc,
+                                              previousFrameBytes: 48_000)
+                    try require(limit == (i == 2 ? 6 : nil), "Incorrect 1080p30 motion budget")
                 }
             }
         }

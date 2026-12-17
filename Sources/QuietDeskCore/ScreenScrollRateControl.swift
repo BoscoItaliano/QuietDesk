@@ -13,6 +13,7 @@ struct ScreenScrollRateControl {
     private var current: [UInt8] = []
     private var lastTime: Double?
     private var direction = 0
+    private var matchingFrames = 0
     private var sampledSeconds = 0.0
     private var sampledBytes = 0.0
     private var active = false
@@ -22,6 +23,7 @@ struct ScreenScrollRateControl {
     mutating func reset() {
         lastTime = nil
         direction = 0
+        matchingFrames = 0
         sampledSeconds = 0
         sampledBytes = 0
         active = false
@@ -33,7 +35,7 @@ struct ScreenScrollRateControl {
                         codec: VideoCodec, previousFrameBytes: Int, continuingPatches: Bool = false) -> Int? {
         let width = CVPixelBufferGetWidth(image), height = CVPixelBufferGetHeight(image)
         let fps = settings.framesPerSecond
-        guard time.isFinite, fps >= 60, height >= Self.rows * 2, width * height >= 2560 * 1440 else {
+        guard time.isFinite, fps >= 30, height >= Self.rows * 2, width * height >= 1920 * 1080 else {
             reset()
             return nil
         }
@@ -74,11 +76,13 @@ struct ScreenScrollRateControl {
         // A reversal during an established run still has a verified base.
         if continuingPatches { active = true }
         if !active {
-            // On short flicks or cheap frames, the extra work to sharpen the
-            // final picture can cost more than we save. Measure before limiting.
+            // Two consecutive translations give independent motion and cost evidence
+            // within 67 ms at 30 fps. Never count a single jump or a reversal twice.
+            matchingFrames += 1
             sampledSeconds += elapsed
             sampledBytes += Double(previousFrameBytes)
-            guard sampledSeconds >= 0.25 else { return nil }
+            guard matchingFrames >= 2 else { return nil }
+            matchingFrames = 0
             let mbps = sampledBytes / (125_000 * sampledSeconds)
             active = mbps >= max(floor * 1.2, Double(target) / 2)
             sampledSeconds = 0
