@@ -62,7 +62,7 @@ struct VideoFrameFlow {
 
     mutating func begin(at now: TimeInterval, maximumConcurrentEncodes: Int = 1,
                         maximumOutstandingFrames: Int = MediaBufferLimits.legacyFrameWindow,
-                        isRefinement: Bool = false) -> Encoding? {
+                        isRefinement: Bool = false, deferDropRecovery: Bool = false) -> Encoding? {
         // Encoding and completed-but-not-yet-delivered output share the bounded credit window.
         // A forced IDR is serialized so its drop cannot leave an already-submitted P frame behind it.
         guard !encodingFailed, encoding.count < min(2, max(1, maximumConcurrentEncodes)),
@@ -71,8 +71,9 @@ struct VideoFrameFlow {
               !isRefinement || encoding.isEmpty,
               !mediaHold || mediaRecoveryRequested else { return nil }
         repeat { sequence &+= 1 } while waiting[sequence] != nil || encoding.contains(where: { $0.sequence == sequence })
-        let frame = Encoding(sequence: sequence, startedAt: now, forceKeyFrame: forceKeyFrame,
-                             recoveringDrops: recoveringDrops && !requiredKeyFrame, isRefinement: isRefinement)
+        let automatic = recoveringDrops && !requiredKeyFrame && !deferDropRecovery
+        let frame = Encoding(sequence: sequence, startedAt: now, forceKeyFrame: requiredKeyFrame || automatic,
+                             recoveringDrops: automatic, isRefinement: isRefinement)
         encoding.append(frame)
         if frame.recoveringDrops { lastKeyFrameAt = now }
         requiredKeyFrame = false
@@ -173,13 +174,19 @@ struct VideoFrameFlow {
 // Keep only a deadline, never a second capture buffer or a queue of old frames.
 struct LastCaptureRetry {
     private static let delays: [TimeInterval] = [0.07, 0.14, 0.25, 0.45]
+    // A local drop leaves the reference chain intact. Give a small prediction
+    // three chances before spending a low-rate link's budget on a full IDR.
+    private static let predictionDelays: [TimeInterval] = [0.04, 0.07, 0.12]
     private(set) var dueAt: TimeInterval?
     private(set) var attempts = 0
+    private(set) var preferPrediction = false
 
-    mutating func schedule(at now: TimeInterval, isRefinement: Bool, hasNewerFrame: Bool) -> Bool {
+    mutating func schedule(at now: TimeInterval, isRefinement: Bool, hasNewerFrame: Bool,
+                           lowRateMotion: Bool = false) -> Bool {
         guard now.isFinite, !isRefinement, !hasNewerFrame, attempts < Self.delays.count,
               dueAt == nil else { return false }
-        dueAt = now + Self.delays[attempts]
+        preferPrediction = lowRateMotion && attempts < Self.predictionDelays.count
+        dueAt = now + (preferPrediction ? Self.predictionDelays : Self.delays)[attempts]
         return true
     }
 
@@ -1004,7 +1011,8 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 let now = SessionClock.now
                 if canRetryLastCapture, lastCapture != nil,
                    lastCaptureRetry.schedule(at: now, isRefinement: frame.isRefinement,
-                                             hasNewerFrame: latest != nil || !frameFlow.encoding.isEmpty) {
+                                             hasNewerFrame: latest != nil || !frameFlow.encoding.isEmpty,
+                                             lowRateMotion: !frame.forceKeyFrame && prefersLastPrediction) {
                     // completeFrameBoundary calls pump, which shares the normal
                     // pacing timer and receiver credit window with live captures.
                     refinement.wait()
@@ -2301,6 +2309,12 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         pump()
     }
 
+    private var prefersLastPrediction: Bool {
+        currentSettings.megabits <= 6 && currentSettings.framesPerSecond >= 30
+            && outputWidth * outputHeight >= 1920 * 1080 && encoder?.codec == .hevc
+            && encoder?.chromaSubsampling == .yuv420 && encoder?.main10PQ == false
+    }
+
     private var canRetryLastCapture: Bool {
         running && captureStarted && allowsStaticRefinement && !reconfiguring && !sessionPaused
             && !cursorGate.needsFreshFrame && !reversePlaybackGate.isSuppressed && frameFlow.allowsLastCaptureRetry
@@ -2421,6 +2435,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             candidate = (last.0, CMTimeAdd(last.1, age), nil)
         }
         let retryingLastCapture = latest == nil
+        let retryPrediction = retryingLastCapture && lastCaptureRetry.preferPrediction
         guard let latest = candidate else {
             // A one-shot timer may have fired during a configuration that was cancelled or rolled back.
             armRefinementTimer()
@@ -2436,7 +2451,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let encodes = currentSettings.framesPerSecond >= 60 && !encoder.needsScrollReference ? 2 : 1
         let credits = VideoFrameFlow.maximumOutstandingFrames(for: currentSettings, receiverLimit: receiverFrameWindow)
         guard let frame = frameFlow.begin(at: now, maximumConcurrentEncodes: encodes, maximumOutstandingFrames: credits,
-                                          isRefinement: latestIsRefinement) else {
+                                          isRefinement: latestIsRefinement, deferDropRecovery: retryPrediction) else {
             if !latestIsRefinement, now - lastCreditWaitReport >= 0.2,
                frameFlow.isWaitingForReceiverCredit(maximumConcurrentEncodes: encodes, maximumOutstandingFrames: credits) {
                 lastCreditWaitReport = now
@@ -2481,7 +2496,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                                scrollReferenceSequence: scrollPatchesNegotiated && !recordingRequested ? previous?.sequence : nil,
                                refreshReference: refreshReference,
                                recoveryFrame: adaptiveScreen && (frame.recoveringDrops || (frameFlow.mediaHold && frame.sequence > 1)),
-                               paceScreenMotion: adaptiveScreen && !retryingLastCapture)
+                               paceScreenMotion: adaptiveScreen && (!retryingLastCapture || retryPrediction))
             if encoder.scrollBitrateLimit != nil { refinement.noteScroll() }
             diagnostics?.record(.encodeSubmit, since: submitTiming, kind: .video, identifier: UInt64(frame.sequence))
         } catch {

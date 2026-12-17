@@ -587,6 +587,31 @@ private struct VideoPipelineChecks {
                         "A last capture retry was treated as sharpening")
         }
 
+        run("Low-rate last captures try small predictions before automatic recovery, never before a required IDR") {
+            for mandatory in [false, true] {
+                var retry = LastCaptureRetry()
+                var flow = predictiveFlow()
+                var now = 2.0
+                let last = flow.begin(at: now)!
+                _ = flow.dropped(last.sequence)
+                for (index, delay) in [0.04, 0.07, 0.12, 0.45].enumerated() {
+                    try require(retry.schedule(at: now, isRefinement: false, hasNewerFrame: false, lowRateMotion: true)
+                                && abs(retry.dueAt! - now - delay) < 0.001, "Wrong low-rate retry deadline")
+                    now = retry.dueAt!
+                    if mandatory && index == 2 { flow.requestKeyFrame() }
+                    let frame = flow.begin(at: now, deferDropRecovery: retry.preferPrediction)!
+                    retry.submitted()
+                    if mandatory && index == 2 {
+                        try require(frame.forceKeyFrame && !frame.recoveringDrops, "Prediction hid a required IDR")
+                        break
+                    }
+                    try require(frame.forceKeyFrame == (index == 3) && frame.recoveringDrops == (index == 3),
+                                "Automatic IDR displaced a cheaper prediction or lost its last chance")
+                    _ = flow.dropped(frame.sequence)
+                }
+            }
+        }
+
         run("A newer capture supersedes retries and a permanently dropping encoder cannot spin") {
             var retry = LastCaptureRetry()
             try require(!retry.schedule(at: 0, isRefinement: true, hasNewerFrame: false)
