@@ -1,4 +1,5 @@
-#include <gtk/gtk.h>
+#include "desk_theme.h"
+#include "desk_icons.h"
 #include <string.h>
 
 typedef struct {
@@ -6,7 +7,7 @@ typedef struct {
     GtkWidget *window, *pages, *nav, *devices, *sidebar_devices, *account_state, *connect_method, *connect_fields;
     GtkWidget *host, *port, *code, *invite, *server, *pin, *user, *password, *totp;
     GtkWidget *probe_host, *probe_port, *probe_code, *listen, *mic, *software;
-    GtkWidget *feedback;
+    GtkWidget *feedback, *empty_devices, *device_title, *platform, *badge, *status, *dot, *enter, *add;
     gboolean account_busy, viewer_busy, share_busy;
 } Workbench;
 
@@ -22,6 +23,7 @@ static void feedback(GtkWidget *label, const char *text);
 
 static void notice(Workbench *bench, const char *text) {
     feedback(bench->feedback, text);
+    gtk_widget_set_visible(bench->feedback, *text != 0);
 }
 
 static void feedback(GtkWidget *label, const char *text) {
@@ -33,6 +35,7 @@ static void feedback(GtkWidget *label, const char *text) {
 static void navigate(GtkListBox *box, GtkListBoxRow *row, Workbench *bench) {
     (void)box;
     if (!row) return;
+    gtk_list_box_unselect_all(GTK_LIST_BOX(bench->sidebar_devices));
     const char *page = g_object_get_data(G_OBJECT(row), "page");
     gtk_stack_set_visible_child_name(GTK_STACK(bench->pages), page);
     notice(bench, "");
@@ -47,6 +50,7 @@ static GtkWidget *label(const char *text, const char *style) {
     GtkWidget *widget = gtk_label_new(text);
     gtk_label_set_xalign(GTK_LABEL(widget), 0);
     gtk_label_set_line_wrap(GTK_LABEL(widget), TRUE);
+    gtk_label_set_line_wrap_mode(GTK_LABEL(widget), PANGO_WRAP_WORD_CHAR);
     if (style) gtk_style_context_add_class(gtk_widget_get_style_context(widget), style);
     return widget;
 }
@@ -55,7 +59,8 @@ static void pack(GtkWidget *box, GtkWidget *child) {
     gtk_box_pack_start(GTK_BOX(box), child, FALSE, FALSE, 0);
 }
 
-static void click_connect_device(GtkButton *button, Workbench *bench);
+static void new_connection(GtkButton *button, Workbench *bench);
+static void launch(Workbench *bench, const char *const *argv, const char *input, const char *title, Job job);
 
 static GtkWidget *button(const char *title, const char *style, GCallback callback, Workbench *bench) {
     GtkWidget *widget = gtk_button_new_with_label(title);
@@ -64,30 +69,171 @@ static GtkWidget *button(const char *title, const char *style, GCallback callbac
     return widget;
 }
 
-static void render_devices(Workbench *bench, GtkWidget *list, const char *out) {
-    g_auto(GStrv) lines = g_strsplit(out, "\n", -1);
-    gboolean signed_in = g_strcmp0(lines[0], "logged-in") == 0;
+static GtkWidget *icon_button(DeskIcon shape, const char *title, GCallback callback, Workbench *bench) {
+    GtkWidget *widget = desk_style(gtk_button_new(), "icon-action");
+    gtk_container_add(GTK_CONTAINER(widget), desk_icon(shape, 16));
+    gtk_widget_set_tooltip_text(widget, title);
+    atk_object_set_name(gtk_widget_get_accessible(widget), title);
+    g_signal_connect(widget, "clicked", callback, bench);
+    return widget;
+}
+
+static GtkWidget *single_line(const char *text, const char *style) {
+    GtkWidget *widget = label(text, style);
+    gtk_label_set_line_wrap(GTK_LABEL(widget), FALSE);
+    gtk_label_set_ellipsize(GTK_LABEL(widget), PANGO_ELLIPSIZE_END);
+    gtk_label_set_max_width_chars(GTK_LABEL(widget), 1);
+    return widget;
+}
+
+static void connect_device(Workbench *bench, const char *id) {
+    if (!id || !g_uuid_string_is_valid(id)) return;
+    const char *argv[] = {bench->exe, "view", "account", id, NULL};
+    launch(bench, argv, NULL, "正在打开远程桌面…", (Job){.account = TRUE, .viewer = TRUE, .success = "远程会话已关闭。"});
+}
+
+static void click_connect_device(GtkButton *button, Workbench *bench) {
+    connect_device(bench, g_object_get_data(G_OBJECT(button), "device"));
+}
+
+static GtkListBoxRow *selected_device(Workbench *bench) {
+    return gtk_list_box_get_selected_row(GTK_LIST_BOX(bench->sidebar_devices));
+}
+
+// Track changes to the viewport, not changes to the scroll position. Users
+// can still scroll away from their selection to look for another computer.
+static void reveal_selected(GtkAdjustment *adjustment, GtkListBox *list) {
+    GtkListBoxRow *row = gtk_list_box_get_selected_row(list);
+    if (!row || !gtk_widget_get_mapped(GTK_WIDGET(row))) return;
+    GtkAllocation frame;
+    gtk_widget_get_allocation(GTK_WIDGET(row), &frame);
+    gtk_adjustment_clamp_page(adjustment, frame.y, frame.y + frame.height);
+}
+
+static void open_preview(GtkButton *button, Workbench *bench) {
+    GtkListBoxRow *row = selected_device(bench);
+    if (row) connect_device(bench, g_object_get_data(G_OBJECT(row), "device"));
+    else new_connection(button, bench);
+}
+
+static void activate_device(GtkListBox *list, GtkListBoxRow *row, Workbench *bench) {
+    (void)list;
+    connect_device(bench, g_object_get_data(G_OBJECT(row), "device"));
+}
+
+static void show_device(GtkListBox *list, GtkListBoxRow *row, Workbench *bench) {
+    if (row) {
+        gtk_list_box_unselect_all(GTK_LIST_BOX(bench->nav));
+        gtk_stack_set_visible_child_name(GTK_STACK(bench->pages), "devices");
+        notice(bench, "");
+        GtkAdjustment *adjustment = gtk_list_box_get_adjustment(list);
+        if (adjustment) reveal_selected(adjustment, list);
+    }
+    const char *name = row ? g_object_get_data(G_OBJECT(row), "name") : "全部设备";
+    const char *status = row ? g_object_get_data(G_OBJECT(row), "status") : "";
+    const char *platform = row ? g_object_get_data(G_OBJECT(row), "platform") : "";
+    gtk_label_set_text(GTK_LABEL(bench->device_title), name);
+    gtk_widget_set_tooltip_text(bench->device_title, name);
+    gtk_label_set_text(GTK_LABEL(bench->platform), platform);
+    gtk_widget_set_visible(bench->platform, *platform != 0);
+    gtk_label_set_text(GTK_LABEL(bench->status), status);
+    gtk_widget_set_visible(bench->badge, row != NULL);
+    gtk_widget_set_visible(bench->dot, row && g_object_get_data(G_OBJECT(row), "online"));
+    gboolean ready = row && g_object_get_data(G_OBJECT(row), "ready");
+    gtk_button_set_label(GTK_BUTTON(bench->enter), !row ? "新建连接  →" : ready ? "进入桌面  →" : "尝试连接  →");
+}
+
+static const char *device_status(const char *value, gboolean *online) {
+    *online = TRUE;
+    if (g_str_equal(value, "connectable")) return "可连接";
+    if (g_str_equal(value, "notSharing")) return "未开启共享";
+    if (g_str_equal(value, "viewerOnly")) return "仅主控设备";
+    if (g_str_equal(value, "needsUpgrade")) return "对端需升级";
+    if (g_str_equal(value, "online")) return "在线";
+    *online = FALSE;
+    return g_str_equal(value, "offline") ? "离线" : "状态未知";
+}
+
+static GtkWidget *device_line(const char *name, const char *platform, gboolean online) {
+    gboolean phone = g_str_equal(platform, "Android") || g_str_equal(platform, "iOS");
+    GtkWidget *line = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    DeskIcon shape = phone ? DESK_PHONE : g_str_equal(platform, "macOS") ? DESK_LAPTOP :
+                     g_str_equal(platform, "Linux") ? DESK_TERMINAL : DESK_COMPUTER;
+    GtkWidget *tile = desk_icon(shape, 15);
+    gtk_widget_set_size_request(tile, 21, 21);
+    gtk_widget_set_valign(tile, GTK_ALIGN_CENTER);
+    desk_style(tile, online ? "online-tile" : "device-tile");
+    pack(line, label(online ? "●" : " ", "presence"));
+    pack(line, tile);
+    gtk_box_pack_start(GTK_BOX(line), single_line(name, NULL), TRUE, TRUE, 0);
+    return line;
+}
+
+static void clear_list(GtkWidget *list) {
     GList *children = gtk_container_get_children(GTK_CONTAINER(list));
     g_list_free_full(children, (GDestroyNotify)gtk_widget_destroy);
+}
+
+static void render_devices(Workbench *bench, const char *out) {
+    g_auto(GStrv) lines = g_strsplit(out, "\n", -1);
+    gboolean signed_in = g_strcmp0(lines[0], "logged-in") == 0;
+    gboolean signed_out = g_strcmp0(lines[0], "logged-out") == 0;
+    GtkListBoxRow *old = selected_device(bench);
+    g_autofree char *previous = old ? g_strdup(g_object_get_data(G_OBJECT(old), "device")) : NULL;
+    GtkListBoxRow *restore = NULL;
+    clear_list(bench->devices);
+    clear_list(bench->sidebar_devices);
+    gtk_label_set_text(GTK_LABEL(bench->account_state), signed_in ? "已登录" : signed_out ? "未登录" : "账号状态未知");
     gboolean has_devices = FALSE;
     if (signed_in) {
         for (char **line = lines + 1; *line; ++line) {
-            char *tab = strchr(*line, '\t');
-            if (!tab) continue;
-            char *id = g_strndup(*line, tab - *line);
-            GtkWidget *row = button(tab[1] ? tab + 1 : id, NULL, G_CALLBACK(click_connect_device), bench);
-            g_object_set_data_full(G_OBJECT(row), "device", id, g_free);
-            GtkLabel *name = GTK_LABEL(gtk_bin_get_child(GTK_BIN(row)));
-            gtk_label_set_max_width_chars(name, 25);
-            gtk_label_set_ellipsize(name, PANGO_ELLIPSIZE_END);
-            gtk_widget_set_halign(row, GTK_ALIGN_START);
-            pack(list, row);
+            g_auto(GStrv) fields = g_strsplit(*line, "\t", 4);
+            guint count = g_strv_length(fields);
+            if (count < 2 || !g_uuid_string_is_valid(fields[0])) continue;
+            const char *id = fields[0], *name = *fields[1] ? fields[1] : id;
+            const char *platform = count >= 3 ? fields[2] : "";
+            gboolean online;
+            const char *status = device_status(count >= 4 ? fields[3] : "", &online);
+            g_autofree char *description = g_strjoin(" · ", name, status, *platform ? platform : NULL, NULL);
+
+            GtkWidget *row = gtk_list_box_row_new();
+            g_object_set_data_full(G_OBJECT(row), "device", g_strdup(id), g_free);
+            g_object_set_data_full(G_OBJECT(row), "name", g_strdup(name), g_free);
+            g_object_set_data_full(G_OBJECT(row), "platform", g_strdup(platform), g_free);
+            g_object_set_data(G_OBJECT(row), "status", (gpointer)status);
+            g_object_set_data(G_OBJECT(row), "online", GINT_TO_POINTER(online));
+            g_object_set_data(G_OBJECT(row), "ready", GINT_TO_POINTER(count >= 4 && g_str_equal(fields[3], "connectable")));
+            gtk_container_add(GTK_CONTAINER(row), device_line(name, platform, online));
+            atk_object_set_name(gtk_widget_get_accessible(row), description);
+            gtk_widget_set_tooltip_text(row, description);
+            gtk_container_add(GTK_CONTAINER(bench->sidebar_devices), row);
+            if (g_strcmp0(id, previous) == 0) restore = GTK_LIST_BOX_ROW(row);
+
+            GtkWidget *quick = desk_style(gtk_button_new(), "quick-device");
+            GtkWidget *line_box = device_line(name, platform, online);
+            if (*platform) pack(line_box, label(platform, "muted"));
+            pack(line_box, label(status, "muted"));
+            pack(line_box, desk_icon(DESK_NEXT, 14));
+            gtk_container_add(GTK_CONTAINER(quick), line_box);
+            g_object_set_data_full(G_OBJECT(quick), "device", g_strdup(id), g_free);
+            g_signal_connect(quick, "clicked", G_CALLBACK(click_connect_device), bench);
+            g_autofree char *title = g_strconcat("连接 ", description, NULL);
+            atk_object_set_name(gtk_widget_get_accessible(quick), title);
+            gtk_widget_set_tooltip_text(quick, title);
+            pack(bench->devices, quick);
             has_devices = TRUE;
         }
     }
-    if (!has_devices)
-        pack(list, label(signed_in ? "暂无同账号设备" : "登录后可查看同账号设备。", "muted"));
-    gtk_widget_show_all(list);
+    const char *empty = signed_in ? "暂无同账号设备" : signed_out ? "登录后可查看同账号设备" : "暂时无法读取账号状态";
+    gtk_label_set_text(GTK_LABEL(bench->empty_devices), empty);
+    gtk_widget_show_all(bench->sidebar_devices);
+    gtk_widget_show_all(bench->devices);
+    gtk_widget_set_visible(bench->devices, has_devices);
+    gtk_widget_set_visible(bench->add, !has_devices);
+    gtk_button_set_label(GTK_BUTTON(bench->add), signed_out ? "登录账号" : "新建连接");
+    g_object_set_data(G_OBJECT(bench->add), "login", GINT_TO_POINTER(signed_out));
+    if (restore) gtk_list_box_select_row(GTK_LIST_BOX(bench->sidebar_devices), restore);
+    else if (previous) select_page(bench, 0);
 }
 
 static void complete(GObject *object, GAsyncResult *result, gpointer data) {
@@ -101,18 +247,16 @@ static void complete(GObject *object, GAsyncResult *result, gpointer data) {
     if (job->account) bench->account_busy = FALSE;
     if (job->viewer) bench->viewer_busy = FALSE;
     if (job->share) bench->share_busy = FALSE;
+    if (job->snapshot && (!communicated || !g_subprocess_get_successful(G_SUBPROCESS(object))))
+        render_devices(bench, "");
     if (!communicated) {
         notice(bench, error->message);
     } else if (!g_subprocess_get_successful(G_SUBPROCESS(object))) {
         notice(bench, err && *err ? g_strstrip(err) : "操作未完成。");
     } else {
         if (job->snapshot) {
-            const char *state = out ? out : "";
-            feedback(bench->account_state, g_str_has_prefix(state, "logged-in\n") ? "已登录" : "未登录");
-            render_devices(bench, bench->devices, state);
-            render_devices(bench, bench->sidebar_devices, state);
-        }
-        else notice(bench, job->success ? job->success : out ? g_strstrip(out) : "");
+            render_devices(bench, out ? out : "");
+        } else notice(bench, job->success ? job->success : out ? g_strstrip(out) : "");
         if (job->refresh) refresh(bench);
     }
     g_free(job);
@@ -142,6 +286,7 @@ static void launch(Workbench *bench, const char *const *argv, const char *input,
     }
     g_autoptr(GSubprocess) process = g_subprocess_launcher_spawnv(launcher, argv, &error);
     if (!process) {
+        if (job.snapshot) render_devices(bench, "");
         notice(bench, error->message);
         return;
     }
@@ -162,13 +307,8 @@ static void refresh(Workbench *bench) {
 
 static void click_refresh(GtkButton *button, Workbench *bench) {
     (void)button;
+    notice(bench, "");
     refresh(bench);
-}
-
-static void click_connect_device(GtkButton *button, Workbench *bench) {
-    const char *id = g_object_get_data(G_OBJECT(button), "device");
-    const char *argv[] = {bench->exe, "view", "account", id, NULL};
-    launch(bench, argv, NULL, "正在打开远程桌面…", (Job){.account = TRUE, .viewer = TRUE, .success = "远程会话已关闭。"});
 }
 
 static const char *entry_value(GtkWidget *entry) {
@@ -262,13 +402,18 @@ static GtkWidget *entry(GtkWidget *card, const char *field, const char *hint, gb
 }
 
 static GtkWidget *page(Workbench *bench, const char *name, const char *title, const char *summary) {
+    GtkWidget *layout = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    GtkWidget *header = desk_style(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 9), "topbar");
+    pack(header, label(title, "page-title"));
+    pack(layout, header);
     GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_box_pack_start(GTK_BOX(layout), scroll, TRUE, TRUE, 0);
     GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
     gtk_container_set_border_width(GTK_CONTAINER(content), 24);
     gtk_container_add(GTK_CONTAINER(scroll), content);
-    pack(content, label(title, "page-title"));
     pack(content, label(summary, "muted"));
-    gtk_stack_add_named(GTK_STACK(bench->pages), scroll, name);
+    gtk_stack_add_named(GTK_STACK(bench->pages), layout, name);
     return content;
 }
 
@@ -289,21 +434,168 @@ static GtkWidget *actions(GtkWidget *parent) {
 static void new_connection(GtkButton *button, Workbench *bench) {
     (void)button;
     select_page(bench, 1);
-    gtk_widget_grab_focus(bench->host);
+    gboolean invite = gtk_combo_box_get_active(GTK_COMBO_BOX(bench->connect_method)) == 1;
+    gtk_widget_grab_focus(invite ? bench->invite : bench->host);
+}
+
+static GdkPixbuf *load_illustration(const guint8 *data, gsize size) {
+    g_autoptr(GdkPixbufLoader) loader = gdk_pixbuf_loader_new_with_type("jpeg", NULL);
+    if (!loader) return NULL;
+    gboolean loaded = gdk_pixbuf_loader_write(loader, data, size, NULL);
+    if (!gdk_pixbuf_loader_close(loader, NULL) || !loaded) return NULL;
+    GdkPixbuf *image = gdk_pixbuf_loader_get_pixbuf(loader);
+    return image ? g_object_ref(image) : NULL;
+}
+
+static gboolean draw_cover(GtkWidget *widget, cairo_t *cr, GdkPixbuf *image) {
+    double w = gtk_widget_get_allocated_width(widget), h = gtk_widget_get_allocated_height(widget);
+    if (!image || w < 20 || h < 20) {
+        gtk_render_background(gtk_widget_get_style_context(widget), cr, 0, 0, w, h);
+        return FALSE;
+    }
+    double iw = gdk_pixbuf_get_width(image), ih = gdk_pixbuf_get_height(image);
+    double scale = MAX(w / iw, h / ih);
+    cairo_save(cr);
+    cairo_arc(cr, 9, 9, 9, G_PI, 1.5 * G_PI);
+    cairo_arc(cr, w - 9, 9, 9, -G_PI_2, 0);
+    cairo_line_to(cr, w, h);
+    cairo_line_to(cr, 0, h);
+    cairo_close_path(cr);
+    cairo_clip(cr);
+    cairo_save(cr);
+    cairo_translate(cr, (w - iw * scale) / 2, (h - ih * scale) / 2);
+    cairo_scale(cr, scale, scale);
+    gdk_cairo_set_source_pixbuf(cr, image, 0, 0);
+    cairo_pattern_set_extend(cairo_get_source(cr), CAIRO_EXTEND_PAD);
+    cairo_paint(cr);
+    cairo_restore(cr);
+    cairo_pattern_t *shade = cairo_pattern_create_linear(0, h * 0.4, 0, h);
+    cairo_pattern_add_color_stop_rgba(shade, 0, 0, 0, 0, 0);
+    cairo_pattern_add_color_stop_rgba(shade, 1, 0, 0, 0, 0.34);
+    cairo_set_source(cr, shade);
+    cairo_paint(cr);
+    cairo_pattern_destroy(shade);
+    cairo_restore(cr);
+    return FALSE;
+}
+
+// GTK coalesces resize requests made inside size-allocate. Apply the new
+// height after the parent and its scroller have received their final sizes.
+static gboolean fit_cover(gpointer data) {
+    GtkWidget *art = GTK_WIDGET(data);
+    if (!gtk_widget_get_mapped(art)) return G_SOURCE_REMOVE;
+    int width = gtk_widget_get_allocated_width(art);
+    int available = gtk_widget_get_allocated_height(gtk_widget_get_toplevel(art)) - 340;
+    int height = CLAMP(width * 2 / 5, 156, CLAMP(available, 156, 328));
+    int previous;
+    gtk_widget_get_size_request(art, NULL, &previous);
+    if (height != previous) gtk_widget_set_size_request(art, -1, height);
+    return G_SOURCE_REMOVE;
+}
+
+static void size_cover(GtkWidget *layout, GtkAllocation *bounds, GtkWidget *art) {
+    (void)layout;
+    (void)bounds;
+    g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, fit_cover, g_object_ref(art), g_object_unref);
+}
+
+static void open_page(GtkButton *button, Workbench *bench) {
+    select_page(bench, GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "index")));
+}
+
+static void quick_add(GtkButton *button, Workbench *bench) {
+    if (g_object_get_data(G_OBJECT(button), "login")) select_page(bench, 4);
+    else new_connection(button, bench);
+}
+
+static void choose_method(GtkButton *button, Workbench *bench) {
+    gtk_combo_box_set_active(GTK_COMBO_BOX(bench->connect_method),
+                             GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "index")));
+    new_connection(button, bench);
+}
+
+static void create_device_page(Workbench *bench, const guint8 *illustration, gsize size) {
+    GtkWidget *layout = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_stack_add_named(GTK_STACK(bench->pages), layout, "devices");
+    GtkWidget *header = desk_style(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 9), "topbar");
+    pack(layout, header);
+    bench->badge = desk_style(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5), "presence-badge");
+    gtk_widget_set_valign(bench->badge, GTK_ALIGN_CENTER);
+    bench->dot = label("●", "presence");
+    bench->status = label("", NULL);
+    pack(bench->badge, bench->dot);
+    pack(bench->badge, bench->status);
+    pack(header, bench->badge);
+    bench->device_title = single_line("全部设备", "page-title");
+    gtk_box_pack_start(GTK_BOX(header), bench->device_title, TRUE, TRUE, 0);
+    bench->platform = label("", "muted");
+    pack(header, bench->platform);
+    pack(header, icon_button(DESK_REFRESH, "刷新设备", G_CALLBACK(click_refresh), bench));
+    GtkWidget *account = icon_button(DESK_ACCOUNT, "账号", G_CALLBACK(open_page), bench);
+    g_object_set_data(G_OBJECT(account), "index", GINT_TO_POINTER(4));
+    pack(header, account);
+    GtkWidget *settings = icon_button(DESK_SETTINGS, "设置", G_CALLBACK(open_page), bench);
+    g_object_set_data(G_OBJECT(settings), "index", GINT_TO_POINTER(5));
+    pack(header, settings);
+
+    GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_box_pack_start(GTK_BOX(layout), scroll, TRUE, TRUE, 0);
+    GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_container_set_border_width(GTK_CONTAINER(content), 26);
+    gtk_container_add(GTK_CONTAINER(scroll), content);
+    GtkWidget *overlay = gtk_overlay_new();
+    pack(content, overlay);
+    GtkWidget *art = desk_style(gtk_drawing_area_new(), "device-cover");
+    gtk_widget_set_size_request(art, -1, 180);
+    gtk_container_add(GTK_CONTAINER(overlay), art);
+    GdkPixbuf *image = load_illustration(illustration, size);
+    if (image) {
+        g_object_set_data_full(G_OBJECT(art), "image", image, g_object_unref);
+        GtkWidget *chip = label("设备示意", "art-caption");
+        gtk_widget_set_halign(chip, GTK_ALIGN_START);
+        gtk_widget_set_valign(chip, GTK_ALIGN_START);
+        gtk_overlay_add_overlay(GTK_OVERLAY(overlay), chip);
+        gtk_overlay_set_overlay_pass_through(GTK_OVERLAY(overlay), chip, TRUE);
+    }
+    g_signal_connect(art, "draw", G_CALLBACK(draw_cover), image);
+    g_signal_connect(layout, "size-allocate", G_CALLBACK(size_cover), art);
+    bench->enter = button("新建连接  →", "enter", G_CALLBACK(open_preview), bench);
+    gtk_widget_set_halign(bench->enter, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(bench->enter, GTK_ALIGN_END);
+    gtk_widget_set_margin_bottom(bench->enter, 20);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), bench->enter);
+
+    GtkWidget *strip = desk_style(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0), "action-strip");
+    pack(content, strip);
+    const char *titles[] = {"地址连接", "配对邀请", "本机共享", "网络与线路"};
+    const DeskIcon icons[] = {DESK_COMPUTER, DESK_INVITE, DESK_SHARE, DESK_NETWORK};
+    for (guint i = 0; i < G_N_ELEMENTS(titles); i++) {
+        if (i) pack(strip, gtk_separator_new(GTK_ORIENTATION_VERTICAL));
+        GCallback action = i < 2 ? G_CALLBACK(choose_method) : G_CALLBACK(open_page);
+        GtkWidget *tool = button(titles[i], "strip-tool", action, bench);
+        g_object_set_data(G_OBJECT(tool), "index", GINT_TO_POINTER(i));
+        gtk_button_set_image(GTK_BUTTON(tool), desk_icon(icons[i], 15));
+        gtk_button_set_always_show_image(GTK_BUTTON(tool), TRUE);
+        gtk_box_pack_start(GTK_BOX(strip), tool, TRUE, TRUE, 0);
+    }
+    GtkWidget *quick = label("快速启动", "card-title");
+    gtk_widget_set_margin_top(quick, 24);
+    gtk_widget_set_margin_bottom(quick, 12);
+    pack(content, quick);
+    bench->devices = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
+    pack(bench->devices, label("正在读取账号状态…", "muted"));
+    pack(content, bench->devices);
+    bench->add = button("新建连接", "quick-add", G_CALLBACK(quick_add), bench);
+    gtk_button_set_image(GTK_BUTTON(bench->add), desk_icon(DESK_ADD, 24));
+    gtk_button_set_image_position(GTK_BUTTON(bench->add), GTK_POS_TOP);
+    gtk_button_set_always_show_image(GTK_BUTTON(bench->add), TRUE);
+    pack(content, bench->add);
 }
 
 static void create_pages(Workbench *bench, const char *version) {
-    GtkWidget *content = page(bench, "devices", "全部设备", "打开已登录账号中的设备，或新建一个配对连接。");
-    GtkWidget *panel = card(content, "我的设备 · 个人空间");
-    bench->devices = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-    pack(bench->devices, label("正在读取账号状态…", "muted"));
-    pack(panel, bench->devices);
-    pack(actions(panel), button("刷新设备", NULL, G_CALLBACK(click_refresh), bench));
-    panel = card(content, "远程桌面");
-    pack(panel, label("连接后将在独立窗口显示远程桌面。", "preview"));
-    pack(actions(panel), button("新建连接", "primary", G_CALLBACK(new_connection), bench));
-
-    content = page(bench, "connect", "新建连接", "使用被控端提供的配对码或 QuietDesk 邀请。");
+    GtkWidget *panel;
+    GtkWidget *content = page(bench, "connect", "新建连接", "使用被控端提供的配对码或 QuietDesk 邀请。");
     panel = card(content, "连接信息");
     bench->connect_method = gtk_combo_box_text_new();
     gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(bench->connect_method), "地址与配对码");
@@ -371,81 +663,112 @@ static void destroy(GtkWidget *window, gpointer data) {
     gtk_main_quit();
 }
 
-int qd_workbench(const char *executable, const char *version) {
+static const char workbench_style[] =
+    ".qd-desk .rail { padding: 11px 9px; margin: 7px 0 7px 7px; background: @qd_side;"
+    "    border-radius: 14px; }"
+    ".qd-desk .rail list, .qd-desk .rail viewport { background: transparent; }"
+    ".qd-desk .rail row { padding: 6px 9px; min-height: 22px; border-radius: 6px; color: @theme_fg_color; }"
+    ".qd-desk .rail row:hover { background: @qd_hot; }"
+    ".qd-desk .rail row:selected { background: @qd_selected; color: @theme_fg_color; }"
+    ".qd-desk .rail row:selected label { color: @theme_fg_color; }"
+    ".qd-desk .rail .brand { padding: 4px 8px; font-weight: bold; font-size: 1.10em; }"
+    ".qd-desk .rail .brand-mark { color: #1375e8; }"
+    ".qd-desk .rail .side-section { margin-left: 9px; font-size: 0.95em; }"
+    ".qd-desk .rail .empty { color: @qd_muted; margin: 6px 9px; }"
+    ".qd-desk .device-tile, .qd-desk .online-tile { background: #777a82; border-radius: 5px; color: white; }"
+    ".qd-desk .online-tile { background: #1878ee; }"
+    ".qd-desk .presence-badge { background: #202124; color: white; font-weight: bold;"
+    "    border-radius: 14px; padding: 3px 9px; font-size: 0.86em; }"
+    ".qd-desk .presence, .qd-desk .rail row:selected label.presence { min-width: 7px; font-size: 8px; color: #28b85f; }"
+    ".qd-desk button.icon-action { background: transparent; border: none; padding: 4px; min-width: 22px; }"
+    ".qd-desk button.icon-action:hover { background: @qd_hot; }"
+    ".qd-desk .device-cover { background: @qd_selected; border-radius: 9px 9px 0 0; }"
+    ".qd-desk .art-caption { color: white; background: rgba(12,17,24,0.7); margin: 12px; padding: 3px 9px;"
+    "    border-radius: 12px; font-size: 0.88em; }"
+    ".qd-desk button.enter { background: rgba(24,26,30,0.84); border-radius: 22px; color: white; padding: 8px 24px;"
+    "    font-weight: bold; font-size: 1.12em; border: 1px solid rgba(255,255,255,0.25); }"
+    ".qd-desk button.enter:hover { background: #1168cc; }"
+    ".qd-desk .action-strip { background: @theme_base_color; padding: 4px; border: 1px solid @qd_rule;"
+    "    border-top: 0; border-radius: 0 0 9px 9px; }"
+    ".qd-desk .action-strip separator { margin: 10px 1px; }"
+    ".qd-desk button.strip-tool { padding: 8px 3px; border: none; }"
+    ".qd-desk button.quick-add { padding: 26px; border-style: dashed; color: @qd_muted; }"
+    ".qd-desk button.quick-device { padding: 9px 13px; }"
+    ".qd-desk .feedback { background: mix(@theme_base_color,#2686ed,0.13); padding: 9px 24px; }";
+
+static void build_workbench(Workbench *bench, const char *version, const guint8 *illustration, gsize size) {
+    bench->window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_set_title(GTK_WINDOW(bench->window), "QuietDesk");
+    gtk_window_set_default_size(GTK_WINDOW(bench->window), 1100, 760);
+    gtk_widget_set_size_request(bench->window, 700, 500);
+    gtk_window_set_position(GTK_WINDOW(bench->window), GTK_WIN_POS_CENTER);
+    desk_install_theme(bench->window, workbench_style);
+    GtkWidget *shell = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_container_add(GTK_CONTAINER(bench->window), shell);
+    GtkWidget *sidebar = desk_style(gtk_box_new(GTK_ORIENTATION_VERTICAL, 9), "rail");
+    gtk_widget_set_size_request(sidebar, 224, -1);
+    gtk_widget_set_hexpand(sidebar, FALSE);
+    pack(shell, sidebar);
+    GtkWidget *brand = desk_style(gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 9), "brand");
+    pack(brand, desk_style(desk_icon(DESK_MARK, 20), "brand-mark"));
+    pack(brand, label("QuietDesk", NULL));
+    pack(sidebar, brand);
+    GtkWidget *section = desk_style(actions(sidebar), "side-section");
+    gtk_box_pack_start(GTK_BOX(section), label("我的设备", "muted"), TRUE, TRUE, 0);
+    pack(section, icon_button(DESK_ADD, "新建连接", G_CALLBACK(new_connection), bench));
+    GtkWidget *device_scroll = gtk_scrolled_window_new(NULL, NULL);
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(device_scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    bench->sidebar_devices = gtk_list_box_new();
+    gtk_list_box_set_activate_on_single_click(GTK_LIST_BOX(bench->sidebar_devices), FALSE);
+    bench->empty_devices = label("正在读取账号状态…", "empty");
+    gtk_list_box_set_placeholder(GTK_LIST_BOX(bench->sidebar_devices), bench->empty_devices);
+    gtk_widget_show(bench->empty_devices);
+    gtk_container_add(GTK_CONTAINER(device_scroll), bench->sidebar_devices);
+    GtkAdjustment *adjustment = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(device_scroll));
+    gtk_list_box_set_adjustment(GTK_LIST_BOX(bench->sidebar_devices), adjustment);
+    g_signal_connect_object(adjustment, "changed", G_CALLBACK(reveal_selected), bench->sidebar_devices, 0);
+    gtk_box_pack_start(GTK_BOX(sidebar), device_scroll, TRUE, TRUE, 0);
+    pack(sidebar, gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+    bench->nav = gtk_list_box_new();
+    pack(sidebar, bench->nav);
+    const char *names[] = {"devices", "connect", "share", "network", "account", "settings"};
+    const char *titles[] = {"全部设备", "新建连接", "本机共享", "网络与线路", "账号", "设置"};
+    const DeskIcon icons[] = {DESK_GRID, DESK_ADD, DESK_SHARE,
+                           DESK_NETWORK, DESK_ACCOUNT, DESK_SETTINGS};
+    for (guint index = 0; index < G_N_ELEMENTS(names); index++) {
+        GtkWidget *row = gtk_list_box_row_new();
+        GtkWidget *line = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+        pack(line, desk_icon(icons[index], 16));
+        pack(line, label(titles[index], NULL));
+        gtk_container_add(GTK_CONTAINER(row), line);
+        g_object_set_data(G_OBJECT(row), "page", (gpointer)names[index]);
+        gtk_container_add(GTK_CONTAINER(bench->nav), row);
+    }
+    GtkWidget *body = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_box_pack_start(GTK_BOX(shell), body, TRUE, TRUE, 0);
+    bench->pages = gtk_stack_new();
+    gtk_stack_set_homogeneous(GTK_STACK(bench->pages), FALSE);
+    bench->feedback = label("", "feedback");
+    gtk_label_set_selectable(GTK_LABEL(bench->feedback), TRUE);
+    pack(body, bench->feedback);
+    gtk_box_pack_start(GTK_BOX(body), bench->pages, TRUE, TRUE, 0);
+    create_device_page(bench, illustration, size);
+    create_pages(bench, version);
+    g_signal_connect(bench->nav, "row-selected", G_CALLBACK(navigate), bench);
+    g_signal_connect(bench->sidebar_devices, "row-selected", G_CALLBACK(show_device), bench);
+    g_signal_connect(bench->sidebar_devices, "row-activated", G_CALLBACK(activate_device), bench);
+    gtk_widget_show_all(bench->window);
+    gtk_widget_hide(bench->add);
+    show_device(NULL, NULL, bench);
+    select_page(bench, 0);
+}
+
+int qd_workbench(const char *executable, const char *version, const guint8 *illustration, gsize size) {
     if (!gtk_init_check(NULL, NULL)) return 1;
     g_set_application_name("QuietDesk");
     Workbench bench = {.exe = executable};
-    bench.window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-    gtk_window_set_title(GTK_WINDOW(bench.window), "QuietDesk");
-    gtk_window_set_default_size(GTK_WINDOW(bench.window), 1100, 760);
-    gtk_widget_set_size_request(bench.window, 700, 500);
-    gtk_window_set_position(GTK_WINDOW(bench.window), GTK_WIN_POS_CENTER);
+    build_workbench(&bench, version, illustration, size);
     g_signal_connect(bench.window, "destroy", G_CALLBACK(destroy), NULL);
-
-    GtkCssProvider *css = gtk_css_provider_new();
-    gtk_css_provider_load_from_data(css,
-        "window { background: #f5f7fb; color: #17253a; }"
-        "label { color: #17253a; }"
-        ".sidebar, .sidebar list { background: #f1f5fb; }"
-        ".sidebar { padding: 12px; border-right: 1px solid #e2e9f2; }"
-        ".sidebar row { padding: 9px; border-radius: 7px; }"
-        ".sidebar row:selected { background: #e6efff; }"
-        ".sidebar row:selected label { color: #1d5aca; }"
-        ".brand { font-size: 18px; font-weight: bold; }"
-        ".page-title { font-size: 25px; font-weight: bold; }"
-        ".muted, .feedback { color: #52647e; }"
-        ".card { padding: 14px; background: #fff; border: 1px solid #e2e9f2; border-radius: 9px; }"
-        ".card-title { font-size: 16px; font-weight: bold; }"
-        ".preview { padding: 68px 12px; background: #f2f4fa; border-radius: 7px; color: #52647e; }"
-        "button { background-image: none; background-color: #fff; border: 1px solid #e2e9f2; border-radius: 7px; color: #17253a; }"
-        "button:hover { background-color: #e6efff; }"
-        "button.primary { background-color: #1d5aca; border-color: #1d5aca; }"
-        "button.primary:hover { background-color: #153f93; }"
-        "button.primary label { color: #fff; }"
-        ".feedback { background: #fff; border-top: 1px solid #e2e9f2; padding: 8px 24px; }",
-        -1, NULL);
-    gtk_style_context_add_provider_for_screen(gtk_widget_get_screen(bench.window),
-        GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-    g_object_unref(css);
-
-    GtkWidget *shell = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-    gtk_container_add(GTK_CONTAINER(bench.window), shell);
-    GtkWidget *sidebar = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
-    gtk_widget_set_size_request(sidebar, 194, -1);
-    gtk_style_context_add_class(gtk_widget_get_style_context(sidebar), "sidebar");
-    pack(shell, sidebar);
-    pack(sidebar, label("▣  QuietDesk", "brand"));
-    pack(sidebar, button("＋ 新建连接", NULL, G_CALLBACK(new_connection), &bench));
-    bench.nav = gtk_list_box_new();
-    pack(sidebar, bench.nav);
-    const char *names[] = {"devices", "connect", "share", "network", "account", "settings"};
-    const char *titles[] = {"▦  全部设备", "＋  新建连接", "⇧  本机共享", "◇  网络与线路", "◉  账号", "⚙  设置"};
-    for (guint index = 0; index < G_N_ELEMENTS(names); index++) {
-        GtkWidget *row = gtk_list_box_row_new();
-        gtk_container_add(GTK_CONTAINER(row), label(titles[index], NULL));
-        g_object_set_data(G_OBJECT(row), "page", (gpointer)names[index]);
-        gtk_container_add(GTK_CONTAINER(bench.nav), row);
-    }
-    pack(sidebar, gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
-    pack(sidebar, label("我的设备", "card-title"));
-    GtkWidget *device_scroll = gtk_scrolled_window_new(NULL, NULL);
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(device_scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-    bench.sidebar_devices = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
-    gtk_container_add(GTK_CONTAINER(device_scroll), bench.sidebar_devices);
-    gtk_box_pack_start(GTK_BOX(sidebar), device_scroll, TRUE, TRUE, 0);
-
-    GtkWidget *body = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-    gtk_box_pack_start(GTK_BOX(shell), body, TRUE, TRUE, 0);
-    bench.pages = gtk_stack_new();
-    gtk_stack_set_homogeneous(GTK_STACK(bench.pages), FALSE);
-    gtk_box_pack_start(GTK_BOX(body), bench.pages, TRUE, TRUE, 0);
-    bench.feedback = label("", "feedback");
-    gtk_label_set_selectable(GTK_LABEL(bench.feedback), TRUE);
-    pack(body, bench.feedback);
-    create_pages(&bench, version);
-    g_signal_connect(bench.nav, "row-selected", G_CALLBACK(navigate), &bench);
-    gtk_widget_show_all(bench.window);
-    select_page(&bench, 0);
     refresh(&bench);
     gtk_main();
     return 0;
