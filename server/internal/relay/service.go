@@ -61,6 +61,7 @@ type Beat struct {
 	Platform               string `json:"platform,omitempty"`
 	ManagedUpdate          bool   `json:"managedUpdate,omitempty"`
 	UpdateStatus           string `json:"updateStatus,omitempty"`
+	UpdateDetail           string `json:"updateDetail,omitempty"`
 }
 
 func (b Beat) Fresh(now time.Time) bool { return b.At > now.Add(-heartbeatLifetime).Unix() }
@@ -90,6 +91,7 @@ type Service struct {
 	Ring     keys.Ring
 	ServerID string
 	Updates  *UpdateCatalog
+	Log      *UpdateLog
 }
 
 func (n Node) State(now time.Time) string {
@@ -248,13 +250,17 @@ func (s *Service) provisionUsage(ctx context.Context, tx *sql.Tx, id string) (st
 }
 
 func (s *Service) Delete(ctx context.Context, id string) error {
-	return store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
+	err := store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
 		var removed string
 		if err := tx.QueryRowContext(ctx, `DELETE FROM relay_nodes WHERE id=? RETURNING id`, id).Scan(&removed); err != nil {
 			return err
 		}
 		return (audit.Log{Clock: s.Ring.Clock}).Write(ctx, tx, audit.Entry{ActorKind: "service", ActorID: s.ServerID, Action: "relay.delete", Target: removed})
 	})
+	if err == nil {
+		s.Log.Forget(id)
+	}
+	return err
 }
 
 func (s *Service) SetEnabled(ctx context.Context, id string, enabled bool) error {
@@ -271,6 +277,16 @@ func (s *Service) SetEnabled(ctx context.Context, id string, enabled bool) error
 }
 
 func (s *Service) SetAutoUpdate(ctx context.Context, id string, enabled bool) error {
+	err := s.setAutoUpdate(ctx, id, enabled)
+	if err == nil && enabled {
+		s.Log.Add(id, "管理员开启了自动下发，节点在下次心跳（约 30 秒内）领取")
+	} else if err == nil {
+		s.Log.Add(id, "管理员暂停了自动下发")
+	}
+	return err
+}
+
+func (s *Service) setAutoUpdate(ctx context.Context, id string, enabled bool) error {
 	return store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
 		var changed string
 		if err := tx.QueryRowContext(ctx, "UPDATE relay_nodes SET auto_update=? WHERE id=? RETURNING id", enabled, id).Scan(&changed); err != nil {
@@ -289,6 +305,16 @@ var ErrManualUpdateUnavailable = errors.New("requested relay release is no longe
 // SetManualUpdate pins a single verified release. A stale admin page must never
 // authorize a newer release, or cancel a different operator's newer request.
 func (s *Service) SetManualUpdate(ctx context.Context, id, version string, cancel bool) error {
+	err := s.setManualUpdate(ctx, id, version, cancel)
+	if err == nil && cancel {
+		s.Log.Add(id, "管理员撤销了 "+version+" 的手动下发")
+	} else if err == nil {
+		s.Log.Add(id, "管理员手动下发 "+version+"，节点在下次心跳（约 30 秒内）领取")
+	}
+	return err
+}
+
+func (s *Service) setManualUpdate(ctx context.Context, id, version string, cancel bool) error {
 	if !protocol.ValidRelayVersion(version) {
 		return ErrManualUpdateUnavailable
 	}

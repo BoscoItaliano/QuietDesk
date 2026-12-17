@@ -16,6 +16,7 @@ import (
 	protocol "quietdesk/relay"
 	"quietdesk/server/internal/audit"
 	"quietdesk/server/internal/config"
+	"quietdesk/server/internal/httpx"
 	"quietdesk/server/internal/relay"
 	"quietdesk/server/internal/store"
 )
@@ -38,6 +39,7 @@ type relayPage struct {
 	Super, Editing      bool
 	KeyFile, CurrentKey string
 	UsageKey, UsageNode string
+	LogNode             string
 	Catalog             *relay.UpdateCatalogStatus
 	ClientRouteSwitch   bool
 }
@@ -125,13 +127,15 @@ func (w *Web) relays(response http.ResponseWriter, request *http.Request, sessio
 			if errors.Is(err, relay.ErrManualUpdateUnavailable) {
 				err = badInput("节点或可下发版本已变化，请刷新页面并确认节点已启用托管更新")
 			}
+			data.LogNode = id
 			if cancel {
 				page.Message = "已撤销本次手动下发，自动下发设置保持不变。"
 			} else {
-				page.Message = "已安排手动下发。节点在下次心跳时获取指定版本，空闲后安装。"
+				page.Message = "已安排手动下发。节点在下次心跳时获取指定版本，空闲后安装；进度见该节点的更新日志。"
 			}
 		case "enable-auto-update", "disable-auto-update":
 			enable := action == "enable-auto-update"
+			data.LogNode = id
 			err = w.Relay.SetAutoUpdate(ctx, id, enable)
 			if enable {
 				if err == nil && w.Relay.Updates != nil {
@@ -243,6 +247,17 @@ func (w *Web) relays(response http.ResponseWriter, request *http.Request, sessio
 	}
 	page.Data = data
 	w.render(response, request, http.StatusOK, page)
+}
+
+// relayUpdateLog feeds the node's live update log on the relay page.
+func (w *Web) relayUpdateLog(response http.ResponseWriter, request *http.Request, _ *Session) {
+	id := request.PathValue("id")
+	if !wire.ValidRelayNodeID(id) {
+		http.NotFound(response, request)
+		return
+	}
+	response.Header().Set("Cache-Control", "no-store")
+	httpx.JSON(response, http.StatusOK, map[string]any{"events": w.Relay.Log.Events(id)})
 }
 
 func (w *Web) relayPackage(response http.ResponseWriter, request *http.Request, session *Session) {

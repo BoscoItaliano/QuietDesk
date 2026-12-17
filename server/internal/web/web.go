@@ -294,6 +294,7 @@ func Mount(mux *http.ServeMux, dependencies Dependencies, lifecycle context.Cont
 	w.protect(mux, "POST /admin/networks", "superadmin", w.networks)
 	w.protect(mux, "GET /admin/relays", "admin", w.relays)
 	w.protect(mux, "GET /admin/relays/{artifact}/{arch}", "superadmin", w.relayPackage)
+	w.protect(mux, "GET /admin/relay-update-log/{id}", "admin", w.relayUpdateLog)
 	w.protect(mux, "GET /admin/traffic", "admin", w.traffic)
 	w.protect(mux, "POST /admin/relays", "superadmin", w.relays)
 	w.protect(mux, "POST /admin/node-enrollment/{kind}", "superadmin", w.mintNodeEnrollment)

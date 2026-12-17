@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"time"
@@ -166,6 +167,7 @@ func (s *Service) admit(ctx context.Context, tx *sql.Tx, identity protocol.Usage
 // AcceptHeartbeat records the authenticated report before issuing an offer under the node's current policy.
 func (s *Service) AcceptHeartbeat(ctx context.Context, identity protocol.UsageAuth, body []byte) (json.RawMessage, error) {
 	var offer json.RawMessage
+	var note string
 	err := store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
 		var beat protocol.Heartbeat
 		if err := s.admit(ctx, tx, identity, body, protocol.UsageAuth.VerifyHeartbeat, func() (err error) {
@@ -177,7 +179,7 @@ func (s *Service) AcceptHeartbeat(ctx context.Context, identity protocol.UsageAu
 		state := Beat{At: s.Ring.Clock.Now().Unix(), Devices: beat.Devices, Tunnels: beat.Tunnels, Draining: beat.Draining,
 			SlotsUsed: beat.SlotsUsed, SlotCapacity: beat.SlotCapacity, SlotRejections: beat.SlotRejections, PendingTunnels: beat.PendingTunnels,
 			ForwardedDatagramBytes: beat.ForwardedDatagramBytes, RateLimitedDatagrams: beat.RateLimitedDatagrams,
-			RelayVersion: beat.RelayVersion, Platform: beat.Platform, ManagedUpdate: beat.ManagedUpdate, UpdateStatus: beat.UpdateStatus}
+			RelayVersion: beat.RelayVersion, Platform: beat.Platform, ManagedUpdate: beat.ManagedUpdate, UpdateStatus: beat.UpdateStatus, UpdateDetail: beat.UpdateDetail}
 		raw, err := json.Marshal(state)
 		if err != nil {
 			return err
@@ -197,8 +199,12 @@ func (s *Service) AcceptHeartbeat(ctx context.Context, identity protocol.UsageAu
 		if enabled && (automatic || target != "") && s.Updates != nil {
 			offer = s.Updates.offer(state, automatic, target)
 		}
+		note = beatSummary(state) + "；" + s.Updates.decision(state, enabled, automatic, target, len(offer) != 0)
 		return nil
 	})
+	if err == nil {
+		s.Log.state(identity.Node, note)
+	}
 	return offer, err
 }
 
@@ -229,6 +235,11 @@ func (s *Service) OpenNodeUpdate(ctx context.Context, identity protocol.UsageAut
 	if err != nil && file != nil {
 		file.Close()
 		file = nil
+	}
+	if err == nil {
+		s.Log.Add(identity.Node, fmt.Sprintf("节点请求下载更新程序，管理端开始传输 %d 字节", size))
+	} else if len(download.SHA256) == 64 {
+		s.Log.Add(identity.Node, "节点请求下载更新程序，管理端已拒绝：节点已停用、心跳过期、未获授权或版本已变化")
 	}
 	return
 }

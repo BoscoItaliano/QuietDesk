@@ -1956,3 +1956,11 @@ dd {
     scroll-behavior: auto !important;
   }
 }
+
+[data-relay-log] pre {
+  max-height: 16rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 0.8rem;
+}

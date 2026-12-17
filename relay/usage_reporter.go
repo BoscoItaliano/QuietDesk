@@ -129,7 +129,7 @@ func (r *usageReporter) sendHeartbeat(ctx context.Context, load Snapshot, draini
 		Devices: min(load.OnlineDevices, heartbeatMaxCount), Tunnels: min(load.ActiveTunnels+load.DatagramSessions, heartbeatMaxCount), Draining: draining}
 	if r.updates != nil {
 		beat.ManagedUpdate = true
-		beat.UpdateStatus = r.updates.Status()
+		beat.UpdateStatus, beat.UpdateDetail = r.updates.report()
 	}
 	reply, err := r.post(ctx, strings.TrimSuffix(r.url, UsagePath)+HeartbeatPath, heartbeatMACLabel, beat, MaxRelayManifestBytes+1024)
 	return reply.Update, err

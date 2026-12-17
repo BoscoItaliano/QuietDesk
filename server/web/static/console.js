@@ -284,3 +284,28 @@ for (const table of document.querySelectorAll(".admin-shell .record-panel table"
   }
   table.classList.add("responsive-table");
 }
+
+for (const panel of document.querySelectorAll("[data-relay-log]")) {
+  const output = panel.querySelector("pre");
+  let timer = 0;
+  const stamp = at => new Date(at * 1000).toLocaleTimeString([], {hour12: false});
+  const poll = async () => {
+    timer = 0;
+    if (!panel.open) return;
+    try {
+      const reply = await fetch(panel.dataset.relayLog, {headers: {"Accept": "application/json"}, cache: "no-store"});
+      if (!reply.ok) throw new Error("unavailable");
+      const events = (await reply.json()).events || [];
+      const pinned = output.scrollTop + output.clientHeight >= output.scrollHeight - 4;
+      output.textContent = events.length
+        ? events.map(event => stamp(event.at) + "  " + event.text).join("\n")
+        : "管理端启动以来还没有这个节点的更新记录，等待下一次心跳…";
+      if (pinned) output.scrollTop = output.scrollHeight;
+    } catch {
+      output.textContent = "暂时读不到日志，正在重试…";
+    }
+    if (panel.open) timer = window.setTimeout(poll, 2000);
+  };
+  panel.addEventListener("toggle", () => { if (panel.open && !timer) poll(); });
+  if (panel.open) poll();
+}

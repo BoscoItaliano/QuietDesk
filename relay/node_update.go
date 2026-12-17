@@ -31,6 +31,7 @@ type NodeUpdates struct {
 	mu         sync.Mutex
 	downloads  sync.WaitGroup
 	status     string
+	detail     string
 	staged     string
 	failed     string
 	retryAfter time.Time
@@ -132,6 +133,17 @@ func (u *NodeUpdates) Status() string {
 	return u.status
 }
 
+// report pairs the status with the reason of its last failure, cut to fit a heartbeat.
+func (u *NodeUpdates) report() (string, string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.status != "download_failed" && u.status != "invalid_update" {
+		return u.status, ""
+	}
+	detail := []rune(u.detail)
+	return u.status, string(detail[:min(len(detail), 40)])
+}
+
 // Wake the reporter, never install on the strength of a cached offer. A fresh
 // authenticated heartbeat must still authorize the pending version.
 func (u *NodeUpdates) requestRecheck() {
@@ -157,7 +169,10 @@ func (u *NodeUpdates) reconcile(ctx context.Context, envelope json.RawMessage, r
 	release, err := u.verify(envelope)
 	artifact, found := release.Artifacts[u.arch]
 	if err != nil || !found {
-		u.status = "invalid_update"
+		u.status, u.detail = "invalid_update", "no program for linux-"+u.arch
+		if err != nil {
+			u.detail = err.Error()
+		}
 		return
 	}
 	if !IsNewerRelayVersion(release.Version, u.version) {
@@ -192,7 +207,7 @@ func (u *NodeUpdates) reconcile(ctx context.Context, envelope json.RawMessage, r
 		u.mu.Lock()
 		defer u.mu.Unlock()
 		if err != nil {
-			u.status = "download_failed"
+			u.status, u.detail = "download_failed", err.Error()
 			u.failed, u.retryAfter = artifact.SHA256, time.Now().Add(5*time.Minute)
 			return
 		}

@@ -65,7 +65,10 @@
 {{end}}
 {{if $d.Super}}<form method="post" class="inline"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
 {{if .AutoUpdate}}<button class="secondary btn-sm" name="action" value="disable-auto-update" aria-label="暂停向{{.Name}}自动下发更新">暂停自动下发</button>
-{{else}}<button class="secondary btn-sm" name="action" value="enable-auto-update" aria-label="向{{.Name}}自动下发更新">开启自动下发</button>{{end}}</form>{{end}}</td>
+{{else}}<button class="secondary btn-sm" name="action" value="enable-auto-update" aria-label="向{{.Name}}自动下发更新">开启自动下发</button>{{end}}</form>{{end}}
+<details data-relay-log="/admin/relay-update-log/{{.ID}}"{{if eq $d.LogNode .ID}} open{{end}}><summary>更新日志（实时）</summary>
+<pre role="log" aria-label="{{.Name}} 的更新日志">正在读取…</pre>
+<small>管理端重启后日志清空。节点每 30 秒心跳一次，状态不变时不重复记录。</small></details></td>
 {{if $d.Super}}<td class="col-actions"><form method="post" class="action-row justify-end">
 <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
 <a class="btn-secondary btn-sm" href="/admin/relays?id={{.ID}}#edit-relay">编辑</a>

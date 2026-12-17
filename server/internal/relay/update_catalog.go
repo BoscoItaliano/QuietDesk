@@ -48,6 +48,7 @@ type UpdateCatalog struct {
 	status     UpdateCatalogStatus
 	refreshing *catalogRefresh
 	requested  chan struct{}
+	Log        *UpdateLog
 }
 
 func NewUpdateCatalog(dir string) *UpdateCatalog {
@@ -194,6 +195,9 @@ func (c *UpdateCatalog) Refresh(ctx context.Context) error {
 	c.status.Error = ""
 	if err != nil {
 		c.status.Error = err.Error()
+		c.Log.state("", "管理端同步发行版本失败："+err.Error())
+	} else {
+		c.Log.state("", "管理端已检查发行版本，可下发版本 "+c.release.Version)
 	}
 	job.err = err
 	c.refreshing = nil
@@ -366,10 +370,12 @@ func (c *UpdateCatalog) openAsset(asset protocol.RelayReleaseArtifact, ok bool, 
 
 // eligibleArtifact must be called under c.mu. Offers and downloads enforce the same node state.
 func (c *UpdateCatalog) eligibleArtifact(beat Beat) (protocol.RelayReleaseArtifact, bool) {
-	arch, linux := strings.CutPrefix(beat.Platform, "linux-")
+	arch, linux := cutLinux(beat.Platform)
 	asset, ok := c.release.Artifacts[arch]
 	return asset, len(c.envelope) != 0 && linux && ok && beat.ManagedUpdate && !beat.Draining && protocol.IsNewerRelayVersion(c.release.Version, beat.RelayVersion)
 }
+
+func cutLinux(platform string) (string, bool) { return strings.CutPrefix(platform, "linux-") }
 
 func (c *UpdateCatalog) offer(beat Beat, automatic bool, target string) json.RawMessage {
 	c.mu.RLock()
