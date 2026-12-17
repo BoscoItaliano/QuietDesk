@@ -140,6 +140,7 @@ pub(super) const DETAIL_OPTIONS_VALUE: usize = 1333;
 pub(super) const DETAIL_EDIT: usize = 1334;
 pub(super) const DETAIL_MENU: usize = 1335;
 const DETAIL_TOOLS: [usize; 3] = [DETAIL_EDIT, DETAIL_OPTIONS, DETAIL_READY];
+const SETTINGS_TABS: [usize; 4] = [TAB_KEYBOARD, TAB_DEFAULTS, TAB_PRIVACY, TAB_UPDATES];
 pub(super) const DIRECT_MODE: usize = 1337;
 pub(super) const TAILNET_MODE: usize = 1338;
 pub(super) const SYNCED_RELAY_MODE: usize = 1680;
@@ -931,10 +932,10 @@ impl Workspace {
         add(
             Area::SettingsTabs,
             &[
-                (Button, TAB_KEYBOARD, L::keyboard.text(), 0, 40, 161, 33),
-                (Button, TAB_DEFAULTS, L::connection_defaults.text(), 163, 40, 175, 33),
-                (Button, TAB_PRIVACY, L::privacy.text(), 340, 40, 88, 33),
-                (Button, TAB_UPDATES, L::software_updates.text(), 430, 40, 155, 33),
+                (Button, TAB_KEYBOARD, L::tab_keyboard.text(), 0, 38, 0, 43),
+                (Button, TAB_DEFAULTS, L::tab_defaults.text(), 0, 38, 0, 43),
+                (Button, TAB_PRIVACY, L::tab_privacy.text(), 0, 38, 0, 43),
+                (Button, TAB_UPDATES, L::tab_updates.text(), 0, 38, 0, 43),
             ],
         )?;
         add(
@@ -984,7 +985,7 @@ impl Workspace {
                 (Button, HEADSCALE_LOGOUT, "退出账号", 190, 418, -14, 31),
             ],
         )?;
-        add(Area::Page(Keyboard), &[(title, 0, "键盘与快捷键", 0, 88, 0, 36), (subtitle, 0, "按本机在远程连接中的角色设置修饰键。", 0, 129, 0, 23)])?;
+        add(Area::Page(Keyboard), &[(title, 0, L::keyboard.text(), 0, 88, 0, 36), (subtitle, 0, "按本机在远程连接中的角色设置修饰键。", 0, 129, 0, 23)])?;
         add(
             Area::Page(Keyboard),
             &[
@@ -996,7 +997,10 @@ impl Workspace {
                 (Combo, MAC_MODIFIERS, "", -274, 275, -14, 240),
             ],
         )?;
-        add(Area::Page(Defaults), &[(title, 0, "连接默认项", 0, 88, 0, 36), (subtitle, 0, "管理发起连接时的画质请求和重连方式。", 0, 129, 0, 23)])?;
+        add(
+            Area::Page(Defaults),
+            &[(title, 0, L::connection_defaults.text(), 0, 88, 0, 36), (subtitle, 0, "管理发起连接时的画质请求和重连方式。", 0, 129, 0, 23)],
+        )?;
         add(
             Area::Page(Defaults),
             &[
@@ -1468,6 +1472,10 @@ impl Workspace {
         let (left, width) = Self::page_geometry(theme, client_width);
         match area {
             Area::Sidebar => (0, Self::sidebar_width(theme, client_width)),
+            Area::SettingsTabs => {
+                let strip = width.min(theme.scale(400));
+                (left + (width - strip) / 2, strip)
+            }
             Area::Left(page) => (left, Self::columns(theme, width, page).0),
             Area::AccountSharing => Self::area_geometry(Area::Right(Page::Sharing), theme, client_width),
             Area::Right(page) => {
@@ -1645,6 +1653,8 @@ impl Workspace {
                     HomeGrid::slot(extent, theme.scale(16), theme.scale(6), index as i32, if signed_in { 3 } else { 2 })
                 } else if let Some(index) = DETAIL_TOOLS.iter().position(|&id| id == control.id) {
                     HomeGrid::slot(extent, theme.scale(6), theme.scale(8), index as i32, DETAIL_TOOLS.len() as i32)
+                } else if let Some(index) = SETTINGS_TABS.iter().position(|&id| id == control.id) {
+                    HomeGrid::slot(extent, 0, theme.scale(4), index as i32, SETTINGS_TABS.len() as i32)
                 } else if let Some(index) = [COPY_CODE, NEW_CODE, AUTHORIZED_DEVICES, HOST_SESSION_TOOLS].iter().position(|&id| id == control.id) {
                     HomeGrid::slot(extent, theme.scale(14), theme.scale(8), (index % 2) as i32, 2)
                 } else if let Some(index) = [LAN_DISCOVER, LAN_WAKE, MANUAL_RELAY, SYSTEM_CLIENT].iter().position(|&id| id == control.id) {
@@ -1729,7 +1739,7 @@ impl Workspace {
         theme.fill(dc, &RECT { left: sidebar, right: client.right, bottom: header, ..Default::default() }, Surface::Card);
         theme.fill(dc, &RECT { left: sidebar, top: header, right: client.right, bottom: header + 1 }, Surface::Hairline);
         if page.is_sharing() || page.is_settings() || page.is_network() {
-            let top = theme.scale(73);
+            let top = theme.scale(if page.is_settings() { 84 } else { 73 });
             theme.fill(dc, &RECT { left, top, right: left + width, bottom: top + 1 }, Surface::Hairline);
         }
         let box_at = |area, top, bottom| {
@@ -2070,10 +2080,10 @@ impl Workspace {
             TAB_HOST_QUALITY => ButtonKind::Tab { selected: page == Page::HostQuality },
             TAB_BACKGROUND => ButtonKind::Tab { selected: page == Page::Background },
             TAB_ID_SHARING => ButtonKind::Tab { selected: matches!(page, Page::IdSharing | Page::IdSecurity) },
-            TAB_KEYBOARD => ButtonKind::Tab { selected: page == Page::Keyboard },
-            TAB_DEFAULTS => ButtonKind::Tab { selected: page == Page::Defaults },
-            TAB_PRIVACY => ButtonKind::Tab { selected: page == Page::Privacy },
-            TAB_UPDATES => ButtonKind::Tab { selected: page == Page::Updates },
+            TAB_KEYBOARD => ButtonKind::Preference { selected: page == Page::Keyboard, icon: NavigationIcon::Keyboard },
+            TAB_DEFAULTS => ButtonKind::Preference { selected: page == Page::Defaults, icon: NavigationIcon::Options },
+            TAB_PRIVACY => ButtonKind::Preference { selected: page == Page::Privacy, icon: NavigationIcon::Ready },
+            TAB_UPDATES => ButtonKind::Preference { selected: page == Page::Updates, icon: NavigationIcon::Update },
             TAB_TAILSCALE => ButtonKind::Tab { selected: page == Page::Tailscale },
             TAB_ACCOUNT_LINES => ButtonKind::Tab { selected: page == Page::AccountLines },
             LINE_WEB | LINE_PREV | LINE_NEXT => ButtonKind::Secondary,
@@ -2238,6 +2248,13 @@ mod localization_checks {
                     }
                     workspace.select(page);
                     let controls = placed_controls(&workspace, parent, &format!("{} at {dpi} dpi, signed in {signed_in}, managed {managed}", page.crumb()));
+                    if page.is_settings() {
+                        let rects = SETTINGS_TABS.map(|id| controls.iter().find(|(key, _)| *key == id).unwrap().1);
+                        let theme = workspace.theme.borrow();
+                        let (left, width) = Workspace::page_geometry(&theme, workspace.client_rect().right);
+                        assert!((rects[0].left + rects[3].right - 2 * left - width).abs() <= 1);
+                        assert!(rects.iter().all(|rect| rect.top > theme.scale(34) && rect.bottom < theme.scale(84)));
+                    }
                     if page == Page::Background {
                         for expected in [LOGIN_START, LOGIN_HINT] {
                             assert!(controls.iter().any(|(id, _)| *id == expected));

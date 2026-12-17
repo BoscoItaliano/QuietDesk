@@ -138,6 +138,10 @@ messages! {
     direct_account: "允许本账号设备直接连接", "Allow my devices to connect directly";
     direct_confirm: "每次连接仍需本机确认", "Confirm each connection on this PC";
     keyboard: "键盘与快捷键", "Keyboard shortcuts";
+    tab_keyboard: "键盘", "Keyboard";
+    tab_defaults: "连接", "Defaults";
+    tab_privacy: "隐私", "Privacy";
+    tab_updates: "更新", "Updates";
     connection_defaults: "连接默认项", "Connection defaults";
     keyboard_crumb: "设置  /  键盘与快捷键", "Settings  /  Keyboard shortcuts";
     defaults_crumb: "设置  /  连接默认项", "Settings  /  Connection defaults";

@@ -62,6 +62,7 @@ pub(super) enum NavigationIcon {
     FullScreen,
     More,
     Keyboard,
+    Update,
     Close,
 }
 
@@ -89,6 +90,10 @@ pub(super) enum ButtonKind {
     },
     Tab {
         selected: bool,
+    },
+    Preference {
+        selected: bool,
+        icon: NavigationIcon,
     },
     Tool {
         selected: bool,
@@ -767,6 +772,18 @@ impl Theme {
                 };
                 (Surface::Sidebar, fill, fill, text, role, icon, DT_LEFT)
             }
+            ButtonKind::Preference { selected, .. } => {
+                let (fill, edge, text) = if selected && palette.high_contrast {
+                    (selection, selection, palette.selection_text)
+                } else if selected {
+                    (card, border, accent)
+                } else if hot {
+                    (palette.hot, palette.hot, hot_text)
+                } else {
+                    (canvas, canvas, secondary)
+                };
+                (Surface::Canvas, fill, edge, text, FontRole::Small, None, DT_CENTER)
+            }
             ButtonKind::Tab { selected } => {
                 let (fill, text, role) = if selected && palette.high_contrast {
                     (selection, palette.selection_text, FontRole::Emphasis)
@@ -810,6 +827,10 @@ impl Theme {
             SetTextColor(dc, text);
             SetBkMode(dc, TRANSPARENT);
             let text_width = Self::button_text_width(dc, label);
+            if let ButtonKind::Preference { icon, .. } = kind {
+                self.draw_icon(dc, icon, (bounds.left + bounds.right - self.scale(14)) / 2, bounds.top + self.scale(5), text);
+                text_bounds.top += self.scale(18);
+            }
             let text_align = if let Some(icon) = icon {
                 let middle = (bounds.top + bounds.bottom) / 2;
                 let icon_and_gap = self.scale(if label.is_empty() { 14 } else { 20 });
@@ -954,6 +975,11 @@ impl Theme {
                         rect(key, 5, key + 2, 7);
                     }
                     line(&[point(4, 10), point(11, 10)]);
+                }
+                NavigationIcon::Update => {
+                    line(&[point(7, 1), point(7, 10)]);
+                    line(&[point(3, 6), point(7, 10), point(11, 6)]);
+                    line(&[point(1, 10), point(1, 13), point(13, 13), point(13, 10)]);
                 }
                 NavigationIcon::Close => {
                     line(&[point(3, 3), point(12, 12)]);
