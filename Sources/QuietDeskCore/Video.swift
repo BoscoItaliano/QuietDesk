@@ -3,6 +3,25 @@ import VideoToolbox
 import CoreMedia
 import CoreVideo
 
+/// VT assigns bits based in part on elapsed presentation time. An outage must not
+/// become a large reservoir of bits for the first picture that has to cross it.
+/// This clock only feeds the compressor. Motion detection still uses capture time.
+struct ScreenCompressionClock {
+    private var previous: CMTime?
+    private var skipped = CMTime.zero
+
+    mutating func next(_ time: CMTime, limitGapAt fps: Int?) -> CMTime {
+        guard time.isNumeric else { return time }
+        defer { previous = time }
+        if let previous, let fps, fps > 0 {
+            let gap = CMTimeSubtract(time, previous)
+            let step = CMTime(value: 1, timescale: CMTimeScale(fps))
+            if gap > step { skipped = CMTimeAdd(skipped, CMTimeSubtract(gap, step)) }
+        }
+        return skipped == .zero ? time : CMTimeSubtract(time, skipped)
+    }
+}
+
 public final class VideoEncoder {
     private typealias SetProperty = (CFString, CFTypeRef) throws -> Void
     public static let hevcMain444AutoLevel: CFString = "HEVC_Main444_AutoLevel" as CFString
@@ -18,6 +37,9 @@ public final class VideoEncoder {
     private var lastDataRateLimits: CFTypeRef?
     private var refinementBoostActive = false
     private var qualityToRestore: NSNumber?
+    private var compressionClock = ScreenCompressionClock()
+    private var recoveryRateActive = false
+    private var recoveryQPToRestore: NSNumber?
     private var videoSendBacklogLimited = false
     private var scrollControl = ScreenScrollRateControl()
     private var scrollPatches = ScreenScrollPatchEncoder()
@@ -388,6 +410,7 @@ public final class VideoEncoder {
     // Only clear the applied limit when a settings update or a refinement
     // takes over rate control. A rejected settings update leaves it in force.
     private func resetScrollRate() {
+        recoveryRateActive = false
         scrollBitrateLimit = nil
         scrollControl.reset()
         scrollPatches = ScreenScrollPatchEncoder()
@@ -416,12 +439,46 @@ public final class VideoEncoder {
         }
     }
 
+    // Only a replacement IDR, never the initial picture. A minimum QP works on
+    // low-latency HEVC. The full-chroma compressor can accept it but ignore it,
+    // so use its live rate controls instead. Neither is a hard byte ceiling.
+    private func prepareRecoveryPicture(_ session: VTCompressionSession, pixels: Int) throws {
+        let rate = effectiveBitrate(configuredSettings.megabits)
+        if chromaSubsampling == .yuv420 {
+            let key = kVTCompressionPropertyKey_MinAllowedFrameQP
+            var stored: Unmanaged<CFTypeRef>?
+            guard VTSessionCopyProperty(session, key: key, allocator: nil, valueOut: &stored) == noErr,
+                  let previous = stored?.takeRetainedValue() as? NSNumber else { return }
+            let qp = pixels > rate * 240_000 ? 42 : 38
+            guard previous.intValue < qp,
+                  writeProperty(session, key, NSNumber(value: qp)) == noErr else { return }
+            recoveryQPToRestore = previous
+        } else if rate > 1 {
+            do {
+                try updateProperties { try self.setBitrate(max(1, rate / 3), using: $0) }
+                recoveryRateActive = true
+            } catch {
+                // A rejected optional limit rolls back. Never use an invalidated session.
+                if self.session == nil { throw error }
+            }
+        }
+    }
+
     /// Desktop capture opts into scroll adaptation with the latest completed
     /// predictive frame size. Other sources keep the configured rate.
     public func encode(_ buffer: CVPixelBuffer, time: CMTime, sequence: UInt32, forceKeyFrame: Bool = false,
                        refinementPass: Int? = nil, previousScreenFrameBytes: Int? = nil,
-                       scrollReferenceSequence: UInt32? = nil, refreshReference: Bool = false) throws {
+                       scrollReferenceSequence: UInt32? = nil, refreshReference: Bool = false,
+                       recoveryFrame: Bool = false) throws {
         guard let session else { throw DeskError.invalid("编码器已停止") }
+        if let previous = recoveryQPToRestore {
+            try set(kVTCompressionPropertyKey_MinAllowedFrameQP, previous, on: session)
+            recoveryQPToRestore = nil
+        }
+        if recoveryRateActive {
+            try setBitrate(effectiveBitrate(configuredSettings.megabits)) { try self.set($0, $1, on: session) }
+            recoveryRateActive = false
+        }
         let reference = referenceLock.withLock { acknowledgedReference }
         if refreshReference {
             guard referenceEnabled, reference != nil, !forceKeyFrame, refinementPass == nil else {
@@ -474,7 +531,13 @@ public final class VideoEncoder {
             if refreshReference { options[kVTEncodeFrameOptionKey_ForceLTRRefresh] = true }
         }
         let properties = options.isEmpty ? nil : options as CFDictionary
-        let status = VTCompressionSessionEncodeFrame(session, imageBuffer: buffer, presentationTimeStamp: time,
+        let recovering = recoveryFrame && forceKeyFrame && screenRateLimits && codec == .hevc && !main10PQ
+        if recovering {
+            try prepareRecoveryPicture(session, pixels: CVPixelBufferGetWidth(buffer) * CVPixelBufferGetHeight(buffer))
+        }
+        let timestamp = screenRateLimits
+            ? compressionClock.next(time, limitGapAt: recovering ? configuredSettings.framesPerSecond : nil) : time
+        let status = VTCompressionSessionEncodeFrame(session, imageBuffer: buffer, presentationTimeStamp: timestamp,
             duration: .invalid, frameProperties: properties,
             sourceFrameRefcon: UnsafeMutableRawPointer(bitPattern: UInt(sequence)), infoFlagsOut: nil)
         guard status == noErr else { throw DeskError.system("提交视频帧失败", status) }

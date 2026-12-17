@@ -1399,6 +1399,47 @@ private struct VideoPipelineChecks {
                         "The temporary cap overwrote a negotiated bitrate or reconfigured the encoder: \(bitrates)")
         }
 
+        run("Screen recovery removes outage credit without moving following frames backwards") {
+            var clock = ScreenCompressionClock()
+            let t = CMTime(value: 1, timescale: 30)
+            try require(clock.next(.zero, limitGapAt: nil) == .zero, "First frame moved")
+            try require(clock.next(CMTime(value: 61, timescale: 30), limitGapAt: 30) == t, "Outage credited to IDR")
+            try require(clock.next(CMTime(value: 62, timescale: 30), limitGapAt: nil) == CMTimeAdd(t, t),
+                        "Gap resurfaced on the first predictive frame")
+            let still = clock.next(CMTime(value: 92, timescale: 30), limitGapAt: nil)
+            try require(still == CMTime(value: 32, timescale: 30), "Static refinement lost elapsed time")
+        }
+
+        run("Screen recovery IDR and its refinement decode at the negotiated chroma") {
+            for mode: VideoChromaSubsampling in [.yuv420, .yuv444] {
+                guard mode == .yuv444 ? VideoEncoder.hardwareHEVC444Available : VideoEncoder.hardwareHEVCAvailable else { continue }
+                let encoder = try VideoEncoder.screen(width: 1280, height: 720, settings: .init(framesPerSecond: 30, megabits: 8),
+                                                      codec: .hevc, chromaSubsampling: mode)
+                let decoder = VideoDecoder()
+                defer { encoder.stop(); decoder.stop() }
+                let done = DispatchSemaphore(value: 0)
+                var result: Result<VideoPacket, Error>?
+                encoder.onOutput = { result = $0; done.signal() }
+                encoder.onDropped = { _ in result = nil; done.signal() }
+                for i in 1...4 {
+                    if i == 3 { try encoder.updateBitrate(megabits: 12) }
+                    let image = try scrollingPixels(offset: min(i, 3) * 20, width: 1280, height: 720, bgra: mode == .yuv444)
+                    try encoder.encode(image, time: CMTime(value: [0, 0, 60, 61, 70][i], timescale: 30), sequence: UInt32(i),
+                                       forceKeyFrame: i <= 2, refinementPass: i == 4 ? 1 : nil, recoveryFrame: i == 2)
+                    try encoder.completePendingFrames()
+                    guard done.wait(timeout: .now() + 4) == .success, let packet = try result?.get() else {
+                        throw VideoCheckFailure("Missing recovery or follow-up packet")
+                    }
+                    if i == 1 { continue } // The replacement must start a fresh decoder.
+                    if i == 2 { try require(packet.hasParameterSets, "Replacement IDR lacks parameter sets") }
+                    var format: OSType?
+                    decoder.decode(packet) { if case .success(let pixels) = $0 { format = CVPixelBufferGetPixelFormatType(pixels) }; done.signal() }
+                    let expected = mode == .yuv444 ? kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                    try require(done.wait(timeout: .now() + 4) == .success && format == expected, "Recovery changed chroma")
+                }
+            }
+        }
+
         run("Native LTR keeps the decoder after a missing predictive frame and ignores unconfirmed references") {
             for codec: VideoCodec in [.h264, .hevc] {
                 if codec == .hevc && !VideoEncoder.hardwareHEVCAvailable { continue }

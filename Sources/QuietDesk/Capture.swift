@@ -2387,7 +2387,9 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                                refinementPass: frame.isRefinement ? (submittedRefinementPass ?? 1) : nil,
                                previousScreenFrameBytes: previous?.bytes,
                                scrollReferenceSequence: scrollPatchesNegotiated && !recordingRequested ? previous?.sequence : nil,
-                               refreshReference: refreshReference)
+                               refreshReference: refreshReference,
+                               recoveryFrame: frameFlow.mediaHold && frame.sequence > 1 && allowsStaticRefinement
+                                   && !recordingRequested && qualityProbeUntil == nil)
             if encoder.scrollBitrateLimit != nil { refinement.noteScroll() }
             diagnostics?.record(.encodeSubmit, since: submitTiming, kind: .video, identifier: UInt64(frame.sequence))
         } catch {
