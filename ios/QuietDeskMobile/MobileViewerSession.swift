@@ -283,7 +283,7 @@ public final class MobileViewerSession: ObservableObject {
         case .lan, .publicDirect: return AccountConnectionPath.direct.title
         case .line: return accountLinePath?.title
         case .relay:
-            if mediaPathLabel.hasPrefix("打洞直连") { return AccountConnectionPath.relay.summary(video: .direct) }
+            if mediaPathLabel.hasPrefix("打洞直连") { return AccountConnectionPath.relay.summary(video: .p2p) }
             return AccountConnectionPath.relay.title
         }
     }

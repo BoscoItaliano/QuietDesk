@@ -286,7 +286,7 @@ private struct PinnedToolbarMetricsFixture: View {
                         case .traffic: Text("12.4 Mbps")
                         case .loss: Text("丢包 0.0%")
                         case .duration: Text("05:12")
-                        case .transport: Text("直连 UDP")
+                        case .transport: Text("P2P UDP")
                         case .sessionTraffic: Text("累计 128 MB")
                         case .resolution: Text("2560×1440")
                         }

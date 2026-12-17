@@ -1154,7 +1154,7 @@ struct RouteQualityBenchmarkView: View {
     private func historicalTransportTraitText(_ s: RouteBenchmarkHistoricalRouteSummary) -> String {
         if s.candidate.kind == .relayAutoPunch {
             let rate = s.punchedDirectRatePercent ?? 0
-            return String(format: "打洞直连 %d/%d（%.0f%%）", s.punchedDirectCount, s.completedCount, rate)
+            return String(format: "P2P %d/%d（%.0f%%）", s.punchedDirectCount, s.completedCount, rate)
         }
         if s.candidate.kind.mediaTCPOnly {
             return "全程可靠 TCP"

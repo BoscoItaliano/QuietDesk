@@ -99,7 +99,7 @@ struct TailnetSettingsView: View {
     private func peerPath(_ snapshot: EmbeddedTailnet.NodeSnapshot) -> some View {
         switch snapshot.peerPath {
         case "direct":
-            DeskPillBadge(text: "P2P 直连", tint: DeskPalette.emerald)
+            DeskPillBadge(text: "P2P", tint: DeskPalette.emerald)
         case "derp":
             let relay = snapshot.peerRelay ?? ""
             DeskPillBadge(text: relay.isEmpty ? "DERP 中继" : "DERP 中继 (\(relay))", tint: DeskPalette.amber)

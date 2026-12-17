@@ -36,7 +36,7 @@ struct RelayPeerAssistPicker: View {
         case .automatic:
             return "自动/开启：已配对的两台 Mac 会看到彼此网络地址；仅视频尝试直连。"
         case .on:
-            return "打通后视频始终直连，直连中断时立即回到中继；两台 Mac 会看到彼此网络地址。"
+            return "打通后视频始终走 P2P，P2P 中断时立即回到中继；两台 Mac 会看到彼此网络地址。"
         case .off:
             return "关闭不交换地址，视频始终经中继；改出关闭状态需下次连接生效。"
         }

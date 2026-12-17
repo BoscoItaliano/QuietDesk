@@ -184,7 +184,7 @@ struct TrafficStatisticsView: View {
             ("累计连接时长", DiagnosticReportFormat.elapsed(reports.reduce(0) { $0 + $1.duration })),
             ("累计总流量", DiagnosticReportFormat.bytes(reports.reduce(Decimal.zero) { $0 + Decimal($1.traffic.totalBytes) })),
             ("累计中转流量", DiagnosticReportFormat.bytes(reports.reduce(Decimal.zero) { $0 + Decimal($1.traffic.relayedBytes) })),
-            ("累计打洞直连流量", DiagnosticReportFormat.bytes(reports.reduce(Decimal.zero) { $0 + Decimal($1.traffic.punchedBytes) }))
+            ("累计 P2P 流量", DiagnosticReportFormat.bytes(reports.reduce(Decimal.zero) { $0 + Decimal($1.traffic.punchedBytes) }))
         ]
         return ViewThatFits(in: .horizontal) {
             trafficSummaryGrid(metrics, columns: 5).frame(minWidth: 640)
@@ -213,7 +213,7 @@ struct TrafficStatisticsView: View {
                     .width(min: 52, ideal: 67)
                 TableColumn("中转流量") { report in reportAmount(report.traffic.relayedBytes) }
                     .width(min: 57, ideal: 68)
-                TableColumn("打洞直连") { report in reportAmount(report.traffic.punchedBytes) }
+                TableColumn("P2P") { report in reportAmount(report.traffic.punchedBytes) }
                     .width(min: 57, ideal: 68)
                 TableColumn("活跃帧率与稳定度") { report in
                     HStack(spacing: 5) {

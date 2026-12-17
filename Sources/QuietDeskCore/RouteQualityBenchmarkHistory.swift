@@ -828,7 +828,7 @@ public enum RouteBenchmarkHistoryEvaluator {
             clauses.append(lossyUDPExists ? "规避了历史 UDP 丢包与波动" : "全程可靠 TCP 传输")
         }
         if best.candidate.kind == .relayAutoPunch, let rate = best.punchedDirectRatePercent, rate > 0 {
-            clauses.append(String(format: "打洞直连率 %.0f%%", rate))
+            clauses.append(String(format: "P2P 打通率 %.0f%%", rate))
         }
         let others = all.filter { $0.id != best.id && $0.overallGrade != .unreachable }
         if let runnerUp = others.first {
@@ -897,7 +897,7 @@ public enum RouteBenchmarkHistoryEvaluator {
            let punchRate = punchSummary.punchedDirectRatePercent {
             if punchRate >= 80 {
                 insights.append(String(
-                    format: "中继自动打洞成功率达 %.0f%%（%d/%d 次），既保留中继高连通率又能获得端到端直连低延迟。",
+                    format: "中继自动打洞成功率达 %.0f%%（%d/%d 次），既保留中继高连通率又能获得 P2P 低延迟。",
                     punchRate, punchSummary.punchedDirectCount, punchSummary.completedCount
                 ))
             } else if punchRate == 0 {

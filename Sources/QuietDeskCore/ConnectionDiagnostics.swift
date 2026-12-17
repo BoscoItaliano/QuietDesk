@@ -479,7 +479,7 @@ public struct ConnectionDiagnosticReport: Codable, Equatable, Identifiable, Send
             "流量统计",
             "传输流量合计　\(traffic.totalBytes) B（发送 \(traffic.totalSentBytes) B，接收 \(traffic.totalReceivedBytes) B）",
             "传输协议　TCP \(traffic.tcpBytes) B，UDP \(traffic.udpBytes) B",
-            "传输路径　原生直连 \(traffic.directBytes) B，中转 \(traffic.relayedBytes) B（\(percent(traffic.relayShareFraction))），打洞直连 \(traffic.punchedBytes) B，Tailscale 未知路径 \(traffic.tailnetUnknownBytes) B",
+            "传输路径　原生直连 \(traffic.directBytes) B，中转 \(traffic.relayedBytes) B（\(percent(traffic.relayShareFraction))），P2P \(traffic.punchedBytes) B，Tailscale 未知路径 \(traffic.tailnetUnknownBytes) B",
             "业务通道　控制 \(traffic.controlChannel.totalBytes) B，视频与媒体 \(traffic.videoChannel.totalBytes) B，文件与剪贴板 \(traffic.bulkChannel.totalBytes) B",
             "",
             "活跃帧率",

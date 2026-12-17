@@ -625,7 +625,7 @@ public enum RouteBenchmarkScorer {
             parts.append("UDP 试传未通过或中途劣化，已自动回退到 TCP")
         } else if candidate.kind == .relayAutoPunch {
             if metrics.punchedDirect {
-                parts.append("中继打洞成功，视频已切换为端到端直连 UDP")
+                parts.append("中继打洞成功，视频已切换为 P2P UDP")
             } else {
                 parts.append("当前 NAT 环境未能打通直连，保持中继转发")
             }

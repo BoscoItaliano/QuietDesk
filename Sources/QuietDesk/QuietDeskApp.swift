@@ -2270,7 +2270,7 @@ struct DeskView: View {
         case "中继 UDP 视频": return "中继 UDP"
         case "中继 TCP 视频": return "中继 TCP"
         case "中继 TCP 兼容模式": return "中继 TCP 兼容"
-        case "直连 UDP 视频（中继打洞）": return "直连 UDP"
+        case "P2P UDP 视频": return "P2P UDP"
         default: return model.mediaTransportStatus
         }
     }
@@ -2373,7 +2373,7 @@ struct DeskView: View {
             case "中继 UDP 视频": Text("中继 UDP")
             case "中继 TCP 视频": Text("中继 TCP")
             case "中继 TCP 兼容模式": Text("中继 TCP 兼容")
-            case "直连 UDP 视频（中继打洞）": Text("直连 UDP")
+            case "P2P UDP 视频": Text("P2P UDP")
             default: Text(model.mediaTransportStatus)
             }
             Text(model.metrics.frameRate)

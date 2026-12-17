@@ -139,12 +139,12 @@ struct ConnectionDiagnosticReportView: View {
             overviewMetric("中转消耗流量", DiagnosticReportFormat.bytes(traffic.relayedBytes), tint: .indigo) {
                 Text("占总流量 " + DiagnosticReportFormat.share(traffic.relayShareFraction))
             }
-            overviewMetric("打洞直连流量", DiagnosticReportFormat.bytes(traffic.punchedBytes), tint: ReportPathColor.punched) {
+            overviewMetric("P2P 流量", DiagnosticReportFormat.bytes(traffic.punchedBytes), tint: ReportPathColor.punched) {
                 if let saved = traffic.punchedSavedRelayFraction {
                     Text("为中转省流 " + DiagnosticReportFormat.share(saved))
                 }
             }
-            .help("含自托管中继打洞直连及 Tailscale P2P 直连。")
+            .help("含自托管中继打洞 P2P 及 Tailscale P2P。")
             overviewMetric("活跃帧率与波动", DiagnosticReportFormat.fps(frames.activeMeanFPS)) {
                 Text(DiagnosticReportFormat.fpsRange(frames))
                 DiagnosticStabilityBadge(stats: frames)
@@ -188,7 +188,7 @@ struct ConnectionDiagnosticReportView: View {
                         title: "流量统计口径",
                         lines: [
                             "TCP、原生直连 UDP 和 Tailscale UDP 均记录应用层实际收发。",
-                            "自托管中继与打洞直连 UDP 记录对应路径上的 DTLS 数据报载荷。",
+                            "自托管中继与 P2P UDP 记录对应路径上的 DTLS 数据报载荷。",
                             "Tailscale 底层路径按定期探测结果归类，未获得结果时计入未知路径。"
                         ],
                         label: "统计口径"
@@ -217,11 +217,11 @@ struct ConnectionDiagnosticReportView: View {
         [
             TrafficRow(title: "原生直连 TCP", bucket: traffic.directTCP, color: ReportPathColor.direct),
             TrafficRow(title: "原生直连 UDP", bucket: traffic.directUDP, color: ReportPathColor.direct),
-            TrafficRow(title: "打洞直连 UDP", bucket: traffic.punchedUDP, color: ReportPathColor.punched),
+            TrafficRow(title: "P2P UDP", bucket: traffic.punchedUDP, color: ReportPathColor.punched),
             TrafficRow(title: "自托管中继 TCP", bucket: traffic.relayTCP, color: ReportPathColor.relay),
             TrafficRow(title: "自托管中继 UDP", bucket: traffic.relayUDP, color: ReportPathColor.relay),
-            TrafficRow(title: "Tailscale P2P 直连 TCP", bucket: traffic.tailnetDirectTCP, color: ReportPathColor.tailnetDirect),
-            TrafficRow(title: "Tailscale P2P 直连 UDP", bucket: traffic.tailnetDirectUDP, color: ReportPathColor.tailnetDirect),
+            TrafficRow(title: "Tailscale P2P TCP", bucket: traffic.tailnetDirectTCP, color: ReportPathColor.tailnetDirect),
+            TrafficRow(title: "Tailscale P2P UDP", bucket: traffic.tailnetDirectUDP, color: ReportPathColor.tailnetDirect),
             TrafficRow(title: "Tailscale DERP 中转 TCP", bucket: traffic.tailnetDERPTCP, color: ReportPathColor.tailnetRelay),
             TrafficRow(title: "Tailscale DERP 中转 UDP", bucket: traffic.tailnetDERPUDP, color: ReportPathColor.tailnetRelay),
             TrafficRow(title: "Tailscale 未知路径 TCP", bucket: traffic.tailnetUnknownTCP, color: ReportPathColor.tailnetUnknown),
@@ -368,7 +368,7 @@ struct ConnectionDiagnosticReportView: View {
     private func pathTimeline(_ domain: ClosedRange<Double>) -> some View {
         let colors = Set(report.timeline.map(pathBandColor))
         let legend = [
-            ("原生直连", ReportPathColor.direct), ("打洞直连", ReportPathColor.punched),
+            ("原生直连", ReportPathColor.direct), ("P2P", ReportPathColor.punched),
             ("自托管中继", ReportPathColor.relay), ("Tailscale P2P", ReportPathColor.tailnetDirect),
             ("Tailscale DERP", ReportPathColor.tailnetRelay), ("Tailscale 未知", ReportPathColor.tailnetUnknown),
             ("UDP 试传", Color.purple), ("等待或暂停", Color.gray), ("区间内切换", Color.orange)
@@ -436,7 +436,7 @@ struct ConnectionDiagnosticReportView: View {
                     ("TCP 用量", DiagnosticReportFormat.bytes(traffic.tcpBytes)),
                     ("UDP 用量", DiagnosticReportFormat.bytes(traffic.udpBytes)),
                     ("中转用量", DiagnosticReportFormat.bytes(traffic.relayedBytes)),
-                    ("打洞直连用量", DiagnosticReportFormat.bytes(traffic.punchedBytes)),
+                    ("P2P 用量", DiagnosticReportFormat.bytes(traffic.punchedBytes)),
                     ("最低帧率", DiagnosticReportFormat.fps(frames.minimumActiveFPS)),
                     ("活跃平均帧率", DiagnosticReportFormat.fps(frames.activeMeanFPS)),
                     ("最高帧率", DiagnosticReportFormat.fps(frames.maximumFPS))
@@ -565,7 +565,7 @@ struct ConnectionDiagnosticReportView: View {
                 ("总流量", DiagnosticReportFormat.bytes(traffic.totalBytes)),
                 ("本机收发", trafficDirections(traffic.totalSentBytes, traffic.totalReceivedBytes)),
                 ("中转用量", DiagnosticReportFormat.bytes(traffic.relayedBytes)),
-                ("打洞直连用量", DiagnosticReportFormat.bytes(traffic.punchedBytes)),
+                ("P2P 用量", DiagnosticReportFormat.bytes(traffic.punchedBytes)),
                 ("活跃帧率区间", DiagnosticReportFormat.fpsRange(frames)),
                 ("帧率标准差", DiagnosticReportFormat.fps(frames.standardDeviationFPS))
             ])
@@ -847,7 +847,7 @@ private extension DiagnosticRoute {
         case .tailnet:
             let title = accountLineName ?? tailnetSource?.title ?? "Tailscale"
             switch tailnetPath {
-            case "direct": path = "控制通道经 \(title) P2P 直连"
+            case "direct": path = "控制通道经 \(title) P2P"
             case "derp": path = "控制通道经 \(title) DERP 中转"
             default: path = "控制通道经 \(title) · 底层路径未知"
             }
@@ -877,7 +877,7 @@ private extension DiagnosticRoute.Media {
         case .relayTCP: return "中继 TCP 视频"
         case .directUDP: return "直连 UDP 视频"
         case .relayUDP: return "中继 UDP 视频"
-        case .punchedUDP: return "打洞直连 UDP 视频"
+        case .punchedUDP: return "P2P UDP 视频"
         case .tailnetUDP: return "Tailscale UDP 视频"
         case .tailnetTCP: return "Tailscale TCP 视频"
         case .tailnetCompatibleTCP: return "Tailscale TCP · 兼容模式"

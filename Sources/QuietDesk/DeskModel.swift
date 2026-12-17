@@ -6464,18 +6464,18 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private static func peerRouteLabel(_ label: String, peerPath: RelayPeerPathState) -> String {
         guard label == "中继 UDP 视频", case .direct = peerPath else { return label }
-        return "直连 UDP 视频（中继打洞）"
+        return "P2P UDP 视频"
     }
 
     private static func peerPathDescription(_ state: RelayPeerPathState) -> String {
         switch state {
         case .relay: return "视频经中继"
         case .checking: return "正在尝试打洞…"
-        case .direct(.host): return "已打洞直连 · 网卡地址"
-        case .direct(.srflx): return "已打洞直连 · 公网映射"
-        case .direct(.prflx): return "已打洞直连 · 对端映射"
+        case .direct(.host): return "P2P 已打通 · 网卡地址"
+        case .direct(.srflx): return "P2P 已打通 · 公网映射"
+        case .direct(.prflx): return "P2P 已打通 · 对端映射"
         case .relayFaster: return "中继延迟或丢包更低，视频保持中继"
-        case .unreachable: return "未能打通或直连中断，视频经中继，稍后重试"
+        case .unreachable: return "未能打通或 P2P 中断，视频经中继，稍后重试"
         }
     }
 
@@ -7989,13 +7989,13 @@ final class DeskModel: ObservableObject, Identifiable {
         case .relay: control = .relay
         case .line:
             switch attempt.linePath {
-            case "p2p": control = .direct
+            case "p2p": control = .p2p
             case "derp": control = .relay
             default: return nil
             }
         }
         if mediaRouteValue == "中继 UDP 视频" {
-            if case .direct = peerPathState { return control.summary(video: .direct) }
+            if case .direct = peerPathState { return control.summary(video: .p2p) }
             return control.summary(video: .relay)
         }
         return control.summary(video: nil)

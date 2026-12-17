@@ -100,7 +100,7 @@ public final class MobileAccountRoute: @unchecked Sendable {
         struct Path: Decodable { let path: String? }
         let result: Path? = try? await bridge.call("account.line.path", params: Port(localPort: endpoint.port))
         switch result?.path {
-        case "p2p": return .direct
+        case "p2p": return .p2p
         case "derp": return .relay
         default: return nil
         }

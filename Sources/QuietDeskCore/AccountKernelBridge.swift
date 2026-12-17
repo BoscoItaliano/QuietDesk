@@ -105,9 +105,16 @@ public struct AccountRouteTarget: Codable, Equatable, Sendable {
 }
 
 public enum AccountConnectionPath: Sendable, Equatable {
-    case direct, relay
+    /// `direct` is a LAN or public port reached without help; `p2p` is a path opened by hole punching.
+    case direct, relay, p2p
 
-    public var title: String { QuietDeskText.text(self == .direct ? "直连" : "中转") }
+    public var title: String {
+        switch self {
+        case .direct: return QuietDeskText.text("直连")
+        case .relay: return QuietDeskText.text("中转")
+        case .p2p: return "P2P"
+        }
+    }
 
     public func summary(video: AccountConnectionPath?) -> String {
         guard let video, video != self else { return title }
