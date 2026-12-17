@@ -173,8 +173,9 @@ public final class AccountAddressBook: ObservableObject {
         return details.isEmpty ? nil : details.joined(separator: " · ")
     }
 
-    public func sidebarPeers(_ peers: [AccountPeerState]) -> [AccountPeerState] {
-        ordered(peers.filter { !$0.isSelf && ($0.online || $0.status == .connectable) })
+    /// Keep the visible detail anchored when its peer goes offline. Never restore a removed or local device.
+    public func sidebarPeers(_ peers: [AccountPeerState], retaining selection: UUID? = nil) -> [AccountPeerState] {
+        ordered(peers.filter { !$0.isSelf && ($0.online || $0.status == .connectable || $0.id == selection) })
     }
 
     public func ordered(_ peers: [AccountPeerState]) -> [AccountPeerState] {

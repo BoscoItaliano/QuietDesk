@@ -34,6 +34,20 @@ private struct ConnectionEntryChecks {
                                                                port: port, deviceID: deviceID, code: code)
         }
 
+        run("The device header only claims control for a connected session and keeps reconnect distinct") {
+            func status(connected: Bool = false, reconnecting: Bool = false, working: Bool = false, live: String? = nil) -> String {
+                let session = ActiveRemoteSessionSummary(
+                    id: UUID(), target: .init(recordID: records[0].id), title: records[0].name, endpointLabel: "",
+                    statusLabel: "synthetic metrics", connected: connected, reconnecting: reconnecting, working: working
+                )
+                return ConnectionEntryPresentation.status(session: session, liveTitle: live)
+            }
+            try require(ConnectionEntryPresentation.status(session: nil, liveTitle: "控制中") == "未连接", "Missing session showed stale control")
+            try require(status(working: true, live: "控制中") == "正在连接", "A pending session claimed control")
+            try require(status(reconnecting: true, working: true) == "正在重连", "Reconnect lost priority")
+            try require(status(connected: true, live: "仅观看") == "仅观看", "Viewer state was lost")
+            try require(status(connected: true) == "已连接" && status() == "未连接", "A saved device invented an online state")
+        }
         run("Canonical account addresses bypass legacy port, relay and pairing fields") {
             try require(field(relay: true, strategy: .relay, address: "QD:123-456-789", port: "", code: "") == nil,
                         "The account address required legacy fields")

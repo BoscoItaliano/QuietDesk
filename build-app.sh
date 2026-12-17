@@ -54,7 +54,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Contents/Resources"
 mkdir -p "$APP/Contents/Library/LaunchDaemons"
 cp "$PWD/Resources/local.quietdesk.managed-mac.plist" "$APP/Contents/Library/LaunchDaemons/"
 cp "$PWD/Resources/QuietDesk.icns" "$APP/Contents/Resources/QuietDesk.icns"
-cp "$PWD/Resources/DeskDeviceIllustration.jpg" "$APP/Contents/Resources/"
+cp "$PWD/Resources/DeskDeviceIllustration.jpg" "$PWD/Resources/DeskCoast.jpg" "$APP/Contents/Resources/"
 cp "$PWD/Resources/Tailnet-Licenses.txt" "$APP/Contents/Resources/"
 cp -R "$BIN_DIR/QuietDesk_QuietDeskCore.bundle" "$APP/Contents/Resources/"
 if [[ "${#BINARIES[@]}" == "2" ]]; then

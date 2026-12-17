@@ -204,9 +204,9 @@ def main():
     icon = app / "Contents/Resources" / info["CFBundleIconFile"]
     if icon.read_bytes() != (ROOT / "Resources/QuietDesk.icns").read_bytes():
         raise ValueError("Application icon is missing or differs from its source")
-    illustration = "DeskDeviceIllustration.jpg"
-    if (app / "Contents/Resources" / illustration).read_bytes() != (ROOT / "Resources" / illustration).read_bytes():
-        raise ValueError("Device illustration differs from its source")
+    for illustration in ("DeskDeviceIllustration.jpg", "DeskCoast.jpg"):
+        if (app / "Contents/Resources" / illustration).read_bytes() != (ROOT / "Resources" / illustration).read_bytes():
+            raise ValueError(f"Device illustration differs from its source: {illustration}")
     names = [f"QuietDesk-{version}-macOS-{architecture}.dmg", f"QuietDesk-{version}-macOS-{architecture}.zip", f"QuietDesk-{version}-Source.zip"]
     with tempfile.TemporaryDirectory(prefix=".package-", dir=output) as temporary:
         staging = Path(temporary)

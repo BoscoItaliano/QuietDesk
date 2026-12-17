@@ -1,6 +1,16 @@
 import QuietDeskCore
 import SwiftUI
 
+struct DeskAccountIdentity: View {
+    let peer: AccountPeerState
+    @ObservedObject var book: AccountAddressBook
+
+    var body: some View {
+        DeskDeviceIdentity(name: book.title(peer), status: QuietDeskText.text(peer.status.title),
+                           active: peer.status == .connectable, pending: peer.online)
+    }
+}
+
 struct AccountDeviceSection: View {
     let devices: [AccountPeerState]
     @ObservedObject var book: AccountAddressBook
@@ -18,6 +28,7 @@ struct AccountDeviceSection: View {
     var account: AccountModel?
     var selectedPeer: AccountPeerState?
     var previewImage: CGImage?
+    var applicationOnly = false
 
     struct WakeControls {
         let wake: AccountWake
@@ -123,60 +134,67 @@ struct AccountDeviceSection: View {
     }
 
     private func deviceHero(_ peer: AccountPeerState) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 12) {
-                Label(QuietDeskText.text(peer.status.title), systemImage: Self.deviceSymbol(peer.platform))
-                    .font(.system(size: 12, weight: .semibold))
-                Text(book.title(peer))
-                    .font(.system(size: 34, weight: .bold))
-                    .accessibilityAddTraits(.isHeader)
-                AccountDesktopStatus(peer: peer, fallback: accountDeviceStatus(peer)) { Text($0) }
-                    .font(.system(size: 13))
-                if let details = book.details(peer) {
-                    Text(details).font(.footnote)
+        let available = !locked && peer.status == .connectable
+        let title = peer.status == .offline ? "离线" : applicationOnly ? "打开应用" : "进入桌面"
+        return VStack(alignment: .leading, spacing: 22) {
+            DeskDeviceCard(image: previewImage, title: QuietDeskText.text(title), enabled: available,
+                           offline: peer.status == .offline) {
+                openAccountDevice(peer)
+            } actions: {
+                DeskDeviceAction(title: QuietDeskText.text("文件传输"), symbol: "folder") { openFileTransfer(peer) }
+                    .disabled(!available)
+                if wakeControls != nil {
+                    DeskDeviceSeparator()
+                    DeskDeviceAction(title: QuietDeskText.text(peer.status == .offline ? "唤醒" : "站点"),
+                                     symbol: "power") { wakeDevice = peer }
                 }
-                Button { openAccountDevice(peer) } label: {
-                    Label(QuietDeskText.text("进入桌面"), systemImage: "arrow.right")
-                }
-                .buttonStyle(DeskDeviceHeroButtonStyle(.primary))
-                .disabled(locked || peer.status != .connectable)
-            }
-            .padding(22)
-            .frame(maxWidth: .infinity, minHeight: 230, alignment: .leading)
-            .foregroundStyle(peer.status == .offline ? DeskPalette.ink : .white)
-            .background {
-                if peer.status == .offline {
-                    DeskPalette.insetBackground
-                } else {
-                    DeskDeviceHeroArtwork(previewImage: previewImage)
-                }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 14))
-
-            DeskSurfaceCard(padding: 10, cornerRadius: 12) {
-                HStack(spacing: 8) {
-                    Button(QuietDeskText.text("文件传输"), systemImage: "folder") { openFileTransfer(peer) }
-                        .buttonStyle(DeskButtonStyle(.secondary))
-                        .disabled(locked || peer.status != .connectable)
-                    if wakeControls != nil {
-                        Button(QuietDeskText.text(peer.status == .offline ? "唤醒" : "站点")) { wakeDevice = peer }
-                            .buttonStyle(DeskButtonStyle(.secondary))
+                if let openPortMapping {
+                    DeskDeviceSeparator()
+                    DeskDeviceAction(title: QuietDeskText.text("端口映射"), symbol: "point.3.connected.trianglepath.dotted") {
+                        openPortMapping(peer)
                     }
-                    Menu {
-                        checkBootAction(peer)
-                        if let openPortMapping {
-                            Button(QuietDeskText.text("配置 TCP 端口映射…")) { openPortMapping(peer) }
-                                .disabled(peer.status != .connectable)
-                        }
-                        Button(QuietDeskText.text("打开接收文件目录"), action: openReceivedFiles)
-                    } label: {
-                        Label(QuietDeskText.text("更多工具"), systemImage: "square.grid.2x2")
-                    }
-                    .fixedSize()
-                    .disabled(locked)
+                    .disabled(!available)
+                }
+                DeskDeviceSeparator()
+                Menu {
+                    checkBootAction(peer)
+                    Button(QuietDeskText.text("打开接收文件目录"), action: openReceivedFiles)
+                } label: {
+                    Image(systemName: "square.grid.2x2").font(.system(size: 15)).frame(width: 42, height: 42)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .frame(width: 48, height: 48)
+                .disabled(locked)
+                .help(QuietDeskText.text("更多工具"))
+                .accessibilityLabel(QuietDeskText.text("更多工具"))
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text(QuietDeskText.text("我的设备 · 个人空间"))
+                        .font(.system(size: 15, weight: .semibold))
+                        .accessibilityAddTraits(.isHeader)
+                    Spacer()
                     if book.available { AccountBookDeviceMenu(peer: peer) { editor = $0 } }
-                    Spacer(minLength: 0)
                 }
+                HStack(spacing: 12) {
+                    DeskSidebarDeviceIcon(symbol: Self.deviceSymbol(peer.platform), active: peer.online || peer.status == .connectable)
+                    VStack(alignment: .leading, spacing: 4) {
+                        AccountDesktopStatus(peer: peer, fallback: accountDeviceStatus(peer)) { Text($0) }
+                        if let details = book.details(peer) {
+                            Text(details).font(.footnote).foregroundStyle(DeskPalette.secondary)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    Text(String(peer.nid)).monospacedDigit().textSelection(.enabled)
+                        .foregroundStyle(DeskPalette.secondary)
+                        .accessibilityLabel(QuietDeskText.text("设备 ID"))
+                        .accessibilityValue(String(peer.nid))
+                }
+                .font(.system(size: 13))
+                .padding(14)
+                .background(DeskPalette.insetBackground, in: RoundedRectangle(cornerRadius: 7))
+                .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(DeskPalette.hairline).allowsHitTesting(false) }
             }
         }
     }

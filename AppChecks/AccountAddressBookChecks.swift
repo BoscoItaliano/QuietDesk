@@ -135,6 +135,10 @@ struct AccountAddressBookChecks {
         precondition(restored.sidebarPeers([local, second, live, first, routeReady, connectable]).map(\.uuid) ==
                      [live.uuid, routeReady.uuid, connectable.uuid])
         precondition(restored.sidebarPeers([local, second, first]).isEmpty)
+        precondition(restored.sidebarPeers([local, second, first, live], retaining: first.id) == [live, first])
+        precondition(restored.sidebarPeers([local, second], retaining: first.id).isEmpty)
+        precondition(restored.sidebarPeers([local, second], retaining: local.id).isEmpty)
+        precondition(restored.sidebarPeers([connectable], retaining: connectable.id) == [connectable])
         restored.sync()
         try await until { await fixture.cursors().count >= 5 }
         let cursors = await fixture.cursors()

@@ -35,21 +35,24 @@ enum DeskWorkspaceSection: String, CaseIterable, Identifiable {
 }
 
 enum DeskPalette {
-    static let accent = adaptive(0x1D5ACA, 0xA6C7FF, contrast: 0x153F93, darkContrast: 0xD4E4FF)
-    static let actionFill = adaptive(0x1D5ACA, 0x215AAA, contrast: 0x153F93, darkContrast: 0x17498F)
-    static let ink = adaptive(0x17253A, 0xEFF1FA, contrast: 0x0E1318)
-    static let secondary = adaptive(0x52647E, 0xB2B9D1, contrast: 0x333D47)
-    static let muted = adaptive(0x5E6983, 0xA5AEC8, contrast: 0x46505B)
-    static let canvasBackground = adaptive(0xF5F7FB, 0x1B1E30, contrast: 0xF0F2F7, darkContrast: 0x151626)
-    static let cardBackground = adaptive(0xFFFFFF, 0x23263A, contrast: 0xFFFFFF, darkContrast: 0x222439)
-    static let sidebarBackground = adaptive(0xF1F5FB, 0x202337, contrast: 0xE5E7F0, darkContrast: 0x1C1E31)
-    static let insetBackground = adaptive(0xF2F4FA, 0x1E2134, contrast: 0xECEEF5, darkContrast: 0x181A2B)
-    static let subtleFill = adaptive(0xEEF0F8, 0x2F344E, contrast: 0xDDE1F0, darkContrast: 0x383D5B)
-    static let selection = adaptive(0xE6EFFF, 0x263E63, contrast: 0xCEDFFF, darkContrast: 0x365884)
-    static let hairline = adaptive(0xE2E9F2, 0x373C56, contrast: 0x98A0BB, darkContrast: 0x7883A6)
-    static let emerald = adaptive(0x11684F, 0x82E1BD, contrast: 0x0B5E3C)
+    static let accent = adaptive(0x0965C9, 0x83BEFF, contrast: 0x153F93, darkContrast: 0xD4E4FF)
+    static let actionFill = adaptive(0x0965C9, 0x095FC0, contrast: 0x153F93, darkContrast: 0x17498F)
+    static let ink = adaptive(0x1D1D1F, 0xF5F5F7, contrast: 0x0E1318)
+    static let secondary = adaptive(0x53555B, 0xC0C2C8, contrast: 0x333D47)
+    static let muted = adaptive(0x65686F, 0xABAEB6, contrast: 0x46505B)
+    static let canvasBackground = adaptive(0xFCFCFD, 0x1C1C1E, contrast: 0xF0F2F7, darkContrast: 0x151626)
+    static let cardBackground = adaptive(0xFFFFFF, 0x262628, contrast: 0xFFFFFF, darkContrast: 0x222439)
+    static let sidebarBackground = adaptive(0xF5F5F6, 0x242426, contrast: 0xE5E7F0, darkContrast: 0x1C1E31)
+    static let insetBackground = adaptive(0xF7F7F8, 0x212123, contrast: 0xECEEF5, darkContrast: 0x181A2B)
+    static let subtleFill = adaptive(0xECECEE, 0x343437, contrast: 0xDDE1F0, darkContrast: 0x383D5B)
+    static let selection = adaptive(0xDFEEFF, 0x193A60, contrast: 0xCEDFFF, darkContrast: 0x365884)
+    static let hairline = adaptive(0xE5E5E7, 0x3E3E42, contrast: 0x98A0BB, darkContrast: 0x7883A6)
+    static let sidebarSelection = adaptive(0xDFDFE1, 0x424245, contrast: 0xC7C7CC, darkContrast: 0x57575B)
+    static let toolbarBackground = adaptive(0xE4E7EA, 0x303033, contrast: 0xDADDE0, darkContrast: 0x1B1B1D)
+    static let statusLight = adaptive(0x28C65C, 0x38D977, contrast: 0x007A30)
+    static let emerald = adaptive(0x067448, 0x82E1BD, contrast: 0x0B5E3C)
     static let amber = adaptive(0x805311, 0xFFCE89, contrast: 0x753F05)
-    static let coral = adaptive(0xA8273C, 0xFF9DAB, contrast: 0x941E28)
+    static let coral = adaptive(0xB12834, 0xFF9DAB, contrast: 0x941E28)
 
     private static func adaptive(
         _ light: UInt32, _ dark: UInt32, contrast: UInt32? = nil, darkContrast: UInt32? = nil
@@ -159,7 +162,7 @@ struct DeskButtonStyle: ButtonStyle {
         @State private var hovering = false
 
         var body: some View {
-            let shape = RoundedRectangle(cornerRadius: compact ? 7 : 8, style: .continuous)
+            let shape = RoundedRectangle(cornerRadius: compact ? 5 : 6, style: .continuous)
             configuration.label
                 .font(.system(size: compact ? 12 : 12.5, weight: kind == .primary ? .semibold : .medium))
                 .foregroundStyle(foreground)
@@ -194,7 +197,7 @@ struct DeskButtonStyle: ButtonStyle {
                 return DeskPalette.coral.opacity(0.075)
             case .secondary:
                 if isEnabled && (configuration.isPressed || hovering) { return DeskPalette.subtleFill }
-                return DeskPalette.cardBackground
+                return DeskPalette.insetBackground
             case .quiet:
                 if isEnabled && (configuration.isPressed || hovering) { return DeskPalette.subtleFill }
                 return .clear
@@ -242,9 +245,8 @@ struct DeskSectionHeading: View {
 
 struct DeskSurfaceCard<Content: View>: View {
     var padding: CGFloat = 16
-    var cornerRadius: CGFloat = 10
+    var cornerRadius: CGFloat = 8
     var highlightColor: Color? = nil
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @ViewBuilder let content: () -> Content
 
     var body: some View {
@@ -252,15 +254,7 @@ struct DeskSurfaceCard<Content: View>: View {
         content()
             .padding(padding)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background {
-                shape
-                    .fill(DeskPalette.cardBackground)
-                    .shadow(
-                        color: reduceTransparency ? .clear : .black.opacity(0.028),
-                        radius: 3,
-                        y: 1
-                    )
-            }
+            .background(DeskPalette.cardBackground, in: shape)
             .overlay {
                 shape.strokeBorder(
                     highlightColor.map { $0.opacity(0.42) } ?? DeskPalette.hairline,
@@ -507,7 +501,7 @@ struct DeskSettingsGroup<Content: View>: View {
                     }
                 }
             }
-            DeskSurfaceCard(padding: 0, cornerRadius: 10) {
+            DeskSurfaceCard(padding: 0, cornerRadius: 7) {
                 VStack(alignment: .leading, spacing: 0, content: content)
                     .padding(.horizontal, 12)
             }

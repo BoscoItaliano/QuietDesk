@@ -1893,20 +1893,19 @@ struct DeskView: View {
                             }
                         }
                     )
-                    .frame(width: min(208, max(176, geometry.size.width * 0.18)))
-
-                    Rectangle()
-                        .fill(DeskPalette.hairline)
-                        .frame(width: 1)
-                        .accessibilityHidden(true)
+                    .frame(width: min(240, max(194, geometry.size.width * 0.24)))
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .padding([.leading, .vertical], 8)
                 }
 
                 VStack(spacing: 0) {
-                    workspaceTopBar(sidebarVisible: isSidebarVisible, canExpandSidebar: !autoCompact)
+                    if models.workspaceSection != .connect {
+                        workspaceTopBar(sidebarVisible: isSidebarVisible, canExpandSidebar: !autoCompact)
+                    }
                     if updates.showBanner {
                         UpdateBanner(controller: updates)
                     }
-                    workspacePage
+                    workspacePage(sidebarVisible: isSidebarVisible, canExpandSidebar: !autoCompact)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     if workspaceShowsStatus {
                         Divider()
@@ -1945,7 +1944,7 @@ struct DeskView: View {
                         .help("展开侧边栏")
                         .accessibilityLabel("展开侧边栏")
                     }
-                    Text(sidebarVisible ? workspaceTitle : "QuietDesk")
+                    Text(sidebarVisible ? QuietDeskText.text(models.workspaceSection.title) : "QuietDesk")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(DeskPalette.ink)
                         .lineLimit(1)
@@ -1954,45 +1953,25 @@ struct DeskView: View {
 
                 Spacer(minLength: 0)
 
-                Menu {
-                    ForEach(models.viewer.connections) { record in
-                        Button(ConnectionEntryPresentation.title(record)) {
-                            workspaceAccountDeviceID = nil
-                            workspaceDeviceID = record.id
-                            models.workspaceSection = .connect
-                        }
-                    }
-                    if !models.viewer.connections.isEmpty { Divider() }
-                    Button("全部设备") {
-                        workspaceAccountDeviceID = nil
-                        workspaceDeviceID = nil
-                        models.workspaceSection = .connect
-                    }
-                    Button(QuietDeskText.text("本机共享")) { models.workspaceSection = .sharing }
-                    Button("网络与线路") { models.workspaceSection = .network }
-                    Button("账号") { models.workspaceSection = .account }
-                    Button("设置") { models.workspaceSection = .preferences }
-                } label: {
-                    Label(models.workspaceSection.title, systemImage: models.workspaceSection.symbol)
-                        .font(.system(size: 12, weight: .medium))
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .disabled(sidebarVisible && roleLocked)
-                .padding(.trailing, 16)
+                workspaceMenu(sidebarVisible: sidebarVisible)
+                    .padding(.trailing, 16)
             }
-            .frame(height: 44)
-            .background(DeskPalette.cardBackground)
+            .frame(height: 48)
             Divider()
         }
     }
 
-    private var workspaceTitle: String {
-        if models.workspaceSection == .connect,
-           let record = models.viewer.connections.first(where: { $0.id == workspaceDeviceID }) {
-            return ConnectionEntryPresentation.title(record)
-        }
-        return QuietDeskText.text(models.workspaceSection.title)
+    private func workspaceMenu(sidebarVisible: Bool) -> DeskWorkspaceMenu {
+        DeskWorkspaceMenu(
+            records: models.viewer.connections, locked: sidebarVisible && roleLocked,
+            choose: { section, record in
+                if section == .connect {
+                    workspaceAccountDeviceID = nil
+                    workspaceDeviceID = record
+                }
+                models.workspaceSection = section
+            }
+        )
     }
 
     private var workspaceShowsStatus: Bool {
@@ -2001,7 +1980,7 @@ struct DeskView: View {
     }
 
     @ViewBuilder
-    private var workspacePage: some View {
+    private func workspacePage(sidebarVisible: Bool, canExpandSidebar: Bool) -> some View {
         switch models.workspaceSection {
         case .connect:
             ConnectionView(
@@ -2033,7 +2012,11 @@ struct DeskView: View {
                 },
                 showNewConnection: $showNewConnection,
                 openDeviceRequest: $openDeviceRequest,
-                fileTransferRecordRequest: $openFileTransferRequest
+                fileTransferRecordRequest: $openFileTransferRequest,
+                workspaceMenu: workspaceMenu(sidebarVisible: sidebarVisible),
+                expandSidebar: !sidebarVisible && canExpandSidebar ? {
+                    withAnimation(.snappy(duration: 0.18)) { sidebarCollapsed = false }
+                } : nil
             )
         case .sharing:
             SharingView(
@@ -2654,6 +2637,53 @@ private struct ConnectedDeviceSidebarStatus: ViewModifier {
     }
 }
 
+struct DeskWorkspaceMenu: View {
+    let records: [ConnectionRecord]
+    let locked: Bool
+    let choose: (DeskWorkspaceSection, UUID?) -> Void
+
+    var body: some View {
+        Menu {
+            ForEach(records) { record in
+                Button(ConnectionEntryPresentation.title(record)) { choose(.connect, record.id) }
+            }
+            if !records.isEmpty { Divider() }
+            ForEach([DeskWorkspaceSection.connect, .sharing, .network, .account, .preferences]) { section in
+                Button(QuietDeskText.text(section.title), systemImage: section.symbol) { choose(section, nil) }
+            }
+        } label: {
+            Image(systemName: "line.3.horizontal").frame(width: 30, height: 28)
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .disabled(locked)
+        .help(QuietDeskText.text("切换页面"))
+        .accessibilityLabel(QuietDeskText.text("切换页面"))
+    }
+}
+
+struct DeskSidebarDeviceIcon: View {
+    let symbol: String
+    let active: Bool
+    var pending = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(active ? DeskPalette.statusLight : pending ? .orange : .clear)
+                .frame(width: 6, height: 6)
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.white)
+                .frame(width: 20, height: 20)
+                .background((active ? DeskPalette.actionFill : DeskPalette.muted).gradient,
+                            in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+        }
+        .accessibilityHidden(true)
+    }
+}
+
 private struct DeskWorkspaceSidebar: View {
     @ObservedObject var models: DeskModels
     @ObservedObject var viewer: DeskModel
@@ -2709,12 +2739,12 @@ private struct DeskWorkspaceSidebar: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 7) {
-                Image(systemName: "rectangle.on.rectangle")
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(DeskPalette.accent)
+                Image(systemName: "desktopcomputer")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(DeskPalette.ink)
                     .accessibilityHidden(true)
                 Text("QuietDesk")
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(DeskPalette.ink)
                 Spacer(minLength: 0)
                 Button(action: toggleSidebar) {
@@ -2722,8 +2752,8 @@ private struct DeskWorkspaceSidebar: View {
                         .font(.system(size: 12, weight: .medium))
                 }
                 .buttonStyle(DeskButtonStyle(.quiet, compact: true))
-                .help("收起设备栏")
-                .accessibilityLabel("收起设备栏")
+                .help(QuietDeskText.text("收起设备栏"))
+                .accessibilityLabel(QuietDeskText.text("收起设备栏"))
             }
             .frame(height: 42)
             .padding(.horizontal, 12)
@@ -2732,9 +2762,25 @@ private struct DeskWorkspaceSidebar: View {
                 accountDeviceTree
                 if !models.arrangedConnections.isEmpty {
                     sidebarDeviceRecords
+                } else {
+                    Button(action: newConnection) {
+                        Label(QuietDeskText.text("新建连接"), systemImage: "plus.circle")
+                            .frame(maxWidth: .infinity, minHeight: 46)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(DeskPalette.secondary)
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 6)
+                            .strokeBorder(DeskPalette.muted.opacity(0.4), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                            .allowsHitTesting(false)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .disabled(roleLocked)
                 }
             }
-            .frame(maxHeight: .infinity, alignment: .top)
+            .frame(maxWidth: .infinity, alignment: .top)
 
             VStack(spacing: 2) {
                 navigationRow(.connect, selected: models.workspaceSection == .connect && workspaceDeviceID == nil && workspaceAccountDeviceID == nil) {
@@ -2765,8 +2811,9 @@ private struct DeskWorkspaceSidebar: View {
                     models.workspaceSection = .preferences
                 }
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 8)
             .padding(.top, 8)
+            Spacer(minLength: 0)
 
             VStack(spacing: 6) {
                 Rectangle().fill(DeskPalette.hairline).frame(height: 1)
@@ -2783,7 +2830,7 @@ private struct DeskWorkspaceSidebar: View {
     @ViewBuilder
     private var accountDeviceTree: some View {
         if let snapshot = account.snapshot, [.loggedIn, .suspended].contains(snapshot.phase) {
-            let peers = accountBook.sidebarPeers(snapshot.devices)
+            let peers = accountBook.sidebarPeers(snapshot.devices, retaining: workspaceAccountDeviceID)
             DisclosureGroup(isExpanded: $accountDevicesExpanded) {
                 if peers.isEmpty {
                     Text(QuietDeskText.text("没有在线设备"))
@@ -2801,11 +2848,13 @@ private struct DeskWorkspaceSidebar: View {
                                     models.workspaceSection = .connect
                                 } label: {
                                     HStack(spacing: 5) {
-                                        Circle()
-                                            .fill(peer.online ? DeskPalette.emerald : DeskPalette.muted)
-                                            .frame(width: 6, height: 6)
-                                            .accessibilityHidden(true)
-                                        rowLabel(accountBook.title(peer), symbol: AccountDeviceSection.deviceSymbol(peer.platform), selected: selected, truncation: .middle)
+                                        DeskSidebarDeviceIcon(symbol: AccountDeviceSection.deviceSymbol(peer.platform),
+                                                              active: peer.online || peer.status == .connectable)
+                                        Text(accountBook.title(peer))
+                                            .font(.system(size: 13, weight: selected ? .medium : .regular))
+                                            .foregroundStyle(peer.online ? DeskPalette.ink : DeskPalette.secondary)
+                                            .lineLimit(1).truncationMode(.middle)
+                                        Spacer(minLength: 0)
                                     }
                                 }
                                 .buttonStyle(DeskSidebarRowStyle(selected: selected))
@@ -2823,8 +2872,8 @@ private struct DeskWorkspaceSidebar: View {
                     .frame(maxHeight: .infinity)
                 }
             } label: {
-                Text(QuietDeskText.text("我的设备 · 个人空间"))
-                    .font(.system(size: 11.5, weight: .semibold))
+                Text(QuietDeskText.text("我的设备"))
+                    .font(.system(size: 13, weight: .medium))
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 10)
@@ -2843,7 +2892,7 @@ private struct DeskWorkspaceSidebar: View {
             query: deviceSearch, relayNodeNames: viewer.relayNodeNames
         )
         HStack {
-            Text("设备记录").accessibilityAddTraits(.isHeader)
+            Text(QuietDeskText.text("设备记录")).accessibilityAddTraits(.isHeader)
             Spacer(minLength: 4)
             Button {
                 favoritesOnly.toggle()
@@ -2862,7 +2911,7 @@ private struct DeskWorkspaceSidebar: View {
         .foregroundStyle(DeskPalette.secondary)
         .padding(.horizontal, 14)
         .padding(.bottom, 6)
-        DeskSearchField(placeholder: "搜索记录", text: $deviceSearch, accessibilityTitle: "搜索设备记录")
+        DeskSearchField(placeholder: QuietDeskText.text("搜索记录"), text: $deviceSearch, accessibilityTitle: "搜索设备记录")
             .padding(.horizontal, 12)
             .padding(.bottom, 5)
             .disabled(roleLocked)
@@ -2884,6 +2933,7 @@ private struct DeskWorkspaceSidebar: View {
         List(selection: deviceSelection) {
             ForEach(records) { record in
                 deviceRow(record)
+                    .listRowInsets(EdgeInsets(top: 1, leading: 6, bottom: 1, trailing: 6))
                     .listRowSeparator(.hidden)
                     .moveDisabled(isFiltering)
             }
@@ -2909,11 +2959,9 @@ private struct DeskWorkspaceSidebar: View {
         let session = models.existingSession(for: record)
         let title = ConnectionEntryPresentation.title(record)
         return HStack(spacing: 9) {
-            Image(systemName: ConnectionEntryPresentation.deviceSymbol(record))
-                .font(.system(size: 13))
-                .foregroundStyle(.secondary)
-                .frame(width: 19)
-                .accessibilityHidden(true)
+            DeskSidebarDeviceIcon(symbol: ConnectionEntryPresentation.deviceSymbol(record),
+                                  active: session?.connected == true,
+                                  pending: session?.working == true || session?.reconnecting == true)
             Text(title)
                 .font(.system(size: 13))
                 .lineLimit(1)
@@ -2924,17 +2972,11 @@ private struct DeskWorkspaceSidebar: View {
                     .accessibilityLabel("已收藏")
             }
             Spacer(minLength: 0)
-            if let session, session.connected || session.working || session.reconnecting {
-                Circle()
-                    .fill(session.connected ? DeskPalette.emerald : DeskPalette.amber)
-                    .frame(width: 7, height: 7)
-                    .accessibilityHidden(true)
-            }
         }
         .padding(.leading, Self.listRowLeading)
-        .frame(minHeight: 31)
+        .frame(minHeight: 30)
         .modifier(DeviceSidebarStatus(title: title, session: session))
-        .padding(.trailing, deviceSelection.wrappedValue == record.id ? 25 : 0)
+        .padding(.trailing, deviceSelection.wrappedValue == record.id ? 21 : 0)
         .overlay(alignment: .trailing) {
             if deviceSelection.wrappedValue == record.id {
                 Menu {
@@ -2979,7 +3021,7 @@ private struct DeskWorkspaceSidebar: View {
         let isSelected = selected ?? (models.workspaceSection == section)
         return Button(action: action) {
             HStack(alignment: .center, spacing: 5) {
-                rowLabel(section.title, symbol: section.symbol, selected: isSelected)
+                rowLabel(QuietDeskText.text(section.title), symbol: section.symbol, selected: isSelected)
                 if let accessory {
                     Text(accessory)
                         .font(.system(size: 10.5, weight: .semibold))
@@ -2987,7 +3029,7 @@ private struct DeskWorkspaceSidebar: View {
                         .fixedSize()
                 }
             }
-            .foregroundStyle(isSelected ? DeskPalette.accent : DeskPalette.secondary)
+            .foregroundStyle(DeskPalette.ink)
         }
         .buttonStyle(DeskSidebarRowStyle(selected: isSelected))
         .disabled(roleLocked && (!isSelected || (section == .connect && workspaceDeviceID != nil)))
@@ -2998,7 +3040,8 @@ private struct DeskWorkspaceSidebar: View {
         HStack(spacing: 9) {
             Image(systemName: symbol)
                 .font(.system(size: 13))
-                .frame(width: 19)
+                .foregroundStyle(selected ? DeskPalette.accent : DeskPalette.secondary)
+                .frame(width: 20)
                 .accessibilityHidden(true)
             Text(title)
                 .font(.system(size: 13, weight: selected ? .semibold : .regular))
@@ -3132,10 +3175,10 @@ private struct DeskSidebarRowStyle: ButtonStyle {
         @State private var hovered = false
 
         var body: some View {
-            let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+            let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
             configuration.label
                 .padding(.horizontal, 10)
-                .frame(minHeight: 35)
+                .frame(minHeight: 34)
                 .background(fill, in: shape)
                 .overlay { shape.strokeBorder(isFocused ? DeskPalette.accent : .clear, lineWidth: 2) }
                 .contentShape(shape)
@@ -3144,7 +3187,7 @@ private struct DeskSidebarRowStyle: ButtonStyle {
         }
 
         private var fill: Color {
-            if selected || configuration.isPressed { return DeskPalette.selection }
+            if selected || configuration.isPressed { return DeskPalette.sidebarSelection }
             return hovered && isEnabled ? DeskPalette.subtleFill : .clear
         }
     }

@@ -24,6 +24,8 @@ struct ConnectionView: View {
     @Binding var showNewConnection: Bool
     @Binding var openDeviceRequest: SidebarDeviceRequest?
     @Binding var fileTransferRecordRequest: UUID?
+    let workspaceMenu: DeskWorkspaceMenu
+    let expandSidebar: (() -> Void)?
     @State private var showScreenWall = false
     @State private var showRelaySettings = false
     @State private var wakeConfigurationRecord: ConnectionRecord?
@@ -50,8 +52,12 @@ struct ConnectionView: View {
         selectRecord: ((ConnectionRecord) -> Void)? = nil,
         showNewConnection: Binding<Bool> = .constant(false),
         openDeviceRequest: Binding<SidebarDeviceRequest?> = .constant(nil),
-        fileTransferRecordRequest: Binding<UUID?> = .constant(nil)
+        fileTransferRecordRequest: Binding<UUID?> = .constant(nil),
+        workspaceMenu: DeskWorkspaceMenu,
+        expandSidebar: (() -> Void)?
     ) {
+        self.workspaceMenu = workspaceMenu
+        self.expandSidebar = expandSidebar
         self.models = models
         self.model = model
         self._account = ObservedObject(wrappedValue: models.services.account)
@@ -236,9 +242,6 @@ struct ConnectionView: View {
                     viewOnlyLocked: existing.viewerViewOnlyLock,
                     resolution: existing.resolution,
                     qualitySummary: existing.videoQualitySummary,
-                    frameRate: existing.metrics.frameRate,
-                    latency: existing.metrics.latency,
-                    transportLabel: existing.mediaTransportStatus,
                     toggleViewOnly: {
                         existing.setViewerViewOnlyLock(!existing.viewerViewOnlyLock)
                     },
@@ -294,12 +297,13 @@ struct ConnectionView: View {
                     wakeControls: account.snapshot?.phase == .loggedIn && account.snapshot?.server.features.wakeRelay == true
                         ? .init(wake: account.wake, bridge: account.bridge) : nil,
                     account: account,
-                    selectedPeer: selectedPeer, previewImage: previewImage
+                    selectedPeer: selectedPeer, previewImage: previewImage, applicationOnly: model.viewerApplicationOnly
                 )
             },
             openIDConnect: { idConnectEntry = IDConnectEntry(nid: nil) },
             idConnectUnavailable: account.snapshot?.phase == .loggedIn
-                ? (account.snapshot?.server.features.idConnect == true ? nil : "账号服务未开放 ID 连接") : "登录账号后可用",
+                ? (account.snapshot?.server.features.idConnect == true ? nil : QuietDeskText.text("账号服务未开放 ID 连接"))
+                : QuietDeskText.text("登录账号后可用"),
             idConnectionForm: { draft, startViewOnly, close in
                 AnyView(IDConnectForm(account: account, draft: draft, locked: locked, startViewOnly: startViewOnly,
                                       close: close) { address, secret, save in
@@ -310,7 +314,10 @@ struct ConnectionView: View {
                 guard let address = try? AccountAddress.parsed(record.address) else { return true }
                 return accountDevices?.contains { $0.nid == address.nid } == true
             },
-            previewImage: previewImage
+            previewImage: previewImage,
+            workspaceMenu: workspaceMenu,
+            expandSidebar: expandSidebar,
+            openScreenWall: account.snapshot?.phase == .loggedIn ? { showScreenWall = true } : nil
         )
         .onChange(of: selection, initial: true) { _, selection in
             devicePreview.update(selection) { [models, selectedRecord] in
@@ -320,16 +327,6 @@ struct ConnectionView: View {
             }
         }
         .onDisappear { devicePreview.update(nil) }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            HStack {
-                Spacer()
-                Button("屏幕墙", systemImage: "rectangle.grid.2x2") { showScreenWall = true }
-                    .disabled(account.snapshot?.phase != .loggedIn)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 6)
-            .background(.background)
-        }
         .sheet(isPresented: $showScreenWall) {
             ScreenWallView(models: models)
         }

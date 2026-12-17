@@ -2,129 +2,195 @@ import AppKit
 import QuietDeskCore
 import SwiftUI
 
+/// A fallback illustration never represents a live frame. Only the authorized selection supplies a snapshot.
 struct DeskDeviceHeroArtwork: View {
     var previewImage: CGImage?
     @Environment(\.locale) private var locale
-
-    static let secondary = Color(red: 0.89, green: 0.94, blue: 1)
-    static let connected = Color(red: 0.62, green: 0.91, blue: 0.78)
-    static let pending = Color(red: 0.99, green: 0.83, blue: 0.59)
-    static let controlFill = Color(red: 0.12, green: 0.24, blue: 0.40)
-    static let controlBorder = Color(red: 0.49, green: 0.64, blue: 0.81)
-    private static let navy = Color(red: 0.06, green: 0.16, blue: 0.29)
+    private static let coast = Bundle.main.url(forResource: "DeskCoast", withExtension: "jpg")
+        .flatMap { NSImage(contentsOf: $0) }
 
     var body: some View {
         GeometryReader { proxy in
-            ZStack(alignment: .trailing) {
+            Group {
                 if let previewImage {
-                    Image(decorative: previewImage, scale: 1)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: proxy.size.width, height: proxy.size.height)
-                        .clipped()
+                    Image(decorative: previewImage, scale: 1).resizable().scaledToFill()
+                } else if let coast = Self.coast {
+                    Image(nsImage: coast).resizable().scaledToFill()
                 } else {
-                    LinearGradient(colors: [Color(red: 0.27, green: 0.48, blue: 0.71), Color(red: 0.65, green: 0.82, blue: 0.94)],
+                    LinearGradient(colors: [Color(red: 0.12, green: 0.44, blue: 0.46),
+                                            Color(red: 0.06, green: 0.21, blue: 0.34)],
                                    startPoint: .topLeading, endPoint: .bottomTrailing)
-                    Circle()
-                        .fill(Self.secondary.opacity(0.7))
-                        .frame(width: proxy.size.height * 0.27)
-                        .position(x: proxy.size.width * 0.82, y: proxy.size.height * 0.23)
-                    landscape([(0, 0.69), (0.18, 0.46), (0.29, 0.56), (0.46, 0.32), (0.60, 0.58), (0.77, 0.43), (1, 0.64)])
-                        .fill(Color(red: 0.32, green: 0.53, blue: 0.73))
-                    landscape([(0, 0.80), (0.15, 0.64), (0.31, 0.78), (0.57, 0.51), (0.74, 0.68), (0.90, 0.52), (1, 0.69)])
-                        .fill(Color(red: 0.17, green: 0.36, blue: 0.57))
-                    landscape([(0, 0.86), (0.20, 0.79), (0.39, 0.88), (0.64, 0.82), (0.84, 0.86), (1, 0.77)])
-                        .fill(Color(red: 0.12, green: 0.46, blue: 0.57))
                 }
-                LinearGradient(
-                    stops: [
-                        .init(color: Self.navy, location: 0),
-                        .init(color: Self.navy.opacity(0.88), location: 0.24),
-                        .init(color: Self.navy.opacity(0.50), location: 0.59),
-                        .init(color: Self.navy.opacity(previewImage == nil ? 0 : 0.22), location: 1)
-                    ],
-                    startPoint: .leading, endPoint: .trailing
-                )
             }
-            .overlay(alignment: .bottomTrailing) {
-                Text(QuietDeskText.text(previewImage == nil ? "设备示意" : "桌面快照", locale: locale))
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Color.white)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
-                    .background(Self.navy, in: RoundedRectangle(cornerRadius: 5))
-                    .padding(13)
-            }
+            .frame(width: proxy.size.width, height: proxy.size.height)
+            .clipped()
+        }
+        .overlay {
+            LinearGradient(stops: [
+                .init(color: .clear, location: 0.40),
+                .init(color: .black.opacity(0.25), location: 0.66),
+                .init(color: .black.opacity(0.68), location: 1)
+            ], startPoint: .top, endPoint: .bottom)
+        }
+        .overlay(alignment: .topLeading) {
+            Text(QuietDeskText.text(previewImage == nil ? "设备示意" : "桌面快照", locale: locale))
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(.black.opacity(0.62), in: Capsule())
+                .padding(12)
         }
         .accessibilityHidden(true)
     }
+}
 
-    private func landscape(_ ridge: [(CGFloat, CGFloat)]) -> some Shape {
-        MountainRidge(ridge: ridge)
-    }
+struct DeskDeviceCard<Actions: View>: View {
+    let image: CGImage?
+    let title: String
+    let enabled: Bool
+    var offline = false
+    let open: () -> Void
+    @ViewBuilder let actions: () -> Actions
+    @Environment(\.colorSchemeContrast) private var contrast
 
-    private struct MountainRidge: Shape {
-        let ridge: [(CGFloat, CGFloat)]
-
-        func path(in rect: CGRect) -> Path {
-            var path = Path()
-            path.move(to: CGPoint(x: rect.minX, y: rect.maxY))
-            for (x, y) in ridge {
-                path.addLine(to: CGPoint(x: rect.minX + x * rect.width, y: rect.minY + y * rect.height))
+    var body: some View {
+        VStack(spacing: 0) {
+            Button(action: open) {
+                Color.clear
+                    .aspectRatio(2.5, contentMode: .fit)
+                    .frame(maxWidth: .infinity, minHeight: 182, maxHeight: 310)
+                    .overlay {
+                        DeskDeviceHeroArtwork(previewImage: offline ? nil : image)
+                            .saturation(offline ? 0.12 : 1)
+                    }
+                    .overlay(alignment: .bottom) {
+                        HStack(spacing: 10) {
+                            Text(title)
+                            Image(systemName: offline ? "moon.zzz" : "arrow.right")
+                                .font(.system(size: 14, weight: .medium))
+                                .accessibilityHidden(true)
+                        }
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(.white)
+                        .shadow(color: .black.opacity(0.6), radius: 3, y: 1)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 7)
+                        .background(.black.opacity(contrast == .increased ? 0.84 : 0.27), in: Capsule())
+                        .padding(.bottom, 18)
+                    }
+                    .contentShape(Rectangle())
             }
-            path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
-            path.closeSubpath()
-            return path
+            .buttonStyle(DeskDeviceButtonStyle(preview: true))
+            .disabled(!enabled)
+            .accessibilityLabel(title)
+            .accessibilityValue(QuietDeskText.text(image == nil || offline ? "设备示意" : "桌面快照"))
+
+            HStack(spacing: 0) { actions() }
+                .buttonStyle(DeskDeviceButtonStyle())
+                .frame(minHeight: 48)
+                .background(DeskPalette.cardBackground)
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(DeskPalette.hairline, lineWidth: 1)
+                .allowsHitTesting(false)
         }
     }
 }
 
-struct DeskDeviceHeroButtonStyle: ButtonStyle {
-    enum Tone { case primary, secondary }
+struct DeskDeviceAction: View {
+    let title: String
+    let symbol: String
+    let action: () -> Void
 
-    let tone: Tone
-
-    init(_ tone: Tone) {
-        self.tone = tone
+    var body: some View {
+        Button(action: action) {
+            ViewThatFits(in: .horizontal) {
+                Label(title, systemImage: symbol)
+                    .labelStyle(.titleAndIcon)
+                    .fixedSize()
+                    .padding(.horizontal, 7)
+                Image(systemName: symbol)
+            }
+            .font(.system(size: 13.5))
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .contentShape(Rectangle())
+        }
+        .help(title)
+        .accessibilityLabel(title)
     }
+}
+
+struct DeskDeviceSeparator: View {
+    var body: some View {
+        Rectangle().fill(DeskPalette.hairline).frame(width: 1, height: 18).accessibilityHidden(true)
+    }
+}
+
+private struct DeskDeviceButtonStyle: ButtonStyle {
+    var preview = false
 
     func makeBody(configuration: Configuration) -> some View {
-        Appearance(configuration: configuration, tone: tone)
+        StyledLabel(configuration: configuration, preview: preview)
     }
 
-    private struct Appearance: View {
+    private struct StyledLabel: View {
         let configuration: ButtonStyle.Configuration
-        let tone: Tone
+        let preview: Bool
         @Environment(\.isEnabled) private var isEnabled
-        @Environment(\.isFocused) private var isFocused
-        @State private var hovering = false
+        @Environment(\.isFocused) private var focused
+        @State private var hovered = false
 
         var body: some View {
-            let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
             configuration.label
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(Color.white)
-                .padding(.horizontal, 13)
-                .frame(minHeight: 40)
-                .background(fill, in: shape)
+                .foregroundStyle(DeskPalette.ink)
+                .background(hovered && isEnabled ? DeskPalette.insetBackground : .clear)
                 .overlay {
-                    shape.strokeBorder(
-                        isFocused ? .white : tone == .secondary ? DeskDeviceHeroArtwork.controlBorder : .clear,
-                        lineWidth: isFocused ? 2 : 1
-                    )
+                    if configuration.isPressed { Color.black.opacity(0.12).allowsHitTesting(false) }
+                    if focused {
+                        Rectangle().strokeBorder(preview ? .white : DeskPalette.accent, lineWidth: 2)
+                            .allowsHitTesting(false)
+                    }
                 }
-                .opacity(isEnabled ? 1 : 0.50)
-                .onHover { hovering = $0 }
+                .brightness(preview && isEnabled && hovered ? 0.04 : 0)
+                .opacity(isEnabled ? 1 : preview ? 0.78 : 0.46)
+                .onHover { hovered = $0 }
         }
+    }
+}
 
-        private var fill: Color {
-            let emphasized = isEnabled && (configuration.isPressed || hovering)
-            switch tone {
-            case .primary:
-                return emphasized ? DeskPalette.actionFill.opacity(0.85) : DeskPalette.actionFill
-            case .secondary:
-                return emphasized ? DeskDeviceHeroArtwork.controlBorder.opacity(0.55) : DeskDeviceHeroArtwork.controlFill
+struct DeskDeviceIdentity: View {
+    let name: String
+    let status: String
+    let active: Bool
+    var pending = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(active ? DeskPalette.statusLight : pending ? Color.orange : Color(white: 0.73))
+                    .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
+                Text(status)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
             }
+            .padding(.horizontal, 8)
+            .frame(height: 21)
+            .background(Color(white: 0.12), in: Capsule())
+            .overlay { Capsule().strokeBorder(.white.opacity(0.25), lineWidth: 0.5) }
+            .fixedSize()
+            Text(name)
+                .font(.system(size: 14.5, weight: .semibold))
+                .foregroundStyle(DeskPalette.ink)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(name)
+                .accessibilityAddTraits(.isHeader)
         }
     }
 }
