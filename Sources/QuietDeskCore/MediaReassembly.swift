@@ -335,6 +335,18 @@ public final class MediaFrameReassembler {
         lastAcknowledgementAt = nil
     }
 
+    /// Only a negotiated refresh on the same authenticated stream may skip a
+    /// gap. Never jump the first IDR, a decode in progress or the credit window.
+    package func resumeFromReference(_ header: MediaFrameHeader) -> Bool {
+        guard header.stream == stream, !waitingForFirstIDR, lastDecoded != nil, awaitingDecode == nil,
+              header.frameID >= expectedFrameID, header.frameID < UInt64.max,
+              header.frameID - expectedFrameID <= UInt64(limits.maximumFrames) else { return false }
+        abandon()
+        expectedFrameID = header.frameID
+        requiresRecovery = false
+        return true
+    }
+
     public func receive(_ fragment: MediaFragment, isRepair: Bool = false, interleaved: Bool = false) throws -> [MediaReceiveEvent] {
         guard fragment.header.stream == stream, !requiresRecovery else { return [] }
         let now = currentTime()
@@ -1011,6 +1023,15 @@ public final class MediaRetransmissionCache {
         highestInserted = frame.header.frameID
         if needsFirstIDR { awaitingIDR = frame.header }
         return fragments
+    }
+
+    /// The encoder has submitted a refresh referencing an already decoded
+    /// picture. Keep both sequence spaces monotonic across the abandoned range.
+    package func resumeFromReference(stream: MediaStreamID, frameID: UInt64) -> Bool {
+        guard self.stream == stream, requiresRecovery, !needsFirstIDR, frames.isEmpty,
+              nextFrameID == frameID, frameID < UInt64.max else { return false }
+        requiresRecovery = false
+        return true
     }
 
     public func frameHeader(for frameID: UInt64) -> MediaFrameHeader? {

@@ -1399,6 +1399,44 @@ private struct VideoPipelineChecks {
                         "The temporary cap overwrote a negotiated bitrate or reconfigured the encoder: \(bitrates)")
         }
 
+        run("Native LTR keeps the decoder after a missing predictive frame and ignores unconfirmed references") {
+            for codec: VideoCodec in [.h264, .hevc] {
+                if codec == .hevc && !VideoEncoder.hardwareHEVCAvailable { continue }
+                let encoder = try VideoEncoder.screen(width: 1280, height: 720, settings: .init(framesPerSecond: 30, megabits: 8), codec: codec)
+                let decoder = VideoDecoder()
+                defer { encoder.stop(); decoder.stop() }
+                guard encoder.enableLongTermReferences() else {
+                    print("SKIP LTR unsupported for \(codec)")
+                    continue
+                }
+                let ready = DispatchSemaphore(value: 0)
+                var output: Result<VideoPacket, Error>?
+                encoder.onOutput = { output = $0; ready.signal() }
+                encoder.onDropped = { _ in output = nil; ready.signal() }
+                for i: UInt32 in 1...6 {
+                    let pixels = try scrollingPixels(offset: 18 * Int(i), width: 1280, height: 720)
+                    try encoder.encode(pixels, time: CMTime(value: Int64(i), timescale: 30), sequence: i,
+                                       forceKeyFrame: i == 1 || i == 6, refreshReference: i == 4)
+                    try encoder.completePendingFrames()
+                    guard ready.wait(timeout: .now() + 4) == .success, let packet = try output?.get() else {
+                        throw VideoCheckFailure("Missing LTR output")
+                    }
+                    if i == 1 || i == 6 { try require(!encoder.canRefreshReference, "IDR inherited an old token") }
+                    if i == 3 { continue } // Lost in transit. Never acknowledge it.
+                    if i == 4 { try require(!packet.hasParameterSets, "Refresh unexpectedly needed an IDR") }
+                    var decoded = false
+                    decoder.decode(packet) { result in
+                        if case .success = result { decoded = true }
+                        ready.signal()
+                    }
+                    try require(ready.wait(timeout: .now() + 4) == .success && decoded, "Reference jump failed to decode")
+                    encoder.confirmDecodedReference(i)
+                    if i == 2 { try require(encoder.canRefreshReference, "No acknowledged reference") }
+                }
+                print("Verified native LTR for \(codec)")
+            }
+        }
+
         run("Screen encoders keep both rate windows on live updates or fall back once at setup") {
             for rejectsShort in [false, true] {
                 var windows = [[Double]]()

@@ -36,6 +36,25 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
         events.compactMap { if case .terminal(_, let sequence, _) = $0 { return sequence }; return nil }
     }
 
+    run("Reference refresh stays within a decoded stream and cannot skip an outstanding decode or restart a new epoch") {
+        try rejects { try MediaControl(.stats, sessionID: session, encodeMilliseconds: 3, referenceRefreshV1: true).validate() }
+        let first = try frame(1, idr: true), next = try frame(3)
+        let receiver = try MediaFrameReassembler(stream: stream)
+        try require(!receiver.resumeFromReference(next.header), "Refresh skipped the initial IDR")
+        _ = try receiver.receive(first)
+        try require(!receiver.resumeFromReference(next.header), "Refresh displaced a pending decode")
+        _ = receiver.decoded(first.header, success: true)
+        try require(!receiver.resumeFromReference(first.header) &&
+                    !receiver.resumeFromReference(try frame(3, stream: nextStream).header) &&
+                    !receiver.resumeFromReference(try frame(1000).header), "Stale, foreign or unbounded reference jump")
+        try require(receiver.resumeFromReference(next.header), "Valid same-stream reference was rejected")
+        try require(ready(try receiver.receive(next)).count == 1, "Refresh stayed blocked by the missing picture")
+        _ = receiver.decoded(next.header, success: true)
+        try require(!receiver.resumeFromReference(next.header), "A replay rewound the reference")
+        receiver.replaceStream(nextStream)
+        try require(!receiver.resumeFromReference(try frame(3, stream: nextStream).header), "New epoch inherited a reference")
+    }
+
     run("Original UDP timing excludes delayed repairs and preserves fragment size and payload") {
         let old = try MediaControl(.request).message()
         try require(!String(decoding: old.payload, as: UTF8.self).contains("timedFragmentsV1"), "Legacy request changed")

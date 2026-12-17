@@ -595,6 +595,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var refinement = StaticFrameRefinement()
     private var previousScreenFrame: (bytes: Int, sequence: UInt32)?
     private var scrollPatchesNegotiated = false
+    private var referencesNegotiated = false
     private var recordingRequested = false
     private var refinementTimer: DispatchSourceTimer?
     private var frameDropper = TimeBudgetFrameDropper()
@@ -1931,6 +1932,35 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
     }
 
+    func enableReferenceRefresh() {
+        queue.async { [weak self] in self?.referencesNegotiated = true }
+    }
+
+    func confirmDecodedReference(_ sequence: UInt32) {
+        queue.async { [weak self] in
+            guard let self, self.frameFlow.waiting[sequence] != nil else { return }
+            self.encoder?.confirmDecodedReference(sequence)
+        }
+    }
+
+    func refreshFromReference(_ submitted: @escaping (UInt32?) -> Void) {
+        queue.async { [weak self] in
+            guard let self, self.running, self.captureStarted, !self.sessionPaused, !self.reconfiguring,
+                  !self.frameFlow.mediaHold, !self.frameFlow.forceKeyFrame, !self.frameFlow.encodingFailed,
+                  !self.recordingRequested, self.referencesNegotiated, self.encoder?.canRefreshReference == true,
+                  self.lastCapture != nil else { submitted(nil); return }
+            // Fence stale encoder callbacks without holding the capture pump
+            // or replacing the current encoder, decoder or presentation clock.
+            self.frameFlow.cancelEncoding()
+            self.encodingTimingLock.withLock { self.encodingStarted.removeAll(); self.encodeTiming.cancel() }
+            self.frameDropper.reset()
+            self.cancelRefinement()
+            if self.latest == nil { self.latest = self.lastCapture; self.latest?.2 = nil }
+            self.pump(refreshReference: true)
+            submitted(self.frameFlow.encoding.first?.sequence)
+        }
+    }
+
     func enableScrollPatches() {
         queue.async { [weak self] in self?.scrollPatchesNegotiated = true }
     }
@@ -2295,7 +2325,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         timer.schedule(deadline: .now() + max(0.001, delay), leeway: .milliseconds(1))
     }
 
-    private func pump() {
+    private func pump(refreshReference: Bool = false) {
         guard running, !reconfiguring, !sessionPaused, !reversePlaybackGate.isSuppressed,
               !cursorGate.needsFreshFrame, !frameFlow.encodingFailed else { return }
         if !captureStarted && (encoder?.main10PQ == true || windowCaptureSignalAt != nil) { return }
@@ -2351,16 +2381,21 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         do {
             let frameBuffer = try watermark?.apply(to: latest.0) ?? latest.0
             let previous = allowsStaticRefinement && qualityProbeUntil == nil ? previousScreenFrame : nil
+            if referencesNegotiated && frame.forceKeyFrame { encoder.enableLongTermReferences() }
             try encoder.encode(frameBuffer, time: presentationTime, sequence: frame.sequence,
                                forceKeyFrame: frame.forceKeyFrame,
                                refinementPass: frame.isRefinement ? (submittedRefinementPass ?? 1) : nil,
                                previousScreenFrameBytes: previous?.bytes,
-                               scrollReferenceSequence: scrollPatchesNegotiated && !recordingRequested ? previous?.sequence : nil)
+                               scrollReferenceSequence: scrollPatchesNegotiated && !recordingRequested ? previous?.sequence : nil,
+                               refreshReference: refreshReference)
             if encoder.scrollBitrateLimit != nil { refinement.noteScroll() }
             diagnostics?.record(.encodeSubmit, since: submitTiming, kind: .video, identifier: UInt64(frame.sequence))
         } catch {
             diagnostics?.record(.encodeSubmit, since: submitTiming, kind: .video, identifier: UInt64(frame.sequence))
-            failEncoding(error)
+            if refreshReference {
+                frameFlow.cancelEncoding()
+                encodingTimingLock.withLock { encodingStarted.removeAll(); encodeTiming.cancel() }
+            } else { failEncoding(error) }
         }
     }
 

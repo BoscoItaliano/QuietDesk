@@ -23,6 +23,45 @@ public final class VideoEncoder {
     private var scrollPatches = ScreenScrollPatchEncoder()
     public var needsScrollReference: Bool { scrollPatches.needsReference }
     private var supportsScrollRateChanges = true
+    // Only VideoToolbox and the capture queue touch this table. The opaque
+    // tokens never travel on the wire or come from an acknowledgement.
+    private let referenceLock = NSLock()
+    private var pendingReferences: [(sequence: UInt32, token: NSNumber)] = []
+    private var acknowledgedReference: NSNumber?
+    private var referenceEnabled = false
+    public var canRefreshReference: Bool { referenceLock.withLock { acknowledgedReference != nil } }
+
+    @discardableResult
+    public func enableLongTermReferences() -> Bool {
+        guard let session, !main10PQ else { return false }
+        if !referenceEnabled {
+            referenceEnabled = writeProperty(session, kVTCompressionPropertyKey_EnableLTR, kCFBooleanTrue) == noErr
+        }
+        return referenceEnabled
+    }
+
+    // Called only for a positive, authenticated decode receipt. Expiration,
+    // local cancellation and reassembly receipts merely release frame credit.
+    public func confirmDecodedReference(_ sequence: UInt32) {
+        referenceLock.withLock {
+            guard let index = pendingReferences.firstIndex(where: { $0.sequence == sequence }) else { return }
+            acknowledgedReference = pendingReferences[index].token
+            pendingReferences.removeFirst(index + 1)
+        }
+    }
+
+    private func rememberReference(_ sample: CMSampleBuffer, sequence: UInt32, keyFrame: Bool) {
+        let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[CFString: Any]]
+        let token = attachments?.first?[kVTSampleAttachmentKey_RequireLTRAcknowledgementToken] as? NSNumber
+        guard token != nil || keyFrame else { return }
+        referenceLock.withLock {
+            if keyFrame { pendingReferences.removeAll(); acknowledgedReference = nil }
+            if let token {
+                if pendingReferences.count >= 32 { pendingReferences.removeFirst() }
+                pendingReferences.append((sequence, token))
+            }
+        }
+    }
     /// A transient limit in Mbps. The negotiated settings remain authoritative.
     public private(set) var scrollBitrateLimit: Int?
     public var onOutput: ((Result<VideoPacket, Error>) -> Void)?
@@ -141,7 +180,9 @@ public final class VideoEncoder {
                 let encoder = Unmanaged<VideoEncoder>.fromOpaque(context).takeUnretainedValue()
                 let sequence = UInt32(UInt(bitPattern: frameContext))
                 switch VideoEncoder.output(status: status, info: info, sample: sample, sequence: sequence, codec: encoder.codec, main10PQ: encoder.main10PQ) {
-                case .success(let packet?): encoder.onOutput?(.success(packet))
+                case .success(let packet?):
+                    if let sample { encoder.rememberReference(sample, sequence: sequence, keyFrame: packet.hasParameterSets) }
+                    encoder.onOutput?(.success(packet))
                 case .success(nil): encoder.onDropped?(sequence)
                 case .failure(let error): encoder.onOutput?(.failure(error))
                 }
@@ -375,8 +416,15 @@ public final class VideoEncoder {
     /// predictive frame size. Other sources keep the configured rate.
     public func encode(_ buffer: CVPixelBuffer, time: CMTime, sequence: UInt32, forceKeyFrame: Bool = false,
                        refinementPass: Int? = nil, previousScreenFrameBytes: Int? = nil,
-                       scrollReferenceSequence: UInt32? = nil) throws {
+                       scrollReferenceSequence: UInt32? = nil, refreshReference: Bool = false) throws {
         guard let session else { throw DeskError.invalid("编码器已停止") }
+        let reference = referenceLock.withLock { acknowledgedReference }
+        if refreshReference {
+            guard referenceEnabled, reference != nil, !forceKeyFrame, refinementPass == nil else {
+                throw DeskError.invalid("没有可用的已确认参考帧")
+            }
+            scrollPatches = ScreenScrollPatchEncoder()
+        }
         if let pass = refinementPass, !forceKeyFrame, !videoSendBacklogLimited {
             resetScrollRate()
             let boost = Self.refinementParameters(for: configuredSettings, pass: pass)
@@ -399,7 +447,7 @@ public final class VideoEncoder {
             }
             refinementBoostActive = false
         } else {
-            try updateScrollRate(buffer, time: time, previousFrameBytes: forceKeyFrame ? nil : previousScreenFrameBytes)
+            try updateScrollRate(buffer, time: time, previousFrameBytes: forceKeyFrame || refreshReference ? nil : previousScreenFrameBytes)
         }
         if let scrollReferenceSequence, let hint = scrollControl.patchHint, supportsScrollRateChanges,
            !forceKeyFrame, refinementPass == nil, codec == .hevc, chromaSubsampling == .yuv420, !main10PQ {
@@ -414,7 +462,14 @@ public final class VideoEncoder {
         } else {
             scrollPatches = ScreenScrollPatchEncoder()
         }
-        let properties = forceKeyFrame ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
+        var options: [CFString: Any] = [:]
+        if forceKeyFrame {
+            options[kVTEncodeFrameOptionKey_ForceKeyFrame] = true
+        } else if referenceEnabled, let reference {
+            options[kVTEncodeFrameOptionKey_AcknowledgedLTRTokens] = [reference]
+            if refreshReference { options[kVTEncodeFrameOptionKey_ForceLTRRefresh] = true }
+        }
+        let properties = options.isEmpty ? nil : options as CFDictionary
         let status = VTCompressionSessionEncodeFrame(session, imageBuffer: buffer, presentationTimeStamp: time,
             duration: .invalid, frameProperties: properties,
             sourceFrameRefcon: UnsafeMutableRawPointer(bitPattern: UInt(sequence)), infoFlagsOut: nil)

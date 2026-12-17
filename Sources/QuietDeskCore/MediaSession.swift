@@ -83,6 +83,11 @@ public final class MediaSession: @unchecked Sendable {
     /// support. Only a host with a registered capture callback may confirm it.
     public var acceptsScrollPatches = false
     public var onScrollPatchesNegotiated: (() -> Void)?
+    public var acceptsReferenceRefresh = false
+    public var onReferencesNegotiated: (() -> Void)?
+    public var onDecodedReference: ((UInt32) -> Void)?
+    /// Returns the exact capture sequence submitted for refresh, or nil for normal IDR recovery.
+    public var onRefreshReference: ((@escaping (UInt32?) -> Void) -> Void)?
     public var onAcknowledged: ((UInt32) -> Void)?
     public var onState: ((String) -> Void)?
     // Viewer only, on the media queue: a new transaction moves video to another path (labels match onState).
@@ -238,6 +243,11 @@ public final class MediaSession: @unchecked Sendable {
     private var datagramAudioNegotiated = false
     private var fastRecoveryNegotiated = false
     private var scrollPatchesNegotiated = false
+    private var referencesNegotiated = false
+    private static let referenceFlag: UInt8 = 0x80
+    private var referenceAttempt: (id: UUID, sequence: UInt32?)?
+    private var referenceDeadline: TimeInterval?
+    private var referenceFrame: MediaFrameHeader?
     private var advertisedReceiveFrameWindow: Int?
     private var lastReportedReceiveWindow: Int?
     private var hasMeasuredRoundTrip = false
@@ -434,7 +444,8 @@ public final class MediaSession: @unchecked Sendable {
                                               fastRecovery: true,
                                               scrollPatchV1: self.acceptsScrollPatches ? true : nil,
                                               peerAssistV1: self.relayRoutingEnabled && self.udpEnabled ? true : nil,
-                                              reliableInputV1: true, timedFragmentsV1: true, interleavedFECV1: true))
+                                              reliableInputV1: true, timedFragmentsV1: true, interleavedFECV1: true,
+                                              referenceRefreshV1: self.acceptsReferenceRefresh ? true : nil))
                 self.onState?("正在优化传输")
             }
         }
@@ -897,6 +908,9 @@ public final class MediaSession: @unchecked Sendable {
             datagramAudioNegotiated = value.datagramAudio == true
             fastRecoveryNegotiated = value.fastRecovery == true
             scrollPatchesNegotiated = value.scrollPatchV1 == true && onScrollPatchesNegotiated != nil
+            referencesNegotiated = value.referenceRefreshV1 == true && onRefreshReference != nil
+                && onDecodedReference != nil && onReferencesNegotiated != nil
+            if referencesNegotiated { onReferencesNegotiated?() }
             advertisedReceiveFrameWindow = value.receiveFrameWindow
             let identifier = UUID(), token = try randomBytes(32), sessionKey = try randomBytes(32)
             sessionID = identifier; bindingToken = token; datagramKey = sessionKey
@@ -933,6 +947,7 @@ public final class MediaSession: @unchecked Sendable {
             datagramAudioNegotiated = value.datagramAudio == true
             fastRecoveryNegotiated = value.fastRecovery == true
             scrollPatchesNegotiated = value.scrollPatchV1 == true && acceptsScrollPatches
+            referencesNegotiated = acceptsReferenceRefresh && value.referenceRefreshV1 == true
             refreshInteractiveDatagramAvailability()
             fallbackAt = SessionClock.now + Self.initialVideoTimeout
             openAuxiliary(.video); openAuxiliary(.bulk)
@@ -989,6 +1004,7 @@ public final class MediaSession: @unchecked Sendable {
                 sendTransaction(.abort, Transaction(id: id, stream: stream, path: path, started: SessionClock.now))
                 return
             }
+            resetReferenceAttempt()
             transportEpoch = transport; codecEpoch = codec
             recoveryHold = true
             var pending = Transaction(id: id, stream: stream, path: path, started: deliveryTime(for: path))
@@ -1213,7 +1229,8 @@ public final class MediaSession: @unchecked Sendable {
                                  scrollPatchV1: scrollPatchesNegotiated ? true : nil,
                                  peerAssistV1: peerAssistV1Negotiated ? true : nil,
                                  reliableInputV1: reliableInputNegotiated ? true : nil, timedFragmentsV1: timedFragments ? true : nil,
-                                 interleavedFECV1: interleavedFEC ? true : nil))
+                                 interleavedFECV1: interleavedFEC ? true : nil,
+                                 referenceRefreshV1: referencesNegotiated ? true : nil))
     }
 
     private func openAuxiliary(_ role: MediaChannelRole) {
@@ -1411,7 +1428,13 @@ public final class MediaSession: @unchecked Sendable {
     }
 
     private func receiveDatagram(_ data: Data) {
-        guard let kind = data.first else { return }
+        guard let rawKind = data.first else { return }
+        let refresh = rawKind & Self.referenceFlag != 0
+        let kind = rawKind & ~Self.referenceFlag
+        if refresh {
+            guard referencesNegotiated, side == .viewer, active?.path == .udp, transaction == nil,
+                  kind == 3 || kind == Self.repairedFragmentKind || kind == Self.interleavedFragmentKind else { return }
+        }
         observeLocalScheduling()
         do {
             switch kind {
@@ -1453,6 +1476,13 @@ public final class MediaSession: @unchecked Sendable {
                 guard side == .viewer, udpVerified, !striped || interleavedFEC else { return }
                 let fragment = try MediaFragment.decode(Data(data.dropFirst()))
                 guard fragment.header.stream == expectedStream else { return }
+                if refresh, referenceFrame != fragment.header {
+                    guard referenceFrame == nil, decoding.isEmpty,
+                          receiver?.resumeFromReference(fragment.header) == true else { return }
+                    referenceDeadline = nil
+                    referenceFrame = fragment.header
+                    reassembledLocally.removeAll()
+                }
                 samplePackets += 1; sampleBytes += data.count; lastVideoAt = SessionClock.now
                 handleReceiveEvents(try receiver?.receive(fragment, isRepair: kind == Self.repairedFragmentKind, interleaved: striped) ?? [])
                 scheduleReceiverPoll()
@@ -1811,6 +1841,16 @@ public final class MediaSession: @unchecked Sendable {
         guard side == .host, !stopped else { return }
         observeLocalScheduling()
         guard !paused, !configurationSuspended, hostAllowsSensitiveTraffic?() ?? true else { onAcknowledged?(packet.sequence); return }
+        if let attempt = referenceAttempt {
+            guard attempt.sequence == packet.sequence else { onAcknowledged?(packet.sequence); return }
+            referenceAttempt = nil; referenceDeadline = nil
+            guard !packet.isScrollPatch, transaction == nil, let active, active.path == .udp, udpVerified,
+                  cache?.resumeFromReference(stream: active.stream, frameID: nextFrameID) == true else {
+                onAcknowledged?(packet.sequence); requestRecovery(); return
+            }
+            recoveryHold = false
+            referenceFrame = MediaFrameHeader(stream: active.stream, frameID: nextFrameID, isIDR: packet.hasParameterSets)
+        }
         if recoveryHold, transaction == nil { onAcknowledged?(packet.sequence); requestRecovery(); return }
         if packet.isScrollPatch && (!scrollPatchesNegotiated || active == nil || transaction != nil) {
             onAcknowledged?(packet.sequence)
@@ -1928,7 +1968,10 @@ public final class MediaSession: @unchecked Sendable {
                 }
             case .feedback(let feedback):
                 if feedback.kind == .reassembled { reassembledLocally.insert(feedback.header) }
-                if feedback.kind == .decoded { reassembledLocally.remove(feedback.header) }
+                if feedback.kind == .decoded {
+                    reassembledLocally.remove(feedback.header)
+                    if referenceFrame == feedback.header { referenceFrame = nil }
+                }
                 // The reassembler owns this wait, so late, repeated or expired fragments cannot leave stale timing.
                 if feedback.kind == .reassembled, let waited = receiver?.collectionDuration(of: feedback.header) {
                     if !feedback.header.isIDR, timedFragments, let delay = receiver?.originalQueueDelay(of: feedback.header) {
@@ -1951,7 +1994,41 @@ public final class MediaSession: @unchecked Sendable {
                 let deliveryFailed = (udp || hasDeliveryFailureEvidence) && !decoderFailure && !reassembledLocally.contains(header)
                 reassembledLocally.remove(header)
                 if transaction?.stream == header.stream { abortTransaction(retry: true, mediaFailure: deliveryFailed) }
-                else { requestRecovery(mediaFailure: deliveryFailed) }
+                else if deliveryFailed, canRefresh(header), decoding.isEmpty {
+                    // The expired feedback already asks the sender to repair the
+                    // chain. A lost request or absent token must never stall it.
+                    referenceDeadline = mediaTime + referenceTimeout
+                } else { requestRecovery(mediaFailure: deliveryFailed) }
+            }
+        }
+    }
+
+    private var referenceTimeout: TimeInterval { min(1, max(0.35, udpDeliveryRoundTrip * 2 + 0.1)) }
+
+    private func resetReferenceAttempt() {
+        referenceAttempt = nil; referenceDeadline = nil; referenceFrame = nil
+    }
+
+    private func canRefresh(_ header: MediaFrameHeader) -> Bool {
+        referencesNegotiated && !header.isIDR && !stopped && !paused && !configurationSuspended
+            && active?.stream == header.stream && active?.path == .udp && udpVerified && transaction == nil
+            && referenceFrame == nil && referenceAttempt == nil && referenceDeadline == nil
+    }
+
+    private func requestReference(_ header: MediaFrameHeader) {
+        guard canRefresh(header), let onRefreshReference else { requestRecovery(mediaFailure: true); return }
+        let id = UUID()
+        referenceAttempt = (id, nil)
+        referenceDeadline = mediaTime + referenceTimeout
+        onRefreshReference { [weak self] sequence in
+            self?.queue.async { [weak self] in
+                guard let self, !self.stopped, self.referenceAttempt?.id == id else { return }
+                guard let sequence else {
+                    self.resetReferenceAttempt()
+                    self.requestRecovery(mediaFailure: true)
+                    return
+                }
+                self.referenceAttempt?.sequence = sequence
             }
         }
     }
@@ -1971,7 +2048,11 @@ public final class MediaSession: @unchecked Sendable {
                 discardQueued(header)
                 originalSubmittedCounts.removeValue(forKey: header)
                 deliverySentAt.removeValue(forKey: header)
-                if reason == .decoded { reassembledAtPeer.remove(header) }
+                if reason == .decoded {
+                    reassembledAtPeer.remove(header)
+                    if referencesNegotiated { onDecodedReference?(sequence) }
+                    if header == referenceFrame { referenceFrame = nil }
+                }
                 onAcknowledged?(sequence)
             case .retransmit(let fragments):
                 enqueue(fragments, repair: true)
@@ -1982,6 +2063,7 @@ public final class MediaSession: @unchecked Sendable {
                     : hasDeliveryFailureEvidence && (pending?.frameSubmitted ?? true)
                 let deliveryFailed = submitted && !reassembledAtPeer.contains(header)
                 if pending != nil { abortTransaction(retry: true, mediaFailure: deliveryFailed) }
+                else if deliveryFailed && canRefresh(header) { requestReference(header) }
                 else { requestRecovery(mediaFailure: deliveryFailed) }
                 reassembledAtPeer.removeAll()
             }
@@ -2082,6 +2164,7 @@ public final class MediaSession: @unchecked Sendable {
     private func requestRecovery(mediaFailure: Bool = false) {
         guard negotiated, !stopped, !paused, !configurationSuspended, transaction == nil, pendingReliableSwitch == nil,
               SessionClock.now - requestedRecoveryAt >= 0.25 else { return }
+        resetReferenceAttempt()
         requestedRecoveryAt = SessionClock.now
         diagnostics?.recordValue(.mediaRecovery, 1, kind: .mediaFrame)
         if side == .viewer {
@@ -2148,7 +2231,8 @@ public final class MediaSession: @unchecked Sendable {
         let striped = !repair && interleavedFEC && fecBlocks.count > 1
         func appendOriginal(_ fragment: MediaFragment, prefix: Int) {
             var data = Data(capacity: 1 + MediaFragment.encodedHeaderBytes + fragment.payload.count)
-            data.append(striped ? Self.interleavedFragmentKind : kindByte)
+            let kind = striped ? Self.interleavedFragmentKind : kindByte
+            data.append(referenceFrame == fragment.header ? kind | Self.referenceFlag : kind)
             data.append(fragment.encode())
             encoded.append(Datagram(header: fragment.header, fragmentIndex: fragment.fragmentIndex, data: data, repair: repair,
                                     completesOriginals: !repair && prefix == Int(fragment.fragmentCount), submittedPrefix: prefix))
@@ -2350,6 +2434,7 @@ public final class MediaSession: @unchecked Sendable {
     }
 
     private func clearDatagrams() {
+        resetReferenceAttempt()
         if decodeWindowEnabled, !stopped {
             decodeWindow = MediaDecodeWindow()
             refreshHostFrameWindow()
@@ -2438,6 +2523,10 @@ public final class MediaSession: @unchecked Sendable {
             perform(reliableInputSender.tick(now: now, datagramsAvailable: reliableInputDatagramsAvailable, roundTrip: roundTrip))
         }
         guard negotiated, !paused, !configurationSuspended else { return }
+        if let referenceDeadline, mediaTime >= referenceDeadline {
+            resetReferenceAttempt()
+            requestRecovery(mediaFailure: true)
+        }
         if udpPeer != nil, SessionClock.uptime - lastPingAt >= (transaction?.awaitingLiveness == true ? Self.fastRequestInterval : 0.2) { sendPing() }
         if side == .viewer, let pending = transaction, pending.fast, pending.path == .udp, !pending.hostReady,
            pending.stage == .ready, receiver?.pendingFrameCount == 0, pending.requestSends < Self.maximumFastRequests,

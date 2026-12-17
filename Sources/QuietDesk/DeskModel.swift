@@ -4639,6 +4639,12 @@ final class DeskModel: ObservableObject, Identifiable {
                         media.onProduceRecoveryFrame = { [weak streamer] in streamer?.produceMediaRecoveryFrame() }
                         if !applicationOnly, roomID == nil {
                             media.onScrollPatchesNegotiated = { [weak streamer] in streamer?.enableScrollPatches() }
+                            media.onReferencesNegotiated = { [weak streamer] in streamer?.enableReferenceRefresh() }
+                            media.onDecodedReference = { [weak streamer] in streamer?.confirmDecodedReference($0) }
+                            media.onRefreshReference = { [weak streamer] submitted in
+                                guard let streamer else { submitted(nil); return }
+                                streamer.refreshFromReference(submitted)
+                            }
                         }
                         media.onResumeFrames = { [weak streamer] in streamer?.resumeMediaFrames() }
                         media.onAcknowledged = { [weak streamer] in streamer?.acknowledge($0) }
@@ -6194,6 +6200,7 @@ final class DeskModel: ObservableObject, Identifiable {
                                             relayRouting: relayRouting,
                                             relayedDatagram: viewer.usesRelayControl, outboundProxy: viewer.directProxy)
         media.acceptsScrollPatches = true
+        media.acceptsReferenceRefresh = true
         media.diagnostics = performanceDiagnostics
         if let diagnostics = connectionDiagnostics {
             media.onDiagnosticVideoPath = { diagnostics.setVideoPath($0, on: channel) }
