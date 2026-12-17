@@ -357,6 +357,10 @@ impl Chrome {
         client
     }
 
+    fn has_menu(button: HWND) -> bool {
+        matches!(unsafe { GetDlgCtrlID(button) } as usize, TOOL_DISPLAY | TOOL_QUALITY | TOOL_INPUT | TOOL_CLIPBOARD | TOOL_MORE | TOOL_SETTINGS)
+    }
+
     fn label_width(&self, button: HWND) -> i32 {
         unsafe {
             let mut label = [0u16; 32];
@@ -380,7 +384,7 @@ impl Chrome {
             }
             SelectObject(dc, font);
             ReleaseDC(Some(button), dc);
-            width
+            width + if Self::has_menu(button) { self.theme.menu_indicator_width() } else { 0 }
         }
     }
 
@@ -749,7 +753,7 @@ impl Chrome {
     pub(super) fn draw_button(&self, item: &DRAWITEMSTRUCT) -> bool {
         let inset = if self.compact.get() { COMPACT_INSET } else { BUTTON_INSET };
         if item.hwndItem == self.pin_button {
-            self.theme.draw_padded_button(item, ButtonKind::Tool { selected: self.full_screen_pinned, icon: None }, inset);
+            self.theme.draw_padded_button(item, ButtonKind::Tool { selected: self.full_screen_pinned, icon: None }, inset, false);
             return true;
         }
         let Some(index) = self.buttons.iter().position(|&button| button == item.hwndItem) else {
@@ -764,7 +768,7 @@ impl Chrome {
         } else {
             ButtonKind::Tool { selected: false, icon }
         };
-        self.theme.draw_padded_button(item, kind, inset);
+        self.theme.draw_padded_button(item, kind, inset, Self::has_menu(item.hwndItem));
         true
     }
 
@@ -958,6 +962,24 @@ mod tests {
             assert_eq!(unsafe { GetMenuState(chrome.input.0, id as u32, MF_BYCOMMAND) } & (MF_GRAYED.0 | MF_DISABLED.0), 0);
         }
         unsafe { DestroyWindow(parent) }.unwrap();
+    }
+
+    #[test]
+    fn only_popup_buttons_have_a_drawn_chevron() {
+        unsafe {
+            let instance = HINSTANCE(GetModuleHandleW(None).unwrap().0);
+            let parent = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 100, 100, None, None, None, None).unwrap();
+            let chrome = Chrome::new(parent, instance, 96, false).unwrap();
+            let display = Rc::new(Popup::new().unwrap());
+            for button in chrome.buttons.into_iter().chain([chrome.pin_button]) {
+                let id = GetDlgCtrlID(button) as usize;
+                assert_eq!(Chrome::has_menu(button), chrome.popup(id, &display).is_some());
+                let mut label = [0u16; 32];
+                let length = GetWindowTextW(button, &mut label) as usize;
+                assert!(!label[..length].contains(&('▾' as u16)));
+            }
+            DestroyWindow(parent).unwrap();
+        }
     }
 
     #[test]

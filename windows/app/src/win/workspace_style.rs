@@ -513,18 +513,22 @@ impl Theme {
     }
 
     pub(super) fn draw_button(&self, item: &DRAWITEMSTRUCT, kind: ButtonKind) {
-        self.draw_padded_button(item, kind, 10);
+        self.draw_padded_button(item, kind, 10, false);
     }
 
-    pub(super) fn draw_padded_button(&self, item: &DRAWITEMSTRUCT, kind: ButtonKind, inset: i32) {
+    pub(super) fn draw_padded_button(&self, item: &DRAWITEMSTRUCT, kind: ButtonKind, inset: i32, menu: bool) {
         let length = unsafe { GetWindowTextLengthW(item.hwndItem) } as usize;
         let mut label = vec![0; length + 1];
         let length = unsafe { GetWindowTextW(item.hwndItem, &mut label) } as usize;
-        self.paint_item(item, &mut label[..length], kind, inset);
+        self.paint_item(item, &mut label[..length], kind, inset, menu);
     }
 
-    // DrawText can select a fallback glyph for the menu triangle. Measure
-    // with the same formatter used to paint it, including in Latin labels.
+    // Keep the chevron independent of symbol coverage in the user's UI font.
+    pub(super) fn menu_indicator_width(&self) -> i32 {
+        self.scale(12)
+    }
+
+    // Measure with the same formatter used to paint the label.
     pub(super) fn button_text_width(dc: HDC, label: &mut [u16]) -> i32 {
         if label.is_empty() {
             return 0;
@@ -568,7 +572,7 @@ impl Theme {
             return;
         }
         let mut label: Vec<u16> = label.encode_utf16().collect();
-        self.paint_item(item, &mut label, ButtonKind::Navigation { selected: false, icon: Some(NavigationIcon::Computer) }, 10);
+        self.paint_item(item, &mut label, ButtonKind::Navigation { selected: false, icon: Some(NavigationIcon::Computer) }, 10, false);
     }
 
     /// Two-line account device row: icon tile, name with a 本机 tag, details, and a status pill on the right.
@@ -675,7 +679,7 @@ impl Theme {
         }
     }
 
-    fn paint_item(&self, item: &DRAWITEMSTRUCT, label: &mut [u16], kind: ButtonKind, inset: i32) {
+    fn paint_item(&self, item: &DRAWITEMSTRUCT, label: &mut [u16], kind: ButtonKind, inset: i32, menu: bool) {
         let dc = item.hDC;
         let palette = &self.palette;
         let has_state = |flag: ODS_FLAGS| item.itemState.0 & flag.0 != 0;
@@ -835,7 +839,8 @@ impl Theme {
         round_box(dc, &bounds, diameter, fill, outline);
 
         let text = if enabled { text } else { palette.disabled };
-        let mut text_bounds = RECT { left: bounds.left + self.scale(inset), right: bounds.right - self.scale(inset), ..bounds };
+        let marker = if menu { self.menu_indicator_width() } else { 0 };
+        let mut text_bounds = RECT { left: bounds.left + self.scale(inset), right: bounds.right - self.scale(inset) - marker, ..bounds };
         unsafe {
             let saved = SaveDC(dc);
             SelectObject(dc, self.font(role).into());
@@ -851,10 +856,10 @@ impl Theme {
                 let icon_and_gap = self.scale(if label.is_empty() { 14 } else { 20 });
                 let mut icon_left = text_bounds.left;
                 if align == DT_CENTER {
-                    let width = bounds.right - bounds.left;
+                    let width = bounds.right - bounds.left - marker;
                     let text_space = (width - self.scale(12)).max(0);
                     let group_width = (text_width + icon_and_gap).min(text_space.max(self.scale(14)));
-                    icon_left = (bounds.left + bounds.right - group_width) / 2;
+                    icon_left = (bounds.left + bounds.right - marker - group_width) / 2;
                 }
                 let icon_color =
                     if enabled && !hot && !palette.high_contrast && matches!(kind, ButtonKind::Navigation { selected: false, .. }) { secondary } else { text };
@@ -874,6 +879,16 @@ impl Theme {
             };
             if !label.is_empty() && text_bounds.right > text_bounds.left {
                 DrawTextW(dc, label, &mut text_bounds, text_align | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            }
+            if menu {
+                let x = text_bounds.right + self.scale(7);
+                let y = (bounds.top + bounds.bottom) / 2;
+                let (radius, half) = (self.scale(3), self.scale(1));
+                // Polyline excludes the final point.
+                let chevron = [POINT { x: x - radius, y: y - half }, POINT { x, y: y + radius - half }, POINT { x: x + radius + 1, y: y - half - 1 }];
+                self.outline(dc, text, 1, || {
+                    let _ = Polyline(dc, &chevron);
+                });
             }
             if matches!(kind, ButtonKind::Tab { selected: true }) && enabled && !palette.high_contrast {
                 let width = text_width.min((bounds.right - bounds.left - self.scale(20)).max(0));
@@ -1070,7 +1085,7 @@ mod tests {
             let previous = SelectObject(dc, bitmap.into());
             let item = DRAWITEMSTRUCT { hDC: dc, rcItem: RECT { left: 0, top: 0, right: 100, bottom: 28 }, ..Default::default() };
             let samples = [(true, false), (false, false), (false, true)].map(|(display, disconnect)| {
-                theme.paint_item(&item, &mut [], ButtonKind::SessionTool { icon: None, display, disconnect }, 6);
+                theme.paint_item(&item, &mut [], ButtonKind::SessionTool { icon: None, display, disconnect }, 6, false);
                 (GetPixel(dc, 0, 0), GetPixel(dc, 50, 14))
             });
             SelectObject(dc, previous);
