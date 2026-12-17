@@ -16,6 +16,7 @@ struct VideoFrameFlow {
         let sequence: UInt32
         let startedAt: TimeInterval
         let forceKeyFrame: Bool
+        let recoveringDrops: Bool
         let isRefinement: Bool
     }
     struct Completion {
@@ -30,9 +31,13 @@ struct VideoFrameFlow {
     private(set) var encoding: [Encoding] = []
     private var completed: [UInt32: Completion] = [:]
     private(set) var waiting: [UInt32: TimeInterval] = [:]
-    private(set) var forceKeyFrame = true
+    private var requiredKeyFrame = true
+    private var recoveringDrops = false
+    var forceKeyFrame: Bool { requiredKeyFrame || recoveringDrops }
     private(set) var encodingFailed = false
     private var consecutiveDrops = 0
+    private var lastOutputAt: TimeInterval?
+    private var lastKeyFrameAt: TimeInterval?
     private(set) var mediaHold = false
     private(set) var mediaRecoveryFrameEncoded = false
     private var mediaRecoveryRequested = false
@@ -59,9 +64,12 @@ struct VideoFrameFlow {
               !isRefinement || encoding.isEmpty,
               !mediaHold || mediaRecoveryRequested else { return nil }
         repeat { sequence &+= 1 } while waiting[sequence] != nil || encoding.contains(where: { $0.sequence == sequence })
-        let frame = Encoding(sequence: sequence, startedAt: now, forceKeyFrame: forceKeyFrame, isRefinement: isRefinement)
+        let frame = Encoding(sequence: sequence, startedAt: now, forceKeyFrame: forceKeyFrame,
+                             recoveringDrops: recoveringDrops && !requiredKeyFrame, isRefinement: isRefinement)
         encoding.append(frame)
-        forceKeyFrame = false
+        if frame.recoveringDrops { lastKeyFrameAt = now }
+        requiredKeyFrame = false
+        recoveringDrops = false
         if mediaHold { mediaRecoveryRequested = false }
         return frame
     }
@@ -80,8 +88,13 @@ struct VideoFrameFlow {
     }
 
     mutating func encoded(_ number: UInt32, at now: TimeInterval) -> Bool {
-        guard encoding.first?.sequence == number else { return false }
+        guard let frame = encoding.first, frame.sequence == number else { return false }
         encoding.removeFirst(); completed.removeValue(forKey: number)
+        lastOutputAt = now
+        if frame.forceKeyFrame { lastKeyFrameAt = now }
+        // A second reservation may already have produced a good prediction.
+        // It can cancel a speculative repair, never an explicit keyframe.
+        recoveringDrops = false
         consecutiveDrops = 0
         waiting[number] = now
         if mediaHold { mediaRecoveryFrameEncoded = true }
@@ -92,20 +105,32 @@ struct VideoFrameFlow {
         guard let frame = encoding.first, frame.sequence == number else { return false }
         encoding.removeFirst(); completed.removeValue(forKey: number)
         consecutiveDrops = min(consecutiveDrops + 1, 3)
-        forceKeyFrame = forceKeyFrame || frame.forceKeyFrame || consecutiveDrops >= 3
+        // A VT rate-control drop creates no missing reference at the viewer.
+        // Give predictions a chance to resume. Repeated large IDRs otherwise
+        // consume the entire one-second rate window and cause more drops.
+        if frame.forceKeyFrame {
+            if !frame.recoveringDrops { requiredKeyFrame = true }
+        } else if consecutiveDrops >= 3,
+                  lastOutputAt.map({ frame.startedAt - $0 >= 0.20 }) ?? true,
+                  lastKeyFrameAt.map({ frame.startedAt - $0 >= 1 }) ?? true {
+            recoveringDrops = true
+        }
         if mediaHold { mediaRecoveryRequested = true }
         return true
     }
 
     mutating func acknowledge(_ number: UInt32) -> Bool { waiting.removeValue(forKey: number) != nil }
-    mutating func requestKeyFrame() { forceKeyFrame = true }
+    mutating func requestKeyFrame() { requiredKeyFrame = true }
     mutating func cancelEncoding() { encoding.removeAll(); completed.removeAll() }
     mutating func failEncoding() { cancelEncoding(); encodingFailed = true }
 
     mutating func prepareMediaRecovery() {
         cancelEncoding(); encodingFailed = false
         waiting.removeAll()
-        forceKeyFrame = true
+        requiredKeyFrame = true
+        recoveringDrops = false
+        lastOutputAt = nil
+        lastKeyFrameAt = nil
         consecutiveDrops = 0
         mediaHold = true
         mediaRecoveryRequested = false
@@ -2389,7 +2414,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                                previousScreenFrameBytes: previous?.bytes,
                                scrollReferenceSequence: scrollPatchesNegotiated && !recordingRequested ? previous?.sequence : nil,
                                refreshReference: refreshReference,
-                               recoveryFrame: frameFlow.mediaHold && frame.sequence > 1 && adaptiveScreen,
+                               recoveryFrame: adaptiveScreen && (frame.recoveringDrops || (frameFlow.mediaHold && frame.sequence > 1)),
                                paceScreenMotion: adaptiveScreen)
             if encoder.scrollBitrateLimit != nil { refinement.noteScroll() }
             diagnostics?.record(.encodeSubmit, since: submitTiming, kind: .video, identifier: UInt64(frame.sequence))

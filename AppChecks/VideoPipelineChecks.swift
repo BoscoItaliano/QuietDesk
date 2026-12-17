@@ -165,7 +165,7 @@ private struct VideoPipelineChecks {
             try require(next?.forceKeyFrame == true, "The replacement keyframe was lost after a normal encoder drop")
         }
 
-        run("Three consecutive drops request a keyframe and successful output resets the streak") {
+        run("Three sustained drops request a keyframe and successful output resets the streak") {
             var flow = VideoFrameFlow()
             let first = flow.begin(at: 0)!
             _ = flow.encoded(first.sequence, at: 0)
@@ -182,6 +182,55 @@ private struct VideoPipelineChecks {
             let normal = flow.begin(at: 5)!
             _ = flow.dropped(normal.sequence)
             try require(!flow.forceKeyFrame, "A successful output did not reset the drop streak")
+        }
+
+        run("Brief VT drops and recent keyframes do not create a repeating IDR cycle") {
+            var flow = predictiveFlow()
+            let good = flow.begin(at: 2)!
+            _ = flow.encoded(good.sequence, at: 2)
+            _ = flow.acknowledge(good.sequence)
+            for tick in 1...5 {
+                let frame = flow.begin(at: 2 + Double(tick) / 30)!
+                try require(!frame.forceKeyFrame, "A short rate-control gap forced an IDR")
+                _ = flow.dropped(frame.sequence)
+            }
+            let late = flow.begin(at: 2.25)!
+            _ = flow.dropped(late.sequence)
+            let automatic = flow.begin(at: 2.3)!
+            try require(automatic.forceKeyFrame && automatic.recoveringDrops, "A persistent stall lost its recovery")
+            _ = flow.encoded(automatic.sequence, at: 2.31)
+            _ = flow.acknowledge(automatic.sequence)
+            for tick in 1...30 {
+                let frame = flow.begin(at: 2.31 + Double(tick) / 30 + 0.001)!
+                try require(!frame.forceKeyFrame, "Forced a second IDR inside the rate window")
+                _ = flow.dropped(frame.sequence)
+            }
+            let retry = flow.begin(at: 3.4)!
+            try require(retry.recoveringDrops, "A prolonged stall never retried")
+            _ = flow.dropped(retry.sequence)
+            try require(!flow.forceKeyFrame, "A dropped speculative IDR retried immediately")
+            flow.requestKeyFrame()
+            let mandatory = flow.begin(at: 3.41)!
+            try require(mandatory.forceKeyFrame && !mandatory.recoveringDrops, "Explicit IDR was throttled")
+            _ = flow.dropped(mandatory.sequence)
+            try require(flow.forceKeyFrame, "Lost the replacement of a mandatory IDR")
+        }
+
+        run("A successful second reservation clears speculative recovery but not a required IDR") {
+            for required in [false, true] {
+                var flow = predictiveFlow()
+                for i in 1...2 {
+                    let frame = flow.begin(at: Double(i))!
+                    _ = flow.dropped(frame.sequence)
+                }
+                let third = flow.begin(at: 3, maximumConcurrentEncodes: 2)!
+                let fourth = flow.begin(at: 3.02, maximumConcurrentEncodes: 2)!
+                _ = flow.dropped(third.sequence)
+                try require(flow.forceKeyFrame, "Missing speculative IDR")
+                if required { flow.requestKeyFrame() }
+                _ = flow.encoded(fourth.sequence, at: 3.04)
+                try require(flow.forceKeyFrame == required, "A later prediction cleared the wrong keyframe request")
+            }
         }
 
         run("An unrelated drop cannot release the active encoder or overwrite a keyframe request") {
