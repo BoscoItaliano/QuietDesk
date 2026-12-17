@@ -40,19 +40,21 @@ enum DeskPalette {
     static let ink = adaptive(0x1D1D1F, 0xF5F5F7, contrast: 0x0E1318)
     static let secondary = adaptive(0x53555B, 0xC0C2C8, contrast: 0x333D47)
     static let muted = adaptive(0x65686F, 0xABAEB6, contrast: 0x46505B)
-    static let canvasBackground = adaptive(0xFCFCFD, 0x1C1C1E, contrast: 0xF0F2F7, darkContrast: 0x151626)
+    static let canvasBackground = adaptive(0xFFFFFF, 0x1E1E20, contrast: 0xFFFFFF, darkContrast: 0x151626)
     static let cardBackground = adaptive(0xFFFFFF, 0x262628, contrast: 0xFFFFFF, darkContrast: 0x222439)
     static let sidebarBackground = adaptive(0xF5F5F6, 0x242426, contrast: 0xE5E7F0, darkContrast: 0x1C1E31)
     static let insetBackground = adaptive(0xF7F7F8, 0x212123, contrast: 0xECEEF5, darkContrast: 0x181A2B)
     static let subtleFill = adaptive(0xECECEE, 0x343437, contrast: 0xDDE1F0, darkContrast: 0x383D5B)
-    static let selection = adaptive(0xDFEEFF, 0x193A60, contrast: 0xCEDFFF, darkContrast: 0x365884)
-    static let hairline = adaptive(0xE5E5E7, 0x3E3E42, contrast: 0x98A0BB, darkContrast: 0x7883A6)
-    static let sidebarSelection = adaptive(0xDFDFE1, 0x424245, contrast: 0xC7C7CC, darkContrast: 0x57575B)
-    static let toolbarBackground = adaptive(0xE4E7EA, 0x303033, contrast: 0xDADDE0, darkContrast: 0x1B1B1D)
+    static let selection = adaptive(0xEBF4FF, 0x193A60, contrast: 0xCEDFFF, darkContrast: 0x365884)
+    static let hairline = adaptive(0xE5E5E7, 0x38383C, contrast: 0x98A0BB, darkContrast: 0x7883A6)
+    static let sidebarSelection = adaptive(0xE5E5E7, 0x3A3A3D, contrast: 0xC7C7CC, darkContrast: 0x57575B)
+    static let toolbarBackground = adaptive(0xECECED, 0x2C2C2E, contrast: 0xDADDE0, darkContrast: 0x1B1B1D)
+    static let onlinePillBackground = adaptive(0x1D1D1F, 0x111113, contrast: 0x000000, darkContrast: 0x000000)
+    static let keycapBackground = adaptive(0xE8F1FC, 0x1E3554, contrast: 0xD3E5FF, darkContrast: 0x274772)
     static let statusLight = adaptive(0x28C65C, 0x38D977, contrast: 0x007A30)
     static let emerald = adaptive(0x067448, 0x82E1BD, contrast: 0x0B5E3C)
     static let amber = adaptive(0x805311, 0xFFCE89, contrast: 0x753F05)
-    static let coral = adaptive(0xB12834, 0xFF9DAB, contrast: 0x941E28)
+    static let coral = adaptive(0xD93025, 0xFF6961, contrast: 0xB31412, darkContrast: 0xFF9DAB)
 
     private static func adaptive(
         _ light: UInt32, _ dark: UInt32, contrast: UInt32? = nil, darkContrast: UInt32? = nil
@@ -532,5 +534,132 @@ struct DeskSettingsRow<Value: View>: View {
         }
         .padding(.vertical, 7)
         .frame(minHeight: 38)
+    }
+}
+
+struct DeskKeycapTokens: View {
+    let tokens: [String]
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(Array(tokens.enumerated()), id: \.offset) { _, token in
+                Text(token)
+                    .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                    .foregroundStyle(DeskPalette.accent)
+                    .padding(.horizontal, 7)
+                    .frame(minWidth: 24, minHeight: 22)
+                    .background(DeskPalette.keycapBackground, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            }
+        }
+    }
+}
+
+struct DeskTopBarIconButton: View {
+    let title: String
+    let symbol: String
+    var badgeCount: Int = 0
+    var active: Bool = false
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 14, weight: .regular))
+                .foregroundStyle(active ? DeskPalette.accent : DeskPalette.secondary)
+                .frame(width: 30, height: 28)
+                .background(
+                    hovered ? DeskPalette.subtleFill.opacity(0.85) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .contentShape(Rectangle())
+                .overlay(alignment: .topTrailing) {
+                    if badgeCount > 0 {
+                        Text(badgeCount > 9 ? "9+" : String(badgeCount))
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 3.5)
+                            .frame(minWidth: 13, minHeight: 13)
+                            .background(DeskPalette.actionFill, in: Capsule())
+                            .offset(x: 2, y: -1)
+                            .allowsHitTesting(false)
+                    }
+                }
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .help(title)
+        .accessibilityLabel(title)
+    }
+}
+
+struct DeskControlledBanner: View {
+    let badge: String
+    let summary: String
+    let detail: String?
+    let actionTitle: String
+    let action: () -> Void
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    Image(systemName: "desktopcomputer")
+                        .font(.system(size: 12.5, weight: .semibold))
+                    Text(badge)
+                        .font(.system(size: 12.5, weight: .semibold))
+                }
+                .foregroundStyle(DeskPalette.accent)
+                Text("·")
+                    .foregroundStyle(DeskPalette.accent.opacity(0.55))
+                Text(summary)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(DeskPalette.ink)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Button(actionTitle, action: action)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(DeskPalette.ink)
+                    .padding(.horizontal, 12)
+                    .frame(height: 26)
+                    .background(DeskPalette.cardBackground, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(DeskPalette.hairline, lineWidth: 0.9)
+                    }
+                    .buttonStyle(.plain)
+                if detail != nil {
+                    Button {
+                        withAnimation(.snappy(duration: 0.16)) { expanded.toggle() }
+                    } label: {
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(DeskPalette.secondary)
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(expanded ? "收起详情" : "展开详情")
+                    .accessibilityLabel(expanded ? "收起详情" : "展开详情")
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 9)
+
+            if expanded, let detail {
+                Divider().overlay(DeskPalette.accent.opacity(0.14))
+                Text(detail)
+                    .font(.system(size: 12))
+                    .foregroundStyle(DeskPalette.secondary)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 8)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(DeskPalette.selection)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(DeskPalette.accent.opacity(0.16)).frame(height: 1)
+        }
     }
 }
