@@ -135,7 +135,7 @@ enum AccountHostChannelIdentity {
             identity = .manual
         }
         // Nobody is present at the login window, so only the unattended password admits a connection.
-        guard !LoginWindowHost.active || (identity.account?.unattended == true
+        guard !ScreenLockState.atLoginWindow || (identity.account?.unattended == true
             && [.control, .video, .bulk].contains(MediaSecureTransport.negotiatedRole(on: connection))) else {
             if let source { credentials.detach(connection: connectionID, credential: source.id) }
             return nil
