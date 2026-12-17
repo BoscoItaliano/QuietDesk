@@ -174,6 +174,16 @@ func runReliableInputChecks() {
         try check(applied.count == 5, "An unsequenced input was applied")
     }
 
+    run("Reliable input fresh traffic leaves each older repair deadline intact") {
+        var sender = ReliableInputSender(maximumDatagramBytes: 1_100)
+        for i in 0..<10 {
+            _ = try sender.send(RemoteInput(kind: .keyDown), now: 50 + Double(i) * 0.008, datagramsAvailable: true)
+        }
+        let due = sender.tick(now: 50.073, datagramsAvailable: true, roundTrip: 0.04)
+        guard due.count == 1, case .datagram(let data) = due[0] else { throw CheckFailure("First RTO was postponed") }
+        try check(ReliableInputDatagram.decode(data).map(\.reliableSequence) == [1], "Repeated inputs before their RTO")
+    }
+
     run("High-rate scroll bursts emit one datagram per send without starving the newest input or fourth-packet repairs") {
         var sender = ReliableInputSender(maximumDatagramBytes: 1_100)
         let receiver = ReliableInputReceiver()
@@ -196,6 +206,7 @@ func runReliableInputChecks() {
             }
             sentDatagrams += 1
             let decoded = try ReliableInputDatagram.decode(body)
+            try check(decoded.count == 1, "A fresh input repeated older unacknowledged scrolls")
             try check(Int(decoded.last?.deltaY.rounded() ?? 0) == -step,
                       "Newest scroll #\(step) was starved behind older unacknowledged inputs")
             immediateTailDelivered.append(step)

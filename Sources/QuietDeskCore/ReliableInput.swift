@@ -58,8 +58,6 @@ public struct ReliableInputSender {
     public static let maximumCooldown: TimeInterval = 60
     private static let maximumUnacknowledged = 128
     private static let maximumDatagramsPerSend = 3
-    // Minimum age before an in-flight input is piggybacked into a newer input's single datagram.
-    private static let piggybackAge: TimeInterval = 0.015
 
     private let maximumDatagramBytes: Int
     private var nextSequence: UInt64 = 1
@@ -86,7 +84,8 @@ public struct ReliableInputSender {
         guard usesDatagrams, data.count + 2 <= maximumDatagramBytes else { return handOff() + [.control(data)] }
         unacknowledged.append(Entry(sequence: input.reliableSequence!, data: data, firstSent: now, lastSent: now))
         if unacknowledged.count > Self.maximumUnacknowledged { return fallBack(now: now) }
-        return freshDatagram(now: now)
+        // Only tick may refresh an outstanding input’s retransmission deadline.
+        return [.datagram(ReliableInputDatagram.encode([data]))]
     }
 
     public mutating func acknowledge(_ sequence: UInt64, now: TimeInterval) -> [Output] {
@@ -131,37 +130,6 @@ public struct ReliableInputSender {
         cooldown = min(Self.maximumCooldown, cooldown * 2)
         samples.removeAll(); healthySince = nil; usesDatagrams = false
         return handOff()
-    }
-
-    // Sends the newest input immediately in a single datagram, piggybacking aged unacknowledged
-    // entries only into spare bytes of that datagram so high-rate scrolling neither fans out into
-    // multi-packet O(N^2) bursts nor starves the tail behind an older 3-datagram window.
-    private mutating func freshDatagram(now: TimeInterval) -> [Output] {
-        guard let newestIndex = unacknowledged.indices.last else { return [] }
-        var selected: [Int] = [newestIndex]
-        var bytes = unacknowledged[newestIndex].data.count + 2
-        if newestIndex > 0 {
-            let candidates = (0..<newestIndex)
-                .filter { now - unacknowledged[$0].lastSent >= Self.piggybackAge }
-                .sorted {
-                    let lhs = unacknowledged[$0].lastSent, rhs = unacknowledged[$1].lastSent
-                    return lhs == rhs ? $0 < $1 : lhs < rhs
-                }
-            for index in candidates {
-                let size = unacknowledged[index].data.count + 2
-                guard bytes + size <= maximumDatagramBytes else { continue }
-                selected.append(index)
-                bytes += size
-            }
-            selected.sort()
-        }
-        var batch: [Data] = []
-        batch.reserveCapacity(selected.count)
-        for index in selected {
-            batch.append(unacknowledged[index].data)
-            unacknowledged[index].lastSent = now
-        }
-        return [.datagram(ReliableInputDatagram.encode(batch))]
     }
 
     // Retransmits only entries whose individual timer expired, oldest lastSent first, updating
