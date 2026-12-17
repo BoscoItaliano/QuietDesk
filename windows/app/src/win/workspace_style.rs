@@ -357,59 +357,59 @@ impl Theme {
         self.palette = palette;
     }
 
-    pub(crate) fn apply_window_frame(&self, window: HWND) {
+    pub fn apply_window_frame(&self, window: HWND) {
         let dark = BOOL::from(self.palette.dark && !self.palette.high_contrast);
         let _ = unsafe { DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, std::ptr::from_ref(&dark).cast(), size_of::<BOOL>() as u32) };
         let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
         let _ = unsafe { DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, std::ptr::from_ref(&corner).cast(), size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32) };
     }
 
-    pub(crate) fn is_dark(&self) -> bool {
+    pub fn is_dark(&self) -> bool {
         self.palette.dark
     }
 
-    pub(crate) fn primary_color(&self) -> COLORREF {
+    pub fn primary_color(&self) -> COLORREF {
         self.palette.primary
     }
 
-    pub(crate) fn danger_color(&self) -> COLORREF {
+    pub fn danger_color(&self) -> COLORREF {
         self.palette.danger
     }
 
-    pub(crate) fn online_dot_color(&self) -> COLORREF {
+    pub fn online_dot_color(&self) -> COLORREF {
         self.palette.online_dot
     }
 
-    pub(crate) fn sidebar_selection_color(&self) -> COLORREF {
+    pub fn sidebar_selection_color(&self) -> COLORREF {
         self.palette.sidebar_selection
     }
 
-    pub(crate) fn emerald_fill_color(&self) -> COLORREF {
+    pub fn emerald_fill_color(&self) -> COLORREF {
         self.palette.emerald_fill
     }
 
-    pub(crate) fn banner_colors(&self) -> (COLORREF, COLORREF) {
+    pub fn banner_colors(&self) -> (COLORREF, COLORREF) {
         (self.palette.banner_fill, self.palette.banner_border)
     }
 
-    pub(crate) fn keycap_colors(&self) -> (COLORREF, COLORREF) {
+    pub fn keycap_colors(&self) -> (COLORREF, COLORREF) {
         (self.palette.keycap_fill, self.palette.keycap_text)
     }
 
-    pub(crate) fn draw_round_box(&self, dc: HDC, rect: &RECT, radius: i32, fill: COLORREF, outline: COLORREF) {
+    pub fn draw_round_box(&self, dc: HDC, rect: &RECT, radius: i32, fill: COLORREF, outline: COLORREF) {
         round_box(dc, rect, self.scale(radius * 2), fill, outline);
     }
 
-    pub(crate) fn draw_solid_rect(&self, dc: HDC, rect: &RECT, color: COLORREF) {
+    pub fn draw_solid_rect(&self, dc: HDC, rect: &RECT, color: COLORREF) {
         solid_shape(dc, rect, 0, color);
     }
 
-    pub(crate) fn draw_sidebar_flush(&self, dc: HDC, width: i32, height: i32) {
+    pub fn draw_sidebar_flush(&self, dc: HDC, width: i32, height: i32) {
         self.fill(dc, &RECT { left: 0, top: 0, right: width, bottom: height }, Surface::Sidebar);
         self.fill(dc, &RECT { left: width - 1, top: 0, right: width, bottom: height }, Surface::Hairline);
     }
 
-    pub(crate) fn draw_online_pill(&self, dc: HDC, rect: &RECT, online: bool, label: &str) {
+    pub fn draw_online_pill(&self, dc: HDC, rect: &RECT, online: bool, label: &str) {
         let bg = if online { self.palette.online_pill } else { self.surface_color(Surface::Inset) };
         let fg = if online { rgb(0xFFFFFF) } else { self.color(TextTone::Muted) };
         let dot = if online { self.palette.online_dot } else { rgb(0xAEAEB2) };
@@ -431,7 +431,7 @@ impl Theme {
         }
     }
 
-    pub(crate) fn draw_status_pill(&self, dc: HDC, rect: &RECT, label: &str, fill: COLORREF, ink: COLORREF, dot_color: Option<COLORREF>) {
+    pub fn draw_status_pill(&self, dc: HDC, rect: &RECT, label: &str, fill: COLORREF, ink: COLORREF, dot_color: Option<COLORREF>) {
         let radius = rect.bottom - rect.top;
         round_box(dc, rect, radius, fill, fill);
         let mut text_left = rect.left + self.scale(8);
@@ -454,7 +454,7 @@ impl Theme {
         }
     }
 
-    pub(crate) fn draw_toggle_switch(&self, dc: HDC, rect: &RECT, on: bool, enabled: bool) {
+    pub fn draw_toggle_switch(&self, dc: HDC, rect: &RECT, on: bool, enabled: bool) {
         let track = if !enabled {
             self.palette.disabled_fill
         } else if on {
@@ -473,7 +473,7 @@ impl Theme {
         round_box(dc, &knob, knob_d, rgb(0xFFFFFF), rgb(0xFFFFFF));
     }
 
-    pub(crate) fn draw_keycap(&self, dc: HDC, rect: &RECT, label: &str) {
+    pub fn draw_keycap(&self, dc: HDC, rect: &RECT, label: &str) {
         let (fill, ink) = self.keycap_colors();
         round_box(dc, rect, self.scale(10), fill, fill);
         let mut text: Vec<u16> = label.encode_utf16().collect();
@@ -488,7 +488,7 @@ impl Theme {
         }
     }
 
-    pub(crate) fn draw_signal_bars(&self, dc: HDC, x: i32, y: i32, active_bars: usize, color: COLORREF) {
+    pub fn draw_signal_bars(&self, dc: HDC, x: i32, y: i32, active_bars: usize, color: COLORREF) {
         let muted = if self.palette.dark { rgb(0x48484A) } else { rgb(0xD1D1D6) };
         let bar_w = self.scale(2).max(2);
         let gap = self.scale(2).max(1);
@@ -502,7 +502,7 @@ impl Theme {
         }
     }
 
-    pub(crate) fn draw_dashed_card(&self, dc: HDC, rect: &RECT, radius: i32) {
+    pub fn draw_dashed_card(&self, dc: HDC, rect: &RECT, radius: i32) {
         let fill = self.surface_color(Surface::Card);
         let stroke = if self.palette.dark { rgb(0x48484C) } else { rgb(0xD2D2D7) };
         let r = self.scale(radius * 2);
@@ -521,14 +521,14 @@ impl Theme {
         }
     }
 
-    pub(crate) fn draw_device_art(&self, dc: HDC, rect: &RECT, radius: i32) {
+    pub fn draw_device_art(&self, dc: HDC, rect: &RECT, radius: i32) {
         let r = self.scale(radius);
         if self.palette.high_contrast || !illustration::paint(dc, rect, r) {
             round_box(dc, rect, r, self.surface_color(Surface::Preview), self.surface_color(Surface::Hairline));
         }
     }
 
-    pub(crate) fn draw_translucent_pill(&self, dc: HDC, rect: &RECT, label: &str, hovered: bool) {
+    pub fn draw_translucent_pill(&self, dc: HDC, rect: &RECT, label: &str, hovered: bool) {
         let bg = if hovered { rgb(0x141416) } else { rgb(0x282A2E) };
         let radius = rect.bottom - rect.top;
         round_box(dc, rect, radius, bg, rgb(0x484A50));
@@ -544,7 +544,7 @@ impl Theme {
         }
     }
 
-    pub(crate) fn draw_caption_buttons(&self, dc: HDC, client: &RECT, hovered: Option<CaptionButton>, maximized: bool, has_maximize: bool, bar_surface: Surface) {
+    pub fn draw_caption_buttons(&self, dc: HDC, client: &RECT, hovered: Option<CaptionButton>, maximized: bool, has_maximize: bool, bar_surface: Surface) {
         let rects = caption_button_rects(client, self, has_maximize);
         let buttons = if has_maximize {
             [Some((CaptionButton::Minimize, rects[0])), Some((CaptionButton::Maximize, rects[1])), Some((CaptionButton::Close, rects[2]))]
@@ -592,24 +592,24 @@ impl Theme {
         }
     }
 
-    pub(super) fn scale(&self, value: i32) -> i32 {
+    pub fn scale(&self, value: i32) -> i32 {
         scale(self.dpi, value)
     }
 
-    pub(super) fn font(&self, role: FontRole) -> HFONT {
+    pub fn font(&self, role: FontRole) -> HFONT {
         let font = self.fonts[role as usize];
         if font.is_invalid() { HFONT(unsafe { GetStockObject(DEFAULT_GUI_FONT) }.0) } else { font }
     }
 
-    pub(super) fn color(&self, tone: TextTone) -> COLORREF {
+    pub fn color(&self, tone: TextTone) -> COLORREF {
         self.palette.text[tone as usize]
     }
 
-    pub(super) fn surface_color(&self, surface: Surface) -> COLORREF {
+    pub fn surface_color(&self, surface: Surface) -> COLORREF {
         self.palette.surfaces[surface as usize]
     }
 
-    pub(super) fn fill(&self, dc: HDC, rect: &RECT, surface: Surface) {
+    pub fn fill(&self, dc: HDC, rect: &RECT, surface: Surface) {
         unsafe { FillRect(dc, rect, self.brushes[surface as usize]) };
     }
 
@@ -779,7 +779,7 @@ impl Theme {
         }
     }
 
-    pub(crate) fn dot(&self, dc: HDC, x: i32, y: i32, size: i32, color: COLORREF) {
+    pub fn dot(&self, dc: HDC, x: i32, y: i32, size: i32, color: COLORREF) {
         unsafe {
             let saved = SaveDC(dc);
             SelectObject(dc, GetStockObject(NULL_PEN));
@@ -1203,7 +1203,7 @@ impl Theme {
         }
     }
 
-    pub(super) fn draw_icon(&self, dc: HDC, icon: NavigationIcon, x: i32, y: i32, color: COLORREF) {
+    pub fn draw_icon(&self, dc: HDC, icon: NavigationIcon, x: i32, y: i32, color: COLORREF) {
         let at_x = |offset| x + self.scale(offset);
         let at_y = |offset| y + self.scale(offset);
         let point = |x, y| POINT { x: at_x(x), y: at_y(y) };

@@ -24,6 +24,10 @@ name = "QuietDeskAssist"
 path = "src/bin/assist.rs"
 required-features = ["portable-assistance"]
 
+[[bin]]
+name = "quietdesk-ui-preview"
+path = "src/bin/ui_preview.rs"
+
 [features]
 portable-assistance = [
     "quietdesk-core/assist-brand",
