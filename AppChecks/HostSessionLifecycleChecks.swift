@@ -590,6 +590,32 @@ private struct HostSessionLifecycleChecks {
                     "Keyboard focus allowed a pointer event through an overlay")
         try require(!single.permits(tap, windows: [controls, a], hitTest: { _ in controls.id }),
                     "A title-bar decoration received a click meant for the document")
+        let menu = MacApplicationWindow(id: 14, pid: 7, bounds: panel.bounds, layer: 101)
+        let foreignMenu = MacApplicationWindow(id: 15, pid: 9, bounds: panel.bounds, layer: 101)
+        let hanging = MacApplicationWindow(id: 16, pid: 7, bounds: a.bounds.offsetBy(dx: 40, dy: a.bounds.height - 30), layer: 0)
+        let suggestions = AX.State(identity: .init(title: "", bounds: panel.bounds), minimized: false, canUnminimize: false,
+                                   auxiliary: true)
+        let document = AX.State(identity: .init(title: "", bounds: a.bounds), minimized: false, canUnminimize: false)
+        func destination(_ windows: [MacApplicationWindow], hit: MacApplicationWindow, ax: [AX.State]) -> MacApplicationWindow? {
+            single.destination(for: tap, windows: windows, hitTest: { _ in hit.id }, confirmFocus: { overlays in
+                AX.focusIndex(bounds: a.bounds, overlays: overlays, windows: ax) == 0
+            })
+        }
+        try require(destination([menu, a], hit: menu, ax: [document]) == menu
+                    && destination([panel, a], hit: panel, ax: [document, suggestions]) == panel,
+                    "A menu or suggestion list of the selected window refused the pointer")
+        try require(destination([foreignMenu, a], hit: foreignMenu, ax: [document]) == nil
+                    && destination([a, menu], hit: menu, ax: [document]) == nil
+                    && destination([panel, a], hit: panel, ax: [document, dialog]) == nil
+                    && destination([coincident, a], hit: coincident, ax: [document]) == nil,
+                    "A foreign menu, a covered pop-up or a real document took the pointer")
+        try require(single.keyboardWindow(in: [panel, a], confirmFocus: { overlays in
+            AX.focusIndex(bounds: a.bounds, overlays: overlays, windows: [document, suggestions]) == 0
+        }) == a && single.keyboardWindow(in: [hanging, a], confirmFocus: { $0 == [hanging.bounds] }) == a,
+                    "A suggestion list paused typing in the selected window")
+        try require(AX.isAuxiliary(subrole: "AXUnknown") && !AX.isAuxiliary(subrole: nil)
+                    && !AX.isAuxiliary(subrole: kAXStandardWindowSubrole) && !AX.isAuxiliary(subrole: kAXDialogSubrole),
+                    "A document or dialog was read as a pop-up")
         let changed = MacApplicationWindow(id: a.id, pid: a.pid, bounds: a.bounds.offsetBy(dx: 1, dy: 0), layer: a.layer)
         try require(!single.permits(tap, windows: [changed]), "A stale frame mapped to a moved window")
         try require(!group.permits(tap, windows: [a]), "A stale group retained input after a sibling closed")

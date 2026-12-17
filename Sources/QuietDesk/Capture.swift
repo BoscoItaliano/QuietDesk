@@ -816,7 +816,8 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             configuration.ignoreGlobalClipSingleWindow = true
             configuration.ignoreShadowsSingleWindow = true
             configuration.scalesToFit = true
-            if #available(macOS 14.2, *) { configuration.includeChildWindows = false }
+            // Menus, suggestion lists and other pop-ups are separate windows of the selected one.
+            if #available(macOS 14.2, *) { configuration.includeChildWindows = true }
         case nil: break
         }
         let targetFPS = TimeBudgetFrameDropper.normalizedFramesPerSecond(settings.framesPerSecond)
@@ -2648,15 +2649,20 @@ final class InputInjector: @unchecked Sendable {
                     }
                 }
                 if let target, pointerTarget != target, ![.keyDown, .keyUp, .flags, .toggleCapsLock].contains(input.kind) {
-                    if pointerTarget != nil {
-                        endScrollPhasesUnlocked()
-                        endTrackpadGesturesUnlocked()
-                        if !heldButtons.isEmpty {
-                            releaseAllUnlocked()
-                            if input.kind == .up || input.kind == .drag { return nil }
+                    // AppKit keeps a drag on the window that took the press, even over a pop-up.
+                    let continuesDrag = pointerTarget.map { $0.id != target.id } == true && !heldButtons.isEmpty
+                        && (input.kind == .drag || input.kind == .up)
+                    if !continuesDrag {
+                        if pointerTarget != nil {
+                            endScrollPhasesUnlocked()
+                            endTrackpadGesturesUnlocked()
+                            if !heldButtons.isEmpty {
+                                releaseAllUnlocked()
+                                if input.kind == .up || input.kind == .drag { return nil }
+                            }
                         }
+                        pointerTarget = target
                     }
-                    pointerTarget = target
                 }
                 if input.independentCapsLock == true || input.kind == .switchInputSource || input.kind == .toggleCapsLock {
                     if remoteCapsLock == nil { remoteCapsLock = capsLockState() }

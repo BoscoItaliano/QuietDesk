@@ -14,6 +14,14 @@ enum MacApplicationWindowAccess {
         let identity: Identity
         let minimized: Bool
         let canUnminimize: Bool
+        /// A suggestion list or similar pop-up, which AX lists as a window without a window subrole.
+        var auxiliary = false
+    }
+
+    static func isAuxiliary(subrole: String?) -> Bool {
+        guard let subrole else { return false }
+        return ![kAXStandardWindowSubrole, kAXDialogSubrole, kAXSystemDialogSubrole,
+                 kAXFloatingWindowSubrole, kAXSystemFloatingWindowSubrole].contains(subrole)
     }
 
     /// While the Dock is restoring a window, the window server temporarily reports its icon
@@ -62,7 +70,7 @@ enum MacApplicationWindowAccess {
         // AX window still blocks the selection, even if it fits inside the original bounds.
         let possibleDocuments = overlays.filter(MacApplicationWindow.documentSize)
         guard let index = raiseIndex(bounds: bounds, title: nil, windows: windows),
-              !windows.contains(where: { !$0.minimized && possibleDocuments.contains($0.identity.bounds) }) else { return nil }
+              !windows.contains(where: { !$0.minimized && !$0.auxiliary && possibleDocuments.contains($0.identity.bounds) }) else { return nil }
         return index
     }
 
@@ -112,7 +120,7 @@ enum MacApplicationWindowAccess {
         var raw: CFTypeRef?
         guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &raw) == .success,
               let elements = raw as? [AXUIElement], elements.count <= RemoteApplicationResponse.maximumWindows else { return [] }
-        let attributes = [kAXTitleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXMinimizedAttribute] as CFArray
+        let attributes = [kAXTitleAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXMinimizedAttribute, kAXSubroleAttribute] as CFArray
         var result: [(AXUIElement, State)] = []
         for element in elements {
             // A partial snapshot cannot establish uniqueness.
@@ -120,7 +128,7 @@ enum MacApplicationWindowAccess {
             AXUIElementSetMessagingTimeout(element, 0.1)
             var values: CFArray?
             guard AXUIElementCopyMultipleAttributeValues(element, attributes, [], &values) == .success,
-                  let fields = values as? [AnyObject], fields.count == 4 else { return [] }
+                  let fields = values as? [AnyObject], fields.count == 5 else { return [] }
             var origin = CGPoint.zero, size = CGSize.zero
             guard CFGetTypeID(fields[1]) == AXValueGetTypeID(), CFGetTypeID(fields[2]) == AXValueGetTypeID(),
                   AXValueGetValue(fields[1] as! AXValue, .cgPoint, &origin),
@@ -129,7 +137,8 @@ enum MacApplicationWindowAccess {
             let identity = Identity(title: fields[0] as? String ?? "", bounds: CGRect(origin: origin, size: size))
             var writable = DarwinBoolean(false)
             if minimized { AXUIElementIsAttributeSettable(element, kAXMinimizedAttribute as CFString, &writable) }
-            result.append((element, State(identity: identity, minimized: minimized, canUnminimize: writable.boolValue)))
+            result.append((element, State(identity: identity, minimized: minimized, canUnminimize: writable.boolValue,
+                                               auxiliary: isAuxiliary(subrole: fields[4] as? String))))
         }
         return result
     }

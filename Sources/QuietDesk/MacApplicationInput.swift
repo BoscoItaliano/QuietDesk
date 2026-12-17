@@ -74,7 +74,8 @@ struct MacApplicationLayout: Equatable, Sendable {
             }
             // Title-bar controls and in-window overlays can be larger than a catalog thumbnail.
             // They must be contained, absent from the AX document list and never receive clicks.
-            guard window.bounds != bounds, bounds.contains(window.bounds) else { return nil }
+            // A pop-up may hang past the edge. One that never touches the selection is a sibling.
+            guard window.bounds != bounds, bounds.intersects(window.bounds) else { return nil }
             overlays.append(window.bounds)
         }
         return nil
@@ -100,7 +101,14 @@ struct MacApplicationLayout: Equatable, Sendable {
             let hit = hitTest?(point)
             guard let top = windows.first(where: {
                 $0.bounds.contains(point) && (hitTest == nil || $0.id == hit)
-            }), top.pid == pid, windowID == nil || top.id == windowID else { return nil }
+            }), top.pid == pid else { return nil }
+            guard let windowID, top.id != windowID else { return top }
+            // A menu or pop-up opened by the selected window takes the pointer while it is in front.
+            guard let front = windows.firstIndex(of: top),
+                  let selected = windows.firstIndex(where: { $0.id == windowID }), front < selected else { return nil }
+            if top.layer > 0 { return top }
+            guard MacApplicationWindow.documentSize(top.bounds), top.bounds != bounds,
+                  confirmFocus?([top.bounds]) == true else { return nil }
             return top
         }
     }
@@ -166,10 +174,14 @@ final class MacApplicationInput: @unchecked Sendable {
 
     @MainActor
     static func live(owner: NSRunningApplication, layout: MacApplicationLayout) -> MacApplicationInput {
-        MacApplicationInput(layout: layout, active: {
+        // A pointer over a pop-up asks on every event. AX is too slow for that.
+        let recent = RecentFocus()
+        return MacApplicationInput(layout: layout, active: {
             owner.isActive && !owner.isTerminated && ScreenLockState.isUnlockedOnConsole
         }, confirmFocus: { overlays in
-            MacApplicationWindowAccess.confirmsFocus(pid: layout.pid, bounds: layout.bounds, overlays: overlays)
+            recent.value(for: overlays) {
+                MacApplicationWindowAccess.confirmsFocus(pid: layout.pid, bounds: layout.bounds, overlays: overlays)
+            }
         }, hitTest: { point in
             if Thread.isMainThread { return MainActor.assumeIsolated { windowUnderPointer(point) } }
             return DispatchQueue.main.sync { windowUnderPointer(point) }
@@ -177,5 +189,18 @@ final class MacApplicationInput: @unchecked Sendable {
             guard !owner.isTerminated, owner.processIdentifier == layout.pid else { return }
             event.postToPid(layout.pid)
         })
+    }
+}
+
+private final class RecentFocus: @unchecked Sendable {
+    private let lock = NSLock()
+    private var last: (overlays: [CGRect], confirmed: Bool, time: TimeInterval)?
+
+    func value(for overlays: [CGRect], read: () -> Bool) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let last = lock.withLock({ last }), last.overlays == overlays, now - last.time < 0.2 { return last.confirmed }
+        let confirmed = read()
+        lock.withLock { last = (overlays, confirmed, now) }
+        return confirmed
     }
 }
