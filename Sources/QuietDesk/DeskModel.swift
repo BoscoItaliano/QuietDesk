@@ -3076,7 +3076,9 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func publishAccountHost() {
-        guard mode == .host else { return }
+        // Only the model that owns the listener speaks for this device; a model created for an
+        // additional inbound session has no listener and would report the device as not sharing.
+        guard mode == .host, hostParent == nil else { return }
         let port = activeHostListenerPort
         let udp = port.map { hostDatagramListener?.port?.rawValue == $0 } ?? false
         services.account.publishHost(AccountHostPublication(sharing: port != nil, port: port ?? 0,

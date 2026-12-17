@@ -102,6 +102,15 @@ struct AccountDeskHostChecks {
                 let state: AccountStateSnapshot = try await viewer.call("account.state", params: AccountStateParameters())
                 return state.devices.contains { $0.uuid == snapshot.device.uuid && $0.status == .connectable }
             }
+            // A second inbound session gets its own model; creating it must not withdraw the listener.
+            let additionalSession = DeskModel(mode: .host, services: services, hostParent: model)
+            try await Task.sleep(for: .seconds(2))
+            let afterAdditionalSession: AccountStateSnapshot = try await viewer.call("account.state", params: AccountStateParameters())
+            guard additionalSession.active, afterAdditionalSession.devices.contains(where: {
+                $0.uuid == snapshot.device.uuid && $0.status == .connectable
+            }) else {
+                throw DeskHostCheckError("An additional inbound session reported the device as not sharing")
+            }
             guard let portNumber = model.activeHostListenerPort, let port = NWEndpoint.Port(rawValue: portNumber),
                   model.hostCode.isEmpty, try KeyStore.load() == nil,
                   services.portMappings.trustedRemoteDevices.isEmpty else {
