@@ -298,7 +298,8 @@ pub fn paint_settings_window(dc: HDC, client: RECT, theme: &Theme, state: &Setti
                     DT_LEFT | DT_SINGLELINE | DT_VCENTER,
                 );
                 // Edit button at right
-                let edit_r = RECT { left: right - theme.scale(56), top: ry + theme.scale(8), right: right - theme.scale(14), bottom: ry + row_h - theme.scale(8) };
+                let edit_r =
+                    RECT { left: right - theme.scale(56), top: ry + theme.scale(8), right: right - theme.scale(14), bottom: ry + row_h - theme.scale(8) };
                 theme.draw_round_box(dc, &edit_r, 6, theme.surface_color(Surface::Inset), theme.surface_color(Surface::Hairline));
                 draw_text(dc, theme, FontRole::Small, TextTone::Ink, edit_r, "编辑", DT_CENTER | DT_SINGLELINE | DT_VCENTER);
                 // Keycaps right-to-left before edit button
@@ -313,7 +314,11 @@ pub fn paint_settings_window(dc: HDC, client: RECT, theme: &Theme, state: &Setti
                     theme.draw_keycap(dc, &kr, key);
                     cursor_x = kr.left - theme.scale(5);
                 }
-                theme.fill(dc, &RECT { left: left + theme.scale(16), top: ry + row_h, right: right - theme.scale(16), bottom: ry + row_h + 1 }, Surface::Hairline);
+                theme.fill(
+                    dc,
+                    &RECT { left: left + theme.scale(16), top: ry + row_h, right: right - theme.scale(16), bottom: ry + row_h + 1 },
+                    Surface::Hairline,
+                );
             }
             let reset_y = y0 + row_h * shortcuts.len() as i32 + theme.scale(8);
             let reset_btn = RECT { left: right - theme.scale(106), top: reset_y, right: right - theme.scale(14), bottom: reset_y + theme.scale(28) };

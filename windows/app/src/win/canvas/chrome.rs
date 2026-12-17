@@ -669,12 +669,8 @@ impl Chrome {
                 windows::Win32::Graphics::Gdi::SetBkMode(dc, windows::Win32::Graphics::Gdi::TRANSPARENT);
                 for (i, line) in lines.iter().enumerate() {
                     let mut text: Vec<u16> = line.encode_utf16().collect();
-                    let mut tr = RECT {
-                        left: left + pad_x,
-                        top: top + pad_y + i as i32 * line_h,
-                        right: right - pad_x,
-                        bottom: top + pad_y + (i as i32 + 1) * line_h,
-                    };
+                    let mut tr =
+                        RECT { left: left + pad_x, top: top + pad_y + i as i32 * line_h, right: right - pad_x, bottom: top + pad_y + (i as i32 + 1) * line_h };
                     windows::Win32::Graphics::Gdi::DrawTextW(
                         dc,
                         &mut text,

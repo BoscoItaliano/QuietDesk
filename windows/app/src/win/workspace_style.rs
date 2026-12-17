@@ -11,7 +11,7 @@ use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegG
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FLAGS, ODS_FOCUS, ODS_HOTLIGHT, ODS_NOFOCUSRECT, ODS_SELECTED};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
+    GWL_STYLE, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
     HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, NCCALCSIZE_PARAMS, SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
     WS_THICKFRAME,
 };
@@ -361,7 +361,9 @@ impl Theme {
         let dark = BOOL::from(self.palette.dark && !self.palette.high_contrast);
         let _ = unsafe { DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, std::ptr::from_ref(&dark).cast(), size_of::<BOOL>() as u32) };
         let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
-        let _ = unsafe { DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, std::ptr::from_ref(&corner).cast(), size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32) };
+        let _ = unsafe {
+            DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, std::ptr::from_ref(&corner).cast(), size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32)
+        };
     }
 
     pub fn is_dark(&self) -> bool {
@@ -577,7 +579,13 @@ impl Theme {
                             let _ = Rectangle(dc, cx - s, cy - s + 2, cx + s - 1, cy + s + 1);
                             let _ = Polyline(
                                 dc,
-                                &[POINT { x: cx - s + 2, y: cy - s + 2 }, POINT { x: cx - s + 2, y: cy - s }, POINT { x: cx + s + 1, y: cy - s }, POINT { x: cx + s + 1, y: cy + s - 1 }, POINT { x: cx + s - 1, y: cy + s - 1 }],
+                                &[
+                                    POINT { x: cx - s + 2, y: cy - s + 2 },
+                                    POINT { x: cx - s + 2, y: cy - s },
+                                    POINT { x: cx + s + 1, y: cy - s },
+                                    POINT { x: cx + s + 1, y: cy + s - 1 },
+                                    POINT { x: cx + s - 1, y: cy + s - 1 },
+                                ],
                             );
                         } else {
                             let _ = Rectangle(dc, cx - s, cy - s, cx + s, cy + s);

@@ -1867,7 +1867,12 @@ impl Workspace {
             if !contains(&modal, point) {
                 return Some(MainChromeAction::CloseMoreTools);
             }
-            let close_btn = RECT { left: modal.right - theme.scale(84), top: modal.bottom - theme.scale(42), right: modal.right - theme.scale(16), bottom: modal.bottom - theme.scale(14) };
+            let close_btn = RECT {
+                left: modal.right - theme.scale(84),
+                top: modal.bottom - theme.scale(42),
+                right: modal.right - theme.scale(16),
+                bottom: modal.bottom - theme.scale(14),
+            };
             if contains(&close_btn, point) {
                 return Some(MainChromeAction::CloseMoreTools);
             }
@@ -1914,7 +1919,12 @@ impl Workspace {
             if contains(&chevron, point) {
                 return Some(MainChromeAction::ToggleBanner);
             }
-            let disc = RECT { left: banner.right - theme.scale(148), top: banner.top + theme.scale(6), right: banner.right - theme.scale(40), bottom: banner.bottom - theme.scale(6) };
+            let disc = RECT {
+                left: banner.right - theme.scale(148),
+                top: banner.top + theme.scale(6),
+                right: banner.right - theme.scale(40),
+                bottom: banner.bottom - theme.scale(6),
+            };
             if contains(&disc, point) {
                 return Some(MainChromeAction::DisconnectControlled);
             }
@@ -2000,12 +2010,20 @@ impl Workspace {
                     dc,
                     &mut text,
                     &mut tr,
-                    windows::Win32::Graphics::Gdi::DT_LEFT | windows::Win32::Graphics::Gdi::DT_SINGLELINE | windows::Win32::Graphics::Gdi::DT_VCENTER | windows::Win32::Graphics::Gdi::DT_END_ELLIPSIS,
+                    windows::Win32::Graphics::Gdi::DT_LEFT
+                        | windows::Win32::Graphics::Gdi::DT_SINGLELINE
+                        | windows::Win32::Graphics::Gdi::DT_VCENTER
+                        | windows::Win32::Graphics::Gdi::DT_END_ELLIPSIS,
                 );
                 let _ = windows::Win32::Graphics::Gdi::RestoreDC(dc, saved);
             }
             if !self.banner_collapsed.get() {
-                let disc = RECT { left: banner.right - theme.scale(148), top: banner.top + theme.scale(6), right: banner.right - theme.scale(40), bottom: banner.bottom - theme.scale(6) };
+                let disc = RECT {
+                    left: banner.right - theme.scale(148),
+                    top: banner.top + theme.scale(6),
+                    right: banner.right - theme.scale(40),
+                    bottom: banner.bottom - theme.scale(6),
+                };
                 theme.draw_round_box(dc, &disc, 6, theme.surface_color(Surface::Card), border);
                 let mut dtext: Vec<u16> = "断开所有远控".encode_utf16().collect();
                 let mut dr = disc;
@@ -2196,10 +2214,20 @@ impl Workspace {
             windows::Win32::Graphics::Gdi::SetBkMode(dc, windows::Win32::Graphics::Gdi::TRANSPARENT);
             windows::Win32::Graphics::Gdi::SelectObject(dc, theme.font(FontRole::SectionTitle).into());
             windows::Win32::Graphics::Gdi::SetTextColor(dc, theme.color(TextTone::Ink));
-            windows::Win32::Graphics::Gdi::DrawTextW(dc, &mut title, &mut title_r, windows::Win32::Graphics::Gdi::DT_LEFT | windows::Win32::Graphics::Gdi::DT_SINGLELINE);
+            windows::Win32::Graphics::Gdi::DrawTextW(
+                dc,
+                &mut title,
+                &mut title_r,
+                windows::Win32::Graphics::Gdi::DT_LEFT | windows::Win32::Graphics::Gdi::DT_SINGLELINE,
+            );
             windows::Win32::Graphics::Gdi::SelectObject(dc, theme.font(FontRole::Small).into());
             windows::Win32::Graphics::Gdi::SetTextColor(dc, theme.color(TextTone::Muted));
-            windows::Win32::Graphics::Gdi::DrawTextW(dc, &mut sub, &mut sub_r, windows::Win32::Graphics::Gdi::DT_LEFT | windows::Win32::Graphics::Gdi::DT_SINGLELINE);
+            windows::Win32::Graphics::Gdi::DrawTextW(
+                dc,
+                &mut sub,
+                &mut sub_r,
+                windows::Win32::Graphics::Gdi::DT_LEFT | windows::Win32::Graphics::Gdi::DT_SINGLELINE,
+            );
             let _ = windows::Win32::Graphics::Gdi::RestoreDC(dc, saved);
         }
         let items: [(NavigationIcon, &str, &str); 8] = [
@@ -2231,24 +2259,41 @@ impl Workspace {
             theme.draw_round_box(dc, &badge, 7, kfill, kfill);
             theme.draw_icon(dc, *icon, badge.left + theme.scale(8), badge.top + theme.scale(8), kink);
             let mut ltext: Vec<u16> = label.encode_utf16().collect();
-            let mut lr = RECT { left: badge.right + theme.scale(10), top: r.top + theme.scale(10), right: r.right - theme.scale(8), bottom: r.top + theme.scale(28) };
+            let mut lr =
+                RECT { left: badge.right + theme.scale(10), top: r.top + theme.scale(10), right: r.right - theme.scale(8), bottom: r.top + theme.scale(28) };
             let mut dtext: Vec<u16> = desc.encode_utf16().collect();
-            let mut dr = RECT { left: badge.right + theme.scale(10), top: r.top + theme.scale(28), right: r.right - theme.scale(8), bottom: r.bottom - theme.scale(6) };
+            let mut dr =
+                RECT { left: badge.right + theme.scale(10), top: r.top + theme.scale(28), right: r.right - theme.scale(8), bottom: r.bottom - theme.scale(6) };
             unsafe {
                 let saved = windows::Win32::Graphics::Gdi::SaveDC(dc);
                 windows::Win32::Graphics::Gdi::SetBkMode(dc, windows::Win32::Graphics::Gdi::TRANSPARENT);
                 windows::Win32::Graphics::Gdi::SelectObject(dc, theme.font(FontRole::Emphasis).into());
                 windows::Win32::Graphics::Gdi::SetTextColor(dc, theme.color(TextTone::Ink));
-                windows::Win32::Graphics::Gdi::DrawTextW(dc, &mut ltext, &mut lr, windows::Win32::Graphics::Gdi::DT_LEFT | windows::Win32::Graphics::Gdi::DT_SINGLELINE | windows::Win32::Graphics::Gdi::DT_END_ELLIPSIS);
+                windows::Win32::Graphics::Gdi::DrawTextW(
+                    dc,
+                    &mut ltext,
+                    &mut lr,
+                    windows::Win32::Graphics::Gdi::DT_LEFT | windows::Win32::Graphics::Gdi::DT_SINGLELINE | windows::Win32::Graphics::Gdi::DT_END_ELLIPSIS,
+                );
                 windows::Win32::Graphics::Gdi::SelectObject(dc, theme.font(FontRole::Small).into());
                 windows::Win32::Graphics::Gdi::SetTextColor(dc, theme.color(TextTone::Muted));
-                windows::Win32::Graphics::Gdi::DrawTextW(dc, &mut dtext, &mut dr, windows::Win32::Graphics::Gdi::DT_LEFT | windows::Win32::Graphics::Gdi::DT_SINGLELINE | windows::Win32::Graphics::Gdi::DT_END_ELLIPSIS);
+                windows::Win32::Graphics::Gdi::DrawTextW(
+                    dc,
+                    &mut dtext,
+                    &mut dr,
+                    windows::Win32::Graphics::Gdi::DT_LEFT | windows::Win32::Graphics::Gdi::DT_SINGLELINE | windows::Win32::Graphics::Gdi::DT_END_ELLIPSIS,
+                );
                 let _ = windows::Win32::Graphics::Gdi::RestoreDC(dc, saved);
             }
         }
         let footer_y = modal.bottom - theme.scale(52);
         theme.fill(dc, &RECT { left: modal.left, top: footer_y, right: modal.right, bottom: footer_y + 1 }, Surface::Hairline);
-        let close_btn = RECT { left: modal.right - theme.scale(84), top: modal.bottom - theme.scale(42), right: modal.right - theme.scale(16), bottom: modal.bottom - theme.scale(14) };
+        let close_btn = RECT {
+            left: modal.right - theme.scale(84),
+            top: modal.bottom - theme.scale(42),
+            right: modal.right - theme.scale(16),
+            bottom: modal.bottom - theme.scale(14),
+        };
         theme.draw_round_box(dc, &close_btn, 6, theme.surface_color(Surface::Inset), theme.surface_color(Surface::Hairline));
         let mut ctext: Vec<u16> = "关闭".encode_utf16().collect();
         let mut cr = close_btn;
@@ -2257,7 +2302,12 @@ impl Workspace {
             windows::Win32::Graphics::Gdi::SetBkMode(dc, windows::Win32::Graphics::Gdi::TRANSPARENT);
             windows::Win32::Graphics::Gdi::SelectObject(dc, theme.font(FontRole::Body).into());
             windows::Win32::Graphics::Gdi::SetTextColor(dc, theme.color(TextTone::Ink));
-            windows::Win32::Graphics::Gdi::DrawTextW(dc, &mut ctext, &mut cr, windows::Win32::Graphics::Gdi::DT_CENTER | windows::Win32::Graphics::Gdi::DT_SINGLELINE | windows::Win32::Graphics::Gdi::DT_VCENTER);
+            windows::Win32::Graphics::Gdi::DrawTextW(
+                dc,
+                &mut ctext,
+                &mut cr,
+                windows::Win32::Graphics::Gdi::DT_CENTER | windows::Win32::Graphics::Gdi::DT_SINGLELINE | windows::Win32::Graphics::Gdi::DT_VCENTER,
+            );
             let _ = windows::Win32::Graphics::Gdi::RestoreDC(dc, saved);
         }
     }

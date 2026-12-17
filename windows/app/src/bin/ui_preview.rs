@@ -82,7 +82,15 @@ fn draw_main_window(dc: HDC, client: RECT, theme: &Theme, show_banner: bool, sho
     // Sidebar top: 我的设备 collapsible header
     let hdr_y = s(18);
     theme.draw_icon(dc, NavigationIcon::Computer, s(18), hdr_y + s(3), theme.color(TextTone::Secondary));
-    draw_text(dc, theme, FontRole::Emphasis, TextTone::Ink, RECT { left: s(40), top: hdr_y, right: sb_w - s(36), bottom: hdr_y + s(22) }, "我的设备", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    draw_text(
+        dc,
+        theme,
+        FontRole::Emphasis,
+        TextTone::Ink,
+        RECT { left: s(40), top: hdr_y, right: sb_w - s(36), bottom: hdr_y + s(22) },
+        "我的设备",
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+    );
     theme.draw_icon(dc, NavigationIcon::ChevronUp, sb_w - s(28), hdr_y + s(4), theme.color(TextTone::Muted));
 
     // Sidebar devices
@@ -129,9 +137,25 @@ fn draw_main_window(dc: HDC, client: RECT, theme: &Theme, show_banner: bool, sho
         let ry = bottom_start + i as i32 * bottom_h;
         let cy = ry + bottom_h / 2;
         theme.draw_icon(dc, *icon, s(18), cy - s(7), theme.color(TextTone::Secondary));
-        draw_text(dc, theme, FontRole::Body, TextTone::Ink, RECT { left: s(42), top: ry, right: sb_w - s(64), bottom: ry + bottom_h }, label, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        draw_text(
+            dc,
+            theme,
+            FontRole::Body,
+            TextTone::Ink,
+            RECT { left: s(42), top: ry, right: sb_w - s(64), bottom: ry + bottom_h },
+            label,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+        );
         if let Some(st) = badge {
-            draw_text(dc, theme, FontRole::Small, TextTone::Emerald, RECT { left: sb_w - s(62), top: ry, right: sb_w - s(14), bottom: ry + bottom_h }, st, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+            draw_text(
+                dc,
+                theme,
+                FontRole::Small,
+                TextTone::Emerald,
+                RECT { left: sb_w - s(62), top: ry, right: sb_w - s(14), bottom: ry + bottom_h },
+                st,
+                DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+            );
         }
     }
 
@@ -140,7 +164,15 @@ fn draw_main_window(dc: HDC, client: RECT, theme: &Theme, show_banner: bool, sho
     theme.fill(dc, &RECT { left: sb_w, top: topbar_h, right: client.right, bottom: topbar_h + 1 }, Surface::Hairline);
     let pill = RECT { left: sb_w + s(24), top: s(12), right: sb_w + s(84), bottom: s(36) };
     theme.draw_online_pill(dc, &pill, true, "在线");
-    draw_text(dc, theme, FontRole::SectionTitle, TextTone::Ink, RECT { left: pill.right + s(12), top: 0, right: pill.right + s(140), bottom: topbar_h }, "XIAOK", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    draw_text(
+        dc,
+        theme,
+        FontRole::SectionTitle,
+        TextTone::Ink,
+        RECT { left: pill.right + s(12), top: 0, right: pill.right + s(140), bottom: topbar_h },
+        "XIAOK",
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+    );
     theme.draw_icon(dc, NavigationIcon::MoreVertical, pill.right + s(78), s(17), theme.color(TextTone::Muted));
 
     // Topbar right: 4 borderless icons + Windows 11 caption buttons
@@ -225,13 +257,29 @@ fn draw_main_window(dc: HDC, client: RECT, theme: &Theme, show_banner: bool, sho
         } else {
             let cx = (sl + sr) / 2;
             theme.draw_icon(dc, *icon, cx - s(38), cy - s(7), theme.color(TextTone::Secondary));
-            draw_text(dc, theme, FontRole::Body, TextTone::Ink, RECT { left: cx - s(18), top: bar_top, right: sr - s(6), bottom: bar_top + bar_h }, label, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+            draw_text(
+                dc,
+                theme,
+                FontRole::Body,
+                TextTone::Ink,
+                RECT { left: cx - s(18), top: bar_top, right: sr - s(6), bottom: bar_top + bar_h },
+                label,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+            );
         }
     }
 
     // 应用快速启动 section
     let ql_title_y = outer.bottom + s(24);
-    draw_text(dc, theme, FontRole::Emphasis, TextTone::Ink, RECT { left: card_l, top: ql_title_y, right: card_r, bottom: ql_title_y + s(22) }, "应用快速启动", DT_LEFT | DT_SINGLELINE);
+    draw_text(
+        dc,
+        theme,
+        FontRole::Emphasis,
+        TextTone::Ink,
+        RECT { left: card_l, top: ql_title_y, right: card_r, bottom: ql_title_y + s(22) },
+        "应用快速启动",
+        DT_LEFT | DT_SINGLELINE,
+    );
     let ql_card = RECT { left: card_l, top: ql_title_y + s(30), right: card_r, bottom: (ql_title_y + s(112)).min(client.bottom - s(18)) };
     theme.draw_dashed_card(dc, &ql_card, 12);
     let qcx = (ql_card.left + ql_card.right) / 2;
@@ -239,18 +287,47 @@ fn draw_main_window(dc: HDC, client: RECT, theme: &Theme, show_banner: bool, sho
     let plus_r = RECT { left: qcx - s(14), top: qcy - s(24), right: qcx + s(14), bottom: qcy + s(4) };
     theme.draw_round_box(dc, &plus_r, 14, theme.surface_color(Surface::Inset), theme.surface_color(Surface::Hairline));
     theme.draw_icon(dc, NavigationIcon::Add, qcx - s(7), qcy - s(17), theme.color(TextTone::Secondary));
-    draw_text(dc, theme, FontRole::Small, TextTone::Muted, RECT { left: qcx - s(40), top: qcy + s(8), right: qcx + s(40), bottom: qcy + s(26) }, "添加", DT_CENTER | DT_SINGLELINE);
+    draw_text(
+        dc,
+        theme,
+        FontRole::Small,
+        TextTone::Muted,
+        RECT { left: qcx - s(40), top: qcy + s(8), right: qcx + s(40), bottom: qcy + s(26) },
+        "添加",
+        DT_CENTER | DT_SINGLELINE,
+    );
 
     // Optional 2-column "更多工具" modal overlay
     if show_more_tools {
         draw_alpha_rect(dc, client, 18, 20, 24, 90);
         let mw = s(490);
         let mh = s(386);
-        let modal = RECT { left: (client.right - mw) / 2, top: (client.bottom - mh) / 2 + s(12), right: (client.right + mw) / 2, bottom: (client.bottom + mh) / 2 + s(12) };
+        let modal = RECT {
+            left: (client.right - mw) / 2,
+            top: (client.bottom - mh) / 2 + s(12),
+            right: (client.right + mw) / 2,
+            bottom: (client.bottom + mh) / 2 + s(12),
+        };
         theme.draw_round_box(dc, &modal, 14, theme.surface_color(Surface::Card), theme.surface_color(Surface::Hairline));
         let pad = s(20);
-        draw_text(dc, theme, FontRole::SectionTitle, TextTone::Ink, RECT { left: modal.left + pad, top: modal.top + s(16), right: modal.right - pad, bottom: modal.top + s(40) }, "更多工具", DT_LEFT | DT_SINGLELINE);
-        draw_text(dc, theme, FontRole::Small, TextTone::Muted, RECT { left: modal.left + pad, top: modal.top + s(40), right: modal.right - pad, bottom: modal.top + s(58) }, "XIAOK · 所有远控扩展与网络诊断工具", DT_LEFT | DT_SINGLELINE);
+        draw_text(
+            dc,
+            theme,
+            FontRole::SectionTitle,
+            TextTone::Ink,
+            RECT { left: modal.left + pad, top: modal.top + s(16), right: modal.right - pad, bottom: modal.top + s(40) },
+            "更多工具",
+            DT_LEFT | DT_SINGLELINE,
+        );
+        draw_text(
+            dc,
+            theme,
+            FontRole::Small,
+            TextTone::Muted,
+            RECT { left: modal.left + pad, top: modal.top + s(40), right: modal.right - pad, bottom: modal.top + s(58) },
+            "XIAOK · 所有远控扩展与网络诊断工具",
+            DT_LEFT | DT_SINGLELINE,
+        );
 
         let tools: [(NavigationIcon, &str, &str); 8] = [
             (NavigationIcon::Devices, "屏幕墙", "同时监看多台设备画面"),
@@ -280,8 +357,24 @@ fn draw_main_window(dc: HDC, client: RECT, theme: &Theme, show_banner: bool, sho
             let badge = RECT { left: r.left + s(10), top: r.top + s(13), right: r.left + s(40), bottom: r.top + s(43) };
             theme.draw_round_box(dc, &badge, 8, kfill, kfill);
             theme.draw_icon(dc, *icon, badge.left + s(8), badge.top + s(8), kink);
-            draw_text(dc, theme, FontRole::Emphasis, TextTone::Ink, RECT { left: badge.right + s(10), top: r.top + s(10), right: r.right - s(8), bottom: r.top + s(28) }, title, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-            draw_text(dc, theme, FontRole::Small, TextTone::Muted, RECT { left: badge.right + s(10), top: r.top + s(28), right: r.right - s(8), bottom: r.bottom - s(8) }, desc, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+            draw_text(
+                dc,
+                theme,
+                FontRole::Emphasis,
+                TextTone::Ink,
+                RECT { left: badge.right + s(10), top: r.top + s(10), right: r.right - s(8), bottom: r.top + s(28) },
+                title,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            draw_text(
+                dc,
+                theme,
+                FontRole::Small,
+                TextTone::Muted,
+                RECT { left: badge.right + s(10), top: r.top + s(28), right: r.right - s(8), bottom: r.bottom - s(8) },
+                desc,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
         }
         let fy = modal.bottom - s(52);
         theme.fill(dc, &RECT { left: modal.left, top: fy, right: modal.right, bottom: fy + 1 }, Surface::Hairline);
@@ -299,18 +392,42 @@ fn draw_remote_session(dc: HDC, client: RECT, theme: &Theme, show_hud: bool, sho
     theme.fill(dc, &RECT { left: 0, top: bar_h, right: client.right, bottom: bar_h + 1 }, Surface::Hairline);
 
     // Left: device name + encryption shield
-    draw_text(dc, theme, FontRole::Emphasis, TextTone::Ink, RECT { left: s(16), top: 0, right: s(80), bottom: bar_h }, "XIAOK", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    draw_text(
+        dc,
+        theme,
+        FontRole::Emphasis,
+        TextTone::Ink,
+        RECT { left: s(16), top: 0, right: s(80), bottom: bar_h },
+        "XIAOK",
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+    );
     theme.draw_icon(dc, NavigationIcon::Shield, s(68), s(13), theme.color(TextTone::Emerald));
 
     // Display tabs: [显示屏 1] (active white pill) [显示屏 2] [+]
     let tab1 = RECT { left: s(96), top: s(6), right: s(194), bottom: bar_h - s(6) };
     theme.draw_round_box(dc, &tab1, 7, theme.surface_color(Surface::Card), theme.surface_color(Surface::Hairline));
     theme.draw_icon(dc, NavigationIcon::Computer, tab1.left + s(10), tab1.top + s(7), theme.color(TextTone::Ink));
-    draw_text(dc, theme, FontRole::Emphasis, TextTone::Ink, RECT { left: tab1.left + s(30), top: tab1.top, right: tab1.right - s(8), bottom: tab1.bottom }, "显示屏 1", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    draw_text(
+        dc,
+        theme,
+        FontRole::Emphasis,
+        TextTone::Ink,
+        RECT { left: tab1.left + s(30), top: tab1.top, right: tab1.right - s(8), bottom: tab1.bottom },
+        "显示屏 1",
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+    );
 
     let tab2 = RECT { left: tab1.right + s(6), top: s(6), right: tab1.right + s(102), bottom: bar_h - s(6) };
     theme.draw_icon(dc, NavigationIcon::Computer, tab2.left + s(10), tab2.top + s(7), theme.color(TextTone::Muted));
-    draw_text(dc, theme, FontRole::Body, TextTone::Secondary, RECT { left: tab2.left + s(30), top: tab2.top, right: tab2.right - s(6), bottom: tab2.bottom }, "显示屏 2", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    draw_text(
+        dc,
+        theme,
+        FontRole::Body,
+        TextTone::Secondary,
+        RECT { left: tab2.left + s(30), top: tab2.top, right: tab2.right - s(6), bottom: tab2.bottom },
+        "显示屏 2",
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+    );
 
     let plus = RECT { left: tab2.right + s(4), top: s(8), right: tab2.right + s(28), bottom: bar_h - s(8) };
     theme.draw_icon(dc, NavigationIcon::Add, plus.left + s(5), plus.top + s(5), theme.color(TextTone::Secondary));
@@ -322,7 +439,15 @@ fn draw_remote_session(dc: HDC, client: RECT, theme: &Theme, show_hud: bool, sho
         theme.draw_round_box(dc, &sig_pill, 7, theme.surface_color(Surface::Card), theme.surface_color(Surface::Hairline));
     }
     theme.draw_signal_bars(dc, sig_pill.left + s(8), sig_pill.top + s(7), 4, theme.online_dot_color());
-    draw_text(dc, theme, FontRole::Small, TextTone::Ink, RECT { left: sig_pill.left + s(30), top: sig_pill.top, right: sig_pill.right - s(6), bottom: sig_pill.bottom }, "00:00:34", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    draw_text(
+        dc,
+        theme,
+        FontRole::Small,
+        TextTone::Ink,
+        RECT { left: sig_pill.left + s(30), top: sig_pill.top, right: sig_pill.right - s(6), bottom: sig_pill.bottom },
+        "00:00:34",
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+    );
 
     // Right: Mic + 控制中心 pill + Windows 11 caption buttons
     theme.draw_caption_buttons(dc, &client, None, false, true, Surface::Toolbar);
@@ -330,7 +455,15 @@ fn draw_remote_session(dc: HDC, client: RECT, theme: &Theme, show_hud: bool, sho
     let cc_btn = RECT { left: client.right - cap_w - s(106), top: s(6), right: client.right - cap_w - s(12), bottom: bar_h - s(6) };
     theme.draw_round_box(dc, &cc_btn, 7, theme.surface_color(Surface::Card), theme.surface_color(Surface::Hairline));
     theme.draw_icon(dc, NavigationIcon::Sliders, cc_btn.left + s(10), cc_btn.top + s(7), theme.color(TextTone::Ink));
-    draw_text(dc, theme, FontRole::Body, TextTone::Ink, RECT { left: cc_btn.left + s(30), top: cc_btn.top, right: cc_btn.right - s(6), bottom: cc_btn.bottom }, "控制中心", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    draw_text(
+        dc,
+        theme,
+        FontRole::Body,
+        TextTone::Ink,
+        RECT { left: cc_btn.left + s(30), top: cc_btn.top, right: cc_btn.right - s(6), bottom: cc_btn.bottom },
+        "控制中心",
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+    );
     theme.draw_icon(dc, NavigationIcon::Mic, cc_btn.left - s(28), s(13), theme.color(TextTone::Secondary));
 
     // Remote desktop viewport (NO bottom 30px status bar!)
@@ -340,9 +473,33 @@ fn draw_remote_session(dc: HDC, client: RECT, theme: &Theme, show_hud: bool, sho
     let win_r = RECT { left: vp.left + s(72), top: vp.top + s(46), right: vp.right - s(220), bottom: vp.bottom - s(92) };
     theme.draw_round_box(dc, &win_r, 10, rgb(0xFFFFFF), rgb(0xD8DCE4));
     theme.draw_solid_rect(dc, &RECT { left: win_r.left + 1, top: win_r.top + 1, right: win_r.right - 1, bottom: win_r.top + s(32) }, rgb(0xF3F4F6));
-    draw_text(dc, theme, FontRole::Small, TextTone::Secondary, RECT { left: win_r.left + s(14), top: win_r.top, right: win_r.right - s(14), bottom: win_r.top + s(32) }, "工作区 — Visual Studio Code (远端主机 XIAOK)", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-    draw_text_color(dc, theme, FontRole::Code, rgb(0x1D1D1F), RECT { left: win_r.left + s(20), top: win_r.top + s(48), right: win_r.right - s(20), bottom: win_r.top + s(76) }, "fn connect_peer(route: Route) -> Result<Session>", DT_LEFT | DT_SINGLELINE);
-    draw_text_color(dc, theme, FontRole::Small, rgb(0x53555B), RECT { left: win_r.left + s(20), top: win_r.top + s(80), right: win_r.right - s(20), bottom: win_r.top + s(106) }, "// 已建立端到端加密直连通道 · HEVC 4:4:4 60 fps", DT_LEFT | DT_SINGLELINE);
+    draw_text(
+        dc,
+        theme,
+        FontRole::Small,
+        TextTone::Secondary,
+        RECT { left: win_r.left + s(14), top: win_r.top, right: win_r.right - s(14), bottom: win_r.top + s(32) },
+        "工作区 — Visual Studio Code (远端主机 XIAOK)",
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+    );
+    draw_text_color(
+        dc,
+        theme,
+        FontRole::Code,
+        rgb(0x1D1D1F),
+        RECT { left: win_r.left + s(20), top: win_r.top + s(48), right: win_r.right - s(20), bottom: win_r.top + s(76) },
+        "fn connect_peer(route: Route) -> Result<Session>",
+        DT_LEFT | DT_SINGLELINE,
+    );
+    draw_text_color(
+        dc,
+        theme,
+        FontRole::Small,
+        rgb(0x53555B),
+        RECT { left: win_r.left + s(20), top: win_r.top + s(80), right: win_r.right - s(20), bottom: win_r.top + s(106) },
+        "// 已建立端到端加密直连通道 · HEVC 4:4:4 60 fps",
+        DT_LEFT | DT_SINGLELINE,
+    );
 
     // Simulated remote Windows 11 taskbar at bottom of remote screen
     let tb = RECT { left: vp.left, top: vp.bottom - s(36), right: vp.right, bottom: vp.bottom };
@@ -362,23 +519,19 @@ fn draw_remote_session(dc: HDC, client: RECT, theme: &Theme, show_hud: bool, sho
 
     // Bottom-right transparent monospace HUD (above remote taskbar!)
     if show_hud {
-        let lines = [
-            "00:00:34",
-            "UDP LAN",
-            "60 fps",
-            "4.2 Mbps",
-            "2 ms",
-            "2560×1440",
-            "0.0% 丢包",
-            "30 Mbps",
-        ];
+        let lines = ["00:00:34", "UDP LAN", "60 fps", "4.2 Mbps", "2 ms", "2560×1440", "0.0% 丢包", "30 Mbps"];
         let hud_w = s(134);
         let line_h = s(17);
         let hud_h = s(16) + line_h * lines.len() as i32;
         let hud = RECT { left: vp.right - s(16) - hud_w, top: tb.top - s(14) - hud_h, right: vp.right - s(16), bottom: tb.top - s(14) };
         draw_alpha_rect(dc, hud, 20, 20, 23, 198);
         for (i, line) in lines.iter().enumerate() {
-            let lr = RECT { left: hud.left + s(12), top: hud.top + s(8) + i as i32 * line_h, right: hud.right - s(10), bottom: hud.top + s(8) + (i as i32 + 1) * line_h };
+            let lr = RECT {
+                left: hud.left + s(12),
+                top: hud.top + s(8) + i as i32 * line_h,
+                right: hud.right - s(10),
+                bottom: hud.top + s(8) + (i as i32 + 1) * line_h,
+            };
             draw_text_color(dc, theme, FontRole::Small, rgb(0xF5F5F7), lr, line, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
         }
     }
@@ -390,8 +543,24 @@ fn draw_remote_session(dc: HDC, client: RECT, theme: &Theme, show_hud: bool, sho
         let pop = RECT { left: sig_pill.left, top: bar_h + s(6), right: sig_pill.left + pw, bottom: bar_h + s(6) + ph };
         theme.draw_round_box(dc, &pop, 12, theme.surface_color(Surface::Card), theme.surface_color(Surface::Hairline));
         theme.draw_signal_bars(dc, pop.left + s(16), pop.top + s(16), 4, theme.online_dot_color());
-        draw_text(dc, theme, FontRole::Emphasis, TextTone::Ink, RECT { left: pop.left + s(38), top: pop.top + s(12), right: pop.right - s(80), bottom: pop.top + s(34) }, "当前网络流畅", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-        draw_text(dc, theme, FontRole::Small, TextTone::Emerald, RECT { left: pop.right - s(80), top: pop.top + s(12), right: pop.right - s(16), bottom: pop.top + s(34) }, "直连 LAN", DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+        draw_text(
+            dc,
+            theme,
+            FontRole::Emphasis,
+            TextTone::Ink,
+            RECT { left: pop.left + s(38), top: pop.top + s(12), right: pop.right - s(80), bottom: pop.top + s(34) },
+            "当前网络流畅",
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+        );
+        draw_text(
+            dc,
+            theme,
+            FontRole::Small,
+            TextTone::Emerald,
+            RECT { left: pop.right - s(80), top: pop.top + s(12), right: pop.right - s(16), bottom: pop.top + s(34) },
+            "直连 LAN",
+            DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+        );
 
         let tiles = [("延迟", "2 ms"), ("帧率", "60 fps"), ("实时速率", "4.2 Mbps"), ("丢包率", "0.0%")];
         let pad = s(14);
@@ -409,18 +578,63 @@ fn draw_remote_session(dc: HDC, client: RECT, theme: &Theme, show_hud: bool, sho
                 bottom: ty + row * (th + gap) + th,
             };
             theme.draw_round_box(dc, &r, 8, theme.surface_color(Surface::Inset), theme.surface_color(Surface::Inset));
-            draw_text(dc, theme, FontRole::Small, TextTone::Muted, RECT { left: r.left + s(10), top: r.top + s(6), right: r.right - s(8), bottom: r.top + s(22) }, k, DT_LEFT | DT_SINGLELINE);
-            draw_text(dc, theme, FontRole::Emphasis, TextTone::Ink, RECT { left: r.left + s(10), top: r.top + s(23), right: r.right - s(8), bottom: r.bottom - s(6) }, v, DT_LEFT | DT_SINGLELINE);
+            draw_text(
+                dc,
+                theme,
+                FontRole::Small,
+                TextTone::Muted,
+                RECT { left: r.left + s(10), top: r.top + s(6), right: r.right - s(8), bottom: r.top + s(22) },
+                k,
+                DT_LEFT | DT_SINGLELINE,
+            );
+            draw_text(
+                dc,
+                theme,
+                FontRole::Emphasis,
+                TextTone::Ink,
+                RECT { left: r.left + s(10), top: r.top + s(23), right: r.right - s(8), bottom: r.bottom - s(6) },
+                v,
+                DT_LEFT | DT_SINGLELINE,
+            );
         }
         let info_y = ty + 2 * th + gap + s(10);
-        draw_text(dc, theme, FontRole::Small, TextTone::Muted, RECT { left: pop.left + pad, top: info_y, right: pop.right - pad, bottom: info_y + s(18) }, "UDP 视频 · 2560×1440 · 原画 HEVC 4:4:4", DT_LEFT | DT_SINGLELINE);
+        draw_text(
+            dc,
+            theme,
+            FontRole::Small,
+            TextTone::Muted,
+            RECT { left: pop.left + pad, top: info_y, right: pop.right - pad, bottom: info_y + s(18) },
+            "UDP 视频 · 2560×1440 · 原画 HEVC 4:4:4",
+            DT_LEFT | DT_SINGLELINE,
+        );
         let sep_y = info_y + s(24);
         theme.fill(dc, &RECT { left: pop.left + pad, top: sep_y, right: pop.right - pad, bottom: sep_y + 1 }, Surface::Hairline);
         let sw_row_y = sep_y + s(8);
-        draw_text(dc, theme, FontRole::Body, TextTone::Ink, RECT { left: pop.left + pad, top: sw_row_y, right: pop.right - s(64), bottom: sw_row_y + s(26) }, "右下角悬浮展示状态信息", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-        theme.draw_toggle_switch(dc, &RECT { left: pop.right - pad - s(36), top: sw_row_y + s(3), right: pop.right - pad, bottom: sw_row_y + s(23) }, true, true);
+        draw_text(
+            dc,
+            theme,
+            FontRole::Body,
+            TextTone::Ink,
+            RECT { left: pop.left + pad, top: sw_row_y, right: pop.right - s(64), bottom: sw_row_y + s(26) },
+            "右下角悬浮展示状态信息",
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+        );
+        theme.draw_toggle_switch(
+            dc,
+            &RECT { left: pop.right - pad - s(36), top: sw_row_y + s(3), right: pop.right - pad, bottom: sw_row_y + s(23) },
+            true,
+            true,
+        );
         let link_y = sw_row_y + s(30);
-        draw_text(dc, theme, FontRole::Small, TextTone::Accent, RECT { left: pop.left + pad, top: link_y, right: pop.right - pad, bottom: link_y + s(20) }, "查看详细数据  >", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        draw_text(
+            dc,
+            theme,
+            FontRole::Small,
+            TextTone::Accent,
+            RECT { left: pop.left + pad, top: link_y, right: pop.right - pad, bottom: link_y + s(20) },
+            "查看详细数据  >",
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+        );
     }
 
     // Optional Control Center 7-category cascading menu
@@ -462,11 +676,27 @@ fn draw_remote_session(dc: HDC, client: RECT, theme: &Theme, show_hud: bool, sho
                     let fg = if danger { theme.danger_color() } else { theme.color(TextTone::Ink) };
                     let ic = if danger { theme.danger_color() } else { theme.color(TextTone::Secondary) };
                     theme.draw_icon(dc, icon, menu.left + s(14), cy + s(9), ic);
-                    draw_text_color(dc, theme, FontRole::Body, fg, RECT { left: menu.left + s(38), top: cy, right: menu.right - s(86), bottom: cy + row_h }, label, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+                    draw_text_color(
+                        dc,
+                        theme,
+                        FontRole::Body,
+                        fg,
+                        RECT { left: menu.left + s(38), top: cy, right: menu.right - s(86), bottom: cy + row_h },
+                        label,
+                        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                    );
                     if has_sub {
                         theme.draw_icon(dc, NavigationIcon::ChevronRight, menu.right - s(22), cy + s(9), theme.color(TextTone::Muted));
                     } else if !shortcut.is_empty() {
-                        draw_text(dc, theme, FontRole::Small, TextTone::Muted, RECT { left: menu.right - s(92), top: cy, right: menu.right - s(14), bottom: cy + row_h }, shortcut, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+                        draw_text(
+                            dc,
+                            theme,
+                            FontRole::Small,
+                            TextTone::Muted,
+                            RECT { left: menu.right - s(92), top: cy, right: menu.right - s(14), bottom: cy + row_h },
+                            shortcut,
+                            DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+                        );
                     }
                     cy += row_h;
                 }
@@ -480,14 +710,30 @@ fn draw_file_transfer(dc: HDC, client: RECT, theme: &Theme) {
     theme.fill(dc, &client, Surface::Canvas);
     // Custom titlebar
     let title_h = s(38);
-    draw_text(dc, theme, FontRole::Emphasis, TextTone::Ink, RECT { left: s(16), top: 0, right: s(240), bottom: title_h }, "文件传输 · XIAOK", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    draw_text(
+        dc,
+        theme,
+        FontRole::Emphasis,
+        TextTone::Ink,
+        RECT { left: s(16), top: 0, right: s(240), bottom: title_h },
+        "文件传输 · XIAOK",
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+    );
     theme.draw_caption_buttons(dc, &client, None, false, true, Surface::Canvas);
     theme.fill(dc, &RECT { left: 0, top: title_h, right: client.right, bottom: title_h + 1 }, Surface::Hairline);
 
     // Action bar
     let ab_top = title_h + s(10);
     let ab_h = s(38);
-    draw_text(dc, theme, FontRole::Emphasis, TextTone::Ink, RECT { left: s(20), top: ab_top, right: s(180), bottom: ab_top + ab_h }, "DESKTOP-WIN11", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    draw_text(
+        dc,
+        theme,
+        FontRole::Emphasis,
+        TextTone::Ink,
+        RECT { left: s(20), top: ab_top, right: s(180), bottom: ab_top + ab_h },
+        "DESKTOP-WIN11",
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+    );
     let local_pill = RECT { left: s(156), top: ab_top + s(8), right: s(200), bottom: ab_top + s(30) };
     theme.draw_status_pill(dc, &local_pill, "本机", theme.surface_color(Surface::Inset), theme.color(TextTone::Secondary), None);
 
@@ -501,7 +747,15 @@ fn draw_file_transfer(dc: HDC, client: RECT, theme: &Theme) {
 
     let remote_pill = RECT { left: client.right - s(66), top: ab_top + s(8), right: client.right - s(20), bottom: ab_top + s(30) };
     theme.draw_status_pill(dc, &remote_pill, "远端", theme.emerald_fill_color(), theme.color(TextTone::Emerald), None);
-    draw_text(dc, theme, FontRole::Emphasis, TextTone::Ink, RECT { left: client.right - s(160), top: ab_top, right: remote_pill.left - s(10), bottom: ab_top + ab_h }, "XIAOK", DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+    draw_text(
+        dc,
+        theme,
+        FontRole::Emphasis,
+        TextTone::Ink,
+        RECT { left: client.right - s(160), top: ab_top, right: remote_pill.left - s(10), bottom: ab_top + ab_h },
+        "XIAOK",
+        DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+    );
 
     // Dual-pane file browser cards
     let panes_top = ab_top + ab_h + s(10);
@@ -519,26 +773,88 @@ fn draw_file_transfer(dc: HDC, client: RECT, theme: &Theme) {
         theme.draw_icon(dc, NavigationIcon::Refresh, card.left + s(56), nav_y + s(5), theme.color(TextTone::Secondary));
         let path_r = RECT { left: card.left + s(80), top: nav_y, right: card.right - s(12), bottom: nav_y + s(26) };
         theme.draw_round_box(dc, &path_r, 6, theme.surface_color(Surface::Inset), theme.surface_color(Surface::Hairline));
-        draw_text(dc, theme, FontRole::Small, TextTone::Secondary, RECT { left: path_r.left + s(8), top: path_r.top, right: path_r.right - s(8), bottom: path_r.bottom }, path, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        draw_text(
+            dc,
+            theme,
+            FontRole::Small,
+            TextTone::Secondary,
+            RECT { left: path_r.left + s(8), top: path_r.top, right: path_r.right - s(8), bottom: path_r.bottom },
+            path,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+        );
         let hdr_y = nav_y + s(34);
         theme.fill(dc, &RECT { left: card.left, top: hdr_y, right: card.right, bottom: hdr_y + 1 }, Surface::Hairline);
-        draw_text(dc, theme, FontRole::Small, TextTone::Muted, RECT { left: card.left + s(14), top: hdr_y + s(4), right: card.left + s(180), bottom: hdr_y + s(24) }, "名称", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-        draw_text(dc, theme, FontRole::Small, TextTone::Muted, RECT { left: card.right - s(150), top: hdr_y + s(4), right: card.right - s(76), bottom: hdr_y + s(24) }, "修改日期", DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
-        draw_text(dc, theme, FontRole::Small, TextTone::Muted, RECT { left: card.right - s(72), top: hdr_y + s(4), right: card.right - s(14), bottom: hdr_y + s(24) }, "大小", DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+        draw_text(
+            dc,
+            theme,
+            FontRole::Small,
+            TextTone::Muted,
+            RECT { left: card.left + s(14), top: hdr_y + s(4), right: card.left + s(180), bottom: hdr_y + s(24) },
+            "名称",
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+        );
+        draw_text(
+            dc,
+            theme,
+            FontRole::Small,
+            TextTone::Muted,
+            RECT { left: card.right - s(150), top: hdr_y + s(4), right: card.right - s(76), bottom: hdr_y + s(24) },
+            "修改日期",
+            DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+        );
+        draw_text(
+            dc,
+            theme,
+            FontRole::Small,
+            TextTone::Muted,
+            RECT { left: card.right - s(72), top: hdr_y + s(4), right: card.right - s(14), bottom: hdr_y + s(24) },
+            "大小",
+            DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+        );
         let list_y = hdr_y + s(26);
         theme.fill(dc, &RECT { left: card.left, top: list_y, right: card.right, bottom: list_y + 1 }, Surface::Hairline);
         let rh = s(34);
         for (i, (name, is_dir, date, size)) in rows.iter().enumerate() {
             let ry = list_y + s(4) + i as i32 * rh;
             if i == 1 {
-                theme.draw_round_box(dc, &RECT { left: card.left + s(6), top: ry, right: card.right - s(6), bottom: ry + rh - s(2) }, 6, theme.sidebar_selection_color(), theme.sidebar_selection_color());
+                theme.draw_round_box(
+                    dc,
+                    &RECT { left: card.left + s(6), top: ry, right: card.right - s(6), bottom: ry + rh - s(2) },
+                    6,
+                    theme.sidebar_selection_color(),
+                    theme.sidebar_selection_color(),
+                );
             }
             let ic = if *is_dir { NavigationIcon::Folder } else { NavigationIcon::File };
             let ic_col = if *is_dir { theme.primary_color() } else { theme.color(TextTone::Secondary) };
             theme.draw_icon(dc, ic, card.left + s(14), ry + s(9), ic_col);
-            draw_text(dc, theme, FontRole::Body, TextTone::Ink, RECT { left: card.left + s(36), top: ry, right: card.right - s(154), bottom: ry + rh }, name, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-            draw_text(dc, theme, FontRole::Small, TextTone::Muted, RECT { left: card.right - s(150), top: ry, right: card.right - s(76), bottom: ry + rh }, date, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
-            draw_text(dc, theme, FontRole::Small, TextTone::Muted, RECT { left: card.right - s(72), top: ry, right: card.right - s(14), bottom: ry + rh }, size, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+            draw_text(
+                dc,
+                theme,
+                FontRole::Body,
+                TextTone::Ink,
+                RECT { left: card.left + s(36), top: ry, right: card.right - s(154), bottom: ry + rh },
+                name,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+            );
+            draw_text(
+                dc,
+                theme,
+                FontRole::Small,
+                TextTone::Muted,
+                RECT { left: card.right - s(150), top: ry, right: card.right - s(76), bottom: ry + rh },
+                date,
+                DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+            );
+            draw_text(
+                dc,
+                theme,
+                FontRole::Small,
+                TextTone::Muted,
+                RECT { left: card.right - s(72), top: ry, right: card.right - s(14), bottom: ry + rh },
+                size,
+                DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+            );
         }
     };
 
@@ -568,18 +884,50 @@ fn draw_file_transfer(dc: HDC, client: RECT, theme: &Theme) {
     // Bottom transfer list card
     let tl_card = RECT { left: s(20), top: panes_bottom + s(12), right: client.right - s(20), bottom: client.bottom - s(16) };
     theme.draw_round_box(dc, &tl_card, 10, theme.surface_color(Surface::Card), theme.surface_color(Surface::Hairline));
-    draw_text(dc, theme, FontRole::Emphasis, TextTone::Ink, RECT { left: tl_card.left + s(14), top: tl_card.top + s(8), right: tl_card.left + s(140), bottom: tl_card.top + s(32) }, "传输列表", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-    draw_text(dc, theme, FontRole::Small, TextTone::Accent, RECT { left: tl_card.right - s(120), top: tl_card.top + s(8), right: tl_card.right - s(14), bottom: tl_card.top + s(32) }, "清除完结任务", DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+    draw_text(
+        dc,
+        theme,
+        FontRole::Emphasis,
+        TextTone::Ink,
+        RECT { left: tl_card.left + s(14), top: tl_card.top + s(8), right: tl_card.left + s(140), bottom: tl_card.top + s(32) },
+        "传输列表",
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+    );
+    draw_text(
+        dc,
+        theme,
+        FontRole::Small,
+        TextTone::Accent,
+        RECT { left: tl_card.right - s(120), top: tl_card.top + s(8), right: tl_card.right - s(14), bottom: tl_card.top + s(32) },
+        "清除完结任务",
+        DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+    );
     theme.fill(dc, &RECT { left: tl_card.left, top: tl_card.top + s(36), right: tl_card.right, bottom: tl_card.top + s(37) }, Surface::Hairline);
 
     let r1 = tl_card.top + s(44);
     theme.draw_icon(dc, NavigationIcon::CheckCircle, tl_card.left + s(16), r1 + s(7), theme.online_dot_color());
-    draw_text(dc, theme, FontRole::Body, TextTone::Ink, RECT { left: tl_card.left + s(38), top: r1, right: tl_card.left + s(300), bottom: r1 + s(28) }, "QuietDesk-Setup-x64.exe", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    draw_text(
+        dc,
+        theme,
+        FontRole::Body,
+        TextTone::Ink,
+        RECT { left: tl_card.left + s(38), top: r1, right: tl_card.left + s(300), bottom: r1 + s(28) },
+        "QuietDesk-Setup-x64.exe",
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+    );
     let dir_pill = RECT { left: tl_card.left + s(310), top: r1 + s(4), right: tl_card.left + s(396), bottom: r1 + s(24) };
     theme.draw_status_pill(dc, &dir_pill, "远端 → 本机", theme.surface_color(Surface::Inset), theme.color(TextTone::Secondary), None);
     let ok_pill = RECT { left: tl_card.right - s(156), top: r1 + s(4), right: tl_card.right - s(94), bottom: r1 + s(24) };
     theme.draw_status_pill(dc, &ok_pill, "已接收", theme.emerald_fill_color(), theme.color(TextTone::Emerald), None);
-    draw_text(dc, theme, FontRole::Small, TextTone::Muted, RECT { left: tl_card.right - s(88), top: r1, right: tl_card.right - s(14), bottom: r1 + s(28) }, "18.6 MB", DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+    draw_text(
+        dc,
+        theme,
+        FontRole::Small,
+        TextTone::Muted,
+        RECT { left: tl_card.right - s(88), top: r1, right: tl_card.right - s(14), bottom: r1 + s(28) },
+        "18.6 MB",
+        DT_RIGHT | DT_SINGLELINE | DT_VCENTER,
+    );
 }
 
 fn draw_port_mapping(dc: HDC, client: RECT, theme: &Theme) {
@@ -587,13 +935,29 @@ fn draw_port_mapping(dc: HDC, client: RECT, theme: &Theme) {
     theme.fill(dc, &client, Surface::Canvas);
     // Titlebar
     let title_h = s(38);
-    draw_text(dc, theme, FontRole::Emphasis, TextTone::Ink, RECT { left: s(16), top: 0, right: s(240), bottom: title_h }, "端口映射 · XIAOK", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    draw_text(
+        dc,
+        theme,
+        FontRole::Emphasis,
+        TextTone::Ink,
+        RECT { left: s(16), top: 0, right: s(240), bottom: title_h },
+        "端口映射 · XIAOK",
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+    );
     theme.draw_caption_buttons(dc, &client, None, false, false, Surface::Canvas);
     theme.fill(dc, &RECT { left: 0, top: title_h, right: client.right, bottom: title_h + 1 }, Surface::Hairline);
 
     // Header row
     let hdr_top = title_h + s(16);
-    draw_text(dc, theme, FontRole::SectionTitle, TextTone::Ink, RECT { left: s(24), top: hdr_top, right: s(110), bottom: hdr_top + s(32) }, "XIAOK", DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    draw_text(
+        dc,
+        theme,
+        FontRole::SectionTitle,
+        TextTone::Ink,
+        RECT { left: s(24), top: hdr_top, right: s(110), bottom: hdr_top + s(32) },
+        "XIAOK",
+        DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+    );
     let conn_pill = RECT { left: s(96), top: hdr_top + s(5), right: s(166), bottom: hdr_top + s(27) };
     theme.draw_status_pill(dc, &conn_pill, "已连接", theme.emerald_fill_color(), theme.color(TextTone::Emerald), Some(theme.online_dot_color()));
     let add_btn = RECT { left: client.right - s(124), top: hdr_top, right: client.right - s(24), bottom: hdr_top + s(32) };
@@ -613,7 +977,15 @@ fn draw_port_mapping(dc: HDC, client: RECT, theme: &Theme) {
     ];
     let th_h = s(38);
     for (x, w, label) in cols {
-        draw_text(dc, theme, FontRole::Small, TextTone::Muted, RECT { left: card.left + x, top: card.top, right: card.left + x + w, bottom: card.top + th_h }, label, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        draw_text(
+            dc,
+            theme,
+            FontRole::Small,
+            TextTone::Muted,
+            RECT { left: card.left + x, top: card.top, right: card.left + x + w, bottom: card.top + th_h },
+            label,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+        );
     }
     theme.fill(dc, &RECT { left: card.left, top: card.top + th_h, right: card.right, bottom: card.top + th_h + 1 }, Surface::Hairline);
 
@@ -629,10 +1001,42 @@ fn draw_port_mapping(dc: HDC, client: RECT, theme: &Theme) {
         if i > 0 {
             theme.fill(dc, &RECT { left: card.left + s(16), top: ry, right: card.right - s(16), bottom: ry + 1 }, Surface::Hairline);
         }
-        draw_text(dc, theme, FontRole::Emphasis, TextTone::Ink, RECT { left: card.left + cols[0].0, top: ry, right: card.left + cols[0].0 + cols[0].1, bottom: ry + rh }, name, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-        draw_text(dc, theme, FontRole::Small, TextTone::Secondary, RECT { left: card.left + cols[1].0, top: ry, right: card.left + cols[1].0 + cols[1].1, bottom: ry + rh }, lport, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-        draw_text(dc, theme, FontRole::Small, TextTone::Secondary, RECT { left: card.left + cols[2].0, top: ry, right: card.left + cols[2].0 + cols[2].1, bottom: ry + rh }, host, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-        draw_text(dc, theme, FontRole::Small, TextTone::Secondary, RECT { left: card.left + cols[3].0, top: ry, right: card.left + cols[3].0 + cols[3].1, bottom: ry + rh }, tport, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        draw_text(
+            dc,
+            theme,
+            FontRole::Emphasis,
+            TextTone::Ink,
+            RECT { left: card.left + cols[0].0, top: ry, right: card.left + cols[0].0 + cols[0].1, bottom: ry + rh },
+            name,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+        );
+        draw_text(
+            dc,
+            theme,
+            FontRole::Small,
+            TextTone::Secondary,
+            RECT { left: card.left + cols[1].0, top: ry, right: card.left + cols[1].0 + cols[1].1, bottom: ry + rh },
+            lport,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+        );
+        draw_text(
+            dc,
+            theme,
+            FontRole::Small,
+            TextTone::Secondary,
+            RECT { left: card.left + cols[2].0, top: ry, right: card.left + cols[2].0 + cols[2].1, bottom: ry + rh },
+            host,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+        );
+        draw_text(
+            dc,
+            theme,
+            FontRole::Small,
+            TextTone::Secondary,
+            RECT { left: card.left + cols[3].0, top: ry, right: card.left + cols[3].0 + cols[3].1, bottom: ry + rh },
+            tport,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+        );
         let st_pill = RECT { left: card.left + cols[4].0, top: ry + s(15), right: card.left + cols[4].0 + s(72), bottom: ry + s(37) };
         if *running {
             theme.draw_status_pill(dc, &st_pill, "运行中", theme.emerald_fill_color(), theme.color(TextTone::Emerald), Some(theme.online_dot_color()));
@@ -731,9 +1135,7 @@ fn capture_window_png<F: Fn(HDC, RECT, &Theme)>(path: &Path, dip_w: i32, dip_h: 
 }
 
 fn main() {
-    let out_dir = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| r"C:\Users\Administrator\repos\QuietDesk\outputs\windows-ui-preview".to_string());
+    let out_dir = std::env::args().nth(1).unwrap_or_else(|| r"C:\Users\Administrator\repos\QuietDesk\outputs\windows-ui-preview".to_string());
     let out = Path::new(&out_dir);
     fs::create_dir_all(out).unwrap();
     let dpi = 144; // 150% HiDPI crisp Windows rendering
