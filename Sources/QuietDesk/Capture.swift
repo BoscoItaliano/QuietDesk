@@ -161,6 +161,28 @@ struct VideoFrameFlow {
     }
 }
 
+// The last capture may be the only copy of the final page position. A normal
+// encoder drop consumes it without producing a packet (and therefore no ACK).
+// Keep only a deadline, never a second capture buffer or a queue of old frames.
+struct LastCaptureRetry {
+    private static let delays: [TimeInterval] = [0.07, 0.14, 0.25, 0.45]
+    private(set) var dueAt: TimeInterval?
+    private(set) var attempts = 0
+
+    mutating func schedule(at now: TimeInterval, isRefinement: Bool, hasNewerFrame: Bool) -> Bool {
+        guard now.isFinite, !isRefinement, !hasNewerFrame, attempts < Self.delays.count,
+              dueAt == nil else { return false }
+        dueAt = now + Self.delays[attempts]
+        return true
+    }
+
+    mutating func submitted() {
+        guard dueAt != nil else { return }
+        dueAt = nil
+        attempts += 1
+    }
+}
+
 // ScreenCaptureKit sends nothing more once the screen stops changing, so its last frame keeps the quality rate
 // control could give it: a keyframe or a frame in motion is often soft. Re-encoding that unchanged picture a few
 // times lets the encoder sharpen it; every new frame postpones the next pass until the screen is still again.
@@ -614,7 +636,10 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var sourceWidth = 0
     private var sourceHeight = 0
     private var latest: (CVPixelBuffer, CMTime, PerformanceDiagnostics.Token?)?
-    private var lastCapture: (CVPixelBuffer, CMTime, PerformanceDiagnostics.Token?)?
+    private var lastCaptureRetry = LastCaptureRetry()
+    private var lastCapture: (CVPixelBuffer, CMTime, PerformanceDiagnostics.Token?)? {
+        didSet { lastCaptureRetry = LastCaptureRetry() }
+    }
     private var frameFlow = VideoFrameFlow()
     private var receiverFrameWindow: Int?
     private var refinement = StaticFrameRefinement()
@@ -957,6 +982,8 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                     }
                 }
                 guard frameFlow.encoded(frame.sequence, at: SessionClock.now) else { return }
+                if lastCaptureRetry.attempts > 0 { refinement.noteScroll() }
+                lastCaptureRetry = LastCaptureRetry()
                 if let encodedAt = result.diagnostic { acknowledgements[packet.sequence] = encodedAt }
                 diagnostics?.recordValue(.encodedBytes, packet.payloadBytes, kind: .video, identifier: UInt64(packet.sequence))
                 if !packet.sps.isEmpty { diagnostics?.recordValue(.keyframeBytes, packet.avcc.count, kind: .video, identifier: UInt64(packet.sequence)) }
@@ -967,8 +994,17 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 if let token = result.encodingDiagnostic {
                     diagnostics?.recordValue(.encoderDropped, 1, kind: .video, identifier: UInt64(frame.sequence), token: token)
                 }
-                refinement.dropped(isRefinement: frame.isRefinement, at: SessionClock.now)
-                armRefinementTimer()
+                let now = SessionClock.now
+                if canRetryLastCapture, lastCapture != nil,
+                   lastCaptureRetry.schedule(at: now, isRefinement: frame.isRefinement,
+                                             hasNewerFrame: latest != nil || !frameFlow.encoding.isEmpty) {
+                    // completeFrameBoundary calls pump, which shares the normal
+                    // pacing timer and receiver credit window with live captures.
+                    refinement.wait()
+                } else {
+                    refinement.dropped(isRefinement: frame.isRefinement, at: now)
+                    armRefinementTimer()
+                }
             }
         }
         completeFrameBoundary()
@@ -1333,8 +1369,9 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         queue.async { [weak self] in
             guard let self, self.running else { return }
             self.videoSendBacklogLimited = limited
-            if limited { self.cancelRefinement() }
+            if limited { self.cancelRefinement(keepLastCaptureRetry: true) }
             try? self.encoder?.setVideoSendBacklogLimited(limited)
+            if !limited { self.armRefinementTimer() }
         }
     }
 
@@ -2257,7 +2294,14 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         pump()
     }
 
-    private func cancelRefinement() {
+    private var canRetryLastCapture: Bool {
+        running && captureStarted && allowsStaticRefinement && !reconfiguring && !sessionPaused
+            && !cursorGate.needsFreshFrame && !reversePlaybackGate.isSuppressed && !frameFlow.mediaHold
+            && !recordingRequested && qualityProbeUntil == nil
+    }
+
+    private func cancelRefinement(keepLastCaptureRetry: Bool = false) {
+        if !keepLastCaptureRetry { lastCaptureRetry = LastCaptureRetry() }
         previousScreenFrame = nil
         refinement.cancel()
         if latestIsRefinement { latest = nil; latestIsRefinement = false; latestRefinementPass = nil }
@@ -2355,12 +2399,26 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
               !cursorGate.needsFreshFrame, !frameFlow.encodingFailed else { return }
         if !captureStarted && (encoder?.main10PQ == true || windowCaptureSignalAt != nil) { return }
         discardMismatchedFrame()
-        guard let latest else {
+        let now = SessionClock.now
+        var candidate = latest
+        if candidate == nil, let due = lastCaptureRetry.dueAt {
+            guard canRetryLastCapture, let last = lastCapture, acceptsCaptureFormat(last.0),
+                  CVPixelBufferGetWidth(last.0) == outputWidth, CVPixelBufferGetHeight(last.0) == outputHeight else {
+                lastCaptureRetry = LastCaptureRetry()
+                return
+            }
+            if now < due { armFramePacingTimer(after: due - now); return }
+            // As with a still pass, advance encoder time by the actual wait.
+            // Keep the capture itself unchanged so newer frames always win.
+            let age = CMTime(seconds: max(0, now - lastCaptureAt), preferredTimescale: 1_000_000)
+            candidate = (last.0, CMTimeAdd(last.1, age), nil)
+        }
+        let retryingLastCapture = latest == nil
+        guard let latest = candidate else {
             // A one-shot timer may have fired during a configuration that was cancelled or rolled back.
             armRefinementTimer()
             return
         }
-        let now = SessionClock.now
         if let delay = frameDropper.retryDelay(at: now, framesPerSecond: currentSettings.framesPerSecond,
                                                forceKeyFrame: frameFlow.forceKeyFrame || frameFlow.mediaHold,
                                                isRefinement: latestIsRefinement) {
@@ -2379,6 +2437,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             }
             return
         }
+        if retryingLastCapture { lastCaptureRetry.submitted() }
         frameDropper.recordSubmission(at: now, isRefinement: latestIsRefinement)
         let submittedRefinementPass = latestIsRefinement ? latestRefinementPass : nil
         self.latest = nil
@@ -2405,7 +2464,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let submitTiming = diagnostics?.start()
         do {
             let frameBuffer = try watermark?.apply(to: latest.0) ?? latest.0
-            let previous = allowsStaticRefinement && qualityProbeUntil == nil ? previousScreenFrame : nil
+            let previous = allowsStaticRefinement && qualityProbeUntil == nil && !retryingLastCapture ? previousScreenFrame : nil
             let adaptiveScreen = allowsStaticRefinement && !recordingRequested && qualityProbeUntil == nil
             if referencesNegotiated && frame.forceKeyFrame { encoder.enableLongTermReferences() }
             try encoder.encode(frameBuffer, time: presentationTime, sequence: frame.sequence,
@@ -2415,7 +2474,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                                scrollReferenceSequence: scrollPatchesNegotiated && !recordingRequested ? previous?.sequence : nil,
                                refreshReference: refreshReference,
                                recoveryFrame: adaptiveScreen && (frame.recoveringDrops || (frameFlow.mediaHold && frame.sequence > 1)),
-                               paceScreenMotion: adaptiveScreen)
+                               paceScreenMotion: adaptiveScreen && !retryingLastCapture)
             if encoder.scrollBitrateLimit != nil { refinement.noteScroll() }
             diagnostics?.record(.encodeSubmit, since: submitTiming, kind: .video, identifier: UInt64(frame.sequence))
         } catch {

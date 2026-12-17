@@ -565,6 +565,47 @@ private struct VideoPipelineChecks {
             try require(refinement.remaining == 4 && refinement.dueAt == nil, "An invalid clock reading scheduled a pass")
         }
 
+        run("A missing last capture can retry with no refinement budget and no extra frame credit") {
+            var retry = LastCaptureRetry()
+            var flow = predictiveFlow()
+            var refinement = StaticFrameRefinement()
+            let pending = flow.begin(at: 0.1)!
+            _ = flow.encoded(pending.sequence, at: 0.1)
+            let dropped = flow.begin(at: 0.2, maximumOutstandingFrames: 2)!
+            _ = flow.dropped(dropped.sequence)
+            refinement.cancel() // The sender brake has cancelled optional sharpening.
+            try require(retry.schedule(at: 0.2, isRefinement: false, hasNewerFrame: false)
+                        && refinement.dueAt == nil, "No last capture retry under backlog")
+            let deadline = retry.dueAt!
+            try require(flow.begin(at: deadline, maximumOutstandingFrames: 1) == nil
+                        && retry.attempts == 0 && retry.dueAt == deadline,
+                        "A retry bypassed the receiver window or spent an attempt without a credit")
+            _ = flow.acknowledge(pending.sequence)
+            let replay = flow.begin(at: deadline, maximumOutstandingFrames: 1)!
+            retry.submitted()
+            try require(retry.dueAt == nil && retry.attempts == 1 && !replay.isRefinement,
+                        "A last capture retry was treated as sharpening")
+        }
+
+        run("A newer capture supersedes retries and a permanently dropping encoder cannot spin") {
+            var retry = LastCaptureRetry()
+            try require(!retry.schedule(at: 0, isRefinement: true, hasNewerFrame: false)
+                        && !retry.schedule(at: 0, isRefinement: false, hasNewerFrame: true)
+                        && !retry.schedule(at: .nan, isRefinement: false, hasNewerFrame: false),
+                        "Retried a stale or ineligible frame")
+            var now = 1.0
+            for delay in [0.07, 0.14, 0.25, 0.45] {
+                try require(retry.schedule(at: now, isRefinement: false, hasNewerFrame: false)
+                            && abs(retry.dueAt! - now - delay) < 0.001
+                            && !retry.schedule(at: now, isRefinement: false, hasNewerFrame: false),
+                            "Duplicate or incorrectly paced retry")
+                now = retry.dueAt!
+                retry.submitted()
+            }
+            try require(!retry.schedule(at: now, isRefinement: false, hasNewerFrame: false)
+                        && retry.dueAt == nil && now < 2, "Last frame retries were unbounded")
+        }
+
         run("Dropping the last captured frame preserves and reschedules only the remaining refinement attempts") {
             var flow = VideoFrameFlow()
             var refinement = StaticFrameRefinement()
