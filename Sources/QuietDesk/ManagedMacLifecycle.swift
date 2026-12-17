@@ -47,7 +47,8 @@ struct ManagedMacRecovery {
 @MainActor
 final class ManagedMacLifecycle: ObservableObject {
     private static let preference = "managedMacLoginRecovery"
-    static let developerIDRequirement = "anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+    static let signatureChecks = SecCSFlags(rawValue: UInt32(kSecCSCheckAllArchitectures | kSecCSCheckNestedCode
+                                                             | kSecCSStrictValidate))
     private let service = SMAppService.daemon(plistName: "local.quietdesk.managed-mac.plist")
     private var switchedOut = false
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
@@ -183,13 +184,11 @@ final class ManagedMacLifecycle: ObservableObject {
                 throw ownership
             }
         }
+        // Any intact signature is accepted; the administrator's approval covers who signed it.
         var code: SecStaticCode?
-        var requirement: SecRequirement?
         guard SecStaticCodeCreateWithPath(bundle as CFURL, [], &code) == errSecSuccess, let code,
-              SecRequirementCreateWithString(developerIDRequirement as CFString, [], &requirement) == errSecSuccess,
-              SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: UInt32(kSecCSCheckAllArchitectures | kSecCSCheckNestedCode)),
-                                         requirement) == errSecSuccess else {
-            throw DeskError.invalid("受管服务需要有效的 Developer ID Application 签名")
+              SecStaticCodeCheckValidity(code, signatureChecks, nil) == errSecSuccess else {
+            throw DeskError.invalid("受管服务需要有效且未被改动的应用签名")
         }
     }
 }

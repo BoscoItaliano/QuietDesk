@@ -7,9 +7,13 @@ struct ManagedMacLifecycleChecks {
 
     @MainActor
     static func main() throws {
-        var requirement: SecRequirement?
-        let parseResult = SecRequirementCreateWithString(ManagedMacLifecycle.developerIDRequirement as CFString, [], &requirement)
-        precondition(parseResult == errSecSuccess && requirement != nil, "macOS must parse the Developer ID requirement")
+        var unsigned: SecStaticCode?
+        let fixture = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("#!/bin/sh\n".utf8).write(to: fixture)
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        precondition(SecStaticCodeCreateWithPath(fixture as CFURL, [], &unsigned) == errSecSuccess, "Fixture must open")
+        precondition(SecStaticCodeCheckValidity(unsigned!, ManagedMacLifecycle.signatureChecks, nil) != errSecSuccess,
+                     "Unsigned code must not pass the installation check")
         var registration = 0
         var removal = 0
         let install = { registration += 1 }
