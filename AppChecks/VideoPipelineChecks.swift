@@ -465,6 +465,25 @@ private struct VideoPipelineChecks {
             try require(flow.isIdle, "Wrapped output did not drain")
         }
 
+        run("Scroll onset defers one imminent pass without spending or starving it") {
+            var refinement = StaticFrameRefinement()
+            try require(!refinement.deferForScroll(at: 0), "Gesture created a new static pass")
+            refinement.encoded(bytes: 1, keyFrame: true, budgetBytes: 100, at: 0)
+            try require(!refinement.deferForScroll(at: 0) && !refinement.deferForScroll(at: .infinity),
+                        "A distant pass moved")
+            try require(refinement.deferForScroll(at: 0.20) && !refinement.isDue(at: 0.26)
+                        && refinement.nextPassNumber == 1, "Stale still entered the scroll queue")
+            try require(!refinement.deferForScroll(at: 0.34) && refinement.isDue(at: 0.38),
+                        "Repeated gesture starts starved static detail")
+            refinement.wait()
+            try require(!refinement.deferForScroll(at: 0.39), "In-flight pass was rearmed")
+            refinement.refined(at: 0.40)
+            try require(refinement.deferForScroll(at: 0.60) && refinement.nextPassNumber == 2,
+                        "Deferral leaked into the next pass")
+            refinement.cancel()
+            try require(!refinement.isDue(at: 1) && !refinement.deferForScroll(at: 1), "Canceled pass revived")
+        }
+
         run("A concurrent capture cannot overwrite the identity of an in-progress refinement") {
             var flow = predictiveFlow()
             var refinement = StaticFrameRefinement()

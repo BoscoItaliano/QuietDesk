@@ -13,6 +13,7 @@ final class HostInputGate: @unchecked Sendable {
         var application: MacApplicationInput?
         var allowsApplicationText = false
         var onApplicationKey: (@MainActor @Sendable (UUID) -> Void)?
+        var onScrollBegan: (@Sendable () -> Void)?
         var switchingApplicationInputSource = false
         var unlocker: HostScreenUnlocker?
         var textTyper: HostTextTyper?
@@ -89,6 +90,9 @@ final class HostInputGate: @unchecked Sendable {
                 let target = destination.map { InputInjector.PointerTarget(id: $0.id, bounds: $0.bounds) }
                 feedback = try state.injector?.receiveImmediateOnInputQueue(input, validated: true, fromDatagram: item.fromDatagram,
                                                                              target: target)
+                if input.kind == .scroll, input.scrollPhase == .began, state.injector != nil {
+                    state.onScrollBegan?()
+                }
                 if input.kind == .keyDown, input.applicationText == nil, let epoch = input.applicationEpoch,
                    !(state.allowsApplicationText && state.application?.layout.windowID != nil),
                    CGEventFlags(rawValue: input.flags).intersection([.maskCommand, .maskControl]).isEmpty,
@@ -253,6 +257,7 @@ final class HostSession {
                 .sessionPermissions, .remoteApplication, .applicationText
             ]) == true
             snapshot.injector = injector
+            snapshot.onScrollBegan = { [weak streamer] in streamer?.noteScrollBegan() }
             snapshot.unlocker = unlocker
             snapshot.textTyper = textTyper
         }

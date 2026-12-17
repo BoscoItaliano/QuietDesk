@@ -205,6 +205,7 @@ struct StaticFrameRefinement {
     private(set) var remaining = 0
     private(set) var dueAt: TimeInterval?
     private var scrollDistance = 0
+    private var deferredForScroll = false
 
     /// A captured frame left the encoder. A keyframe, or one using at least half the per-frame budget, earns a
     /// full set of passes; a small change keeps the passes left and only waits for stillness again.
@@ -225,6 +226,15 @@ struct StaticFrameRefinement {
     // A scroll can spend less than half the usual budget even on its last
     // frame. Let the normal stillness timer sharpen the retained picture.
     mutating func noteScroll() { remaining = Self.delays.count }
+
+    // A zero-delta gesture start can precede the first changed image by an input
+    // retransmission. Give it one opportunity to displace this optional pass.
+    mutating func deferForScroll(at now: TimeInterval) -> Bool {
+        guard now.isFinite, !deferredForScroll, let dueAt, dueAt < now + 0.18 else { return false }
+        deferredForScroll = true
+        self.dueAt = now + 0.18
+        return true
+    }
 
     /// A pass left the encoder.
     mutating func refined(at now: TimeInterval) {
@@ -249,6 +259,7 @@ struct StaticFrameRefinement {
     mutating func cancel() { remaining = 0; dueAt = nil; scrollDistance = 0 }
 
     private mutating func schedule(at now: TimeInterval) {
+        deferredForScroll = false
         dueAt = remaining > 0 && now.isFinite ? now + Self.delays[Self.delays.count - remaining] : nil
     }
 }
@@ -2277,6 +2288,15 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                                scrollDisplacement: packet.isScrollPatch ? packet.scrollDisplacement : nil, height: outputHeight)
         }
         armRefinementTimer()
+    }
+
+    func noteScrollBegan() {
+        queue.async { [weak self] in
+            guard let self, self.running, self.captureStarted, !self.reconfiguring, !self.sessionPaused,
+                  self.allowsStaticRefinement, !self.frameFlow.mediaHold, !self.recordingRequested,
+                  self.qualityProbeUntil == nil, self.refinement.deferForScroll(at: SessionClock.now) else { return }
+            self.armRefinementTimer()
+        }
     }
 
     private func armRefinementTimer() {

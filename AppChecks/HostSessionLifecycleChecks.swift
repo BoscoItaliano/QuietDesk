@@ -13,6 +13,9 @@ private struct CheckFailure: Error, CustomStringConvertible {
 private final class EventLog: @unchecked Sendable {
     private let lock = NSLock()
     private var events: [CGEventType] = []
+    private var scrollStarts = 0
+    func noteScrollStart() { lock.withLock { scrollStarts += 1 } }
+    func scrollStartCount() -> Int { lock.withLock { scrollStarts } }
     private var text = [String]()
     func committed() -> [String] { lock.withLock { text } }
     private var lastWindow: (Int64, CGPoint, Int64)?
@@ -667,7 +670,15 @@ private struct HostSessionLifecycleChecks {
         var wheel = RemoteInput(kind: .scroll)
         wheel.x = 0.2; wheel.y = 0.75; wheel.deltaY = -23; wheel.applicationEpoch = scope.epoch
         let current = gate.authorizeInput(epoch: nil, applicationEpoch: scope.epoch)
+        gate.update { $0.onScrollBegan = { events.noteScrollStart() } }
+        var begin = wheel
+        begin.scrollPhase = .began
+        begin.deltaY = 0
+        _ = try gate.receiveImmediate(.init(input: begin, fromDatagram: false, permission: permission))
+        try require(events.scrollStartCount() == 0, "Revoked scroll reached capture")
+        _ = try gate.receiveImmediate(.init(input: begin, fromDatagram: false, permission: current))
         _ = try gate.receiveImmediate(.init(input: wheel, fromDatagram: false, permission: current))
+        try require(events.scrollStartCount() == 1, "Scroll onset was missed or repeated on ordinary wheel input")
         try require(events.snapshot().last == .scrollWheel && events.target()?.0 == Int64(a.id)
                     && events.target()?.2 == -23, "Window routing changed the scroll target or distance: \(String(describing: events.target()))")
         let queue = HostImmediateInputQueue()
