@@ -2163,10 +2163,9 @@ public final class MediaSession: @unchecked Sendable {
         pumpDatagrams()
     }
 
-    // 1.6x target bitrate with a 2 Mbps floor prevents weak WAN tiers (1-6 Mbps) from pacing bursts at 12 Mbps,
-    // while keeping candidate keyframes inside the UDP trial window.
+    // Charge fragment headers and parity against the same wire budget.
     public static func udpPacingBytesPerSecond(megabits: Int) -> Double {
-        max(250_000, Double(max(1, megabits)) * 1_000_000 / 8 * 1.6)
+        VideoSendPacing(megabits: megabits).bytesPerSecond
     }
 
     public static func udpPacingBurstBytes(megabits: Int) -> Double {
@@ -2192,7 +2191,7 @@ public final class MediaSession: @unchecked Sendable {
 
     private var bytesPerSecond: Double {
         // A metered relay drops packets above its burst allowance. After a failed
-        // opening IDR, retry without the 2 Mbps floor or burst multiplier and
+        // opening IDR, retry without the burst multiplier and
         // reserve 10% of the video target for DTLS overhead and other traffic.
         if retryRelayKeyframeAtTargetRate, transaction?.path == .udp {
             return Double(max(1, settings.megabits)) * 125_000 * 0.9

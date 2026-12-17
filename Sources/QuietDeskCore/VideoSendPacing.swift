@@ -4,14 +4,14 @@ import Foundation
 // Only submission timing changes; message bytes and their order on the wire stay the same.
 public struct VideoSendPacing: Equatable, Sendable {
     public static let sliceBytes = 16 * 1_024
-    public static let burstBytes = 64 * 1_024
+    public static let burstBytes = 32 * 1_024
     public let bytesPerSecond: Double
 
     init(bytesPerSecond: Double) { self.bytesPerSecond = bytesPerSecond }
 
-    // About 2.5 times the encoder target, kept between 40 and 200 Mbps.
+    // Share the desktop burst budget across UDP and TCP, including low WAN tiers.
     public init(megabits: Int) {
-        bytesPerSecond = min(200, max(40, Double(megabits) * 2.5)) * 1_000_000 / 8
+        bytesPerSecond = min(200, Double(max(1, megabits)) * 1.25) * 1_000_000 / 8
     }
 }
 

@@ -848,14 +848,14 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         // A size or mode the hardware HEVC / 4:4:4 encoder rejects gracefully steps down to 4:2:0 or H.264.
         let encoder: VideoEncoder
         if main10PQ, codec == .hevc, chromaSubsampling == .yuv420,
-           let hdr = try? VideoEncoder(width: width, height: height, settings: settings, codec: .hevc, main10PQ: true) {
+           let hdr = try? VideoEncoder.screen(width: width, height: height, settings: settings, codec: .hevc, main10PQ: true) {
             encoder = hdr
         } else if codec == .hevc, chromaSubsampling == .yuv444,
-           let hevc444 = try? VideoEncoder(width: width, height: height, settings: settings, codec: .hevc,
+           let hevc444 = try? VideoEncoder.screen(width: width, height: height, settings: settings, codec: .hevc,
                                            chromaSubsampling: .yuv444, colorSpace: colorSpace) {
             encoder = hevc444
         } else if codec == .hevc,
-                  let hevc = try? VideoEncoder(width: width, height: height, settings: settings, codec: .hevc,
+                  let hevc = try? VideoEncoder.screen(width: width, height: height, settings: settings, codec: .hevc,
                                                chromaSubsampling: .yuv420, colorSpace: colorSpace) {
             encoder = hevc
         } else {

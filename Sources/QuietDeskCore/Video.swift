@@ -13,6 +13,8 @@ public final class VideoEncoder {
     public let colorSpace: VideoColorSpace
     public let main10PQ: Bool
     private var configuredSettings: StreamSettings
+    private let screenRateLimits: Bool
+    private var shortWindowAccepted = false
     private var lastDataRateLimits: CFTypeRef?
     private var refinementBoostActive = false
     private var qualityToRestore: NSNumber?
@@ -75,12 +77,20 @@ public final class VideoEncoder {
     /// Media Foundation can buffer four frames even with reordering disabled if the H.264
     /// stream omits the zero-reorder constraint. VideoToolbox's low-latency mode signals it.
     public static func screenH264(width: Int, height: Int, settings: StreamSettings, colorSpace: VideoColorSpace) throws -> VideoEncoder {
-        if let encoder = try? VideoEncoder(width: width, height: height, settings: settings, colorSpace: colorSpace,
-                                          lowLatencyRateControl: true, writeProperty: VTSessionSetProperty) {
-            return encoder
+        try screen(width: width, height: height, settings: settings, codec: .h264, colorSpace: colorSpace)
+    }
+
+    public static func screen(width: Int, height: Int, settings: StreamSettings, codec: VideoCodec,
+                              chromaSubsampling: VideoChromaSubsampling = .yuv420, colorSpace: VideoColorSpace = .sRGB,
+                              main10PQ: Bool = false) throws -> VideoEncoder {
+        func make(lowLatency: Bool) throws -> VideoEncoder {
+            try VideoEncoder(width: width, height: height, settings: settings, codec: codec,
+                             chromaSubsampling: chromaSubsampling, colorSpace: colorSpace, main10PQ: main10PQ,
+                             lowLatencyRateControl: lowLatency, screenRateLimits: true, writeProperty: VTSessionSetProperty)
         }
-        // Some hardware or frame sizes reject the mode during creation, configuration or preparation.
-        return try VideoEncoder(width: width, height: height, settings: settings, colorSpace: colorSpace)
+        // Retry the same codec and profile before capture considers a format change.
+        do { return try make(lowLatency: true) }
+        catch { return try make(lowLatency: false) }
     }
     #endif
 
@@ -95,7 +105,7 @@ public final class VideoEncoder {
 
     init(width: Int, height: Int, settings: StreamSettings, codec: VideoCodec = .h264,
          chromaSubsampling: VideoChromaSubsampling = .yuv420, colorSpace: VideoColorSpace = .sRGB,
-         h264Baseline: Bool = false, main10PQ: Bool = false, lowLatencyRateControl: Bool = false,
+         h264Baseline: Bool = false, main10PQ: Bool = false, lowLatencyRateControl: Bool = false, screenRateLimits: Bool = false,
          writeProperty: @escaping (VTCompressionSession, CFString, CFTypeRef?) -> OSStatus) throws {
         guard codec != .av1 else { throw DeskError.invalid("AV1 编码器不可用") }
         guard chromaSubsampling == .yuv420 || codec == .hevc else {
@@ -104,6 +114,7 @@ public final class VideoEncoder {
         guard !main10PQ || (codec == .hevc && chromaSubsampling == .yuv420) else {
             throw DeskError.invalid("HDR 需要 HEVC Main10 4:2:0")
         }
+        self.screenRateLimits = screenRateLimits
         self.main10PQ = main10PQ
         self.codec = codec
         self.chromaSubsampling = chromaSubsampling
@@ -157,7 +168,19 @@ public final class VideoEncoder {
                 }
             }
             try set(kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: settings.framesPerSecond))
-            try Self.setBitrate(settings.megabits, using: set)
+            // Probe the second window only at creation. A failed live update must
+            // still roll back both properties rather than silently change modes.
+            if screenRateLimits {
+                try set(kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: settings.megabits * 1_000_000))
+                shortWindowAccepted = true
+                do { try set(kVTCompressionPropertyKey_DataRateLimits, limits(for: settings.megabits)) }
+                catch {
+                    shortWindowAccepted = false
+                    try set(kVTCompressionPropertyKey_DataRateLimits, limits(for: settings.megabits))
+                }
+            } else {
+                try setBitrate(settings.megabits, using: set)
+            }
             try Self.setKeyFrameInterval(framesPerSecond: settings.framesPerSecond, using: set)
             let prepared = VTCompressionSessionPrepareToEncodeFrames(created)
             guard prepared == noErr else { throw DeskError.system("无法准备视频编码器", prepared) }
@@ -227,7 +250,7 @@ public final class VideoEncoder {
     }
 
     public func updateBitrate(megabits: Int) throws {
-        try updateProperties { try Self.setBitrate(effectiveBitrate(megabits), using: $0) }
+        try updateProperties { try self.setBitrate(effectiveBitrate(megabits), using: $0) }
         configuredSettings.megabits = megabits
         resetScrollRate()
     }
@@ -236,7 +259,7 @@ public final class VideoEncoder {
         guard limited != videoSendBacklogLimited else { return }
         let target = configuredSettings.megabits
         let megabits = limited ? max(1, target / 2) : target
-        try updateProperties { try Self.setBitrate(megabits, using: $0) }
+        try updateProperties { try self.setBitrate(megabits, using: $0) }
         videoSendBacklogLimited = limited
         resetScrollRate()
     }
@@ -250,7 +273,7 @@ public final class VideoEncoder {
             try set(kVTCompressionPropertyKey_RealTime,
                     Self.usesRealTimeMode(framesPerSecond: settings.framesPerSecond) ? kCFBooleanTrue : kCFBooleanFalse)
             try set(kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: settings.framesPerSecond))
-            try Self.setBitrate(effectiveBitrate(settings.megabits), using: set)
+            try self.setBitrate(effectiveBitrate(settings.megabits), using: set)
             try Self.setKeyFrameInterval(framesPerSecond: settings.framesPerSecond, using: set)
         }
         configuredSettings = settings
@@ -280,14 +303,23 @@ public final class VideoEncoder {
     }
 
     public static func dataRateLimitBytes(megabits: Int) -> Int {
-        // 1.5x one-second burst headroom prevents sharp text from smearing during sudden scrolling/window motion
-        // while remaining inside MediaSession's 1.6x UDP datagram pacer.
-        max(187_500, Int((Double(max(1, megabits)) * 1_000_000 / 8 * 1.5).rounded()))
+        max(1, megabits) * 150_000
     }
 
-    private static func setBitrate(_ megabits: Int, using set: SetProperty) throws {
+    private func limits(for megabits: Int) -> CFArray {
+        let rate = max(1, megabits)
+        // Non-desktop encoders (including recording and cameras) retain their original window.
+        let bytes = screenRateLimits ? Self.dataRateLimitBytes(megabits: rate) : rate * 187_500
+        var values = [NSNumber(value: bytes), NSNumber(value: 1)]
+        if shortWindowAccepted {
+            values += [NSNumber(value: rate * 39_062), NSNumber(value: 0.25)]
+        }
+        return values as CFArray
+    }
+
+    private func setBitrate(_ megabits: Int, using set: SetProperty) throws {
         try set(kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: megabits * 1_000_000))
-        try set(kVTCompressionPropertyKey_DataRateLimits, [NSNumber(value: dataRateLimitBytes(megabits: megabits)), NSNumber(value: 1)] as CFArray)
+        try set(kVTCompressionPropertyKey_DataRateLimits, limits(for: megabits))
     }
 
     private static func setKeyFrameInterval(framesPerSecond: Int, using set: SetProperty) throws {
@@ -329,7 +361,7 @@ public final class VideoEncoder {
         guard limit != scrollBitrateLimit else { return }
         do {
             let rate = limit ?? effectiveBitrate(configuredSettings.megabits)
-            try updateProperties { try Self.setBitrate(rate, using: $0) }
+            try updateProperties { try self.setBitrate(rate, using: $0) }
             scrollBitrateLimit = limit
         } catch {
             // After a successful rollback, skip further reductions. If the
@@ -351,7 +383,7 @@ public final class VideoEncoder {
             _ = writeProperty(session, kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: boost.expectedFPS))
             _ = writeProperty(session, kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: boost.megabits * 1_000_000))
             try? set(kVTCompressionPropertyKey_DataRateLimits,
-                     [NSNumber(value: Self.dataRateLimitBytes(megabits: boost.megabits)), NSNumber(value: 1)] as CFArray, on: session)
+                     limits(for: boost.megabits), on: session)
             if let original = qualityToRestore ?? Self.restorableQuality(of: session),
                writeProperty(session, kVTCompressionPropertyKey_Quality, NSNumber(value: boost.quality)) == noErr {
                 qualityToRestore = original
@@ -360,7 +392,7 @@ public final class VideoEncoder {
         } else if refinementBoostActive {
             // Live settings can change during stillness. Resume motion using the latest negotiated settings.
             try set(kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: configuredSettings.framesPerSecond), on: session)
-            try Self.setBitrate(effectiveBitrate(configuredSettings.megabits)) { try self.set($0, $1, on: session) }
+            try self.setBitrate(effectiveBitrate(configuredSettings.megabits)) { try self.set($0, $1, on: session) }
             if let qualityToRestore {
                 try set(kVTCompressionPropertyKey_Quality, qualityToRestore, on: session)
                 self.qualityToRestore = nil

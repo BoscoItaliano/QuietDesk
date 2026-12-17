@@ -5,8 +5,8 @@ import QuietDeskCore
 func runVideoPacingChecks() {
     run("Video pacing derives a bounded rate and spends at most one burst of credit") {
         let megabitsPerSecond = { (megabits: Int) in VideoSendPacing(megabits: megabits).bytesPerSecond * 8 / 1_000_000 }
-        try check(megabitsPerSecond(3) == 40 && megabitsPerSecond(8) == 40 && megabitsPerSecond(30) == 75
-            && megabitsPerSecond(60) == 150 && megabitsPerSecond(100) == 200, "Pacing rate is outside its intended bounds")
+        try check(megabitsPerSecond(3) == 3.75 && megabitsPerSecond(8) == 10 && megabitsPerSecond(30) == 37.5
+            && megabitsPerSecond(60) == 75 && megabitsPerSecond(100) == 125 && megabitsPerSecond(200) == 200, "Pacing rate is outside its intended bounds")
 
         let pacing = VideoSendPacing(megabits: 100)
         let slice = VideoSendPacing.sliceBytes
@@ -79,7 +79,7 @@ func runVideoPacingChecks() {
         let minimum = Double(video.count + 5 - VideoSendPacing.burstBytes) / pacing.bytesPerSecond
         let elapsed = messages[0].1 - started.read()
         try check(elapsed >= minimum * 0.8, "A \(video.count)-byte video arrived after \(elapsed) s, faster than pacing allows (\(minimum) s)")
-        // Pacing 1.5 MB at this rate would take about 0.3 s; other kinds must not wait for credit.
+        // Pacing 1.5 MB at this rate would take about 1.2 s; other kinds must not wait for credit.
         try check(messages[1].1 - messages[0].1 < 0.15, "A large non-video message behind a paced frame was paced too")
         try check(completed.wait(timeout: .now() + 0.2) == .timedOut && completions.read() == [true],
             "Paced video completion was missing, failed or repeated")
@@ -110,7 +110,7 @@ func runVideoPacingChecks() {
         client.setVideoPacing(VideoSendPacing(megabits: 1))
         client.start()
         try wait(ready, "Pacing close client did not connect")
-        // About 0.8 s at 40 Mbps; removing pacing should deliver it far sooner.
+        // Over 25 s at 1.25 Mbps; removing pacing should deliver it far sooner.
         let large = Data(repeating: 0x42, count: 4_000_000)
         let flushedAt = SessionClock.now
         client.send(Message(.video, large))

@@ -1863,8 +1863,8 @@ func runMediaPathPolicyChecks() {
         let rate3 = MediaSession.udpPacingBytesPerSecond(megabits: 3) * 8 / 1_000_000
         let rate6 = MediaSession.udpPacingBytesPerSecond(megabits: 6) * 8 / 1_000_000
         let rate12 = MediaSession.udpPacingBytesPerSecond(megabits: 12) * 8 / 1_000_000
-        try check(abs(rate1 - 2.0) < 1e-6 && abs(rate3 - 4.8) < 1e-6 && abs(rate6 - 9.6) < 1e-6 && abs(rate12 - 19.2) < 1e-6,
-                  "Weak WAN UDP pacing remained floored at 12 Mbps: \(rate1), \(rate3), \(rate6), \(rate12)")
+        try check(abs(rate1 - 1.25) < 1e-6 && abs(rate3 - 3.75) < 1e-6 && abs(rate6 - 7.5) < 1e-6 && abs(rate12 - 15.0) < 1e-6,
+                  "Unexpected WAN UDP pacing: \(rate1), \(rate3), \(rate6), \(rate12)")
         let burst1 = MediaSession.udpPacingBurstBytes(megabits: 1)
         try check(burst1 >= Double(MediaFragment.maximumDatagramBytes + 1) * 4 && burst1 <= 8_192,
                   "Weak WAN UDP burst exceeded bounds: \(burst1)")
@@ -1898,12 +1898,12 @@ func runMediaPathPolicyChecks() {
     }
 
     run("Degraded desktop sessions escape low-resolution bitrate deadlocks, classify non-LAN hosts and give encoder burst headroom") {
-        // 1. Encoder DataRateLimits gives 1.5x 1-second burst headroom while staying strictly under MediaSession's 1.6x UDP pacer.
+        // 1. Encoder DataRateLimits gives one second of headroom below the shared desktop pacer.
         for megabits in [1, 6, 15, 20, 60] {
             let limitBytes = Double(VideoEncoder.dataRateLimitBytes(megabits: megabits))
             let averageBytes = Double(megabits) * 125_000
             let udpPacerBytes = MediaSession.udpPacingBytesPerSecond(megabits: megabits)
-            try check(abs(limitBytes - averageBytes * 1.5) < 1 && limitBytes < udpPacerBytes,
+            try check(abs(limitBytes - averageBytes * 1.2) < 1 && limitBytes < udpPacerBytes,
                       "Encoder DataRateLimits (\(limitBytes)) misaligned with average (\(averageBytes)) or UDP pacer (\(udpPacerBytes))")
         }
 

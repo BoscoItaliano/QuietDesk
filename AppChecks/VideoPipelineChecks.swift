@@ -1174,7 +1174,7 @@ private struct VideoPipelineChecks {
 
         if VideoEncoder.hardwareHEVCAvailable {
             run("Native HEVC resumes after screen reuse, rejects missing patch bases and recovers from an IDR") {
-                let encoder = try VideoEncoder(width: 2560, height: 1440,
+                let encoder = try VideoEncoder.screen(width: 2560, height: 1440,
                     settings: StreamSettings(longestEdge: 2560, framesPerSecond: 60, megabits: 20), codec: .hevc)
                 let decoder = VideoDecoder(allowsScrollPatches: true)
                 let interrupted = VideoDecoder(allowsScrollPatches: true)
@@ -1384,6 +1384,28 @@ private struct VideoPipelineChecks {
             try encoder.setVideoSendBacklogLimited(false)
             try require(bitrates == [12_000_000, 6_000_000, 10_000_000, 20_000_000],
                         "The temporary cap overwrote a negotiated bitrate or reconfigured the encoder: \(bitrates)")
+        }
+
+        run("Screen encoders keep both rate windows on live updates or fall back once at setup") {
+            for rejectsShort in [false, true] {
+                var windows = [[Double]]()
+                let encoder = try VideoEncoder(width: 320, height: 180, settings: .init(megabits: 8),
+                                               screenRateLimits: true) { session, key, value in
+                    if key == kVTCompressionPropertyKey_DataRateLimits, let limits = value as? [NSNumber] {
+                        windows.append(limits.map(\.doubleValue))
+                        if limits.count == 4 {
+                            if rejectsShort { return kVTParameterErr }
+                            return VTSessionSetProperty(session, key: key, value: Array(limits.prefix(2)) as CFArray)
+                        }
+                    }
+                    return VTSessionSetProperty(session, key: key, value: value)
+                }
+                defer { encoder.stop() }
+                try encoder.updateBitrate(megabits: 12)
+                try require(windows.first == [1_200_000, 1, 312_496, 0.25] &&
+                            windows.last == (rejectsShort ? [1_800_000, 1] : [1_800_000, 1, 468_744, 0.25]),
+                            "Incorrect short-window fallback or live update")
+            }
         }
 
         run("Screen H.264 supports live rate changes with write-only data rate limits") {
