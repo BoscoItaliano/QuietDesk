@@ -621,11 +621,6 @@ impl Theme {
         unsafe { FillRect(dc, rect, self.brushes[surface as usize]) };
     }
 
-    pub(super) fn sidebar(&self, dc: HDC, rect: &RECT) {
-        let background = self.surface_color(Surface::Sidebar);
-        round_box(dc, rect, self.scale(26), background, if self.palette.high_contrast { self.color(TextTone::Ink) } else { background });
-    }
-
     pub(super) fn card(&self, dc: HDC, rect: &RECT) {
         round_box(dc, rect, self.scale(14), self.surface_color(Surface::Card), self.surface_color(Surface::Hairline));
     }

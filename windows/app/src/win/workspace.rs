@@ -1784,6 +1784,7 @@ impl Workspace {
         self.custom_chrome.set(enabled);
     }
 
+    #[allow(dead_code)]
     pub(super) fn set_controlled_peer(&self, peer: Option<String>) {
         *self.controlled_peer.borrow_mut() = peer;
         let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
@@ -1834,9 +1835,9 @@ impl Workspace {
         let top = theme.scale(4);
         let right_edge = client.right - cap_w - theme.scale(8);
         let mut out = [RECT::default(); 4];
-        for i in 0..4 {
+        for (i, slot) in out.iter_mut().enumerate() {
             let r = right_edge - (3 - i) as i32 * (btn_w + gap);
-            out[i] = RECT { left: r - btn_w, top, right: r, bottom: top + btn_h };
+            *slot = RECT { left: r - btn_w, top, right: r, bottom: top + btn_h };
         }
         out
     }

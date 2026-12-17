@@ -365,10 +365,12 @@ impl Chrome {
         client
     }
 
+    #[allow(dead_code)]
     pub(super) fn set_hud_visible(&mut self, visible: bool) {
         self.hud_visible = visible;
     }
 
+    #[allow(dead_code)]
     pub(super) fn hud_visible(&self) -> bool {
         self.hud_visible
     }
