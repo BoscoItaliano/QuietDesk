@@ -530,6 +530,43 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
                     "Queued data or recovery priority ignored")
     }
 
+    run("Large UDP predictions cap final repairs per frame, per hole and by the sender deadline") {
+        let time = MediaCheckClock()
+        var limits = MediaBufferLimits(frameTimeToLive: 0.25)
+        limits.repairLargePredictionTails = true
+        let cache = try MediaRetransmissionCache(stream: stream, limits: limits, clock: { time.now })
+        let first = try frame(1, idr: true)
+        _ = try cache.insert(first, deadline: 1)
+        _ = cache.handle(try MediaFeedback(kind: .decoded, header: first.header), estimatedRoundTrip: 0.04)
+        let large = try frame(2, bytes: 180_000)
+        _ = try cache.insert(large, deadline: 0.45)
+        func request(_ start: UInt16, _ count: UInt16) throws -> Int {
+            let nack = try MediaFeedback(kind: .nack, header: large.header, missingRanges: [.init(first: start, count: count)])
+            let actions = cache.handle(nack, estimatedRoundTrip: 0.04)
+            guard case .retransmit(let parts)? = actions.first else { return 0 }
+            return parts.count
+        }
+        try require(try request(0, 8) == 8, "First repair was clipped")
+        time.now = 0.05
+        try require(try request(0, 8) == 8, "Ordinary second repair was clipped")
+        time.now = 0.10
+        try require(try request(0, 1) == 0, "Spent tail repair before finishing the originals")
+        cache.originalsSubmitted(large.header)
+        try require(try request(0, 8) == 0 && request(0, 2) == 2, "Tail repair did not isolate sparse holes")
+        time.now = 0.16
+        try require(try request(0, 2) == 0 && request(2, 4) == 2 && request(6, 1) == 0,
+                    "Repeated or split NACKs exceeded four extra fragments")
+        let late = try frame(3, bytes: 90_000)
+        _ = try cache.insert(late, deadline: 0.35)
+        cache.originalsSubmitted(late.header)
+        let nack = try MediaFeedback(kind: .nack, header: late.header, missingRanges: [.init(first: 1, count: 1)])
+        for now in [0.18, 0.24, 0.32] {
+            time.now = now
+            try require(cache.handle(nack, estimatedRoundTrip: 0.04).isEmpty == (now == 0.32),
+                        "An extra repair outran the sender deadline")
+        }
+    }
+
     run("Media repairs only requested fragments within deadline and bounded rounds") {
         let time = MediaCheckClock()
         let cache = try MediaRetransmissionCache(stream: stream, clock: { time.now })
@@ -850,6 +887,44 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
         time.now += 0.20
         try require(feedback(receiver.poll(), .expired).count == 1 && receiver.requiresRecovery,
                     "Stalled P-frame did not expire after updated frameTimeToLive")
+    }
+
+    run("Large UDP predictions retain earned pacing time for a late repair without extending a stalled stream") {
+        let first = try frame(1, idr: true)
+        let parts = try MediaFragment.fragment(frame: frame(2, bytes: 220_000))
+        for scenario in ["repair", "silence", "partial", "legacy"] {
+            let time = MediaCheckClock()
+            var limits = MediaBufferLimits(frameTimeToLive: 0.25)
+            limits.repairLargePredictionTails = scenario != "legacy"
+            let receiver = try MediaFrameReassembler(stream: stream, limits: limits, clock: { time.now })
+            _ = try receiver.receive(first)
+            _ = receiver.decoded(first.header, success: true)
+            let count = scenario == "partial" ? parts.count / 2 : parts.count - 1
+            for i in 0..<count {
+                time.now = 0.23 * Double(i) / Double(count - 1)
+                _ = try receiver.receive(parts[i])
+            }
+            time.now = 0.242
+            try require(!feedback(receiver.poll(), .nack).isEmpty, "The missing tail was not requested")
+            time.now = 0.269
+            _ = receiver.poll()
+            if scenario == "partial" || scenario == "legacy" {
+                try require(receiver.requiresRecovery, "Sparse progress or legacy settings earned a new deadline")
+                continue
+            }
+            try require(!receiver.requiresRecovery, "Paced frame expired before even one repair RTT")
+            time.now = 0.294
+            if scenario == "repair" {
+                try require(ready(try receiver.receive(parts.last!, isRepair: true)).count == 1,
+                            "A late tail fragment could not complete the prediction")
+            } else {
+                _ = try receiver.receive(parts[0])
+                _ = receiver.poll()
+                time.now = 0.485
+                try require(feedback(receiver.poll(), .expired).count == 1 && receiver.requiresRecovery,
+                            "Duplicate traffic or a new NACK kept a dead prediction alive")
+            }
+        }
     }
 
     run("Wholly missing single-fragment P-frame and unknown-flag IDR repair via NACK without epoch stall") {

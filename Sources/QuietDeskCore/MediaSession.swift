@@ -1784,9 +1784,12 @@ public final class MediaSession: @unchecked Sendable {
             maximumFrames = max(MediaBufferLimits.receiveFrameWindow,
                                 effectiveHostReceiveWindow ?? MediaBufferLimits.receiveFrameWindow)
         }
-        return MediaBufferLimits(maximumFrames: maximumFrames,
-                                 frameTimeToLive: (transaction?.path ?? active?.path) == .udp ? max(0.25, udpDeliveryRoundTrip * 3 + 0.08) : 5,
-                                 keyFrameTimeToLive: 5, reorderDelay: udpJitter.reorderDelay, completedFrameTimeToLive: 5)
+        let udp = (transaction?.path ?? active?.path) == .udp
+        var limits = MediaBufferLimits(maximumFrames: maximumFrames,
+                                       frameTimeToLive: udp ? max(0.25, udpDeliveryRoundTrip * 3 + 0.08) : 5,
+                                       keyFrameTimeToLive: 5, reorderDelay: udpJitter.reorderDelay, completedFrameTimeToLive: 5)
+        limits.repairLargePredictionTails = udp
+        return limits
     }
 
     private func recentNackedFragmentCount(at now: TimeInterval) -> Int {

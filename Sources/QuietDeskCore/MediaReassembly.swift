@@ -29,6 +29,10 @@ public struct MediaBufferLimits: Sendable {
     // asking again for what is still missing is the cheaper way.
     public let maximumKeyFrameRepairRounds: Int
     public let repairSafetyMargin: TimeInterval
+    // Live UDP only. Small predictions, IDRs, reference refreshes and
+    // callers using custom repair limits retain their existing budgets.
+    package var repairLargePredictionTails = false
+    fileprivate static let largePredictionFragments = 2 * BlockFECPlanner.maximumBlockDataCount
 
     public init(maximumFrameBytes: Int = MediaFrame.maximumPacketBytes,
                 maximumBufferedBytes: Int = 32 * 1_024 * 1_024, maximumFrames: Int = Self.legacyFrameWindow,
@@ -907,10 +911,15 @@ public final class MediaFrameReassembler {
                 return now - completedAt >= timeout
             }
             let baseTTL = $0.header.isIDR ? limits.keyFrameTimeToLive : limits.frameTimeToLive
-            // While unique fragments of a large paced P-frame are actively arriving within the NACK/reorder
-            // cadence, allow the sender's pacing span (bounded by one baseTTL) before declaring expiry.
-            let activePacing = !$0.header.isIDR && $0.receivedCount > 4
-                && now - $0.lastProgressAt < max(limits.reorderDelay, limits.nackInterval) * 2
+            // The reorder cadence can be shorter than a single repair RTT.
+            // Keep earned pacing time while a nearly complete prediction is
+            // awaiting repair. Neither repeated NACKs nor duplicates move the
+            // last progress timestamp, and the lifetime is still <= 2 base TTLs.
+            let repairingTail = limits.repairLargePredictionTails && $0.frame == nil && $0.lastNackAt != nil
+                && $0.fragmentCount >= MediaBufferLimits.largePredictionFragments
+                && $0.receivedCount * 5 >= $0.fragmentCount * 4
+            let active = now - $0.lastProgressAt < max(limits.reorderDelay, limits.nackInterval) * 2
+            let activePacing = !$0.header.isIDR && $0.receivedCount > 4 && (active || repairingTail)
                 ? min(baseTTL, max(0, $0.lastProgressAt - $0.firstReceivedAt)) : 0
             return now - $0.firstReceivedAt >= baseTTL + activePacing
         })
@@ -1010,6 +1019,7 @@ public final class MediaRetransmissionCache {
             var sentAt: TimeInterval = 0
         }
         var entries: [Entry]
+        var tailRepairs = 0
         init(count: Int) { entries = Array(repeating: Entry(), count: count) }
     }
 
@@ -1197,13 +1207,23 @@ public final class MediaRetransmissionCache {
             guard limit > 0 else { return events }
             let history = cached.repairs ?? RepairHistory(count: cached.fragments.count)
             let interval = max(limits.nackInterval, estimatedRoundTrip)
+            // A single lost repair can otherwise discard hundreds of good
+            // shards. Permit one final try per hole, at most four datagrams
+            // across the whole frame, only after all originals left the pacer.
+            let tailBudget = min(4, cached.fragments.count / MediaBufferLimits.largePredictionFragments)
+            let repairTail = limits.repairLargePredictionTails && !protectsChain && cached.submittedAt != nil
+                && tailBudget > 0 && feedback.missingRanges.reduce(0, { $0 + Int($1.count) }) <= tailBudget
             var fragments: [MediaFragment] = []
             // MediaFeedback validates sorted, non-overlapping, positive ranges.
             for range in feedback.missingRanges {
                 let end = Int(range.first) + Int(range.count)
                 for index in Int(range.first)..<end {
                     let entry = history.entries[index]
-                    guard entry.count < limit, entry.count == 0 || now - entry.sentAt >= interval else { continue }
+                    guard entry.count == 0 || now - entry.sentAt >= interval else { continue }
+                    if entry.count >= limit {
+                        guard repairTail, entry.count == limit, history.tailRepairs < tailBudget else { continue }
+                        history.tailRepairs += 1
+                    }
                     history.entries[index] = .init(count: entry.count + 1, sentAt: now)
                     fragments.append(cached.fragments[index])
                 }
