@@ -1685,6 +1685,42 @@ private struct VideoPipelineChecks {
             }
         }
 
+        run("Only tight screen replacement IDRs use the lower byte budget and restore QP before prediction") {
+            guard VideoEncoder.hardwareHEVCAvailable else { return }
+            for reject in [false, true] {
+                var writes = [Int]()
+                guard let encoder = try? VideoEncoder(width: 1920, height: 1080,
+                    settings: .init(framesPerSecond: 30, megabits: 2), codec: .hevc,
+                    lowLatencyRateControl: true, screenRateLimits: true, writeProperty: { session, key, value in
+                        if key == kVTCompressionPropertyKey_MinAllowedFrameQP, let number = value as? NSNumber {
+                            writes.append(number.intValue)
+                            if reject { return kVTPropertyNotSupportedErr }
+                        }
+                        return VTSessionSetProperty(session, key: key, value: value)
+                    }) else { continue }
+                defer { encoder.stop() }
+                let image = try scrollingPixels(offset: 0, width: 1920, height: 1080)
+                func send(_ i: Int, forced: Bool = false, recovery: Bool = false) throws {
+                    try encoder.encode(image, time: CMTime(value: Int64(i), timescale: 30),
+                                       sequence: UInt32(i + 1), forceKeyFrame: forced, recoveryFrame: recovery)
+                    try encoder.completePendingFrames()
+                }
+                try send(0, forced: true)
+                try send(1, recovery: true)
+                try require(writes.isEmpty, "Startup or a prediction used the recovery QP")
+                try send(2, forced: true, recovery: true)
+                if writes.isEmpty { continue } // Optional property is not readable on every VT encoder.
+                try require(writes == [44], "Tight recovery did not limit its IDR")
+                try send(3)
+                try require(reject ? writes == [44] : writes.count == 2 && writes[1] < 42,
+                            "Recovery QP leaked or a rejected change was restored")
+                try encoder.updateBitrate(megabits: 3)
+                try encoder.setVideoSendBacklogLimited(true)
+                try send(4, forced: true, recovery: true)
+                try require(writes.last == 42, "A temporary backlog brake applied the 2 Mbps tier")
+            }
+        }
+
         run("Low-rate motion hints are optional, isolated and restored across IDRs and live settings") {
             guard VideoEncoder.hardwareHEVCAvailable else { return }
             for rejectedHint in [0, 15, 10] {

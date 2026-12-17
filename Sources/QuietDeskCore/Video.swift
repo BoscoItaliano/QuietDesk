@@ -559,7 +559,11 @@ public final class VideoEncoder {
             var stored: Unmanaged<CFTypeRef>?
             guard VTSessionCopyProperty(session, key: key, allocator: nil, valueOut: &stored) == noErr,
                   let previous = stored?.takeRetainedValue() as? NSNumber else { return }
-            let qp = pixels > rate * 240_000 ? 42 : 38
+            // A dense 1080p replacement can occupy most of a second at
+            // 2 Mbps. Trade two QP steps on that picture only. A temporary
+            // backlog brake on a faster stream must not trigger this tier.
+            let tight = configuredSettings.megabits <= 2 && pixels >= 1920 * 1080
+            let qp = tight ? 44 : (pixels > rate * 240_000 ? 42 : 38)
             guard previous.intValue < qp,
                   writeProperty(session, key, NSNumber(value: qp)) == noErr else { return }
             recoveryQPToRestore = previous
