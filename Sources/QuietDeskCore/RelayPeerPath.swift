@@ -343,6 +343,8 @@ public final class RelayPeerAgent {
         // the warm relay lease before media gives up on UDP.
         public var timeout: TimeInterval = 0.8
         public var relayProbe: TimeInterval = 1
+        /// How often the viewer repeats its nomination on an established path.
+        public var renominate: TimeInterval = 1
         public var checkingRelayProbe: TimeInterval = 0.25
         public var reevaluate: TimeInterval = 60
         public var degradedFor: TimeInterval = 5
@@ -408,6 +410,7 @@ public final class RelayPeerAgent {
     private var failures = 0
     private var hostChecksUntil: TimeInterval = 0
     private var lastDirectReceive: TimeInterval = 0
+    private var lastRenominate: TimeInterval = 0
     private var lastDirectCheckReceived: TimeInterval = -.infinity
     private var lastAttemptSent: TimeInterval = -.infinity
     private var lastKeepalive: TimeInterval = 0
@@ -578,7 +581,7 @@ public final class RelayPeerAgent {
             guard side == 0, source != nil, case .nominating(let target, let kind, let id, _, _) = phase,
                   Self.transaction(payload) == id else { return (nil, []) }
             selected = target; phase = .direct(since: now)
-            lastDirectReceive = now; lastKeepalive = now; degradedSince = nil; directSamples.removeAll()
+            lastDirectReceive = now; lastKeepalive = now; lastRenominate = now; degradedSince = nil; directSamples.removeAll()
             directRoundTrip = remotes.first { $0.address == target }?.roundTrip
             return (nil, setState(.direct(kind)))
         case .release:
@@ -648,6 +651,13 @@ public final class RelayPeerAgent {
             var actions: [Action] = []
             if now - lastKeepalive >= timing.keepalive { lastKeepalive = now; actions += check(selected, now, keepalive: true) }
             if now - lastRelayProbe >= timing.relayProbe { actions += probeRelay(now) }
+            // The host drops the path after its own timeout or when our source port moves, and only a
+            // nomination makes it send here again. Without one it relays video while we report a direct path.
+            if now - lastRenominate >= timing.renominate {
+                lastRenominate = now
+                var payload = Data(); payload.put(nextTransaction())
+                if let packet = seal(.nominate, payload, viaRelay: false) { actions.append(.send(packet, selected)) }
+            }
             if mode == .automatic, degraded(now) {
                 actions += releaseNotice()
                 self.selected = nil; phase = .relayPreferred(until: now + timing.reevaluate)

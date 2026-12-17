@@ -31,6 +31,7 @@ private final class SimulatedPeerNetwork {
     var relayLatency: TimeInterval = 0.06
     var dropNextRelayPackets = 0
     var blackhole = false
+    var dropViewerToHost = false
     var sameLAN = false
     var clockStep = 10
     private(set) var milliseconds = 0
@@ -118,7 +119,7 @@ private final class SimulatedPeerNetwork {
             source = mapping(sender, toward: destination)
         }
         schedule(directLatency) { [self] in
-            guard !blackhole else { return }
+            guard !blackhole, !(dropViewerToHost && sender === viewer) else { return }
             if destination != peer.privateAddress {
                 guard peer.mappings.values.contains(destination.port) else { return }
                 if peer.nat != .fullCone, !peer.permissions.contains("\(destination.port)|\(source.host)|\(source.port)") { return }
@@ -556,6 +557,19 @@ func runRelayPeerPathChecks() {
         try check(!network.bothDirect, "Retry ignored the 30-second backoff")
         network.run(for: 12)
         try check(network.bothDirect, "The direct path never returned after the network recovered: \(network.viewer.states)")
+    }
+    run("A host that timed out alone returns to the direct path the viewer still reports") {
+        let network = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .portRestricted)
+        network.announce(); network.run(for: 2)
+        try check(network.bothDirect, "Direct path did not establish")
+        // Video keeps the viewer's path alive while its own packets are lost.
+        network.dropViewerToHost = true
+        for _ in 0..<10 { _ = network.sendVideo(Data([23])); network.run(for: 0.1) }
+        try check(network.host.agent.selected == nil, "The host kept a path it heard nothing on")
+        network.dropViewerToHost = false
+        for _ in 0..<20 { _ = network.sendVideo(Data([23])); network.run(for: 0.1) }
+        try check(network.bothDirect && network.sendVideo(Data([23])),
+                  "The viewer reported a direct path while the host sent video through the relay: \(network.viewer.agent.state) \(network.host.agent.state)")
     }
     run("A path update without an interface change keeps the LAN sockets and their ports") {
         let queue = DispatchQueue(label: "checks.relay-peer-pipe")
