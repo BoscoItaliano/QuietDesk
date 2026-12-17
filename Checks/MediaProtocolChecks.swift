@@ -55,6 +55,25 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
         try require(!receiver.resumeFromReference(try frame(3, stream: nextStream).header), "New epoch inherited a reference")
     }
 
+    run("UDP recovery window counts unique fragments, waits for repair and bounds a stalled retry") {
+        let clock = MediaCheckClock()
+        let receiver = try MediaFrameReassembler(stream: stream, clock: { clock.now })
+        let pieces = try MediaFragment.fragment(frame: frame(1, idr: true, bytes: 12_000))
+        var window = UDPRecoveryWindow(now: 0)
+        try require(!window.expired(now: 0.30, roundTrip: 0.04, progress: nil), "Lost fast request got no retry")
+        _ = try receiver.receive(pieces[0])
+        _ = try receiver.receive(pieces[0])
+        try require(receiver.recoveryProgress?.received == 1, "Duplicate data reset recovery")
+        try require(!window.expired(now: 0.35, roundTrip: 0.04, progress: receiver.recoveryProgress), "First fragment expired")
+        try require(window.expired(now: 0.6, roundTrip: 0.04, progress: receiver.recoveryProgress), "Frozen assembly waited for all retries")
+        var slow = UDPRecoveryWindow(now: 0)
+        try require(!slow.expired(now: 0.6, roundTrip: 0.25, progress: nil), "Long RTT prematurely lost UDP")
+        try require(!slow.expired(now: 1.2, roundTrip: 0.04, progress: (95, 100)), "Final repair lost its grace")
+        try require(slow.expired(now: 1.4, roundTrip: 0.04, progress: (96, 100)), "Trickle exceeded budget")
+        try require(!slow.expired(now: 1.6, roundTrip: 0.04, progress: (100, 100)), "Decode time counted as loss")
+        try require(window.expired(now: 0.8, roundTrip: 0.04, progress: nil), "Retry gap stalled video")
+    }
+
     run("Original UDP timing excludes delayed repairs and preserves fragment size and payload") {
         let old = try MediaControl(.request).message()
         try require(!String(decoding: old.payload, as: UTF8.self).contains("timedFragmentsV1"), "Legacy request changed")

@@ -310,6 +310,7 @@ public final class MediaSession: @unchecked Sendable {
     private var schedulingClock = MediaSchedulingClock()
     private var mediaTime: TimeInterval { schedulingClock.now }
     private var udpRecoveryStartedAt: TimeInterval?
+    private var interruptedRecovery: UDPRecoveryWindow?
     private var pendingReliableSwitch: MediaSwitchCause?
     private var roundTrip: TimeInterval = 0.01
     // Higher RTT observed from unrepaired UDP reassembly feedback before the next challenge answers.
@@ -712,6 +713,7 @@ public final class MediaSession: @unchecked Sendable {
             self.clearDatagrams()
             if value {
                 self.udpRecoveryStartedAt = nil
+                self.interruptedRecovery = nil
                 self.abortTransaction(retry: false)
             }
             else if self.active != nil {
@@ -762,6 +764,7 @@ public final class MediaSession: @unchecked Sendable {
             guard self.negotiated else { completion(); return }
             self.configurationSuspended = true
             self.udpRecoveryStartedAt = nil
+            self.interruptedRecovery = nil
             self.refreshInteractiveDatagramAvailability()
             self.recoveryHold = true
             self.observedDeliveryRoundTrip = nil
@@ -1118,6 +1121,7 @@ public final class MediaSession: @unchecked Sendable {
         sendTransaction(.committed, pending)
         transaction = nil
         if path == .udp { udpRecoveryStartedAt = nil }
+        interruptedRecovery = nil
         reliableDeliveryFailures = 0
         reliableFailureNotified = false
         onDiagnosticVideoPath?(.committed(path, relayedUDP: path == .udp && udpRelayed))
@@ -1686,6 +1690,8 @@ public final class MediaSession: @unchecked Sendable {
         transaction = nil; clearDatagrams()
         refreshInteractiveDatagramAvailability()
         if side == .viewer {
+            // A rejected preparation or a decoder reset says nothing about delivery.
+            if !mediaFailure { interruptedRecovery = nil }
             retryAt = retry ? SessionClock.now + 0.5 : 0
             retryPath = retry ? pending.path : nil
             collectLoss(abandoning: true)
@@ -2179,6 +2185,7 @@ public final class MediaSession: @unchecked Sendable {
         if side == .viewer {
             if mediaFailure, let active, active.path == .udp, interruptedStream != active.stream {
                 interruptedStream = active.stream
+                interruptedRecovery = UDPRecoveryWindow(now: mediaTime)
                 let actions = policy.mediaInterrupted(epoch: policy.epoch, now: mediaTime)
                 if !actions.isEmpty { handleActions(actions); return }
             }
@@ -2561,8 +2568,17 @@ public final class MediaSession: @unchecked Sendable {
                     handleActions(policy.probeSucceeded(id: probe, now: mediaTime))
                 }
                 handleActions(policy.tick(now: mediaTime, allowTrialTimeout: false))
-                if let started = udpRecoveryStartedAt, mediaTime - started >= MediaPathPolicy.udpRecoveryBudget {
-                    handleActions(policy.mediaRecoveryTimedOut(now: mediaTime))
+                if let started = udpRecoveryStartedAt, policy.targetPath == .udp {
+                    // A complete picture awaiting decode/commit is no longer a delivery stall.
+                    let pending = transaction
+                    let receiving = pending?.path == .udp && pending?.stream == receiver?.stream
+                    let ready = pending.map { $0.stage == .ready && (!$0.fast || $0.hostReady) } ?? true
+                    let blocked = ready && pending?.heldFrame == nil && decoding.isEmpty
+                        && interruptedRecovery?.expired(now: mediaTime, roundTrip: udpDeliveryRoundTrip,
+                                                       progress: receiving ? receiver?.recoveryProgress : nil) == true
+                    if blocked || mediaTime - started >= MediaPathPolicy.udpRecoveryBudget {
+                        handleActions(policy.mediaRecoveryTimedOut(now: mediaTime))
+                    }
                 }
             }
             if transaction == nil, now >= retryAt {
@@ -2670,6 +2686,7 @@ public final class MediaSession: @unchecked Sendable {
                 if path == .udp { beginSwitch(.udp, cause: .policy(reason)) }
                 else {
                     udpRecoveryStartedAt = nil
+                    interruptedRecovery = nil
                     beginReliableSwitch(cause: .policy(reason))
                 }
             case .reduceLoad(let bottleneck): reportReduction(bottleneck, localNetwork: localNetwork)

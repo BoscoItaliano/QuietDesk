@@ -276,6 +276,40 @@ public struct MediaJitterEstimator: Sendable {
     }
 }
 
+/// Only for an interruption of committed UDP video. The initial trial and configuration
+/// changes keep their own budgets. Count distinct usable data, including FEC repairs.
+package struct UDPRecoveryWindow {
+    private let started: TimeInterval
+    private var advanced: TimeInterval
+    private var received = 0
+
+    package init(now: TimeInterval) {
+        started = now
+        advanced = now
+    }
+
+    package mutating func expired(now: TimeInterval, roundTrip: TimeInterval,
+                                  progress: (received: Int, total: Int)?) -> Bool {
+        let rtt = min(0.5, max(0.02, roundTrip))
+        let elapsed = now - started
+        guard let progress else {
+            // Includes the retry gap after a failed transmission. Pongs do not count.
+            return elapsed >= max(0.45, 4 * rtt + 0.15)
+        }
+        if progress.received >= progress.total { return false }
+        if progress.received > received {
+            received = progress.received
+            advanced = now
+        }
+        // Allow the last repair round on a nearly complete frame. A single trickle
+        // of fragments cannot hold the viewer on a frozen picture indefinitely.
+        let close = progress.received * 10 >= progress.total * 9
+        let idle = max(0.20, 2 * rtt + 0.05) + (close ? rtt : 0)
+        let limit = max(1.1, 5 * rtt + 0.3) + (close ? max(0.2, 2 * rtt) : 0)
+        return elapsed >= limit || (elapsed >= max(0.4, 3 * rtt) && now - advanced >= idle)
+    }
+}
+
 // One coordinator owns this value and executes its actions. A selection is only a request;
 // the coordinator confirms a new epoch after its first complete keyframe has decoded.
 public struct MediaPathPolicy: Sendable {

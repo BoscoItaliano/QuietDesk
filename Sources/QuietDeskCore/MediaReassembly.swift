@@ -102,6 +102,10 @@ public final class MediaFrameReassembler {
     public private(set) var requiresRecovery = false
     public private(set) var bufferedBytes = 0
     public var pendingFrameCount: Int { assemblies.count }
+    package var recoveryProgress: (received: Int, total: Int)? {
+        guard let first = assemblies[1], first.header.isIDR else { return nil }
+        return (first.receivedCount, first.fragmentCount)
+    }
     var hasIncompleteRepair: Bool {
         if let assembly = assemblies[expectedFrameID] {
             return assembly.frame == nil && assembly.lastNackAt != nil
