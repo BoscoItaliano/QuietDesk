@@ -374,7 +374,9 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                 }
 
                 if selectedRecord == nil, let accountDirectory {
-                    accountDirectory
+                    var directory = accountDirectory
+                    let _ = { directory.openDiscovery = openDiscovery }()
+                    directory
                 }
                 if let selectedRecord {
                     deviceDetail(selectedRecord)
@@ -464,6 +466,31 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                     deviceActions(record, live: live).disabled(locked)
                 } else if let directory = accountDirectory, let peer = directory.selectedPeer {
                     DeskAccountIdentity(peer: peer, book: directory.book)
+                    Menu {
+                        Text("设备 ID：\(peer.nid)")
+                        Button("复制设备 ID") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(String(peer.nid), forType: .string)
+                        }
+                        if let details = directory.book.details(peer) {
+                            Text(details)
+                        }
+                        Divider()
+                        Button(QuietDeskText.text("打开接收文件目录"), action: directory.openReceivedFiles)
+                            .disabled(locked)
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .rotationEffect(.degrees(90))
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(DeskPalette.secondary)
+                            .frame(width: 24, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .tint(DeskPalette.secondary)
+                    .fixedSize()
+                    .help(QuietDeskText.text("设备信息与操作"))
                 } else {
                     Text(QuietDeskText.text("全部设备"))
                         .font(.system(size: 15, weight: .semibold))
@@ -647,7 +674,6 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
 
     private func deviceDetail(_ record: ConnectionRecord) -> some View {
         let session = sessionForRecord(record)
-        let live = liveSessionForRecord(record)
         let title = session != nil ? "打开会话窗口" : applicationOnly ? "打开应用" : "进入桌面"
 
         return VStack(alignment: .leading, spacing: 22) {
@@ -672,8 +698,6 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
 
             if showOptions {
                 deviceOptions(record)
-            } else {
-                deviceOverview(record, live: live)
             }
         }
     }

@@ -55,7 +55,7 @@ struct DeskDeviceCard<Actions: View>: View {
                         DeskDeviceHeroArtwork(previewImage: offline ? nil : image)
                             .saturation(offline ? 0.12 : 1)
                     }
-                    .overlay(alignment: .bottom) {
+                    .overlay(alignment: .center) {
                         HStack(spacing: 8) {
                             Text(title)
                             Image(systemName: offline ? "moon.zzz" : "arrow.right")
@@ -71,7 +71,6 @@ struct DeskDeviceCard<Actions: View>: View {
                         .overlay {
                             Capsule().strokeBorder(.white.opacity(0.22), lineWidth: 0.6)
                         }
-                        .padding(.bottom, 20)
                     }
                     .contentShape(Rectangle())
             }

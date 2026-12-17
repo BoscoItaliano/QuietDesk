@@ -83,6 +83,7 @@ struct QuietDeskApp: App {
                 }
         }
         .defaultSize(width: 1100, height: 760)
+        .windowStyle(.hiddenTitleBar)
         .commands {
             CommandGroup(replacing: .newItem) {}
             QuietDeskAboutCommands()
@@ -2251,16 +2252,13 @@ struct DeskView: View {
                     }
                     workspacePage(sidebarVisible: isSidebarVisible, canExpandSidebar: !autoCompact)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    if workspaceShowsStatus {
-                        Divider()
-                        statusBar
-                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(DeskPalette.canvasBackground)
             }
             .background(DeskPalette.canvasBackground)
         }
+        .ignoresSafeArea(.all, edges: .top)
         .onChange(of: models.viewer.connections.map(\.id), initial: true) { _, ids in
             if !workspaceDeviceListInitialized {
                 workspaceDeviceID = ids.first
@@ -3064,49 +3062,36 @@ private struct DeskWorkspaceSidebar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 7) {
-                Image(systemName: "desktopcomputer")
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(DeskPalette.ink)
-                    .accessibilityHidden(true)
-                Text("QuietDesk")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(DeskPalette.ink)
+            HStack(spacing: 0) {
                 Spacer(minLength: 0)
                 Button(action: toggleSidebar) {
                     Image(systemName: "sidebar.left")
                         .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(DeskPalette.secondary)
                 }
                 .buttonStyle(DeskButtonStyle(.quiet, compact: true))
                 .help(QuietDeskText.text("收起设备栏"))
                 .accessibilityLabel(QuietDeskText.text("收起设备栏"))
             }
-            .frame(height: 42)
-            .padding(.horizontal, 12)
+            .frame(height: 38)
+            .padding(.horizontal, 10)
+            .background { WindowTitlebarDragArea() }
 
             VStack(spacing: 0) {
                 accountDeviceTree
                 if !models.arrangedConnections.isEmpty {
                     sidebarDeviceRecords
-                } else {
-                    Button(action: newConnection) {
-                        Label(QuietDeskText.text("新建连接"), systemImage: "plus.circle")
-                            .frame(maxWidth: .infinity, minHeight: 46)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(DeskPalette.secondary)
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 6)
-                            .strokeBorder(DeskPalette.muted.opacity(0.4), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                            .allowsHitTesting(false)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .disabled(roleLocked)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .top)
+
+            Spacer(minLength: 8)
+
+            Rectangle()
+                .fill(DeskPalette.hairline)
+                .frame(height: 1)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 6)
 
             VStack(spacing: 2) {
                 navigationRow(.connect, selected: models.workspaceSection == .connect && workspaceDeviceID == nil && workspaceAccountDeviceID == nil) {
@@ -3131,18 +3116,10 @@ private struct DeskWorkspaceSidebar: View {
                 navigationRow(.account) { models.workspaceSection = .account }
             }
             .padding(.horizontal, 8)
-            .padding(.top, 8)
-            Spacer(minLength: 0)
-
-            VStack(spacing: 6) {
-                Rectangle().fill(DeskPalette.hairline).frame(height: 1)
-                sharingMenu
-            }
-            .padding(.horizontal, 18)
-            .padding(.top, 10)
             .padding(.bottom, 10)
         }
         .background(DeskPalette.sidebarBackground)
+        .ignoresSafeArea(.all, edges: .top)
         .modifier(RecordRemovalAlert(record: $recordToRemove, active: true, remove: viewer.removeConnection))
     }
 

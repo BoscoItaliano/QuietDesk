@@ -288,6 +288,23 @@ struct ConnectionView: View {
                             open(record)
                         }
                     },
+                    openViewOnly: { peer in
+                        model.setViewerViewOnlyLock(true)
+                        _ = performAttempt { models.connectAccountDevice(peer) != nil }
+                    },
+                    openTerminal: { peer in
+                        if let record = model.portMappingRecord(for: peer),
+                           let existing = models.existingSession(for: record), existing.connected {
+                            models.focusViewerSession(existing)
+                            existing.openViewerTerminal()
+                        } else {
+                            _ = performAttempt { models.connectAccountDevice(peer) != nil }
+                        }
+                    },
+                    openScreenWall: account.snapshot?.phase == .loggedIn ? { showScreenWall = true } : nil,
+                    openIDConnect: { idConnectEntry = IDConnectEntry(nid: nil) },
+                    openNewConnection: { showNewConnection = true },
+                    openOptions: { model.canvas.releaseControl(); showOptions = true },
                     teamDirectory: AccountTeamScope(account.snapshot).map { scope in
                         AccountTeamDirectory(bridge: account.bridge, scope: scope, disabled: locked, allowsHostEnrollment: true,
                                              currentScope: { AccountTeamScope(account.snapshot) }) { device in
