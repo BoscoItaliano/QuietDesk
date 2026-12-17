@@ -18,6 +18,7 @@ struct VideoFrameFlow {
         let forceKeyFrame: Bool
         let recoveringDrops: Bool
         let isRefinement: Bool
+        var referenceResult: ((UInt32?) -> Void)?
     }
     struct Completion {
         let sequence: UInt32
@@ -37,7 +38,7 @@ struct VideoFrameFlow {
     private(set) var encodingFailed = false
     private var consecutiveDrops = 0
     private var lastOutputAt: TimeInterval?
-    private var lastKeyFrameAt: TimeInterval?
+    private var lastRepairAt: TimeInterval?
     private(set) var mediaHold = false
     private(set) var mediaRecoveryFrameEncoded = false
     private var mediaRecoveryRequested = false
@@ -75,11 +76,24 @@ struct VideoFrameFlow {
         let frame = Encoding(sequence: sequence, startedAt: now, forceKeyFrame: requiredKeyFrame || automatic,
                              recoveringDrops: automatic, isRefinement: isRefinement)
         encoding.append(frame)
-        if frame.recoveringDrops { lastKeyFrameAt = now }
+        if frame.recoveringDrops { lastRepairAt = now }
         requiredKeyFrame = false
         recoveringDrops = false
         if mediaHold { mediaRecoveryRequested = false }
         return frame
+    }
+
+    // A submission is not yet a refresh. VT may drop it locally, in which
+    // case the media queue must not wait for a packet that will never exist.
+    // The result is enqueued before onFrame, on that same serial queue.
+    mutating func awaitReferenceOutput(_ result: @escaping (UInt32?) -> Void) {
+        guard encoding.count == 1, !encoding[0].forceKeyFrame, encoding[0].referenceResult == nil else {
+            result(nil)
+            return
+        }
+        encoding[0].referenceResult = result
+        // Let the media coordinator own this repair, including its IDR fallback.
+        lastRepairAt = encoding[0].startedAt
     }
 
     // Callback processing may reach the capture queue out of order. At most two results are retained,
@@ -99,17 +113,18 @@ struct VideoFrameFlow {
         guard let frame = encoding.first, frame.sequence == number else { return false }
         encoding.removeFirst(); completed.removeValue(forKey: number)
         lastOutputAt = now
-        if frame.forceKeyFrame { lastKeyFrameAt = now }
+        if frame.forceKeyFrame { lastRepairAt = now }
         // A second reservation may already have produced a good prediction.
         // It can cancel a speculative repair, never an explicit keyframe.
         recoveringDrops = false
         consecutiveDrops = 0
         waiting[number] = now
         if mediaHold { mediaRecoveryFrameEncoded = true }
+        frame.referenceResult?(number)
         return true
     }
 
-    mutating func dropped(_ number: UInt32) -> Bool {
+    mutating func dropped(_ number: UInt32, lowRateMotion: Bool = false) -> Bool {
         guard let frame = encoding.first, frame.sequence == number else { return false }
         encoding.removeFirst(); completed.removeValue(forKey: number)
         consecutiveDrops = min(consecutiveDrops + 1, 3)
@@ -119,17 +134,22 @@ struct VideoFrameFlow {
         if frame.forceKeyFrame {
             if !frame.recoveringDrops { requiredKeyFrame = true }
         } else if consecutiveDrops >= 3,
-                  lastOutputAt.map({ frame.startedAt - $0 >= 0.20 }) ?? true,
-                  lastKeyFrameAt.map({ frame.startedAt - $0 >= 1 }) ?? true {
+                  lastOutputAt.map({ frame.startedAt - $0 >= (lowRateMotion ? 0.50 : 0.20) }) ?? true,
+                  lastRepairAt.map({ frame.startedAt - $0 >= 1 }) ?? true {
             recoveringDrops = true
         }
         if mediaHold { mediaRecoveryRequested = true }
+        frame.referenceResult?(nil)
         return true
     }
 
     mutating func acknowledge(_ number: UInt32) -> Bool { waiting.removeValue(forKey: number) != nil }
     mutating func requestKeyFrame() { requiredKeyFrame = true }
-    mutating func cancelEncoding() { encoding.removeAll(); completed.removeAll() }
+    mutating func cancelEncoding() {
+        for frame in encoding { frame.referenceResult?(nil) }
+        encoding.removeAll()
+        completed.removeAll()
+    }
     mutating func failEncoding() { cancelEncoding(); encodingFailed = true }
 
     mutating func prepareMediaRecovery() {
@@ -138,7 +158,7 @@ struct VideoFrameFlow {
         requiredKeyFrame = true
         recoveringDrops = false
         lastOutputAt = nil
-        lastKeyFrameAt = nil
+        lastRepairAt = nil
         consecutiveDrops = 0
         mediaHold = true
         mediaRecoveryRequested = false
@@ -1015,7 +1035,10 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 onFrame?(packet)
                 scheduleRefinement(after: packet, isRefinement: frame.isRefinement)
             } else {
-                guard frameFlow.dropped(frame.sequence) else { return }
+                // Last-capture retries have their own finite prediction budget.
+                let lowRateMotion = !frame.isRefinement && lastCaptureRetry.attempts == 0
+                    && canRetryLastCapture && prefersLastPrediction
+                guard frameFlow.dropped(frame.sequence, lowRateMotion: lowRateMotion) else { return }
                 if let token = result.encodingDiagnostic {
                     diagnostics?.recordValue(.encoderDropped, 1, kind: .video, identifier: UInt64(frame.sequence), token: token)
                 }
@@ -2045,7 +2068,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             self.cancelRefinement()
             if self.latest == nil { self.latest = self.lastCapture; self.latest?.2 = nil }
             self.pump(refreshReference: true)
-            submitted(self.frameFlow.encoding.first?.sequence)
+            self.frameFlow.awaitReferenceOutput(submitted)
         }
     }
 
@@ -2132,6 +2155,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             cursorRollingBack = false
             encodingTimingLock.withLock { encodingStarted.removeAll(); encodeTiming.cancel() }
             acknowledgements.removeAll()
+            frameFlow.cancelEncoding()
             frameFlow = VideoFrameFlow(sequence: frameFlow.sequence)
             frameDropper.reset()
             presentationTimeline = VideoPresentationTimeline()

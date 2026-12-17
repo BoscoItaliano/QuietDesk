@@ -216,6 +216,56 @@ private struct VideoPipelineChecks {
             try require(flow.forceKeyFrame, "Lost the replacement of a mandatory IDR")
         }
 
+        run("Low-rate live drops leave half a second for prediction and still bound automatic recovery") {
+            var flow = predictiveFlow()
+            let good = flow.begin(at: 2)!
+            _ = flow.encoded(good.sequence, at: 2)
+            _ = flow.acknowledge(good.sequence)
+            for at in [2.03, 2.07, 2.21, 2.32, 2.48, 2.51] {
+                let frame = flow.begin(at: at)!
+                try require(!frame.forceKeyFrame, "Local rate pressure spent another IDR too soon")
+                _ = flow.dropped(frame.sequence, lowRateMotion: true)
+            }
+            try require(flow.begin(at: 2.54)?.recoveringDrops == true, "An encoder outage never recovered")
+        }
+
+        run("Reference refresh reports actual output once and does not race automatic keyframes") {
+            for outcome in ["encoded", "dropped", "cancelled"] {
+                var flow = predictiveFlow()
+                var results = [UInt32?]()
+                for at in [2.0, 2.03] {
+                    let frame = flow.begin(at: at)!
+                    _ = flow.dropped(frame.sequence)
+                }
+                let refresh = flow.begin(at: 2.07)!
+                flow.awaitReferenceOutput { results.append($0) }
+                try require(results.isEmpty, "Advertised a reference before VT produced a frame")
+                _ = flow.dropped(refresh.sequence &- 1)
+                if outcome == "encoded" {
+                    _ = flow.encoded(refresh.sequence, at: 2.08)
+                    _ = flow.acknowledge(refresh.sequence)
+                } else if outcome == "dropped" {
+                    _ = flow.dropped(refresh.sequence)
+                } else {
+                    flow.cancelEncoding()
+                }
+                flow.cancelEncoding()
+                _ = flow.encoded(refresh.sequence, at: 2.09)
+                try require(results == [outcome == "encoded" ? refresh.sequence : nil], "Wrong or duplicate refresh result")
+                for at in [2.10, 2.20, 2.36, 2.70] {
+                    let next = flow.begin(at: at)!
+                    try require(!next.forceKeyFrame, "A local IDR raced the pending media repair")
+                    _ = flow.dropped(next.sequence)
+                }
+                flow.requestKeyFrame()
+                try require(flow.begin(at: 2.72)?.forceKeyFrame == true, "An explicit request was throttled")
+            }
+            var empty = predictiveFlow()
+            var failed = false
+            empty.awaitReferenceOutput { failed = $0 == nil }
+            try require(failed, "A blocked submission did not release the media coordinator")
+        }
+
         run("A successful second reservation clears speculative recovery but not a required IDR") {
             for required in [false, true] {
                 var flow = predictiveFlow()
