@@ -29,7 +29,7 @@ impl Main {
             self.set_text(DETAIL_HEADING, &name);
             self.set_text(DETAIL_ENDPOINT, &endpoint);
             self.set_text(DETAIL_INSPECTOR_ENDPOINT, &endpoint);
-            self.set_text(DETAIL_ROUTE, connection.route_label());
+            self.workspace.set_detail_route(connection.route_label());
             self.set_text(DETAIL_CREDENTIAL, if connection.code.is_empty() { L::pairing_missing.text() } else { L::pairing_saved.text() });
         }
         let summary = match self.workspace.detail_options() {

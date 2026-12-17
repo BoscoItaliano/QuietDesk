@@ -10,11 +10,11 @@ use super::util::{from_wide, wide};
 use super::workspace_style::{ButtonKind, DeviceRow, FontRole, NavigationIcon, Surface, TextTone, Theme};
 use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HDC, InvalidateRect, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_INVALIDATE, RedrawWindow};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, GetDC, HDC, InvalidateRect, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_INVALIDATE, RedrawWindow, ReleaseDC};
 use windows::Win32::Graphics::Gdi::{COMPLEXREGION, CreateRoundRectRgn, DeleteObject, GetWindowRgnBox, MapWindowPoints, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::MK_LBUTTON;
-use windows::Win32::System::SystemServices::{SS_CENTER, SS_ENDELLIPSIS, SS_NOPREFIX, SS_RIGHT};
+use windows::Win32::System::SystemServices::{SS_CENTER, SS_ENDELLIPSIS, SS_NOPREFIX, SS_OWNERDRAW, SS_RIGHT};
 use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, EM_SETCUEBANNER, EM_SETMARGINS, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVS_REPORT, LVS_SHOWSELALWAYS,
     LVS_SINGLESEL, ODS_DISABLED, ODT_COMBOBOX, ODT_LISTBOX, WC_LISTVIEWW,
@@ -126,6 +126,7 @@ pub(super) const ALL_SCOPE: usize = 1320;
 pub(super) const DEVICES_COUNT: usize = 1321;
 pub(super) const OPEN_DEVICE: usize = 1322;
 pub(super) const DETAIL_HEADING: usize = 1323;
+const DETAIL_BADGE: usize = 1399;
 pub(super) const DETAIL_ENDPOINT: usize = 1324;
 pub(super) const DETAIL_INSPECTOR_ENDPOINT: usize = 1347;
 pub(super) const DETAIL_ROUTE: usize = 1325;
@@ -344,6 +345,7 @@ impl Area {
 
 #[derive(Clone, Copy)]
 enum Kind {
+    Badge,
     Label(FontRole, Surface, TextTone),
     CenterLabel(FontRole, Surface, TextTone),
     RightLabel(FontRole, Surface, TextTone),
@@ -372,6 +374,7 @@ impl Kind {
         match self {
             Self::Label(font, ..) | Self::CenterLabel(font, ..) | Self::RightLabel(font, ..) | Self::MultilineLabel(font, ..) => font,
             Self::Edit { code: true, .. } => FontRole::Code,
+            Self::Badge => FontRole::Small,
             _ => FontRole::Body,
         }
     }
@@ -384,6 +387,7 @@ impl Kind {
             Self::Label(..) => (w!("STATIC"), SS_NOPREFIX.0 | SS_ENDELLIPSIS.0, WINDOW_EX_STYLE(0)),
             Self::MultilineLabel(..) => (w!("STATIC"), SS_NOPREFIX.0, WINDOW_EX_STYLE(0)),
             Self::RightLabel(..) => (w!("STATIC"), SS_NOPREFIX.0 | SS_RIGHT.0 | SS_ENDELLIPSIS.0, WINDOW_EX_STYLE(0)),
+            Self::Badge => (w!("STATIC"), SS_NOPREFIX.0 | SS_OWNERDRAW.0, WINDOW_EX_STYLE(0)),
             Self::CenterLabel(..) => (w!("STATIC"), SS_NOPREFIX.0 | SS_CENTER.0, WINDOW_EX_STYLE(0)),
             Self::Edit { numeric, read_only, .. } => {
                 let mut style = tab | ES_AUTOHSCROLL as u32;
@@ -637,7 +641,8 @@ impl Workspace {
         add(
             Area::Page(Detail),
             &[
-                (title, DETAIL_HEADING, "", 0, 51, -272, 34),
+                (Badge, DETAIL_BADGE, "", 0, 55, 0, 24),
+                (detail_group, DETAIL_HEADING, "", 0, 56, -272, 24),
                 (RightLabel(FontRole::Body, Surface::Canvas, TextTone::Muted), DETAIL_ENDPOINT, "", -263, 58, 213, 22),
                 (Button, DETAIL_MENU, "…", -36, 51, 36, 32),
                 (Button, DETAIL_CONNECT, L::enter_desktop.text(), 0, 0, 192, 40),
@@ -1151,6 +1156,15 @@ impl Workspace {
         self.page.get()
     }
 
+    // Use the configured route for saved devices without current presence data.
+    pub(super) fn set_detail_route(&self, route: &str) {
+        self.set_label(DETAIL_ROUTE, route);
+        self.set_label(DETAIL_BADGE, route);
+        if self.page.get() == Page::Detail {
+            self.layout();
+        }
+    }
+
     pub(super) fn detail_options(&self) -> DetailOptions {
         self.options.get()
     }
@@ -1567,6 +1581,18 @@ impl Workspace {
         let page = self.page.get();
         let grid = self.home_grid(client.bottom);
         let preview = self.preview_rect(&self.theme.borrow(), client);
+        let badge_width = if page == Page::Detail {
+            let badge = unsafe { GetDlgItem(Some(self.window), DETAIL_BADGE as i32) }.unwrap_or_default();
+            let mut label = [0; 64];
+            let len = unsafe { GetWindowTextW(badge, &mut label) } as usize;
+            let theme = self.theme.borrow();
+            let dc = unsafe { GetDC(Some(self.window)) };
+            let width = theme.tag_width(dc, &mut label[..len]).clamp(theme.scale(64), theme.scale(128));
+            unsafe { ReleaseDC(Some(self.window), dc) };
+            width
+        } else {
+            0
+        };
         let relay = self.connection_mode.get() == ConnectionMode::SyncedRelay;
         let account = self.account_destination.get() && !relay;
         for control in &self.controls {
@@ -1649,7 +1675,12 @@ impl Workspace {
                 } else {
                     theme.scale(anchor_x + width) - theme.scale(anchor_x)
                 };
-                let (x, width) = if let Some(index) = [DIRECT_MODE, TAILNET_MODE, SYNCED_RELAY_MODE].iter().position(|&id| id == control.id) {
+                let (x, width) = if control.id == DETAIL_BADGE {
+                    (x, badge_width)
+                } else if control.id == DETAIL_HEADING {
+                    let offset = badge_width + theme.scale(11);
+                    (x + offset, width - offset)
+                } else if let Some(index) = [DIRECT_MODE, TAILNET_MODE, SYNCED_RELAY_MODE].iter().position(|&id| id == control.id) {
                     HomeGrid::slot(extent, theme.scale(16), theme.scale(6), index as i32, if signed_in { 3 } else { 2 })
                 } else if let Some(index) = DETAIL_TOOLS.iter().position(|&id| id == control.id) {
                     HomeGrid::slot(extent, theme.scale(6), theme.scale(8), index as i32, DETAIL_TOOLS.len() as i32)
@@ -1972,6 +2003,14 @@ impl Workspace {
     }
 
     pub(super) fn draw_item(&self, item: &DRAWITEMSTRUCT) -> bool {
+        if item.CtlID as usize == DETAIL_BADGE {
+            let mut label = [0; 64];
+            let len = unsafe { GetWindowTextW(item.hwndItem, &mut label) } as usize;
+            let theme = self.theme.borrow();
+            theme.fill(item.hDC, &item.rcItem, Surface::Canvas);
+            theme.draw_tag(item.hDC, item.rcItem, &mut label[..len]);
+            return true;
+        }
         if item.CtlType == ODT_COMBOBOX && self.controls.iter().any(|control| control.window == item.hwndItem) {
             let mut item = *item;
             let label = if item.itemID == u32::MAX {
@@ -2358,6 +2397,40 @@ mod localization_checks {
                     }
                 }
                 workspace.set_tailscale_mode(false);
+            }
+            unsafe { DestroyWindow(parent) }.unwrap();
+        }
+    }
+
+    #[test]
+    fn detail_badge_tracks_the_saved_route_at_all_scales() {
+        for dpi in LAYOUT_SCALES {
+            let parent = fixture(dpi, 832, 492);
+            let workspace = Workspace::new(parent, dpi, 5908, "", false).unwrap();
+            workspace.select(Page::Detail);
+            for route in ["地址直连", "账号自托管中继", "账号设备", "自建 Tailscale", "官方 Tailscale"] {
+                workspace.set_detail_route(route);
+                for id in [DETAIL_BADGE, DETAIL_ROUTE] {
+                    let label = unsafe { GetDlgItem(Some(parent), id as i32) }.unwrap();
+                    let mut text = [0; 64];
+                    let length = unsafe { GetWindowTextW(label, &mut text) } as usize;
+                    assert_eq!(String::from_utf16_lossy(&text[..length]), route);
+                    if id == DETAIL_BADGE {
+                        let mut rect = RECT::default();
+                        let theme = workspace.theme.borrow();
+                        let width = unsafe {
+                            let dc = GetDC(Some(label));
+                            let saved = SaveDC(dc);
+                            SelectObject(dc, theme.font(FontRole::Small).into());
+                            let width = Theme::button_text_width(dc, &mut text[..length]);
+                            let _ = RestoreDC(dc, saved);
+                            ReleaseDC(Some(label), dc);
+                            GetClientRect(label, &mut rect).unwrap();
+                            width
+                        };
+                        assert!(width + theme.scale(14) <= rect.right, "{route} clipped at {dpi} dpi");
+                    }
+                }
             }
             unsafe { DestroyWindow(parent) }.unwrap();
         }

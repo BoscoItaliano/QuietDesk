@@ -459,17 +459,32 @@ impl Theme {
             return;
         }
         let mut label: Vec<_> = caption.encode_utf16().collect();
+        let left = rect.left + self.scale(12);
+        let top = rect.top + self.scale(12);
+        let width = self.tag_width(dc, &mut label);
+        self.draw_tag(dc, RECT { left, top, right: left + width, bottom: top + self.scale(24) }, &mut label);
+    }
+
+    pub(super) fn tag_width(&self, dc: HDC, label: &mut [u16]) -> i32 {
         unsafe {
             let saved = SaveDC(dc);
             SelectObject(dc, self.font(FontRole::Small).into());
-            let left = rect.left + self.scale(12);
-            let top = rect.top + self.scale(12);
-            let width = Self::button_text_width(dc, &mut label) + self.scale(18);
-            let mut badge = RECT { left, top, right: left + width, bottom: top + self.scale(24) };
-            solid_shape(dc, &badge, self.scale(24), rgb(0x202328));
-            SetTextColor(dc, rgb(0xFFFFFF));
+            let width = Self::button_text_width(dc, label) + self.scale(20);
+            let _ = RestoreDC(dc, saved);
+            width
+        }
+    }
+
+    pub(super) fn draw_tag(&self, dc: HDC, mut rect: RECT, label: &mut [u16]) {
+        let (background, text) =
+            if self.palette.high_contrast { (self.surface_color(Surface::Selection), self.palette.selection_text) } else { (rgb(0x202328), rgb(0xFFFFFF)) };
+        solid_shape(dc, &rect, rect.bottom - rect.top, background);
+        unsafe {
+            let saved = SaveDC(dc);
+            SelectObject(dc, self.font(FontRole::Small).into());
+            SetTextColor(dc, text);
             SetBkMode(dc, TRANSPARENT);
-            DrawTextW(dc, &mut label, &mut badge, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+            DrawTextW(dc, label, &mut rect, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
             let _ = RestoreDC(dc, saved);
         }
     }
