@@ -199,11 +199,12 @@ struct AccountDeviceSection: View {
         }
     }
 
-    static func deviceSymbol(_ platform: String) -> String {
-        switch platform {
+    nonisolated static func deviceSymbol(_ platform: String) -> String {
+        switch platform.lowercased() {
         case "ios": return "ipad"
         case "android": return "iphone"
         case "windows": return "desktopcomputer"
+        case "linux": return "terminal"
         default: return "laptopcomputer"
         }
     }

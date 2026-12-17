@@ -160,6 +160,14 @@ private struct ConnectionEntryChecks {
                         "Relay-only mode focused hidden direct fields")
             try require(field(relay: false, strategy: .relay, address: "") == .address, "Disabled relay bypassed direct requirements")
         }
+        run("Account device icons recognize both wire values and mixed-case platform names") {
+            for (platform, symbol) in [("Windows", "desktopcomputer"), ("Linux", "terminal"), ("macOS", "laptopcomputer"),
+                                       ("Android", "iphone"), ("iOS", "ipad")] {
+                for value in [platform, platform.lowercased()] {
+                    try require(AccountDeviceSection.deviceSymbol(value) == symbol, "Unexpected symbol for \(value)")
+                }
+            }
+        }
         run("Device card symbols and saved quality labels reflect stored metadata without mutating records") {
             let studio = ConnectionRecord(address: "10.0.0.2", port: 5908, name: "家里 Mac Studio",
                                           videoSettings: .highest, chromaSubsampling: .yuv444)
