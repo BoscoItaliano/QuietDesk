@@ -779,7 +779,7 @@ impl Theme {
         }
     }
 
-    fn dot(&self, dc: HDC, x: i32, y: i32, size: i32, color: COLORREF) {
+    pub(crate) fn dot(&self, dc: HDC, x: i32, y: i32, size: i32, color: COLORREF) {
         unsafe {
             let saved = SaveDC(dc);
             SelectObject(dc, GetStockObject(NULL_PEN));
