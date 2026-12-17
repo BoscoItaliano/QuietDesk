@@ -11,6 +11,7 @@ final class RelayHostDatagramBindings {
     private struct Lease {
         let port: UInt16
         let activate: (Data) -> Void
+        let attach: ((RelayMediaLink) -> Void)?
         let configureControl: ((Bool, ((Data, [RelayCandidate]) -> Void)?) -> Void)?
     }
 
@@ -20,14 +21,19 @@ final class RelayHostDatagramBindings {
 
     init(queue: DispatchQueue) { self.queue = queue }
 
-    func record(_ lease: UUID, port: UInt16,
+    func record(_ lease: UUID, port: UInt16, attach: ((RelayMediaLink) -> Void)? = nil,
                 configureControl: ((Bool, ((Data, [RelayCandidate]) -> Void)?) -> Void)? = nil,
                 activate: @escaping (Data) -> Void) {
-        lock.withLock { leases[lease] = Lease(port: port, activate: activate, configureControl: configureControl) }
+        lock.withLock { leases[lease] = Lease(port: port, activate: activate, attach: attach, configureControl: configureControl) }
     }
 
     func remove(_ lease: UUID) { _ = lock.withLock { leases.removeValue(forKey: lease) } }
     func removeAll() { lock.withLock { leases.removeAll() } }
+
+    func attach(_ link: RelayMediaLink) {
+        guard let lease = leaseID(for: link.bridgePort) else { return }
+        withLease(lease, port: link.bridgePort) { $0.attach?(link) }
+    }
 
     func binding(for port: UInt16) -> ((Data) -> Void)? {
         guard let lease = leaseID(for: port) else { return nil }
@@ -153,6 +159,11 @@ public final class RelayHostRegistration: @unchecked Sendable {
     private static func localEndpointPort(of connection: NWConnection) -> UInt16? {
         guard case .hostPort(_, let port) = connection.currentPath?.localEndpoint, port.rawValue > 0 else { return nil }
         return port.rawValue
+    }
+
+    public func attachMediaLink(_ link: RelayMediaLink) {
+        guard link.mediaPort == localPort else { return }
+        datagramBindings.attach(link)
     }
 
     public func datagramBinding(for endpoint: NWEndpoint) -> ((Data) -> Void)? {
@@ -369,7 +380,9 @@ public final class RelayHostRegistration: @unchecked Sendable {
                         let lease = UUID()
                         route.onLocalReady = { [weak self, weak route] port in
                             guard let self else { return }
-                            self.datagramBindings.record(lease, port: port, configureControl: { [weak self, weak route] supported, callback in
+                            self.datagramBindings.record(lease, port: port, attach: { [weak route] link in
+                                route?.pipe.attachMediaLink(link)
+                            }, configureControl: { [weak self, weak route] supported, callback in
                                 guard let self, let route else { return }
                                 self.selectPeerPathRoute(route)
                                 route.onDirectCandidates = callback

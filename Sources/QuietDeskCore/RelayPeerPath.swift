@@ -310,6 +310,10 @@ public final class RelayPeerTrafficCounter: @unchecked Sendable {
 
     private let lock = NSLock()
     private var totals = DetailedSnapshot()
+    private var inProcessRecords: UInt64 = 0
+    /// Authenticated media records delivered in memory, excluding link probes.
+    public var inProcessReceived: UInt64 { lock.withLock { inProcessRecords } }
+    func recordInProcess() { lock.withLock { inProcessRecords &+= 1 } }
     public init() {}
     public var snapshot: (relayed: UInt64, direct: UInt64) {
         let detail = detailedSnapshot
@@ -1150,7 +1154,7 @@ public enum RelayPeerLocalCandidates {
     }
 }
 
-/// A relay datagram route that can move its outer path onto a hole-punched direct path. Inner DTLS
+/// A relay datagram route that can move its outer path onto a hole-punched direct path. End-to-end
 /// records are forwarded unchanged on either path; the relay lease stays warm as the fallback.
 final class RelayAssistedPipe {
     var onReady: (() -> Void)?
@@ -1212,6 +1216,16 @@ final class RelayAssistedPipe {
     private var closed = false
     private var relayRegistered = false
     private var delivering = 0
+    private weak var mediaLink: RelayMediaLink?
+
+    func attachMediaLink(_ link: RelayMediaLink) {
+        guard ready, !closed, mediaLink == nil else { return }
+        let bound = link.attach(on: queue, counter: counter) { [weak self, weak link] packet, complete in
+            guard let self, let link, self.mediaLink === link, !self.closed else { complete(false); return }
+            self.send(packet, completion: complete)
+        }
+        if bound { mediaLink = link }
+    }
     private var keepalive: DispatchSourceTimer?
     private var ticker: DispatchSourceTimer?
     private var monitor: NWPathMonitor?
@@ -1509,7 +1523,7 @@ final class RelayAssistedPipe {
                 sendRelay(Data(), observeMappings: true)
                 if agent != nil { refreshLocalCandidates(rebuildSockets: false) }
             }
-            // DTLS records begin with a content type of 20-25, never the "QDP1" magic.
+            // DTLS content types and QDM1 records are distinct from the QDP1 control magic.
             if RelayPeerAgent.isPeerPacket(packet.payload) {
                 if mode == .off { return }
                 if let agent {
@@ -1527,6 +1541,11 @@ final class RelayAssistedPipe {
     }
 
     private func deliver(_ payload: Data) {
+        if payload.starts(with: RelayMediaRecords.magic) {
+            guard let mediaLink else { return }
+            mediaLink.enqueue(payload)
+            return
+        }
         guard let onPayload, delivering < 256 else { return }
         delivering += 1
         let once = NSLock()
@@ -1623,6 +1642,7 @@ final class RelayAssistedPipe {
     private func finish(_ error: Error) {
         guard !closed else { return }
         closed = true; ready = false
+        mediaLink = nil
         closeLANSockets()
         keepalive?.cancel(); ticker?.cancel(); monitor?.cancel(); attempts.forEach { $0.socket.close() }
         keepalive = nil; ticker = nil; monitor = nil; attempts.removeAll(); socket = nil; agent = nil

@@ -242,6 +242,32 @@ func runRelayPeerPathChecks() {
         try check(!degraded.manualSwitched && degraded.update(loss: 0, latency: 0.01, now: 126) == .udpRelay,
                   "Resuming automatic selection reused samples collected during the manual switch")
     }
+    run("Relay media records reject tampering, reflection, replay and cross-session delivery") {
+        let keys = Data(0..<64)
+        guard var viewer = RelayMediaRecords(exported: keys, host: false),
+              var host = RelayMediaRecords(exported: keys, host: true),
+              var other = RelayMediaRecords(exported: Data(repeating: 99, count: 64), host: true) else {
+            throw CheckFailure("Missing keys")
+        }
+        let payload = Data(repeating: 77, count: MediaFragment.maximumDatagramBytes + 2)
+        guard let first = viewer.seal(payload), let second = viewer.seal(Data([0])) else {
+            throw CheckFailure("No authenticated records")
+        }
+        try check(first.count <= RelayDatagram.maximumPayloadBytes && !first.contains(payload), "Record leaked or exceeded the MTU")
+        try check(viewer.seal(payload + Data([0])) == nil && viewer.seal(Data()) == nil, "Invalid record lengths")
+        try check(other.open(first) == nil && viewer.open(first) == nil, "Direction or connection keys were reused")
+        for index in [0, 4, 11, 12, first.count - 1] {
+            var bad = first
+            bad[index] ^= 0x80
+            try check(host.open(bad) == nil, "An unauthenticated record was delivered")
+        }
+        try check(host.open(second) == Data([0]) && host.open(first) == payload && host.open(first) == nil,
+                  "Invalid input advanced replay state, or reordering/replay was mishandled")
+        try check(host.seal(payload).flatMap { viewer.open($0) } == payload, "Reverse direction did not interoperate")
+        try check(try MediaControl.read(MediaControl(.request, relayMediaV1: true).message().payload).relayMediaV1 == true,
+                  "Relay media opt-in missing")
+        try check(try MediaControl.read(MediaControl(.request).message().payload).relayMediaV1 == nil, "Legacy opt-in changed")
+    }
     run("A delayed DTLS authentication stays bound to its admitted relay lease") {
         let queue = DispatchQueue(label: "relay-lease-test")
         let bindings = RelayHostDatagramBindings(queue: queue)

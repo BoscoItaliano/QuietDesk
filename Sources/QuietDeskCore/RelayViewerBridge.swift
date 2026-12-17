@@ -98,6 +98,15 @@ public final class RelayViewerBridge: @unchecked Sendable {
     /// The desktop session authenticated the relayed DTLS flow; `secret` is derived from its media key.
     public func enablePeerAssist(secret: Data) { queue.async { [self] in datagramPipe?.enableAssist(secret: secret) } }
 
+    public func attachMediaLink(_ link: RelayMediaLink) {
+        queue.async { [weak self] in
+            guard let self, !self.stopped, self.datagramReady, self.udpListener?.port?.rawValue == link.bridgePort,
+                  let source = self.datagramLocal?.endpoint,
+                  RelayHostRegistration.loopbackPort(of: source) == link.mediaPort else { return }
+            self.datagramPipe?.attachMediaLink(link)
+        }
+    }
+
     public func enablePeerAssist(secret: Data, for endpoint: NWEndpoint) {
         queue.async { [self] in
             guard matchesDatagramEndpoint(endpoint) else { return }

@@ -4531,6 +4531,9 @@ final class DeskModel: ObservableObject, Identifiable {
                             }
                         }
                         // Video may arrive through any node, also when control came directly.
+                        media.onRelayMediaLink = { link in
+                            for registration in relayRegistrations { registration.attachMediaLink(link) }
+                        }
                         media.hostDatagramBinding = { endpoint in
                             for registration in relayRegistrations {
                                 if let binding = registration.datagramBinding(for: endpoint) { return binding }
@@ -6213,6 +6216,13 @@ final class DeskModel: ObservableObject, Identifiable {
                 self.mediaLossFraction = fraction
                 let label = fraction.map(Self.lossLabel) ?? ""
                 if self.mediaLoss != label { self.mediaLoss = label }
+            }
+        }
+        media.onRelayMediaLink = { [weak self, weak viewer] link in
+            DispatchQueue.main.async {
+                guard let self, let viewer, self.viewerSession === viewer else { return }
+                viewer.relayBridge?.attachMediaLink(link)
+                viewer.mediaRelayBridge?.attachMediaLink(link)
             }
         }
         media.onRelayedDatagramAuthenticated = { [weak self, weak viewer] endpoint, secret in

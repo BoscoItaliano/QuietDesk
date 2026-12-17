@@ -128,6 +128,8 @@ public final class MediaSession: @unchecked Sendable {
     public var retireHostDatagramListener: ((NWListener) -> Void)?
     public var hostDatagramBinding: ((NWEndpoint) -> ((Data) -> Void)?)?
     public var onReliablePathFailure: (() -> Void)?
+    /// Both sides, once per verified relayed DTLS connection when negotiated.
+    public var onRelayMediaLink: ((RelayMediaLink) -> Void)?
     // Viewer only, once per relayed DTLS flow after it passed the session-key handshake and a
     // challenge in both directions. The secret lets the relay bridges authenticate a direct path.
     public var onRelayedDatagramAuthenticated: ((NWEndpoint, Data) -> Void)?
@@ -244,6 +246,7 @@ public final class MediaSession: @unchecked Sendable {
     private var fastRecoveryNegotiated = false
     private var scrollPatchesNegotiated = false
     private var referencesNegotiated = false
+    private var relayMediaNegotiated = false
     private static let referenceFlag: UInt8 = 0x80
     private var referenceAttempt: (id: UUID, sequence: UInt32?)?
     private var referenceDeadline: TimeInterval?
@@ -445,7 +448,8 @@ public final class MediaSession: @unchecked Sendable {
                                               scrollPatchV1: self.acceptsScrollPatches ? true : nil,
                                               peerAssistV1: self.relayRoutingEnabled && self.udpEnabled ? true : nil,
                                               reliableInputV1: true, timedFragmentsV1: true, interleavedFECV1: true,
-                                              referenceRefreshV1: self.acceptsReferenceRefresh ? true : nil))
+                                              referenceRefreshV1: self.acceptsReferenceRefresh ? true : nil,
+                                              relayMediaV1: self.onRelayMediaLink != nil && self.udpEnabled ? true : nil))
                 self.onState?("正在优化传输")
             }
         }
@@ -889,6 +893,7 @@ public final class MediaSession: @unchecked Sendable {
         if value.operation == .request {
             guard side == .host else { throw DeskError.invalid("媒体能力请求方向无效") }
             if sessionID != nil { if offerSent { sendOffer() }; return }
+            relayMediaNegotiated = value.relayMediaV1 == true && onRelayMediaLink != nil && udpEnabled
             viewerAcceptsMarkedRepairs = value.markedRepairs == true
             timedFragments = viewerAcceptsMarkedRepairs && value.timedFragmentsV1 == true
             relayRoutingNegotiated = relayRoutingEnabled && value.relayRouting == true
@@ -933,6 +938,7 @@ public final class MediaSession: @unchecked Sendable {
             guard side == .viewer, sessionID == nil, let identifier = value.sessionID,
                   let token = value.token, let sessionKey = value.datagramKey else { return }
             sessionID = identifier; bindingToken = token; datagramKey = sessionKey
+            relayMediaNegotiated = value.relayMediaV1 == true && onRelayMediaLink != nil && udpEnabled
             timedFragments = value.timedFragmentsV1 == true
             negotiated = true; udpAvailable = udpEnabled && value.path != "tcp"
             relayRoutingNegotiated = relayRoutingEnabled && value.relayRouting == true
@@ -1230,7 +1236,7 @@ public final class MediaSession: @unchecked Sendable {
                                  peerAssistV1: peerAssistV1Negotiated ? true : nil,
                                  reliableInputV1: reliableInputNegotiated ? true : nil, timedFragmentsV1: timedFragments ? true : nil,
                                  interleavedFECV1: interleavedFEC ? true : nil,
-                                 referenceRefreshV1: referencesNegotiated ? true : nil))
+                                 referenceRefreshV1: referencesNegotiated ? true : nil, relayMediaV1: relayMediaNegotiated ? true : nil))
     }
 
     private func openAuxiliary(_ role: MediaChannelRole) {
@@ -1573,6 +1579,9 @@ public final class MediaSession: @unchecked Sendable {
         refreshInteractiveDatagramAvailability()
         if udpRelayed, let peer = udpPeer, assistAnnouncedPeer !== peer, let datagramKey, let sessionID {
             assistAnnouncedPeer = peer
+            if relayMediaNegotiated, let link = peer.makeRelayMediaLink(host: side == .host) {
+                onRelayMediaLink?(link)
+            }
             let secret = Self.peerAssistSecret(datagramKey: datagramKey, sessionID: sessionID)
             onPeerAssistCapability?(peer.endpoint, peerAssistV1Negotiated)
             if side == .host { hostAssist?(secret) }

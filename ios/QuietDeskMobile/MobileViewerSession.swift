@@ -2200,6 +2200,9 @@ public final class MobileViewerSession: ObservableObject {
                         media.onDatagramPathRetired = { [weak activeRelayBridge] in
                             activeRelayBridge?.retireDatagramPath()
                         }
+                        media.onRelayMediaLink = { [weak activeRelayBridge] link in
+                            activeRelayBridge?.attachMediaLink(link)
+                        }
                         media.onRelayedDatagramAuthenticated = { [weak activeRelayBridge] endpoint, secret in
                             activeRelayBridge?.enablePeerAssist(secret: secret, for: endpoint)
                         }

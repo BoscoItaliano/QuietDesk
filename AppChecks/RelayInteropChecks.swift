@@ -118,13 +118,16 @@ enum RelayUDPCheck {
     case disabled, available, reconfigure, late, blocked, rejected
 }
 
+enum RelayLinkCheck { case enabled, legacy, unattached }
+
 func exerciseRelay(_ fixture: Fixture, udp: RelayUDPCheck, wrongPairing: Bool = false,
-                   pinned: Bool = false, testMapping: Bool = false, ticketCredentials: RelayAssistedCredentials? = nil) throws {
+                   pinned: Bool = false, testMapping: Bool = false, link: RelayLinkCheck = .enabled,
+                   ticketCredentials: RelayAssistedCredentials? = nil) throws {
     let expectUDP = udp == .available || udp == .reconfigure || udp == .late
     let queue = DispatchQueue(label: "checks.relay.host-listener")
     let key = try PairingKey.generate(), device = ticketCredentials?.deviceID ?? UUID()
     let settings = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: ticketCredentials == nil ? 8 : 1)
-    // The ticket fixture keyframe exceeds the 1,000 kbps bucket's 12,500-byte burst.
+    // Use a fragmented keyframe for the rate-limited ticket fixture.
     let keyframeBytes = ticketCredentials == nil ? 2 : 32 * 1024
     let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.desktopRoles)
     parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
@@ -154,6 +157,9 @@ func exerciseRelay(_ fixture: Fixture, udp: RelayUDPCheck, wrongPairing: Bool = 
             do {
                 let media = try MediaSession.host(control: peer, key: key, port: hostPort.read(), settings: settings, relayRouting: true)
                 hostMedia.update { $0 = media }
+                if link != .legacy {
+                    media.onRelayMediaLink = { if link == .enabled { hostAgent.read()?.attachMediaLink($0) } }
+                }
                 media.hostDatagramBinding = { hostAgent.read()?.datagramBinding(for: $0) }
                 media.onPrepareRecovery = { $0(true) }
                 media.onProduceRecoveryFrame = { [weak media] in
@@ -210,9 +216,17 @@ func exerciseRelay(_ fixture: Fixture, udp: RelayUDPCheck, wrongPairing: Bool = 
         do {
             let media = try MediaSession.viewer(control: client, key: key, host: "127.0.0.1", port: bridgePort.read()!,
                                                 settings: settings, udpEnabled: udp != .disabled, relayRouting: true, relayedDatagram: true)
+            media.onRelayMediaLink = { [weak bridge] in bridge?.attachMediaLink($0) }
             let started = ProcessInfo.processInfo.systemUptime
             viewerMedia.update { $0 = media }
-            media.onVideo = { frame, complete in complete(true); if !frame.header.isIDR { predicted.signal() } }
+            media.onVideo = { frame, complete in
+                if !frame.header.isIDR && frame.packet.avcc.count > 6,
+                   frame.packet.avcc != relayPacket(frame.packet.sequence, idr: false, payloadBytes: 96 * 1024).avcc {
+                    errors.update { $0.append("In-process frame payload changed") }
+                }
+                complete(true)
+                if !frame.header.isIDR { predicted.signal() }
+            }
             media.onCommitStream = { _, _ in
                 if udp == .blocked && ProcessInfo.processInfo.systemUptime - started >= 3 {
                     errors.update { $0.append("First frame waited for the blocked five-second UDP probe") }
@@ -266,6 +280,32 @@ func exerciseRelay(_ fixture: Fixture, udp: RelayUDPCheck, wrongPairing: Bool = 
         let (version, capabilities) = bridgeInfo.read()
         try requireRelay(version?.isEmpty == false && capabilities.isSuperset(of: ["tcp", "info", "udp", "assist"]),
                          "Datagram readiness did not publish node metadata")
+    }
+    if udp == .available && ticketCredentials == nil {
+        if link == .enabled {
+            for _ in 0..<200 where bridge.peerTraffic.inProcessReceived == 0 || agent.peerTraffic.inProcessReceived == 0 {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            let received = bridge.peerTraffic.inProcessReceived
+            let acked = agent.peerTraffic.inProcessReceived
+            sequence.update { $0 += 1 }
+            hostMedia.read()?.sendVideo(relayPacket(sequence.read(), idr: false, payloadBytes: 96 * 1024))
+            try waitRelay(predicted, "Large in-process frame stalled")
+            for _ in 0..<100 where agent.peerTraffic.inProcessReceived == acked { Thread.sleep(forTimeInterval: 0.01) }
+            let count = bridge.peerTraffic.inProcessReceived - received
+            try requireRelay(count >= 90 && agent.peerTraffic.inProcessReceived > acked,
+                             "Frame or feedback used loopback instead of memory, received \(count) new records")
+            print("RELAY memory authenticated viewer records for 96 KiB frame: \(count)")
+        } else {
+            if link == .unattached {
+                Thread.sleep(forTimeInterval: 1.3)
+                sequence.update { $0 += 1 }
+                hostMedia.read()?.sendVideo(relayPacket(sequence.read(), idr: false))
+                try waitRelay(predicted, "Unanswered memory probes interrupted the working DTLS channel")
+            }
+            try requireRelay(bridge.peerTraffic.inProcessReceived == 0 && agent.peerTraffic.inProcessReceived == 0,
+                             "A legacy relay endpoint used unnegotiated records")
+        }
     }
     try requireRelay(errors.read().isEmpty, "Relayed session failed: \(errors.read())")
     if testMapping {
@@ -350,6 +390,7 @@ private func exerciseMixedRelay(_ fixture: Fixture, drop: Bool, blocked: Bool = 
             do {
                 let media = try MediaSession.host(control: peer, key: key, port: hostPort.read(), settings: settings, relayRouting: true)
                 host.update { $0 = media }
+                media.onRelayMediaLink = { agentBox.read()?.attachMediaLink($0) }
                 media.hostDatagramBinding = { agentBox.read()?.datagramBinding(for: $0) }
                 media.onPrepareRecovery = { $0(true) }
                 media.onProduceRecoveryFrame = { [weak media] in
@@ -401,6 +442,7 @@ private func exerciseMixedRelay(_ fixture: Fixture, drop: Bool, blocked: Bool = 
                 if state == "中继 UDP 视频" { relayed.signal() }
             }
             media.onReliablePathFailure = { fallback.signal() }
+            media.onRelayMediaLink = { bridgeBox.read()?.attachMediaLink($0) }
             media.prepareAlternateDatagramPath = { [weak media] complete in
                 requests.update { $0 += 1 }; requested.signal()
                 if cancelCandidate { held.update { $0 = complete }; return }
@@ -516,6 +558,7 @@ func exerciseAssistedRelay(_ fixture: Fixture, hotEnable: Bool = false,
             do {
                 let media = try MediaSession.host(control: peer, key: key, port: hostPort.read(), settings: settings,
                                                   relayRouting: hotEnable)
+                media.onRelayMediaLink = { hostAgent.read()?.attachMediaLink($0) }
                 media.hostDatagramBinding = { endpoint in
                     if hotEnable {
                         bindingAttempts.update { $0 += 1 }
@@ -615,6 +658,7 @@ func exerciseAssistedRelay(_ fixture: Fixture, hotEnable: Bool = false,
             media.onVideo = { frame, complete in complete(true); if !frame.header.isIDR { frames.signal() } }
             media.onCommitStream = { _, _ in committed.signal() }
             media.onState = { state in states.update { $0.append(state) } }
+            media.onRelayMediaLink = { [weak bridge] in bridge?.attachMediaLink($0) }
             media.onRelayedDatagramAuthenticated = { endpoint, secret in
                 bridge.enablePeerAssist(secret: secret, for: endpoint)
             }
@@ -669,7 +713,9 @@ func exerciseAssistedRelay(_ fixture: Fixture, hotEnable: Bool = false,
         }
     }
     let mark = states.read().count, before = bridge.peerTraffic.snapshot
+    let directRecords = bridge.peerTraffic.inProcessReceived
     try deliver(5)
+    try requireRelay(bridge.peerTraffic.inProcessReceived >= directRecords + 5, "Punched video reverted to loopback")
     let after = bridge.peerTraffic.snapshot
     try requireRelay(after.direct > before.direct && after.relayed == before.relayed,
                      "Video still used the node after punching: \(before) -> \(after)")
@@ -677,7 +723,9 @@ func exerciseAssistedRelay(_ fixture: Fixture, hotEnable: Bool = false,
     try waitRelay(viewerRelay, "Turning assistance off did not return the viewer to the relay")
     try waitRelay(hostRelay, "The host kept sending directly after the viewer turned assistance off")
     let relayed = bridge.peerTraffic.snapshot.relayed
+    let relayRecords = bridge.peerTraffic.inProcessReceived
     try deliver(3)
+    try requireRelay(bridge.peerTraffic.inProcessReceived >= relayRecords + 3, "Return to relay lost the in-process binding")
     try requireRelay(bridge.peerTraffic.snapshot.relayed > relayed, "Video did not return to the node")
     try requireRelay(!states.read().dropFirst(mark).contains { $0.contains("TCP") }, "Path changes pushed media off UDP: \(states.read())")
     try requireRelay(errors.read().isEmpty, "Assisted session failed: \(errors.read())")
@@ -907,7 +955,9 @@ private func exerciseSessionResume(_ fixture: Fixture) throws {
             run("Desktop TLS, video and bulk work through the Go relay; independent mapping survives desktop disconnect") {
                 try exerciseRelay(fixture, udp: .disabled, testMapping: true)
             }
-            run("Native endpoints preserve inner desktop DTLS media through authenticated Go datagram routing") { try exerciseRelay(fixture, udp: .available) }
+            run("A legacy host retains system DTLS for relay media") { try exerciseRelay(fixture, udp: .available, link: .legacy) }
+            run("Unbound relay endpoints keep DTLS after unanswered memory probes") { try exerciseRelay(fixture, udp: .available, link: .unattached) }
+            run("Native endpoints exchange DTLS-exported records in memory via the Go relay") { try exerciseRelay(fixture, udp: .available) }
             run("Assisted relay UDP punches a direct path, keeps DTLS video flowing and returns to the node when turned off") {
                 try exerciseAssistedRelay(fixture)
             }

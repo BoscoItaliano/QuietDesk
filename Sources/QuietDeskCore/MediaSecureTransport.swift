@@ -131,6 +131,18 @@ public final class BoundedDatagramPeer: @unchecked Sendable {
     private var reservedBytes = 0
     private var effectiveDatagramBytes = 0
     private var sends: [UUID: PendingSend] = [:]
+    private var relayLink: RelayMediaLink?
+
+    // Called only on the media queue after the authenticated UDP challenge.
+    // Export once per connection to prevent nonce reuse on route changes.
+    func makeRelayMediaLink(host: Bool) -> RelayMediaLink? {
+        guard !closed, !closeRequested, relayLink == nil else { return nil }
+        relayLink = RelayMediaLink(connection: connection, host: host, queue: queue) { [weak self] data in
+            guard let self, !self.closed, !self.closeRequested, data.count <= self.maximumDatagramBytes else { return }
+            self.onDatagram?(data)
+        }
+        return relayLink
+    }
     private var closed = false
 
     public init(connection: NWConnection, maximumDatagramBytes: Int = 1024,
@@ -216,6 +228,11 @@ public final class BoundedDatagramPeer: @unchecked Sendable {
             }
             let identifier = UUID()
             self.sends[identifier] = PendingSend(bytes: data.count, completion: completion)
+            if self.relayLink?.send(data, completion: { [weak self] success in
+                guard let self, let pending = self.sends.removeValue(forKey: identifier) else { return }
+                self.release(pending.bytes)
+                pending.completion?(success && !self.closed && !self.closeRequested)
+            }) == true { return }
             self.connection.send(content: data, completion: .contentProcessed { [weak self] error in
                 guard let self, let pending = self.sends.removeValue(forKey: identifier) else { return }
                 self.release(pending.bytes)
@@ -257,6 +274,7 @@ public final class BoundedDatagramPeer: @unchecked Sendable {
         guard !closed else { return }
         closed = true
         lock.withLock { phase = .closed; effectiveDatagramBytes = 0 }
+        relayLink = nil
         connection.stateUpdateHandler = nil
         connection.cancel()
         let pending = Array(sends.values)
