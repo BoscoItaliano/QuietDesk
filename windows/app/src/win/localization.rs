@@ -138,6 +138,15 @@ messages! {
     direct_account: "允许本账号设备直接连接", "Allow my devices to connect directly";
     direct_confirm: "每次连接仍需本机确认", "Confirm each connection on this PC";
     keyboard: "键盘与快捷键", "Keyboard shortcuts";
+    keyboard_summary: "按本机在远程连接中的角色设置修饰键。", "Choose how modifier keys work when connecting to or from a Mac.";
+    keyboard_viewer: "作为控制端", "Controlling a Mac";
+    keyboard_to_mac: "发往 Mac 的修饰键", "Keys sent to the Mac";
+    keyboard_host: "被 Mac 控制时", "Controlled by a Mac";
+    keyboard_to_pc: "在 Windows 中使用的修饰键", "Keys used on Windows";
+    pc_standard: "Ctrl=Ctrl  Alt=Opt  Win=Cmd", "Ctrl=Ctrl  Alt=Opt  Win=Cmd";
+    pc_left_control: "左 Ctrl=Cmd  右 Ctrl=Ctrl", "Left Ctrl=Cmd  Right Ctrl=Ctrl";
+    mac_left_command: "左 Cmd=Ctrl  右 Cmd=Win", "Left Cmd=Ctrl  Right Cmd=Win";
+    mac_standard: "Ctrl=Ctrl  Opt=Alt  Cmd=Win", "Ctrl=Ctrl  Opt=Alt  Cmd=Win";
     tab_keyboard: "键盘", "Keyboard";
     tab_defaults: "连接", "Defaults";
     tab_privacy: "隐私", "Privacy";

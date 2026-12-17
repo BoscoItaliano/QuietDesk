@@ -473,14 +473,10 @@ impl Main {
         for id in [ID_SECRET, ID_FIXED, ACCOUNT_PASSWORD, CODE, ACCOUNT_TOTP] {
             self.message(id, EM_SETPASSWORDCHAR, '•' as usize, 0);
         }
-        fill(
-            PC_MODIFIERS,
-            &["标准：Ctrl=⌃ Alt=⌥ Win=⌘", "左 Ctrl 作为 ⌘，右 Ctrl 仍为 ⌃"],
-            usize::from(self.settings.pc_modifiers != PcModifierMapping::Standard),
-        );
+        fill(PC_MODIFIERS, &[L::pc_standard.text(), L::pc_left_control.text()], usize::from(self.settings.pc_modifiers != PcModifierMapping::Standard));
         fill(
             MAC_MODIFIERS,
-            &["⌘ 与 ⌃ 都作为 Ctrl，右 ⌘ 作为 Win 键", "标准：⌃=Ctrl ⌥=Alt ⌘=Win 键"],
+            &[L::mac_left_command.text(), L::mac_standard.text()],
             usize::from(self.settings.mac_modifiers != MacModifierMapping::CommandAsControl),
         );
         self.refresh_id_connect(None);

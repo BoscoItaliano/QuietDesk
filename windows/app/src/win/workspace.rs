@@ -985,15 +985,15 @@ impl Workspace {
                 (Button, HEADSCALE_LOGOUT, "退出账号", 190, 418, -14, 31),
             ],
         )?;
-        add(Area::Page(Keyboard), &[(title, 0, L::keyboard.text(), 0, 88, 0, 36), (subtitle, 0, "按本机在远程连接中的角色设置修饰键。", 0, 129, 0, 23)])?;
+        add(Area::Page(Keyboard), &[(title, 0, L::keyboard.text(), 0, 88, 0, 36), (subtitle, 0, L::keyboard_summary.text(), 0, 129, 0, 23)])?;
         add(
             Area::Page(Keyboard),
             &[
-                (group, 0, "作为控制端", 4, 160, -4, 20),
-                (value, 0, "发往 Mac 的修饰键", 14, 195, -288, 22),
+                (group, 0, L::keyboard_viewer.text(), 4, 160, -4, 20),
+                (value, 0, L::keyboard_to_mac.text(), 14, 195, -288, 22),
                 (Combo, PC_MODIFIERS, "", -274, 193, -14, 240),
-                (group, 0, "被 Mac 控制时", 4, 242, -4, 20),
-                (value, 0, "在 Windows 中使用的修饰键", 14, 277, -288, 22),
+                (group, 0, L::keyboard_host.text(), 4, 242, -4, 20),
+                (value, 0, L::keyboard_to_pc.text(), 14, 277, -288, 22),
                 (Combo, MAC_MODIFIERS, "", -274, 275, -14, 240),
             ],
         )?;
@@ -2489,6 +2489,38 @@ mod localization_checks {
         Page::IdSharing,
         Page::IdSecurity,
     ];
+
+    #[test]
+    fn modifier_choices_fit_without_requiring_mac_symbol_fonts() {
+        if let Ok(locale) = std::env::var("QUIETDESK_LOCALE_FIXTURE") {
+            super::super::localization::initialize(&locale);
+        }
+        for dpi in LAYOUT_SCALES {
+            let parent = fixture(dpi, 832, 492);
+            let workspace = Workspace::new(parent, dpi, 5908, "", false).unwrap();
+            workspace.select(Page::Keyboard);
+            let theme = workspace.theme.borrow();
+            for (id, choices) in [(PC_MODIFIERS, [L::pc_standard, L::pc_left_control]), (MAC_MODIFIERS, [L::mac_left_command, L::mac_standard])] {
+                let combo = unsafe { GetDlgItem(Some(parent), id as i32) }.unwrap();
+                for label in choices.map(L::text) {
+                    let mut size = SIZE::default();
+                    let mut rect = RECT::default();
+                    unsafe {
+                        let dc = GetDC(Some(combo));
+                        let saved = SaveDC(dc);
+                        SelectObject(dc, theme.font(FontRole::Body).into());
+                        assert!(GetTextExtentPoint32W(dc, &label.encode_utf16().collect::<Vec<_>>(), &mut size).as_bool());
+                        let _ = RestoreDC(dc, saved);
+                        ReleaseDC(Some(combo), dc);
+                        GetClientRect(combo, &mut rect).unwrap();
+                    }
+                    assert!(!label.contains(['⌃', '⌘', '⌥']));
+                    assert!(size.cx + theme.scale(32) <= rect.right, "{label} clipped at {dpi} dpi");
+                }
+            }
+            unsafe { DestroyWindow(parent) }.unwrap();
+        }
+    }
 
     #[test]
     fn every_button_is_wide_enough_for_its_label() {
