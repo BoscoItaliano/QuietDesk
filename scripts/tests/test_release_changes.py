@@ -103,6 +103,7 @@ class PathClassificationTests(unittest.TestCase):
         cases = [
             ("Sources/QuietDesk/App.swift", {"macos"}),
             ("Resources/QuietDesk.icns", {"macos"}),
+            ("Resources/DeskDeviceIllustration.jpg", {"macos"}),
             ("build-app.sh", {"macos"}),
             ("scripts/package-app.py", {"macos"}),
             ("windows/app/src/main.rs", {"windows"}),
@@ -139,6 +140,7 @@ class PathClassificationTests(unittest.TestCase):
             ("tailnet/account.go", {"macos", "windows", "ios", "android", "linux"}),
             ("Resources/update-feed.json", {"macos", "windows", "ios", "android"}),
             ("Resources/Tailnet-Licenses.txt", {"macos", "windows", "ios", "android", "linux"}),
+            ("Resources/DeskCoast.jpg", {"macos", "windows", "linux"}),
             ("Sources/QuietDeskUpdateTool/main.swift", {"macos", "windows", "ios", "android"}),
             ("Sources/QuietDeskAssist/GuestApp.swift", {"macos"}),
             ("scripts/build-mac-assist.sh", {"macos"}),

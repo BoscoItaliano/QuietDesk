@@ -213,6 +213,10 @@ def classify_path(path: str) -> tuple[frozenset[str], str]:
     if normalized.startswith("account/"):
         return CLIENT_AND_SERVER_SET | LINUX_SET, "shared account module"
 
+    # Bundled by the Mac app and compiled into both Rust desktop clients.
+    if normalized == "Resources/DeskCoast.jpg":
+        return frozenset(("macos", "windows", "linux")), "shared desktop illustration"
+
     # Shared across all clients; the Linux DEB carries the account bridge and its licenses
     if normalized.startswith("tailnet/") or normalized == "Resources/Tailnet-Licenses.txt":
         return CLIENT_SET | LINUX_SET, "shared client component"
