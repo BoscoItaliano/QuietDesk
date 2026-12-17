@@ -169,6 +169,12 @@ struct AccountDeviceSection: View {
                 .help(QuietDeskText.text("更多工具"))
                 .accessibilityLabel(QuietDeskText.text("更多工具"))
             }
+            DeskQuickLaunchSection(
+                enabled: available,
+                subtitle: applicationOnly ? QuietDeskText.text("当前为独立应用模式") : nil
+            ) {
+                openAccountDevice(peer)
+            }
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Text(QuietDeskText.text("我的设备 · 个人空间"))

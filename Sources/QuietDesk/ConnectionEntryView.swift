@@ -262,6 +262,11 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
     let workspaceMenu: DeskWorkspaceMenu
     let expandSidebar: (() -> Void)?
     let openScreenWall: (() -> Void)?
+    var openFileCenter: (() -> Void)? = nil
+    var openAccountWorkspace: (() -> Void)? = nil
+    var openSettingsWindow: (() -> Void)? = nil
+    var openTerminalForRecord: ((ConnectionRecord) -> Void)? = nil
+    var hostControlledBanner: (badge: String, summary: String, detail: String?, disconnect: () -> Void)? = nil
 
     @State private var sheet: Sheet?
     @State private var query = ""
@@ -445,41 +450,64 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
     // MARK: - Page Heading
 
     private var pageHeading: some View {
-        HStack(spacing: 8) {
-            if let expandSidebar {
-                toolbarButton("展开侧边栏", symbol: "sidebar.left", action: expandSidebar)
-            }
-            if let record = selectedRecord {
-                let session = sessionForRecord(record)
-                let live = liveSessionForRecord(record)
-                let status = ConnectionEntryPresentation.status(session: session, liveTitle: live?.badgeTitle)
-                DeskDeviceIdentity(name: ConnectionEntryPresentation.title(record),
-                                   status: QuietDeskText.text(status), active: session?.connected == true, pending: session != nil)
-                deviceActions(record, live: live).disabled(locked)
-            } else if let directory = accountDirectory, let peer = directory.selectedPeer {
-                DeskAccountIdentity(peer: peer, book: directory.book)
-            } else {
-                Text(QuietDeskText.text("全部设备"))
-                    .font(.system(size: 15, weight: .semibold))
-                    .accessibilityAddTraits(.isHeader)
-                if !records.isEmpty {
-                    Text(QuietDeskText.count(records.count, key: "%lld 条本机连接记录"))
-                        .font(.system(size: 12))
-                        .foregroundStyle(DeskPalette.secondary)
-                        .lineLimit(1)
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                if let expandSidebar {
+                    DeskTopBarIconButton(title: QuietDeskText.text("展开侧边栏"), symbol: "sidebar.left", action: expandSidebar)
                 }
+                if let record = selectedRecord {
+                    let session = sessionForRecord(record)
+                    let live = liveSessionForRecord(record)
+                    let status = ConnectionEntryPresentation.status(session: session, liveTitle: live?.badgeTitle)
+                    DeskDeviceIdentity(name: ConnectionEntryPresentation.title(record),
+                                       status: QuietDeskText.text(status), active: session?.connected == true, pending: session != nil)
+                    deviceActions(record, live: live).disabled(locked)
+                } else if let directory = accountDirectory, let peer = directory.selectedPeer {
+                    DeskAccountIdentity(peer: peer, book: directory.book)
+                } else {
+                    Text(QuietDeskText.text("全部设备"))
+                        .font(.system(size: 15, weight: .semibold))
+                        .accessibilityAddTraits(.isHeader)
+                    if !records.isEmpty {
+                        Text(QuietDeskText.count(records.count, key: "%lld 条本机连接记录"))
+                            .font(.system(size: 12))
+                            .foregroundStyle(DeskPalette.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 0)
+                pageActions
             }
-            Spacer(minLength: 0)
-            applicationOnlyToggle
-                .fixedSize()
-            pageActions
-        }
-        .padding(.leading, 32)
-        .padding(.trailing, 16)
-        .frame(minHeight: 52)
-        .background(DeskPalette.canvasBackground)
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(DeskPalette.hairline).frame(height: 1).allowsHitTesting(false)
+            .padding(.leading, 24)
+            .padding(.trailing, 14)
+            .frame(minHeight: 50)
+            .background(DeskPalette.canvasBackground)
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(DeskPalette.hairline).frame(height: 1).allowsHitTesting(false)
+            }
+
+            if let hostBanner = hostControlledBanner {
+                DeskControlledBanner(
+                    badge: hostBanner.badge,
+                    summary: hostBanner.summary,
+                    detail: hostBanner.detail,
+                    actionTitle: QuietDeskText.text("断开所有远控"),
+                    action: hostBanner.disconnect
+                )
+            } else if !activeSessions.isEmpty {
+                let firstName = activeSessions.first?.title ?? ""
+                let summary = activeSessions.count == 1
+                    ? "本机正在控制 \(firstName)"
+                    : "本机正在控制 \(activeSessions.count) 台设备"
+                let detail = activeSessions.map { "\($0.title) · \($0.statusLabel)" }.joined(separator: "  |  ")
+                DeskControlledBanner(
+                    badge: QuietDeskText.text("远控中"),
+                    summary: summary,
+                    detail: detail,
+                    actionTitle: QuietDeskText.text("断开所有远控"),
+                    action: disconnectAllSessions
+                )
+            }
         }
     }
 
@@ -508,40 +536,25 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
     }
 
     private var pageActions: some View {
-        HStack(spacing: 4) {
-            if let openIDConnect {
-                toolbarButton("通过设备 ID 连接", symbol: "person.text.rectangle", action: openIDConnect)
-                    .disabled(locked || idConnectUnavailable != nil)
-                    .help(idConnectUnavailable ?? QuietDeskText.text("通过设备 ID 连接"))
-                    .accessibilityHint(idConnectUnavailable ?? "")
-            }
-            if !records.isEmpty || accountDirectory != nil {
-                toolbarButton("扫描局域网", symbol: "dot.radiowaves.left.and.right", action: openDiscovery)
-                    .disabled(locked)
-            }
-            toolbarButton("新建连接", symbol: "plus", action: openNewConnection)
-                .disabled(locked)
-            toolbarButton("屏幕墙", symbol: "rectangle.grid.2x2") { openScreenWall?() }
-                .disabled(openScreenWall == nil)
-            if !activeSessions.isEmpty {
-                toolbarButton("活动会话", symbol: "rectangle.on.rectangle") { sheet = .sessions }
-                    .accessibilityValue(String(activeSessions.count))
-                    .overlay(alignment: .topTrailing) {
-                        Text(String(activeSessions.count))
-                            .font(.system(size: 9, weight: .medium))
-                            .foregroundStyle(.white)
-                            .frame(minWidth: 13, minHeight: 13)
-                            .background(DeskPalette.actionFill, in: Capsule())
-                            .allowsHitTesting(false)
-                    }
-            }
+        HStack(spacing: 6) {
+            DeskTopBarIconButton(
+                title: QuietDeskText.text("文件中心"),
+                symbol: "folder",
+                action: { openFileCenter?() ?? openReceivedFiles() }
+            )
+            DeskTopBarIconButton(
+                title: activeSessions.isEmpty ? QuietDeskText.text("连接前就绪状态") : QuietDeskText.text("活动会话与状态"),
+                symbol: "bell",
+                badgeCount: activeSessions.count,
+                action: { sheet = activeSessions.isEmpty ? .readiness : .sessions }
+            )
+            DeskTopBarIconButton(
+                title: QuietDeskText.text("账号"),
+                symbol: "person.crop.circle",
+                action: { openAccountWorkspace?() }
+            )
             workspaceMenu
         }
-        .foregroundStyle(DeskPalette.secondary)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 3)
-        .background(DeskPalette.cardBackground, in: Capsule())
-        .overlay { Capsule().strokeBorder(DeskPalette.hairline, lineWidth: 0.75).allowsHitTesting(false) }
         .fixedSize()
     }
 
@@ -638,15 +651,25 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
         let title = session != nil ? "打开会话窗口" : applicationOnly ? "打开应用" : "进入桌面"
 
         return VStack(alignment: .leading, spacing: 22) {
-            VStack(spacing: 14) {
-                if let session { sessionBanner(session, live: live) }
-                DeskDeviceCard(image: previewImage, title: QuietDeskText.text(title), enabled: session != nil || !locked) {
-                    if let session { focusSession(session.id) }
-                    else { connectSavedDevice(record) }
-                } actions: {
-                    deviceQuickActions(record, session: session)
+            DeskDeviceCard(image: previewImage, title: QuietDeskText.text(title), enabled: session != nil || !locked) {
+                if let session { focusSession(session.id) }
+                else { connectSavedDevice(record) }
+            } actions: {
+                deviceQuickActions(record, session: session)
+            }
+
+            DeskQuickLaunchSection(
+                enabled: session != nil || !locked,
+                subtitle: applicationOnly ? QuietDeskText.text("当前为独立应用模式") : nil
+            ) {
+                if let session {
+                    focusSession(session.id)
+                } else {
+                    applicationOnly = true
+                    connectSavedDevice(record)
                 }
             }
+
             if showOptions {
                 deviceOptions(record)
             } else {
@@ -695,31 +718,38 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
             DeskDeviceAction(title: QuietDeskText.text("文件接收"), symbol: "folder", action: openReceivedFiles)
                 .disabled(locked)
         }
-        if session == nil {
-            DeskDeviceSeparator()
-            DeskDeviceAction(title: QuietDeskText.text("仅观看"), symbol: "play.rectangle") {
+        DeskDeviceSeparator()
+        DeskDeviceAction(title: QuietDeskText.text("观看模式"), symbol: "play.rectangle") {
+            if let session {
+                focusSession(session.id)
+            } else {
                 connectSavedDevice(record, startViewOnly: true)
             }
-            .disabled(locked)
-            .help("以仅观看模式打开本次远程会话")
         }
+        .disabled(session == nil && locked)
+        .help("以仅观看模式打开本次远程会话")
         DeskDeviceSeparator()
-        DeskDeviceAction(title: QuietDeskText.text("连接选项"), symbol: "slider.horizontal.3") {
-            if showOptions { showOptions = false } else { openOptions() }
-        }
-        .disabled(locked)
-        if allowsStandaloneForRecord(record) {
-            DeskDeviceSeparator()
-            DeskDeviceAction(title: QuietDeskText.text("端口映射"), symbol: "point.3.connected.trianglepath.dotted") {
-                openPortMappingRecord(record)
+        DeskDeviceAction(title: QuietDeskText.text("终端"), symbol: "terminal") {
+            if let openTerminalForRecord {
+                openTerminalForRecord(record)
+            } else if let session {
+                focusSession(session.id)
+            } else {
+                connectSavedDevice(record)
             }
-            .disabled(locked)
         }
+        .disabled(session == nil && locked)
+        .help("打开远程交互式终端")
+        DeskDeviceSeparator()
+        DeskDeviceAction(title: QuietDeskText.text("端口映射"), symbol: "point.3.connected.trianglepath.dotted") {
+            openPortMappingRecord(record)
+        }
+        .disabled(locked || !allowsStandaloneForRecord(record))
         DeskDeviceSeparator()
         Button { sheet = .deviceTools } label: {
             Image(systemName: "square.grid.2x2")
-                .font(.system(size: 15))
-                .frame(width: 48, height: 48)
+                .font(.system(size: 14.5))
+                .frame(width: 50, height: 48)
                 .contentShape(Rectangle())
         }
         .help(QuietDeskText.text("更多工具"))
@@ -794,50 +824,57 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
     }
 
     private func deviceTools(_ record: ConnectionRecord, session: ActiveRemoteSessionSummary?) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if openFileTransferRecord != nil, allowsStandaloneForRecord(record) {
-                deviceTool("文件传输", symbol: "folder") {
-                    dismissSheet { requestFileTransfer(record) }
+        let columns = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
+        return LazyVGrid(columns: columns, spacing: 10) {
+            if let openScreenWall {
+                deviceTool("屏幕墙", detail: "同时监看多台设备", symbol: "rectangle.grid.2x2") {
+                    dismissSheet(then: openScreenWall)
                 }
-                .disabled(locked)
-            } else {
-                deviceTool("文件接收", symbol: "folder", action: openReceivedFiles)
-                    .disabled(locked)
             }
-            if session == nil {
-                deviceTool("仅观看", symbol: "play.rectangle") {
-                    dismissSheet { connectSavedDevice(record, startViewOnly: true) }
-                }
-                .disabled(locked)
-            }
-            deviceTool("连接选项", symbol: "slider.horizontal.3") {
-                dismissSheet(then: openOptions)
+            deviceTool("局域网扫描", detail: "发现同一网络内的设备", symbol: "dot.radiowaves.left.and.right") {
+                dismissSheet(then: openDiscovery)
             }
             .disabled(locked)
+            if let openIDConnect {
+                deviceTool("设备 ID 连接", detail: "输入设备 ID 快速远控", symbol: "person.text.rectangle") {
+                    dismissSheet(then: openIDConnect)
+                }
+                .disabled(locked || idConnectUnavailable != nil)
+            }
+            deviceTool("远程唤醒 (WOL)", detail: record.wakeOnLAN != nil ? "发送魔术包唤醒设备" : "配置局域网唤醒参数", symbol: "bolt.horizontal") {
+                dismissSheet {
+                    if record.wakeOnLAN != nil { wakeRecord(record) }
+                    else { configureWakeRecord(record) }
+                }
+            }
             if let session {
-                deviceTool("打开独立窗口", symbol: "macwindow") {
+                deviceTool("切到会话窗口", detail: "聚焦当前远程桌面", symbol: "macwindow") {
                     dismissSheet { focusSession(session.id) }
                 }
             } else {
-                deviceTool("测试线路", symbol: "chart.bar.xaxis") {
+                deviceTool("线路测速", detail: "对比直连与中继质量", symbol: "speedometer") {
                     dismissSheet { benchmarkRecord(record) }
                 }
                 .disabled(locked)
             }
-            if allowsStandaloneForRecord(record) {
-                deviceTool("端口映射", symbol: "point.3.connected.trianglepath.dotted") {
-                    dismissSheet { openPortMappingRecord(record) }
-                }
-                .disabled(locked)
+            deviceTool("连接选项", detail: "画质、编码与默认策略", symbol: "slider.horizontal.3") {
+                dismissSheet(then: openOptions)
             }
-            deviceTool("连接前就绪状态", symbol: "checkmark.shield") { sheet = .readiness }
+            .disabled(locked)
+            deviceTool("新建连接", detail: "通过地址或邀请添加", symbol: "plus.circle") {
+                dismissSheet(then: openNewConnection)
+            }
+            .disabled(locked)
+            deviceTool("连接前就绪状态", detail: "检查权限、快捷键与剪贴板", symbol: "checkmark.shield") {
+                sheet = .readiness
+            }
         }
     }
 
     private func deviceCardTitle(_ title: String, symbol: String) -> some View {
         HStack {
             Text(title)
-                .font(.system(size: 15, weight: .semibold))
+                .font(.system(size: 14, weight: .semibold))
                 .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 4)
             Image(systemName: symbol)
@@ -847,23 +884,40 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
         }
     }
 
-    private func deviceTool(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
+    private func deviceTool(_ title: String, detail: String? = nil, symbol: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            HStack(spacing: 14) {
+            HStack(spacing: 10) {
                 Image(systemName: symbol)
-                    .font(.system(size: 16))
-                    .frame(width: 22)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(DeskPalette.accent)
+                    .frame(width: 30, height: 30)
+                    .background(DeskPalette.selection, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     .accessibilityHidden(true)
-                Text(QuietDeskText.text(title))
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(DeskPalette.secondary)
-                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(QuietDeskText.text(title))
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(DeskPalette.ink)
+                        .lineLimit(1)
+                    if let detail {
+                        Text(QuietDeskText.text(detail))
+                            .font(.system(size: 11))
+                            .foregroundStyle(DeskPalette.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 0)
             }
-            .frame(minHeight: 50)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 54, alignment: .leading)
+            .background(DeskPalette.insetBackground, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(DeskPalette.hairline, lineWidth: 1)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
-        .buttonStyle(DeskButtonStyle(.secondary))
+        .buttonStyle(.plain)
     }
 
     private func deviceActions(_ record: ConnectionRecord, live: LiveDeviceSessionOverview?) -> some View {
@@ -1247,7 +1301,7 @@ struct ConnectionEntryView<NodePicker: View, Options: View>: View {
                     }
                 }
                 .padding(24)
-                .frame(width: 480)
+                .frame(width: 520)
             }
         case nil:
             EmptyView()
