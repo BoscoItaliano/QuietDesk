@@ -643,9 +643,10 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 		return ok{true}, k.CompleteIDRejection(params.Session)
 	case "relay.nodes", "relay.switch", "relay.extraHostTicket", "relay.extraHostStatus":
 		var params struct {
-			UUID   string `json:"uuid"`
-			Node   string `json:"node"`
-			Online *bool  `json:"online"`
+			UUID       string  `json:"uuid"`
+			Node       string  `json:"node"`
+			Online     *bool   `json:"online"`
+			RelayEpoch *uint64 `json:"relayEpoch"`
 		}
 		if err := read(request.Params, &params); err != nil {
 			return nil, err
@@ -661,7 +662,7 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 			if params.Online == nil {
 				return nil, kernel.ErrInvalid
 			}
-			return ok{true}, k.ExtraHostStatus(params.Node, *params.Online)
+			return ok{true}, k.ExtraHostStatusAtEpoch(params.Node, *params.Online, params.RelayEpoch)
 		}
 	case "relay.hostTicket":
 		if err := read(request.Params, &struct{}{}); err != nil {
@@ -694,14 +695,15 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 		return k.ViewerTicket(ctx, params.UUID, params.Session)
 	case "relay.hostStatus":
 		var params struct {
-			Node       string `json:"node"`
-			Online     *bool  `json:"online"`
-			Switchable bool   `json:"switchable"`
+			Node       string  `json:"node"`
+			Online     *bool   `json:"online"`
+			Switchable bool    `json:"switchable"`
+			RelayEpoch *uint64 `json:"relayEpoch"`
 		}
 		if err := read(request.Params, &params); err != nil || params.Online == nil {
 			return nil, kernel.ErrInvalid
 		}
-		return ok{true}, k.RelayHostRegistrationStatus(params.Node, *params.Online, params.Switchable)
+		return ok{true}, k.RelayHostStatusAtEpoch(params.Node, *params.Online, params.Switchable, params.RelayEpoch)
 	case "qdax.host.start":
 		if err := read(request.Params, &struct{}{}); err != nil {
 			return nil, err

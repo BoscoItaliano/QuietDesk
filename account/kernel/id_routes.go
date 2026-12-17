@@ -101,7 +101,7 @@ func (k *Kernel) acceptIDOffer(active session, offer wire.SessionOffer, nid int,
 			if _, err := k.verifyRelayLocked(&route, wire.TicketViewer, "", now); err != nil {
 				return RoutePlan{}, err
 			}
-			if ticketRelay {
+			if ticketRelay && active.relayEpoch == k.relayEpoch {
 				routes = append(routes, Route{Kind: "relay", RelayRoute: &route, UDP: offered.UDP})
 			}
 		}
@@ -249,7 +249,7 @@ func (k *Kernel) hostTicket(ctx context.Context, current, preferred string) (Hos
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if !k.sessionCurrentLocked(active) || !k.host.Sharing || !k.state.Info.Features.PlatformRelay ||
-		k.hostRelayTicket != old || reselect && (k.platformRelay != nil || k.hostRetryAt.IsZero()) {
+		k.relayEpoch != active.relayEpoch || k.hostRelayTicket != old || reselect && (k.platformRelay != nil || k.hostRetryAt.IsZero()) {
 		return HostRelayTicket{}, ErrNotFound
 	}
 	claims, err := k.verifyRelayLocked(&reply.RelayRoute, wire.TicketHost, "", active.client.now())
@@ -323,7 +323,7 @@ func (k *Kernel) viewerTicket(ctx context.Context, uuid, sessionID, node string)
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if !k.sessionCurrentLocked(active) || sessionID != "" && k.liveIDLocked(sessionID, active.client.now().Unix()) != sessionOffer {
+	if !k.sessionCurrentLocked(active) || k.relayEpoch != active.relayEpoch || sessionID != "" && k.liveIDLocked(sessionID, active.client.now().Unix()) != sessionOffer {
 		return wire.RelayTicketResponse{}, ErrNotFound
 	}
 	claims, err := k.verifyRelayLocked(&reply.RelayRoute, wire.TicketViewer, uuid, active.client.now())
@@ -360,6 +360,10 @@ func (k *Kernel) RelayHostStatus(node string, online bool) error {
 }
 
 func (k *Kernel) RelayHostRegistrationStatus(node string, online, switchable bool) error {
+	return k.RelayHostStatusAtEpoch(node, online, switchable, nil)
+}
+
+func (k *Kernel) RelayHostStatusAtEpoch(node string, online, switchable bool, epoch *uint64) error {
 	if !wire.ValidRelayNodeID(node) {
 		return ErrInvalid
 	}
@@ -368,8 +372,11 @@ func (k *Kernel) RelayHostRegistrationStatus(node string, online, switchable boo
 	if !k.canSetIDLocked() {
 		return ErrNotLogged
 	}
+	if epoch != nil && *epoch != k.relayEpoch {
+		return ErrNotFound
+	}
 	if online {
-		if !k.host.Sharing || k.hostRelayTicket == nil || k.hostRelayTicket.Node != node ||
+		if !k.state.Info.Features.PlatformRelay || !k.host.Sharing || k.hostRelayTicket == nil || k.hostRelayTicket.Node != node ||
 			k.hostRelayTicket.Exp <= k.client.now().Unix() {
 			return ErrNotFound
 		}

@@ -19,6 +19,7 @@ import (
 	"quietdesk/server/internal/audit"
 	"quietdesk/server/internal/auth"
 	"quietdesk/server/internal/config"
+	"quietdesk/server/internal/events"
 	"quietdesk/server/internal/keys"
 	"quietdesk/server/internal/secret"
 	"quietdesk/server/internal/store"
@@ -87,11 +88,13 @@ type Node struct {
 }
 
 type Service struct {
-	DB       *sql.DB
-	Ring     keys.Ring
-	ServerID string
-	Updates  *UpdateCatalog
-	Log      *UpdateLog
+	DB          *sql.DB
+	Ring        keys.Ring
+	Events      events.Publisher
+	ForgetRelay func(string)
+	ServerID    string
+	Updates     *UpdateCatalog
+	Log         *UpdateLog
 }
 
 func (n Node) State(now time.Time) string {
@@ -159,6 +162,53 @@ func (s *Service) Get(ctx context.Context, id string) (Node, error) {
 	return readNode(s.DB.QueryRowContext(ctx, `SELECT `+nodeFields+` FROM relay_nodes WHERE id=?`, id))
 }
 
+// changeNode publishes inventory changes in the same transaction. Do not tear
+// down a working host merely because a periodic probe temporarily failed.
+func (s *Service) changeNode(ctx context.Context, id string, change func(*sql.Tx) error) error {
+	var removed bool
+	err := store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
+		read := func() (Node, error) {
+			node, err := readNode(tx.QueryRowContext(ctx, "SELECT "+nodeFields+" FROM relay_nodes WHERE id=?", id))
+			if errors.Is(err, sql.ErrNoRows) {
+				return Node{}, nil
+			}
+			return node, err
+		}
+		before, err := read()
+		if err != nil {
+			return err
+		}
+		if err := change(tx); err != nil {
+			return err
+		}
+		after, err := read()
+		if err != nil {
+			return err
+		}
+		now := s.Ring.Clock.Now()
+		removed = before.Enabled && (!after.Enabled || before.Address != after.Address || !samePin(before.CertSHA256, after.CertSHA256))
+		ready := before.State(now) != "ready" && after.State(now) == "ready"
+		if !removed && !ready || s.Events == nil {
+			return nil
+		}
+		// No global refresh when an unaffected node remains available.
+		if _, err := s.ready(ctx, tx, "", "", id, nil); !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		return events.PublishAccountPolicyChange(ctx, tx, s.Events, wire.PolicyChangedEvent{RelayReset: removed})
+	})
+	// Presence readers acquire their lock before opening a transaction.
+	// Withdraw only after commit to preserve lock order and rollback semantics.
+	if err == nil && removed && s.ForgetRelay != nil {
+		s.ForgetRelay(id)
+	}
+	return err
+}
+
+func samePin(a, b *string) bool {
+	return a == b || a != nil && b != nil && *a == *b
+}
+
 func (s *Service) Upsert(ctx context.Context, node Node) (Node, error) {
 	saved, _, err := s.upsert(ctx, node, false)
 	return saved, err
@@ -176,7 +226,7 @@ func (s *Service) upsert(ctx context.Context, node Node, register bool) (Node, s
 	}
 	var saved Node
 	var usageKey string
-	err = store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
+	err = s.changeNode(ctx, node.ID, func(tx *sql.Tx) error {
 		newNode := false
 		if register {
 			if err := tx.QueryRowContext(ctx, "SELECT NOT EXISTS(SELECT 1 FROM relay_nodes WHERE id=?)", node.ID).Scan(&newNode); err != nil {
@@ -250,7 +300,7 @@ func (s *Service) provisionUsage(ctx context.Context, tx *sql.Tx, id string) (st
 }
 
 func (s *Service) Delete(ctx context.Context, id string) error {
-	err := store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
+	err := s.changeNode(ctx, id, func(tx *sql.Tx) error {
 		var removed string
 		if err := tx.QueryRowContext(ctx, `DELETE FROM relay_nodes WHERE id=? RETURNING id`, id).Scan(&removed); err != nil {
 			return err
@@ -264,7 +314,7 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 }
 
 func (s *Service) SetEnabled(ctx context.Context, id string, enabled bool) error {
-	return store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
+	return s.changeNode(ctx, id, func(tx *sql.Tx) error {
 		var changed string
 		if err := tx.QueryRowContext(ctx, `UPDATE relay_nodes SET enabled=?,health_json=CASE WHEN enabled=? THEN health_json ELSE '{}' END,
 			manual_update_version=CASE WHEN ? THEN manual_update_version ELSE '' END

@@ -518,29 +518,5 @@ func (w *Web) setIDSecurityPolicy(request *http.Request, tx *sql.Tx, session *Se
 }
 
 func (w *Web) publishAccountPolicyChange(ctx context.Context, tx *sql.Tx) error {
-	rows, err := tx.QueryContext(ctx, `SELECT a.id FROM accounts a
-		WHERE a.status='active' AND EXISTS (SELECT 1 FROM devices d WHERE d.account_id=a.id AND d.status='active')`)
-	if err != nil {
-		return err
-	}
-	var recipients []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return err
-		}
-		recipients = append(recipients, id)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return err
-	}
-	for _, account := range recipients {
-		if err := w.Events.Publish(ctx, tx, events.Notification{AccountID: account, Type: wire.EventPolicyChanged}); err != nil {
-			return err
-		}
-	}
-	return nil
+	return events.PublishAccountPolicyChange(ctx, tx, w.Events, wire.PolicyChangedEvent{})
 }

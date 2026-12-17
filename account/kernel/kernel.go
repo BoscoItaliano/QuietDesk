@@ -56,6 +56,8 @@ type Kernel struct {
 	pendingIDEnds      map[string]*pendingIDEnd
 	idWatch            bool
 	idPolicyBlocked    bool
+	relayEpoch         uint64
+	infoCheckedAt      time.Time
 	hostRelayTicket    *wire.RelayTicketResponse
 	hostChoiceUntil    time.Time
 	hostRetryAt        time.Time
@@ -241,15 +243,20 @@ func (k *Kernel) resetWorkLocked() {
 	k.organizationGrants = nil
 	k.idSessions, k.endedID, k.pendingIDEnds, k.idWatch = nil, nil, nil, false
 	k.idPolicyBlocked = false
+	k.clearPlatformRelayLocked()
+	k.relayConfigs = nil
+	k.invalidateLinesLocked()
+	k.pruneExchangesLocked()
+	k.work, k.cancelWork = context.WithCancel(k.ctx)
+}
+
+// The device owner key and ID settings outlive any one relay installation.
+func (k *Kernel) clearPlatformRelayLocked() {
 	k.hostRelayTicket, k.platformRelay = nil, nil
 	k.switchHost, k.relayRequests, k.extraRelays = false, nil, nil
 	k.hostChoiceUntil = time.Time{}
 	k.hostRetryAt, k.hostRetryDelay = time.Time{}, 0
 	k.viewerStarts = nil
-	k.relayConfigs = nil
-	k.invalidateLinesLocked()
-	k.pruneExchangesLocked()
-	k.work, k.cancelWork = context.WithCancel(k.ctx)
 }
 
 func (k *Kernel) Snapshot() Snapshot {
@@ -319,7 +326,7 @@ func (k *Kernel) refreshLocked() {
 	} else {
 		now = k.clock.Now()
 	}
-	next := Snapshot{Rev: k.view.Rev, DirectoryEpoch: k.generation, Phase: k.phase, Server: server, Login: k.login,
+	next := Snapshot{Rev: k.view.Rev, RelayEpoch: k.relayEpoch, DirectoryEpoch: k.generation, Phase: k.phase, Server: server, Login: k.login,
 		Device: DeviceSnapshot{UUID: s.Identity.UUID, Name: k.metadata.Name}, Settings: s.Settings,
 		Devices: []PeerSnapshot{}, Lines: []LineSnapshot{}, Revoked: []string{}, Notices: slices.Clone(s.Notices)}
 	if next.Notices == nil {

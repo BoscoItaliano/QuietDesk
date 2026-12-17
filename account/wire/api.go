@@ -391,6 +391,12 @@ type Event struct {
 	Data json.RawMessage `json:"data"`
 }
 
+// RelayReset invalidates registrations even if removal and replacement arrive
+// in one poll and the latest server info already advertises a healthy relay.
+type PolicyChangedEvent struct {
+	RelayReset bool `json:"relayReset,omitempty"`
+}
+
 type RevisionEvent struct {
 	Rev int64 `json:"rev"`
 }

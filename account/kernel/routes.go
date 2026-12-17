@@ -55,6 +55,7 @@ var lineReconnectWait = 10 * time.Second
 type pendingRelay struct {
 	done       chan struct{}
 	generation uint64
+	relayEpoch uint64
 	ticket     wire.RelayTicketResponse
 	err        error
 }
@@ -140,7 +141,7 @@ func (k *Kernel) awaitPendingLines(ctx context.Context, uuid string, ticketRelay
 		}
 		eligible := ticketRelay && k.state.Info.Features.PlatformRelay && target.Relay != nil && target.Relay.Online &&
 			uuid != k.state.Identity.UUID && target.Port > 0
-		generation := k.generation
+		generation, relayEpoch := k.generation, k.relayEpoch
 		k.mu.Unlock()
 		if !pending {
 			return
@@ -157,7 +158,7 @@ func (k *Kernel) awaitPendingLines(ctx context.Context, uuid string, ticketRelay
 		// Only a pending line with no usable peer merits speculative work. The
 		// account request never opens a desktop circuit or submits a user secret.
 		if eligible && prepared == nil && !time.Now().Before(prepareAt) {
-			prepared = &pendingRelay{done: make(chan struct{}), generation: generation}
+			prepared = &pendingRelay{done: make(chan struct{}), generation: generation, relayEpoch: relayEpoch}
 			available = prepared.done
 			go func(p *pendingRelay) {
 				p.ticket, p.err = k.ViewerTicket(ctx, uuid, "")
@@ -288,7 +289,7 @@ func (k *Kernel) routeBatch(ctx context.Context, uuid string, ticketRelay bool, 
 		}
 	} else if useRelay {
 		var ticket wire.RelayTicketResponse
-		if prepared == nil {
+		if prepared == nil || prepared.relayEpoch != active.relayEpoch {
 			ticket, err = k.ViewerTicket(ctx, uuid, "")
 		} else {
 			select {
@@ -316,7 +317,7 @@ func (k *Kernel) routeBatch(ctx context.Context, uuid string, ticketRelay bool, 
 		!stillListed || peerStatus(current) != "connectable" || current.Port != target.Port || !slices.Equal(current.LAN, target.LAN) || !sameDirectoryLineEndpoints(current.Lines, target.Lines) ||
 		publicDirect && (current.PublicDirect == nil) != (target.PublicDirect == nil) ||
 		publicDirect && current.PublicDirect != nil && target.PublicDirect != nil && *current.PublicDirect != *target.PublicDirect ||
-		useRelay && (current.Relay == nil || !current.Relay.Online || current.Relay.Node != target.Relay.Node) {
+		useRelay && (active.relayEpoch != k.relayEpoch || current.Relay == nil || !current.Relay.Online || current.Relay.Node != target.Relay.Node) {
 		return RoutePlan{}, noRoute("线路状态已变化，请重试")
 	}
 	if len(result.Routes) == 0 {

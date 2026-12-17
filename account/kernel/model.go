@@ -216,6 +216,7 @@ type Snapshot struct {
 	Lines          []LineSnapshot              `json:"lines"`
 	PublicNetwork  *PublicNetworkSnapshot      `json:"publicNetwork,omitempty"`
 	RelayConfigs   []wire.RelayConfig          `json:"relayConfigs,omitempty"`
+	RelayEpoch     uint64                      `json:"relayEpoch,omitempty"`
 	RelayRequests  []string                    `json:"relayRequests,omitempty"`
 	Devices        []PeerSnapshot              `json:"devices"`
 	Settings       Settings                    `json:"settings"`

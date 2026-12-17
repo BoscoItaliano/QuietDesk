@@ -18,6 +18,7 @@ var errDirectorySuperseded = errors.New("directory changed during refresh")
 type session struct {
 	ctx        context.Context
 	generation uint64
+	relayEpoch uint64
 	client     *apiClient
 	identity   identity
 	accountID  string
@@ -27,7 +28,7 @@ type session struct {
 }
 
 func (k *Kernel) sessionLocked(ctx context.Context) session {
-	return session{ctx: ctx, generation: k.generation, client: k.client,
+	return session{ctx: ctx, generation: k.generation, relayEpoch: k.relayEpoch, client: k.client,
 		identity: k.state.Identity, accountID: k.state.Account.ID, organizationIdleLock: k.state.Info.Features.OrganizationIdleLock}
 }
 
@@ -212,6 +213,10 @@ func (k *Kernel) watchEvents(active session) {
 	}
 }
 
+type syncRefresh struct {
+	directory, info, relays, resetRelay bool
+}
+
 func (k *Kernel) synchronize(active session) error {
 	var cursor *int64
 	k.mu.Lock()
@@ -233,7 +238,7 @@ func (k *Kernel) synchronize(active session) error {
 		}
 		cursor = &start.Cursor
 	}
-	return k.commitSynchronized(active, cursor, true, true, true, nil)
+	return k.commitSynchronized(active, cursor, syncRefresh{directory: true, info: true, relays: true}, nil)
 }
 
 func (k *Kernel) pollEvents(active session) error {
@@ -256,7 +261,7 @@ func (k *Kernel) pollEvents(active session) error {
 			return ErrInternal
 		}
 		k.signalLineRefresh(active)
-		return k.commitSynchronized(active, &response.Cursor, true, true, true, nil)
+		return k.commitSynchronized(active, &response.Cursor, syncRefresh{directory: true, info: true, relays: true}, nil)
 	}
 	if response.Cursor < current {
 		return ErrInternal
@@ -266,7 +271,8 @@ func (k *Kernel) pollEvents(active session) error {
 	var incoming []wire.SessionIncomingEvent
 	var registrations []wire.RelayRegistrationRequest
 	var ended []string
-	refreshDirectory, refreshInfo, refreshRelays, signOut := false, false, false, false
+	var refresh syncRefresh
+	var signOut bool
 	for _, event := range response.Events {
 		if event.Seq <= current || event.Seq > response.Cursor {
 			return ErrInternal
@@ -283,19 +289,23 @@ func (k *Kernel) pollEvents(active session) error {
 				signOut = true
 			} else {
 				revoked = append(revoked, revocation{device: device.UUID, at: device.At, seq: event.Seq})
-				refreshDirectory = true
+				refresh.directory = true
 			}
 		case wire.EventAccountSignedOut:
 			signOut = true
 		case wire.EventDirectoryChanged:
-			refreshDirectory = true
+			refresh.directory = true
 		case wire.EventPolicyChanged:
+			var change wire.PolicyChangedEvent
+			if json.Unmarshal(event.Data, &change) == nil && change.RelayReset {
+				refresh.resetRelay = true
+			}
 			k.signalLineRefresh(active)
-			refreshInfo = true
-			refreshDirectory = true
+			refresh.info = true
+			refresh.directory = true
 		case wire.EventLinesChanged:
 			k.signalLineRefresh(active)
-			refreshRelays = true
+			refresh.relays = true
 		case wire.EventNewDevice:
 			var details wire.NewDeviceEvent
 			if json.Unmarshal(event.Data, &details) != nil || !wire.ValidDeviceUUID(details.UUID) ||
@@ -369,8 +379,16 @@ func (k *Kernel) pollEvents(active session) error {
 		k.refreshLocked()
 		k.mu.Unlock()
 	}
-	if refreshDirectory || refreshInfo || len(notices) > 0 || response.Cursor != current || len(response.Events) > 0 {
-		if err := k.commitSynchronized(active, &response.Cursor, refreshDirectory, refreshInfo, refreshRelays || refreshInfo, notices); err != nil {
+	// Older servers do not signal relay availability. Piggyback a bounded
+	// recheck on the event loop only while the relay feature is unavailable.
+	refresh.relays = refresh.relays || refresh.info
+	if !refresh.info {
+		k.mu.Lock()
+		refresh.info = !k.state.Info.Features.PlatformRelay && k.clock.Now().Sub(k.infoCheckedAt) >= time.Minute
+		k.mu.Unlock()
+	}
+	if refresh.directory || refresh.info || len(notices) > 0 || response.Cursor != current || len(response.Events) > 0 {
+		if err := k.commitSynchronized(active, &response.Cursor, refresh, notices); err != nil {
 			return err
 		}
 	}
@@ -427,12 +445,12 @@ func (k *Kernel) fetchDirectory(active session) (wire.DirectoryResponse, error) 
 	return directory, nil
 }
 
-func (k *Kernel) commitSynchronized(active session, cursor *int64, refreshDirectory, refreshInfo, refreshRelays bool, notices []Notice) error {
+func (k *Kernel) commitSynchronized(active session, cursor *int64, refresh syncRefresh, notices []Notice) error {
 	var directory wire.DirectoryResponse
 	var info wire.ServerInfo
 	var err error
 	var directoryEpoch uint64
-	if refreshDirectory {
+	if refresh.directory {
 		k.mu.Lock()
 		directoryEpoch = k.directoryEpoch
 		k.mu.Unlock()
@@ -441,7 +459,7 @@ func (k *Kernel) commitSynchronized(active session, cursor *int64, refreshDirect
 			return err
 		}
 	}
-	if refreshInfo {
+	if refresh.info {
 		info, err = active.client.info(active.ctx, k.loopback)
 		if err != nil {
 			return err
@@ -453,18 +471,21 @@ func (k *Kernel) commitSynchronized(active session, cursor *int64, refreshDirect
 		return context.Canceled
 	}
 	next := k.state
-	if refreshDirectory {
+	if refresh.directory {
 		if directoryEpoch != k.directoryEpoch {
 			return errDirectorySuperseded
 		}
 		k.updateDirectoryLocked(&next, directory, active.client.now().Unix())
 	}
-	if refreshInfo {
+	if refresh.info {
 		if info.ServerID != next.Info.ServerID {
 			return Error{"network", "账号服务器身份已改变，请重新核对配置"}
 		}
 		if next.Info.Features.ClientRouteSwitch != info.Features.ClientRouteSwitch {
 			k.relayRequests = nil
+		}
+		if next.Info.Features.PlatformRelay && !info.Features.PlatformRelay {
+			refresh.resetRelay = true
 		}
 		next.Info = info
 		if err := k.applyIDPolicyLocked(&next, active.client.now().Unix()); err != nil {
@@ -483,20 +504,26 @@ func (k *Kernel) commitSynchronized(active session, cursor *int64, refreshDirect
 		next.LastRevocationSeq = 0
 	}
 	if err := k.storeLocked(next); err != nil {
-		if refreshInfo && next.Info.Policy.IDConnect.Effective() != k.state.Info.Policy.IDConnect.Effective() {
+		if refresh.info && next.Info.Policy.IDConnect.Effective() != k.state.Info.Policy.IDConnect.Effective() {
 			k.setIDPolicyBlockedLocked(true)
 		}
 		return err
 	}
-	if refreshInfo {
+	if refresh.info {
+		k.infoCheckedAt = k.clock.Now()
+		if refresh.resetRelay {
+			k.relayEpoch++
+			k.clearPlatformRelayLocked()
+			k.refreshLocked()
+		}
 		k.setIDPolicyBlockedLocked(false)
 		k.signalPresence()
 	}
-	if refreshRelays {
+	if refresh.relays {
 		k.signalRelayRefreshLocked(active)
 	}
 	k.ensureIDWatchLocked(active)
-	if refreshDirectory {
+	if refresh.directory {
 		k.directoryCheckedAt = k.clock.Now()
 		if next.Info.Features.ClientRouteSwitch {
 			// Registration changes may not affect the public peer snapshot.

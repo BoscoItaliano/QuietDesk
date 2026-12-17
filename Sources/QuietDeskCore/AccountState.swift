@@ -327,6 +327,7 @@ public struct AccountStateSnapshot: Codable, Equatable, Sendable {
     public let idConnect: AccountIDConnectState?
     public let endedSessions: [String]?
     public let relayConfigs: [AccountRelayConfig]?
+    public let relayEpoch: UInt64?
     public let relayRequests: [String]?
     private let revokedAt: [String: Int64]?
 
@@ -337,7 +338,7 @@ public struct AccountStateSnapshot: Codable, Equatable, Sendable {
                 settings: AccountSettingsState = .init(), revoked: [UUID] = [], notices: [AccountNoticeState] = [],
                 revokedAt: [String: Int64]? = nil, idConnect: AccountIDConnectState? = nil,
                 endedSessions: [String]? = nil, relayConfigs: [AccountRelayConfig]? = nil, directoryEpoch: UInt64? = nil,
-                relayRequests: [String]? = nil, telemetryRevision: String? = nil) {
+                relayRequests: [String]? = nil, telemetryRevision: String? = nil, relayEpoch: UInt64? = nil) {
         self.rev = rev
         self.directoryEpoch = directoryEpoch
         self.telemetryRevision = telemetryRevision
@@ -356,6 +357,7 @@ public struct AccountStateSnapshot: Codable, Equatable, Sendable {
         self.idConnect = idConnect
         self.endedSessions = endedSessions
         self.relayConfigs = relayConfigs
+        self.relayEpoch = relayEpoch
         self.relayRequests = relayRequests
     }
 

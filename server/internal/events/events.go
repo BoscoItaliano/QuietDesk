@@ -80,6 +80,35 @@ func (s *Stream) Publish(ctx context.Context, db store.DBTX, notice Notification
 	return err
 }
 
+// PublishAccountPolicyChange queues one refresh per active account with devices.
+func PublishAccountPolicyChange(ctx context.Context, tx *sql.Tx, publisher Publisher, change wire.PolicyChangedEvent) error {
+	rows, err := tx.QueryContext(ctx, `SELECT a.id FROM accounts a
+		WHERE a.status='active' AND EXISTS (SELECT 1 FROM devices d WHERE d.account_id=a.id AND d.status='active')`)
+	if err != nil {
+		return err
+	}
+	var recipients []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		recipients = append(recipients, id)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	for _, account := range recipients {
+		if err := publisher.Publish(ctx, tx, Notification{AccountID: account, Type: wire.EventPolicyChanged, Data: change}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Stream) Cleanup(ctx context.Context) error {
 	return store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
 		settings, err := config.Read(ctx, tx)

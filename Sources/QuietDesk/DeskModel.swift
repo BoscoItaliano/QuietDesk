@@ -936,6 +936,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private var platformRelay: RelayHostRegistration?
     private var platformRelayNode: String?
     private var platformRelayOwner: AccountInstallationBinding?
+    private var platformRelayEpoch: UInt64 = 0
     private var platformRelayPort: UInt16?
     private var platformRelayStartup: Task<Void, Never>?
     private var platformRelayOnline = false
@@ -3097,7 +3098,9 @@ final class DeskModel: ObservableObject, Identifiable {
             stopPlatformRelay()
             return
         }
-        if platformRelayOwner == owner, platformRelayPort == port {
+        // Deletion and reinstallation can arrive in a single account snapshot.
+        let epoch = snapshot?.relayEpoch ?? 0
+        if platformRelayOwner == owner, platformRelayPort == port, platformRelayEpoch == epoch {
             if snapshot?.server.features.clientRouteSwitch == true, snapshot?.settings.accountDirect == true {
                 for node in snapshot?.relayRequests ?? [] where node != platformRelayNode && extraPlatformTasks[node] == nil {
                     prepareExtraPlatformRelay(node, owner: owner, port: port)
@@ -3107,6 +3110,7 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         stopPlatformRelay()
         platformRelayOwner = owner
+        platformRelayEpoch = epoch
         platformRelayPort = port
         let bridge = services.account.bridge
         platformRelayStartup = Task { [weak self] in
@@ -3136,8 +3140,10 @@ final class DeskModel: ObservableObject, Identifiable {
                             guard let self, let registration, self.platformRelay === registration else { return }
                             let online = if case .online = status { true } else { false }
                             self.platformRelayOnline = online
-                            do { try await AccountIDConnection.hostStatus(node: ticket.route.node, online: online, through: bridge, switchable: true) }
-                            catch {
+                            do {
+                                try await AccountIDConnection.hostStatus(node: ticket.route.node, online: online,
+                                    through: bridge, switchable: true, relayEpoch: epoch)
+                            } catch {
                                 if self.platformRelay === registration { self.platformRelayOnline = false }
                             }
                         }
@@ -3159,6 +3165,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private func prepareExtraPlatformRelay(_ node: String, owner: AccountInstallationBinding, port: UInt16) {
         guard extraPlatformTasks.count < 8 else { return }
         let bridge = services.account.bridge
+        let epoch = platformRelayEpoch
         extraPlatformTasks[node] = Task { [weak self] in
             do {
                 let ticket = try await AccountIDConnection.extraHostTicket(node: node, through: bridge)
@@ -3178,7 +3185,7 @@ final class DeskModel: ObservableObject, Identifiable {
                         }
                         guard case .online = status else { return }
                         do {
-                            try await AccountIDConnection.hostStatus(node: node, online: true, through: bridge, additional: true)
+                            try await AccountIDConnection.hostStatus(node: node, online: true, through: bridge, additional: true, relayEpoch: epoch)
                         } catch {
                             if await registration.stopIfIdle() { self.removeExtraRelay(node, registration) }
                         }
@@ -3196,7 +3203,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 }
             } catch {
                 guard !Task.isCancelled, let self, self.platformRelayOwner == owner, self.platformRelayPort == port else { return }
-                try? await AccountIDConnection.hostStatus(node: node, online: false, through: bridge, additional: true)
+                try? await AccountIDConnection.hostStatus(node: node, online: false, through: bridge, additional: true, relayEpoch: epoch)
                 if !Task.isCancelled { self.extraPlatformTasks[node] = nil }
             }
         }
@@ -3206,18 +3213,20 @@ final class DeskModel: ObservableObject, Identifiable {
         guard extraPlatformRelays[node] === registration else { return }
         extraPlatformTasks.removeValue(forKey: node)?.cancel()
         extraPlatformRelays[node] = nil
+        let epoch = platformRelayEpoch
         let bridge = services.account.bridge
-        Task { try? await AccountIDConnection.hostStatus(node: node, online: false, through: bridge, additional: true) }
+        Task { try? await AccountIDConnection.hostStatus(node: node, online: false, through: bridge, additional: true, relayEpoch: epoch) }
     }
 
     private func stopPlatformRelay() {
+        let epoch = platformRelayEpoch
         for task in extraPlatformTasks.values { task.cancel() }
         extraPlatformTasks.removeAll()
         for (node, registration) in extraPlatformRelays {
             registration.stop()
             if platformRelayOwner == AccountInstallationBinding(snapshot: services.account.snapshot) {
                 let bridge = services.account.bridge
-                Task { try? await AccountIDConnection.hostStatus(node: node, online: false, through: bridge, additional: true) }
+                Task { try? await AccountIDConnection.hostStatus(node: node, online: false, through: bridge, additional: true, relayEpoch: epoch) }
             }
         }
         extraPlatformRelays.removeAll()
@@ -3228,7 +3237,7 @@ final class DeskModel: ObservableObject, Identifiable {
         platformRelayOnline = false
         if let node = platformRelayNode, platformRelayOwner == AccountInstallationBinding(snapshot: services.account.snapshot) {
             let bridge = services.account.bridge
-            Task { try? await AccountIDConnection.hostStatus(node: node, online: false, through: bridge) }
+            Task { try? await AccountIDConnection.hostStatus(node: node, online: false, through: bridge, relayEpoch: epoch) }
         }
         platformRelayNode = nil
         platformRelayOwner = nil

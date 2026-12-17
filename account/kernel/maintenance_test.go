@@ -562,3 +562,80 @@ func TestBackgroundStopsMobilePollingAndPresenceUntilForeground(t *testing.T) {
 	}
 	waitFor(t, func() bool { return f.presenceCalls.Load() > presence && f.dirCalls.Load() > directory })
 }
+
+func TestRelayUnavailableRechecksWithoutPolicyEvent(t *testing.T) {
+	f := newKernelFixture(t)
+	k, _ := f.open(t)
+	fixtureLogin(t, f, k, 1)
+	waitFor(t, func() bool { return f.clock.waiting(time.Second) })
+	var checks atomic.Int32
+	f.mu.Lock()
+	f.override = func(w http.ResponseWriter, r *http.Request, _ wire.DeviceRegistration) bool {
+		if r.URL.Path != wire.APIPrefix+"/server/info" {
+			return false
+		}
+		checks.Add(1)
+		info := publishedInfo(t, f.url, f.clock.Now(), f.public)
+		info.Features.PlatformRelay, info.Features.IDConnect = true, true
+		jsonReply(w, http.StatusOK, info)
+		return true
+	}
+	f.mu.Unlock()
+	f.clock.advance(59 * time.Second)
+	waitFor(t, func() bool { return f.clock.waiting(time.Second) })
+	if checks.Load() != 0 {
+		t.Fatal("queried availability on every poll")
+	}
+	f.clock.advance(time.Second)
+	waitFor(t, func() bool {
+		flags := k.Snapshot().Server.Features
+		return flags.PlatformRelay && flags.IDConnect && f.clock.waiting(time.Second)
+	})
+	f.clock.advance(2 * time.Minute)
+	waitFor(t, func() bool { return f.clock.waiting(time.Second) })
+	if checks.Load() != 1 {
+		t.Fatal("kept probing after recovery")
+	}
+}
+
+func TestRelayResetSurvivesCoalescedPolicyEvents(t *testing.T) {
+	f := newKernelFixture(t)
+	var reset atomic.Bool
+	f.override = func(w http.ResponseWriter, r *http.Request, _ wire.DeviceRegistration) bool {
+		switch r.URL.Path {
+		case wire.APIPrefix + "/server/info":
+			info := publishedInfo(t, f.url, f.clock.Now(), f.public)
+			info.Features.PlatformRelay = true
+			jsonReply(w, http.StatusOK, info)
+			return true
+		case wire.APIPrefix + "/events":
+			if reset.Swap(false) {
+				jsonReply(w, http.StatusOK, wire.EventsResponse{Cursor: 3, Events: []wire.Event{
+					{Seq: 2, Type: wire.EventPolicyChanged, Data: json.RawMessage(`{"relayReset":true}`)},
+					{Seq: 3, Type: wire.EventPolicyChanged, Data: json.RawMessage(`{}`)},
+				}})
+				return true
+			}
+		}
+		return false
+	}
+	k, _ := f.open(t)
+	fixtureLogin(t, f, k, 1)
+	waitFor(t, func() bool { return f.clock.waiting(time.Second) })
+	old := k.Snapshot().RelayEpoch
+	k.mu.Lock()
+	k.hostRelayTicket = &wire.RelayTicketResponse{RelayRoute: wire.RelayRoute{Node: "rfixture"}}
+	k.platformRelay = &wire.RelayPresence{Node: "rfixture", Online: true}
+	k.viewerStarts = map[string]*viewerStart{"old": {}}
+	k.hostRetryAt, k.hostRetryDelay = k.clock.Now().Add(5*time.Minute), 5*time.Minute
+	k.mu.Unlock()
+	reset.Store(true)
+	f.clock.advance(time.Second)
+	waitFor(t, func() bool { return k.Snapshot().RelayEpoch == old+1 })
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if !k.state.Info.Features.PlatformRelay || k.hostRelayTicket != nil || k.platformRelay != nil ||
+		len(k.viewerStarts) != 0 || !k.hostRetryAt.IsZero() || k.hostRetryDelay != 0 {
+		t.Fatal("coalesced reinstall retained stale relay state")
+	}
+}

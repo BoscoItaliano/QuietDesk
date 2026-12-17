@@ -286,6 +286,8 @@ pub(super) struct Snapshot {
     pub rev: u64,
     #[serde(default, rename = "directoryEpoch")]
     pub directory_epoch: u64,
+    #[serde(default, rename = "relayEpoch")]
+    pub relay_epoch: u64,
     #[serde(skip)]
     pub(super) helper_generation: u64,
     pub phase: Phase,

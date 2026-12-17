@@ -93,7 +93,7 @@ func (k *Kernel) SwitchRelay(ctx context.Context, uuid, node string) (RoutePlan,
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if !k.sessionCurrentLocked(active) || !k.canSwitchToLocked(uuid, node) {
+	if !k.sessionCurrentLocked(active) || active.relayEpoch != k.relayEpoch || !k.canSwitchToLocked(uuid, node) {
 		return RoutePlan{}, ErrNotFound
 	}
 	plan := RoutePlan{Mode: "account", Target: ExchangeTarget{UUID: uuid, NID: target.NID, Name: target.Name, Platform: target.Platform},
@@ -142,7 +142,7 @@ func (k *Kernel) ExtraHostTicket(ctx context.Context, node string) (HostRelayTic
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if !k.sessionCurrentLocked(active) || !k.canRegisterExtraLocked() || reply.Node != node || node == k.platformRelay.Node {
+	if !k.sessionCurrentLocked(active) || active.relayEpoch != k.relayEpoch || !k.canRegisterExtraLocked() || reply.Node != node || node == k.platformRelay.Node {
 		return HostRelayTicket{}, ErrNotFound
 	}
 	claims, err := k.verifyRelayLocked(&reply.RelayRoute, wire.TicketHost, "", active.client.now())
@@ -154,10 +154,17 @@ func (k *Kernel) ExtraHostTicket(ctx context.Context, node string) (HostRelayTic
 }
 
 func (k *Kernel) ExtraHostStatus(node string, online bool) error {
+	return k.ExtraHostStatusAtEpoch(node, online, nil)
+}
+
+func (k *Kernel) ExtraHostStatusAtEpoch(node string, online bool, epoch *uint64) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if !wire.ValidRelayNodeID(node) {
 		return ErrInvalid
+	}
+	if epoch != nil && *epoch != k.relayEpoch {
+		return ErrNotFound
 	}
 	if online {
 		if !k.canRegisterExtraLocked() || node == k.platformRelay.Node {

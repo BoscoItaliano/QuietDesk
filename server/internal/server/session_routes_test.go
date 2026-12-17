@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -543,4 +544,52 @@ func TestReadyRelaySpreadsHostsAcrossUsableNodes(t *testing.T) {
 			t.Fatal("a disabled node was still selected")
 		}
 	}
+}
+
+func TestRelayInventoryOnlySignalsLastRemovalAndFirstReady(t *testing.T) {
+	f := newFixture(t, false)
+	f.now.Store(time.Now().Unix())
+	device, _ := sessionDevice(f, "relay-inventory-viewer")
+	host := f.device()
+	f.logIn(host, "relay-inventory-viewer")
+	report := hostReport()
+	report.AccountDirect = true
+	report.Relay = &wire.RelayPresence{Node: "rsecond", Online: true}
+	cursor := currentCursor(t, device)
+	inventory := f.service.Relay
+	platformRelay(t, f, "rfirst")
+	platformRelay(t, f, "rsecond")
+	publishPresence(t, host, report)
+	if _, err := inventory.Check(t.Context(), "rfirst"); err != nil {
+		t.Fatal(err)
+	}
+	for _, node := range []string{"rfirst", "rsecond"} {
+		if err := inventory.Delete(t.Context(), node); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The one-click installer inserts its already verified node via Enroll.
+	address, pin, _ := startPlatformRelayFixture(t, f, "rsecond")
+	if _, err := inventory.Enroll(t.Context(), relay.Node{ID: "rsecond", Name: "Reinstalled relay", Address: address, CertSHA256: &pin}); err != nil {
+		t.Fatal(err)
+	}
+	request := wire.RelayTicketRequest{Kind: wire.TicketViewer, Target: host.Device.UUID}
+	fail(t, device, http.MethodPost, "/relay/tickets", request, wire.CodeRelayUnavailable)
+	batch := signed[wire.EventsResponse](t, device, http.MethodGet, fmt.Sprintf("/events?cursor=%d", cursor), nil, http.StatusOK)
+	var resets []bool
+	for _, event := range batch.Events {
+		if event.Type != wire.EventPolicyChanged {
+			continue
+		}
+		var change wire.PolicyChangedEvent
+		if json.Unmarshal(event.Data, &change) != nil {
+			t.Fatal("invalid policy event")
+		}
+		resets = append(resets, change.RelayReset)
+	}
+	if !slices.Equal(resets, []bool{false, true, false}) {
+		t.Fatalf("expected first ready, last removal and recovery, got %v", resets)
+	}
+	publishPresence(t, host, report)
+	signed[wire.RelayTicketResponse](t, device, http.MethodPost, "/relay/tickets", request, http.StatusOK)
 }

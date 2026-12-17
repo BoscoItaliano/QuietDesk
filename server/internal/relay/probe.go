@@ -46,7 +46,7 @@ func (s *Service) Enroll(ctx context.Context, node Node) (string, error) {
 		return "", err
 	}
 	var usageKey string
-	err = store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
+	err = s.changeNode(ctx, node.ID, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO relay_nodes(id,name,address,region,cert_sha256,enabled,health_json)
 			VALUES(?,?,?,?,?,1,?)`, node.ID, node.Name, node.Address, node.Region, node.CertSHA256, string(raw)); err != nil {
 			return err
@@ -121,8 +121,11 @@ func (s *Service) Check(ctx context.Context, id string) (Health, error) {
 	if err != nil {
 		return Health{}, err
 	}
-	_, err = s.DB.ExecContext(ctx, `UPDATE relay_nodes SET health_json=? WHERE id=? AND address=? AND cert_sha256 IS ? AND enabled=1`,
-		string(raw), node.ID, node.Address, node.CertSHA256)
+	err = s.changeNode(ctx, id, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE relay_nodes SET health_json=? WHERE id=? AND address=? AND cert_sha256 IS ? AND enabled=1`,
+			string(raw), node.ID, node.Address, node.CertSHA256)
+		return err
+	})
 	return health, errors.Join(probeErr, err)
 }
 

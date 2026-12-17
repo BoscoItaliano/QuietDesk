@@ -73,7 +73,8 @@ func NewServices(db *sql.DB, ring keys.Ring, options Options, logger *slog.Logge
 	}
 	presenceService := presence.New(db, ring.Clock, eventStream)
 	lineService := lines.New(lifecycle, db, ring.Cipher, ring.Clock, eventSink)
-	relayService := &relay.Service{DB: db, Ring: ring, ServerID: options.ServerID, Updates: options.RelayUpdates, Log: relay.NewUpdateLog()}
+	relayService := &relay.Service{DB: db, Ring: ring, Events: eventSink, ForgetRelay: presenceService.ForgetRelay,
+		ServerID: options.ServerID, Updates: options.RelayUpdates, Log: relay.NewUpdateLog()}
 	if options.RelayUpdates != nil {
 		options.RelayUpdates.Log = relayService.Log
 	}

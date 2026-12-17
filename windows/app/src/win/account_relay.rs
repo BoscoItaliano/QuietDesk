@@ -103,8 +103,21 @@ pub(super) async fn host_relay_online(account: Account) -> Result<bool> {
     Ok(status.device_online == Some(true))
 }
 
-struct Registration {
+#[derive(Clone, PartialEq, Eq)]
+struct RelayOwner {
     member: Membership,
+    epoch: u64,
+}
+
+impl RelayOwner {
+    fn current(account: &Account) -> Option<Self> {
+        let state = account.snapshot()?;
+        state.server.features.platform_relay.then_some(Self { member: state.membership()?, epoch: state.relay_epoch })
+    }
+}
+
+struct Registration {
+    owner: RelayOwner,
     account: Account,
     node: AccountRelayRoute,
     generation: Uuid,
@@ -138,7 +151,7 @@ impl Drop for PlatformRelay {
         let _ = self.stop.send(true);
         if let Some(entry) = self.current.lock().unwrap().take() {
             entry.native.stop();
-            tokio::spawn(publish(entry.account, entry.member, entry.node.node, false));
+            tokio::spawn(publish(entry.account, entry.owner, entry.node.node, false));
         }
     }
 }
@@ -155,25 +168,24 @@ async fn reconcile(slot: AccountSlot, port: u16, current: Arc<Mutex<Option<Regis
                 let report = {
                     let entry = current.lock().unwrap();
                     entry.as_ref().filter(|entry| entry.generation == generation).map(|entry| {
-                        (entry.account.clone(), entry.member.clone(), entry.node.node.clone(), matches!(status, RelayHostStatus::Online))
+                        (entry.account.clone(), entry.owner.clone(), entry.node.node.clone(), matches!(status, RelayHostStatus::Online))
                     })
                 };
-                if let Some((account, member, node, online)) = report {
+                if let Some((account, owner, node, online)) = report {
                     if let RelayHostStatus::Failed(error) = status {
                         log::warn!("account relay registration failed: {error}");
                     }
-                    publish(account, member, node, online).await;
+                    publish(account, owner, node, online).await;
                 }
             }
             _ = clock.tick() => {
                 let context = slot.get().filter(|_| slot.sharing_on(port)).and_then(|account| {
-                    let state = account.snapshot()?;
-                    let member = state.membership()?;
-                    state.server.features.platform_relay.then_some((account, member))
+                    let owner = RelayOwner::current(&account)?;
+                    Some((account, owner))
                 });
                 let retired = {
                     let mut entry = current.lock().unwrap();
-                    if entry.as_ref().is_some_and(|relay| context.as_ref().is_none_or(|(_, member)| member != &relay.member)) {
+                    if entry.as_ref().is_some_and(|relay| context.as_ref().is_none_or(|(_, owner)| owner != &relay.owner)) {
                         entry.take()
                     } else {
                         None
@@ -183,7 +195,7 @@ async fn reconcile(slot: AccountSlot, port: u16, current: Arc<Mutex<Option<Regis
                     retire(retired).await;
                     next_attempt = Instant::now();
                 }
-                if let Some((account, member)) = context && Instant::now() >= next_attempt {
+                if let Some((account, owner)) = context && Instant::now() >= next_attempt {
                     let reply = tokio::select! {
                         _ = stop.changed() => break,
                         result = request_ticket(account.clone(), "relay.hostTicket", json!({})) => result,
@@ -196,7 +208,7 @@ async fn reconcile(slot: AccountSlot, port: u16, current: Arc<Mutex<Option<Regis
                             continue;
                         }
                     };
-                    if !slot.sharing_on(port) || account.snapshot().and_then(|state| state.membership()).as_ref() != Some(&member) {
+                    if !slot.sharing_on(port) || RelayOwner::current(&account).as_ref() != Some(&owner) {
                         continue;
                     }
                     let mut unchanged = false;
@@ -216,7 +228,7 @@ async fn reconcile(slot: AccountSlot, port: u16, current: Arc<Mutex<Option<Regis
                         next_attempt = Instant::now() + Duration::from_secs(30);
                         continue;
                     }
-                    match start_registration(account, member, port, &events, reply) {
+                    match start_registration(account, owner, port, &events, reply) {
                         Ok(registration) => {
                             if *stop.borrow() {
                                 registration.native.stop();
@@ -239,7 +251,7 @@ async fn reconcile(slot: AccountSlot, port: u16, current: Arc<Mutex<Option<Regis
 
 fn start_registration(
     account: Account,
-    member: Membership,
+    owner: RelayOwner,
     port: u16,
     events: &mpsc::UnboundedSender<(Uuid, RelayHostStatus)>,
     reply: Ticket,
@@ -274,18 +286,18 @@ fn start_registration(
         })),
         on_peer_path: None,
     });
-    Ok(Registration { member, account, node, generation, native: Arc::new(native) })
+    Ok(Registration { owner, account, node, generation, native: Arc::new(native) })
 }
 
 async fn retire(entry: Registration) {
     entry.native.stop();
-    publish(entry.account, entry.member, entry.node.node, false).await;
+    publish(entry.account, entry.owner, entry.node.node, false).await;
 }
 
-async fn publish(account: Account, member: Membership, node: String, online: bool) {
+async fn publish(account: Account, owner: RelayOwner, node: String, online: bool) {
     let _ = tokio::task::spawn_blocking(move || {
-        if account.snapshot().and_then(|state| state.membership()).as_ref() == Some(&member)
-            && let Err(error) = account.request("relay.hostStatus", json!({"node":node,"online":online}))
+        if RelayOwner::current(&account).as_ref() == Some(&owner)
+            && let Err(error) = account.request("relay.hostStatus", json!({"node":node,"online":online,"relayEpoch":owner.epoch}))
         {
             log::warn!("account relay status could not be published: {error}");
         }

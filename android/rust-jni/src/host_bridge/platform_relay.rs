@@ -71,12 +71,12 @@ pub(super) async fn run(instance: Arc<MobileHostInstance>, local_port: u16) {
             continue;
         };
         let mut states = kernel.states();
-        let owner = {
+        let (owner, relay_epoch) = {
             let state = states.borrow_and_update();
             if !state.platform_relay() {
                 continue;
             }
-            state.owner()
+            (state.owner(), state.relay_epoch)
         };
         let issued = tokio::select! {
             _ = stop.wait_for(|value| *value) => return,
@@ -85,6 +85,13 @@ pub(super) async fn run(instance: Arc<MobileHostInstance>, local_port: u16) {
                 Err(_) => continue,
             },
         };
+        {
+            let state = states.borrow();
+            if state.owner() != owner || !state.platform_relay() || state.relay_epoch != relay_epoch
+            {
+                continue;
+            }
+        }
         let node = issued.route.node.clone();
         let installed = issued.route.clone();
         let (status, mut changes) = watch::channel(RelayHostStatus::Connecting);
@@ -101,7 +108,7 @@ pub(super) async fn run(instance: Arc<MobileHostInstance>, local_port: u16) {
             let online = *changes.borrow_and_update() == RelayHostStatus::Online;
             let valid = {
                 let state = states.borrow_and_update();
-                state.owner() == owner && state.platform_relay()
+                state.owner() == owner && state.platform_relay() && state.relay_epoch == relay_epoch
             };
             if !valid || *stop.borrow() {
                 break;
@@ -110,7 +117,7 @@ pub(super) async fn run(instance: Arc<MobileHostInstance>, local_port: u16) {
                 && account_session::call(
                     &kernel,
                     "relay.hostStatus",
-                    json!({"node": node, "online": online}),
+                    json!({"node": node, "relayEpoch": relay_epoch, "online": online}),
                 )
                 .await
                 .is_ok()
@@ -139,7 +146,7 @@ pub(super) async fn run(instance: Arc<MobileHostInstance>, local_port: u16) {
         let _ = account_session::call(
             &kernel,
             "relay.hostStatus",
-            json!({"node": node, "online": false}),
+            json!({"node": node, "relayEpoch": relay_epoch, "online": false}),
         )
         .await;
     }

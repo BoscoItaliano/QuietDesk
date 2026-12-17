@@ -218,9 +218,9 @@ public enum AccountIDConnection {
     }
 
     public static func hostStatus(node: String, online: Bool, through bridge: any AccountKernelBridge,
-                                  switchable: Bool = false, additional: Bool = false) async throws {
+                                  switchable: Bool = false, additional: Bool = false, relayEpoch: UInt64? = nil) async throws {
         let _: OK = try await bridge.call(additional ? "relay.extraHostStatus" : "relay.hostStatus",
-                                           params: Registration(node: node, online: online, switchable: switchable ? true : nil))
+                                           params: Registration(node: node, online: online, switchable: switchable ? true : nil, relayEpoch: relayEpoch))
     }
 
     public static func openRelay(_ route: AccountRoutePlan.Route, session: String?, through bridge: any AccountKernelBridge,
@@ -303,7 +303,7 @@ public enum AccountIDConnection {
     private struct Session: Decodable { let session: String }
     private struct Password: Encodable { let password: String }
     private struct Code: Decodable { let code: String }
-    private struct Registration: Encodable { let node: String; let online: Bool; let switchable: Bool? }
+    private struct Registration: Encodable { let node: String; let online: Bool; let switchable: Bool?; let relayEpoch: UInt64? }
     private struct RelayTicket: Decodable {
         let route: AccountRelayRoute
         let ticket: String
