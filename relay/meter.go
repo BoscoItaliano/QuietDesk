@@ -21,7 +21,8 @@ type bucket struct {
 
 func newBucket(kbps int64) *bucket {
 	rate := float64(kbps) * 125
-	capacity := int(max(MaxDatagramPayload, min(rate/10, 32*1024)))
+	// Allow a paced video burst while retaining one shared refill rate per direction.
+	capacity := int(max(64*1024, min(rate/4, 256*1024)))
 	return &bucket{rate: rate, capacity: capacity, credit: float64(capacity), updated: time.Now()}
 }
 

@@ -70,6 +70,18 @@ func openMeterCircuit(t *testing.T, f *fixture, host net.Conn, registration, hos
 	return viewer, peer
 }
 
+func TestTicketBurstCapacityAndRefill(t *testing.T) {
+	for kbps, expected := range map[int64]int{1: 64 * 1024, 4096: 128000, 15000: 256 * 1024} {
+		b := newBucket(kbps)
+		if b.capacity != expected || b.rate != float64(kbps)*125 || b.take(expected) != 0 {
+			t.Fatalf("unexpected burst or refill rate at %d kbps", kbps)
+		}
+		if b.take(expected) <= 0 {
+			t.Fatalf("a second full burst passed without waiting at %d kbps", kbps)
+		}
+	}
+}
+
 func TestSharedTicketLimitsDuplexTCPOverTenSeconds(t *testing.T) {
 	cfg, host, viewer := testMeterTickets(t, 1000, false)
 	f := newFixture(t, cfg)
@@ -147,10 +159,11 @@ func TestUDPAndTCPShareDirectionBudgetWithoutDroppingReverseTraffic(t *testing.T
 	if err != nil || !bytes.Equal(packet.Payload, payload) {
 		t.Fatal("reverse budget did not forward a complete datagram")
 	}
-	if _, err := client.Write(payload); err != nil {
+	burst := make([]byte, 64*1024)
+	if _, err := client.Write(burst); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := io.ReadFull(peer, make([]byte, len(payload))); err != nil {
+	if _, err := io.ReadFull(peer, make([]byte, len(burst))); err != nil {
 		t.Fatal(err)
 	}
 	sendTicketDatagram(t, viewerSocket, viewerRoute, 0, 2, payload)
