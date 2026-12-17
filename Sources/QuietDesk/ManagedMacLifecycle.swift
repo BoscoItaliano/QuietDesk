@@ -120,10 +120,40 @@ final class ManagedMacLifecycle: ObservableObject {
             }, unregister: {
                 try service.unregister()
             })
+        } catch let failure where enabled && !securing && failure.localizedDescription == Self.ownership.localizedDescription {
+            securing = true
+            Task {
+                let secured = await Self.secureInstallation()
+                securing = false
+                if secured { setServiceEnabled(true) }
+                else { error = Self.ownership.localizedDescription }
+            }
         } catch {
             self.error = error.localizedDescription
         }
         refresh()
+    }
+
+    private var securing = false
+    private static let ownership = DeskError.invalid("受管服务需要管理员所有且仅管理员可修改的应用安装")
+
+    /// Asks for an administrator and hands the installed app to root. Returns false when cancelled or failed.
+    private static func secureInstallation() async -> Bool {
+        let bundle = "/Applications/QuietDesk.app"
+        guard Bundle.main.bundleURL.standardizedFileURL.path == bundle,
+              (try? FileManager.default.attributesOfItem(atPath: bundle))?[.type] as? FileAttributeType == .typeDirectory else { return false }
+        let script = "do shell script \"/usr/sbin/chown -RP root:wheel '\(bundle)' && /bin/chmod -R go-w '\(bundle)'\" "
+            + "with prompt \"QuietDesk 需要将应用安装改为仅管理员可修改，才能登记机器心跳服务。\" with administrator privileges"
+        return await Task.detached {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            process.arguments = ["-e", script]
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            guard (try? process.run()) != nil else { return false }
+            process.waitUntilExit()
+            return process.terminationStatus == 0
+        }.value
     }
 
     static func changeService(_ enabled: Bool, from status: SMAppService.Status,
@@ -150,7 +180,7 @@ final class ManagedMacLifecycle: ObservableObject {
             guard attributes[.type] as? FileAttributeType != .typeSymbolicLink,
                   attributes[.ownerAccountID] as? Int == 0,
                   let mode = attributes[.posixPermissions] as? Int, mode & 0o022 == 0 else {
-                throw DeskError.invalid("受管服务需要管理员所有且仅管理员可修改的应用安装")
+                throw ownership
             }
         }
         var code: SecStaticCode?
