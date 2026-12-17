@@ -115,7 +115,7 @@ private struct VideoSampleChecks {
             try require(VideoEncoder.hardwareMain10PQAvailable && VideoDecoder.hardwareMain10PQAvailable,
                         "Hardware Main10 probes failed")
             let chart = try main10ColorChart()
-            let encoder = try VideoEncoder(width: 256, height: 128, settings: .init(), codec: .hevc, main10PQ: true)
+            let encoder = try VideoEncoder.screen(width: 256, height: 128, settings: .init(), codec: .hevc, main10PQ: true)
             let encoded = ResultBox<Result<VideoPacket, Error>?>(nil)
             encoder.onOutput = { encoded.set($0) }
             try encoder.encode(chart, time: .zero, sequence: 1, forceKeyFrame: true)
@@ -606,9 +606,12 @@ private struct VideoSampleChecks {
 
             // Verify a single VideoDecoder transitions cleanly from HEVC 4:2:0 to HEVC 4:4:4 (`444v`) and back.
             let packets420 = try encodedPackets(framesPerSecond: 60, codec: .hevc, count: 2)
-            let encoder444 = try VideoEncoder(width: 320, height: 180, settings: .init(framesPerSecond: 60, megabits: 12),
-                                              codec: .hevc, chromaSubsampling: .yuv444, colorSpace: .displayP3)
+            // Test the production screen factory as well as the generic encoder:
+            // accepting the requested profile need not mean the output matches.
+            let encoder444 = try VideoEncoder.screen(width: 320, height: 180, settings: .init(framesPerSecond: 60, megabits: 12),
+                                                     codec: .hevc, chromaSubsampling: .yuv444, colorSpace: .displayP3)
             defer { encoder444.stop() }
+            _ = encoder444.enableLongTermReferences()
             let ready444 = DispatchSemaphore(value: 0)
             let out444 = ResultBox<Result<VideoPacket, Error>?>(nil)
             encoder444.onOutput = { out444.set($0); ready444.signal() }

@@ -127,6 +127,10 @@ public final class VideoEncoder {
                              chromaSubsampling: chromaSubsampling, colorSpace: colorSpace, main10PQ: main10PQ,
                              lowLatencyRateControl: lowLatency, screenRateLimits: true, writeProperty: VTSessionSetProperty)
         }
+        // Low-latency HEVC can accept a Main 4:4:4 profile yet emit 8-bit
+        // 4:2:0. Preserve the negotiated chroma and bit depth for full-color
+        // and HDR screens, retaining both rate windows on the profile encoder.
+        if chromaSubsampling == .yuv444 || main10PQ { return try make(lowLatency: false) }
         // Retry the same codec and profile before capture considers a format change.
         do { return try make(lowLatency: true) }
         catch { return try make(lowLatency: false) }
