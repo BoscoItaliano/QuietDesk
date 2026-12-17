@@ -1728,6 +1728,30 @@ func runMediaPathPolicyChecks() {
         try check(quality.settledMegabits == nil, "Time before a suspension counted towards a settled bitrate")
     }
 
+    run("Sustained UDP pressure acts in half a second without restarting video or treating a spike as a trend") {
+        let start = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: 15)
+        for loss in [0.0, 0.03, 0.09] {
+            var trend = MediaDatagramTrend()
+            var policy = try MediaQualityPolicy(hostDefault: start, preferred: start, bitRates: StreamSettings.adaptiveBitRates,
+                                                appliedSize: (1920, 1080), now: 0)
+            _ = trend.poll(now: 0)
+            for i in 1...2 {
+                trend.record(settled: 100, lost: Int(loss * 100))
+                if loss == 0 { for _ in 0..<2 { trend.record(queueMilliseconds: 25) } }
+                try check(trend.poll(now: Double(i) / 4) == (i == 2), "Incorrect pressure window")
+            }
+            let pressure = MediaPathSample(duration: 0.5, mediaActive: true, networkSamples: 200, decodedFrames: 15,
+                                           lossFraction: loss, queueMilliseconds: loss == 0 ? 25 : 0,
+                                           receivedMegabits: 13, sustainedDatagramPressure: true)
+            let next = policy.observe(pressure, now: 0.5)
+            try check(pressure.networkCondition == .congested && next?.megabits == 12 &&
+                      next?.framesPerSecond == 30 && next?.longestEdge == 1920, "Missing in-place relief at 500 ms")
+            try check(!trend.poll(now: 0.75), "Idle bucket kept an old trend")
+            trend.record(settled: 100, lost: 30)
+            try check(!trend.poll(now: 1), "A lone burst counted as sustained")
+        }
+    }
+
     run("Network condition follows delay growth; loss and jitter count only with it, and all need evidence") {
         try check(sample(loss: 0.12).networkCondition == .healthy && sample(loss: 0.04).networkCondition == .healthy
                   && sample(jitter: 80).networkCondition == .healthy && sample(loss: 0.12).measuredLoss == 0.12,

@@ -36,6 +36,31 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
         events.compactMap { if case .terminal(_, let sequence, _) = $0 { return sequence }; return nil }
     }
 
+    run("Original UDP timing excludes delayed repairs and preserves fragment size and payload") {
+        let old = try MediaControl(.request).message()
+        try require(!String(decoding: old.payload, as: UTF8.self).contains("timedFragmentsV1"), "Legacy request changed")
+        try rejects { try MediaControl(.request, timedFragmentsV1: true).validate() }
+        try MediaControl(.request, markedRepairs: true, timedFragmentsV1: true).validate()
+        let time = MediaCheckClock()
+        let receiver = try MediaFrameReassembler(stream: stream, clock: { time.now })
+        let first = try frame(1, idr: true)
+        _ = try receiver.receive(first)
+        _ = receiver.decoded(first.header, success: true)
+        let second = try frame(2, bytes: 3_500)
+        let fragments = try MediaFragment.fragment(frame: second)
+        for i in [0, 2, 3, 1] {
+            var data = Data([3]) + fragments[i].encode()
+            MediaFragment.stampOriginal(&data, microseconds: UInt64(1000 + i * 10000))
+            let received = try MediaFragment.decode(Data(data.dropFirst()))
+            try require(data.count <= 1101 && received.payload == fragments[i].payload, "Stamp changed wire size or payload")
+            time.now = i == 1 ? 0.12 : Double(i) * 0.03
+            _ = try receiver.receive(received, isRepair: i == 1)
+        }
+        try require(receiver.wasRepaired(second.header) == true &&
+                    abs((receiver.originalQueueDelay(of: second.header) ?? 0) - 0.06) < 0.0001,
+                    "Lost original queue growth or counted retransmission time")
+    }
+
     run("Media TCP envelope preserves independent frame and capture sequence, and rejects forged IDR") {
         let original = try frame(4, idr: true, sequence: UInt32.max)
         let bytes = try original.encode()

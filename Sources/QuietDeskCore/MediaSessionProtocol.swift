@@ -23,6 +23,8 @@ public struct MediaControl: Codable, Sendable {
     // Advertised by the viewer in its request. Older viewers accept three outstanding frames.
     public let receiveFrameWindow: Int?
     public let markedRepairs: Bool?
+    // With marked repairs, original packet sequences are monotonic send times in microseconds.
+    public let timedFragmentsV1: Bool?
     // Host stats only: how far recent frame delivery (send to reassembly) exceeds its recent minimum.
     public let deliveryMilliseconds: Double?
     // Host stats only: true when encodeMilliseconds is a zero placeholder carrying delivery stats for an idle encode window.
@@ -65,7 +67,7 @@ public struct MediaControl: Codable, Sendable {
                 parityFEC: Bool? = nil, blockFEC: Bool? = nil, datagramAudio: Bool? = nil, mappedTransfer: MappedTransferState? = nil,
                 fecFragmentLimit: Int? = nil, fastRecovery: Bool? = nil, scrollPatchV1: Bool? = nil, fast: Bool? = nil,
                 peerAssistV1: Bool? = nil, peerDatagramID: Data? = nil, peerCandidates: [RelayCandidate]? = nil,
-                reliableInputV1: Bool? = nil) {
+                reliableInputV1: Bool? = nil, timedFragmentsV1: Bool? = nil) {
         self.operation = operation; self.sessionID = sessionID; self.token = token
         self.datagramKey = datagramKey; self.role = role; self.transactionID = transactionID
         self.transportEpoch = transportEpoch; self.codecEpoch = codecEpoch; self.path = path
@@ -73,6 +75,7 @@ public struct MediaControl: Codable, Sendable {
         self.relayRouting = relayRouting; self.deliveryMilliseconds = deliveryMilliseconds
         self.receiveFrameWindow = receiveFrameWindow
         self.markedRepairs = markedRepairs
+        self.timedFragmentsV1 = timedFragmentsV1
         self.encodeIdle = encodeIdle
         self.mappedTransfer = mappedTransfer
         self.datagramInteractive = datagramInteractive
@@ -98,6 +101,7 @@ public struct MediaControl: Codable, Sendable {
               relayRouting == nil || operation == .request || operation == .offer,
               receiveFrameWindow.map({ operation == .request && $0 > 0 }) ?? true,
               markedRepairs == nil || operation == .request,
+              timedFragmentsV1 == nil || (operation == .request && markedRepairs == true) || operation == .offer,
               datagramInteractive == nil || operation == .request || operation == .offer,
               dynamicFrameWindow == nil || operation == .request || operation == .offer,
               decodeWindowV1 == nil || (operation == .request && dynamicFrameWindow == true),

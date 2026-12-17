@@ -142,6 +142,8 @@ public final class MediaFrameReassembler {
         var requestedThroughTail = false
         // Completed with a retransmission, a NACK in flight or FEC rather than by plain arrival.
         var repaired = false
+        var firstOriginal: (sent: UInt64, arrived: TimeInterval)?
+        var lastOriginal: (sent: UInt64, arrived: TimeInterval)?
         var bytes: Data
         var received: [Bool]
         var late: [Bool]
@@ -368,7 +370,15 @@ public final class MediaFrameReassembler {
         } else {
             assembly.bytes.replaceSubrange(range, with: fragment.payload)
             assembly.markReceived(index, at: now, reorderDelay: limits.reorderDelay)
-            if isRepair { assembly.repaired = true }
+            if isRepair {
+                assembly.repaired = true
+            } else if fragment.packetSequence > (assembly.lastOriginal?.sent ?? 0) {
+                // Ignore duplicates, reordering and parity. Neither a NACK nor a
+                // late repair can extend this original-only arrival interval.
+                let stamp = (fragment.packetSequence, now)
+                if assembly.firstOriginal == nil { assembly.firstOriginal = stamp }
+                assembly.lastOriginal = stamp
+            }
             let missingHoleLate = missingGap.map { $0.requested || now - $0.firstSeenAt >= limits.reorderDelay } ?? false
             if missingHoleLate || (isRepair && assembly.requestedThroughTail) { assembly.late[index] = true }
             if assembly.receivedCount == assembly.fragmentCount {
@@ -668,6 +678,16 @@ public final class MediaFrameReassembler {
     public func fragmentedBytes(of header: MediaFrameHeader) -> Int? {
         guard let assembly = assemblies[header.frameID], assembly.header == header, assembly.fragmented else { return nil }
         return assembly.totalBytes
+    }
+
+    /// Differences cancel clock offset. Only negotiated send timestamps are interpreted as time.
+    package func originalQueueDelay(of header: MediaFrameHeader) -> TimeInterval? {
+        guard let assembly = assemblies[header.frameID], assembly.header == header,
+              let first = assembly.firstOriginal, let last = assembly.lastOriginal,
+              last.sent > first.sent, last.sent - first.sent <= 5_000_000 else { return nil }
+        let elapsed = last.arrived - first.arrived
+        guard elapsed.isFinite, (0...5).contains(elapsed) else { return nil }
+        return max(0, elapsed - Double(last.sent - first.sent) / 1_000_000)
     }
 
     // First fragment to completion, while the frame is still held. Whole frames had no fragment wait.

@@ -68,9 +68,39 @@ public struct MediaComputeTiming: Sendable {
     }
 }
 
+// Require two adjacent, populated quarter-seconds. A single slow picture or
+// one burst of loss must not stand for sustained congestion on a quiet desktop.
+package struct MediaDatagramTrend {
+    private var started: TimeInterval?
+    private var settled = 0, lost = 0, delayed = 0
+    private var previousLoss = false, previousDelay = false
+    package init() {}
+
+    package mutating func record(settled: Int, lost: Int) {
+        self.settled += settled
+        self.lost += lost
+    }
+
+    package mutating func record(queueMilliseconds: Double) {
+        if queueMilliseconds >= 20 { delayed += 1 }
+    }
+
+    package mutating func poll(now: TimeInterval) -> Bool {
+        guard let started else { self.started = now; return false }
+        guard now - started >= 0.25 else { return false }
+        defer { self.started = now; settled = 0; lost = 0; delayed = 0 }
+        let populated = now - started < 0.5 && settled >= MediaLossWindow.minimumFragments
+        let loss = populated && Double(lost) >= Double(settled) * MediaPathSample.corroboratedLoss
+        let delay = populated && delayed >= 2
+        defer { previousLoss = loss; previousDelay = delay }
+        return (loss && previousLoss) || (delay && previousDelay)
+    }
+}
+
 // A local measurement window, not a report trusted directly from the other endpoint.
 public struct MediaPathSample: Sendable {
     public let duration: TimeInterval
+    public let sustainedDatagramPressure: Bool
     public let mediaActive: Bool
     public let mappedTransfer: MappedTransferState?
     public let networkSamples: Int
@@ -94,7 +124,8 @@ public struct MediaPathSample: Sendable {
                 encodeMilliseconds: Double? = nil, decodeMilliseconds: Double? = nil,
                 frameBudgetMilliseconds: Double = 1_000 / 60, deliveryMilliseconds: Double? = nil,
                 receivedMegabits: Double? = nil, isLocalNetwork: Bool = false, roundTripMilliseconds: Double? = nil,
-                mappedTransfer: MappedTransferState? = nil) {
+                mappedTransfer: MappedTransferState? = nil, sustainedDatagramPressure: Bool = false) {
+        self.sustainedDatagramPressure = sustainedDatagramPressure
         self.mappedTransfer = mappedTransfer
         self.duration = duration; self.mediaActive = mediaActive
         self.networkSamples = networkSamples; self.decodedFrames = decodedFrames
@@ -154,11 +185,8 @@ public struct MediaPathSample: Sendable {
         return nil
     }
 
-    // Growing delay is the congestion signal on UDP and TCP alike: frames are queueing on the path.
-    // Loss or jitter without it belongs to the path (radio, a lossy hop); repair and FEC carry that and
-    // a lower bitrate would not, so loss joins this verdict only when delay corroborates it.
-    // The coordinator leaves keyframes and repaired frames out of the delay figures, so pacing one
-    // large frame or waiting for a retransmission is not congestion.
+    // Short subwindows distinguish persistent UDP pressure from an isolated
+    // spike. Coarse windows retain the conservative delivery-growth thresholds.
     public var networkCondition: MediaNetworkCondition? {
         guard hasNetworkEvidence else { return nil }
         let loss = measuredLoss ?? 0
@@ -166,6 +194,7 @@ public struct MediaPathSample: Sendable {
         let delivery = deliveryMilliseconds ?? 0
         let delayed = delivery >= 80 || queue >= 60
         if delivery >= 500 || (loss >= Self.heavyLoss && delayed) { return .severe }
+        if hasDatagramEvidence && sustainedDatagramPressure { return .congested }
         if delivery >= 150 || queue >= 120 || (loss >= Self.corroboratedLoss && delayed) { return .congested }
         return delayed ? nil : .healthy
     }
@@ -176,7 +205,7 @@ public struct MediaPathSample: Sendable {
         guard hasNetworkEvidence else { return false }
         if (deliveryMilliseconds ?? 0) >= 150 { return true }
         guard hasDatagramEvidence else { return false }
-        return (lossFraction ?? 0) >= Self.corroboratedLoss || (queueMilliseconds ?? 0) >= 120 || (jitterMilliseconds ?? 0) >= 30
+        return sustainedDatagramPressure || (lossFraction ?? 0) >= Self.corroboratedLoss || (queueMilliseconds ?? 0) >= 120 || (jitterMilliseconds ?? 0) >= 30
     }
 }
 
@@ -1098,6 +1127,27 @@ public struct MediaQualityPolicy: Sendable {
         computeDuration = 0; lastBottleneck = nil
         let loss = sample.measuredLoss
         if let loss { smoothedLoss = smoothedLoss.map { $0 + (loss - $0) * 0.3 } ?? loss }
+        if sample.sustainedDatagramPressure, sample.networkCondition == .congested {
+            // A first response must fit an in-place bitrate update. Keep the
+            // existing probe/restore logic for a lossy hop insensitive to rate.
+            let lossOnly = (sample.queueMilliseconds ?? 0) < 20 && (sample.deliveryMilliseconds ?? 0) < 80
+            if lossOnly, let loss, lossProbe != nil || loss <= toleratedLoss * 1.3 + 0.02 {
+                if case .change(let next) = judgeLoss(loss, received: sample.receivedMegabits, elapsed: elapsed, now: now) {
+                    return next
+                }
+                return nil
+            }
+            if now - lastChangeAt + mediaPolicyTimeTolerance >= 0.5, withinCeiling(effective) == effective,
+               let lower = bitRates.last(where: { $0 < effective.megabits && Double($0) >= megabits(Self.minimumBitsPerPixel, for: effective) }) {
+                var next = effective
+                next.megabits = lower
+                let change = recommendReduction(next, adjustment: .network, now: now)
+                if lossOnly, let loss {
+                    lossProbe = LossProbe(trigger: loss, received: sample.receivedMegabits, restore: effective, settings: next)
+                }
+                return change
+            }
+        }
         switch sample.networkCondition {
         case .severe?:
             congestedDuration = 0; lossEvidence = LossEvidence(); healthyDuration = 0; activeDuration = 0; filledDuration = 0

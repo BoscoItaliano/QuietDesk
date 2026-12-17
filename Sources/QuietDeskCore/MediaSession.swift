@@ -187,7 +187,7 @@ public final class MediaSession: @unchecked Sendable {
     private struct Datagram {
         let header: MediaFrameHeader
         let fragmentIndex: UInt16?
-        let data: Data
+        var data: Data
         let repair: Bool
         // The last original fragment of its frame: once it left, the viewer's word about the frame is due.
         var completesOriginals = false
@@ -221,6 +221,10 @@ public final class MediaSession: @unchecked Sendable {
     private let initialDatagramRelayed: Bool
     private var relayRoutingNegotiated = false
     private var viewerAcceptsMarkedRepairs = false
+    private var timedFragments = false
+    private let sequenceOrigin = SessionClock.uptime
+    private var lastOriginalStamp: UInt64 = 0
+    private var datagramTrend = MediaDatagramTrend()
     private var datagramInteractiveNegotiated = false
     private var dynamicFrameWindowNegotiated = false
     private var decodeWindowEnabled = false
@@ -427,7 +431,7 @@ public final class MediaSession: @unchecked Sendable {
                                               fastRecovery: true,
                                               scrollPatchV1: self.acceptsScrollPatches ? true : nil,
                                               peerAssistV1: self.relayRoutingEnabled && self.udpEnabled ? true : nil,
-                                              reliableInputV1: true))
+                                              reliableInputV1: true, timedFragmentsV1: true))
                 self.onState?("正在优化传输")
             }
         }
@@ -872,6 +876,7 @@ public final class MediaSession: @unchecked Sendable {
             guard side == .host else { throw DeskError.invalid("媒体能力请求方向无效") }
             if sessionID != nil { if offerSent { sendOffer() }; return }
             viewerAcceptsMarkedRepairs = value.markedRepairs == true
+            timedFragments = viewerAcceptsMarkedRepairs && value.timedFragmentsV1 == true
             relayRoutingNegotiated = relayRoutingEnabled && value.relayRouting == true
             peerAssistV1Negotiated = relayRoutingNegotiated && value.peerAssistV1 == true
             datagramInteractiveNegotiated = value.datagramInteractive == true
@@ -910,6 +915,7 @@ public final class MediaSession: @unchecked Sendable {
             guard side == .viewer, sessionID == nil, let identifier = value.sessionID,
                   let token = value.token, let sessionKey = value.datagramKey else { return }
             sessionID = identifier; bindingToken = token; datagramKey = sessionKey
+            timedFragments = value.timedFragmentsV1 == true
             negotiated = true; udpAvailable = udpEnabled && value.path != "tcp"
             relayRoutingNegotiated = relayRoutingEnabled && value.relayRouting == true
             peerAssistV1Negotiated = relayRoutingNegotiated && udpEnabled && value.peerAssistV1 == true
@@ -1059,7 +1065,13 @@ public final class MediaSession: @unchecked Sendable {
         collectLoss(abandoning: true)
         receiver = try MediaFrameReassembler(stream: stream, limits: bufferLimits,
                                               clock: deliveryClock(for: path))
-        if path == .udp { receiver?.onSettledFragments = onDiagnosticUDPLoss }
+        datagramTrend = MediaDatagramTrend()
+        if path == .udp {
+            receiver?.onSettledFragments = { [weak self] settled, lost in
+                self?.datagramTrend.record(settled: settled, lost: lost)
+                self?.onDiagnosticUDPLoss?(settled, lost)
+            }
+        }
         onDiagnosticVideoPath?(path == .udp ? .trialUDP(relayed: udpRelayed) : .preparing)
         decoding.removeAll(); reassembledLocally.removeAll()
     }
@@ -1195,7 +1207,7 @@ public final class MediaSession: @unchecked Sendable {
                                  fastRecovery: fastRecoveryNegotiated ? true : nil,
                                  scrollPatchV1: scrollPatchesNegotiated ? true : nil,
                                  peerAssistV1: peerAssistV1Negotiated ? true : nil,
-                                 reliableInputV1: reliableInputNegotiated ? true : nil))
+                                 reliableInputV1: reliableInputNegotiated ? true : nil, timedFragmentsV1: timedFragments ? true : nil))
     }
 
     private func openAuxiliary(_ role: MediaChannelRole) {
@@ -1911,13 +1923,16 @@ public final class MediaSession: @unchecked Sendable {
                 if feedback.kind == .decoded { reassembledLocally.remove(feedback.header) }
                 // The reassembler owns this wait, so late, repeated or expired fragments cannot leave stale timing.
                 if feedback.kind == .reassembled, let waited = receiver?.collectionDuration(of: feedback.header) {
-                    // The sender paces each frame at about the target rate; only time beyond that is queueing.
-                    // A frame that waited for a retransmission or FEC measures the repair, not the path's queue.
-                    if !feedback.header.isIDR, receiver?.wasRepaired(feedback.header) != true {
+                    if !feedback.header.isIDR, timedFragments, let delay = receiver?.originalQueueDelay(of: feedback.header) {
+                        sampleWaitMilliseconds = max(sampleWaitMilliseconds, delay * 1000)
+                        datagramTrend.record(queueMilliseconds: delay * 1000)
+                    } else if !feedback.header.isIDR, receiver?.wasRepaired(feedback.header) != true {
                         let paced = Self.udpPacingSpan(payloadBytes: receiver?.fragmentedBytes(of: feedback.header) ?? 0,
                                                        megabits: settings.megabits,
                                                        parityShards: receiver?.parityShardCount(of: feedback.header) ?? 0)
-                        sampleWaitMilliseconds = max(sampleWaitMilliseconds, max(0, waited - paced) * 1000)
+                        let excess = max(0, waited - paced) * 1000
+                        sampleWaitMilliseconds = max(sampleWaitMilliseconds, excess)
+                        datagramTrend.record(queueMilliseconds: excess)
                     }
                     recordDuration(.mediaReassembly, seconds: waited, identifier: feedback.header.frameID)
                 }
@@ -2250,6 +2265,11 @@ public final class MediaSession: @unchecked Sendable {
                 clearDatagrams()
                 return
             }
+            if timedFragments, !pendingDatagrams[datagramOffset].repair, pendingDatagrams[datagramOffset].fragmentIndex != nil,
+               pacingCredit >= Double(pendingDatagrams[datagramOffset].data.count) {
+                lastOriginalStamp = max(lastOriginalStamp + 1, UInt64(max(0, SessionClock.uptime - sequenceOrigin) * 1_000_000))
+                MediaFragment.stampOriginal(&pendingDatagrams[datagramOffset].data, microseconds: lastOriginalStamp)
+            }
             let item = pendingDatagrams[datagramOffset]
             if item.header.stream != transaction?.stream && item.header.stream != active?.stream {
                 pendingDatagramBytes -= item.data.count; datagramOffset += 1; continue
@@ -2351,6 +2371,7 @@ public final class MediaSession: @unchecked Sendable {
     private func observeLocalScheduling() {
         if let gap = schedulingClock.observe(uptime: SessionClock.uptime) {
             udpJitter.reset()
+            datagramTrend = MediaDatagramTrend()
             onMediaSchedulingGap?(gap)
         }
     }
@@ -2447,7 +2468,8 @@ public final class MediaSession: @unchecked Sendable {
             }
             handleReceiveEvents(receiver?.poll() ?? [])
             sendReliableDecodeReceipt(now: now)
-            if now - sampleStartedAt >= 1 {
+            let sustained = datagramTrend.poll(now: now) && udpVerified && active?.path == .udp && transaction == nil
+            if now - sampleStartedAt >= 1 || sustained {
                 collectLoss()
                 let duration = min(5, now - sampleStartedAt)
                 let localNetwork = reportLocalNetwork()
@@ -2470,7 +2492,8 @@ public final class MediaSession: @unchecked Sendable {
                     frameBudgetMilliseconds: 1000 / Double(settings.framesPerSecond),
                     deliveryMilliseconds: sampleDeliveryMilliseconds,
                     receivedMegabits: Double(sampleBytes) * 8 / duration / 1_000_000,
-                    isLocalNetwork: localNetwork, roundTripMilliseconds: measuredRoundTrip, mappedTransfer: sampleMappedTransfer)
+                    isLocalNetwork: localNetwork, roundTripMilliseconds: measuredRoundTrip, mappedTransfer: sampleMappedTransfer,
+                    sustainedDatagramPressure: sustained)
                 let actions = policy.observe(sample, epoch: policy.epoch, now: mediaTime)
                 if localNetwork || (!sampleDirectReduction && !actions.contains(where: { if case .reduceLoad = $0 { return true }; return false })) { onSample?(sample) }
                 // A UDP trial that has not committed yet is when loss explains a fallback, so follow

@@ -202,6 +202,13 @@ public struct MediaFragment: Equatable, Sendable {
         return data
     }
 
+    // The first byte is MediaSession's datagram kind. Stamp immediately before
+    // submission to exclude time spent in the pacer, without changing the MTU.
+    package static func stampOriginal(_ datagram: inout Data, microseconds: UInt64) {
+        let start = datagram.startIndex + 1 + MediaWire.headerBytes
+        withUnsafeBytes(of: microseconds.bigEndian) { datagram.replaceSubrange(start..<(start + 8), with: $0) }
+    }
+
     public static func decode(_ data: Data) throws -> MediaFragment {
         guard data.count <= maximumDatagramBytes else { throw DeskError.invalid("媒体数据报过大") }
         var reader = ByteReader(data)
