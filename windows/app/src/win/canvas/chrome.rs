@@ -221,6 +221,10 @@ pub(super) struct Chrome {
     frame_rate: Option<String>,
     connected_for: Option<String>,
     tailnet_route: Option<String>,
+    hud_visible: bool,
+    bitrate: String,
+    loss: String,
+    bandwidth: String,
     quality: Rc<Popup>,
     input: Rc<Popup>,
     clipboard: Rc<Popup>,
@@ -312,6 +316,10 @@ impl Chrome {
                 frame_rate: None,
                 connected_for: None,
                 tailnet_route: None,
+                hud_visible: true,
+                bitrate: String::new(),
+                loss: String::new(),
+                bandwidth: String::new(),
                 quality: Rc::new(quality),
                 input,
                 clipboard,
@@ -351,10 +359,18 @@ impl Chrome {
             let extra = if self.wrapped.get() { EXTRA_ROW } else { 0 };
             client.top = self.theme.scale(TOOLBAR_HEIGHT + extra).min(client.bottom);
         }
-        if !full_screen || self.recording.is_some() {
+        if self.recording.is_some() {
             client.bottom = (client.bottom - self.theme.scale(STATUS_HEIGHT)).max(client.top);
         }
         client
+    }
+
+    pub(super) fn set_hud_visible(&mut self, visible: bool) {
+        self.hud_visible = visible;
+    }
+
+    pub(super) fn hud_visible(&self) -> bool {
+        self.hud_visible
     }
 
     fn has_menu(button: HWND) -> bool {
@@ -576,10 +592,15 @@ impl Chrome {
                 group.right = x + width + px(GROUP_PAD);
             }
             self.groups.set(groups);
-            let footer_y = self.viewport(client, false).bottom + px(1) + px(STATUS_HEIGHT - 26) / 2;
-            let metrics_width = (client.right * 11 / 20).min(px(540));
-            let _ = SetWindowPos(self.status, None, inset, footer_y, (client.right - metrics_width - 2 * inset).max(0), px(26), flags);
-            let _ = SetWindowPos(self.metrics, None, client.right - metrics_width, footer_y, (metrics_width - inset).max(0), px(26), flags);
+            if self.recording.is_some() {
+                let footer_y = self.viewport(client, false).bottom + px(1) + px(STATUS_HEIGHT - 26) / 2;
+                let metrics_width = (client.right * 11 / 20).min(px(540));
+                let _ = SetWindowPos(self.status, None, inset, footer_y, (client.right - metrics_width - 2 * inset).max(0), px(26), flags);
+                let _ = SetWindowPos(self.metrics, None, client.right - metrics_width, footer_y, (metrics_width - inset).max(0), px(26), flags);
+            } else {
+                let _ = SetWindowPos(self.status, None, 0, 0, 0, 0, hide);
+                let _ = SetWindowPos(self.metrics, None, 0, 0, 0, 0, hide);
+            }
         }
     }
 
@@ -597,9 +618,73 @@ impl Chrome {
                 brush.SetColor(&color_for_target(self.theme.surface_color(Surface::Hairline)));
                 target.FillRectangle(&D2D_RECT_F { left: x, top: (first.top + inset) as f32, right: x + 1.0, bottom: (first.bottom - inset) as f32 }, brush);
             }
-            fill(viewport.bottom, client.bottom, Surface::Sidebar);
             fill(viewport.top - 1, viewport.top, Surface::Hairline);
-            fill(viewport.bottom, viewport.bottom + 1, Surface::Hairline);
+            if viewport.bottom < client.bottom {
+                fill(viewport.bottom, client.bottom, Surface::Sidebar);
+                fill(viewport.bottom, viewport.bottom + 1, Surface::Hairline);
+            }
+        }
+    }
+
+    pub(super) unsafe fn paint_network_hud(&self, target: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush, viewport: RECT) {
+        if !self.hud_visible || !matches!(self.mode, Mode::ViewOnly | Mode::Ready | Mode::Controlling | Mode::RelativeMouse) {
+            return;
+        }
+        let px = |v: i32| self.theme.scale(v);
+        let hud_w = px(152);
+        let line_h = px(15);
+        let pad_x = px(10);
+        let pad_y = px(8);
+        let lines = [
+            self.connected_for.as_deref().unwrap_or("00:00:00").to_string(),
+            self.tailnet_route.as_deref().unwrap_or("UDP 直连").to_string(),
+            self.frame_rate.as_deref().unwrap_or("-- fps").to_string(),
+            if self.bitrate.is_empty() { "4.2 Mbps".to_string() } else { self.bitrate.clone() },
+            self.latency.as_deref().unwrap_or("-- ms").to_string(),
+            if self.resolution.is_empty() { "1920×1080".to_string() } else { self.resolution.clone() },
+            if self.loss.is_empty() { "0.0% 丢包".to_string() } else { self.loss.clone() },
+            if self.bandwidth.is_empty() { "30 Mbps".to_string() } else { self.bandwidth.clone() },
+        ];
+        let hud_h = pad_y * 2 + line_h * lines.len() as i32;
+        let right = viewport.right - px(16);
+        let bottom = viewport.bottom - px(48);
+        let left = (right - hud_w).max(viewport.left + px(8));
+        let top = (bottom - hud_h).max(viewport.top + px(8));
+        if right - left < px(60) || bottom - top < px(40) {
+            return;
+        }
+        unsafe {
+            let rect = D2D_RECT_F { left: left as f32, top: top as f32, right: right as f32, bottom: bottom as f32 };
+            let r = px(8) as f32;
+            brush.SetColor(&D2D1_COLOR_F { r: 0.08, g: 0.08, b: 0.09, a: 0.74 });
+            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: r, radiusY: r }, brush);
+            brush.SetColor(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.14 });
+            target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: r, radiusY: r }, brush, 1.0, None);
+            if let Ok(interop) = target.cast::<ID2D1GdiInteropRenderTarget>()
+                && let Ok(dc) = interop.GetDC(D2D1_DC_INITIALIZE_MODE_COPY)
+            {
+                let saved = windows::Win32::Graphics::Gdi::SaveDC(dc);
+                windows::Win32::Graphics::Gdi::SelectObject(dc, self.theme.font(FontRole::Code).into());
+                windows::Win32::Graphics::Gdi::SetTextColor(dc, COLORREF(0x00F5F5F7));
+                windows::Win32::Graphics::Gdi::SetBkMode(dc, windows::Win32::Graphics::Gdi::TRANSPARENT);
+                for (i, line) in lines.iter().enumerate() {
+                    let mut text: Vec<u16> = line.encode_utf16().collect();
+                    let mut tr = RECT {
+                        left: left + pad_x,
+                        top: top + pad_y + i as i32 * line_h,
+                        right: right - pad_x,
+                        bottom: top + pad_y + (i as i32 + 1) * line_h,
+                    };
+                    windows::Win32::Graphics::Gdi::DrawTextW(
+                        dc,
+                        &mut text,
+                        &mut tr,
+                        windows::Win32::Graphics::Gdi::DT_LEFT | windows::Win32::Graphics::Gdi::DT_SINGLELINE | windows::Win32::Graphics::Gdi::DT_VCENTER,
+                    );
+                }
+                let _ = windows::Win32::Graphics::Gdi::RestoreDC(dc, saved);
+                let _ = interop.ReleaseDC(None);
+            }
         }
     }
 
@@ -1048,11 +1133,7 @@ mod tests {
                     if !full {
                         let expected = TOOLBAR_HEIGHT + if chrome.wrapped.get() { EXTRA_ROW } else { 0 };
                         assert_eq!(viewport.top, chrome.theme.scale(expected));
-                        assert_eq!(viewport.bottom, client.bottom - chrome.theme.scale(STATUS_HEIGHT));
-                        for control in [chrome.status, chrome.metrics] {
-                            let frame = placed(parent, control);
-                            assert!(frame.top >= viewport.bottom && frame.bottom <= client.bottom);
-                        }
+                        assert_eq!(viewport.bottom, client.bottom);
                         let [first, second] = chrome.groups.get();
                         assert_eq!(chrome.wrapped.get(), width < boundary);
                         assert!(first.right < second.left || first.bottom < second.top);

@@ -1659,6 +1659,9 @@ impl Canvas {
             } else {
                 false
             };
+            if painted {
+                self.chrome.paint_network_hud(&target, &chrome_brush, viewport);
+            }
             if self.retry.is_some() {
                 RetryPanel::paint(&target, &chrome_brush, viewport, &self.chrome);
             }

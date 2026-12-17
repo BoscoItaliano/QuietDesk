@@ -1,5 +1,6 @@
 use super::super::account_routes::{ViewerTarget, ViewerToolsRoute};
 use super::super::util::wide;
+use super::super::workspace_style::{FontRole, Surface, TextTone, Theme};
 use quietdesk_core::error::DeskError;
 use quietdesk_core::port_mapping::{PortMappingState, PortMappingTarget, PortMappingViewer};
 use std::sync::Once;
@@ -7,7 +8,7 @@ use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, DEFAULT_GUI_FONT, GetStockObject, GetSysColorBrush};
+use windows::Win32::Graphics::Gdi::{BeginPaint, COLOR_BTNFACE, EndPaint, GetSysColorBrush, HDC, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::EM_SETLIMITTEXT;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
@@ -69,6 +70,7 @@ impl Drop for Route {
 }
 
 struct Dialog {
+    theme: Theme,
     runtime: Handle,
     route: Route,
     viewer: Option<PortMappingViewer>,
@@ -196,6 +198,20 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wparam: WPARAM
             return DefWindowProcW(window, message, wparam, lparam);
         }
         match message {
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(window, &mut ps);
+                let mut client = RECT::default();
+                let _ = GetClientRect(window, &mut client);
+                (*stored).theme.fill(dc, &client, Surface::Canvas);
+                let _ = EndPaint(window, &ps);
+                return LRESULT(0);
+            }
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+                let brush = (*stored).theme.control_colors(HDC(wparam.0 as _), Surface::Canvas, TextTone::Ink);
+                return LRESULT(brush.0 as isize);
+            }
             WM_CLOSE => {
                 let _ = DestroyWindow(window);
             }
@@ -247,6 +263,9 @@ pub(super) fn open(owner: HWND, runtime: &Handle, source: Source) -> windows::co
         let left = parent.left + (parent.right - parent.left - width) / 2;
         let top = parent.top + (parent.bottom - parent.top - height) / 2;
         let window = CreateWindowExW(ex_style, CLASS, w!("TCP 端口映射"), style, left, top, width, height, Some(owner), None, Some(instance), None)?;
+        let theme = Theme::new(dpi);
+        theme.apply_window_frame(window);
+        let body_font = theme.font(FontRole::Body);
 
         let child = |class: PCWSTR, name: PCWSTR, style: WINDOW_STYLE, id: usize, [x, y, w, h]: [i32; 4]| -> windows::core::Result<HWND> {
             let hwnd = CreateWindowExW(
@@ -263,8 +282,7 @@ pub(super) fn open(owner: HWND, runtime: &Handle, source: Source) -> windows::co
                 Some(instance),
                 None,
             )?;
-            let font = GetStockObject(DEFAULT_GUI_FONT);
-            SendMessageW(hwnd, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+            SendMessageW(hwnd, WM_SETFONT, Some(WPARAM(body_font.0 as usize)), Some(LPARAM(1)));
             Ok(hwnd)
         };
         let state = (|| {
@@ -282,6 +300,7 @@ pub(super) fn open(owner: HWND, runtime: &Handle, source: Source) -> windows::co
             let stop = child(w!("BUTTON"), w!("停止"), WS_TABSTOP, STOP, [126, 132, 76, 28])?;
             let status = child(w!("STATIC"), w!(""), WINDOW_STYLE(0), 0, [18, 178, 424, 50])?;
             Ok::<_, windows::core::Error>(Dialog {
+                theme,
                 runtime: runtime.clone(),
                 route: source.begin(runtime),
                 viewer: None,
