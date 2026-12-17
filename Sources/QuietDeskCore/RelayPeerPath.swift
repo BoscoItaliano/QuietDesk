@@ -1154,6 +1154,7 @@ final class RelayAssistedPipe {
     private static let relayMagic = Data("QDR1".utf8)
     private struct LANRoute {
         let name: String
+        let index: UInt32
         let socket: RelayPeerSocket
         let ipv4Subnets: [RelayPeerLocalCandidates.IPv4Subnet]
         let globalIPv6: [String]
@@ -1371,15 +1372,19 @@ final class RelayAssistedPipe {
         ticker = timer; timer.resume()
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] _ in
-            guard let self, !self.closed, let agent = self.agent else { return }
+            guard let self, !self.closed else { return }
             guard self.monitorPrimed else { self.monitorPrimed = true; return }
-            guard self.mode != .off else { return }
-            // Refresh the node's view of our mapping right away rather than at the next 15-second keepalive.
-            self.sendRelay(Data(), observeMappings: true)
-            self.refreshLocalCandidates(rebuildSockets: true)
-            self.perform(agent.networkChanged(now: SessionClock.now))
+            self.networkPathChanged()
         }
         self.monitor = monitor; monitor.start(queue: queue)
+    }
+
+    func networkPathChanged() {
+        guard !closed, mode != .off, let agent else { return }
+        // Refresh the node's view of our mapping right away rather than at the next 15-second keepalive.
+        sendRelay(Data(), observeMappings: true)
+        refreshLocalCandidates(rebuildSockets: true)
+        perform(agent.networkChanged(now: SessionClock.now))
     }
 
     private func refreshLocalCandidates(rebuildSockets: Bool) {
@@ -1402,16 +1407,25 @@ final class RelayAssistedPipe {
     }
 
     private func rebuildLANSockets(interfaces: [RelayPeerLocalCandidates.InterfaceAddress]) {
-        closeLANSockets()
+        // Path updates also arrive when nothing about these interfaces changed. A socket that is
+        // carrying the direct path keeps its port, or the peer would be sending to a closed one.
+        let previous = lanRoutes
+        lanRoutes.removeAll()
+        defer {
+            let closing = previous.filter { old in !lanRoutes.contains { $0.socket === old.socket } }
+            closing.forEach { $0.socket.close() }
+            directRoutes = directRoutes.filter { _, route in !closing.contains { $0.socket === route.socket } }
+        }
         let physical = interfaces.filter { !$0.tunnel }
         let names = physical.map(\.name)
         let preferred = names.filter { $0.lowercased().hasPrefix("en") }
         var seen = Set<String>()
         for name in preferred + names where seen.insert(name).inserted {
             let index = if_nametoindex(name)
-            guard index > 0, let socket = try? RelayPeerSocket.bound(to: index, queue: queue) else { continue }
+            guard index > 0, let socket = previous.first(where: { $0.name == name && $0.index == index })?.socket
+                    ?? (try? RelayPeerSocket.bound(to: index, queue: queue)) else { continue }
             let addresses = physical.filter { $0.name == name }
-            lanRoutes.append(LANRoute(name: name, socket: socket, ipv4Subnets: addresses.compactMap(\.ipv4Subnet),
+            lanRoutes.append(LANRoute(name: name, index: index, socket: socket, ipv4Subnets: addresses.compactMap(\.ipv4Subnet),
                                       globalIPv6: addresses.map(\.address).filter { IPv4Address($0) == nil }))
             socket.onPacket = { [weak self, weak socket] data, source in
                 guard let self, let socket, self.lanRoutes.contains(where: { $0.socket === socket }) else { return }

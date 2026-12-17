@@ -557,6 +557,25 @@ func runRelayPeerPathChecks() {
         network.run(for: 12)
         try check(network.bothDirect, "The direct path never returned after the network recovered: \(network.viewer.states)")
     }
+    run("A path update without an interface change keeps the LAN sockets and their ports") {
+        let queue = DispatchQueue(label: "checks.relay-peer-pipe")
+        let pipe = try RelayAssistedPipe(endpoint: RelayEndpoint(address: "tls://127.0.0.1:9"), id: Data(repeating: 3, count: 16),
+                                         key: Data(repeating: 5, count: 32), side: 0, mode: .automatic, queue: queue,
+                                         counter: RelayPeerTrafficCounter())
+        let published = Box([[RelayCandidate]]())
+        let ready = DispatchSemaphore(value: 0)
+        pipe.onDirectCandidates = { _, candidates in published.update { $0.append(candidates) } }
+        pipe.onReady = { ready.signal() }
+        queue.sync { pipe.start() }
+        try check(ready.wait(timeout: .now() + 5) == .success, "The pipe never opened its relay socket")
+        queue.sync { pipe.enableAssist(secret: Data(repeating: 7, count: 32)) }
+        let first = published.read()
+        try check(first.count == 1 && first[0].contains { $0.kind == .host }, "No interface candidate was published: \(first)")
+        queue.sync { pipe.networkPathChanged(); pipe.networkPathChanged() }
+        let after = published.read()
+        queue.sync { pipe.close() }
+        try check(after.count == 1, "An unchanged network replaced the candidate ports: \(after)")
+    }
     run("Turning assistance off returns both Macs to the relay; turning it back on punches again") {
         let network = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .portRestricted)
         network.announce(); network.run(for: 2)
