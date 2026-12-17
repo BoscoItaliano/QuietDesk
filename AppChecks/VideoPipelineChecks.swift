@@ -762,6 +762,27 @@ private struct VideoPipelineChecks {
             try require(flow.begin(at: 2)?.forceKeyFrame == false, "Commit did not resume the new encoder prediction chain")
         }
 
+        run("An idle screen retries a dropped recovery IDR only within the active recovery permit") {
+            var flow = predictiveFlow()
+            var retry = LastCaptureRetry()
+            flow.prepareMediaRecovery()
+            try require(!flow.allowsLastCaptureRetry, "Prepare alone allowed a retained capture")
+            flow.requestMediaRecoveryFrame()
+            let initial = flow.begin(at: 1)!
+            try require(initial.forceKeyFrame && !flow.allowsLastCaptureRetry, "Duplicate recovery while encoding")
+            try require(flow.dropped(initial.sequence) && flow.allowsLastCaptureRetry
+                        && retry.schedule(at: 1.01, isRefinement: false, hasNewerFrame: false),
+                        "A rate-control drop stranded the last screen during recovery")
+            let replacement = flow.begin(at: retry.dueAt!)!
+            retry.submitted()
+            try require(replacement.forceKeyFrame && !replacement.recoveringDrops
+                        && flow.encoded(replacement.sequence, at: 1.09) && !flow.allowsLastCaptureRetry
+                        && flow.begin(at: 1.1) == nil, "Recovery retry released prediction before commit")
+            flow.prepareMediaRecovery()
+            try require(!flow.allowsLastCaptureRetry && !flow.dropped(replacement.sequence),
+                        "An old retry entered the next recovery")
+        }
+
         run("Old media callbacks cannot release new encoding and dropped recovery output stays an IDR") {
             var flow = VideoFrameFlow(sequence: UInt32.max - 1)
             let old = flow.begin(at: 0)!

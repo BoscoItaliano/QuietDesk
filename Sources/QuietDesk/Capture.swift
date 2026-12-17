@@ -43,6 +43,13 @@ struct VideoFrameFlow {
     private var mediaRecoveryRequested = false
     private var mediaRecoveryIssued = false
 
+    // A dropped recovery IDR restores the original permit. When the screen
+    // goes idle there may be no new capture to consume it. Never produce a
+    // prediction, or another IDR after success, while awaiting commit.
+    var allowsLastCaptureRetry: Bool {
+        !mediaHold || (mediaRecoveryRequested && requiredKeyFrame)
+    }
+
     init(sequence: UInt32 = 0) { self.sequence = sequence }
 
     var isIdle: Bool { encoding.isEmpty && waiting.isEmpty }
@@ -2296,7 +2303,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
     private var canRetryLastCapture: Bool {
         running && captureStarted && allowsStaticRefinement && !reconfiguring && !sessionPaused
-            && !cursorGate.needsFreshFrame && !reversePlaybackGate.isSuppressed && !frameFlow.mediaHold
+            && !cursorGate.needsFreshFrame && !reversePlaybackGate.isSuppressed && frameFlow.allowsLastCaptureRetry
             && !recordingRequested && qualityProbeUntil == nil
     }
 
