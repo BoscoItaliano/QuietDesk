@@ -92,6 +92,7 @@ struct Palette {
     dark: bool,
     surfaces: [COLORREF; 7],
     text: [COLORREF; 6],
+    sidebar_selection: COLORREF,
     selection_text: COLORREF,
     selection_outline: COLORREF,
     hot: COLORREF,
@@ -132,15 +133,16 @@ impl Palette {
         Self {
             high_contrast: false,
             dark: false,
-            surfaces: [rgb(0xF5F7FB), rgb(0xF1F5FB), rgb(0xFFFFFF), rgb(0xF2F4FA), rgb(0xE2E9F2), rgb(0xEEF0F8), rgb(0xE6EFFF)],
-            text: [rgb(0x17253A), rgb(0x52647E), rgb(0x5E6983), rgb(0x11684F), rgb(0x805311), rgb(0x1D5ACA)],
-            selection_text: rgb(0x17253A),
+            surfaces: [rgb(0xFCFCFD), rgb(0xF5F5F6), rgb(0xFFFFFF), rgb(0xF7F7F8), rgb(0xE5E5E7), rgb(0xECECEE), rgb(0xDFEEFF)],
+            text: [rgb(0x1D1D1F), rgb(0x53555B), rgb(0x65686F), rgb(0x067448), rgb(0x805311), rgb(0x0965C9)],
+            sidebar_selection: rgb(0xDFDFE1),
+            selection_text: rgb(0x1D1D1F),
             selection_outline: rgb(0xB9CDF5),
-            hot: rgb(0xE6EFFF),
-            primary: rgb(0x1D5ACA),
+            hot: rgb(0xDFEEFF),
+            primary: rgb(0x0965C9),
             primary_pressed: rgb(0x153F93),
             primary_text: rgb(0xFFFFFF),
-            danger: rgb(0xA8273C),
+            danger: rgb(0xB12834),
             danger_fill: rgb(0xFBE9EC),
             danger_hot: rgb(0xF6D5DB),
             emerald_fill: rgb(0xE2F3EA),
@@ -148,8 +150,8 @@ impl Palette {
             preview_dot: rgb(0xCBDCF7),
             preview_stroke: rgb(0x91B4EC),
             preview_glass: rgb(0xFFFFFF),
-            disabled: rgb(0x5E6983),
-            disabled_fill: rgb(0xEEF0F8),
+            disabled: rgb(0x65686F),
+            disabled_fill: rgb(0xECECEE),
         }
     }
 
@@ -157,12 +159,13 @@ impl Palette {
         Self {
             high_contrast: false,
             dark: true,
-            surfaces: [rgb(0x1B1E30), rgb(0x202337), rgb(0x23263A), rgb(0x1E2134), rgb(0x373C56), rgb(0x2F344E), rgb(0x263E63)],
-            text: [rgb(0xEFF1FA), rgb(0xB2B9D1), rgb(0xA5AEC8), rgb(0x82E1BD), rgb(0xFFCE89), rgb(0xA6C7FF)],
-            selection_text: rgb(0xEFF1FA),
+            surfaces: [rgb(0x1C1C1E), rgb(0x242426), rgb(0x262628), rgb(0x212123), rgb(0x3E3E42), rgb(0x343437), rgb(0x193A60)],
+            text: [rgb(0xF5F5F7), rgb(0xC0C2C8), rgb(0xABAEB6), rgb(0x82E1BD), rgb(0xFFCE89), rgb(0x83BEFF)],
+            sidebar_selection: rgb(0x424245),
+            selection_text: rgb(0xF5F5F7),
             selection_outline: rgb(0x365884),
-            hot: rgb(0x2B3350),
-            primary: rgb(0x215AAA),
+            hot: rgb(0x343437),
+            primary: rgb(0x095FC0),
             primary_pressed: rgb(0x17498F),
             primary_text: rgb(0xFFFFFF),
             danger: rgb(0xFF9DAB),
@@ -172,9 +175,9 @@ impl Palette {
             amber_fill: rgb(0x3E311E),
             preview_dot: rgb(0x3B4366),
             preview_stroke: rgb(0x6E89BF),
-            preview_glass: rgb(0x23263A),
+            preview_glass: rgb(0x262628),
             disabled: rgb(0x7A839E),
-            disabled_fill: rgb(0x1E2134),
+            disabled_fill: rgb(0x212123),
         }
     }
 
@@ -196,6 +199,7 @@ impl Palette {
                 dark: false,
                 surfaces: [background, background, background, background, foreground, background, highlight],
                 text: [foreground; 6],
+                sidebar_selection: highlight,
                 selection_text: highlight_text,
                 selection_outline: highlight,
                 hot: highlight,
@@ -260,8 +264,8 @@ impl Theme {
         let fonts = [
             font(14, FW_NORMAL, w!("Segoe UI")),
             font(14, FW_SEMIBOLD, w!("Segoe UI")),
-            font(26, FW_BOLD, w!("Segoe UI")),
-            font(16, FW_SEMIBOLD, w!("Segoe UI")),
+            font(22, FW_SEMIBOLD, w!("Segoe UI")),
+            font(15, FW_SEMIBOLD, w!("Segoe UI")),
             font(12, FW_NORMAL, w!("Segoe UI")),
             font(18, FW_SEMIBOLD, w!("Consolas")),
         ];
@@ -305,8 +309,13 @@ impl Theme {
         unsafe { FillRect(dc, rect, self.brushes[surface as usize]) };
     }
 
+    pub(super) fn sidebar(&self, dc: HDC, rect: &RECT) {
+        let background = self.surface_color(Surface::Sidebar);
+        round_box(dc, rect, self.scale(26), background, if self.palette.high_contrast { self.color(TextTone::Ink) } else { background });
+    }
+
     pub(super) fn card(&self, dc: HDC, rect: &RECT) {
-        round_box(dc, rect, self.scale(20), self.surface_color(Surface::Card), self.surface_color(Surface::Hairline));
+        round_box(dc, rect, self.scale(14), self.surface_color(Surface::Card), self.surface_color(Surface::Hairline));
     }
 
     pub(super) fn field(&self, dc: HDC, rect: &RECT, surface: Surface) {
@@ -538,10 +547,11 @@ impl Theme {
         let tile =
             RECT { left: bounds.left + self.scale(10), top: middle - self.scale(15), right: bounds.left + self.scale(40), bottom: middle + self.scale(15) };
         if !palette.high_contrast {
-            round_box(dc, &tile, self.scale(10), if selected { card } else { self.surface_color(Surface::Selection) }, self.surface_color(Surface::Hairline));
+            let tile_color = if row.tone.is_some() { palette.primary } else { rgb(0x73767D) };
+            solid_shape(dc, &tile, self.scale(12), tile_color);
         }
         let icon = if row.handheld { NavigationIcon::Phone } else { NavigationIcon::Computer };
-        let icon_color = if palette.high_contrast { plain(TextTone::Ink) } else { palette.primary };
+        let icon_color = if palette.high_contrast { plain(TextTone::Ink) } else { rgb(0xFFFFFF) };
         self.draw_icon(dc, icon, tile.left + self.scale(8), tile.top + self.scale(8), icon_color);
         unsafe {
             let saved = SaveDC(dc);
@@ -676,7 +686,7 @@ impl Theme {
                 } else {
                     card
                 };
-                (Surface::Sidebar, fill, border, hot_text, FontRole::Emphasis, Some(NavigationIcon::Add), DT_LEFT)
+                (Surface::Sidebar, fill, border, hot_text, FontRole::Emphasis, Some(NavigationIcon::Add), DT_CENTER)
             }
             ButtonKind::Danger | ButtonKind::DangerTool => {
                 let fill = if !enabled {
@@ -696,7 +706,7 @@ impl Theme {
             }
             ButtonKind::Navigation { selected, icon } => {
                 let (fill, text, role) = if selected || pressed {
-                    (selection, palette.selection_text, FontRole::Emphasis)
+                    (palette.sidebar_selection, palette.selection_text, FontRole::Emphasis)
                 } else if hot {
                     (palette.hot, hot_text, FontRole::Body)
                 } else {
@@ -756,8 +766,16 @@ impl Theme {
                 }
                 let icon_color =
                     if enabled && !hot && !palette.high_contrast && matches!(kind, ButtonKind::Navigation { selected: false, .. }) { secondary } else { text };
-                self.draw_icon(dc, icon, icon_left, middle - self.scale(7), icon_color);
-                text_bounds.left = icon_left + if align == DT_CENTER { icon_and_gap } else { self.scale(23) };
+                if matches!(kind, ButtonKind::Navigation { icon: Some(NavigationIcon::Computer), .. }) && !palette.high_contrast {
+                    // A saved endpoint alone carries no online state.
+                    let tile = RECT { left: icon_left, top: middle - self.scale(10), right: icon_left + self.scale(21), bottom: middle + self.scale(11) };
+                    solid_shape(dc, &tile, self.scale(8), rgb(0x73767D));
+                    self.draw_icon(dc, icon, icon_left + self.scale(3), middle - self.scale(7), rgb(0xFFFFFF));
+                    text_bounds.left = tile.right + self.scale(8);
+                } else {
+                    self.draw_icon(dc, icon, icon_left, middle - self.scale(7), icon_color);
+                    text_bounds.left = icon_left + if align == DT_CENTER { icon_and_gap } else { self.scale(23) };
+                }
                 DT_LEFT
             } else {
                 align
@@ -770,11 +788,6 @@ impl Theme {
                 let mid = (bounds.left + bounds.right) / 2;
                 let underline = RECT { left: mid - width / 2, right: mid - width / 2 + width, top: bounds.bottom - self.scale(2), bottom: bounds.bottom };
                 solid_shape(dc, &underline, 0, palette.primary);
-            }
-            if matches!(kind, ButtonKind::Navigation { icon: Some(NavigationIcon::Computer), .. }) && pressed && !palette.high_contrast {
-                let indicator =
-                    RECT { left: bounds.left, top: bounds.top + self.scale(6), right: bounds.left + self.scale(2), bottom: bounds.bottom - self.scale(6) };
-                solid_shape(dc, &indicator, self.scale(2), palette.primary);
             }
             if focused {
                 let inset = self.scale(3);
@@ -987,22 +1000,24 @@ mod tests {
     fn palettes_match_macos_desk_palette_tokens() {
         let light = Palette::light();
         assert!(!light.dark);
-        assert_eq!(light.surfaces[Surface::Canvas as usize], rgb(0xF5F7FB));
-        assert_eq!(light.surfaces[Surface::Sidebar as usize], rgb(0xF1F5FB));
+        assert_eq!(light.surfaces[Surface::Canvas as usize], rgb(0xFCFCFD));
+        assert_eq!(light.surfaces[Surface::Sidebar as usize], rgb(0xF5F5F6));
         assert_eq!(light.surfaces[Surface::Card as usize], rgb(0xFFFFFF));
-        assert_eq!(light.surfaces[Surface::Hairline as usize], rgb(0xE2E9F2));
-        assert_eq!(light.text[TextTone::Ink as usize], rgb(0x17253A));
-        assert_eq!(light.primary, rgb(0x1D5ACA));
-        assert_eq!(light.danger, rgb(0xA8273C));
+        assert_eq!(light.surfaces[Surface::Hairline as usize], rgb(0xE5E5E7));
+        assert_eq!(light.text[TextTone::Ink as usize], rgb(0x1D1D1F));
+        assert_eq!(light.sidebar_selection, rgb(0xDFDFE1));
+        assert_eq!(light.primary, rgb(0x0965C9));
+        assert_eq!(light.danger, rgb(0xB12834));
 
         let dark = Palette::dark();
         assert!(dark.dark);
-        assert_eq!(dark.surfaces[Surface::Canvas as usize], rgb(0x1B1E30));
-        assert_eq!(dark.surfaces[Surface::Sidebar as usize], rgb(0x202337));
-        assert_eq!(dark.surfaces[Surface::Card as usize], rgb(0x23263A));
-        assert_eq!(dark.surfaces[Surface::Hairline as usize], rgb(0x373C56));
-        assert_eq!(dark.text[TextTone::Ink as usize], rgb(0xEFF1FA));
-        assert_eq!(dark.primary, rgb(0x215AAA));
+        assert_eq!(dark.surfaces[Surface::Canvas as usize], rgb(0x1C1C1E));
+        assert_eq!(dark.surfaces[Surface::Sidebar as usize], rgb(0x242426));
+        assert_eq!(dark.surfaces[Surface::Card as usize], rgb(0x262628));
+        assert_eq!(dark.surfaces[Surface::Hairline as usize], rgb(0x3E3E42));
+        assert_eq!(dark.text[TextTone::Ink as usize], rgb(0xF5F5F7));
+        assert_eq!(dark.sidebar_selection, rgb(0x424245));
+        assert_eq!(dark.primary, rgb(0x095FC0));
         assert_eq!(dark.danger, rgb(0xFF9DAB));
         assert_ne!(dark.surfaces[Surface::Card as usize], dark.text[TextTone::Ink as usize]);
     }

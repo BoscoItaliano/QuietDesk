@@ -514,17 +514,17 @@ impl Workspace {
         add(
             Area::Sidebar,
             &[
-                (sidebar_title, 0, "QuietDesk", 46, 17, -12, 27),
-                (Button, NEW_CONNECTION, L::new_connection.text(), 12, 56, -12, 34),
-                (Button, NAV_DEVICES, L::all_devices.text(), 8, 109, -8, 33),
-                (Button, NAV_SHARING, L::sharing.text(), 8, 145, -8, 33),
-                (Button, NAV_NETWORK, L::network.text(), 8, 181, -8, 33),
-                (Button, NAV_SETTINGS, L::settings.text(), 8, 217, -8, 33),
-                (Button, NAV_ACCOUNT, L::account.text(), 8, 253, -8, 33),
-                (sidebar_hint, 0, L::recent_devices.text(), 18, 307, -12, 20),
-                (sidebar_hint, EMPTY_RECENT, L::no_saved_devices.text(), 18, 340, -12, 22),
-                (List, RECENT, "", 8, 333, -8, -49),
-                (sidebar_hint, SHARING_SUMMARY, L::share_inactive.text(), 32, -29, -12, 20),
+                (sidebar_title, 0, "QuietDesk", 50, 20, -14, 24),
+                (Button, NEW_CONNECTION, L::new_connection.text(), 14, 54, -14, 36),
+                (sidebar_hint, 0, L::saved_devices.text(), 20, 105, -14, 19),
+                (sidebar_hint, EMPTY_RECENT, L::no_saved_devices.text(), 20, 137, -14, 22),
+                (List, RECENT, "", 12, 127, -12, -246),
+                (Button, NAV_DEVICES, L::all_devices.text(), 12, -228, -12, 34),
+                (Button, NAV_SHARING, L::sharing.text(), 12, -192, -12, 34),
+                (Button, NAV_NETWORK, L::network.text(), 12, -156, -12, 34),
+                (Button, NAV_ACCOUNT, L::account.text(), 12, -120, -12, 34),
+                (Button, NAV_SETTINGS, L::settings.text(), 12, -84, -12, 34),
+                (sidebar_hint, SHARING_SUMMARY, L::share_inactive.text(), 36, -34, -14, 19),
             ],
         )?;
         add(
@@ -1371,7 +1371,7 @@ impl Workspace {
             let font = self.theme.borrow().font(control.kind.font());
             unsafe { SendMessageW(control.window, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1))) };
             if matches!(control.kind, Kind::List | Kind::DeviceList) {
-                let height = self.theme.borrow().scale(if matches!(control.kind, Kind::List) { 34 } else { DEVICE_ROW_HEIGHT });
+                let height = self.theme.borrow().scale(if matches!(control.kind, Kind::List) { 36 } else { DEVICE_ROW_HEIGHT });
                 unsafe { SendMessageW(control.window, LB_SETITEMHEIGHT, Some(WPARAM(0)), Some(LPARAM(height as isize))) };
             }
             if matches!(control.kind, Kind::Combo | Kind::PolicyCombo) {
@@ -1663,12 +1663,12 @@ impl Workspace {
         let client = self.client_rect();
         theme.fill(dc, &client, Surface::Canvas);
         let sidebar = theme.scale(SIDEBAR_WIDTH);
-        theme.fill(dc, &RECT { right: sidebar, bottom: client.bottom, ..Default::default() }, Surface::Sidebar);
-        theme.fill(dc, &RECT { left: sidebar - 1, right: sidebar, bottom: client.bottom, ..Default::default() }, Surface::Hairline);
-        theme.app_mark(dc, theme.scale(15), theme.scale(17));
-        theme.sharing_indicator(dc, theme.scale(15), client.bottom - theme.scale(24), self.sharing_active.get());
-        for line in [theme.scale(295), client.bottom - theme.scale(43)] {
-            theme.fill(dc, &RECT { left: theme.scale(13), top: line, right: sidebar - theme.scale(13), bottom: line + 1 }, Surface::Hairline);
+        let inset = theme.scale(6);
+        theme.sidebar(dc, &RECT { left: inset, top: inset, right: sidebar - inset, bottom: client.bottom - inset });
+        theme.app_mark(dc, theme.scale(20), theme.scale(19));
+        theme.sharing_indicator(dc, theme.scale(21), client.bottom - theme.scale(29), self.sharing_active.get());
+        for line in [client.bottom - theme.scale(237), client.bottom - theme.scale(44)] {
+            theme.fill(dc, &RECT { left: theme.scale(18), top: line, right: sidebar - theme.scale(18), bottom: line + 1 }, Surface::Hairline);
         }
         let (left, width) = Self::page_geometry(&theme, client.right);
         let page = self.page.get();
@@ -1738,6 +1738,11 @@ impl Workspace {
                 theme.draw_icon(dc, NavigationIcon::Computer, at(18), y(279), theme.color(TextTone::Muted));
                 theme.draw_icon(dc, NavigationIcon::Keyboard, at(18), y(314), theme.color(TextTone::Muted));
                 box_at(Area::Page(page), y(433), y(483));
+                for index in 1..4 {
+                    let (slot, _) = HomeGrid::slot(width, theme.scale(8), theme.scale(6), index, 4);
+                    let x = left + slot - theme.scale(3);
+                    theme.fill(dc, &RECT { left: x, top: y(448), right: x + 1, bottom: y(468) }, Surface::Hairline);
+                }
             }
             Page::DraftDisplay | Page::DraftTransport => full(198, 242),
             Page::Sharing => {
@@ -1954,6 +1959,7 @@ impl Workspace {
             NAV_NETWORK => nav(page.is_network(), Some(NavigationIcon::Network)),
             NAV_ACCOUNT => nav(page == Page::Account, Some(NavigationIcon::Account)),
             NAV_SETTINGS => nav(page.is_settings(), Some(NavigationIcon::Settings)),
+            LAN_DISCOVER | LAN_WAKE | MANUAL_RELAY | SYSTEM_CLIENT => ButtonKind::Tool { selected: false, icon: None },
             HOME_ID => ButtonKind::Link,
             HOME_SHARE if self.sharing_requested.get() => ButtonKind::Danger,
             HOME_SHARE => ButtonKind::Secondary,
@@ -1995,14 +2001,12 @@ impl Workspace {
             COPY_CODE | NEW_CODE | UPDATE_NOTES | TAILSCALE_LOGOUT | HEADSCALE_LOGOUT | TAILSCALE_COPY | HEADSCALE_COPY | TAILSCALE_DISABLE
             | HEADSCALE_DISABLE | HEADSCALE_SAVE | CONTINUE_CONNECTION | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | CANCEL_CONNECTION | DETAIL_EDIT
             | DETAIL_MENU | DETAIL_SETTINGS | OPEN_DEVICE | PRIVACY_SHARING | DIAGNOSTIC_EXPORT | ABOUT | MANAGE_RECORDS | AUTHORIZED_DEVICES
-            | SYSTEM_CLIENT | HOST_SESSION_TOOLS | RESTART_AS_ADMIN | ACCOUNT_PROBE | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN | ACCOUNT_CODE_LOGIN
-            | ACCOUNT_CANCEL_LOGIN | ACCOUNT_RENAME | ACCOUNT_REMOVE | ACCOUNT_ENROLL | ACCOUNT_LOOKUP | ACCOUNT_WEB | ACCOUNT_LOGOUT | ACCOUNT_REGISTER
-            | ACCOUNT_RESET | ACCOUNT_FILES | ACCOUNT_MAPPING | ACCOUNT_NOTES | ID_OPEN | ID_CANCEL | ID_COPY_NID | ID_TOGGLE_CODE | ID_COPY_CODE
-            | ID_REFRESH | ID_SET_FIXED | ID_CLEAR_FIXED | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_VISIT_REPORT => {
-                ButtonKind::Secondary
-            }
+            | HOST_SESSION_TOOLS | RESTART_AS_ADMIN | ACCOUNT_PROBE | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN | ACCOUNT_CODE_LOGIN | ACCOUNT_CANCEL_LOGIN
+            | ACCOUNT_RENAME | ACCOUNT_REMOVE | ACCOUNT_ENROLL | ACCOUNT_LOOKUP | ACCOUNT_WEB | ACCOUNT_LOGOUT | ACCOUNT_REGISTER | ACCOUNT_RESET
+            | ACCOUNT_FILES | ACCOUNT_MAPPING | ACCOUNT_NOTES | ID_OPEN | ID_CANCEL | ID_COPY_NID | ID_TOGGLE_CODE | ID_COPY_CODE | ID_REFRESH
+            | ID_SET_FIXED | ID_CLEAR_FIXED | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_VISIT_REPORT => ButtonKind::Secondary,
             ACCOUNT_TEAM | ACCOUNT_BOOK_EDIT | ACCOUNT_BOOK_GROUPS | SHARE_PASSWORD => ButtonKind::Secondary,
-            OUTBOUND_PROXY | APP_LANGUAGE | CLEAR_INCIDENT | MANUAL_RELAY | LAN_DISCOVER | LAN_WAKE => ButtonKind::Secondary,
+            OUTBOUND_PROXY | APP_LANGUAGE | CLEAR_INCIDENT => ButtonKind::Secondary,
             MACHINE_DISABLE | MACHINE_RESERVE | MACHINE_DEVICE | MACHINE_LOOKUP | MACHINE_CONFIRM | MACHINE_REVOKE | MACHINE_UNATTENDED => {
                 ButtonKind::Secondary
             }

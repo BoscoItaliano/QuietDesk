@@ -75,6 +75,7 @@ messages! {
     code_pending: "待配置", "Not configured";
     network: "网络与线路", "Networks";
     account: "账号", "Account";
+    saved_devices: "设备记录", "Saved devices";
     no_saved_devices: "暂无已保存的设备", "No saved devices";
     about: "关于", "About";
     devices_crumb: "设备记录  /  全部设备", "Devices  /  All devices";
@@ -82,9 +83,9 @@ messages! {
     detail_crumb: "设备记录  /  设备详情", "Devices  /  Device details";
     connection_crumb: "远程桌面", "Remote desktop";
     options_crumb: "设备记录  /  连接选项", "Devices  /  Connection options";
-    external_protocol: "外部协议连接…", "External protocol…";
+    external_protocol: "外部协议连接…", "Protocols…";
     manual_relay: "手动中继…", "Manual relay…";
-    lan_discover: "发现局域网设备…", "Find LAN devices…";
+    lan_discover: "发现局域网设备…", "Scan LAN…";
     lan_wake: "局域网唤醒…", "Wake on LAN…";
     builtin_network_hint: "自动识别 Tailscale 和 Headscale 地址。", "Detects Tailscale and Headscale addresses.";
     host_quality: "默认画质", "Quality";

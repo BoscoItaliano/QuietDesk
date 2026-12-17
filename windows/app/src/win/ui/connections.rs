@@ -10,7 +10,7 @@ impl Main {
             return false;
         }
         self.selected_record.set(Some(index));
-        self.message(RECENT, LB_SETCURSEL, if index < 3 { index } else { usize::MAX }, 0);
+        self.message(RECENT, LB_SETCURSEL, index, 0);
         let row = self.table_records.borrow().iter().position(|stored| *stored == index);
         device_table::select(self.item(DEVICE_TABLE), row);
         self.refresh_device_heading();

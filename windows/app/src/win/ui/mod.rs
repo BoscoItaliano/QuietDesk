@@ -373,12 +373,12 @@ impl Main {
 
     fn refresh_recent(&self, selection: Option<&Connection>) {
         self.message(RECENT, LB_RESETCONTENT, 0, 0);
-        for connection in self.settings.connections.iter().take(3) {
+        for connection in &self.settings.connections {
             self.message(RECENT, LB_ADDSTRING, 0, wide(&device_display_name(&connection.name)).as_ptr() as isize);
         }
         let selected = selection.and_then(|selected| self.settings.connections.iter().position(|connection| same_saved_record(connection, selected)));
         self.selected_record.set(selected);
-        self.message(RECENT, LB_SETCURSEL, selected.filter(|index| *index < 3).unwrap_or(usize::MAX), 0);
+        self.message(RECENT, LB_SETCURSEL, selected.unwrap_or(usize::MAX), 0);
         self.refresh_device_list();
         self.refresh_device_heading();
         if selected.is_none() && self.workspace.page() == Page::Detail {
