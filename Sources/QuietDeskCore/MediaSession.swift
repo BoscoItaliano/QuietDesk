@@ -40,6 +40,14 @@ package struct MediaDatagramChallenges {
 
     package init() {}
 
+    // A few lost challenges or echoes can exhaust the entire liveness
+    // window. Retry sooner on an established path, only while a pong is
+    // overdue. Verification, nonce expiry and the fallback deadline stay fixed.
+    package static func keepaliveInterval(activeUDP: Bool, pongAge: TimeInterval, roundTrip: TimeInterval) -> TimeInterval {
+        guard activeUDP, pongAge >= min(0.6, max(0.36, roundTrip * 2)), pongAge < lifetime else { return 0.2 }
+        return 0.075
+    }
+
     package mutating func sent(_ nonce: Data, at now: TimeInterval) {
         outstanding.removeAll { now - $0.sentAt >= Self.lifetime }
         if outstanding.count == Self.maximumOutstanding { outstanding.removeFirst() }
@@ -2568,11 +2576,17 @@ public final class MediaSession: @unchecked Sendable {
             resetReferenceAttempt()
             requestRecovery(mediaFailure: true)
         }
-        if udpPeer != nil, SessionClock.uptime - lastPingAt >= (transaction?.awaitingLiveness == true ? Self.fastRequestInterval : 0.2) { sendPing() }
+        let pongAge = mediaTime - max(lastPongAt, livenessResumedAt)
+        if udpPeer != nil {
+            let interval = transaction?.awaitingLiveness == true ? Self.fastRequestInterval
+                : MediaDatagramChallenges.keepaliveInterval(activeUDP: udpVerified && active?.path == .udp,
+                                                             pongAge: pongAge, roundTrip: roundTrip)
+            if uptime - lastPingAt >= interval { sendPing() }
+        }
         if side == .viewer, let pending = transaction, pending.fast, pending.path == .udp, !pending.hostReady,
            pending.stage == .ready, receiver?.pendingFrameCount == 0, pending.requestSends < Self.maximumFastRequests,
            uptime - pending.requestSentAt >= Self.fastRequestInterval { sendFastRequest() }
-        if side == .host, udpVerified, mediaTime - max(lastPongAt, livenessResumedAt) >= 1 {
+        if side == .host, udpVerified, pongAge >= 1 {
             udpVerified = false
             refreshInteractiveDatagramAvailability()
             udpPeer?.close("媒体路径保活超时")

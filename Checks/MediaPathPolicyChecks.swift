@@ -461,6 +461,40 @@ func runMediaPathPolicyChecks() {
         try check(policy.probeFailed(id: id, now: 0.5).isEmpty, "Stale probe failure interrupted active media")
     }
 
+    run("UDP probes retry missed echoes only before the active path expires") {
+        func interval(_ age: TimeInterval, active: Bool = true, rtt: TimeInterval = 0.04) -> TimeInterval {
+            MediaDatagramChallenges.keepaliveInterval(activeUDP: active, pongAge: age, roundTrip: rtt)
+        }
+        try check(interval(0.35) == 0.2 && interval(0.55, active: false) == 0.2
+                  && interval(0.4, rtt: 0.25) == 0.2 && interval(1) == 0.2,
+                  "Healthy, unverified, slow or expired paths increased probe traffic")
+        var path = try udp()
+        path.receivedPong(epoch: path.epoch, now: 1)
+        var challenges = MediaDatagramChallenges()
+        var sent = 0
+        var attempts = 0
+        var echoed: TimeInterval?
+        for tick in 1...99 {
+            let age = Double(tick) / 100
+            guard Double(tick - sent) / 100 >= interval(age) else { continue }
+            sent = tick
+            let nonce = Data([UInt8(tick)])
+            challenges.sent(nonce, at: 1 + age)
+            attempts += 1
+            if attempts <= 4 { continue }
+            let now = 1 + age + 0.04
+            guard challenges.answer(nonce, at: now) != nil else { throw CheckFailure("Timely echo rejected") }
+            path.receivedPong(epoch: path.epoch, now: now)
+            echoed = now
+            break
+        }
+        try check((echoed ?? 2) < 2 && path.tick(now: 2).isEmpty && interval(0.01) == 0.2,
+                  "Four missing echoes displaced live UDP or kept probes accelerated")
+        let epoch = path.epoch
+        try check(path.tick(now: (echoed ?? 2) + 1.001) == [.selectPath(.tcp, epoch: epoch + 1, reason: .noPong)],
+                  "Unanswered retries prolonged a real outage")
+    }
+
     run("UDP liveness uses pongs while static frames and pause do not create media failures") {
         var policy = try udp()
         for time in 1...20 {
