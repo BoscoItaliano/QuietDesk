@@ -18,6 +18,8 @@ struct ScreenScrollRateControl {
     private var sampledBytes = 0.0
     private var active = false
     private var peakShift = 0
+    private var hasStillSample = false
+    private var onset: Double?
     private(set) var patchHint: (shift: Int, frameBudget: Int)?
 
     mutating func reset() {
@@ -28,7 +30,33 @@ struct ScreenScrollRateControl {
         sampledBytes = 0
         active = false
         peakShift = 0
+        hasStillSample = false
+        onset = nil
         patchHint = nil
+    }
+
+    // Keep only the strips of the last refinement. Its size and duration are
+    // deliberately excluded from the cost of the gesture that follows it.
+    mutating func prime(_ image: CVPixelBuffer, at time: Double, fps: Int, still: Bool) {
+        let compare = hasStillSample && !still
+        reset()
+        let width = CVPixelBufferGetWidth(image), height = CVPixelBufferGetHeight(image)
+        guard time.isFinite, fps >= 30, height >= Self.rows * 2, width * height >= 1920 * 1080,
+              sample(image, format: CVPixelBufferGetPixelFormatType(image), width: width, height: height) else { return }
+        if compare {
+            let shift = translation()
+            if abs(shift) >= max(8, Int(Double(height) * 0.45 / Double(fps))) {
+                direction = shift.signum()
+                peakShift = abs(shift)
+                matchingFrames = 1
+            }
+        }
+        swap(&previous, &current)
+        hasStillSample = still
+        if !still {
+            lastTime = time
+            onset = time
+        }
     }
 
     mutating func limit(for image: CVPixelBuffer, at time: Double, settings: StreamSettings,
@@ -40,8 +68,8 @@ struct ScreenScrollRateControl {
             return nil
         }
         let format = CVPixelBufferGetPixelFormatType(image)
-        // Reserve more bits for H.264 and full chroma. Never cut more than half
-        // the selected rate, or cross the viewer's readable bits/pixel floor.
+        // Reserve more bits for H.264 and full chroma. Sustained scrolling
+        // keeps at least half the selected rate and the readable bits/pixel floor.
         let factor = codec == .hevc && format != kCVPixelFormatType_32BGRA ? 1.0 : 1.5
         let floor = Double(width * height) * Double(fps) * MediaQualityPolicy.minimumBitsPerPixel * factor / 1_000_000
         let target = max((settings.megabits + 1) / 2, Int(ceil(floor)))
@@ -54,7 +82,8 @@ struct ScreenScrollRateControl {
             swap(&previous, &current)
             lastTime = time
         }
-        guard let lastTime, time > lastTime, time - lastTime <= 0.05 else {
+        let maximumGap = active ? max(0.05, 2.2 / Double(fps)) : 0.05
+        guard let lastTime, time > lastTime, time - lastTime <= maximumGap else {
             reset()
             return nil
         }
@@ -70,7 +99,7 @@ struct ScreenScrollRateControl {
             if continuingPatches { patchHint = (shift, frameBudget) }
             return nil
         }
-        if direction != shift.signum() { reset() }
+        if direction != 0 && direction != shift.signum() { reset() }
         direction = shift.signum()
         peakShift = max(peakShift, abs(shift))
         // A reversal during an established run still has a verified base.
@@ -92,6 +121,11 @@ struct ScreenScrollRateControl {
         // The text fixture costs roughly one compressed byte per 11 new
         // pixels. Leave faster motion to HEVC; real patches still have to fit.
         patchHint = active && peakShift * width <= 11 * frameBudget ? (shift, frameBudget) : nil
+        // A just-refined screen can have a large unused encoder budget. Spend
+        // at most 200 ms near the readability floor on verified fast motion.
+        if active, let onset, time - onset < 0.2 {
+            return max((settings.megabits + 5) / 6, Int(ceil(floor)))
+        }
         return active ? target : nil
     }
 

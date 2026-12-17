@@ -1292,6 +1292,61 @@ private struct VideoPipelineChecks {
             }
         }
 
+        run("Motion after refinement requires two translations and expires its onset limit") {
+            let settings = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: 12)
+            for bgra in [false, true] {
+                var control = ScreenScrollRateControl()
+                func image(_ offset: Int) throws -> CVPixelBuffer {
+                    try scrollingPixels(offset: offset, width: 1920, height: 1080, bgra: bgra)
+                }
+                func begin() throws {
+                    control.prime(try image(0), at: 0, fps: 30, still: true)
+                    control.prime(try image(36), at: 2, fps: 30, still: false)
+                }
+                func next(_ tick: Int, _ offset: Int, bytes: Int = 40_000) throws -> Int? {
+                    control.limit(for: try image(offset), at: 2 + Double(tick) / 30, settings: settings,
+                                  codec: .hevc, previousFrameBytes: bytes)
+                }
+                try begin()
+                let cheap = try next(1, 72, bytes: 500)
+                try begin()
+                let reverse = try next(1, 0)
+                try begin()
+                let still = try next(1, 36)
+                try require(cheap == nil && reverse == nil && still == nil, "Unverified onset lowered detail")
+                try begin()
+                for tick in [1, 2, 4, 5, 6, 7] {
+                    let limit = try next(tick, (tick + 1) * 36)
+                    try require(limit == (tick < 6 ? 2 : 6), "Initial cap did not expire into sustained scrolling")
+                }
+                let stopped = try next(8, 288)
+                try require(stopped == nil && control.patchHint == nil, "Stop retained a temporary limit")
+            }
+        }
+
+        run("Full-chroma motion sheds excess burst credit after stillness and restores it after scrolling") {
+            guard VideoEncoder.hardwareHEVC444Available else { return }
+            var bytes: Int?
+            let encoder = try VideoEncoder(width: 1920, height: 1080, settings: .init(framesPerSecond: 30, megabits: 12),
+                                           codec: .hevc, chromaSubsampling: .yuv444, screenRateLimits: true) { session, key, value in
+                let status = VTSessionSetProperty(session, key: key, value: value)
+                if status == noErr, key == kVTCompressionPropertyKey_DataRateLimits {
+                    bytes = (value as? [NSNumber])?.first?.intValue
+                }
+                return status
+            }
+            defer { encoder.stop() }
+            for i in 0...9 {
+                let image = try scrollingPixels(offset: min(i, 8) * 36, width: 1920, height: 1080, bgra: true)
+                try encoder.encode(image, time: CMTime(value: i == 0 ? 0 : Int64(60 + i), timescale: 30),
+                                   sequence: UInt32(i + 1), refinementPass: i == 0 ? 1 : nil,
+                                   previousScreenFrameBytes: i > 1 ? 40_000 : nil, paceScreenMotion: true)
+                if i == 2 { try require(bytes == 150_000, "Onset retained the full burst allowance") }
+                if i == 8 { try require(bytes == 900_000, "Motion retained the onset limit") }
+            }
+            try require(bytes == 1_800_000 && encoder.scrollBitrateLimit == nil, "Stop did not restore the original allowance")
+        }
+
         run("Scroll rate leaves recovery, backlog, live changes and still-frame sharpening independent") {
             var rates: [Int] = []
             var rejectLimitsOnce = false
@@ -1408,6 +1463,11 @@ private struct VideoPipelineChecks {
                         "Gap resurfaced on the first predictive frame")
             let still = clock.next(CMTime(value: 92, timescale: 30), limitGapAt: nil)
             try require(still == CMTime(value: 32, timescale: 30), "Static refinement lost elapsed time")
+            let motion = clock.next(CMTime(value: 152, timescale: 30), limitGapAt: 30)
+            let jitter = CMTime(value: 38, timescale: 1000)
+            let next = clock.next(CMTimeAdd(CMTime(value: 152, timescale: 30), jitter), limitGapAt: 30)
+            try require(motion == CMTimeAdd(still, t) && next == CMTimeAdd(motion, jitter),
+                        "Motion inherited idle time or compressed capture jitter")
         }
 
         run("Screen recovery IDR and its refinement decode at the negotiated chroma") {

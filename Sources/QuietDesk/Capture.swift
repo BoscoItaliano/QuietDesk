@@ -2381,6 +2381,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         do {
             let frameBuffer = try watermark?.apply(to: latest.0) ?? latest.0
             let previous = allowsStaticRefinement && qualityProbeUntil == nil ? previousScreenFrame : nil
+            let adaptiveScreen = allowsStaticRefinement && !recordingRequested && qualityProbeUntil == nil
             if referencesNegotiated && frame.forceKeyFrame { encoder.enableLongTermReferences() }
             try encoder.encode(frameBuffer, time: presentationTime, sequence: frame.sequence,
                                forceKeyFrame: frame.forceKeyFrame,
@@ -2388,8 +2389,8 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                                previousScreenFrameBytes: previous?.bytes,
                                scrollReferenceSequence: scrollPatchesNegotiated && !recordingRequested ? previous?.sequence : nil,
                                refreshReference: refreshReference,
-                               recoveryFrame: frameFlow.mediaHold && frame.sequence > 1 && allowsStaticRefinement
-                                   && !recordingRequested && qualityProbeUntil == nil)
+                               recoveryFrame: frameFlow.mediaHold && frame.sequence > 1 && adaptiveScreen,
+                               paceScreenMotion: adaptiveScreen)
             if encoder.scrollBitrateLimit != nil { refinement.noteScroll() }
             diagnostics?.record(.encodeSubmit, since: submitTiming, kind: .video, identifier: UInt64(frame.sequence))
         } catch {

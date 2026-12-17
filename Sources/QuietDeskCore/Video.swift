@@ -16,7 +16,10 @@ struct ScreenCompressionClock {
         if let previous, let fps, fps > 0 {
             let gap = CMTimeSubtract(time, previous)
             let step = CMTime(value: 1, timescale: CMTimeScale(fps))
-            if gap > step { skipped = CMTimeAdd(skipped, CMTimeSubtract(gap, step)) }
+            // Leave ordinary capture jitter alone. Only discard credit for missed frames.
+            if gap > CMTimeMultiplyByRatio(step, multiplier: 3, divisor: 2) {
+                skipped = CMTimeAdd(skipped, CMTimeSubtract(gap, step))
+            }
         }
         return skipped == .zero ? time : CMTimeSubtract(time, skipped)
     }
@@ -429,7 +432,18 @@ public final class VideoEncoder {
         guard limit != scrollBitrateLimit else { return }
         do {
             let rate = limit ?? effectiveBitrate(configuredSettings.megabits)
-            try updateProperties { try self.setBitrate(rate, using: $0) }
+            // Only the short post-refinement phase can request less than half.
+            // Full chroma can spend almost an entire second of credit at once.
+            // Keep the average target, but halve that credit during onset.
+            let onset = limit != nil && chromaSubsampling == .yuv444 && rate < (configuredSettings.megabits + 1) / 2
+            try updateProperties { set in
+                if onset {
+                    try set(kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: rate * 1_000_000))
+                    try set(kVTCompressionPropertyKey_DataRateLimits, [Self.dataRateLimitBytes(megabits: rate) / 2, 1] as CFArray)
+                } else {
+                    try self.setBitrate(rate, using: set)
+                }
+            }
             scrollBitrateLimit = limit
         } catch {
             // After a successful rollback, skip further reductions. If the
@@ -469,7 +483,7 @@ public final class VideoEncoder {
     public func encode(_ buffer: CVPixelBuffer, time: CMTime, sequence: UInt32, forceKeyFrame: Bool = false,
                        refinementPass: Int? = nil, previousScreenFrameBytes: Int? = nil,
                        scrollReferenceSequence: UInt32? = nil, refreshReference: Bool = false,
-                       recoveryFrame: Bool = false) throws {
+                       recoveryFrame: Bool = false, paceScreenMotion: Bool = false) throws {
         guard let session else { throw DeskError.invalid("编码器已停止") }
         if let previous = recoveryQPToRestore {
             try set(kVTCompressionPropertyKey_MinAllowedFrameQP, previous, on: session)
@@ -486,8 +500,14 @@ public final class VideoEncoder {
             }
             scrollPatches = ScreenScrollPatchEncoder()
         }
+        let fps = configuredSettings.framesPerSecond
+        let paceMotion = paceScreenMotion && screenRateLimits && codec == .hevc && !main10PQ && fps >= 30
+            && !forceKeyFrame && !refreshReference && CVPixelBufferGetWidth(buffer) * CVPixelBufferGetHeight(buffer) >= 1920 * 1080
         if let pass = refinementPass, !forceKeyFrame, !videoSendBacklogLimited {
             resetScrollRate()
+            if paceMotion {
+                scrollControl.prime(buffer, at: time.seconds, fps: fps, still: true)
+            }
             let boost = Self.refinementParameters(for: configuredSettings, pass: pass)
             _ = writeProperty(session, kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: boost.expectedFPS))
             _ = writeProperty(session, kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: boost.megabits * 1_000_000))
@@ -507,6 +527,11 @@ public final class VideoEncoder {
                 self.qualityToRestore = nil
             }
             refinementBoostActive = false
+            if paceMotion && !videoSendBacklogLimited {
+                scrollControl.prime(buffer, at: time.seconds, fps: fps, still: false)
+            } else {
+                scrollControl.reset()
+            }
         } else {
             try updateScrollRate(buffer, time: time, previousFrameBytes: forceKeyFrame || refreshReference ? nil : previousScreenFrameBytes)
         }
@@ -535,8 +560,8 @@ public final class VideoEncoder {
         if recovering {
             try prepareRecoveryPicture(session, pixels: CVPixelBufferGetWidth(buffer) * CVPixelBufferGetHeight(buffer))
         }
-        let timestamp = screenRateLimits
-            ? compressionClock.next(time, limitGapAt: recovering ? configuredSettings.framesPerSecond : nil) : time
+        let limitGap = recovering || (paceMotion && refinementPass == nil)
+        let timestamp = screenRateLimits ? compressionClock.next(time, limitGapAt: limitGap ? fps : nil) : time
         let status = VTCompressionSessionEncodeFrame(session, imageBuffer: buffer, presentationTimeStamp: timestamp,
             duration: .invalid, frameProperties: properties,
             sourceFrameRefcon: UnsafeMutableRawPointer(bitPattern: UInt(sequence)), infoFlagsOut: nil)
