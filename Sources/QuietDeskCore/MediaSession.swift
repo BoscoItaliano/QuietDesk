@@ -98,6 +98,12 @@ public final class MediaSession: @unchecked Sendable {
     public var onReliableData: ((Message) -> Void)?
     public var onCursorPosition: ((CursorPosition) -> Void)?
     public var onInteractiveInput: ((RemoteInput) -> Void)?
+    /// Host: sequenced inputs, once each and in order. Setting it lets the host negotiate reliableInputV1.
+    public var onReliableInput: ((RemoteInput) -> Void)?
+    /// Host: shared with the control connection's input handler. Set before `start`.
+    public var reliableInputReceiver = ReliableInputReceiver()
+    /// Viewer: whether keys, clicks and scrolls currently leave on the datagram path.
+    public var onReliableInputPath: ((Bool) -> Void)?
     public var onAudioPacket: ((RemoteAudioPacket) -> Void)?
     public var onReduceLoad: ((MediaBottleneck) -> Void)?
     public var onSample: ((MediaPathSample) -> Void)?
@@ -240,6 +246,12 @@ public final class MediaSession: @unchecked Sendable {
     private static let audioPacketDatagramKind: UInt8 = 9
     private static let blockFECDatagramKind: UInt8 = 10
     private static let recoveryRequestDatagramKind: UInt8 = 11
+    private static let reliableInputDatagramKind: UInt8 = 12
+    private static let reliableInputAcknowledgementDatagramKind: UInt8 = 13
+    private var reliableInputNegotiated = false
+    private var reliableInputEnabled = false // Guarded by interactiveDatagramLock.
+    private var reliableInputSender = ReliableInputSender(maximumDatagramBytes: MediaFragment.maximumDatagramBytes)
+    private var reportedReliableInputPath = false
     private var alternateRequested = false
     private var alternateProbePending = false
     private var alternateRetryDeferred = false
@@ -414,7 +426,8 @@ public final class MediaSession: @unchecked Sendable {
                                               fecFragmentLimit: BlockFECPlanner.maximumProtectedFrameFragments,
                                               fastRecovery: true,
                                               scrollPatchV1: self.acceptsScrollPatches ? true : nil,
-                                              peerAssistV1: self.relayRoutingEnabled && self.udpEnabled ? true : nil))
+                                              peerAssistV1: self.relayRoutingEnabled && self.udpEnabled ? true : nil,
+                                              reliableInputV1: true))
                 self.onState?("正在优化传输")
             }
         }
@@ -522,6 +535,48 @@ public final class MediaSession: @unchecked Sendable {
             self.control.send(Message(.input, encoded))
         }
         return true
+    }
+
+    /// Viewer: takes a key, click, scroll or gesture once reliableInputV1 is negotiated. False leaves it to the caller.
+    @discardableResult
+    public func sendReliableInput(_ input: RemoteInput) -> Bool {
+        guard side == .viewer, input.kind != .switchInputSource,
+              interactiveDatagramLock.withLock({ reliableInputEnabled }) else { return false }
+        queue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            let now = SessionClock.now
+            guard let outputs = try? self.reliableInputSender.send(input, now: now, datagramsAvailable: self.reliableInputDatagramsAvailable) else { return }
+            self.perform(outputs)
+        }
+        return true
+    }
+
+    /// Viewer: sends a control message that must not overtake inputs still waiting on the datagram path.
+    public func sendAfterReliableInput(_ message: Message) {
+        queue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.perform(self.reliableInputSender.handOff())
+            self.control.send(message)
+        }
+    }
+
+    private var reliableInputDatagramsAvailable: Bool {
+        reliableInputNegotiated && interactiveDatagramLock.withLock { interactiveDatagramAvailable }
+    }
+
+    private func perform(_ outputs: [ReliableInputSender.Output]) {
+        for output in outputs {
+            switch output {
+            case .datagram(let body):
+                guard let peer = udpPeer else { continue }
+                var packet = Data(capacity: 1 + body.count)
+                packet.append(Self.reliableInputDatagramKind); packet.append(body)
+                _ = sendDatagram(packet, using: peer)
+            case .control(let input): control.send(Message(.input, input))
+            }
+        }
+        let path = reliableInputSender.usesDatagrams
+        if path != reportedReliableInputPath { reportedReliableInputPath = path; onReliableInputPath?(path) }
     }
 
     @discardableResult
@@ -820,6 +875,8 @@ public final class MediaSession: @unchecked Sendable {
             relayRoutingNegotiated = relayRoutingEnabled && value.relayRouting == true
             peerAssistV1Negotiated = relayRoutingNegotiated && value.peerAssistV1 == true
             datagramInteractiveNegotiated = value.datagramInteractive == true
+            reliableInputNegotiated = datagramInteractiveNegotiated && value.reliableInputV1 == true && onReliableInput != nil
+            interactiveDatagramLock.withLock { reliableInputEnabled = reliableInputNegotiated }
             dynamicFrameWindowNegotiated = value.dynamicFrameWindow == true
             #if os(macOS)
             decodeWindowEnabled = dynamicFrameWindowNegotiated && value.decodeWindowV1 == true
@@ -857,6 +914,8 @@ public final class MediaSession: @unchecked Sendable {
             relayRoutingNegotiated = relayRoutingEnabled && value.relayRouting == true
             peerAssistV1Negotiated = relayRoutingNegotiated && udpEnabled && value.peerAssistV1 == true
             datagramInteractiveNegotiated = value.datagramInteractive == true
+            reliableInputNegotiated = datagramInteractiveNegotiated && value.reliableInputV1 == true
+            interactiveDatagramLock.withLock { reliableInputEnabled = reliableInputNegotiated }
             dynamicFrameWindowNegotiated = value.dynamicFrameWindow == true
             parityFECNegotiated = value.parityFEC == true
             blockFECNegotiated = value.blockFEC == true
@@ -1135,7 +1194,8 @@ public final class MediaSession: @unchecked Sendable {
                                  datagramAudio: datagramAudioNegotiated ? true : nil,
                                  fastRecovery: fastRecoveryNegotiated ? true : nil,
                                  scrollPatchV1: scrollPatchesNegotiated ? true : nil,
-                                 peerAssistV1: peerAssistV1Negotiated ? true : nil))
+                                 peerAssistV1: peerAssistV1Negotiated ? true : nil,
+                                 reliableInputV1: reliableInputNegotiated ? true : nil))
     }
 
     private func openAuxiliary(_ role: MediaChannelRole) {
@@ -1418,6 +1478,26 @@ public final class MediaSession: @unchecked Sendable {
                     onInteractiveInput?(input)
                 } catch {
                     control.close("交互输入数据报无效：\(error.localizedDescription)")
+                }
+            case Self.reliableInputDatagramKind:
+                guard side == .host, reliableInputNegotiated, udpVerified else { return }
+                do {
+                    for input in try ReliableInputDatagram.decode(Data(data.dropFirst())) {
+                        reliableInputReceiver.accept(input) { onReliableInput?($0) }
+                    }
+                    var packet = Data([Self.reliableInputAcknowledgementDatagramKind])
+                    packet.append(ReliableInputDatagram.encodeAcknowledgement(reliableInputReceiver.acknowledged))
+                    if let peer = udpPeer { _ = sendDatagram(packet, using: peer) }
+                } catch {
+                    control.close("可靠输入数据报无效：\(error.localizedDescription)")
+                }
+            case Self.reliableInputAcknowledgementDatagramKind:
+                guard side == .viewer, reliableInputNegotiated, udpVerified else { return }
+                do {
+                    perform(reliableInputSender.acknowledge(
+                        try ReliableInputDatagram.decodeAcknowledgement(Data(data.dropFirst())), now: SessionClock.now))
+                } catch {
+                    control.close("可靠输入确认无效：\(error.localizedDescription)")
                 }
             case Self.audioPacketDatagramKind:
                 guard side == .viewer, datagramAudioNegotiated, udpVerified else { return }
@@ -2317,6 +2397,9 @@ public final class MediaSession: @unchecked Sendable {
             abortTransaction(retry: true, mediaFailure: pending.path != .udp && hasDeliveryFailureEvidence && pending.frameSubmitted && pending.stage == .producing && !reassembledAtPeer.contains(header))
         }
         if side == .host { checkVideoSendBacklog(now: now) }
+        else if reliableInputNegotiated {
+            perform(reliableInputSender.tick(now: now, datagramsAvailable: reliableInputDatagramsAvailable, roundTrip: roundTrip))
+        }
         guard negotiated, !paused, !configurationSuspended else { return }
         if udpPeer != nil, SessionClock.uptime - lastPingAt >= (transaction?.awaitingLiveness == true ? Self.fastRequestInterval : 0.2) { sendPing() }
         if side == .viewer, let pending = transaction, pending.fast, pending.path == .udp, !pending.hostReady,

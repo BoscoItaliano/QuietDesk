@@ -51,6 +51,8 @@ public struct MediaControl: Codable, Sendable {
     public let fast: Bool?
     // Exchanged on the desktop control connection after both peers advertise the capability.
     public let peerAssistV1: Bool?
+    // Negotiated over request/offer: keys, clicks and scrolls carry `reliableSequence` and may use acknowledged datagrams.
+    public let reliableInputV1: Bool?
     public let peerDatagramID: Data?
     public let peerCandidates: [RelayCandidate]?
 
@@ -62,7 +64,8 @@ public struct MediaControl: Codable, Sendable {
                 encodeIdle: Bool? = nil, datagramInteractive: Bool? = nil, dynamicFrameWindow: Bool? = nil, decodeWindowV1: Bool? = nil,
                 parityFEC: Bool? = nil, blockFEC: Bool? = nil, datagramAudio: Bool? = nil, mappedTransfer: MappedTransferState? = nil,
                 fecFragmentLimit: Int? = nil, fastRecovery: Bool? = nil, scrollPatchV1: Bool? = nil, fast: Bool? = nil,
-                peerAssistV1: Bool? = nil, peerDatagramID: Data? = nil, peerCandidates: [RelayCandidate]? = nil) {
+                peerAssistV1: Bool? = nil, peerDatagramID: Data? = nil, peerCandidates: [RelayCandidate]? = nil,
+                reliableInputV1: Bool? = nil) {
         self.operation = operation; self.sessionID = sessionID; self.token = token
         self.datagramKey = datagramKey; self.role = role; self.transactionID = transactionID
         self.transportEpoch = transportEpoch; self.codecEpoch = codecEpoch; self.path = path
@@ -85,6 +88,7 @@ public struct MediaControl: Codable, Sendable {
         self.peerAssistV1 = peerAssistV1
         self.peerDatagramID = peerDatagramID
         self.peerCandidates = peerCandidates
+        self.reliableInputV1 = reliableInputV1
     }
 
     public func validate() throws {
@@ -105,6 +109,7 @@ public struct MediaControl: Codable, Sendable {
               scrollPatchV1 == nil || operation == .request || operation == .offer,
               fast == nil || operation == .prepare,
               peerAssistV1 == nil || operation == .request || operation == .offer,
+              reliableInputV1 == nil || operation == .request || operation == .offer,
               peerDatagramID == nil || operation == .peerCandidates,
               peerCandidates == nil || operation == .peerCandidates,
               encodeMilliseconds == nil || operation == .stats,

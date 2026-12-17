@@ -527,6 +527,8 @@ public struct RemoteInput: Codable, Sendable {
     public var magnification: Double?
     public var rotation: Double?
     public var gesturePhase: ScrollPhase?
+    // Only after negotiating reliableInputV1: the order of inputs that may arrive on the datagram or the control path.
+    public var reliableSequence: UInt64?
 
     public init(kind: Kind) { self.kind = kind }
 
@@ -560,6 +562,7 @@ public struct RemoteInput: Codable, Sendable {
                   !applicationText.unicodeScalars.contains(where: { $0.properties.generalCategory == .control })
             else { throw DeskError.invalid("独立窗口输入无效") }
         }
+        guard reliableSequence != 0 else { throw DeskError.invalid("远端输入序号无效") }
         let isPointerOrGestureKind = [.move, .drag, .down, .up, .scroll, .magnify, .rotate, .smartMagnify].contains(kind)
         if let pointerSequence {
             guard pointerSequence > 0, isPointerOrGestureKind else {

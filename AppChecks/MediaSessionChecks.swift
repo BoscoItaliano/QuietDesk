@@ -961,6 +961,9 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
        let peers = Box<[Peer]>([])
        let receivedCursor = Box<CursorPosition?>(nil)
        let receivedInput = Box<RemoteInput?>(nil)
+       let reliableDone = DispatchSemaphore(value: 0)
+       let reliableKeys = Box<[UInt16]>([])
+       let controlInputs = Box<Int>(0)
        let cursorID = UUID()
        listener.newConnectionHandler = { incoming in
            let peer = Peer(connection: incoming)
@@ -975,7 +978,15 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
                host.onPrepareRecovery = { $0(true) }
                host.onProduceRecoveryFrame = { host.sendVideo(packet(1, idr: true)) }
                host.onInteractiveInput = { input in receivedInput.update { $0 = input }; inputDone.signal() }
-               peer.onMessageHandled = { message, resume in _ = host.receive(message); resume() }
+               host.onReliableInput = { input in reliableKeys.update { $0.append(input.keyCode) }; reliableDone.signal() }
+               peer.onMessageHandled = { message, resume in
+                   if message.kind == .input, let input = try? Wire.readJSON(RemoteInput.self, message.payload),
+                      input.reliableSequence != nil {
+                       controlInputs.update { $0 += 1 }
+                       host.reliableInputReceiver.accept(input) { host.onReliableInput?($0) }
+                   } else { _ = host.receive(message) }
+                   resume()
+               }
                host.start()
            }
            peer.start()
@@ -1027,8 +1038,22 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
 
        var click = RemoteInput(kind: .down); click.x = 0.4; click.y = 0.6; click.pointerSequence = 100
        try require(!viewer.sendInteractiveInput(click), "Button down unexpectedly used unreliable UDP fast lane")
+       for code in 1...20 as ClosedRange<UInt16> {
+           var key = RemoteInput(kind: .keyDown); key.keyCode = code
+           try require(viewer.sendReliableInput(key), "Negotiated viewer refused a reliable key")
+       }
+       for _ in 1...20 { try wait(reliableDone, "Host did not receive reliable keys over UDP") }
+       try require(reliableKeys.get() == Array(1...20) && controlInputs.get() == 0,
+                   "Reliable keys over UDP were reordered or used the control connection: \(reliableKeys.get()) \(controlInputs.get())")
        viewer.setPaused(true)
        Thread.sleep(forTimeInterval: 0.05)
+       for code in 21...30 as ClosedRange<UInt16> {
+           var key = RemoteInput(kind: .keyDown); key.keyCode = code
+           try require(viewer.sendReliableInput(key), "Paused viewer refused a reliable key")
+       }
+       for _ in 21...30 { try wait(reliableDone, "Host did not receive reliable keys over the control connection") }
+       try require(reliableKeys.get() == Array(1...30) && controlInputs.get() == 10,
+                   "Reliable keys did not continue in order on the control connection: \(reliableKeys.get()) \(controlInputs.get())")
        try require(!viewer.sendInteractiveInput(move), "Paused session did not fall back from UDP fast lane")
    }
    run("Negotiated dynamic BDP frame window and parity FEC scale with RTT and deliver multi-fragment frames over UDP") {

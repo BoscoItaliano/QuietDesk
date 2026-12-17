@@ -1,0 +1,176 @@
+import Foundation
+import QuietDeskCore
+
+/// A viewer and a host joined by a datagram path that loses, delays and reorders, and by an ordered control connection.
+private struct ReliableInputLink {
+    var sender = ReliableInputSender(maximumDatagramBytes: 1_100)
+    let receiver = ReliableInputReceiver()
+    var now: TimeInterval = 100
+    var loss = 0.0
+    var datagramsAvailable = true
+    var delivered: [UInt16] = []
+    var controlInputs = 0
+    var datagrams = 0
+    private var seed: UInt64 = 0x9E37_79B9_7F4A_7C15
+    private var toHost: [(at: TimeInterval, body: Data)] = []
+    private var toViewer: [(at: TimeInterval, sequence: UInt64)] = []
+    private var control: [(at: TimeInterval, input: Data)] = []
+
+    private mutating func random() -> Double {
+        seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+        return Double(seed >> 11) / Double(1 << 53)
+    }
+
+    private mutating func route(_ outputs: [ReliableInputSender.Output]) {
+        for output in outputs {
+            switch output {
+            case .datagram(let body):
+                datagrams += 1
+                if random() >= loss { toHost.append((now + 0.01 + random() * 0.01, body)) }
+            case .control(let input):
+                controlInputs += 1
+                control.append((max(now + 0.03, control.last?.at ?? 0), input))
+            }
+        }
+    }
+
+    mutating func press(_ key: UInt16) throws {
+        var input = RemoteInput(kind: .keyDown)
+        input.keyCode = key
+        route(try sender.send(input, now: now, datagramsAvailable: datagramsAvailable))
+    }
+
+    mutating func handOff() { route(sender.handOff()) }
+
+    mutating func advance(_ seconds: TimeInterval) throws {
+        let end = now + seconds
+        while now < end {
+            now += 0.005
+            for packet in toHost.filter({ $0.at <= now }) {
+                for input in try ReliableInputDatagram.decode(packet.body) {
+                    receiver.accept(input) { delivered.append($0.keyCode) }
+                }
+                let encoded = ReliableInputDatagram.encodeAcknowledgement(receiver.acknowledged)
+                if random() >= loss {
+                    toViewer.append((now + 0.01 + random() * 0.01, try ReliableInputDatagram.decodeAcknowledgement(encoded)))
+                }
+            }
+            toHost.removeAll { $0.at <= now }
+            for message in control.filter({ $0.at <= now }) {
+                let input = try Wire.readJSON(RemoteInput.self, message.input)
+                try input.validate()
+                receiver.accept(input) { delivered.append($0.keyCode) }
+            }
+            control.removeAll { $0.at <= now }
+            for acknowledgement in toViewer.filter({ $0.at <= now }) {
+                route(sender.acknowledge(acknowledgement.sequence, now: now))
+            }
+            toViewer.removeAll { $0.at <= now }
+            route(sender.tick(now: now, datagramsAvailable: datagramsAvailable, roundTrip: 0.03))
+        }
+    }
+}
+
+func runReliableInputChecks() {
+    let keys = (0..<100).map { UInt16($0) }
+
+    run("Reliable input negotiation is optional and confined to request and offer") {
+        let legacy = try MediaControl(.request).message()
+        try check(!String(decoding: legacy.payload, as: UTF8.self).contains("reliableInputV1"), "Legacy request opted in")
+        try check(MediaControl.read(MediaControl(.request, reliableInputV1: true).message().payload).reliableInputV1 == true,
+                  "Missing request")
+        try rejects("Reliable input outside request/offer") {
+            try MediaControl(.stats, sessionID: UUID(), encodeMilliseconds: 1, reliableInputV1: true).validate()
+        }
+        let plain = try JSONEncoder().encode(RemoteInput(kind: .keyDown))
+        try check(!String(decoding: plain, as: UTF8.self).contains("reliableSequence"), "Legacy input gained a sequence")
+        var zero = RemoteInput(kind: .keyDown); zero.reliableSequence = 0
+        try rejects("Zero sequence") { try zero.validate() }
+        try rejects("Unsequenced input in a reliable datagram") {
+            _ = try ReliableInputDatagram.decode(ReliableInputDatagram.encode([plain]))
+        }
+        try rejects("Empty reliable datagram") { _ = try ReliableInputDatagram.decode(Data()) }
+        try rejects("Truncated reliable datagram") { _ = try ReliableInputDatagram.decode(Data([0, 9, 1])) }
+        try rejects("Short acknowledgement") { _ = try ReliableInputDatagram.decodeAcknowledgement(Data([1])) }
+    }
+
+    run("Reliable input over a clean datagram path never touches the control connection") {
+        var link = ReliableInputLink()
+        for key in keys { try link.press(key); try link.advance(0.02) }
+        try link.advance(1)
+        try check(link.delivered == keys, "Inputs were lost, repeated or reordered: \(link.delivered)")
+        try check(link.controlInputs == 0 && link.sender.usesDatagrams && link.sender.pendingCount == 0,
+                  "A clean path fell back: \(link.controlInputs)")
+    }
+
+    run("Reliable input repairs occasional datagram loss without leaving the datagram path") {
+        var link = ReliableInputLink()
+        link.loss = 0.05
+        for key in keys { try link.press(key); try link.advance(0.05) }
+        try link.advance(1)
+        try check(link.delivered == keys, "Inputs were lost, repeated or reordered: \(link.delivered)")
+        try check(link.controlInputs == 0 && link.sender.usesDatagrams, "Occasional loss fell back: \(link.controlInputs)")
+    }
+
+    run("Reliable input falls back to the control connection under heavy loss and returns afterwards") {
+        var link = ReliableInputLink()
+        link.loss = 0.6
+        for key in keys { try link.press(key); try link.advance(0.05) }
+        try link.advance(1)
+        try check(link.delivered == keys, "Inputs were lost, repeated or reordered: \(link.delivered)")
+        try check(link.controlInputs > 0, "Heavy loss never fell back")
+        try check(link.datagrams < keys.count * 2, "Heavy loss kept using datagrams: \(link.datagrams)")
+        link.loss = 0
+        try link.advance(ReliableInputSender.maximumCooldown + 1)
+        let before = link.controlInputs
+        for key in keys { try link.press(key); try link.advance(0.02) }
+        try link.advance(1)
+        try check(link.delivered == keys + keys, "Inputs after recovery were lost or reordered")
+        try check(link.controlInputs == before && link.sender.usesDatagrams, "A recovered path stayed on the control connection")
+    }
+
+    run("Reliable input survives a datagram path that stops entirely") {
+        var link = ReliableInputLink()
+        for key in keys.prefix(20) { try link.press(key); try link.advance(0.02) }
+        link.loss = 1
+        for key in keys.dropFirst(20) { try link.press(key); try link.advance(0.02) }
+        try link.advance(1)
+        try check(link.delivered == keys, "Inputs were lost, repeated or reordered: \(link.delivered)")
+        try check(!link.sender.usesDatagrams, "A dead path was still in use")
+    }
+
+    run("Reliable input moves to the control connection without a penalty when datagrams become unavailable") {
+        var link = ReliableInputLink()
+        for key in keys.prefix(30) { try link.press(key) }
+        link.datagramsAvailable = false
+        for key in keys.dropFirst(30) { try link.press(key); try link.advance(0.01) }
+        try link.advance(0.5)
+        try check(link.delivered == keys, "Inputs were lost, repeated or reordered: \(link.delivered)")
+        link.datagramsAvailable = true
+        try link.press(120); try link.advance(0.2)
+        try check(link.delivered.last == 120 && link.sender.usesDatagrams, "The datagram path was not resumed at once")
+    }
+
+    run("A control message waits for inputs still on the datagram path") {
+        var link = ReliableInputLink()
+        link.loss = 1
+        for key in keys.prefix(5) { try link.press(key) }
+        link.handOff()
+        try check(link.controlInputs == 5 && link.sender.pendingCount == 0, "Pending inputs were not handed off")
+        try link.advance(0.2)
+        try check(link.delivered == Array(keys.prefix(5)), "Handed-off inputs were lost or repeated")
+    }
+
+    run("The host applies each sequenced input once and bounds what it holds") {
+        let receiver = ReliableInputReceiver()
+        var applied: [UInt64] = []
+        func offer(_ sequence: UInt64) {
+            var input = RemoteInput(kind: .keyDown); input.reliableSequence = sequence
+            receiver.accept(input) { applied.append($0.reliableSequence!) }
+        }
+        for sequence in [3, 1, 1, 2, 3, 2, 5, 1_000_000, 4, 4] as [UInt64] { offer(sequence) }
+        try check(applied == [1, 2, 3, 4, 5] && receiver.acknowledged == 5, "Host applied \(applied)")
+        receiver.accept(RemoteInput(kind: .keyDown)) { _ in applied.append(0) }
+        try check(applied.count == 5, "An unsequenced input was applied")
+    }
+}

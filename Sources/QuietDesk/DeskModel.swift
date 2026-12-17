@@ -508,6 +508,8 @@ final class DeskModel: ObservableObject, Identifiable {
         didSet { UserDefaults.standard.set(relayAutoSwitchEnabled, forKey: "relayAutoSwitchEnabled") }
     }
     private var peerPathState = RelayPeerPathState.relay
+    // Keys, clicks and scrolls currently leave on the media datagram path instead of the control connection.
+    @Published private var reliableInputOverDatagrams = false
     private var peerPathDiagnostic: RelayPeerPathDiagnostic?
     @Published var connectionDiagnosticsEnabled = UserDefaults.standard.bool(forKey: "connectionDiagnosticsEnabled") {
         didSet { services.updateConnectionReportPopup(connectionDiagnosticsEnabled) }
@@ -1773,11 +1775,17 @@ final class DeskModel: ObservableObject, Identifiable {
                 return
             }
             do {
+                if input.kind != .move, input.kind != .drag, self.viewerSession.media?.sendReliableInput(input) == true {
+                    if input.kind == .scroll { DiagnosticLog.shared.count(.scrollSent) }
+                    return
+                }
                 let message = try Wire.json(.input, input)
                 if input.kind == .scroll {
                     self.peer?.send(message) { success in
                         DiagnosticLog.shared.count(success ? .scrollSent : .scrollSuppressed)
                     }
+                } else if input.kind == .switchInputSource, let media = self.viewerSession.media {
+                    media.sendAfterReliableInput(message)
                 } else { self.peer?.send(message) }
             } catch {
                 self.recordDiagnosticFailure(.inputFailed, error: error)
@@ -1786,7 +1794,8 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         canvas.onRelease = { [weak self] in
             guard let self, self.mode == .viewer, self.connected else { return }
-            self.peer?.send(Message(.releaseInput))
+            if let media = self.viewerSession.media { media.sendAfterReliableInput(Message(.releaseInput)) }
+            else { self.peer?.send(Message(.releaseInput)) }
         }
         canvas.onExplicitRelease = { [weak self] in
             self?.controlResumption.cancel()
@@ -1851,11 +1860,12 @@ final class DeskModel: ObservableObject, Identifiable {
                     down.managedInputEpoch = inputEpoch
                     down.applicationEpoch = applicationEpoch
                     if self.canvas.usesCapsLockActions { down.independentCapsLock = true }
-                    peer.send(try Wire.json(.input, down))
                     var up = down
                     up.kind = .keyUp
                     up.flags = UInt64(NSEvent.modifierFlags.rawValue)
-                    peer.send(try Wire.json(.input, up))
+                    for key in [down, up] where self.viewerSession.media?.sendReliableInput(key) != true {
+                        peer.send(try Wire.json(.input, key))
+                    }
                 } catch { self.clipboardStatus = error.localizedDescription }
             }
         }
@@ -3973,6 +3983,7 @@ final class DeskModel: ObservableObject, Identifiable {
         let credentials = accountHost.credentials
         let reservation = AccountHostHandshakeReservation(gate: admission, id: id)
         let immediateInputs = HostImmediateInputQueue()
+        let reliableInputs = ReliableInputReceiver()
         let activeInputGate = HostInputGate()
         let inputQueue = hostInputQueue
         let flushImmediateInputsOnInputQueue: @Sendable () -> Bool = { [weak self, weak candidate] in
@@ -4565,6 +4576,16 @@ final class DeskModel: ObservableObject, Identifiable {
                                 inputQueue.async { _ = flushImmediateInputsOnInputQueue() }
                             }
                         }
+                        media.reliableInputReceiver = reliableInputs
+                        media.onReliableInput = { input in
+                            let permission = activeInputGate.authorizeInput(epoch: input.managedInputEpoch, applicationEpoch: input.applicationEpoch)
+                            guard immediateInputs.enqueue(input, permission: permission, resume: {}) else { return }
+                            if activeInputGate.snapshot().sessionReady {
+                                inputQueue.async { _ = flushImmediateInputsOnInputQueue() }
+                            } else {
+                                DispatchQueue.main.async { inputQueue.async { _ = flushImmediateInputsOnInputQueue() } }
+                            }
+                        }
                         media.onReceiveFrameWindow = { [weak streamer] limit in streamer?.setReceiverFrameWindow(limit) }
                         media.onPrepareRecovery = { [weak self, weak streamer, weak host, weak candidate] completion in
                             Task { @MainActor in
@@ -4854,6 +4875,22 @@ final class DeskModel: ObservableObject, Identifiable {
                             candidate.close(error.localizedDescription)
                         }
                     }
+                    return
+                }
+                if decodedInput.reliableSequence != nil, decodedInput.kind != .switchInputSource {
+                    var scheduleFlush = false
+                    reliableInputs.accept(decodedInput) { input in
+                        let permission = activeInputGate.authorizeInput(epoch: input.managedInputEpoch, applicationEpoch: input.applicationEpoch)
+                        if immediateInputs.enqueue(input, permission: permission, resume: {}) { scheduleFlush = true }
+                    }
+                    if scheduleFlush {
+                        if activeInputGate.snapshot().sessionReady {
+                            inputQueue.async { _ = flushImmediateInputsOnInputQueue() }
+                        } else {
+                            DispatchQueue.main.async { inputQueue.async { _ = flushImmediateInputsOnInputQueue() } }
+                        }
+                    }
+                    resume()
                     return
                 }
                 let permission = activeInputGate.authorizeInput(epoch: decodedInput.managedInputEpoch, applicationEpoch: decodedInput.applicationEpoch)
@@ -6255,6 +6292,12 @@ final class DeskModel: ObservableObject, Identifiable {
             channel.recordDatagramTraffic(relayed: relayed, sent: sent, received: received)
         }
         media.onCursorPosition = { _ = channel.receiveCursorPosition($0) }
+        media.onReliableInputPath = { [weak self, weak viewer] datagrams in
+            DispatchQueue.main.async {
+                guard let self, let viewer, self.viewerSession === viewer else { return }
+                self.reliableInputOverDatagrams = datagrams
+            }
+        }
         media.onReliableData = { [weak peer] message in
             do { _ = try channel.receive(message) }
             catch { peer?.close(error.localizedDescription) }
@@ -7995,7 +8038,9 @@ final class DeskModel: ObservableObject, Identifiable {
             }
         }
         if mediaRouteValue == "中继 UDP 视频" {
-            if case .direct = peerPathState { return control.summary(video: .p2p) }
+            if case .direct = peerPathState {
+                return (reliableInputOverDatagrams ? AccountConnectionPath.p2p : control).summary(video: .p2p)
+            }
             return control.summary(video: .relay)
         }
         return control.summary(video: nil)
@@ -12127,7 +12172,7 @@ final class DeskModel: ObservableObject, Identifiable {
         oldViewer.closeTailnetBridge?()
         controlTransportStatus = "尚未连接"
         mediaTransportStatus = "TCP 兼容模式"
-        mediaRouteValue = ""; peerPathState = .relay; peerPathDiagnostic = nil; relayPeerStatus = ""
+        mediaRouteValue = ""; peerPathState = .relay; reliableInputOverDatagrams = false; peerPathDiagnostic = nil; relayPeerStatus = ""
         mediaLoss = ""; mediaLossFraction = nil
         automaticQualityNote = ""
         localNetworkQuality = false
