@@ -10,11 +10,11 @@ use super::util::{from_wide, wide};
 use super::workspace_style::{ButtonKind, DeviceRow, FontRole, NavigationIcon, Surface, TextTone, Theme};
 use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::MapWindowPoints;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HDC, InvalidateRect, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_INVALIDATE, RedrawWindow};
+use windows::Win32::Graphics::Gdi::{COMPLEXREGION, CreateRoundRectRgn, DeleteObject, GetWindowRgnBox, MapWindowPoints, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemServices::MK_LBUTTON;
-use windows::Win32::System::SystemServices::{SS_CENTER, SS_ENDELLIPSIS, SS_NOPREFIX};
+use windows::Win32::System::SystemServices::{SS_CENTER, SS_ENDELLIPSIS, SS_NOPREFIX, SS_RIGHT};
 use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, EM_SETCUEBANNER, EM_SETMARGINS, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVS_REPORT, LVS_SHOWSELALWAYS,
     LVS_SINGLESEL, ODS_DISABLED, ODT_COMBOBOX, ODT_LISTBOX, WC_LISTVIEWW,
@@ -91,7 +91,6 @@ pub(super) const TAILSCALE_ADDRESS: usize = 1314;
 pub(super) const FRAME_STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 | WS_CLIPCHILDREN.0);
 const SIDEBAR_WIDTH: i32 = 192;
 const PAGE_MARGIN: i32 = 22;
-const INSPECTOR_WIDTH: i32 = 244;
 pub(super) const HOME_NAME: usize = 1760;
 pub(super) const HOME_STATUS: usize = 1761;
 pub(super) const HOME_DISPLAY: usize = 1762;
@@ -140,7 +139,7 @@ pub(super) const DETAIL_SETTINGS: usize = 1332;
 pub(super) const DETAIL_OPTIONS_VALUE: usize = 1333;
 pub(super) const DETAIL_EDIT: usize = 1334;
 pub(super) const DETAIL_MENU: usize = 1335;
-pub(super) const PREVIEW_CAPTION: usize = 1336;
+const DETAIL_TOOLS: [usize; 3] = [DETAIL_EDIT, DETAIL_OPTIONS, DETAIL_READY];
 pub(super) const DIRECT_MODE: usize = 1337;
 pub(super) const TAILNET_MODE: usize = 1338;
 pub(super) const SYNCED_RELAY_MODE: usize = 1680;
@@ -346,6 +345,7 @@ impl Area {
 enum Kind {
     Label(FontRole, Surface, TextTone),
     CenterLabel(FontRole, Surface, TextTone),
+    RightLabel(FontRole, Surface, TextTone),
     MultilineLabel(FontRole, Surface, TextTone),
     Edit { numeric: bool, read_only: bool, code: bool },
     Button,
@@ -369,7 +369,7 @@ fn nearest_inside(rect: &RECT, point: POINT) -> (i32, i32) {
 impl Kind {
     fn font(self) -> FontRole {
         match self {
-            Self::Label(font, ..) | Self::CenterLabel(font, ..) | Self::MultilineLabel(font, ..) => font,
+            Self::Label(font, ..) | Self::CenterLabel(font, ..) | Self::RightLabel(font, ..) | Self::MultilineLabel(font, ..) => font,
             Self::Edit { code: true, .. } => FontRole::Code,
             _ => FontRole::Body,
         }
@@ -382,6 +382,7 @@ impl Kind {
         let (class, style, extended) = match self {
             Self::Label(..) => (w!("STATIC"), SS_NOPREFIX.0 | SS_ENDELLIPSIS.0, WINDOW_EX_STYLE(0)),
             Self::MultilineLabel(..) => (w!("STATIC"), SS_NOPREFIX.0, WINDOW_EX_STYLE(0)),
+            Self::RightLabel(..) => (w!("STATIC"), SS_NOPREFIX.0 | SS_RIGHT.0 | SS_ENDELLIPSIS.0, WINDOW_EX_STYLE(0)),
             Self::CenterLabel(..) => (w!("STATIC"), SS_NOPREFIX.0 | SS_CENTER.0, WINDOW_EX_STYLE(0)),
             Self::Edit { numeric, read_only, .. } => {
                 let mut style = tab | ES_AUTOHSCROLL as u32;
@@ -630,48 +631,44 @@ impl Workspace {
                 (Button, FORGET, L::remove_selected.text(), 0, -56, 130, 31),
             ],
         )?;
+        let detail_value = RightLabel(FontRole::Body, Surface::Card, TextTone::Ink);
+        let detail_group = Label(FontRole::SectionTitle, Surface::Canvas, TextTone::Ink);
         add(
             Area::Page(Detail),
             &[
-                (title, DETAIL_HEADING, "设备详情", 0, 55, -208, 35),
-                (subtitle, DETAIL_ENDPOINT, "", 0, 94, 0, 21),
-                (Button, DETAIL_CONNECT, L::connect_device.text(), -192, 61, 150, 32),
-                (Button, DETAIL_MENU, "…", -35, 61, 35, 32),
+                (title, DETAIL_HEADING, "", 0, 51, -272, 34),
+                (RightLabel(FontRole::Body, Surface::Canvas, TextTone::Muted), DETAIL_ENDPOINT, "", -263, 58, 213, 22),
+                (Button, DETAIL_MENU, "…", -36, 51, 36, 32),
+                (Button, DETAIL_CONNECT, L::enter_desktop.text(), 0, 0, 192, 40),
+                (Button, DETAIL_EDIT, L::edit_connection.text(), 0, 5, 0, 35),
+                (Button, DETAIL_OPTIONS, L::connection_options.text(), 0, 5, 0, 35),
+                (Button, DETAIL_READY, L::ready_status.text(), 0, 5, 0, 35),
             ],
         )?;
-        add(
-            Area::Left(Detail),
-            &[
-                (section, 0, L::remote_desktop.text(), 14, 148, -14, 24),
-                (CenterLabel(FontRole::Body, Surface::Preview, TextTone::Secondary), PREVIEW_CAPTION, "连接后在会话窗口显示远程桌面", 18, 0, -18, 24),
-                (Button, DETAIL_EDIT, L::edit_connection.text(), 13, -67, 130, 30),
-                (Button, DETAIL_OPTIONS, L::connection_options.text(), -122, -67, 108, 30),
-            ],
-        )?;
+        // Rows below the preview are relative to the bottom of its image.
         add(
             Area::Overview,
             &[
-                (section, 0, "连接概况", 14, 148, -14, 25),
-                (small, 0, L::connection_mode.text(), 14, 188, -14, 19),
-                (value, DETAIL_ROUTE, "", 14, 209, -14, 22),
-                (small, 0, "连接端点", 14, 246, -14, 19),
-                (code_label, DETAIL_INSPECTOR_ENDPOINT, "", 14, 267, -14, 22),
-                (small, 0, "请求画质", 14, 304, -14, 19),
-                (value, DETAIL_QUALITY, "", 14, 325, -14, 22),
-                (small, 0, "配对记录", 14, 362, -14, 19),
-                (value, DETAIL_CREDENTIAL, "", 14, 383, -14, 22),
-                (Button, DETAIL_READY, "就绪状态", 14, -66, -14, 30),
+                (detail_group, 0, L::device_overview.text(), 0, 58, -14, 23),
+                (label, 0, L::saved_endpoint.text(), 14, 93, 158, 22),
+                (detail_value, DETAIL_INSPECTOR_ENDPOINT, "", 178, 93, -14, 22),
+                (label, 0, L::connection_mode.text(), 14, 125, 158, 22),
+                (detail_value, DETAIL_ROUTE, "", 178, 125, -14, 22),
+                (label, 0, L::pairing_record.text(), 14, 157, 158, 22),
+                (detail_value, DETAIL_CREDENTIAL, "", 178, 157, -14, 22),
+                (label, 0, L::requested_quality.text(), 14, 189, 158, 22),
+                (detail_value, DETAIL_QUALITY, "", 178, 189, -14, 22),
             ],
         )?;
         add(
             Area::Options,
             &[
-                (section, 0, L::connection_options.text(), 14, 148, -14, 25),
-                (small, 0, "在相关设置中更改连接默认项", 14, 179, -14, 21),
-                (Button, DETAIL_DISPLAY, "显示与输入", 10, 210, 103, 31),
-                (Button, DETAIL_TRANSPORT, "传输", 117, 210, -10, 31),
-                (value, DETAIL_OPTIONS_VALUE, "", 14, 270, -14, 25),
-                (Button, DETAIL_SETTINGS, "打开连接默认项", 14, 319, -14, 30),
+                (detail_group, 0, L::connection_options.text(), 0, 58, -14, 23),
+                (Button, DETAIL_DISPLAY, L::display_input.text(), 14, 94, 198, 31),
+                (Button, DETAIL_TRANSPORT, L::transport_tab.text(), 218, 94, 130, 31),
+                (value, DETAIL_OPTIONS_VALUE, "", 16, 134, -16, 25),
+                (small, 0, L::defaults_hint.text(), 16, 177, -202, 22),
+                (Button, DETAIL_SETTINGS, L::open_defaults.text(), -188, 171, 174, 31),
             ],
         )?;
         // Keyboard traversal follows the visual hierarchy. All dynamic slots
@@ -1445,8 +1442,13 @@ impl Workspace {
         rect
     }
 
+    fn sidebar_width(theme: &Theme, client_width: i32) -> i32 {
+        let spare = (client_width - theme.scale(MINIMUM_CLIENT.0)).max(0);
+        theme.scale(SIDEBAR_WIDTH) + (spare / 5).min(theme.scale(48))
+    }
+
     fn page_geometry(theme: &Theme, client_width: i32) -> (i32, i32) {
-        let left = theme.scale(SIDEBAR_WIDTH + PAGE_MARGIN);
+        let left = Self::sidebar_width(theme, client_width) + theme.scale(PAGE_MARGIN);
         let available = (client_width - left - theme.scale(PAGE_MARGIN)).max(0);
         let width = available.min(theme.scale(1040));
         (left + (available - width) / 2, width)
@@ -1456,7 +1458,6 @@ impl Workspace {
         let gap = theme.scale(COLUMN_GAP);
         let left = match page {
             Page::Connection => HomeGrid::form_width(width - gap),
-            Page::Detail => width - gap - theme.scale(INSPECTOR_WIDTH),
             _ => (width - gap) / 2,
         }
         .max(0);
@@ -1466,25 +1467,61 @@ impl Workspace {
     fn area_geometry(area: Area, theme: &Theme, client_width: i32) -> (i32, i32) {
         let (left, width) = Self::page_geometry(theme, client_width);
         match area {
-            Area::Sidebar => (0, theme.scale(SIDEBAR_WIDTH)),
+            Area::Sidebar => (0, Self::sidebar_width(theme, client_width)),
             Area::Left(page) => (left, Self::columns(theme, width, page).0),
             Area::AccountSharing => Self::area_geometry(Area::Right(Page::Sharing), theme, client_width),
             Area::Right(page) => {
                 let (first, second) = Self::columns(theme, width, page);
                 (left + first + theme.scale(COLUMN_GAP), second)
             }
-            Area::Overview | Area::Options => {
-                let (first, second) = Self::columns(theme, width, Page::Detail);
-                (left + first + theme.scale(COLUMN_GAP), second)
-            }
             _ => (left, width),
         }
     }
 
-    fn preview_rect(theme: &Theme, client: RECT) -> RECT {
-        let (left, width) = Self::area_geometry(Area::Left(Page::Detail), theme, client.right);
-        let margin = theme.scale(12);
-        RECT { left: left + margin, top: theme.scale(180), right: left + width - margin, bottom: client.bottom - theme.scale(86) }
+    fn in_dips(&self, pixels: i32) -> i32 {
+        let dpi = i64::from(self.dpi.get().max(1));
+        ((i64::from(pixels) * 96 + dpi / 2) / dpi) as i32
+    }
+
+    fn preview_rect(&self, theme: &Theme, client: RECT) -> Option<(usize, RECT)> {
+        let (left, width) = Self::page_geometry(theme, client.right);
+        let (id, top, bottom) = match self.page.get() {
+            Page::Detail => {
+                let height = HomeGrid::device_height(self.in_dips(width), self.in_dips(client.bottom));
+                (DETAIL_CONNECT, theme.scale(98), theme.scale(98 + height))
+            }
+            Page::Connection => {
+                let grid = self.home_grid(client.bottom);
+                if grid.banner == 0 {
+                    return None;
+                }
+                (HOME_ID, theme.scale(grid.y(106) + 3), theme.scale(grid.y(118) - 12))
+            }
+            Page::Devices if self.record_count.get() == 0 && !self.account_signed_in.get() => {
+                let top = theme.scale(175);
+                let height = (client.bottom - theme.scale(151) - top).min(width * 2 / 5);
+                (NEW_CONNECTION_PAGE, top, top + height)
+            }
+            _ => return None,
+        };
+        Some((id, RECT { left, top, right: left + width, bottom }))
+    }
+
+    // Clip only the actual native button. Clicking the rest of the picture
+    // must never start a connection. The system owns a successfully set region.
+    fn shape_action(window: HWND, rounded: bool, width: i32, height: i32) {
+        let mut bounds = RECT::default();
+        let has_region = unsafe { GetWindowRgnBox(window, &mut bounds) } == COMPLEXREGION;
+        if !rounded {
+            if has_region {
+                unsafe { SetWindowRgn(window, None, true) };
+            }
+        } else if !has_region || bounds.right != width || bounds.bottom != height {
+            let region = unsafe { CreateRoundRectRgn(0, 0, width + 1, height + 1, height, height) };
+            if !region.is_invalid() && unsafe { SetWindowRgn(window, Some(region), true) } == 0 {
+                let _ = unsafe { DeleteObject(region.into()) };
+            }
+        }
     }
 
     // The account list can leave only 98 DIPs between the filter and
@@ -1493,6 +1530,10 @@ impl Workspace {
         let shift = if self.account_signed_in.get() && self.page.get() == Page::Devices { ACCOUNT_DEVICES_SHIFT } else { 0 };
         let (left, width) = Self::page_geometry(theme, client.right);
         let top = theme.scale(175 + shift);
+        if let Some((NEW_CONNECTION_PAGE, preview)) = self.preview_rect(theme, client) {
+            let area = RECT { left, right: left + width, top, bottom: preview.bottom + theme.scale(82) };
+            return (area, preview.bottom + theme.scale(12), false);
+        }
         let bottom = client.bottom - theme.scale(69);
         let illustrated = bottom - top >= theme.scale(154);
         let title = (top + bottom) / 2 + theme.scale(if illustrated { 9 } else { -26 });
@@ -1500,7 +1541,8 @@ impl Workspace {
     }
 
     fn home_grid(&self, height: i32) -> HomeGrid {
-        HomeGrid::new(((i64::from(height) * 96 + i64::from(self.dpi.get()) / 2) / i64::from(self.dpi.get().max(1))) as i32)
+        let height = self.in_dips(height);
+        if self.page.get() == Page::Connection { HomeGrid::connection(height) } else { HomeGrid::new(height) }
     }
 
     pub(super) fn layout(&self) {
@@ -1516,6 +1558,7 @@ impl Workspace {
         }
         let page = self.page.get();
         let grid = self.home_grid(client.bottom);
+        let preview = self.preview_rect(&self.theme.borrow(), client);
         let relay = self.connection_mode.get() == ConnectionMode::SyncedRelay;
         let account = self.account_destination.get() && !relay;
         for control in &self.controls {
@@ -1552,6 +1595,7 @@ impl Workspace {
                 let _ = unsafe { ShowWindow(control.window, SW_HIDE) };
                 continue;
             }
+            let action = preview.filter(|(id, _)| *id == control.id);
             let (x, y, width, height) = {
                 let theme = self.theme.borrow();
                 let (left, extent) = Self::area_geometry(control.area, &theme, client.right);
@@ -1583,9 +1627,8 @@ impl Workspace {
                 let y = if matches!(control.id, EMPTY_DEVICES | EMPTY_TIP) {
                     let (_, title, _) = self.empty_records(&theme, client);
                     title + if control.id == EMPTY_TIP { theme.scale(30) } else { 0 }
-                } else if control.id == PREVIEW_CAPTION {
-                    let preview = Self::preview_rect(&theme, client);
-                    (preview.top + preview.bottom) / 2 + theme.scale(48)
+                } else if matches!(control.area, Area::Overview | Area::Options) || DETAIL_TOOLS.contains(&control.id) {
+                    preview.map_or(0, |(_, rect)| rect.bottom) + theme.scale(y)
                 } else if y < 0 {
                     client.bottom + theme.scale(y)
                 } else {
@@ -1600,6 +1643,8 @@ impl Workspace {
                 };
                 let (x, width) = if let Some(index) = [DIRECT_MODE, TAILNET_MODE, SYNCED_RELAY_MODE].iter().position(|&id| id == control.id) {
                     HomeGrid::slot(extent, theme.scale(16), theme.scale(6), index as i32, if signed_in { 3 } else { 2 })
+                } else if let Some(index) = DETAIL_TOOLS.iter().position(|&id| id == control.id) {
+                    HomeGrid::slot(extent, theme.scale(6), theme.scale(8), index as i32, DETAIL_TOOLS.len() as i32)
                 } else if let Some(index) = [COPY_CODE, NEW_CODE, AUTHORIZED_DEVICES, HOST_SESSION_TOOLS].iter().position(|&id| id == control.id) {
                     HomeGrid::slot(extent, theme.scale(14), theme.scale(8), (index % 2) as i32, 2)
                 } else if let Some(index) = [LAN_DISCOVER, LAN_WAKE, MANUAL_RELAY, SYSTEM_CLIENT].iter().position(|&id| id == control.id) {
@@ -1614,7 +1659,12 @@ impl Workspace {
                 } else {
                     theme.scale(anchor_y + height) - theme.scale(anchor_y)
                 };
-                let (x, width, height) = (left + x, width.max(0), height.max(0));
+                let (x, y, width, height) = if let Some((id, cover)) = action {
+                    let width = theme.scale(if id == HOME_ID { 212 } else { 164 });
+                    ((cover.left + cover.right - width) / 2, cover.bottom - theme.scale(56), width, theme.scale(40))
+                } else {
+                    (left + x, y, width.max(0), height.max(0))
+                };
                 let inset = match control.kind {
                     Kind::Edit { .. } => Some((theme.scale(9), ((height - theme.scale(20)) / 2).max(theme.scale(2)))),
                     Kind::RosterList | Kind::Table => Some((theme.scale(4), theme.scale(4))),
@@ -1627,6 +1677,9 @@ impl Workspace {
             let hidden = unsafe { GetWindowLongPtrW(control.window, GWL_STYLE) } as u32 & WS_VISIBLE.0 == 0;
             unsafe {
                 let _ = SetWindowPos(control.window, None, x, y, width, height, SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
+            }
+            if matches!(control.id, DETAIL_CONNECT | NEW_CONNECTION_PAGE | HOME_ID) {
+                Self::shape_action(control.window, action.is_some(), width, height);
             }
             if hidden && matches!(control.kind, Kind::DeviceList) {
                 // A list filled while hidden has no height yet, so bring its selection (or first row) back to the top.
@@ -1662,7 +1715,7 @@ impl Workspace {
         let theme = self.theme.borrow();
         let client = self.client_rect();
         theme.fill(dc, &client, Surface::Canvas);
-        let sidebar = theme.scale(SIDEBAR_WIDTH);
+        let sidebar = Self::sidebar_width(&theme, client.right);
         let inset = theme.scale(6);
         theme.sidebar(dc, &RECT { left: inset, top: inset, right: sidebar - inset, bottom: client.bottom - inset });
         theme.app_mark(dc, theme.scale(20), theme.scale(19));
@@ -1710,16 +1763,20 @@ impl Workspace {
             }
             Page::Devices | Page::ManageRecords => {}
             Page::Detail => {
-                for area in [Area::Left(page), Area::Right(page)] {
-                    box_at(area, theme.scale(132), client.bottom - theme.scale(25));
-                }
-                theme.device_preview(dc, &Self::preview_rect(&theme, client));
-                let (left, width) = Self::area_geometry(Area::Right(page), &theme, client.right);
-                for y in [180, 238, 296, 354] {
+                if let Some((_, image)) = self.preview_rect(&theme, client) {
+                    let at = |offset| image.bottom + theme.scale(offset);
+                    box_at(Area::Page(page), at(-12), at(45));
+                    for index in 1..3 {
+                        let (slot, _) = HomeGrid::slot(width, theme.scale(6), theme.scale(8), index, 3);
+                        let x = left + slot - theme.scale(4);
+                        theme.fill(dc, &RECT { left: x, top: at(13), right: x + 1, bottom: at(32) }, Surface::Hairline);
+                    }
+                    box_at(Area::Page(page), at(86), at(214));
                     if self.options.get() == DetailOptions::Overview {
-                        let top = theme.scale(y);
-                        let margin = theme.scale(14);
-                        theme.fill(dc, &RECT { left: left + margin, top, right: left + width - margin, bottom: top + 1 }, Surface::Hairline);
+                        for top in [at(118), at(150), at(182)] {
+                            let margin = theme.scale(14);
+                            theme.fill(dc, &RECT { left: left + margin, top, right: left + width - margin, bottom: top + 1 }, Surface::Hairline);
+                        }
                     }
                 }
             }
@@ -1816,6 +1873,9 @@ impl Workspace {
                 full(252, 434);
             }
         }
+        if let Some((_, image)) = self.preview_rect(&theme, client) {
+            theme.device_cover(dc, &image, L::device_art.text());
+        }
         self.paint_field_frames(dc, &theme);
         unsafe {
             let _ = EndPaint(self.window, &paint);
@@ -1887,7 +1947,12 @@ impl Workspace {
 
     pub(super) fn control_colors(&self, dc: HDC, window: HWND) -> LRESULT {
         let (surface, tone) = match self.controls.iter().find(|control| control.window == window).map(|control| control.kind) {
-            Some(Kind::Label(_, surface, tone) | Kind::CenterLabel(_, surface, tone) | Kind::MultilineLabel(_, surface, tone)) => (surface, tone),
+            Some(
+                Kind::Label(_, surface, tone)
+                | Kind::CenterLabel(_, surface, tone)
+                | Kind::RightLabel(_, surface, tone)
+                | Kind::MultilineLabel(_, surface, tone),
+            ) => (surface, tone),
             Some(Kind::List) => (Surface::Sidebar, TextTone::Ink),
             Some(Kind::DeviceList) => (Surface::Card, TextTone::Ink),
             Some(Kind::Edit { read_only: true, .. }) => (Surface::Inset, TextTone::Ink),
@@ -1945,7 +2010,22 @@ impl Workspace {
         }
 
         let Some(button) = self.button_kind(item.CtlID as usize) else { return false };
-        self.theme.borrow().draw_button(item, button);
+        let theme = self.theme.borrow();
+        // Some owner-draw DCs expose a rectangular buffer even for a rounded
+        // window region. Repaint the visible corners in button coordinates.
+        if matches!(button, ButtonKind::CoverAction)
+            && unsafe { windows::Win32::Graphics::Gdi::PtVisible(item.hDC, 0, 0) }.as_bool()
+            && let Some((_, mut image)) = self.preview_rect(&theme, self.client_rect())
+        {
+            let mut offset = POINT::default();
+            unsafe { MapWindowPoints(Some(self.window), Some(item.hwndItem), std::slice::from_mut(&mut offset)) };
+            image.left += offset.x;
+            image.right += offset.x;
+            image.top += offset.y;
+            image.bottom += offset.y;
+            theme.device_cover(item.hDC, &image, L::device_art.text());
+        }
+        theme.draw_button(item, button);
         true
     }
 
@@ -1960,6 +2040,10 @@ impl Workspace {
             NAV_ACCOUNT => nav(page == Page::Account, Some(NavigationIcon::Account)),
             NAV_SETTINGS => nav(page.is_settings(), Some(NavigationIcon::Settings)),
             LAN_DISCOVER | LAN_WAKE | MANUAL_RELAY | SYSTEM_CLIENT => ButtonKind::Tool { selected: false, icon: None },
+            DETAIL_CONNECT => ButtonKind::CoverAction,
+            HOME_ID | NEW_CONNECTION_PAGE if self.preview_rect(&self.theme.borrow(), self.client_rect()).is_some_and(|(button, _)| button == id) => {
+                ButtonKind::CoverAction
+            }
             HOME_ID => ButtonKind::Link,
             HOME_SHARE if self.sharing_requested.get() => ButtonKind::Danger,
             HOME_SHARE => ButtonKind::Secondary,
@@ -1976,6 +2060,7 @@ impl Workspace {
             ALL_SCOPE => ButtonKind::Tab { selected: self.all_records.get() },
             DRAFT_DISPLAY => ButtonKind::Tab { selected: page == Page::DraftDisplay },
             DRAFT_TRANSPORT => ButtonKind::Tab { selected: page == Page::DraftTransport },
+            DETAIL_EDIT => ButtonKind::Tool { selected: false, icon: Some(NavigationIcon::Computer) },
             DETAIL_READY => ButtonKind::Tool { selected: false, icon: Some(NavigationIcon::Ready) },
             DETAIL_DISPLAY => ButtonKind::Tab { selected: self.options.get() == DetailOptions::Display },
             DETAIL_TRANSPORT => ButtonKind::Tab { selected: self.options.get() == DetailOptions::Transport },
@@ -1993,18 +2078,18 @@ impl Workspace {
             TAB_ACCOUNT_LINES => ButtonKind::Tab { selected: page == Page::AccountLines },
             LINE_WEB | LINE_PREV | LINE_NEXT => ButtonKind::Secondary,
             id if account_lines::command(id).is_some() => ButtonKind::Secondary,
-            CONNECT | DETAIL_CONNECT | NEW_CONNECTION_PAGE | UPDATE_ACTION | TAILSCALE_LOGIN | HEADSCALE_LOGIN | RETURN_CONNECTION | FINISH_MANAGING
-            | ACCOUNT_LOGIN | ACCOUNT_CONNECT | ID_CONNECT | ID_LIST_ADD => ButtonKind::Primary,
+            CONNECT | NEW_CONNECTION_PAGE | UPDATE_ACTION | TAILSCALE_LOGIN | HEADSCALE_LOGIN | RETURN_CONNECTION | FINISH_MANAGING | ACCOUNT_LOGIN
+            | ACCOUNT_CONNECT | ID_CONNECT | ID_LIST_ADD => ButtonKind::Primary,
             SHARE if self.sharing_requested.get() => ButtonKind::Danger,
             SHARE => ButtonKind::Primary,
             FORGET | ID_LIST_REMOVE | ID_VISIT_BLOCK => ButtonKind::Danger,
             COPY_CODE | NEW_CODE | UPDATE_NOTES | TAILSCALE_LOGOUT | HEADSCALE_LOGOUT | TAILSCALE_COPY | HEADSCALE_COPY | TAILSCALE_DISABLE
-            | HEADSCALE_DISABLE | HEADSCALE_SAVE | CONTINUE_CONNECTION | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | CANCEL_CONNECTION | DETAIL_EDIT
-            | DETAIL_MENU | DETAIL_SETTINGS | OPEN_DEVICE | PRIVACY_SHARING | DIAGNOSTIC_EXPORT | ABOUT | MANAGE_RECORDS | AUTHORIZED_DEVICES
-            | HOST_SESSION_TOOLS | RESTART_AS_ADMIN | ACCOUNT_PROBE | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN | ACCOUNT_CODE_LOGIN | ACCOUNT_CANCEL_LOGIN
-            | ACCOUNT_RENAME | ACCOUNT_REMOVE | ACCOUNT_ENROLL | ACCOUNT_LOOKUP | ACCOUNT_WEB | ACCOUNT_LOGOUT | ACCOUNT_REGISTER | ACCOUNT_RESET
-            | ACCOUNT_FILES | ACCOUNT_MAPPING | ACCOUNT_NOTES | ID_OPEN | ID_CANCEL | ID_COPY_NID | ID_TOGGLE_CODE | ID_COPY_CODE | ID_REFRESH
-            | ID_SET_FIXED | ID_CLEAR_FIXED | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_VISIT_REPORT => ButtonKind::Secondary,
+            | HEADSCALE_DISABLE | HEADSCALE_SAVE | CONTINUE_CONNECTION | HOST_SHOW_CODE | HOST_CODE_INFO | HOST_QR_CODE | CANCEL_CONNECTION | DETAIL_MENU
+            | DETAIL_SETTINGS | OPEN_DEVICE | PRIVACY_SHARING | DIAGNOSTIC_EXPORT | ABOUT | MANAGE_RECORDS | AUTHORIZED_DEVICES | HOST_SESSION_TOOLS
+            | RESTART_AS_ADMIN | ACCOUNT_PROBE | ACCOUNT_PIN | ACCOUNT_LINK_LOGIN | ACCOUNT_CODE_LOGIN | ACCOUNT_CANCEL_LOGIN | ACCOUNT_RENAME
+            | ACCOUNT_REMOVE | ACCOUNT_ENROLL | ACCOUNT_LOOKUP | ACCOUNT_WEB | ACCOUNT_LOGOUT | ACCOUNT_REGISTER | ACCOUNT_RESET | ACCOUNT_FILES
+            | ACCOUNT_MAPPING | ACCOUNT_NOTES | ID_OPEN | ID_CANCEL | ID_COPY_NID | ID_TOGGLE_CODE | ID_COPY_CODE | ID_REFRESH | ID_SET_FIXED
+            | ID_CLEAR_FIXED | ID_MANAGE_LISTS | ID_POLICY_INFO | ID_LIST_REFRESH | ID_LIST_BACK | ID_VISIT_REPORT => ButtonKind::Secondary,
             ACCOUNT_TEAM | ACCOUNT_BOOK_EDIT | ACCOUNT_BOOK_GROUPS | SHARE_PASSWORD => ButtonKind::Secondary,
             OUTBOUND_PROXY | APP_LANGUAGE | CLEAR_INCIDENT => ButtonKind::Secondary,
             MACHINE_DISABLE | MACHINE_RESERVE | MACHINE_DEVICE | MACHINE_LOOKUP | MACHINE_CONFIRM | MACHINE_REVOKE | MACHINE_UNATTENDED => {
@@ -2257,6 +2342,47 @@ mod localization_checks {
                 }
                 workspace.set_tailscale_mode(false);
             }
+            unsafe { DestroyWindow(parent) }.unwrap();
+        }
+    }
+
+    #[test]
+    fn cover_actions_are_native_centered_targets_and_leave_the_form_usable_when_resized() {
+        for dpi in [84, 96, 132, 192, 240] {
+            let parent = fixture(dpi, 832, 492);
+            let workspace = Workspace::new(parent, dpi, 5908, "", false).unwrap();
+            for (width, height) in [(832, 492), (832, 609), (832, 610), (1056, 662), (1250, 900), (832, 492)] {
+                let (w, h) = outer_size(parent, dpi, width, height);
+                unsafe { SetWindowPos(parent, None, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE) }.unwrap();
+                for page in [Page::Detail, Page::Devices, Page::Connection] {
+                    workspace.select(page);
+                    workspace.layout();
+                    let rects = placed_controls(&workspace, parent, page.crumb());
+                    let preview = workspace.preview_rect(&workspace.theme.borrow(), workspace.client_rect());
+                    if page == Page::Connection && height < 610 {
+                        assert!(preview.is_none());
+                        assert!(matches!(workspace.button_kind(HOME_ID), Some(ButtonKind::Link)));
+                        continue;
+                    }
+                    let (id, image) = preview.unwrap();
+                    let (_, button) = rects.iter().find(|(control, _)| *control == id).unwrap();
+                    assert!(matches!(workspace.button_kind(id), Some(ButtonKind::CoverAction)));
+                    let handle = unsafe { GetDlgItem(Some(parent), id as i32) }.unwrap();
+                    let mut region = RECT::default();
+                    assert_eq!(unsafe { GetWindowRgnBox(handle, &mut region) }, COMPLEXREGION);
+                    assert!((button.left + button.right - image.left - image.right).abs() <= 1);
+                    assert!(button.top > image.top && button.bottom < image.bottom);
+                    for (other, rect) in &rects {
+                        if *other != id && rect.right > image.left && rect.left < image.right {
+                            assert!(rect.bottom <= image.top || rect.top >= image.bottom, "{} covers the preview", other);
+                        }
+                    }
+                }
+            }
+            workspace.select(Page::Devices);
+            workspace.show_devices(0, 3, true);
+            assert!(workspace.preview_rect(&workspace.theme.borrow(), workspace.client_rect()).is_none());
+            assert!(matches!(workspace.button_kind(NEW_CONNECTION_PAGE), Some(ButtonKind::Primary)));
             unsafe { DestroyWindow(parent) }.unwrap();
         }
     }

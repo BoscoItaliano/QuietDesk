@@ -1,5 +1,7 @@
 //! Palette and owner drawing for the native workspace controls.
 
+mod illustration;
+
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::*;
@@ -67,6 +69,7 @@ pub(super) enum ButtonKind {
     Primary,
     Secondary,
     SidebarAction,
+    CoverAction,
     Link,
     Route {
         selected: bool,
@@ -438,6 +441,28 @@ impl Theme {
         self.dot(dc, x(-13), y(19), self.scale(7), self.palette.primary);
     }
 
+    pub(super) fn device_cover(&self, dc: HDC, rect: &RECT, caption: &str) {
+        let radius = self.scale(12);
+        if self.palette.high_contrast || !illustration::paint(dc, rect, radius) {
+            round_box(dc, rect, radius, self.surface_color(Surface::Preview), self.surface_color(Surface::Hairline));
+            return;
+        }
+        let mut label: Vec<_> = caption.encode_utf16().collect();
+        unsafe {
+            let saved = SaveDC(dc);
+            SelectObject(dc, self.font(FontRole::Small).into());
+            let left = rect.left + self.scale(12);
+            let top = rect.top + self.scale(12);
+            let width = Self::button_text_width(dc, &mut label) + self.scale(18);
+            let mut badge = RECT { left, top, right: left + width, bottom: top + self.scale(24) };
+            solid_shape(dc, &badge, self.scale(24), rgb(0x202328));
+            SetTextColor(dc, rgb(0xFFFFFF));
+            SetBkMode(dc, TRANSPARENT);
+            DrawTextW(dc, &mut label, &mut badge, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+            let _ = RestoreDC(dc, saved);
+        }
+    }
+
     fn dot(&self, dc: HDC, x: i32, y: i32, size: i32, color: COLORREF) {
         unsafe {
             let saved = SaveDC(dc);
@@ -642,6 +667,14 @@ impl Theme {
         let border = self.surface_color(Surface::Hairline);
         let hot_text = if hot && palette.high_contrast { palette.selection_text } else { ink };
         let (surface, fill, outline, text, role, icon, align) = match kind {
+            ButtonKind::CoverAction => {
+                let (fill, text) = if palette.high_contrast {
+                    (palette.primary, palette.primary_text)
+                } else {
+                    (if hot { palette.primary_pressed } else { rgb(0x202328) }, rgb(0xFFFFFF))
+                };
+                (Surface::Preview, fill, fill, text, FontRole::Emphasis, None, DT_CENTER)
+            }
             ButtonKind::Primary => {
                 let fill = if !enabled {
                     palette.disabled_fill
@@ -738,13 +771,16 @@ impl Theme {
             }
         };
 
-        self.fill(dc, &item.rcItem, surface);
+        if !matches!(kind, ButtonKind::CoverAction) {
+            self.fill(dc, &item.rcItem, surface);
+        }
         let mut bounds = item.rcItem;
         if matches!(kind, ButtonKind::Navigation { .. }) {
             bounds.top += self.scale(1);
             bounds.bottom -= self.scale(1);
         }
-        round_box(dc, &bounds, self.scale(12), fill, outline);
+        let diameter = if matches!(kind, ButtonKind::CoverAction) { bounds.bottom - bounds.top } else { self.scale(12) };
+        round_box(dc, &bounds, diameter, fill, outline);
 
         let text = if enabled { text } else { palette.disabled };
         let mut text_bounds = RECT { left: bounds.left + self.scale(inset), right: bounds.right - self.scale(inset), ..bounds };
@@ -797,8 +833,8 @@ impl Theme {
                 } else {
                     SelectObject(dc, GetStockObject(DC_PEN));
                     SelectObject(dc, GetStockObject(NULL_BRUSH));
-                    SetDCPenColor(dc, if matches!(kind, ButtonKind::Primary) { card } else { palette.primary });
-                    let radius = self.scale(7);
+                    SetDCPenColor(dc, if matches!(kind, ButtonKind::Primary | ButtonKind::CoverAction) { palette.primary_text } else { palette.primary });
+                    let radius = if matches!(kind, ButtonKind::CoverAction) { focus.bottom - focus.top } else { self.scale(7) };
                     let _ = RoundRect(dc, focus.left, focus.top, focus.right, focus.bottom, radius, radius);
                 }
             }

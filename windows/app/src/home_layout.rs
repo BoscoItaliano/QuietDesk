@@ -14,13 +14,28 @@ pub(crate) fn workspace_dpi(native: u32, width: i32, height: i32) -> u32 {
 pub(crate) struct HomeGrid {
     extra: i32,
     origin: i32,
+    pub(crate) banner: i32,
 }
 
 impl HomeGrid {
     pub(crate) fn new(height: i32) -> Self {
         let spare = (height - MINIMUM_CLIENT.1).max(0);
         let extra = spare.min(188);
-        Self { extra, origin: (spare - extra) / 4 }
+        Self { extra, origin: (spare - extra) / 4, banner: 0 }
+    }
+
+    /// Use surplus height for the ID shortcut without squeezing the address
+    /// and pairing controls on a small display.
+    pub(crate) fn connection(height: i32) -> Self {
+        let spare = height - MINIMUM_CLIENT.1;
+        let banner = if spare >= 118 { (spare - 8).min(272) } else { 0 };
+        Self { banner, ..Self::new(height - banner) }
+    }
+
+    /// The action strip and four information rows must stay reachable even
+    /// when the work area is both short and wide.
+    pub(crate) fn device_height(width: i32, height: i32) -> i32 {
+        (width * 2 / 5).min(height - 98 - 232).max(0)
     }
 
     /// Keep labels with their inputs. Give the extra height to the gaps
@@ -38,7 +53,7 @@ impl HomeGrid {
             420..=431 => 87,
             _ => 93,
         };
-        self.origin + row + self.extra * weight / 100
+        self.origin + row + self.extra * weight / 100 + if row >= 118 { self.banner } else { 0 }
     }
 
     /// Shared rows keep field labels, focus targets and card outlines in sync
@@ -110,7 +125,15 @@ mod tests {
     #[test]
     fn card_controls_and_tools_fit_at_every_window_height() {
         for height in 492..=2160 {
-            let grid = HomeGrid::new(height);
+            let grid = HomeGrid::connection(height);
+            if grid.banner > 0 {
+                assert!(grid.y(118) - grid.y(106) >= 110);
+            }
+            for width in [596, 660, 820, 1040] {
+                let preview = HomeGrid::device_height(width, height);
+                assert!((162..=width * 2 / 5).contains(&preview));
+                assert!(98 + preview + 216 < height);
+            }
             let mut end = 34;
             for (row, size) in [
                 (48, 33),

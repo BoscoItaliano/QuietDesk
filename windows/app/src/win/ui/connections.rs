@@ -30,7 +30,7 @@ impl Main {
             self.set_text(DETAIL_ENDPOINT, &endpoint);
             self.set_text(DETAIL_INSPECTOR_ENDPOINT, &endpoint);
             self.set_text(DETAIL_ROUTE, connection.route_label());
-            self.set_text(DETAIL_CREDENTIAL, if connection.code.is_empty() { "未保存" } else { "已保存" });
+            self.set_text(DETAIL_CREDENTIAL, if connection.code.is_empty() { L::pairing_missing.text() } else { L::pairing_saved.text() });
         }
         let summary = match self.workspace.detail_options() {
             DetailOptions::Display | DetailOptions::Overview => format!("请求画质 · {quality}"),
