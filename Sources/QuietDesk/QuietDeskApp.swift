@@ -980,7 +980,7 @@ struct DeskView: View {
         }
         .frame(maxWidth: .infinity)
         .frame(height: 36)
-        .background(DeskPalette.sidebarBackground)
+        .background(DeskPalette.toolbarBackground)
         .tint(DeskPalette.accent)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(QuietDeskText.text("远程会话工具栏"))
@@ -2348,23 +2348,17 @@ struct DeskView: View {
 
     @ViewBuilder private var metrics: some View {
         if model.connected {
-            if let since = model.connectedSince {
-                Text("已连接 \(Text(since, style: .timer))").help("本次连接已持续的时间；断线自动重连后重新计时")
-            }
-            if !model.videoQualitySummary.isEmpty { Text(model.videoQualitySummary).help(model.videoQualityHelp) }
-            LabeledContent(QuietDeskText.text("连接线路")) {
-                Text(model.accountConnectionPathSummary ?? QuietDeskText.text(model.controlTransportStatus))
-            }
-            LabeledContent(QuietDeskText.text("视频传输")) {
-                Text(model.mediaTransportStatus)
-            }
-            if !model.mediaLoss.isEmpty {
-                Text(model.mediaLoss).help("约 5 秒内 UDP 视频分片未按时到达（需补传或最终缺失）的比例；TCP 视频由系统重传，不显示")
-            }
-            Text(model.metrics.latency).help("控制通道往返延迟（RTT），约每 5 秒更新；不代表画面上屏延迟")
-            Text(model.metrics.frameRate).help("解码完成 FPS；静止画面细化完成后，0 fps 正常")
-            Text(model.metrics.traffic).help("视频、控制和剪贴板的收发流量")
-        } else { Text(model.sessionPaused ? "空闲暂停" : model.reconnecting ? "正在重连" : "未连接") }
+            SessionMetricsPanel(
+                connectedSince: model.connectedSince, latency: model.metrics.latency, frameRate: model.metrics.frameRate,
+                traffic: model.metrics.traffic, sessionTraffic: model.metrics.sessionTraffic,
+                route: model.accountConnectionPathSummary ?? QuietDeskText.text(model.controlTransportStatus),
+                transport: model.mediaTransportStatus, loss: model.mediaLoss, highLoss: model.mediaLossHigh,
+                resolution: model.resolution, quality: model.videoQualitySummary, qualityHelp: model.videoQualityHelp
+            )
+        } else {
+            Text(QuietDeskText.text(model.sessionPaused ? "空闲暂停" : model.reconnecting ? "正在重连" : "未连接"))
+                .padding(15)
+        }
     }
 
     /// The full-screen status: one value per line, without labels where the unit already says what it is.
@@ -2455,20 +2449,7 @@ private struct SessionMetricsTriggerPopover<LabelView: View, Content: View>: Vie
         .accessibilityLabel(QuietDeskText.text("连接信息"))
         .help(QuietDeskText.text("查看实时连接信息与线路质量"))
         .popover(isPresented: $isPresented, arrowEdge: .bottom) {
-            VStack(alignment: .leading, spacing: 10) {
-                Label(QuietDeskText.text("连接信息"), systemImage: "info.circle")
-                    .font(.system(size: 14, weight: .semibold))
-                    .accessibilityAddTraits(.isHeader)
-                Divider()
-                content()
-            }
-            .font(.system(size: 12))
-            .monospacedDigit()
-            .textSelection(.enabled)
-            .padding(15)
-            .frame(width: 310, alignment: .leading)
-            .foregroundStyle(DeskPalette.ink)
-            .background(DeskPalette.cardBackground)
+            content()
         }
         .onChange(of: isPresented) { _, presented in
             if !presented { onClose?() }
@@ -2588,20 +2569,7 @@ private struct SessionMetricsPopover<Content: View>: View {
         .accessibilityLabel(QuietDeskText.text("连接信息"))
         .help(QuietDeskText.text("连接信息"))
         .popover(isPresented: $isPresented, arrowEdge: arrowEdge) {
-            VStack(alignment: .leading, spacing: 10) {
-                Label(QuietDeskText.text("连接信息"), systemImage: "info.circle")
-                    .font(.system(size: 14, weight: .semibold))
-                    .accessibilityAddTraits(.isHeader)
-                Divider()
-                content()
-            }
-            .font(.system(size: 12))
-            .monospacedDigit()
-            .textSelection(.enabled)
-            .padding(15)
-            .frame(width: 310, alignment: .leading)
-            .foregroundStyle(DeskPalette.ink)
-            .background(DeskPalette.cardBackground)
+            content()
         }
     }
 }

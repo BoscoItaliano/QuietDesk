@@ -112,6 +112,11 @@ struct SessionToolsPresentation {
     let keyboardSummary: String
     var fileTransferAvailable = true
     var standaloneServicesAvailable = true
+    var readOnlyPresentation = false
+
+    var optionSections: [SessionOptionSection] {
+        readOnlyPresentation ? [] : SessionOptionSection.allCases
+    }
 
     var connectionSummary: String {
         if connected { return latency.isEmpty ? QuietDeskText.text("已连接") : QuietDeskText.format("已连接 · %@", latency) }
@@ -135,27 +140,46 @@ struct SessionToolsPresentation {
     }
 }
 
-struct SessionToolsView<Settings: View, Keyboard: View, Desktop: View>: View {
+enum SessionOptionSection: String, CaseIterable {
+    case display = "画面与声音"
+    case input = "输入与剪贴板"
+    case connection = "连接与传输"
+
+    var symbol: String {
+        switch self {
+        case .display: return "display"
+        case .input: return "computermouse"
+        case .connection: return "network"
+        }
+    }
+}
+
+struct SessionToolsView<Settings: View, Tools: View, Keyboard: View, Desktop: View>: View {
     let presentation: SessionToolsPresentation
-    let settings: Settings
+    @ViewBuilder let settings: (SessionOptionSection) -> Settings
+    let tools: Tools
     let keyboard: Keyboard
     let desktop: Desktop
     let perform: (SessionToolAction) -> Void
     let close: () -> Void
     @State private var page = Page.main
 
-    private enum Page { case main, keyboard }
+    private enum Page: Hashable { case main, options(SessionOptionSection), keyboard }
 
     private var title: String {
-        page == .main ? QuietDeskText.text("会话设置") : SessionToolAction.keyboard.title()
+        switch page {
+        case .main: return QuietDeskText.text("控制中心")
+        case .options(let section): return QuietDeskText.text(section.rawValue)
+        case .keyboard: return SessionToolAction.keyboard.title()
+        }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 11) {
             HStack(spacing: 6) {
-                if page == .keyboard {
+                if page != .main {
                     Button {
-                        perform(.releaseControl)
+                        if page == .keyboard { perform(.releaseControl) }
                         page = .main
                     } label: {
                         Image(systemName: "chevron.left")
@@ -165,7 +189,7 @@ struct SessionToolsView<Settings: View, Keyboard: View, Desktop: View>: View {
                     .accessibilityLabel(QuietDeskText.text("返回会话设置"))
                 }
                 Text(title)
-                    .font(.system(size: 16, weight: .bold))
+                    .font(.system(size: 14, weight: .semibold))
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 5)
                 Button(action: close) {
@@ -192,16 +216,33 @@ struct SessionToolsView<Settings: View, Keyboard: View, Desktop: View>: View {
             .foregroundStyle(presentation.control.state == .controlling ? DeskPalette.emerald : DeskPalette.secondary)
             .padding(.horizontal, 15)
 
+            Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 11) {
                     switch page {
                     case .keyboard:
                         keyboard
+                    case .options(let section):
+                        if !presentation.readOnlyPresentation { settings(section) }
                     case .main:
-                        settings
+                        if presentation.readOnlyPresentation { tools }
+                        VStack(spacing: 1) {
+                            ForEach(presentation.optionSections, id: \.self) { section in
+                                menuRow(QuietDeskText.text(section.rawValue), symbol: section.symbol) {
+                                    page = .options(section)
+                                }
+                            }
+                            navigationRow(.keyboard, detail: presentation.keyboardSummary)
+                            navigationRow(.privacy)
+                            Divider().padding(.vertical, 4)
+                            if presentation.standaloneServicesAvailable {
+                                navigationRow(.fileTransfer)
+                                navigationRow(.portMapping)
+                            }
+                            navigationRow(.traffic)
+                        }
 
                         Divider()
-
                         VStack(alignment: .leading, spacing: 6) {
                             Text(QuietDeskText.text("远端空间与快捷操作"))
                                 .font(.system(size: 11.5, weight: .medium))
@@ -219,30 +260,14 @@ struct SessionToolsView<Settings: View, Keyboard: View, Desktop: View>: View {
                             desktop
                         }
 
-                        VStack(spacing: 0) {
-                            navigationRow(.keyboard, detail: presentation.keyboardSummary)
-                            Divider().padding(.leading, 32)
-                            navigationRow(.privacy)
-                            Divider().padding(.leading, 32)
-                            if presentation.standaloneServicesAvailable {
-                                navigationRow(.fileTransfer)
-                                Divider().padding(.leading, 32)
-                                navigationRow(.portMapping)
-                                Divider().padding(.leading, 32)
-                            }
-                            navigationRow(.traffic)
-                        }
-                        .background(DeskPalette.insetBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(DeskPalette.hairline, lineWidth: 1)
-                        }
+                        if !presentation.readOnlyPresentation { tools }
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 15)
                 .padding(.vertical, 2)
             }
+            .id(page)
             .scrollBounceBehavior(.basedOnSize)
             .frame(minHeight: 0)
 
@@ -268,10 +293,11 @@ struct SessionToolsView<Settings: View, Keyboard: View, Desktop: View>: View {
         .font(.system(size: 12.5))
         .padding(.vertical, 15)
         .frame(width: 396)
-        .frame(idealHeight: 704, maxHeight: 720)
+        .frame(idealHeight: 648, maxHeight: 720)
         .foregroundStyle(DeskPalette.ink)
-        .background(DeskPalette.cardBackground)
+        .background(DeskPalette.canvasBackground)
         .tint(DeskPalette.accent)
+        .onChange(of: presentation.readOnlyPresentation) { _, _ in page = .main }
         .onExitCommand(perform: close)
     }
 
@@ -294,30 +320,118 @@ struct SessionToolsView<Settings: View, Keyboard: View, Desktop: View>: View {
     }
 
     private func navigationRow(_ action: SessionToolAction, detail: String? = nil) -> some View {
-        Button { activate(action) } label: {
+        menuRow(action.title(), symbol: action.symbol(), detail: detail) { activate(action) }
+            .help(action.help)
+            .disabled(!presentation.isEnabled(action))
+    }
+
+    private func menuRow(_ title: String, symbol: String, detail: String? = nil,
+                         action: @escaping () -> Void) -> some View {
+        Button(action: action) {
             HStack(spacing: 8) {
-                Image(systemName: action.symbol())
+                Image(systemName: symbol)
                     .font(.system(size: 12))
-                    .foregroundStyle(DeskPalette.secondary)
                     .frame(width: 16)
-                Text(action.title())
+                Text(title)
                     .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(DeskPalette.ink)
                 Spacer(minLength: 0)
                 if let detail {
                     Text(detail)
                         .font(.system(size: 11))
-                        .foregroundStyle(DeskPalette.secondary)
+                        .opacity(0.8)
                 }
                 Image(systemName: "chevron.right")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(DeskPalette.muted)
+                    .opacity(0.75)
             }
             .padding(.horizontal, 10)
             .frame(minHeight: 31)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .help(action.help)
+        .buttonStyle(SessionMenuRowStyle())
+    }
+}
+
+private struct SessionMenuRowStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    @State private var hovering = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let highlighted = enabled && (hovering || configuration.isPressed)
+        configuration.label
+            .foregroundStyle(highlighted ? .white : DeskPalette.ink)
+            .background(highlighted ? DeskPalette.actionFill : .clear, in: RoundedRectangle(cornerRadius: 6))
+            .opacity(enabled ? 1 : 0.5)
+            .onHover { hovering = $0 }
+    }
+}
+
+/// A shared layout for the title bar and the connection status button. Only show measured fields.
+struct SessionMetricsPanel: View {
+    let connectedSince: Date?
+    let latency, frameRate, traffic, sessionTraffic: String
+    let route, transport, loss: String
+    let highLoss: Bool
+    let resolution, quality, qualityHelp: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "cellularbars")
+                    .foregroundStyle(highLoss ? DeskPalette.coral : DeskPalette.emerald)
+                Text(QuietDeskText.text("往返延迟"))
+                Text(latency.isEmpty ? "—" : latency)
+            }
+            .font(.system(size: 13, weight: .semibold))
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
+            .help(QuietDeskText.text("控制通道往返延迟（RTT），约每 5 秒更新；不代表画面上屏延迟"))
+            Divider()
+            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 16, verticalSpacing: 7) {
+                row("解码帧率", value: frameRate)
+                    .help(QuietDeskText.text("解码完成 FPS；静止画面细化完成后，0 fps 正常"))
+                row("实时速率", value: traffic).help(QuietDeskText.text("视频、控制和剪贴板的收发流量"))
+                if !loss.isEmpty {
+                    row("UDP 视频", value: loss)
+                        .foregroundStyle(highLoss ? DeskPalette.coral : DeskPalette.ink)
+                        .help(QuietDeskText.text("约 5 秒内 UDP 视频分片未按时到达（需补传或最终缺失）的比例；TCP 视频由系统重传，不显示"))
+                }
+                if !sessionTraffic.isEmpty { row("本次流量", value: sessionTraffic) }
+                if let connectedSince {
+                    GridRow {
+                        Text(QuietDeskText.text("连接时长")).foregroundStyle(DeskPalette.secondary)
+                        Text(connectedSince, style: .timer)
+                    }
+                    .help(QuietDeskText.text("本次连接已持续的时间；断线自动重连后重新计时"))
+                }
+                Divider().gridCellUnsizedAxes(.horizontal)
+                row("连接线路", value: route)
+                row("视频传输", value: transport)
+                if !resolution.isEmpty || !quality.isEmpty {
+                    Divider().gridCellUnsizedAxes(.horizontal)
+                    if !resolution.isEmpty { row("分辨率", value: resolution) }
+                    if !quality.isEmpty { row("画质", value: quality).help(qualityHelp) }
+                }
+            }
+        }
+        .font(.system(size: 12))
+        .monospacedDigit()
+        .textSelection(.enabled)
+        .padding(16)
+        .frame(width: 314, alignment: .leading)
+        .foregroundStyle(DeskPalette.ink)
+        .background(DeskPalette.canvasBackground)
+    }
+
+    private func row(_ title: String, value: String) -> some View {
+        GridRow {
+            Text(QuietDeskText.text(title))
+                .foregroundStyle(DeskPalette.secondary)
+                .fixedSize()
+            Text(value.isEmpty ? "—" : value)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .accessibilityElement(children: .combine)
     }
 }

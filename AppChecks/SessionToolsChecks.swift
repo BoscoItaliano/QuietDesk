@@ -122,6 +122,15 @@ private struct SessionToolsChecks {
                 try require(reconnecting.isEnabled(action), "Local recovery tool unavailable")
             }
         }
+        run("Control Center exposes each settings group once and keeps read-only presentations scoped") {
+            var normal = tools()
+            try require(normal.optionSections == [.display, .input, .connection], "Incomplete settings menu")
+            try require(Set(normal.optionSections.map(\.symbol)).count == 3, "Indistinguishable menu icons")
+            normal.readOnlyPresentation = true
+            try require(normal.optionSections.isEmpty, "Offered full session options in a presentation")
+            normal.standaloneServicesAvailable = false
+            try require(!normal.isEnabled(.portMapping) && !normal.isEnabled(.fileTransfer), "Desktop ID exposed standalone services")
+        }
         run("Remote desktop actions render inline on the main page without requiring subpage navigation") {
             final class DesktopMountProbe: NSView {
                 var mountedInWindow = false
@@ -139,7 +148,7 @@ private struct SessionToolsChecks {
                 let probe = DesktopMountProbe(frame: NSRect(x: 0, y: 0, width: 120, height: 32))
                 let view = SessionToolsView(
                     presentation: tools(fullScreen: true),
-                    settings: Text("Synthetic settings"),
+                    settings: { _ in Text("Synthetic settings") }, tools: EmptyView(),
                     keyboard: Text("Synthetic keyboard"),
                     desktop: InlineDesktopFixture(probe: probe),
                     perform: { _ in },

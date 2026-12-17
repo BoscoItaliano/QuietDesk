@@ -855,7 +855,7 @@ private struct RemoteCanvasChecks {
                 GeometryReader { geometry in
                     HStack(spacing: 16) {
                         Spacer(minLength: 0)
-                        SessionToolsView(presentation: presentation, settings: Text("Synthetic settings"),
+                        SessionToolsView(presentation: presentation, settings: { _ in Text("Synthetic settings") }, tools: EmptyView(),
                             keyboard: Text("Synthetic keyboard"), desktop: Text("Synthetic desktop"), perform: { _ in }, close: {})
                             .frame(height: min(568, max(0, geometry.size.height - 32)))
                         Button {} label: { Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44) }

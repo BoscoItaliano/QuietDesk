@@ -106,12 +106,12 @@ struct ConnectionSettingsView: View {
                 embeddedConnectionDefaults
             } else if inline {
                 ConnectionOptionsSections(
-                    model: model, compact: false, inline: true, inlineColumns: inlineColumns,
+                    model: model, inline: true, inlineColumns: inlineColumns,
                     settingsActions: settingsActions
                 )
             } else {
                 VStack(alignment: .leading, spacing: 18) {
-                    ConnectionOptionsSections(model: model, compact: false)
+                    ConnectionOptionsSections(model: model)
                     settingsActions
                 }
             }
@@ -320,25 +320,19 @@ private extension DeskModel {
 private struct ConnectionOptionsSections: View {
     // Grouped by what a setting affects: what is seen and heard, what is typed, pointed and copied, and how
     // the connection behaves. Each group ends by saying which of its settings outlast this session.
-    private enum CompactTab: String, CaseIterable, Hashable {
-        case display = "画面与声音"
-        case input = "输入与剪贴板"
-        case connection = "连接"
-    }
-
     private enum InlineTab: String, CaseIterable, Hashable {
         case displayAndInput = "显示与输入"
         case transportAndDiagnostics = "传输与诊断"
     }
 
     @ObservedObject var model: DeskModel
-    let compact: Bool
+    var section: SessionOptionSection? = nil
     var inline: Bool = false
     var inlineColumns: Bool = false
     var settingsActions: ConnectionSettingsActions? = nil
     var openDisplayOverview: ((Bool) -> Void)? = nil
     @State private var inlineTab: InlineTab = .displayAndInput
-    @State private var compactTab: CompactTab = .display
+    private var compact: Bool { section != nil }
     @State private var showTypeTextSheet = false
     @State private var showShortcutConfig = false
     @AppStorage("fullScreenToolbarAlwaysVisible") private var fullScreenToolbarAlwaysVisible = true
@@ -350,30 +344,21 @@ private struct ConnectionOptionsSections: View {
         Group {
             if inline {
                 inlineOptions
-            } else if compact {
-                VStack(alignment: .leading, spacing: 11) {
-                    DeskSegmentedTabs(
-                        tabs: CompactTab.allCases.map { ($0, $0.rawValue) },
-                        selection: $compactTab
-                    )
-                    switch compactTab {
-                    case .display:
-                        displayAndSoundBlock
-                    case .input:
-                        inputAndClipboardBlock
-                    case .connection:
-                        connectionBlock
-                    }
+            } else if let section {
+                switch section {
+                case .display: displayAndSoundBlock
+                case .input: inputAndClipboardBlock
+                case .connection: connectionBlock
                 }
             } else {
                 VStack(alignment: .leading, spacing: 17) {
-                    DeskSettingsGroup(title: CompactTab.display.rawValue) {
+                    DeskSettingsGroup(title: QuietDeskText.text(SessionOptionSection.display.rawValue)) {
                         displayAndSoundBlock.padding(.vertical, 10)
                     }
-                    DeskSettingsGroup(title: CompactTab.input.rawValue) {
+                    DeskSettingsGroup(title: QuietDeskText.text(SessionOptionSection.input.rawValue)) {
                         inputAndClipboardBlock.padding(.vertical, 10)
                     }
-                    DeskSettingsGroup(title: CompactTab.connection.rawValue) {
+                    DeskSettingsGroup(title: "连接") {
                         connectionBlock.padding(.vertical, 10)
                     }
                 }
@@ -1027,12 +1012,17 @@ struct SessionControlsView: View {
                 localViewOnly: model.viewerViewOnlyLock),
             keyboardSummary: keyboardSummary,
             fileTransferAvailable: model.activeAccountFileTransferTarget != nil || model.selectedFileTransferRecord != nil || model.activeFileTransferDraft != nil,
-            standaloneServicesAvailable: !model.isDesktopIDSession)
+            standaloneServicesAvailable: !model.isDesktopIDSession, readOnlyPresentation: model.viewerInPresentation)
     }
 
     var body: some View {
         SessionToolsView(presentation: presentation,
-            settings: VStack(alignment: .leading, spacing: 8) {
+            settings: { section in
+                ConnectionOptionsSections(model: model, section: section, openDisplayOverview: openDisplayOverview.map { open in
+                    { stitched in close(); open(stitched) }
+                })
+            },
+            tools: VStack(alignment: .leading, spacing: 8) {
                 if model.viewerInPresentation {
                     HStack {
                         Text("只读演示").font(.headline)
@@ -1054,30 +1044,27 @@ struct SessionControlsView: View {
                     if let current = model.switchablePlatformNode {
                         PlatformRelayMenu(model: model, current: current).id(current)
                     }
-                    ConnectionOptionsSections(model: model, compact: true, openDisplayOverview: openDisplayOverview.map { open in
-                        { stitched in close(); open(stitched) }
-                    })
                     SessionToolStack {
-                    SessionToolGroup(title: "远程工具") {
-                        MacTerminalEntry(terminal: model.viewerTerminal, open: model.openViewerTerminal)
-                        MacSerialBridgeEntry(bridge: model.viewerSerialBridge, open: model.openViewerSerialBridge)
-                        MacSessionPDFPrintControls(printer: model.viewerPDFPrint, host: false)
-                        MacCameraAvailability(camera: model.viewerCamera)
-                    }
-                    SessionToolGroup(title: "会话信息") {
-                        MacViewerSessionToolsControls(tools: model.viewerSessionTools)
-                    }
-                    SessionToolGroup(title: "协作") {
-                        MacReverseShareControls(share: model.viewerReverseShare)
-                        MacControlHandoffControls(handoff: model.viewerControlHandoff,
-                            controlling: model.canControl && model.viewerPermits(.input),
-                            canRequest: model.connected && !model.viewerViewOnlyLock,
-                            request: model.requestViewerControlHandoff)
-                        MacAnnotationControls(collaboration: model.viewerCollaboration,
-                                              drawingChanged: model.setViewerAnnotationDrawing)
-                        MacPenControls(collaboration: model.viewerCollaboration)
-                        MacTalkControls(collaboration: model.viewerCollaboration)
-                    }
+                        SessionToolGroup(title: "远程工具") {
+                            MacTerminalEntry(terminal: model.viewerTerminal, open: model.openViewerTerminal)
+                            MacSerialBridgeEntry(bridge: model.viewerSerialBridge, open: model.openViewerSerialBridge)
+                            MacSessionPDFPrintControls(printer: model.viewerPDFPrint, host: false)
+                            MacCameraAvailability(camera: model.viewerCamera)
+                        }
+                        SessionToolGroup(title: "会话信息") {
+                            MacViewerSessionToolsControls(tools: model.viewerSessionTools)
+                        }
+                        SessionToolGroup(title: "协作") {
+                            MacReverseShareControls(share: model.viewerReverseShare)
+                            MacControlHandoffControls(handoff: model.viewerControlHandoff,
+                                controlling: model.canControl && model.viewerPermits(.input),
+                                canRequest: model.connected && !model.viewerViewOnlyLock,
+                                request: model.requestViewerControlHandoff)
+                            MacAnnotationControls(collaboration: model.viewerCollaboration,
+                                                  drawingChanged: model.setViewerAnnotationDrawing)
+                            MacPenControls(collaboration: model.viewerCollaboration)
+                            MacTalkControls(collaboration: model.viewerCollaboration)
+                        }
                     }
                 }
             },
