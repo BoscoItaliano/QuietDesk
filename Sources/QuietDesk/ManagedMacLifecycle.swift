@@ -130,7 +130,8 @@ final class ManagedMacLifecycle: ObservableObject {
                 else { error = Self.ownership.localizedDescription }
             }
         } catch {
-            self.error = error.localizedDescription
+            // Registration that only awaits approval in System Settings is reported by the status.
+            if !enabled || service.status != .requiresApproval { self.error = error.localizedDescription }
         }
         refresh()
     }
