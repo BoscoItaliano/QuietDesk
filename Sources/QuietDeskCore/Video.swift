@@ -39,6 +39,8 @@ public final class VideoEncoder {
     private let lowLatencyScreenHEVC: Bool
     private var motionQPToRestore: NSNumber?
     private var supportsMotionQP = true
+    private var motionFrameRateHint = false
+    private var supportsMotionFrameRateHint = true
     private var shortWindowAccepted = false
     private var lastDataRateLimits: CFTypeRef?
     private var refinementBoostActive = false
@@ -354,14 +356,28 @@ public final class VideoEncoder {
     // than use a coarser QP. Keep rate control and LTR enabled. Only relax
     // the automatic limit, never an explicit ceiling, and restore it before
     // the next still pass, forced picture, recording or higher-rate frame.
-    private func updateMotionQP(_ session: VTCompressionSession, moving: Bool) throws {
+    private func updateLowRateMotion(_ session: VTCompressionSession, moving: Bool) throws {
         let key = kVTCompressionPropertyKey_MaxAllowedFrameQP
         guard moving, lowLatencyScreenHEVC, configuredSettings.megabits <= 6 else {
+            if motionFrameRateHint {
+                try set(kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: configuredSettings.framesPerSecond), on: session)
+                motionFrameRateHint = false
+            }
             if let previous = motionQPToRestore {
                 try set(key, previous, on: session)
                 motionQPToRestore = nil
             }
             return
+        }
+        // In a tight rate window VT may drop several frames, then spend their
+        // combined budget on one large delta. Use a conservative planning rate
+        // for continuous motion. Neither the capture cadence, timestamps nor
+        // the negotiated average/peak rate change. The first frame out of a
+        // still pass must restore the normal properties first.
+        if !refinementBoostActive, !motionFrameRateHint, supportsMotionFrameRateHint {
+            motionFrameRateHint = writeProperty(session, kVTCompressionPropertyKey_ExpectedFrameRate,
+                                                NSNumber(value: 15)) == noErr
+            supportsMotionFrameRateHint = motionFrameRateHint
         }
         guard motionQPToRestore == nil, supportsMotionQP else { return }
         var stored: Unmanaged<CFTypeRef>?
@@ -383,6 +399,7 @@ public final class VideoEncoder {
             try Self.setKeyFrameInterval(framesPerSecond: settings.framesPerSecond, using: set)
         }
         configuredSettings = settings
+        motionFrameRateHint = false // The successful transaction installed the new expected frame rate.
         resetScrollRate()
     }
 
@@ -539,7 +556,7 @@ public final class VideoEncoder {
         let fps = configuredSettings.framesPerSecond
         let paceMotion = paceScreenMotion && screenRateLimits && codec == .hevc && !main10PQ && fps >= 30
             && !forceKeyFrame && !refreshReference && CVPixelBufferGetWidth(buffer) * CVPixelBufferGetHeight(buffer) >= 1920 * 1080
-        try updateMotionQP(session, moving: paceMotion && refinementPass == nil)
+        try updateLowRateMotion(session, moving: paceMotion && refinementPass == nil)
         if let pass = refinementPass, !forceKeyFrame, !videoSendBacklogLimited {
             resetScrollRate()
             if paceMotion {

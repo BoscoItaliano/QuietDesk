@@ -1611,6 +1611,43 @@ private struct VideoPipelineChecks {
             }
         }
 
+        run("Low-rate motion hints are optional, isolated and restored across IDRs and live settings") {
+            guard VideoEncoder.hardwareHEVCAvailable else { return }
+            for reject in [false, true] {
+                var hints = [Int]()
+                guard let encoder = try? VideoEncoder(width: 1920, height: 1080,
+                    settings: .init(framesPerSecond: 30, megabits: 5), codec: .hevc,
+                    lowLatencyRateControl: true, screenRateLimits: true, writeProperty: { session, key, value in
+                        if key == kVTCompressionPropertyKey_ExpectedFrameRate, let fps = value as? NSNumber {
+                            hints.append(fps.intValue)
+                            if reject && fps.intValue == 15 { return kVTPropertyNotSupportedErr }
+                        }
+                        return VTSessionSetProperty(session, key: key, value: value)
+                    }) else { continue }
+                defer { encoder.stop() }
+                func send(_ i: Int, idr: Bool = false, moving: Bool = true) throws {
+                    let image = try scrollingPixels(offset: i * 12, width: 1920, height: 1080)
+                    try encoder.encode(image, time: CMTime(value: Int64(i), timescale: 30),
+                                       sequence: UInt32(i + 1), forceKeyFrame: idr, paceScreenMotion: moving)
+                    try encoder.completePendingFrames()
+                }
+                try send(0, idr: true)
+                try send(1)
+                try send(2)
+                try send(3, idr: true)
+                try require(hints == (reject ? [30, 15] : [30, 15, 30]), "Hint repeated or leaked into an IDR")
+                try send(4)
+                try encoder.updateEncodingParameters(settings: .init(framesPerSecond: 60, megabits: 5))
+                try send(5)
+                try send(6, moving: false)
+                try send(7)
+                try encoder.updateBitrate(megabits: 12)
+                try send(8)
+                try require(hints == (reject ? [30, 15, 60] : [30, 15, 30, 15, 60, 15, 60, 15, 60]),
+                            "Lost the latest frame rate, retried an unsupported hint or changed a recording")
+            }
+        }
+
         run("The sender brake changes the running encoder and restores the latest bitrate target") {
             var bitrates: [Int] = []
             let encoder = try VideoEncoder(width: 64, height: 64, settings: .init(megabits: 12)) { session, key, value in
