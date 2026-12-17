@@ -373,65 +373,261 @@ struct SessionMetricsPanel: View {
     let route, transport, loss: String
     let highLoss: Bool
     let resolution, quality, qualityHelp: String
+    var showFloatingHUD: Binding<Bool>? = nil
+    var openDetails: (() -> Void)? = nil
+
+    private var statusHeadline: String {
+        highLoss ? "网络存在波动" : "当前网络流畅"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 Image(systemName: "cellularbars")
-                    .foregroundStyle(highLoss ? DeskPalette.coral : DeskPalette.emerald)
-                Text(QuietDeskText.text("往返延迟"))
-                Text(latency.isEmpty ? "—" : latency)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(highLoss ? DeskPalette.coral : DeskPalette.statusLight)
+                Text(QuietDeskText.text(statusHeadline))
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(DeskPalette.ink)
+                Spacer(minLength: 6)
+                if !route.isEmpty {
+                    Text(route)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(DeskPalette.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(DeskPalette.insetBackground, in: Capsule())
+                        .lineLimit(1)
+                }
             }
-            .font(.system(size: 13, weight: .semibold))
             .accessibilityElement(children: .combine)
             .accessibilityAddTraits(.isHeader)
-            .help(QuietDeskText.text("控制通道往返延迟（RTT），约每 5 秒更新；不代表画面上屏延迟"))
-            Divider()
-            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 16, verticalSpacing: 7) {
-                row("解码帧率", value: frameRate)
-                    .help(QuietDeskText.text("解码完成 FPS；静止画面细化完成后，0 fps 正常"))
-                row("实时速率", value: traffic).help(QuietDeskText.text("视频、控制和剪贴板的收发流量"))
-                if !loss.isEmpty {
-                    row("UDP 视频", value: loss)
-                        .foregroundStyle(highLoss ? DeskPalette.coral : DeskPalette.ink)
-                        .help(QuietDeskText.text("约 5 秒内 UDP 视频分片未按时到达（需补传或最终缺失）的比例；TCP 视频由系统重传，不显示"))
-                }
-                if !sessionTraffic.isEmpty { row("本次流量", value: sessionTraffic) }
-                if let connectedSince {
-                    GridRow {
-                        Text(QuietDeskText.text("连接时长")).foregroundStyle(DeskPalette.secondary)
-                        Text(connectedSince, style: .timer)
+
+            let columns = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
+            LazyVGrid(columns: columns, spacing: 8) {
+                metricCell(title: "延迟", value: latency.isEmpty ? "—" : latency, tint: highLoss ? DeskPalette.coral : DeskPalette.ink)
+                metricCell(title: "帧率", value: frameRate.isEmpty ? "—" : frameRate)
+                metricCell(title: "实时速率", value: traffic.isEmpty ? "—" : traffic)
+                metricCell(title: "丢包率", value: loss.isEmpty ? "0.0%" : loss, tint: highLoss ? DeskPalette.coral : DeskPalette.ink)
+            }
+
+            if !resolution.isEmpty || !quality.isEmpty || !transport.isEmpty {
+                HStack(spacing: 8) {
+                    if !transport.isEmpty {
+                        Text(transport)
                     }
-                    .help(QuietDeskText.text("本次连接已持续的时间；断线自动重连后重新计时"))
+                    if !resolution.isEmpty {
+                        Text("·")
+                        Text(resolution.replacingOccurrences(of: " × ", with: "×"))
+                    }
+                    if !quality.isEmpty {
+                        Text("·")
+                        Text(quality)
+                    }
+                    Spacer(minLength: 0)
                 }
-                Divider().gridCellUnsizedAxes(.horizontal)
-                row("连接线路", value: route)
-                row("视频传输", value: transport)
-                if !resolution.isEmpty || !quality.isEmpty {
-                    Divider().gridCellUnsizedAxes(.horizontal)
-                    if !resolution.isEmpty { row("分辨率", value: resolution) }
-                    if !quality.isEmpty { row("画质", value: quality).help(qualityHelp) }
+                .font(.system(size: 11))
+                .foregroundStyle(DeskPalette.secondary)
+                .lineLimit(1)
+                .help(qualityHelp)
+            }
+
+            Divider()
+
+            if let showFloatingHUD {
+                Toggle(isOn: showFloatingHUD) {
+                    Text(QuietDeskText.text("右下角悬浮展示状态信息"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(DeskPalette.ink)
                 }
+                .toggleStyle(.switch)
+                .controlSize(.small)
+            }
+
+            if let openDetails {
+                Button(action: openDetails) {
+                    HStack {
+                        Text(QuietDeskText.text("查看详细数据"))
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(DeskPalette.muted)
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(DeskPalette.accent)
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
         }
-        .font(.system(size: 12))
         .monospacedDigit()
-        .textSelection(.enabled)
-        .padding(16)
-        .frame(width: 314, alignment: .leading)
+        .padding(14)
+        .frame(width: 288, alignment: .leading)
         .foregroundStyle(DeskPalette.ink)
-        .background(DeskPalette.canvasBackground)
+        .background(DeskPalette.cardBackground)
     }
 
-    private func row(_ title: String, value: String) -> some View {
-        GridRow {
+    private func metricCell(title: String, value: String, tint: Color = DeskPalette.ink) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
             Text(QuietDeskText.text(title))
+                .font(.system(size: 10.5))
                 .foregroundStyle(DeskPalette.secondary)
-                .fixedSize()
-            Text(value.isEmpty ? "—" : value)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            Text(value)
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(tint)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
         }
-        .accessibilityElement(children: .combine)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(DeskPalette.insetBackground, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(DeskPalette.hairline, lineWidth: 0.75)
+        }
+    }
+}
+
+struct SessionFloatingStatusHUD: View {
+    let connectedSince: Date?
+    let transport: String
+    let frameRate: String
+    let traffic: String
+    let latency: String
+    let resolution: String
+    let loss: String
+    let highLoss: Bool
+    let sessionTraffic: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 1.5) {
+            if let connectedSince {
+                Text(connectedSince, style: .timer)
+            }
+            Text(shortTransport)
+            if !frameRate.isEmpty { Text(frameRate) }
+            if !traffic.isEmpty { Text(traffic) }
+            if !latency.isEmpty { Text(latency) }
+            if !resolution.isEmpty { Text(resolution.replacingOccurrences(of: " × ", with: "×")) }
+            Text(loss.isEmpty ? "0.0% loss" : loss)
+                .foregroundStyle(highLoss ? Color(red: 1, green: 0.45, blue: 0.42) : .white.opacity(0.92))
+            if !sessionTraffic.isEmpty { Text(sessionTraffic) }
+        }
+        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+        .monospacedDigit()
+        .foregroundStyle(.white.opacity(0.92))
+        .padding(.horizontal, 9)
+        .padding(.vertical, 7)
+        .background(.black.opacity(0.56), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .strokeBorder(.white.opacity(0.14), lineWidth: 0.6)
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private var shortTransport: String {
+        switch transport {
+        case "UDP 视频": return "UDP LAN"
+        case "TCP 视频": return "TCP LAN"
+        case "TCP 兼容模式": return "TCP"
+        case "中继 UDP 视频": return "UDP Relay"
+        case "中继 TCP 视频": return "TCP Relay"
+        case "P2P UDP 视频": return "UDP P2P"
+        default: return transport.isEmpty ? "UDP" : transport
+        }
+    }
+}
+
+struct SessionSecurityPopover: View {
+    @ObservedObject var model: DeskModel
+    let openDetails: () -> Void
+
+    private var switchesDisabled: Bool { !model.connected || !model.supportsSessionEffects || model.sessionEffectsWorking }
+    private var protectedCount: Int {
+        (model.sessionEffects.privacy ? 1 : 0)
+            + (model.sessionEffects.muted ? 1 : 0)
+            + (model.sessionEffects.lockOnDisconnect ? 1 : 0)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(QuietDeskText.text("安全状态"))
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(DeskPalette.ink)
+                Spacer()
+                DeskPillBadge(
+                    text: protectedCount > 0 ? "已防护" : "需关注",
+                    symbol: protectedCount > 0 ? "checkmark.shield" : "exclamationmark.shield",
+                    tint: protectedCount > 0 ? DeskPalette.emerald : DeskPalette.amber
+                )
+            }
+            Divider()
+            toggleRow(
+                symbol: "eye.slash",
+                title: "防窥模式",
+                subtitle: model.sessionEffects.privacy ? "被控端屏幕已黑屏遮罩" : "被控端屏幕未防护，旁人可见",
+                isOn: Binding(get: { model.connected && model.sessionEffects.privacy }, set: model.setRemotePrivacy)
+            )
+            Divider()
+            toggleRow(
+                symbol: "speaker.slash",
+                title: "被控静音",
+                subtitle: model.sessionEffects.muted ? "被控端扬声器已静音" : "已外放",
+                isOn: Binding(get: { model.connected && model.sessionEffects.muted }, set: model.setRemoteMuted)
+            )
+            Divider()
+            toggleRow(
+                symbol: "lock",
+                title: "自动锁屏",
+                subtitle: model.sessionEffects.lockOnDisconnect ? "结束远控后自动锁屏" : "未开启",
+                isOn: Binding(get: { model.connected && model.sessionEffects.lockOnDisconnect }, set: model.setRemoteLockOnDisconnect)
+            )
+            Divider()
+            Button(action: openDetails) {
+                HStack {
+                    Text(QuietDeskText.text("更多隐私与安全策略…"))
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(DeskPalette.muted)
+                }
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(DeskPalette.accent)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(14)
+        .frame(width: 268, alignment: .leading)
+        .background(DeskPalette.cardBackground)
+    }
+
+    private func toggleRow(symbol: String, title: String, subtitle: String, isOn: Binding<Bool>) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: symbol)
+                .font(.system(size: 13))
+                .foregroundStyle(DeskPalette.secondary)
+                .frame(width: 18)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(QuietDeskText.text(title))
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(DeskPalette.ink)
+                Text(QuietDeskText.text(subtitle))
+                    .font(.system(size: 11))
+                    .foregroundStyle(DeskPalette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 6)
+            Toggle("", isOn: isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .disabled(switchesDisabled)
+        }
     }
 }
