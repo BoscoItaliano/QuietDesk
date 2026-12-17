@@ -10,6 +10,16 @@ async fn connected(server: &mut DatagramTransport, client: &mut DatagramTranspor
     assert!(matches!((a, b), (DatagramEvent::Ready, DatagramEvent::Ready)));
 }
 
+#[test]
+fn media_socket_retains_at_least_the_original_udp_buffers() {
+    let udp = std::net::UdpSocket::bind(loopback()).unwrap();
+    let socket = socket2::SockRef::from(&udp);
+    let before = (socket.recv_buffer_size().unwrap(), socket.send_buffer_size().unwrap());
+    tune_media_socket((&udp).into());
+    assert!(socket.recv_buffer_size().unwrap() >= before.0);
+    assert!(socket.send_buffer_size().unwrap() >= before.1);
+}
+
 #[tokio::test]
 async fn authenticates_the_session_and_preserves_datagrams_on_the_original_listener() {
     let addr = std::net::UdpSocket::bind(loopback()).unwrap().local_addr().unwrap();
@@ -103,6 +113,7 @@ async fn the_authenticated_endpoint_remains_bound_for_the_session() {
 #[tokio::test]
 async fn video_backlog_leaves_bounded_priority_capacity_for_audio() {
     let (sender, mut outgoing) = DatagramSender::channel(Arc::new(AtomicBool::new(true)));
+    assert_eq!(sender.outgoing.capacity() + sender.audio.capacity(), 1024);
     for sequence in 0..QUEUE - AUDIO_BACKLOG {
         assert!(sender.try_send(vec![3, sequence as u8]));
     }

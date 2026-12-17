@@ -49,7 +49,7 @@ type CookiePeer = Arc<Mutex<Option<SocketAddr>>>;
 pub const MAX_DATAGRAM: usize = 1 + crate::media::fragment::MAX_RECORD_BYTES;
 const WIRE_LIMIT: usize = 2048;
 const LINK_MTU: u32 = 1200;
-const QUEUE: usize = 128;
+const QUEUE: usize = 1024;
 const AUDIO_BACKLOG: usize = 5;
 const HANDSHAKE: Duration = Duration::from_secs(2);
 const MAX_CANDIDATES: usize = 4;
@@ -173,8 +173,28 @@ pub(crate) fn observed_host(local: SocketAddr, key: [u8; 32], id: Uuid, observer
     start(local, None, key, id, observer)
 }
 
+// Size both ends of the relay bridge as well as direct DTLS. Kernel caps vary
+// by host, so a rejected request must never make the path unavailable.
+pub(crate) fn tune_media_socket(socket: socket2::SockRef<'_>) {
+    const TARGET: usize = 2 * 1024 * 1024;
+    for (current, set_size) in [
+        (socket.recv_buffer_size(), socket2::Socket::set_recv_buffer_size as fn(&socket2::Socket, usize) -> io::Result<()>),
+        (socket.send_buffer_size(), socket2::Socket::set_send_buffer_size),
+    ] {
+        let original = current.unwrap_or_default();
+        let mut bytes = TARGET;
+        while bytes > original && bytes >= 128 * 1024 {
+            if set_size(&socket, bytes).is_ok() {
+                break;
+            }
+            bytes /= 2;
+        }
+    }
+}
+
 fn start(local: SocketAddr, remote: Option<SocketAddr>, key: [u8; 32], id: Uuid, observer: Option<&HostSocketObserver>) -> Result<DatagramTransport> {
     let socket = std::net::UdpSocket::bind(local)?;
+    tune_media_socket((&socket).into());
     socket.set_nonblocking(true)?;
     let bound = observer.map(|observe| socket.try_clone().map(|handle| (observe.clone(), Arc::new(handle)))).transpose()?;
     let mut transport = start_with_socket(UdpSocket::from_std(socket)?, remote, key, id)?;

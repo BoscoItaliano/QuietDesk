@@ -1958,6 +1958,7 @@ impl RelayViewerBridge {
                 break;
             }
             if let Ok(udp) = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).await {
+                crate::datagram_transport::tune_media_socket((&udp).into());
                 bound_pair = Some((tcp, Some(udp), port));
                 break;
             }
@@ -2167,6 +2168,7 @@ async fn run_viewer_udp_lease(
     let relay_udp_addr = resolve_relay_udp_addr(&cfg.endpoint).await?;
     let bind_addr: SocketAddr = if relay_udp_addr.is_ipv6() { (Ipv6Addr::UNSPECIFIED, 0).into() } else { (Ipv4Addr::UNSPECIFIED, 0).into() };
     let net_udp = UdpSocket::bind(bind_addr).await?;
+    crate::datagram_transport::tune_media_socket((&net_udp).into());
     let net_local_port = net_udp.local_addr().map(|a| a.port()).unwrap_or(0);
 
     let mut req = RelayMessage::new(RelayOp::Datagram);
@@ -2962,9 +2964,11 @@ async fn run_host_udp_lease(
     let relay_udp_addr = resolve_relay_udp_addr(&cfg.endpoint).await?;
     let bind_addr: SocketAddr = if relay_udp_addr.is_ipv6() { (Ipv6Addr::UNSPECIFIED, 0).into() } else { (Ipv4Addr::UNSPECIFIED, 0).into() };
     let net_udp = UdpSocket::bind(bind_addr).await?;
+    crate::datagram_transport::tune_media_socket((&net_udp).into());
     let net_local_port = net_udp.local_addr().map(|a| a.port()).unwrap_or(0);
 
     let local_udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    crate::datagram_transport::tune_media_socket((&local_udp).into());
     local_udp.connect((Ipv4Addr::LOCALHOST, cfg.local_port)).await?;
 
     let mut qdr_seq: u64 = 1;
