@@ -653,6 +653,7 @@ impl Theme {
         }
     }
 
+    #[allow(dead_code)]
     pub(super) fn app_mark(&self, dc: HDC, x: i32, y: i32) {
         let color = if self.palette.high_contrast { self.color(TextTone::Ink) } else { self.palette.primary };
         self.outline(dc, color, 2, || unsafe {
@@ -1429,7 +1430,7 @@ impl Theme {
 
 pub(crate) fn caption_button_rects(client: &RECT, theme: &Theme, has_maximize: bool) -> [RECT; 3] {
     let w = theme.scale(42);
-    let h = theme.scale(38);
+    let h = theme.scale(44);
     let close = RECT { left: client.right - w, top: 0, right: client.right, bottom: h };
     if has_maximize {
         let max = RECT { left: close.left - w, top: 0, right: close.left, bottom: h };

@@ -1662,6 +1662,9 @@ impl Canvas {
             if painted {
                 self.chrome.paint_network_hud(&target, &chrome_brush, viewport);
             }
+            if self.full_screen.is_none() {
+                self.chrome.paint_network_popover(&target, &chrome_brush, client, viewport);
+            }
             if self.retry.is_some() {
                 RetryPanel::paint(&target, &chrome_brush, viewport, &self.chrome);
             }
@@ -2074,6 +2077,10 @@ impl Canvas {
                 if let Err(cause) = self.displays.update(&displays, next, pending.is_some(), self.display_windows, self.display_window.is_some()) {
                     log::warn!("could not update the display menu: {cause}");
                 }
+                let labels: Vec<String> =
+                    displays.iter().enumerate().map(|(i, d)| if d.name.trim().is_empty() { format!("显示屏 {}", i + 1) } else { d.name.clone() }).collect();
+                let active_idx = selected.and_then(|id| displays.iter().position(|d| d.id == id)).unwrap_or(0);
+                self.chrome.set_display_tabs(labels, active_idx);
                 self.display_group.borrow_mut().insert(self.window.0 as isize, (self.display_window.map(|display| display.id).or(selected), pending));
                 self.chrome.enable_button(TOOL_DISPLAY, !self.displays.ids.is_empty() && !self.displays.pending);
                 if let Some(error) = error {
@@ -2475,6 +2482,58 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
         let canvas = &mut *canvas;
         if matches!(message, WM_MOUSEMOVE | WM_POINTERUPDATE) {
             canvas.paint_if_overdue();
+        }
+        if message == WM_LBUTTONDOWN && canvas.full_screen.is_none() {
+            let mut client = RECT::default();
+            let _ = GetClientRect(window, &mut client);
+            let viewport = canvas.chrome.viewport(client, false);
+            let (x, y) = point(lparam);
+            if let Some(action) = canvas.chrome.hit_test_topbar(client, viewport, POINT { x, y }) {
+                match action {
+                    chrome::TopBarAction::DisplayTab(idx) => {
+                        let _ = SendMessageW(window, WM_COMMAND, Some(WPARAM(MENU_DISPLAY + idx)), Some(LPARAM(0)));
+                    }
+                    chrome::TopBarAction::AddDisplay => {
+                        let _ = SendMessageW(window, WM_COMMAND, Some(WPARAM(TOOL_DISPLAY)), Some(LPARAM(0)));
+                    }
+                    chrome::TopBarAction::ToggleNetworkPopover => {
+                        canvas.chrome.toggle_network_popover();
+                        canvas.draw();
+                    }
+                    chrome::TopBarAction::ToggleHud => {
+                        let next = !canvas.chrome.hud_visible();
+                        canvas.chrome.set_hud_visible(next);
+                        canvas.draw();
+                    }
+                    chrome::TopBarAction::ConsumePopover => {}
+                    chrome::TopBarAction::DismissPopover => {
+                        canvas.chrome.close_network_popover();
+                        canvas.draw();
+                    }
+                    chrome::TopBarAction::ToggleMic => {
+                        let _ = SendMessageW(window, WM_COMMAND, Some(WPARAM(MENU_REMOTE_AUDIO)), Some(LPARAM(0)));
+                    }
+                    chrome::TopBarAction::OpenControlCenter(anchor) => {
+                        canvas.chrome.close_network_popover();
+                        canvas.update_quality_menu();
+                        canvas.update_input_menu();
+                        canvas.refresh_tools();
+                        for (index, &display) in canvas.displays.ids.iter().enumerate() {
+                            let selectable = canvas.display_window.is_none() && !canvas.display_in_another_window(display);
+                            let flags = |enabled| MF_BYCOMMAND | if enabled { MF_ENABLED } else { MF_GRAYED };
+                            let _ = EnableMenuItem(canvas.displays.popup.0, (MENU_DISPLAY + index) as u32, flags(selectable));
+                            let _ = EnableMenuItem(
+                                canvas.displays.popup.0,
+                                (MENU_DISPLAY_WINDOW + index) as u32,
+                                flags(!canvas.display_in_another_window(display)),
+                            );
+                        }
+                        canvas.chrome.show_control_center(window, &canvas.displays.popup, anchor);
+                        canvas.draw();
+                    }
+                }
+                return LRESULT(0);
+            }
         }
         match message {
             WM_PAINT => {

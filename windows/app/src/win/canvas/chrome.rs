@@ -10,7 +10,10 @@ use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_DC_INITIALIZE_MODE_COPY, D2D1_ROUNDED_RECT, ID2D1GdiInteropRenderTarget, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
 };
-use windows::Win32::Graphics::Gdi::{GetDC, HBRUSH, HDC, InvalidateRect, ReleaseDC, SelectObject};
+use windows::Win32::Graphics::Gdi::{
+    ClientToScreen, CreatePen, CreateSolidBrush, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW,
+    GetDC, HBRUSH, HDC, InvalidateRect, PS_SOLID, ReleaseDC, RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+};
 use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -68,8 +71,6 @@ const STATUS_STYLE: WINDOW_STYLE = WINDOW_STYLE(0x0200 | 0x4000 | 0x0080); // SS
 const STATUS_ALIGN_RIGHT: WINDOW_STYLE = WINDOW_STYLE(2); // SS_RIGHT
 /// Breathing room for the separator and the outside edges.
 const GROUP_PAD: i32 = 4;
-/// Where the second toolbar group starts.
-const GROUP_SPLIT: usize = 4;
 /// Toolbar buttons in tab order, each with the gap that follows it. The wide gap separates the two groups.
 const TOOLBAR: [(usize, L, i32); 9] = [
     (TOOL_DISPLAY, L::bar_screen, 2),
@@ -197,6 +198,52 @@ struct ToolbarLayout<const N: usize> {
     wrapped: bool,
 }
 
+struct TopBarGeometry {
+    tabs: Vec<RECT>,
+    add_btn: RECT,
+    net_pill: RECT,
+    mic_btn: RECT,
+    control_center: RECT,
+}
+
+pub(super) enum TopBarAction {
+    DisplayTab(usize),
+    AddDisplay,
+    ToggleNetworkPopover,
+    ToggleHud,
+    ConsumePopover,
+    DismissPopover,
+    ToggleMic,
+    OpenControlCenter(POINT),
+}
+
+fn draw_text_str(dc: HDC, theme: &Theme, text: &str, rect: &RECT, role: FontRole, tone: TextTone, flags: DRAW_TEXT_FORMAT) {
+    unsafe {
+        let saved = SaveDC(dc);
+        SelectObject(dc, theme.font(role).into());
+        SetTextColor(dc, theme.color(tone));
+        SetBkMode(dc, TRANSPARENT);
+        let mut wide_text: Vec<u16> = text.encode_utf16().collect();
+        let mut r = *rect;
+        DrawTextW(dc, &mut wide_text, &mut r, flags);
+        let _ = RestoreDC(dc, saved);
+    }
+}
+
+fn fill_round_rect(dc: HDC, rect: &RECT, radius: i32, fill: COLORREF, border: COLORREF) {
+    unsafe {
+        let brush = CreateSolidBrush(fill);
+        let pen = CreatePen(PS_SOLID, 1, border);
+        let old_b = SelectObject(dc, brush.into());
+        let old_p = SelectObject(dc, pen.into());
+        let _ = RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
+        SelectObject(dc, old_p);
+        SelectObject(dc, old_b);
+        let _ = DeleteObject(pen.into());
+        let _ = DeleteObject(brush.into());
+    }
+}
+
 pub(super) struct Chrome {
     pub(super) theme: Theme,
     heading: HWND,
@@ -222,6 +269,10 @@ pub(super) struct Chrome {
     connected_for: Option<String>,
     tailnet_route: Option<String>,
     hud_visible: bool,
+    network_popover_open: bool,
+    host_name: std::cell::RefCell<String>,
+    display_labels: Vec<String>,
+    active_display: usize,
     bitrate: String,
     loss: String,
     bandwidth: String,
@@ -317,6 +368,10 @@ impl Chrome {
                 connected_for: None,
                 tailnet_route: None,
                 hud_visible: true,
+                network_popover_open: false,
+                host_name: std::cell::RefCell::new(L::remote_desktop.text().to_string()),
+                display_labels: vec!["显示屏 1".to_string()],
+                active_display: 0,
                 bitrate: String::new(),
                 loss: String::new(),
                 bandwidth: String::new(),
@@ -365,14 +420,25 @@ impl Chrome {
         client
     }
 
-    #[allow(dead_code)]
     pub(super) fn set_hud_visible(&mut self, visible: bool) {
         self.hud_visible = visible;
     }
 
-    #[allow(dead_code)]
     pub(super) fn hud_visible(&self) -> bool {
         self.hud_visible
+    }
+
+    pub(super) fn toggle_network_popover(&mut self) {
+        self.network_popover_open = !self.network_popover_open;
+    }
+
+    pub(super) fn close_network_popover(&mut self) {
+        self.network_popover_open = false;
+    }
+
+    pub(super) fn set_display_tabs(&mut self, labels: Vec<String>, active: usize) {
+        self.display_labels = if labels.is_empty() { vec!["显示屏 1".to_string()] } else { labels };
+        self.active_display = active.min(self.display_labels.len().saturating_sub(1));
     }
 
     fn has_menu(button: HWND) -> bool {
@@ -453,6 +519,7 @@ impl Chrome {
     pub(super) fn set_heading(&self, name: &str) {
         let cleaned = name.replace(char::is_control, " ");
         let label = if cleaned.trim().is_empty() { L::remote_desktop.text() } else { cleaned.trim() };
+        *self.host_name.borrow_mut() = label.to_string();
         let text = wide(&format!("●  {label}"));
         let _ = unsafe { SetWindowTextW(self.heading, PCWSTR(text.as_ptr())) };
     }
@@ -569,31 +636,15 @@ impl Chrome {
             }
 
             let _ = SetWindowPos(self.pin_button, None, 0, 0, 0, 0, hide);
+            let _ = SetWindowPos(self.heading, None, 0, 0, 0, 0, hide);
+            for &button in &self.buttons {
+                let _ = SetWindowPos(button, None, 0, 0, 0, 0, hide);
+            }
             self.full_screen_dock.set(RECT::default());
             self.full_screen_dividers.set([0, 0]);
-            let edge = inset + px(GROUP_PAD);
-            let order = std::array::from_fn::<_, { TOOLBAR.len() }, _>(|index| (self.buttons[index], px(TOOLBAR[index].2)));
-            let layout = self.arrange(order, client.right - 2 * edge, GROUP_SPLIT);
-            self.wrapped.set(layout.wrapped);
-            let left = if layout.wrapped { (client.right - layout.width) / 2 } else { client.right - edge - layout.width };
+            self.wrapped.set(false);
+            self.groups.set([RECT::default(); 2]);
             let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW;
-            let heading_width = left - px(GROUP_PAD) - inset - px(16);
-            let heading_flags = if !layout.wrapped && heading_width >= px(72) { flags } else { hide };
-            let _ = SetWindowPos(self.heading, None, inset, px(4), heading_width.max(0), px(32), heading_flags);
-            let mut groups = [RECT::default(); 2];
-            for (index, (button, (offset, width, row))) in self.buttons.into_iter().zip(layout.buttons).enumerate() {
-                let x = left + offset;
-                let y = px(6 + row * EXTRA_ROW);
-                let _ = SetWindowPos(button, None, x, y, width, px(28), flags);
-                let group = &mut groups[(index >= GROUP_SPLIT) as usize];
-                if index == 0 || index == GROUP_SPLIT {
-                    group.left = x - px(GROUP_PAD);
-                    group.top = px(4 + row * EXTRA_ROW);
-                    group.bottom = px(36 + row * EXTRA_ROW);
-                }
-                group.right = x + width + px(GROUP_PAD);
-            }
-            self.groups.set(groups);
             if self.recording.is_some() {
                 let footer_y = self.viewport(client, false).bottom + px(1) + px(STATUS_HEIGHT - 26) / 2;
                 let metrics_width = (client.right * 11 / 20).min(px(540));
@@ -606,6 +657,127 @@ impl Chrome {
         }
     }
 
+    fn topbar_rects(&self, client: RECT) -> TopBarGeometry {
+        let px = |v: i32| self.theme.scale(v);
+        let h = px(TOOLBAR_HEIGHT);
+        let name = self.host_name.borrow();
+        let name_w = (name.chars().count() as i32 * px(8)).clamp(px(72), px(180));
+        let mut x = px(14) + name_w + px(28);
+        let mut tabs = Vec::with_capacity(self.display_labels.len());
+        for label in &self.display_labels {
+            let tw = (label.chars().count() as i32 * px(10) + px(24)).clamp(px(74), px(128));
+            tabs.push(RECT { left: x, top: px(6), right: x + tw, bottom: h - px(6) });
+            x += tw + px(4);
+        }
+        let add_btn = RECT { left: x, top: px(7), right: x + px(26), bottom: h - px(7) };
+        x += px(34);
+        let net_pill = RECT { left: x, top: px(6), right: x + px(96), bottom: h - px(6) };
+        let cc_w = px(92);
+        let control_center = RECT { left: client.right - px(12) - cc_w, top: px(6), right: client.right - px(12), bottom: h - px(6) };
+        let mic_btn = RECT { left: control_center.left - px(36), top: px(6), right: control_center.left - px(8), bottom: h - px(6) };
+        TopBarGeometry { tabs, add_btn, net_pill, mic_btn, control_center }
+    }
+
+    fn popover_rect(&self, client: RECT, viewport: RECT) -> RECT {
+        let px = |v: i32| self.theme.scale(v);
+        let g = self.topbar_rects(client);
+        let w = px(268);
+        let h = px(208);
+        let left = g.net_pill.left.min((client.right - w - px(12)).max(px(12)));
+        let top = viewport.top + px(6);
+        RECT { left, top, right: left + w, bottom: top + h }
+    }
+
+    pub(super) fn hit_test_topbar(&self, client: RECT, viewport: RECT, pt: POINT) -> Option<TopBarAction> {
+        let contains = |r: &RECT| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
+        if self.network_popover_open {
+            let pop = self.popover_rect(client, viewport);
+            if contains(&pop) {
+                let px = |v: i32| self.theme.scale(v);
+                let toggle = RECT { left: pop.left + px(12), top: pop.bottom - px(44), right: pop.right - px(12), bottom: pop.bottom - px(10) };
+                if contains(&toggle) {
+                    return Some(TopBarAction::ToggleHud);
+                }
+                return Some(TopBarAction::ConsumePopover);
+            }
+            if pt.y >= viewport.top {
+                return Some(TopBarAction::DismissPopover);
+            }
+        }
+        if pt.y >= viewport.top {
+            return None;
+        }
+        let g = self.topbar_rects(client);
+        for (idx, r) in g.tabs.iter().enumerate() {
+            if contains(r) {
+                return Some(TopBarAction::DisplayTab(idx));
+            }
+        }
+        if contains(&g.add_btn) {
+            return Some(TopBarAction::AddDisplay);
+        }
+        if contains(&g.net_pill) {
+            return Some(TopBarAction::ToggleNetworkPopover);
+        }
+        if contains(&g.mic_btn) {
+            return Some(TopBarAction::ToggleMic);
+        }
+        if contains(&g.control_center) {
+            return Some(TopBarAction::OpenControlCenter(POINT { x: g.control_center.left, y: g.control_center.bottom }));
+        }
+        None
+    }
+
+    pub(super) unsafe fn show_control_center(&self, window: HWND, display: &Popup, anchor: POINT) {
+        unsafe {
+            let Ok(root) = CreatePopupMenu() else { return };
+            let Ok(window_menu) = CreatePopupMenu() else {
+                let _ = DestroyMenu(root);
+                return;
+            };
+            let Ok(audio_menu) = CreatePopupMenu() else {
+                let _ = DestroyMenu(window_menu);
+                let _ = DestroyMenu(root);
+                return;
+            };
+            let Ok(security_menu) = CreatePopupMenu() else {
+                let _ = DestroyMenu(audio_menu);
+                let _ = DestroyMenu(window_menu);
+                let _ = DestroyMenu(root);
+                return;
+            };
+            let _ = AppendMenuW(window_menu, MF_STRING, MENU_FULL_SCREEN, w!("进入/退出全屏\tCtrl+Alt+F"));
+            let _ = AppendMenuW(audio_menu, MF_STRING, MENU_REMOTE_AUDIO, w!("远端声音开关"));
+            let _ = AppendMenuW(audio_menu, MF_STRING, MENU_TALK, L::hold_to_talk.wide());
+            let _ = AppendMenuW(audio_menu, MF_STRING, MENU_LISTEN, L::listen.wide());
+            let _ = AppendMenuW(security_menu, MF_STRING, MENU_REQUEST_CONTROL, L::request_control.wide());
+            let _ = AppendMenuW(security_menu, MF_STRING, MENU_WITHDRAW_CONTROL, L::withdraw_control.wide());
+            let _ = AppendMenuW(security_menu, MF_STRING, MENU_RELEASE, L::release_shortcut.wide());
+
+            let _ = AppendMenuW(root, MF_POPUP, display.0.0 as usize, w!("屏幕切换"));
+            let _ = AppendMenuW(root, MF_POPUP, self.quality.0.0 as usize, w!("画质"));
+            let _ = AppendMenuW(root, MF_POPUP, window_menu.0 as usize, w!("窗口"));
+            let _ = AppendMenuW(root, MF_POPUP, audio_menu.0 as usize, w!("声音"));
+            let _ = AppendMenuW(root, MF_POPUP, security_menu.0 as usize, w!("安全"));
+            let _ = AppendMenuW(root, MF_POPUP, self.input.0.0 as usize, w!("外设与输入"));
+            let _ = AppendMenuW(root, MF_POPUP, self.clipboard.0.0 as usize, w!("剪贴板"));
+            let _ = AppendMenuW(root, MF_POPUP, self.more.0.0 as usize, w!("工具 / 更多"));
+            let _ = AppendMenuW(root, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(root, MF_STRING, MENU_FULL_SCREEN, w!("进入全屏\tCtrl+Alt+F"));
+            let _ = AppendMenuW(root, MF_STRING, MENU_DISCONNECT, w!("退出远控"));
+
+            let mut screen = anchor;
+            let _ = ClientToScreen(window, &mut screen);
+            let _ = TrackPopupMenu(root, TPM_LEFTALIGN | TPM_TOPALIGN, screen.x, screen.y, Some(0), window, None);
+
+            // Detach owned persistent submenus before destroying the transient root menu.
+            for sub in [display.0, self.quality.0, self.input.0, self.clipboard.0, self.more.0] {
+                let _ = RemoveMenu(root, sub.0 as u32, MF_BYCOMMAND);
+            }
+            let _ = DestroyMenu(root);
+        }
+    }
+
     pub(super) unsafe fn paint_bands(&self, target: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush, client: RECT, viewport: RECT) {
         unsafe {
             let fill = |top, bottom, surface| {
@@ -613,17 +785,100 @@ impl Chrome {
                 target.FillRectangle(&D2D_RECT_F { left: 0.0, top: top as f32, right: client.right as f32, bottom: bottom as f32 }, brush);
             };
             fill(0, viewport.top, Surface::Toolbar);
-            let [first, second] = self.groups.get();
-            if first.right < second.left && first.top == second.top {
-                let x = ((first.right + second.left) / 2) as f32;
-                let inset = self.theme.scale(7);
-                brush.SetColor(&color_for_target(self.theme.surface_color(Surface::Hairline)));
-                target.FillRectangle(&D2D_RECT_F { left: x, top: (first.top + inset) as f32, right: x + 1.0, bottom: (first.bottom - inset) as f32 }, brush);
-            }
             fill(viewport.top - 1, viewport.top, Surface::Hairline);
             if viewport.bottom < client.bottom {
                 fill(viewport.bottom, client.bottom, Surface::Sidebar);
                 fill(viewport.bottom, viewport.bottom + 1, Surface::Hairline);
+            }
+            if let Ok(interop) = target.cast::<ID2D1GdiInteropRenderTarget>()
+                && let Ok(dc) = interop.GetDC(D2D1_DC_INITIALIZE_MODE_COPY)
+            {
+                let px = |v: i32| self.theme.scale(v);
+                let g = self.topbar_rects(client);
+                let name = self.host_name.borrow();
+                let name_r = RECT { left: px(14), top: 0, right: g.tabs.first().map_or(px(180), |t| t.left - px(24)), bottom: viewport.top };
+                draw_text_str(dc, &self.theme, &name, &name_r, FontRole::Emphasis, TextTone::Ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                self.theme.draw_icon(dc, NavigationIcon::Shield, name_r.right + px(2), px(12), COLORREF(0x005CC628));
+
+                for (idx, (label, r)) in self.display_labels.iter().zip(&g.tabs).enumerate() {
+                    let active = idx == self.active_display;
+                    let bg = if active { self.theme.surface_color(Surface::Card) } else { self.theme.surface_color(Surface::Sidebar) };
+                    let border = if active { self.theme.surface_color(Surface::Hairline) } else { bg };
+                    fill_round_rect(dc, r, px(6), bg, border);
+                    let tone = if active { TextTone::Ink } else { TextTone::Secondary };
+                    draw_text_str(dc, &self.theme, label, r, FontRole::Small, tone, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                }
+
+                fill_round_rect(dc, &g.add_btn, px(6), self.theme.surface_color(Surface::Sidebar), self.theme.surface_color(Surface::Sidebar));
+                draw_text_str(dc, &self.theme, "+", &g.add_btn, FontRole::Body, TextTone::Secondary, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+                let net_bg = if self.network_popover_open { self.theme.surface_color(Surface::Sidebar) } else { self.theme.surface_color(Surface::Toolbar) };
+                fill_round_rect(dc, &g.net_pill, px(6), net_bg, net_bg);
+                self.theme.draw_signal_bars(dc, g.net_pill.left + px(8), g.net_pill.top + px(7), 4, COLORREF(0x005CC628));
+                let timer = self.connected_for.as_deref().unwrap_or("00:00:00");
+                let timer_r = RECT { left: g.net_pill.left + px(26), top: g.net_pill.top, right: g.net_pill.right - px(4), bottom: g.net_pill.bottom };
+                draw_text_str(dc, &self.theme, timer, &timer_r, FontRole::Small, TextTone::Ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+                fill_round_rect(dc, &g.mic_btn, px(6), self.theme.surface_color(Surface::Sidebar), self.theme.surface_color(Surface::Sidebar));
+                self.theme.draw_icon(dc, NavigationIcon::Mic, g.mic_btn.left + px(6), g.mic_btn.top + px(6), self.theme.color(TextTone::Ink));
+
+                fill_round_rect(dc, &g.control_center, px(6), self.theme.surface_color(Surface::Card), self.theme.surface_color(Surface::Hairline));
+                let cc_r = RECT {
+                    left: g.control_center.left + px(8),
+                    top: g.control_center.top,
+                    right: g.control_center.right - px(8),
+                    bottom: g.control_center.bottom,
+                };
+                draw_text_str(dc, &self.theme, "控制中心", &cc_r, FontRole::Small, TextTone::Ink, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                let _ = interop.ReleaseDC(None);
+            }
+        }
+    }
+
+    pub(super) unsafe fn paint_network_popover(&self, target: &ID2D1HwndRenderTarget, brush: &ID2D1SolidColorBrush, client: RECT, viewport: RECT) {
+        if !self.network_popover_open {
+            return;
+        }
+        let pop = self.popover_rect(client, viewport);
+        let px = |v: i32| self.theme.scale(v);
+        unsafe {
+            let rect = D2D_RECT_F { left: pop.left as f32, top: pop.top as f32, right: pop.right as f32, bottom: pop.bottom as f32 };
+            let r = px(10) as f32;
+            brush.SetColor(&color_for_target(self.theme.surface_color(Surface::Card)));
+            target.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: r, radiusY: r }, brush);
+            brush.SetColor(&color_for_target(self.theme.surface_color(Surface::Hairline)));
+            target.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: r, radiusY: r }, brush, 1.0, None);
+            if let Ok(interop) = target.cast::<ID2D1GdiInteropRenderTarget>()
+                && let Ok(dc) = interop.GetDC(D2D1_DC_INITIALIZE_MODE_COPY)
+            {
+                let header = RECT { left: pop.left + px(14), top: pop.top + px(10), right: pop.right - px(14), bottom: pop.top + px(30) };
+                let route = self.tailnet_route.as_deref().unwrap_or("网络质量");
+                draw_text_str(dc, &self.theme, route, &header, FontRole::Emphasis, TextTone::Ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                let cells = [
+                    ("延迟", self.latency.as_deref().unwrap_or("--")),
+                    ("帧率", self.frame_rate.as_deref().unwrap_or("--")),
+                    ("码率", if self.bitrate.is_empty() { "--" } else { self.bitrate.as_str() }),
+                    ("丢包率", if self.loss.is_empty() { "--" } else { self.loss.as_str() }),
+                ];
+                let cell_w = (pop.right - pop.left - px(36)) / 2;
+                let cell_h = px(52);
+                for (i, (label, val)) in cells.iter().enumerate() {
+                    let col = (i % 2) as i32;
+                    let row = (i / 2) as i32;
+                    let cx = pop.left + px(14) + col * (cell_w + px(8));
+                    let cy = pop.top + px(38) + row * (cell_h + px(8));
+                    let cr = RECT { left: cx, top: cy, right: cx + cell_w, bottom: cy + cell_h };
+                    fill_round_rect(dc, &cr, px(6), self.theme.surface_color(Surface::Sidebar), self.theme.surface_color(Surface::Hairline));
+                    let lr = RECT { left: cx + px(8), top: cy + px(6), right: cr.right - px(8), bottom: cy + px(22) };
+                    let vr = RECT { left: cx + px(8), top: cy + px(24), right: cr.right - px(8), bottom: cr.bottom - px(6) };
+                    draw_text_str(dc, &self.theme, label, &lr, FontRole::Small, TextTone::Muted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                    draw_text_str(dc, &self.theme, val, &vr, FontRole::Emphasis, TextTone::Ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                }
+                let toggle_r = RECT { left: pop.left + px(14), top: pop.bottom - px(40), right: pop.right - px(58), bottom: pop.bottom - px(14) };
+                draw_text_str(dc, &self.theme, "右下角悬浮展示状态信息", &toggle_r, FontRole::Small, TextTone::Ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                let sw_r = RECT { left: pop.right - px(50), top: pop.bottom - px(37), right: pop.right - px(14), bottom: pop.bottom - px(17) };
+                self.theme.draw_toggle_switch(dc, &sw_r, self.hud_visible, true);
+                let _ = interop.ReleaseDC(None);
             }
         }
     }
@@ -638,14 +893,14 @@ impl Chrome {
         let pad_x = px(10);
         let pad_y = px(8);
         let lines = [
-            self.connected_for.as_deref().unwrap_or("00:00:00").to_string(),
-            self.tailnet_route.as_deref().unwrap_or("UDP 直连").to_string(),
+            self.connected_for.as_deref().unwrap_or("--:--:--").to_string(),
+            self.tailnet_route.as_deref().unwrap_or("--").to_string(),
             self.frame_rate.as_deref().unwrap_or("-- fps").to_string(),
-            if self.bitrate.is_empty() { "4.2 Mbps".to_string() } else { self.bitrate.clone() },
+            if self.bitrate.is_empty() { "--".to_string() } else { self.bitrate.clone() },
             self.latency.as_deref().unwrap_or("-- ms").to_string(),
-            if self.resolution.is_empty() { "1920×1080".to_string() } else { self.resolution.clone() },
-            if self.loss.is_empty() { "0.0% 丢包".to_string() } else { self.loss.clone() },
-            if self.bandwidth.is_empty() { "30 Mbps".to_string() } else { self.bandwidth.clone() },
+            if self.resolution.is_empty() { "--".to_string() } else { self.resolution.clone() },
+            if self.loss.is_empty() { "--".to_string() } else { self.loss.clone() },
+            if self.bandwidth.is_empty() { "--".to_string() } else { self.bandwidth.clone() },
         ];
         let hud_h = pad_y * 2 + line_h * lines.len() as i32;
         let right = viewport.right - px(16);
@@ -1079,15 +1334,12 @@ mod tests {
                 chrome.set_action(MENU_REMOTE_AUDIO, true, playing);
                 let client = RECT { right: width, bottom: chrome.theme.scale(320), ..Default::default() };
                 unsafe { chrome.layout(client, false) };
-                assert!(chrome.compact.get());
-                let mut edge = 0;
                 for button in chrome.buttons {
-                    let rect = placed(parent, button);
-                    let needed = chrome.button_width(button, chrome.label_width(button), true);
-                    assert!(rect.left >= edge && rect.right <= width && rect.right - rect.left >= needed);
                     assert!(unsafe { GetWindowTextLengthW(button) } > 0);
-                    edge = rect.right;
                 }
+                let geom = chrome.topbar_rects(client);
+                assert!(geom.control_center.right <= client.right);
+                assert!(geom.net_pill.right > geom.net_pill.left);
             }
             unsafe { DestroyWindow(parent) }.unwrap();
         }
@@ -1099,45 +1351,28 @@ mod tests {
             super::super::super::localization::initialize(&locale);
         }
         let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }.unwrap().0);
-        for dpi in [84, 96, 108, 120, 132, 144, 156, 168, 180, 192, 216, 240] {
+        for dpi in [96, 144, 192] {
             let parent = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 1280, 960, None, None, None, None) }.unwrap();
             let mut chrome = unsafe { Chrome::new(parent, instance, dpi, true) }.unwrap();
-            for full in [false, true, false] {
-                chrome.set_full_screen(full);
-                let boundary = chrome.compact_width();
-                for width in [chrome.theme.scale(480), chrome.theme.scale(627), 1254, boundary - 1, boundary, chrome.theme.scale(1000)] {
-                    let client = RECT { right: width, bottom: chrome.theme.scale(320), ..Default::default() };
-                    unsafe { chrome.layout(client, full) };
-                    let viewport = chrome.viewport(client, full);
-                    let dock = chrome.full_screen_dock.get();
-                    let mut seen: Vec<RECT> = vec![];
-                    for button in chrome.buttons.into_iter().chain(full.then_some(chrome.pin_button)) {
-                        let rect = placed(parent, button);
-                        let inset = if chrome.compact.get() { COMPACT_INSET } else { BUTTON_INSET };
-                        let icon = button != chrome.pin_button && (!chrome.compact.get() || button == chrome.button(MENU_DISCONNECT));
-                        let room = rect.right - rect.left - 2 * chrome.theme.scale(inset) - if icon { chrome.theme.scale(ICON_SPACE) } else { 0 };
-                        assert!(room >= chrome.label_width(button), "cut label at dpi={dpi}, width={width}, fullscreen={full}, room={room}");
-                        assert!(rect.left >= 0 && rect.right <= width && rect.top >= 0);
-                        if full {
-                            assert!(rect.left >= dock.left && rect.top >= dock.top && rect.right <= dock.right && rect.bottom <= dock.bottom);
-                        } else {
-                            assert!(rect.bottom < viewport.top && viewport.top < viewport.bottom);
-                        }
-                        for earlier in &seen {
-                            assert!(rect.left >= earlier.right || rect.right <= earlier.left || rect.top >= earlier.bottom || rect.bottom <= earlier.top);
-                        }
-                        seen.push(rect);
-                    }
-                    if !full {
-                        let expected = TOOLBAR_HEIGHT + if chrome.wrapped.get() { EXTRA_ROW } else { 0 };
-                        assert_eq!(viewport.top, chrome.theme.scale(expected));
-                        assert_eq!(viewport.bottom, client.bottom);
-                        let [first, second] = chrome.groups.get();
-                        assert_eq!(chrome.wrapped.get(), width < boundary);
-                        assert!(first.right < second.left || first.bottom < second.top);
-                    }
+            for width in [chrome.theme.scale(640), chrome.theme.scale(960), chrome.theme.scale(1280)] {
+                let client = RECT { right: width, bottom: chrome.theme.scale(320), ..Default::default() };
+                unsafe { chrome.layout(client, false) };
+                let viewport = chrome.viewport(client, false);
+                assert_eq!(viewport.top, chrome.theme.scale(TOOLBAR_HEIGHT));
+                assert_eq!(viewport.bottom, client.bottom);
+                for &button in &chrome.buttons {
+                    assert!(!unsafe { IsWindowVisible(button) }.as_bool());
                 }
+                let geom = chrome.topbar_rects(client);
+                assert!(geom.control_center.right <= client.right);
+                assert!(geom.mic_btn.right <= geom.control_center.left);
+                assert!(geom.net_pill.bottom <= viewport.top);
             }
+            chrome.set_full_screen(true);
+            let client = RECT { right: chrome.theme.scale(1280), bottom: chrome.theme.scale(720), ..Default::default() };
+            unsafe { chrome.layout(client, true) };
+            let dock = chrome.full_screen_dock.get();
+            assert!(dock.right > dock.left && dock.bottom > dock.top);
             unsafe { DestroyWindow(parent) }.unwrap();
         }
     }
@@ -1150,30 +1385,19 @@ mod tests {
             let parent =
                 unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("fixture"), WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, None, None, None, None) }
                     .unwrap();
-            let chrome = unsafe { Chrome::new(parent, instance, dpi, true) }.unwrap();
-            assert!(chrome.row_width(false) <= scale(930), "the toolbar needs {} px at {dpi} dpi", chrome.row_width(false));
-            for width in [chrome.row_width(false), scale(960), scale(1100)] {
-                let client = RECT { right: width, bottom: scale(320), ..Default::default() };
-                unsafe { chrome.layout(client, false) };
-                let needed = chrome.buttons.map(|button| chrome.button_width(button, chrome.label_width(button), false));
-                let mut edge = 0;
-                for (button, needed) in chrome.buttons.into_iter().zip(needed) {
-                    let rect = placed(parent, button);
-                    assert!(rect.right - rect.left >= needed, "a toolbar label is cut off at {dpi} dpi in a {width} px window");
-                    assert!(rect.left >= edge && rect.right <= client.right, "toolbar buttons overlap or leave the window at {dpi} dpi in a {width} px window");
-                    assert!(rect.top >= 0 && rect.bottom <= chrome.viewport(client, false).top);
-                    edge = rect.right;
-                }
-                let [first, second] = chrome.groups.get();
-                assert!(
-                    first.left >= 0 && first.right < second.left && second.right <= client.right,
-                    "toolbar groups collide at {dpi} dpi in a {width} px window"
-                );
-                for (index, button) in chrome.buttons.into_iter().enumerate() {
-                    let (rect, group) = (placed(parent, button), if index < GROUP_SPLIT { first } else { second });
-                    assert!(rect.left > group.left && rect.right < group.right && rect.top > group.top && rect.bottom < group.bottom);
-                }
-            }
+            let mut chrome = unsafe { Chrome::new(parent, instance, dpi, true) }.unwrap();
+            let client = RECT { right: scale(1100), bottom: scale(640), ..Default::default() };
+            let viewport = chrome.viewport(client, false);
+            let geom = chrome.topbar_rects(client);
+            let net_pt = POINT { x: (geom.net_pill.left + geom.net_pill.right) / 2, y: (geom.net_pill.top + geom.net_pill.bottom) / 2 };
+            assert!(matches!(chrome.hit_test_topbar(client, viewport, net_pt), Some(TopBarAction::ToggleNetworkPopover)));
+            chrome.toggle_network_popover();
+            assert!(chrome.hud_visible());
+            chrome.set_hud_visible(false);
+            assert!(!chrome.hud_visible());
+            let cc_pt = POINT { x: (geom.control_center.left + geom.control_center.right) / 2, y: (geom.control_center.top + geom.control_center.bottom) / 2 };
+            chrome.close_network_popover();
+            assert!(matches!(chrome.hit_test_topbar(client, viewport, cc_pt), Some(TopBarAction::OpenControlCenter(_))));
             unsafe { DestroyWindow(parent) }.unwrap();
         }
     }

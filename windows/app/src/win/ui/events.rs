@@ -61,6 +61,7 @@ impl Main {
                     match unsafe { canvas::open_display_window(source.window, id, &self.settings, self.auto_reconnect.subscribe()) } {
                         Ok(Some(window)) => {
                             self.viewers.push((window, None));
+                            self.sync_controlled_banner();
                             self.updater.observe_remote_sessions(self.host_activity.connected(), self.viewers.len());
                             self.refresh_update_controls();
                         }
@@ -75,6 +76,7 @@ impl Main {
             WM_CANVAS_CLOSED => {
                 self.remember_viewer_updates(wparam.0);
                 self.viewers.retain(|(viewer, _)| viewer.window.0 as usize != wparam.0);
+                self.sync_controlled_banner();
                 self.updater.observe_remote_sessions(self.host_activity.connected(), self.viewers.len());
                 self.refresh_update_controls();
             }

@@ -163,6 +163,9 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                         MainChromeAction::Caption(crate::win::workspace_style::CaptionButton::Close) => {
                             let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
                         }
+                        MainChromeAction::TopMoreMenu => {
+                            state.dispatch(WM_COMMAND, WPARAM(DETAIL_MENU), LPARAM(0));
+                        }
                         MainChromeAction::TopFiles | MainChromeAction::QuickFileTransfer => {
                             state.dispatch(WM_COMMAND, WPARAM(ACCOUNT_FILES), LPARAM(0));
                         }
@@ -173,10 +176,19 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                             state.dispatch(WM_COMMAND, WPARAM(NAV_ACCOUNT), LPARAM(0));
                         }
                         MainChromeAction::TopSettings => {
-                            state.dispatch(WM_COMMAND, WPARAM(NAV_SETTINGS), LPARAM(0));
+                            if let Ok(mut main) = state.main.try_borrow_mut() {
+                                crate::win::settings_window::open_settings_window(
+                                    window,
+                                    crate::win::settings_window::SettingsTab::General,
+                                    &mut main.settings,
+                                );
+                                main.save();
+                            }
                         }
                         MainChromeAction::DisconnectControlled => {
-                            state.dispatch(WM_COMMAND, WPARAM(SHARE), LPARAM(0));
+                            if let Ok(mut main) = state.main.try_borrow_mut() {
+                                main.disconnect_all_sessions();
+                            }
                         }
                         MainChromeAction::ToggleBanner => {
                             view.toggle_banner_collapsed();
@@ -431,6 +443,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
 
         let state = Box::new(WindowState { workspace, tray: tray::Tray::new(window, definition.hIcon), main: RefCell::new(main), pending: RefCell::default() });
         SetWindowLongPtrW(window, GWLP_USERDATA, std::ptr::from_ref(state.as_ref()) as isize);
+        let _ = SetWindowPos(window, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
         if SetTimer(Some(window), TIMER_UPDATE_TICK, 5000, None) == 0 || SetTimer(Some(window), TIMER_TAILNET_TICK, 750, None) == 0 {
             let error = windows::core::Error::from_thread();
             let _ = DestroyWindow(window);
