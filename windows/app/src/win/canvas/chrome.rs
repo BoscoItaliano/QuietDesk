@@ -54,11 +54,11 @@ pub(super) const MENU_DISPLAY_WINDOW: usize = 320;
 pub(super) const MENU_DISPLAY_PREVIEWS: usize = 336;
 pub(super) const MENU_DISPLAY_STITCHED: usize = 337;
 
-const TOOLBAR_HEIGHT: i32 = 44;
-const EXTRA_ROW: i32 = 38;
-const BUTTON_INSET: i32 = 8;
+const TOOLBAR_HEIGHT: i32 = 40;
+const EXTRA_ROW: i32 = 34;
+const BUTTON_INSET: i32 = 6;
 const COMPACT_INSET: i32 = 5;
-const STATUS_HEIGHT: i32 = 32;
+const STATUS_HEIGHT: i32 = 30;
 const FULLSCREEN_DOCK_HEIGHT: i32 = 40;
 const FULLSCREEN_DOCK_FLOAT_TOP: i32 = 10;
 const FULLSCREEN_DOCK_PAD_X: i32 = 8;
@@ -66,7 +66,7 @@ const FULLSCREEN_REVEAL_STRIP: i32 = 8;
 const FULLSCREEN_HIDE_MARGIN: i32 = 28;
 const STATUS_STYLE: WINDOW_STYLE = WINDOW_STYLE(0x0200 | 0x4000 | 0x0080); // SS_CENTERIMAGE | SS_ENDELLIPSIS | SS_NOPREFIX
 const STATUS_ALIGN_RIGHT: WINDOW_STYLE = WINDOW_STYLE(2); // SS_RIGHT
-/// Padding between a toolbar group's outline and its buttons.
+/// Breathing room for the separator and the outside edges.
 const GROUP_PAD: i32 = 4;
 /// Where the second toolbar group starts.
 const GROUP_SPLIT: usize = 4;
@@ -202,7 +202,7 @@ pub(super) struct Chrome {
     heading: HWND,
     buttons: [HWND; TOOLBAR.len()],
     pin_button: HWND,
-    /// The outlines painted behind the two toolbar groups, set by `layout`.
+    /// Bounds of the two action groups, including padding for the separator.
     groups: Cell<[RECT; 2]>,
     compact: Cell<bool>,
     wrapped: Cell<bool>,
@@ -557,17 +557,17 @@ impl Chrome {
             let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW;
             let heading_width = left - px(GROUP_PAD) - inset - px(16);
             let heading_flags = if !layout.wrapped && heading_width >= px(72) { flags } else { hide };
-            let _ = SetWindowPos(self.heading, None, inset, px(6), heading_width.max(0), px(32), heading_flags);
+            let _ = SetWindowPos(self.heading, None, inset, px(4), heading_width.max(0), px(32), heading_flags);
             let mut groups = [RECT::default(); 2];
             for (index, (button, (offset, width, row))) in self.buttons.into_iter().zip(layout.buttons).enumerate() {
                 let x = left + offset;
-                let y = px(8 + row * EXTRA_ROW);
+                let y = px(6 + row * EXTRA_ROW);
                 let _ = SetWindowPos(button, None, x, y, width, px(28), flags);
                 let group = &mut groups[(index >= GROUP_SPLIT) as usize];
                 if index == 0 || index == GROUP_SPLIT {
                     group.left = x - px(GROUP_PAD);
-                    group.top = px(5 + row * EXTRA_ROW);
-                    group.bottom = px(39 + row * EXTRA_ROW);
+                    group.top = px(4 + row * EXTRA_ROW);
+                    group.bottom = px(36 + row * EXTRA_ROW);
                 }
                 group.right = x + width + px(GROUP_PAD);
             }
@@ -585,21 +585,13 @@ impl Chrome {
                 brush.SetColor(&color_for_target(self.theme.surface_color(surface)));
                 target.FillRectangle(&D2D_RECT_F { left: 0.0, top: top as f32, right: client.right as f32, bottom: bottom as f32 }, brush);
             };
-            fill(0, viewport.top, Surface::Sidebar);
-            // Each group is a card with a hairline outline; the buttons paint themselves on the card colour.
-            let radius = self.theme.scale(9) as f32;
-            for group in self.groups.get() {
-                let rect = D2D_RECT_F {
-                    left: group.left as f32 + 0.5,
-                    top: group.top as f32 + 0.5,
-                    right: group.right as f32 - 0.5,
-                    bottom: group.bottom as f32 - 0.5,
-                };
-                let outline = D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius };
-                brush.SetColor(&color_for_target(self.theme.surface_color(Surface::Card)));
-                target.FillRoundedRectangle(&outline, brush);
+            fill(0, viewport.top, Surface::Toolbar);
+            let [first, second] = self.groups.get();
+            if first.right < second.left && first.top == second.top {
+                let x = ((first.right + second.left) / 2) as f32;
+                let inset = self.theme.scale(7);
                 brush.SetColor(&color_for_target(self.theme.surface_color(Surface::Hairline)));
-                target.DrawRoundedRectangle(&outline, brush, 1.0, None);
+                target.FillRectangle(&D2D_RECT_F { left: x, top: (first.top + inset) as f32, right: x + 1.0, bottom: (first.bottom - inset) as f32 }, brush);
             }
             fill(viewport.bottom, client.bottom, Surface::Sidebar);
             fill(viewport.top - 1, viewport.top, Surface::Hairline);
@@ -662,7 +654,7 @@ impl Chrome {
                 &D2D_RECT_F { left: viewport.left as f32, top: viewport.top as f32, right: viewport.right as f32, bottom: viewport.bottom as f32 },
                 brush,
             );
-            // The branded empty canvas uses the same owner drawing as the device overview.
+            // Keep the empty viewer distinct from both the launcher illustration and live frames.
             if let Ok(surface) = target.cast::<ID2D1GdiInteropRenderTarget>()
                 && let Ok(dc) = surface.GetDC(D2D1_DC_INITIALIZE_MODE_COPY)
             {
@@ -763,10 +755,14 @@ impl Chrome {
         let Some(index) = self.buttons.iter().position(|&button| button == item.hwndItem) else {
             return false;
         };
-        let kind = if TOOLBAR[index].0 == MENU_DISCONNECT {
+        let disconnect = TOOLBAR[index].0 == MENU_DISCONNECT;
+        let icon = (!self.compact.get() || disconnect).then_some(ICONS[index]);
+        let kind = if !self.full_screen {
+            ButtonKind::SessionTool { icon, display: TOOLBAR[index].0 == TOOL_DISPLAY, disconnect }
+        } else if disconnect {
             ButtonKind::DangerTool
         } else {
-            ButtonKind::Tool { selected: false, icon: (!self.compact.get()).then_some(ICONS[index]) }
+            ButtonKind::Tool { selected: false, icon }
         };
         self.theme.draw_padded_button(item, kind, inset);
         true
@@ -774,7 +770,7 @@ impl Chrome {
 
     pub(super) fn status_colors(&self, control: HWND, hdc: HDC) -> Option<HBRUSH> {
         if control == self.heading {
-            return Some(self.theme.control_colors(hdc, Surface::Sidebar, TextTone::Ink));
+            return Some(self.theme.control_colors(hdc, Surface::Toolbar, TextTone::Ink));
         }
         let tone = if control == self.status {
             self.mode.tone()
@@ -1028,6 +1024,13 @@ mod tests {
                         seen.push(rect);
                     }
                     if !full {
+                        let expected = TOOLBAR_HEIGHT + if chrome.wrapped.get() { EXTRA_ROW } else { 0 };
+                        assert_eq!(viewport.top, chrome.theme.scale(expected));
+                        assert_eq!(viewport.bottom, client.bottom - chrome.theme.scale(STATUS_HEIGHT));
+                        for control in [chrome.status, chrome.metrics] {
+                            let frame = placed(parent, control);
+                            assert!(frame.top >= viewport.bottom && frame.bottom <= client.bottom);
+                        }
                         let [first, second] = chrome.groups.get();
                         assert_eq!(chrome.wrapped.get(), width < boundary);
                         assert!(first.right < second.left || first.bottom < second.top);

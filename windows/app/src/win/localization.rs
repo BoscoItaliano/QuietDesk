@@ -283,7 +283,7 @@ messages! {
     bar_clipboard: "剪贴板 ▾", "Clipboard ▾";
     bar_sound: "远端声音", "Audio";
     bar_fullscreen: "全屏", "Full screen";
-    bar_more: "更多 ▾", "More ▾";
+    bar_more: "控制中心 ▾", "Controls ▾";
     bar_settings: "设置 ▾", "Settings ▾";
     bar_leave: "断开", "Leave";
     bar_exit_fullscreen: "退出全屏", "Exit full screen";

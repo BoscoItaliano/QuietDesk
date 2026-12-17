@@ -22,6 +22,7 @@ pub(super) enum Surface {
     Hairline,
     Preview,
     Selection,
+    Toolbar,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -70,6 +71,11 @@ pub(super) enum ButtonKind {
     Secondary,
     SidebarAction,
     CoverAction,
+    SessionTool {
+        icon: Option<NavigationIcon>,
+        display: bool,
+        disconnect: bool,
+    },
     Link,
     Route {
         selected: bool,
@@ -93,7 +99,7 @@ pub(super) enum ButtonKind {
 struct Palette {
     high_contrast: bool,
     dark: bool,
-    surfaces: [COLORREF; 7],
+    surfaces: [COLORREF; 8],
     text: [COLORREF; 6],
     sidebar_selection: COLORREF,
     selection_text: COLORREF,
@@ -136,7 +142,7 @@ impl Palette {
         Self {
             high_contrast: false,
             dark: false,
-            surfaces: [rgb(0xFCFCFD), rgb(0xF5F5F6), rgb(0xFFFFFF), rgb(0xF7F7F8), rgb(0xE5E5E7), rgb(0xECECEE), rgb(0xDFEEFF)],
+            surfaces: [rgb(0xFCFCFD), rgb(0xF5F5F6), rgb(0xFFFFFF), rgb(0xF7F7F8), rgb(0xE5E5E7), rgb(0xECECEE), rgb(0xDFEEFF), rgb(0xE4E7EA)],
             text: [rgb(0x1D1D1F), rgb(0x53555B), rgb(0x65686F), rgb(0x067448), rgb(0x805311), rgb(0x0965C9)],
             sidebar_selection: rgb(0xDFDFE1),
             selection_text: rgb(0x1D1D1F),
@@ -162,7 +168,7 @@ impl Palette {
         Self {
             high_contrast: false,
             dark: true,
-            surfaces: [rgb(0x1C1C1E), rgb(0x242426), rgb(0x262628), rgb(0x212123), rgb(0x3E3E42), rgb(0x343437), rgb(0x193A60)],
+            surfaces: [rgb(0x1C1C1E), rgb(0x242426), rgb(0x262628), rgb(0x212123), rgb(0x3E3E42), rgb(0x343437), rgb(0x193A60), rgb(0x303033)],
             text: [rgb(0xF5F5F7), rgb(0xC0C2C8), rgb(0xABAEB6), rgb(0x82E1BD), rgb(0xFFCE89), rgb(0x83BEFF)],
             sidebar_selection: rgb(0x424245),
             selection_text: rgb(0xF5F5F7),
@@ -200,7 +206,7 @@ impl Palette {
             return Self {
                 high_contrast,
                 dark: false,
-                surfaces: [background, background, background, background, foreground, background, highlight],
+                surfaces: [background, background, background, background, foreground, background, highlight, background],
                 text: [foreground; 6],
                 sidebar_selection: highlight,
                 selection_text: highlight_text,
@@ -241,7 +247,7 @@ pub(super) struct Theme {
     dpi: u32,
     fonts: [HFONT; 6],
     palette: Palette,
-    brushes: [HBRUSH; 7],
+    brushes: [HBRUSH; 8],
 }
 
 impl Theme {
@@ -667,6 +673,20 @@ impl Theme {
         let border = self.surface_color(Surface::Hairline);
         let hot_text = if hot && palette.high_contrast { palette.selection_text } else { ink };
         let (surface, fill, outline, text, role, icon, align) = match kind {
+            ButtonKind::SessionTool { icon, display, disconnect } => {
+                let base = self.surface_color(Surface::Toolbar);
+                let (fill, text) = if hot {
+                    if disconnect && !palette.high_contrast { (palette.danger_fill, palette.danger) } else { (palette.hot, hot_text) }
+                } else if disconnect {
+                    (base, palette.danger)
+                } else if display {
+                    (card, ink)
+                } else {
+                    (base, ink)
+                };
+                let edge = if display && palette.high_contrast { border } else { fill };
+                (Surface::Toolbar, fill, edge, text, FontRole::Body, icon, DT_CENTER)
+            }
             ButtonKind::CoverAction => {
                 let (fill, text) = if palette.high_contrast {
                     (palette.primary, palette.primary_text)
@@ -999,6 +1019,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_the_display_tab_has_a_card_background_in_the_session_bar() {
+        let theme = Theme::new(96);
+        unsafe {
+            let screen = GetDC(None);
+            let dc = CreateCompatibleDC(Some(screen));
+            let bitmap = CreateCompatibleBitmap(screen, 100, 28);
+            ReleaseDC(None, screen);
+            let previous = SelectObject(dc, bitmap.into());
+            let item = DRAWITEMSTRUCT { hDC: dc, rcItem: RECT { left: 0, top: 0, right: 100, bottom: 28 }, ..Default::default() };
+            let samples = [(true, false), (false, false), (false, true)].map(|(display, disconnect)| {
+                theme.paint_item(&item, &mut [], ButtonKind::SessionTool { icon: None, display, disconnect }, 6);
+                (GetPixel(dc, 0, 0), GetPixel(dc, 50, 14))
+            });
+            SelectObject(dc, previous);
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(dc);
+            let bar = theme.surface_color(Surface::Toolbar);
+            assert_eq!(samples, [(bar, theme.surface_color(Surface::Card)), (bar, bar), (bar, bar)]);
+        }
+    }
+
+    #[test]
     fn empty_labels_clear_the_selection_without_hiding_other_text() {
         let theme = Theme::new(96);
         let background = theme.surface_color(Surface::Card);
@@ -1042,6 +1084,7 @@ mod tests {
         assert_eq!(light.surfaces[Surface::Hairline as usize], rgb(0xE5E5E7));
         assert_eq!(light.text[TextTone::Ink as usize], rgb(0x1D1D1F));
         assert_eq!(light.sidebar_selection, rgb(0xDFDFE1));
+        assert_eq!(light.surfaces[Surface::Toolbar as usize], rgb(0xE4E7EA));
         assert_eq!(light.primary, rgb(0x0965C9));
         assert_eq!(light.danger, rgb(0xB12834));
 
@@ -1053,6 +1096,7 @@ mod tests {
         assert_eq!(dark.surfaces[Surface::Hairline as usize], rgb(0x3E3E42));
         assert_eq!(dark.text[TextTone::Ink as usize], rgb(0xF5F5F7));
         assert_eq!(dark.sidebar_selection, rgb(0x424245));
+        assert_eq!(dark.surfaces[Surface::Toolbar as usize], rgb(0x303033));
         assert_eq!(dark.primary, rgb(0x095FC0));
         assert_eq!(dark.danger, rgb(0xFF9DAB));
         assert_ne!(dark.surfaces[Surface::Card as usize], dark.text[TextTone::Ink as usize]);
