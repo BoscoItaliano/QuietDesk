@@ -1,9 +1,10 @@
 #include <SDL.h>
 #include <pango/pangocairo.h>
 
-#define TOOLBAR_HEIGHT 117
-#define BUTTON_TOP 73
-#define BUTTON_HEIGHT 32
+#define HEADER_HEIGHT 42
+#define BUTTON_TOP (HEADER_HEIGHT + 4)
+#define BUTTON_HEIGHT 36
+#define TOOLBAR_HEIGHT (BUTTON_TOP + BUTTON_HEIGHT + 4)
 #define EDGE 12
 #define BUTTON_GAP 6
 
@@ -68,20 +69,27 @@ static void rounded(cairo_t *cr, SDL_Rect rect) {
 }
 
 static void text(cairo_t *cr, const char *value, const char *font, unsigned rgb,
-                 int x, int y, int width, int lines, gboolean centered) {
+                 SDL_Rect rect, int lines, PangoAlignment alignment, PangoEllipsizeMode overflow) {
+    if (rect.w <= 0 || rect.h <= 0) return;
     PangoLayout *layout = pango_cairo_create_layout(cr);
     PangoFontDescription *description = pango_font_description_from_string(font);
     pango_layout_set_font_description(layout, description);
     pango_font_description_free(description);
     pango_layout_set_text(layout, value, -1);
-    pango_layout_set_width(layout, width * PANGO_SCALE);
+    pango_layout_set_width(layout, rect.w * PANGO_SCALE);
     pango_layout_set_height(layout, -lines);
     pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
-    pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
-    pango_layout_set_alignment(layout, centered ? PANGO_ALIGN_CENTER : PANGO_ALIGN_LEFT);
+    pango_layout_set_ellipsize(layout, overflow);
+    pango_layout_set_alignment(layout, alignment);
+    PangoRectangle logical;
+    pango_layout_get_pixel_extents(layout, NULL, &logical);
+    cairo_save(cr);
+    cairo_rectangle(cr, rect.x, rect.y, rect.w, rect.h);
+    cairo_clip(cr);
     color(cr, rgb);
-    cairo_move_to(cr, x, y);
+    cairo_move_to(cr, rect.x, rect.y + (rect.h - logical.height) / 2 - logical.y);
     pango_cairo_show_layout(cr, layout);
+    cairo_restore(cr);
     g_object_unref(layout);
 }
 
@@ -97,24 +105,40 @@ int qd_toolbar_draw(SDL_Renderer *renderer, int width, int height, int output_wi
     }
     cairo_t *cr = cairo_create(surface);
     cairo_scale(cr, (double)output_width / width, (double)pixels / TOOLBAR_HEIGHT);
-    color(cr, 0xf5f7fb);
+    color(cr, 0xf5f5f6);
     cairo_paint(cr);
-    color(cr, 0xe2e9f2);
+    color(cr, 0xe4e7ea);
+    cairo_rectangle(cr, 0, 0, width, HEADER_HEIGHT);
+    cairo_fill(cr);
+    color(cr, 0xd1d3d6);
     cairo_rectangle(cr, 0, TOOLBAR_HEIGHT - 1, width, 1);
     cairo_fill(cr);
-    text(cr, heading, "Sans Bold 10", 0x17253a, EDGE, 4, width - 2 * EDGE, 2, FALSE);
-    text(cr, status, "Sans 9", 0x52647e, EDGE, 40, width - 2 * EDGE, 2, FALSE);
+    int tab = MIN(width * 3 / 10, 304);
+    rounded(cr, (SDL_Rect){EDGE, 5, tab, HEADER_HEIGHT - 10});
+    color(cr, 0xffffff);
+    cairo_fill(cr);
+    // The heading ends with the actual control mode. Keep that suffix even
+    // when a long computer name has to be abbreviated.
+    text(cr, heading, "Sans Bold 10", 0x1d1d1f, (SDL_Rect){EDGE + 11, 0, tab - 22, HEADER_HEIGHT},
+         1, PANGO_ALIGN_LEFT, PANGO_ELLIPSIZE_MIDDLE);
+    text(cr, status, "Sans 9", 0x41454d, (SDL_Rect){2 * EDGE + tab, 0, width - tab - 3 * EDGE, HEADER_HEIGHT},
+         2, PANGO_ALIGN_LEFT, PANGO_ELLIPSIZE_END);
     for (unsigned i = 0; i < SDL_arraysize(buttons); ++i) {
         SDL_Rect rect = button_rect(width, i);
         gboolean enabled = (buttons[i].required & capabilities) == buttons[i].required;
         gboolean end = buttons[i].action == 9;
-        rounded(cr, rect);
-        color(cr, end ? 0xfff0f2 : enabled ? 0xffffff : 0xeef0f8);
-        cairo_fill_preserve(cr);
-        color(cr, end ? 0xf2c4cb : 0xe2e9f2);
-        cairo_stroke(cr);
-        text(cr, buttons[i].title, "Sans 9", end ? 0xa8273c : enabled ? 0x17253a : 0x606c80,
-             rect.x + 2, rect.y + 8, rect.w - 4, 1, TRUE);
+        if (i && (end || buttons[i].required != buttons[i - 1].required)) {
+            color(cr, 0xd1d3d6);
+            cairo_rectangle(cr, rect.x - BUTTON_GAP / 2, rect.y + 9, 1, rect.h - 18);
+            cairo_fill(cr);
+        }
+        if (end) {
+            rounded(cr, rect);
+            color(cr, 0xffe8ea);
+            cairo_fill(cr);
+        }
+        text(cr, buttons[i].title, "Sans 9.5", end ? 0xa42230 : enabled ? 0x1d1d1f : 0x777981,
+             rect, 1, PANGO_ALIGN_CENTER, PANGO_ELLIPSIZE_END);
     }
     cairo_destroy(cr);
     cairo_surface_flush(surface);

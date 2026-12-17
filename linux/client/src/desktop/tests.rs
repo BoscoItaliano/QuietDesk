@@ -27,6 +27,41 @@ fn toolbar_routes_only_enabled_local_buttons() {
     }
 }
 
+#[test]
+fn compact_bar_preserves_all_nine_actions_and_the_picture_boundary() {
+    let actions = [
+        (2, 0),
+        (3, 1),
+        (6, 1),
+        (4, 2),
+        (5, 2),
+        (7, 4),
+        (8, 8),
+        (1, 0),
+        (9, 0),
+    ];
+    let bottom = unsafe { qd_toolbar_height() };
+    assert_eq!(bottom, 86);
+    for width in [850, 851, 1120, 1440, 2560] {
+        for (index, (action, required)) in actions.iter().copied().enumerate() {
+            let x = width * (2 * index as i32 + 1) / 18;
+            let at = |y, bits| unsafe { qd_toolbar_action_at(width, x, y, bits) };
+            for bits in 0..16 {
+                let expected = if bits & required == required {
+                    action
+                } else {
+                    0
+                };
+                assert_eq!(at(64, bits), expected);
+                assert_eq!(at(80, bits), expected);
+            }
+            for y in [0, 20, 41, bottom - 1, bottom, bottom + 1] {
+                assert_eq!(at(y, 15), 0);
+            }
+        }
+    }
+}
+
 fn red_picture(sequence: u32) -> VideoPacket {
     // Synthetic 32x24 red frame, libx264 Annex B with SEI removed.
     let bytes = [
