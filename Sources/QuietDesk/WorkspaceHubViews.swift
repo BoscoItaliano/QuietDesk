@@ -264,9 +264,127 @@ enum DiagnosticsWorkspaceSubTab: String, CaseIterable, Hashable {
 
 enum PreferencesWorkspaceSubTab: String, CaseIterable, Hashable {
     case keyboard
-    case privacy
     case connectionDefaults
+    case privacy
     case updates
+
+    var tabTitle: String {
+        switch self {
+        case .keyboard: return QuietDeskText.text("键盘")
+        case .connectionDefaults: return QuietDeskText.text("连接默认项")
+        case .privacy: return QuietDeskText.text("隐私")
+        case .updates: return QuietDeskText.text("更新")
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .keyboard: return QuietDeskText.text("键盘与快捷键")
+        case .connectionDefaults: return tabTitle
+        case .privacy: return QuietDeskText.text("被控端隐私与安全")
+        case .updates: return QuietDeskText.text("软件更新")
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .keyboard: return QuietDeskText.text("设置系统快捷键与 Caps Lock 转发。")
+        case .connectionDefaults: return QuietDeskText.text("用于新建连接的显示和传输设置。即时调整请在对应会话窗口进行。")
+        case .privacy: return QuietDeskText.text("管理会话期间的隐私策略和本机保存的凭据。")
+        case .updates: return QuietDeskText.text("查看版本与更新策略。")
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .keyboard: return "keyboard"
+        case .connectionDefaults: return "slider.horizontal.3"
+        case .privacy: return "lock"
+        case .updates: return "arrow.triangle.2.circlepath"
+        }
+    }
+}
+
+struct PreferencesWorkspaceLayout<Content: View>: View {
+    @Binding var selection: PreferencesWorkspaceSubTab
+    let updateAvailable: Bool
+    @ViewBuilder let content: () -> Content
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ViewThatFits(in: .horizontal) {
+                tabs.fixedSize(horizontal: true, vertical: false)
+                ScrollView(.horizontal, showsIndicators: false) { tabs }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 15) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(selection.title)
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(DeskPalette.ink)
+                            .accessibilityAddTraits(.isHeader)
+                        Text(selection.detail)
+                            .font(.system(size: 12))
+                            .foregroundStyle(DeskPalette.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    content()
+                }
+                .padding(20)
+                .frame(maxWidth: 880, alignment: .leading)
+                .frame(maxWidth: .infinity)
+            }
+            .id(selection)
+        }
+        .background(DeskPalette.canvasBackground)
+    }
+
+    private var tabs: some View {
+        HStack(spacing: 5) {
+            ForEach(PreferencesWorkspaceSubTab.allCases, id: \.self) { tab in
+                let selected = selection == tab
+                let notice = tab == .updates && updateAvailable
+                Button { selection = tab } label: {
+                    VStack(spacing: 4) {
+                        Image(systemName: tab.symbol)
+                            .font(.system(size: 17, weight: .medium))
+                            .frame(height: 20)
+                            .accessibilityHidden(true)
+                        Text(tab.tabTitle)
+                            .font(.system(size: 11, weight: selected ? .semibold : .medium))
+                            .fixedSize()
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(minWidth: 74, minHeight: 50)
+                    .foregroundStyle(selected ? DeskPalette.accent : DeskPalette.secondary)
+                    .background {
+                        if selected {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(DeskPalette.cardBackground)
+                                .shadow(color: reduceTransparency ? .clear : .black.opacity(0.09), radius: 4, y: 1)
+                                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DeskPalette.hairline))
+                        }
+                    }
+                    .overlay(alignment: .topTrailing) {
+                        if notice {
+                            Circle().fill(DeskPalette.coral).frame(width: 7, height: 7).padding(6)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(tab.title)
+                .accessibilityValue(notice ? QuietDeskText.text("有新版本") : "")
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .help(notice ? QuietDeskText.text("有新版本") : tab.title)
+            }
+        }
+        .padding(.horizontal, 10)
+    }
 }
 
 private enum NetworkWorkspacePage: Hashable {
@@ -726,56 +844,28 @@ struct PreferencesWorkspaceView: View {
     @State private var selectedPrivacySessionID: UUID?
 
     var body: some View {
-        DeskSettingsPageTabs(
-            tabs: [
-                (.keyboard, "键盘与快捷键"),
-                (.connectionDefaults, "连接默认项"),
-                (.privacy, "隐私偏好"),
-                (.updates, "软件更新")
-            ],
+        PreferencesWorkspaceLayout(
             selection: $subTab,
-            badge: { tab in
-                if tab == .updates && (updates.manifest != nil || updates.manualReleaseURL != nil) {
-                    return ("有新版本", DeskPalette.accent)
-                }
-                return nil
-            },
-            prefersSidebar: true
+            updateAvailable: updates.manifest != nil || updates.manualReleaseURL != nil
         ) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    switch subTab {
-                    case .keyboard:
-                        DeskSettingsPageHeading(title: "键盘与快捷键", detail: "设置系统快捷键与 Caps Lock 转发。")
-                        CapsLockSettingsView(model: viewer, done: {}, embedded: true)
-                    case .privacy:
-                        DeskSettingsPageHeading(title: "被控端隐私与安全", detail: "管理会话期间的隐私策略和本机保存的凭据。")
-                        privacyContent
-                    case .connectionDefaults:
-                        DeskSettingsPageHeading(
-                            title: "连接默认项",
-                            detail: "用于新建连接的显示和传输设置。即时调整请在对应会话窗口进行。"
-                        )
-                        ConnectionSettingsView(
-                            model: viewer,
-                            openCaps: { subTab = .keyboard },
-                            openTraffic: openTraffic,
-                            openEffects: { subTab = .privacy },
-                            openBenchmark: openBenchmark,
-                            embedded: true
-                        )
-                    case .updates:
-                        DeskSettingsPageHeading(title: "软件更新", detail: "查看版本与更新策略。")
-                        UpdateSettingsPanel(controller: updates)
-                    }
-                }
-                .padding(.horizontal, 22)
-                .padding(.vertical, 20)
-                .frame(maxWidth: 920, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .topLeading)
+            switch subTab {
+            case .keyboard:
+                CapsLockSettingsView(model: viewer, done: {}, embedded: true)
+            case .privacy:
+                privacyContent
+            case .connectionDefaults:
+                ConnectionSettingsView(
+                    model: viewer,
+                    openCaps: { subTab = .keyboard },
+                    openTraffic: openTraffic,
+                    openEffects: { subTab = .privacy },
+                    openBenchmark: openBenchmark,
+                    embedded: true
+                )
+            case .updates:
+                UpdateSettingsPanel(controller: updates)
             }
         }
-        .background(DeskPalette.canvasBackground)
     }
 
     @ViewBuilder

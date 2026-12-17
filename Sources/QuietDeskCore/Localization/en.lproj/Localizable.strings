@@ -667,3 +667,12 @@
 "约 5 秒内 UDP 视频分片未按时到达（需补传或最终缺失）的比例；TCP 视频由系统重传，不显示" = "Share of late or missing UDP video fragments in the last 5 seconds. TCP handles retransmission separately.";
 "本次连接已持续的时间；断线自动重连后重新计时" = "Time since this connection started. The timer resets on reconnect.";
 "空闲暂停" = "Paused due to inactivity";
+"连接默认项" = "Defaults";
+"隐私" = "Privacy";
+"更新" = "Updates";
+"软件更新" = "Software updates";
+"有新版本" = "Update available";
+"设置系统快捷键与 Caps Lock 转发。" = "Configure forwarding of system shortcuts and Caps Lock.";
+"用于新建连接的显示和传输设置。即时调整请在对应会话窗口进行。" = "Display and transport defaults for new connections. Use the session window to adjust an active connection.";
+"管理会话期间的隐私策略和本机保存的凭据。" = "Manage privacy during sessions and credentials saved on this Mac.";
+"查看版本与更新策略。" = "Review the current version and update preferences.";
