@@ -999,6 +999,19 @@ public final class MediaRetransmissionCache {
     private var needsFirstIDR = true
     private var frames: [UInt64: CachedFrame] = [:]
     private var highestInserted: UInt64?
+    private var refreshID: UInt64?
+
+    // A paced frame can still be leaving the sender when the first block requests
+    // repair. Each fragment has its own cooldown and finite transmission allowance.
+    // Allocate only on loss, bounded by the locally generated fragment count.
+    private final class RepairHistory {
+        struct Entry {
+            var count = 0
+            var sentAt: TimeInterval = 0
+        }
+        var entries: [Entry]
+        init(count: Int) { entries = Array(repeating: Entry(), count: count) }
+    }
 
     private struct CachedFrame {
         let header: MediaFrameHeader
@@ -1010,8 +1023,7 @@ public final class MediaRetransmissionCache {
         var deadline: TimeInterval
         var reassembledAt: TimeInterval?
         var reassembled: Bool { reassembledAt != nil }
-        var repairRounds = 0
-        var lastRepairAt: TimeInterval?
+        var repairs: RepairHistory?
         // When pacing of the original fragments finished, and whether the receiver reported on the
         // frame since: reassembled, or asked for some of it.
         var submittedAt: TimeInterval?
@@ -1084,6 +1096,7 @@ public final class MediaRetransmissionCache {
         guard self.stream == stream, requiresRecovery, !needsFirstIDR, frames.isEmpty,
               nextFrameID == frameID, frameID < UInt64.max else { return false }
         requiresRecovery = false
+        refreshID = frameID
         return true
     }
 
@@ -1093,7 +1106,7 @@ public final class MediaRetransmissionCache {
 
     package func decodeBacklog(for header: MediaFrameHeader) -> (delay: TimeInterval, depth: Int)? {
         guard !header.isIDR, let frame = frames[header.frameID], frame.header == header,
-              let reassembledAt = frame.reassembledAt, frame.repairRounds == 0, frame.probes == 0,
+              let reassembledAt = frame.reassembledAt, frame.repairs == nil, frame.probes == 0,
               frames.keys.min() == header.frameID else { return nil }
         let depth = frames.values.lazy.filter { $0.reassembled && !$0.header.isIDR }.count
         return (currentTime() - reassembledAt, depth)
@@ -1175,17 +1188,28 @@ public final class MediaRetransmissionCache {
             guard var cached = frames[feedback.header.frameID], !cached.reassembled,
                   estimatedRoundTrip.isFinite, estimatedRoundTrip >= 0,
                   now + estimatedRoundTrip + limits.repairSafetyMargin < cached.deadline,
-                  cached.repairRounds < (cached.header.isIDR ? limits.maximumKeyFrameRepairRounds : limits.maximumRepairRounds),
-                  cached.lastRepairAt.map({ now - $0 >= max(limits.nackInterval, estimatedRoundTrip) }) ?? true else { return events }
+                  let last = feedback.missingRanges.last,
+                  Int(last.first) + Int(last.count) <= cached.fragments.count else { return events }
+            // A negotiated reference refresh also repairs the whole chain. Give it
+            // the keyframe allowance, still inside the shorter predictive deadline.
+            let protectsChain = cached.header.isIDR || cached.header.frameID == refreshID
+            let limit = protectsChain ? limits.maximumKeyFrameRepairRounds : limits.maximumRepairRounds
+            guard limit > 0 else { return events }
+            let history = cached.repairs ?? RepairHistory(count: cached.fragments.count)
+            let interval = max(limits.nackInterval, estimatedRoundTrip)
             var fragments: [MediaFragment] = []
+            // MediaFeedback validates sorted, non-overlapping, positive ranges.
             for range in feedback.missingRanges {
                 let end = Int(range.first) + Int(range.count)
-                guard end <= cached.fragments.count else { return events }
-                fragments += cached.fragments[Int(range.first)..<end]
+                for index in Int(range.first)..<end {
+                    let entry = history.entries[index]
+                    guard entry.count < limit, entry.count == 0 || now - entry.sentAt >= interval else { continue }
+                    history.entries[index] = .init(count: entry.count + 1, sentAt: now)
+                    fragments.append(cached.fragments[index])
+                }
             }
             guard !fragments.isEmpty else { return events }
-            cached.repairRounds += 1
-            cached.lastRepairAt = now
+            cached.repairs = history
             frames[feedback.header.frameID] = cached
             events.append(.retransmit(fragments))
         }
@@ -1206,6 +1230,7 @@ public final class MediaRetransmissionCache {
         needsFirstIDR = true
         requiresRecovery = firstFrameID == UInt64.max
         highestInserted = nil
+        refreshID = nil
         return events
     }
 

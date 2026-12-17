@@ -485,6 +485,51 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
                     && cache.pendingFrameCount == 0 && cache.bufferedBytes == 0, "Cumulative decode did not repair a lost ACK")
     }
 
+    run("Paced UDP repairs keep independent cooldowns for late holes and extra protection for reference refresh") {
+        let time = MediaCheckClock()
+        let cache = try MediaRetransmissionCache(stream: stream, clock: { time.now })
+        let first = try frame(1, idr: true)
+        _ = try cache.insert(first, deadline: 1)
+        _ = cache.handle(try MediaFeedback(kind: .decoded, header: first.header), estimatedRoundTrip: 0.04)
+        func repair(_ header: MediaFrameHeader, _ indexes: [UInt16]) throws -> [UInt16] {
+            let feedback = try MediaFeedback(kind: .nack, header: header, missingRanges: indexes.map { .init(first: $0, count: 1) })
+            let actions = cache.handle(feedback, estimatedRoundTrip: 0.04)
+            guard case .retransmit(let fragments)? = actions.first else { return [] }
+            return fragments.map(\.fragmentIndex)
+        }
+        let predicted = try frame(2, bytes: 32_000)
+        _ = try cache.insert(predicted, deadline: 0.25)
+        try require(try repair(predicted.header, [0, 200]).isEmpty, "Out-of-frame NACK consumed repair capacity")
+        try require(try repair(predicted.header, [0]) == [0], "Early missing fragment not repaired")
+        time.now = 0.01
+        try require(try repair(predicted.header, [0, 10]) == [10], "A new hole waited for an unrelated round trip")
+        time.now = 0.045
+        try require(try repair(predicted.header, [0, 10]) == [0], "Independent cooldowns merged")
+        time.now = 0.1
+        try require(try repair(predicted.header, [0, 10, 20]) == [10, 20], "A late block exhausted the first block's budget")
+        time.now = 0.26
+        _ = cache.expire()
+        try require(cache.resumeFromReference(stream: stream, frameID: 3), "Missing refresh")
+        let refresh = try frame(3, bytes: 32_000)
+        _ = try cache.insert(refresh, deadline: 0.5)
+        for now in [0.27, 0.32, 0.37] {
+            time.now = now
+            try require(try repair(refresh.header, [2]) == [2], "Refresh lost its chain protection")
+        }
+        time.now = 0.48
+        try require(try repair(refresh.header, [5]).isEmpty, "Expired refresh retransmitted")
+    }
+
+    run("UDP loss parity respects wire time, pending bytes and the negotiated block maximum") {
+        func parity(_ count: Int, queued: Int = 0, chain: Bool = false) -> Int {
+            MediaSession.lossParityCount(fragments: count, bytesPerSecond: 1_000_000, queuedBytes: queued,
+                                         roundTrip: 0.04, protectingChain: chain)
+        }
+        try require(parity(100) == 3 && parity(300) == 2 && parity(600) == 1, "Additional parity ignored wire cost")
+        try require(parity(100, queued: 39_000) == 1 && parity(600, chain: true) == 2 && parity(300, chain: true) == 3,
+                    "Queued data or recovery priority ignored")
+    }
+
     run("Media repairs only requested fragments within deadline and bounded rounds") {
         let time = MediaCheckClock()
         let cache = try MediaRetransmissionCache(stream: stream, clock: { time.now })

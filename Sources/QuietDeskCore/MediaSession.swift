@@ -1788,14 +1788,36 @@ public final class MediaSession: @unchecked Sendable {
 
     private var hasRecentLoss: Bool { lastHostNackAt.map { SessionClock.now - $0 <= 8.0 } ?? false }
 
-    private func desiredBlockFECParityCount(isIDR: Bool, fragmentCount: Int, payloadBytes: Int) -> Int {
+    // Extra protection only pays off if it costs less pacing time than another
+    // repair round trip. Include the queue and never expand the negotiated block.
+    package static func lossParityCount(fragments: Int, bytesPerSecond: Double, queuedBytes: Int,
+                                        roundTrip: TimeInterval, protectingChain: Bool) -> Int {
+        let limit = BlockFECPlanner.maximumBlockDataCount
+        let blocks = (fragments + limit - 1) / limit
+        let shardBytes = MediaFragment.maximumPayloadBytes + MediaFrameFECShard.encodedHeaderBytes + 1
+        let allowance = min(0.08, max(0.01, roundTrip)) * bytesPerSecond - Double(queuedBytes)
+        let baseline = protectingChain ? 2 : 1
+        for count in stride(from: BlockFECPlanner.maximumParityCount, through: baseline + 1, by: -1) {
+            if Double((count - baseline) * blocks * shardBytes) <= allowance { return count }
+        }
+        return baseline
+    }
+
+    private func desiredBlockFECParityCount(header: MediaFrameHeader, fragmentCount: Int, payloadBytes: Int) -> Int {
         guard blockFECNegotiated, (2...fecFragmentLimit).contains(fragmentCount) else { return 0 }
+        let isIDR = header.isIDR
+        let refreshing = header == referenceFrame
         let recentMissing = recentNackedFragmentCount(at: SessionClock.now)
         let recentLoss = hasRecentLoss
         // Frames queued behind the pacer are the large ones of a scroll or a video. On a path that is
         // losing they need parity most, so a short backlog keeps one step less of it instead of none.
         let backlogged = pendingDatagramBytes > 0
         if Double(pendingDatagramBytes) > bytesPerSecond * 0.1 { return 0 }
+        if refreshing || (recentMissing >= 6 && interleavedFEC && !backlogged) {
+            return Self.lossParityCount(fragments: fragmentCount, bytesPerSecond: bytesPerSecond,
+                                        queuedBytes: pendingDatagramBytes, roundTrip: udpDeliveryRoundTrip,
+                                        protectingChain: isIDR || refreshing)
+        }
         let rawParity: Int
         if recentMissing >= 6 {
             rawParity = backlogged ? 2 : 3
@@ -1894,7 +1916,7 @@ public final class MediaSession: @unchecked Sendable {
             let bytes = frame.packetBytes.count
             let fragmentCount = (bytes + MediaFragment.maximumPayloadBytes - 1) / MediaFragment.maximumPayloadBytes
             let blockParityCount = target.1 == .udp
-                ? desiredBlockFECParityCount(isIDR: isIDR, fragmentCount: fragmentCount, payloadBytes: bytes) : 0
+                ? desiredBlockFECParityCount(header: header, fragmentCount: fragmentCount, payloadBytes: bytes) : 0
             let parityShards = blockParityCount > 0
                 ? BlockFECPlanner.partition(fragmentCount: fragmentCount, parityPerBlock: blockParityCount).reduce(0) { $0 + $1.parityCount } : 0
             // The frame leaves together with its parity, after what the pacer already holds. Waiting there
@@ -2097,8 +2119,6 @@ public final class MediaSession: @unchecked Sendable {
         }
         var accepted = feedback
         if feedback.kind == .nack {
-            let now = SessionClock.now
-            lastHostNackAt = now
             let submitted = originalSubmittedCounts[targetHeader] ?? 0
             let ranges = feedback.missingRanges.compactMap { range -> MediaFragmentRange? in
                 let first = Int(range.first), end = min(submitted, Int(range.first) + Int(range.count))
@@ -2106,11 +2126,6 @@ public final class MediaSession: @unchecked Sendable {
                 return MediaFragmentRange(first: range.first, count: UInt16(end - first))
             }
             guard !ranges.isEmpty, let filtered = try? MediaFeedback(kind: .nack, header: targetHeader, missingRanges: ranges) else { return }
-            let missingCount = ranges.reduce(0) { $0 + Int($1.count) }
-            recentNackEvents.removeAll { now - $0.at > 5.0 }
-            if recentNackEvents.count < 128 {
-                recentNackEvents.append((now, missingCount))
-            }
             // Its delivery time now includes a repair round trip, which is loss rather than queueing.
             deliverySentAt.removeValue(forKey: targetHeader)
             accepted = filtered
@@ -2137,7 +2152,16 @@ public final class MediaSession: @unchecked Sendable {
             decodeWindow.observe(delay: backlog.delay, depth: backlog.depth, framesPerSecond: settings.framesPerSecond, at: mediaTime)
             if wasLimited != decodeWindow.limited { refreshHostFrameWindow() }
         }
-        handleSendEvents(cache?.handle(accepted, estimatedRoundTrip: udpDeliveryRoundTrip) ?? [])
+        let events = cache?.handle(accepted, estimatedRoundTrip: udpDeliveryRoundTrip) ?? []
+        if case .retransmit(let fragments)? = events.first {
+            // Count only eligible, paced repairs. Repeated NACKs for the same
+            // in-flight fragment must not increase protection on every packet.
+            let now = SessionClock.now
+            lastHostNackAt = now
+            recentNackEvents.removeAll { now - $0.at > 5.0 }
+            if recentNackEvents.count < 128 { recentNackEvents.append((now, fragments.count)) }
+        }
+        handleSendEvents(events)
     }
 
     private func sendTailProbes() {
@@ -2287,7 +2311,8 @@ public final class MediaSession: @unchecked Sendable {
                 pendingDatagrams.removeFirst(datagramOffset)
                 datagramOffset = 0
             }
-            let insertAt = pendingDatagrams.firstIndex(where: { !$0.repair }) ?? pendingDatagrams.count
+            let frameID = fragments[0].header.frameID
+            let insertAt = pendingDatagrams.firstIndex { !$0.repair || $0.header.frameID > frameID } ?? pendingDatagrams.count
             pendingDatagrams.insert(contentsOf: encoded, at: insertAt)
         } else {
             pendingDatagrams.append(contentsOf: encoded)
