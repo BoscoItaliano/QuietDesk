@@ -986,6 +986,8 @@ private struct PlatformRelayMenu: View {
             }
             Text(failure ?? (nodes?.contains { $0.id != current } == false ? "暂无其他可用节点" : "仅本次会话生效，切换时画面会短暂中断。"))
                 .font(.caption).foregroundStyle(DeskPalette.secondary)
+            Toggle("卡顿时自动切换节点", isOn: $model.relayAutoSwitchEnabled)
+                .help("当前节点延迟持续偏高时，自动换到其他可用节点；各节点都慢时保持不动")
         }
         .task(id: refresh) {
             failure = nil

@@ -503,6 +503,10 @@ final class DeskModel: ObservableObject, Identifiable {
     /// UDP loss at the level adaptive quality counts as congestion once delay grows with it; the full-screen status shows it in red.
     var mediaLossHigh: Bool { (mediaLossFraction ?? 0) >= MediaPathSample.corroboratedLoss }
     private var mediaRouteValue = ""
+    private var relayAutoSwitch = RelayAutoSwitchPolicy()
+    @Published var relayAutoSwitchEnabled = UserDefaults.standard.object(forKey: "relayAutoSwitchEnabled") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(relayAutoSwitchEnabled, forKey: "relayAutoSwitchEnabled") }
+    }
     private var peerPathState = RelayPeerPathState.relay
     private var peerPathDiagnostic: RelayPeerPathDiagnostic?
     @Published var connectionDiagnosticsEnabled = UserDefaults.standard.bool(forKey: "connectionDiagnosticsEnabled") {
@@ -6019,6 +6023,23 @@ final class DeskModel: ObservableObject, Identifiable {
         switchingRelayNode = nil
     }
 
+    /// Feeds the control round trip of a platform relay session and moves to another node when it stalls.
+    private func considerRelayAutoSwitch(roundTrip: Double) {
+        guard relayAutoSwitchEnabled, let current = switchablePlatformNode, let attempt = accountAttempt,
+              attempt.switching == nil, switchingRelayNode == nil else { return }
+        let now = SessionClock.now
+        relayAutoSwitch.begin(node: current, at: now)
+        guard relayAutoSwitch.observe(roundTrip: roundTrip, lossHigh: mediaLossHigh, at: now) else { return }
+        relayAutoSwitch.rest(at: now)
+        Task { [weak self, weak attempt] in
+            guard let self, let nodes = try? await self.relayNodeOptions(), let attempt, self.accountAttempt === attempt,
+                  self.switchablePlatformNode == current, attempt.switching == nil,
+                  let node = self.relayAutoSwitch.target(among: nodes.map(\.id), at: SessionClock.now) else { return }
+            self.showDesktopActionNotice("当前线路卡顿，正在自动切换到 \(nodes.first { $0.id == node }?.title ?? node)…")
+            self.switchPlatformRelay(to: node)
+        }
+    }
+
     func switchPlatformRelay(to node: String) {
         guard let current = switchablePlatformNode, current != node, let oldPeer = peer,
               let attempt = accountAttempt, attempt.switching == nil, let device = attempt.cache?.host.uuid else { return }
@@ -7271,6 +7292,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 viewer.lastLatencyAt = SessionClock.now
                 viewer.media?.recordControlRoundTrip(milliseconds: milliseconds)
                 self.viewerQualityPolicy.observeRoundTrip(milliseconds)
+                self.considerRelayAutoSwitch(roundTrip: milliseconds)
                 self.applyInitialVideoQualityIfReady()
             }
         }
