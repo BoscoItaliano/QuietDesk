@@ -1687,14 +1687,14 @@ private struct VideoPipelineChecks {
 
         run("Low-rate motion hints are optional, isolated and restored across IDRs and live settings") {
             guard VideoEncoder.hardwareHEVCAvailable else { return }
-            for reject in [false, true] {
+            for rejectedHint in [0, 15, 10] {
                 var hints = [Int]()
                 guard let encoder = try? VideoEncoder(width: 1920, height: 1080,
                     settings: .init(framesPerSecond: 30, megabits: 5), codec: .hevc,
                     lowLatencyRateControl: true, screenRateLimits: true, writeProperty: { session, key, value in
                         if key == kVTCompressionPropertyKey_ExpectedFrameRate, let fps = value as? NSNumber {
                             hints.append(fps.intValue)
-                            if reject && fps.intValue == 15 { return kVTPropertyNotSupportedErr }
+                            if fps.intValue == rejectedHint { return kVTPropertyNotSupportedErr }
                         }
                         return VTSessionSetProperty(session, key: key, value: value)
                     }) else { continue }
@@ -1709,7 +1709,7 @@ private struct VideoPipelineChecks {
                 try send(1)
                 try send(2)
                 try send(3, idr: true)
-                try require(hints == (reject ? [30, 15] : [30, 15, 30]), "Hint repeated or leaked into an IDR")
+                try require(hints == (rejectedHint == 15 ? [30, 15] : [30, 15, 30]), "Hint repeated or leaked into an IDR")
                 try send(4)
                 try encoder.updateEncodingParameters(settings: .init(framesPerSecond: 60, megabits: 5))
                 try send(5)
@@ -1717,8 +1717,20 @@ private struct VideoPipelineChecks {
                 try send(7)
                 try encoder.updateBitrate(megabits: 12)
                 try send(8)
-                try require(hints == (reject ? [30, 15, 60] : [30, 15, 30, 15, 60, 15, 60, 15, 60]),
+                try require(hints == (rejectedHint == 15 ? [30, 15, 60] : [30, 15, 30, 15, 60, 15, 60, 15, 60]),
                             "Lost the latest frame rate, retried an unsupported hint or changed a recording")
+                hints.removeAll()
+                try encoder.updateBitrate(megabits: 4)
+                try send(9)
+                try encoder.updateBitrate(megabits: 3)
+                try send(10)
+                try encoder.updateBitrate(megabits: 2)
+                try send(11)
+                try encoder.updateBitrate(megabits: 4)
+                try send(12)
+                try send(13, moving: false)
+                let expected = rejectedHint == 15 ? [] : (rejectedHint == 10 ? [15, 10, 60] : [15, 10, 15, 60])
+                try require(hints == expected, "Rate changes lost the restore after a tighter hint or a rejected update")
             }
         }
 
