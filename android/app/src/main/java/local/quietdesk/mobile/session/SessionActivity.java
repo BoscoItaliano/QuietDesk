@@ -2163,6 +2163,7 @@ public final class SessionActivity extends Activity implements TouchInputControl
     @Override
     protected void onUserLeaveHint() {
         screenshot.invalidate();
+        if (systemPicture != null && sessionWindow != null && sessionWindow.small()) systemPicture.leaving();
         super.onUserLeaveHint();
     }
 

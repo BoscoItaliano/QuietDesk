@@ -117,6 +117,24 @@ final class SystemPicture {
         });
     }
 
+    /** The user left the app while watching the in-app small window. Must run inside onUserLeaveHint. */
+    void leaving() {
+        if (occupied() || dialog != null || fromSettings || !viewer.available() || !allowed()) return;
+        owner = this;
+        viewer.showVideoOnly(true);
+        try {
+            PictureInPictureParams params = new PictureInPictureParams.Builder()
+                    .setAspectRatio(ratio(viewer.videoWidth(), viewer.videoHeight())).build();
+            if (activity.enterPictureInPictureMode(params)) {
+                if (active()) watchPolicy();
+                return;
+            }
+        } catch (IllegalStateException | SecurityException | IllegalArgumentException unavailable) {
+            // The in-app small window stays.
+        }
+        restore();
+    }
+
     private void watchPolicy() {
         try {
             ops.startWatchingMode(AppOpsManager.OPSTR_PICTURE_IN_PICTURE, activity.getPackageName(), policy);
