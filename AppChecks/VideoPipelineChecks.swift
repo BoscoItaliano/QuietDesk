@@ -216,6 +216,55 @@ private struct VideoPipelineChecks {
             try require(flow.forceKeyFrame, "Lost the replacement of a mandatory IDR")
         }
 
+        run("Rejected optional sharpening after a sender drain cannot force the next scroll to start with an IDR") {
+            var flow = predictiveFlow()
+            for at in [2.0, 2.25, 2.75, 3.75] {
+                let pass = flow.begin(at: at, isRefinement: true)!
+                try require(!pass.forceKeyFrame && flow.dropped(pass.sequence, oneMbpsScreen: true) && flow.isIdle && !flow.forceKeyFrame,
+                            "An optional pass started a replacement keyframe streak")
+            }
+            for at in [4.0, 4.1, 4.2] {
+                let update = flow.begin(at: at)!
+                try require(!update.forceKeyFrame && flow.dropped(update.sequence, oneMbpsScreen: true), "A motion drop inherited a still pass")
+            }
+            try require(flow.begin(at: 4.3)?.recoveringDrops == true, "Three real drops no longer requested a replacement")
+
+            flow = predictiveFlow()
+            for at in [2.0, 2.25, 2.75] {
+                let diagnostic = flow.begin(at: at, isRefinement: true)!
+                _ = flow.dropped(diagnostic.sequence)
+            }
+            try require(flow.forceKeyFrame, "A non-optional pass lost its existing drop handling")
+
+            // A retained picture may still represent a previously lost change.
+            // Preserve its recovery path and the peer's explicit requests.
+            flow = predictiveFlow()
+            let change = flow.begin(at: 2)!
+            _ = flow.dropped(change.sequence, oneMbpsScreen: true)
+            for at in [2.25, 2.5] {
+                let pass = flow.begin(at: at, isRefinement: true)!
+                _ = flow.dropped(pass.sequence, oneMbpsScreen: true)
+            }
+            try require(flow.begin(at: 2.75)?.recoveringDrops == true, "Lost the repair of a changed picture")
+
+            flow = predictiveFlow()
+            let pass = flow.begin(at: 2, isRefinement: true)!
+            flow.requestKeyFrame()
+            try require(flow.dropped(pass.sequence, oneMbpsScreen: true) && flow.forceKeyFrame, "A still drop consumed an explicit request")
+            let mandatory = flow.begin(at: 2.1, isRefinement: true)!
+            try require(mandatory.forceKeyFrame && !mandatory.recoveringDrops && flow.dropped(mandatory.sequence, oneMbpsScreen: true)
+                        && flow.forceKeyFrame, "A lost required IDR was treated as optional")
+
+            flow = predictiveFlow()
+            let pending = flow.begin(at: 2)!
+            _ = flow.encoded(pending.sequence, at: 2)
+            for at in [2.25, 2.5, 3.0] {
+                let pass = flow.begin(at: at, isRefinement: true)!
+                _ = flow.dropped(pass.sequence, oneMbpsScreen: true)
+            }
+            try require(flow.forceKeyFrame && flow.acknowledge(pending.sequence), "An outstanding update was ignored")
+        }
+
         run("Low-rate live drops leave half a second for prediction and still bound automatic recovery") {
             var flow = predictiveFlow()
             let good = flow.begin(at: 2)!

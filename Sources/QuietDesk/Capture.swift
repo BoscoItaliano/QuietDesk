@@ -140,9 +140,14 @@ struct VideoFrameFlow {
         return true
     }
 
-    mutating func dropped(_ number: UInt32, lowRateMotion: Bool = false) -> Bool {
+    mutating func dropped(_ number: UInt32, lowRateMotion: Bool = false,
+                          oneMbpsScreen: Bool = false) -> Bool {
         guard let frame = encoding.first, frame.sequence == number else { return false }
         encoding.removeFirst(); completed.removeValue(forKey: number)
+        // An optional still pass cannot start a loss streak when all earlier
+        // output has drained. Preserve actual capture losses and all recovery.
+        if oneMbpsScreen, frame.isRefinement, !frame.forceKeyFrame, consecutiveDrops == 0,
+           lastOutputAt != nil, waiting.isEmpty, !mediaHold, frame.referenceResult == nil { return true }
         consecutiveDrops = min(consecutiveDrops + 1, 3)
         // A VT rate-control drop creates no missing reference at the viewer.
         // Give predictions a chance to resume. Repeated large IDRs otherwise
@@ -1080,8 +1085,8 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 scheduleRefinement(after: packet, isRefinement: frame.isRefinement)
             } else {
                 // Last-capture retries have their own finite prediction budget.
-                let lowRateMotion = !frame.isRefinement && lastCaptureRetry.allowsMotionGrace
-                    && canRetryLastCapture && prefersLastPrediction
+                let lowRateScreen = canRetryLastCapture && prefersLastPrediction
+                let lowRateMotion = lowRateScreen && !frame.isRefinement && lastCaptureRetry.allowsMotionGrace
                 if let token = result.encodingDiagnostic {
                     diagnostics?.recordValue(.encoderDropped, 1, kind: .video, identifier: UInt64(frame.sequence), token: token)
                 }
@@ -1101,7 +1106,8 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                     }
                     continue
                 }
-                guard frameFlow.dropped(frame.sequence, lowRateMotion: lowRateMotion) else { return }
+                guard frameFlow.dropped(frame.sequence, lowRateMotion: lowRateMotion,
+                                        oneMbpsScreen: lowRateScreen && currentSettings.megabits == 1) else { return }
                 let now = SessionClock.now
                 if canRetryLastCapture, lastCapture != nil,
                    lastCaptureRetry.schedule(at: now, isRefinement: frame.isRefinement,
