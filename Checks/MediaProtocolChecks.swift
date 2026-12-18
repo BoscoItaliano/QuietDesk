@@ -1210,6 +1210,65 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
         }
     }
 
+    run("Large interleaved predictions survive a short mid-frame burst gap after a rate drop") {
+        let key = try frame(1, idr: true)
+        let picture = try frame(2, bytes: 432_208)
+        let parts = try MediaFragment.fragment(frame: picture)
+        let blocks = BlockFECPlanner.partition(fragmentCount: parts.count, parityPerBlock: 1)
+        let order = BlockFECPlanner.interleave(blocks).compactMap { item -> Int? in
+            if case .original(let index, _) = item { return index }
+            return nil
+        }
+        try require(order.count == 413, "Expected a 432 KB prediction")
+        for mode in ["resume", "stalled", "hole", "fast", "ordered", "unpaced", "sparse"] {
+            let time = MediaCheckClock()
+            var limits = MediaBufferLimits(frameTimeToLive: 0.25)
+            if mode != "unpaced" { limits.udpPacing = VideoSendPacing(megabits: 12) }
+            let receiver = try MediaFrameReassembler(stream: stream, limits: limits, clock: { time.now })
+            _ = try receiver.receive(key)
+            _ = receiver.decoded(key.header, success: true)
+            // At 5 Mbps a 432 KB frame takes longer to transmit than one base TTL.
+            let count = mode == "sparse" ? 19 : 208
+            for (i, index) in order.prefix(count).enumerated() {
+                time.now = 0.332 * Double(i) / Double(count - 1)
+                if i == 10, mode != "fast", mode != "unpaced" {
+                    limits.udpPacing = VideoSendPacing(megabits: 5)
+                    receiver.updateLimits(limits)
+                }
+                if mode == "hole", index == 1 { continue }
+                _ = try receiver.receive(parts[index], interleaved: mode != "ordered")
+            }
+            time.now = 0.353
+            let events = receiver.poll()
+            if ["fast", "ordered", "unpaced", "sparse"].contains(mode) {
+                try require(receiver.requiresRecovery, "Extended unrelated idle limit: \(mode)")
+                continue
+            }
+            try require(!receiver.requiresRecovery, "21 ms of silence discarded a half-delivered paced picture")
+            let holes = feedback(events, .nack).flatMap(\.missingRanges)
+            if mode == "hole" {
+                try require(holes == [.init(first: 1, count: 1)], "New columns hid a known gap or triggered a tail NACK")
+                _ = try receiver.receive(parts[1], isRepair: true)
+            } else {
+                try require(holes.isEmpty && (receiver.nextPollDelay ?? 0) > 0, "Requested columns still being sent")
+            }
+            if mode == "stalled" {
+                time.now = 0.365
+                _ = try receiver.receive(parts[0], interleaved: true)
+                time.now = 0.373
+                try require(feedback(receiver.poll(), .expired).count == 1 && receiver.bufferedBytes == 0,
+                            "A duplicate renewed the wait for a stalled group")
+                continue
+            }
+            var output: [MediaFrame] = []
+            for (i, index) in order.dropFirst(count).enumerated() {
+                time.now = 0.359 + Double(i) * 0.00155
+                output += ready(try receiver.receive(parts[index], interleaved: true))
+            }
+            try require(output.count == 1 && output[0].packet.avcc == picture.packet.avcc, "Corrupt or missing resumed picture")
+        }
+    }
+
     run("A paced UDP tail can report its first missing column after the base deadline but duplicates cannot renew it") {
         let key = try frame(1, idr: true)
         let picture = try frame(2, bytes: 63_209)

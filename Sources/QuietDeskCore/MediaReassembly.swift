@@ -296,6 +296,16 @@ public final class MediaFrameReassembler {
 
         var nearlyComplete: Bool { receivedCount * 5 >= fragmentCount * 4 }
 
+        private func waitingForColumns(_ pacing: VideoSendPacing, limits: MediaBufferLimits) -> Bool {
+            guard interleaved, !header.isIDR, !nearlyComplete else { return false }
+            if pacing.bytesPerSecond <= VideoSendPacing(megabits: 2).bytesPerSecond { return true }
+            // A rate drop can make a large delta outlast a whole frame TTL.
+            // Only wait behind an active group with another group to follow.
+            // An advertised size alone cannot buy the extra idle time.
+            return nextGroup != nil && receivedCount >= MediaBufferLimits.largePredictionFragments
+                && Double(totalBytes) > limits.frameTimeToLive * pacing.bytesPerSecond
+        }
+
         private func tailRepairAt(_ limits: MediaBufferLimits) -> TimeInterval {
             let idle = max(limits.reorderDelay, limits.nackInterval)
             // At low rates a lost burst can silence the pacer for longer
@@ -310,8 +320,7 @@ public final class MediaFrameReassembler {
             // request the outstanding columns of every block. Use the full
             // idle allowance only while most of a column can still be in
             // flight. Preserve a repair round trip for the last fifth.
-            if interleaved, !header.isIDR, !nearlyComplete,
-               pacing.bytesPerSecond <= VideoSendPacing(megabits: 2).bytesPerSecond {
+            if waitingForColumns(pacing, limits: limits) {
                 return lastProgressAt + max(idle, 0.040)
             }
             let interval = Double(MediaFragment.maximumDatagramBytes + 1) / pacing.bytesPerSecond
@@ -324,14 +333,15 @@ public final class MediaFrameReassembler {
 
         func awaitingPacedTail(at now: TimeInterval, limits: MediaBufferLimits) -> Bool {
             guard frame == nil, interleaved, fragmentCount >= MediaBufferLimits.largePredictionFragments,
-                  let pacing = limits.udpPacing,
-                  pacing.bytesPerSecond <= VideoSendPacing(megabits: 2).bytesPerSecond else { return false }
+                  let pacing = limits.udpPacing else { return false }
+            let lowRate = pacing.bytesPerSecond <= VideoSendPacing(megabits: 2).bytesPerSecond
+            guard lowRate || waitingForColumns(pacing, limits: limits) else { return false }
             // Expiry runs before hole detection. Don't discard a frame while
             // the pacer is still allowed to deliver the next column. Once at
             // least two thirds arrived, leave room for the first tail NACK
             // and its response, measured from the last unique fragment.
             if now < tailRepairAt(limits) { return true }
-            return receivedCount * 3 >= fragmentCount * 2
+            return lowRate && receivedCount * 3 >= fragmentCount * 2
                 && now - lastProgressAt < limits.predictionRepairGrace
         }
 
