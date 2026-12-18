@@ -492,6 +492,54 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
         }
     }
 
+    run("A newer paced original exposes the previous interleaved tail after reordering") {
+        let first = try frame(1, idr: true), prediction = try frame(2, bytes: 25_095)
+        let parts = try MediaFragment.fragment(frame: prediction)
+        let next = try MediaFragment.fragment(frame: frame(3))
+        let missing = [9, 11, 13, 18, 22]
+        for scenario in ["original", "repair", "other stream", "ordinary", "legacy", "fast"] {
+            let time = MediaCheckClock()
+            var limits = MediaBufferLimits(reorderDelay: 0.007)
+            if scenario != "legacy" { limits.udpPacing = VideoSendPacing(megabits: scenario == "fast" ? 5 : 2) }
+            let receiver = try MediaFrameReassembler(stream: stream, limits: limits, clock: { time.now })
+            _ = try receiver.receive(first)
+            _ = receiver.decoded(first.header, success: true)
+            let holes = scenario == "ordinary" ? Array(parts.indices.suffix(5)) : missing
+            for i in parts.indices where !holes.contains(i) {
+                _ = try receiver.receive(parts[i], interleaved: scenario != "ordinary")
+            }
+            time.now = 0.001
+            let following = scenario == "other stream" ? try MediaFragment.fragment(frame: frame(3, stream: nextStream)) : next
+            _ = try receiver.receive(following[0], isRepair: scenario == "repair")
+            if scenario == "original" {
+                try require(abs((receiver.nextPollDelay ?? 0) - 0.007) < 0.0001, "Poll missed the next frame boundary")
+                time.now = 0.005
+                _ = try receiver.receive(following[0])
+                _ = try receiver.receive(parts[9], interleaved: true)
+            }
+            time.now = 0.0075
+            try require(feedback(receiver.poll(), .nack).isEmpty, "Overtook the reorder window")
+            time.now = 0.009
+            let requests = feedback(receiver.poll(), .nack)
+            guard scenario == "original" else {
+                try require(requests.isEmpty, "Changed tail timing for \(scenario)")
+                continue
+            }
+            let outstanding = missing.dropFirst()
+            try require(requests.count == 1 && requests.first?.header == prediction.header
+                        && requests.first?.missingRanges == outstanding.map { .init(first: UInt16($0), count: 1) },
+                        "A late original or duplicate hid the remaining holes")
+            time.now = 0.011
+            try require(feedback(receiver.poll(), .nack).isEmpty, "Repeated feedback inside a NACK interval")
+            var output: [MediaFrame] = []
+            for i in outstanding { output += ready(try receiver.receive(parts[i], isRepair: true)) }
+            try require(output.count == 1 && output.first?.packet.avcc == prediction.packet.avcc,
+                        "Missing data was not repaired in order")
+            try require(ready(receiver.decoded(prediction.header, success: true)).first?.header == next[0].header,
+                        "Lost the following picture while repairing its predecessor")
+        }
+    }
+
     run("An interleaved repair burst does not expose the next paced columns") {
         let time = MediaCheckClock()
         var limits = MediaBufferLimits()

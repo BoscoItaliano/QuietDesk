@@ -163,6 +163,7 @@ public final class MediaFrameReassembler {
         // Completed with a retransmission, a NACK in flight or FEC rather than by plain arrival.
         var repaired = false
         private var interleaved = false
+        private var successorAt: TimeInterval?
         private var groupStart = 0
         private var nextGroup: (block: Int, index: Int)?
         var recoveredEarly: [Int: TimeInterval] = [:]
@@ -333,14 +334,28 @@ public final class MediaFrameReassembler {
                 && now - lastProgressAt < limits.predictionRepairGrace
         }
 
+        func observeSuccessor(at now: TimeInterval) {
+            guard interleaved, !header.isIDR, frame == nil, successorAt == nil else { return }
+            successorAt = now
+        }
+
+        // Only repairs can overtake queued originals. Once the next frame
+        // starts, wait for reordering instead of another full paced gap.
+        // This signal never counts as progress or extends the deadline.
+        private func tailNackAt(_ limits: MediaBufferLimits) -> TimeInterval {
+            let idle = tailRepairAt(limits)
+            guard let successorAt else { return idle }
+            return min(idle, successorAt + limits.reorderDelay)
+        }
+
         func nextRepairAt(_ limits: MediaBufferLimits) -> TimeInterval {
             let firstDeadline = missingSince[firstMissingIndex].map { $0 + limits.reorderDelay }
-                ?? tailRepairAt(limits)
+                ?? tailNackAt(limits)
             return max(firstDeadline, lastNackAt.map { $0 + limits.nackInterval } ?? firstDeadline)
         }
 
         func missingRanges(at now: TimeInterval, limits: MediaBufferLimits) -> [MediaFragmentRange] {
-            let includeTail = now >= tailRepairAt(limits)
+            let includeTail = now >= tailNackAt(limits)
             func due(_ index: Int) -> Bool {
                 !received[index] && (includeTail || missingSince[index].map { now >= $0 + limits.reorderDelay } == true)
             }
@@ -508,6 +523,12 @@ public final class MediaFrameReassembler {
                 assembly.recoveredEarly.removeValue(forKey: index)
             }
         } else {
+            if !isRepair, distance > 0, assembly.receivedCount == 0, let pacing = limits.udpPacing,
+               pacing.bytesPerSecond <= VideoSendPacing(megabits: 2).bytesPerSecond {
+                for prior in assemblies.values where prior.header.frameID < fragment.header.frameID {
+                    prior.observeSuccessor(at: now)
+                }
+            }
             assembly.bytes.replaceSubrange(range, with: fragment.payload)
             if interleaved && !isRepair { assembly.observeInterleavedOriginal(index, at: now) }
             assembly.markReceived(index, at: now, reorderDelay: limits.reorderDelay)
@@ -894,8 +915,7 @@ public final class MediaFrameReassembler {
             }
             guard let assembly = assemblies[id], assembly.frame == nil,
                   now >= assembly.nextRepairAt(limits) else { continue }
-            // A later fragment reveals a hole; an unseen tail may still be in the sender's
-            // pacer. Only ask for that tail after unique fragments stop making progress.
+            // Keep unseen columns out of the NACK until the pacer advances or stalls.
             let missing = assembly.missingRanges(at: now, limits: limits)
             if !missing.isEmpty, let feedback = try? MediaFeedback(kind: .nack, header: assembly.header, missingRanges: missing) {
                 assembly.lastNackAt = now
