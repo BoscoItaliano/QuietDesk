@@ -355,6 +355,7 @@ public final class MediaSession: @unchecked Sendable {
     private var pendingDatagrams: [Datagram] = []
     private var datagramOffset = 0
     private var pendingDatagramBytes = 0
+    private var pacingWindowLimited = false
     private var pacingCredit: Double = 0
     private var pacingUpdatedAt: TimeInterval = 0
     private var retryRelayKeyframeAtTargetRate = false
@@ -687,7 +688,7 @@ public final class MediaSession: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self, self.side == .host, !self.stopped, !self.paused, !self.configurationSuspended,
                   self.transaction == nil, !self.recoveryHold, let stream = self.active?.stream,
-                  self.waitingCreditStream != stream else { return }
+                  !self.pacingWindowLimited, self.waitingCreditStream != stream else { return }
             let cutoff = SessionClock.now - 1 / Double(self.settings.framesPerSecond)
             // Entries are non-IDR frames removed at the first reassembly/decoded feedback.
             if self.deliverySentAt.contains(where: { $0.key.stream == stream && $0.value.at <= cutoff }),
@@ -1764,11 +1765,30 @@ public final class MediaSession: @unchecked Sendable {
             && MediaDecodeWindow.allows(roundTrip: effectiveRoundTripSeconds, lastPongAt: lastPongAt, at: mediaTime)
     }
 
+    // Leave room for one more small delta. Forcing a full drain after
+    // every frame increases motion between captures and makes deltas larger.
+    // Straddle the existing 100 ms bitrate brake to avoid toggling on every
+    // packet. Only admission changes, never the cache or the ACK contract.
+    package static func limitForPacing(queuedBytes: Int, megabits: Int, limited: Bool) -> Bool {
+        guard (1...2).contains(megabits), queuedBytes > 0 else { return false }
+        let seconds = Double(queuedBytes) / VideoSendPacing(megabits: megabits).bytesPerSecond
+        return limited ? seconds > 0.080 : seconds >= 0.120
+    }
+
+    private var needsPacingLimit: Bool {
+        dynamicFrameWindowNegotiated && active?.path == .udp && udpVerified
+            && transaction == nil && !recoveryHold && !paused && !configurationSuspended
+            && Self.limitForPacing(queuedBytes: pendingDatagramBytes, megabits: settings.megabits,
+                                   limited: pacingWindowLimited)
+    }
+
     private func refreshHostFrameWindow(forceNotify: Bool = false) {
-        guard side == .host, negotiated else { return }
+        guard side == .host, negotiated, !stopped else { return }
         cache?.updateLimits(bufferLimits)
         if decodeWindowEnabled && !canLimitDecodeWindow { decodeWindow = MediaDecodeWindow() }
-        let target = decodeWindow.limited ? MediaBufferLimits.legacyFrameWindow : effectiveHostReceiveWindow
+        pacingWindowLimited = needsPacingLimit
+        let window = decodeWindow.limited ? MediaBufferLimits.legacyFrameWindow : effectiveHostReceiveWindow
+        let target = pacingWindowLimited ? 1 : window
         if forceNotify || target != lastReportedReceiveWindow {
             lastReportedReceiveWindow = target
             onReceiveFrameWindow?(target)
@@ -2409,6 +2429,12 @@ public final class MediaSession: @unchecked Sendable {
 
     private func pumpDatagrams() {
         guard !stopped, !paused, let peer = udpPeer, udpVerified else { return }
+        defer {
+            // Reopen on the last pacing tick even if no ACK is due.
+            if (pacingWindowLimited || settings.megabits <= 2), pacingWindowLimited != needsPacingLimit {
+                refreshHostFrameWindow()
+            }
+        }
         let now = SessionClock.now, burst = Self.udpPacingBurstBytes(rate: bytesPerSecond)
         pacingCredit = min(burst, pacingCredit + max(0, now - pacingUpdatedAt) * bytesPerSecond)
         pacingUpdatedAt = now
@@ -2486,22 +2512,23 @@ public final class MediaSession: @unchecked Sendable {
 
     private func clearDatagrams() {
         resetReferenceAttempt()
-        if decodeWindowEnabled, !stopped {
-            decodeWindow = MediaDecodeWindow()
-            refreshHostFrameWindow()
-        }
         pacingGeneration &+= 1
         pacingTimer?.cancel(); pacingTimer = nil; pacingScheduled = false
         pollTimer?.cancel(); pollTimer = nil; pollScheduled = false
         pendingDatagrams.removeAll(); datagramOffset = 0; pendingDatagramBytes = 0
         pacingCredit = 0; pacingUpdatedAt = SessionClock.now
         originalSubmittedCounts.removeAll()
+        if (decodeWindowEnabled || pacingWindowLimited) && !stopped {
+            decodeWindow = MediaDecodeWindow()
+            refreshHostFrameWindow()
+        }
     }
 
     private func discardQueued(_ header: MediaFrameHeader) {
         pendingDatagrams = pendingDatagrams.dropFirst(datagramOffset).filter { $0.header != header }
         datagramOffset = 0
         pendingDatagramBytes = pendingDatagrams.reduce(0) { $0 + $1.data.count }
+        if pacingWindowLimited && !needsPacingLimit { refreshHostFrameWindow() }
     }
 
     @discardableResult

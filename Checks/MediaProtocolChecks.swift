@@ -1244,6 +1244,19 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
         try require(!window.limited, "An incompatible decoder repeatedly stalled behind the reduced window")
     }
 
+    run("Low-rate UDP admission waits for pacer drain with hysteresis independent of decoder RTT") {
+        func limited(_ bytes: Int, _ wasLimited: Bool, rate: Int = 2) -> Bool {
+            MediaSession.limitForPacing(queuedBytes: bytes, megabits: rate, limited: wasLimited)
+        }
+        try require(!limited(37_499, false) && limited(37_500, false),
+                    "At 2 Mbps the pacer did not limit after 120 ms of unsent bytes")
+        try require(limited(32_000, true) && !limited(32_000, false) && !limited(25_000, true),
+                    "Small changes toggled the limit or a drained queue failed to reopen")
+        try require(limited(18_750, false, rate: 1) && !limited(0, true)
+                    && !limited(125_000, true, rate: 5) && !limited(Int.max, false, rate: 12),
+                    "Stale or faster rate tiers inherited a low-rate limit")
+    }
+
     run("Dynamic BDP frame window scales with FPS and RTT up to 24 while preserving static default") {
         try require(MediaBufferLimits.receiveFrameWindow == 6 && MediaBufferLimits.maximumDynamicFrameWindow == 24,
                     "Baseline or dynamic ceiling changed unexpectedly")

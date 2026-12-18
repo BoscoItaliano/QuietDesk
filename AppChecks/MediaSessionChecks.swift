@@ -84,6 +84,8 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
     let deliverySampled = DispatchSemaphore(value:0)
     let backlogEngaged = DispatchSemaphore(value: 0), backlogReleased = DispatchSemaphore(value: 0)
     let backlogChanges = Box<[Bool]>([])
+    let admission = Box<[Int]>([]), pacedSequence = Box<UInt32?>(nil)
+    let pacedAck = DispatchSemaphore(value: 0)
     let hostSession = Box<MediaSession?>(nil), viewerSession = Box<MediaSession?>(nil), peers = Box<[Peer]>([])
     let videoAttempts = Box(0)
     let states=Box<[String]>([]), errors=Box<[String]>([]), decoded=Box<[UInt64]>([]), sequence=Box<UInt32>(0), prepared=Box(0), committedCount=Box(0)
@@ -146,6 +148,9 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
                     session.onScrollPatchesNegotiated = { patchesAgreed.update { $0 = true } }
                 }
                 if sendBacklog {
+                    session.onReceiveFrameWindow = { limit in
+                        if let limit { admission.update { $0.append(limit) } }
+                    }
                     session.onVideoSendBacklog = { limited in
                         backlogChanges.update { $0.append(limited) }
                         (limited ? backlogEngaged : backlogReleased).signal()
@@ -179,6 +184,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
                 session.onState={ state in print("HOST",state) }
                 session.onAcknowledged={ seq in
                     if applicationOnly, seq == 0 { discarded.signal() }
+                    if sendBacklog, seq == pacedSequence.get() { pacedAck.signal() }
                     print("ACK",seq)
                 }
                 let receivedData: (Message) -> Void = { message in
@@ -605,6 +611,18 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
         try require(SessionClock.now - startedAt >= 1 && backlogChanges.get() == [true, false]
                     && committedCount.get() == 1 && decoded.get().last == UInt64(sequence.get()),
                     "The send queue did not drain on the same stream or the brake oscillated")
+        try require(!admission.get().contains(1), "Fast stream inherited the low-rate window")
+        let low = StreamSettings(longestEdge: 1920, framesPerSecond: 60, megabits: 2)
+        hostSession.get()?.updateSettings(low, restartsStream: false)
+        viewerSession.get()?.updateSettings(low, restartsStream: false)
+        let number = sequence.modify { $0 += 1; return $0 }
+        pacedSequence.update { $0 = number }
+        hostSession.get()?.sendVideo(packet(number, idr: false, payloadBytes: 64 * 1024))
+        try wait(pacedAck, "A paced prediction did not return its credit", seconds: 2)
+        let windows = admission.get()
+        try require(windows.filter { $0 == 1 }.count == 1 && (windows.last ?? 0) > 1
+                    && decoded.get().last == UInt64(number) && committedCount.get() == 1,
+                    "Pacer did not limit and reopen the capture window on the same stream: \(windows)")
     }
     if liveBitrate {
         let commitsBefore=committedCount.get(), preparedBefore=prepared.get(), decodedBefore=decoded.get().count
