@@ -1298,11 +1298,18 @@ public final class MediaRetransmissionCache {
             let finish = now + estimatedRoundTrip + limits.repairSafetyMargin
             let lateRetry = finish >= cached.deadline
             if lateRetry {
-                guard newest, repairTail, cached.repairs != nil, let cap = cached.finalRetryLimit else { return events }
+                guard newest, repairTail, let history = cached.repairs, let cap = cached.finalRetryLimit else { return events }
                 let due = min(cap, cached.deadline + estimatedRoundTrip + limits.nackInterval)
                 guard finish < due else { return events }
                 // This copy is committed only if a fragment passes all checks.
                 cached.deadline = due
+                // A burst may take the last parity shard and three attempts
+                // at the same hole. If the third attempt uses this reserve,
+                // leave time for its already budgeted fourth attempt too.
+                if holes == 1, history.entries[Int(last.first)].count == limit, history.tailRepairs + 2 <= tailBudget {
+                    cached.deadline = min(cached.insertedAt + limits.keyFrameTimeToLive,
+                                          due + min(0.05, estimatedRoundTrip + limits.nackInterval))
+                }
                 cached.finalRetryLimit = nil
             }
             let history = cached.repairs ?? RepairHistory(count: cached.fragments.count)

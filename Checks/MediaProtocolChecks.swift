@@ -1652,6 +1652,38 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
         }
     }
 
+    run("A lost parity shard and three lost repairs can spend the last credit only on an eligible final prediction") {
+        for scenario in ["burst", "newer", "small", "hardLimit", "cooldown", "multiple"] {
+            let time = MediaCheckClock()
+            var limits = MediaBufferLimits(frameTimeToLive: 0.25, keyFrameTimeToLive: scenario == "hardLimit" ? 0.515 : 5)
+            limits.udpPacing = VideoSendPacing(megabits: 2)
+            let cache = try MediaRetransmissionCache(stream: stream, limits: limits, clock: { time.now })
+            let key = try frame(1, idr: true)
+            _ = try cache.insert(key, deadline: 0.4)
+            _ = cache.handle(try MediaFeedback(kind: .decoded, header: key.header), estimatedRoundTrip: 0.04)
+            let last = try frame(2, bytes: scenario == "small" ? 24_000 : 52_643)
+            let parts = try cache.insert(last, deadline: 0.478)
+            time.now = 0.258
+            cache.originalsSubmitted(last.header, feedbackBudget: 0.2)
+            let nack = try MediaFeedback(kind: .nack, header: last.header,
+                                         missingRanges: [.init(first: 19, count: scenario == "multiple" ? 2 : 1)])
+            func send(_ now: TimeInterval) -> [MediaFragment] {
+                time.now = now
+                guard case .retransmit(let sent)? = cache.handle(nack, estimatedRoundTrip: 0.04).first else { return [] }
+                return sent
+            }
+            try require(!send(0.325).isEmpty && !send(0.386).isEmpty, "Initial repairs did not leave")
+            if scenario == "newer" { _ = try cache.insert(frame(3), deadline: 0.9) }
+            let third = send(0.437)
+            try require(third.isEmpty == (scenario == "newer"), "A superseded frame used the final reserve")
+            let fourth = send(scenario == "cooldown" ? 0.446 : 0.478)
+            try require(fourth == (scenario == "burst" ? [parts[19]] : []), "Unexpected last repair: \(scenario)")
+            try require(send(0.525).isEmpty, "Repeated feedback exceeded the per-hole cap")
+            time.now = 0.559
+            try require(!terminal(cache.expire()).isEmpty, "A dead frame outlived the bounded reserve")
+        }
+    }
+
     run("Late UDP submission retains a single bounded chance to repair the final prediction") {
         for scenario in ["received", "silent", "duplicate", "expired", "legacy", "custom", "key", "cap", "slow", "invalid"] {
             let time = MediaCheckClock()
