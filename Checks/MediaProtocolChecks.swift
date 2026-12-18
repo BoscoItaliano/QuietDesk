@@ -1563,6 +1563,42 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
         try rejects { _ = try receiver.receive(overlappingShard) }
     }
 
+    run("Only a real retry on the newest low-rate prediction can spend its final feedback reserve") {
+        for scenario in ["retry", "silence", "newHole", "newer", "expired", "cooldown", "fast", "custom", "cap"] {
+            let time = MediaCheckClock()
+            var limits = MediaBufferLimits(frameTimeToLive: 0.25, keyFrameTimeToLive: scenario == "cap" ? 0.41 : 5)
+            limits.udpPacing = VideoSendPacing(megabits: scenario == "fast" ? 5 : 2)
+            let cache = try MediaRetransmissionCache(stream: stream, limits: limits, clock: { time.now })
+            let key = try frame(1, idr: true)
+            _ = try cache.insert(key, deadline: 0.4)
+            _ = cache.handle(try MediaFeedback(kind: .decoded, header: key.header), estimatedRoundTrip: 0.04)
+            let final = try frame(2, sequence: 183, bytes: 35_632)
+            let parts = try cache.insert(final, deadline: 0.4)
+            time.now = 0.2
+            if scenario == "custom" { cache.originalsSubmitted(final.header) }
+            else { cache.originalsSubmitted(final.header, feedbackBudget: 0.2) }
+            func request(_ i: UInt16, at t: TimeInterval) throws -> [MediaFragment] {
+                time.now = t
+                let feedback = try MediaFeedback(kind: .nack, header: final.header, missingRanges: [.init(first: i, count: 1)])
+                guard case .retransmit(let sent)? = cache.handle(feedback, estimatedRoundTrip: 0.04).first else { return [] }
+                return sent
+            }
+            if scenario != "silence" {
+                try require(try request(12, at: scenario == "cooldown" ? 0.35 : 0.28) == [parts[12]], "First repair was suppressed")
+                if scenario == "newer" { _ = try cache.insert(frame(3, sequence: 184), deadline: 0.7) }
+                let retry = try request(scenario == "newHole" ? 11 : 12, at: scenario == "expired" ? 0.401 : 0.38)
+                try require(retry == (scenario == "retry" ? [parts[12]] : []), "Invalid final repair eligibility: \(scenario)")
+            }
+            time.now = 0.402
+            if scenario == "retry" {
+                try require(cache.expire().isEmpty, "An in-flight repair lost its return path")
+                try require(try request(12, at: 0.425).isEmpty, "A repeated request extended a second time")
+                time.now = 0.451
+            }
+            try require(terminal(cache.expire()).contains(183), "A silent, duplicate or late request kept a frame alive: \(scenario)")
+        }
+    }
+
     run("Late UDP submission retains a single bounded chance to repair the final prediction") {
         for scenario in ["received", "silent", "duplicate", "expired", "legacy", "custom", "key", "cap", "slow", "invalid"] {
             let time = MediaCheckClock()

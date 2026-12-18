@@ -1084,6 +1084,7 @@ public final class MediaRetransmissionCache {
         // When pacing of the original fragments finished, and whether the receiver reported on the
         // frame since: reassembled, or asked for some of it.
         var submittedAt: TimeInterval?
+        var finalRetryLimit: TimeInterval?
         var heard = false
         var probes = 0
         var lastProbeAt: TimeInterval?
@@ -1181,12 +1182,16 @@ public final class MediaRetransmissionCache {
         cached.submittedAt = now
         // Repairs for older frames can overtake this prediction in the pacer.
         // Restore only the missing feedback time once, on local submission.
-        // A NACK, probe or duplicate cannot keep the stream alive.
-        if limits.udpPacing != nil, !header.isIDR, header.frameID != refreshID,
+        // A probe or duplicate cannot move the local hard limit.
+        if let pacing = limits.udpPacing, !header.isIDR, header.frameID != refreshID,
            !cached.reassembled, now < cached.deadline, feedbackBudget.isFinite, feedbackBudget > 0 {
             let latest = cached.insertedAt + limits.keyFrameTimeToLive
-            let due = now + min(0.25, feedbackBudget)
-            cached.deadline = max(cached.deadline, min(latest, due))
+            let cap = min(latest, now + 0.25)
+            cached.deadline = max(cached.deadline, min(cap, now + feedbackBudget))
+            if header.frameID == highestInserted, pacing.bytesPerSecond <= VideoSendPacing(megabits: 2).bytesPerSecond,
+               cached.deadline < cap {
+                cached.finalRetryLimit = cap
+            }
         }
         frames[header.frameID] = cached
     }
@@ -1258,7 +1263,7 @@ public final class MediaRetransmissionCache {
             heard(feedback.header.frameID)
             guard var cached = frames[feedback.header.frameID], !cached.reassembled,
                   estimatedRoundTrip.isFinite, estimatedRoundTrip >= 0,
-                  now + estimatedRoundTrip + limits.repairSafetyMargin < cached.deadline,
+                  now < cached.deadline,
                   let last = feedback.missingRanges.last,
                   Int(last.first) + Int(last.count) <= cached.fragments.count else { return events }
             // A negotiated reference refresh also repairs the whole chain. Give it
@@ -1266,7 +1271,6 @@ public final class MediaRetransmissionCache {
             let protectsChain = cached.header.isIDR || cached.header.frameID == refreshID
             let limit = protectsChain ? limits.maximumKeyFrameRepairRounds : limits.maximumRepairRounds
             guard limit > 0 else { return events }
-            let history = cached.repairs ?? RepairHistory(count: cached.fragments.count)
             let interval = max(limits.nackInterval, estimatedRoundTrip)
             // A small final update may have no successor. Allow it one
             // last repair. A large prediction can spend a second remaining
@@ -1277,13 +1281,27 @@ public final class MediaRetransmissionCache {
             let tailBudget = newest ? max(1, sizeBudget) : sizeBudget
             let repairTail = limits.udpPacing != nil && !protectsChain && limit == 2
                 && cached.submittedAt != nil && holes <= tailBudget
+            // A lost reply can consume the last RTT at low rates. Only a
+            // repeat repair for the newest frame may use the remaining time
+            // reserved at submission. Silence keeps the ordinary deadline.
+            let finish = now + estimatedRoundTrip + limits.repairSafetyMargin
+            let lateRetry = finish >= cached.deadline
+            if lateRetry {
+                guard newest, repairTail, cached.repairs != nil, let cap = cached.finalRetryLimit else { return events }
+                let due = min(cap, cached.deadline + estimatedRoundTrip + limits.nackInterval)
+                guard finish < due else { return events }
+                // This copy is committed only if a fragment passes all checks.
+                cached.deadline = due
+                cached.finalRetryLimit = nil
+            }
+            let history = cached.repairs ?? RepairHistory(count: cached.fragments.count)
             var fragments: [MediaFragment] = []
             // MediaFeedback validates sorted, non-overlapping, positive ranges.
             for range in feedback.missingRanges {
                 let end = Int(range.first) + Int(range.count)
                 for index in Int(range.first)..<end {
                     let entry = history.entries[index]
-                    guard entry.count == 0 || now - entry.sentAt >= interval else { continue }
+                    guard entry.count == 0 ? !lateRetry : now - entry.sentAt >= interval else { continue }
                     if entry.count >= limit {
                         guard repairTail, history.tailRepairs < tailBudget,
                               entry.count == limit || (holes == 1 && entry.count == limit + 1) else { continue }
