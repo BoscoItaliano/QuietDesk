@@ -436,6 +436,33 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
                     "Tail recovery could not complete the decode contract and release its buffer")
     }
 
+    run("Slow UDP pacing absorbs a burst gap without delaying exposed holes or a short final tail") {
+        let time = MediaCheckClock()
+        var limits = MediaBufferLimits()
+        limits.udpPacing = VideoSendPacing(megabits: 2)
+        let receiver = try MediaFrameReassembler(stream: stream, limits: limits, clock: { time.now })
+        let parts = try MediaFragment.fragment(frame: frame(1, idr: true, bytes: 24_000))
+        _ = try receiver.receive(parts[0])
+        time.now = 0.017
+        try require(feedback(receiver.poll(), .nack).isEmpty && (receiver.nextPollDelay ?? 0) > 0,
+                    "A four-packet burst requested the entire paced tail")
+        time.now = 0.018
+        _ = try receiver.receive(parts[5])
+        time.now = 0.022
+        try require(feedback(receiver.poll(), .nack).first?.missingRanges == [.init(first: 1, count: 4)],
+                    "Exposed loss did not use the normal reorder delay")
+        time.now = 0.030
+        _ = try receiver.receive(parts[5])
+        time.now = 0.040
+        try require(feedback(receiver.poll(), .nack).first?.missingRanges.last?.first == 6,
+                    "A duplicate delayed a genuinely stalled tail")
+        for part in parts.dropLast() { _ = try receiver.receive(part) }
+        time.now = 0.051
+        try require(feedback(receiver.poll(), .nack).first?.missingRanges == [.init(first: UInt16(parts.count - 1), count: 1)],
+                    "A single lost final fragment waited for an entire burst")
+        try require(ready(try receiver.receive(parts.last!, isRepair: true)).count == 1, "Tail repair failed")
+    }
+
     run("Duplicate fragments cannot postpone tail repair or extend the original frame deadline") {
         let time = MediaCheckClock()
         let receiver = try MediaFrameReassembler(stream: stream, clock: { time.now })

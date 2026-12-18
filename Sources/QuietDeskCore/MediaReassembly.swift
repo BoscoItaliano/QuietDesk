@@ -274,14 +274,27 @@ public final class MediaFrameReassembler {
             lastProgressAt = now
         }
 
+        private func tailRepairAt(_ limits: MediaBufferLimits) -> TimeInterval {
+            let idle = max(limits.reorderDelay, limits.nackInterval)
+            // At low rates a lost burst can silence the pacer for longer
+            // than one NACK interval. Allow one four-packet burst plus two
+            // packet times for progress. Exposed holes and a short final
+            // tail still use their original timers.
+            guard fragmentCount - receivedCount > 4, let pacing = limits.udpPacing else {
+                return lastProgressAt + idle
+            }
+            let interval = Double(MediaFragment.maximumDatagramBytes + 1) / pacing.bytesPerSecond
+            return lastProgressAt + max(idle, min(0.040, 6 * interval))
+        }
+
         func nextRepairAt(_ limits: MediaBufferLimits) -> TimeInterval {
             let firstDeadline = missingSince[firstMissingIndex].map { $0 + limits.reorderDelay }
-                ?? (lastProgressAt + max(limits.reorderDelay, limits.nackInterval))
+                ?? tailRepairAt(limits)
             return max(firstDeadline, lastNackAt.map { $0 + limits.nackInterval } ?? firstDeadline)
         }
 
         func missingRanges(at now: TimeInterval, limits: MediaBufferLimits) -> [MediaFragmentRange] {
-            let includeTail = now >= lastProgressAt + max(limits.reorderDelay, limits.nackInterval)
+            let includeTail = now >= tailRepairAt(limits)
             func due(_ index: Int) -> Bool {
                 !received[index] && (includeTail || missingSince[index].map { now >= $0 + limits.reorderDelay } == true)
             }

@@ -2131,11 +2131,10 @@ public final class MediaSession: @unchecked Sendable {
         var accepted = feedback
         if feedback.kind == .nack {
             let submitted = originalSubmittedCounts[targetHeader] ?? 0
-            let ranges = feedback.missingRanges.compactMap { range -> MediaFragmentRange? in
-                let first = Int(range.first), end = min(submitted, Int(range.first) + Int(range.count))
-                guard end > first else { return nil }
-                return MediaFragmentRange(first: range.first, count: UInt16(end - first))
-            }
+            // A range crossing the submitted prefix is a speculative tail.
+            // Clipping it would retransmit originals still in flight ahead
+            // of the rest of the frame. Keep independent, exposed holes.
+            let ranges = feedback.missingRanges.filter { Int($0.first) + Int($0.count) <= submitted }
             guard !ranges.isEmpty, let filtered = try? MediaFeedback(kind: .nack, header: targetHeader, missingRanges: ranges) else { return }
             // Its delivery time now includes a repair round trip, which is loss rather than queueing.
             deliverySentAt.removeValue(forKey: targetHeader)
