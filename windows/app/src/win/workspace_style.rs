@@ -2,19 +2,23 @@
 
 mod illustration;
 
-use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
-use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_FLAGS, ODS_FOCUS, ODS_HOTLIGHT, ODS_NOFOCUSRECT, ODS_SELECTED};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowTextLengthW, GetWindowTextW, SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    GWL_STYLE, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, NCCALCSIZE_PARAMS, SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
 #[derive(Clone, Copy)]
-pub(super) enum Surface {
+pub enum Surface {
     Canvas,
     Sidebar,
     Card,
@@ -26,7 +30,7 @@ pub(super) enum Surface {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum TextTone {
+pub enum TextTone {
     Ink,
     Secondary,
     Muted,
@@ -36,7 +40,7 @@ pub(super) enum TextTone {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum FontRole {
+pub enum FontRole {
     Body,
     Emphasis,
     PageTitle,
@@ -45,8 +49,8 @@ pub(super) enum FontRole {
     Code,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum NavigationIcon {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NavigationIcon {
     Devices,
     Sharing,
     Settings,
@@ -63,6 +67,38 @@ pub(super) enum NavigationIcon {
     More,
     Keyboard,
     Update,
+    Close,
+    Folder,
+    Bell,
+    Menu,
+    PlayBox,
+    Terminal,
+    MoreVertical,
+    Mic,
+    MicOff,
+    Sliders,
+    Shield,
+    Lock,
+    Globe,
+    ChevronDown,
+    ChevronUp,
+    ChevronRight,
+    Wifi,
+    Wake,
+    Speed,
+    ExitDoor,
+    File,
+    ArrowLeft,
+    ArrowUp,
+    Refresh,
+    CheckCircle,
+    SwitchScreen,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CaptionButton {
+    Minimize,
+    Maximize,
     Close,
 }
 
@@ -123,6 +159,12 @@ struct Palette {
     preview_glass: COLORREF,
     disabled: COLORREF,
     disabled_fill: COLORREF,
+    online_dot: COLORREF,
+    online_pill: COLORREF,
+    banner_fill: COLORREF,
+    banner_border: COLORREF,
+    keycap_fill: COLORREF,
+    keycap_text: COLORREF,
 }
 
 pub(super) fn system_prefers_dark() -> bool {
@@ -147,25 +189,31 @@ impl Palette {
         Self {
             high_contrast: false,
             dark: false,
-            surfaces: [rgb(0xFCFCFD), rgb(0xF5F5F6), rgb(0xFFFFFF), rgb(0xF7F7F8), rgb(0xE5E5E7), rgb(0xECECEE), rgb(0xDFEEFF), rgb(0xE4E7EA)],
-            text: [rgb(0x1D1D1F), rgb(0x53555B), rgb(0x65686F), rgb(0x067448), rgb(0x805311), rgb(0x0965C9)],
-            sidebar_selection: rgb(0xDFDFE1),
+            surfaces: [rgb(0xFFFFFF), rgb(0xF5F5F6), rgb(0xFFFFFF), rgb(0xF5F5F7), rgb(0xE5E5E7), rgb(0xECECEE), rgb(0xEBF4FF), rgb(0xF2F2F4)],
+            text: [rgb(0x1D1D1F), rgb(0x53555B), rgb(0x6E6E73), rgb(0x067448), rgb(0x805311), rgb(0x0965C9)],
+            sidebar_selection: rgb(0xE8E8EA),
             selection_text: rgb(0x1D1D1F),
             selection_outline: rgb(0xB9CDF5),
-            hot: rgb(0xDFEEFF),
+            hot: rgb(0xEFEFF1),
             primary: rgb(0x0965C9),
-            primary_pressed: rgb(0x153F93),
+            primary_pressed: rgb(0x074FA0),
             primary_text: rgb(0xFFFFFF),
-            danger: rgb(0xB12834),
-            danger_fill: rgb(0xFBE9EC),
-            danger_hot: rgb(0xF6D5DB),
+            danger: rgb(0xD93025),
+            danger_fill: rgb(0xFCE8E6),
+            danger_hot: rgb(0xF6D2CE),
             emerald_fill: rgb(0xE2F3EA),
             amber_fill: rgb(0xFBF0DC),
             preview_dot: rgb(0xCBDCF7),
             preview_stroke: rgb(0x91B4EC),
             preview_glass: rgb(0xFFFFFF),
-            disabled: rgb(0x65686F),
+            disabled: rgb(0x8E8E93),
             disabled_fill: rgb(0xECECEE),
+            online_dot: rgb(0x28C65C),
+            online_pill: rgb(0x1D1D1F),
+            banner_fill: rgb(0xEBF4FF),
+            banner_border: rgb(0xCFE2FC),
+            keycap_fill: rgb(0xEAF3FF),
+            keycap_text: rgb(0x0965C9),
         }
     }
 
@@ -173,16 +221,16 @@ impl Palette {
         Self {
             high_contrast: false,
             dark: true,
-            surfaces: [rgb(0x1C1C1E), rgb(0x242426), rgb(0x262628), rgb(0x212123), rgb(0x3E3E42), rgb(0x343437), rgb(0x193A60), rgb(0x303033)],
-            text: [rgb(0xF5F5F7), rgb(0xC0C2C8), rgb(0xABAEB6), rgb(0x82E1BD), rgb(0xFFCE89), rgb(0x83BEFF)],
-            sidebar_selection: rgb(0x424245),
+            surfaces: [rgb(0x1E1E20), rgb(0x242426), rgb(0x262628), rgb(0x2C2C2E), rgb(0x38383C), rgb(0x343437), rgb(0x193A60), rgb(0x2A2A2C)],
+            text: [rgb(0xF5F5F7), rgb(0xC0C2C8), rgb(0x98989D), rgb(0x32D74B), rgb(0xFFCE89), rgb(0x4DA3FF)],
+            sidebar_selection: rgb(0x3A3A3D),
             selection_text: rgb(0xF5F5F7),
             selection_outline: rgb(0x365884),
             hot: rgb(0x343437),
-            primary: rgb(0x095FC0),
+            primary: rgb(0x0965C9),
             primary_pressed: rgb(0x17498F),
             primary_text: rgb(0xFFFFFF),
-            danger: rgb(0xFF9DAB),
+            danger: rgb(0xFF5A52),
             danger_fill: rgb(0x3F222C),
             danger_hot: rgb(0x522B38),
             emerald_fill: rgb(0x1C3A33),
@@ -192,6 +240,12 @@ impl Palette {
             preview_glass: rgb(0x262628),
             disabled: rgb(0x7A839E),
             disabled_fill: rgb(0x212123),
+            online_dot: rgb(0x28C65C),
+            online_pill: rgb(0x141416),
+            banner_fill: rgb(0x1B314D),
+            banner_border: rgb(0x2B4D75),
+            keycap_fill: rgb(0x1B3654),
+            keycap_text: rgb(0x66B2FF),
         }
     }
 
@@ -230,6 +284,12 @@ impl Palette {
                 preview_glass: background,
                 disabled: system(COLOR_GRAYTEXT),
                 disabled_fill: background,
+                online_dot: foreground,
+                online_pill: highlight,
+                banner_fill: background,
+                banner_border: foreground,
+                keycap_fill: background,
+                keycap_text: foreground,
             };
         }
 
@@ -248,7 +308,7 @@ pub(super) struct DeviceRow {
     pub handheld: bool,
 }
 
-pub(super) struct Theme {
+pub struct Theme {
     dpi: u32,
     fonts: [HFONT; 6],
     palette: Palette,
@@ -256,7 +316,7 @@ pub(super) struct Theme {
 }
 
 impl Theme {
-    pub(super) fn new(dpi: u32) -> Self {
+    pub fn new(dpi: u32) -> Self {
         let font = |height, weight: FONT_WEIGHT, family: PCWSTR| unsafe {
             CreateFontW(
                 -scale(dpi, height),
@@ -297,35 +357,268 @@ impl Theme {
         self.palette = palette;
     }
 
-    pub(super) fn apply_window_frame(&self, window: HWND) {
+    pub fn apply_window_frame(&self, window: HWND) {
         let dark = BOOL::from(self.palette.dark && !self.palette.high_contrast);
         let _ = unsafe { DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE, std::ptr::from_ref(&dark).cast(), size_of::<BOOL>() as u32) };
+        let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+        let _ = unsafe {
+            DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, std::ptr::from_ref(&corner).cast(), size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32)
+        };
     }
 
-    pub(super) fn scale(&self, value: i32) -> i32 {
+    pub fn is_dark(&self) -> bool {
+        self.palette.dark
+    }
+
+    pub fn primary_color(&self) -> COLORREF {
+        self.palette.primary
+    }
+
+    pub fn danger_color(&self) -> COLORREF {
+        self.palette.danger
+    }
+
+    pub fn online_dot_color(&self) -> COLORREF {
+        self.palette.online_dot
+    }
+
+    pub fn sidebar_selection_color(&self) -> COLORREF {
+        self.palette.sidebar_selection
+    }
+
+    pub fn emerald_fill_color(&self) -> COLORREF {
+        self.palette.emerald_fill
+    }
+
+    pub fn banner_colors(&self) -> (COLORREF, COLORREF) {
+        (self.palette.banner_fill, self.palette.banner_border)
+    }
+
+    pub fn keycap_colors(&self) -> (COLORREF, COLORREF) {
+        (self.palette.keycap_fill, self.palette.keycap_text)
+    }
+
+    pub fn draw_round_box(&self, dc: HDC, rect: &RECT, radius: i32, fill: COLORREF, outline: COLORREF) {
+        round_box(dc, rect, self.scale(radius * 2), fill, outline);
+    }
+
+    pub fn draw_solid_rect(&self, dc: HDC, rect: &RECT, color: COLORREF) {
+        solid_shape(dc, rect, 0, color);
+    }
+
+    pub fn draw_sidebar_flush(&self, dc: HDC, width: i32, height: i32) {
+        self.fill(dc, &RECT { left: 0, top: 0, right: width, bottom: height }, Surface::Sidebar);
+        self.fill(dc, &RECT { left: width - 1, top: 0, right: width, bottom: height }, Surface::Hairline);
+    }
+
+    pub fn draw_online_pill(&self, dc: HDC, rect: &RECT, online: bool, label: &str) {
+        let bg = if online { self.palette.online_pill } else { self.surface_color(Surface::Inset) };
+        let fg = if online { rgb(0xFFFFFF) } else { self.color(TextTone::Muted) };
+        let dot = if online { self.palette.online_dot } else { rgb(0xAEAEB2) };
+        let radius = rect.bottom - rect.top;
+        round_box(dc, rect, radius, bg, bg);
+        let dot_size = self.scale(7);
+        let dot_x = rect.left + self.scale(11);
+        let dot_y = (rect.top + rect.bottom) / 2;
+        self.dot(dc, dot_x, dot_y, dot_size, dot);
+        let mut text: Vec<u16> = label.encode_utf16().collect();
+        let mut text_rect = RECT { left: dot_x + self.scale(8), top: rect.top, right: rect.right - self.scale(8), bottom: rect.bottom };
+        unsafe {
+            let saved = SaveDC(dc);
+            SelectObject(dc, self.font(FontRole::Small).into());
+            SetTextColor(dc, fg);
+            SetBkMode(dc, TRANSPARENT);
+            DrawTextW(dc, &mut text, &mut text_rect, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            let _ = RestoreDC(dc, saved);
+        }
+    }
+
+    pub fn draw_status_pill(&self, dc: HDC, rect: &RECT, label: &str, fill: COLORREF, ink: COLORREF, dot_color: Option<COLORREF>) {
+        let radius = rect.bottom - rect.top;
+        round_box(dc, rect, radius, fill, fill);
+        let mut text_left = rect.left + self.scale(8);
+        if let Some(dot) = dot_color {
+            let dot_x = rect.left + self.scale(10);
+            let dot_y = (rect.top + rect.bottom) / 2;
+            self.dot(dc, dot_x, dot_y, self.scale(6), dot);
+            text_left = dot_x + self.scale(7);
+        }
+        let mut text: Vec<u16> = label.encode_utf16().collect();
+        let mut text_rect = RECT { left: text_left, top: rect.top, right: rect.right - self.scale(8), bottom: rect.bottom };
+        unsafe {
+            let saved = SaveDC(dc);
+            SelectObject(dc, self.font(FontRole::Small).into());
+            SetTextColor(dc, ink);
+            SetBkMode(dc, TRANSPARENT);
+            let align = if dot_color.is_some() { DT_LEFT } else { DT_CENTER };
+            DrawTextW(dc, &mut text, &mut text_rect, align | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            let _ = RestoreDC(dc, saved);
+        }
+    }
+
+    pub fn draw_toggle_switch(&self, dc: HDC, rect: &RECT, on: bool, enabled: bool) {
+        let track = if !enabled {
+            self.palette.disabled_fill
+        } else if on {
+            self.palette.primary
+        } else if self.palette.dark {
+            rgb(0x48484A)
+        } else {
+            rgb(0xD1D1D6)
+        };
+        let h = rect.bottom - rect.top;
+        round_box(dc, rect, h, track, track);
+        let pad = self.scale(2).max(2);
+        let knob_d = (h - 2 * pad).max(4);
+        let knob_left = if on { rect.right - pad - knob_d } else { rect.left + pad };
+        let knob = RECT { left: knob_left, top: rect.top + pad, right: knob_left + knob_d, bottom: rect.top + pad + knob_d };
+        round_box(dc, &knob, knob_d, rgb(0xFFFFFF), rgb(0xFFFFFF));
+    }
+
+    pub fn draw_keycap(&self, dc: HDC, rect: &RECT, label: &str) {
+        let (fill, ink) = self.keycap_colors();
+        round_box(dc, rect, self.scale(10), fill, fill);
+        let mut text: Vec<u16> = label.encode_utf16().collect();
+        let mut bounds = *rect;
+        unsafe {
+            let saved = SaveDC(dc);
+            SelectObject(dc, self.font(FontRole::Small).into());
+            SetTextColor(dc, ink);
+            SetBkMode(dc, TRANSPARENT);
+            DrawTextW(dc, &mut text, &mut bounds, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            let _ = RestoreDC(dc, saved);
+        }
+    }
+
+    pub fn draw_signal_bars(&self, dc: HDC, x: i32, y: i32, active_bars: usize, color: COLORREF) {
+        let muted = if self.palette.dark { rgb(0x48484A) } else { rgb(0xD1D1D6) };
+        let bar_w = self.scale(2).max(2);
+        let gap = self.scale(2).max(1);
+        let heights = [4, 7, 10, 13];
+        let base_y = y + self.scale(13);
+        for (i, &h) in heights.iter().enumerate() {
+            let bh = self.scale(h).max(2);
+            let bx = x + i as i32 * (bar_w + gap);
+            let bar = RECT { left: bx, top: base_y - bh, right: bx + bar_w, bottom: base_y };
+            solid_shape(dc, &bar, 0, if i < active_bars { color } else { muted });
+        }
+    }
+
+    pub fn draw_dashed_card(&self, dc: HDC, rect: &RECT, radius: i32) {
+        let fill = self.surface_color(Surface::Card);
+        let stroke = if self.palette.dark { rgb(0x48484C) } else { rgb(0xD2D2D7) };
+        let r = self.scale(radius * 2);
+        unsafe {
+            let saved = SaveDC(dc);
+            let pen = CreatePen(PS_DASH, 1, stroke);
+            SelectObject(dc, pen.into());
+            SelectObject(dc, GetStockObject(DC_BRUSH));
+            SetDCBrushColor(dc, fill);
+            SetBkMode(dc, TRANSPARENT);
+            let _ = RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, r, r);
+            let _ = RestoreDC(dc, saved);
+            if !pen.is_invalid() {
+                let _ = DeleteObject(pen.into());
+            }
+        }
+    }
+
+    pub fn draw_device_art(&self, dc: HDC, rect: &RECT, radius: i32) {
+        let r = self.scale(radius);
+        if self.palette.high_contrast || !illustration::paint(dc, rect, r) {
+            round_box(dc, rect, r, self.surface_color(Surface::Preview), self.surface_color(Surface::Hairline));
+        }
+    }
+
+    pub fn draw_translucent_pill(&self, dc: HDC, rect: &RECT, label: &str, hovered: bool) {
+        let bg = if hovered { rgb(0x141416) } else { rgb(0x282A2E) };
+        let radius = rect.bottom - rect.top;
+        round_box(dc, rect, radius, bg, rgb(0x484A50));
+        let mut text: Vec<u16> = label.encode_utf16().collect();
+        let mut bounds = *rect;
+        unsafe {
+            let saved = SaveDC(dc);
+            SelectObject(dc, self.font(FontRole::Emphasis).into());
+            SetTextColor(dc, rgb(0xFFFFFF));
+            SetBkMode(dc, TRANSPARENT);
+            DrawTextW(dc, &mut text, &mut bounds, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            let _ = RestoreDC(dc, saved);
+        }
+    }
+
+    pub fn draw_caption_buttons(&self, dc: HDC, client: &RECT, hovered: Option<CaptionButton>, maximized: bool, has_maximize: bool, bar_surface: Surface) {
+        let rects = caption_button_rects(client, self, has_maximize);
+        let buttons = if has_maximize {
+            [Some((CaptionButton::Minimize, rects[0])), Some((CaptionButton::Maximize, rects[1])), Some((CaptionButton::Close, rects[2]))]
+        } else {
+            [Some((CaptionButton::Minimize, rects[0])), None, Some((CaptionButton::Close, rects[2]))]
+        };
+        let base = self.surface_color(bar_surface);
+        let ink = self.color(TextTone::Ink);
+        for entry in buttons.into_iter().flatten() {
+            let (kind, rect) = entry;
+            let is_hot = hovered == Some(kind);
+            let (bg, fg) = if is_hot && kind == CaptionButton::Close {
+                (self.palette.danger, rgb(0xFFFFFF))
+            } else if is_hot {
+                (self.palette.hot, ink)
+            } else {
+                (base, ink)
+            };
+            solid_shape(dc, &rect, 0, bg);
+            let cx = (rect.left + rect.right) / 2;
+            let cy = (rect.top + rect.bottom) / 2;
+            let s = self.scale(5);
+            self.outline(dc, fg, 1, || unsafe {
+                match kind {
+                    CaptionButton::Minimize => {
+                        let _ = Polyline(dc, &[POINT { x: cx - s, y: cy }, POINT { x: cx + s + 1, y: cy }]);
+                    }
+                    CaptionButton::Maximize => {
+                        if maximized {
+                            let _ = Rectangle(dc, cx - s, cy - s + 2, cx + s - 1, cy + s + 1);
+                            let _ = Polyline(
+                                dc,
+                                &[
+                                    POINT { x: cx - s + 2, y: cy - s + 2 },
+                                    POINT { x: cx - s + 2, y: cy - s },
+                                    POINT { x: cx + s + 1, y: cy - s },
+                                    POINT { x: cx + s + 1, y: cy + s - 1 },
+                                    POINT { x: cx + s - 1, y: cy + s - 1 },
+                                ],
+                            );
+                        } else {
+                            let _ = Rectangle(dc, cx - s, cy - s, cx + s, cy + s);
+                        }
+                    }
+                    CaptionButton::Close => {
+                        let _ = Polyline(dc, &[POINT { x: cx - s, y: cy - s }, POINT { x: cx + s + 1, y: cy + s + 1 }]);
+                        let _ = Polyline(dc, &[POINT { x: cx + s, y: cy - s }, POINT { x: cx - s - 1, y: cy + s + 1 }]);
+                    }
+                }
+            });
+        }
+    }
+
+    pub fn scale(&self, value: i32) -> i32 {
         scale(self.dpi, value)
     }
 
-    pub(super) fn font(&self, role: FontRole) -> HFONT {
+    pub fn font(&self, role: FontRole) -> HFONT {
         let font = self.fonts[role as usize];
         if font.is_invalid() { HFONT(unsafe { GetStockObject(DEFAULT_GUI_FONT) }.0) } else { font }
     }
 
-    pub(super) fn color(&self, tone: TextTone) -> COLORREF {
+    pub fn color(&self, tone: TextTone) -> COLORREF {
         self.palette.text[tone as usize]
     }
 
-    pub(super) fn surface_color(&self, surface: Surface) -> COLORREF {
+    pub fn surface_color(&self, surface: Surface) -> COLORREF {
         self.palette.surfaces[surface as usize]
     }
 
-    pub(super) fn fill(&self, dc: HDC, rect: &RECT, surface: Surface) {
+    pub fn fill(&self, dc: HDC, rect: &RECT, surface: Surface) {
         unsafe { FillRect(dc, rect, self.brushes[surface as usize]) };
-    }
-
-    pub(super) fn sidebar(&self, dc: HDC, rect: &RECT) {
-        let background = self.surface_color(Surface::Sidebar);
-        round_box(dc, rect, self.scale(26), background, if self.palette.high_contrast { self.color(TextTone::Ink) } else { background });
     }
 
     pub(super) fn card(&self, dc: HDC, rect: &RECT) {
@@ -360,6 +653,7 @@ impl Theme {
         }
     }
 
+    #[allow(dead_code)]
     pub(super) fn app_mark(&self, dc: HDC, x: i32, y: i32) {
         let color = if self.palette.high_contrast { self.color(TextTone::Ink) } else { self.palette.primary };
         self.outline(dc, color, 2, || unsafe {
@@ -489,7 +783,7 @@ impl Theme {
         }
     }
 
-    fn dot(&self, dc: HDC, x: i32, y: i32, size: i32, color: COLORREF) {
+    pub fn dot(&self, dc: HDC, x: i32, y: i32, size: i32, color: COLORREF) {
         unsafe {
             let saved = SaveDC(dc);
             SelectObject(dc, GetStockObject(NULL_PEN));
@@ -913,7 +1207,7 @@ impl Theme {
         }
     }
 
-    pub(super) fn draw_icon(&self, dc: HDC, icon: NavigationIcon, x: i32, y: i32, color: COLORREF) {
+    pub fn draw_icon(&self, dc: HDC, icon: NavigationIcon, x: i32, y: i32, color: COLORREF) {
         let at_x = |offset| x + self.scale(offset);
         let at_y = |offset| y + self.scale(offset);
         let point = |x, y| POINT { x: at_x(x), y: at_y(y) };
@@ -1019,8 +1313,206 @@ impl Theme {
                     line(&[point(7, 1), point(13, 4), point(12, 9), point(7, 13), point(2, 9), point(1, 4), point(7, 1)]);
                     line(&[point(4, 7), point(6, 9), point(10, 5)]);
                 }
+                NavigationIcon::Folder => {
+                    line(&[point(1, 3), point(5, 3), point(7, 5), point(13, 5), point(13, 12), point(1, 12), point(1, 3)]);
+                }
+                NavigationIcon::Bell => {
+                    line(&[point(4, 10), point(4, 5), point(5, 3), point(7, 2), point(9, 3), point(10, 5), point(10, 10)]);
+                    line(&[point(2, 11), point(12, 11)]);
+                    line(&[point(6, 13), point(8, 13)]);
+                }
+                NavigationIcon::Menu => {
+                    line(&[point(2, 3), point(13, 3)]);
+                    line(&[point(2, 7), point(13, 7)]);
+                    line(&[point(2, 11), point(13, 11)]);
+                }
+                NavigationIcon::PlayBox => {
+                    let _ = RoundRect(dc, at_x(1), at_y(2), at_x(14), at_y(12), self.scale(3), self.scale(3));
+                    line(&[point(6, 5), point(10, 7), point(6, 9), point(6, 5)]);
+                }
+                NavigationIcon::Terminal => {
+                    let _ = RoundRect(dc, at_x(1), at_y(2), at_x(14), at_y(12), self.scale(3), self.scale(3));
+                    line(&[point(4, 5), point(6, 7), point(4, 9)]);
+                    line(&[point(7, 9), point(11, 9)]);
+                }
+                NavigationIcon::MoreVertical => {
+                    for cy in [3, 7, 11] {
+                        let _ = Ellipse(dc, at_x(6), at_y(cy - 1), at_x(9), at_y(cy + 2));
+                    }
+                }
+                NavigationIcon::Mic => {
+                    let _ = RoundRect(dc, at_x(5), at_y(1), at_x(10), at_y(9), self.scale(4), self.scale(4));
+                    line(&[point(3, 7), point(3, 9), point(5, 11), point(9, 11), point(11, 9), point(11, 7)]);
+                    line(&[point(7, 11), point(7, 14)]);
+                    line(&[point(5, 14), point(10, 14)]);
+                }
+                NavigationIcon::MicOff => {
+                    let _ = RoundRect(dc, at_x(5), at_y(1), at_x(10), at_y(9), self.scale(4), self.scale(4));
+                    line(&[point(3, 7), point(3, 9), point(5, 11), point(9, 11), point(11, 9), point(11, 7)]);
+                    line(&[point(7, 11), point(7, 14)]);
+                    line(&[point(2, 2), point(13, 13)]);
+                }
+                NavigationIcon::Sliders => {
+                    for (y_pos, cx) in [(3, 5), (7, 10), (11, 6)] {
+                        line(&[point(1, y_pos), point(cx - 2, y_pos)]);
+                        line(&[point(cx + 2, y_pos), point(14, y_pos)]);
+                        let _ = Ellipse(dc, at_x(cx - 2), at_y(y_pos - 2), at_x(cx + 2), at_y(y_pos + 2));
+                    }
+                }
+                NavigationIcon::Shield => {
+                    line(&[point(7, 1), point(12, 3), point(12, 8), point(7, 13), point(2, 8), point(2, 3), point(7, 1)]);
+                }
+                NavigationIcon::Lock => {
+                    let _ = RoundRect(dc, at_x(3), at_y(6), at_x(12), at_y(13), self.scale(2), self.scale(2));
+                    line(&[point(5, 6), point(5, 4), point(6, 2), point(8, 2), point(9, 4), point(9, 6)]);
+                }
+                NavigationIcon::Globe => {
+                    let _ = Ellipse(dc, at_x(1), at_y(1), at_x(14), at_y(14));
+                    let _ = Ellipse(dc, at_x(4), at_y(1), at_x(11), at_y(14));
+                    line(&[point(1, 7), point(14, 7)]);
+                    line(&[point(3, 4), point(12, 4)]);
+                    line(&[point(3, 10), point(12, 10)]);
+                }
+                NavigationIcon::ChevronDown => {
+                    line(&[point(3, 5), point(7, 9), point(11, 5)]);
+                }
+                NavigationIcon::ChevronUp => {
+                    line(&[point(3, 9), point(7, 5), point(11, 9)]);
+                }
+                NavigationIcon::ChevronRight => {
+                    line(&[point(5, 3), point(9, 7), point(5, 11)]);
+                }
+                NavigationIcon::Wifi => {
+                    line(&[point(2, 5), point(7, 2), point(12, 5)]);
+                    line(&[point(4, 8), point(7, 6), point(10, 8)]);
+                    let _ = Ellipse(dc, at_x(6), at_y(10), at_x(9), at_y(13));
+                }
+                NavigationIcon::Wake => {
+                    line(&[point(2, 10), point(5, 6), point(8, 8), point(12, 3)]);
+                    line(&[point(9, 3), point(12, 3), point(12, 6)]);
+                }
+                NavigationIcon::Speed => {
+                    let _ = Ellipse(dc, at_x(1), at_y(1), at_x(14), at_y(14));
+                    line(&[point(7, 8), point(11, 4)]);
+                }
+                NavigationIcon::ExitDoor => {
+                    line(&[point(8, 2), point(2, 2), point(2, 12), point(8, 12)]);
+                    line(&[point(6, 7), point(13, 7)]);
+                    line(&[point(10, 4), point(13, 7), point(10, 10)]);
+                }
+                NavigationIcon::File => {
+                    line(&[point(3, 1), point(9, 1), point(12, 4), point(12, 13), point(3, 13), point(3, 1)]);
+                    line(&[point(9, 1), point(9, 4), point(12, 4)]);
+                }
+                NavigationIcon::ArrowLeft => {
+                    line(&[point(9, 3), point(5, 7), point(9, 11)]);
+                }
+                NavigationIcon::ArrowUp => {
+                    line(&[point(7, 12), point(7, 3)]);
+                    line(&[point(3, 6), point(7, 2), point(11, 6)]);
+                }
+                NavigationIcon::Refresh => {
+                    let _ = Ellipse(dc, at_x(2), at_y(2), at_x(12), at_y(12));
+                    line(&[point(10, 2), point(13, 5), point(9, 6)]);
+                }
+                NavigationIcon::CheckCircle => {
+                    let _ = Ellipse(dc, at_x(1), at_y(1), at_x(14), at_y(14));
+                    line(&[point(4, 7), point(6, 10), point(11, 5)]);
+                }
+                NavigationIcon::SwitchScreen => {
+                    rect(1, 2, 10, 9);
+                    rect(5, 5, 14, 12);
+                }
             }
         });
+    }
+}
+
+pub(crate) fn caption_button_rects(client: &RECT, theme: &Theme, has_maximize: bool) -> [RECT; 3] {
+    let w = theme.scale(42);
+    let h = theme.scale(44);
+    let close = RECT { left: client.right - w, top: 0, right: client.right, bottom: h };
+    if has_maximize {
+        let max = RECT { left: close.left - w, top: 0, right: close.left, bottom: h };
+        let min = RECT { left: max.left - w, top: 0, right: max.left, bottom: h };
+        [min, max, close]
+    } else {
+        let min = RECT { left: close.left - w, top: 0, right: close.left, bottom: h };
+        [min, RECT::default(), close]
+    }
+}
+
+pub(crate) fn caption_button_at(point: POINT, client: &RECT, theme: &Theme, has_maximize: bool) -> Option<CaptionButton> {
+    let [min, max, close] = caption_button_rects(client, theme, has_maximize);
+    let contains = |r: &RECT| point.x >= r.left && point.x < r.right && point.y >= r.top && point.y < r.bottom;
+    if contains(&close) {
+        Some(CaptionButton::Close)
+    } else if has_maximize && contains(&max) {
+        Some(CaptionButton::Maximize)
+    } else if contains(&min) {
+        Some(CaptionButton::Minimize)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn handle_nccalcsize(window: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    if wparam.0 == 0 || lparam.0 == 0 {
+        return None;
+    }
+    unsafe {
+        if IsZoomed(window).as_bool() {
+            let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+            let frame = 8;
+            params.rgrc[0].left += frame;
+            params.rgrc[0].top += frame;
+            params.rgrc[0].right -= frame;
+            params.rgrc[0].bottom -= frame;
+        }
+    }
+    Some(LRESULT(0))
+}
+
+pub(crate) fn hit_test_custom_frame(window: HWND, lparam: LPARAM, titlebar_height: i32, interactive_rects: &[RECT]) -> Option<LRESULT> {
+    unsafe {
+        let mut rect = RECT::default();
+        GetWindowRect(window, &mut rect).ok()?;
+        let x = lparam.0 as i16 as i32;
+        let y = (lparam.0 >> 16) as i16 as i32;
+        let local_x = x - rect.left;
+        let local_y = y - rect.top;
+        let style = GetWindowLongPtrW(window, GWL_STYLE) as u32;
+        let resizable = (style & WS_THICKFRAME.0) != 0 && !IsZoomed(window).as_bool();
+        if resizable {
+            let border = 6;
+            let on_left = local_x < border;
+            let on_right = x >= rect.right - border;
+            let on_top = local_y < border;
+            let on_bottom = y >= rect.bottom - border;
+            let hit = match (on_left, on_right, on_top, on_bottom) {
+                (true, _, true, _) => Some(HTTOPLEFT),
+                (_, true, true, _) => Some(HTTOPRIGHT),
+                (true, _, _, true) => Some(HTBOTTOMLEFT),
+                (_, true, _, true) => Some(HTBOTTOMRIGHT),
+                (true, _, _, _) => Some(HTLEFT),
+                (_, true, _, _) => Some(HTRIGHT),
+                (_, _, true, _) => Some(HTTOP),
+                (_, _, _, true) => Some(HTBOTTOM),
+                _ => None,
+            };
+            if let Some(hit) = hit {
+                return Some(LRESULT(hit as isize));
+            }
+        }
+        if local_y >= 0 && local_y < titlebar_height {
+            for r in interactive_rects {
+                if local_x >= r.left && local_x < r.right && local_y >= r.top && local_y < r.bottom {
+                    return Some(LRESULT(HTCLIENT as isize));
+                }
+            }
+            return Some(LRESULT(HTCAPTION as isize));
+        }
+        None
     }
 }
 
@@ -1134,27 +1626,29 @@ mod tests {
     fn palettes_match_macos_desk_palette_tokens() {
         let light = Palette::light();
         assert!(!light.dark);
-        assert_eq!(light.surfaces[Surface::Canvas as usize], rgb(0xFCFCFD));
+        assert_eq!(light.surfaces[Surface::Canvas as usize], rgb(0xFFFFFF));
         assert_eq!(light.surfaces[Surface::Sidebar as usize], rgb(0xF5F5F6));
         assert_eq!(light.surfaces[Surface::Card as usize], rgb(0xFFFFFF));
         assert_eq!(light.surfaces[Surface::Hairline as usize], rgb(0xE5E5E7));
         assert_eq!(light.text[TextTone::Ink as usize], rgb(0x1D1D1F));
-        assert_eq!(light.sidebar_selection, rgb(0xDFDFE1));
-        assert_eq!(light.surfaces[Surface::Toolbar as usize], rgb(0xE4E7EA));
+        assert_eq!(light.sidebar_selection, rgb(0xE8E8EA));
+        assert_eq!(light.surfaces[Surface::Toolbar as usize], rgb(0xF2F2F4));
         assert_eq!(light.primary, rgb(0x0965C9));
-        assert_eq!(light.danger, rgb(0xB12834));
+        assert_eq!(light.danger, rgb(0xD93025));
+        assert_eq!(light.online_dot, rgb(0x28C65C));
+        assert_eq!(light.online_pill, rgb(0x1D1D1F));
 
         let dark = Palette::dark();
         assert!(dark.dark);
-        assert_eq!(dark.surfaces[Surface::Canvas as usize], rgb(0x1C1C1E));
+        assert_eq!(dark.surfaces[Surface::Canvas as usize], rgb(0x1E1E20));
         assert_eq!(dark.surfaces[Surface::Sidebar as usize], rgb(0x242426));
         assert_eq!(dark.surfaces[Surface::Card as usize], rgb(0x262628));
-        assert_eq!(dark.surfaces[Surface::Hairline as usize], rgb(0x3E3E42));
+        assert_eq!(dark.surfaces[Surface::Hairline as usize], rgb(0x38383C));
         assert_eq!(dark.text[TextTone::Ink as usize], rgb(0xF5F5F7));
-        assert_eq!(dark.sidebar_selection, rgb(0x424245));
-        assert_eq!(dark.surfaces[Surface::Toolbar as usize], rgb(0x303033));
-        assert_eq!(dark.primary, rgb(0x095FC0));
-        assert_eq!(dark.danger, rgb(0xFF9DAB));
+        assert_eq!(dark.sidebar_selection, rgb(0x3A3A3D));
+        assert_eq!(dark.surfaces[Surface::Toolbar as usize], rgb(0x2A2A2C));
+        assert_eq!(dark.primary, rgb(0x0965C9));
+        assert_eq!(dark.danger, rgb(0xFF5A52));
         assert_ne!(dark.surfaces[Surface::Card as usize], dark.text[TextTone::Ink as usize]);
     }
 }

@@ -124,12 +124,107 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 state.tray.remove();
                 return default();
             }
+            WM_NCCALCSIZE => {
+                if let Some(res) = crate::win::workspace_style::handle_nccalcsize(window, wparam, lparam) {
+                    return res;
+                }
+                return default();
+            }
+            WM_NCHITTEST => {
+                let rects = view.interactive_titlebar_rects();
+                if let Some(res) = crate::win::workspace_style::hit_test_custom_frame(window, lparam, view.titlebar_height(), &rects) {
+                    return res;
+                }
+                return default();
+            }
+            WM_MOUSEMOVE => {
+                let point = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
+                let hovered = match view.hit_test_chrome(point) {
+                    Some(MainChromeAction::Caption(c)) => Some(c),
+                    _ => None,
+                };
+                view.set_hovered_caption(hovered);
+                return default();
+            }
             WM_PAINT => view.paint(),
             WM_ERASEBKGND => return LRESULT(1),
             WM_DRAWITEM if lparam.0 != 0 && view.draw_item(&*(lparam.0 as *const DRAWITEMSTRUCT)) => return LRESULT(1),
             WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN => return view.control_colors(HDC(wparam.0 as _), HWND(lparam.0 as _)),
             WM_LBUTTONDOWN => {
                 let point = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
+                if let Some(action) = view.hit_test_chrome(point) {
+                    match action {
+                        MainChromeAction::Caption(crate::win::workspace_style::CaptionButton::Minimize) => {
+                            let _ = ShowWindow(window, SW_MINIMIZE);
+                        }
+                        MainChromeAction::Caption(crate::win::workspace_style::CaptionButton::Maximize) => {
+                            let _ = ShowWindow(window, if IsZoomed(window).as_bool() { SW_RESTORE } else { SW_MAXIMIZE });
+                        }
+                        MainChromeAction::Caption(crate::win::workspace_style::CaptionButton::Close) => {
+                            let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                        MainChromeAction::TopMoreMenu => {
+                            state.dispatch(WM_COMMAND, WPARAM(DETAIL_MENU), LPARAM(0));
+                        }
+                        MainChromeAction::TopFiles | MainChromeAction::QuickFileTransfer => {
+                            state.dispatch(WM_COMMAND, WPARAM(ACCOUNT_FILES), LPARAM(0));
+                        }
+                        MainChromeAction::TopNotifications => {
+                            state.dispatch(WM_COMMAND, WPARAM(NAV_SHARING), LPARAM(0));
+                        }
+                        MainChromeAction::TopAccount => {
+                            state.dispatch(WM_COMMAND, WPARAM(NAV_ACCOUNT), LPARAM(0));
+                        }
+                        MainChromeAction::TopSettings => {
+                            if let Ok(mut main) = state.main.try_borrow_mut() {
+                                crate::win::settings_window::open_settings_window(
+                                    window,
+                                    crate::win::settings_window::SettingsTab::General,
+                                    &mut main.settings,
+                                );
+                                main.save();
+                            }
+                        }
+                        MainChromeAction::DisconnectControlled => {
+                            if let Ok(mut main) = state.main.try_borrow_mut() {
+                                main.disconnect_all_sessions();
+                            }
+                        }
+                        MainChromeAction::ToggleBanner => {
+                            view.toggle_banner_collapsed();
+                        }
+                        MainChromeAction::QuickViewOnly | MainChromeAction::QuickTerminal => {
+                            state.dispatch(WM_COMMAND, WPARAM(DETAIL_CONNECT), LPARAM(0));
+                        }
+                        MainChromeAction::QuickPortMapping => {
+                            state.dispatch(WM_COMMAND, WPARAM(ACCOUNT_MAPPING), LPARAM(0));
+                        }
+                        MainChromeAction::ToggleMoreTools => {
+                            view.set_more_tools_open(!view.is_more_tools_open());
+                        }
+                        MainChromeAction::CloseMoreTools => {
+                            view.set_more_tools_open(false);
+                        }
+                        MainChromeAction::MoreTool(idx) => {
+                            view.set_more_tools_open(false);
+                            let cmd = match idx {
+                                0 => NAV_DEVICES,
+                                1 => LAN_DISCOVER,
+                                2 => ID_OPEN,
+                                3 => LAN_WAKE,
+                                4 => NAV_NETWORK,
+                                5 => DETAIL_OPTIONS,
+                                6 => NEW_CONNECTION,
+                                _ => DETAIL_READY,
+                            };
+                            state.dispatch(WM_COMMAND, WPARAM(cmd), LPARAM(0));
+                        }
+                        MainChromeAction::QuickLaunchAdd => {
+                            state.dispatch(WM_COMMAND, WPARAM(NEW_CONNECTION), LPARAM(0));
+                        }
+                    }
+                    return LRESULT(0);
+                }
                 if !view.frame_click(point, wparam) {
                     return default();
                 }
@@ -273,7 +368,10 @@ unsafe fn run_window() -> windows::core::Result<()> {
         let dpi = GetDpiForWindow(window);
         fit_initial_window(window, dpi, (1056, 662), crate::home_layout::MINIMUM_CLIENT);
         let workspace = match Workspace::new(window, dpi, settings.port, &updater.status_text, managed_install) {
-            Ok(workspace) => Rc::new(workspace),
+            Ok(workspace) => {
+                workspace.enable_custom_chrome(true);
+                Rc::new(workspace)
+            }
             Err(error) => {
                 let _ = DestroyWindow(window);
                 return Err(error);
@@ -345,6 +443,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
 
         let state = Box::new(WindowState { workspace, tray: tray::Tray::new(window, definition.hIcon), main: RefCell::new(main), pending: RefCell::default() });
         SetWindowLongPtrW(window, GWLP_USERDATA, std::ptr::from_ref(state.as_ref()) as isize);
+        let _ = SetWindowPos(window, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
         if SetTimer(Some(window), TIMER_UPDATE_TICK, 5000, None) == 0 || SetTimer(Some(window), TIMER_TAILNET_TICK, 750, None) == 0 {
             let error = windows::core::Error::from_thread();
             let _ = DestroyWindow(window);

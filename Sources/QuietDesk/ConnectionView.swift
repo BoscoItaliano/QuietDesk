@@ -10,6 +10,7 @@ struct ConnectionView: View {
     @ObservedObject private var portMappings: PortMappingManager
     @Environment(\.controlActiveState) private var windowState
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openWindow) private var openWindow
     @StateObject private var devicePreview = FocusedDevicePreview()
     @Binding var showOptions: Bool
     let openCaps: () -> Void
@@ -287,6 +288,23 @@ struct ConnectionView: View {
                             open(record)
                         }
                     },
+                    openViewOnly: { peer in
+                        model.setViewerViewOnlyLock(true)
+                        _ = performAttempt { models.connectAccountDevice(peer) != nil }
+                    },
+                    openTerminal: { peer in
+                        if let record = model.portMappingRecord(for: peer),
+                           let existing = models.existingSession(for: record), existing.connected {
+                            models.focusViewerSession(existing)
+                            existing.openViewerTerminal()
+                        } else {
+                            _ = performAttempt { models.connectAccountDevice(peer) != nil }
+                        }
+                    },
+                    openScreenWall: account.snapshot?.phase == .loggedIn ? { showScreenWall = true } : nil,
+                    openIDConnect: { idConnectEntry = IDConnectEntry(nid: nil) },
+                    openNewConnection: { showNewConnection = true },
+                    openOptions: { model.canvas.releaseControl(); showOptions = true },
                     teamDirectory: AccountTeamScope(account.snapshot).map { scope in
                         AccountTeamDirectory(bridge: account.bridge, scope: scope, disabled: locked, allowsHostEnrollment: true,
                                              currentScope: { AccountTeamScope(account.snapshot) }) { device in
@@ -317,7 +335,25 @@ struct ConnectionView: View {
             previewImage: previewImage,
             workspaceMenu: workspaceMenu,
             expandSidebar: expandSidebar,
-            openScreenWall: account.snapshot?.phase == .loggedIn ? { showScreenWall = true } : nil
+            openScreenWall: account.snapshot?.phase == .loggedIn ? { showScreenWall = true } : nil,
+            openFileCenter: { openWindow(id: "file-center") },
+            openAccountWorkspace: { models.workspaceSection = .account },
+            openSettingsWindow: { openWindow(id: "settings") },
+            openTerminalForRecord: { record in
+                if let existing = models.existingSession(for: record), existing.connected {
+                    models.focusViewerSession(existing)
+                    existing.openViewerTerminal()
+                } else {
+                    _ = performAttempt { models.quickConnect(record, startViewOnly: false) != nil }
+                }
+            },
+            hostControlledBanner: {
+                let host = models.host
+                guard host.hasInboundController || host.hasIncomingControlConnection || host.connected else { return nil }
+                let summary = host.hasInboundController ? "正在被远程控制" : "正在共享本机画面"
+                let detail = host.status.isEmpty ? nil : host.status
+                return (badge: "被控中", summary: summary, detail: detail, disconnect: { host.stop() })
+            }()
         )
         .onChange(of: selection, initial: true) { _, selection in
             devicePreview.update(selection) { [models, selectedRecord] in

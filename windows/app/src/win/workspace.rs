@@ -7,7 +7,9 @@ use crate::home_layout::{HomeGrid, MINIMUM_CLIENT, workspace_dpi};
 
 use super::device_table;
 use super::util::{from_wide, wide};
-use super::workspace_style::{ButtonKind, DeviceRow, FontRole, NavigationIcon, Surface, TextTone, Theme};
+use super::workspace_style::{
+    ButtonKind, CaptionButton, DeviceRow, FontRole, NavigationIcon, Surface, TextTone, Theme, caption_button_at, caption_button_rects,
+};
 use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, GetDC, HDC, InvalidateRect, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_INVALIDATE, RedrawWindow, ReleaseDC};
@@ -464,7 +466,31 @@ pub(super) struct Workspace {
     account_lines_public_mode: Cell<bool>,
     account_lines_paging: Cell<bool>,
     account_rows: RefCell<[Vec<DeviceRow>; 2]>,
+    controlled_peer: RefCell<Option<String>>,
+    banner_collapsed: Cell<bool>,
+    more_tools_open: Cell<bool>,
+    hovered_caption: Cell<Option<CaptionButton>>,
+    custom_chrome: Cell<bool>,
     controls: Vec<Control>,
+}
+
+pub(super) enum MainChromeAction {
+    Caption(CaptionButton),
+    TopMoreMenu,
+    TopFiles,
+    TopNotifications,
+    TopAccount,
+    TopSettings,
+    DisconnectControlled,
+    ToggleBanner,
+    QuickFileTransfer,
+    QuickViewOnly,
+    QuickTerminal,
+    QuickPortMapping,
+    ToggleMoreTools,
+    MoreTool(usize),
+    CloseMoreTools,
+    QuickLaunchAdd,
 }
 
 impl Workspace {
@@ -520,19 +546,18 @@ impl Workspace {
         add(
             Area::Sidebar,
             &[
-                (sidebar_title, 0, "QuietDesk", 50, 20, -14, 24),
+                (sidebar_hint, EMPTY_RECENT, L::no_saved_devices.text(), 18, 54, -14, 22),
+                (List, RECENT, "", 10, 48, -10, -182),
+                (Button, NAV_DEVICES, L::all_devices.text(), 10, -162, -10, 36),
+                (Button, NAV_SHARING, L::sharing.text(), 10, -126, -10, 36),
+                (Button, NAV_NETWORK, L::network.text(), 10, -90, -10, 36),
+                (Button, NAV_ACCOUNT, L::account.text(), 10, -54, -10, 36),
                 (Button, NEW_CONNECTION, L::new_connection.text(), 14, 54, -14, 36),
-                (sidebar_hint, 0, L::saved_devices.text(), 20, 105, -14, 19),
-                (sidebar_hint, EMPTY_RECENT, L::no_saved_devices.text(), 20, 137, -14, 22),
-                (List, RECENT, "", 12, 127, -12, -246),
-                (Button, NAV_DEVICES, L::all_devices.text(), 12, -228, -12, 34),
-                (Button, NAV_SHARING, L::sharing.text(), 12, -192, -12, 34),
-                (Button, NAV_NETWORK, L::network.text(), 12, -156, -12, 34),
-                (Button, NAV_ACCOUNT, L::account.text(), 12, -120, -12, 34),
                 (Button, NAV_SETTINGS, L::settings.text(), 12, -84, -12, 34),
                 (sidebar_hint, SHARING_SUMMARY, L::share_inactive.text(), 36, -34, -14, 19),
             ],
         )?;
+        let _ = sidebar_title;
         add(
             Area::Header,
             &[
@@ -1099,6 +1124,11 @@ impl Workspace {
             account_lines_public_mode: Cell::new(false),
             account_lines_paging: Cell::new(false),
             account_rows: RefCell::default(),
+            controlled_peer: RefCell::new(None),
+            banner_collapsed: Cell::new(false),
+            more_tools_open: Cell::new(false),
+            hovered_caption: Cell::new(None),
+            custom_chrome: Cell::new(false),
             controls,
         };
         workspace.update_fonts();
@@ -1509,8 +1539,9 @@ impl Workspace {
         let (left, width) = Self::page_geometry(theme, client.right);
         let (id, top, bottom) = match self.page.get() {
             Page::Detail => {
+                let top_dips = if self.controlled_peer.borrow().is_some() { if self.banner_collapsed.get() { 86 } else { 104 } } else { 68 };
                 let height = HomeGrid::device_height(self.in_dips(width), self.in_dips(client.bottom));
-                (DETAIL_CONNECT, theme.scale(98), theme.scale(98 + height))
+                (DETAIL_CONNECT, theme.scale(top_dips), theme.scale(top_dips + height))
             }
             Page::Connection => {
                 let grid = self.home_grid(client.bottom);
@@ -1605,6 +1636,14 @@ impl Workspace {
                     _ => true,
                 }
                 && match control.id {
+                    BREADCRUMB | ABOUT | NEW_CONNECTION | NAV_SETTINGS | SHARING_SUMMARY => false,
+                    DETAIL_CONNECT if page == Page::Detail && self.more_tools_open.get() => false,
+                    DETAIL_BADGE | DETAIL_HEADING | DETAIL_ENDPOINT | DETAIL_MENU | DETAIL_EDIT | DETAIL_OPTIONS | DETAIL_READY
+                        if page == Page::Detail && self.options.get() == DetailOptions::Overview =>
+                    {
+                        false
+                    }
+                    _ if matches!(control.area, Area::Overview) && page == Page::Detail && self.options.get() == DetailOptions::Overview => false,
                     PORT | ACCOUNT_PORT_LABEL => !account && !relay,
                     CODE | ACCOUNT_PAIRING_LABEL => !account,
                     SHARING_TAILNET => self.sharing_tailnet.get(),
@@ -1625,6 +1664,10 @@ impl Workspace {
                     _ => true,
                 };
             if !visible {
+                if control.id == DETAIL_BADGE && page == Page::Detail {
+                    let h = self.theme.borrow().scale(control.bounds.3);
+                    let _ = unsafe { SetWindowPos(control.window, None, 0, 0, badge_width, h, SWP_NOZORDER | SWP_NOACTIVATE) };
+                }
                 control.frame.set(None);
                 let _ = unsafe { ShowWindow(control.window, SW_HIDE) };
                 continue;
@@ -1750,6 +1793,231 @@ impl Workspace {
         }
     }
 
+    pub(super) fn enable_custom_chrome(&self, enabled: bool) {
+        self.custom_chrome.set(enabled);
+    }
+
+    pub(super) fn set_controlled_peer(&self, peer: Option<String>) {
+        let changed = *self.controlled_peer.borrow() != peer;
+        *self.controlled_peer.borrow_mut() = peer;
+        if changed {
+            self.layout();
+        }
+        let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
+    }
+
+    pub(super) fn set_more_tools_open(&self, open: bool) {
+        let changed = self.more_tools_open.get() != open;
+        self.more_tools_open.set(open);
+        if changed {
+            self.layout();
+        }
+        let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
+    }
+
+    pub(super) fn is_more_tools_open(&self) -> bool {
+        self.more_tools_open.get()
+    }
+
+    pub(super) fn toggle_banner_collapsed(&self) {
+        self.banner_collapsed.set(!self.banner_collapsed.get());
+        let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
+    }
+
+    pub(super) fn set_hovered_caption(&self, hovered: Option<CaptionButton>) {
+        if self.hovered_caption.replace(hovered) != hovered {
+            let client = self.client_rect();
+            let header = RECT { left: 0, top: 0, right: client.right, bottom: self.theme.borrow().scale(44) };
+            let _ = unsafe { InvalidateRect(Some(self.window), Some(&header), false) };
+        }
+    }
+
+    pub(super) fn titlebar_height(&self) -> i32 {
+        self.theme.borrow().scale(46)
+    }
+
+    pub(super) fn interactive_titlebar_rects(&self) -> Vec<RECT> {
+        let client = self.client_rect();
+        let theme = self.theme.borrow();
+        let mut rects = Vec::new();
+        if self.custom_chrome.get() {
+            rects.extend_from_slice(&caption_button_rects(&client, &theme, true));
+        }
+        rects.extend_from_slice(&self.topbar_icon_rects(&theme, client));
+        if let Some(more) = self.topbar_more_rect(&theme, client) {
+            rects.push(more);
+        }
+        rects
+    }
+
+    fn topbar_title(&self) -> String {
+        if self.page.get() == Page::Detail {
+            let text = self.control_text(DETAIL_HEADING);
+            if !text.is_empty() {
+                return text;
+            }
+        }
+        self.page.get().crumb().to_string()
+    }
+
+    fn control_text(&self, id: usize) -> String {
+        let Some(hwnd) = unsafe { GetDlgItem(Some(self.window), id as i32) }.ok() else {
+            return String::new();
+        };
+        let mut buf = [0u16; 128];
+        let len = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
+        String::from_utf16_lossy(&buf[..len])
+    }
+
+    fn topbar_more_rect(&self, theme: &Theme, client: RECT) -> Option<RECT> {
+        if self.page.get() != Page::Detail {
+            return None;
+        }
+        let sidebar = Self::sidebar_width(theme, client.right);
+        let title = self.topbar_title();
+        let pill_right = sidebar + theme.scale(84);
+        let title_w = (title.chars().count() as i32 * theme.scale(9)).clamp(theme.scale(48), theme.scale(180));
+        let left = pill_right + theme.scale(14) + title_w;
+        Some(RECT { left, top: theme.scale(9), right: left + theme.scale(28), bottom: theme.scale(37) })
+    }
+
+    fn topbar_icon_rects(&self, theme: &Theme, client: RECT) -> [RECT; 4] {
+        let cap_w = if self.custom_chrome.get() { theme.scale(126) } else { theme.scale(16) };
+        let btn_w = theme.scale(32);
+        let btn_h = theme.scale(28);
+        let gap = theme.scale(4);
+        let top = theme.scale(9);
+        let right_edge = client.right - cap_w - theme.scale(8);
+        let mut out = [RECT::default(); 4];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let r = right_edge - (3 - i) as i32 * (btn_w + gap);
+            *slot = RECT { left: r - btn_w, top, right: r, bottom: top + btn_h };
+        }
+        out
+    }
+
+    fn banner_rect(&self, theme: &Theme, client: RECT) -> Option<RECT> {
+        if self.controlled_peer.borrow().is_none() {
+            return None;
+        }
+        let sidebar = Self::sidebar_width(theme, client.right);
+        let top = theme.scale(46);
+        let h = if self.banner_collapsed.get() { theme.scale(24) } else { theme.scale(38) };
+        Some(RECT { left: sidebar, top, right: client.right, bottom: top + h })
+    }
+
+    fn more_tools_modal_rect(&self, theme: &Theme, client: RECT) -> RECT {
+        let w = theme.scale(460).min(client.right - theme.scale(48));
+        let h = theme.scale(370).min(client.bottom - theme.scale(48));
+        let left = (client.right - w) / 2;
+        let top = (client.bottom - h) / 2;
+        RECT { left, top, right: left + w, bottom: top + h }
+    }
+
+    pub(super) fn hit_test_chrome(&self, point: POINT) -> Option<MainChromeAction> {
+        let client = self.client_rect();
+        let theme = self.theme.borrow();
+        if self.more_tools_open.get() {
+            let modal = self.more_tools_modal_rect(&theme, client);
+            if !contains(&modal, point) {
+                return Some(MainChromeAction::CloseMoreTools);
+            }
+            let close_btn = RECT {
+                left: modal.right - theme.scale(84),
+                top: modal.bottom - theme.scale(42),
+                right: modal.right - theme.scale(16),
+                bottom: modal.bottom - theme.scale(14),
+            };
+            if contains(&close_btn, point) {
+                return Some(MainChromeAction::CloseMoreTools);
+            }
+            let pad = theme.scale(18);
+            let gap = theme.scale(10);
+            let col_w = (modal.right - modal.left - 2 * pad - gap) / 2;
+            let row_h = theme.scale(54);
+            let start_y = modal.top + theme.scale(66);
+            for i in 0..8 {
+                let col = (i % 2) as i32;
+                let row = (i / 2) as i32;
+                let r = RECT {
+                    left: modal.left + pad + col * (col_w + gap),
+                    top: start_y + row * (row_h + gap),
+                    right: modal.left + pad + col * (col_w + gap) + col_w,
+                    bottom: start_y + row * (row_h + gap) + row_h,
+                };
+                if contains(&r, point) {
+                    return Some(MainChromeAction::MoreTool(i));
+                }
+            }
+            return None;
+        }
+        if self.custom_chrome.get()
+            && let Some(cap) = caption_button_at(point, &client, &theme, true)
+        {
+            return Some(MainChromeAction::Caption(cap));
+        }
+        if let Some(more) = self.topbar_more_rect(&theme, client)
+            && contains(&more, point)
+        {
+            return Some(MainChromeAction::TopMoreMenu);
+        }
+        let icons = self.topbar_icon_rects(&theme, client);
+        for (i, rect) in icons.iter().enumerate() {
+            if contains(rect, point) {
+                return Some(match i {
+                    0 => MainChromeAction::TopFiles,
+                    1 => MainChromeAction::TopNotifications,
+                    2 => MainChromeAction::TopAccount,
+                    _ => MainChromeAction::TopSettings,
+                });
+            }
+        }
+        if let Some(banner) = self.banner_rect(&theme, client)
+            && contains(&banner, point)
+        {
+            let chevron = RECT { left: banner.right - theme.scale(34), top: banner.top, right: banner.right - theme.scale(8), bottom: banner.bottom };
+            if contains(&chevron, point) {
+                return Some(MainChromeAction::ToggleBanner);
+            }
+            let disc = RECT {
+                left: banner.right - theme.scale(148),
+                top: banner.top + theme.scale(6),
+                right: banner.right - theme.scale(40),
+                bottom: banner.bottom - theme.scale(6),
+            };
+            if contains(&disc, point) {
+                return Some(MainChromeAction::DisconnectControlled);
+            }
+        }
+        if self.page.get() == Page::Detail
+            && self.options.get() == DetailOptions::Overview
+            && let Some((_, image)) = self.preview_rect(&theme, client)
+        {
+            let bar = RECT { left: image.left, top: image.bottom, right: image.right, bottom: image.bottom + theme.scale(48) };
+            if contains(&bar, point) {
+                let slot_w = (bar.right - bar.left) / 5;
+                let idx = ((point.x - bar.left) / slot_w.max(1)).clamp(0, 4);
+                return Some(match idx {
+                    0 => MainChromeAction::QuickFileTransfer,
+                    1 => MainChromeAction::QuickViewOnly,
+                    2 => MainChromeAction::QuickTerminal,
+                    3 => MainChromeAction::QuickPortMapping,
+                    _ => MainChromeAction::ToggleMoreTools,
+                });
+            }
+            let launch = RECT {
+                left: image.left,
+                top: bar.bottom + theme.scale(42),
+                right: image.right,
+                bottom: (bar.bottom + theme.scale(122)).min(client.bottom - theme.scale(14)),
+            };
+            if contains(&launch, point) {
+                return Some(MainChromeAction::QuickLaunchAdd);
+            }
+        }
+        None
+    }
+
     pub(super) fn paint(&self) {
         let mut paint = PAINTSTRUCT::default();
         let dc = unsafe { BeginPaint(self.window, &mut paint) };
@@ -1757,18 +2025,143 @@ impl Workspace {
         let client = self.client_rect();
         theme.fill(dc, &client, Surface::Canvas);
         let sidebar = Self::sidebar_width(&theme, client.right);
-        let inset = theme.scale(6);
-        theme.sidebar(dc, &RECT { left: inset, top: inset, right: sidebar - inset, bottom: client.bottom - inset });
-        theme.app_mark(dc, theme.scale(20), theme.scale(19));
-        theme.sharing_indicator(dc, theme.scale(21), client.bottom - theme.scale(29), self.sharing_active.get());
-        for line in [client.bottom - theme.scale(237), client.bottom - theme.scale(44)] {
-            theme.fill(dc, &RECT { left: theme.scale(18), top: line, right: sidebar - theme.scale(18), bottom: line + 1 }, Surface::Hairline);
+        theme.draw_sidebar_flush(dc, sidebar, client.bottom);
+        // Sidebar top: "我的设备" collapsible group header
+        let hdr_y = theme.scale(15);
+        theme.draw_icon(dc, NavigationIcon::Computer, theme.scale(16), hdr_y + theme.scale(3), theme.color(TextTone::Secondary));
+        let mut sb_hdr: Vec<u16> = "我的设备".encode_utf16().collect();
+        let mut sb_hdr_r = RECT { left: theme.scale(38), top: hdr_y, right: sidebar - theme.scale(34), bottom: hdr_y + theme.scale(22) };
+        unsafe {
+            let saved = windows::Win32::Graphics::Gdi::SaveDC(dc);
+            windows::Win32::Graphics::Gdi::SelectObject(dc, theme.font(FontRole::Emphasis).into());
+            windows::Win32::Graphics::Gdi::SetTextColor(dc, theme.color(TextTone::Ink));
+            windows::Win32::Graphics::Gdi::SetBkMode(dc, windows::Win32::Graphics::Gdi::TRANSPARENT);
+            windows::Win32::Graphics::Gdi::DrawTextW(
+                dc,
+                &mut sb_hdr,
+                &mut sb_hdr_r,
+                windows::Win32::Graphics::Gdi::DT_LEFT
+                    | windows::Win32::Graphics::Gdi::DT_SINGLELINE
+                    | windows::Win32::Graphics::Gdi::DT_VCENTER
+                    | windows::Win32::Graphics::Gdi::DT_NOPREFIX,
+            );
+            let _ = windows::Win32::Graphics::Gdi::RestoreDC(dc, saved);
         }
+        theme.draw_icon(dc, NavigationIcon::ChevronUp, sidebar - theme.scale(26), hdr_y + theme.scale(4), theme.color(TextTone::Muted));
+        // Single hairline above bottom 4 fixed navigation items
+        let nav_line = client.bottom - theme.scale(174);
+        theme.fill(dc, &RECT { left: theme.scale(12), top: nav_line, right: sidebar - theme.scale(12), bottom: nav_line + 1 }, Surface::Hairline);
         let (left, width) = Self::page_geometry(&theme, client.right);
         let page = self.page.get();
-        let header = theme.scale(34);
-        theme.fill(dc, &RECT { left: sidebar, right: client.right, bottom: header, ..Default::default() }, Surface::Card);
+        let header = theme.scale(46);
+        theme.fill(dc, &RECT { left: sidebar, right: client.right, bottom: header, ..Default::default() }, Surface::Canvas);
         theme.fill(dc, &RECT { left: sidebar, top: header, right: client.right, bottom: header + 1 }, Surface::Hairline);
+        // Topbar left: dark green-dot online/offline pill + current device/page title + more menu
+        let online = if page == Page::Detail { true } else { self.sharing_active.get() };
+        let pill = RECT { left: sidebar + theme.scale(20), top: theme.scale(11), right: sidebar + theme.scale(84), bottom: theme.scale(35) };
+        theme.draw_online_pill(dc, &pill, online, if online { "在线" } else { "离线" });
+        let title_text = self.topbar_title();
+        let mut title_w: Vec<u16> = title_text.encode_utf16().collect();
+        let mut title_r = RECT { left: pill.right + theme.scale(12), top: 0, right: client.right - theme.scale(280), bottom: header };
+        unsafe {
+            let saved = windows::Win32::Graphics::Gdi::SaveDC(dc);
+            windows::Win32::Graphics::Gdi::SelectObject(dc, theme.font(FontRole::SectionTitle).into());
+            windows::Win32::Graphics::Gdi::SetTextColor(dc, theme.color(TextTone::Ink));
+            windows::Win32::Graphics::Gdi::SetBkMode(dc, windows::Win32::Graphics::Gdi::TRANSPARENT);
+            windows::Win32::Graphics::Gdi::DrawTextW(
+                dc,
+                &mut title_w,
+                &mut title_r,
+                windows::Win32::Graphics::Gdi::DT_LEFT
+                    | windows::Win32::Graphics::Gdi::DT_SINGLELINE
+                    | windows::Win32::Graphics::Gdi::DT_VCENTER
+                    | windows::Win32::Graphics::Gdi::DT_END_ELLIPSIS
+                    | windows::Win32::Graphics::Gdi::DT_NOPREFIX,
+            );
+            let _ = windows::Win32::Graphics::Gdi::RestoreDC(dc, saved);
+        }
+        if let Some(more) = self.topbar_more_rect(&theme, client) {
+            theme.draw_icon(
+                dc,
+                NavigationIcon::MoreVertical,
+                (more.left + more.right - theme.scale(14)) / 2,
+                (more.top + more.bottom - theme.scale(14)) / 2,
+                theme.color(TextTone::Muted),
+            );
+        }
+        let top_icons = self.topbar_icon_rects(&theme, client);
+        let top_glyphs = [NavigationIcon::Folder, NavigationIcon::Bell, NavigationIcon::Account, NavigationIcon::Menu];
+        let controlled = self.controlled_peer.borrow().is_some();
+        for (i, rect) in top_icons.iter().enumerate() {
+            let icon_x = (rect.left + rect.right - theme.scale(14)) / 2;
+            let icon_y = (rect.top + rect.bottom - theme.scale(14)) / 2;
+            theme.draw_icon(dc, top_glyphs[i], icon_x, icon_y, theme.color(TextTone::Secondary));
+            if i == 1 && controlled {
+                theme.dot(dc, rect.right - theme.scale(7), rect.top + theme.scale(7), theme.scale(6), theme.primary_color());
+            }
+        }
+        if self.custom_chrome.get() {
+            let maximized = unsafe { IsZoomed(self.window).as_bool() };
+            theme.draw_caption_buttons(dc, &client, self.hovered_caption.get(), maximized, true, Surface::Canvas);
+        }
+        if let Some(banner) = self.banner_rect(&theme, client) {
+            let (bg, border) = theme.banner_colors();
+            theme.draw_solid_rect(dc, &banner, bg);
+            theme.draw_solid_rect(dc, &RECT { left: banner.left, top: banner.bottom - 1, right: banner.right, bottom: banner.bottom }, border);
+            let peer = self.controlled_peer.borrow();
+            let peer_name = peer.as_deref().unwrap_or("");
+            let cy = (banner.top + banner.bottom) / 2;
+            theme.draw_icon(dc, NavigationIcon::Computer, banner.left + theme.scale(18), cy - theme.scale(7), theme.primary_color());
+            let msg = if peer_name.is_empty() {
+                "被控中 · 本机正在被远程控制".to_string()
+            } else {
+                format!("被控中 · 本机正在控制此电脑 · {peer_name}")
+            };
+            let mut text: Vec<u16> = msg.encode_utf16().collect();
+            let mut tr = RECT { left: banner.left + theme.scale(40), top: banner.top, right: banner.right - theme.scale(160), bottom: banner.bottom };
+            unsafe {
+                let saved = windows::Win32::Graphics::Gdi::SaveDC(dc);
+                windows::Win32::Graphics::Gdi::SelectObject(dc, theme.font(FontRole::Emphasis).into());
+                windows::Win32::Graphics::Gdi::SetTextColor(dc, theme.primary_color());
+                windows::Win32::Graphics::Gdi::SetBkMode(dc, windows::Win32::Graphics::Gdi::TRANSPARENT);
+                windows::Win32::Graphics::Gdi::DrawTextW(
+                    dc,
+                    &mut text,
+                    &mut tr,
+                    windows::Win32::Graphics::Gdi::DT_LEFT
+                        | windows::Win32::Graphics::Gdi::DT_SINGLELINE
+                        | windows::Win32::Graphics::Gdi::DT_VCENTER
+                        | windows::Win32::Graphics::Gdi::DT_END_ELLIPSIS,
+                );
+                let _ = windows::Win32::Graphics::Gdi::RestoreDC(dc, saved);
+            }
+            if !self.banner_collapsed.get() {
+                let disc = RECT {
+                    left: banner.right - theme.scale(148),
+                    top: banner.top + theme.scale(6),
+                    right: banner.right - theme.scale(40),
+                    bottom: banner.bottom - theme.scale(6),
+                };
+                theme.draw_round_box(dc, &disc, 6, theme.surface_color(Surface::Card), border);
+                let mut dtext: Vec<u16> = "断开所有远控".encode_utf16().collect();
+                let mut dr = disc;
+                unsafe {
+                    let saved = windows::Win32::Graphics::Gdi::SaveDC(dc);
+                    windows::Win32::Graphics::Gdi::SelectObject(dc, theme.font(FontRole::Small).into());
+                    windows::Win32::Graphics::Gdi::SetTextColor(dc, theme.color(TextTone::Ink));
+                    windows::Win32::Graphics::Gdi::SetBkMode(dc, windows::Win32::Graphics::Gdi::TRANSPARENT);
+                    windows::Win32::Graphics::Gdi::DrawTextW(
+                        dc,
+                        &mut dtext,
+                        &mut dr,
+                        windows::Win32::Graphics::Gdi::DT_CENTER | windows::Win32::Graphics::Gdi::DT_SINGLELINE | windows::Win32::Graphics::Gdi::DT_VCENTER,
+                    );
+                    let _ = windows::Win32::Graphics::Gdi::RestoreDC(dc, saved);
+                }
+            }
+            let chev = if self.banner_collapsed.get() { NavigationIcon::ChevronDown } else { NavigationIcon::ChevronUp };
+            theme.draw_icon(dc, chev, banner.right - theme.scale(28), cy - theme.scale(7), theme.color(TextTone::Secondary));
+        }
         if page.is_sharing() || page.is_settings() || page.is_network() {
             let top = theme.scale(if page.is_settings() { 84 } else { 73 });
             theme.fill(dc, &RECT { left, top, right: left + width, bottom: top + 1 }, Surface::Hairline);
@@ -1805,19 +2198,122 @@ impl Workspace {
             Page::Devices | Page::ManageRecords => {}
             Page::Detail => {
                 if let Some((_, image)) = self.preview_rect(&theme, client) {
-                    let at = |offset| image.bottom + theme.scale(offset);
-                    box_at(Area::Page(page), at(-12), at(45));
-                    for index in 1..3 {
-                        let (slot, _) = HomeGrid::slot(width, theme.scale(6), theme.scale(8), index, 3);
-                        let x = left + slot - theme.scale(4);
-                        theme.fill(dc, &RECT { left: x, top: at(13), right: x + 1, bottom: at(32) }, Surface::Hairline);
-                    }
-                    box_at(Area::Page(page), at(86), at(214));
                     if self.options.get() == DetailOptions::Overview {
-                        for top in [at(118), at(150), at(182)] {
-                            let margin = theme.scale(14);
-                            theme.fill(dc, &RECT { left: left + margin, top, right: left + width - margin, bottom: top + 1 }, Surface::Hairline);
+                        let bar_h = theme.scale(48);
+                        let bar = RECT { left: image.left, top: image.bottom, right: image.right, bottom: image.bottom + bar_h };
+                        theme.draw_round_box(
+                            dc,
+                            &RECT { left: image.left, top: image.bottom - theme.scale(12), right: image.right, bottom: bar.bottom },
+                            12,
+                            theme.surface_color(Surface::Card),
+                            theme.surface_color(Surface::Hairline),
+                        );
+                        theme.fill(dc, &RECT { left: image.left + 1, top: image.bottom, right: image.right - 1, bottom: image.bottom + 1 }, Surface::Hairline);
+                        let slots: [(NavigationIcon, &str); 5] = [
+                            (NavigationIcon::Folder, "文件传输"),
+                            (NavigationIcon::PlayBox, "观看模式"),
+                            (NavigationIcon::Terminal, "终端"),
+                            (NavigationIcon::Network, "端口映射"),
+                            (NavigationIcon::Devices, ""),
+                        ];
+                        let slot_w = (bar.right - bar.left) / 5;
+                        for (i, (icon, label)) in slots.iter().enumerate() {
+                            let sl = bar.left + i as i32 * slot_w;
+                            let sr = if i == 4 { bar.right } else { sl + slot_w };
+                            if i > 0 {
+                                theme.fill(
+                                    dc,
+                                    &RECT { left: sl, top: bar.top + theme.scale(12), right: sl + 1, bottom: bar.bottom - theme.scale(12) },
+                                    Surface::Hairline,
+                                );
+                            }
+                            let cy = (bar.top + bar.bottom) / 2;
+                            if label.is_empty() {
+                                theme.draw_icon(dc, *icon, (sl + sr - theme.scale(14)) / 2, cy - theme.scale(7), theme.color(TextTone::Secondary));
+                            } else {
+                                let cx = (sl + sr) / 2;
+                                theme.draw_icon(dc, *icon, cx - theme.scale(36), cy - theme.scale(7), theme.color(TextTone::Secondary));
+                                let mut wlabel: Vec<u16> = label.encode_utf16().collect();
+                                let mut lr = RECT { left: cx - theme.scale(16), top: bar.top, right: sr - theme.scale(4), bottom: bar.bottom };
+                                unsafe {
+                                    let saved = windows::Win32::Graphics::Gdi::SaveDC(dc);
+                                    windows::Win32::Graphics::Gdi::SelectObject(dc, theme.font(FontRole::Body).into());
+                                    windows::Win32::Graphics::Gdi::SetTextColor(dc, theme.color(TextTone::Ink));
+                                    windows::Win32::Graphics::Gdi::SetBkMode(dc, windows::Win32::Graphics::Gdi::TRANSPARENT);
+                                    windows::Win32::Graphics::Gdi::DrawTextW(
+                                        dc,
+                                        &mut wlabel,
+                                        &mut lr,
+                                        windows::Win32::Graphics::Gdi::DT_LEFT
+                                            | windows::Win32::Graphics::Gdi::DT_SINGLELINE
+                                            | windows::Win32::Graphics::Gdi::DT_VCENTER
+                                            | windows::Win32::Graphics::Gdi::DT_NOPREFIX,
+                                    );
+                                    let _ = windows::Win32::Graphics::Gdi::RestoreDC(dc, saved);
+                                }
+                            }
                         }
+                        // "应用快速启动" section with dashed white card + centered "+ 添加"
+                        let ql_title_y = bar.bottom + theme.scale(18);
+                        let mut ql_hdr: Vec<u16> = "应用快速启动".encode_utf16().collect();
+                        let mut ql_hdr_r = RECT { left: image.left, top: ql_title_y, right: image.right, bottom: ql_title_y + theme.scale(22) };
+                        unsafe {
+                            let saved = windows::Win32::Graphics::Gdi::SaveDC(dc);
+                            windows::Win32::Graphics::Gdi::SelectObject(dc, theme.font(FontRole::Emphasis).into());
+                            windows::Win32::Graphics::Gdi::SetTextColor(dc, theme.color(TextTone::Ink));
+                            windows::Win32::Graphics::Gdi::SetBkMode(dc, windows::Win32::Graphics::Gdi::TRANSPARENT);
+                            windows::Win32::Graphics::Gdi::DrawTextW(
+                                dc,
+                                &mut ql_hdr,
+                                &mut ql_hdr_r,
+                                windows::Win32::Graphics::Gdi::DT_LEFT
+                                    | windows::Win32::Graphics::Gdi::DT_SINGLELINE
+                                    | windows::Win32::Graphics::Gdi::DT_NOPREFIX,
+                            );
+                            let _ = windows::Win32::Graphics::Gdi::RestoreDC(dc, saved);
+                        }
+                        let ql_card = RECT {
+                            left: image.left,
+                            top: bar.bottom + theme.scale(42),
+                            right: image.right,
+                            bottom: (bar.bottom + theme.scale(122)).min(client.bottom - theme.scale(14)),
+                        };
+                        if ql_card.bottom - ql_card.top >= theme.scale(44) {
+                            theme.draw_dashed_card(dc, &ql_card, 12);
+                            let qcx = (ql_card.left + ql_card.right) / 2;
+                            let qcy = (ql_card.top + ql_card.bottom) / 2;
+                            let plus_r =
+                                RECT { left: qcx - theme.scale(13), top: qcy - theme.scale(22), right: qcx + theme.scale(13), bottom: qcy + theme.scale(4) };
+                            theme.draw_round_box(dc, &plus_r, 13, theme.surface_color(Surface::Inset), theme.surface_color(Surface::Hairline));
+                            theme.draw_icon(dc, NavigationIcon::Add, qcx - theme.scale(7), qcy - theme.scale(16), theme.color(TextTone::Secondary));
+                            let mut add_w: Vec<u16> = "添加".encode_utf16().collect();
+                            let mut add_r =
+                                RECT { left: qcx - theme.scale(36), top: qcy + theme.scale(7), right: qcx + theme.scale(36), bottom: qcy + theme.scale(25) };
+                            unsafe {
+                                let saved = windows::Win32::Graphics::Gdi::SaveDC(dc);
+                                windows::Win32::Graphics::Gdi::SelectObject(dc, theme.font(FontRole::Small).into());
+                                windows::Win32::Graphics::Gdi::SetTextColor(dc, theme.color(TextTone::Muted));
+                                windows::Win32::Graphics::Gdi::SetBkMode(dc, windows::Win32::Graphics::Gdi::TRANSPARENT);
+                                windows::Win32::Graphics::Gdi::DrawTextW(
+                                    dc,
+                                    &mut add_w,
+                                    &mut add_r,
+                                    windows::Win32::Graphics::Gdi::DT_CENTER
+                                        | windows::Win32::Graphics::Gdi::DT_SINGLELINE
+                                        | windows::Win32::Graphics::Gdi::DT_NOPREFIX,
+                                );
+                                let _ = windows::Win32::Graphics::Gdi::RestoreDC(dc, saved);
+                            }
+                        }
+                    } else {
+                        let at = |offset| image.bottom + theme.scale(offset);
+                        box_at(Area::Page(page), at(-12), at(45));
+                        for index in 1..3 {
+                            let (slot, _) = HomeGrid::slot(width, theme.scale(6), theme.scale(8), index, 3);
+                            let x = left + slot - theme.scale(4);
+                            theme.fill(dc, &RECT { left: x, top: at(13), right: x + 1, bottom: at(32) }, Surface::Hairline);
+                        }
+                        box_at(Area::Page(page), at(86), at(214));
                     }
                 }
             }
@@ -1918,8 +2414,122 @@ impl Workspace {
             theme.device_cover(dc, &image, L::device_art.text());
         }
         self.paint_field_frames(dc, &theme);
+        if self.more_tools_open.get() {
+            self.paint_more_tools_modal(dc, &theme, client);
+        }
         unsafe {
             let _ = EndPaint(self.window, &paint);
+        }
+    }
+
+    fn paint_more_tools_modal(&self, dc: HDC, theme: &Theme, client: RECT) {
+        let modal = self.more_tools_modal_rect(theme, client);
+        theme.draw_round_box(dc, &modal, 12, theme.surface_color(Surface::Card), theme.surface_color(Surface::Hairline));
+        let pad = theme.scale(18);
+        let mut title: Vec<u16> = "更多工具".encode_utf16().collect();
+        let mut title_r = RECT { left: modal.left + pad, top: modal.top + theme.scale(16), right: modal.right - pad, bottom: modal.top + theme.scale(40) };
+        let mut sub: Vec<u16> = "所有常用远控与网络工具均集中于此".encode_utf16().collect();
+        let mut sub_r = RECT { left: modal.left + pad, top: modal.top + theme.scale(40), right: modal.right - pad, bottom: modal.top + theme.scale(58) };
+        unsafe {
+            let saved = windows::Win32::Graphics::Gdi::SaveDC(dc);
+            windows::Win32::Graphics::Gdi::SetBkMode(dc, windows::Win32::Graphics::Gdi::TRANSPARENT);
+            windows::Win32::Graphics::Gdi::SelectObject(dc, theme.font(FontRole::SectionTitle).into());
+            windows::Win32::Graphics::Gdi::SetTextColor(dc, theme.color(TextTone::Ink));
+            windows::Win32::Graphics::Gdi::DrawTextW(
+                dc,
+                &mut title,
+                &mut title_r,
+                windows::Win32::Graphics::Gdi::DT_LEFT | windows::Win32::Graphics::Gdi::DT_SINGLELINE,
+            );
+            windows::Win32::Graphics::Gdi::SelectObject(dc, theme.font(FontRole::Small).into());
+            windows::Win32::Graphics::Gdi::SetTextColor(dc, theme.color(TextTone::Muted));
+            windows::Win32::Graphics::Gdi::DrawTextW(
+                dc,
+                &mut sub,
+                &mut sub_r,
+                windows::Win32::Graphics::Gdi::DT_LEFT | windows::Win32::Graphics::Gdi::DT_SINGLELINE,
+            );
+            let _ = windows::Win32::Graphics::Gdi::RestoreDC(dc, saved);
+        }
+        let items: [(NavigationIcon, &str, &str); 8] = [
+            (NavigationIcon::Devices, "屏幕墙", "同时监看多台设备画面"),
+            (NavigationIcon::Wifi, "局域网扫描", "发现同网段在线主机"),
+            (NavigationIcon::Account, "设备 ID 连接", "输入 9 位设备 ID 快速连接"),
+            (NavigationIcon::Wake, "远程唤醒 (WOL)", "发送魔术包唤醒局域网主机"),
+            (NavigationIcon::Speed, "线路测速", "检测直连与中继链路延迟"),
+            (NavigationIcon::Options, "连接选项", "调整画质、编解码与输入模式"),
+            (NavigationIcon::Add, "新建连接", "手动填写地址与端口连接"),
+            (NavigationIcon::Ready, "连接前就绪状态", "检查远端权限与可用状态"),
+        ];
+        let gap = theme.scale(10);
+        let col_w = (modal.right - modal.left - 2 * pad - gap) / 2;
+        let row_h = theme.scale(54);
+        let start_y = modal.top + theme.scale(66);
+        for (i, (icon, label, desc)) in items.iter().enumerate() {
+            let col = (i % 2) as i32;
+            let row = (i / 2) as i32;
+            let r = RECT {
+                left: modal.left + pad + col * (col_w + gap),
+                top: start_y + row * (row_h + gap),
+                right: modal.left + pad + col * (col_w + gap) + col_w,
+                bottom: start_y + row * (row_h + gap) + row_h,
+            };
+            theme.draw_round_box(dc, &r, 8, theme.surface_color(Surface::Inset), theme.surface_color(Surface::Hairline));
+            let badge = RECT { left: r.left + theme.scale(10), top: r.top + theme.scale(12), right: r.left + theme.scale(40), bottom: r.top + theme.scale(42) };
+            let (kfill, kink) = theme.keycap_colors();
+            theme.draw_round_box(dc, &badge, 7, kfill, kfill);
+            theme.draw_icon(dc, *icon, badge.left + theme.scale(8), badge.top + theme.scale(8), kink);
+            let mut ltext: Vec<u16> = label.encode_utf16().collect();
+            let mut lr =
+                RECT { left: badge.right + theme.scale(10), top: r.top + theme.scale(10), right: r.right - theme.scale(8), bottom: r.top + theme.scale(28) };
+            let mut dtext: Vec<u16> = desc.encode_utf16().collect();
+            let mut dr =
+                RECT { left: badge.right + theme.scale(10), top: r.top + theme.scale(28), right: r.right - theme.scale(8), bottom: r.bottom - theme.scale(6) };
+            unsafe {
+                let saved = windows::Win32::Graphics::Gdi::SaveDC(dc);
+                windows::Win32::Graphics::Gdi::SetBkMode(dc, windows::Win32::Graphics::Gdi::TRANSPARENT);
+                windows::Win32::Graphics::Gdi::SelectObject(dc, theme.font(FontRole::Emphasis).into());
+                windows::Win32::Graphics::Gdi::SetTextColor(dc, theme.color(TextTone::Ink));
+                windows::Win32::Graphics::Gdi::DrawTextW(
+                    dc,
+                    &mut ltext,
+                    &mut lr,
+                    windows::Win32::Graphics::Gdi::DT_LEFT | windows::Win32::Graphics::Gdi::DT_SINGLELINE | windows::Win32::Graphics::Gdi::DT_END_ELLIPSIS,
+                );
+                windows::Win32::Graphics::Gdi::SelectObject(dc, theme.font(FontRole::Small).into());
+                windows::Win32::Graphics::Gdi::SetTextColor(dc, theme.color(TextTone::Muted));
+                windows::Win32::Graphics::Gdi::DrawTextW(
+                    dc,
+                    &mut dtext,
+                    &mut dr,
+                    windows::Win32::Graphics::Gdi::DT_LEFT | windows::Win32::Graphics::Gdi::DT_SINGLELINE | windows::Win32::Graphics::Gdi::DT_END_ELLIPSIS,
+                );
+                let _ = windows::Win32::Graphics::Gdi::RestoreDC(dc, saved);
+            }
+        }
+        let footer_y = modal.bottom - theme.scale(52);
+        theme.fill(dc, &RECT { left: modal.left, top: footer_y, right: modal.right, bottom: footer_y + 1 }, Surface::Hairline);
+        let close_btn = RECT {
+            left: modal.right - theme.scale(84),
+            top: modal.bottom - theme.scale(42),
+            right: modal.right - theme.scale(16),
+            bottom: modal.bottom - theme.scale(14),
+        };
+        theme.draw_round_box(dc, &close_btn, 6, theme.surface_color(Surface::Inset), theme.surface_color(Surface::Hairline));
+        let mut ctext: Vec<u16> = "关闭".encode_utf16().collect();
+        let mut cr = close_btn;
+        unsafe {
+            let saved = windows::Win32::Graphics::Gdi::SaveDC(dc);
+            windows::Win32::Graphics::Gdi::SetBkMode(dc, windows::Win32::Graphics::Gdi::TRANSPARENT);
+            windows::Win32::Graphics::Gdi::SelectObject(dc, theme.font(FontRole::Body).into());
+            windows::Win32::Graphics::Gdi::SetTextColor(dc, theme.color(TextTone::Ink));
+            windows::Win32::Graphics::Gdi::DrawTextW(
+                dc,
+                &mut ctext,
+                &mut cr,
+                windows::Win32::Graphics::Gdi::DT_CENTER | windows::Win32::Graphics::Gdi::DT_SINGLELINE | windows::Win32::Graphics::Gdi::DT_VCENTER,
+            );
+            let _ = windows::Win32::Graphics::Gdi::RestoreDC(dc, saved);
         }
     }
 
@@ -2075,6 +2685,40 @@ impl Workspace {
             theme.device_cover(item.hDC, &image, L::device_art.text());
         }
         theme.draw_button(item, button);
+        if item.CtlID as usize == NAV_SHARING {
+            let badge = if self.controlled_peer.borrow().is_some() {
+                Some(("被控中", TextTone::Accent))
+            } else if self.sharing_active.get() {
+                Some(("已开启", TextTone::Emerald))
+            } else {
+                None
+            };
+            if let Some((text, tone)) = badge {
+                let mut wide: Vec<u16> = text.encode_utf16().collect();
+                let mut rect = RECT {
+                    left: item.rcItem.right - theme.scale(58),
+                    top: item.rcItem.top,
+                    right: item.rcItem.right - theme.scale(10),
+                    bottom: item.rcItem.bottom,
+                };
+                unsafe {
+                    let saved = windows::Win32::Graphics::Gdi::SaveDC(item.hDC);
+                    windows::Win32::Graphics::Gdi::SelectObject(item.hDC, theme.font(FontRole::Small).into());
+                    windows::Win32::Graphics::Gdi::SetTextColor(item.hDC, theme.color(tone));
+                    windows::Win32::Graphics::Gdi::SetBkMode(item.hDC, windows::Win32::Graphics::Gdi::TRANSPARENT);
+                    windows::Win32::Graphics::Gdi::DrawTextW(
+                        item.hDC,
+                        &mut wide,
+                        &mut rect,
+                        windows::Win32::Graphics::Gdi::DT_RIGHT
+                            | windows::Win32::Graphics::Gdi::DT_SINGLELINE
+                            | windows::Win32::Graphics::Gdi::DT_VCENTER
+                            | windows::Win32::Graphics::Gdi::DT_NOPREFIX,
+                    );
+                    let _ = windows::Win32::Graphics::Gdi::RestoreDC(item.hDC, saved);
+                }
+            }
+        }
         true
     }
 

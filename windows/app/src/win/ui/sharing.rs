@@ -42,6 +42,7 @@ impl Main {
         self.update_host_tool_indicator();
         self.set_text(HOST_STATUS, status);
         self.refresh_sharing_summary();
+        self.sync_controlled_banner();
         self.updater.observe_remote_sessions(self.host_activity.connected(), self.viewers.len());
         self.refresh_update_controls();
     }
@@ -329,6 +330,7 @@ impl Main {
                 self.extension_tools.owner = Some(owner);
                 self.update_host_tool_indicator();
                 self.update_session_status(L::viewers_ready.text().into());
+                self.sync_controlled_banner();
                 self.updater.observe_remote_sessions(self.host_activity.connected(), self.viewers.len());
                 self.refresh_update_controls();
             }
@@ -339,6 +341,7 @@ impl Main {
             HostNotice::Session(HostEvent::ViewerIdentity(device)) => {
                 self.viewer_name = Some(device.name);
                 self.show_session_status();
+                self.sync_controlled_banner();
             }
             HostNotice::Annotation(id, Some((bounds, points))) => {
                 if self.annotations.get(&id).is_some_and(|overlay| overlay.bounds() != bounds) {
@@ -401,6 +404,7 @@ impl Main {
                 self.active_display = None;
                 self.refresh_displays();
                 self.set_text(HOST_STATUS, &format!("等待重新连接 · {reason}"));
+                self.sync_controlled_banner();
                 self.updater.observe_remote_sessions(self.host_activity.connected(), self.viewers.len());
                 self.refresh_update_controls();
             }
@@ -680,6 +684,35 @@ impl Main {
     pub(super) fn update_session_status(&mut self, text: String) {
         self.session_status = text;
         self.show_session_status();
+    }
+
+    pub(super) fn sync_controlled_banner(&self) {
+        if self.host_activity.connected() || self.viewer_name.is_some() {
+            self.workspace.set_controlled_peer(Some(self.viewer_name.clone().unwrap_or_default()));
+        } else if let Some((_, history)) = self.viewers.first() {
+            let peer = history
+                .as_ref()
+                .map(|h| {
+                    let name = h.connection.name.trim();
+                    if name.is_empty() { h.connection.address.clone() } else { name.to_string() }
+                })
+                .unwrap_or_else(|| "远端主机".to_string());
+            self.workspace.set_controlled_peer(Some(peer));
+        } else {
+            self.workspace.set_controlled_peer(None);
+        }
+    }
+
+    pub(super) fn disconnect_all_sessions(&mut self) {
+        if self.requested_share.is_some() || self.sharing.is_some() {
+            self.stop_sharing(L::not_sharing.text());
+        }
+        let windows: Vec<HWND> = self.viewers.iter().map(|(viewer, _)| viewer.window).collect();
+        for hwnd in windows {
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        }
+        self.viewers.clear();
+        self.sync_controlled_banner();
     }
 
     pub(super) fn show_session_status(&self) {

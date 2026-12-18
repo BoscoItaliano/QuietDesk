@@ -543,7 +543,10 @@ impl Main {
             self.local_identity.clone(),
             self.auto_reconnect.subscribe(),
         ) {
-            Ok(window) => self.viewers.push((window, Some(ViewerHistory { connection, previous, confirmed: false, account: None }))),
+            Ok(window) => {
+                self.viewers.push((window, Some(ViewerHistory { connection, previous, confirmed: false, account: None })));
+                self.sync_controlled_banner();
+            }
             Err(error) => self.alert(&format!("无法打开远程窗口：{error}")),
         }
     }

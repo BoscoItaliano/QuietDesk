@@ -75,7 +75,6 @@ messages! {
     code_pending: "待配置", "Not configured";
     network: "网络与线路", "Networks";
     account: "账号", "Account";
-    saved_devices: "设备记录", "Saved devices";
     no_saved_devices: "暂无已保存的设备", "No saved devices";
     about: "关于", "About";
     devices_crumb: "设备记录  /  全部设备", "Devices  /  All devices";

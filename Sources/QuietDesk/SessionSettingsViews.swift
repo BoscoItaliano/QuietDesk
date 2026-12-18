@@ -1589,7 +1589,7 @@ private struct ShortcutKeycapRow: View {
     }
 }
 
-private struct ShortcutConfigurationSheet: View {
+struct ShortcutConfigurationSheet: View {
     private enum RecordingTarget: Equatable {
         case newException
         case function(LocalControlShortcut)
