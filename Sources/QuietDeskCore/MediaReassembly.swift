@@ -936,16 +936,18 @@ public final class MediaFrameReassembler {
             guard age >= baseTTL else { return false }
             guard !$0.header.isIDR, $0.receivedCount > 4, active || repairingTail else { return true }
             let progress = $0.lastProgressAt - $0.firstReceivedAt
-            var allowance = baseTTL
+            if age < baseTTL + min(baseTTL, progress) { return false }
+            // Interleaved FEC can deliver a large picture without a single
+            // NACK even when its pacing span exceeds two frame lifetimes.
+            // Earn time from unique shards only. Allow up to 30% parity
+            // and 20% repairs at the local rate, with a finite idle limit.
             let grace = min(0.125, baseTTL / 2)
-            if repairingTail, age >= 2 * baseTTL, now - $0.lastProgressAt < grace, let pacing = limits.udpPacing {
-                // Full-chroma pictures can take longer to pace than one TTL.
-                // Credit only demonstrated progress, capped by local wire cost
-                // and a finite final repair window. Never extend sender retries.
-                let span = Double($0.totalBytes) / pacing.bytesPerSecond
-                allowance += min(grace, max(0, span - baseTTL))
-            }
-            return age >= baseTTL + min(allowance, max(0, progress))
+            guard let pacing = limits.udpPacing, $0.frame == nil,
+                  $0.receivedCount >= MediaBufferLimits.largePredictionFragments,
+                  now - $0.lastProgressAt < grace else { return true }
+            let delivered = Double($0.receivedCount * (MediaFragment.maximumDatagramBytes + 1)) / pacing.bytesPerSecond
+            guard delivered > baseTTL else { return true }
+            return age >= min(1.5, limits.keyFrameTimeToLive, delivered * 1.5 + grace)
         })
             .min(by: { $0.header.frameID < $1.header.frameID }) {
             return invalidate(at: oldest.header)

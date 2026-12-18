@@ -991,6 +991,55 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
         }
     }
 
+    run("Large UDP predictions earn time from delivered bytes even when FEC prevents every NACK") {
+        let first = try frame(1, idr: true)
+        let picture = try frame(2, bytes: 697_081)
+        let parts = try MediaFragment.fragment(frame: picture)
+        for scenario in ["active", "repair", "stalled", "sparse", "duplicate", "hardLimit", "legacy"] {
+            let time = MediaCheckClock()
+            var limits = MediaBufferLimits(frameTimeToLive: 0.25, keyFrameTimeToLive: 5)
+            if scenario != "legacy" {
+                limits.udpPacing = VideoSendPacing(megabits: scenario == "hardLimit" ? 2 : 10)
+            }
+            let receiver = try MediaFrameReassembler(stream: stream, limits: limits, clock: { time.now })
+            _ = try receiver.receive(first)
+            _ = receiver.decoded(first.header, success: true)
+            // At 10 Mbps the data and three parity shards per block span about 610 ms.
+            let span = scenario == "hardLimit" ? 1.65 : scenario == "sparse" ? 4.0 : 0.61
+            let count = scenario == "stalled" ? parts.count * 3 / 4 : parts.count - 1
+            for index in 0..<count {
+                time.now = span * Double(index) / Double(parts.count - 1)
+                _ = try receiver.receive(parts[index], interleaved: true)
+                if receiver.requiresRecovery { break }
+            }
+            if scenario == "stalled" {
+                time.now += 0.060
+                _ = receiver.poll()
+            }
+            if ["stalled", "sparse", "hardLimit", "legacy"].contains(scenario) {
+                try require(receiver.requiresRecovery && receiver.bufferedBytes == 0 && time.now < 1.52,
+                            "Inactive, sparse or unbounded flow retained its frame: \(scenario)")
+                continue
+            }
+            try require(!receiver.requiresRecovery, "Active delivery expired before the last FEC group")
+            if scenario != "active" {
+                time.now = 0.625
+                try require(feedback(receiver.poll(), .nack).first?.missingRanges == [.init(first: UInt16(count), count: 1)],
+                            "A final loss did not get a repair opportunity")
+                if scenario == "duplicate" {
+                    time.now = 0.720
+                    _ = try receiver.receive(parts[0])
+                    time.now = 0.740
+                    try require(feedback(receiver.poll(), .expired).count == 1, "A duplicate extended the last repair")
+                    continue
+                }
+            }
+            time.now = scenario == "active" ? 0.610 : 0.690
+            let output = ready(try receiver.receive(parts.last!, isRepair: scenario == "repair", interleaved: true))
+            try require(output.count == 1 && output[0].packet.avcc == picture.packet.avcc, "Late large frame changed bytes")
+        }
+    }
+
     run("Wholly missing single-fragment P-frame and unknown-flag IDR repair via NACK without epoch stall") {
         let time = MediaCheckClock()
         let receiver = try MediaFrameReassembler(stream: stream, clock: { time.now })
