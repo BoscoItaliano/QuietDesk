@@ -1781,6 +1781,48 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
         }
     }
 
+    run("A third repair just inside the UDP deadline must leave a fourth attempt after a lost NACK burst") {
+        for scenario in ["before", "after", "noFourthCredit", "superseded", "tooEarly", "hardLimit", "highRate", "cooldown"] {
+            let time = MediaCheckClock()
+            var limits = MediaBufferLimits(frameTimeToLive: 0.25, keyFrameTimeToLive: scenario == "hardLimit" ? 0.64 : 5)
+            limits.udpPacing = VideoSendPacing(megabits: scenario == "highRate" ? 5 : 2)
+            let cache = try MediaRetransmissionCache(stream: stream, limits: limits, clock: { time.now })
+            let key = try frame(1, idr: true)
+            _ = try cache.insert(key, deadline: 1)
+            _ = cache.handle(try MediaFeedback(kind: .decoded, header: key.header), estimatedRoundTrip: 0.04)
+            let last = try frame(2, bytes: scenario == "noFourthCredit" ? 24_000 : 41_085)
+            let parts = try cache.insert(last, deadline: 0.432)
+            time.now = 0.379
+            cache.originalsSubmitted(last.header, feedbackBudget: 0.2)
+            let nack = try MediaFeedback(kind: .nack, header: last.header, missingRanges: [.init(first: 18, count: 1)])
+            func send(_ t: Double) -> [MediaFragment] {
+                time.now = t
+                guard case .retransmit(let sent)? = cache.handle(nack, estimatedRoundTrip: 0.04).first else { return [] }
+                return sent
+            }
+            let early = scenario == "tooEarly"
+            try require(!send(early ? 0.39 : 0.439).isEmpty && !send(early ? 0.435 : 0.490).isEmpty, "Missing first repairs")
+            if scenario == "superseded" { _ = try cache.insert(frame(3), deadline: 0.9) }
+            if scenario == "cooldown" {
+                try require(send(0.516).isEmpty, "An early third repair bypassed cooldown")
+            } else {
+                let third = send(early ? 0.48 : scenario == "after" ? 0.54 : 0.531)
+                try require(third == [parts[18]], "An on-time third repair was suppressed")
+            }
+            time.now = 0.58
+            if ["before", "after", "hardLimit"].contains(scenario) {
+                try require(cache.expire().isEmpty, "A third repair just inside its deadline lost the final chance")
+                let fourth = send(0.612)
+                try require(fourth == (scenario == "hardLimit" ? [] : [parts[18]]), "Fourth repair crossed a hard deadline")
+                try require(send(0.654).isEmpty, "A fifth copy was sent")
+                time.now = 0.680
+                try require(cache.requiresRecovery || !cache.expire().isEmpty, "The reserve exceeded the existing cap")
+            } else {
+                try require(!cache.expire().isEmpty, "An ineligible third request gained extra lifetime")
+            }
+        }
+    }
+
     run("Late UDP submission retains a single bounded chance to repair the final prediction") {
         for scenario in ["received", "silent", "duplicate", "expired", "legacy", "custom", "key", "cap", "slow", "invalid"] {
             let time = MediaCheckClock()

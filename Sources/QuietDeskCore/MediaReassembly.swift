@@ -1297,20 +1297,22 @@ public final class MediaRetransmissionCache {
             // reserved at submission. Silence keeps the ordinary deadline.
             let finish = now + estimatedRoundTrip + limits.repairSafetyMargin
             let lateRetry = finish >= cached.deadline
-            if lateRetry {
-                guard newest, repairTail, let history = cached.repairs, let cap = cached.finalRetryLimit else { return events }
-                let due = min(cap, cached.deadline + estimatedRoundTrip + limits.nackInterval)
-                guard finish < due else { return events }
-                // This copy is committed only if a fragment passes all checks.
-                cached.deadline = due
-                // A burst may take the last parity shard and three attempts
-                // at the same hole. If the third attempt uses this reserve,
-                // leave time for its already budgeted fourth attempt too.
-                if holes == 1, history.entries[Int(last.first)].count == limit, history.tailRepairs + 2 <= tailBudget {
-                    cached.deadline = min(cached.insertedAt + limits.keyFrameTimeToLive,
-                                          due + min(0.05, estimatedRoundTrip + limits.nackInterval))
+            if newest, repairTail, let history = cached.repairs, let cap = cached.finalRetryLimit {
+                // A third copy can finish just inside the ordinary deadline
+                // while its follow-up cannot. Reserve the same bounded window
+                // on either side of that boundary if the last hole has credit.
+                let nextRound = min(0.05, estimatedRoundTrip + limits.nackInterval)
+                let lastChance = holes == 1 && history.entries[Int(last.first)].count == limit
+                    && history.tailRepairs + 2 <= tailBudget && finish + nextRound >= cached.deadline
+                if lateRetry || lastChance {
+                    let due = min(cap, cached.deadline + estimatedRoundTrip + limits.nackInterval)
+                    guard finish < due else { return events }
+                    // Commit only when at least one fragment passes cooldown.
+                    cached.deadline = lastChance ? min(cached.insertedAt + limits.keyFrameTimeToLive, due + nextRound) : due
+                    cached.finalRetryLimit = nil
                 }
-                cached.finalRetryLimit = nil
+            } else if lateRetry {
+                return events
             }
             let history = cached.repairs ?? RepairHistory(count: cached.fragments.count)
             // A burst can take both repairs together. Close to expiry, let
