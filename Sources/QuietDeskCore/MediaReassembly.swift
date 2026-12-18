@@ -300,6 +300,13 @@ public final class MediaFrameReassembler {
             guard fragmentCount - receivedCount > 4, let pacing = limits.udpPacing else {
                 return lastProgressAt + idle
             }
+            // At 1–2 Mbps even one lost burst on the wire can outlast
+            // six nominal packet times. An interleaved tail would then
+            // request the outstanding columns of every block. Use the full
+            // idle allowance, leaving exposed holes on their reorder timer.
+            if interleaved, !header.isIDR, pacing.bytesPerSecond <= VideoSendPacing(megabits: 2).bytesPerSecond {
+                return lastProgressAt + max(idle, 0.040)
+            }
             let interval = Double(MediaFragment.maximumDatagramBytes + 1) / pacing.bytesPerSecond
             // A repair burst can precede the lost burst in the same pacer.
             // Before the final interleaved group, leave room for both so a

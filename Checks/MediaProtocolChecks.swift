@@ -463,6 +463,35 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
         try require(ready(try receiver.receive(parts.last!, isRepair: true)).count == 1, "Tail repair failed")
     }
 
+    run("A metered interleaved prediction waits for its columns without hiding a stalled tail") {
+        let first = try frame(1, idr: true)
+        let parts = try MediaFragment.fragment(frame: frame(2, bytes: 49_410))
+        let blocks = BlockFECPlanner.partition(fragmentCount: parts.count, parityPerBlock: 1)
+        try require(blocks.count > 1, "Expected an interleaved frame")
+        for rate in [1, 2, 5] {
+            let time = MediaCheckClock()
+            var limits = MediaBufferLimits()
+            limits.udpPacing = VideoSendPacing(megabits: rate)
+            let receiver = try MediaFrameReassembler(stream: stream, limits: limits, clock: { time.now })
+            _ = try receiver.receive(first)
+            _ = receiver.decoded(first.header, success: true)
+            // A 2 Mbps downlink spends about 25 ms on four lost
+            // datagrams and the following one, before repair traffic.
+            for block in blocks { _ = try receiver.receive(parts[block.start], interleaved: true) }
+            time.now = 0.028
+            let early = feedback(receiver.poll(), .nack)
+            if rate == 5 {
+                try require(!early.isEmpty, "A faster path inherited the low-rate idle guard")
+                continue
+            }
+            try require(early.isEmpty && (receiver.nextPollDelay ?? 0) > 0,
+                        "A gap before the next column requested all remaining data")
+            _ = try receiver.receive(parts[0], interleaved: true)
+            time.now = 0.041
+            try require(!feedback(receiver.poll(), .nack).isEmpty, "A duplicate postponed a real tail loss")
+        }
+    }
+
     run("An interleaved repair burst does not expose the next paced columns") {
         let time = MediaCheckClock()
         var limits = MediaBufferLimits()
