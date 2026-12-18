@@ -1823,17 +1823,42 @@ public final class MediaSession: @unchecked Sendable {
 
     // Extra protection only pays off if it costs less pacing time than another
     // repair round trip. Include the queue and never expand the negotiated block.
+    private static func extraParityBudget(bytesPerSecond: Double, queuedBytes: Int, roundTrip: TimeInterval) -> Double {
+        let shardBytes = MediaFragment.maximumPayloadBytes + MediaFrameFECShard.encodedHeaderBytes + 1
+        let allowance = min(0.08, max(0.01, roundTrip)) * bytesPerSecond - Double(queuedBytes)
+        return allowance / Double(shardBytes)
+    }
+
     package static func lossParityCount(fragments: Int, bytesPerSecond: Double, queuedBytes: Int,
                                         roundTrip: TimeInterval, protectingChain: Bool) -> Int {
         let limit = BlockFECPlanner.maximumBlockDataCount
         let blocks = (fragments + limit - 1) / limit
-        let shardBytes = MediaFragment.maximumPayloadBytes + MediaFrameFECShard.encodedHeaderBytes + 1
-        let allowance = min(0.08, max(0.01, roundTrip)) * bytesPerSecond - Double(queuedBytes)
+        let allowance = extraParityBudget(bytesPerSecond: bytesPerSecond, queuedBytes: queuedBytes, roundTrip: roundTrip)
         let baseline = protectingChain ? 2 : 1
         for count in stride(from: BlockFECPlanner.maximumParityCount, through: baseline + 1, by: -1) {
-            if Double((count - baseline) * blocks * shardBytes) <= allowance { return count }
+            if Double((count - baseline) * blocks) <= allowance { return count }
         }
         return baseline
+    }
+
+    package static func udpFECPlan(fragments: Int, parityPerBlock: Int, protectTail: Bool,
+                                    bytesPerSecond: Double, queuedBytes: Int, roundTrip: TimeInterval) -> [BlockFECPlanner.BlockDescriptor] {
+        var blocks = BlockFECPlanner.partition(fragmentCount: fragments, parityPerBlock: parityPerBlock)
+        guard protectTail, parityPerBlock == 1 else { return blocks }
+        // Earlier groups can be repaired while the next one is being sent.
+        // The final group has no such overlap. Protect it with one more shard
+        // per block only if the whole group fits the spare round-trip budget.
+        var start = 0
+        while let next = BlockFECPlanner.nextInterleavedGroup(after: start, fragmentCount: fragments) {
+            start = next.block
+        }
+        guard start > 0, Double(blocks.count - start) <= extraParityBudget(
+            bytesPerSecond: bytesPerSecond, queuedBytes: queuedBytes, roundTrip: roundTrip) else { return blocks }
+        for i in start..<blocks.count {
+            let block = blocks[i]
+            blocks[i] = .init(start: block.start, dataCount: block.dataCount, parityCount: 2)
+        }
+        return blocks
     }
 
     private func desiredBlockFECParityCount(header: MediaFrameHeader, fragmentCount: Int, payloadBytes: Int) -> Int {
@@ -1950,8 +1975,10 @@ public final class MediaSession: @unchecked Sendable {
             let fragmentCount = (bytes + MediaFragment.maximumPayloadBytes - 1) / MediaFragment.maximumPayloadBytes
             let blockParityCount = target.1 == .udp
                 ? desiredBlockFECParityCount(header: header, fragmentCount: fragmentCount, payloadBytes: bytes) : 0
-            let parityShards = blockParityCount > 0
-                ? BlockFECPlanner.partition(fragmentCount: fragmentCount, parityPerBlock: blockParityCount).reduce(0) { $0 + $1.parityCount } : 0
+            let plan = Self.udpFECPlan(fragments: fragmentCount, parityPerBlock: blockParityCount,
+                                       protectTail: interleavedFEC && !isIDR && header != referenceFrame && hasRecentLoss,
+                                       bytesPerSecond: bytesPerSecond, queuedBytes: pendingDatagramBytes, roundTrip: udpDeliveryRoundTrip)
+            let parityShards = plan.reduce(0) { $0 + $1.parityCount }
             // The frame leaves together with its parity, after what the pacer already holds. Waiting there
             // must not use up the delivery deadline; it still shows in the delivery estimate, where
             // sustained queueing behind earlier frames is load the quality policy lowers.
@@ -1973,12 +2000,12 @@ public final class MediaSession: @unchecked Sendable {
             if transaction != nil { transaction?.frameSubmitted = true }
             nextFrameID += 1
             if target.1 == .udp {
-                if blockParityCount > 0,
+                if !plan.isEmpty,
                    let fecBlocks = try? MediaFrameFECShard.makeBlocks(
                        header: header,
                        frameBytes: bytes,
                        fragments: fragments,
-                       parityPerBlock: blockParityCount
+                       descriptors: plan
                    ) {
                     enqueue(fragments, fecBlocks: fecBlocks)
                 } else {

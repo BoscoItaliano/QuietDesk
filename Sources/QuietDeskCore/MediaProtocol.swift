@@ -407,9 +407,28 @@ public struct MediaFrameFECShard: Equatable, Sendable {
         parityPerBlock: Int
     ) throws -> [(descriptor: BlockFECPlanner.BlockDescriptor, shards: [MediaFrameFECShard])] {
         let descriptors = BlockFECPlanner.partition(fragmentCount: fragments.count, parityPerBlock: parityPerBlock)
-        guard !descriptors.isEmpty else {
+        return try makeBlocks(header: header, frameBytes: frameBytes, fragments: fragments, descriptors: descriptors)
+    }
+
+    package static func makeBlocks(
+        header: MediaFrameHeader,
+        frameBytes: Int,
+        fragments: [MediaFragment],
+        descriptors: [BlockFECPlanner.BlockDescriptor]
+    ) throws -> [(descriptor: BlockFECPlanner.BlockDescriptor, shards: [MediaFrameFECShard])] {
+        guard (2...maximumProtectedFragments).contains(fragments.count), !descriptors.isEmpty else {
             throw DeskError.invalid("媒体分块纠错分片数超出范围")
         }
+        var offset = 0
+        for block in descriptors {
+            guard block.start == offset, (2...BlockFECPlanner.maximumBlockDataCount).contains(block.dataCount),
+                  (1...BlockFECPlanner.maximumParityCount).contains(block.parityCount), block.parityCount < block.dataCount,
+                  block.dataCount <= fragments.count - offset else {
+                throw DeskError.invalid("媒体分块纠错计划无效")
+            }
+            offset += block.dataCount
+        }
+        guard offset == fragments.count else { throw DeskError.invalid("媒体分块纠错计划不完整") }
         for (idx, fragment) in fragments.enumerated() {
             guard fragment.header == header,
                   fragment.frameBytes == frameBytes,

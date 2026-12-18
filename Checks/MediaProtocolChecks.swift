@@ -583,6 +583,55 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
                     "Queued data or recovery priority ignored")
     }
 
+    run("Only the last interleaved group gets affordable extra parity and restores two losses per block") {
+        let shard = MediaFragment.maximumPayloadBytes + MediaFrameFECShard.encodedHeaderBytes + 1
+        func plan(_ n: Int, _ spare: Int, protect: Bool = true, parity: Int = 1) -> [BlockFECPlanner.BlockDescriptor] {
+            MediaSession.udpFECPlan(fragments: n, parityPerBlock: parity, protectTail: protect,
+                                    bytesPerSecond: 1_000_000, queuedBytes: 40_000 - spare, roundTrip: 0.04)
+        }
+        for n in [71, 87, 100, 110, 698, 4_096] {
+            let base = BlockFECPlanner.partition(fragmentCount: n, parityPerBlock: 1)
+            let groupSize = 4 + base.count % 4
+            let spare = groupSize * shard
+            try require(plan(n, spare - 1) == base && plan(n, spare, protect: false) == base,
+                        "Tail protection exceeded its budget or was not enabled")
+            let mixed = plan(n, spare)
+            try require(mixed.dropLast(groupSize) == base.dropLast(groupSize)
+                        && mixed.suffix(groupSize).allSatisfy { $0.parityCount == 2 },
+                        "A tail upgrade changed an earlier group or left the tail unprotected")
+        }
+        try require(plan(70, 40_000) == BlockFECPlanner.partition(fragmentCount: 70, parityPerBlock: 1)
+                    && plan(100, 40_000, parity: 2) == BlockFECPlanner.partition(fragmentCount: 100, parityPerBlock: 2)
+                    && plan(100, 40_000, parity: 0).isEmpty, "FEC changed a single group, a protected or an unnegotiated frame")
+        let key = try frame(1, idr: true)
+        let picture = try frame(2, bytes: 103_000)
+        let parts = try MediaFragment.fragment(frame: picture)
+        let mixed = plan(parts.count, 40_000)
+        func blocks(_ descriptors: [BlockFECPlanner.BlockDescriptor]) throws -> [(descriptor: BlockFECPlanner.BlockDescriptor, shards: [MediaFrameFECShard])] {
+            try MediaFrameFECShard.makeBlocks(header: picture.header, frameBytes: parts[0].frameBytes,
+                                              fragments: parts, descriptors: descriptors)
+        }
+        try rejects { _ = try blocks(Array(mixed.dropLast())) }
+        try rejects { _ = try blocks([.init(start: Int.max, dataCount: 3, parityCount: 1)]) }
+        let encoded = try blocks(mixed)
+        let missing = Set(mixed.filter { $0.parityCount == 2 }.flatMap { [$0.start, $0.start + 1] })
+        let receiver = try MediaFrameReassembler(stream: stream)
+        _ = try receiver.receive(key)
+        _ = receiver.decoded(key.header, success: true)
+        var result = [MediaFrame]()
+        for item in BlockFECPlanner.interleave(mixed) {
+            switch item {
+            case .original(let index, _):
+                if !missing.contains(index) { result += ready(try receiver.receive(parts[index], interleaved: true)) }
+            case .parity(let block, let index):
+                let shard = try MediaFrameFECShard.decode(encoded[block].shards[index].encode())
+                result += ready(try receiver.receive(shard))
+            }
+        }
+        try require(!missing.isEmpty && result.count == 1 && result[0].packet.avcc == picture.packet.avcc,
+                    "Mixed parity did not recover the last group byte for byte")
+    }
+
     run("Large UDP predictions cap final repairs per frame, per hole and by the sender deadline") {
         let time = MediaCheckClock()
         var limits = MediaBufferLimits(frameTimeToLive: 0.25)
