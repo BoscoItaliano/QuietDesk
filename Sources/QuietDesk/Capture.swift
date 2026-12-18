@@ -226,33 +226,47 @@ struct LastCaptureRetry {
     // If the sender has drained by the second retry, divide the next
     // 240 ms evenly. Keep the existing 365, 545 and 945 ms slots.
     private static let drainedChromaDelays: [TimeInterval] = [0.05, 0.075, 0.06, 0.06, 0.06, 0.06, 0.18, 0.40]
-    // A local drop leaves the reference chain intact. Give a small prediction
-    // three chances before spending a low-rate link's budget on a full IDR.
-    private static let predictionDelays: [TimeInterval] = [0.04, 0.07, 0.12]
+    // A local drop leaves the reference chain intact. At 1 Mbps a single
+    // prediction can spend most of a 250 ms interval on the wire. Split the
+    // last wait and keep the same 230 ms prediction and 680 ms fallback.
+    private static let predictionDelays: [TimeInterval] = [0.04, 0.07, 0.12, 0.45]
+    private static let oneMbpsDelays: [TimeInterval] = [0.04, 0.07, 0.06, 0.06, 0.45]
     private(set) var dueAt: TimeInterval?
     private(set) var attempts = 0
-    private(set) var preferPrediction = false
+    private var predictionSlots = 0
+    private var splitPredictionWait = false
     private(set) var fullChroma = false
     private var drainedChroma = false
+
+    var preferPrediction: Bool { attempts < predictionSlots }
 
     // A short pause can trigger a retry before the next scroll input.
     // Keep the live prediction grace while another cheap retry remains.
     // After the last one, allow the normal IDR fallback for a still page.
-    var allowsMotionGrace: Bool {
-        attempts == 0 || (preferPrediction && attempts < Self.predictionDelays.count)
-    }
+    var allowsMotionGrace: Bool { attempts == 0 || preferPrediction }
 
     mutating func schedule(at now: TimeInterval, isRefinement: Bool, hasNewerFrame: Bool,
-                           lowRateMotion: Bool = false, fullChromaMotion: Bool = false,
+                           predictionMbps: Int? = nil, fullChromaMotion: Bool = false,
                            drainedPrediction: Bool = false) -> Bool {
         guard now.isFinite, !isRefinement, !hasNewerFrame, dueAt == nil else { return false }
         if attempts == 0 { fullChroma = fullChromaMotion }
         if fullChroma && attempts == 2 { drainedChroma = drainedPrediction }
-        let chromaDelays = drainedChroma ? Self.drainedChromaDelays : Self.fullChromaDelays
-        let delays = fullChroma ? chromaDelays : Self.delays
+        let delays: [TimeInterval]
+        // A live rate change must not split the same wait twice or skip
+        // its second half. Priority still follows the current frame.
+        if attempts == 2 { splitPredictionWait = predictionMbps == 1 }
+        if splitPredictionWait {
+            delays = Self.oneMbpsDelays
+        } else if predictionMbps != nil {
+            delays = Self.predictionDelays
+        } else if fullChroma {
+            delays = drainedChroma ? Self.drainedChromaDelays : Self.fullChromaDelays
+        } else {
+            delays = Self.delays
+        }
         guard attempts < delays.count else { return false }
-        preferPrediction = lowRateMotion && attempts < Self.predictionDelays.count
-        dueAt = now + (preferPrediction ? Self.predictionDelays : delays)[attempts]
+        predictionSlots = predictionMbps == nil ? 0 : delays.count - 1
+        dueAt = now + delays[attempts]
         return true
     }
 
@@ -1117,7 +1131,8 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 if canRetryLastCapture, lastCapture != nil,
                    lastCaptureRetry.schedule(at: now, isRefinement: frame.isRefinement,
                                              hasNewerFrame: latest != nil || !frameFlow.encoding.isEmpty,
-                                             lowRateMotion: !frame.forceKeyFrame && prefersLastPrediction,
+                                             predictionMbps: !frame.forceKeyFrame && prefersLastPrediction
+                                                 ? currentSettings.megabits : nil,
                                              fullChromaMotion: !frame.forceKeyFrame && encoder?.chromaSubsampling == .yuv444
                                                  && currentSettings.framesPerSecond >= 30 && !frameFlow.mediaHold,
                                              drainedPrediction: !frame.forceKeyFrame && frameFlow.allowsDrainedPrediction

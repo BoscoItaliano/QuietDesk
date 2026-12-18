@@ -787,6 +787,56 @@ private struct VideoPipelineChecks {
                         "A last capture retry was treated as sharpening")
         }
 
+        run("A retained 1 Mbps update splits the last prediction wait without moving the IDR fallback") {
+            for mandatory in [false, true] {
+                var flow = predictiveFlow()
+                var retry = LastCaptureRetry()
+                var now = 2.0
+                let change = flow.begin(at: now)!
+                _ = flow.dropped(change.sequence, lowRateMotion: true, oneMbpsScreen: true)
+                for (index, offset) in [0.04, 0.11, 0.17, 0.23, 0.68].enumerated() {
+                    try require(retry.schedule(at: now, isRefinement: false, hasNewerFrame: false, predictionMbps: 1),
+                                "Missing a low-rate retry")
+                    now = retry.dueAt!
+                    try require(abs(now - 2 - offset) < 0.001 && retry.preferPrediction == (index < 4),
+                                "Wrong prediction deadline or priority")
+                    if mandatory && index == 2 { flow.requestKeyFrame() }
+                    let frame = flow.begin(at: now, deferDropRecovery: retry.preferPrediction)!
+                    retry.submitted()
+                    if mandatory && index == 2 {
+                        try require(frame.forceKeyFrame && !frame.recoveringDrops, "Extra prediction displaced a required IDR")
+                        break
+                    }
+                    try require(retry.allowsMotionGrace == (index < 3) && frame.forceKeyFrame == (index == 4)
+                                && frame.recoveringDrops == (index == 4), "Motion grace outlived the last prediction")
+                    _ = flow.dropped(frame.sequence, lowRateMotion: retry.allowsMotionGrace, oneMbpsScreen: true)
+                }
+                if !mandatory {
+                    try require(!retry.schedule(at: now, isRefinement: false, hasNewerFrame: false, predictionMbps: 1),
+                                "Unbounded 1 Mbps terminal retries")
+                }
+            }
+        }
+
+        run("Live bitrate changes cannot shorten or extend a split terminal wait") {
+            for (rate, next) in [(1, 2), (1, nil), (2, 1)] as [(Int, Int?)] {
+                var retry = LastCaptureRetry()
+                var now = 0.0
+                let offsets = rate == 1 ? [0.04, 0.11, 0.17, 0.23, 0.68] : [0.04, 0.11, 0.23, 0.68]
+                for (index, offset) in offsets.enumerated() {
+                    let budget = index < 3 ? rate : next
+                    try require(retry.schedule(at: now, isRefinement: false, hasNewerFrame: false, predictionMbps: budget),
+                                "Bitrate change cancelled the final retry")
+                    now = retry.dueAt!
+                    try require(abs(now - offset) < 0.001 && retry.preferPrediction == (budget != nil && index < offsets.count - 1),
+                                "Bitrate change moved a retry or altered the recovery priority")
+                    retry.submitted()
+                }
+                try require(!retry.schedule(at: now, isRefinement: false, hasNewerFrame: false, predictionMbps: next),
+                            "Bitrate change extended the retry budget")
+            }
+        }
+
         run("Low-rate last captures try small predictions before automatic recovery, never before a required IDR") {
             for mandatory in [false, true] {
                 var retry = LastCaptureRetry()
@@ -795,7 +845,7 @@ private struct VideoPipelineChecks {
                 let last = flow.begin(at: now)!
                 _ = flow.dropped(last.sequence)
                 for (index, delay) in [0.04, 0.07, 0.12, 0.45].enumerated() {
-                    try require(retry.schedule(at: now, isRefinement: false, hasNewerFrame: false, lowRateMotion: true)
+                    try require(retry.schedule(at: now, isRefinement: false, hasNewerFrame: false, predictionMbps: 2)
                                 && abs(retry.dueAt! - now - delay) < 0.001, "Wrong low-rate retry deadline")
                     now = retry.dueAt!
                     if mandatory && index == 2 { flow.requestKeyFrame() }
@@ -826,7 +876,7 @@ private struct VideoPipelineChecks {
                 }
                 var now = 2.172
                 for _ in 0..<retries {
-                    try require(retry.schedule(at: now, isRefinement: false, hasNewerFrame: false, lowRateMotion: true),
+                    try require(retry.schedule(at: now, isRefinement: false, hasNewerFrame: false, predictionMbps: 2),
                                 "Lost the prediction retry")
                     now = retry.dueAt!
                     let frame = flow.begin(at: now, deferDropRecovery: retry.preferPrediction)!
@@ -845,7 +895,7 @@ private struct VideoPipelineChecks {
                     _ = flow.dropped(expired.sequence, lowRateMotion: true)
                     try require(flow.begin(at: 2.54)?.recoveringDrops == true, "Continuous local drops lost recovery")
                 } else {
-                    try require(retry.schedule(at: now, isRefinement: false, hasNewerFrame: false, lowRateMotion: true),
+                    try require(retry.schedule(at: now, isRefinement: false, hasNewerFrame: false, predictionMbps: 2),
                                 "Missing last chance after the three predictions")
                     let last = flow.begin(at: retry.dueAt!, deferDropRecovery: retry.preferPrediction)!
                     try require(last.recoveringDrops, "A stopped page lost its final IDR fallback")
