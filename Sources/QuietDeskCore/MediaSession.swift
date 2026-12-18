@@ -708,9 +708,11 @@ public final class MediaSession: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self, !self.stopped else { return }
             let changed = self.settings != value
+            let oldRate = self.bytesPerSecond
             if value.megabits != self.settings.megabits { self.lowRatePacing = LowRateUDPPacing() }
             if value.framesPerSecond != self.settings.framesPerSecond { self.decodeWindow = MediaDecodeWindow() }
             self.settings = value
+            if !restartsStream { self.accountForSlowerPacing(from: oldRate) }
             if restartsStream { self.policy.mediaConfigurationChanged(now: self.mediaTime) }
             self.videoPeer?.setVideoPacing(VideoSendPacing(megabits: value.megabits))
             if self.side == .viewer { self.receiver?.updateLimits(self.bufferLimits) }
@@ -1520,7 +1522,9 @@ public final class MediaSession: @unchecked Sendable {
                 lastPongAt = now
                 if sample.sentAt >= schedulingClock.lastGapAt {
                     if tracksLowRatePacing {
+                        let oldRate = bytesPerSecond
                         lowRatePacing.observePong(sentAt: sample.sentAt, at: now)
+                        accountForSlowerPacing(from: oldRate)
                     }
                     roundTrip = max(0.001, measured)
                     hasMeasuredRoundTrip = true
@@ -2046,18 +2050,20 @@ public final class MediaSession: @unchecked Sendable {
             let fragmentCount = (bytes + MediaFragment.maximumPayloadBytes - 1) / MediaFragment.maximumPayloadBytes
             let blockParityCount = target.1 == .udp
                 ? desiredBlockFECParityCount(header: header, fragmentCount: fragmentCount, payloadBytes: bytes) : 0
+            let pacingRate = bytesPerSecond
             let plan = Self.udpFECPlan(fragments: fragmentCount, parityPerBlock: blockParityCount,
                                        protectTail: interleavedFEC && !isIDR && header != referenceFrame && hasRecentLoss,
-                                       bytesPerSecond: bytesPerSecond, queuedBytes: pendingDatagramBytes, roundTrip: udpDeliveryRoundTrip)
+                                       bytesPerSecond: pacingRate, queuedBytes: pendingDatagramBytes, roundTrip: udpDeliveryRoundTrip)
             let parityShards = plan.reduce(0) { $0 + $1.parityCount }
             // The frame leaves together with its parity, after what the pacer already holds. Waiting there
             // must not use up the delivery deadline; it still shows in the delivery estimate, where
             // sustained queueing behind earlier frames is load the quality policy lowers.
-            let paced = Self.udpPacingSpan(payloadBytes: bytes, rate: bytesPerSecond, parityShards: parityShards)
-            let queued = target.1 == .udp ? Double(pendingDatagramBytes) / bytesPerSecond : 0
+            let paced = Self.udpPacingSpan(payloadBytes: bytes, rate: pacingRate, parityShards: parityShards)
+            let queued = target.1 == .udp ? Double(pendingDatagramBytes) / pacingRate : 0
             let budget = target.1 != .udp ? 5
                 : isIDR ? max(1, queued + paced + udpDeliveryRoundTrip * 2 + 0.2) : max(0.25, queued + paced + udpPredictionFeedbackBudget)
-            let fragments = try cache!.insert(frame, deadline: deliveryTime(for: target.1) + min(5, budget))
+            let fragments = try cache!.insert(frame, deadline: deliveryTime(for: target.1) + min(5, budget),
+                                              pacingRate: target.1 == .udp ? pacingRate : nil)
             if deliveryPath != target.1 {
                 deliveryPath = target.1
                 deliveryEstimator.reset()
@@ -2487,6 +2493,22 @@ public final class MediaSession: @unchecked Sendable {
             return rate
         }
         return Self.udpPacingBytesPerSecond(megabits: settings.megabits)
+    }
+
+    private func accountForSlowerPacing(from oldRate: Double) {
+        guard side == .host, transaction == nil, active?.path == .udp, udpVerified,
+              !paused, !configurationSuspended, pendingDatagramBytes > 0, let cache else { return }
+        let rate = bytesPerSecond
+        guard rate < oldRate else { return }
+        // Walk only on a real rate drop. Count local data and parity still
+        // ahead of each original, never peer-requested retransmissions.
+        var remaining = 0
+        for packet in pendingDatagrams.dropFirst(datagramOffset) where !packet.repair && packet.header.stream == cache.stream {
+            remaining += packet.data.count
+            if packet.completesOriginals {
+                cache.pacingSlowed(packet.header, remainingBytes: remaining, from: oldRate, to: rate)
+            }
+        }
     }
 
     private static let videoBacklogThreshold: TimeInterval = 0.10

@@ -623,6 +623,24 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
         try require(windows.filter { $0 == 1 }.count == 1 && (windows.last ?? 0) > 1
                     && decoded.get().last == UInt64(number) && committedCount.get() == 1,
                     "Pacer did not limit and reopen the capture window on the same stream: \(windows)")
+
+        // Queue the drop directly after the sends. Serial submission leaves
+        // most of this prediction and the next small one behind the pacer.
+        let before = prepared.get()
+        hostSession.get()?.updateSettings(settings, restartsStream: false)
+        viewerSession.get()?.updateSettings(settings, restartsStream: false)
+        let large = sequence.modify { $0 += 1; return $0 }
+        let tail = sequence.modify { $0 += 1; return $0 }
+        pacedSequence.update { $0 = tail }
+        hostSession.get()?.sendVideo(packet(large, idr: false, payloadBytes: 300_000))
+        hostSession.get()?.sendVideo(packet(tail, idr: false))
+        let slower = StreamSettings(longestEdge: 1920, framesPerSecond: 60, megabits: 4)
+        hostSession.get()?.updateSettings(slower, restartsStream: false)
+        viewerSession.get()?.updateSettings(slower, restartsStream: false)
+        try wait(pacedAck, "Rate change stranded the queued tail", seconds: 3)
+        try require(Array(decoded.get().suffix(2)) == [UInt64(large), UInt64(tail)]
+                    && committedCount.get() == 1 && prepared.get() == before,
+                    "A live slowdown expired the partially sent prediction or its successor")
     }
     if liveBitrate {
         let commitsBefore=committedCount.get(), preparedBefore=prepared.get(), decodedBefore=decoded.get().count

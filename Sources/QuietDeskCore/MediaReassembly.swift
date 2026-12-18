@@ -33,6 +33,7 @@ public struct MediaBufferLimits: Sendable {
     // repair limits retain their existing retransmission budgets.
     package var udpPacing: VideoSendPacing?
     fileprivate static let largePredictionFragments = 2 * BlockFECPlanner.maximumBlockDataCount
+    fileprivate static let maximumPacedLifetime: TimeInterval = 1.5
     fileprivate var predictionRepairGrace: TimeInterval { min(0.125, frameTimeToLive / 2) }
 
     public init(maximumFrameBytes: Int = MediaFrame.maximumPacketBytes,
@@ -1014,7 +1015,7 @@ public final class MediaFrameReassembler {
                   now - $0.lastProgressAt < grace else { return true }
             let delivered = Double($0.receivedCount * (MediaFragment.maximumDatagramBytes + 1)) / pacing.bytesPerSecond
             guard delivered > baseTTL else { return true }
-            return age >= min(1.5, limits.keyFrameTimeToLive, delivered * 1.5 + grace)
+            return age >= min(MediaBufferLimits.maximumPacedLifetime, limits.keyFrameTimeToLive, delivered * 1.5 + grace)
         })
             .min(by: { $0.header.frameID < $1.header.frameID }) {
             return invalidate(at: oldest.header)
@@ -1130,6 +1131,7 @@ public final class MediaRetransmissionCache {
         // When pacing of the original fragments finished, and whether the receiver reported on the
         // frame since: reassembled, or asked for some of it.
         var submittedAt: TimeInterval?
+        var slowestPacingRate: Double?
         var finalRetryLimit: TimeInterval?
         var heard = false
         var probes = 0
@@ -1167,6 +1169,12 @@ public final class MediaRetransmissionCache {
 
     // On an insertion error after encoding, the caller must abandon that reference chain and replace the epoch.
     public func insert(_ frame: MediaFrame, deadline: TimeInterval) throws -> [MediaFragment] {
+        try insert(frame, deadline: deadline, pacingRate: limits.udpPacing?.bytesPerSecond)
+    }
+
+    // The effective rate can already be below the configured target while
+    // the low-rate sender drains. A rebound must not renew that budget.
+    package func insert(_ frame: MediaFrame, deadline: TimeInterval, pacingRate: Double?) throws -> [MediaFragment] {
         let now = currentTime()
         guard !requiresRecovery, frame.header.stream == stream, frame.header.frameID == nextFrameID,
               nextFrameID < UInt64.max, awaitingIDR == nil,
@@ -1186,7 +1194,8 @@ public final class MediaRetransmissionCache {
         let extraBudget = frame.header.isIDR ? 0 : max(0, deadline - now - limits.frameTimeToLive)
         frames[frame.header.frameID] = CachedFrame(header: frame.header, sequence: frame.packet.sequence,
                                                  fragments: fragments, bytes: bytes,
-                                                 insertedAt: now, extraBudget: extraBudget, deadline: deadline)
+                                                 insertedAt: now, extraBudget: extraBudget, deadline: deadline,
+                                                 slowestPacingRate: pacingRate)
         bufferedBytes += bytes
         nextFrameID += 1
         highestInserted = frame.header.frameID
@@ -1214,6 +1223,22 @@ public final class MediaRetransmissionCache {
               frames.keys.min() == header.frameID else { return nil }
         let depth = frames.values.lazy.filter { $0.reassembled && !$0.header.isIDR }.count
         return (currentTime() - reassembledAt, depth)
+    }
+
+    // A bandwidth reduction can put the last original beyond the old
+    // deadline. Account only for the unsent prefix through this frame.
+    // A rate oscillation cannot buy the same time twice.
+    package func pacingSlowed(_ header: MediaFrameHeader, remainingBytes: Int, from oldRate: Double, to newRate: Double) {
+        guard oldRate.isFinite, newRate.isFinite, newRate > 0, newRate < oldRate, remainingBytes > 0,
+              !requiresRecovery, limits.udpPacing != nil, !header.isIDR, header.frameID != refreshID,
+              var cached = frames[header.frameID], cached.header == header,
+              !cached.reassembled, cached.submittedAt == nil, let slowest = cached.slowestPacingRate,
+              slowest.isFinite, newRate < slowest, currentTime() < cached.deadline else { return }
+        let extra = Double(remainingBytes) * (1 / newRate - 1 / min(slowest, oldRate))
+        let latest = cached.insertedAt + min(MediaBufferLimits.maximumPacedLifetime, limits.keyFrameTimeToLive)
+        cached.deadline = max(cached.deadline, min(latest, cached.deadline + extra))
+        cached.slowestPacingRate = newRate
+        frames[header.frameID] = cached
     }
 
     /// The sender finished pacing a frame's original fragments.

@@ -1656,6 +1656,73 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
         try require(!window.limited, "An incompatible decoder repeatedly stalled behind the reduced window")
     }
 
+    run("Live UDP rate drops charge only unsent bytes and never renew an expired or finished frame") {
+        let first = try frame(1, idr: true), delta = try frame(2, bytes: 192_000)
+        let time = MediaCheckClock()
+        let fast = VideoSendPacing(megabits: 8).bytesPerSecond
+        let slow = VideoSendPacing(megabits: 4).bytesPerSecond
+        func make(_ paced: Bool = true, keyTTL: TimeInterval = 5, idr: Bool = false,
+                  draining: Bool = false) throws -> MediaRetransmissionCache {
+            time.now = 0
+            var limits = MediaBufferLimits(frameTimeToLive: 0.25, keyFrameTimeToLive: keyTTL)
+            if paced { limits.udpPacing = VideoSendPacing(megabits: 8) }
+            let sender = try MediaRetransmissionCache(stream: stream, limits: limits, clock: { time.now })
+            _ = try sender.insert(first, deadline: 0.33)
+            if !idr {
+                _ = sender.handle(try MediaFeedback(kind: .decoded, header: first.header), estimatedRoundTrip: 0.04)
+                if draining { _ = try sender.insert(delta, deadline: 0.33, pacingRate: slow) }
+                else { _ = try sender.insert(delta, deadline: 0.33) }
+            }
+            return sender
+        }
+        let sender = try make()
+        time.now = 0.04
+        // 125,000 unsent bytes add 100 ms. Speeding up and slowing
+        // down to the same rate must not earn those 100 ms again.
+        sender.pacingSlowed(delta.header, remainingBytes: 125_000, from: fast, to: slow)
+        sender.pacingSlowed(delta.header, remainingBytes: 125_000, from: slow, to: fast)
+        sender.pacingSlowed(delta.header, remainingBytes: 125_000, from: fast, to: slow)
+        time.now = 0.421
+        try require(sender.expire().isEmpty, "The old pacing estimate cut off the remaining originals")
+        sender.pacingSlowed(delta.header, remainingBytes: 31_250, from: slow, to: slow / 2)
+        time.now = 0.479
+        try require(sender.expire().isEmpty, "A second drop did not cover the remaining 50 ms")
+        time.now = 0.481
+        try require(terminal(sender.expire()).count == 1, "A rate oscillation renewed the whole frame")
+
+        for mode in ["unpaced", "submitted", "reassembled", "expired", "draining", "empty", "invalid", "idr", "stale"] {
+            let cache = try make(mode != "unpaced", idr: mode == "idr", draining: mode == "draining")
+            time.now = mode == "expired" ? 0.331 : 0.1
+            if mode == "submitted" { cache.originalsSubmitted(delta.header) }
+            if mode == "reassembled" {
+                _ = cache.handle(try MediaFeedback(kind: .reassembled, header: delta.header), estimatedRoundTrip: 0.04)
+            }
+            var header = mode == "idr" ? first.header : delta.header
+            if mode == "stale" { header = try frame(2, stream: nextStream).header }
+            cache.pacingSlowed(header, remainingBytes: mode == "empty" ? 0 : 125_000, from: fast,
+                              to: mode == "invalid" ? .nan : slow)
+            time.now = 0.332
+            try require(terminal(cache.expire()).count == 1, "Rate drop extended a protected or invalid case: \(mode)")
+        }
+
+        let recovery = try make()
+        time.now = 0.34
+        _ = recovery.expire()
+        let refresh = try frame(3)
+        try require(recovery.resumeFromReference(stream: stream, frameID: 3), "Could not prepare a reference refresh")
+        _ = try recovery.insert(refresh, deadline: 0.57)
+        recovery.pacingSlowed(refresh.header, remainingBytes: 125_000, from: fast, to: slow)
+        time.now = 0.58
+        try require(terminal(recovery.expire()).count == 1, "A reference refresh gained prediction time")
+
+        for ttl in [0.65, 5] {
+            let cache = try make(keyTTL: ttl)
+            cache.pacingSlowed(delta.header, remainingBytes: 450_000, from: fast, to: fast / 8)
+            time.now = min(ttl, 1.5) + 0.001
+            try require(terminal(cache.expire()).count == 1, "Pacing bypassed the hard lifetime")
+        }
+    }
+
     run("Low-rate UDP admission waits for pacer drain with hysteresis independent of decoder RTT") {
         func limited(_ bytes: Int, _ wasLimited: Bool, rate: Int = 2, fps: Int = 60,
                      loss: Bool = true, ceiling: Double? = nil) -> Bool {
