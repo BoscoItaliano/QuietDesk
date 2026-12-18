@@ -636,7 +636,29 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
                     "Queued data or recovery priority ignored")
     }
 
-    run("Only the last interleaved group gets affordable extra parity and restores two losses per block") {
+    run("UDP parity covers whole late groups within one available RTT after the queue") {
+        let shard = MediaFragment.maximumPayloadBytes + MediaFrameFECShard.encodedHeaderBytes + 1
+        func plan(_ spare: Int, protect: Bool = true, count: Int = 1) -> [BlockFECPlanner.BlockDescriptor] {
+            MediaSession.udpFECPlan(fragments: 718, parityPerBlock: count, protectTail: protect,
+                                    bytesPerSecond: 2_000_000, queuedBytes: 160_000 - spare, roundTrip: 0.08)
+        }
+        // Of 72 blocks the last four contain 38 data shards and four
+        // baseline parity shards. Every earlier group takes another 44.
+        let base = BlockFECPlanner.partition(fragmentCount: 718, parityPerBlock: 1)
+        for (budget, protected) in [(4 * shard - 1, 0), (4 * shard, 4), (42 * shard - 1, 4),
+                                    (42 * shard, 8), (86 * shard - 1, 8), (86 * shard, 12)] {
+            let mixed = plan(budget)
+            try require(mixed.count == base.count && mixed.dropLast(protected) == base.dropLast(protected)
+                        && mixed.suffix(protected).allSatisfy { $0.parityCount == 2 }
+                        && mixed.map(\.dataCount) == base.map(\.dataCount) && mixed.map(\.start) == base.map(\.start),
+                        "Partial, displaced or over-budget tail at \(budget) bytes")
+        }
+        try require(plan(160_000, protect: false) == base && plan(160_000, count: 2)
+                    == BlockFECPlanner.partition(fragmentCount: 718, parityPerBlock: 2),
+                    "The wider tail applied to an unprotected frame or an already strong FEC plan")
+    }
+
+    run("A tight parity budget covers only the last interleaved group and restores two losses per block") {
         let shard = MediaFragment.maximumPayloadBytes + MediaFrameFECShard.encodedHeaderBytes + 1
         func plan(_ n: Int, _ spare: Int, protect: Bool = true, parity: Int = 1) -> [BlockFECPlanner.BlockDescriptor] {
             MediaSession.udpFECPlan(fragments: n, parityPerBlock: parity, protectTail: protect,

@@ -1913,15 +1913,18 @@ public final class MediaSession: @unchecked Sendable {
                                     bytesPerSecond: Double, queuedBytes: Int, roundTrip: TimeInterval) -> [BlockFECPlanner.BlockDescriptor] {
         var blocks = BlockFECPlanner.partition(fragmentCount: fragments, parityPerBlock: parityPerBlock)
         guard protectTail, parityPerBlock == 1 else { return blocks }
-        // Earlier groups can be repaired while the next one is being sent.
-        // The final group has no such overlap. Protect it with one more shard
-        // per block only if the whole group fits the spare round-trip budget.
+        // Earlier repairs can overlap the remaining transmissions. Cover
+        // whole groups where that overlap is less than one available RTT.
+        // The suffix costs one extra shard per block and must itself fit
+        // the same budget. Preserve the original first group and partition.
+        let budget = extraParityBudget(bytesPerSecond: bytesPerSecond, queuedBytes: queuedBytes, roundTrip: roundTrip)
         var start = 0
         while let next = BlockFECPlanner.nextInterleavedGroup(after: start, fragmentCount: fragments) {
+            let remaining = (fragments - next.index) + (blocks.count - next.block)
+            if start > 0, Double(remaining) <= budget, Double(blocks.count - start) <= budget { break }
             start = next.block
         }
-        guard start > 0, Double(blocks.count - start) <= extraParityBudget(
-            bytesPerSecond: bytesPerSecond, queuedBytes: queuedBytes, roundTrip: roundTrip) else { return blocks }
+        guard start > 0, Double(blocks.count - start) <= budget else { return blocks }
         for i in start..<blocks.count {
             let block = blocks[i]
             blocks[i] = .init(start: block.start, dataCount: block.dataCount, parityCount: 2)
