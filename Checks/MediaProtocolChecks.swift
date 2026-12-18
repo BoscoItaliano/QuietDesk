@@ -684,6 +684,27 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
                     "Queued data or recovery priority ignored")
     }
 
+    run("Queued UDP predictions spend at most half an RTT on one parity shard per block") {
+        let speed = 1_875_000.0
+        func allows(_ count: Int, queue: Int = 240_000, rtt: TimeInterval = 0.04, rate: Double = 1_875_000) -> Bool {
+            MediaSession.canProtectQueuedPrediction(fragments: count, queuedBytes: queue,
+                                                     bytesPerSecond: rate, roundTrip: rtt)
+        }
+        try require(!allows(170) && allows(171), "Protected predictions shorter than 100 ms or missed a large one")
+        try require(allows(340) && !allows(341) && allows(420, rtt: 0.08) && !allows(421, rtt: 0.08),
+                    "Ignored the half-RTT or 25 ms parity ceiling")
+        let shard = MediaFragment.maximumPayloadBytes + MediaFrameFECShard.encodedHeaderBytes + 1
+        let remaining = Int(speed * 0.50) - 292 * (MediaFragment.maximumDatagramBytes + 1) - 30 * shard
+        try require(allows(292, queue: remaining) && !allows(292, queue: remaining + 1),
+                    "Expanded a half-second queue")
+        let plan = MediaSession.udpFECPlan(fragments: 292, parityPerBlock: 1, protectTail: true,
+                                           bytesPerSecond: speed, queuedBytes: 240_000, roundTrip: 0.08)
+        try require(plan.count == 30 && plan.allSatisfy { $0.parityCount == 1 },
+                    "Introduced extra tail parity outside the queue budget")
+        try require(!allows(.max) && !allows(0) && !allows(292, queue: -1) && !allows(292, rtt: .infinity)
+                    && !allows(292, rate: .nan) && !allows(292, rate: 0), "Invalid budget accepted")
+    }
+
     run("UDP parity covers whole late groups within one available RTT after the queue") {
         let shard = MediaFragment.maximumPayloadBytes + MediaFrameFECShard.encodedHeaderBytes + 1
         func plan(_ spare: Int, protect: Bool = true, count: Int = 1) -> [BlockFECPlanner.BlockDescriptor] {

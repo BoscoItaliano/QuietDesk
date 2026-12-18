@@ -1936,6 +1936,23 @@ public final class MediaSession: @unchecked Sendable {
         return blocks
     }
 
+    // A large unprotected frame on a lossy path often costs more time
+    // waiting for repairs than one parity shard per block. Keep this
+    // exception inside half an RTT and bound the full queued send span.
+    package static func canProtectQueuedPrediction(fragments: Int, queuedBytes: Int,
+                                                   bytesPerSecond: Double, roundTrip: TimeInterval) -> Bool {
+        guard (2...BlockFECPlanner.maximumProtectedFrameFragments).contains(fragments),
+              queuedBytes > 0, bytesPerSecond.isFinite, bytesPerSecond > 0, roundTrip.isFinite, roundTrip > 0 else { return false }
+        let originals = Double(fragments * (1 + MediaFragment.maximumDatagramBytes)) / bytesPerSecond
+        guard originals >= videoBacklogThreshold else { return false }
+        let limit = BlockFECPlanner.maximumBlockDataCount
+        let blocks = (fragments + limit - 1) / limit
+        let shardBytes = 1 + MediaFrameFECShard.encodedHeaderBytes + MediaFragment.maximumPayloadBytes
+        let parity = Double(blocks * shardBytes) / bytesPerSecond
+        return parity <= min(0.025, roundTrip / 2)
+            && Double(queuedBytes) / bytesPerSecond + originals + parity <= 0.50
+    }
+
     private func desiredBlockFECParityCount(header: MediaFrameHeader, fragmentCount: Int, payloadBytes: Int) -> Int {
         guard blockFECNegotiated, (2...fecFragmentLimit).contains(fragmentCount) else { return 0 }
         let isIDR = header.isIDR
@@ -1945,7 +1962,11 @@ public final class MediaSession: @unchecked Sendable {
         // Frames queued behind the pacer are the large ones of a scroll or a video. On a path that is
         // losing they need parity most, so a short backlog keeps one step less of it instead of none.
         let backlogged = pendingDatagramBytes > 0
-        if Double(pendingDatagramBytes) > bytesPerSecond * 0.1 { return 0 }
+        if Double(pendingDatagramBytes) > bytesPerSecond * Self.videoBacklogThreshold {
+            guard settings.megabits > 2, interleavedFEC, repairLoad, !isIDR, !refreshing else { return 0 }
+            return Self.canProtectQueuedPrediction(fragments: fragmentCount, queuedBytes: pendingDatagramBytes,
+                                                    bytesPerSecond: bytesPerSecond, roundTrip: udpDeliveryRoundTrip) ? 1 : 0
+        }
         if refreshing || (repairLoad && interleavedFEC && !backlogged) {
             return Self.lossParityCount(fragments: fragmentCount, bytesPerSecond: bytesPerSecond,
                                         queuedBytes: pendingDatagramBytes, roundTrip: udpDeliveryRoundTrip,
