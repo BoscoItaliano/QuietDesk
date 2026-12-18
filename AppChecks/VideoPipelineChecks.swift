@@ -1760,13 +1760,18 @@ private struct VideoPipelineChecks {
                 try require(writes.isEmpty, "Startup or a prediction used the recovery QP")
                 try send(2, forced: true, recovery: true)
                 if writes.isEmpty { continue } // Optional property is not readable on every VT encoder.
-                try require(writes == [44], "Tight recovery did not limit its IDR")
+                try require(writes == [45], "Tight recovery did not limit its IDR")
                 try send(3)
-                try require(reject ? writes == [44] : writes.count == 2 && writes[1] < 42,
+                try require(reject ? writes == [45] : writes.count == 2 && writes[1] < 42,
                             "Recovery QP leaked or a rejected change was restored")
-                try encoder.updateBitrate(megabits: 3)
                 try encoder.setVideoSendBacklogLimited(true)
                 try send(4, forced: true, recovery: true)
+                try require(writes.last == 46, "A backlogged 2 Mbps IDR missed the tighter recovery budget")
+                try send(5)
+                try require(reject ? writes == [45, 46] : writes.last == writes[1],
+                            "Tight recovery QP persisted during backlog or restored a rejected change")
+                try encoder.updateBitrate(megabits: 3)
+                try send(6, forced: true, recovery: true)
                 try require(writes.last == 42, "A temporary backlog brake applied the 2 Mbps tier")
             }
         }
@@ -1807,7 +1812,7 @@ private struct VideoPipelineChecks {
             try submit(31)
             try submit(32, recovery: true)
             try submit(33)
-            try require(writes.suffix(4) == [40, initial, 44, initial], "Onset overlapped a recovery IDR")
+            try require(writes.suffix(4) == [40, initial, 45, initial], "Onset overlapped a recovery IDR")
             try submit(34, still: true)
             try submit(35)
             try submit(36, motion: false)

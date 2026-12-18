@@ -578,11 +578,18 @@ public final class VideoEncoder {
     private func prepareRecoveryPicture(_ session: VTCompressionSession, pixels: Int) throws {
         let rate = effectiveBitrate(configuredSettings.megabits)
         if chromaSubsampling == .yuv420 {
-            // A dense 1080p replacement can occupy most of a second at
-            // 2 Mbps. Trade two QP steps on that picture only. A temporary
-            // backlog brake on a faster stream must not trigger this tier.
-            let tight = configuredSettings.megabits <= 2 && pixels >= 1920 * 1080
-            let qp = tight ? 44 : (pixels > rate * 240_000 ? 42 : 38)
+            // Recovery blocks new predictions until the receiver commits.
+            // Save another step only while the sender is already backlogged.
+            // A temporary brake on a faster stream must not select this tier.
+            let dense = pixels >= 1920 * 1080
+            let qp: Int
+            if dense && configuredSettings.megabits == 2 && lowLatencyScreenHEVC {
+                qp = videoSendBacklogLimited ? 46 : 45
+            } else if dense && configuredSettings.megabits <= 2 {
+                qp = 44
+            } else {
+                qp = pixels > rate * 240_000 ? 42 : 38
+            }
             raiseMinimumQP(qp, on: session)
         } else if rate > 1 {
             do {
