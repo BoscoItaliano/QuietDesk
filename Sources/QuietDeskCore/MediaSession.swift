@@ -1799,7 +1799,10 @@ public final class MediaSession: @unchecked Sendable {
 
     private var bufferLimits: MediaBufferLimits {
         let maximumFrames: Int
-        if side == .viewer || (decodeWindowEnabled && (transaction?.path ?? active?.path) == .udp) {
+        // An RTT drop can shrink capture admission while previously granted
+        // frames are still encoding. Keep the UDP cache at the negotiated
+        // receiver ceiling so those predictions cannot force a new IDR.
+        if side == .viewer || (dynamicFrameWindowNegotiated && (transaction?.path ?? active?.path) == .udp) {
             maximumFrames = dynamicFrameWindowNegotiated
                 ? MediaBufferLimits.maximumDynamicFrameWindow : MediaBufferLimits.receiveFrameWindow
         } else {

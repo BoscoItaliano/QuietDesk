@@ -1089,6 +1089,13 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
        let hostResumed = DispatchSemaphore(value: 0)
        let windowExpanded = DispatchSemaphore(value: 0)
        let multiFragmentDelivered = DispatchSemaphore(value: 0)
+       let decodeHeld = DispatchSemaphore(value: 0)
+       let resumeDecode = Box<((Bool) -> Void)?>(nil)
+       let framesSent = Box(0)
+       let keyframes = Box(0)
+       let tailQueued = DispatchSemaphore(value: 0)
+       let tailDelivered = DispatchSemaphore(value: 0)
+       let predictions = Box<[UInt32]>([])
        let hostBox = Box<MediaSession?>(nil)
        let viewerBox = Box<MediaSession?>(nil)
        let peers = Box<[Peer]>([])
@@ -1104,6 +1111,9 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
                }
                guard let host = try? MediaSession.host(control: peer, key: key, port: port, settings: highFPS) else { return }
                hostBox.update { $0 = host }
+               host.onFrameSent = {
+                   if framesSent.modify({ $0 += 1; return $0 }) == 17 { tailQueued.signal() }
+               }
                host.onReceiveFrameWindow = { limit in
                    if let limit {
                        windows.update { $0.append(limit) }
@@ -1111,7 +1121,10 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
                    }
                }
                host.onPrepareRecovery = { $0(true) }
-               host.onProduceRecoveryFrame = { host.sendVideo(packet(1, idr: true, payloadBytes: 3_600)) }
+               host.onProduceRecoveryFrame = {
+                   keyframes.update { $0 += 1 }
+                   host.sendVideo(packet(1, idr: true, payloadBytes: 3_600))
+               }
                host.onResumeFrames = { hostResumed.signal() }
                peer.onMessageHandled = { message, resume in _ = host.receive(message); resume() }
                host.start()
@@ -1129,6 +1142,15 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
                                                        settings: highFPS, udpEnabled: true) else { return }
            viewerBox.update { $0 = viewer }
            viewer.onVideo = { frame, complete in
+               if frame.packet.sequence >= 3 {
+                   predictions.update { $0.append(frame.packet.sequence) }
+                   if frame.packet.sequence == 3 {
+                       resumeDecode.update { $0 = complete }
+                       decodeHeld.signal()
+                       return
+                   }
+                   if frame.packet.sequence == 17 { tailDelivered.signal() }
+               }
                complete(true)
                if frame.packet.sequence == 2 {
                    receivedFrames.update { $0 += 1 }
@@ -1155,6 +1177,23 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
        host.sendVideo(packet(2, idr: false, payloadBytes: 3_200))
        try wait(multiFragmentDelivered, "Multi-fragment parity-protected P-frame did not arrive")
        try require(receivedFrames.get() == 1, "Multi-fragment P-frame delivered duplicate copies")
+
+       // Keep previously granted frames unacknowledged while the RTT estimate
+       // drops. The encoder may already be finishing the next prediction.
+       host.sendVideo(packet(3, idr: false))
+       try wait(decodeHeld, "Could not hold the first in-flight prediction")
+       defer { resumeDecode.get()?(false) }
+       for sequence in UInt32(4)...16 { host.sendVideo(packet(sequence, idr: false)) }
+       host.recordControlRoundTrip(milliseconds: 1)
+       host.sendVideo(packet(17, idr: false))
+       try wait(tailQueued, "The new window invalidated a frame admitted under the old limit", seconds: 2)
+       try require(keyframes.get() == 1, "Shrinking the window triggered a replacement IDR")
+       resumeDecode.get()?(true)
+       resumeDecode.update { $0 = nil }
+       try wait(tailDelivered, "A shrinking UDP window discarded a previously admitted prediction", seconds: 2)
+       try require(windows.get().drop(while: { $0 < 18 }).contains(where: { $0 <= 14 }),
+                   "The RTT drop did not shrink capture admission")
+       try require(predictions.get() == Array(UInt32(3)...17), "The in-flight prediction chain was interrupted")
    }
    run("Host holds early UDP prepare until authenticated pong and aborts unverified UDP") {
        func runEarlyPrepareCase(sendPong: Bool) throws {
