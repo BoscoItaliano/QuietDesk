@@ -29,8 +29,8 @@ public struct MediaBufferLimits: Sendable {
     // asking again for what is still missing is the cheaper way.
     public let maximumKeyFrameRepairRounds: Int
     public let repairSafetyMargin: TimeInterval
-    // Live UDP only. Small predictions, IDRs, reference refreshes and
-    // callers using custom repair limits retain their existing budgets.
+    // Live UDP only. IDRs, reference refreshes and callers using custom
+    // repair limits retain their existing retransmission budgets.
     package var udpPacing: VideoSendPacing?
     fileprivate static let largePredictionFragments = 2 * BlockFECPlanner.maximumBlockDataCount
 
@@ -1264,12 +1264,15 @@ public final class MediaRetransmissionCache {
             guard limit > 0 else { return events }
             let history = cached.repairs ?? RepairHistory(count: cached.fragments.count)
             let interval = max(limits.nackInterval, estimatedRoundTrip)
-            // A single lost repair can otherwise discard hundreds of good
-            // shards. Permit one final try per hole, at most four datagrams
-            // across the whole frame, only after all originals left the pacer.
-            let tailBudget = min(4, cached.fragments.count / MediaBufferLimits.largePredictionFragments)
-            let repairTail = limits.udpPacing != nil && !protectsChain && cached.submittedAt != nil
-                && tailBudget > 0 && feedback.missingRanges.reduce(0, { $0 + Int($1.count) }) <= tailBudget
+            // A small final update may have no successor. Allow it one
+            // last repair. A large prediction can spend a second remaining
+            // credit on a lone hole, still sharing at most four per frame.
+            let holes = feedback.missingRanges.reduce(0) { $0 + Int($1.count) }
+            let newest = cached.header.frameID == highestInserted
+            let sizeBudget = min(4, cached.fragments.count / MediaBufferLimits.largePredictionFragments)
+            let tailBudget = newest ? max(1, sizeBudget) : sizeBudget
+            let repairTail = limits.udpPacing != nil && !protectsChain && limit == 2
+                && cached.submittedAt != nil && holes <= tailBudget
             var fragments: [MediaFragment] = []
             // MediaFeedback validates sorted, non-overlapping, positive ranges.
             for range in feedback.missingRanges {
@@ -1278,7 +1281,8 @@ public final class MediaRetransmissionCache {
                     let entry = history.entries[index]
                     guard entry.count == 0 || now - entry.sentAt >= interval else { continue }
                     if entry.count >= limit {
-                        guard repairTail, entry.count == limit, history.tailRepairs < tailBudget else { continue }
+                        guard repairTail, history.tailRepairs < tailBudget,
+                              entry.count == limit || (holes == 1 && entry.count == limit + 1) else { continue }
                         history.tailRepairs += 1
                     }
                     history.entries[index] = .init(count: entry.count + 1, sentAt: now)

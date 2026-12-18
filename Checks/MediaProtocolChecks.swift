@@ -594,6 +594,37 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
         }
     }
 
+    run("A lone UDP hole can use spare tail credit within the frame cap and per-fragment cooldown") {
+        for (bytes, newer, rounds, expected) in [(697_081, false, 2, 4), (24_000, false, 2, 3),
+                                                 (4_000, false, 2, 3), (4_000, true, 2, 2), (4_000, false, 1, 1)] {
+            let time = MediaCheckClock()
+            var limits = MediaBufferLimits(frameTimeToLive: 0.25, maximumRepairRounds: rounds)
+            limits.udpPacing = VideoSendPacing(megabits: 2)
+            let cache = try MediaRetransmissionCache(stream: stream, limits: limits, clock: { time.now })
+            let key = try frame(1, idr: true)
+            _ = try cache.insert(key, deadline: 1)
+            _ = cache.handle(try MediaFeedback(kind: .decoded, header: key.header), estimatedRoundTrip: 0.04)
+            let prediction = try frame(2, bytes: bytes)
+            let parts = try cache.insert(prediction, deadline: 0.5)
+            cache.originalsSubmitted(prediction.header)
+            if newer { _ = try cache.insert(frame(3), deadline: 0.5) }
+            let nack = try MediaFeedback(kind: .nack, header: prediction.header, missingRanges: [.init(first: 1, count: 1)])
+            for attempt in 1...6 {
+                time.now = Double(attempt) * 0.05
+                let actions = cache.handle(nack, estimatedRoundTrip: 0.04)
+                if attempt <= expected {
+                    guard case .retransmit(let sent)? = actions.first, sent == [parts[1]] else {
+                        throw MediaCheckFailure(message: "Lost final repair exhausted credit early: \(bytes), \(attempt)")
+                    }
+                } else {
+                    try require(actions.isEmpty, "Repeated NACK exceeded the per-hole allowance")
+                }
+                time.now += 0.005
+                try require(cache.handle(nack, estimatedRoundTrip: 0.04).isEmpty, "A duplicate raced the repair in flight")
+            }
+        }
+    }
+
     run("Media repairs only requested fragments within deadline and bounded rounds") {
         let time = MediaCheckClock()
         let cache = try MediaRetransmissionCache(stream: stream, clock: { time.now })
