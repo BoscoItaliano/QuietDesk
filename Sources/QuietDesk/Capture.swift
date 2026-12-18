@@ -245,6 +245,17 @@ struct LastCaptureRetry {
     // After the last one, allow the normal IDR fallback for a still page.
     var allowsMotionGrace: Bool { attempts == 0 || preferPrediction }
 
+    // A rate-controlled drop leaves the remote reference intact. At 2–4 Mbps
+    // a full-chroma IDR can use the next 200 ms of bandwidth on its own.
+    // Give only fresh predictions the existing live motion grace. Retained
+    // frames and explicit recovery keep their own deadlines.
+    func allowsFullChromaGrace(for frame: VideoFrameFlow.Encoding, settings: StreamSettings,
+                               pixels: Int, codec: VideoCodec?, chroma: VideoChromaSubsampling?, hdr: Bool) -> Bool {
+        attempts == 0 && !frame.isRefinement && !frame.forceKeyFrame && frame.referenceResult == nil
+            && (2...4).contains(settings.megabits) && settings.framesPerSecond >= 30 && pixels >= 1920 * 1080
+            && codec == .hevc && chroma == .yuv444 && !hdr
+    }
+
     mutating func schedule(at now: TimeInterval, isRefinement: Bool, hasNewerFrame: Bool,
                            predictionMbps: Int? = nil, fullChromaMotion: Bool = false,
                            drainedPrediction: Bool = false) -> Bool {
@@ -1104,8 +1115,12 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 scheduleRefinement(after: packet, isRefinement: frame.isRefinement)
             } else {
                 // Last-capture retries have their own finite prediction budget.
-                let lowRateScreen = canRetryLastCapture && prefersLastPrediction
-                let lowRateMotion = lowRateScreen && !frame.isRefinement && lastCaptureRetry.allowsMotionGrace
+                let canRetry = canRetryLastCapture
+                let lowRateScreen = canRetry && prefersLastPrediction
+                let lowRateMotion = (lowRateScreen && !frame.isRefinement && lastCaptureRetry.allowsMotionGrace)
+                    || (canRetry && lastCaptureRetry.allowsFullChromaGrace(
+                        for: frame, settings: currentSettings, pixels: outputWidth * outputHeight,
+                        codec: encoder?.codec, chroma: encoder?.chromaSubsampling, hdr: encoder?.main10PQ != false))
                 if let token = result.encodingDiagnostic {
                     diagnostics?.recordValue(.encoderDropped, 1, kind: .video, identifier: UInt64(frame.sequence), token: token)
                 }

@@ -787,6 +787,61 @@ private struct VideoPipelineChecks {
                         "A last capture retry was treated as sharpening")
         }
 
+        run("Full-chroma motion grace applies only to fresh low-rate SDR HEVC predictions") {
+            var retry = LastCaptureRetry()
+            var flow = predictiveFlow()
+            let live = flow.begin(at: 2)!
+            func allowed(_ frame: VideoFrameFlow.Encoding, rate: Int = 2, fps: Int = 30, pixels: Int = 1920 * 1080,
+                         codec: VideoCodec = .hevc, chroma: VideoChromaSubsampling = .yuv444, hdr: Bool = false) -> Bool {
+                retry.allowsFullChromaGrace(for: frame, settings: .init(framesPerSecond: fps, megabits: rate),
+                                            pixels: pixels, codec: codec, chroma: chroma, hdr: hdr)
+            }
+            try require(allowed(live) && allowed(live, rate: 3) && allowed(live, rate: 4, fps: 60),
+                        "Lost full-chroma motion grace at a supported low rate")
+            try require(!allowed(live, rate: 1) && !allowed(live, rate: 5) && !allowed(live, fps: 15)
+                        && !allowed(live, pixels: 1280 * 720) && !allowed(live, codec: .h264)
+                        && !allowed(live, chroma: .yuv420) && !allowed(live, hdr: true),
+                        "Motion exception escaped its low-rate full-chroma profile")
+            flow.awaitReferenceOutput { _ in }
+            try require(!allowed(flow.encoding[0]), "Delayed a media refresh")
+            _ = flow.dropped(live.sequence)
+            let refinement = flow.begin(at: 3, isRefinement: true)!
+            try require(!allowed(refinement), "Optional static pass used live motion grace")
+            _ = flow.dropped(refinement.sequence)
+            flow.requestKeyFrame()
+            let mandatory = flow.begin(at: 3.1)!
+            try require(mandatory.forceKeyFrame && !allowed(mandatory), "Explicit recovery treated as a live drop")
+            try require(retry.schedule(at: 3.2, isRefinement: false, hasNewerFrame: false, fullChromaMotion: true),
+                        "Missing the first retained submission")
+            retry.submitted()
+            try require(!allowed(live), "Retained capture inherited the live motion deadline")
+        }
+
+        run("Live 4:4:4 drops allow the next prediction but still recover a sustained outage") {
+            var flow = predictiveFlow()
+            let good = flow.begin(at: 2)!
+            _ = flow.encoded(good.sequence, at: 2)
+            _ = flow.acknowledge(good.sequence)
+            let retry = LastCaptureRetry()
+            for time in [2.12, 2.16, 2.21, 2.26, 2.49, 2.51] {
+                let frame = flow.begin(at: time)!
+                let grace = retry.allowsFullChromaGrace(for: frame, settings: .init(framesPerSecond: 30, megabits: 2),
+                                                        pixels: 1920 * 1080, codec: .hevc, chroma: .yuv444, hdr: false)
+                try require(grace && !frame.forceKeyFrame, "An early IDR displaced a low-rate prediction")
+                _ = flow.dropped(frame.sequence, lowRateMotion: grace)
+                if time == 2.21 {
+                    var paused = flow
+                    paused.requestKeyFrame()
+                    try require(paused.begin(at: 2.22)?.forceKeyFrame == true, "Delayed a required IDR")
+                    var resumed = flow
+                    let prediction = resumed.begin(at: 2.23)!
+                    _ = resumed.encoded(prediction.sequence, at: 2.25)
+                    try require(!prediction.forceKeyFrame && !resumed.forceKeyFrame, "Resumed output still forced an IDR")
+                }
+            }
+            try require(flow.begin(at: 2.55)?.recoveringDrops == true, "Sustained drops never recovered")
+        }
+
         run("A retained 1 Mbps update splits the last prediction wait without moving the IDR fallback") {
             for mandatory in [false, true] {
                 var flow = predictiveFlow()
