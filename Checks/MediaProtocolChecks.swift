@@ -1487,8 +1487,10 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
     }
 
     run("Low-rate UDP admission waits for pacer drain with hysteresis independent of decoder RTT") {
-        func limited(_ bytes: Int, _ wasLimited: Bool, rate: Int = 2) -> Bool {
-            MediaSession.limitForPacing(queuedBytes: bytes, megabits: rate, limited: wasLimited)
+        func limited(_ bytes: Int, _ wasLimited: Bool, rate: Int = 2, fps: Int = 60,
+                     loss: Bool = true, ceiling: Double? = nil) -> Bool {
+            MediaSession.limitForPacing(queuedBytes: bytes, megabits: rate, framesPerSecond: fps, limited: wasLimited,
+                                        repairLoad: loss, bytesPerSecond: ceiling ?? MediaSession.udpPacingBytesPerSecond(megabits: rate))
         }
         try require(!limited(37_499, false) && limited(37_500, false),
                     "At 2 Mbps the pacer did not limit after 120 ms of unsent bytes")
@@ -1497,6 +1499,46 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
         try require(limited(18_750, false, rate: 1) && !limited(0, true)
                     && !limited(125_000, true, rate: 5) && !limited(Int.max, false, rate: 12),
                     "Stale or faster rate tiers inherited a low-rate limit")
+        try require(!limited(62_499, false, loss: false) && limited(62_500, false, loss: false)
+                    && !limited(41_666, true, loss: false) && limited(41_667, true, loss: false),
+                    "Loss-free capture could not bridge one large prediction")
+        try require(!limited(93_749, false, fps: 30, loss: false) && limited(93_750, false, fps: 30, loss: false)
+                    && limited(62_501, true, fps: 30, loss: false) && !limited(62_500, true, fps: 30, loss: false)
+                    && !limited(37_499, false, fps: 120, loss: false) && limited(37_500, false, fps: 120, loss: false),
+                    "Low and high frame rates lost their bounded admission thresholds")
+        try require(limited(24_000, false, ceiling: 200_000) && limited(16_001, true, ceiling: 200_000)
+                    && !limited(16_000, true, ceiling: 200_000), "Admission ignored the reduced wire rate")
+    }
+
+    run("Only recent video and rising local UDP probe delays reduce low-rate pacing for a bounded interval") {
+        var pacing = LowRateUDPPacing()
+        pacing.observePong(sentAt: 1, at: 1.14)
+        pacing.sentVideo(at: 1.20)
+        pacing.observePong(sentAt: 1.21, at: 1.37)
+        try require(pacing.ceiling(megabits: 2, at: 1.37) == nil, "A high baseline or small change throttled video")
+        pacing.observePong(sentAt: 1.15, at: 1.51)
+        pacing.observePong(sentAt: 1.30, at: .nan)
+        try require(pacing.ceiling(megabits: 2, at: 1.51) == nil, "An obsolete or invalid pong enabled pacing")
+        pacing.sentVideo(at: 1.56)
+        pacing.observePong(sentAt: 1.6, at: 1.8)
+        try require(pacing.ceiling(megabits: 2, at: 1.8) == 200_000 && pacing.ceiling(megabits: 1, at: 1.8) == 100_000
+                    && pacing.ceiling(megabits: 3, at: 1.8) == nil, "Pressure applied to the wrong rate tier")
+        pacing.sentVideo(at: 2)
+        pacing.observePong(sentAt: 2, at: 2.31)
+        try require(pacing.ceiling(megabits: 2, at: 2.5) == 175_000 && pacing.ceiling(megabits: 2, at: 2.8) == 200_000,
+                    "The short queue drain did not return to steady pacing")
+        pacing.observePong(sentAt: 2, at: 2.9)
+        let ramp = pacing.ceiling(megabits: 2, at: 6.31) ?? 0
+        try require(abs(ramp - 237_500) < 0.01 && pacing.ceiling(megabits: 2, at: 8.32) == nil,
+                    "A duplicate pong or an abrupt recovery disturbed the bounded ramp")
+        pacing.observePong(sentAt: 6, at: 6.20)
+        pacing.sentVideo(at: 6.25)
+        pacing.observePong(sentAt: 6.3, at: 6.51)
+        try require(pacing.ceiling(megabits: 2, at: 6.51) == nil, "Idle RTT changes throttled resumed video")
+        pacing.observePong(sentAt: 6.6, at: 6.88)
+        try require(pacing.ceiling(megabits: 2, at: 6.88) != nil, "Active flow missed renewed pressure")
+        pacing.observePong(sentAt: 7.4, at: 7.8)
+        try require(pacing.ceiling(megabits: 2, at: 7.8) == nil, "An idle path retained the old drain rate")
     }
 
     run("Dynamic BDP frame window scales with FPS and RTT up to 24 while preserving static default") {

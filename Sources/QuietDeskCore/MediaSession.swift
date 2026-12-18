@@ -65,6 +65,49 @@ package struct MediaDatagramChallenges {
     package mutating func clear() { outstanding.removeAll(keepingCapacity: true) }
 }
 
+// A 1.25x burst plus DTLS overhead can outrun a metered link even
+// while the encoder is meeting its target. Use only locally timed,
+// authenticated challenges, independent of decode and repair delays.
+package struct LowRateUDPPacing {
+    private var lastVideoAt = -TimeInterval.infinity
+    private var lastProbeAt = -TimeInterval.infinity
+    private var minimumRTT = TimeInterval.infinity
+    private var limitedUntil = -TimeInterval.infinity
+    private var drainUntil: TimeInterval = 0
+
+    package init() {}
+
+    package mutating func sentVideo(at now: TimeInterval) {
+        lastVideoAt = now
+    }
+
+    package mutating func observePong(sentAt: TimeInterval, at now: TimeInterval) {
+        let rtt = now - sentAt
+        guard sentAt > lastProbeAt, rtt >= 0, rtt < 1 else { return }
+        // Relearn the path on idle samples. A consistently high RTT on
+        // an otherwise empty path must not permanently cap the sender.
+        if now - lastVideoAt > 1 || sentAt - lastProbeAt > 2 {
+            minimumRTT = rtt
+            limitedUntil = -.infinity
+            drainUntil = 0
+        }
+        lastProbeAt = sentAt
+        minimumRTT = min(minimumRTT, rtt)
+        let excess = rtt - minimumRTT
+        guard now - lastVideoAt <= 0.65, excess > 0.035 else { return }
+        limitedUntil = now + 3
+        if excess > 0.120 { drainUntil = now + 0.45 }
+    }
+
+    package func ceiling(megabits: Int, at now: TimeInterval) -> Double? {
+        // A step back to 1.25x can fill the entire downstream queue
+        // before the next pong. Probe the spare capacity over three seconds.
+        guard (1...2).contains(megabits), now < limitedUntil + 3 else { return nil }
+        let fraction = now < drainUntil ? 0.70 : 0.80 + max(0, now - limitedUntil) * 0.15
+        return Double(megabits) * 125_000 * fraction
+    }
+}
+
 // One queue owns negotiation, transport selection, frame credit and cutover transactions.
 public final class MediaSession: @unchecked Sendable {
     public struct DatagramEndpoint: Sendable {
@@ -356,6 +399,7 @@ public final class MediaSession: @unchecked Sendable {
     private var datagramOffset = 0
     private var pendingDatagramBytes = 0
     private var pacingWindowLimited = false
+    private var lowRatePacing = LowRateUDPPacing()
     private var pacingCredit: Double = 0
     private var pacingUpdatedAt: TimeInterval = 0
     private var retryRelayKeyframeAtTargetRate = false
@@ -664,6 +708,7 @@ public final class MediaSession: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self, !self.stopped else { return }
             let changed = self.settings != value
+            if value.megabits != self.settings.megabits { self.lowRatePacing = LowRateUDPPacing() }
             if value.framesPerSecond != self.settings.framesPerSecond { self.decodeWindow = MediaDecodeWindow() }
             self.settings = value
             if restartsStream { self.policy.mediaConfigurationChanged(now: self.mediaTime) }
@@ -1375,6 +1420,7 @@ public final class MediaSession: @unchecked Sendable {
     }
 
     private func installDatagram(_ peer: BoundedDatagramPeer, hostBinding: ((Data) -> Void)? = nil, start: Bool = true, release: @escaping () -> Void = {}) {
+        lowRatePacing = LowRateUDPPacing()
         if side == .host { hostAssist = hostBinding; udpRelayed = hostBinding != nil }
         retryRelayKeyframeAtTargetRate = false
         udpPeer = peer; udpVerified = false; receivedChallenge = false; challenges.clear(); lastPongAt = 0
@@ -1473,6 +1519,9 @@ public final class MediaSession: @unchecked Sendable {
                 lastAnsweredChallengeAt = max(lastAnsweredChallengeAt, sample.sentAt)
                 lastPongAt = now
                 if sample.sentAt >= schedulingClock.lastGapAt {
+                    if tracksLowRatePacing {
+                        lowRatePacing.observePong(sentAt: sample.sentAt, at: now)
+                    }
                     roundTrip = max(0.001, measured)
                     hasMeasuredRoundTrip = true
                     if let observed = observedDeliveryRoundTrip, sample.sentAt >= observed.sentAt {
@@ -1767,21 +1816,32 @@ public final class MediaSession: @unchecked Sendable {
             && MediaDecodeWindow.allows(roundTrip: effectiveRoundTripSeconds, lastPongAt: lastPongAt, at: mediaTime)
     }
 
-    // Leave room for one more small delta. Forcing a full drain after
-    // every frame increases motion between captures and makes deltas larger.
-    // Straddle the existing 100 ms bitrate brake to avoid toggling on every
-    // packet. Only admission changes, never the cache or the ACK contract.
-    package static func limitForPacing(queuedBytes: Int, megabits: Int, limited: Bool) -> Bool {
+    private var tracksLowRatePacing: Bool {
+        side == .host && dynamicFrameWindowNegotiated && (1...2).contains(settings.megabits)
+            && active?.path == .udp && transaction == nil && udpVerified && !paused && !configurationSuspended
+    }
+
+    // Light repair traffic can absorb one large delta. Up to two normal
+    // windows of target bytes keep small, frequent captures going while
+    // the pacer drains. With sustained repairs, use the actual wire rate
+    // and straddle the 100 ms bitrate brake instead.
+    package static func limitForPacing(queuedBytes: Int, megabits: Int, framesPerSecond: Int, limited: Bool,
+                                       repairLoad: Bool, bytesPerSecond: Double) -> Bool {
         guard (1...2).contains(megabits), queuedBytes > 0 else { return false }
-        let seconds = Double(queuedBytes) / VideoSendPacing(megabits: megabits).bytesPerSecond
-        return limited ? seconds > 0.080 : seconds >= 0.120
+        if repairLoad {
+            let seconds = Double(queuedBytes) / bytesPerSecond
+            return limited ? seconds > 0.080 : seconds >= 0.120
+        }
+        let windows = Double(2 * MediaBufferLimits.receiveFrameWindow) / Double(max(1, framesPerSecond))
+        let high = min(0.300, max(0.120, windows)) * udpPacingBytesPerSecond(megabits: megabits)
+        return limited ? Double(queuedBytes) > high * 2 / 3 : Double(queuedBytes) >= high
     }
 
     private var needsPacingLimit: Bool {
-        dynamicFrameWindowNegotiated && active?.path == .udp && udpVerified
-            && transaction == nil && !recoveryHold && !paused && !configurationSuspended
-            && Self.limitForPacing(queuedBytes: pendingDatagramBytes, megabits: settings.megabits,
-                                   limited: pacingWindowLimited)
+        guard tracksLowRatePacing, !recoveryHold, pendingDatagramBytes > 0 else { return false }
+        return Self.limitForPacing(queuedBytes: pendingDatagramBytes, megabits: settings.megabits,
+                                   framesPerSecond: settings.framesPerSecond, limited: pacingWindowLimited,
+                                   repairLoad: hasRepairLoad, bytesPerSecond: bytesPerSecond)
     }
 
     private func refreshHostFrameWindow(forceNotify: Bool = false) {
@@ -1817,9 +1877,14 @@ public final class MediaSession: @unchecked Sendable {
         return limits
     }
 
-    private func recentNackedFragmentCount(at now: TimeInterval) -> Int {
-        recentNackEvents.removeAll { now - $0.at > 5.0 }
-        return recentNackEvents.reduce(0) { $0 + $1.count }
+    // Each entry represents at least one eligible repair. Only the last
+    // six can be needed to decide this on the pacer's per-packet path.
+    private var hasRepairLoad: Bool {
+        let now = SessionClock.now
+        let threshold = 6
+        return recentNackEvents.suffix(threshold).reduce(0) {
+            $0 + (now - $1.at <= 5 ? $1.count : 0)
+        } >= threshold
     }
 
     private var hasRecentLoss: Bool { lastHostNackAt.map { SessionClock.now - $0 <= 8.0 } ?? false }
@@ -1868,19 +1933,19 @@ public final class MediaSession: @unchecked Sendable {
         guard blockFECNegotiated, (2...fecFragmentLimit).contains(fragmentCount) else { return 0 }
         let isIDR = header.isIDR
         let refreshing = header == referenceFrame
-        let recentMissing = recentNackedFragmentCount(at: SessionClock.now)
+        let repairLoad = hasRepairLoad
         let recentLoss = hasRecentLoss
         // Frames queued behind the pacer are the large ones of a scroll or a video. On a path that is
         // losing they need parity most, so a short backlog keeps one step less of it instead of none.
         let backlogged = pendingDatagramBytes > 0
         if Double(pendingDatagramBytes) > bytesPerSecond * 0.1 { return 0 }
-        if refreshing || (recentMissing >= 6 && interleavedFEC && !backlogged) {
+        if refreshing || (repairLoad && interleavedFEC && !backlogged) {
             return Self.lossParityCount(fragments: fragmentCount, bytesPerSecond: bytesPerSecond,
                                         queuedBytes: pendingDatagramBytes, roundTrip: udpDeliveryRoundTrip,
                                         protectingChain: isIDR || refreshing)
         }
         let rawParity: Int
-        if recentMissing >= 6 {
+        if repairLoad {
             rawParity = backlogged ? 2 : 3
         } else if recentLoss {
             rawParity = backlogged ? 1 : 2
@@ -2415,6 +2480,9 @@ public final class MediaSession: @unchecked Sendable {
         if retryRelayKeyframeAtTargetRate, transaction?.path == .udp {
             return Double(max(1, settings.megabits)) * 125_000 * 0.9
         }
+        if tracksLowRatePacing, let rate = lowRatePacing.ceiling(megabits: settings.megabits, at: mediaTime) {
+            return rate
+        }
         return Self.udpPacingBytesPerSecond(megabits: settings.megabits)
     }
 
@@ -2489,6 +2557,7 @@ public final class MediaSession: @unchecked Sendable {
                 return
             }
             guard sendDatagram(item.data, using: peer, repair: item.repair) else { schedulePacing(after: 0.001); return }
+            if tracksLowRatePacing { lowRatePacing.sentVideo(at: mediaTime) }
             if !item.repair, item.submittedPrefix > 0 {
                 originalSubmittedCounts[item.header] = max(originalSubmittedCounts[item.header] ?? 0, item.submittedPrefix)
             }
@@ -2545,6 +2614,7 @@ public final class MediaSession: @unchecked Sendable {
     }
 
     private func clearDatagrams() {
+        lowRatePacing = LowRateUDPPacing()
         resetReferenceAttempt()
         pacingGeneration &+= 1
         pacingTimer?.cancel(); pacingTimer = nil; pacingScheduled = false
@@ -2584,6 +2654,7 @@ public final class MediaSession: @unchecked Sendable {
 
     private func observeLocalScheduling() {
         if let gap = schedulingClock.observe(uptime: SessionClock.uptime) {
+            lowRatePacing = LowRateUDPPacing()
             udpJitter.reset()
             datagramTrend = MediaDatagramTrend()
             onMediaSchedulingGap?(gap)
