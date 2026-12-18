@@ -1215,7 +1215,7 @@ public final class MediaRetransmissionCache {
             let cap = min(latest, now + 0.25)
             cached.deadline = max(cached.deadline, min(cap, now + feedbackBudget))
             if header.frameID == highestInserted, pacing.bytesPerSecond <= VideoSendPacing(megabits: 2).bytesPerSecond,
-               cached.deadline < cap {
+               cached.deadline <= cap {
                 cached.finalRetryLimit = cap
             }
         }
@@ -1313,17 +1313,22 @@ public final class MediaRetransmissionCache {
             let finish = now + estimatedRoundTrip + limits.repairSafetyMargin
             let lateRetry = finish >= cached.deadline
             if newest, repairTail, let history = cached.repairs, let cap = cached.finalRetryLimit {
-                // A third copy can finish just inside the ordinary deadline
-                // while its follow-up cannot. Reserve the same bounded window
-                // on either side of that boundary if the last hole has credit.
+                // If the second repair arrives within a NACK interval of the
+                // deadline, a lost response can prevent a third attempt. Count
+                // the same one-shot allowance even when the ordinary feedback
+                // budget already reached the 250 ms submission cap.
                 let nextRound = min(0.05, estimatedRoundTrip + limits.nackInterval)
-                let lastChance = holes == 1 && history.entries[Int(last.first)].count == limit
-                    && history.tailRepairs + 2 <= tailBudget && finish + nextRound >= cached.deadline
+                let sent = history.entries[Int(last.first)].count
+                let lastChance = holes == 1 && history.tailRepairs + 2 <= tailBudget
+                    && ((sent == limit && finish + nextRound >= cached.deadline)
+                        || (sent == limit - 1 && finish + min(nextRound, limits.nackInterval) >= cached.deadline))
                 if lateRetry || lastChance {
                     let due = min(cap, cached.deadline + estimatedRoundTrip + limits.nackInterval)
-                    guard finish < due else { return events }
+                    let reserve = lastChance ? min(cached.insertedAt + limits.keyFrameTimeToLive, due + nextRound) : due
+                    let allowed = max(cached.deadline, reserve)
+                    guard finish < allowed else { return events }
                     // Commit only when at least one fragment passes cooldown.
-                    cached.deadline = lastChance ? min(cached.insertedAt + limits.keyFrameTimeToLive, due + nextRound) : due
+                    cached.deadline = allowed
                     cached.finalRetryLimit = nil
                 }
             } else if lateRetry {

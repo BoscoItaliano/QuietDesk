@@ -1890,6 +1890,58 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
         }
     }
 
+    run("Last paced hole uses the single reserve across the nominal feedback cap only on an eligible retry") {
+        for mode in ["second", "lateSecond", "third", "full", "growth", "small", "early", "first", "cooldown", "hard", "newer", "fast"] {
+            let time = MediaCheckClock()
+            var limits = MediaBufferLimits(frameTimeToLive: 0.25, keyFrameTimeToLive: mode == "hard" ? 0.516 : 5)
+            limits.udpPacing = VideoSendPacing(megabits: mode == "fast" ? 5 : 2)
+            let cache = try MediaRetransmissionCache(stream: stream, limits: limits, clock: { time.now })
+            let key = try frame(1, idr: true)
+            _ = try cache.insert(key, deadline: 1)
+            _ = cache.handle(try MediaFeedback(kind: .decoded, header: key.header), estimatedRoundTrip: 0.04)
+            let last = try frame(2, bytes: mode == "small" ? 24_000 : 57_421)
+            let parts = try cache.insert(last, deadline: 0.494)
+            time.now = 0.274
+            cache.originalsSubmitted(last.header, feedbackBudget: mode == "full" ? 0.25 : 0.20)
+            let nack = try MediaFeedback(kind: .nack, header: last.header, missingRanges: [.init(first: 12, count: 1)])
+            func request(_ t: Double) -> [MediaFragment] {
+                time.now = t
+                guard case .retransmit(let sent)? = cache.handle(nack, estimatedRoundTrip: 0.04).first else { return [] }
+                return sent
+            }
+            if mode != "first" {
+                try require(request(mode == "cooldown" ? 0.415 : 0.370) == [parts[12]], "No first repair")
+            }
+            if mode == "newer" { _ = try cache.insert(frame(3), deadline: 0.9) }
+            let at: Double
+            switch mode {
+            case "early", "third", "growth": at = 0.420
+            case "lateSecond": at = 0.451
+            case "full": at = 0.478
+            default: at = 0.446
+            }
+            try require(request(at) == (mode == "cooldown" ? [] : [parts[12]]), "Wrong second repair: \(mode)")
+            if mode == "growth" {
+                var larger = MediaBufferLimits(frameTimeToLive: 0.36, keyFrameTimeToLive: 5)
+                larger.udpPacing = limits.udpPacing
+                cache.updateLimits(larger)
+                try require(request(0.552) == [parts[12]], "A stale reserve vetoed the larger RTT budget")
+                time.now = 0.575
+                try require(cache.expire().isEmpty, "A stale reserve shortened the delivery deadline")
+                time.now = 0.605
+                try require(!cache.expire().isEmpty, "Old and new delivery budgets accumulated")
+                continue
+            }
+            // With 40 ms RTT and a 5 ms safety margin the reply can
+            // land just beyond the 250 ms budget measured from 0.274.
+            let third = request(mode == "third" ? 0.485 : mode == "full" ? 0.525 : 0.497)
+            let eligible = ["second", "lateSecond", "third", "full"].contains(mode)
+            try require(third == (eligible ? [parts[12]] : []), "Unexpected grace for \(mode)")
+            time.now = 0.575
+            try require(cache.requiresRecovery || !cache.expire().isEmpty, "Last feedback renewed the bounded reserve")
+        }
+    }
+
     run("Late UDP submission retains a single bounded chance to repair the final prediction") {
         for scenario in ["received", "silent", "duplicate", "expired", "legacy", "custom", "key", "cap", "slow", "invalid"] {
             let time = MediaCheckClock()
