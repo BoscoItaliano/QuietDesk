@@ -1771,6 +1771,56 @@ private struct VideoPipelineChecks {
             }
         }
 
+        run("Tight post-refinement motion bounds one burst and restores detail at each boundary") {
+            guard VideoEncoder.hardwareHEVCAvailable else { return }
+            var writes = [Int]()
+            guard let encoder = try? VideoEncoder(width: 1920, height: 1080,
+                settings: .init(framesPerSecond: 30, megabits: 2), codec: .hevc,
+                lowLatencyRateControl: true, screenRateLimits: true, writeProperty: { session, key, value in
+                    let status = VTSessionSetProperty(session, key: key, value: value)
+                    if status == noErr, key == kVTCompressionPropertyKey_MinAllowedFrameQP, let qp = value as? NSNumber {
+                        writes.append(qp.intValue)
+                    }
+                    return status
+                }) else { return }
+            defer { encoder.stop() }
+            let image = try scrollingPixels(offset: 0, width: 1920, height: 1080)
+            func submit(_ tick: Int, still: Bool = false, recovery: Bool = false, motion: Bool = true) throws {
+                try encoder.encode(image, time: CMTime(value: Int64(tick), timescale: 30), sequence: UInt32(tick + 1),
+                                   forceKeyFrame: recovery, refinementPass: still ? 1 : nil,
+                                   recoveryFrame: recovery, paceScreenMotion: motion)
+                try encoder.completePendingFrames()
+            }
+            try submit(0)
+            try submit(10, still: true)
+            try require(writes.isEmpty, "Normal motion or sharpening inherited an onset cap")
+            try submit(15)
+            guard !writes.isEmpty else { return }
+            try encoder.setVideoSendBacklogLimited(true)
+            try submit(22)
+            try encoder.setVideoSendBacklogLimited(false)
+            try require(writes == [40], "Backlog removed or restarted the onset cap")
+            try submit(25)
+            try require(writes.count == 2 && writes[1] < 40, "Motion cap persisted beyond its deadline")
+            let initial = writes[1]
+            try submit(30, still: true)
+            try submit(31)
+            try submit(32, recovery: true)
+            try submit(33)
+            try require(writes.suffix(4) == [40, initial, 44, initial], "Onset overlapped a recovery IDR")
+            try submit(34, still: true)
+            try submit(35)
+            try submit(36, motion: false)
+            try require(writes.suffix(2) == [40, initial], "A recording retained the motion limit")
+            try submit(37, still: true)
+            try submit(38)
+            try encoder.updateBitrate(megabits: 5)
+            try submit(39)
+            try submit(40, still: true)
+            try submit(41)
+            try require(writes.count == 10 && writes.last == initial, "Live bitrate change inherited a tight cap")
+        }
+
         run("Low-rate motion hints are optional, isolated and restored across IDRs and live settings") {
             guard VideoEncoder.hardwareHEVCAvailable else { return }
             for rejectedHint in [0, 15, 10] {

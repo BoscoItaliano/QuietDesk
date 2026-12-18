@@ -49,7 +49,8 @@ public final class VideoEncoder {
     private var recoveryRateActive = false
     private var fullChromaOnset: Double?
     private var fullChromaBurstUntil: Double?
-    private var recoveryQPToRestore: NSNumber?
+    private var minimumQPToRestore: NSNumber?
+    private var tightMotionStart: Double?
     private var videoSendBacklogLimited = false
     private var scrollControl = ScreenScrollRateControl()
     private var scrollPatches = ScreenScrollPatchEncoder()
@@ -478,6 +479,7 @@ public final class VideoEncoder {
         if !keepBurstDeadline {
             fullChromaOnset = nil
             fullChromaBurstUntil = nil
+            tightMotionStart = nil
         }
         recoveryRateActive = false
         scrollBitrateLimit = nil
@@ -549,24 +551,28 @@ public final class VideoEncoder {
         }
     }
 
+    private func raiseMinimumQP(_ qp: Int, on session: VTCompressionSession) {
+        let key = kVTCompressionPropertyKey_MinAllowedFrameQP
+        var stored: Unmanaged<CFTypeRef>?
+        guard minimumQPToRestore == nil,
+              VTSessionCopyProperty(session, key: key, allocator: nil, valueOut: &stored) == noErr,
+              let previous = stored?.takeRetainedValue() as? NSNumber, previous.intValue < qp,
+              writeProperty(session, key, NSNumber(value: qp)) == noErr else { return }
+        minimumQPToRestore = previous
+    }
+
     // Only a replacement IDR, never the initial picture. A minimum QP works on
     // low-latency HEVC. The full-chroma compressor can accept it but ignore it,
     // so use its live rate controls instead. Neither is a hard byte ceiling.
     private func prepareRecoveryPicture(_ session: VTCompressionSession, pixels: Int) throws {
         let rate = effectiveBitrate(configuredSettings.megabits)
         if chromaSubsampling == .yuv420 {
-            let key = kVTCompressionPropertyKey_MinAllowedFrameQP
-            var stored: Unmanaged<CFTypeRef>?
-            guard VTSessionCopyProperty(session, key: key, allocator: nil, valueOut: &stored) == noErr,
-                  let previous = stored?.takeRetainedValue() as? NSNumber else { return }
             // A dense 1080p replacement can occupy most of a second at
             // 2 Mbps. Trade two QP steps on that picture only. A temporary
             // backlog brake on a faster stream must not trigger this tier.
             let tight = configuredSettings.megabits <= 2 && pixels >= 1920 * 1080
             let qp = tight ? 44 : (pixels > rate * 240_000 ? 42 : 38)
-            guard previous.intValue < qp,
-                  writeProperty(session, key, NSNumber(value: qp)) == noErr else { return }
-            recoveryQPToRestore = previous
+            raiseMinimumQP(qp, on: session)
         } else if rate > 1 {
             do {
                 try updateProperties { try self.setBitrate(max(1, rate / 3), using: $0) }
@@ -585,9 +591,17 @@ public final class VideoEncoder {
                        scrollReferenceSequence: UInt32? = nil, refreshReference: Bool = false,
                        recoveryFrame: Bool = false, paceScreenMotion: Bool = false) throws {
         guard let session else { throw DeskError.invalid("编码器已停止") }
-        if let previous = recoveryQPToRestore {
+        let fps = configuredSettings.framesPerSecond
+        let paceMotion = paceScreenMotion && screenRateLimits && codec == .hevc && !main10PQ && fps >= 30
+            && !forceKeyFrame && !refreshReference && CVPixelBufferGetWidth(buffer) * CVPixelBufferGetHeight(buffer) >= 1920 * 1080
+        let tightMotion = paceMotion && refinementPass == nil && lowLatencyScreenHEVC
+            && configuredSettings.megabits <= 2 && time.seconds.isFinite
+        if let start = tightMotionStart, !tightMotion || time.seconds < start || time.seconds - start >= 0.30 {
+            tightMotionStart = nil
+        }
+        if tightMotionStart == nil, let previous = minimumQPToRestore {
             try set(kVTCompressionPropertyKey_MinAllowedFrameQP, previous, on: session)
-            recoveryQPToRestore = nil
+            minimumQPToRestore = nil
         }
         if recoveryRateActive {
             try setBitrate(effectiveBitrate(configuredSettings.megabits)) { try self.set($0, $1, on: session) }
@@ -600,9 +614,6 @@ public final class VideoEncoder {
             }
             scrollPatches = ScreenScrollPatchEncoder()
         }
-        let fps = configuredSettings.framesPerSecond
-        let paceMotion = paceScreenMotion && screenRateLimits && codec == .hevc && !main10PQ && fps >= 30
-            && !forceKeyFrame && !refreshReference && CVPixelBufferGetWidth(buffer) * CVPixelBufferGetHeight(buffer) >= 1920 * 1080
         try updateLowRateMotion(session, moving: paceMotion && refinementPass == nil)
         if let pass = refinementPass, !forceKeyFrame, !videoSendBacklogLimited {
             resetScrollRate()
@@ -628,6 +639,13 @@ public final class VideoEncoder {
                 self.qualityToRestore = nil
             }
             refinementBoostActive = false
+            // The first few predictions after still refinement can spend
+            // seconds of a tight link's budget before backlog feedback arrives.
+            // Bound this onset once, without restarting it on a credit wait.
+            if tightMotion {
+                raiseMinimumQP(40, on: session)
+                if minimumQPToRestore != nil { tightMotionStart = time.seconds }
+            }
             if paceMotion && !videoSendBacklogLimited {
                 if chromaSubsampling == .yuv444 { fullChromaOnset = time.seconds }
                 scrollControl.prime(buffer, at: time.seconds, fps: fps, still: false)
