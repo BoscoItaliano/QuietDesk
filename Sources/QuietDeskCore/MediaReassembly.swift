@@ -291,6 +291,8 @@ public final class MediaFrameReassembler {
             lastProgressAt = now
         }
 
+        var nearlyComplete: Bool { receivedCount * 5 >= fragmentCount * 4 }
+
         private func tailRepairAt(_ limits: MediaBufferLimits) -> TimeInterval {
             let idle = max(limits.reorderDelay, limits.nackInterval)
             // At low rates a lost burst can silence the pacer for longer
@@ -303,8 +305,10 @@ public final class MediaFrameReassembler {
             // At 1–2 Mbps even one lost burst on the wire can outlast
             // six nominal packet times. An interleaved tail would then
             // request the outstanding columns of every block. Use the full
-            // idle allowance, leaving exposed holes on their reorder timer.
-            if interleaved, !header.isIDR, pacing.bytesPerSecond <= VideoSendPacing(megabits: 2).bytesPerSecond {
+            // idle allowance only while most of a column can still be in
+            // flight. Preserve a repair round trip for the last fifth.
+            if interleaved, !header.isIDR, !nearlyComplete,
+               pacing.bytesPerSecond <= VideoSendPacing(megabits: 2).bytesPerSecond {
                 return lastProgressAt + max(idle, 0.040)
             }
             let interval = Double(MediaFragment.maximumDatagramBytes + 1) / pacing.bytesPerSecond
@@ -958,7 +962,7 @@ public final class MediaFrameReassembler {
             // last progress timestamp.
             let repairingTail = limits.udpPacing != nil && $0.frame == nil && $0.lastNackAt != nil
                 && $0.fragmentCount >= MediaBufferLimits.largePredictionFragments
-                && $0.receivedCount * 5 >= $0.fragmentCount * 4
+                && $0.nearlyComplete
             let active = now - $0.lastProgressAt < max(limits.reorderDelay, limits.nackInterval) * 2
             let age = now - $0.firstReceivedAt
             guard age >= baseTTL else { return false }

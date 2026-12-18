@@ -518,6 +518,30 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
         try require(!feedback(paced.poll(), .nack).isEmpty, "An interrupted interleaved group stopped probing")
     }
 
+    run("Nearly complete low-rate interleaved frames request the missing tail before a repair RTT is lost") {
+        let time = MediaCheckClock()
+        var limits = MediaBufferLimits()
+        limits.udpPacing = VideoSendPacing(megabits: 2)
+        let receiver = try MediaFrameReassembler(stream: stream, limits: limits, clock: { time.now })
+        let first = try frame(1, idr: true)
+        _ = try receiver.receive(first)
+        _ = receiver.decoded(first.header, success: true)
+        let parts = try MediaFragment.fragment(frame: frame(2, bytes: 58_973))
+        let blocks = BlockFECPlanner.partition(fragmentCount: parts.count, parityPerBlock: 1)
+        let order = BlockFECPlanner.interleave(blocks).compactMap { item -> Int? in
+            if case .original(let index, _) = item { return index }
+            return nil
+        }
+        for index in order.dropLast(6) { _ = try receiver.receive(parts[index], interleaved: true) }
+        time.now = 0.024
+        let holes = feedback(receiver.poll(), .nack).flatMap(\.missingRanges)
+        try require(holes.reduce(0) { $0 + Int($1.count) } == 6, "A nearly complete frame lost its repair opportunity")
+        var completed = [MediaFrame]()
+        time.now = 0.064
+        for index in order.suffix(6) { completed += ready(try receiver.receive(parts[index], isRepair: true)) }
+        try require(completed.count == 1 && !receiver.requiresRecovery, "The final six repairs did not complete the frame")
+    }
+
     run("Duplicate fragments cannot postpone tail repair or extend the original frame deadline") {
         let time = MediaCheckClock()
         let receiver = try MediaFrameReassembler(stream: stream, clock: { time.now })
