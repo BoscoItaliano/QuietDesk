@@ -607,7 +607,8 @@ public final class VideoEncoder {
     public func encode(_ buffer: CVPixelBuffer, time: CMTime, sequence: UInt32, forceKeyFrame: Bool = false,
                        refinementPass: Int? = nil, previousScreenFrameBytes: Int? = nil,
                        scrollReferenceSequence: UInt32? = nil, refreshReference: Bool = false,
-                       recoveryFrame: Bool = false, paceScreenMotion: Bool = false) throws {
+                       recoveryFrame: Bool = false, paceScreenMotion: Bool = false,
+                       drainedScreenRetry: Bool = false) throws {
         guard let session else { throw DeskError.invalid("编码器已停止") }
         let fps = configuredSettings.framesPerSecond
         let paceMotion = paceScreenMotion && screenRateLimits && codec == .hevc && !main10PQ && fps >= 30
@@ -701,6 +702,17 @@ public final class VideoEncoder {
         let recovering = recoveryFrame && forceKeyFrame && screenRateLimits && codec == .hevc && !main10PQ
         if recovering {
             try prepareRecoveryPicture(session, pixels: CVPixelBufferGetWidth(buffer) * CVPixelBufferGetHeight(buffer))
+        } else if drainedScreenRetry, videoSendBacklogLimited, screenRateLimits, codec == .hevc,
+                  chromaSubsampling == .yuv444, !main10PQ, !forceKeyFrame, !refreshReference, refinementPass == nil {
+            // The sender keeps its brake for a second after draining. Once
+            // every preceding picture is acknowledged, let a retained delta
+            // use the negotiated peak window, keeping the reduced average and
+            // wire pacing. Restore the current brake on the next submission.
+            let peak = limits(for: configuredSettings.megabits)
+            if writeProperty(session, kVTCompressionPropertyKey_DataRateLimits, peak) == noErr {
+                lastDataRateLimits = peak
+                recoveryRateActive = true
+            }
         }
         let limitGap = recovering || (paceMotion && refinementPass == nil)
         let timestamp = screenRateLimits ? compressionClock.next(time, limitGapAt: limitGap ? fps : nil) : time

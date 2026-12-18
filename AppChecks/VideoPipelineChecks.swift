@@ -700,6 +700,34 @@ private struct VideoPipelineChecks {
                         && retry.dueAt == nil && now < 2, "Last frame retries were unbounded")
         }
 
+        run("Full-chroma last frames retry within a second and only use drained credit after the first miss") {
+            var retry = LastCaptureRetry()
+            var flow = predictiveFlow()
+            let prior = flow.begin(at: 1)!
+            _ = flow.encoded(prior.sequence, at: 1)
+            var now = 1.0
+            for i in 0..<6 {
+                try require(retry.schedule(at: now, isRefinement: false, hasNewerFrame: false, fullChromaMotion: true),
+                            "Full-chroma terminal update was stranded")
+                now = retry.dueAt!
+                if i == 1 {
+                    try require(!retry.canUseDrainedBudget(flow: flow), "Relaxed a peak before the previous picture was acknowledged")
+                    _ = flow.acknowledge(prior.sequence)
+                }
+                if i == 5 { flow.requestKeyFrame() }
+                try require(retry.canUseDrainedBudget(flow: flow) == (1...4).contains(i) && !retry.preferPrediction,
+                            "A first retry or required IDR used the retained prediction budget")
+                retry.submitted()
+                try require(!retry.canUseDrainedBudget(flow: flow), "A consumed retry leaked into live video")
+            }
+            try require(now < 2 && !retry.schedule(at: now, isRefinement: false, hasNewerFrame: false, fullChromaMotion: true),
+                        "Unbounded full-chroma retries")
+            retry = LastCaptureRetry()
+            try require(!retry.schedule(at: now, isRefinement: false, hasNewerFrame: true, fullChromaMotion: true)
+                        && !retry.schedule(at: now, isRefinement: true, hasNewerFrame: false, fullChromaMotion: true),
+                        "Full-chroma retried a stale capture or a sharpening pass")
+        }
+
         run("Dropping the last captured frame preserves and reschedules only the remaining refinement attempts") {
             var flow = VideoFrameFlow()
             var refinement = StaticFrameRefinement()
@@ -1550,6 +1578,42 @@ private struct VideoPipelineChecks {
                 if i == 8 { try require(bytes == 900_000, "Motion retained the onset limit") }
             }
             try require(bytes == 1_800_000 && encoder.scrollBitrateLimit == nil, "Stop did not restore the original allowance")
+        }
+
+        run("A drained full-chroma retry restores only the peak window for one prediction") {
+            guard VideoEncoder.hardwareHEVC444Available else { return }
+            for reject in [false, true] {
+                var rate = 0, peak = 0
+                var rejectPeak = false
+                let encoder = try VideoEncoder(width: 1920, height: 1080, settings: .init(framesPerSecond: 30, megabits: 4),
+                                               codec: .hevc, chromaSubsampling: .yuv444, screenRateLimits: true) { session, key, value in
+                    if rejectPeak && key == kVTCompressionPropertyKey_DataRateLimits { return kVTPropertyNotSupportedErr }
+                    let status = VTSessionSetProperty(session, key: key, value: value)
+                    if status == noErr, key == kVTCompressionPropertyKey_AverageBitRate {
+                        rate = (value as? NSNumber)?.intValue ?? 0
+                    }
+                    if status == noErr, key == kVTCompressionPropertyKey_DataRateLimits {
+                        peak = (value as? [NSNumber])?.first?.intValue ?? 0
+                    }
+                    return status
+                }
+                defer { encoder.stop() }
+                let image = try scrollingPixels(offset: 0, width: 1920, height: 1080, bgra: true)
+                func submit(_ index: Int, retry: Bool) throws {
+                    try encoder.encode(image, time: CMTime(value: Int64(index), timescale: 30), sequence: UInt32(index + 1),
+                                       forceKeyFrame: index == 0, drainedScreenRetry: retry)
+                    try encoder.completePendingFrames()
+                }
+                try encoder.setVideoSendBacklogLimited(true)
+                try submit(0, retry: true)
+                try require(peak == 300_000, "Startup used the retained picture allowance")
+                rejectPeak = reject
+                try submit(1, retry: true)
+                try require(peak == (reject ? 300_000 : 600_000) && rate == 2_000_000, "Retry changed the average or ignored the negotiated peak")
+                rejectPeak = false
+                try submit(2, retry: false)
+                try require(peak == 300_000 && rate == 2_000_000, "A live frame retained the temporary peak")
+            }
         }
 
         run("Large full-chroma predictions bound the next burst across backlog and release on stop or recovery") {
