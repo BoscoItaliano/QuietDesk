@@ -218,6 +218,13 @@ struct LastCaptureRetry {
     private(set) var preferPrediction = false
     private(set) var fullChroma = false
 
+    // A short pause can trigger a retry before the next scroll input.
+    // Keep the live prediction grace while another cheap retry remains.
+    // After the last one, allow the normal IDR fallback for a still page.
+    var allowsMotionGrace: Bool {
+        attempts == 0 || (preferPrediction && attempts < Self.predictionDelays.count)
+    }
+
     mutating func schedule(at now: TimeInterval, isRefinement: Bool, hasNewerFrame: Bool,
                            lowRateMotion: Bool = false, fullChromaMotion: Bool = false) -> Bool {
         guard now.isFinite, !isRefinement, !hasNewerFrame, dueAt == nil else { return false }
@@ -1059,7 +1066,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 scheduleRefinement(after: packet, isRefinement: frame.isRefinement)
             } else {
                 // Last-capture retries have their own finite prediction budget.
-                let lowRateMotion = !frame.isRefinement && lastCaptureRetry.attempts == 0
+                let lowRateMotion = !frame.isRefinement && lastCaptureRetry.allowsMotionGrace
                     && canRetryLastCapture && prefersLastPrediction
                 if let token = result.encodingDiagnostic {
                     diagnostics?.recordValue(.encoderDropped, 1, kind: .video, identifier: UInt64(frame.sequence), token: token)

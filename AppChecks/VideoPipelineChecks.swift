@@ -720,6 +720,47 @@ private struct VideoPipelineChecks {
             }
         }
 
+        run("Interrupted low-rate retries keep live motion predictive and preserve the final IDR fallback") {
+            for retries in 1...3 {
+                var flow = predictiveFlow()
+                var retry = LastCaptureRetry()
+                let good = flow.begin(at: 2)!
+                _ = flow.encoded(good.sequence, at: 2)
+                // Two live drops followed by a short input gap. The first
+                // retry lands just past 200 ms, with the last output in flight.
+                for at in [2.139, 2.168] {
+                    let frame = flow.begin(at: at)!
+                    _ = flow.dropped(frame.sequence, lowRateMotion: retry.allowsMotionGrace)
+                }
+                var now = 2.172
+                for _ in 0..<retries {
+                    try require(retry.schedule(at: now, isRefinement: false, hasNewerFrame: false, lowRateMotion: true),
+                                "Lost the prediction retry")
+                    now = retry.dueAt!
+                    let frame = flow.begin(at: now, deferDropRecovery: retry.preferPrediction)!
+                    retry.submitted()
+                    try require(!frame.forceKeyFrame, "Prediction retry spent an IDR")
+                    _ = flow.dropped(frame.sequence, lowRateMotion: retry.allowsMotionGrace)
+                }
+                if retries < 3 {
+                    var mandatory = flow
+                    mandatory.requestKeyFrame()
+                    try require(mandatory.begin(at: now + 0.01)?.forceKeyFrame == true, "Required IDR was delayed")
+                    let live = flow.begin(at: now + 0.016)!
+                    try require(!live.forceKeyFrame, "A superseded retry forced an IDR on resumed scrolling")
+                    _ = flow.dropped(live.sequence, lowRateMotion: true)
+                    let expired = flow.begin(at: 2.51)!
+                    _ = flow.dropped(expired.sequence, lowRateMotion: true)
+                    try require(flow.begin(at: 2.54)?.recoveringDrops == true, "Continuous local drops lost recovery")
+                } else {
+                    try require(retry.schedule(at: now, isRefinement: false, hasNewerFrame: false, lowRateMotion: true),
+                                "Missing last chance after the three predictions")
+                    let last = flow.begin(at: retry.dueAt!, deferDropRecovery: retry.preferPrediction)!
+                    try require(last.recoveringDrops, "A stopped page lost its final IDR fallback")
+                }
+            }
+        }
+
         run("A newer capture supersedes retries and a permanently dropping encoder cannot spin") {
             var retry = LastCaptureRetry()
             try require(!retry.schedule(at: 0, isRefinement: true, hasNewerFrame: false)
