@@ -33,6 +33,7 @@ public struct MediaBufferLimits: Sendable {
     // repair limits retain their existing retransmission budgets.
     package var udpPacing: VideoSendPacing?
     fileprivate static let largePredictionFragments = 2 * BlockFECPlanner.maximumBlockDataCount
+    fileprivate var predictionRepairGrace: TimeInterval { min(0.125, frameTimeToLive / 2) }
 
     public init(maximumFrameBytes: Int = MediaFrame.maximumPacketBytes,
                 maximumBufferedBytes: Int = 32 * 1_024 * 1_024, maximumFrames: Int = Self.legacyFrameWindow,
@@ -317,6 +318,19 @@ public final class MediaFrameReassembler {
             // pause does not request whole columns still on their way.
             let packets = nextGroup != nil && lastNackAt != nil ? 10.0 : 6.0
             return lastProgressAt + max(idle, min(0.040, packets * interval))
+        }
+
+        func awaitingPacedTail(at now: TimeInterval, limits: MediaBufferLimits) -> Bool {
+            guard frame == nil, interleaved, fragmentCount >= MediaBufferLimits.largePredictionFragments,
+                  let pacing = limits.udpPacing,
+                  pacing.bytesPerSecond <= VideoSendPacing(megabits: 2).bytesPerSecond else { return false }
+            // Expiry runs before hole detection. Don't discard a frame while
+            // the pacer is still allowed to deliver the next column. Once at
+            // least two thirds arrived, leave room for the first tail NACK
+            // and its response, measured from the last unique fragment.
+            if now < tailRepairAt(limits) { return true }
+            return receivedCount * 3 >= fragmentCount * 2
+                && now - lastProgressAt < limits.predictionRepairGrace
         }
 
         func nextRepairAt(_ limits: MediaBufferLimits) -> TimeInterval {
@@ -966,14 +980,15 @@ public final class MediaFrameReassembler {
             let active = now - $0.lastProgressAt < max(limits.reorderDelay, limits.nackInterval) * 2
             let age = now - $0.firstReceivedAt
             guard age >= baseTTL else { return false }
-            guard !$0.header.isIDR, $0.receivedCount > 4, active || repairingTail else { return true }
+            guard !$0.header.isIDR, $0.receivedCount > 4,
+                  active || repairingTail || $0.awaitingPacedTail(at: now, limits: limits) else { return true }
             let progress = $0.lastProgressAt - $0.firstReceivedAt
             if age < baseTTL + min(baseTTL, progress) { return false }
             // Interleaved FEC can deliver a large picture without a single
             // NACK even when its pacing span exceeds two frame lifetimes.
             // Earn time from unique shards only. Allow up to 30% parity
             // and 20% repairs at the local rate, with a finite idle limit.
-            let grace = min(0.125, baseTTL / 2)
+            let grace = limits.predictionRepairGrace
             guard let pacing = limits.udpPacing, $0.frame == nil,
                   $0.receivedCount >= MediaBufferLimits.largePredictionFragments,
                   now - $0.lastProgressAt < grace else { return true }

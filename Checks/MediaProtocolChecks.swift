@@ -1130,6 +1130,73 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
                     "Stalled P-frame did not expire after updated frameTimeToLive")
     }
 
+    run("A metered interleaved frame does not expire inside its own tail wait") {
+        let key = try frame(1, idr: true)
+        let picture = try frame(2, bytes: 60_451)
+        let parts = try MediaFragment.fragment(frame: picture)
+        for mode in ["metered", "legacy", "ordinary", "fast", "sparse"] {
+            let time = MediaCheckClock()
+            var limits = MediaBufferLimits(frameTimeToLive: 0.25)
+            if mode != "legacy" { limits.udpPacing = VideoSendPacing(megabits: mode == "fast" ? 5 : 1) }
+            let receiver = try MediaFrameReassembler(stream: stream, limits: limits, clock: { time.now })
+            _ = try receiver.receive(key)
+            _ = receiver.decoded(key.header, success: true)
+            let count = mode == "sparse" ? 4 : 32
+            for i in 0..<count {
+                time.now = 0.228 * Double(i) / Double(count - 1)
+                _ = try receiver.receive(parts[i], interleaved: mode != "ordinary")
+            }
+            // Four consecutive losses can leave more than 20 ms between arrivals.
+            time.now = 0.252
+            let events = receiver.poll()
+            if mode != "metered" {
+                try require(receiver.requiresRecovery, "Unmetered or sparse data held a reference: \(mode)")
+                continue
+            }
+            try require(!receiver.requiresRecovery && feedback(events, .nack).isEmpty,
+                        "A prediction expired before its paced columns could arrive")
+            time.now = 0.262
+            for i in count..<(parts.count - 1) { _ = try receiver.receive(parts[i], interleaved: true) }
+            let result = ready(try receiver.receive(parts.last!, interleaved: true))
+            try require(result.count == 1 && result[0].packet.avcc == picture.packet.avcc, "Lost or corrupted resumed data")
+        }
+    }
+
+    run("A paced UDP tail can report its first missing column after the base deadline but duplicates cannot renew it") {
+        let key = try frame(1, idr: true)
+        let picture = try frame(2, bytes: 63_209)
+        let parts = try MediaFragment.fragment(frame: picture)
+        for resume in [true, false] {
+            let time = MediaCheckClock()
+            var limits = MediaBufferLimits(frameTimeToLive: 0.25)
+            limits.udpPacing = VideoSendPacing(megabits: 2)
+            let receiver = try MediaFrameReassembler(stream: stream, limits: limits, clock: { time.now })
+            _ = try receiver.receive(key)
+            _ = receiver.decoded(key.header, success: true)
+            let count = parts.count * 3 / 4
+            for i in 0..<count {
+                time.now = 0.222 * Double(i) / Double(count - 1)
+                _ = try receiver.receive(parts[i], interleaved: true)
+            }
+            time.now = 0.263
+            let ranges = feedback(receiver.poll(), .nack).flatMap(\.missingRanges)
+            try require(ranges == [.init(first: UInt16(count), count: UInt16(parts.count - count))],
+                        "Expiry suppressed the first tail feedback")
+            time.now = 0.305
+            if resume {
+                var events: [MediaReceiveEvent] = []
+                for part in parts.dropFirst(count) { events += try receiver.receive(part, isRepair: true) }
+                try require(ready(events).first?.packet.avcc == picture.packet.avcc, "In-flight repairs were ignored")
+            } else {
+                _ = try receiver.receive(parts[0], interleaved: true)
+                _ = receiver.poll()
+                time.now = 0.348
+                try require(feedback(receiver.poll(), .expired).count == 1 && receiver.bufferedBytes == 0,
+                            "Duplicate data or repeated NACKs renewed a stalled prediction")
+            }
+        }
+    }
+
     run("Large UDP predictions retain earned pacing time for a late repair without extending a stalled stream") {
         let first = try frame(1, idr: true)
         let parts = try MediaFragment.fragment(frame: frame(2, bytes: 220_000))
