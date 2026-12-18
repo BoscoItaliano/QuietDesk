@@ -56,6 +56,9 @@ struct VideoFrameFlow {
 
     var isIdle: Bool { encoding.isEmpty && waiting.isEmpty }
     var outstanding: Int { encoding.count + waiting.count }
+    var allowsDrainedPrediction: Bool {
+        isIdle && lastOutputAt != nil && !mediaHold && !requiredKeyFrame && !encodingFailed
+    }
 
     func isWaitingForReceiverCredit(maximumConcurrentEncodes: Int, maximumOutstandingFrames: Int) -> Bool {
         !mediaHold && !encodingFailed && !waiting.isEmpty
@@ -210,6 +213,9 @@ struct LastCaptureRetry {
     // A full-chroma rate window can drop the last change even after the
     // network queue drains. Fit two more opportunities into the same second.
     private static let fullChromaDelays: [TimeInterval] = [0.05, 0.075, 0.10, 0.14, 0.18, 0.40]
+    // If the sender has drained by the second retry, divide the next
+    // 240 ms evenly. Keep the existing 365, 545 and 945 ms slots.
+    private static let drainedChromaDelays: [TimeInterval] = [0.05, 0.075, 0.06, 0.06, 0.06, 0.06, 0.18, 0.40]
     // A local drop leaves the reference chain intact. Give a small prediction
     // three chances before spending a low-rate link's budget on a full IDR.
     private static let predictionDelays: [TimeInterval] = [0.04, 0.07, 0.12]
@@ -217,6 +223,7 @@ struct LastCaptureRetry {
     private(set) var attempts = 0
     private(set) var preferPrediction = false
     private(set) var fullChroma = false
+    private var drainedChroma = false
 
     // A short pause can trigger a retry before the next scroll input.
     // Keep the live prediction grace while another cheap retry remains.
@@ -226,10 +233,13 @@ struct LastCaptureRetry {
     }
 
     mutating func schedule(at now: TimeInterval, isRefinement: Bool, hasNewerFrame: Bool,
-                           lowRateMotion: Bool = false, fullChromaMotion: Bool = false) -> Bool {
+                           lowRateMotion: Bool = false, fullChromaMotion: Bool = false,
+                           drainedPrediction: Bool = false) -> Bool {
         guard now.isFinite, !isRefinement, !hasNewerFrame, dueAt == nil else { return false }
         if attempts == 0 { fullChroma = fullChromaMotion }
-        let delays = fullChroma ? Self.fullChromaDelays : Self.delays
+        if fullChroma && attempts == 2 { drainedChroma = drainedPrediction }
+        let chromaDelays = drainedChroma ? Self.drainedChromaDelays : Self.fullChromaDelays
+        let delays = fullChroma ? chromaDelays : Self.delays
         guard attempts < delays.count else { return false }
         preferPrediction = lowRateMotion && attempts < Self.predictionDelays.count
         dueAt = now + (preferPrediction ? Self.predictionDelays : delays)[attempts]
@@ -237,7 +247,11 @@ struct LastCaptureRetry {
     }
 
     func canUseDrainedBudget(flow: VideoFrameFlow) -> Bool {
-        fullChroma && dueAt != nil && attempts >= 1 && flow.isIdle && !flow.mediaHold && !flow.forceKeyFrame
+        guard fullChroma, dueAt != nil, attempts >= 1, flow.isIdle, !flow.mediaHold else { return false }
+        // Only defer an automatic replacement for this exact retained frame.
+        // An explicit IDR and both late attempts keep their normal priority.
+        return !flow.forceKeyFrame || (drainedChroma && attempts < Self.drainedChromaDelays.count - 2
+                                      && flow.allowsDrainedPrediction)
     }
 
     mutating func submitted() {
@@ -1094,7 +1108,9 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                                              hasNewerFrame: latest != nil || !frameFlow.encoding.isEmpty,
                                              lowRateMotion: !frame.forceKeyFrame && prefersLastPrediction,
                                              fullChromaMotion: !frame.forceKeyFrame && encoder?.chromaSubsampling == .yuv444
-                                                 && currentSettings.framesPerSecond >= 30 && !frameFlow.mediaHold) {
+                                                 && currentSettings.framesPerSecond >= 30 && !frameFlow.mediaHold,
+                                             drainedPrediction: !frame.forceKeyFrame && frameFlow.allowsDrainedPrediction
+                                                 && encoder?.codec == .hevc && encoder?.main10PQ == false) {
                     // completeFrameBoundary calls pump, which shares the normal
                     // pacing timer and receiver credit window with live captures.
                     refinement.wait()
@@ -2549,7 +2565,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let encodes = currentSettings.framesPerSecond >= 60 && !encoder.needsScrollReference ? 2 : 1
         let credits = VideoFrameFlow.maximumOutstandingFrames(for: currentSettings, receiverLimit: receiverFrameWindow)
         guard let frame = frameFlow.begin(at: now, maximumConcurrentEncodes: encodes, maximumOutstandingFrames: credits,
-                                          isRefinement: latestIsRefinement, deferDropRecovery: retryPrediction) else {
+                                          isRefinement: latestIsRefinement, deferDropRecovery: retryPrediction || drainedRetry) else {
             if !latestIsRefinement, now - lastCreditWaitReport >= 0.2,
                frameFlow.isWaitingForReceiverCredit(maximumConcurrentEncodes: encodes, maximumOutstandingFrames: credits) {
                 lastCreditWaitReport = now

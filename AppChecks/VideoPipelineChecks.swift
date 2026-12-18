@@ -780,6 +780,67 @@ private struct VideoPipelineChecks {
                         && retry.dueAt == nil && now < 2, "Last frame retries were unbounded")
         }
 
+        run("Full-chroma retries after a sender drain can evenly space early predictions without losing either late fallback") {
+            for mode in ["drained", "lateAck", "waiting", "explicit", "resumed", "held", "other"] {
+                var flow = predictiveFlow()
+                var retry = LastCaptureRetry()
+                if mode == "waiting" || mode == "lateAck" {
+                    let prior = flow.begin(at: 1)!
+                    _ = flow.encoded(prior.sequence, at: 1)
+                }
+                let change = flow.begin(at: 2)!
+                _ = flow.dropped(change.sequence)
+                var now = 2.0
+                let early = mode != "waiting" && mode != "other"
+                let offsets = early ? [0.05, 0.125, 0.185, 0.245, 0.305, 0.365, 0.545, 0.945]
+                                    : [0.05, 0.125, 0.225, 0.365, 0.545, 0.945]
+                for (i, offset) in offsets.enumerated() {
+                    try require(retry.schedule(at: now, isRefinement: false, hasNewerFrame: false,
+                                               fullChromaMotion: true, drainedPrediction: mode != "other" && flow.allowsDrainedPrediction),
+                                "Exhausted full-chroma retry budget too early")
+                    now = retry.dueAt!
+                    try require(abs(now - 2 - offset) < 0.00001, "Late retry drifted or backlog used fast slots")
+                    if i == 2 {
+                        try require(flow.forceKeyFrame, "Test setup never requested automatic recovery")
+                        if mode == "explicit" { flow.requestKeyFrame() }
+                        if mode == "held" { flow.prepareMediaRecovery() }
+                        if mode == "resumed" {
+                            try require(flow.begin(at: now)?.recoveringDrops == true, "Retained credit was applied to a newer frame")
+                            break
+                        }
+                    }
+                    if mode == "lateAck" && i == 1 {
+                        try require(flow.acknowledge(change.sequence - 1), "Could not release prior credit")
+                    }
+                    let budget = retry.canUseDrainedBudget(flow: flow)
+                    if i == 2 && mode == "held" {
+                        try require(!budget && flow.begin(at: now) == nil, "Issued an unrequested frame during a recovery hold")
+                        break
+                    }
+                    let frame = flow.begin(at: now, deferDropRecovery: budget)!
+                    if i == 2 && mode == "explicit" {
+                        try require(!budget && frame.forceKeyFrame && !frame.recoveringDrops, "An explicit IDR lost priority")
+                        break
+                    }
+                    if i == 2 && !early {
+                        try require(!budget && frame.recoveringDrops, "A busy stream deferred its replacement IDR")
+                    }
+                    if early && (2...5).contains(i) {
+                        try require(budget && !frame.forceKeyFrame, "Automatic recovery displaced an eligible retained prediction")
+                    }
+                    if early && i == 6 {
+                        try require(!budget && frame.recoveringDrops, "A drained stream lost the fallback at 545 ms")
+                    }
+                    retry.submitted()
+                    try require(flow.dropped(frame.sequence) && !retry.canUseDrainedBudget(flow: flow), "Leaked drained budget")
+                }
+                if mode == "drained" || mode == "lateAck" || !early {
+                    try require(!retry.schedule(at: now, isRefinement: false, hasNewerFrame: false,
+                                                fullChromaMotion: true, drainedPrediction: true), "Exceeded the bounded retry schedule")
+                }
+            }
+        }
+
         run("Full-chroma last frames retry within a second and only use drained credit after the first miss") {
             var retry = LastCaptureRetry()
             var flow = predictiveFlow()
