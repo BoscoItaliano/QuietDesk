@@ -753,6 +753,39 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
         }
     }
 
+    run("Two late UDP holes share the remaining repair credit of the newest large prediction") {
+        for (size, newer, rounds, canFinish) in [(697_081, false, 2, true), (697_081, true, 2, false),
+                                                 (48_000, false, 2, false), (697_081, false, 1, false)] {
+            let time = MediaCheckClock()
+            var limits = MediaBufferLimits(frameTimeToLive: 0.25, maximumRepairRounds: rounds)
+            limits.udpPacing = VideoSendPacing(megabits: 8)
+            let cache = try MediaRetransmissionCache(stream: stream, limits: limits, clock: { time.now })
+            let key = try frame(1, idr: true)
+            _ = try cache.insert(key, deadline: 1)
+            _ = cache.handle(try MediaFeedback(kind: .decoded, header: key.header), estimatedRoundTrip: 0.04)
+            let picture = try frame(2, bytes: size)
+            let parts = try cache.insert(picture, deadline: 0.40)
+            cache.originalsSubmitted(picture.header)
+            if newer { _ = try cache.insert(frame(3), deadline: 0.5) }
+            let nack = try MediaFeedback(kind: .nack, header: picture.header,
+                                         missingRanges: [.init(first: 1, count: 1), .init(first: 3, count: 1)])
+            for (i, now) in [0.04, 0.09, 0.14, 0.19, 0.30, 0.31, 0.35].enumerated() {
+                time.now = now
+                let events = cache.handle(nack, estimatedRoundTrip: 0.04)
+                if i < rounds || (i == 2 && rounds == 2) || (i == 4 && canFinish) {
+                    guard case .retransmit(let sent)? = events.first, sent == [parts[1], parts[3]] else {
+                        throw MediaCheckFailure(message: "Did not repair the pair within its budget at \(now)")
+                    }
+                } else {
+                    try require(events.isEmpty, "Early, stale or over-budget double repair")
+                }
+            }
+            time.now = 0.40
+            try require(cache.requiresRecovery == false && !cache.expire().isEmpty,
+                        "The extra repair extended the prediction deadline")
+        }
+    }
+
     run("Media repairs only requested fragments within deadline and bounded rounds") {
         let time = MediaCheckClock()
         let cache = try MediaRetransmissionCache(stream: stream, clock: { time.now })

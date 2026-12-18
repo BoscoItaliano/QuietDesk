@@ -1284,8 +1284,8 @@ public final class MediaRetransmissionCache {
             guard limit > 0 else { return events }
             let interval = max(limits.nackInterval, estimatedRoundTrip)
             // A small final update may have no successor. Allow it one
-            // last repair. A large prediction can spend a second remaining
-            // credit on a lone hole, still sharing at most four per frame.
+            // last repair. Large predictions share at most four extra
+            // repairs per frame, with at most two extras per fragment.
             let holes = feedback.missingRanges.reduce(0) { $0 + Int($1.count) }
             let newest = cached.header.frameID == highestInserted
             let sizeBudget = min(4, cached.fragments.count / MediaBufferLimits.largePredictionFragments)
@@ -1313,6 +1313,11 @@ public final class MediaRetransmissionCache {
                 cached.finalRetryLimit = nil
             }
             let history = cached.repairs ?? RepairHistory(count: cached.fragments.count)
+            // A burst can take both repairs together. Close to expiry, let
+            // the newest frame retry both if there is credit for the pair.
+            // Keep the same per-fragment cooldown and delivery deadline.
+            let retryPair = repairTail && newest && holes == 2 && history.tailRepairs + holes <= tailBudget
+                && cached.deadline - now <= 3 * interval
             var fragments: [MediaFragment] = []
             // MediaFeedback validates sorted, non-overlapping, positive ranges.
             for range in feedback.missingRanges {
@@ -1322,7 +1327,7 @@ public final class MediaRetransmissionCache {
                     guard entry.count == 0 ? !lateRetry : now - entry.sentAt >= interval else { continue }
                     if entry.count >= limit {
                         guard repairTail, history.tailRepairs < tailBudget,
-                              entry.count == limit || (holes == 1 && entry.count == limit + 1) else { continue }
+                              entry.count == limit || ((holes == 1 || retryPair) && entry.count == limit + 1) else { continue }
                         history.tailRepairs += 1
                     }
                     history.entries[index] = .init(count: entry.count + 1, sentAt: now)
