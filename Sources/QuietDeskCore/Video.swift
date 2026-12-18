@@ -49,7 +49,7 @@ public final class VideoEncoder {
     private var recoveryRateActive = false
     private var fullChromaOnset: Double?
     private var fullChromaBurstUntil: Double?
-    private var minimumQPToRestore: NSNumber?
+    private var minimumQPToRestore: (value: NSNumber, clearFloor: Bool)?
     private var tightMotionStart: Double?
     private var videoSendBacklogLimited = false
     private var scrollControl = ScreenScrollRateControl()
@@ -558,7 +558,12 @@ public final class VideoEncoder {
               VTSessionCopyProperty(session, key: key, allocator: nil, valueOut: &stored) == noErr,
               let previous = stored?.takeRetainedValue() as? NSNumber, previous.intValue < qp,
               writeProperty(session, key, NSNumber(value: qp)) == noErr else { return }
-        minimumQPToRestore = previous
+        // Some low-latency HEVC sessions report -1 (automatic) and accept
+        // writing it back but keep enforcing the last floor on still passes.
+        // A zero floor releases the full QP range. Preserve explicit limits
+        // and keep the original value as a fallback for other encoders.
+        let clearFloor = previous.intValue == -1 && lowLatencyScreenHEVC && configuredSettings.megabits <= 2
+        minimumQPToRestore = (previous, clearFloor)
     }
 
     // Only a replacement IDR, never the initial picture. A minimum QP works on
@@ -600,7 +605,10 @@ public final class VideoEncoder {
             tightMotionStart = nil
         }
         if tightMotionStart == nil, let previous = minimumQPToRestore {
-            try set(kVTCompressionPropertyKey_MinAllowedFrameQP, previous, on: session)
+            let key = kVTCompressionPropertyKey_MinAllowedFrameQP
+            if !previous.clearFloor || writeProperty(session, key, NSNumber(value: 0)) != noErr {
+                try set(key, previous.value, on: session)
+            }
             minimumQPToRestore = nil
         }
         if recoveryRateActive {

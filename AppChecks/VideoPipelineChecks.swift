@@ -1821,6 +1821,43 @@ private struct VideoPipelineChecks {
             try require(writes.count == 10 && writes.last == initial, "Live bitrate change inherited a tight cap")
         }
 
+        run("Tight HEVC releases the temporary QP floor before still detail and falls back if zero is rejected") {
+            guard VideoEncoder.hardwareHEVCAvailable else { return }
+            let image = try scrollingPixels(offset: 0, width: 1920, height: 1080)
+            for rejectZero in [false, true] {
+                var writes = [Int]()
+                var original: Int?
+                guard let encoder = try? VideoEncoder(width: 1920, height: 1080,
+                    settings: .init(framesPerSecond: 30, megabits: 2), codec: .hevc,
+                    lowLatencyRateControl: true, screenRateLimits: true, writeProperty: { session, key, value in
+                        if key == kVTCompressionPropertyKey_MinAllowedFrameQP, let qp = value as? NSNumber {
+                            if writes.isEmpty {
+                                var saved: Unmanaged<CFTypeRef>?
+                                if VTSessionCopyProperty(session, key: key, allocator: nil, valueOut: &saved) == noErr {
+                                    original = (saved?.takeRetainedValue() as? NSNumber)?.intValue
+                                }
+                            }
+                            writes.append(qp.intValue)
+                            if rejectZero && original == -1 && qp.intValue == 0 { return kVTPropertyNotSupportedErr }
+                        }
+                        return VTSessionSetProperty(session, key: key, value: value)
+                    }) else { continue }
+                defer { encoder.stop() }
+                for tick in 0...2 {
+                    try encoder.encode(image, time: CMTime(value: Int64(tick), timescale: 30),
+                                       sequence: UInt32(tick + 1), forceKeyFrame: false,
+                                       refinementPass: tick == 1 ? nil : 1, paceScreenMotion: true)
+                    try encoder.completePendingFrames()
+                }
+                guard let original, writes.count > 1 else { continue }
+                let restore = original == -1 ? 0 : original
+                try require(writes.prefix(2) == [40, restore], "Still detail inherited the temporary motion floor")
+                if rejectZero && original == -1 {
+                    try require(writes == [40, 0, -1], "A rejected floor reset did not restore the original value")
+                }
+            }
+        }
+
         run("Low-rate motion hints are optional, isolated and restored across IDRs and live settings") {
             guard VideoEncoder.hardwareHEVCAvailable else { return }
             for rejectedHint in [0, 15, 10] {
