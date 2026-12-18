@@ -266,6 +266,45 @@ private struct VideoPipelineChecks {
             try require(failed, "A blocked submission did not release the media coordinator")
         }
 
+        run("A dropped reference may retain one credit for exactly one low-rate repair") {
+            for outcome in ["encoded", "dropped", "cancelled", "recovery"] {
+                var flow = predictiveFlow()
+                var results = [UInt32?]()
+                let first = flow.begin(at: 1)!
+                flow.awaitReferenceOutput({ results.append($0) }, retryOnDrop: true)
+                _ = flow.complete(.init(sequence: first.sequence, packet: nil, callbackAt: 1.01,
+                                        duration: nil, diagnostic: nil))
+                let held = flow.takeCompleted()
+                try require(held?.0.canRetryReference == true && flow.takeCompleted() == nil
+                            && !flow.isIdle && flow.outstanding == 1 && results.isEmpty,
+                            "A dropped refresh did not retain its callback and reservation")
+                try require(flow.begin(at: 1.02, maximumConcurrentEncodes: 2) == nil
+                            && flow.takeReferenceRetry(first.sequence &- 1) == nil,
+                            "A live prediction or stale timer raced the repair")
+                if outcome == "cancelled" { flow.cancelEncoding() }
+                if outcome == "recovery" { flow.prepareMediaRecovery() }
+                if let result = flow.takeReferenceRetry(first.sequence) {
+                    try require(outcome == "encoded" || outcome == "dropped", "Cancelled refresh restarted")
+                    let second = flow.begin(at: 1.05)!
+                    try require(!second.forceKeyFrame && results.isEmpty, "Refresh triggered an automatic IDR")
+                    flow.awaitReferenceOutput(result)
+                    try require(flow.takeReferenceRetry(second.sequence) == nil, "Repeated an LTR retry")
+                    if outcome == "encoded" {
+                        _ = flow.encoded(second.sequence, at: 1.06)
+                        _ = flow.acknowledge(second.sequence)
+                    } else {
+                        _ = flow.dropped(second.sequence)
+                    }
+                    try require(results == [outcome == "encoded" ? second.sequence : nil], "Wrong refresh result")
+                } else {
+                    try require(results == [nil], "Aborted refresh was not released")
+                }
+                flow.cancelEncoding()
+                try require(flow.takeReferenceRetry(first.sequence) == nil && flow.isIdle && results.count == 1,
+                            "Stale retry delivered twice or retained a credit")
+            }
+        }
+
         run("A successful second reservation clears speculative recovery but not a required IDR") {
             for required in [false, true] {
                 var flow = predictiveFlow()

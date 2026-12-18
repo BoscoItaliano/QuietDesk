@@ -19,6 +19,7 @@ struct VideoFrameFlow {
         let recoveringDrops: Bool
         let isRefinement: Bool
         var referenceResult: ((UInt32?) -> Void)?
+        var canRetryReference = false
     }
     struct Completion {
         let sequence: UInt32
@@ -68,7 +69,7 @@ struct VideoFrameFlow {
         // A forced IDR is serialized so its drop cannot leave an already-submitted P frame behind it.
         guard !encodingFailed, encoding.count < min(2, max(1, maximumConcurrentEncodes)),
               outstanding < maximumOutstandingFrames,
-              !encoding.contains(where: { $0.forceKeyFrame }), !forceKeyFrame || encoding.isEmpty,
+              !encoding.contains(where: { $0.forceKeyFrame || $0.canRetryReference }), !forceKeyFrame || encoding.isEmpty,
               !isRefinement || encoding.isEmpty,
               !mediaHold || mediaRecoveryRequested else { return nil }
         repeat { sequence &+= 1 } while waiting[sequence] != nil || encoding.contains(where: { $0.sequence == sequence })
@@ -86,14 +87,26 @@ struct VideoFrameFlow {
     // A submission is not yet a refresh. VT may drop it locally, in which
     // case the media queue must not wait for a packet that will never exist.
     // The result is enqueued before onFrame, on that same serial queue.
-    mutating func awaitReferenceOutput(_ result: @escaping (UInt32?) -> Void) {
+    mutating func awaitReferenceOutput(_ result: @escaping (UInt32?) -> Void, retryOnDrop: Bool = false) {
         guard encoding.count == 1, !encoding[0].forceKeyFrame, encoding[0].referenceResult == nil else {
             result(nil)
             return
         }
         encoding[0].referenceResult = result
+        encoding[0].canRetryReference = retryOnDrop
         // Let the media coordinator own this repair, including its IDR fallback.
         lastRepairAt = encoding[0].startedAt
+    }
+
+    // A locally dropped refresh still owns its reservation during a single
+    // short wait. Cancellation resolves the original callback as usual. A
+    // stale timer cannot consume a later refresh or report a second result.
+    mutating func takeReferenceRetry(_ number: UInt32) -> ((UInt32?) -> Void)? {
+        guard encoding.count == 1, encoding[0].sequence == number,
+              encoding[0].canRetryReference, let result = encoding[0].referenceResult else { return nil }
+        encoding[0].referenceResult = nil
+        _ = dropped(number)
+        return result
     }
 
     // Callback processing may reach the capture queue out of order. At most two results are retained,
@@ -1048,10 +1061,26 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 // Last-capture retries have their own finite prediction budget.
                 let lowRateMotion = !frame.isRefinement && lastCaptureRetry.attempts == 0
                     && canRetryLastCapture && prefersLastPrediction
-                guard frameFlow.dropped(frame.sequence, lowRateMotion: lowRateMotion) else { return }
                 if let token = result.encodingDiagnostic {
                     diagnostics?.recordValue(.encoderDropped, 1, kind: .video, identifier: UInt64(frame.sequence), token: token)
                 }
+                if frame.canRetryReference, !frameFlow.forceKeyFrame, !frameFlow.mediaHold,
+                   canRetryLastCapture, SessionClock.now - frame.startedAt < 0.10 {
+                    // A second attempt belongs to the same media request. Do
+                    // not renew its deadline or turn an ordinary drop into an IDR.
+                    let sequence = frame.sequence, startedAt = frame.startedAt
+                    queue.asyncAfter(deadline: .now() + .milliseconds(40)) { [weak self] in
+                        guard let self, let result = self.frameFlow.takeReferenceRetry(sequence) else { return }
+                        if self.canRetryLastCapture, SessionClock.now - startedAt < 0.16 {
+                            self.submitReferenceRefresh(result, retryOnDrop: false)
+                        } else {
+                            result(nil)
+                        }
+                        self.completeFrameBoundary()
+                    }
+                    continue
+                }
+                guard frameFlow.dropped(frame.sequence, lowRateMotion: lowRateMotion) else { return }
                 let now = SessionClock.now
                 if canRetryLastCapture, lastCapture != nil,
                    lastCaptureRetry.schedule(at: now, isRefinement: frame.isRefinement,
@@ -2068,20 +2097,25 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
     func refreshFromReference(_ submitted: @escaping (UInt32?) -> Void) {
         queue.async { [weak self] in
-            guard let self, self.running, self.captureStarted, !self.sessionPaused, !self.reconfiguring,
-                  !self.frameFlow.mediaHold, !self.frameFlow.forceKeyFrame, !self.frameFlow.encodingFailed,
-                  !self.recordingRequested, self.referencesNegotiated, self.encoder?.canRefreshReference == true,
-                  self.lastCapture != nil else { submitted(nil); return }
-            // Fence stale encoder callbacks without holding the capture pump
-            // or replacing the current encoder, decoder or presentation clock.
-            self.frameFlow.cancelEncoding()
-            self.encodingTimingLock.withLock { self.encodingStarted.removeAll(); self.encodeTiming.cancel() }
-            self.frameDropper.reset()
-            self.cancelRefinement()
-            if self.latest == nil { self.latest = self.lastCapture; self.latest?.2 = nil }
-            self.pump(refreshReference: true)
-            self.frameFlow.awaitReferenceOutput(submitted)
+            guard let self else { submitted(nil); return }
+            self.submitReferenceRefresh(submitted, retryOnDrop: self.currentSettings.megabits == 2 && self.prefersLastPrediction)
         }
+    }
+
+    private func submitReferenceRefresh(_ submitted: @escaping (UInt32?) -> Void, retryOnDrop: Bool) {
+        guard running, captureStarted, !sessionPaused, !reconfiguring,
+              !frameFlow.mediaHold, !frameFlow.forceKeyFrame, !frameFlow.encodingFailed,
+              !recordingRequested, referencesNegotiated, encoder?.canRefreshReference == true,
+              lastCapture != nil else { submitted(nil); return }
+        // Fence stale encoder callbacks without holding the capture pump
+        // or replacing the current encoder, decoder or presentation clock.
+        frameFlow.cancelEncoding()
+        encodingTimingLock.withLock { encodingStarted.removeAll(); encodeTiming.cancel() }
+        frameDropper.reset()
+        cancelRefinement()
+        if latest == nil { latest = lastCapture; latest?.2 = nil }
+        pump(refreshReference: true)
+        frameFlow.awaitReferenceOutput(submitted, retryOnDrop: retryOnDrop)
     }
 
     func enableScrollPatches() {
