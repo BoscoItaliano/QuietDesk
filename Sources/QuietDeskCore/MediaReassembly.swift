@@ -321,7 +321,15 @@ public final class MediaFrameReassembler {
             // idle allowance only while most of a column can still be in
             // flight. Preserve a repair round trip for the last fifth.
             if waitingForColumns(pacing, limits: limits) {
-                return lastProgressAt + max(idle, 0.040)
+                var wait = 0.040
+                if pacing.bytesPerSecond > VideoSendPacing(megabits: 2).bytesPerSecond, !fecBlocks.isEmpty {
+                    // Charge at most one actual parity shard per distinct block.
+                    // Keep half of the repair grace for feedback after the gap.
+                    let bytes = MediaFrameFECShard.encodedHeaderBytes + MediaFragment.maximumPayloadBytes + 1
+                    let parityTime = Double(fecBlocks.count * bytes) / pacing.bytesPerSecond
+                    wait += min(parityTime, max(0, limits.predictionRepairGrace / 2 - wait))
+                }
+                return lastProgressAt + max(idle, wait)
             }
             let interval = Double(MediaFragment.maximumDatagramBytes + 1) / pacing.bytesPerSecond
             // A repair burst can precede the lost burst in the same pacer.

@@ -1269,6 +1269,55 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
         }
     }
 
+    run("Distinct FEC blocks earn a bounded wait during a long UDP prediction") {
+        let key = try frame(1, idr: true)
+        let picture = try frame(2, bytes: 432_208)
+        let parts = try MediaFragment.fragment(frame: picture)
+        let blocks = try MediaFrameFECShard.makeBlocks(header: picture.header, frameBytes: parts[0].frameBytes,
+                                                       fragments: parts, parityPerBlock: 2)
+        for mode in ["resume", "stalled", "same block", "low rate"] {
+            let time = MediaCheckClock()
+            var limits = MediaBufferLimits(frameTimeToLive: 0.25)
+            limits.udpPacing = VideoSendPacing(megabits: mode == "low rate" ? 2 : 5)
+            let receiver = try MediaFrameReassembler(stream: stream, limits: limits, clock: { time.now })
+            _ = try receiver.receive(key)
+            _ = receiver.decoded(key.header, success: true)
+            for i in 0..<200 {
+                time.now = 0.332 * Double(i) / 199
+                _ = try receiver.receive(parts[i], interleaved: true)
+            }
+            if mode == "same block" {
+                for shard in blocks[0].shards { _ = try receiver.receive(shard) }
+            } else {
+                for block in blocks.prefix(20) { _ = try receiver.receive(block.shards[0]) }
+            }
+            time.now = 0.368
+            _ = try receiver.receive(blocks[0].shards[0])
+            if mode == "same block" || mode == "low rate" {
+                time.now = 0.374
+                try require(feedback(receiver.poll(), .expired).count == 1,
+                            "Counted a second shard for the same block or changed low-rate timing")
+                continue
+            }
+            time.now = 0.377
+            let events = receiver.poll()
+            try require(!receiver.requiresRecovery && feedback(events, .nack).isEmpty,
+                        "A 45 ms gap discarded an active FEC group or exposed unseen columns")
+            if mode == "stalled" {
+                time.now = 0.395
+                try require(feedback(receiver.poll(), .expired).count == 1 && receiver.bufferedBytes == 0,
+                            "Parity exceeded half the repair grace or a duplicate restarted the clock")
+                continue
+            }
+            var output: [MediaFrame] = []
+            for (i, part) in parts.dropFirst(200).enumerated() {
+                time.now = 0.379 + Double(i) * 0.0015
+                output += ready(try receiver.receive(part, interleaved: true))
+            }
+            try require(output.count == 1 && output[0].packet.avcc == picture.packet.avcc, "FEC gap changed the picture")
+        }
+    }
+
     run("A paced UDP tail can report its first missing column after the base deadline but duplicates cannot renew it") {
         let key = try frame(1, idr: true)
         let picture = try frame(2, bytes: 63_209)
