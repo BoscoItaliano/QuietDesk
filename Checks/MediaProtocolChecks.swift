@@ -1428,6 +1428,49 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
         }
     }
 
+    run("A late interleaved prediction can finish four outstanding repairs within its earned progress limit") {
+        let first = try frame(1, idr: true)
+        let picture = try frame(2, bytes: 511_178)
+        let parts = try MediaFragment.fragment(frame: picture)
+        for mode in ["one", "four", "five", "ordinary", "silent", "duplicate", "ceiling"] {
+            let time = MediaCheckClock()
+            var limits = MediaBufferLimits(frameTimeToLive: 0.25)
+            limits.udpPacing = VideoSendPacing(megabits: 12)
+            let receiver = try MediaFrameReassembler(stream: stream, limits: limits, clock: { time.now })
+            _ = try receiver.receive(first)
+            _ = receiver.decoded(first.header, success: true)
+            let count = parts.count - (mode == "four" ? 4 : mode == "five" ? 5 : 1)
+            let span = mode == "ceiling" ? 0.53 : 0.48
+            for i in 0..<count {
+                time.now = span * Double(i) / Double(count - 1)
+                _ = try receiver.receive(parts[i], interleaved: mode != "ordinary")
+            }
+            if mode != "silent" {
+                time.now = span + 0.012
+                try require(!feedback(receiver.poll(), .nack).isEmpty, "Missing the first tail request")
+            }
+            time.now = 0.57
+            let events = receiver.poll()
+            if ["five", "ordinary", "silent"].contains(mode) {
+                try require(feedback(events, .expired).count == 1, "Extended an ineligible prediction")
+            } else if mode == "duplicate" || mode == "ceiling" {
+                try require(!receiver.requiresRecovery, "Did not retain the repair in flight")
+                _ = try receiver.receive(parts[0], interleaved: true)
+                time.now = mode == "ceiling" ? 0.625 : 0.606
+                try require(feedback(receiver.poll(), .expired).count == 1, "A NACK or duplicate moved the hard limit")
+            } else {
+                try require(!receiver.requiresRecovery, "An in-flight terminal fragment expired")
+                var output: [MediaFrame] = []
+                for part in parts[count...] {
+                    time.now += 0.001
+                    output += ready(try receiver.receive(part, isRepair: true))
+                }
+                try require(output.count == 1 && output[0].packet.avcc == picture.packet.avcc,
+                            "Late repair changed the encoded payload")
+            }
+        }
+    }
+
     run("Large UDP predictions earn time from delivered bytes even when FEC prevents every NACK") {
         let first = try frame(1, idr: true)
         let picture = try frame(2, bytes: 697_081)

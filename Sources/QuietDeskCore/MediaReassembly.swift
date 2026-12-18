@@ -163,7 +163,7 @@ public final class MediaFrameReassembler {
         var requestedThroughTail = false
         // Completed with a retransmission, a NACK in flight or FEC rather than by plain arrival.
         var repaired = false
-        private var interleaved = false
+        private(set) var interleaved = false
         private var successorAt: TimeInterval?
         private var groupStart = 0
         private var nextGroup: (block: Int, index: Int)?
@@ -1033,7 +1033,15 @@ public final class MediaFrameReassembler {
                   now - $0.lastProgressAt < grace else { return true }
             let delivered = Double($0.receivedCount * (MediaFragment.maximumDatagramBytes + 1)) / pacing.bytesPerSecond
             guard delivered > baseTTL else { return true }
-            return age >= min(MediaBufferLimits.maximumPacedLifetime, limits.keyFrameTimeToLive, delivered * 1.5 + grace)
+            // If pacing and repair actually took longer than the estimate,
+            // leave the last four missing fragments the rest of their grace.
+            // Unique data earns at most half a grace period of extra time.
+            var span = delivered * 1.5
+            if repairingTail, $0.interleaved, $0.fragmentCount - $0.receivedCount <= 4,
+               pacing.bytesPerSecond > VideoSendPacing(megabits: 2).bytesPerSecond {
+                span = max(span, min(progress, span + grace / 2))
+            }
+            return age >= min(MediaBufferLimits.maximumPacedLifetime, limits.keyFrameTimeToLive, span + grace)
         })
             .min(by: { $0.header.frameID < $1.header.frameID }) {
             return invalidate(at: oldest.header)
