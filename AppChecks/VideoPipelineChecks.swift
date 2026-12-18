@@ -1854,9 +1854,11 @@ private struct VideoPipelineChecks {
                 }) else { return }
             defer { encoder.stop() }
             let image = try scrollingPixels(offset: 0, width: 1920, height: 1080)
-            func submit(_ tick: Int, still: Bool = false, recovery: Bool = false, motion: Bool = true) throws {
+            func submit(_ tick: Int, still: Bool = false, recovery: Bool = false, motion: Bool = true,
+                        previousBytes: Int? = nil) throws {
                 try encoder.encode(image, time: CMTime(value: Int64(tick), timescale: 30), sequence: UInt32(tick + 1),
                                    forceKeyFrame: recovery, refinementPass: still ? 1 : nil,
+                                   previousScreenFrameBytes: previousBytes,
                                    recoveryFrame: recovery, paceScreenMotion: motion)
                 try encoder.completePendingFrames()
             }
@@ -1868,7 +1870,7 @@ private struct VideoPipelineChecks {
             try encoder.setVideoSendBacklogLimited(true)
             try submit(22)
             try encoder.setVideoSendBacklogLimited(false)
-            try require(writes == [40], "Backlog removed or restarted the onset cap")
+            try require(writes == [45], "Backlog removed or restarted the onset cap")
             try submit(25)
             try require(writes.count == 2 && writes[1] < 40, "Motion cap persisted beyond its deadline")
             let initial = writes[1]
@@ -1876,11 +1878,11 @@ private struct VideoPipelineChecks {
             try submit(31)
             try submit(32, recovery: true)
             try submit(33)
-            try require(writes.suffix(4) == [40, initial, 45, initial], "Onset overlapped a recovery IDR")
+            try require(writes.suffix(4) == [45, initial, 45, initial], "Onset overlapped a recovery IDR")
             try submit(34, still: true)
             try submit(35)
             try submit(36, motion: false)
-            try require(writes.suffix(2) == [40, initial], "A recording retained the motion limit")
+            try require(writes.suffix(2) == [45, initial], "A recording retained the motion limit")
             try submit(37, still: true)
             try submit(38)
             try encoder.updateBitrate(megabits: 5)
@@ -1888,6 +1890,18 @@ private struct VideoPipelineChecks {
             try submit(40, still: true)
             try submit(41)
             try require(writes.count == 10 && writes.last == initial, "Live bitrate change inherited a tight cap")
+            try submit(42, previousBytes: 100_000)
+            try encoder.updateBitrate(megabits: 2)
+            try submit(43, previousBytes: 16_666)
+            try require(writes.count == 10, "A faster stream or small prediction used the burst budget")
+            try submit(44, previousBytes: 16_667)
+            try encoder.setVideoSendBacklogLimited(true)
+            try submit(46, previousBytes: 64_000)
+            try submit(54)
+            try require(writes.suffix(2) == [45, initial], "A queued picture extended the active 300 ms interval")
+            try submit(55, previousBytes: 18_000)
+            try submit(56, motion: false)
+            try require(writes.suffix(2) == [47, initial], "Backlogged motion failed to release the extra QP limit")
         }
 
         run("Tight HEVC releases the temporary QP floor before still detail and falls back if zero is rejected") {
@@ -1920,9 +1934,9 @@ private struct VideoPipelineChecks {
                 }
                 guard let original, writes.count > 1 else { continue }
                 let restore = original == -1 ? 0 : original
-                try require(writes.prefix(2) == [40, restore], "Still detail inherited the temporary motion floor")
+                try require(writes.prefix(2) == [45, restore], "Still detail inherited the temporary motion floor")
                 if rejectZero && original == -1 {
-                    try require(writes == [40, 0, -1], "A rejected floor reset did not restore the original value")
+                    try require(writes == [45, 0, -1], "A rejected floor reset did not restore the original value")
                 }
             }
         }

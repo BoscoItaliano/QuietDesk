@@ -637,6 +637,7 @@ public final class VideoEncoder {
             scrollPatches = ScreenScrollPatchEncoder()
         }
         try updateLowRateMotion(session, moving: paceMotion && refinementPass == nil)
+        let leavingStillness = refinementBoostActive
         if let pass = refinementPass, !forceKeyFrame, !videoSendBacklogLimited {
             resetScrollRate()
             if paceMotion {
@@ -661,13 +662,6 @@ public final class VideoEncoder {
                 self.qualityToRestore = nil
             }
             refinementBoostActive = false
-            // The first few predictions after still refinement can spend
-            // seconds of a tight link's budget before backlog feedback arrives.
-            // Bound this onset once, without restarting it on a credit wait.
-            if tightMotion {
-                raiseMinimumQP(40, on: session)
-                if minimumQPToRestore != nil { tightMotionStart = time.seconds }
-            }
             if paceMotion && !videoSendBacklogLimited {
                 if chromaSubsampling == .yuv444 { fullChromaOnset = time.seconds }
                 scrollControl.prime(buffer, at: time.seconds, fps: fps, still: false)
@@ -677,6 +671,18 @@ public final class VideoEncoder {
         } else {
             try updateScrollRate(buffer, time: time, previousFrameBytes: forceKeyFrame || refreshReference ? nil : previousScreenFrameBytes,
                                  paceMotion: paceMotion)
+        }
+        // At 2 Mbps, 16,667 bytes occupy two 30 Hz intervals. Limit the
+        // first predictions after stillness and react to another such burst.
+        // A credit wait or a retained retry alone never restarts the window.
+        if tightMotion, tightMotionStart == nil {
+            let twoMbps = configuredSettings.megabits == 2
+            let largePrediction = twoMbps && (previousScreenFrameBytes ?? 0) >= 16_667
+            if leavingStillness || largePrediction {
+                let qp = largePrediction && videoSendBacklogLimited ? 47 : (twoMbps ? 45 : 40)
+                raiseMinimumQP(qp, on: session)
+                if minimumQPToRestore != nil { tightMotionStart = time.seconds }
+            }
         }
         if let scrollReferenceSequence, let hint = scrollControl.patchHint, supportsScrollRateChanges,
            !forceKeyFrame, refinementPass == nil, codec == .hevc, chromaSubsampling == .yuv420, !main10PQ {
