@@ -463,6 +463,32 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
         try require(ready(try receiver.receive(parts.last!, isRepair: true)).count == 1, "Tail repair failed")
     }
 
+    run("An interleaved repair burst does not expose the next paced columns") {
+        let time = MediaCheckClock()
+        var limits = MediaBufferLimits()
+        limits.udpPacing = VideoSendPacing(megabits: 5)
+        let receiver = try MediaFrameReassembler(stream: stream, clock: { time.now })
+        let paced = try MediaFrameReassembler(stream: stream, limits: limits, clock: { time.now })
+        let parts = try MediaFragment.fragment(frame: frame(1, idr: true, bytes: 165_000))
+        for target in [receiver, paced] {
+            for index in Array(1..<40) + [40, 50, 60, 70] {
+                _ = try target.receive(parts[index], interleaved: true)
+            }
+        }
+        time.now = 0.004
+        for target in [receiver, paced] {
+            try require(feedback(target.poll(), .nack).first?.missingRanges == [.init(first: 0, count: 1)],
+                        "The earlier group did not request its confirmed hole")
+        }
+        time.now = 0.044
+        for target in [receiver, paced] { _ = try target.receive(parts[0], isRepair: true) }
+        time.now = 0.055
+        try require(!feedback(receiver.poll(), .nack).isEmpty, "Unpaced tail policy changed")
+        try require(feedback(paced.poll(), .nack).isEmpty, "Repair plus burst loss exposed an unsent column")
+        time.now = 0.059
+        try require(!feedback(paced.poll(), .nack).isEmpty, "An interrupted interleaved group stopped probing")
+    }
+
     run("Duplicate fragments cannot postpone tail repair or extend the original frame deadline") {
         let time = MediaCheckClock()
         let receiver = try MediaFrameReassembler(stream: stream, clock: { time.now })

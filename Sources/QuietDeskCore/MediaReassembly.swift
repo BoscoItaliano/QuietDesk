@@ -301,7 +301,11 @@ public final class MediaFrameReassembler {
                 return lastProgressAt + idle
             }
             let interval = Double(MediaFragment.maximumDatagramBytes + 1) / pacing.bytesPerSecond
-            return lastProgressAt + max(idle, min(0.040, 6 * interval))
+            // A repair burst can precede the lost burst in the same pacer.
+            // Before the final interleaved group, leave room for both so a
+            // pause does not request whole columns still on their way.
+            let packets = nextGroup != nil && lastNackAt != nil ? 10.0 : 6.0
+            return lastProgressAt + max(idle, min(0.040, packets * interval))
         }
 
         func nextRepairAt(_ limits: MediaBufferLimits) -> TimeInterval {
