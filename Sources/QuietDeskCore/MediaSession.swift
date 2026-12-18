@@ -1740,6 +1740,8 @@ public final class MediaSession: @unchecked Sendable {
         max(roundTrip, activeObservedDeliveryRoundTrip ?? 0)
     }
 
+    private var udpPredictionFeedbackBudget: TimeInterval { udpDeliveryRoundTrip * 3 + 0.08 }
+
     private var effectiveRoundTripSeconds: TimeInterval? {
         let udpRTT: TimeInterval? = ((transaction?.path ?? active?.path) == .udp && hasMeasuredRoundTrip) ? udpDeliveryRoundTrip : nil
         let ctrlRTT: TimeInterval? = controlRoundTrip.flatMap {
@@ -1806,7 +1808,7 @@ public final class MediaSession: @unchecked Sendable {
         }
         let udp = (transaction?.path ?? active?.path) == .udp
         var limits = MediaBufferLimits(maximumFrames: maximumFrames,
-                                       frameTimeToLive: udp ? max(0.25, udpDeliveryRoundTrip * 3 + 0.08) : 5,
+                                       frameTimeToLive: udp ? max(0.25, udpPredictionFeedbackBudget) : 5,
                                        keyFrameTimeToLive: 5, reorderDelay: udpJitter.reorderDelay, completedFrameTimeToLive: 5)
         if udp { limits.udpPacing = VideoSendPacing(megabits: settings.megabits) }
         return limits
@@ -1956,7 +1958,7 @@ public final class MediaSession: @unchecked Sendable {
             let paced = Self.udpPacingSpan(payloadBytes: bytes, rate: bytesPerSecond, parityShards: parityShards)
             let queued = target.1 == .udp ? Double(pendingDatagramBytes) / bytesPerSecond : 0
             let budget = target.1 != .udp ? 5
-                : isIDR ? max(1, queued + paced + udpDeliveryRoundTrip * 2 + 0.2) : max(0.25, queued + paced + udpDeliveryRoundTrip * 3 + 0.08)
+                : isIDR ? max(1, queued + paced + udpDeliveryRoundTrip * 2 + 0.2) : max(0.25, queued + paced + udpPredictionFeedbackBudget)
             let fragments = try cache!.insert(frame, deadline: deliveryTime(for: target.1) + min(5, budget))
             if deliveryPath != target.1 {
                 deliveryPath = target.1
@@ -2460,7 +2462,9 @@ public final class MediaSession: @unchecked Sendable {
             if !item.repair, item.submittedPrefix > 0 {
                 originalSubmittedCounts[item.header] = max(originalSubmittedCounts[item.header] ?? 0, item.submittedPrefix)
             }
-            if item.completesOriginals { cache?.originalsSubmitted(item.header) }
+            if item.completesOriginals {
+                cache?.originalsSubmitted(item.header, feedbackBudget: udpPredictionFeedbackBudget)
+            }
             pacingCredit -= Double(item.data.count); pendingDatagramBytes -= item.data.count; datagramOffset += 1
         }
         pendingDatagrams.removeAll(keepingCapacity: true); datagramOffset = 0

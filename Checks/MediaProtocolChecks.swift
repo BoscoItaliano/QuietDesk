@@ -1374,6 +1374,61 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
         try rejects { _ = try receiver.receive(overlappingShard) }
     }
 
+    run("Late UDP submission retains a single bounded chance to repair the final prediction") {
+        for scenario in ["received", "silent", "duplicate", "expired", "legacy", "custom", "key", "cap", "slow", "invalid"] {
+            let time = MediaCheckClock()
+            var limits = MediaBufferLimits(frameTimeToLive: 0.25, keyFrameTimeToLive: scenario == "cap" ? 0.42 : 5)
+            if scenario != "legacy" { limits.udpPacing = VideoSendPacing(megabits: 2) }
+            let cache = try MediaRetransmissionCache(stream: stream, limits: limits, clock: { time.now })
+            let first = try frame(1, idr: true)
+            _ = try cache.insert(first, deadline: 1)
+            _ = cache.handle(try MediaFeedback(kind: .decoded, header: first.header), estimatedRoundTrip: 0.04)
+            let last = try frame(2, idr: scenario == "key", sequence: 183, bytes: 23_927)
+            let parts = try cache.insert(last, deadline: 0.40)
+            time.now = scenario == "expired" ? 0.401 : 0.38
+            switch scenario {
+            case "custom": cache.originalsSubmitted(last.header)
+            case "slow": cache.originalsSubmitted(last.header, feedbackBudget: 1)
+            case "invalid": cache.originalsSubmitted(last.header, feedbackBudget: .nan)
+            default: cache.originalsSubmitted(last.header, feedbackBudget: 0.20)
+            }
+            time.now = 0.41
+            if ["expired", "legacy", "custom", "key", "invalid"].contains(scenario) {
+                try require(terminal(cache.expire()) == [183], "Sender revived an expired frame or changed an explicit deadline")
+                continue
+            }
+            try require(cache.expire().isEmpty, "Queueing consumed the entire repair window")
+            if scenario == "cap" || scenario == "slow" {
+                time.now = scenario == "cap" ? 0.421 : 0.631
+                try require(terminal(cache.expire()) == [183], "Late submission exceeded the local hard limit")
+                continue
+            }
+            let nack = try MediaFeedback(kind: .nack, header: last.header,
+                                         missingRanges: [.init(first: UInt16(parts.count - 1), count: 1)])
+            time.now = 0.45
+            if scenario == "received" {
+                guard case .retransmit(let sent)? = cache.handle(nack, estimatedRoundTrip: 0.04).first else {
+                    throw MediaCheckFailure(message: "Final hole was never repaired after delayed pacing")
+                }
+                try require(sent == [parts.last!], "Repair resent more than the missing tail")
+                time.now = 0.50
+                let ack = try MediaFeedback(kind: .decoded, header: last.header)
+                try require(terminal(cache.handle(ack, estimatedRoundTrip: 0.04)) == [183] && cache.bufferedBytes == 0,
+                            "Final decode did not return its credit")
+            } else if scenario == "silent" {
+                time.now = 0.47
+                try require(cache.tailProbes(estimatedRoundTrip: 0.04).count == 1, "A missing endpoint could not be probed")
+            } else {
+                time.now = 0.52
+                cache.originalsSubmitted(last.header, feedbackBudget: 1)
+                _ = cache.handle(nack, estimatedRoundTrip: 0.04)
+            }
+            time.now = 0.601
+            try require(terminal(cache.expire()) == (scenario == "received" ? [] : [183]) && cache.bufferedBytes == 0,
+                        "Duplicate submission or feedback renewed the final frame's budget")
+        }
+    }
+
     run("A paced frame the receiver never reported is sent again after a quiet round trip, twice at most and inside its deadline") {
         let time = MediaCheckClock()
         let cache = try MediaRetransmissionCache(stream: stream, clock: { time.now })

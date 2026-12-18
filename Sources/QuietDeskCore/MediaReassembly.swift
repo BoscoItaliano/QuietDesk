@@ -1148,9 +1148,23 @@ public final class MediaRetransmissionCache {
 
     /// The sender finished pacing a frame's original fragments.
     public func originalsSubmitted(_ header: MediaFrameHeader) {
+        originalsSubmitted(header, feedbackBudget: 0)
+    }
+
+    package func originalsSubmitted(_ header: MediaFrameHeader, feedbackBudget: TimeInterval) {
         guard header.stream == stream, var cached = frames[header.frameID], cached.header == header,
               cached.submittedAt == nil else { return }
-        cached.submittedAt = currentTime()
+        let now = currentTime()
+        cached.submittedAt = now
+        // Repairs for older frames can overtake this prediction in the pacer.
+        // Restore only the missing feedback time once, on local submission.
+        // A NACK, probe or duplicate cannot keep the stream alive.
+        if limits.udpPacing != nil, !header.isIDR, header.frameID != refreshID,
+           !cached.reassembled, now < cached.deadline, feedbackBudget.isFinite, feedbackBudget > 0 {
+            let latest = cached.insertedAt + limits.keyFrameTimeToLive
+            let due = now + min(0.25, feedbackBudget)
+            cached.deadline = max(cached.deadline, min(latest, due))
+        }
         frames[header.frameID] = cached
     }
 
