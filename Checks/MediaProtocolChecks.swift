@@ -533,7 +533,7 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
     run("Large UDP predictions cap final repairs per frame, per hole and by the sender deadline") {
         let time = MediaCheckClock()
         var limits = MediaBufferLimits(frameTimeToLive: 0.25)
-        limits.repairLargePredictionTails = true
+        limits.udpPacing = VideoSendPacing(megabits: 12)
         let cache = try MediaRetransmissionCache(stream: stream, limits: limits, clock: { time.now })
         let first = try frame(1, idr: true)
         _ = try cache.insert(first, deadline: 1)
@@ -895,7 +895,7 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
         for scenario in ["repair", "silence", "partial", "legacy"] {
             let time = MediaCheckClock()
             var limits = MediaBufferLimits(frameTimeToLive: 0.25)
-            limits.repairLargePredictionTails = scenario != "legacy"
+            if scenario != "legacy" { limits.udpPacing = VideoSendPacing(megabits: 12) }
             let receiver = try MediaFrameReassembler(stream: stream, limits: limits, clock: { time.now })
             _ = try receiver.receive(first)
             _ = receiver.decoded(first.header, success: true)
@@ -923,6 +923,43 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
                 time.now = 0.485
                 try require(feedback(receiver.poll(), .expired).count == 1 && receiver.requiresRecovery,
                             "Duplicate traffic or a new NACK kept a dead prediction alive")
+            }
+        }
+    }
+
+    run("A paced full-chroma prediction can finish a final repair across the second TTL") {
+        for bytes in [718_971, 602_636] {
+            let parts = try MediaFragment.fragment(frame: frame(2, bytes: bytes))
+            let first = try frame(1, idr: true)
+            for scenario in ["repair", "lost", "faster"] {
+                let time = MediaCheckClock()
+                var limits = MediaBufferLimits(frameTimeToLive: 0.25)
+                limits.udpPacing = VideoSendPacing(megabits: scenario == "faster" ? 24 : 12)
+                let receiver = try MediaFrameReassembler(stream: stream, limits: limits, clock: { time.now })
+                _ = try receiver.receive(first)
+                _ = receiver.decoded(first.header, success: true)
+                // Replay the observed frame sizes with a synthetic 480 ms pacing span.
+                for index in 0..<(parts.count - 1) {
+                    time.now = 0.48 * Double(index) / Double(parts.count - 2)
+                    _ = try receiver.receive(parts[index])
+                }
+                time.now = 0.492
+                try require(!feedback(receiver.poll(), .nack).isEmpty, "Missing final repair request")
+                time.now = 0.54
+                _ = receiver.poll()
+                if scenario == "faster" {
+                    try require(receiver.requiresRecovery, "Small wire cost extended the deadline")
+                    continue
+                }
+                try require(!receiver.requiresRecovery, "Large prediction expired with a repair in flight")
+                if scenario == "repair" {
+                    try require(ready(try receiver.receive(parts.last!, isRepair: true)).count == 1,
+                                "Repaired prediction could not reach decode")
+                } else {
+                    _ = try receiver.receive(parts[0])
+                    time.now = 0.63
+                    try require(feedback(receiver.poll(), .expired).count == 1, "Late duplicate kept a dead frame alive")
+                }
             }
         }
     }

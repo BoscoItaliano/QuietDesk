@@ -1788,7 +1788,7 @@ public final class MediaSession: @unchecked Sendable {
         var limits = MediaBufferLimits(maximumFrames: maximumFrames,
                                        frameTimeToLive: udp ? max(0.25, udpDeliveryRoundTrip * 3 + 0.08) : 5,
                                        keyFrameTimeToLive: 5, reorderDelay: udpJitter.reorderDelay, completedFrameTimeToLive: 5)
-        limits.repairLargePredictionTails = udp
+        if udp { limits.udpPacing = VideoSendPacing(megabits: settings.megabits) }
         return limits
     }
 

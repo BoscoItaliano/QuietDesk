@@ -31,7 +31,7 @@ public struct MediaBufferLimits: Sendable {
     public let repairSafetyMargin: TimeInterval
     // Live UDP only. Small predictions, IDRs, reference refreshes and
     // callers using custom repair limits retain their existing budgets.
-    package var repairLargePredictionTails = false
+    package var udpPacing: VideoSendPacing?
     fileprivate static let largePredictionFragments = 2 * BlockFECPlanner.maximumBlockDataCount
 
     public init(maximumFrameBytes: Int = MediaFrame.maximumPacketBytes,
@@ -914,14 +914,25 @@ public final class MediaFrameReassembler {
             // The reorder cadence can be shorter than a single repair RTT.
             // Keep earned pacing time while a nearly complete prediction is
             // awaiting repair. Neither repeated NACKs nor duplicates move the
-            // last progress timestamp, and the lifetime is still <= 2 base TTLs.
-            let repairingTail = limits.repairLargePredictionTails && $0.frame == nil && $0.lastNackAt != nil
+            // last progress timestamp.
+            let repairingTail = limits.udpPacing != nil && $0.frame == nil && $0.lastNackAt != nil
                 && $0.fragmentCount >= MediaBufferLimits.largePredictionFragments
                 && $0.receivedCount * 5 >= $0.fragmentCount * 4
             let active = now - $0.lastProgressAt < max(limits.reorderDelay, limits.nackInterval) * 2
-            let activePacing = !$0.header.isIDR && $0.receivedCount > 4 && (active || repairingTail)
-                ? min(baseTTL, max(0, $0.lastProgressAt - $0.firstReceivedAt)) : 0
-            return now - $0.firstReceivedAt >= baseTTL + activePacing
+            let age = now - $0.firstReceivedAt
+            guard age >= baseTTL else { return false }
+            guard !$0.header.isIDR, $0.receivedCount > 4, active || repairingTail else { return true }
+            let progress = $0.lastProgressAt - $0.firstReceivedAt
+            var allowance = baseTTL
+            let grace = min(0.125, baseTTL / 2)
+            if repairingTail, age >= 2 * baseTTL, now - $0.lastProgressAt < grace, let pacing = limits.udpPacing {
+                // Full-chroma pictures can take longer to pace than one TTL.
+                // Credit only demonstrated progress, capped by local wire cost
+                // and a finite final repair window. Never extend sender retries.
+                let span = Double($0.totalBytes) / pacing.bytesPerSecond
+                allowance += min(grace, max(0, span - baseTTL))
+            }
+            return age >= baseTTL + min(allowance, max(0, progress))
         })
             .min(by: { $0.header.frameID < $1.header.frameID }) {
             return invalidate(at: oldest.header)
@@ -1211,7 +1222,7 @@ public final class MediaRetransmissionCache {
             // shards. Permit one final try per hole, at most four datagrams
             // across the whole frame, only after all originals left the pacer.
             let tailBudget = min(4, cached.fragments.count / MediaBufferLimits.largePredictionFragments)
-            let repairTail = limits.repairLargePredictionTails && !protectsChain && cached.submittedAt != nil
+            let repairTail = limits.udpPacing != nil && !protectsChain && cached.submittedAt != nil
                 && tailBudget > 0 && feedback.missingRanges.reduce(0, { $0 + Int($1.count) }) <= tailBudget
             var fragments: [MediaFragment] = []
             // MediaFeedback validates sorted, non-overlapping, positive ranges.
