@@ -377,9 +377,15 @@ public final class VideoEncoder {
         // for continuous motion. Neither the capture cadence, timestamps nor
         // the negotiated average/peak rate change. The first frame out of a
         // still pass must restore the normal properties first.
-        // At 2–3 Mbps use a smaller planning rate without allowing the
-        // large per-picture allocations of a still-image cadence.
-        let hint = configuredSettings.megabits <= 3 ? 10 : 15
+        // With a 2 Mbps target, even short scroll bursts can exhaust VT's
+        // rate window at the 3 Mbps hint. Keep this tier tied to the target,
+        // not the transient sender brake, to avoid changing it on every drain.
+        let hint: Int
+        switch configuredSettings.megabits {
+        case 2: hint = 8
+        case ...3: hint = 10
+        default: hint = 15
+        }
         if !refinementBoostActive, motionFrameRateHint != hint, supportsMotionFrameRateHint {
             if writeProperty(session, kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: hint)) == noErr {
                 motionFrameRateHint = hint

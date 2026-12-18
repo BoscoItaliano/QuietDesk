@@ -1860,7 +1860,7 @@ private struct VideoPipelineChecks {
 
         run("Low-rate motion hints are optional, isolated and restored across IDRs and live settings") {
             guard VideoEncoder.hardwareHEVCAvailable else { return }
-            for rejectedHint in [0, 15, 10] {
+            for rejectedHint in [0, 15, 10, 8] {
                 var hints = [Int]()
                 guard let encoder = try? VideoEncoder(width: 1920, height: 1080,
                     settings: .init(framesPerSecond: 30, megabits: 5), codec: .hevc,
@@ -1899,10 +1899,19 @@ private struct VideoPipelineChecks {
                 try send(10)
                 try encoder.updateBitrate(megabits: 2)
                 try send(11)
-                try encoder.updateBitrate(megabits: 4)
+                try encoder.setVideoSendBacklogLimited(true)
                 try send(12)
-                try send(13, moving: false)
-                let expected = rejectedHint == 15 ? [] : (rejectedHint == 10 ? [15, 10, 60] : [15, 10, 15, 60])
+                try encoder.setVideoSendBacklogLimited(false)
+                try encoder.updateBitrate(megabits: 4)
+                try send(13)
+                try send(14, moving: false)
+                let expected: [Int]
+                switch rejectedHint {
+                case 15: expected = []
+                case 10: expected = [15, 10, 60]
+                case 8: expected = [15, 10, 8, 60]
+                default: expected = [15, 10, 8, 15, 60]
+                }
                 try require(hints == expected, "Rate changes lost the restore after a tighter hint or a rejected update")
             }
         }
