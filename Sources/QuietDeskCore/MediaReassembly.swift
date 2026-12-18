@@ -161,7 +161,9 @@ public final class MediaFrameReassembler {
         var requestedThroughTail = false
         // Completed with a retransmission, a NACK in flight or FEC rather than by plain arrival.
         var repaired = false
-        var interleaved = false
+        private var interleaved = false
+        private var groupStart = 0
+        private var nextGroup: (block: Int, index: Int)?
         var recoveredEarly: [Int: TimeInterval] = [:]
         var firstOriginal: (sent: UInt64, arrived: TimeInterval)?
         var lastOriginal: (sent: UInt64, arrived: TimeInterval)?
@@ -249,6 +251,21 @@ public final class MediaFrameReassembler {
             guard end > exposedCount else { return }
             for index in exposedCount..<end where !received[index] { missingSince[index] = now }
             exposedCount = end
+        }
+
+        func observeInterleavedOriginal(_ index: Int, at now: TimeInterval) {
+            if !interleaved {
+                interleaved = true
+                nextGroup = BlockFECPlanner.nextInterleavedGroup(after: 0, fragmentCount: fragmentCount)
+            }
+            // All parity for an earlier group has left the pacer, even if
+            // none of it arrived. Start any missing timers once, without
+            // exposing the current group or restarting an existing timer.
+            while let next = nextGroup, index >= next.index {
+                exposeBlock(start: groupStart, count: next.index - groupStart, at: now)
+                groupStart = next.index
+                nextGroup = BlockFECPlanner.nextInterleavedGroup(after: next.block, fragmentCount: fragmentCount)
+            }
         }
 
         func exposeBlock(start: Int, count: Int, at now: TimeInterval) {
@@ -463,7 +480,7 @@ public final class MediaFrameReassembler {
             }
         } else {
             assembly.bytes.replaceSubrange(range, with: fragment.payload)
-            if interleaved { assembly.interleaved = true }
+            if interleaved && !isRepair { assembly.observeInterleavedOriginal(index, at: now) }
             assembly.markReceived(index, at: now, reorderDelay: limits.reorderDelay)
             if isRepair {
                 assembly.repaired = true

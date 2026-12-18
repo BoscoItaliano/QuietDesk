@@ -101,5 +101,20 @@ func runReedSolomonFECChecks() {
         try check(BlockFECPlanner.legacyProtectedFrameFragments == 256
                   && BlockFECPlanner.partition(fragmentCount: BlockFECPlanner.maximumProtectedFrameFragments + 1, parityPerBlock: 1).isEmpty,
                   "The block FEC frame limits changed")
+        for count in Array(2...256) + [257, 399, 401, 666, 671, 1_725, 4_095, 4_096] {
+            let blocks = BlockFECPlanner.partition(fragmentCount: count, parityPerBlock: 3)
+            var start = 0
+            for case .original(_, let prefix) in BlockFECPlanner.interleave(blocks) where prefix > 0 {
+                let next = BlockFECPlanner.nextInterleavedGroup(after: start, fragmentCount: count)
+                if prefix == count {
+                    try check(next == nil, "A final group exposed unsent data")
+                } else {
+                    try check(next?.index == prefix, "Sender and receiver disagree on the group boundary at \(count)")
+                    start = next!.block
+                }
+            }
+        }
+        try check(BlockFECPlanner.nextInterleavedGroup(after: 0, fragmentCount: Int.max) == nil,
+                  "A forged length produced an interleaved prefix")
     }
 }

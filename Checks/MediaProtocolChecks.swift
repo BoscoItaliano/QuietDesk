@@ -1099,6 +1099,40 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
                     "Repaired mid-stream IDR did not enter decode")
     }
 
+    run("The next interleaved group exposes a lost block even when its parity was lost") {
+        let time = MediaCheckClock()
+        let receiver = try MediaFrameReassembler(stream: stream, clock: { time.now })
+        let picture = try frame(1, idr: true, bytes: 82_000)
+        let parts = try MediaFragment.fragment(frame: picture)
+        let blocks = try MediaFrameFECShard.makeBlocks(header: picture.header, frameBytes: parts[0].frameBytes,
+                                                       fragments: parts, parityPerBlock: 1)
+        let order = BlockFECPlanner.interleave(blocks.map(\.descriptor))
+        var reachedSecond = false
+        var output: [MediaFrame] = []
+        for item in order {
+            time.now += 0.001
+            switch item {
+            case .original(let index, _):
+                if index == 0 { continue }
+                output += ready(try receiver.receive(parts[index], interleaved: true))
+                if !reachedSecond, index >= blocks[4].descriptor.start {
+                    reachedSecond = true
+                    time.now += 0.002
+                    try require(feedback(receiver.poll(), .nack).isEmpty, "Skipped the reorder window")
+                    time.now += 0.002
+                    try require(feedback(receiver.poll(), .nack).first?.missingRanges == [.init(first: 0, count: 1)],
+                                "A missing parity delayed an earlier hole or exposed unsent data")
+                    _ = try receiver.receive(parts[0], isRepair: true)
+                }
+            case .parity(let block, let shard):
+                if block != 0 { output += ready(try receiver.receive(blocks[block].shards[shard])) }
+            }
+            try require(feedback(receiver.poll(), .nack).isEmpty, "NACK crossed an open group")
+        }
+        try require(reachedSecond && output.count == 1 && output[0].packet.avcc == picture.packet.avcc,
+                    "Repair did not preserve the interleaved picture")
+    }
+
     run("Interleaved FEC repairs every four-packet burst across an uneven multi-group frame without NACK") {
         try rejects { try MediaControl(.request, interleavedFECV1: true).validate() }
         try MediaControl(.request, blockFEC: true, interleavedFECV1: true).validate()

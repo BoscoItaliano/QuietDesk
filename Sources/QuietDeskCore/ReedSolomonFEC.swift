@@ -269,6 +269,22 @@ public enum BlockFECPlanner {
         case parity(block: Int, shard: Int)
     }
 
+    private static func groupEnd(start: Int, blocks: Int) -> Int {
+        // Avoid leaving an unprotected one-block group at the end.
+        blocks - start < 8 ? blocks : start + 4
+    }
+
+    // Use the same balanced partition and group boundaries as the sender.
+    // The receiver only needs the next boundary, independent of parity count.
+    package static func nextInterleavedGroup(after start: Int, fragmentCount: Int) -> (block: Int, index: Int)? {
+        guard (2...maximumProtectedFrameFragments).contains(fragmentCount) else { return nil }
+        let count = (fragmentCount + maximumBlockDataCount - 1) / maximumBlockDataCount
+        guard (0..<count).contains(start) else { return nil }
+        let end = groupEnd(start: start, blocks: count)
+        guard end < count else { return nil }
+        return (end, end * (fragmentCount / count) + min(end, fragmentCount % count))
+    }
+
     /// Round-robin a bounded group. A short block's first parity follows the
     /// longer blocks' final data in the same round. Only then is the entire
     /// group eligible for repair, even if a high fragment index left earlier.
@@ -276,8 +292,7 @@ public enum BlockFECPlanner {
         var order: [Transmission] = []
         var start = 0
         while start < blocks.count {
-            // Avoid leaving an unprotected one-block group at the end.
-            let end = blocks.count - start < 8 ? blocks.count : start + 4
+            let end = groupEnd(start: start, blocks: blocks.count)
             let group = blocks[start..<end]
             let longest = blocks[start].dataCount
             let lastLong = group.lastIndex { $0.dataCount == longest } ?? start
