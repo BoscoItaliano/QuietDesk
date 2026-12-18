@@ -265,6 +265,49 @@ private struct VideoPipelineChecks {
             try require(flow.forceKeyFrame && flow.acknowledge(pending.sequence), "An outstanding update was ignored")
         }
 
+        run("A long 1 Mbps sender drain does not spend the live prediction retry interval") {
+            for mode in ["live", "explicit", "idle", "normal", "otherRate", "repeated"] {
+                var flow = predictiveFlow()
+                let previous = flow.begin(at: 2)!
+                _ = flow.encoded(previous.sequence, at: 2)
+                _ = flow.acknowledge(previous.sequence)
+                for at in [3.13, 3.16, 3.19] {
+                    let next = flow.begin(at: at)!
+                    _ = flow.dropped(next.sequence, lowRateMotion: mode != "normal", oneMbpsScreen: mode != "otherRate")
+                }
+                if mode == "normal" || mode == "otherRate" {
+                    try require(flow.begin(at: 3.20)?.recoveringDrops == true, "Changed recovery outside 1 Mbps motion")
+                    continue
+                }
+                try require(!flow.forceKeyFrame, "The pacing delay counted as a continuous encoder failure")
+                if mode == "explicit" {
+                    flow.requestKeyFrame()
+                    let key = flow.begin(at: 3.20)!
+                    try require(key.forceKeyFrame && !key.recoveringDrops, "A required IDR inherited the new grace")
+                    continue
+                }
+                if mode == "repeated" {
+                    let good = flow.begin(at: 3.21)!
+                    _ = flow.encoded(good.sequence, at: 3.21)
+                    _ = flow.acknowledge(good.sequence)
+                    for at in [4.00, 4.03, 4.06] {
+                        let frame = flow.begin(at: at)!
+                        _ = flow.dropped(frame.sequence, lowRateMotion: true, oneMbpsScreen: true)
+                    }
+                    try require(!flow.forceKeyFrame, "A previous outage survived a successful prediction")
+                    continue
+                }
+                let last = flow.begin(at: 3.31)!
+                _ = flow.dropped(last.sequence, lowRateMotion: mode != "idle", oneMbpsScreen: true)
+                if mode == "live" {
+                    try require(!flow.forceKeyFrame, "A short motion burst displaced a prediction")
+                    let overdue = flow.begin(at: 3.34)!
+                    _ = flow.dropped(overdue.sequence, lowRateMotion: true, oneMbpsScreen: true)
+                }
+                try require(flow.begin(at: 3.36)?.recoveringDrops == true, "No fallback after a persistent drop or stop")
+            }
+        }
+
         run("Low-rate live drops leave half a second for prediction and still bound automatic recovery") {
             var flow = predictiveFlow()
             let good = flow.begin(at: 2)!

@@ -38,6 +38,7 @@ struct VideoFrameFlow {
     var forceKeyFrame: Bool { requiredKeyFrame || recoveringDrops }
     private(set) var encodingFailed = false
     private var consecutiveDrops = 0
+    private var firstDropAt: TimeInterval = 0
     private var lastOutputAt: TimeInterval?
     private var lastRepairAt: TimeInterval?
     private(set) var mediaHold = false
@@ -148,6 +149,7 @@ struct VideoFrameFlow {
         // output has drained. Preserve actual capture losses and all recovery.
         if oneMbpsScreen, frame.isRefinement, !frame.forceKeyFrame, consecutiveDrops == 0,
            lastOutputAt != nil, waiting.isEmpty, !mediaHold, frame.referenceResult == nil { return true }
+        if consecutiveDrops == 0 { firstDropAt = frame.startedAt }
         consecutiveDrops = min(consecutiveDrops + 1, 3)
         // A VT rate-control drop creates no missing reference at the viewer.
         // Give predictions a chance to resume. Repeated large IDRs otherwise
@@ -155,6 +157,9 @@ struct VideoFrameFlow {
         if frame.forceKeyFrame {
             if !frame.recoveringDrops { requiredKeyFrame = true }
         } else if consecutiveDrops >= 3,
+                  // Time waiting for sender credit was not an encoding outage.
+                  // Give motion a short run of submissions after a long drain.
+                  !oneMbpsScreen || !lowRateMotion || frame.startedAt - firstDropAt >= 0.20,
                   lastOutputAt.map({ frame.startedAt - $0 >= (lowRateMotion ? 0.50 : 0.20) }) ?? true,
                   lastRepairAt.map({ frame.startedAt - $0 >= 1 }) ?? true {
             recoveringDrops = true
