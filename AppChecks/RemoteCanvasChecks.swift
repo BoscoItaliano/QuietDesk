@@ -135,6 +135,18 @@ private func drainCanvasDisplay() {
 }
 
 @MainActor
+private func prepareCanvasWindows(_ windows: NSWindow...) {
+    // Finish attaching the real display layers before submitting the only
+    // synthetic frame. An ordered window may still have a pending layout.
+    for window in windows {
+        window.contentView?.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+    }
+    CATransaction.flush()
+    drainCanvasDisplay()
+}
+
+@MainActor
 private func require(_ condition: @autoclosure () -> Bool, _ message: String) throws {
     guard condition() else { throw CanvasCheckFailure(message) }
 }
@@ -497,6 +509,7 @@ private struct RemoteCanvasChecks {
                 window.orderFrontRegardless()
             }
             defer { main.reset(); side.reset(); mainWindow.close(); sideWindow.close() }
+            prepareCanvasWindows(mainWindow, sideWindow)
             let mainDecoder = CanvasDecoderProbe()
             let sideDecoders = CanvasLocked<[CanvasDecoderProbe]>([])
             let mainReceiver = main.makeMediaReceiver(makeDecoder: { _ in mainDecoder })
@@ -543,11 +556,19 @@ private struct RemoteCanvasChecks {
             declare(side, second, width: 48, height: 64)
             try present(first, firstPixel, mainReceiver, mainDecoder)
             try present(previous, previousPixel, sideReceiver, sideDecoders.read()[0])
-            for _ in 0..<20 where !main.displayWindowReady { drainCanvasDisplay() }
-            try require(main.presentedDisplayPreview()?.stream == first && side.presentedDisplayPreview() == nil,
+            for _ in 0..<50 {
+                try require(side.presentedDisplayPreview() == nil && !side.displayWindowReady,
+                            "An earlier transport became visible before selection")
+                if main.presentedDisplayPreview() != nil { break }
+                drainCanvasDisplay()
+            }
+            try require(side.presentedDisplayPreview() == nil && !side.displayWindowReady,
                         "A same-size frame from an earlier transport became a preview")
+            try require(main.presentedDisplayPreview()?.stream == first,
+                        "Main preview did not present the bound frame: visible=\(mainWindow.isVisible), ready=\(main.displayWindowReady), retained=\(main.displayedFrame != nil)")
             try present(second, secondPixel, sideReceiver, sideDecoders.read()[1])
-            for _ in 0..<20 where !side.displayWindowReady { drainCanvasDisplay() }
+            for _ in 0..<50 where side.presentedDisplayPreview() == nil { drainCanvasDisplay() }
+            try require(side.presentedDisplayPreview()?.stream == second, "Portrait preview did not show the selected stream")
             try require(side.displayWindowReady && main.displayWindowReady, "Both separately bound pictures did not become ready")
             let backgroundCanvas = mainWindow.isKeyWindow ? side : main
             try require(backgroundCanvas.window?.isKeyWindow == false && backgroundCanvas.confirmedPreviewFrame() != nil
@@ -1603,6 +1624,7 @@ private struct RemoteCanvasChecks {
                 panel.contentView = canvas
                 panel.orderFrontRegardless()
                 defer { canvas.reset(); panel.close() }
+                prepareCanvasWindows(panel)
                 let extensions = AppleSessionExtensions()
                 let collaboration = MacCollaboration()
                 collaboration.register(in: extensions, viewer: true) { _, _ in }
