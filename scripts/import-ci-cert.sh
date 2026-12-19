@@ -35,21 +35,18 @@ chmod 700 "$STATE_DIR"
 P12_FILE="$STATE_DIR/codesign.p12"
 CERT_PEM="$STATE_DIR/codesign-certs.pem"
 KEYCHAIN_PATH="$STATE_DIR/quietdesk-signing.keychain-db"
+KEYCHAIN_CREATED=0
 
 cleanup_on_failure() {
     local code=$?
     rm -f "$P12_FILE"
     if [[ $code -ne 0 ]]; then
-        if [[ -f "$STATE_DIR/previous-keychains.txt" ]]; then
-            local prev=()
-            while IFS= read -r item; do
-                [[ -n "$item" ]] && prev+=("$item")
-            done < "$STATE_DIR/previous-keychains.txt"
-            if [[ ${#prev[@]} -gt 0 ]]; then
-                security list-keychains -d user -s "${prev[@]}" >/dev/null 2>&1 || true
+        if [[ "$KEYCHAIN_CREATED" == "1" ]]; then
+            if [[ ${#EXISTING_KEYCHAINS[@]} -gt 0 ]]; then
+                security list-keychains -d user -s "${EXISTING_KEYCHAINS[@]}" >/dev/null 2>&1 || true
             fi
+            security delete-keychain "$KEYCHAIN_PATH" >/dev/null 2>&1 || true
         fi
-        security delete-keychain "$KEYCHAIN_PATH" >/dev/null 2>&1 || true
         rm -rf "$STATE_DIR"
     fi
 }
@@ -124,17 +121,24 @@ fi
 
 KEYCHAIN_PASS="$(/usr/bin/openssl rand -hex 24)"
 
+# Capture the status before parsing. Process substitution would hide a failed read.
+KEYCHAIN_LIST="$(security list-keychains -d user)"
 EXISTING_KEYCHAINS=()
 while IFS= read -r line; do
     cleaned="$(printf '%s' "$line" | sed -E 's/^[[:space:]]*"?([^"]*)"?[[:space:]]*$/\1/')"
     [[ -n "$cleaned" ]] && EXISTING_KEYCHAINS+=("$cleaned")
-done < <(security list-keychains -d user)
-printf '%s\n' "${EXISTING_KEYCHAINS[@]}" > "$STATE_DIR/previous-keychains.txt"
+done <<< "$KEYCHAIN_LIST"
+SEARCH_LIST=("$KEYCHAIN_PATH")
+if [[ ${#EXISTING_KEYCHAINS[@]} -gt 0 ]]; then
+    printf '%s\n' "${EXISTING_KEYCHAINS[@]}" > "$STATE_DIR/previous-keychains.txt"
+    SEARCH_LIST+=("${EXISTING_KEYCHAINS[@]}")
+fi
 
 security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+KEYCHAIN_CREATED=1
 security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
 security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-security list-keychains -d user -s "$KEYCHAIN_PATH" "${EXISTING_KEYCHAINS[@]}"
+security list-keychains -d user -s "${SEARCH_LIST[@]}"
 
 security import "$P12_FILE" \
     -k "$KEYCHAIN_PATH" \

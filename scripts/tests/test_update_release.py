@@ -324,6 +324,38 @@ class CICodeSigningScriptTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)
+        self.calls = self.root / "keychain-calls"
+        self.calls.touch()
+        # Record only the operation, never the passwords passed to security.
+        security = self.root / "security"
+        security.write_text("""#!/bin/bash
+calls="$RUNNER_TEMP/keychain-calls"
+echo "$1" >> "$calls"
+if [[ "$1" == "$FAIL_OPERATION" ]]; then exit 17; fi
+case "$1" in
+    list-keychains)
+        if [[ $# -eq 3 ]]; then
+            if [[ "$EMPTY_LIST" != 1 ]]; then
+                echo '    "fixture login.keychain-db"'
+                echo '    "other.keychain-db"'
+            fi
+        elif [[ $# -eq 6 && "$4" == -s && "$5" == "fixture login.keychain-db" && "$6" == "other.keychain-db" ]]; then
+            echo restored >> "$calls"
+        fi ;;
+    delete-keychain)
+        if [[ "$2" == "$RUNNER_TEMP"/quietdesk-ci-signing.*/quietdesk-signing.keychain-db ]]; then
+            echo removed >> "$calls"
+        fi ;;
+esac
+""")
+        security.chmod(0o700)
+        self.environment = {
+            **os.environ,
+            "PATH": f"{self.root}:{os.environ['PATH']}",
+            "RUNNER_TEMP": str(self.root),
+            "RUNNER_ENVIRONMENT": "self-hosted",
+            "FAIL_OPERATION": "",
+        }
 
     def tearDown(self):
         self.temporary.cleanup()
@@ -357,18 +389,17 @@ class CICodeSigningScriptTests(unittest.TestCase):
 
     def test_preflight_allows_missing_secret_and_validates_configured_p12(self):
         script = ROOT / "scripts/import-ci-cert.sh"
-        empty_env = {**os.environ, "QUIETDESK_CODESIGN_P12_BASE64": "", "RUNNER_TEMP": str(self.root)}
+        empty_env = {**self.environment, "QUIETDESK_CODESIGN_P12_BASE64": ""}
         empty_res = subprocess.run(["bash", str(script), "--preflight"], env=empty_env, capture_output=True, text=True)
         self.assertEqual(empty_res.returncode, 0)
         self.assertIn("ad-hoc", empty_res.stdout)
 
         b64, _, _, sha1 = self.make_p12(password="s3cr3t-pass-99")
         valid_env = {
-            **os.environ,
+            **self.environment,
             "QUIETDESK_CODESIGN_P12_BASE64": b64,
             "QUIETDESK_CODESIGN_P12_PASSWORD": "s3cr3t-pass-99",
             "QUIETDESK_SIGNING_LEAF_SHA1": sha1.lower(),
-            "RUNNER_TEMP": str(self.root),
         }
         valid_res = subprocess.run(["bash", str(script), "--preflight"], env=valid_env, capture_output=True, text=True)
         self.assertEqual(valid_res.returncode, 0, valid_res.stderr)
@@ -384,19 +415,50 @@ class CICodeSigningScriptTests(unittest.TestCase):
         wrong_pin_env = {**valid_env, "QUIETDESK_SIGNING_LEAF_SHA1": "0" * 40}
         pin_res = subprocess.run(["bash", str(script), "--preflight"], env=wrong_pin_env, capture_output=True, text=True)
         self.assertNotEqual(pin_res.returncode, 0)
+        self.assertEqual(self.calls.read_text().splitlines(), [])
+        self.assertEqual(list(self.root.glob("quietdesk-ci-signing.*")), [])
 
     def test_developer_id_import_rejects_fixture_before_touching_keychain(self):
         script = ROOT / "scripts/import-ci-cert.sh"
         b64, _, _, sha1 = self.make_p12(password="fixture-password")
         result = subprocess.run(["bash", str(script), "--developer-id"], env={
-            **os.environ,
+            **self.environment,
             "QUIETDESK_CODESIGN_P12_BASE64": b64,
             "QUIETDESK_CODESIGN_P12_PASSWORD": "fixture-password",
             "QUIETDESK_SIGNING_LEAF_SHA1": sha1,
-            "RUNNER_TEMP": str(self.root),
         }, capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("CA-issued identity", result.stderr)
+        self.assertEqual(self.calls.read_text().splitlines(), [])
+        self.assertEqual(list(self.root.glob("quietdesk-ci-signing.*")), [])
+
+    def test_import_only_rolls_back_a_created_keychain(self):
+        script = ROOT / "scripts/import-ci-cert.sh"
+        b64, _, _, sha1 = self.make_p12(password="fixture-password")
+        importing = ["list-keychains", "create-keychain", "set-keychain-settings",
+                     "unlock-keychain", "list-keychains", "import"]
+        deleted = ["delete-keychain", "removed"]
+        for failure, empty, expected in [
+            ("list-keychains", False, ["list-keychains"]),
+            ("create-keychain", False, ["list-keychains", "create-keychain"]),
+            ("import", False, importing + ["list-keychains", "restored"] + deleted),
+            ("import", True, importing + deleted),
+        ]:
+            with self.subTest(failure=failure, empty=empty):
+                runner = self.root / f"{failure}-{empty}"
+                runner.mkdir()
+                result = subprocess.run(["bash", str(script)], env={
+                    **self.environment,
+                    "RUNNER_TEMP": str(runner),
+                    "QUIETDESK_CODESIGN_P12_BASE64": b64,
+                    "QUIETDESK_CODESIGN_P12_PASSWORD": "fixture-password",
+                    "QUIETDESK_SIGNING_LEAF_SHA1": sha1,
+                    "FAIL_OPERATION": failure,
+                    "EMPTY_LIST": "1" if empty else "0",
+                }, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 17)
+                self.assertEqual((runner / "keychain-calls").read_text().splitlines(), expected)
+                self.assertEqual(list(runner.glob("quietdesk-ci-signing.*")), [])
 
     def test_self_hosted_import_uses_no_system_trust_changes(self):
         script = ROOT / "scripts/import-ci-cert.sh"
