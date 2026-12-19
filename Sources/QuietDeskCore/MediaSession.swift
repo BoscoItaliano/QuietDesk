@@ -2179,6 +2179,18 @@ public final class MediaSession: @unchecked Sendable {
         } catch { onAcknowledged?(packet.sequence); requestRecovery() }
     }
 
+    // A decode receipt covers a contiguous prefix even when several workers
+    // completed in reverse order. Keep future pictures and other epochs intact.
+    package static func retireDecoded(through receipt: MediaFrameHeader, reassembled: inout Set<MediaFrameHeader>,
+                                      reference: inout MediaFrameHeader?) {
+        func covered(_ frame: MediaFrameHeader) -> Bool {
+            frame.stream == receipt.stream && frame.frameID <= receipt.frameID
+        }
+        reassembled.remove(receipt)
+        if reassembled.contains(where: covered) { reassembled = reassembled.filter { !covered($0) } }
+        if let frame = reference, covered(frame) { reference = nil }
+    }
+
     private func handleReceiveEvents(_ events: [MediaReceiveEvent], decoderFailure: Bool = false) {
         for event in events {
             switch event {
@@ -2221,8 +2233,7 @@ public final class MediaSession: @unchecked Sendable {
             case .feedback(let feedback):
                 if feedback.kind == .reassembled { reassembledLocally.insert(feedback.header) }
                 if feedback.kind == .decoded {
-                    reassembledLocally.remove(feedback.header)
-                    if referenceFrame == feedback.header { referenceFrame = nil }
+                    Self.retireDecoded(through: feedback.header, reassembled: &reassembledLocally, reference: &referenceFrame)
                 }
                 // The reassembler owns this wait, so late, repeated or expired fragments cannot leave stale timing.
                 if feedback.kind == .reassembled, let waited = receiver?.collectionDuration(of: feedback.header) {
@@ -2244,7 +2255,8 @@ public final class MediaSession: @unchecked Sendable {
             case .recoveryRequired(let header):
                 let udp = (transaction?.path ?? active?.path) == .udp
                 let deliveryFailed = (udp || hasDeliveryFailureEvidence) && !decoderFailure && !reassembledLocally.contains(header)
-                reassembledLocally.remove(header)
+                // The reassembler invalidated this entire prediction chain.
+                reassembledLocally = reassembledLocally.filter { $0.stream != header.stream }
                 if transaction?.stream == header.stream { abortTransaction(retry: true, mediaFailure: deliveryFailed) }
                 else if deliveryFailed, canRefresh(header), decoding.isEmpty {
                     // The expired feedback already asks the sender to repair the

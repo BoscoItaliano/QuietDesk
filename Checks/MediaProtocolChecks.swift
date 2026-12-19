@@ -999,6 +999,16 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
         let cumulative = feedback(pipelined.decoded(p2.header, success: true), .decoded)
         try require(cumulative.map(\.header.frameID) == [3],
                     "Completing head frame 2 did not advance cumulative decode receipt through completed frame 3: \(cumulative)")
+        let newer = try frame(2, stream: nextStream)
+        var reassembled: Set<MediaFrameHeader> = [p2.header, p3.header, p4.header, newer.header]
+        var reference: MediaFrameHeader? = p2.header
+        MediaSession.retireDecoded(through: cumulative[0].header, reassembled: &reassembled, reference: &reference)
+        try require(reassembled == [p4.header, newer.header] && reference == nil,
+                    "A cumulative decode stranded prior frame headers or blocked the next reference refresh")
+        reference = newer.header
+        MediaSession.retireDecoded(through: cumulative[0].header, reassembled: &reassembled, reference: &reference)
+        try require(reassembled == [p4.header, newer.header] && reference == newer.header,
+                    "A repeated decode retired another epoch or an unconfirmed frame")
         try require(feedback(pipelined.decoded(p4.header, success: true), .decoded).map(\.header.frameID) == [4]
                     && pipelined.bufferedBytes == 0,
                     "Final pipelined decode did not release buffered bytes")
