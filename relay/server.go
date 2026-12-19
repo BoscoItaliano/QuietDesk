@@ -144,15 +144,16 @@ type datagramLease struct {
 	meter           *ticketMeter
 	// Assisted direct paths: both endpoints must have negotiated the capability and,
 	// after authenticating their desktop session, consented before any address leaves the node.
-	assist         bool
-	consent        [2]bool
-	local          [2][]Candidate
-	announced      [2]string
-	notify         chan struct{}
-	done           chan struct{}
-	probePort      int
-	probeAddresses [2]netip.AddrPort
-	probeReplay    [2]ReplayWindow
+	assist      bool
+	consent     [2]bool
+	local       [2][]Candidate
+	announced   [2]string
+	notify      chan struct{}
+	done        chan struct{}
+	probePort   int
+	probeIPv4   [2]netip.AddrPort
+	probeIPv6   [2]netip.AddrPort
+	probeReplay [2]ReplayWindow
 }
 
 func (lease *datagramLease) wake() {
@@ -1019,16 +1020,7 @@ func (s *Server) announce(id [16]byte, lease *datagramLease) bool {
 	var lists [2][]Candidate
 	var changed [2]bool
 	for side := range lists {
-		other := 1 - side
-		list := make([]Candidate, 0, MaxPeerCandidates)
-		primary, hasPrimary := ReflexiveCandidate(lease.addresses[other])
-		if hasPrimary {
-			list = append(list, primary)
-		}
-		if probe, ok := ReflexiveCandidate(lease.probeAddresses[other]); ok && probe != primary {
-			list = append(list, probe)
-		}
-		list = append(list, lease.local[other][:min(len(lease.local[other]), MaxPeerCandidates-len(list))]...)
+		list := lease.peerCandidates(1 - side)
 		key := candidateKey(list)
 		if len(list) > 0 && key != lease.announced[side] {
 			lists[side], changed[side], lease.announced[side] = list, true, key
@@ -1277,25 +1269,34 @@ func observedUDPAddress(address net.Addr) netip.AddrPort {
 	return normalizeAddrPort(udp.AddrPort())
 }
 
-// A distinct same-family observation carries the most useful port-allocation signal.
-func (lease *datagramLease) observeProbe(side byte, observed, primary netip.AddrPort) bool {
-	previous := lease.probeAddresses[side]
-	if observed == previous {
+// Keep one secondary observation per family. A dual-stack client can report
+// both an IPv4 port change and a usable IPv6 mapping, in either arrival order.
+// Callers hold lease.mu. These observations never select a forwarding address.
+func (lease *datagramLease) observeProbe(side byte, observed netip.AddrPort) bool {
+	slot := &lease.probeIPv4[side]
+	if observed.Addr().Is6() {
+		slot = &lease.probeIPv6[side]
+	}
+	if *slot == observed {
 		return false
 	}
-	if primary.IsValid() {
-		primaryIsIPv4 := primary.Addr().Is4()
-		if observed == primary {
-			// A matching auxiliary observation supersedes stale port information for this family.
-			if !previous.IsValid() || previous.Addr().Is4() != primaryIsIPv4 {
-				return false
-			}
-		} else if observed.Addr().Is4() != primaryIsIPv4 && previous.IsValid() && previous != primary && previous.Addr().Is4() == primaryIsIPv4 {
-			return false
+	*slot = observed
+	return true
+}
+
+func (lease *datagramLease) peerCandidates(side int) []Candidate {
+	list := make([]Candidate, 0, MaxPeerCandidates)
+	primary := lease.addresses[side]
+	same, other := lease.probeIPv4[side], lease.probeIPv6[side]
+	if primary.Addr().Is6() {
+		same, other = other, same
+	}
+	for _, address := range [...]netip.AddrPort{primary, same, other} {
+		if candidate, ok := ReflexiveCandidate(address); ok && !slices.Contains(list, candidate) {
+			list = append(list, candidate)
 		}
 	}
-	lease.probeAddresses[side] = observed
-	return true
+	return append(list, lease.local[side][:min(len(lease.local[side]), MaxPeerCandidates-len(list))]...)
 }
 
 func (s *Server) serveUDP(conn net.PacketConn) {
@@ -1387,7 +1388,7 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 		// Normal traffic may still rebind the forwarding endpoint to that family.
 		alternateFamily := lease.probePort != 0 && previous.IsValid() && observed.Addr().Is4() != previous.Addr().Is4() && len(packet.Payload) == 0
 		if probeOnly || alternateFamily {
-			changed := fresh && lease.observeProbe(side, observed, previous)
+			changed := fresh && lease.observeProbe(side, observed)
 			lease.mu.Unlock()
 			if changed && consented {
 				lease.wake()
@@ -1400,7 +1401,7 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 				close(lease.hostReady)
 			}
 			if lease.probePort != 0 && previous.IsValid() && previous != observed {
-				lease.probeAddresses[side] = previous
+				lease.observeProbe(side, previous)
 			}
 			lease.addresses[side] = observed
 			// Shards sharing a port may have different reader types. Always

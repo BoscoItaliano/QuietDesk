@@ -17,6 +17,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -854,7 +855,7 @@ func TestAssistedLeaseAnnouncesTwoDistinctReflexiveMappings(t *testing.T) {
 		}
 		active.mu.Lock()
 		defer active.mu.Unlock()
-		return active.addresses[0].IsValid() && active.probeAddresses[1].IsValid()
+		return active.addresses[0].IsValid() && active.probeIPv4[1].IsValid()
 	})
 	send(replayProbe, 1, 1, nil, host.DatagramKey)
 	until(t, func() bool { return f.server.Snapshot().RejectedDatagrams == 2 })
@@ -901,7 +902,7 @@ func TestAssistedLeaseAnnouncesTwoDistinctReflexiveMappings(t *testing.T) {
 	f.server.mu.RUnlock()
 	active.mu.Lock()
 	defer active.mu.Unlock()
-	if int(active.probeAddresses[1].Port()) != port(replayProbe) {
+	if int(active.probeIPv4[1].Port()) != port(replayProbe) {
 		t.Fatal("an out-of-order probe rolled back the auxiliary mapping")
 	}
 }
@@ -1263,5 +1264,38 @@ func TestDatagramsForwardAcrossSocketsSharingThePort(t *testing.T) {
 	for round := range 24 {
 		viewerSocket = exchange(0, "to host "+strconv.Itoa(round), hostSocket)
 		hostSocket = exchange(1, "to viewer "+strconv.Itoa(round), viewerSocket)
+	}
+}
+
+func TestDualStackMappingOrderDedupAndBound(t *testing.T) {
+	ipv4 := netip.MustParseAddrPort("192.0.2.1:41000")
+	second := netip.MustParseAddrPort("192.0.2.1:41002")
+	ipv6 := netip.MustParseAddrPort("[2001:db8::1]:45001")
+	for _, order := range [][2]netip.AddrPort{{second, ipv6}, {ipv6, second}} {
+		var lease datagramLease
+		lease.addresses[1] = ipv4
+		for _, addr := range order {
+			if !lease.observeProbe(1, addr) || lease.observeProbe(1, addr) {
+				t.Fatal("probe change was not deduplicated")
+			}
+		}
+		for i := 0; i < MaxLocalCandidates; i++ {
+			lease.local[1] = append(lease.local[1], Candidate{"host", "10.0.0.1", 1000 + i})
+		}
+		candidates := lease.peerCandidates(1)
+		if len(candidates) != 3+MaxLocalCandidates || len(candidates) > MaxPeerCandidates || candidates[0].Port != 41000 ||
+			candidates[1].Port != 41002 || candidates[2].Address != "2001:db8::1" || len(lease.peerCandidates(0)) != 0 {
+			t.Fatalf("unexpected dual-stack candidates: %v", candidates)
+		}
+		lease.observeProbe(1, ipv4)
+		candidates = lease.peerCandidates(1)
+		if len(candidates) != 2+MaxLocalCandidates || candidates[1].Address != "2001:db8::1" || lease.addresses[1] != ipv4 {
+			t.Fatal("matching auxiliary IPv4 did not clear stale port, displaced IPv6 or changed forwarding")
+		}
+		lease.addresses[1] = ipv6
+		candidates = lease.peerCandidates(1)
+		if len(candidates) != 2+MaxLocalCandidates || candidates[0].Address != "2001:db8::1" || candidates[1].Port != 41000 {
+			t.Fatal("IPv6 primary was reordered or duplicated")
+		}
 	}
 }
