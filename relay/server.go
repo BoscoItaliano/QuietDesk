@@ -87,6 +87,7 @@ type Server struct {
 	// Further sockets on the main UDP port, each read by its own goroutine.
 	udpShards       []net.PacketConn
 	probeUDP        net.PacketConn
+	probeChecks     probeChecks
 	closed          bool
 	restarting      bool
 	slots           chan struct{}
@@ -655,7 +656,7 @@ func (s *Server) capabilities() []string {
 	if s.udp != nil {
 		capabilities = append(capabilities, "udp", "assist", "udp2")
 	}
-	if s.probeUDP != nil {
+	if primary, secondary := datagramPort(s.udp), datagramPort(s.probeUDP); primary != 0 && secondary != 0 && primary != secondary {
 		capabilities = append(capabilities, "dualProbe")
 	}
 	if len(s.cfg.TicketKeys) != 0 {
@@ -682,6 +683,10 @@ func (s *Server) nodeInfo(conn net.Conn, request Message, hosts map[string]*host
 		online := hosts[request.DeviceID] != nil
 		s.mu.RUnlock()
 		response.DeviceOnline = &online
+	}
+	if ticketAuth && slices.Contains(request.Capabilities, "probeCheck1") && slices.Contains(response.Capabilities, "dualProbe") {
+		s.probeChecks.respond(conn, response, s.lifetime.Done())
+		return
 	}
 	WriteMessage(conn, response)
 }
@@ -1319,6 +1324,9 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 		}
 		if err != nil {
 			return
+		}
+		if probeOnly && s.probeChecks.accept(buffer[:n]) {
+			continue
 		}
 		var id [16]byte
 		var side byte

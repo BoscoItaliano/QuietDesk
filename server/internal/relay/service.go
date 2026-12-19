@@ -37,13 +37,15 @@ const (
 )
 
 type Health struct {
-	CheckedAt    int64    `json:"checkedAt"`
-	Version      string   `json:"version,omitempty"`
-	Ticket       bool     `json:"ticket,omitempty"`
-	UDP          bool     `json:"udp,omitempty"`
-	Info         bool     `json:"info,omitempty"`
-	Capabilities []string `json:"capabilities,omitempty"`
-	SignerKID    string   `json:"signerKID,omitempty"`
+	CheckedAt     int64    `json:"checkedAt"`
+	Version       string   `json:"version,omitempty"`
+	Ticket        bool     `json:"ticket,omitempty"`
+	UDP           bool     `json:"udp,omitempty"`
+	Info          bool     `json:"info,omitempty"`
+	Capabilities  []string `json:"capabilities,omitempty"`
+	ProbeUDPPort  int      `json:"probeUDPPort,omitempty"`
+	ProbeUDPState string   `json:"probeUDPState,omitempty"`
+	SignerKID     string   `json:"signerKID,omitempty"`
 }
 
 // Beat is the last load a node reported about itself.

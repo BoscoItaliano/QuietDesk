@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -57,6 +58,11 @@ func platformRelay(t *testing.T, f *fixture, id string) map[string]ed25519.Publi
 
 func startPlatformRelayFixture(t *testing.T, f *fixture, id string) (string, string, map[string]ed25519.PublicKey) {
 	t.Helper()
+	return startRelayWithProbePorts(t, f, id, "")
+}
+
+func startRelayWithProbePorts(t *testing.T, f *fixture, id, mode string) (string, string, map[string]ed25519.PublicKey) {
+	t.Helper()
 	_, active, err := f.ring.PublicKeys(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -72,9 +78,32 @@ func startPlatformRelayFixture(t *testing.T, f *fixture, id string) (string, str
 	certSource := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	certificate := certSource.TLS.Certificates[0]
 	certSource.Close()
-	listener, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{certificate}})
+	var listener net.Listener
+	var udp, aux net.PacketConn
+	for attempt := 0; attempt < 20; attempt++ {
+		listener, err = tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{certificate}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mode == "" {
+			break
+		}
+		port := listener.Addr().(*net.TCPAddr).Port
+		udp, err = net.ListenPacket("udp4", listener.Addr().String())
+		if err == nil {
+			aux, err = net.ListenPacket("udp4", fmt.Sprintf("127.0.0.1:%d", port+1))
+			if err == nil {
+				break
+			}
+			udp.Close()
+		}
+		listener.Close()
+	}
 	if err != nil {
 		t.Fatal(err)
+	}
+	if mode == "drop" {
+		aux = droppedProbe{aux}
 	}
 	upstream, err := protocol.NewServer(protocol.Config{TicketKeys: keys, TicketIssuer: f.issuer, NodeID: id})
 	if err != nil {
@@ -82,10 +111,37 @@ func startPlatformRelayFixture(t *testing.T, f *fixture, id string) (string, str
 		t.Fatal(err)
 	}
 	finished := make(chan struct{})
-	go func() { defer close(finished); _ = upstream.Serve(listener, nil) }()
+	go func() { defer close(finished); _ = upstream.ServeWithProbe(listener, udp, aux) }()
 	t.Cleanup(func() { upstream.Close(); listener.Close(); <-finished })
 	fingerprint := sha256.Sum256(certificate.Certificate[0])
 	return "tls://" + listener.Addr().String(), hex.EncodeToString(fingerprint[:]), keys
+}
+
+// Simulate a relay listening inside a container with no external port mapping.
+type droppedProbe struct{ net.PacketConn }
+
+func (d droppedProbe) ReadFrom(p []byte) (int, net.Addr, error) {
+	for {
+		if _, _, err := d.PacketConn.ReadFrom(p); err != nil {
+			return 0, nil, err
+		}
+	}
+}
+
+func TestRelayProbePortWithAndWithoutForwarding(t *testing.T) {
+	f := newFixture(t, false)
+	f.now.Store(time.Now().Unix())
+	for mode, want := range map[string]string{"": "unsupported", "pass": "confirmed", "drop": "unconfirmed"} {
+		id := "rtest" + mode
+		address, pin, _ := startRelayWithProbePorts(t, f, id, mode)
+		if _, err := f.service.Relay.Upsert(t.Context(), relay.Node{ID: id, Name: id, Address: address, CertSHA256: &pin, Enabled: true}); err != nil {
+			t.Fatal(err)
+		}
+		health, err := f.service.Relay.Check(t.Context(), id)
+		if err != nil || !health.Ticket || !health.Info || health.ProbeUDPState != want || health.ProbeUDPPort == 0 {
+			t.Fatalf("mode %q expected %s with healthy relay, got %+v (%v)", mode, want, health, err)
+		}
+	}
 }
 
 func TestSignedSessionsAndRelayTickets(t *testing.T) {
