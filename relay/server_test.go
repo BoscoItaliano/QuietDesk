@@ -388,7 +388,12 @@ func TestConcurrentPersistenceAndUDPForwarding(t *testing.T) {
 		f.server.mu.Lock()
 		defer f.server.mu.Unlock()
 		entry := f.server.datagrams[id]
-		return entry != nil && entry.addresses[0] != nil && entry.addresses[1] != nil
+		if entry == nil {
+			return false
+		}
+		entry.mu.Lock()
+		defer entry.mu.Unlock()
+		return entry.addresses[0].IsValid() && entry.addresses[1].IsValid()
 	})
 	regDone := make(chan struct{}, 6)
 	for index := byte(1); index <= 6; index++ {
@@ -517,7 +522,12 @@ func TestDatagramAuthReorderingRebindingAndClose(t *testing.T) {
 		f.server.mu.Lock()
 		defer f.server.mu.Unlock()
 		entry := f.server.datagrams[id]
-		return entry != nil && entry.addresses[0] != nil && entry.addresses[1] != nil
+		if entry == nil {
+			return false
+		}
+		entry.mu.Lock()
+		defer entry.mu.Unlock()
+		return entry.addresses[0].IsValid() && entry.addresses[1].IsValid()
 	})
 	receive := func(conn *net.UDPConn, key []byte, expected []byte) {
 		buffer := make([]byte, 2048)
@@ -547,7 +557,13 @@ func TestDatagramAuthReorderingRebindingAndClose(t *testing.T) {
 	until(t, func() bool {
 		f.server.mu.Lock()
 		defer f.server.mu.Unlock()
-		return f.server.datagrams[id].addresses[1].String() == other.LocalAddr().String()
+		entry := f.server.datagrams[id]
+		if entry == nil {
+			return false
+		}
+		entry.mu.Lock()
+		defer entry.mu.Unlock()
+		return entry.addresses[1].String() == other.LocalAddr().String()
 	})
 	send(viewerSocket, 0, 4, payload, viewer.DatagramKey)
 	receive(other, host.DatagramKey, payload)
@@ -726,7 +742,13 @@ func TestAssistedLeaseExchangesCandidatesOnlyAfterBothConsent(t *testing.T) {
 	until(t, func() bool {
 		f.server.mu.Lock()
 		defer f.server.mu.Unlock()
-		return f.server.datagrams[id].addresses[0] != nil
+		entry := f.server.datagrams[id]
+		if entry == nil {
+			return false
+		}
+		entry.mu.Lock()
+		defer entry.mu.Unlock()
+		return entry.addresses[0].IsValid()
 	})
 	if f.server.Snapshot().AssistedLeases != 1 {
 		t.Fatal("assisted lease was not counted")
@@ -819,7 +841,12 @@ func TestAssistedLeaseAnnouncesTwoDistinctReflexiveMappings(t *testing.T) {
 		f.server.mu.Lock()
 		defer f.server.mu.Unlock()
 		active := f.server.datagrams[id]
-		return active != nil && active.addresses[0] != nil && active.probeAddresses[1] != nil
+		if active == nil {
+			return false
+		}
+		active.mu.Lock()
+		defer active.mu.Unlock()
+		return active.addresses[0].IsValid() && active.probeAddresses[1].IsValid()
 	})
 	send(replayProbe, 1, 1, nil, host.DatagramKey)
 	until(t, func() bool { return f.server.Snapshot().RejectedDatagrams == 2 })
@@ -1135,7 +1162,13 @@ func TestDatagramsForwardAcrossSocketsSharingThePort(t *testing.T) {
 	until(t, func() bool {
 		f.server.mu.Lock()
 		defer f.server.mu.Unlock()
-		return f.server.datagrams[id].addresses[0] != nil
+		entry := f.server.datagrams[id]
+		if entry == nil {
+			return false
+		}
+		entry.mu.Lock()
+		defer entry.mu.Unlock()
+		return entry.addresses[0].IsValid()
 	})
 	for round := range 24 {
 		viewerSocket = exchange(0, "to host "+strconv.Itoa(round), hostSocket)

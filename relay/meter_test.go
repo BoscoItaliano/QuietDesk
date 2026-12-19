@@ -145,7 +145,7 @@ func TestUDPAndTCPShareDirectionBudgetWithoutDroppingReverseTraffic(t *testing.T
 		}
 		lease.mu.Lock()
 		defer lease.mu.Unlock()
-		return lease.addresses[0] != nil
+		return lease.addresses[0].IsValid()
 	})
 	// The reverse direction succeeds even though the forward bucket will be exhausted.
 	payload := bytes.Repeat([]byte("q"), MaxDatagramPayload)

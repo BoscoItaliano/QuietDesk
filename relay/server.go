@@ -125,19 +125,22 @@ type circuit struct {
 }
 
 type datagramLease struct {
-	mu        sync.Mutex
-	host      *host
-	keys      [2][32]byte
-	macs      [2]hash.Hash
-	macMu     [2]sync.Mutex
-	addresses [2]net.Addr
-	replay    [2]ReplayWindow
-	sequences [2]uint64
-	short     [2]bool
-	viewer    net.Conn
-	viewerMu  sync.Mutex
-	hostReady chan struct{}
-	meter     *ticketMeter
+	mu              sync.Mutex
+	closed          bool
+	host            *host
+	keys            [2][32]byte
+	macs            [2]hash.Hash
+	macMu           [2]sync.Mutex
+	addresses       [2]netip.AddrPort
+	wireAddresses   [2]netip.AddrPort
+	packetAddresses [2]net.Addr
+	replay          [2]ReplayWindow
+	sequences       [2]uint64
+	short           [2]bool
+	viewer          net.Conn
+	viewerMu        sync.Mutex
+	hostReady       chan struct{}
+	meter           *ticketMeter
 	// Assisted direct paths: both endpoints must have negotiated the capability and,
 	// after authenticating their desktop session, consented before any address leaves the node.
 	assist         bool
@@ -147,7 +150,7 @@ type datagramLease struct {
 	notify         chan struct{}
 	done           chan struct{}
 	probePort      int
-	probeAddresses [2]net.Addr
+	probeAddresses [2]netip.AddrPort
 	probeReplay    [2]ReplayWindow
 }
 
@@ -849,7 +852,10 @@ func (s *Server) register(conn net.Conn, message Message, hosts map[string]*host
 				continue
 			}
 			lease.mu.Lock()
-			established := lease.addresses[1] != nil
+			established := lease.addresses[1].IsValid()
+			if !established || s.closed {
+				lease.closed = true
+			}
 			lease.mu.Unlock()
 			if established && !s.closed {
 				retained = true
@@ -945,6 +951,9 @@ func (s *Server) releaseOrphans(h *host) {
 	}
 	for id, lease := range s.datagrams {
 		if lease.host == h {
+			lease.mu.Lock()
+			lease.closed = true
+			lease.mu.Unlock()
 			delete(s.datagrams, id)
 			closeConnections = append(closeConnections, lease.viewer)
 		}
@@ -1007,11 +1016,11 @@ func (s *Server) announce(id [16]byte, lease *datagramLease) bool {
 	for side := range lists {
 		other := 1 - side
 		list := make([]Candidate, 0, MaxPeerCandidates)
-		primary, hasPrimary := ReflexiveCandidate(observedUDPAddress(lease.addresses[other]))
+		primary, hasPrimary := ReflexiveCandidate(lease.addresses[other])
 		if hasPrimary {
 			list = append(list, primary)
 		}
-		if probe, ok := ReflexiveCandidate(observedUDPAddress(lease.probeAddresses[other])); ok && probe != primary {
+		if probe, ok := ReflexiveCandidate(lease.probeAddresses[other]); ok && probe != primary {
 			list = append(list, probe)
 		}
 		list = append(list, lease.local[other][:min(len(lease.local[other]), MaxPeerCandidates-len(list))]...)
@@ -1152,6 +1161,7 @@ func (s *Server) openDatagram(conn net.Conn, message Message, hosts map[string]*
 	s.datagrams[id] = lease
 	port := datagramPort(s.udp)
 	if port == 0 {
+		lease.closed = true
 		delete(s.datagrams, id)
 		s.mu.Unlock()
 		return
@@ -1162,6 +1172,9 @@ func (s *Server) openDatagram(conn net.Conn, message Message, hosts map[string]*
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
+		lease.mu.Lock()
+		lease.closed = true
+		lease.mu.Unlock()
 		delete(s.datagrams, id)
 		s.notifyUpdateIdleLocked()
 		current := lease.host
@@ -1240,21 +1253,28 @@ func datagramPort(conn net.PacketConn) int {
 	return 0
 }
 
+func normalizeAddrPort(raw netip.AddrPort) netip.AddrPort {
+	if !raw.IsValid() || raw.Port() == 0 || raw.Addr().Zone() != "" {
+		return netip.AddrPort{}
+	}
+	ip, ok := normalizeAddress(raw.Addr())
+	if !ok {
+		return netip.AddrPort{}
+	}
+	return netip.AddrPortFrom(ip, raw.Port())
+}
+
 func observedUDPAddress(address net.Addr) netip.AddrPort {
 	udp, ok := address.(*net.UDPAddr)
 	if !ok || udp == nil || udp.Zone != "" || udp.Port < 1 || udp.Port > 65535 {
 		return netip.AddrPort{}
 	}
-	ip, ok := normalizeAddress(udp.AddrPort().Addr())
-	if !ok {
-		return netip.AddrPort{}
-	}
-	return netip.AddrPortFrom(ip, uint16(udp.Port))
+	return normalizeAddrPort(udp.AddrPort())
 }
 
 // A distinct same-family observation carries the most useful port-allocation signal.
-func (lease *datagramLease) observeProbe(side byte, address net.Addr, observed, primary netip.AddrPort) bool {
-	previous := observedUDPAddress(lease.probeAddresses[side])
+func (lease *datagramLease) observeProbe(side byte, observed, primary netip.AddrPort) bool {
+	previous := lease.probeAddresses[side]
 	if observed == previous {
 		return false
 	}
@@ -1269,7 +1289,7 @@ func (lease *datagramLease) observeProbe(side byte, address net.Addr, observed, 
 			return false
 		}
 	}
-	lease.probeAddresses[side] = address
+	lease.probeAddresses[side] = observed
 	return true
 }
 
@@ -1282,10 +1302,21 @@ func (s *Server) serveProbeUDP(conn net.PacketConn) {
 }
 
 func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
+	udpConn, isUDPConn := conn.(*net.UDPConn)
 	buffer := make([]byte, MaxDatagramPayload+DatagramOverhead+1)
 	scratch := make([]byte, 0, MaxDatagramPayload+DatagramOverhead)
 	for {
-		n, address, err := conn.ReadFrom(buffer)
+		var (
+			n           int
+			wireAddress netip.AddrPort
+			packetAddr  net.Addr
+			err         error
+		)
+		if isUDPConn {
+			n, wireAddress, err = udpConn.ReadFromUDPAddrPort(buffer)
+		} else {
+			n, packetAddr, err = conn.ReadFrom(buffer)
+		}
 		if err != nil {
 			return
 		}
@@ -1312,37 +1343,39 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 		lease.macMu[side].Lock()
 		packet, err := decodeDatagram(buffer[:n], lease.mac(side))
 		lease.macMu[side].Unlock()
-		observed := observedUDPAddress(address)
+		var observed netip.AddrPort
+		if isUDPConn {
+			observed = normalizeAddrPort(wireAddress)
+		} else {
+			observed = observedUDPAddress(packetAddr)
+		}
 		if err != nil || !observed.IsValid() {
 			s.rejected.Add(1)
 			continue
 		}
-		s.mu.RLock()
-		if s.datagrams[id] != lease {
-			s.mu.RUnlock()
+		lease.mu.Lock()
+		if lease.closed {
+			lease.mu.Unlock()
 			s.rejected.Add(1)
 			continue
 		}
-		lease.mu.Lock()
 		replay := &lease.replay[side]
 		if probeOnly {
 			replay = &lease.probeReplay[side]
 		}
 		if !replay.Accept(packet.Sequence) {
 			lease.mu.Unlock()
-			s.mu.RUnlock()
 			s.rejected.Add(1)
 			continue
 		}
-		previous := observedUDPAddress(lease.addresses[side])
+		previous := lease.addresses[side]
 		consented := lease.assist && lease.consent[0] && lease.consent[1]
 		// An empty packet on the main port from another family is a second observation.
 		// Normal traffic may still rebind the forwarding endpoint to that family.
 		alternateFamily := lease.probePort != 0 && previous.IsValid() && observed.Addr().Is4() != previous.Addr().Is4() && len(packet.Payload) == 0
 		if probeOnly || alternateFamily {
-			changed := lease.observeProbe(side, address, observed, previous)
+			changed := lease.observeProbe(side, observed, previous)
 			lease.mu.Unlock()
-			s.mu.RUnlock()
 			if changed && consented {
 				lease.wake()
 			}
@@ -1352,17 +1385,23 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 			close(lease.hostReady)
 		}
 		if lease.probePort != 0 && previous.IsValid() && previous != observed {
-			lease.probeAddresses[side] = lease.addresses[side]
+			lease.probeAddresses[side] = previous
 		}
 		shouldWake := consented && previous != observed
-		lease.addresses[side] = address
+		lease.addresses[side] = observed
+		if isUDPConn {
+			lease.wireAddresses[side] = wireAddress
+		} else {
+			lease.packetAddresses[side] = packetAddr
+		}
 		// A side that sends short datagrams reads them; one that has not keeps getting QDR1.
 		lease.short[side] = packet.Short
 		other := byte(1) - side
-		destination := lease.addresses[other]
-		if destination == nil || len(packet.Payload) == 0 || lease.sequences[other] == ^uint64(0) {
+		hasDestination := lease.addresses[other].IsValid()
+		destinationWire := lease.wireAddresses[other]
+		destinationPacket := lease.packetAddresses[other]
+		if !hasDestination || len(packet.Payload) == 0 || lease.sequences[other] == ^uint64(0) {
 			lease.mu.Unlock()
-			s.mu.RUnlock()
 			if shouldWake {
 				lease.wake()
 			}
@@ -1372,7 +1411,6 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 		if meter != nil && meter.dirs[side] != nil && meter.dirs[side].take(len(packet.Payload)) != 0 {
 			s.rateDropped.Add(1)
 			lease.mu.Unlock()
-			s.mu.RUnlock()
 			if shouldWake {
 				lease.wake()
 			}
@@ -1383,7 +1421,6 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 		outSeq := lease.sequences[other]
 		packet.Short = lease.short[other] && outSeq <= shortDatagramSequence
 		lease.mu.Unlock()
-		s.mu.RUnlock()
 		if shouldWake {
 			lease.wake()
 		}
@@ -1394,7 +1431,13 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 		outgoing, err := appendDatagram(scratch, packet, lease.mac(other))
 		lease.macMu[other].Unlock()
 		if err == nil {
-			if n, err := conn.WriteTo(outgoing, destination); err == nil && n == len(outgoing) {
+			var written int
+			if isUDPConn {
+				written, err = udpConn.WriteToUDPAddrPort(outgoing, destinationWire)
+			} else {
+				written, err = conn.WriteTo(outgoing, destinationPacket)
+			}
+			if err == nil && written == len(outgoing) {
 				s.forwarded.Add(uint64(len(packet.Payload)))
 				meter.record(true, len(packet.Payload))
 			}
