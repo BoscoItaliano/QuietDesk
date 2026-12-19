@@ -50,6 +50,18 @@ impl Main {
         });
         let _ = unsafe { EnableWindow(self.item(ACCOUNT_BOOK_EDIT), (book_ready || machine_actions) && wanted.is_some()) };
         let _ = unsafe { EnableWindow(self.item(ACCOUNT_BOOK_GROUPS), book_ready) };
+        let snapshot = self.account.get().and_then(|account| account.snapshot());
+        let signed_in = snapshot.as_ref().and_then(|s| s.membership()).is_some();
+        let account_dev = self.account_selected(ACCOUNT_DEVICES);
+        let mapping_ready = !self.account_ui.dirty
+            && signed_in
+            && snapshot
+                .as_ref()
+                .is_some_and(|s| s.devices.iter().any(|peer| Some(peer.device.uuid) == account_dev && !peer.local && peer.status == DeviceStatus::Connectable));
+        let files_ready = !self.account_ui.dirty && (signed_in || !self.file_grants.is_empty());
+        let _ = unsafe { EnableWindow(self.item(ACCOUNT_FILES), files_ready) };
+        let _ = unsafe { EnableWindow(self.item(ACCOUNT_MAPPING), mapping_ready) };
+        self.workspace.set_detail_account_tools_available(self.detail_account_peer_uuid().is_some());
     }
 
     pub(super) fn refresh_account(&mut self) {
@@ -57,11 +69,12 @@ impl Main {
             self.account_ui.boot_check = None;
             self.refresh_telemetry(None);
             self.refresh_id_connect(None);
+            self.refresh_account_connect();
             return;
         };
         account.foreground(!self.window_is_minimized_or_hidden());
         if self.account_share.sharing {
-            let lan = local_addresses();
+            let lan = if self.settings.prefer_lan_direct { local_addresses() } else { Vec::new() };
             if lan != self.account_share.lan {
                 self.account_share.lan = lan;
                 self.account.share(self.account_share.clone());

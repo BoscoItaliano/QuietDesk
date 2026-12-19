@@ -2607,6 +2607,10 @@ impl RelayHostRegistration {
         self.status.lock().unwrap().clone()
     }
 
+    pub fn is_stopped(&self) -> bool {
+        self.ctrl_tx.is_closed()
+    }
+
     /// Checks the peer address of an accepted local TCP stream against this registration's live forwards.
     pub fn owns_local_endpoint(&self, address: SocketAddr) -> bool {
         self.local_endpoints.lock().unwrap().contains(&address)

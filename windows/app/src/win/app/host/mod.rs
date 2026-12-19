@@ -335,7 +335,11 @@ async fn settle_approval(
 }
 
 #[derive(Default)]
-pub struct HostActivity(Mutex<HostActivityState>);
+pub struct HostActivity {
+    state: Mutex<HostActivityState>,
+    lock_on_disconnect: AtomicBool,
+    privacy_curtain: Arc<AtomicBool>,
+}
 
 #[derive(Default, PartialEq, Eq)]
 enum HostActivityState {
@@ -348,7 +352,23 @@ enum HostActivityState {
 
 impl HostActivity {
     pub(in crate::win) fn connected(&self) -> bool {
-        *self.0.lock().unwrap() == HostActivityState::Connected
+        *self.state.lock().unwrap() == HostActivityState::Connected
+    }
+
+    pub(in crate::win) fn set_lock_on_disconnect(&self, enabled: bool) {
+        self.lock_on_disconnect.store(enabled, Ordering::Release);
+    }
+
+    pub(in crate::win) fn lock_on_disconnect(&self) -> bool {
+        self.lock_on_disconnect.load(Ordering::Acquire)
+    }
+
+    pub(in crate::win) fn set_privacy_curtain(&self, enabled: bool) {
+        self.privacy_curtain.store(enabled, Ordering::Release);
+    }
+
+    pub(in crate::win) fn privacy_curtain_flag(&self) -> Arc<AtomicBool> {
+        self.privacy_curtain.clone()
     }
 
     fn start_session(&self) -> Option<HostActivityGuard<'_>> {
@@ -364,14 +384,14 @@ impl HostActivity {
     }
 
     pub(in crate::win) fn cancel_restart(&self) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         if *state == HostActivityState::Restarting {
             *state = HostActivityState::Idle;
         }
     }
 
     fn claim(&self, next: HostActivityState) -> bool {
-        let mut current = self.0.lock().unwrap();
+        let mut current = self.state.lock().unwrap();
         if *current != HostActivityState::Idle {
             return false;
         }
@@ -384,7 +404,7 @@ pub(in crate::win) struct HostActivityGuard<'a>(&'a HostActivity);
 
 impl Drop for HostActivityGuard<'_> {
     fn drop(&mut self) {
-        *self.0.0.lock().unwrap() = HostActivityState::Idle;
+        *self.0.state.lock().unwrap() = HostActivityState::Idle;
     }
 }
 
@@ -577,14 +597,9 @@ pub(in crate::win) async fn serve_host_with_account(
     let file_consent = input_suspended.clone();
     let file_account = account.clone();
     let file_namespace = account.clone();
-    let file_host = crate::win::clipboard_session::storage_root()
+    let file_host = crate::win::clipboard_session::received_files_directory()
         .and_then(|path| {
-            quietdesk_core::file_transfer::FileTransferHost::new(
-                &path.with_file_name("Files").join("Received"),
-                Arc::new(crate::win::clipboard_storage::WindowsStorage),
-                &host_name,
-                "Windows",
-            )
+            quietdesk_core::file_transfer::FileTransferHost::new(&path, Arc::new(crate::win::clipboard_storage::WindowsStorage), &host_name, "Windows")
         })
         .ok()
         // The unattended host offers the screen and input only.
@@ -794,6 +809,8 @@ pub(in crate::win) async fn serve_host_with_account(
                 let route_registration = registration.clone();
                 let can_control = current.allow_control && !deny_control;
                 let lock_after_session = first.then(|| lock_next_session.take()).flatten();
+                let session_activity = activity.clone();
+                let auto_privacy = can_control.then(|| activity.privacy_curtain_flag());
                 let events = events.clone();
                 let report = notify.clone();
                 let account = account.clone();
@@ -856,7 +873,10 @@ pub(in crate::win) async fn serve_host_with_account(
                         let rescan = session_commands.clone();
                         let _activity = crate::win::crash_report::hosting();
                         let mut platform = WindowsHost::start_shared(
-                            current.preferred_display, desktop.clone(), shared_capture,
+                            current.preferred_display,
+                            desktop.clone(),
+                            shared_capture,
+                            auto_privacy,
                             move || rescan.send(HostCommand::RefreshDisplays).is_ok(),
                         );
                         let actor = credential.map_or_else(|| format!("pairing:{id}"), |id| id.to_string());
@@ -879,11 +899,13 @@ pub(in crate::win) async fn serve_host_with_account(
                         });
                         let (approve_note, mut note_requests) = mpsc::channel(1);
                         let offered_note = std::sync::atomic::AtomicBool::new(false);
+                        let streamed = std::sync::atomic::AtomicBool::new(false);
                         let mut note_request = JoinSet::new();
                         let session = host::run_with_relay_assist(
                             transport.0.clone(), incoming, &mut platform, current, queue,
                             |event| {
                                 if matches!(event, HostEvent::Streaming(_)) {
+                                    streamed.store(true, std::sync::atomic::Ordering::Relaxed);
                                     if let Some(choice) = lock_choice {
                                         choice.stream_started();
                                     }
@@ -945,7 +967,8 @@ pub(in crate::win) async fn serve_host_with_account(
                         };
                         note_requests.close();
                         transport.finish(Duration::from_millis(250)).await;
-                        let local_lock = lock_choice.is_some_and(EndLock::take_request) && !revoking && !grant_ended();
+                        let policy_lock = first && streamed.load(std::sync::atomic::Ordering::Relaxed) && session_activity.lock_on_disconnect();
+                        let local_lock = (lock_choice.is_some_and(EndLock::take_request) || policy_lock) && !revoking && !grant_ended();
                         let available = desktop.check().is_ok();
                         let mut id_lock = false;
                         if let Some(mut id_session) = id_session.take() {

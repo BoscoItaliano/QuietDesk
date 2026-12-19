@@ -24,6 +24,10 @@ pub fn storage_root() -> Result<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA").filter(|p| !p.is_empty()).ok_or_else(|| DeskError::platform("无法定位本机用户的文件接收目录"))?;
     Ok(PathBuf::from(local).join("QuietDesk").join("Clipboard"))
 }
+
+pub fn received_files_directory() -> Result<PathBuf> {
+    Ok(storage_root()?.with_file_name("Files").join("Received"))
+}
 fn sequence() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }

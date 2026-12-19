@@ -147,6 +147,7 @@ impl Main {
         }
         self.message(AUTO_CHECK_UPDATES, BM_SETCHECK, usize::from(self.settings.auto_check_updates), 0);
         self.message(AUTO_INSTALL_UPDATES, BM_SETCHECK, usize::from(self.settings.auto_install_updates), 0);
+        self.sync_settings_window();
     }
 
     pub(super) fn refresh_tailnet_controls(&self) {
@@ -169,6 +170,7 @@ impl Main {
             }
         }
         self.refresh_sharing_tailnet();
+        self.sync_settings_window();
     }
 
     pub(super) fn refresh_sharing_tailnet(&self) {
@@ -392,6 +394,7 @@ impl Main {
         self.set_text(LOGIN_HINT, hint.text());
         self.message(LOGIN_START, BM_SETCHECK, usize::from(self.startup.enabled()), 0);
         let _ = unsafe { EnableWindow(self.item(LOGIN_START), self.startup.editable()) };
+        self.sync_settings_window();
     }
 
     pub(super) fn set_startup(&mut self, enabled: bool) {

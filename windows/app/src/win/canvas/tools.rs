@@ -43,6 +43,8 @@ impl Canvas {
             Some("会话未连接")
         } else if !self.can_control {
             Some("被控端未开放控制")
+        } else if self.view_only {
+            Some("当前会话为仅观看模式")
         } else if self.paused || self.pending_pause.is_some() {
             Some("会话已暂停或正在切换暂停状态")
         } else {

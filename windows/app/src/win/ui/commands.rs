@@ -5,6 +5,23 @@ impl Main {
         let checked = |main: &Self, id: usize| main.message(id, BM_GETCHECK, 0, 0) == 1;
         let chosen = |main: &Self, id: usize| main.message(id, CB_GETCURSEL, 0, 0).max(0) as usize;
         match (id, notification) {
+            (OPEN_SETTINGS_WINDOW, BN_CLICKED) => self.open_settings(crate::win::settings_window::SettingsTab::General),
+            (CYCLE_DEVICE, BN_CLICKED) => {
+                let len = self.settings.connections.len();
+                if len > 0 {
+                    let next = self.selected().map_or(0, |idx| (idx + 1) % len);
+                    self.open_device(next);
+                }
+            }
+            (CONNECT_QUICK_SELECTED, BN_CLICKED) => {
+                if self.selected().is_some() {
+                    self.connect_selected();
+                } else if let Some(index) = self.table_selection()
+                    && self.open_device(index)
+                {
+                    self.connect_selected();
+                }
+            }
             (NAV_ACCOUNT, BN_CLICKED) => {
                 self.workspace.navigate(NAV_ACCOUNT);
                 self.ensure_account();
@@ -81,7 +98,7 @@ impl Main {
             (ID_COPY_NID | ID_TOGGLE_CODE | ID_COPY_CODE | ID_REFRESH | ID_SET_FIXED | ID_CLEAR_FIXED | ID_LOCK_AFTER, BN_CLICKED) => self.id_setting(id),
             (ID_PERMISSION | ID_VERIFY | ID_STYLE | ID_ROTATE, CBN_SELCHANGE) => self.id_setting(id),
             (ACCOUNT_MINE, LBN_DBLCLK) => self.account_command(ACCOUNT_CONNECT),
-            (ACCOUNT_MINE, LBN_SELCHANGE) => self.refresh_account_connect(),
+            (ACCOUNT_MINE | ACCOUNT_DEVICES, LBN_SELCHANGE) => self.refresh_account_connect(),
             (NEW_CONNECTION | NEW_CONNECTION_PAGE, BN_CLICKED) => self.new_connection(),
             (CONTINUE_CONNECTION, BN_CLICKED) => self.show_connection_form(),
             (CANCEL_CONNECTION, BN_CLICKED) => {
@@ -106,7 +123,7 @@ impl Main {
                         match canvas::open(
                             &self.runtime,
                             self.window,
-                            ViewerLaunch::ordinary(target, Some(key), None),
+                            ViewerLaunch::ordinary(target, Some(key), None).with_view_only(self.settings.default_view_only),
                             &self.settings,
                             self.local_identity.clone(),
                             self.auto_reconnect.subscribe(),
@@ -157,6 +174,7 @@ impl Main {
                 self.refresh_device_list();
             }
             (DETAIL_CONNECT, BN_CLICKED) => self.connect_selected(),
+            (DETAIL_CONNECT_VIEW_ONLY, BN_CLICKED) => self.connect_selected_with_mode(true),
             (DETAIL_EDIT, BN_CLICKED) => {
                 if let Some(index) = self.selected() {
                     self.edit_record(&self.settings.connections[index]);
@@ -405,6 +423,7 @@ impl Main {
                 if let Some(sharing) = &self.sharing {
                     let _ = sharing.send(HostCommand::Clipboard(self.settings.clipboard));
                 }
+                self.sync_settings_window();
             }
             (VIEWER_QUALITY | DRAFT_QUALITY, CBN_SELCHANGE) => {
                 self.settings.viewer_quality = chosen(self, id);

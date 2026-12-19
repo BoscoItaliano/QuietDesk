@@ -9,19 +9,26 @@ struct WindowState {
     pending: RefCell<VecDeque<(u32, WPARAM, LPARAM)>>,
 }
 
+fn queue_pending_event(pending: &mut VecDeque<(u32, WPARAM, LPARAM)>, message: u32, wparam: WPARAM, lparam: LPARAM) {
+    // SetWindowText and list updates send synchronous non-zero notifications (EN_CHANGE, CBN_SELCHANGE, etc.).
+    // Never replay those as user edits, while preserving BN_CLICKED / menu commands and coalesced timers.
+    if message == WM_COMMAND {
+        let notification = ((wparam.0 >> 16) & 0xFFFF) as u32;
+        if notification != BN_CLICKED {
+            return;
+        }
+    } else if message == WM_TIMER {
+        pending.retain(|(kind, wp, _)| !(*kind == WM_TIMER && *wp == wparam));
+    } else if matches!(message, WM_HOST_NOTICE | WM_DISPLAYCHANGE | WM_UPDATE_EVENT | WM_ACTIVATEAPP | WM_SETTINGS_CHANGED | WM_SETTINGS_CLOSED) {
+        pending.retain(|(kind, _, _)| *kind != message);
+    }
+    pending.push_back((message, wparam, lparam));
+}
+
 impl WindowState {
     fn dispatch(&self, message: u32, wparam: WPARAM, lparam: LPARAM) {
         let Ok(mut main) = self.main.try_borrow_mut() else {
-            // SetWindowText and list updates send synchronous notifications.
-            // Never replay those as user edits, nor store borrowed NMHDRs.
-            if matches!(message, WM_COMMAND | WM_TIMER) {
-                return;
-            }
-            let mut pending = self.pending.borrow_mut();
-            if matches!(message, WM_HOST_NOTICE | WM_DISPLAYCHANGE | WM_UPDATE_EVENT | WM_ACTIVATEAPP) {
-                pending.retain(|(kind, _, _)| *kind != message);
-            }
-            pending.push_back((message, wparam, lparam));
+            queue_pending_event(&mut self.pending.borrow_mut(), message, wparam, lparam);
             return;
         };
         let mut event = Some((message, wparam, lparam));
@@ -65,6 +72,29 @@ impl WindowState {
             && self.main.try_borrow_mut().is_ok_and(|mut main| main.talk_key(message.message == WM_KEYDOWN, message.lParam.0 & (1 << 30) != 0))
         {
             return true;
+        }
+        if matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN) && message.lParam.0 & (1 << 30) == 0 {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+            let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0;
+            let alt = unsafe { GetKeyState(i32::from(VK_MENU.0)) } < 0;
+            let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
+            let vk = (message.wParam.0 & 0xffff) as u16;
+            let shortcut_cmd = self.main.try_borrow().ok().and_then(|main| {
+                let s = &main.settings.shortcuts;
+                if s.switch_device.matches_vk(ctrl, alt, shift, vk) {
+                    Some(CYCLE_DEVICE)
+                } else if s.connect_selected.matches_vk(ctrl, alt, shift, vk) {
+                    Some(CONNECT_QUICK_SELECTED)
+                } else if s.open_file_transfer.matches_vk(ctrl, alt, shift, vk) {
+                    Some(ACCOUNT_FILES)
+                } else {
+                    None
+                }
+            });
+            if let Some(cmd) = shortcut_cmd {
+                self.dispatch(WM_COMMAND, WPARAM(cmd), LPARAM(0));
+                return true;
+            }
         }
         if message.message == WM_KEYDOWN && message.wParam.0 == VK_RETURN.0 as usize && unsafe { GetParent(message.hwnd) }.ok() == Some(window) {
             let field = unsafe { GetDlgCtrlID(message.hwnd) } as usize;
@@ -176,14 +206,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                             state.dispatch(WM_COMMAND, WPARAM(NAV_ACCOUNT), LPARAM(0));
                         }
                         MainChromeAction::TopSettings => {
-                            if let Ok(mut main) = state.main.try_borrow_mut() {
-                                crate::win::settings_window::open_settings_window(
-                                    window,
-                                    crate::win::settings_window::SettingsTab::General,
-                                    &mut main.settings,
-                                );
-                                main.save();
-                            }
+                            state.dispatch(WM_COMMAND, WPARAM(OPEN_SETTINGS_WINDOW), LPARAM(0));
                         }
                         MainChromeAction::DisconnectControlled => {
                             if let Ok(mut main) = state.main.try_borrow_mut() {
@@ -193,8 +216,8 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                         MainChromeAction::ToggleBanner => {
                             view.toggle_banner_collapsed();
                         }
-                        MainChromeAction::QuickViewOnly | MainChromeAction::QuickTerminal => {
-                            state.dispatch(WM_COMMAND, WPARAM(DETAIL_CONNECT), LPARAM(0));
+                        MainChromeAction::QuickViewOnly => {
+                            state.dispatch(WM_COMMAND, WPARAM(DETAIL_CONNECT_VIEW_ONLY), LPARAM(0));
                         }
                         MainChromeAction::QuickPortMapping => {
                             state.dispatch(WM_COMMAND, WPARAM(ACCOUNT_MAPPING), LPARAM(0));
@@ -208,19 +231,17 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                         MainChromeAction::MoreTool(idx) => {
                             view.set_more_tools_open(false);
                             let cmd = match idx {
-                                0 => NAV_DEVICES,
-                                1 => LAN_DISCOVER,
-                                2 => ID_OPEN,
-                                3 => LAN_WAKE,
-                                4 => NAV_NETWORK,
-                                5 => DETAIL_OPTIONS,
-                                6 => NEW_CONNECTION,
-                                _ => DETAIL_READY,
+                                1 => Some(LAN_DISCOVER),
+                                2 => Some(ID_OPEN),
+                                3 => Some(LAN_WAKE),
+                                5 => Some(DETAIL_OPTIONS),
+                                6 => Some(NEW_CONNECTION),
+                                7 => Some(DETAIL_READY),
+                                _ => None,
                             };
-                            state.dispatch(WM_COMMAND, WPARAM(cmd), LPARAM(0));
-                        }
-                        MainChromeAction::QuickLaunchAdd => {
-                            state.dispatch(WM_COMMAND, WPARAM(NEW_CONNECTION), LPARAM(0));
+                            if let Some(cmd) = cmd {
+                                state.dispatch(WM_COMMAND, WPARAM(cmd), LPARAM(0));
+                            }
                         }
                     }
                     return LRESULT(0);
@@ -255,6 +276,11 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 return default();
             }
             WM_DESTROY => {
+                if let Ok(mut main) = state.main.try_borrow_mut()
+                    && let Some(settings) = main.settings_window.take()
+                {
+                    settings.close();
+                }
                 state.tray.remove();
                 let _ = KillTimer(Some(window), TIMER_UPDATE_TICK);
                 let _ = KillTimer(Some(window), TIMER_TAILNET_TICK);
@@ -264,11 +290,14 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             | WM_ACTIVATEAPP
             | WM_HOST_NOTICE
             | WM_UPDATE_EVENT
+            | WM_SETTINGS_CHANGED
+            | WM_SETTINGS_CLOSED
             | WM_TIMER
             | WM_CANVAS_RECORDS
             | WM_CANVAS_OPEN_DISPLAY
             | WM_CANVAS_CLOSED
             | WM_CAPS_PREFERENCE
+            | WM_HUD_PREFERENCE
             | WM_ID_SECRET_REQUIRED => state.dispatch(message, wparam, lparam),
             _ => return default(),
         }
@@ -357,6 +386,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
         let settings = Settings::load();
         crate::win::localization::initialize(&settings.language);
         crate::win::outbound_proxy::install(&settings);
+        crate::win::account_routes::set_prefer_lan_direct(settings.prefer_lan_direct);
         let managed_install = crate::managed::is_managed_app();
         let mut updater = crate::win::update::WindowUpdater::new();
         let post_update_options = if managed_install {
@@ -377,6 +407,9 @@ unsafe fn run_window() -> windows::core::Result<()> {
                 return Err(error);
             }
         };
+        let host_activity = Arc::new(HostActivity::default());
+        host_activity.set_lock_on_disconnect(settings.lock_on_disconnect);
+        host_activity.set_privacy_curtain(settings.privacy_curtain);
         let mut main = Main {
             window,
             workspace: workspace.clone(),
@@ -401,7 +434,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             table_records: RefCell::new(Vec::new()),
             host_code_visible: false,
             id_code_visible: false,
-            host_activity: Arc::default(),
+            host_activity,
             modal_prompt_open: AtomicBool::new(false),
             runtime: network_runtime(),
             requested_share: None,
@@ -421,6 +454,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             directory: Default::default(),
             directory_member: None,
             account_share: ShareState::default(),
+            settings_window: None,
         };
         main.account.share_passwords().replace(&main.settings.share_passwords);
         main.initialize_controls();
@@ -436,6 +470,19 @@ unsafe fn run_window() -> windows::core::Result<()> {
             main.requested_share = Some(access);
             main.share_recovery = Some(recovery);
             let _ = EnableWindow(main.item(HOST_LOCK_NEXT), false);
+        } else if main.settings.auto_share && DesktopLease::acquire().initial_status().is_ok() {
+            let auto_access = if main.settings.host_code.is_none() && main.settings.account_configured {
+                Some(ShareAccess::Account(None))
+            } else if main.saved_host_key().is_some() {
+                Some(ShareAccess::Pairing)
+            } else {
+                None
+            };
+            if let Some(access) = auto_access {
+                main.requested_share = Some(access);
+                main.share_recovery = Some(ShareRecovery::ready());
+                let _ = EnableWindow(main.item(HOST_LOCK_NEXT), false);
+            }
         }
         if main.settings.account_configured || matches!(main.requested_share, Some(ShareAccess::Account(_))) {
             main.ensure_account();
@@ -478,5 +525,26 @@ unsafe fn run_window() -> windows::core::Result<()> {
         main.sharing = None;
         main.updater.shutdown();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_dispatch_preserves_click_commands_and_timers_while_filtering_edit_reentrancy() {
+        let mut pending = VecDeque::new();
+        queue_pending_event(&mut pending, WM_COMMAND, WPARAM(NAV_SHARING), LPARAM(0));
+        let en_change = WPARAM(ADDRESS | ((EN_CHANGE as usize) << 16));
+        queue_pending_event(&mut pending, WM_COMMAND, en_change, LPARAM(0));
+        queue_pending_event(&mut pending, WM_TIMER, WPARAM(TIMER_TAILNET_TICK), LPARAM(0));
+        queue_pending_event(&mut pending, WM_TIMER, WPARAM(TIMER_UPDATE_TICK), LPARAM(0));
+        queue_pending_event(&mut pending, WM_TIMER, WPARAM(TIMER_TAILNET_TICK), LPARAM(1));
+        queue_pending_event(&mut pending, WM_HOST_NOTICE, WPARAM(0), LPARAM(0));
+        queue_pending_event(&mut pending, WM_HOST_NOTICE, WPARAM(0), LPARAM(1));
+
+        let items: Vec<_> = pending.into_iter().map(|(msg, wp, lp)| (msg, wp.0, lp.0)).collect();
+        assert_eq!(items, vec![(WM_COMMAND, NAV_SHARING, 0), (WM_TIMER, TIMER_UPDATE_TICK, 0), (WM_TIMER, TIMER_TAILNET_TICK, 1), (WM_HOST_NOTICE, 0, 1),]);
     }
 }

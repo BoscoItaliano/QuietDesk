@@ -374,6 +374,10 @@ impl Theme {
         self.palette.primary
     }
 
+    pub fn disabled_color(&self) -> COLORREF {
+        self.palette.disabled
+    }
+
     pub fn danger_color(&self) -> COLORREF {
         self.palette.danger
     }

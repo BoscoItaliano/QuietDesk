@@ -17,7 +17,9 @@ use super::app::{
     ConnectionApproval, HostActivity, HostNotice, Participant, ViewerLaunch, computer_name, network_runtime, serve_host_with_account, start_logging,
 };
 use super::approved_connections::ApprovedConnections;
-use super::canvas::{self, RecordUpdate, WM_CANVAS_CLOSED, WM_CANVAS_OPEN_DISPLAY, WM_CANVAS_RECORDS, WM_CAPS_PREFERENCE, WM_ID_SECRET_REQUIRED};
+use super::canvas::{
+    self, RecordUpdate, WM_CANVAS_CLOSED, WM_CANVAS_OPEN_DISPLAY, WM_CANVAS_RECORDS, WM_CAPS_PREFERENCE, WM_HUD_PREFERENCE, WM_ID_SECRET_REQUIRED,
+};
 use super::clipboard;
 use super::desktop_session::DesktopLease;
 use super::settings::{
@@ -60,6 +62,12 @@ use windows::core::{HRESULT, PCWSTR, w};
 
 const WM_HOST_NOTICE: u32 = WM_APP + 10;
 const WM_UPDATE_EVENT: u32 = WM_APP + 40;
+const WM_SETTINGS_CHANGED: u32 = WM_APP + 41;
+const WM_SETTINGS_CLOSED: u32 = WM_APP + 42;
+const OPEN_SETTINGS_WINDOW: usize = 1390;
+const CYCLE_DEVICE: usize = 1391;
+const CONNECT_QUICK_SELECTED: usize = 1392;
+const DETAIL_CONNECT_VIEW_ONLY: usize = 1393;
 const TIMER_UPDATE_TICK: usize = 1;
 const TIMER_TAILNET_TICK: usize = 2;
 
@@ -300,6 +308,7 @@ struct Main {
     directory: super::device_directory::Directory,
     directory_member: Option<(super::account::Membership, u64)>,
     account_share: ShareState,
+    settings_window: Option<super::settings_window::SettingsWindow>,
 }
 
 fn machine_state_label(state: &Value) -> &str {
@@ -315,6 +324,9 @@ fn machine_state_label(state: &Value) -> &str {
 
 impl Drop for Main {
     fn drop(&mut self) {
+        if let Some(settings) = self.settings_window.take() {
+            settings.close();
+        }
         self.account.stop();
     }
 }
@@ -418,12 +430,14 @@ impl Main {
             .map(|(index, connection)| (index, device_display_name(&connection.name), connection.endpoint_label(), connection.route_label()))
             .collect::<Vec<_>>();
         let table = self.item(DEVICE_TABLE);
+        let preserved = managing.then(|| self.table_selection()).flatten();
+        let row_indices: Vec<usize> = rows.iter().map(|(index, ..)| *index).collect();
         if let Err(error) = device_table::replace(table, rows.iter().map(|(_, name, endpoint, route)| (name.as_str(), endpoint.as_str(), *route))) {
             log::warn!("could not refresh device table: {error}");
         }
-        let selected_row = self.selected().and_then(|index| rows.iter().position(|(row, ..)| *row == index));
+        let selected_row = crate::home_layout::resolve_device_table_row(managing, preserved, self.selected(), &row_indices);
         device_table::select(table, selected_row);
-        self.table_records.replace(rows.iter().map(|(index, ..)| *index).collect());
+        self.table_records.replace(row_indices);
         self.workspace.show_devices(rows.len(), total, !query.is_empty());
         let (count, recent, all) = if english() {
             (format!("{total} saved · {} shown", rows.len()), format!("Recent ({})", total.min(3)), format!("All ({total})"))

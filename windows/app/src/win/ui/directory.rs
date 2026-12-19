@@ -2,20 +2,32 @@ use super::*;
 
 impl Main {
     pub(super) fn open_account_device(&mut self, nid: DeviceId, remember: bool) {
-        self.open_id_device(nid, remember, None);
+        self.open_id_device_with_mode(nid, remember, None, self.settings.default_view_only);
+    }
+
+    pub(super) fn open_account_device_with_mode(&mut self, nid: DeviceId, remember: bool, view_only: bool) {
+        self.open_id_device_with_mode(nid, remember, None, view_only);
     }
 
     pub(super) fn open_id_device(&mut self, nid: DeviceId, remember: bool, secret: Option<String>) {
+        self.open_id_device_with_mode(nid, remember, secret, self.settings.default_view_only);
+    }
+
+    fn open_id_device_with_mode(&mut self, nid: DeviceId, remember: bool, secret: Option<String>, view_only: bool) {
         let Some(account) = self.account.get() else {
             self.workspace.navigate(NAV_ACCOUNT);
             self.ensure_account();
             return self.alert("请先登录账号");
         };
         let Some(state) = account.snapshot() else { return self.alert("账号辅助程序正在启动，请稍后再试") };
-        self.open_id_snapshot(account, &state, nid, remember, secret);
+        self.open_id_snapshot_with_mode(account, &state, nid, remember, secret, view_only);
     }
 
     pub(super) fn open_id_snapshot(&mut self, account: Account, state: &Snapshot, nid: DeviceId, remember: bool, secret: Option<String>) {
+        self.open_id_snapshot_with_mode(account, state, nid, remember, secret, self.settings.default_view_only);
+    }
+
+    fn open_id_snapshot_with_mode(&mut self, account: Account, state: &Snapshot, nid: DeviceId, remember: bool, secret: Option<String>, view_only: bool) {
         let Some(scope) = state.membership() else { return self.alert("请先登录账号") };
         if state.device.nid == u32::from(nid) {
             return self.alert("无法连接本机的设备 ID。");
@@ -70,7 +82,7 @@ impl Main {
         match canvas::open(
             &self.runtime,
             self.window,
-            ViewerLaunch::ordinary(target, None, connection.device_id.zip(connection.video_scenario())),
+            ViewerLaunch::ordinary(target, None, connection.device_id.zip(connection.video_scenario())).with_view_only(view_only),
             &self.settings,
             self.local_identity.clone(),
             self.auto_reconnect.subscribe(),
@@ -175,7 +187,7 @@ impl Main {
             match canvas::open(
                 &self.runtime,
                 self.window,
-                ViewerLaunch::ordinary(target, None, None),
+                ViewerLaunch::ordinary(target, None, None).with_view_only(self.settings.default_view_only),
                 &self.settings,
                 self.local_identity.clone(),
                 self.auto_reconnect.subscribe(),
@@ -194,6 +206,42 @@ impl Main {
                 Action::Team { owner, epoch, organization: Some((id, name.to_owned())) },
             );
         }
+    }
+
+    pub(super) fn detail_account_peer_uuid(&self) -> Option<Uuid> {
+        let index = self.selected()?;
+        let connection = self.settings.connections.get(index)?;
+        if connection.synced_relay.is_some() {
+            return None;
+        }
+        let state = self.account.get()?.snapshot()?;
+        state.membership()?;
+        let wanted_nid = parse_account_address(&connection.address).ok().flatten();
+        state
+            .devices
+            .iter()
+            .find(|peer| {
+                !peer.local
+                    && peer.status == DeviceStatus::Connectable
+                    && (wanted_nid == Some(peer.device.nid) || (connection.device_id.is_some() && peer.matches_saved_device_id(connection.device_id)))
+            })
+            .map(|peer| peer.device.uuid)
+    }
+
+    fn selected_account_tool_peer(&self, state: &Snapshot) -> Option<Uuid> {
+        if self.workspace.page() == Page::Detail
+            && let Some(uuid) = self.detail_account_peer_uuid()
+        {
+            return Some(uuid);
+        }
+        if let Some(uuid) = self.account_selected(ACCOUNT_DEVICES) {
+            return Some(uuid);
+        }
+        if let Some(uuid) = self.account_selected(ACCOUNT_MINE) {
+            return Some(uuid);
+        }
+        let _ = state;
+        None
     }
 
     pub(super) fn account_command(&mut self, id: usize) {
@@ -286,23 +334,41 @@ impl Main {
             }
             return;
         }
-        let Some(account) = self.ensure_account() else { return };
-        if self.account_ui.dirty {
-            return;
-        }
         if matches!(id, ACCOUNT_MAPPING | ACCOUNT_FILES) {
+            let Some(account) = self.ensure_account() else {
+                return self.alert("账号服务当前不可用，无法打开此功能。");
+            };
+            if self.account_ui.dirty {
+                return self.alert("正在处理上一项账号请求，请稍后再试。");
+            }
             use crate::win::file_viewer::{self, CenterAction};
             if id == ACCOUNT_FILES {
+                let signed_in = account.snapshot().and_then(|state| state.membership()).is_some();
+                if !signed_in && self.file_grants.is_empty() {
+                    self.workspace.navigate(NAV_ACCOUNT);
+                    return self.alert("请先登录账号后再使用文件传输中心。");
+                }
                 match file_viewer::center(self.window) {
                     CenterAction::Close => return,
-                    CenterAction::Grants => return file_viewer::grants(self.window, &mut self.file_grants),
+                    CenterAction::Grants => {
+                        file_viewer::grants(self.window, &mut self.file_grants);
+                        self.workspace.set_file_grants_available(!self.file_grants.is_empty());
+                        return;
+                    }
                     CenterAction::History => {
-                        let Some(member) = account.snapshot().and_then(|state| state.membership()) else { return };
+                        let Some(state) = account.snapshot() else { return self.alert("账号辅助程序正在启动，请稍后再试。") };
+                        let Some(member) = state.membership() else {
+                            self.workspace.navigate(NAV_ACCOUNT);
+                            return self.alert("请先登录账号后再查看文件传输记录。");
+                        };
                         return file_viewer::show_history(self.window, &self.runtime, &account, &member);
                     }
                     CenterAction::Distribute => {
-                        let Some(state) = account.snapshot() else { return };
-                        let Some(member) = state.membership() else { return };
+                        let Some(state) = account.snapshot() else { return self.alert("账号辅助程序正在启动，请稍后再试。") };
+                        let Some(member) = state.membership() else {
+                            self.workspace.navigate(NAV_ACCOUNT);
+                            return self.alert("请先登录账号后再分发文件。");
+                        };
                         let peers: Vec<_> = state.devices.iter().filter(|peer| !peer.local).collect();
                         let names: Vec<_> = peers.iter().map(|peer| format!("{} · {}", peer.device.name, peer.device.nid)).collect();
                         let uuids: Vec<_> = peers.iter().map(|peer| peer.device.uuid).collect();
@@ -314,9 +380,12 @@ impl Main {
                     CenterAction::Browse => {}
                 }
             }
-            let Some(state) = account.snapshot() else { return };
-            let Some(member) = state.membership() else { return };
-            let Some(uuid) = self.account_selected(ACCOUNT_DEVICES) else { return self.alert("请先在账号设备页选择设备") };
+            let Some(state) = account.snapshot() else { return self.alert("账号辅助程序正在启动，请稍后再试。") };
+            let Some(member) = state.membership() else {
+                self.workspace.navigate(NAV_ACCOUNT);
+                return self.alert("请先登录账号后再使用此功能。");
+            };
+            let Some(uuid) = self.selected_account_tool_peer(&state) else { return self.alert("请先选择一台已登录同一账号的设备") };
             let Some(device) = state.devices.iter().find(|peer| peer.device.uuid == uuid && !peer.local && peer.status == DeviceStatus::Connectable) else {
                 return self.alert("请选择已开启共享的另一台账号设备");
             };
@@ -328,6 +397,10 @@ impl Main {
             } else if let Err(error) = canvas::open_account_device_mapping(self.window, &self.runtime, target) {
                 self.alert(&format!("无法打开 TCP 端口映射：{error}"));
             }
+            return;
+        }
+        let Some(account) = self.ensure_account() else { return };
+        if self.account_ui.dirty {
             return;
         }
         let checked = |id| self.message(id, BM_GETCHECK, 0, 0) == 1;

@@ -23,6 +23,7 @@ impl Main {
         self.notices = Arc::default();
         self.viewer_name = None;
         self.file_grants.clear();
+        self.workspace.set_file_grants_available(false);
         self.host_effects = Default::default();
         self.tailnet.share(None);
         self.account_share = ShareState::default();
@@ -281,11 +282,13 @@ impl Main {
                 self.modal_prompt_open.store(false, Ordering::Release);
                 if let Some(grant) = grant {
                     self.file_grants.push(grant);
+                    self.workspace.set_file_grants_available(true);
                 }
             }
             HostNotice::UnattendedDistribution { request, peer, reply } => {
                 if let Some(grant) = crate::win::file_viewer::approve_unattended(request, peer, reply) {
                     self.file_grants.push(grant);
+                    self.workspace.set_file_grants_available(true);
                 }
             }
             HostNotice::EffectsApproval { add, consent: _consent, reply } => {
@@ -306,7 +309,8 @@ impl Main {
                 log::info!("host listener ready");
                 let port = listener.local_addr().map_or(self.settings.port, |a| a.port());
                 self.tailnet.share(Some(listener));
-                self.account_share = ShareState { sharing: true, port, udp: false, lan: local_addresses() };
+                let lan = if self.settings.prefer_lan_direct { local_addresses() } else { Vec::new() };
+                self.account_share = ShareState { sharing: true, port, udp: false, lan };
                 self.account.share(self.account_share.clone());
                 self.remember_login_sharing();
                 self.set_text(HOST_PORT, &port.to_string());
