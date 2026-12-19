@@ -98,7 +98,7 @@ impl Main {
             (ID_COPY_NID | ID_TOGGLE_CODE | ID_COPY_CODE | ID_REFRESH | ID_SET_FIXED | ID_CLEAR_FIXED | ID_LOCK_AFTER, BN_CLICKED) => self.id_setting(id),
             (ID_PERMISSION | ID_VERIFY | ID_STYLE | ID_ROTATE, CBN_SELCHANGE) => self.id_setting(id),
             (ACCOUNT_MINE, LBN_DBLCLK) => self.account_command(ACCOUNT_CONNECT),
-            (ACCOUNT_MINE, LBN_SELCHANGE) => self.refresh_account_connect(),
+            (ACCOUNT_MINE | ACCOUNT_DEVICES, LBN_SELCHANGE) => self.refresh_account_connect(),
             (NEW_CONNECTION | NEW_CONNECTION_PAGE, BN_CLICKED) => self.new_connection(),
             (CONTINUE_CONNECTION, BN_CLICKED) => self.show_connection_form(),
             (CANCEL_CONNECTION, BN_CLICKED) => {
@@ -174,6 +174,7 @@ impl Main {
                 self.refresh_device_list();
             }
             (DETAIL_CONNECT, BN_CLICKED) => self.connect_selected(),
+            (DETAIL_CONNECT_VIEW_ONLY, BN_CLICKED) => self.connect_selected_with_mode(true),
             (DETAIL_EDIT, BN_CLICKED) => {
                 if let Some(index) = self.selected() {
                     self.edit_record(&self.settings.connections[index]);

@@ -23,6 +23,7 @@ impl Main {
         self.notices = Arc::default();
         self.viewer_name = None;
         self.file_grants.clear();
+        self.workspace.set_file_grants_available(false);
         self.host_effects = Default::default();
         self.tailnet.share(None);
         self.account_share = ShareState::default();
@@ -281,11 +282,13 @@ impl Main {
                 self.modal_prompt_open.store(false, Ordering::Release);
                 if let Some(grant) = grant {
                     self.file_grants.push(grant);
+                    self.workspace.set_file_grants_available(true);
                 }
             }
             HostNotice::UnattendedDistribution { request, peer, reply } => {
                 if let Some(grant) = crate::win::file_viewer::approve_unattended(request, peer, reply) {
                     self.file_grants.push(grant);
+                    self.workspace.set_file_grants_available(true);
                 }
             }
             HostNotice::EffectsApproval { add, consent: _consent, reply } => {

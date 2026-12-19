@@ -216,8 +216,8 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                         MainChromeAction::ToggleBanner => {
                             view.toggle_banner_collapsed();
                         }
-                        MainChromeAction::QuickViewOnly | MainChromeAction::QuickTerminal => {
-                            state.dispatch(WM_COMMAND, WPARAM(DETAIL_CONNECT), LPARAM(0));
+                        MainChromeAction::QuickViewOnly => {
+                            state.dispatch(WM_COMMAND, WPARAM(DETAIL_CONNECT_VIEW_ONLY), LPARAM(0));
                         }
                         MainChromeAction::QuickPortMapping => {
                             state.dispatch(WM_COMMAND, WPARAM(ACCOUNT_MAPPING), LPARAM(0));
@@ -231,19 +231,17 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                         MainChromeAction::MoreTool(idx) => {
                             view.set_more_tools_open(false);
                             let cmd = match idx {
-                                0 => NAV_DEVICES,
-                                1 => LAN_DISCOVER,
-                                2 => ID_OPEN,
-                                3 => LAN_WAKE,
-                                4 => NAV_NETWORK,
-                                5 => DETAIL_OPTIONS,
-                                6 => NEW_CONNECTION,
-                                _ => DETAIL_READY,
+                                1 => Some(LAN_DISCOVER),
+                                2 => Some(ID_OPEN),
+                                3 => Some(LAN_WAKE),
+                                5 => Some(DETAIL_OPTIONS),
+                                6 => Some(NEW_CONNECTION),
+                                7 => Some(DETAIL_READY),
+                                _ => None,
                             };
-                            state.dispatch(WM_COMMAND, WPARAM(cmd), LPARAM(0));
-                        }
-                        MainChromeAction::QuickLaunchAdd => {
-                            state.dispatch(WM_COMMAND, WPARAM(NEW_CONNECTION), LPARAM(0));
+                            if let Some(cmd) = cmd {
+                                state.dispatch(WM_COMMAND, WPARAM(cmd), LPARAM(0));
+                            }
                         }
                     }
                     return LRESULT(0);

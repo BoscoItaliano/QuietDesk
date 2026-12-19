@@ -469,10 +469,14 @@ pub(super) struct Workspace {
     controlled_peer: RefCell<Option<String>>,
     banner_collapsed: Cell<bool>,
     more_tools_open: Cell<bool>,
+    file_grants_available: Cell<bool>,
+    detail_account_tools_available: Cell<bool>,
     hovered_caption: Cell<Option<CaptionButton>>,
     custom_chrome: Cell<bool>,
     controls: Vec<Control>,
 }
+
+const MORE_TOOLS_ENABLED: [bool; 8] = [false, true, true, true, false, true, true, true];
 
 pub(super) enum MainChromeAction {
     Caption(CaptionButton),
@@ -485,12 +489,10 @@ pub(super) enum MainChromeAction {
     ToggleBanner,
     QuickFileTransfer,
     QuickViewOnly,
-    QuickTerminal,
     QuickPortMapping,
     ToggleMoreTools,
     MoreTool(usize),
     CloseMoreTools,
-    QuickLaunchAdd,
 }
 
 impl Workspace {
@@ -1127,6 +1129,8 @@ impl Workspace {
             controlled_peer: RefCell::new(None),
             banner_collapsed: Cell::new(false),
             more_tools_open: Cell::new(false),
+            file_grants_available: Cell::new(false),
+            detail_account_tools_available: Cell::new(false),
             hovered_caption: Cell::new(None),
             custom_chrome: Cell::new(false),
             controls,
@@ -1856,6 +1860,33 @@ impl Workspace {
         self.more_tools_open.get()
     }
 
+    pub(super) fn set_file_grants_available(&self, available: bool) {
+        if self.file_grants_available.replace(available) != available {
+            let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
+        }
+    }
+
+    pub(super) fn set_detail_account_tools_available(&self, available: bool) {
+        if self.detail_account_tools_available.replace(available) != available {
+            let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
+        }
+    }
+
+    pub(super) fn top_files_available(&self) -> bool {
+        self.account_signed_in.get() || self.file_grants_available.get()
+    }
+
+    pub(super) fn detail_quick_slot_enabled(&self, slot: usize) -> bool {
+        match slot {
+            0 => self.detail_account_tools_available.get() || self.file_grants_available.get(),
+            1 => true,
+            2 => false,
+            3 => self.detail_account_tools_available.get(),
+            4 => true,
+            _ => false,
+        }
+    }
+
     pub(super) fn toggle_banner_collapsed(&self) {
         self.banner_collapsed.set(!self.banner_collapsed.get());
         self.layout();
@@ -1990,7 +2021,7 @@ impl Workspace {
             let col_w = (modal.right - modal.left - 2 * pad - gap) / 2;
             let row_h = theme.scale(54);
             let start_y = modal.top + theme.scale(66);
-            for i in 0..8 {
+            for (i, &enabled) in MORE_TOOLS_ENABLED.iter().enumerate() {
                 let col = (i % 2) as i32;
                 let row = (i / 2) as i32;
                 let r = RECT {
@@ -2000,7 +2031,7 @@ impl Workspace {
                     bottom: start_y + row * (row_h + gap) + row_h,
                 };
                 if contains(&r, point) {
-                    return Some(MainChromeAction::MoreTool(i));
+                    return enabled.then_some(MainChromeAction::MoreTool(i));
                 }
             }
             return None;
@@ -2018,12 +2049,12 @@ impl Workspace {
         let icons = self.topbar_icon_rects(&theme, client);
         for (i, rect) in icons.iter().enumerate() {
             if contains(rect, point) {
-                return Some(match i {
-                    0 => MainChromeAction::TopFiles,
-                    1 => MainChromeAction::TopNotifications,
-                    2 => MainChromeAction::TopAccount,
-                    _ => MainChromeAction::TopSettings,
-                });
+                return match i {
+                    0 => self.top_files_available().then_some(MainChromeAction::TopFiles),
+                    1 => Some(MainChromeAction::TopNotifications),
+                    2 => Some(MainChromeAction::TopAccount),
+                    _ => Some(MainChromeAction::TopSettings),
+                };
             }
         }
         if let Some(banner) = self.banner_rect(&theme, client)
@@ -2053,23 +2084,17 @@ impl Workspace {
             let bar = RECT { left: image.left, top: image.bottom, right: image.right, bottom: image.bottom + theme.scale(48) };
             if contains(&bar, point) {
                 let slot_w = (bar.right - bar.left) / 5;
-                let idx = ((point.x - bar.left) / slot_w.max(1)).clamp(0, 4);
-                return Some(match idx {
-                    0 => MainChromeAction::QuickFileTransfer,
-                    1 => MainChromeAction::QuickViewOnly,
-                    2 => MainChromeAction::QuickTerminal,
-                    3 => MainChromeAction::QuickPortMapping,
-                    _ => MainChromeAction::ToggleMoreTools,
-                });
-            }
-            let launch = RECT {
-                left: image.left,
-                top: bar.bottom + theme.scale(42),
-                right: image.right,
-                bottom: (bar.bottom + theme.scale(122)).min(client.bottom - theme.scale(14)),
-            };
-            if contains(&launch, point) {
-                return Some(MainChromeAction::QuickLaunchAdd);
+                let idx = ((point.x - bar.left) / slot_w.max(1)).clamp(0, 4) as usize;
+                if !self.detail_quick_slot_enabled(idx) {
+                    return None;
+                }
+                return match idx {
+                    0 => Some(MainChromeAction::QuickFileTransfer),
+                    1 => Some(MainChromeAction::QuickViewOnly),
+                    3 => Some(MainChromeAction::QuickPortMapping),
+                    4 => Some(MainChromeAction::ToggleMoreTools),
+                    _ => None,
+                };
             }
         }
         None
@@ -2154,7 +2179,9 @@ impl Workspace {
         for (i, rect) in top_icons.iter().enumerate() {
             let icon_x = (rect.left + rect.right - theme.scale(14)) / 2;
             let icon_y = (rect.top + rect.bottom - theme.scale(14)) / 2;
-            theme.draw_icon(dc, top_glyphs[i], icon_x, icon_y, theme.color(TextTone::Secondary));
+            let enabled = i != 0 || self.top_files_available();
+            let color = if enabled { theme.color(TextTone::Secondary) } else { theme.disabled_color() };
+            theme.draw_icon(dc, top_glyphs[i], icon_x, icon_y, color);
             if i == 1 && controlled {
                 theme.dot(dc, rect.right - theme.scale(7), rect.top + theme.scale(7), theme.scale(6), theme.primary_color());
             }
@@ -2272,7 +2299,7 @@ impl Workspace {
                         let slots: [(NavigationIcon, &str); 5] = [
                             (NavigationIcon::Folder, "文件传输"),
                             (NavigationIcon::PlayBox, "观看模式"),
-                            (NavigationIcon::Terminal, "终端"),
+                            (NavigationIcon::Terminal, "终端(暂不可用)"),
                             (NavigationIcon::Network, "端口映射"),
                             (NavigationIcon::Devices, ""),
                         ];
@@ -2288,17 +2315,20 @@ impl Workspace {
                                 );
                             }
                             let cy = (bar.top + bar.bottom) / 2;
+                            let enabled = self.detail_quick_slot_enabled(i);
+                            let icon_color = if enabled { theme.color(TextTone::Secondary) } else { theme.disabled_color() };
+                            let text_color = if enabled { theme.color(TextTone::Ink) } else { theme.disabled_color() };
                             if label.is_empty() {
-                                theme.draw_icon(dc, *icon, (sl + sr - theme.scale(14)) / 2, cy - theme.scale(7), theme.color(TextTone::Secondary));
+                                theme.draw_icon(dc, *icon, (sl + sr - theme.scale(14)) / 2, cy - theme.scale(7), icon_color);
                             } else {
-                                let cx = (sl + sr) / 2;
-                                theme.draw_icon(dc, *icon, cx - theme.scale(36), cy - theme.scale(7), theme.color(TextTone::Secondary));
+                                let icon_x = sl + theme.scale(14);
+                                theme.draw_icon(dc, *icon, icon_x, cy - theme.scale(7), icon_color);
                                 let mut wlabel: Vec<u16> = label.encode_utf16().collect();
-                                let mut lr = RECT { left: cx - theme.scale(16), top: bar.top, right: sr - theme.scale(4), bottom: bar.bottom };
+                                let mut lr = RECT { left: icon_x + theme.scale(20), top: bar.top, right: sr - theme.scale(6), bottom: bar.bottom };
                                 unsafe {
                                     let saved = windows::Win32::Graphics::Gdi::SaveDC(dc);
                                     windows::Win32::Graphics::Gdi::SelectObject(dc, theme.font(FontRole::Body).into());
-                                    windows::Win32::Graphics::Gdi::SetTextColor(dc, theme.color(TextTone::Ink));
+                                    windows::Win32::Graphics::Gdi::SetTextColor(dc, text_color);
                                     windows::Win32::Graphics::Gdi::SetBkMode(dc, windows::Win32::Graphics::Gdi::TRANSPARENT);
                                     windows::Win32::Graphics::Gdi::DrawTextW(
                                         dc,
@@ -2307,20 +2337,21 @@ impl Workspace {
                                         windows::Win32::Graphics::Gdi::DT_LEFT
                                             | windows::Win32::Graphics::Gdi::DT_SINGLELINE
                                             | windows::Win32::Graphics::Gdi::DT_VCENTER
+                                            | windows::Win32::Graphics::Gdi::DT_END_ELLIPSIS
                                             | windows::Win32::Graphics::Gdi::DT_NOPREFIX,
                                     );
                                     let _ = windows::Win32::Graphics::Gdi::RestoreDC(dc, saved);
                                 }
                             }
                         }
-                        // "应用快速启动" section with dashed white card + centered "+ 添加"
+                        // "应用快速启动" disabled section with clear status
                         let ql_title_y = bar.bottom + theme.scale(18);
-                        let mut ql_hdr: Vec<u16> = "应用快速启动".encode_utf16().collect();
+                        let mut ql_hdr: Vec<u16> = "应用快速启动 · 当前版本暂未开放".encode_utf16().collect();
                         let mut ql_hdr_r = RECT { left: image.left, top: ql_title_y, right: image.right, bottom: ql_title_y + theme.scale(22) };
                         unsafe {
                             let saved = windows::Win32::Graphics::Gdi::SaveDC(dc);
                             windows::Win32::Graphics::Gdi::SelectObject(dc, theme.font(FontRole::Emphasis).into());
-                            windows::Win32::Graphics::Gdi::SetTextColor(dc, theme.color(TextTone::Ink));
+                            windows::Win32::Graphics::Gdi::SetTextColor(dc, theme.color(TextTone::Muted));
                             windows::Win32::Graphics::Gdi::SetBkMode(dc, windows::Win32::Graphics::Gdi::TRANSPARENT);
                             windows::Win32::Graphics::Gdi::DrawTextW(
                                 dc,
@@ -2340,25 +2371,19 @@ impl Workspace {
                         };
                         if ql_card.bottom - ql_card.top >= theme.scale(44) {
                             theme.draw_dashed_card(dc, &ql_card, 12);
-                            let qcx = (ql_card.left + ql_card.right) / 2;
-                            let qcy = (ql_card.top + ql_card.bottom) / 2;
-                            let plus_r =
-                                RECT { left: qcx - theme.scale(13), top: qcy - theme.scale(22), right: qcx + theme.scale(13), bottom: qcy + theme.scale(4) };
-                            theme.draw_round_box(dc, &plus_r, 13, theme.surface_color(Surface::Inset), theme.surface_color(Surface::Hairline));
-                            theme.draw_icon(dc, NavigationIcon::Add, qcx - theme.scale(7), qcy - theme.scale(16), theme.color(TextTone::Secondary));
-                            let mut add_w: Vec<u16> = "添加".encode_utf16().collect();
-                            let mut add_r =
-                                RECT { left: qcx - theme.scale(36), top: qcy + theme.scale(7), right: qcx + theme.scale(36), bottom: qcy + theme.scale(25) };
+                            let mut note_w: Vec<u16> = "Windows 端暂不支持远端应用快速启动".encode_utf16().collect();
+                            let mut note_r = ql_card;
                             unsafe {
                                 let saved = windows::Win32::Graphics::Gdi::SaveDC(dc);
                                 windows::Win32::Graphics::Gdi::SelectObject(dc, theme.font(FontRole::Small).into());
-                                windows::Win32::Graphics::Gdi::SetTextColor(dc, theme.color(TextTone::Muted));
+                                windows::Win32::Graphics::Gdi::SetTextColor(dc, theme.disabled_color());
                                 windows::Win32::Graphics::Gdi::SetBkMode(dc, windows::Win32::Graphics::Gdi::TRANSPARENT);
                                 windows::Win32::Graphics::Gdi::DrawTextW(
                                     dc,
-                                    &mut add_w,
-                                    &mut add_r,
+                                    &mut note_w,
+                                    &mut note_r,
                                     windows::Win32::Graphics::Gdi::DT_CENTER
+                                        | windows::Win32::Graphics::Gdi::DT_VCENTER
                                         | windows::Win32::Graphics::Gdi::DT_SINGLELINE
                                         | windows::Win32::Graphics::Gdi::DT_NOPREFIX,
                                 );
@@ -2512,11 +2537,11 @@ impl Workspace {
             let _ = windows::Win32::Graphics::Gdi::RestoreDC(dc, saved);
         }
         let items: [(NavigationIcon, &str, &str); 8] = [
-            (NavigationIcon::Devices, "屏幕墙", "同时监看多台设备画面"),
+            (NavigationIcon::Devices, "屏幕墙（暂未开放）", "当前版本暂不支持多台设备同屏监看"),
             (NavigationIcon::Wifi, "局域网扫描", "发现同网段在线主机"),
             (NavigationIcon::Account, "设备 ID 连接", "输入 9 位设备 ID 快速连接"),
             (NavigationIcon::Wake, "远程唤醒 (WOL)", "发送魔术包唤醒局域网主机"),
-            (NavigationIcon::Speed, "线路测速", "检测直连与中继链路延迟"),
+            (NavigationIcon::Speed, "线路测速（暂未开放）", "远程连接后可在窗口顶部查看实时延迟与丢包"),
             (NavigationIcon::Options, "连接选项", "调整画质、编解码与输入模式"),
             (NavigationIcon::Add, "新建连接", "手动填写地址与端口连接"),
             (NavigationIcon::Ready, "连接前就绪状态", "检查远端权限与可用状态"),
@@ -2526,6 +2551,7 @@ impl Workspace {
         let row_h = theme.scale(54);
         let start_y = modal.top + theme.scale(66);
         for (i, (icon, label, desc)) in items.iter().enumerate() {
+            let enabled = MORE_TOOLS_ENABLED[i];
             let col = (i % 2) as i32;
             let row = (i / 2) as i32;
             let r = RECT {
@@ -2536,7 +2562,7 @@ impl Workspace {
             };
             theme.draw_round_box(dc, &r, 8, theme.surface_color(Surface::Inset), theme.surface_color(Surface::Hairline));
             let badge = RECT { left: r.left + theme.scale(10), top: r.top + theme.scale(12), right: r.left + theme.scale(40), bottom: r.top + theme.scale(42) };
-            let (kfill, kink) = theme.keycap_colors();
+            let (kfill, kink) = if enabled { theme.keycap_colors() } else { (theme.surface_color(Surface::Card), theme.disabled_color()) };
             theme.draw_round_box(dc, &badge, 7, kfill, kfill);
             theme.draw_icon(dc, *icon, badge.left + theme.scale(8), badge.top + theme.scale(8), kink);
             let mut ltext: Vec<u16> = label.encode_utf16().collect();
@@ -2549,7 +2575,7 @@ impl Workspace {
                 let saved = windows::Win32::Graphics::Gdi::SaveDC(dc);
                 windows::Win32::Graphics::Gdi::SetBkMode(dc, windows::Win32::Graphics::Gdi::TRANSPARENT);
                 windows::Win32::Graphics::Gdi::SelectObject(dc, theme.font(FontRole::Emphasis).into());
-                windows::Win32::Graphics::Gdi::SetTextColor(dc, theme.color(TextTone::Ink));
+                windows::Win32::Graphics::Gdi::SetTextColor(dc, if enabled { theme.color(TextTone::Ink) } else { theme.disabled_color() });
                 windows::Win32::Graphics::Gdi::DrawTextW(
                     dc,
                     &mut ltext,
@@ -3485,6 +3511,49 @@ mod localization_checks {
         assert!(workspace.is_more_tools_open());
         workspace.select(Page::Sharing);
         assert!(!workspace.is_more_tools_open());
+
+        // P1-13 & P1-14: Unavailable TopFiles, QuickFileTransfer, QuickPortMapping, Terminal, Screen Wall, Speed Test, and QuickLaunch do not fire actions.
+        workspace.select(Page::Detail);
+        workspace.set_detail_options(DetailOptions::Overview);
+        workspace.show_account(false);
+        workspace.set_file_grants_available(false);
+        workspace.set_detail_account_tools_available(false);
+
+        let top_files = workspace.topbar_icon_rects(&workspace.theme.borrow(), client)[0];
+        let top_files_pt = POINT { x: (top_files.left + top_files.right) / 2, y: (top_files.top + top_files.bottom) / 2 };
+        assert!(workspace.hit_test_chrome(top_files_pt).is_none());
+        workspace.show_account(true);
+        assert!(matches!(workspace.hit_test_chrome(top_files_pt), Some(MainChromeAction::TopFiles)));
+
+        let (_, image) = workspace.preview_rect(&workspace.theme.borrow(), client).unwrap();
+        let slot_w = (image.right - image.left) / 5;
+        let slot_pt = |idx: i32| POINT { x: image.left + idx * slot_w + slot_w / 2, y: image.bottom + 24 };
+        assert!(workspace.hit_test_chrome(slot_pt(0)).is_none(), "file transfer disabled for non-account detail record");
+        assert!(matches!(workspace.hit_test_chrome(slot_pt(1)), Some(MainChromeAction::QuickViewOnly)));
+        assert!(workspace.hit_test_chrome(slot_pt(2)).is_none(), "unimplemented terminal slot must be disabled");
+        assert!(workspace.hit_test_chrome(slot_pt(3)).is_none(), "port mapping disabled for non-account detail record");
+        assert!(matches!(workspace.hit_test_chrome(slot_pt(4)), Some(MainChromeAction::ToggleMoreTools)));
+
+        let quick_launch_pt = POINT { x: (image.left + image.right) / 2, y: image.bottom + 48 + 60 };
+        assert!(workspace.hit_test_chrome(quick_launch_pt).is_none(), "unimplemented quick launch card must not open new connection");
+
+        workspace.set_detail_account_tools_available(true);
+        assert!(matches!(workspace.hit_test_chrome(slot_pt(0)), Some(MainChromeAction::QuickFileTransfer)));
+        assert!(matches!(workspace.hit_test_chrome(slot_pt(3)), Some(MainChromeAction::QuickPortMapping)));
+
+        workspace.set_more_tools_open(true);
+        let modal = workspace.more_tools_modal_rect(&workspace.theme.borrow(), client);
+        let pad = workspace.theme.borrow().scale(18);
+        let gap = workspace.theme.borrow().scale(10);
+        let col_w = (modal.right - modal.left - 2 * pad - gap) / 2;
+        let row_h = workspace.theme.borrow().scale(54);
+        let start_y = modal.top + workspace.theme.borrow().scale(66);
+        let tool_pt =
+            |i: usize| POINT { x: modal.left + pad + (i % 2) as i32 * (col_w + gap) + col_w / 2, y: start_y + (i / 2) as i32 * (row_h + gap) + row_h / 2 };
+        assert!(workspace.hit_test_chrome(tool_pt(0)).is_none(), "Screen Wall must be disabled");
+        assert!(matches!(workspace.hit_test_chrome(tool_pt(1)), Some(MainChromeAction::MoreTool(1))));
+        assert!(workspace.hit_test_chrome(tool_pt(4)).is_none(), "Speed Test must be disabled");
+        assert!(matches!(workspace.hit_test_chrome(tool_pt(5)), Some(MainChromeAction::MoreTool(5))));
 
         unsafe { DestroyWindow(parent) }.unwrap();
     }

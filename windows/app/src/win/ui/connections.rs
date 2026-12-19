@@ -31,6 +31,9 @@ impl Main {
             self.set_text(DETAIL_INSPECTOR_ENDPOINT, &endpoint);
             self.workspace.set_detail_route(connection.route_label());
             self.set_text(DETAIL_CREDENTIAL, if connection.code.is_empty() { L::pairing_missing.text() } else { L::pairing_saved.text() });
+            self.workspace.set_detail_account_tools_available(self.detail_account_peer_uuid().is_some());
+        } else {
+            self.workspace.set_detail_account_tools_available(false);
         }
         let summary = match self.workspace.detail_options() {
             DetailOptions::Display | DetailOptions::Overview => format!("请求画质 · {quality}"),
@@ -483,19 +486,35 @@ impl Main {
         (source, control_url): (Option<TailnetSource>, Option<&str>),
         previous: Option<Connection>,
     ) {
+        self.connect_to_with_mode(address, port, code, (source, control_url), previous, self.settings.default_view_only);
+    }
+
+    pub(super) fn connect_to_with_mode(
+        &mut self,
+        address: String,
+        port: u16,
+        code: &str,
+        (source, control_url): (Option<TailnetSource>, Option<&str>),
+        previous: Option<Connection>,
+        view_only: bool,
+    ) {
         if let Err(message) = validate_direct_endpoint(&address, port) {
             return self.alert(message.text());
         }
         let target = ViewerTarget::parse(&address, port, source, control_url, Some(self.tailnet.router()));
-        self.open_manual_viewer(target, port, code, None, previous);
+        self.open_manual_viewer(target, port, code, None, previous, view_only);
     }
 
     pub(super) fn connect_synced_relay(&mut self, relay: RelayReference, code: &str, previous: Option<Connection>) {
+        self.connect_synced_relay_with_mode(relay, code, previous, self.settings.default_view_only);
+    }
+
+    pub(super) fn connect_synced_relay_with_mode(&mut self, relay: RelayReference, code: &str, previous: Option<Connection>, view_only: bool) {
         let target = match account_synced_relay::Target::new(self.account.clone(), relay.clone()) {
             Ok(target) => ViewerTarget::relayed(target),
             Err(error) => return self.alert(&error.to_string()),
         };
-        self.open_manual_viewer(Ok(target), 0, code, Some(relay), previous);
+        self.open_manual_viewer(Ok(target), 0, code, Some(relay), previous, view_only);
     }
 
     pub(super) fn open_manual_viewer(
@@ -505,6 +524,7 @@ impl Main {
         code: &str,
         synced_relay: Option<RelayReference>,
         previous: Option<Connection>,
+        view_only: bool,
     ) {
         let key = match PairingKey::parse(code) {
             Ok(key) => key,
@@ -535,7 +555,7 @@ impl Main {
         match canvas::open(
             &self.runtime,
             self.window,
-            ViewerLaunch::ordinary(target, Some(key), saved_scenario).with_view_only(self.settings.default_view_only),
+            ViewerLaunch::ordinary(target, Some(key), saved_scenario).with_view_only(view_only),
             &self.settings,
             self.local_identity.clone(),
             self.auto_reconnect.subscribe(),
@@ -549,9 +569,13 @@ impl Main {
     }
 
     pub(super) fn connect_selected(&mut self) {
+        self.connect_selected_with_mode(self.settings.default_view_only);
+    }
+
+    pub(super) fn connect_selected_with_mode(&mut self, view_only: bool) {
         let Some(connection) = self.selected().map(|index| self.settings.connections[index].clone()) else { return };
         match parse_account_address(&connection.address) {
-            Ok(Some(nid)) => return self.open_account_device(nid, true),
+            Ok(Some(nid)) => return self.open_account_device_with_mode(nid, true, view_only),
             Err(error) => return self.alert(&error.to_string()),
             Ok(None) => {}
         }
@@ -560,14 +584,15 @@ impl Main {
             return;
         };
         if let Some(relay) = connection.synced_relay.clone() {
-            return self.connect_synced_relay(relay, &code, Some(connection));
+            return self.connect_synced_relay_with_mode(relay, &code, Some(connection), view_only);
         }
-        self.connect_to(
+        self.connect_to_with_mode(
             connection.address.clone(),
             connection.port,
             &code,
             (connection.tailnet_source, connection.tailnet_control_url.as_deref()),
             Some(connection.clone()),
+            view_only,
         );
     }
 }
