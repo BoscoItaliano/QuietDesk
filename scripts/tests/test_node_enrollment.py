@@ -45,7 +45,7 @@ case "$1 $2" in
     'run -d')
         if [ -f "$FIXTURE/run-failure" ]; then exit 1; fi
         echo "$LATEST_IMAGE_ID" >"$FIXTURE/container"
-        case "$*" in *:7444/udp*) echo ":$((PORT + 1))" >"$FIXTURE/probe" ;; esac
+        case "$*" in *:7444/udp*) if [ ! -e "$FIXTURE/missing-binding" ]; then echo ":$((PORT + 1))" >"$FIXTURE/probe"; fi ;; esac
         echo 'Status: Downloaded newer image' >&2
         ;;
     'inspect -f')
@@ -57,7 +57,12 @@ case "$1 $2" in
             *7443/tcp*) echo ":$PORT/:$PORT" ;;
             *Mounts*) echo "$4-state /var/lib/quietdesk-relay true"; echo "$4-tls /etc/quietdesk-relay false" ;;
             *'{{.Image}}'*) cat "$FIXTURE/container" ;;
-            *State.Health*) if [ -e "$FIXTURE/fail-new" ] && grep -qx "$LATEST_IMAGE_ID" "$FIXTURE/container"; then echo unhealthy; else echo healthy; fi ;;
+            *State.Health*)
+                if [ -e "$FIXTURE/fail-new" ] && read -r current <"$FIXTURE/container" && [ "$current" = "$LATEST_IMAGE_ID" ]; then
+                    echo unhealthy
+                else
+                    echo healthy
+                fi ;;
             *) echo 'Container status: restarting (exit code 1)' ;;
         esac
         ;;
@@ -134,9 +139,11 @@ esac
             args = ["repair-probe", "r1"]
         if migrate:
             args.append("--migrate")
+        # Failure cases exhaust 91 health probes, each spawning a shell even with mocked sleep.
+        exhaust_health = not healthy or (directory / "fail-new").exists()
         result = subprocess.run(["sh", str(installer), *args],
                                 input="fake-ticket\n", env=environment, capture_output=True,
-                                text=True, timeout=10)
+                                text=True, timeout=45 if exhaust_health else 10)
         self.assertNotIn("fake-ticket", result.stderr + result.stdout)
         self.assertNotIn("fake-management-key", result.stderr + result.stdout)
         if redeem_body:
@@ -249,6 +256,10 @@ esac
                     (directory / "fail-new").touch()
                 result = self.run_installer(directory, relay=True, migrate=True)
                 self.assertEqual(result.returncode, 1 if broken else 0, result.stderr)
+                if broken:
+                    calls = (directory / "docker-calls").read_text().splitlines()
+                    self.assertEqual(sum(".State.Health" in call for call in calls), 91)
+                    self.assertIn("restored the previous container", result.stderr)
                 expected = old if broken else LATEST_IMAGE_ID
                 self.assertEqual((directory / "container").read_text().strip(), expected)
                 self.assertEqual((root / "image").read_text().strip(), expected)
@@ -286,7 +297,7 @@ esac
                 self.assertNotIn("run -d ", calls.read_text())
 
     def test_probe_repair_preserves_original_on_conflict_or_unsafe_switch(self):
-        for flag in ["not-owned", "busy", "busy-after-rename", "conflict", "run-failure", "fail-new", "custom"]:
+        for flag in ["not-owned", "busy", "busy-after-rename", "conflict", "run-failure", "fail-new", "missing-binding", "custom"]:
             with self.subTest(flag=flag), tempfile.TemporaryDirectory() as fixture:
                 d = Path(fixture)
                 initial = self.run_installer(d, relay=True)
@@ -300,7 +311,7 @@ esac
                 self.assertEqual((d / "container").read_text().strip(), LATEST_IMAGE_ID)
                 self.assertFalse((d / "backup").exists())
                 self.assertFalse((d / "state/migrating").exists())
-                if flag not in ("run-failure", "fail-new"):
+                if flag not in ("run-failure", "fail-new", "missing-binding"):
                     self.assertNotIn("stop ", calls.read_text())
                 else:
                     self.assertIn("restored the previous container", result.stderr)
