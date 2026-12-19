@@ -2019,6 +2019,113 @@ func runMediaPathPolicyChecks() {
         }
     }
 
+    func udpPressure(_ loss: Double?, rate: Double, queue: Double = 0.5,
+                     duration: Double = 0.25) -> MediaPathSample {
+        MediaPathSample(duration: duration, mediaActive: true, networkSamples: loss == nil ? 12 : 180,
+                        decodedFrames: loss == nil ? 1 : 15, lossFraction: loss, queueMilliseconds: queue,
+                        receivedMegabits: rate, sustainedDatagramPressure: true)
+    }
+
+    func learnedRandomLoss() throws -> MediaQualityPolicy {
+        let start = StreamSettings(longestEdge: 1920, framesPerSecond: 60, megabits: 12)
+        var quality = try MediaQualityPolicy(hostDefault: start, preferred: start, bitRates: StreamSettings.adaptiveBitRates,
+                                             appliedSize: (1920, 1200), now: 0)
+        guard let probe = quality.observe(udpPressure(0.045, rate: 8, duration: 0.5), now: 0.5),
+              probe.megabits == 10, quality.confirmApplied(probe, now: 0.5) else { throw CheckFailure("Missing initial UDP relief") }
+        for i in 1...12 {
+            let time = 0.5 + Double(i) / 4
+            let next = quality.observe(udpPressure(0.045, rate: 6.7), now: time)
+            if i < 12 { try check(next == nil, "Ended the loss trial early") }
+            else {
+                try check(next == start && quality.toleratedLoss >= 0.044, "Did not learn rate-independent loss")
+                try check(quality.confirmApplied(start, now: time), "Did not restore the trial rate")
+            }
+        }
+        return quality
+    }
+
+    run("An incomplete loss bucket cannot lower the restored UDP bitrate without queue growth") {
+        var quality = try learnedRandomLoss()
+        let short = udpPressure(nil, rate: 13.34, duration: 0.017)
+        try check(quality.observe(short, now: 4.05) == nil && quality.pending == nil,
+                  "A trend crossing the stats boundary turned one frame into new congestion")
+        try check(quality.observe(udpPressure(nil, rate: 8, queue: 25), now: 4.3)?.megabits == 10,
+                  "Missing loss evidence also hid a sustained queue")
+    }
+
+    run("A single short loss spike cannot retrigger relief on a measured lossy UDP path") {
+        var quality = try learnedRandomLoss()
+        for i in 1...120 {
+            let loss = i.isMultiple(of: 7) ? 0.105 : 0.045
+            try check(quality.observe(udpPressure(loss, rate: 8), now: 3.5 + Double(i) / 4) == nil,
+                      "A noisy quarter-second window lowered the restored rate again at \(i)")
+        }
+        try check(quality.pending == nil && quality.effective.megabits == 12, "Stable random loss ratcheted the bitrate down")
+    }
+
+    run("A short final bucket cannot inflate the baseline for a UDP loss trial") {
+        let start = StreamSettings(longestEdge: 1920, framesPerSecond: 60, megabits: 12)
+        var quality = try MediaQualityPolicy(hostDefault: start, preferred: start, bitRates: StreamSettings.adaptiveBitRates,
+                                             appliedSize: (1920, 1200), now: 0)
+        try check(quality.observe(sample(loss: 0.038, received: 8.2), now: 1) == nil, "Changed on moderate loss")
+        guard let probe = quality.observe(udpPressure(0.071, rate: 8.4), now: 1.25),
+              probe.megabits == 10, quality.confirmApplied(probe, now: 1.25) else { throw CheckFailure("Missing UDP trial") }
+        var restored: StreamSettings?
+        for i in 1...12 {
+            restored = quality.observe(udpPressure(0.04, rate: 6.7), now: 1.25 + Double(i) / 4)
+        }
+        try check(restored == start, "A quarter-second spike hid the unchanged loss over the full trial")
+    }
+
+    run("A previously clean route still retains relief when loss falls at the reduced UDP rate") {
+        let start = StreamSettings(longestEdge: 1920, framesPerSecond: 60, megabits: 12)
+        var quality = try MediaQualityPolicy(hostDefault: start, preferred: start, bitRates: StreamSettings.adaptiveBitRates,
+                                             appliedSize: (1920, 1200), now: 0)
+        try check(quality.observe(sample(loss: 0, received: 8), now: 1) == nil, "Clean baseline changed quality")
+        guard let probe = quality.observe(udpPressure(0.09, rate: 8), now: 1.25),
+              probe.megabits == 10, quality.confirmApplied(probe, now: 1.25) else { throw CheckFailure("Missing UDP trial") }
+        for i in 1...12 {
+            let next = quality.observe(udpPressure(0.03, rate: 6.7), now: 1.25 + Double(i) / 4)
+            try check(next == nil && quality.toleratedLoss == 0, "The old clean baseline hid an effective trial")
+        }
+    }
+
+    run("Tolerated short UDP windows can prove recovery after an unrelated bitrate drop") {
+        var quality = try learnedRandomLoss()
+        var lower = quality.effective
+        lower.megabits = 10
+        try quality.synchronizeApplied(lower, now: 4)
+        var raise: StreamSettings?
+        for i in 1...24 where raise == nil {
+            raise = quality.observe(udpPressure(0.045, rate: 9.5), now: 4 + Double(i) / 4)
+        }
+        try check(raise?.megabits == 12, "A measured lossy path could no longer recover its preferred bitrate")
+    }
+
+    run("Sustained loss above the learned UDP range still relieves pressure without a stream restart") {
+        var quality = try learnedRandomLoss()
+        var lower: StreamSettings?
+        for i in 1...8 where lower == nil {
+            lower = quality.observe(udpPressure(0.09, rate: 8), now: 3.5 + Double(i) / 4)
+        }
+        try check(lower?.megabits == 10 && lower?.framesPerSecond == 60 && lower?.longestEdge == 1920,
+                  "A real loss increase was ignored or restarted the stream")
+    }
+
+    run("Light loss crossing the UDP threshold briefly does not start a new loss trial") {
+        let start = StreamSettings(longestEdge: 1920, framesPerSecond: 60, megabits: 12)
+        var quality = try MediaQualityPolicy(hostDefault: start, preferred: start, bitRates: StreamSettings.adaptiveBitRates,
+                                             appliedSize: (1920, 1200), now: 0)
+        for second in 1...5 {
+            try check(quality.observe(sample(loss: 0.02, received: 8), now: Double(second)) == nil, "Light loss changed quality")
+        }
+        try check(quality.observe(udpPressure(0.039, rate: 8, duration: 0.5), now: 5.5) == nil,
+                  "A brief fluctuation of an otherwise light loss rate retriggered the trial")
+        try check(quality.observe(sample(loss: 0.02, received: 8), now: 6.5) == nil, "The fluctuation left a pending trial")
+        try check(quality.observe(udpPressure(0.09, rate: 8, duration: 0.5), now: 7)?.megabits == 10,
+                  "A substantial new loss trend was ignored")
+    }
+
     run("Network condition follows delay growth; loss and jitter count only with it, and all need evidence") {
         try check(sample(loss: 0.12).networkCondition == .healthy && sample(loss: 0.04).networkCondition == .healthy
                   && sample(jitter: 80).networkCondition == .healthy && sample(loss: 0.12).measuredLoss == 0.12,

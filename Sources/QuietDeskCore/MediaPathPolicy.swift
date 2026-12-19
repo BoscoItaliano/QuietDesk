@@ -1286,30 +1286,55 @@ public struct MediaQualityPolicy: Sendable {
             return reduceLoad(for: cause, computeMilliseconds: sample.computeMilliseconds, now: now)
         }
         computeDuration = 0; lastBottleneck = nil
-        let loss = sample.measuredLoss
+        let loss = sample.measuredLoss, priorLoss = smoothedLoss
         if let loss { smoothedLoss = smoothedLoss.map { $0 + (loss - $0) * 0.3 } ?? loss }
-        if sample.sustainedDatagramPressure, sample.networkCondition == .congested {
+        var condition = sample.networkCondition
+        if sample.sustainedDatagramPressure, condition == .congested {
             // A first response must fit an in-place bitrate update. Keep the
             // existing probe/restore logic for a lossy hop insensitive to rate.
             let lossOnly = (sample.queueMilliseconds ?? 0) < 20 && (sample.deliveryMilliseconds ?? 0) < 80
-            if lossOnly, let loss, lossProbe != nil || loss <= toleratedLoss * 1.3 + 0.02 {
-                if case .change(let next) = judgeLoss(loss, received: sample.receivedMegabits, elapsed: elapsed, now: now) {
-                    return next
+            var trigger = loss, received = sample.receivedMegabits
+            if lossOnly {
+                // The trend's quarter-second buckets can straddle a stats
+                // boundary. A residual frame isn't a new loss measurement.
+                guard let loss else { lossEvidence = LossEvidence(); return nil }
+                let nearThreshold = priorLoss.map {
+                    $0 < MediaPathSample.corroboratedLoss && !Self.lossRose(loss, above: $0)
+                } ?? false
+                if lossProbe != nil || loss <= toleratedLoss * 1.3 + 0.02 {
+                    // Let judgeLoss finish the trial. Once loss is known to
+                    // be rate-independent, decoded video earns recovery time.
+                    condition = .healthy
+                } else if toleratedLoss > 0 || nearThreshold {
+                    // A noisy bucket above an established baseline is not a
+                    // new trend. Require fresh evidence as for coarse samples.
+                    lossEvidence.add(loss: loss, received: received, elapsed: elapsed)
+                    guard lossEvidence.duration + mediaPolicyTimeTolerance >= 2 else {
+                        healthyDuration = 0; activeDuration = 0; filledDuration = 0
+                        return nil
+                    }
+                    trigger = lossEvidence.loss; received = lossEvidence.received
+                    lossEvidence = LossEvidence()
+                } else if elapsed < 0.5, let priorLoss, priorLoss >= MediaPathSample.corroboratedLoss,
+                          loss < MediaPathSample.heavyLoss, let smoothedLoss {
+                    // Keep fast initial relief, but don't compare a full
+                    // trial against just the final short peak of a lossy
+                    // run. A clean baseline must not mask new congestion.
+                    trigger = min(loss, smoothedLoss)
                 }
-                return nil
             }
-            if now - lastChangeAt + mediaPolicyTimeTolerance >= 0.5, withinCeiling(effective) == effective,
+            if condition == .congested, now - lastChangeAt + mediaPolicyTimeTolerance >= 0.5, withinCeiling(effective) == effective,
                let lower = bitRates.last(where: { $0 < effective.megabits && Double($0) >= megabits(Self.minimumBitsPerPixel, for: effective) }) {
                 var next = effective
                 next.megabits = lower
                 let change = recommendReduction(next, adjustment: .network, now: now)
-                if lossOnly, let loss {
-                    lossProbe = LossProbe(trigger: loss, received: sample.receivedMegabits, restore: effective, settings: next)
+                if lossOnly, let trigger {
+                    lossProbe = LossProbe(trigger: trigger, received: received, restore: effective, settings: next)
                 }
                 return change
             }
         }
-        switch sample.networkCondition {
+        switch condition {
         case .severe?:
             congestedDuration = 0; lossEvidence = LossEvidence(); healthyDuration = 0; activeDuration = 0; filledDuration = 0
             return reduceLoad(for: .network, severe: true, now: now)
@@ -1346,6 +1371,10 @@ public struct MediaQualityPolicy: Sendable {
     }
 
     private enum LossVerdict { case tolerated, unproven, change(StreamSettings) }
+
+    private static func lossRose(_ loss: Double, above baseline: Double) -> Bool {
+        loss >= max(MediaPathSample.corroboratedLoss, baseline * 2 + 0.01)
+    }
 
     // Loss in a window without delay growth. Tolerated loss lets the window count as healthy; unproven
     // loss neither changes anything yet nor supports an upgrade.
@@ -1384,7 +1413,7 @@ public struct MediaQualityPolicy: Sendable {
             }
         }
         let onProbation = bitrateUpgradedAt != nil || pixelsUpgradedAt != nil
-        let risen = onProbation && loss >= max(MediaPathSample.corroboratedLoss, lossBeforeUpgrade * 2 + 0.01)
+        let risen = onProbation && Self.lossRose(loss, above: lossBeforeUpgrade)
         guard loss > toleratedLoss * 1.3 + 0.02, loss >= MediaPathSample.heavyLoss || risen else {
             lossEvidence = LossEvidence()
             return .tolerated
