@@ -416,6 +416,34 @@ func runMediaPathPolicyChecks() {
         _ = relayed.tick(now: 0)
         try check(relayed.tick(now: 2).isEmpty && relayed.probeID != nil, "Relay TLS setup inherited the direct-only deadline")
     }
+
+    run("Verified relay waits for the first TCP frame only while fresh pongs keep arriving") {
+        var path = MediaPathPolicy(capable: true, now: 0, initialProbeTimeout: 5)
+        _ = path.tick(now: 0)
+        guard let probe = path.probeID else { throw CheckFailure("Missing relay probe") }
+        var expired = path
+        expired.holdVerifiedProbeForFirstTCPFrame(id: UUID(), now: 4.9)
+        expired.holdVerifiedProbeForFirstTCPFrame(id: probe, now: 5)
+        try check(expired.tick(now: 5) == [.cancelProbe(id: probe)], "A mismatched or late pong resumed UDP")
+
+        path.holdVerifiedProbeForFirstTCPFrame(id: probe, now: 4.75)
+        try check(path.tick(now: 5.25).isEmpty && path.targetPath == .tcp, "A live candidate cancelled the first IDR")
+        var silent = path
+        try check(silent.tick(now: 5.75) == [.cancelProbe(id: probe)], "A silent candidate outlived its last pong")
+        var paused = path
+        _ = paused.setPaused(true, now: 5.3)
+        paused.holdVerifiedProbeForFirstTCPFrame(id: probe, now: 5.4)
+        _ = paused.setPaused(false, now: 6)
+        try check(paused.probeID != probe && paused.probeSucceeded(id: probe, now: 6.1).isEmpty,
+                  "An old candidate survived pause and resume")
+
+        path.holdVerifiedProbeForFirstTCPFrame(id: probe, now: 5.5)
+        _ = path.mediaBecameUsable(epoch: path.epoch, path: .tcp, now: 6.1)
+        let actions = path.probeSucceeded(id: probe, now: 6.2)
+        try check(actions == [.cancelProbe(id: probe), .selectPath(.udp, epoch: path.epoch, reason: .initialProbe)],
+                  "A healthy relay expired while TCP was delivering its first IDR")
+    }
+
     run("Legacy TCP never probes or changes quality through media-path actions") {
         var policy = MediaPathPolicy(capable: false, now: 0)
         try check(policy.tick(now: 0).isEmpty && policy.tick(now: 60).isEmpty, "Legacy peer was probed")

@@ -379,6 +379,15 @@ public struct MediaPathPolicy: Sendable {
         return []
     }
 
+    // The relay answered on time, but promoting it would cancel the first
+    // reliable picture. Only a fresh authenticated pong keeps this candidate
+    // alive while that transaction finishes. Never revive an expired probe.
+    package mutating func holdVerifiedProbeForFirstTCPFrame(id: UUID, now: TimeInterval) {
+        guard accept(now), !paused, phase == .probingUDP, id == probeID,
+              let deadline = probeDeadline, now < deadline else { return }
+        probeDeadline = max(deadline, now + 1)
+    }
+
     public mutating func probeSucceeded(id: UUID, now: TimeInterval) -> [MediaPathAction] {
         guard accept(now), !paused, id == probeID, let deadline = probeDeadline, now < deadline else { return [] }
         let initial = phase == .probingUDP

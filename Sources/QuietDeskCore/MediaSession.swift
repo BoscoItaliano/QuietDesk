@@ -1715,7 +1715,12 @@ public final class MediaSession: @unchecked Sendable {
         if side == .viewer {
             if receivedPong { policy.receivedPong(epoch: policy.epoch, now: mediaTime) }
             // Selecting UDP aborts an in-flight transaction. Finish the first reliable IDR first.
-            if initialDatagramRelayed, active == nil, transaction?.path == .tcp { return }
+            if initialDatagramRelayed, active == nil, transaction?.path == .tcp {
+                if receivedPong, let probe = policy.probeID {
+                    policy.holdVerifiedProbeForFirstTCPFrame(id: probe, now: mediaTime)
+                }
+                return
+            }
             if let probe = policy.probeID { handleActions(policy.probeSucceeded(id: probe, now: mediaTime)) }
         }
     }
