@@ -1006,7 +1006,7 @@ public final class MobileViewerSession: ObservableObject {
         chroma: VideoChromaSubsampling? = nil,
         presetID: String? = nil
     ) throws {
-        guard hostSupportsLiveSettings, let peer = controlPeer, var videoTuning = tuning else { return }
+        guard hostSupportsLiveSettings, let peer = controlPeer, var videoTuning = tuning, videoTuning.viewAllowed else { return }
         try videoTuning.choose(settings)
         if let codec {
             if codec == .hevc && supportsHEVC && VideoDecoder.hardwareHEVCAvailable {
@@ -1776,6 +1776,7 @@ public final class MobileViewerSession: ObservableObject {
                 self.refreshCollaboration()
                 if removed.contains(.input) { self.releaseAllInputs() }
                 if removed.contains(.filesToViewer) { self.respondToFileOffer(accept: false) }
+                self.videoViewPermissionChanged()
             }
             #if os(iOS)
             terminal.register(extensions, allowed: { [weak self] in self?.canUseTerminal == true }) { [weak peer] payload in
@@ -2548,8 +2549,27 @@ public final class MobileViewerSession: ObservableObject {
         if let request { try? sendQualityRequest(request, via: peer) }
     }
 
+    private func videoViewPermissionChanged() {
+        let allowed = sessionTools.allows(.view)
+        guard tuning?.setViewAllowed(allowed) == true else { return }
+        if !allowed {
+            queuedQualityPresetID = nil
+            if pendingCursorRequestID != nil {
+                pendingCursorRequestID = nil
+                cursorRequested = false
+            }
+            return
+        }
+        if hostSupportsLiveSettings, let peer = controlPeer, let request = tuning?.nextRequest() {
+            do { try sendQualityRequest(request, via: peer) }
+            catch { peer.close(error.localizedDescription) }
+        } else {
+            requestIndependentCursorIfNeeded()
+        }
+    }
+
     private func requestIndependentCursorIfNeeded() {
-        guard hostSupportsIndependentCursor,
+        guard hostSupportsIndependentCursor, sessionTools.snapshot?.permissions.contains(.view) != false,
               !cursorRequested,
               tuning?.pending == nil,
               let peer = controlPeer else {

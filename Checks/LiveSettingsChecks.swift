@@ -31,6 +31,47 @@ func runLiveSettingsChecks() {
         try check(MessageKind.inputStatus.rawValue == 10 && MessageKind.clipboardCancel.rawValue == 17 && Wire.version == 1, "Legacy wire values changed")
     }
 
+    run("Withdrawing view retires in-flight quality and restores only the latest route budget") {
+        var tuning = try VideoTuningSession(applied: initial, preferred: medium, supportsInPlaceBitrate: true)
+        var quality = try MediaQualityPolicy(hostDefault: medium, applied: initial.settings, now: 0)
+        tuning.chooseInitialCursor(requestID: UUID(), enabled: true)
+        guard let old = tuning.nextRequest() else { throw CheckFailure("Missing request before withdrawal") }
+        try check(tuning.setViewAllowed(false) && !tuning.setViewAllowed(false), "Repeated withdrawal changed state")
+        try check(tuning.pending == nil && tuning.nextRequest() == nil && tuning.initialConfirmationRequest() == nil,
+                  "Requests continued without view permission")
+        try check(try !tuning.receive(.init(id: old.id, state: state(medium))), "Withdrawn reply changed the stream")
+        _ = quality.setRouteBitrateLimit(1, subMegabitKbps: 780, now: 1)
+        _ = quality.setRouteBitrateLimit(1, subMegabitKbps: 195, now: 2)
+        quality.rejectPending(now: 2)
+        try check(tuning.setViewAllowed(true) && !tuning.setViewAllowed(true), "Repeated grant changed state")
+        try quality.constrainNextRequest(&tuning)
+        guard let next = tuning.nextRequest() else { throw CheckFailure("Latest budget was never requested") }
+        try check(next.id != old.id && next.settings.videoKbps == 195 && next.cursorRequestID == nil &&
+                  next.independentCursor == nil && tuning.nextRequest() == nil, "Stale or duplicate request")
+        try check(try !tuning.receive(.init(id: old.id, state: state(medium))) && tuning.pending?.id == next.id,
+                  "A late result displaced the current request")
+        try check(try tuning.receive(.init(id: next.id, state: state(next.settings))) && tuning.nextRequest() == nil,
+                  "Restored settings were not confirmed exactly once")
+    }
+
+    run("View restoration reconfirms a lost initial request but leaves an idle stream alone") {
+        var tuning = try VideoTuningSession(applied: initial)
+        tuning.setViewAllowed(false)
+        tuning.setViewAllowed(true)
+        try check(tuning.nextRequest() == nil, "An idle permission change reconfigured the host")
+        guard let old = tuning.initialConfirmationRequest() else { throw CheckFailure("No initial request") }
+        tuning.setViewAllowed(false)
+        tuning.setViewAllowed(true)
+        guard let fresh = tuning.nextRequest() else { throw CheckFailure("Missing confirmation after permission change") }
+        try check(fresh.id != old.id && fresh.settings == old.settings, "Lost request ID was reused")
+        try check(try tuning.receive(.init(id: fresh.id, state: initial)) && tuning.nextRequest() == nil, "Repeated confirmation")
+        tuning.setViewAllowed(false)
+        tuning.chooseViewport(VideoViewport(width: 1280, height: 720))
+        try check(tuning.nextRequest() == nil, "A viewport update escaped while viewing was withdrawn")
+        tuning.setViewAllowed(true)
+        try check(tuning.nextRequest()?.viewport == VideoViewport(width: 1280, height: 720), "Restored viewport missing")
+    }
+
     run("The optional viewport bounds both encoded axes with even pixels") {
         let viewport = VideoViewport(width: 1101, height: 700)
         let request = StreamSettingsRequest(settings: high, viewport: viewport)

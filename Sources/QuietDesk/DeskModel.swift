@@ -6629,7 +6629,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func applyAutomaticMediaSettings(_ settings: StreamSettings) {
-        guard connected, supportsLiveSettings, var tuning = videoTuning,
+        guard viewerMayTuneVideo, var tuning = videoTuning,
               tuning.pending == nil, tuning.desired == tuning.applied.settings, tuning.desiredChroma == tuning.appliedChroma else {
             viewerSession.mediaQuality?.rejectPending(now: SessionClock.now)
             return
@@ -6644,7 +6644,7 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func sendCursorRequest() {
-        guard mode == .viewer, connected, supportsIndependentCursor, let peer,
+        guard mode == .viewer, connected, viewerMayViewVideo, supportsIndependentCursor, let peer,
               viewerSession.mediaCommitted, viewerSession.cursorRequestID == nil,
               viewerSession.cursorConfigured || videoTuning?.pending == nil else { return }
         let viewer = viewerSession, id = UUID()
@@ -7409,6 +7409,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 if removed.contains(.input) || !self.effectiveViewerCanControl { self.canvas.releaseControl() }
                 self.refreshViewerControl()
                 if self.viewerMayViewVideo { self.sendNextSessionPause() }
+                self.videoViewPermissionChanged()
                 self.objectWillChange.send()
             })
         }
@@ -10337,7 +10338,34 @@ final class DeskModel: ObservableObject, Identifiable {
         sendNextVideoSettings()
     }
 
-    private func sendNextVideoSettings() {
+    private func videoViewPermissionChanged() {
+        let viewer = viewerSession
+        let allowed = viewerMayViewVideo
+        guard videoTuning?.setViewAllowed(allowed) == true else { return }
+        if !allowed {
+            viewer.videoRequestTimeout?.cancel()
+            viewer.videoDebounceTask?.cancel()
+            viewer.pendingVideoPreferenceCanSave = false
+            viewer.pendingPreset = nil
+            viewer.manualVideoChoice = nil
+            if viewer.mediaQuality?.pending != nil { viewer.mediaQuality?.rejectPending(now: SessionClock.now) }
+            viewer.automaticVideoSettings = nil
+            viewer.automaticVideoAdjustment = nil
+            if viewer.cursorRequestID != nil {
+                viewer.cursorTimeout?.cancel()
+                viewer.cursorRequestID = nil
+                viewer.cursorConfigured = false
+            }
+            return
+        }
+        // Recheck any ticket or route changes before sending a fresh request.
+        sendNextVideoSettings(allowSavingChoice: false)
+        // The viewport timer may have expired before the first request was sent.
+        if viewer.expectsInitialVideoConfirmation { sendInitialVideoConfirmationIfNeeded() }
+        if !viewer.cursorConfigured { sendCursorRequest() }
+    }
+
+    private func sendNextVideoSettings(allowSavingChoice: Bool = true) {
         guard viewerMayTuneVideo, let peer, var tuning = videoTuning else { return }
         let original = tuning.desired
         do {
@@ -10367,7 +10395,7 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         guard var request = tuning.nextRequest() else {
             // A tighter ticket can turn a debounced manual change into a no-op.
-            if tuning.pending == nil, let manual = viewerSession.manualVideoChoice,
+            if allowSavingChoice, tuning.pending == nil, let manual = viewerSession.manualVideoChoice,
                tuning.desired == tuning.applied.settings, viewerQualityPolicy.maySaveCurrentChoice {
                 confirmVideoChoice(manual, tuning: tuning)
                 viewerSession.manualVideoChoice = nil
@@ -10384,7 +10412,7 @@ final class DeskModel: ObservableObject, Identifiable {
         videoTuning = tuning
         let viewportOnly = request.viewport != tuning.appliedViewport && tuning.applied.settings == request.settings
             && tuning.appliedCodec == tuning.desiredCodec && tuning.appliedChroma == tuning.desiredChroma
-        viewerSession.pendingVideoPreferenceCanSave = viewerQualityPolicy.maySaveCurrentChoice
+        viewerSession.pendingVideoPreferenceCanSave = allowSavingChoice && viewerQualityPolicy.maySaveCurrentChoice
             && viewerSession.automaticVideoSettings != request.settings
             && (!viewportOnly || viewerSession.selectedPreset != savedVideoPreset)
         videoSettingsStatus = "正在应用：\(request.settings.summary)"
@@ -10451,6 +10479,7 @@ final class DeskModel: ObservableObject, Identifiable {
         viewerSession.pendingVideoUsesPresetCeiling = viewerSession.selectedPreset != nil
         do { peer.send(try Wire.json(.streamSettingsRequest, request)) }
         catch { videoSettingsStatus = error.localizedDescription; peer.close(error.localizedDescription); return }
+        viewerSession.expectsInitialVideoConfirmation = false
         viewerSession.videoRequestTimeout?.cancel()
         let viewer = viewerSession
         viewer.videoRequestTimeout = Task { [weak self, weak peer, weak viewer] in

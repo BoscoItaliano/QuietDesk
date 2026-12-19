@@ -136,6 +136,8 @@ public struct VideoTuningSession {
     public private(set) var appliedViewport: VideoViewport?
     public private(set) var desiredViewport: VideoViewport?
     private var pendingInitialCursor: (requestID: UUID, enabled: Bool)?
+    public private(set) var viewAllowed = true
+    private var needsConfirmation = false
     public private(set) var acceptsMain10PQ = false
     public private(set) var colorPreferenceChanged = false
     private let supportsInPlaceBitrate: Bool
@@ -182,14 +184,28 @@ public struct VideoTuningSession {
     public mutating func chooseInitialCursor(requestID: UUID, enabled: Bool) {
         pendingInitialCursor = (requestID, enabled)
     }
+    /// A host may discard settings while viewing is withdrawn. Retire the
+    /// request ID so a late reply cannot complete the next permission epoch.
+    /// Keep the latest choice and let the caller apply any new route limits.
+    @discardableResult
+    public mutating func setViewAllowed(_ allowed: Bool) -> Bool {
+        guard allowed != viewAllowed else { return false }
+        viewAllowed = allowed
+        if !allowed {
+            needsConfirmation = needsConfirmation || pending != nil || pendingInitialCursor != nil
+            pending = nil
+            pendingInitialCursor = nil
+        }
+        return true
+    }
     public mutating func acceptMain10PQ(_ enabled: Bool) {
         guard acceptsMain10PQ != enabled else { return }
         acceptsMain10PQ = enabled
         colorPreferenceChanged = true
     }
     public mutating func nextRequest() -> StreamSettingsRequest? {
-        guard pending == nil,
-              desired != applied.settings || desiredCodec != appliedCodec || desiredChroma != appliedChroma
+        guard viewAllowed, pending == nil,
+              needsConfirmation || desired != applied.settings || desiredCodec != appliedCodec || desiredChroma != appliedChroma
                 || desiredViewport != appliedViewport || colorPreferenceChanged else {
             return nil
         }
@@ -197,11 +213,12 @@ public struct VideoTuningSession {
     }
     /// Confirms initial settings to a host awaiting single-start negotiation even when desired matches hello.
     public mutating func initialConfirmationRequest() -> StreamSettingsRequest? {
-        guard pending == nil else { return nil }
+        guard viewAllowed, pending == nil else { return nil }
         if let request = nextRequest() { return request }
         return makeRequest()
     }
     private mutating func makeRequest() -> StreamSettingsRequest {
+        needsConfirmation = false
         // H.264 / 4:2:0 on both sides keeps the request exactly as older hosts know it.
         let effectiveChroma: VideoChromaSubsampling = desiredCodec == .hevc ? desiredChroma : .yuv420
         let initialCursor = pendingInitialCursor
