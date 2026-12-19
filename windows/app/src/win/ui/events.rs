@@ -396,6 +396,9 @@ impl Main {
 
     pub(super) fn remember_viewer(&mut self, window: usize, host: canvas::ConnectedHost) {
         let mut selection = self.selected().map(|index| self.settings.connections[index].clone());
+        let managed_selection = (self.workspace.page() == Page::ManageRecords)
+            .then(|| self.table_selection().and_then(|idx| self.settings.connections.get(idx).cloned()))
+            .flatten();
         let Some(history) = self.viewers.iter_mut().find_map(|(viewer, history)| (viewer.window.0 as usize == window).then_some(history.as_mut()).flatten())
         else {
             return;
@@ -437,6 +440,7 @@ impl Main {
                 }
                 history.confirmed = true;
                 self.refresh_recent(selection.as_ref());
+                self.restore_managed_table_selection(managed_selection.as_ref());
             }
             return;
         }
@@ -479,5 +483,19 @@ impl Main {
             selection = Some(history.connection.clone());
         }
         self.refresh_recent(selection.as_ref());
+        self.restore_managed_table_selection(managed_selection.as_ref());
+    }
+
+    fn restore_managed_table_selection(&self, wanted: Option<&Connection>) {
+        if self.workspace.page() != Page::ManageRecords {
+            return;
+        }
+        let Some(wanted) = wanted else { return };
+        let Some(record_idx) = self.settings.connections.iter().position(|conn| same_saved_record(conn, wanted)) else { return };
+        let row = self.table_records.borrow().iter().position(|&idx| idx == record_idx);
+        if row.is_some() {
+            device_table::select(self.item(DEVICE_TABLE), row);
+            self.set_record_actions_enabled(true);
+        }
     }
 }

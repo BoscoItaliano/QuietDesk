@@ -430,12 +430,14 @@ impl Main {
             .map(|(index, connection)| (index, device_display_name(&connection.name), connection.endpoint_label(), connection.route_label()))
             .collect::<Vec<_>>();
         let table = self.item(DEVICE_TABLE);
+        let preserved = managing.then(|| self.table_selection()).flatten();
+        let row_indices: Vec<usize> = rows.iter().map(|(index, ..)| *index).collect();
         if let Err(error) = device_table::replace(table, rows.iter().map(|(_, name, endpoint, route)| (name.as_str(), endpoint.as_str(), *route))) {
             log::warn!("could not refresh device table: {error}");
         }
-        let selected_row = self.selected().and_then(|index| rows.iter().position(|(row, ..)| *row == index));
+        let selected_row = crate::home_layout::resolve_device_table_row(managing, preserved, self.selected(), &row_indices);
         device_table::select(table, selected_row);
-        self.table_records.replace(rows.iter().map(|(index, ..)| *index).collect());
+        self.table_records.replace(row_indices);
         self.workspace.show_devices(rows.len(), total, !query.is_empty());
         let (count, recent, all) = if english() {
             (format!("{total} saved · {} shown", rows.len()), format!("Recent ({})", total.min(3)), format!("All ({total})"))

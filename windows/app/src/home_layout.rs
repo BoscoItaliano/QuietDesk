@@ -16,6 +16,22 @@ pub(crate) fn workspace_dpi_for_minimum(native: u32, width: i32, height: i32, mi
     if available >= native { native } else { (available / 12 * 12).max(84).min(native) }
 }
 
+/// Resolves which row in `row_indices` should be selected after replacing the device table.
+/// On `ManageRecords`, preserves the user's current `table_selection` whenever that record still exists,
+/// falling back to `detail_selection` only when `table_selection` is absent or stale.
+pub(crate) fn resolve_device_table_row(
+    managing: bool,
+    table_selection: Option<usize>,
+    detail_selection: Option<usize>,
+    row_indices: &[usize],
+) -> Option<usize> {
+    let find_row = |record_idx: usize| row_indices.iter().position(|&row| row == record_idx);
+    if managing && let Some(row) = table_selection.and_then(find_row) {
+        return Some(row);
+    }
+    detail_selection.and_then(find_row)
+}
+
 pub(crate) struct HomeGrid {
     extra: i32,
     origin: i32,
@@ -181,5 +197,17 @@ mod tests {
                 assert_eq!(end, width - margin);
             }
         }
+    }
+
+    #[test]
+    fn manage_records_refresh_preserves_table_selection_and_falls_back_when_removed() {
+        let rows = [0usize, 1, 2];
+        // User selected row 1 in ManageRecords while detail_selection is still Some(0): must stay Some(1).
+        assert_eq!(resolve_device_table_row(true, Some(1), Some(0), &rows), Some(1));
+        // On non-ManageRecords pages, detail_selection drives the table row.
+        assert_eq!(resolve_device_table_row(false, Some(1), Some(0), &rows), Some(0));
+        // If record 2 was removed, falls back cleanly to detail_selection or None.
+        assert_eq!(resolve_device_table_row(true, Some(2), Some(0), &[0, 1]), Some(0));
+        assert_eq!(resolve_device_table_row(true, Some(2), None, &[0, 1]), None);
     }
 }
