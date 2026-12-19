@@ -2252,6 +2252,13 @@ public final class MobileViewerSession: ObservableObject {
                     media.onAudioPacket = { [audioPlayer = self.audioPlayer] packet in
                         audioPlayer.push(packet)
                     }
+                    media.onVideoConfirmed = { [weak self] frame, receivedAt in
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self, self.attemptGeneration == generation, !frame.packet.isScrollPatch else { return }
+                            self.sessionTools.record(frame.packet, stream: frame.header.stream,
+                                                     frameID: frame.header.frameID, receivedAt: receivedAt)
+                        }
+                    }
                     media.onVideo = { [weak self] frame, ack in
                         let receivedAt = SessionClock.uptime
                         frameMailbox.received(frame.packet, connection: frameToken)
@@ -2273,8 +2280,6 @@ public final class MobileViewerSession: ObservableObject {
                                 Task { @MainActor [weak self] in
                                     guard let self, self.attemptGeneration == generation else { return }
                                     self.didDecodeVideo(width: w, height: h, codec: frame.packet.codec, receivedAt: receivedAt)
-                                    self.sessionTools.record(frame.packet, stream: frame.header.stream,
-                                                             frameID: frame.header.frameID, receivedAt: receivedAt)
                                 }
                             case .failure(let error):
                                 ack(false)

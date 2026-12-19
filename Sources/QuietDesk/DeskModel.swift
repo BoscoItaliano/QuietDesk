@@ -6281,24 +6281,21 @@ final class DeskModel: ObservableObject, Identifiable {
         channel.configureReliableData { [weak media] in media?.sendReliableData($0) }
         renderer.reportDecodeTime { [weak media] milliseconds in media?.recordComputeTiming(decodeMilliseconds: milliseconds) }
         let export = connectionDiagnostics?.anonymousExport
-        media.onVideo = { [weak self, weak renderer, weak viewer] frame, completion in
-            let receivedAt = SessionClock.uptime
+        media.onVideo = { [weak renderer] frame, completion in
             guard let renderer else { completion(false); return }
             channel.mediaFrameReceived(frame.header)
-            renderer.receive(frame) { succeeded in
-                if succeeded, channel.recordFrame() {
-                    if frame.header.isIDR { export?.update { $0.codec = frame.packet.codec } }
-                    DispatchQueue.main.async { [weak self, weak viewer] in
-                        if let self, let viewer, self.viewerSession === viewer, frame.header.isIDR {
-                            self.recordObservedAV1Codec(frame.packet.codec)
-                        }
-                        if !frame.packet.isScrollPatch {
-                            viewer?.tools.record(frame.packet, stream: frame.header.stream,
-                                                 frameID: frame.header.frameID, receivedAt: receivedAt)
-                        }
-                    }
+            renderer.receive(frame, completion: completion)
+        }
+        media.onVideoConfirmed = { [weak self, weak viewer] frame, receivedAt in
+            guard channel.recordFrame() else { return }
+            if frame.header.isIDR { export?.update { $0.codec = frame.packet.codec } }
+            DispatchQueue.main.async { [weak self, weak viewer] in
+                guard let self, let viewer, self.viewerSession === viewer else { return }
+                if frame.header.isIDR { self.recordObservedAV1Codec(frame.packet.codec) }
+                if !frame.packet.isScrollPatch {
+                    viewer.tools.record(frame.packet, stream: frame.header.stream,
+                                        frameID: frame.header.frameID, receivedAt: receivedAt)
                 }
-                completion(succeeded)
             }
         }
         media.onCommitStream = { [weak self, weak viewer, weak renderer] stream, _ in

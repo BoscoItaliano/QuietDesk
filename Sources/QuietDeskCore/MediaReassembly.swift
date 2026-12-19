@@ -192,6 +192,7 @@ public final class MediaFrameReassembler {
         var fecBlocks: [Int: FECBlock] = [:]
         var frame: MediaFrame?
         var completedAt: TimeInterval?
+        var onConfirmed: (() -> Void)?
 
         init(_ fragment: MediaFragment, now: TimeInterval) {
             header = fragment.header
@@ -963,20 +964,30 @@ public final class MediaFrameReassembler {
 
     // decoded is cumulative only because frames are offered and retired in reference order.
     public func decoded(_ header: MediaFrameHeader, success: Bool) -> [MediaReceiveEvent] {
-        guard header.stream == stream, !requiresRecovery, inFlightDecodes.contains(header) else { return [] }
+        decoded(header, success: success, onConfirmed: nil)
+    }
+
+    package func decoded(_ header: MediaFrameHeader, success: Bool, onConfirmed: (() -> Void)?) -> [MediaReceiveEvent] {
+        guard header.stream == stream, !requiresRecovery, inFlightDecodes.contains(header),
+              !completedDecodes.contains(header) else { return [] }
         let now = currentTime()
         guard success else { return invalidate(at: header) }
         var events = expire(at: now)
         guard !requiresRecovery else { return events }
         completedDecodes.insert(header)
+        // Keep callbacks on the bounded assembly itself. Expiry, stream
+        // replacement and failed predecessors discard them with the chain.
+        assemblies[header.frameID]?.onConfirmed = onConfirmed
         var newestConfirmed: MediaFrameHeader?
         while let head = inFlightDecodes.first, completedDecodes.remove(head) != nil {
             inFlightDecodes.removeFirst()
-            if let removed = assemblies.removeValue(forKey: head.frameID) { bufferedBytes -= removed.totalBytes }
+            let removed = assemblies.removeValue(forKey: head.frameID)
+            if let removed { bufferedBytes -= removed.totalBytes }
             waitingForFirstIDR = false
             lastDecoded = head
             newestConfirmed = head
             expectedFrameID += 1
+            removed?.onConfirmed?()
         }
         if let newestConfirmed {
             lastAcknowledgementAt = now

@@ -1014,6 +1014,48 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
                     "Final pipelined decode did not release buffered bytes")
     }
 
+    run("Recording confirmations follow the reference chain once across every three-decode permutation") {
+        let time = MediaCheckClock()
+        let limits = MediaBufferLimits(maximumFrames: 8, completedFrameTimeToLive: 5, maximumConcurrentDecodes: 3)
+        let frames = try (1...4).map { try frame(UInt64($0), idr: $0 == 1) }
+        func prepared() throws -> MediaFrameReassembler {
+            let receiver = try MediaFrameReassembler(stream: stream, limits: limits, clock: { time.now })
+            _ = try receiver.receive(frames[0])
+            _ = receiver.decoded(frames[0].header, success: true)
+            for packet in frames.dropFirst() { _ = try receiver.receive(packet) }
+            return receiver
+        }
+        for order in [[2, 3, 4], [2, 4, 3], [3, 2, 4], [3, 4, 2], [4, 2, 3], [4, 3, 2]] {
+            let receiver = try prepared()
+            var written = [Int]()
+            var finished = Set<Int>()
+            for id in order {
+                finished.insert(id)
+                let header = frames[id - 1].header
+                _ = receiver.decoded(header, success: true) { written.append(id) }
+                _ = receiver.decoded(header, success: false) { written.append(-id) }
+                let expected = (2...4).prefix { finished.contains($0) }
+                try require(written == Array(expected) && !receiver.requiresRecovery,
+                            "Decode order \(order) published \(written) after \(id)")
+            }
+            try require(receiver.bufferedBytes == 0, "Retired confirmations held media bytes")
+        }
+        for reason in ["failure", "epoch", "expiry"] {
+            let receiver = try prepared()
+            var published = false
+            _ = receiver.decoded(frames[2].header, success: true) { published = true }
+            switch reason {
+            case "failure": _ = receiver.decoded(frames[1].header, success: false)
+            case "epoch": receiver.replaceStream(nextStream)
+            default:
+                time.now += 5.1
+                _ = receiver.poll()
+            }
+            _ = receiver.decoded(frames[1].header, success: true) { published = true }
+            try require(!published && receiver.bufferedBytes == 0, "Recording crossed a retired chain after \(reason)")
+        }
+    }
+
     run("Complete frames and reassembly acknowledgements cannot extend a stalled decoder indefinitely") {
         let time = MediaCheckClock()
         let limits = MediaBufferLimits(completedFrameTimeToLive: 5)

@@ -13,6 +13,7 @@ final class SessionMovie {
     private let format: CMFormatDescription
     private let samples: VideoSamples
     private var lastPTS = CMTime.invalid
+    private var lastSampleTime: TimeInterval?
     private var lastFrame: UInt64?
     private var needsKeyframe = true
 
@@ -63,10 +64,15 @@ final class SessionMovie {
         let sample = try samples.sample(for: packet)
         guard let currentFormat = CMSampleBufferGetFormatDescription(sample),
               CMFormatDescriptionEqual(format, otherFormatDescription: currentFormat) else { return .newFormat }
-        let pts = CMTime(seconds: max(0, time - startedAt), preferredTimescale: Self.mediaTimescale)
-        guard !lastPTS.isValid || pts > lastPTS else {
-            needsKeyframe = true
-            return .skipped
+        var pts = CMTime(seconds: max(0, time - startedAt), preferredTimescale: Self.mediaTimescale)
+        if lastPTS.isValid, pts <= lastPTS {
+            // A burst released after a repair may produce several consecutive
+            // frames within a single movie tick. Never mask a real time reversal.
+            guard frameID != nil, let lastSampleTime, time >= lastSampleTime else {
+                needsKeyframe = true
+                return .skipped
+            }
+            pts = CMTimeAdd(lastPTS, CMTime(value: 1, timescale: Self.mediaTimescale))
         }
         var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: pts, decodeTimeStamp: .invalid)
         var timedSample: CMSampleBuffer?
@@ -76,6 +82,7 @@ final class SessionMovie {
         guard status == noErr, let timedSample else { throw DeskError.system("无法设置录制帧时间", status) }
         guard input.append(timedSample) else { throw writer.error ?? DeskError.invalid("无法写入视频帧") }
         lastPTS = pts
+        lastSampleTime = time
         needsKeyframe = false
         return .written
     }

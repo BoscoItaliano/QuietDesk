@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import VideoToolbox
 @testable import QuietDeskCore
@@ -103,7 +104,48 @@ private func decode(_ packet: VideoPacket, using decoder: VideoDecoder) throws -
 
 @main
 private struct VideoSampleChecks {
-    static func main() {
+    @MainActor
+    private static func checkRecordingBurst() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let packets = try encodedPackets(framesPerSecond: 60, count: 5)
+        let movie = try SessionMovie(directory: directory, packet: packets[0], at: 1)
+        for i in 0..<3 {
+            try require(try movie.append(packets[i], frameID: UInt64(i + 1), at: 1) == .written,
+                        "Frames delivered in a single movie tick lost their dependency chain")
+        }
+        try require(try movie.append(packets[2], frameID: 3, at: 1.01) == .skipped,
+                    "A duplicate was recorded with a new timestamp")
+        try require(try movie.append(packets[3], frameID: 4, at: 0.99) == .skipped,
+                    "A true time reversal was recorded")
+        try require(try movie.append(packets[4], frameID: 5, at: 1.02) == .skipped,
+                    "Recording resumed without a new keyframe")
+        try require(try movie.append(packets[0], frameID: 6, at: 1.03) == .written,
+                    "A fresh keyframe did not recover recording")
+        try require(try movie.append(packets[2], frameID: 8, at: 1.04) == .skipped,
+                    "A missing frame did not break the recording chain")
+        guard let url = try await movie.finish() else { throw SampleCheckFailure("No recording") }
+        let asset = AVURLAsset(url: url)
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else {
+            throw SampleCheckFailure("No video track")
+        }
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+        ])
+        reader.add(output)
+        try require(reader.startReading(), "Recording could not be opened")
+        var timestamps = [CMTime]()
+        while let sample = output.copyNextSampleBuffer() {
+            try require(sample.imageBuffer != nil, "Recording returned an undecodable frame")
+            timestamps.append(sample.presentationTimeStamp)
+        }
+        try require(reader.status == .completed && timestamps.count == 4 &&
+                    zip(timestamps, timestamps.dropFirst()).allSatisfy { $0 < $1 },
+                    "Recording lost samples or time order: \(timestamps)")
+    }
+
+    static func main() async {
         var passed = 0, failed = 0
         func run(_ name: String, _ body: () throws -> Void) {
             do { try body(); passed += 1; print("PASS \(name)") }
@@ -668,6 +710,9 @@ private struct VideoSampleChecks {
                         "HEVC 4:4:4 packets did not decode to 444v: \(formats)")
         }
 
+        let recording = "Recording preserves coalesced frame timestamps but rejects duplicates, gaps and time reversals"
+        do { try await checkRecordingBurst(); passed += 1; print("PASS \(recording)") }
+        catch { failed += 1; print("FAIL \(recording): \(error)") }
         print("Video sample checks: \(passed) passed, \(failed) failed")
         if failed != 0 { exit(1) }
     }

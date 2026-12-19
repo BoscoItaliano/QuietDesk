@@ -122,6 +122,9 @@ public final class MediaSession: @unchecked Sendable {
     public static let maximumTCPAudioFallbackPendingBytes = 512 * 1024
     public var diagnostics: PerformanceDiagnostics?
     public var onVideo: ((MediaFrame, @escaping (Bool) -> Void) -> Void)?
+    /// Successful decodes in reference order, with the original delivery time
+    /// for recording consent and sample timing. Display need not wait for this.
+    public var onVideoConfirmed: ((MediaFrame, TimeInterval) -> Void)?
     public var onCommitStream: ((MediaStreamID, VideoPacket) -> Void)?
     public var onReceiveFrameWindow: ((Int?) -> Void)?
     public var onPrepareRecovery: ((@escaping (Bool) -> Void) -> Void)?
@@ -2205,6 +2208,7 @@ public final class MediaSession: @unchecked Sendable {
                     continue
                 }
                 guard decoding.insert(frame.header).inserted else { continue }
+                let receivedAt = SessionClock.uptime
                 onVideo(frame) { [weak self] success in
                     self?.queue.async { [weak self] in
                         guard let self, !self.stopped, self.expectedStream == frame.header.stream,
@@ -2217,7 +2221,9 @@ public final class MediaSession: @unchecked Sendable {
                             self.sampleFrames += 1
                         }
                         if !success { self.reportReduction(.decoder) }
-                        self.handleReceiveEvents(self.receiver?.decoded(frame.header, success: success) ?? [], decoderFailure: !success)
+                        let confirmed = self.onVideoConfirmed.map { notify in { notify(frame, receivedAt) } }
+                        let events = self.receiver?.decoded(frame.header, success: success, onConfirmed: confirmed) ?? []
+                        self.handleReceiveEvents(events, decoderFailure: !success)
                         if !success, self.transaction?.stream == frame.header.stream {
                             self.abortTransaction(retry: true)
                             return
