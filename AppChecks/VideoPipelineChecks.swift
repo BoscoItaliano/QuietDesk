@@ -1709,6 +1709,12 @@ private struct VideoPipelineChecks {
                         "A dropped/in-flight reference became a patch")
             guard let patch = pipeline.submit(first, sequence: 3, completed: 2, shift: -48, frameBudget: 16_000)
             else { throw VideoCheckFailure("Consecutive reference rejected") }
+            var transient = ScreenScrollPatchEncoder()
+            _ = transient.submit(first, sequence: 1, completed: 0, shift: 48, frameBudget: 30)
+            try require(transient.submit(next, sequence: 2, completed: 1, shift: 48, frameBudget: 30) == nil,
+                        "Expected transient over-budget patch miss")
+            try require(transient.submit(first, sequence: 3, completed: 2, shift: -48, frameBudget: 16_000) != nil,
+                        "Single transient dense frame permanently exhausted scroll patch encoder")
             let data = patch.encode(sequence: 3)
             try require(ScreenScrollPatch.make(previous: first, current: next, shift: 48, budget: 19) == nil,
                         "Used an oversized patch instead of HEVC")
@@ -1892,6 +1898,30 @@ private struct VideoPipelineChecks {
                 }
                 let stopped = try next(8, 288)
                 try require(stopped == nil && control.patchHint == nil, "Stop retained a temporary limit")
+            }
+
+            var ditherControl = ScreenScrollRateControl()
+            let ditherSettings = StreamSettings(longestEdge: 1920, framesPerSecond: 60, megabits: 15)
+            for step in 0..<3 {
+                let dithered = try scrollingPixels(offset: step * 28, width: 1920, height: 1080)
+                if step > 0 {
+                    CVPixelBufferLockBaseAddress(dithered, [])
+                    let y = CVPixelBufferGetBaseAddressOfPlane(dithered, 0)!.assumingMemoryBound(to: UInt8.self)
+                    let pitch = CVPixelBufferGetBytesPerRowOfPlane(dithered, 0)
+                    for row in stride(from: 0, to: 1080, by: 11) {
+                        for x in 0..<1920 {
+                            let v = Int(y[row * pitch + x])
+                            y[row * pitch + x] = UInt8(clamping: v + ((row + step) % 2 == 0 ? 1 : -1))
+                        }
+                    }
+                    CVPixelBufferUnlockBaseAddress(dithered, [])
+                }
+                let capped = ditherControl.limit(for: dithered, at: Double(step) / 60, settings: ditherSettings,
+                                                 codec: .hevc, previousFrameBytes: 40_000)
+                if step == 2 {
+                    try require(capped != nil && ditherControl.patchHint?.shift == 28,
+                                "1-LSB display dithering broke scroll translation detection")
+                }
             }
         }
 

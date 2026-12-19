@@ -222,6 +222,7 @@ struct ScreenScrollPatch: Sendable {
 /// never across an IDR, a settings change, a pause in sampling or a failed match.
 struct ScreenScrollPatchEncoder {
     private var previous: (image: CVPixelBuffer, sequence: UInt32)?
+    private var misses = 0
     private var exhausted = false
     private var credit = 0
     private var lastFastPatch: Double?
@@ -246,10 +247,14 @@ struct ScreenScrollPatchEncoder {
         guard let patch = ScreenScrollPatch.make(previous: base.image, current: image,
                                                 shift: shift, budget: available,
                                                 preserveLuma: fastTime == nil || frameBudget >= 31_250) else {
-            previous = nil
-            exhausted = true
+            misses += 1
+            if misses >= 2 {
+                previous = nil
+                exhausted = true
+            }
             return nil
         }
+        misses = 0
         credit = min(frameBudget, available - patch.byteCount)
         if let fastTime { lastFastPatch = fastTime }
         return patch

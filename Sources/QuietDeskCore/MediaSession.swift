@@ -2002,7 +2002,7 @@ public final class MediaSession: @unchecked Sendable {
         // losing they need parity most, so a short backlog keeps one step less of it instead of none.
         let backlogged = pendingDatagramBytes > 0
         if Double(pendingDatagramBytes) > bytesPerSecond * Self.videoBacklogThreshold {
-            guard settings.megabits > 2, interleavedFEC, repairLoad, !isIDR, !refreshing else { return 0 }
+            guard settings.megabits > 2, interleavedFEC, repairLoad || recentLoss, !isIDR, !refreshing else { return 0 }
             return Self.canProtectQueuedPrediction(fragments: fragmentCount, queuedBytes: pendingDatagramBytes,
                                                     bytesPerSecond: bytesPerSecond, roundTrip: udpDeliveryRoundTrip) ? 1 : 0
         }
@@ -2027,11 +2027,15 @@ public final class MediaSession: @unchecked Sendable {
         let fps = Double(max(1, settings.framesPerSecond))
         let perFrameBudget = (Double(max(1, settings.megabits)) * 125_000.0) / fps
         let budgetScale = (recentLoss || roundTrip >= 0.015) ? 1.35 : 1.15
+        let singleBlockBurst = recentLoss && !backlogged && settings.megabits > 2
+            && (3...BlockFECPlanner.maximumBlockDataCount).contains(fragmentCount)
+            && Double(MediaFragment.maximumDatagramBytes + 1) / bytesPerSecond <= min(0.004, udpDeliveryRoundTrip / 4)
         for candidate in stride(from: rawParity, through: 1, by: -1) {
             let blocks = BlockFECPlanner.partition(fragmentCount: fragmentCount, parityPerBlock: candidate)
             let totalShards = blocks.reduce(0) { $0 + $1.parityCount }
             let totalBytes = payloadBytes + totalShards * MediaFragment.maximumPayloadBytes
             if Double(totalBytes) <= perFrameBudget * budgetScale
+                || (candidate == 2 && singleBlockBurst)
                 || (candidate == 1 && (recentLoss || fragmentCount > BlockFECPlanner.maximumBlockDataCount)) {
                 return candidate
             }

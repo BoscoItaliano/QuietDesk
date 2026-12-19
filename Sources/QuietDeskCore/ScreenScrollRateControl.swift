@@ -170,6 +170,23 @@ struct ScreenScrollRateControl {
                         if match != nil { match = nil; break }
                         match = offset
                     }
+                    if match == nil {
+                        var fuzzyMatch: Int?
+                        for offset in 0...(2 * Self.radius) {
+                            let candidate = reference + offset
+                            var sum = 0
+                            var withinDither = true
+                            for row in 0..<Self.span {
+                                let diff = abs(Int(strip[row]) - Int(candidate[row]))
+                                if diff > 2 { withinDither = false; break }
+                                sum += diff
+                            }
+                            guard withinDither, sum <= 18 else { continue }
+                            if let prior = fuzzyMatch, abs(offset - prior) > 1 { fuzzyMatch = nil; break }
+                            if fuzzyMatch == nil { fuzzyMatch = offset }
+                        }
+                        match = fuzzyMatch
+                    }
                     guard let match else { continue }
                     votes[match] += 1
                     if votes[match] >= 3 { return match - Self.radius }
