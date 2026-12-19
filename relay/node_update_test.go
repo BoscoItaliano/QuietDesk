@@ -246,7 +246,11 @@ func TestUpdateWorkerFixture(t *testing.T) {
 	if loaded && os.Getenv("QD_FIXTURE_REJECT_START") == "after-ready" {
 		os.Exit(0)
 	}
-	os.WriteFile(filepath.Join(dir, "served"), []byte(version), 0600)
+	// The supervisor is cancelled as soon as "served" appears. Publishing
+	// it via O_CREATE could terminate this worker before it wrote the version.
+	if err := atomicUpdateFile(dir, "served", []byte(version)); err != nil {
+		os.Exit(2)
+	}
 	time.Sleep(10 * time.Second) // The test stops the supervisor once this release is serving.
 	os.Exit(2)
 }
@@ -314,10 +318,12 @@ func TestSignedSlotStartsAndRollsBackOnStartupFailure(t *testing.T) {
 			}
 			if mode != "healthy" {
 				if string(served) != "1.2.3" || slots.Failed != asset.SHA256 || len(slots.Current) != 0 {
-					t.Fatal("failed candidate did not restore the prior version")
+					t.Fatalf("failed candidate did not restore the prior version: served=%q failed slot matches=%t current bytes=%d",
+						served, slots.Failed == asset.SHA256, len(slots.Current))
 				}
 			} else if string(served) != "1.2.4" || len(slots.Current) == 0 || slots.Failed != "" {
-				t.Fatal("healthy signed candidate was not committed")
+				t.Fatalf("healthy signed candidate was not committed: served=%q current bytes=%d failed slot set=%t",
+					served, len(slots.Current), slots.Failed != "")
 			}
 		})
 	}
