@@ -1969,6 +1969,66 @@ private struct RemoteCanvasChecks {
             try require(later.count == 4 && later[3] >= 15 && later[3] < 200, "A failed decode was timed or an idle frame lost its time: \(later)")
         }
 
+        run("A layout before the queued display callback submits each decoded frame only once") {
+            let layer = CanvasDisplayLayerProbe()
+            let canvas = RemoteCanvas(frame: NSRect(x: 0, y: 0, width: 320, height: 240), videoLayer: layer)
+            defer { canvas.reset() }
+            let decoder = CanvasDecoderProbe()
+            let receive = canvas.makeVideoReceiver(makeDecoder: { _ in decoder })
+            let stream = MediaStreamID(sessionID: UUID(), transportEpoch: 1, codecEpoch: 1)
+            for id in 1...2 {
+                let frame = try mediaFrame(stream: stream, id: UInt64(id), keyFrame: id == 1)
+                receive(frame.packet) {}
+                decoder.finish(UInt32(id), .success(try canvasPixel()))
+                canvas.layout()
+                drainCanvasDisplay()
+                try require(layer.displayedFormats.count == id, "Queued display replayed the retained frame after layout")
+            }
+        }
+
+        run("Reattaching a canvas drains its pending burst even without further display ticks") {
+            final class VisibleCanvasWindow: NSWindow {
+                override var occlusionState: NSWindow.OcclusionState { [.visible] }
+                override var isVisible: Bool { true }
+            }
+            let bounds = NSRect(x: 0, y: 0, width: 320, height: 240)
+            let stream = MediaStreamID(sessionID: UUID(), transportEpoch: 1, codecEpoch: 1)
+            let packets = try (1...4).map { try mediaFrame(stream: stream, id: UInt64($0), keyFrame: $0 == 1).packet }
+            let frames = try packets.map { _ in try canvasPixel() }
+            for count in [2, 3] {
+                let source = VisibleCanvasWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)
+                let destination = NSWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)
+                let layer = CanvasDisplayLayerProbe()
+                let canvas = RemoteCanvas(frame: bounds, videoLayer: layer)
+                source.contentView = canvas
+                defer { canvas.reset(); canvas.removeFromSuperview() }
+                let decoder = CanvasDecoderProbe()
+                let receive = canvas.makeVideoReceiver(makeDecoder: { _ in decoder })
+                // Drain frame 1 from layout. Queue frame 2 for VSync, then reparent while it
+                // is staged, with and without a newer frame waiting in the mailbox.
+                receive(packets[0]) {}
+                decoder.finish(1, .success(frames[0]))
+                canvas.layout()
+                receive(packets[1]) {}
+                decoder.finish(2, .success(frames[1]))
+                DispatchQueue.main.async {
+                    if count == 3 {
+                        receive(packets[2]) {}
+                        decoder.finish(3, .success(frames[2]))
+                    }
+                    source.contentView = nil
+                    destination.contentView = canvas
+                    canvas.layout()
+                }
+                drainCanvasDisplay()
+                try require(layer.displayedImage === frames[count - 1], "Window replacement stranded the last frame")
+                receive(packets[3]) {}
+                decoder.finish(4, .success(frames[3]))
+                drainCanvasDisplay()
+                try require(layer.displayedImage === frames[3], "Window replacement stranded subsequent frames")
+            }
+        }
+
         run("RemoteCanvas reuses CMVideoFormatDescription across matching frames and refreshes on dimension change") {
             let display = CanvasDisplayLayerProbe()
             let canvas = RemoteCanvas(frame: NSRect(x: 0, y: 0, width: 400, height: 300), videoLayer: display)
