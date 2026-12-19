@@ -1,6 +1,7 @@
 package local.quietdesk.mobile.session;
 
 import android.app.Activity;
+import local.quietdesk.mobile.R;
 import local.quietdesk.mobile.account.DeviceRoute;
 import local.quietdesk.mobile.files.TransferHistory;
 import android.app.Instrumentation;
@@ -171,12 +172,18 @@ public final class AndroidCollaborationChecks extends Instrumentation {
         cover.layout(0, 0, 840, 470);
         android.view.View cancel = cover.getChildAt(1);
         int y = cancel.getTop();
-        cover.show(true);
-        cover.measure(width, height);
-        cover.layout(0, 0, 840, 470);
-        require(cover.isClickable() && cancel.getTop() == y && y > 0 && cancel.getBottom() <= 470, "moving cancel target");
-        cancel.performClick();
-        require(cancellations[0] == 1, "first-frame cancellation failed");
+        for (int message : new int[] {R.string.wait_picture, R.string.remote_apps_loading}) {
+            cover.setVisibility(android.view.View.GONE);
+            cover.show(message);
+            cover.measure(width, height);
+            cover.layout(0, 0, 840, 470);
+            ArrayList<android.view.View> labels = new ArrayList<>();
+            cover.findViewsWithText(labels, getTargetContext().getString(message), android.view.View.FIND_VIEWS_WITH_TEXT);
+            require(cover.getVisibility() == android.view.View.VISIBLE && labels.size() == 1, "wrong connection message");
+            require(cover.isClickable() && cancel.getTop() == y && y > 0 && cancel.getBottom() <= 470, "moving cancel target");
+            int before = cancellations[0];
+            require(cancel.performClick() && cancellations[0] == before + 1, "first-frame cancellation failed");
+        }
     }
 
     private void fileTasks() {
