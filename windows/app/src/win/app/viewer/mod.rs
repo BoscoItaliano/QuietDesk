@@ -351,11 +351,17 @@ pub(in crate::win) struct ViewerLaunch {
     pub key: Option<PairingKey>,
     pub display_window: Option<quietdesk_core::display::DisplayWindow>,
     pub saved_scenario: Option<(uuid::Uuid, VideoScenario)>,
+    pub view_only: bool,
 }
 
 impl ViewerLaunch {
     pub(in crate::win) fn ordinary(target: ViewerTarget, key: Option<PairingKey>, saved_scenario: Option<(uuid::Uuid, VideoScenario)>) -> Self {
-        Self { target: Arc::new(target), key, display_window: None, saved_scenario }
+        Self { target: Arc::new(target), key, display_window: None, saved_scenario, view_only: false }
+    }
+
+    pub(in crate::win) fn with_view_only(mut self, view_only: bool) -> Self {
+        self.view_only = view_only;
+        self
     }
 }
 

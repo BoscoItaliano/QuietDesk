@@ -523,6 +523,7 @@ struct CaptureSession {
     assist: Option<Arc<AssistScope>>,
     desktop: DesktopLease,
     privacy_state: Arc<PrivacyState>,
+    auto_privacy_curtain: Arc<std::sync::atomic::AtomicBool>,
     shared_captures: Option<SharedCaptures>,
 }
 
@@ -601,21 +602,22 @@ impl WindowsHost {
     }
 
     pub(super) fn start_notifying(preferred: Option<u32>, desktop: DesktopLease, capture_lost: impl Fn() -> bool + Send + 'static) -> Self {
-        Self::start_capture(preferred, desktop, capture_lost, None, None)
+        Self::start_capture(preferred, desktop, capture_lost, None, None, None)
     }
 
     #[cfg(feature = "portable-assistance")]
     pub(super) fn start_assistance(scope: Arc<AssistScope>, desktop: DesktopLease) -> Self {
-        Self::start_capture(None, desktop, || false, Some(scope), None)
+        Self::start_capture(None, desktop, || false, Some(scope), None, None)
     }
 
     pub(super) fn start_shared(
         preferred: Option<u32>,
         desktop: DesktopLease,
         shared: SharedCaptures,
+        auto_privacy: Option<Arc<std::sync::atomic::AtomicBool>>,
         capture_lost: impl Fn() -> bool + Send + 'static,
     ) -> Self {
-        Self::start_capture(preferred, desktop, capture_lost, None, Some(shared))
+        Self::start_capture(preferred, desktop, capture_lost, None, Some(shared), auto_privacy)
     }
 
     fn start_capture(
@@ -624,12 +626,20 @@ impl WindowsHost {
         capture_lost: impl Fn() -> bool + Send + 'static,
         assist: Option<Arc<AssistScope>>,
         shared: Option<SharedCaptures>,
+        auto_privacy: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Self {
         let (commands, queue) = channel();
         let input_display = Arc::new(Mutex::new(None));
         let privacy = Arc::new(PrivacyState::default());
-        let session =
-            CaptureSession { input_display: input_display.clone(), assist, desktop: desktop.clone(), privacy_state: privacy.clone(), shared_captures: shared };
+        let auto_privacy_curtain = auto_privacy.unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let session = CaptureSession {
+            input_display: input_display.clone(),
+            assist,
+            desktop: desktop.clone(),
+            privacy_state: privacy.clone(),
+            auto_privacy_curtain,
+            shared_captures: shared,
+        };
         let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancel = stopping.clone();
         if let Err(error) = std::thread::Builder::new().name("capture".into()).spawn(move || worker::run(queue, preferred, capture_lost, session, cancel)) {

@@ -123,7 +123,7 @@ impl Main {
                         match canvas::open(
                             &self.runtime,
                             self.window,
-                            ViewerLaunch::ordinary(target, Some(key), None),
+                            ViewerLaunch::ordinary(target, Some(key), None).with_view_only(self.settings.default_view_only),
                             &self.settings,
                             self.local_identity.clone(),
                             self.auto_reconnect.subscribe(),

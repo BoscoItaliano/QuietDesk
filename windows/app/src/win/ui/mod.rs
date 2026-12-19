@@ -17,7 +17,9 @@ use super::app::{
     ConnectionApproval, HostActivity, HostNotice, Participant, ViewerLaunch, computer_name, network_runtime, serve_host_with_account, start_logging,
 };
 use super::approved_connections::ApprovedConnections;
-use super::canvas::{self, RecordUpdate, WM_CANVAS_CLOSED, WM_CANVAS_OPEN_DISPLAY, WM_CANVAS_RECORDS, WM_CAPS_PREFERENCE, WM_ID_SECRET_REQUIRED};
+use super::canvas::{
+    self, RecordUpdate, WM_CANVAS_CLOSED, WM_CANVAS_OPEN_DISPLAY, WM_CANVAS_RECORDS, WM_CAPS_PREFERENCE, WM_HUD_PREFERENCE, WM_ID_SECRET_REQUIRED,
+};
 use super::clipboard;
 use super::desktop_session::DesktopLease;
 use super::settings::{

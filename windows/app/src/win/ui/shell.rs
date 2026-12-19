@@ -299,6 +299,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             | WM_CANVAS_OPEN_DISPLAY
             | WM_CANVAS_CLOSED
             | WM_CAPS_PREFERENCE
+            | WM_HUD_PREFERENCE
             | WM_ID_SECRET_REQUIRED => state.dispatch(message, wparam, lparam),
             _ => return default(),
         }
@@ -408,6 +409,9 @@ unsafe fn run_window() -> windows::core::Result<()> {
                 return Err(error);
             }
         };
+        let host_activity = Arc::new(HostActivity::default());
+        host_activity.set_lock_on_disconnect(settings.lock_on_disconnect);
+        host_activity.set_privacy_curtain(settings.privacy_curtain);
         let mut main = Main {
             window,
             workspace: workspace.clone(),
@@ -432,7 +436,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             table_records: RefCell::new(Vec::new()),
             host_code_visible: false,
             id_code_visible: false,
-            host_activity: Arc::default(),
+            host_activity,
             modal_prompt_open: AtomicBool::new(false),
             runtime: network_runtime(),
             requested_share: None,

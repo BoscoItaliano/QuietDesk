@@ -73,6 +73,7 @@ pub const WM_CANVAS_RECORDS: u32 = WM_APP + 20;
 pub const WM_CANVAS_CLOSED: u32 = WM_APP + 21;
 pub const WM_CANVAS_OPEN_DISPLAY: u32 = WM_APP + 29;
 pub const WM_CAPS_PREFERENCE: u32 = WM_APP + 22;
+pub const WM_HUD_PREFERENCE: u32 = WM_APP + 23;
 pub const WM_ID_SECRET_REQUIRED: u32 = WM_APP + 24;
 const WM_ID_SECRET_PROMPT: u32 = WM_APP + 34;
 const WM_UNATTENDED_PIN: u32 = WM_APP + 35;
@@ -395,6 +396,7 @@ impl ViewerWindow {
             }
             let Some(canvas) = (GetWindowLongPtrW(self.window, GWLP_USERDATA) as *mut Canvas).as_mut() else { return };
             canvas.shortcuts = settings.shortcuts.clone();
+            canvas.forward_system_shortcuts = settings.forward_system_shortcuts;
             canvas.chrome.set_fullscreen_shortcut(&settings.shortcuts.toggle_fullscreen.accelerator_text());
             canvas.chrome.set_hud_visible(settings.show_network_hud);
             canvas.mailbox.clipboard_enabled.store(settings.clipboard, Ordering::Relaxed);
@@ -507,6 +509,7 @@ struct Canvas {
     tailnet_route: Option<TailnetRoute>,
     tools: Option<ViewerToolsRoute>,
     can_control: bool,
+    pub(super) view_only: bool,
     handoff_available: bool,
     handoff_requested: bool,
     handoff_withdrawn: bool,
@@ -540,6 +543,7 @@ struct Canvas {
     caps_lock: bool,
     caps_press: CapsLockPress,
     caps_forwarding: bool,
+    forward_system_shortcuts: bool,
     shortcuts: crate::shortcuts::ShortcutSettings,
     supports_input_actions: bool,
     hook: Option<HHOOK>,
@@ -615,7 +619,7 @@ pub(super) unsafe fn open_display_window(
         source.mailbox.local_identity.clone(),
         source.display_group.clone(),
     );
-    let launch = ViewerLaunch { target: Arc::new(target), key, display_window: Some(display), saved_scenario: None };
+    let launch = ViewerLaunch { target: Arc::new(target), key, display_window: Some(display), saved_scenario: None, view_only: source.view_only };
     open_window(&runtime, owner, launch, settings, identity, auto_reconnect, group).map(Some)
 }
 
@@ -628,7 +632,7 @@ fn open_window(
     mut auto_reconnect: watch::Receiver<bool>,
     display_group: DisplayGroup,
 ) -> windows::core::Result<ViewerWindow> {
-    let ViewerLaunch { ref target, ref key, display_window, saved_scenario } = launch;
+    let ViewerLaunch { ref target, ref key, display_window, saved_scenario, view_only } = launch;
     let professional_quality = display_window.is_none() && !target.is_team() && !crate::managed::is_managed_app();
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -672,6 +676,7 @@ fn open_window(
                 return Err(error);
             }
         };
+        chrome.set_hud_visible(settings.show_network_hud);
         chrome.set_fullscreen_shortcut(&settings.shortcuts.toggle_fullscreen.accelerator_text());
         let (commands, queue) = unbounded_channel();
         let frame = Arc::new(Mutex::new(Frame::default()));
@@ -758,6 +763,7 @@ fn open_window(
             tailnet_route: None,
             tools: None,
             can_control: false,
+            view_only,
             handoff_available: false,
             handoff_requested: false,
             handoff_withdrawn: false,
@@ -790,6 +796,7 @@ fn open_window(
             caps_lock: false,
             caps_press: CapsLockPress::default(),
             caps_forwarding: settings.caps_forwarding,
+            forward_system_shortcuts: settings.forward_system_shortcuts,
             shortcuts: settings.shortcuts.clone(),
             supports_input_actions: false,
             hook: None,
@@ -1009,6 +1016,7 @@ impl Canvas {
             RemoteSurface::Annotation => return false,
         };
         !self.marking
+            && !self.view_only
             && self.relative_mouse.is_none()
             && self.can_control
             && !self.handoff_withdrawn
@@ -1263,6 +1271,7 @@ impl Canvas {
 
     fn update_input_menu(&self) {
         for (id, supported, selected) in [
+            (MENU_VIEW_ONLY, self.can_control, self.view_only),
             (MENU_CAPS_ACTIONS, self.supports_input_actions, self.caps_forwarding),
             (MENU_GAMEPAD, self.gamepad_access.is_some(), self.gamepad_enabled),
             (MENU_RELATIVE_MOUSE, self.relative_supported, self.relative_enabled),
@@ -1387,7 +1396,7 @@ impl Canvas {
             Mode::Paused
         } else if self.relative_mouse.is_some() {
             Mode::RelativeMouse
-        } else if !self.can_control {
+        } else if !self.can_control || self.view_only {
             Mode::ViewOnly
         } else if self.controlling() && self.owns_input() {
             Mode::Controlling
@@ -1468,6 +1477,7 @@ impl Canvas {
     fn controlling(&self) -> bool {
         self.connected
             && self.can_control
+            && !self.view_only
             && !self.handoff_withdrawn
             && self.current_generation()
             && !self.closing
@@ -2117,7 +2127,13 @@ impl Canvas {
                 self.update_input_menu();
                 self.reconcile_pause();
                 self.set_device_title(None);
-                self.set_status(if can_control { "点击画面开始操作" } else { "被控端未开放控制" });
+                self.set_status(if !can_control {
+                    "被控端未开放控制"
+                } else if self.view_only {
+                    "仅观看模式 · 可在键鼠菜单开启控制"
+                } else {
+                    "点击画面开始操作"
+                });
                 unsafe {
                     self.draw();
                 }
@@ -2308,12 +2324,39 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                 return CallNextHookEx(None, code, wparam, lparam);
             }
             let key = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+            if !(*canvas).forward_system_shortcuts && (*canvas).should_keep_system_shortcut_local(key.vkCode as u16) {
+                (*canvas).release_for_local_system_shortcut();
+                return CallNextHookEx(None, code, wparam, lparam);
+            }
             let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
             if (*canvas).key(key.vkCode, key.scanCode & 0xFF, key.flags.0 & LLKHF_EXTENDED.0 != 0, down) {
                 return LRESULT(1);
             }
         }
         CallNextHookEx(None, code, wparam, lparam)
+    }
+}
+
+impl Canvas {
+    fn should_keep_system_shortcut_local(&self, vk: u16) -> bool {
+        if matches!(VIRTUAL_KEY(vk), VK_LWIN | VK_RWIN) {
+            return true;
+        }
+        let win_down = unsafe { GetAsyncKeyState(i32::from(VK_LWIN.0)) < 0 || GetAsyncKeyState(i32::from(VK_RWIN.0)) < 0 };
+        if win_down {
+            return true;
+        }
+        let alt_down = self.held.contains(&(0x38, false)) || self.held.contains(&(0x38, true)) || unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) < 0 };
+        let ctrl_down = self.held.contains(&(0x1D, false)) || self.held.contains(&(0x1D, true)) || unsafe { GetAsyncKeyState(i32::from(VK_CONTROL.0)) < 0 };
+        alt_down && !ctrl_down && matches!(VIRTUAL_KEY(vk), VK_TAB | VK_ESCAPE | VIRTUAL_KEY(0x20))
+    }
+
+    fn release_for_local_system_shortcut(&mut self) {
+        self.held.clear();
+        self.translator.release_all();
+        if self.connected {
+            self.send(ViewerCommand::ReleaseInput);
+        }
     }
 }
 
@@ -2586,6 +2629,9 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                     chrome::TopBarAction::ToggleHud => {
                         let next = !canvas.chrome.hud_visible();
                         canvas.chrome.set_hud_visible(next);
+                        if IsWindow(Some(canvas.owner)).as_bool() {
+                            let _ = PostMessageW(Some(canvas.owner), WM_HUD_PREFERENCE, WPARAM(usize::from(next)), LPARAM(0));
+                        }
                         canvas.draw();
                     }
                     chrome::TopBarAction::ConsumePopover => {}
@@ -3069,6 +3115,13 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                     if canvas.relative_enabled && canvas.relative_mouse.is_none() {
                         canvas.set_status("点击远端画面锁定相对鼠标，Ctrl+Alt+Esc 释放");
                     }
+                }
+                MENU_VIEW_ONLY if canvas.connected && canvas.can_control && !canvas.closing => {
+                    canvas.release();
+                    canvas.view_only = !canvas.view_only;
+                    canvas.update_input_menu();
+                    canvas.set_status(if canvas.view_only { "已切换为仅观看模式" } else { "点击画面开始操作" });
+                    canvas.draw();
                 }
                 MENU_CAPS_ACTIONS if canvas.connected && canvas.current_generation() && canvas.supports_input_actions && !canvas.closing => {
                     canvas.release();

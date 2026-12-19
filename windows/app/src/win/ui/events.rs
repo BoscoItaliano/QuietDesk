@@ -85,6 +85,11 @@ impl Main {
                 self.save();
                 self.sync_settings_window();
             }
+            WM_HUD_PREFERENCE => {
+                self.settings.show_network_hud = wparam.0 != 0;
+                self.save();
+                self.sync_settings_window();
+            }
             WM_SETTINGS_CHANGED => self.apply_settings_window_changes(),
             WM_SETTINGS_CLOSED if self.settings_window.as_ref().is_some_and(|w| w.window_handle().0 as usize == wparam.0 || !w.is_open()) => {
                 self.settings_window = None;
@@ -283,10 +288,12 @@ impl Main {
                 }
                 SettingsAction::TogglePrivacyCurtain => {
                     self.settings.privacy_curtain = !self.settings.privacy_curtain;
+                    self.host_activity.set_privacy_curtain(self.settings.privacy_curtain);
                     self.save();
                 }
                 SettingsAction::ToggleLockOnDisconnect => {
                     self.settings.lock_on_disconnect = !self.settings.lock_on_disconnect;
+                    self.host_activity.set_lock_on_disconnect(self.settings.lock_on_disconnect);
                     self.save();
                 }
                 SettingsAction::EditShortcut(_) => {}

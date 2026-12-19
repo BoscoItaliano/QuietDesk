@@ -70,7 +70,7 @@ impl Main {
         match canvas::open(
             &self.runtime,
             self.window,
-            ViewerLaunch::ordinary(target, None, connection.device_id.zip(connection.video_scenario())),
+            ViewerLaunch::ordinary(target, None, connection.device_id.zip(connection.video_scenario())).with_view_only(self.settings.default_view_only),
             &self.settings,
             self.local_identity.clone(),
             self.auto_reconnect.subscribe(),
@@ -175,7 +175,7 @@ impl Main {
             match canvas::open(
                 &self.runtime,
                 self.window,
-                ViewerLaunch::ordinary(target, None, None),
+                ViewerLaunch::ordinary(target, None, None).with_view_only(self.settings.default_view_only),
                 &self.settings,
                 self.local_identity.clone(),
                 self.auto_reconnect.subscribe(),

@@ -48,6 +48,7 @@ pub(super) const MENU_WITHDRAW_CONTROL: usize = 141;
 pub(super) const MENU_SCREENSHOT: usize = 142;
 pub(super) const TOOL_INPUT: usize = 143;
 pub(super) const MENU_PIN_TOOLBAR: usize = 144;
+pub(super) const MENU_VIEW_ONLY: usize = 145;
 pub(super) const MENU_QUALITY: usize = 200;
 pub(super) const MENU_PRESET: usize = 210;
 pub(super) const MENU_SCENARIO: usize = 220;
@@ -308,6 +309,7 @@ impl Chrome {
             // Each input command lives in this menu only, so its tick and enabled state have one home.
             let input = Popup::items(&[
                 (MENU_RELEASE, L::release_shortcut.wide()),
+                (MENU_VIEW_ONLY, L::view_only.wide()),
                 (MENU_REQUEST_CONTROL, L::request_control.wide()),
                 (MENU_WITHDRAW_CONTROL, L::withdraw_control.wide()),
                 (MENU_RELATIVE_MOUSE, L::relative_mode.wide()),
@@ -768,6 +770,7 @@ impl Chrome {
             let _ = AppendMenuW(audio_menu, MF_STRING, MENU_REMOTE_AUDIO, w!("远端声音开关"));
             let _ = AppendMenuW(audio_menu, MF_STRING, MENU_TALK, L::hold_to_talk.wide());
             let _ = AppendMenuW(audio_menu, MF_STRING, MENU_LISTEN, L::listen.wide());
+            let _ = AppendMenuW(security_menu, MF_STRING, MENU_VIEW_ONLY, L::view_only.wide());
             let _ = AppendMenuW(security_menu, MF_STRING, MENU_REQUEST_CONTROL, L::request_control.wide());
             let _ = AppendMenuW(security_menu, MF_STRING, MENU_WITHDRAW_CONTROL, L::withdraw_control.wide());
             let _ = AppendMenuW(security_menu, MF_STRING, MENU_RELEASE, L::release_shortcut.wide());
@@ -1093,7 +1096,9 @@ impl Chrome {
                     let _ = ModifyMenuW(self.input.0, id as u32, MF_BYCOMMAND | MF_STRING, id, title);
                     self.input.set_item(id, enabled, selected);
                 }
-                MENU_CAPS_ACTIONS | MENU_RELATIVE_MOUSE | MENU_REQUEST_CONTROL | MENU_WITHDRAW_CONTROL => self.input.set_item(id, enabled, selected),
+                MENU_VIEW_ONLY | MENU_CAPS_ACTIONS | MENU_RELATIVE_MOUSE | MENU_REQUEST_CONTROL | MENU_WITHDRAW_CONTROL => {
+                    self.input.set_item(id, enabled, selected)
+                }
                 MENU_ANNOTATE | MENU_CLEAR_ANNOTATION | MENU_TALK | MENU_LISTEN => self.more.set_item(id, enabled, selected),
                 MENU_REMOTE_AUDIO => {
                     let button = self.button(id);
@@ -1305,7 +1310,7 @@ mod tests {
             unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("fixture"), WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, None, None, None, None) }.unwrap();
         let chrome = unsafe { Chrome::new(parent, instance, 96, true) }.unwrap();
         let offers = |popup: &Popup, id: usize| unsafe { GetMenuState(popup.0, id as u32, MF_BYCOMMAND) } != u32::MAX;
-        for id in [MENU_RELEASE, MENU_REQUEST_CONTROL, MENU_WITHDRAW_CONTROL, MENU_RELATIVE_MOUSE, MENU_GAMEPAD, MENU_CAPS_ACTIONS] {
+        for id in [MENU_RELEASE, MENU_VIEW_ONLY, MENU_REQUEST_CONTROL, MENU_WITHDRAW_CONTROL, MENU_RELATIVE_MOUSE, MENU_GAMEPAD, MENU_CAPS_ACTIONS] {
             assert!(offers(&chrome.input, id), "the input menu lacks command {id}");
             for other in [&chrome.quality, &chrome.clipboard, &chrome.more, &chrome.settings] {
                 assert!(!offers(other, id), "command {id} is also offered outside the input menu");

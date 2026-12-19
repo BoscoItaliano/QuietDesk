@@ -13,6 +13,8 @@ pub(super) struct Worker {
     stream: Option<Stream>,
     subscription: Option<CaptureSubscription>,
     privacy: Option<Overlay>,
+    auto_privacy_owned: bool,
+    auto_privacy_attempted: bool,
     cursor: Option<CursorWorker>,
     generation: CanvasGeneration,
     mode: display_mode_session::Session,
@@ -47,6 +49,8 @@ pub(super) fn run(commands: Receiver<Command>, preferred: Option<u32>, lost: imp
         stream: None,
         subscription: None,
         privacy: None,
+        auto_privacy_owned: false,
+        auto_privacy_attempted: false,
         cursor: None,
         generation: CanvasGeneration::default(),
         mode: display_mode_session::Session::default(),
@@ -97,10 +101,25 @@ impl Worker {
     }
 
     fn next_wake(&mut self, now: Instant) -> Option<Duration> {
+        let want_auto_privacy = self.owner.auto_privacy_curtain.load(Ordering::Acquire) && self.owner.assist.is_none() && !crate::win::unattended::active();
+        if !want_auto_privacy && self.auto_privacy_owned {
+            self.privacy = None;
+            self.auto_privacy_owned = false;
+            self.auto_privacy_attempted = false;
+        } else if want_auto_privacy && self.active() && self.privacy.is_none() && !self.auto_privacy_attempted {
+            self.auto_privacy_attempted = true;
+            if let Some(screen) = self.capture.as_mut().filter(|s| s.is_plain_gdi())
+                && let Ok(overlay) = Overlay::show(screen, self.owner.privacy_state.clone(), || false)
+            {
+                self.privacy = Some(overlay);
+                self.auto_privacy_owned = true;
+            }
+        }
         let mut wait = self.stream.as_ref().filter(|_| self.active()).map(|s| s.video_wait(now));
         if let Some(overlay) = &self.privacy {
             if !self.active() || !overlay.pump() || !self.capture.as_ref().is_some_and(|s| s.display.still_at_bounds()) {
                 self.privacy = None;
+                self.auto_privacy_owned = false;
             } else {
                 let poll = Duration::from_millis(24);
                 wait = Some(wait.map_or(poll, |d| d.min(poll)));
@@ -127,6 +146,8 @@ impl Worker {
         *self.owner.input_display.lock().unwrap() = None;
         self.owner.privacy_state.set_available(false);
         self.privacy = None;
+        self.auto_privacy_owned = false;
+        self.auto_privacy_attempted = false;
         self.subscription = None;
         self.revision += 1;
         if let Some(screen) = self.capture.take()
@@ -143,7 +164,12 @@ impl Worker {
     fn acquire(&self, display: &Display) -> Result<ScreenCapture> {
         let open = || {
             let independent = self.cursor.is_some() && self.owner.assist.is_none();
-            if self.recovery.prefer_gdi(display.info.id, Instant::now()) {
+            let auto_privacy = self.owner.auto_privacy_curtain.load(Ordering::Acquire) && self.owner.assist.is_none() && !crate::win::unattended::active();
+            if auto_privacy {
+                ScreenCapture::open_gdi(display, independent)
+                    .and_then(ScreenCapture::ready)
+                    .or_else(|_| ScreenCapture::for_cursor_mode(display, independent)?.ready())
+            } else if self.recovery.prefer_gdi(display.info.id, Instant::now()) {
                 log::info!("using GDI after repeated desktop duplication failures");
                 ScreenCapture::open_gdi(display, independent)?.ready()
             } else {
