@@ -6393,7 +6393,6 @@ final class DeskModel: ObservableObject, Identifiable {
                                 leafPin: scoped == nil ? target.relayLeafPin : scoped?.leafPin,
                                 peerAssist: self.effectiveRelayPeerAssist)
                             viewer.mediaRelayBridge = bridge
-                            self.connectionDiagnostics?.attachRelayTrafficCounter(bridge.peerTraffic)
                             self.observePeerPath(bridge, viewer: viewer)
                             bridge.onReady = { [weak self, weak viewer, weak bridge] port in
                                 DispatchQueue.main.async {
@@ -6452,6 +6451,9 @@ final class DeskModel: ObservableObject, Identifiable {
     }
 
     private func observePeerPath(_ bridge: RelayViewerBridge, viewer: ViewerSession) {
+        // Account, private and media-only bridges all forward on the same
+        // boundary. The channel alone cannot distinguish punched UDP bytes.
+        connectionDiagnostics?.attachRelayTrafficCounter(bridge.peerTraffic)
         // A new lease starts on the relay even if its predecessor had confirmed a punched path.
         setPeerPathDiagnostic(nil)
         setPeerPath(.relay, role: .viewer)
@@ -7137,7 +7139,6 @@ final class DeskModel: ObservableObject, Identifiable {
                     trustedCertificate: scoped == nil ? target.relayCertificate : scoped?.certificate,
                     leafPin: scoped == nil ? target.relayLeafPin : scoped?.leafPin, peerAssist: effectiveRelayPeerAssist)
                 viewer.relayBridge = bridge; viewer.usesRelayControl = true
-                connectionDiagnostics?.attachRelayTrafficCounter(bridge.peerTraffic)
                 observePeerPath(bridge, viewer: viewer)
                 active = true; working = true
                 controlTransportStatus = "正在接通中继"

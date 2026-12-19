@@ -143,6 +143,29 @@ private enum ConnectionReportHistoryChecks {
                         "Residual relay traffic during a confirmed punched route was lost")
         }
 
+        run("An account relay counts direct traffic exactly once across repeated observations") {
+            var now: TimeInterval = 0
+            let viewer = ViewerConnectionDiagnostics(clock: { now })
+            let channel = newChannel(), counter = RelayPeerTrafficCounter()
+            viewer.attachRelayTrafficCounter(counter)
+            viewer.attach(channel, relayed: true, node: nil)
+            viewer.confirmSelection(.accountPlan)
+            viewer.setVideoPath(.committed(.udp, relayedUDP: true), on: channel)
+            channel.recordDatagramTraffic(relayed: true, sent: 10, received: 90)
+            counter.record(relayedSent: 10, relayedReceived: 90)
+            now = 1
+            viewer.setPeerPath(.direct(.prflx))
+            viewer.attachRelayTrafficCounter(counter)
+            channel.recordDatagramTraffic(relayed: true, sent: 100, received: 900)
+            counter.record(directSent: 100, directReceived: 900)
+            now = 4
+            let report = viewer.finish(remoteName: "Fixture", reason: "结束")
+            let direct = report.routes.first { $0.route.media == .punchedUDP }
+            try require(direct?.duration == 3 && direct?.quality.traffic.punchedUDP.totalBytes == 1000 &&
+                        direct?.quality.traffic.relayUDP.totalBytes == 0 && report.traffic.relayUDP.totalBytes == 100 &&
+                        report.traffic.totalBytes == 1100, "Account traffic was misclassified or counted twice")
+        }
+
         run("Direct UDP and forwarded UDP coexist, and same-clock finish drains late bytes") {
             var now: TimeInterval = 0
             let viewer = ViewerConnectionDiagnostics(clock: { now })
