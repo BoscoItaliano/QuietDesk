@@ -5,9 +5,14 @@ pub(crate) const MINIMUM_CLIENT: (i32, i32) = (832, 492);
 /// Keep the requested text scale whenever the whole form fits. On a short
 /// desktop reduce it in eighth steps, so a one-pixel resize rarely recreates
 /// the control fonts. At 87.5% the compact form also fits an 800 px screen.
+#[cfg(test)]
 pub(crate) fn workspace_dpi(native: u32, width: i32, height: i32) -> u32 {
-    let limit = |pixels: i32, dips: i32| ((i64::from(pixels.max(0)) * 96 + 47) / i64::from(dips)) as u32;
-    let available = limit(width, MINIMUM_CLIENT.0).min(limit(height, MINIMUM_CLIENT.1));
+    workspace_dpi_for_minimum(native, width, height, MINIMUM_CLIENT.1)
+}
+
+pub(crate) fn workspace_dpi_for_minimum(native: u32, width: i32, height: i32, min_height_dips: i32) -> u32 {
+    let limit = |pixels: i32, dips: i32| ((i64::from(pixels.max(0)) * 96 + 47) / i64::from(dips.max(1))) as u32;
+    let available = limit(width, MINIMUM_CLIENT.0).min(limit(height, min_height_dips));
     if available >= native { native } else { (available / 12 * 12).max(84).min(native) }
 }
 

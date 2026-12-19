@@ -224,19 +224,15 @@ impl Main {
     }
 
     pub(super) fn device_menu(&mut self) {
+        let Some(anchor) = self.workspace.detail_menu_screen_anchor() else { return };
         let Ok(menu) = (unsafe { CreatePopupMenu() }) else { return };
         let action = unsafe {
-            let mut anchor = RECT::default();
             let result = AppendMenuW(menu, MF_STRING, DETAIL_EDIT, L::edit_connection.wide())
                 .and_then(|_| AppendMenuW(menu, MF_SEPARATOR, 0, None))
-                .and_then(|_| AppendMenuW(menu, MF_STRING, FORGET, w!("移除此记录…")))
-                .and_then(|_| GetWindowRect(self.item(DETAIL_MENU), &mut anchor));
+                .and_then(|_| AppendMenuW(menu, MF_STRING, FORGET, w!("移除此记录…")));
             self.modal_prompt_open.store(true, Ordering::Release);
-            let action = if result.is_ok() {
-                TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, anchor.left, anchor.bottom, None, self.window, None).0 as usize
-            } else {
-                0
-            };
+            let action =
+                if result.is_ok() { TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY, anchor.x, anchor.y, None, self.window, None).0 as usize } else { 0 };
             self.modal_prompt_open.store(false, Ordering::Release);
             let _ = DestroyMenu(menu);
             action

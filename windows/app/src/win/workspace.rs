@@ -3,7 +3,7 @@
 use super::account_lines::{self, Field, LINE_NEXT, LINE_PAGE_STATUS, LINE_PREV, LINE_PUBLIC_MODE, LINE_ROWS, LINE_WEB, TAB_ACCOUNT_LINES, Visibility};
 use super::account_ui::*;
 use super::localization::Message as L;
-use crate::home_layout::{HomeGrid, MINIMUM_CLIENT, workspace_dpi};
+use crate::home_layout::{HomeGrid, MINIMUM_CLIENT, workspace_dpi_for_minimum};
 
 use super::device_table;
 use super::util::{from_wide, wide};
@@ -1282,7 +1282,11 @@ impl Workspace {
     }
 
     pub(super) fn select(&self, page: Page) {
+        let closed_modal = self.more_tools_open.replace(false);
         if self.page.replace(page) == page {
+            if closed_modal {
+                self.layout();
+            }
             return;
         }
         let focus = unsafe { GetFocus() };
@@ -1535,24 +1539,45 @@ impl Workspace {
         ((i64::from(pixels) * 96 + dpi / 2) / dpi) as i32
     }
 
+    fn banner_shift_dips(&self) -> i32 {
+        if self.controlled_peer.borrow().is_some() { if self.banner_collapsed.get() { 24 } else { 38 } } else { 0 }
+    }
+
+    fn content_shift_dips(&self, client_bottom_px: i32) -> i32 {
+        let shift = self.banner_shift_dips();
+        if shift == 0 {
+            return 0;
+        }
+        let page = self.page.get();
+        if matches!(page, Page::Devices | Page::ManageRecords | Page::Detail | Page::Account | Page::IdConnect | Page::DraftDisplay | Page::DraftTransport) {
+            return shift;
+        }
+        let extra = if page.is_sharing() || page.is_settings() || page.is_network() { 8 } else { 0 };
+        let available_spare = (self.in_dips(client_bottom_px) - MINIMUM_CLIENT.1).max(0);
+        (shift + extra).min(available_spare)
+    }
+
     fn preview_rect(&self, theme: &Theme, client: RECT) -> Option<(usize, RECT)> {
         let (left, width) = Self::page_geometry(theme, client.right);
+        let banner_shift = self.banner_shift_dips();
         let (id, top, bottom) = match self.page.get() {
             Page::Detail => {
                 let top_dips = if self.controlled_peer.borrow().is_some() { if self.banner_collapsed.get() { 86 } else { 104 } } else { 68 };
-                let height = HomeGrid::device_height(self.in_dips(width), self.in_dips(client.bottom));
+                let avail_h = (self.in_dips(client.bottom) - (top_dips - 68)).max(MINIMUM_CLIENT.1);
+                let height = HomeGrid::device_height(self.in_dips(width), avail_h);
                 (DETAIL_CONNECT, theme.scale(top_dips), theme.scale(top_dips + height))
             }
             Page::Connection => {
+                let cshift = self.content_shift_dips(client.bottom);
                 let grid = self.home_grid(client.bottom);
                 if grid.banner == 0 {
                     return None;
                 }
-                (HOME_ID, theme.scale(grid.y(106) + 3), theme.scale(grid.y(118) - 12))
+                (HOME_ID, theme.scale(grid.y(106) + 3 + cshift), theme.scale(grid.y(118) - 12 + cshift))
             }
             Page::Devices if self.record_count.get() == 0 && !self.account_signed_in.get() => {
-                let top = theme.scale(175);
-                let height = (client.bottom - theme.scale(151) - top).min(width * 2 / 5);
+                let top = theme.scale(175 + banner_shift);
+                let height = (client.bottom - theme.scale(151) - top).min(width * 2 / 5).max(theme.scale(56));
                 (NEW_CONNECTION_PAGE, top, top + height)
             }
             _ => return None,
@@ -1581,8 +1606,9 @@ impl Workspace {
     // footer. Text takes priority over the illustration in that case.
     fn empty_records(&self, theme: &Theme, client: RECT) -> (RECT, i32, bool) {
         let shift = if self.account_signed_in.get() && self.page.get() == Page::Devices { ACCOUNT_DEVICES_SHIFT } else { 0 };
+        let banner_shift = self.banner_shift_dips();
         let (left, width) = Self::page_geometry(theme, client.right);
-        let top = theme.scale(175 + shift);
+        let top = theme.scale(175 + shift + banner_shift);
         if let Some((NEW_CONNECTION_PAGE, preview)) = self.preview_rect(theme, client) {
             let area = RECT { left, right: left + width, top, bottom: preview.bottom + theme.scale(82) };
             return (area, preview.bottom + theme.scale(12), false);
@@ -1594,7 +1620,8 @@ impl Workspace {
     }
 
     fn home_grid(&self, height: i32) -> HomeGrid {
-        let height = self.in_dips(height);
+        let cshift = self.content_shift_dips(height);
+        let height = (self.in_dips(height) - cshift).max(MINIMUM_CLIENT.1);
         if self.page.get() == Page::Connection { HomeGrid::connection(height) } else { HomeGrid::new(height) }
     }
 
@@ -1603,13 +1630,16 @@ impl Workspace {
         if client.right <= 0 || client.bottom <= 0 {
             return;
         }
-        let dpi = workspace_dpi(self.monitor_dpi.get(), client.right, client.bottom);
+        let banner_shift = self.banner_shift_dips();
+        let min_h = if banner_shift > 0 { MINIMUM_CLIENT.1 + banner_shift + 8 } else { MINIMUM_CLIENT.1 };
+        let dpi = workspace_dpi_for_minimum(self.monitor_dpi.get(), client.right, client.bottom, min_h);
         if self.dpi.replace(dpi) != dpi {
             let old = self.theme.replace(Theme::new(dpi));
             self.update_fonts();
             drop(old);
         }
         let page = self.page.get();
+        let content_shift = self.content_shift_dips(client.bottom);
         let grid = self.home_grid(client.bottom);
         let preview = self.preview_rect(&self.theme.borrow(), client);
         let badge_width = if page == Page::Detail {
@@ -1696,6 +1726,13 @@ impl Workspace {
                 }
                 if signed_in && page == Page::Devices && y >= 128 && matches!(control.area, Area::Page(Page::Devices) | Area::DeviceList) {
                     y += ACCOUNT_DEVICES_SHIFT;
+                }
+                if content_shift > 0
+                    && y >= 0
+                    && !matches!(control.area, Area::Sidebar | Area::Header | Area::Overview | Area::Options)
+                    && !DETAIL_TOOLS.contains(&control.id)
+                {
+                    y += content_shift;
                 }
                 // Round shared edges once. At fractional scale a separately
                 // rounded origin and length can overlap the next control.
@@ -1821,7 +1858,7 @@ impl Workspace {
 
     pub(super) fn toggle_banner_collapsed(&self) {
         self.banner_collapsed.set(!self.banner_collapsed.get());
-        let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
+        self.layout();
     }
 
     pub(super) fn set_hovered_caption(&self, hovered: Option<CaptionButton>) {
@@ -1876,9 +1913,26 @@ impl Workspace {
         let sidebar = Self::sidebar_width(theme, client.right);
         let title = self.topbar_title();
         let pill_right = sidebar + theme.scale(84);
+        let max_right = self.topbar_icon_rects(theme, client)[0].left - theme.scale(8);
+        let btn_w = theme.scale(28);
         let title_w = (title.chars().count() as i32 * theme.scale(9)).clamp(theme.scale(48), theme.scale(180));
-        let left = pill_right + theme.scale(14) + title_w;
-        Some(RECT { left, top: theme.scale(9), right: left + theme.scale(28), bottom: theme.scale(37) })
+        let left = (pill_right + theme.scale(14) + title_w).min((max_right - btn_w).max(pill_right + theme.scale(8)));
+        Some(RECT { left, top: theme.scale(9), right: left + btn_w, bottom: theme.scale(37) })
+    }
+
+    pub(super) fn detail_menu_screen_anchor(&self) -> Option<POINT> {
+        if let Ok(button) = unsafe { GetDlgItem(Some(self.window), DETAIL_MENU as i32) }
+            && unsafe { IsWindowVisible(button).as_bool() }
+        {
+            let mut rect = RECT::default();
+            if unsafe { GetWindowRect(button, &mut rect) }.is_ok() && rect.right > rect.left && rect.bottom > rect.top {
+                return Some(POINT { x: rect.left, y: rect.bottom });
+            }
+        }
+        let more = self.topbar_more_rect(&self.theme.borrow(), self.client_rect())?;
+        let mut pt = POINT { x: more.left, y: more.bottom };
+        unsafe { MapWindowPoints(Some(self.window), None, std::slice::from_mut(&mut pt)) };
+        Some(pt)
     }
 
     fn topbar_icon_rects(&self, theme: &Theme, client: RECT) -> [RECT; 4] {
@@ -1979,15 +2033,18 @@ impl Workspace {
             if contains(&chevron, point) {
                 return Some(MainChromeAction::ToggleBanner);
             }
-            let disc = RECT {
-                left: banner.right - theme.scale(148),
-                top: banner.top + theme.scale(6),
-                right: banner.right - theme.scale(40),
-                bottom: banner.bottom - theme.scale(6),
-            };
-            if contains(&disc, point) {
-                return Some(MainChromeAction::DisconnectControlled);
+            if !self.banner_collapsed.get() {
+                let disc = RECT {
+                    left: banner.right - theme.scale(148),
+                    top: banner.top + theme.scale(6),
+                    right: banner.right - theme.scale(40),
+                    bottom: banner.bottom - theme.scale(6),
+                };
+                if contains(&disc, point) {
+                    return Some(MainChromeAction::DisconnectControlled);
+                }
             }
+            return None;
         }
         if self.page.get() == Page::Detail
             && self.options.get() == DetailOptions::Overview
@@ -2060,9 +2117,12 @@ impl Workspace {
         let online = if page == Page::Detail { true } else { self.sharing_active.get() };
         let pill = RECT { left: sidebar + theme.scale(20), top: theme.scale(11), right: sidebar + theme.scale(84), bottom: theme.scale(35) };
         theme.draw_online_pill(dc, &pill, online, if online { "在线" } else { "离线" });
+        let top_icons = self.topbar_icon_rects(&theme, client);
+        let more_rect = self.topbar_more_rect(&theme, client);
         let title_text = self.topbar_title();
         let mut title_w: Vec<u16> = title_text.encode_utf16().collect();
-        let mut title_r = RECT { left: pill.right + theme.scale(12), top: 0, right: client.right - theme.scale(280), bottom: header };
+        let title_right = more_rect.map_or(top_icons[0].left - theme.scale(12), |m| m.left - theme.scale(6));
+        let mut title_r = RECT { left: pill.right + theme.scale(12), top: 0, right: title_right.max(pill.right + theme.scale(12)), bottom: header };
         unsafe {
             let saved = windows::Win32::Graphics::Gdi::SaveDC(dc);
             windows::Win32::Graphics::Gdi::SelectObject(dc, theme.font(FontRole::SectionTitle).into());
@@ -2080,7 +2140,7 @@ impl Workspace {
             );
             let _ = windows::Win32::Graphics::Gdi::RestoreDC(dc, saved);
         }
-        if let Some(more) = self.topbar_more_rect(&theme, client) {
+        if let Some(more) = more_rect {
             theme.draw_icon(
                 dc,
                 NavigationIcon::MoreVertical,
@@ -2089,7 +2149,6 @@ impl Workspace {
                 theme.color(TextTone::Muted),
             );
         }
-        let top_icons = self.topbar_icon_rects(&theme, client);
         let top_glyphs = [NavigationIcon::Folder, NavigationIcon::Bell, NavigationIcon::Account, NavigationIcon::Menu];
         let controlled = self.controlled_peer.borrow().is_some();
         for (i, rect) in top_icons.iter().enumerate() {
@@ -2162,23 +2221,24 @@ impl Workspace {
             let chev = if self.banner_collapsed.get() { NavigationIcon::ChevronDown } else { NavigationIcon::ChevronUp };
             theme.draw_icon(dc, chev, banner.right - theme.scale(28), cy - theme.scale(7), theme.color(TextTone::Secondary));
         }
+        let content_shift = self.content_shift_dips(client.bottom);
         if page.is_sharing() || page.is_settings() || page.is_network() {
-            let top = theme.scale(if page.is_settings() { 84 } else { 73 });
+            let top = theme.scale((if page.is_settings() { 84 } else { 73 }) + content_shift);
             theme.fill(dc, &RECT { left, top, right: left + width, bottom: top + 1 }, Surface::Hairline);
         }
         let box_at = |area, top, bottom| {
             let (left, width) = Self::area_geometry(area, &theme, client.right);
             theme.card(dc, &RECT { left, top, right: left + width, bottom });
         };
-        let full = |top, bottom| box_at(Area::Page(page), theme.scale(top), theme.scale(bottom));
+        let full = |top, bottom| box_at(Area::Page(page), theme.scale(top + content_shift), theme.scale(bottom + content_shift));
         let columns = |top, bottom| {
             for area in [Area::Left(page), Area::Right(page)] {
-                box_at(area, theme.scale(top), theme.scale(bottom));
+                box_at(area, theme.scale(top + content_shift), theme.scale(bottom + content_shift));
             }
         };
         let rule_in = |area, y| {
             let (left, width) = Self::area_geometry(area, &theme, client.right);
-            let (top, margin) = (theme.scale(y), theme.scale(14));
+            let (top, margin) = (theme.scale(y + content_shift), theme.scale(14));
             theme.fill(dc, &RECT { left: left + margin, top, right: left + width - margin, bottom: top + 1 }, Surface::Hairline);
         };
         let rule = |y| rule_in(Area::Page(page), y);
@@ -2319,7 +2379,7 @@ impl Workspace {
             }
             Page::Connection => {
                 let grid = self.home_grid(client.bottom);
-                let y = |row| theme.scale(grid.y(row));
+                let y = |row| theme.scale(grid.y(row) + content_shift);
                 for (area, icon) in [(Area::Left(page), NavigationIcon::Computer), (Area::Right(page), NavigationIcon::Sharing)] {
                     box_at(area, y(118), y(420));
                     let (x, _) = Self::area_geometry(area, &theme, client.right);
@@ -2341,7 +2401,7 @@ impl Workspace {
             Page::DraftDisplay | Page::DraftTransport => full(198, 242),
             Page::Sharing => {
                 let grid = self.home_grid(client.bottom);
-                let y = |row| theme.scale(grid.sharing(row));
+                let y = |row| theme.scale(grid.sharing(row) + content_shift);
                 full(grid.sharing(147), grid.sharing(215));
                 theme.sharing_indicator(dc, left + theme.scale(16), y(154) + theme.scale(11), self.sharing_active.get());
                 for (area, icon) in [(Area::Left(page), NavigationIcon::Sharing), (Area::Right(page), NavigationIcon::Ready)] {
@@ -2402,7 +2462,7 @@ impl Workspace {
             }
             Page::Account if signed_in => {
                 full(146, 192);
-                box_at(Area::Page(page), theme.scale(200), client.bottom - theme.scale(100));
+                box_at(Area::Page(page), theme.scale(200 + content_shift), client.bottom - theme.scale(100));
                 box_at(Area::Page(page), client.bottom - theme.scale(93), client.bottom - theme.scale(14));
             }
             Page::Account => {
@@ -3382,6 +3442,50 @@ mod localization_checks {
                 assert_ne!(style & BS_MULTILINE as u32, 0);
             }
         }
+        unsafe { DestroyWindow(parent) }.unwrap();
+    }
+
+    #[test]
+    fn banner_collapse_navigation_modal_and_detail_menu_anchor_stay_consistent() {
+        let parent = fixture(96, 1056, 662);
+        let workspace = Workspace::new(parent, 96, 5908, "", false).unwrap();
+        workspace.enable_custom_chrome(true);
+        workspace.show_devices(2, 2, false);
+
+        // P1-12: Controlled banner and NEW_CONNECTION_PAGE never overlap on Devices page.
+        workspace.select(Page::Devices);
+        workspace.set_controlled_peer(Some("Remote PC".into()));
+        let client = workspace.client_rect();
+        let banner = workspace.banner_rect(&workspace.theme.borrow(), client).unwrap();
+        let placed = placed_controls(&workspace, parent, "devices with controlled banner");
+        let (_, new_conn) = placed.iter().find(|(id, _)| *id == NEW_CONNECTION_PAGE).unwrap();
+        assert!(new_conn.top >= banner.bottom, "NEW_CONNECTION_PAGE {new_conn:?} overlaps banner {banner:?}");
+
+        // P1-8: Overview detail menu anchor comes from custom topbar button rather than hidden 0x0 control.
+        workspace.select(Page::Detail);
+        workspace.set_detail_options(DetailOptions::Overview);
+        let more = workspace.topbar_more_rect(&workspace.theme.borrow(), client).unwrap();
+        assert!(more.right > more.left && more.bottom > more.top);
+        assert!(workspace.detail_menu_screen_anchor().is_some());
+
+        // P1-9 & P1-10: Collapsing banner immediately relayouts DETAIL_CONNECT and disables hidden disconnect area.
+        let before = placed_controls(&workspace, parent, "detail before collapse");
+        let (_, cta_before) = before.iter().find(|(id, _)| *id == DETAIL_CONNECT).unwrap();
+        let disc_pt = POINT { x: banner.right - 90, y: banner.top + 12 };
+        assert!(matches!(workspace.hit_test_chrome(disc_pt), Some(MainChromeAction::DisconnectControlled)));
+
+        workspace.toggle_banner_collapsed();
+        let after = placed_controls(&workspace, parent, "detail immediately after collapse");
+        let (_, cta_after) = after.iter().find(|(id, _)| *id == DETAIL_CONNECT).unwrap();
+        assert!(cta_after.top < cta_before.top, "CTA should move up immediately without a separate layout call");
+        assert!(workspace.hit_test_chrome(disc_pt).is_none(), "collapsed banner must not hit DisconnectControlled");
+
+        // P1-11: Navigating away closes the More Tools modal.
+        workspace.set_more_tools_open(true);
+        assert!(workspace.is_more_tools_open());
+        workspace.select(Page::Sharing);
+        assert!(!workspace.is_more_tools_open());
+
         unsafe { DestroyWindow(parent) }.unwrap();
     }
 }
