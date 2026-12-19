@@ -48,11 +48,10 @@ fi
 source scripts/windows-toolchain.sh
 quietdesk_windows_release_paths "$arch_selection"
 version="${QUIETDESK_VERSION:-$(python3 scripts/version.py current | head -1)}"
+build_number="${QUIETDESK_BUILD_NUMBER:-$(python3 scripts/version.py current | tail -1)}"
+export QUIETDESK_VERSION="$version"
+export QUIETDESK_BUILD_NUMBER="$build_number"
 output="${QUIETDESK_WINDOWS_DIST_DIR:-$PWD/outputs/windows}"
-if [[ "$managed_service" == true ]]; then
-    export QUIETDESK_VERSION="$version"
-    export QUIETDESK_BUILD_NUMBER="${QUIETDESK_BUILD_NUMBER:-$(python3 scripts/version.py current | tail -1)}"
-fi
 
 for arch in "${arches[@]}"; do
     case "$arch" in

@@ -174,6 +174,7 @@ async fn reconcile(slot: AccountSlot, port: u16, current: Arc<Mutex<Option<Regis
                 if let Some((account, owner, node, online)) = report {
                     if let RelayHostStatus::Failed(error) = status {
                         log::warn!("account relay registration failed: {error}");
+                        next_attempt = next_attempt.min(Instant::now() + Duration::from_secs(5));
                     }
                     publish(account, owner, node, online).await;
                 }
@@ -214,7 +215,7 @@ async fn reconcile(slot: AccountSlot, port: u16, current: Arc<Mutex<Option<Regis
                     let mut unchanged = false;
                     let replaced = {
                         let mut entry = current.lock().unwrap();
-                        if entry.as_ref().is_some_and(|registered| same_node(&registered.node, &reply.node)) {
+                        if entry.as_ref().is_some_and(|registered| !registered.native.is_stopped() && same_node(&registered.node, &reply.node)) {
                             unchanged = true;
                             None
                         } else {
