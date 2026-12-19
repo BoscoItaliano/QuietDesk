@@ -50,6 +50,22 @@ public struct SessionEffectsMemory: Sendable {
     /// The state a new connection requests, or nil when nothing is remembered.
     public var connectionState: SessionEffectsState? { remembered == SessionEffectsState() ? nil : remembered }
 
+    /// The state a new connection requests automatically for the negotiated host capabilities.
+    public func automaticConnectionState(
+        hostPlatform: String?,
+        supportsSessionLock: Bool,
+        hostDisplayDimmable: Bool
+    ) -> SessionEffectsState? {
+        guard let remembered = connectionState else { return nil }
+        let state = SessionEffectsState(
+            muted: remembered.muted && hostPlatform != "windows",
+            privacy: remembered.privacy,
+            lockOnDisconnect: remembered.lockOnDisconnect && supportsSessionLock,
+            dimBuiltInDisplay: remembered.dimBuiltInDisplay && hostDisplayDimmable
+        )
+        return state == SessionEffectsState() ? nil : state
+    }
+
     /// Records a user toggle that changes `current` into `request.state`.
     public mutating func requested(_ request: SessionEffectsRequest, from current: SessionEffectsState) {
         let next = request.state

@@ -291,11 +291,6 @@ impl Main {
                     self.workspace.set_file_grants_available(true);
                 }
             }
-            HostNotice::EffectsApproval { add, consent: _consent, reply } => {
-                if !reply.is_closed() {
-                    self.show_local_effects_approval(add, reply);
-                }
-            }
             HostNotice::ModeApproval { label, restoring, reply } => self.show_display_mode_approval(&label, restoring, reply),
             HostNotice::ModeStatus(status) => self.update_session_status(status),
             HostNotice::DirectFiles(open) => self.extension_tools.direct_files = open,
@@ -414,35 +409,6 @@ impl Main {
             }
         }
         self.refresh_sharing_summary();
-    }
-
-    pub(super) fn show_local_effects_approval(&self, add: quietdesk_core::messages::SessionEffectsState, reply: tokio::sync::oneshot::Sender<bool>) {
-        let (question, description) = match (add.muted, add.privacy) {
-            (true, true) => (
-                w!("允许本次共享开启静音和本机隐私屏？"),
-                w!("请先播放持续声音以验证独立回传。本机隐私屏会显示共享状态和退出按钮。可取消控制或停止共享来撤销效果。"),
-            ),
-            (_, true) => (w!("允许本次共享开启本机隐私屏？"), w!("QuietDesk 会自测控制端是否仍能看到画面。本机隐私屏会标明正在共享，并提供退出按钮。")),
-            _ => (w!("允许本次共享静音默认播放设备？"), w!("请先播放持续声音以验证独立回传。可取消控制或停止共享来撤销静音。")),
-        };
-        let config = TASKDIALOGCONFIG {
-            cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
-            hwndParent: self.window,
-            dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_CALLBACK_TIMER,
-            dwCommonButtons: TDCBF_YES_BUTTON | TDCBF_NO_BUTTON,
-            pszWindowTitle: w!("QuietDesk · 正在共享"),
-            pszMainInstruction: question,
-            pszContent: description,
-            nDefaultButton: IDNO.0,
-            pfCallback: Some(connection_approval_event),
-            lpCallbackData: std::ptr::from_ref(&reply) as isize,
-            ..Default::default()
-        };
-        let mut button = 0;
-        self.modal_prompt_open.store(true, Ordering::Release);
-        let result = unsafe { TaskDialogIndirect(&config, Some(&mut button), None, None) };
-        self.modal_prompt_open.store(false, Ordering::Release);
-        let _ = reply.send(result.is_ok() && button == IDYES.0);
     }
 
     pub(super) fn confirm_direct_files(&self, expired: &dyn Fn() -> bool) -> bool {

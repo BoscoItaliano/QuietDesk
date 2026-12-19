@@ -19,7 +19,7 @@ use handshakes::Handshakes;
 use policy::{PolicyFailure, apply_host_policy, fetch_host_policy, policy_identity};
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::host::{self, AuxiliaryRouter, BoundAuxiliary, HostCommand, HostConnections, HostEvent, HostOptions, ParticipantAction};
-use quietdesk_core::messages::{DesktopWait, RemoteDesktopAction, SessionEffectsState};
+use quietdesk_core::messages::{DesktopWait, RemoteDesktopAction};
 use quietdesk_core::pairing::PairingKey;
 use quietdesk_core::pairing_approval::{self, APPROVAL_TIMEOUT, HostPending, Incoming};
 use quietdesk_core::peer::{self, PeerConfig};
@@ -66,11 +66,6 @@ pub enum HostNotice {
         peer: Uuid,
         consent: MappingConsent,
         reply: oneshot::Sender<Option<quietdesk_core::file_transfer::DistributionGrant>>,
-    },
-    EffectsApproval {
-        add: SessionEffectsState,
-        consent: MappingConsent,
-        reply: oneshot::Sender<bool>,
     },
     Annotation(Uuid, Option<(windows::Win32::Foundation::RECT, Vec<quietdesk_core::collaboration::Point>)>),
     DisplayError(String),
@@ -886,11 +881,7 @@ pub(in crate::win) async fn serve_host_with_account(
                         let annotations = report.clone();
                         platform.bind_annotation(move |update| annotations(HostNotice::Annotation(id, update)));
                         platform.suspend_input_while(input_suspended.clone());
-                        let effects = report.clone();
-                        if credential.is_some_and(|id| account.unattended(id)) {
-                            platform.approve_effects_unattended();
-                        }
-                        platform.bind_effects_dialog(move |add, consent, reply| effects(HostNotice::EffectsApproval { add, consent, reply }));
+                        platform.enable_session_effects();
                         let relay_assist = registration.map(|relay| Arc::new(move |secret| relay.enable_peer_assist(secret)) as Arc<dyn Fn([u8; 32]) + Send + Sync>);
                         let notes = id_session.as_ref().and_then(|session| {
                             let (bridge, scope) = session.notes()?;

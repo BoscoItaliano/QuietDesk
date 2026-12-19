@@ -650,8 +650,37 @@ final class DeskModel: ObservableObject, Identifiable {
     @Published private(set) var sessionEffectsMemory = SessionEffectsMemory() {
         didSet {
             guard sessionEffectsMemory.remembered != oldValue.remembered,
-                  let data = try? JSONEncoder().encode(sessionEffectsMemory.remembered) else { return }
-            UserDefaults.standard.set(data, forKey: "rememberedSessionEffects")
+                  let key = sessionEffectsMemoryKey else { return }
+            if sessionEffectsMemory.remembered == SessionEffectsState() {
+                UserDefaults.standard.removeObject(forKey: key)
+            } else if let data = try? JSONEncoder().encode(sessionEffectsMemory.remembered) {
+                UserDefaults.standard.set(data, forKey: key)
+            }
+        }
+    }
+
+    private var sessionEffectsMemoryKey: String? {
+        guard activeRouteBenchmarkOverride == nil else { return nil }
+        if let attempt = accountAttempt {
+            if let key = attempt.destination.videoPreferenceKey {
+                return "rememberedSessionEffects.account." + key
+            }
+            if let id = viewerSession.mappingRecordID ?? attempt.destination.recordID {
+                return "rememberedSessionEffects.record." + id.uuidString
+            }
+            return nil
+        }
+        guard let id = viewerSession.mappingRecordID ?? currentRecordID ?? target?.recordID ?? selectedConnectionID else { return nil }
+        return "rememberedSessionEffects.record." + id.uuidString
+    }
+
+    private func reloadSessionEffectsMemory() {
+        if let key = sessionEffectsMemoryKey,
+           let data = UserDefaults.standard.data(forKey: key),
+           let saved = try? JSONDecoder().decode(SessionEffectsState.self, from: data) {
+            sessionEffectsMemory = SessionEffectsMemory(remembered: saved)
+        } else {
+            sessionEffectsMemory = SessionEffectsMemory()
         }
     }
     @Published private(set) var supportsDesktopActions = false
@@ -1634,10 +1663,6 @@ final class DeskModel: ObservableObject, Identifiable {
             else { chosenSettings = saved }
         }
         if let id = UserDefaults.standard.object(forKey: "sharedDisplay") as? Int { preferredDisplayID = CGDirectDisplayID(clamping: id) }
-        if let data = UserDefaults.standard.data(forKey: "rememberedSessionEffects"),
-           let saved = try? JSONDecoder().decode(SessionEffectsState.self, from: data) {
-            sessionEffectsMemory = SessionEffectsMemory(remembered: saved)
-        }
         displayID = preferredDisplayID
         self.hostParent = hostParent
         if let hostParent {
@@ -5906,12 +5931,14 @@ final class DeskModel: ObservableObject, Identifiable {
         beginMetrics()
         switch launch.destination {
         case .legacy(let target):
+            reloadSessionEffectsMemory()
             beginConnection(target)
         case .account(let destination):
             let attempt = AccountViewerAttempt(destination, secret: idSecret)
             let peerID = destination.peer?.uuid
             let originalCutoff = peerID.flatMap { services.account.snapshot?.revocationCutoffs[$0] } ?? 0
             accountAttempt = attempt
+            reloadSessionEffectsMemory()
             attempt.subscription = services.account.$snapshot.sink { [weak self, weak attempt] snapshot in
                 Task { @MainActor in
                     guard let self, let attempt, self.accountAttempt === attempt else { return }
@@ -7940,6 +7967,7 @@ final class DeskModel: ObservableObject, Identifiable {
         portMappings.migrateOrRemoveRecord(record.id, replacementRecordID: replacement?.id,
                                           hostDeviceID: group?.hostDeviceID ?? record.deviceID)
         Self.setAutoUnlock(false, for: record.id.uuidString)
+        UserDefaults.standard.removeObject(forKey: "rememberedSessionEffects.record." + record.id.uuidString)
         do {
             try KeyStore.removeSecret(account: UnlockPasswordBinding.pairedStorageKey(record.id))
             if let address = try? AccountAddress.parsed(record.address), let deviceID = record.deviceID,
@@ -8945,6 +8973,7 @@ final class DeskModel: ObservableObject, Identifiable {
             defer { reloadDeviceKeyboardPreset() }
             saveConnection(name: hello.name, remoteDeviceID: hello.deviceID,
                            remoteRelayDeviceID: hello.relayDeviceID, hostRelayNodeDigests: hello.relayNodeDigests)
+            reloadSessionEffectsMemory()
             if activeRouteBenchmarkOverride == nil, hello.deviceIdentityExchange == true, let id = trafficHistoryStore.localDeviceID {
                 peer.send(try Wire.json(.deviceIdentity, DeviceIdentity(id: id, name: Host.current().localizedName ?? "这台 Mac")))
             }
@@ -9210,11 +9239,13 @@ final class DeskModel: ObservableObject, Identifiable {
             if activeRouteBenchmarkOverride == nil {
                 // Auto-unlock is triggered by refreshUnlockStateAsync once credential state resolves off the main actor.
                 // Sent after the cursor request so the host applies it once cursor capture has settled.
-                if supportsSessionEffects, let remembered = sessionEffectsMemory.connectionState {
-                    let supported = SessionEffectsState(muted: remembered.muted, privacy: remembered.privacy,
-                                                        lockOnDisconnect: remembered.lockOnDisconnect && supportsSessionLock,
-                                                        dimBuiltInDisplay: remembered.dimBuiltInDisplay && hostDisplayDimmable)
-                    if supported != SessionEffectsState() { requestSessionEffects(supported, automatic: true) }
+                if effectiveViewerCanControl, supportsSessionEffects,
+                   let supported = sessionEffectsMemory.automaticConnectionState(
+                       hostPlatform: hello.hostPlatform,
+                       supportsSessionLock: supportsSessionLock,
+                       hostDisplayDimmable: hostDisplayDimmable
+                   ) {
+                    requestSessionEffects(supported, automatic: true)
                 }
             }
         case .sessionPauseResult:

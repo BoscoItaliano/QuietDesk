@@ -532,7 +532,6 @@ mod worker;
 
 /// What a host session needs from this PC. Dropping it ends the capture thread.
 type AnnotationUpdate = Option<(windows::Win32::Foundation::RECT, Vec<quietdesk_core::collaboration::Point>)>;
-type EffectsDialog = Box<dyn Fn(SessionEffectsState, super::app::MappingConsent, oneshot::Sender<bool>) + Send + Sync>;
 
 #[derive(Clone)]
 pub(super) struct DisplayModeControl(Sender<Command>);
@@ -553,8 +552,7 @@ pub struct WindowsHost {
     input_suspended: Arc<Mutex<bool>>,
     desktop: DesktopLease,
     session_tool_identity: Option<(String, String)>,
-    effects_dialog: Option<EffectsDialog>,
-    effects_preapproved: bool,
+    effects_enabled: bool,
     fine_input: super::gesture_host::FineInput,
     annotation: Option<Box<dyn Fn(AnnotationUpdate) + Send + Sync>>,
     local_mute: Option<super::local_mute::Lease>,
@@ -656,8 +654,7 @@ impl WindowsHost {
             input_suspended: Arc::default(),
             desktop,
             session_tool_identity: None,
-            effects_dialog: None,
-            effects_preapproved: false,
+            effects_enabled: false,
             annotation: None,
             fine_input: Default::default(),
             local_mute: None,
@@ -669,16 +666,8 @@ impl WindowsHost {
         self.session_tool_identity = Some((actor, target));
     }
 
-    /// The unattended password admitted this viewer, so its effect requests ask nobody.
-    pub(super) fn approve_effects_unattended(&mut self) {
-        self.effects_preapproved = true;
-    }
-
-    pub(super) fn bind_effects_dialog(
-        &mut self,
-        dialog: impl Fn(SessionEffectsState, super::app::MappingConsent, oneshot::Sender<bool>) + Send + Sync + 'static,
-    ) {
-        self.effects_dialog = Some(Box::new(dialog));
+    pub(super) fn enable_session_effects(&mut self) {
+        self.effects_enabled = true;
     }
 
     async fn set_privacy(&self, enable: bool) -> Result<()> {
@@ -746,7 +735,7 @@ impl HostPlatform for WindowsHost {
     }
 
     fn offers_session_effects(&self) -> bool {
-        self.effects_dialog.is_some() && !super::unattended::active()
+        self.effects_enabled && !super::unattended::active()
     }
 
     fn session_effects(&self) -> SessionEffectsState {
@@ -758,18 +747,15 @@ impl HostPlatform for WindowsHost {
     }
 
     fn request_effect_consent(&self, add: SessionEffectsState) -> Result<oneshot::Receiver<bool>> {
+        if !self.offers_session_effects() {
+            return Err(DeskError::platform("当前会话未启用会话效果"));
+        }
+        self.desktop.check().map_err(|reason| DeskError::platform(reason.message()))?;
         if add.privacy && !self.privacy.available() {
             return Err(local_privacy::unavailable());
         }
-        let dialog = self.effects_dialog.as_ref().ok_or_else(|| DeskError::platform("当前会话无本机确认窗口"))?;
-        if self.effects_preapproved {
-            let (reply, decision) = oneshot::channel();
-            let _ = reply.send(true);
-            return Ok(decision);
-        }
-        let consent = super::app::acquire_local_consent(&self.input_suspended).ok_or_else(|| DeskError::platform("本机正在确认另一项请求"))?;
         let (reply, decision) = oneshot::channel();
-        dialog(add, consent, reply);
+        let _ = reply.send(true);
         Ok(decision)
     }
 

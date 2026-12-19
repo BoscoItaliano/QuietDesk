@@ -1812,12 +1812,14 @@ impl<P: HostPlatform> HostSession<'_, P> {
 
     fn publish_tool_policy(&mut self, events: &impl Fn(HostEvent)) -> Result<()> {
         self.refresh_collaboration();
+        let mut clear_effects = false;
         if let Some(tools) = &self.tools {
             let snapshot = tools.snapshot();
-            if !snapshot.permissions().contains(SessionPermission::INPUT | SessionPermission::VIEW)
-                && let Some(gamepads) = &mut self.gamepads
-            {
-                gamepads.clear(Some(self.peer));
+            if !snapshot.permissions().contains(SessionPermission::INPUT | SessionPermission::VIEW) {
+                if let Some(gamepads) = &mut self.gamepads {
+                    gamepads.clear(Some(self.peer));
+                }
+                clear_effects = true;
             }
             if self.published_tool_revision != Some(snapshot.revision)
                 && let Some(message) = snapshot.message(&self.capabilities)?
@@ -1826,6 +1828,13 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 self.published_tool_revision = Some(snapshot.revision);
                 events(HostEvent::Tool(tools.event(snapshot, &self.capabilities)));
             }
+        }
+        if clear_effects {
+            if let Some((request, _, _, _)) = self.pending_effects.take() {
+                self.reply_effects(Some(request.id), Some("本机已撤销控制权限".into()), events)?;
+            }
+            self.platform.clear_session_effects();
+            self.publish_effects_change(events)?;
         }
         Ok(())
     }
@@ -2127,7 +2136,8 @@ impl<P: HostPlatform> HostSession<'_, P> {
     }
 
     fn permits_effects(&self) -> bool {
-        self.options.allow_control && !self.paused && self.state.is_some()
+        let input_allowed = self.tools.as_ref().is_none_or(|tools| tools.snapshot().permissions().contains(SessionPermission::INPUT | SessionPermission::VIEW));
+        self.assist.is_none() && self.options.allow_control && input_allowed && !self.paused && self.state.is_some()
     }
 
     async fn request_effects(&mut self, request: SessionEffectsRequest, events: &impl Fn(HostEvent)) -> Result<()> {

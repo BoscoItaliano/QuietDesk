@@ -96,6 +96,15 @@ func runSessionEffectsChecks() {
 
         let saved = try JSONDecoder().decode(SessionEffectsState.self, from: JSONEncoder().encode(SessionEffectsState(privacy: true)))
         try check(SessionEffectsMemory(remembered: saved).connectionState == .init(privacy: true), "Saved memory did not restore")
+
+        let muteOnly = SessionEffectsMemory(remembered: .init(muted: true))
+        try check(muteOnly.automaticConnectionState(hostPlatform: "macos", supportsSessionLock: true, hostDisplayDimmable: true) == .init(muted: true),
+                  "macOS host did not replay remembered mute")
+        try check(muteOnly.automaticConnectionState(hostPlatform: "windows", supportsSessionLock: false, hostDisplayDimmable: false) == nil,
+                  "Windows host automatically replayed mute on connect")
+        let muteAndPrivacy = SessionEffectsMemory(remembered: .init(muted: true, privacy: true, lockOnDisconnect: true, dimBuiltInDisplay: true))
+        try check(muteAndPrivacy.automaticConnectionState(hostPlatform: "windows", supportsSessionLock: false, hostDisplayDimmable: false) == .init(privacy: true),
+                  "Windows host dropped remembered privacy when suppressing automatic mute")
     }
 
     run("Lock on disconnect is an optional, negotiated field that old endpoints read as off") {

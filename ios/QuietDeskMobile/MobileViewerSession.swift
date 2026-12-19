@@ -2063,16 +2063,13 @@ public final class MobileViewerSession: ObservableObject {
                     let needsPresentedFrameBinding: Bool? = hello.hostPlatform == "macos" ? true : nil
                     peer.send(try DisplayControl.subscribe(presentationBinding: needsPresentedFrameBinding).message())
                 }
-                if !viewOnly, hello.sessionEffects == true, let remembered = effectsMemory.connectionState {
-                    let supported = SessionEffectsState(
-                        muted: remembered.muted,
-                        privacy: remembered.privacy,
-                        lockOnDisconnect: remembered.lockOnDisconnect && supportsSessionLock,
-                        dimBuiltInDisplay: remembered.dimBuiltInDisplay && supportsDisplayDimming && builtInDisplayDimmable
-                    )
-                    if supported != SessionEffectsState() {
-                        peer.send(try Wire.json(.sessionEffectsRequest, SessionEffectsRequest(state: supported)))
-                    }
+                if !viewOnly, hello.sessionEffects == true,
+                   let supported = effectsMemory.automaticConnectionState(
+                       hostPlatform: hello.hostPlatform,
+                       supportsSessionLock: supportsSessionLock,
+                       hostDisplayDimmable: supportsDisplayDimming && builtInDisplayDimmable
+                   ) {
+                    peer.send(try Wire.json(.sessionEffectsRequest, SessionEffectsRequest(state: supported)))
                 }
                 if let key = lockUnconfirmedKey, UserDefaults.standard.bool(forKey: key) {
                     UserDefaults.standard.removeObject(forKey: key)
