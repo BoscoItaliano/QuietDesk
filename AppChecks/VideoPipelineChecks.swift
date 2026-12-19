@@ -1899,28 +1899,31 @@ private struct VideoPipelineChecks {
                 let stopped = try next(8, 288)
                 try require(stopped == nil && control.patchHint == nil, "Stop retained a temporary limit")
             }
+        }
 
-            var ditherControl = ScreenScrollRateControl()
-            let ditherSettings = StreamSettings(longestEdge: 1920, framesPerSecond: 60, megabits: 15)
-            for step in 0..<3 {
-                let dithered = try scrollingPixels(offset: step * 28, width: 1920, height: 1080)
-                if step > 0 {
-                    CVPixelBufferLockBaseAddress(dithered, [])
-                    let y = CVPixelBufferGetBaseAddressOfPlane(dithered, 0)!.assumingMemoryBound(to: UInt8.self)
-                    let pitch = CVPixelBufferGetBytesPerRowOfPlane(dithered, 0)
-                    for row in stride(from: 0, to: 1080, by: 11) {
-                        for x in 0..<1920 {
-                            let v = Int(y[row * pitch + x])
-                            y[row * pitch + x] = UInt8(clamping: v + ((row + step) % 2 == 0 ? 1 : -1))
+        run("Scroll translation survives sparse luma dithering in either direction but rejects noise and stillness") {
+            let settings = StreamSettings(longestEdge: 1920, framesPerSecond: 60, megabits: 15)
+            for shift in [28, -28, 0] {
+                for (spacing, amplitude) in [(11, 1), (10, 1), (8, 1), (5, 1), (4, 1), (8, 3)] {
+                    var control = ScreenScrollRateControl()
+                    for step in 0..<12 {
+                        let image = try scrollingPixels(offset: 1000 + step * shift, width: 1920, height: 1080)
+                        if step > 0 {
+                            try require(CVPixelBufferLockBaseAddress(image, []) == kCVReturnSuccess, "Luma lock failed")
+                            defer { CVPixelBufferUnlockBaseAddress(image, []) }
+                            let y = CVPixelBufferGetBaseAddressOfPlane(image, 0)!.assumingMemoryBound(to: UInt8.self)
+                            let pitch = CVPixelBufferGetBytesPerRowOfPlane(image, 0)
+                            for row in stride(from: 0, to: 1080, by: spacing) {
+                                let delta = (row + step).isMultiple(of: 2) ? amplitude : -amplitude
+                                memset(y + row * pitch, Int32(Int(y[row * pitch]) + delta), 1920)
+                            }
                         }
+                        let cap = control.limit(for: image, at: Double(step) / 60, settings: settings,
+                                                codec: .hevc, previousFrameBytes: 40_000)
+                        let moving = step >= 2 && shift != 0 && spacing >= 8 && amplitude == 1
+                        try require((cap != nil) == moving && control.patchHint?.shift == (moving ? shift : nil),
+                                    "Unexpected scroll decision for shift \(shift), spacing \(spacing), delta \(amplitude), frame \(step)")
                     }
-                    CVPixelBufferUnlockBaseAddress(dithered, [])
-                }
-                let capped = ditherControl.limit(for: dithered, at: Double(step) / 60, settings: ditherSettings,
-                                                 codec: .hevc, previousFrameBytes: 40_000)
-                if step == 2 {
-                    try require(capped != nil && ditherControl.patchHint?.shift == 28,
-                                "1-LSB display dithering broke scroll translation detection")
                 }
             }
         }

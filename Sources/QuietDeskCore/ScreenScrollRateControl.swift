@@ -8,6 +8,9 @@ struct ScreenScrollRateControl {
     private static let columns = 9
     private static let radius = 192
     private static let span = 96
+    // Both sampled frames can dither one row in eight by one luma unit.
+    // Their affected rows need not coincide after a vertical translation.
+    private static let maximumDither = 2 * (span / 8)
     private static let rows = 2 * radius + span
     private var previous: [UInt8] = []
     private var current: [UInt8] = []
@@ -172,18 +175,17 @@ struct ScreenScrollRateControl {
                     }
                     if match == nil {
                         var fuzzyMatch: Int?
-                        for offset in 0...(2 * Self.radius) {
+                        candidates: for offset in 0...(2 * Self.radius) {
                             let candidate = reference + offset
                             var sum = 0
-                            var withinDither = true
                             for row in 0..<Self.span {
                                 let diff = abs(Int(strip[row]) - Int(candidate[row]))
-                                if diff > 2 { withinDither = false; break }
+                                if diff > 2 { continue candidates }
                                 sum += diff
+                                if sum > Self.maximumDither { continue candidates }
                             }
-                            guard withinDither, sum <= 18 else { continue }
-                            if let prior = fuzzyMatch, abs(offset - prior) > 1 { fuzzyMatch = nil; break }
-                            if fuzzyMatch == nil { fuzzyMatch = offset }
+                            if fuzzyMatch != nil { fuzzyMatch = nil; break }
+                            fuzzyMatch = offset
                         }
                         match = fuzzyMatch
                     }
