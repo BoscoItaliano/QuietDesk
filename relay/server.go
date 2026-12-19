@@ -1369,33 +1369,39 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 			continue
 		}
 		previous := lease.addresses[side]
+		// The replay window also accepts missing, older payloads. Deliver
+		// those without rolling back NAT bindings or negotiated wire format.
+		// The auxiliary listener has its own sequence space.
+		fresh := packet.Sequence == replay.highest
 		consented := lease.assist && lease.consent[0] && lease.consent[1]
 		// An empty packet on the main port from another family is a second observation.
 		// Normal traffic may still rebind the forwarding endpoint to that family.
 		alternateFamily := lease.probePort != 0 && previous.IsValid() && observed.Addr().Is4() != previous.Addr().Is4() && len(packet.Payload) == 0
 		if probeOnly || alternateFamily {
-			changed := lease.observeProbe(side, observed, previous)
+			changed := fresh && lease.observeProbe(side, observed, previous)
 			lease.mu.Unlock()
 			if changed && consented {
 				lease.wake()
 			}
 			continue
 		}
-		if side == 1 && !previous.IsValid() {
-			close(lease.hostReady)
+		shouldWake := fresh && consented && previous != observed
+		if fresh {
+			if side == 1 && !previous.IsValid() {
+				close(lease.hostReady)
+			}
+			if lease.probePort != 0 && previous.IsValid() && previous != observed {
+				lease.probeAddresses[side] = previous
+			}
+			lease.addresses[side] = observed
+			if isUDPConn {
+				lease.wireAddresses[side] = wireAddress
+			} else {
+				lease.packetAddresses[side] = packetAddr
+			}
+			// A side that sends short datagrams reads them; one that has not keeps getting QDR1.
+			lease.short[side] = packet.Short
 		}
-		if lease.probePort != 0 && previous.IsValid() && previous != observed {
-			lease.probeAddresses[side] = previous
-		}
-		shouldWake := consented && previous != observed
-		lease.addresses[side] = observed
-		if isUDPConn {
-			lease.wireAddresses[side] = wireAddress
-		} else {
-			lease.packetAddresses[side] = packetAddr
-		}
-		// A side that sends short datagrams reads them; one that has not keeps getting QDR1.
-		lease.short[side] = packet.Short
 		other := byte(1) - side
 		hasDestination := lease.addresses[other].IsValid()
 		destinationWire := lease.wireAddresses[other]

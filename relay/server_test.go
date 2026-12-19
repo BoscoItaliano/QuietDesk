@@ -552,8 +552,9 @@ func TestDatagramAuthReorderingRebindingAndClose(t *testing.T) {
 	until(t, func() bool { return f.server.Snapshot().RejectedDatagrams >= 2 })
 	send(hostSocket, 1, 2, payload, host.DatagramKey)
 	receive(viewerSocket, viewer.DatagramKey, payload)
-	// Only a fresh authenticated source packet may move a NAT endpoint.
-	send(other, 1, 3, nil, host.DatagramKey)
+	// A later port wins even when a missing packet near the replay
+	// window's lower edge arrives after the authenticated rebind.
+	send(other, 1, 3+ReplayWindowSize-1, nil, host.DatagramKey)
 	until(t, func() bool {
 		f.server.mu.Lock()
 		defer f.server.mu.Unlock()
@@ -565,12 +566,19 @@ func TestDatagramAuthReorderingRebindingAndClose(t *testing.T) {
 		defer entry.mu.Unlock()
 		return entry.addresses[1].String() == other.LocalAddr().String()
 	})
+	send(hostSocket, 1, 3, payload, host.DatagramKey)
+	receive(viewerSocket, viewer.DatagramKey, payload)
 	send(viewerSocket, 0, 4, payload, viewer.DatagramKey)
 	receive(other, host.DatagramKey, payload)
+	// A genuinely newer sequence can still move the endpoint back.
+	send(hostSocket, 1, 3+ReplayWindowSize, payload, host.DatagramKey)
+	receive(viewerSocket, viewer.DatagramKey, payload)
+	send(viewerSocket, 0, 5, payload, viewer.DatagramKey)
+	receive(hostSocket, host.DatagramKey, payload)
 	lease.Close()
 	read(t, registration, "datagramClosed")
 	until(t, func() bool { return f.server.Snapshot().DatagramSessions == 0 })
-	if f.server.Snapshot().ForwardedDatagramBytes != uint64(4*len(payload)) {
+	if f.server.Snapshot().ForwardedDatagramBytes != uint64(7*len(payload)) {
 		t.Fatal("datagram byte accounting was inaccurate")
 	}
 }
@@ -883,6 +891,19 @@ func TestAssistedLeaseAnnouncesTwoDistinctReflexiveMappings(t *testing.T) {
 	if updated := read(t, lease, "peerCandidates").Candidates; candidateKey(updated) != candidateKey(expected) {
 		t.Fatalf("updated auxiliary mapping was not announced: %v", updated)
 	}
+	// The duplicate serves as a barrier for processing the late probe.
+	before := f.server.Snapshot().RejectedDatagrams
+	send(hostProbe, 1, 19, nil, host.DatagramKey)
+	send(hostProbe, 1, 19, nil, host.DatagramKey)
+	until(t, func() bool { return f.server.Snapshot().RejectedDatagrams > before })
+	f.server.mu.RLock()
+	active := f.server.datagrams[id]
+	f.server.mu.RUnlock()
+	active.mu.Lock()
+	defer active.mu.Unlock()
+	if int(active.probeAddresses[1].Port()) != port(replayProbe) {
+		t.Fatal("an out-of-order probe rolled back the auxiliary mapping")
+	}
 }
 
 func TestAssistIsCapabilityGatedAndValidated(t *testing.T) {
@@ -1109,6 +1130,12 @@ func TestShortDatagramsReachOnlyTheSideThatSendsThem(t *testing.T) {
 	receive(0, true, "host upgraded")
 	send(0, 3, true, []byte("both short"))
 	receive(1, true, "both short")
+	send(1, 5, true, []byte("new"))
+	receive(0, true, "new")
+	send(1, 4, false, []byte("late long"))
+	receive(0, true, "late long")
+	send(0, 4, true, []byte("still short"))
+	receive(1, true, "still short")
 
 	tampered, _ := EncodeDatagram(Datagram{Side: 0, Sequence: 9, ID: id, Payload: []byte("x"), Short: true}, keys[0])
 	tampered[len(tampered)-1] ^= 1
