@@ -30,6 +30,23 @@ public enum RelayPeerPathState: Equatable, Sendable {
     }
 }
 
+/// Local, numeric observations for one check round. No addresses, ports,
+/// device IDs, lease identifiers or packet contents are retained here.
+public struct RelayPeerProbeSummary: Equatable, Sendable {
+    public fileprivate(set) var outcome: RelayPeerPathState = .relay
+    public fileprivate(set) var targets = 0
+    public fileprivate(set) var observedIPv4 = 0
+    public fileprivate(set) var observedIPv6 = 0
+    public fileprivate(set) var checksIssued = 0
+    public fileprivate(set) var checksSent = 0
+    public fileprivate(set) var checksReceived = 0
+    public fileprivate(set) var directReplies = 0
+    public fileprivate(set) var relayReplies = 0
+    public fileprivate(set) var nomination = false
+    public fileprivate(set) var auxiliaryOffered = false
+    public fileprivate(set) var refreshRequested = false
+}
+
 public enum RelayPeerPathDiagnostic: Equatable, Sendable {
     case localNetworkBlocked
     case peerAndRelayUnsupported
@@ -399,6 +416,10 @@ public final class RelayPeerAgent {
     public private(set) var mode: RelayPeerAssistMode
     public private(set) var state: RelayPeerPathState = .relay
     public private(set) var selected: RelayPeerAddress?
+    public private(set) var lastProbeSummary: RelayPeerProbeSummary?
+    private var round = RelayPeerProbeSummary()
+    private var observedIPv4 = 0
+    private var observedIPv6 = 0
     public private(set) var directRoundTrip: TimeInterval?
     public private(set) var relayRoundTrip: TimeInterval?
     public var isSelectedPrivateLAN: Bool {
@@ -461,6 +482,9 @@ public final class RelayPeerAgent {
             if candidate.kind == .srflx, IPv4Address(host) != nil { srflxAddresses.append(address) }
             if !merged.contains(where: { $0.address == address }) { merged.append(Remote(address: address, kind: candidate.kind, due: now)) }
         }
+        // Count only unique observations, before any prediction or peer learning.
+        observedIPv4 = Set(srflxAddresses).count
+        observedIPv6 = merged.filter { $0.kind == .srflx && IPv6Address($0.address.host) != nil }.count
         if srflxAddresses.count >= 2, let latest = srflxAddresses.last {
             let remoteNAT = NATClassifier.classify(mappedAddresses: srflxAddresses)
             for address in HolePunchingMatrix.predictAddresses(base: latest, remoteNAT: remoteNAT)
@@ -592,6 +616,7 @@ public final class RelayPeerAgent {
         case .check:
             guard mode != .off, payload.count == 8 else { return (nil, []) }
             if let source {
+                if state == .checking { round.checksReceived += 1 }
                 lastDirectCheckReceived = now
                 if !verified(source), let challenge = newChallenge(to: source, now: now) {
                     return (nil, challenge)
@@ -603,11 +628,13 @@ public final class RelayPeerAgent {
             guard let id = Self.transaction(payload), let entry = pending.removeValue(forKey: id) else { return (nil, []) }
             let roundTrip = max(0.0005, now - entry.sent)
             guard let target = entry.target else {
+                if state == .checking { round.relayReplies += 1 }
                 relayRoundTrip = Self.smooth(relayRoundTrip, roundTrip); Self.record(&relaySamples, true, limit: 20)
                 return (nil, [])
             }
             guard source != nil else { return (nil, []) }
             lastDirectCheckReceived = now
+            if state == .checking, !entry.keepalive { round.directReplies += 1 }
             if entry.keepalive {
                 directRoundTrip = Self.smooth(directRoundTrip, roundTrip); Self.record(&directSamples, true, limit: 40)
                 // A symmetric NAT may answer from another mapping; the completed round trip still proves the path.
@@ -620,6 +647,7 @@ public final class RelayPeerAgent {
             return (nil, [])
         case .nominate:
             guard side == 1, mode != .off, let source, payload.count == 8 else { return (nil, []) }
+            if state == .checking { round.nomination = true }
             if !verified(source) {
                 return (nil, newChallenge(to: source, now: now) ?? [])
             }
@@ -689,6 +717,7 @@ public final class RelayPeerAgent {
                     return actions + setState(.relayFaster)
                 }
                 let id = nextTransaction()
+                round.nomination = true
                 phase = .nominating(best.address, best.kind, transaction: id, started: now, nextSend: now)
                 return actions + viewerTick(now)
             }
@@ -861,6 +890,7 @@ public final class RelayPeerAgent {
         var payload = Data(); payload.put(id)
         guard let packet = seal(.check, payload, viaRelay: target == nil) else { return [] }
         if pending.count >= 128, let oldest = pending.min(by: { $0.value.sent < $1.value.sent }) { pending.removeValue(forKey: oldest.key) }
+        if target != nil, !keepalive, state == .checking { round.checksIssued += 1 }
         pending[id] = Pending(target: target, sent: now, keepalive: keepalive)
         return [target.map { .send(packet, $0) } ?? .sendViaRelay(packet)]
     }
@@ -903,6 +933,16 @@ public final class RelayPeerAgent {
 
     private func setState(_ next: RelayPeerPathState) -> [Action] {
         guard next != state else { return [] }
+        lastProbeSummary = nil
+        if next == .checking {
+            round = RelayPeerProbeSummary()
+        } else if state == .checking {
+            round.outcome = next
+            round.targets = remotes.count
+            round.observedIPv4 = observedIPv4
+            round.observedIPv6 = observedIPv6
+            lastProbeSummary = round
+        }
         state = next
         return [.state(next)]
     }
@@ -935,6 +975,10 @@ public final class RelayPeerAgent {
 
     private static func loss(_ samples: [Bool]) -> Double {
         samples.isEmpty ? 0 : Double(samples.filter { !$0 }.count) / Double(samples.count)
+    }
+
+    fileprivate static func isDirectCheck(_ packet: Data) -> Bool {
+        packet.count >= overhead && packet[packet.startIndex + 5] == Kind.check.rawValue
     }
 
     // MARK: Wire format
@@ -1296,6 +1340,9 @@ final class RelayAssistedPipe {
     var onConsent: (([RelayCandidate]) -> Void)?
     var onDirectCandidates: ((Data, [RelayCandidate]) -> Void)?
     var onPathState: ((RelayPeerPathState) -> Void)?
+    var onProbeSummary: ((RelayPeerProbeSummary) -> Void)?
+    private var sentChecks = 0
+    private var requestedRefresh = false
     var onPathDiagnostic: ((RelayPeerPathDiagnostic?) -> Void)?
     private static let relayMagic = Data("QDR1".utf8)
     private struct LANRoute {
@@ -1771,10 +1818,21 @@ final class RelayAssistedPipe {
     private func perform(_ actions: [RelayPeerAgent.Action]) {
         for action in actions where !closed {
             switch action {
-            case .send(let data, let address): _ = sendDirect(data, to: address)
+            case .send(let data, let address):
+                if sendDirect(data, to: address) == .sent, RelayPeerAgent.isDirectCheck(data) { sentChecks += 1 }
             case .sendViaRelay(let data): sendRelay(data)
             case .state(let state):
-                if mappingRefresh.observe(state, now: SessionClock.now) { refreshObservedMappings() }
+                let renew = mappingRefresh.observe(state, now: SessionClock.now)
+                if state == .checking {
+                    sentChecks = 0
+                    requestedRefresh = renew && serverAssistSupported && relayChoices.count == 1
+                    if requestedRefresh { refreshObservedMappings() }
+                } else if var summary = agent?.lastProbeSummary {
+                    summary.checksSent = sentChecks
+                    summary.auxiliaryOffered = probePort != nil
+                    summary.refreshRequested = requestedRefresh
+                    onProbeSummary?(summary)
+                }
                 switch state {
                 case .checking, .direct: localNetworkBlocked = false
                 default: break
@@ -1805,7 +1863,7 @@ final class RelayAssistedPipe {
         keepalive = nil; ticker = nil; monitor = nil; attempts.removeAll(); socket = nil; agent = nil
         let callback = onClose
         onClose = nil; onReady = nil; onPayload = nil; onConsent = nil; onDirectCandidates = nil
-        onPathState = nil; onPathDiagnostic = nil
+        onPathState = nil; onPathDiagnostic = nil; onProbeSummary = nil
         callback?(error)
     }
 

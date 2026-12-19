@@ -63,6 +63,7 @@ public final class RelayHostRegistration: @unchecked Sendable {
     public var onStatus: ((RelayRegistrationStatus) -> Void)?
     public var onServerInfo: ((String?, [String]) -> Void)?
     /// Outer path of the most recently authenticated assisted video route; reported on the registration queue.
+    public var onPeerProbe: ((RelayPeerProbeSummary) -> Void)?
     public var onPeerPath: ((RelayPeerPathState) -> Void)?
     public var onPeerPathDiagnostic: ((RelayPeerPathDiagnostic?) -> Void)?
     public var onDirectCandidates: ((Data, [RelayCandidate]) -> Void)?
@@ -367,6 +368,10 @@ public final class RelayHostRegistration: @unchecked Sendable {
                         route.pipe.onDirectCandidates = { [weak self, weak route] id, candidates in
                             guard let self, let route else { return }
                             (route.onDirectCandidates ?? self.onDirectCandidates)?(id, candidates)
+                        }
+                        route.pipe.onProbeSummary = { [weak self, weak route] summary in
+                            guard let self, let route, self.peerPathRoute === route else { return }
+                            self.onPeerProbe?(summary)
                         }
                         route.pipe.onPathState = { [weak self, weak route] state in
                             guard let self, let route, self.peerPathRoute === route else { return }

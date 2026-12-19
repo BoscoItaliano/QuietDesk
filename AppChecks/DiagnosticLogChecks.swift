@@ -53,6 +53,26 @@ private struct DiagnosticLogChecks {
             try require((configured?["values"] as? [String: Int])?["width"] == 3024, "Negotiated dimensions disappeared")
         }
 
+        await run("Peer probe diagnostics contain aggregate counts without endpoints or identifiers") { folder in
+            let log = DiagnosticLog(directory: folder.appendingPathComponent("logs"))
+            let agent = try RelayPeerAgent(side: 0, leaseID: Data(repeating: 4, count: 16),
+                                           secret: Data(repeating: 9, count: 32), mode: .automatic)
+            _ = agent.updateCandidates([RelayCandidate(kind: .srflx, address: "192.0.2.87", port: 51234)], now: 0)
+            _ = agent.tick(now: 6)
+            guard let summary = agent.lastProbeSummary else { throw LogCheckFailure("Missing summary") }
+            log.recordPeerProbe(summary, role: .viewer)
+            try require(log.flush() == nil, "Failed to flush summary")
+            let output = folder.appendingPathComponent("export.txt")
+            try await log.export(to: output)
+            let record = try entries(at: output).first { $0["event"] as? String == "peerProbeCompleted" }
+            let values = record?["values"] as? [String: Int]
+            try require(values?["observedIPv4"] == 1 && values?["directReplies"] == 0 && values?["peerPath"] == 4 &&
+                        values?.count == 12 && record?["role"] as? String == "viewer", "Invalid counters")
+            let text = try String(contentsOf: output, encoding: .utf8)
+            try require(!text.contains("192.0.2.87") && !text.contains("51234") && !text.contains("leaseID"),
+                        "Sensitive endpoint data was exported")
+        }
+
         await run("Rotation is bounded and export orders retained records oldest to newest") { folder in
             let directory = folder.appendingPathComponent("logs")
             let log = DiagnosticLog(directory: directory, maximumFileBytes: 512, retainedFileCount: 3)

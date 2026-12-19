@@ -14,7 +14,7 @@ final class DiagnosticLog: @unchecked Sendable {
         case clipboardCompleted, clipboardFailed, clipboardEchoSuppressed
         case permissionChanged, exportRequested, exportCompleted, exportFailed, counters
         case performanceDiagnosticsChanged, performanceWindow
-        case relayRegistration, mediaRouteChanged, mediaPathSwitch, peerPathChanged
+        case relayRegistration, mediaRouteChanged, mediaPathSwitch, peerPathChanged, peerProbeCompleted
         case updateCheck, updatePreferenceChanged, autoUpdatePreferenceChanged, updateDownload, updateInstall, updateCancelled
     }
     enum Role: String, Codable { case viewer, host }
@@ -32,6 +32,8 @@ final class DiagnosticLog: @unchecked Sendable {
         case tcpAckStretchingDisabled
         case relayControl, relayVideo, videoPath, switchCause, peerPath, candidateKind, lossPermille
         case qualityCause, computeMicroseconds, videoCodec
+        case peerTargets, observedIPv4, observedIPv6, checksIssued, checksSent, checksReceived
+        case directReplies, relayReplies, nomination, auxiliaryOffered, refreshRequested
     }
     enum Counter: String {
         case scrollObserved, scrollSent, scrollReceived, scrollSuppressed
@@ -140,6 +142,17 @@ final class DiagnosticLog: @unchecked Sendable {
         enqueue(Entry(timestamp: Date(), event: event, role: role, state: state,
                       values: values.isEmpty ? nil : Dictionary(uniqueKeysWithValues: values.map { ($0.key.rawValue, $0.value) }),
                       error: error.map(SafeError.init), environment: event == .applicationStarted ? Metadata() : nil))
+    }
+
+    func recordPeerProbe(_ probe: RelayPeerProbeSummary, role: Role) {
+        record(.peerProbeCompleted, role: role, values: [
+            .peerPath: probe.outcome.diagnosticCode, .peerTargets: probe.targets,
+            .observedIPv4: probe.observedIPv4, .observedIPv6: probe.observedIPv6,
+            .checksIssued: probe.checksIssued, .checksSent: probe.checksSent,
+            .checksReceived: probe.checksReceived, .directReplies: probe.directReplies,
+            .relayReplies: probe.relayReplies, .nomination: probe.nomination ? 1 : 0,
+            .auxiliaryOffered: probe.auxiliaryOffered ? 1 : 0, .refreshRequested: probe.refreshRequested ? 1 : 0
+        ])
     }
 
     func recordTerminalActivity(started: Bool, role: Role) {
