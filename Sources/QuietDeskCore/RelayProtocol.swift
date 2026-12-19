@@ -250,6 +250,51 @@ public enum RelayAccessCredential: Sendable {
     }
 }
 
+public enum RelayTicketRateLimit {
+    private struct Claims: Decodable {
+        let v: Int
+        let kbps: Int64
+    }
+
+    public static func parseKbps(_ ticket: String) -> Int? {
+        guard ticket.utf8.count <= RelayMessage.maximumTicketBytes,
+              !ticket.contains(where: { $0 == "\r" || $0 == "\n" }),
+              ticket.hasPrefix("QDT1.") else { return nil }
+        let parts = ticket.dropFirst(5).split(separator: ".", maxSplits: 2, omittingEmptySubsequences: false)
+        guard parts.count == 2, parts[1].utf8.count == 86,
+              let payload = decodeBase64URL(parts[0]),
+              payload.first == UInt8(ascii: "{"),
+              let claims = try? JSONDecoder().decode(Claims.self, from: payload),
+              claims.v == 1, claims.kbps > 0 else { return nil }
+        return Int(min(Int64(Int.max), claims.kbps))
+    }
+
+    public static func safeVideoMegabits(forTicketKbps kbps: Int,
+                                         ladder: [Int] = StreamSettings.adaptiveBitRates) -> Int {
+        let sorted = ladder.filter { $0 > 0 }.sorted()
+        guard kbps > 0 else { return sorted.last ?? 1 }
+        let usable = Double(kbps) * 0.78 / 1_000.0
+        return sorted.last(where: { Double($0) <= usable }) ?? sorted.first ?? 1
+    }
+
+    private static func decodeBase64URL(_ slice: Substring) -> Data? {
+        let remainder = slice.utf8.count % 4
+        guard !slice.isEmpty, remainder != 1 else { return nil }
+        var standard = String()
+        standard.reserveCapacity(slice.utf8.count + (remainder == 0 ? 0 : 4 - remainder))
+        for byte in slice.utf8 {
+            switch byte {
+            case 48...57, 65...90, 97...122: standard.append(Character(UnicodeScalar(byte)))
+            case 45: standard.append("+")
+            case 95: standard.append("/")
+            default: return nil
+            }
+        }
+        if remainder > 0 { standard.append(String(repeating: "=", count: 4 - remainder)) }
+        return Data(base64Encoded: standard)
+    }
+}
+
 public struct RelayMessage: Codable, Sendable {
     public enum Operation: String, Codable, Sendable {
         case register, registered, connect, accept, ready, datagram, datagramReady

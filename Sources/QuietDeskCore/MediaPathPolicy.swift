@@ -797,7 +797,12 @@ public struct MediaQualityPolicy: Sendable {
     private enum UpgradeKind { case bitrate, pixels }
 
     public private(set) var preferred: StreamSettings?
-    public var upperBound: StreamSettings { Self.limited(preferred ?? hostDefault, to: hostLimit) }
+    public private(set) var routeBitrateLimit: Int?
+    public var upperBound: StreamSettings {
+        var bound = Self.limited(preferred ?? hostDefault, to: hostLimit)
+        if let cap = routeBitrateLimit { bound.megabits = min(bound.megabits, cap) }
+        return bound
+    }
     public private(set) var effective: StreamSettings
     public private(set) var pending: StreamSettings?
     public private(set) var isLocalNetwork = false
@@ -989,7 +994,39 @@ public struct MediaQualityPolicy: Sendable {
         var start = upperBound
         if let capped = bitRates.last(where: { $0 <= maximumMegabits }), capped < start.megabits { start.megabits = capped }
         if let sustained = sustainedSize { start.longestEdge = sustained.longestEdge }
+        if routeBitrateLimit != nil { start = readableSettings(from: start) }
         return start
+    }
+
+    @discardableResult
+    public mutating func setRouteBitrateLimit(_ megabits: Int?, now: TimeInterval) -> StreamSettings? {
+        guard accept(now) else { return nil }
+        let normalized = megabits.flatMap { limit -> Int? in
+            guard limit > 0 else { return nil }
+            return bitRates.last(where: { $0 <= limit }) ?? bitRates.first
+        }
+        guard normalized != routeBitrateLimit else { return nil }
+        routeBitrateLimit = normalized
+        lossProbe = nil
+        resetEvidence()
+        guard pending == nil else { return nil }
+        let next = readableSettings(from: withinCeiling(effective))
+        guard next != effective else { return nil }
+        return recommendReduction(next, adjustment: .network, now: now)
+    }
+
+    private func readableSettings(from current: StreamSettings) -> StreamSettings {
+        var next = current
+        while Double(next.megabits) < megabits(Self.minimumBitsPerPixel, for: next) {
+            if next.framesPerSecond > 30 {
+                next.framesPerSecond = StreamSettings.frameRates.last(where: { $0 < next.framesPerSecond && $0 >= 30 }) ?? 30
+            } else if let lower = StreamSettings.longestEdges.last(where: { $0 < shownEdge(next) }), lower >= 1280 {
+                next.longestEdge = lower
+            } else if let lower = StreamSettings.frameRates.last(where: { $0 < next.framesPerSecond }) {
+                next.framesPerSecond = lower
+            } else { break }
+        }
+        return next
     }
 
     public mutating func chooseManually(_ settings: StreamSettings, now: TimeInterval) throws -> StreamSettings? {

@@ -10,8 +10,12 @@ public final class RelayViewerBridge: @unchecked Sendable {
     /// Outer path of the current assisted video lease; reported on the bridge queue.
     public var onPeerPath: ((RelayPeerPathState) -> Void)?
     public var onPeerPathDiagnostic: ((RelayPeerPathDiagnostic?) -> Void)?
+    private final class TicketRateBox: @unchecked Sendable {
+        weak var owner: RelayViewerBridge?
+    }
     public var onDirectCandidates: ((Data, [RelayCandidate]) -> Void)?
     public var onServerInfo: ((String?, [String]) -> Void)?
+    public var onTicketRateLimit: ((Int?) -> Void)?
     public let peerTraffic = RelayPeerTrafficCounter()
     public let endpoint: RelayEndpoint
     public let deviceID: UUID
@@ -58,8 +62,10 @@ public final class RelayViewerBridge: @unchecked Sendable {
     private var pendingDatagrams: [Data] = []
     private let failureLock = NSLock()
     private var datagramsReady = false
+    private var latestTicketKbps: Int?
     /// The published loopback port may be TCP-only after a bind failure or a proxy requirement.
     public var datagramsAvailable: Bool { failureLock.withLock { datagramsReady } }
+    public var ticketRateLimitKbps: Int? { failureLock.withLock { latestTicketKbps } }
     private var failure: Error?
     private var serviceSetupFailure = false
 
@@ -87,12 +93,47 @@ public final class RelayViewerBridge: @unchecked Sendable {
                 peerInterfaceCandidates: Bool = true, muxHint: Bool = false) throws {
         self.muxHint = muxHint
         try credential.validateConfiguration()
-        self.endpoint = endpoint; self.credential = credential; self.deviceID = deviceID
+        let box = TicketRateBox()
+        self.credential = Self.observeTicketCredential(credential, box: box)
+        self.endpoint = endpoint; self.deviceID = deviceID
         let proxyRequired = OutboundProxyRouting.required(.relay)
         self.udpEnabled = udpEnabled && !proxyRequired; authorities = certificateAuthorities
         self.trustedCertificate = trustedCertificate; self.leafPin = leafPin
         self.preferredLoopbackPort = preferredLoopbackPort
         self.peerAssist = proxyRequired ? .off : peerAssist; self.peerInterfaceCandidates = peerInterfaceCandidates
+        box.owner = self
+    }
+
+    private static func observeTicketCredential(_ base: RelayAccessCredential, box: TicketRateBox) -> RelayAccessCredential {
+        switch base {
+        case .accessKey: return base
+        case .ticket(let fetch):
+            return .ticket {
+                let ticket = try await fetch()
+                box.owner?.recordTicketRateLimit(from: ticket)
+                return ticket
+            }
+        case .viewerTicket(let fetch):
+            return .viewerTicket { operation in
+                let ticket = try await fetch(operation)
+                box.owner?.recordTicketRateLimit(from: ticket)
+                return ticket
+            }
+        }
+    }
+
+    private func recordTicketRateLimit(from ticket: String) {
+        let parsed = RelayTicketRateLimit.parseKbps(ticket)
+        let changed = failureLock.withLock { () -> Bool in
+            guard latestTicketKbps != parsed else { return false }
+            latestTicketKbps = parsed
+            return true
+        }
+        guard changed else { return }
+        queue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.onTicketRateLimit?(parsed)
+        }
     }
 
     /// The desktop session authenticated the relayed DTLS flow; `secret` is derived from its media key.

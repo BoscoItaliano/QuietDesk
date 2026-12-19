@@ -6260,6 +6260,8 @@ final class DeskModel: ObservableObject, Identifiable {
                                                    sustained: sustained, choosesTrueColor: videoTuning?.desiredChroma == .yuv444,
                                                    prefersSharpness: videoPrefersSharpness,
                                                    now: SessionClock.now)
+        _ = viewer.mediaQuality?.setRouteBitrateLimit(activeRelayTicketBitrateLimit(for: viewer, ladder: bitRates),
+                                                      now: SessionClock.now)
         channel.configureMedia { [weak media] in media?.receive($0) ?? false }
         channel.configureReliableData { [weak media] in media?.sendReliableData($0) }
         renderer.reportDecodeTime { [weak media] milliseconds in media?.recordComputeTiming(decodeMilliseconds: milliseconds) }
@@ -6457,6 +6459,29 @@ final class DeskModel: ObservableObject, Identifiable {
                 self.publishRelayNodeInfo(bridge.endpoint, version: version, capabilities: Set(capabilities))
             }
         }
+        bridge.onTicketRateLimit = { [weak self, weak viewer, weak bridge] _ in
+            DispatchQueue.main.async {
+                guard let self, let viewer, let bridge, self.viewerSession === viewer,
+                      viewer.relayBridge === bridge || viewer.mediaRelayBridge === bridge else { return }
+                self.syncRelayTicketBitrateLimit(for: viewer)
+            }
+        }
+    }
+
+    private func activeRelayTicketBitrateLimit(for viewer: ViewerSession, ladder: [Int]) -> Int? {
+        guard activeRouteBenchmarkOverride == nil else { return nil }
+        if case .direct = peerPathState { return nil }
+        guard let kbps = (viewer.mediaRelayBridge ?? viewer.relayBridge)?.ticketRateLimitKbps else { return nil }
+        return RelayTicketRateLimit.safeVideoMegabits(forTicketKbps: kbps, ladder: ladder)
+    }
+
+    private func syncRelayTicketBitrateLimit(for viewer: ViewerSession) {
+        guard viewerSession === viewer, viewer.mediaQuality != nil else { return }
+        let bitRates = supportsAdaptiveVideo ? StreamSettings.adaptiveBitRates : viewerBitRates
+        let limit = activeRelayTicketBitrateLimit(for: viewer, ladder: bitRates)
+        if let next = viewer.mediaQuality?.setRouteBitrateLimit(limit, now: SessionClock.now) {
+            applyAutomaticMediaSettings(next)
+        }
     }
 
     private static func lossLabel(_ fraction: Double) -> String {
@@ -6476,6 +6501,7 @@ final class DeskModel: ObservableObject, Identifiable {
         guard state != peerPathState else { return }
         peerPathState = state
         connectionDiagnostics?.setPeerPath(state)
+        if role == .viewer { syncRelayTicketBitrateLimit(for: viewerSession) }
         refreshRelayPeerStatus()
         if !mediaRouteValue.isEmpty {
             let status = Self.peerRouteLabel(mediaRouteValue, peerPath: state)

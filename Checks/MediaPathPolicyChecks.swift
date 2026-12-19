@@ -1956,6 +1956,29 @@ func runMediaPathPolicyChecks() {
         jitter.reset()
         try check(jitter.reorderDelay == 0.003, "Reorder delay survived a path reset")
         try check(jitter.takeWindowMilliseconds() == nil, "Reset jitter estimator retained old samples")
+
+        var cappedPolicy = try MediaQualityPolicy(
+            hostDefault: StreamSettings(longestEdge: 1920, framesPerSecond: 60, megabits: 30),
+            preferred: StreamSettings(longestEdge: 1920, framesPerSecond: 60, megabits: 30),
+            applied: StreamSettings(longestEdge: 1920, framesPerSecond: 60, megabits: 30),
+            appliedSize: (1920, 1080),
+            now: 10
+        )
+        let down = cappedPolicy.setRouteBitrateLimit(3, now: 10.5)
+        try check(down?.megabits == 3 && cappedPolicy.upperBound.megabits == 3,
+                  "Relay ticket bitrate cap did not clamp active stream or upperBound: \(String(describing: down))")
+        _ = cappedPolicy.confirmApplied(down!, now: 10.6)
+        for step in 1...10 {
+            let candidate = cappedPolicy.observe(
+                MediaPathSample(duration: 1, mediaActive: true, networkSamples: 30, decodedFrames: 60,
+                                lossFraction: 0, jitterMilliseconds: 2, queueMilliseconds: 2,
+                                deliveryMilliseconds: 5, receivedMegabits: 2.8, roundTripMilliseconds: 40),
+                now: 10.6 + Double(step)
+            )
+            try check(candidate == nil || candidate!.megabits <= 3, "Relayed stream upgraded past ticket cap: \(String(describing: candidate))")
+        }
+        try check(cappedPolicy.setRouteBitrateLimit(nil, now: 25) == nil && cappedPolicy.upperBound.megabits == 30,
+                  "Lifting relay cap on P2P direct path did not restore upperBound")
     }
 
     run("Degraded desktop sessions escape low-resolution bitrate deadlocks, classify non-LAN hosts and give encoder burst headroom") {

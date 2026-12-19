@@ -144,6 +144,24 @@ func runRelayProtocolChecks() {
         try rejects("Ticket registration omitted the 32-byte owner key") {
             _ = try RelayMessage(.register, ticket: accepted, deviceID: target).framed()
         }
+        let unlimitedTicket = "QDT1.eyJ2IjoxLCJraWQiOiJ0MSIsImlzcyI6ImMwZDQyOTA2MGQ5NjQyYzNhMTFkOWU3MTViZWIwOWI4IiwiayI6InZpZXdlciIsIm5vZGUiOiJyMSIsImRldiI6ImU0MTQ0ZGViLTVlZmMtNGMwZS1hNWM1LThjODEzYjAwNTA5OCIsInRndCI6IjVmNjU5OWU3LTI4YzctNDNlNy1hYzUzLTM2OTQwMTZjYWY3OSIsImV4cCI6MTc2NDQ2MTEwMCwia2JwcyI6MH0.y_RU5kNd9RiK48pBcs6qjFWqmDcPKPrwUOOUqB0YsC5ZmdswvfiSK0dQBK65dp4gMUVJ8Ayj00khrPvOfO_RDA"
+        try check(RelayTicketRateLimit.parseKbps(unlimitedTicket) == nil, "Zero-kbps unlimited ticket reported a rate cap")
+        let signature = String(repeating: "A", count: 86)
+        func makeTicket(_ json: String) -> String {
+            let encoded = Data(json.utf8).base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+            return "QDT1.\(encoded).\(signature)"
+        }
+        try check(RelayTicketRateLimit.parseKbps(makeTicket(#"{"v":1,"kbps":5000}"#)) == 5_000, "Failed to parse 5000 kbps ticket")
+        try check(RelayTicketRateLimit.parseKbps(makeTicket(#"{"v":2,"kbps":5000}"#)) == nil, "Accepted unsupported ticket version")
+        try check(RelayTicketRateLimit.parseKbps(makeTicket(#"{"v":1,"kbps":-1}"#)) == nil, "Accepted negative kbps")
+        try check(RelayTicketRateLimit.safeVideoMegabits(forTicketKbps: 2_000) == 1
+                  && RelayTicketRateLimit.safeVideoMegabits(forTicketKbps: 5_000) == 3
+                  && RelayTicketRateLimit.safeVideoMegabits(forTicketKbps: 10_000) == 6
+                  && RelayTicketRateLimit.safeVideoMegabits(forTicketKbps: 15_000) == 10,
+                  "Safe video megabits did not leave pacer and FEC headroom below relay bucket")
     }
     run("Short relay datagrams match the server wire vector and reject every modified byte") {
         let key = Data(count: 32), id = Data(count: 15) + [7]
