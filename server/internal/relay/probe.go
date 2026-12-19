@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -163,7 +164,7 @@ func (s *Service) probe(ctx context.Context, node Node) (Health, error) {
 	defer connection.Close()
 	deadline, _ := ctx.Deadline()
 	if connection.SetDeadline(deadline) != nil || protocol.WriteMessage(connection, protocol.Message{Op: "info", Ticket: &ticket.Ticket,
-		Capabilities: []string{"rate1", "usage1"}}) != nil {
+		Capabilities: []string{"rate1", "usage1", "probeCheck1"}}) != nil {
 		return Health{}, errProbe
 	}
 	info, err := protocol.ReadMessage(connection)
@@ -181,7 +182,52 @@ func (s *Service) probe(ctx context.Context, node Node) (Health, error) {
 		return health, errProbe
 	}
 	health.SignerKID = signer
+	health.ProbeUDPPort, health.ProbeUDPState = checkAuxiliaryUDP(ctx, connection, info)
 	return health, nil
+}
+
+// Use only the verified TLS peer and the same port increment as the clients.
+// Auxiliary UDP is diagnostic. Losing it must not unpublish a healthy relay.
+func checkAuxiliaryUDP(ctx context.Context, connection net.Conn, info protocol.Message) (int, string) {
+	peer, ok := connection.RemoteAddr().(*net.TCPAddr)
+	if !ok || peer.Port < 1 || peer.Port >= 65535 {
+		return 0, "unavailable"
+	}
+	port := peer.Port + 1
+	if !slices.Contains(info.Capabilities, "dualProbe") {
+		return port, "unsupported"
+	}
+	if !slices.Contains(info.Capabilities, "probeCheck1") || len(info.ProbeNonce) != 16 {
+		return port, "unverified"
+	}
+	deadline := time.Now().Add(950 * time.Millisecond)
+	if limit, ok := ctx.Deadline(); ok && limit.Before(deadline) {
+		deadline = limit
+	}
+	if ctx.Err() != nil || connection.SetReadDeadline(deadline) != nil {
+		return port, "unverified"
+	}
+	udp, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: peer.IP, Zone: peer.Zone, Port: port})
+	if err != nil {
+		return port, "unverified"
+	}
+	defer udp.Close()
+	packet := append([]byte(protocol.ProbeCheckPrefix), info.ProbeNonce...)
+	if udp.SetWriteDeadline(deadline) != nil {
+		return port, "unverified"
+	}
+	if _, err := udp.Write(packet); err != nil {
+		return port, "unverified"
+	}
+	// A single lost datagram should not produce a warning. Do not restart a
+	// partially-read TLS frame on timeout.
+	retry := time.AfterFunc(250*time.Millisecond, func() { _, _ = udp.Write(packet) })
+	defer retry.Stop()
+	ack, err := protocol.ReadMessage(connection)
+	if err != nil || ack.Op != "probeReceived" || !bytes.Equal(ack.ProbeNonce, info.ProbeNonce) {
+		return port, "unconfirmed"
+	}
+	return port, "confirmed"
 }
 
 func (s *Service) Run(ctx context.Context) {
