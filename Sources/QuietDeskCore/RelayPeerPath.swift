@@ -416,6 +416,12 @@ public final class RelayPeerAgent {
     private var remotes: [Remote] = []
     private static let maximumRemotes = 24
     private var cursor = 0
+    private var preferredTargets: [RelayPeerAddress] = []
+    private var otherTargets: [RelayPeerAddress] = []
+    private var preferredCursor = 0
+    private var otherCursor = 0
+    private var lastPreferredCheck: TimeInterval = -.infinity
+    private var preferPublic = true
     private var pending: [UInt64: Pending] = [:]
     private var failures = 0
     private var hostChecksUntil: TimeInterval = 0
@@ -462,6 +468,7 @@ public final class RelayPeerAgent {
                 merged.append(Remote(address: address, kind: .srflx, due: now))
             }
         }
+        let hasSignalledTarget = !merged.isEmpty
         for learned in remotes where learned.kind == .prflx && !merged.contains(where: { $0.address == learned.address }) && merged.count < Self.maximumRemotes {
             merged.append(learned)
         }
@@ -471,6 +478,11 @@ public final class RelayPeerAgent {
                 if let current = merged.first(where: { $0.address == remotes[index].address }) {
                     remotes[index].kind = current.kind
                 }
+            }
+            // An authenticated host challenge may have taught us the entire
+            // first list before signalling arrived. It still needs nomination.
+            if hasSignalledTarget, side == 0, mode != .off, case .idle(next: nil) = phase {
+                return startAttempt(now)
             }
             return []
         }
@@ -762,6 +774,43 @@ public final class RelayPeerAgent {
     private func reschedule(_ now: TimeInterval) {
         for index in remotes.indices { remotes[index].due = now; remotes[index].sent = 0; remotes[index].roundTrip = nil }
         cursor = 0
+        preferredTargets.removeAll(keepingCapacity: true)
+        otherTargets.removeAll(keepingCapacity: true)
+        for remote in remotes {
+            if Self.isPublicTarget(remote.address) { preferredTargets.append(remote.address) }
+            else { otherTargets.append(remote.address) }
+        }
+        preferredCursor = 0; otherCursor = 0
+        lastPreferredCheck = -.infinity; preferPublic = true
+    }
+
+    private static func isPublicTarget(_ address: RelayPeerAddress) -> Bool {
+        if let v4 = IPv4Address(address.host) {
+            let ip = v4.rawValue
+            return !v4.isPrivateLAN && !v4.isLoopback && ip[0] != 0 && ip[0] < 224 &&
+                !(ip[0] == 100 && (64...127).contains(ip[1])) &&
+                !(ip[0] == 198 && (18...19).contains(ip[1]))
+        }
+        guard let first = IPv6Address(address.host)?.rawValue.first else { return false }
+        return first & 0xe0 == 0x20
+    }
+
+    // Reuse the original round-robin time slots and packet limits. Until the first
+    // verified reply, split slots between public and other addresses when LAN or
+    // tunnel candidates would otherwise crowd out a sparse public mapping.
+    private func targetForSlot(_ index: Int, now: TimeInterval) -> RelayPeerAddress {
+        guard !preferredTargets.isEmpty, preferredTargets.count < otherTargets.count,
+              !remotes.contains(where: { $0.roundTrip != nil }) else { return remotes[index].address }
+        if preferPublic, now - lastPreferredCheck >= 0.1 - 0.000001 {
+            let target = preferredTargets[preferredCursor]
+            preferredCursor = (preferredCursor + 1) % preferredTargets.count
+            lastPreferredCheck = now; preferPublic = false
+            return target
+        }
+        let target = otherTargets[otherCursor]
+        otherCursor = (otherCursor + 1) % otherTargets.count
+        preferPublic = true
+        return target
     }
 
     // One check per tick across all candidates keeps punching near 20 packets per second.
@@ -776,7 +825,7 @@ public final class RelayPeerAgent {
                       remotes[index].due <= now, remotes[index].sent < limit else { continue }
                 remotes[index].due = now + interval; remotes[index].sent += 1
                 cursor = (index + 1) % remotes.count
-                return check(remotes[index].address, now, keepalive: false)
+                return check(targetForSlot(index, now: now), now, keepalive: false)
             }
         }
         return []
