@@ -74,7 +74,8 @@ public struct ReliableInputSender {
 
     public var pendingCount: Int { unacknowledged.count }
 
-    public mutating func send(_ input: RemoteInput, now: TimeInterval, datagramsAvailable: Bool) throws -> [Output] {
+    public mutating func send(_ input: RemoteInput, now: TimeInterval, datagramsAvailable: Bool,
+                              recentLoss: Bool = false) throws -> [Output] {
         var input = input
         input.reliableSequence = nextSequence
         let data = try JSONEncoder().encode(input)
@@ -82,9 +83,14 @@ public struct ReliableInputSender {
         refresh(now: now, datagramsAvailable: datagramsAvailable)
         // An input too large for one datagram follows everything before it on the control connection.
         guard usesDatagrams, data.count + 2 <= maximumDatagramBytes else { return handOff() + [.control(data)] }
+        let protectTail = recentLoss || samples.suffix(16).contains(true) || unacknowledged.contains(where: \.repeated)
+        let previous = protectTail ? unacknowledged.last : nil
         unacknowledged.append(Entry(sequence: input.reliableSequence!, data: data, firstSent: now, lastSent: now))
         if unacknowledged.count > Self.maximumUnacknowledged { return fallBack(now: now) }
         // Only tick may refresh an outstanding input’s retransmission deadline.
+        if let previous, previous.data.count + data.count + 4 <= maximumDatagramBytes {
+            return [.datagram(ReliableInputDatagram.encode([previous.data, data]))]
+        }
         return [.datagram(ReliableInputDatagram.encode([data]))]
     }
 

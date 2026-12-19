@@ -103,11 +103,11 @@ public struct PointerMovePacer: Sendable {
 // delivering discrete line-wheel ticks and gesture/momentum phase boundaries immediately in order.
 public struct ScrollInputPacer: Sendable {
     public static let interval: TimeInterval = 1.0 / 60
-    public static let minimumInterval: TimeInterval = 1.0 / 90
+    public static let minimumInterval: TimeInterval = 1.0 / 120
     public static let maximumInterval: TimeInterval = 1.0 / 30
 
     public static func interval(forFramesPerSecond framesPerSecond: Int) -> TimeInterval {
-        1.0 / Double(min(90, max(60, framesPerSecond)))
+        1.0 / Double(min(120, max(60, framesPerSecond)))
     }
 
     public private(set) var currentInterval: TimeInterval

@@ -250,5 +250,10 @@ func runPointerMovePacingChecks() {
         try check(modSplit.count == 1 && modSplit[0].flags == 0 && modSplit[0].deltaY == -8,
                   "Modifier change merged across modifier flags")
         try check(pacer.flush(now: 2.009)?.flags == 0x40_000, "Modified scroll after split was lost")
+
+        try check(abs(ScrollInputPacer.interval(forFramesPerSecond: 60) - (1.0 / 60)) < 1e-12, "60 fps scroll rate mismatch")
+        try check(abs(ScrollInputPacer.interval(forFramesPerSecond: 90) - (1.0 / 90)) < 1e-12, "90 fps scroll rate mismatch")
+        try check(abs(ScrollInputPacer.interval(forFramesPerSecond: 120) - (1.0 / 120)) < 1e-12, "120 fps clamped below 120 Hz")
+        try check(abs(ScrollInputPacer.interval(forFramesPerSecond: 240) - (1.0 / 120)) < 1e-12, "240 fps exceeded 120 Hz scroll ceiling")
     }
 }

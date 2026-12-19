@@ -621,7 +621,10 @@ public final class MediaSession: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self, !self.stopped else { return }
             let now = SessionClock.now
-            guard let outputs = try? self.reliableInputSender.send(input, now: now, datagramsAvailable: self.reliableInputDatagramsAvailable) else { return }
+            let recentLoss = self.sampleLostFragments > 0 || (self.lossWindow.fraction(at: now) ?? 0) > 0
+            guard let outputs = try? self.reliableInputSender.send(input, now: now,
+                                                                   datagramsAvailable: self.reliableInputDatagramsAvailable,
+                                                                   recentLoss: recentLoss) else { return }
             self.perform(outputs)
         }
         return true

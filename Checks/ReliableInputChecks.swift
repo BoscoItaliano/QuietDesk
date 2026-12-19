@@ -230,4 +230,24 @@ func runReliableInputChecks() {
         }
         try check(receiver.acknowledged == 24, "Multi-batch repair only recovered up to \(receiver.acknowledged) of 24")
     }
+
+    run("Loss-aware reliable input piggybacks the previous unacknowledged event for zero-RTT single-drop healing") {
+        var sender = ReliableInputSender(maximumDatagramBytes: 1_100)
+        let receiver = ReliableInputReceiver()
+        var delivered: [Int] = []
+        var first = RemoteInput(kind: .scroll); first.deltaY = -10; first.scrollPhase = .changed
+        var second = RemoteInput(kind: .scroll); second.deltaY = -20; second.scrollPhase = .changed
+        let out1 = try sender.send(first, now: 10.000, datagramsAvailable: true, recentLoss: true)
+        let out2 = try sender.send(second, now: 10.008, datagramsAvailable: true, recentLoss: true)
+        guard out1.count == 1, out2.count == 1, case .datagram(let body2) = out2[0] else {
+            throw CheckFailure("Expected single datagram per send")
+        }
+        for item in try ReliableInputDatagram.decode(body2) {
+            receiver.accept(item) { delivered.append(Int($0.deltaY.rounded())) }
+        }
+        try check(delivered == [-10, -20] && receiver.acknowledged == 2,
+                  "Single lost scroll packet was not healed by successor datagram: \(delivered)")
+        _ = sender.acknowledge(receiver.acknowledged, now: 10.020)
+        try check(sender.pendingCount == 0 && sender.usesDatagrams, "Sender retained acknowledged piggybacked entries")
+    }
 }
