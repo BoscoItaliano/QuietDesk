@@ -498,6 +498,50 @@ func runRelayPeerPathChecks() {
         network.run(for: 5)
         try check(network.viewer.states.filter { $0 == .checking }.count == 2, "Backoff never retried")
     }
+    run("Mapping refresh is limited to retries on either endpoint, never an established path") {
+        for failure in [RelayPeerPathState.unreachable, .relay] {
+            var policy = RelayMappingRefresh()
+            try check(!policy.observe(.checking, now: 0) && !policy.observe(failure, now: 5), "First round requested an extra observation")
+            try check(policy.observe(.checking, now: 35), "Retry skipped mapping refresh")
+            _ = policy.observe(failure, now: 40)
+            try check(!policy.observe(.checking, now: 44), "Frequent candidate changes caused a refresh loop")
+            _ = policy.observe(.direct(.srflx), now: 45)
+            try check(!policy.observe(.checking, now: 80), "Confirmed path triggered another refresh")
+            _ = policy.observe(.relayFaster, now: 81)
+            try check(!policy.observe(.checking, now: 150), "RTT preference counted as reachability failure")
+        }
+    }
+    run("Retry accepts a changed auxiliary mapping without extending the deadline or resetting backoff") {
+        let agent = try RelayPeerAgent(side: 0, leaseID: Data(count: 16), secret: Data(count: 32), mode: .automatic)
+        let primary = RelayCandidate(kind: .srflx, address: "203.0.113.1", port: 41555)
+        _ = agent.updateCandidates([primary], now: 0)
+        _ = agent.tick(now: 5)
+        _ = agent.tick(now: 35)
+        for step in 1...4 {
+            let refreshed = RelayCandidate(kind: .srflx, address: primary.address, port: primary.port + UInt16(step))
+            try check(agent.updateCandidates([primary, refreshed], now: 35 + Double(step)).isEmpty, "Refresh restarted the attempt")
+        }
+        _ = agent.tick(now: 40)
+        try check(agent.state == .unreachable && agent.tick(now: 99).isEmpty, "Refresh changed the retry budget")
+        _ = agent.tick(now: 100)
+        try check(agent.state == .checking, "Second backoff no longer expires")
+    }
+    run("A retry can use a new observed mapping while keeping the relay lease") {
+        let network = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .portRestricted)
+        network.blackhole = true
+        network.announce(includeInterfaceCandidates: false)
+        network.run(for: 34.9)
+        network.host.mappings.removeAll()
+        network.host.permissions.removeAll()
+        network.blackhole = false
+        network.run(for: 0.3)
+        network.announce(includeInterfaceCandidates: false, includeProbe: true)
+        network.run(for: 1)
+        try check(network.bothDirect && network.viewer.states.filter { $0 == .checking }.count == 2, "New observation did not recover the retry")
+        try check(network.sendVideo(Data([23, 4])), "Recovered path did not accept video")
+        network.run(for: 0.1)
+        try check(network.viewer.delivered == [Data([23, 4])], "Recovered payload changed")
+    }
     run("Two observed mappings predict the linear symmetric NAT port and carry direct video") {
         for step: UInt16 in [1, 2, 4] {
             let network = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .linearSymmetric(step: step))

@@ -488,10 +488,31 @@ public final class RelayPeerAgent {
         }
         // Only a replacement list means the peer moved; the first list is the ordinary start.
         if !remotes.isEmpty { candidatesChanged = now }
+        // A refreshed mapping can arrive halfway through a retry. Keep its
+        // original deadline and preserve results for targets that did not move.
+        let previous = remotes
         remotes = merged
         guard mode != .off else { return [] }
         if side == 1 { return beginHostChecks(now, reset: true) }
         if case .direct = phase { return [] }
+        if !merged.isEmpty {
+            for i in remotes.indices {
+                if let known = previous.first(where: { $0.address == remotes[i].address }) {
+                    remotes[i].roundTrip = known.roundTrip
+                    remotes[i].lastReply = known.lastReply
+                    remotes[i].sent = known.sent
+                    remotes[i].due = known.due
+                }
+            }
+            if case .checking(let started, let firstSuccess) = phase {
+                phase = .checking(started: started, firstSuccess: remotes.contains { $0.roundTrip != nil } ? firstSuccess : nil)
+                resetTargetOrder()
+                return []
+            }
+            if case .nominating(let target, _, _, _, _) = phase, remotes.contains(where: { $0.address == target }) {
+                return []
+            }
+        }
         failures = 0
         return startAttempt(now)
     }
@@ -773,6 +794,10 @@ public final class RelayPeerAgent {
 
     private func reschedule(_ now: TimeInterval) {
         for index in remotes.indices { remotes[index].due = now; remotes[index].sent = 0; remotes[index].roundTrip = nil }
+        resetTargetOrder()
+    }
+
+    private func resetTargetOrder() {
         cursor = 0
         preferredTargets.removeAll(keepingCapacity: true)
         otherTargets.removeAll(keepingCapacity: true)
@@ -1235,6 +1260,32 @@ public enum RelayPeerLocalCandidates {
     }
 }
 
+/// Request one fresh observation when a failed round is retried. The host
+/// finishes a failed round in .relay and the viewer in .unreachable.
+struct RelayMappingRefresh {
+    private var checking = false
+    private var retry = false
+    private var lastRefresh: TimeInterval = -.infinity
+
+    mutating func observe(_ state: RelayPeerPathState, now: TimeInterval) -> Bool {
+        switch state {
+        case .checking:
+            checking = true
+            guard retry, now - lastRefresh >= 30 else { return false }
+            retry = false
+            lastRefresh = now
+            return true
+        case .relay, .unreachable:
+            retry = checking
+            checking = false
+        case .direct, .relayFaster:
+            checking = false
+            retry = false
+        }
+        return false
+    }
+}
+
 /// A relay datagram route that can move its outer path onto a hole-punched direct path. End-to-end
 /// records are forwarded unchanged on either path; the relay lease stays warm as the fallback.
 final class RelayAssistedPipe {
@@ -1296,6 +1347,7 @@ final class RelayAssistedPipe {
     private var ready = false
     private var closed = false
     private var relayRegistered = false
+    private var mappingRefresh = RelayMappingRefresh()
     private var delivering = 0
     private weak var mediaLink: RelayMediaLink?
 
@@ -1449,6 +1501,7 @@ final class RelayAssistedPipe {
             activateIfAllowed()
         }
         if newMode == .off {
+            mappingRefresh = RelayMappingRefresh()
             closeLANSockets()
             pendingRelayPackets.removeAll()
             lastConsent = nil; lastDirectCandidates = nil; localNetworkBlocked = false
@@ -1493,6 +1546,7 @@ final class RelayAssistedPipe {
 
     func networkPathChanged() {
         guard !closed, mode != .off, let agent else { return }
+        mappingRefresh = RelayMappingRefresh()
         // Refresh the node's view of our mapping right away rather than at the next 15-second keepalive.
         sendRelay(Data(), observeMappings: true)
         refreshLocalCandidates(rebuildSockets: true)
@@ -1688,6 +1742,20 @@ final class RelayAssistedPipe {
         finish(RelayTransportError.network); return false
     }
 
+    // A failed auxiliary check must never advance the relay, close a working
+    // lease or replace a socket carrying media. Use the registered source port.
+    private func refreshObservedMappings() {
+        guard ready, serverAssistSupported, mode != .off, agent?.selected == nil,
+              relayChoices.count == 1, let address = relayChoices.first, let socket, sequence < .max else { return }
+        sequence += 1
+        guard let registration = try? RelayDatagram(side: side, sequence: sequence, id: id, payload: Data(),
+                                                    short: shortDatagrams && sequence < 1 << 48).encode(key: key) else { return }
+        _ = socket.send(registration, to: address)
+        if let probePort {
+            probeMappings(from: socket, activeRelay: address, probePort: probePort, registration: registration)
+        }
+    }
+
     private func probeMappings(from socket: RelayPeerSocket, activeRelay: RelayPeerAddress, probePort: UInt16, registration: Data) {
         // The auxiliary listener authenticates the registration with an independent replay window.
         _ = socket.send(registration, to: RelayPeerAddress(host: activeRelay.host, port: probePort))
@@ -1706,6 +1774,7 @@ final class RelayAssistedPipe {
             case .send(let data, let address): _ = sendDirect(data, to: address)
             case .sendViaRelay(let data): sendRelay(data)
             case .state(let state):
+                if mappingRefresh.observe(state, now: SessionClock.now) { refreshObservedMappings() }
                 switch state {
                 case .checking, .direct: localNetworkBlocked = false
                 default: break
