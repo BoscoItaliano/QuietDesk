@@ -1384,6 +1384,16 @@ private struct AccountSharingSettings: View {
                         state.phase != .loggedIn ? "账号暂不可用，恢复后可发布。"
                         : !state.settings.accountDirect ? "请先允许本账号设备直接连接。"
                         : account.busy ? "账号操作进行中，请稍后发布。" : nil)
+                    Divider()
+                    let dialBackTitle = QuietDeskText.text("回拨直连", locale: locale)
+                    DeskSettingsRow(title: dialBackTitle, detail: QuietDeskText.text(
+                        "本机开启共享并发布公网地址后，可让同账号的 Mac 连回本机。对方无需转发端口。开启后，本机也可应同账号设备的请求回拨。回拨失败时沿用原线路。",
+                        locale: locale)) {
+                        Toggle(dialBackTitle, isOn: Binding(
+                            get: { model.reverseDirectEnabled },
+                            set: { model.reverseDirectEnabled = $0 }
+                        )).labelsHidden()
+                    }
                 }
                 if !hasManualCode {
                     Divider()

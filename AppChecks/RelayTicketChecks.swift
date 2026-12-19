@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import Network
-@preconcurrency import QuietDeskCore
+@preconcurrency @testable import QuietDeskCore
 
 private struct TicketCheckError: LocalizedError {
     let errorDescription: String?
@@ -74,6 +74,9 @@ private final class TicketLocalHost: @unchecked Sendable {
     private let credentials = RelayBox<[UUID: PairingKey]>([:])
     private let peers = RelayBox<[UUID: Peer]>([:])
     let roles = RelayBox<Set<MediaChannelRole>>([])
+    let viewerHub = ReverseDirectViewerHub()
+    let hostHub = ReverseDirectHostHub(allowLoopback: true)
+    let permittedViewerPort = RelayBox<UInt16?>(nil)
 
     init(bridge: AccountKernelProcess) throws {
         let keys = credentials
@@ -84,7 +87,8 @@ private final class TicketLocalHost: @unchecked Sendable {
             guard let self else { connection.cancel(); return }
             let id = UUID(), peer = Peer(connection: connection)
             self.peers.update { $0[id] = peer }
-            peer.onUnsecuredReady = { connection in
+            peer.onUnsecuredReady = { [weak self] connection in
+                guard let self else { connection.cancel(); return }
                 Task {
                     let issued = RelayBox<UUID?>(nil)
                     var completed = false
@@ -92,7 +96,21 @@ private final class TicketLocalHost: @unchecked Sendable {
                         if !completed, let key = issued.read() { keys.update { $0.removeValue(forKey: key) } }
                     }
                     do {
-                        let result = try await AccountExchange.serve(connection: connection, bridge: bridge) { decision in
+                        guard let first = try await TCPByteStream(connection).read(count: 1).first else { connection.cancel(); return }
+                        if first == ReverseDirect.firstByte {
+                            switch try await ReverseDirect.ingress(on: connection, firstByte: first) {
+                            case .link:
+                                await self.viewerHub.adopt(connection)
+                            case .offer:
+                                try await ReverseDirect.serveOffer(on: connection, credentialKey: { keys.read()[$0]?.data }) { offer, _ in
+                                    guard offer.endpoint.host == "127.0.0.1", offer.endpoint.port == self.permittedViewerPort.read(),
+                                          let port = self.listener.port else { return .refused(.invalid) }
+                                    return await self.hostHub.accept(offer, localPort: port.rawValue)
+                                }
+                            }
+                            return
+                        }
+                        let result = try await AccountExchange.serve(connection: connection, bridge: bridge, firstByte: first) { decision in
                             guard let secret = try? PairingKey.generate(),
                                   let token = try? AccountSessionCredential(id: UUID(), key: secret.data,
                                       scope: decision.scope, exp: decision.exp, persistent: false) else { return .deny }
@@ -139,6 +157,8 @@ private final class TicketLocalHost: @unchecked Sendable {
     }
 
     func stop() {
+        hostHub.stopAll()
+        viewerHub.stopAll()
         listener.cancel()
         peers.read().values.forEach { $0.close() }
     }
@@ -160,7 +180,7 @@ private enum RelayTicketChecks {
     static func main() async {
         do {
             try await run()
-            let count = quotaKbps == nil ? 6 : 7
+            let count = quotaKbps == nil ? 7 : 8
             print("Relay ticket checks: \(count) groups passed")
         } catch {
             print("FAIL Relay ticket checks: \(error.localizedDescription)")
@@ -328,6 +348,39 @@ private enum RelayTicketChecks {
         try await echo(recovered, payload: [51, 44])
         try requireTicket(bridge.setupFailure == nil, "A healthy auxiliary circuit did not clear the setup error")
         print("PASS expired and wrong-target tickets rejected, live control preserved, fresh auxiliary circuit clears setup failure")
+
+        // The viewer's mapped port is represented by a second loopback-only desktop listener.
+        let published = try TicketLocalHost(bridge: viewer)
+        defer { published.stop() }
+        let viewerPort = try await published.start()
+        localHost.permittedViewerPort.update { $0 = viewerPort }
+        let link = try await published.viewerHub.makeLink(publicDatagramPort: nil)
+        defer { link.stop() }
+        func invite(_ id: Data) async throws -> ReverseDirectReply {
+            let stream = NWConnection(host: "127.0.0.1", port: bridgePort, using: .tcp)
+            try await waitReady(stream, queue: queue)
+            let offer = ReverseDirectOffer(link: id, key: link.key, endpoint: .init(host: "127.0.0.1", port: viewerPort), udp: false)
+            return try await ReverseDirect.request(offer, over: stream, credential: token)
+        }
+
+        // The published listener rejects an unknown link. The same ticket bridge must still open a new desktop.
+        var unknown = link.id
+        unknown[unknown.startIndex] ^= 1
+        try requireTicket(try await invite(unknown) == .refused(.unreachable), "The viewer accepted an unknown dial-back link")
+        let fallback = try await connect(bridgePort, key: token.pairingKey, role: .control)
+        defer { fallback.close() }
+        try await echo(fallback, payload: [43, 20])
+
+        try requireTicket(try await invite(link.id) == .accepted, "The account offer did not cross the ticket relay")
+        try await link.waitForControl(timeout: 2)
+        bridge.stop()
+        registration.stop()
+        try await waitUnregistered(endpoint: endpoint, pin: pin, hostID: hostID, credential: sources.viewer)
+        guard let directPort = NWEndpoint.Port(rawValue: link.port) else { throw TicketCheckError("Missing dial-back bridge port") }
+        let direct = try await connect(directPort, key: token.pairingKey, role: .control)
+        defer { direct.close() }
+        try await echo(direct, payload: [75, 19])
+        print("PASS ticket relay delivered dial-back offers, preserved fallback and released before direct desktop TLS")
     }
 
     private static func checkRejections(_ fixture: TicketRelayFixture, hostID: UUID, sources: TicketSources) async throws {

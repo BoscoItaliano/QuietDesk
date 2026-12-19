@@ -164,6 +164,7 @@ type DeviceSnapshot struct {
 
 type PeerSnapshot struct {
 	RelaySwitchable bool                         `json:"relaySwitchable,omitempty"`
+	DialBack        bool                         `json:"dialBack,omitempty"`
 	ManagedMachine  *wire.ManagedMachinePresence `json:"managedMachine,omitempty"`
 	UUID            string                       `json:"uuid"`
 	NativeDeviceID  string                       `json:"nativeDeviceID,omitempty"`

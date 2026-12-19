@@ -49,19 +49,23 @@ final class AccountRouteLease {
     private let bridge: any AccountKernelBridge
     private var localPort: UInt16?
     let relay: RelayViewerBridge?
+    /// The host dialled this viewer's public endpoint; `host` and `port` are the loopback end of that link.
+    let reverse: ReverseDirectViewerLink?
 
     init(host: String, port: UInt16, route: AccountRoutePlan.Route, bridge: any AccountKernelBridge, localPort: UInt16? = nil,
-         relay: RelayViewerBridge? = nil) {
+         relay: RelayViewerBridge? = nil, reverse: ReverseDirectViewerLink? = nil) {
         self.host = host
         self.port = port
         self.route = route
         self.bridge = bridge
         self.localPort = localPort
         self.relay = relay
+        self.reverse = reverse
     }
 
     func close() {
         relay?.stop()
+        reverse?.stop()
         guard let localPort else { return }
         self.localPort = nil
         let bridge = bridge
@@ -84,6 +88,17 @@ struct AccountRouteRunner {
         let host: AccountDeviceIdentity
 
         var valid: Bool { credential.exp > Int64(Date().timeIntervalSince1970) }
+    }
+
+    /// What a viewer with a published public endpoint can offer a host that it only reached indirectly.
+    struct ReverseDirectOffering {
+        /// `refused` carries the host's answer, `unsupported` a request the host closed without one.
+        enum Outcome: Equatable { case established, refused(ReverseDirectReply.Reason?), unsupported, failed }
+        let endpoint: AccountPublicDirectEndpoint
+        let localDatagramPort: UInt16?
+        let hub: ReverseDirectViewerHub
+        let mayOffer: @MainActor (AccountPeerState) -> Bool
+        let record: @MainActor (AccountPeerState, Outcome) -> Void
     }
 
     struct Resolved {
@@ -114,19 +129,22 @@ struct AccountRouteRunner {
 
     func connect(_ target: AccountLaunchTarget, cached: Cache?, secret: String? = nil, trusted: TrustedIDHost? = nil,
                  peerAssist: RelayPeerAssistMode = .off, requireProxy: Bool = false, allowPublicDirect: Bool = true,
-                 selectedRelay: RelaySelection? = nil,
+                 selectedRelay: RelaySelection? = nil, reverseDirect: ReverseDirectOffering? = nil,
                  onMandatoryProxyAttempt: (() -> Void)? = nil,
                  onAwaitingHostResult: (@Sendable () async -> Void)? = nil) async throws -> Resolved {
         var pin = ""
         var mandatoryProxy = requireProxy
         while true {
             do {
-                return try await connect(target, cached: pin.isEmpty ? cached : nil, secret: secret, trusted: trusted,
+                let resolved = try await connect(target, cached: pin.isEmpty ? cached : nil, secret: secret, trusted: trusted,
                     peerAssist: peerAssist, requireProxy: mandatoryProxy, allowPublicDirect: allowPublicDirect, selectedRelay: selectedRelay,
                     onMandatoryProxyAttempt: {
                         mandatoryProxy = true
                         onMandatoryProxyAttempt?()
                     }, onAwaitingHostResult: onAwaitingHostResult, unattendedPIN: pin)
+                guard let reverseDirect, selectedRelay == nil, !mandatoryProxy,
+                      let direct = await dialBack(resolved, target: target, offering: reverseDirect) else { return resolved }
+                return direct
             } catch let error as AccountKernelError {
                 try Task.checkCancellation()
                 switch error.code {
@@ -334,6 +352,53 @@ struct AccountRouteRunner {
             ?? (requiresProxy ? "没有可用的必经代理线路" : "没有可达线路"))
     }
 
+    /// Asks a same-account device that was reached through a relay or a line to dial this viewer's public
+    /// endpoint. Any refusal or failure keeps the route that was already resolved.
+    func dialBack(_ resolved: Resolved, target: AccountLaunchTarget, offering: ReverseDirectOffering) async -> Resolved? {
+        let credential = resolved.cache.credential
+        // A typed ID or saved record can also resolve to a device in this account's directory.
+        guard let peer = target.peer, !peer.isSelf, target.teamDevice == nil, resolved.session == nil,
+              credential.scope == .full, !credential.persistent, resolved.cache.host.uuid == peer.uuid,
+              resolved.cache.host.nid == target.nid, peer.nid == target.nid, peer.dialBack == true,
+              resolved.lease.route.kind == .relay || resolved.lease.route.kind == .line else { return nil }
+        func stillAllowed() -> Bool {
+            !Task.isCancelled && resolved.cache.valid && !OutboundProxyRouting.required(.direct) && offering.mayOffer(peer)
+        }
+        guard stillAllowed(), let link = try? await offering.hub.makeLink(publicDatagramPort: offering.localDatagramPort) else { return nil }
+        var outcome: ReverseDirectOffering.Outcome = .failed
+        defer {
+            if outcome != .established { link.stop() }
+            if stillAllowed() { offering.record(peer, outcome) }
+        }
+        do {
+            let socket = try await readyConnection(host: resolved.lease.host, port: resolved.lease.port, direct: false, timeout: .seconds(3))
+            guard stillAllowed() else { socket.cancel(); return nil }
+            let offer = ReverseDirectOffer(link: link.id, key: link.key,
+                                           endpoint: .init(host: offering.endpoint.ip, port: offering.endpoint.port),
+                                           udp: link.offersDatagrams)
+            let reply = try await withTaskCancellationHandler {
+                try await ReverseDirect.request(offer, over: socket, credential: credential, timeout: 4)
+            } onCancel: { socket.cancel() }
+            guard reply.ok else {
+                outcome = .refused(reply.reason.flatMap(ReverseDirectReply.Reason.init(rawValue:)))
+                return nil
+            }
+            try await link.waitForControl(timeout: 2)
+            guard stillAllowed() else { return nil }
+        } catch ReverseDirectError.unsupported {
+            // A reused credential the host no longer holds is closed the same way; only a fresh one tells.
+            if !resolved.reusedCredential { outcome = .unsupported }
+            return nil
+        } catch { return nil }
+        outcome = .established
+        let lease = AccountRouteLease(host: "127.0.0.1", port: link.port,
+                                      route: .reverseDirect(host: offering.endpoint.ip, port: offering.endpoint.port),
+                                      bridge: bridge, reverse: link)
+        resolved.lease.close()
+        return Resolved(lease: lease, cache: resolved.cache, reusedCredential: resolved.reusedCredential,
+                        session: resolved.session, selectionReason: resolved.selectionReason)
+    }
+
     private func nextRoutes(_ requested: AccountRoutePlan.Stage, uuid: UUID, nid: Int,
                             requiresProxy: Bool) async throws -> AccountRoutePlan {
         let stage = requiresProxy && requested == .lines ? .relay : requested
@@ -463,6 +528,10 @@ struct AccountRouteRunner {
         case .relay: return OutboundProxyRouting.required(.relay)
         case .line: return false
         }
+    }
+
+    static func label(_ lease: AccountRouteLease, lines: [AccountLineState] = []) -> String {
+        lease.reverse == nil ? label(lease.route, lines: lines) : QuietDeskText.text("公网直连（回拨）")
     }
 
     static func label(_ route: AccountRoutePlan.Route, path: String? = nil, lines: [AccountLineState] = []) -> String {

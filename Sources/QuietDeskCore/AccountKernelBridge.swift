@@ -373,6 +373,17 @@ public struct AccountRoutePlan: Codable, Equatable, Sendable {
 
         public var usesDirectSocket: Bool { kind == .lan || kind == .publicDirect }
 
+        /// Describes a dial-back link locally. The account service never sends or receives it; sessions over
+        /// it are public direct connections that the host opened towards this endpoint.
+        public static func reverseDirect(host: String, port: UInt16) -> Route {
+            Route(kind: .publicDirect, host: host, port: port)
+        }
+
+        private init(kind: Kind, host: String, port: UInt16) {
+            self.kind = kind; self.host = host; self.port = port
+            line = nil; ip = nil; relay = nil; relayAttempt = nil; selectedNode = nil; muxHint = false; udp = nil
+        }
+
         // Per-attempt authorization and hints do not change the reconnect destination.
         public static func == (lhs: Self, rhs: Self) -> Bool {
             lhs.kind == rhs.kind && lhs.host == rhs.host && lhs.line == rhs.line && lhs.ip == rhs.ip &&

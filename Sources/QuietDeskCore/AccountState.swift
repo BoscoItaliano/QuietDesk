@@ -242,19 +242,21 @@ public struct AccountPeerState: Codable, Equatable, Identifiable, Sendable {
     public let lastSeen: Int64
     public let status: AccountDeviceStatus
     public let relaySwitchable: Bool?
+    /// The device advertises `dial-back1`: asked over an authenticated route, it dials this viewer's public endpoint.
+    public let dialBack: Bool?
 
     public var id: UUID { uuid }
 
     private enum CodingKeys: String, CodingKey {
         case uuid, nativeDeviceID, managedMachine, nid, name, platform, model, appVersion, online, lastSeen, status
-        case relaySwitchable
+        case relaySwitchable, dialBack
         case isSelf = "self"
     }
 
     public init(uuid: UUID, nid: Int, name: String, platform: String, model: String = "",
                 appVersion: String = "", isSelf: Bool = false, online: Bool, lastSeen: Int64 = 0,
                 status: AccountDeviceStatus, nativeDeviceID: UUID? = nil, managedMachine: ManagedMachine? = nil,
-                relaySwitchable: Bool? = nil) {
+                relaySwitchable: Bool? = nil, dialBack: Bool? = nil) {
         self.uuid = uuid
         self.nativeDeviceID = nativeDeviceID
         self.managedMachine = managedMachine
@@ -268,6 +270,7 @@ public struct AccountPeerState: Codable, Equatable, Identifiable, Sendable {
         self.lastSeen = lastSeen
         self.status = status
         self.relaySwitchable = relaySwitchable
+        self.dialBack = dialBack
     }
 
     public var bookReference: AccountDeviceReference { .init(.personal, uuid) }

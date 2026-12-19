@@ -49,16 +49,16 @@ struct AccountKernelChecks {
         let fixtureSuite = "local.quietdesk.checks.account.\(UUID().uuidString)"
         guard let defaults = UserDefaults(suiteName: fixtureSuite) else { throw CheckFailure(text: "isolated preferences unavailable") }
         defer { defaults.removePersistentDomain(forName: fixtureSuite) }
-        func process(_ name: String, key: Data) -> AccountKernelProcess {
+        func process(_ name: String, key: Data, extraCaps: [String] = []) -> AccountKernelProcess {
             AccountKernelProcess(executable: wrapper, stateDirectory: work.appendingPathComponent(name, isDirectory: true),
                                  restartInterval: .milliseconds(80), testLoopback: true) {
                 AccountKernelStart(storageKey: key, device: .init(name: name, platform: "macos", model: "Fixture",
-                    appVersion: "0.7.3", osVersion: "14.0", caps: ["host", "viewer", "qdax1", "scope-full1"]),
+                    appVersion: "0.7.3", osVersion: "14.0", caps: ["host", "viewer", "qdax1", "scope-full1"] + extraCaps),
                     defaultServer: "", foreground: true)
             }
         }
         let first = process("first", key: storage)
-        let second = process("second", key: Data(repeating: 43, count: 32))
+        let second = process("second", key: Data(repeating: 43, count: 32), extraCaps: ["dial-back1"])
         let model = AccountModel(bridge: first, preferences: defaults)
         model.startIfConfigured()
         let spawned = try? String(contentsOf: writableFixture, encoding: .utf8)
@@ -77,6 +77,24 @@ struct AccountKernelChecks {
         guard let peer = model.snapshot?.devices.first(where: { !$0.isSelf }) else {
             throw CheckFailure(text: "second device was not identified")
         }
+        try check(peer.dialBack == true && model.snapshot?.devices.contains { $0.isSelf && $0.dialBack == nil } == true,
+                  "The directory did not preserve which desktop advertised dial-back")
+        print("PASS dial-back capability through the local account service and kernel")
+        // Match a forwarded external port, which can differ from the desktop listener's port.
+        let published = ReverseDirectOffer.Endpoint(host: "viewer.example.invalid", port: 15908)
+        let alternate = ReverseDirectOffer.Endpoint(host: published.host, port: 5908)
+        try await first.setHost(.init(sharing: true, port: 5908, udp: false, lan: []))
+        try await second.setHost(.init(sharing: true, port: 5908, udp: false, lan: [],
+                                       publicDirect: .init(ip: published.host, port: published.port)))
+        let deadline = ContinuousClock.now + .seconds(15)
+        while !(await first.matchesDialBackEndpoint(published, for: peer.uuid)) {
+            if ContinuousClock.now > deadline { throw CheckFailure(text: "Published dial-back address did not reach the other desktop") }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let wrongPort = await first.matchesDialBackEndpoint(alternate, for: peer.uuid)
+        let wrongDevice = await first.matchesDialBackEndpoint(published, for: UUID())
+        try check(!wrongPort && !wrongDevice, "Dial-back accepted a different endpoint or a different account device")
+        print("PASS only the authenticated device's published public port can receive a dial-back")
         model.rename(peer.uuid, to: "Renamed Fixture")
         try await until("rename did not reach the directory") {
             model.snapshot?.devices.contains(where: { $0.uuid == peer.uuid && $0.name == "Renamed Fixture" }) == true

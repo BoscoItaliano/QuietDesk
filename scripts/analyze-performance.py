@@ -116,7 +116,7 @@ OTHER_EVENTS = set((
     "clipboardOffered clipboardOfferReceived clipboardAccepted clipboardRejected clipboardCompleted "
     "clipboardFailed clipboardEchoSuppressed permissionChanged exportRequested "
     "exportCompleted exportFailed counters performanceDiagnosticsChanged "
-    "relayRegistration mediaRouteChanged mediaPathSwitch peerPathChanged peerProbeCompleted "
+    "relayRegistration mediaRouteChanged mediaPathSwitch peerPathChanged peerProbeCompleted reverseDirect "
     "updateCheck updatePreferenceChanged autoUpdatePreferenceChanged updateDownload updateInstall updateCancelled"
 ).split())
 SUMMARY_FIELDS = {"metric", "messageKind", "unit", "count", "minimum", "maximum", "mean",

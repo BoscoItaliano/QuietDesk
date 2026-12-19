@@ -15,6 +15,7 @@ final class DiagnosticLog: @unchecked Sendable {
         case permissionChanged, exportRequested, exportCompleted, exportFailed, counters
         case performanceDiagnosticsChanged, performanceWindow
         case relayRegistration, mediaRouteChanged, mediaPathSwitch, peerPathChanged, peerProbeCompleted
+        case reverseDirect
         case updateCheck, updatePreferenceChanged, autoUpdatePreferenceChanged, updateDownload, updateInstall, updateCancelled
     }
     enum Role: String, Codable { case viewer, host }
@@ -144,6 +145,19 @@ final class DiagnosticLog: @unchecked Sendable {
         enqueue(Entry(timestamp: Date(), event: event, role: role, state: state,
                       values: values.isEmpty ? nil : Dictionary(uniqueKeysWithValues: values.map { ($0.key.rawValue, $0.value) }),
                       error: error.map(SafeError.init), environment: event == .applicationStarted ? Metadata() : nil))
+    }
+
+    /// 0 established; 1 disabled, 2 busy, 3 invalid, 4 unreachable and 5 proxy as the host answered;
+    /// 6 the host closed the request without answering; 7 any other failure.
+    static func reverseDirectCode(_ reply: ReverseDirectReply) -> Int {
+        guard !reply.ok else { return 0 }
+        switch reply.reason.flatMap(ReverseDirectReply.Reason.init(rawValue:)) {
+        case .disabled: return 1
+        case .busy: return 2
+        case .unreachable: return 4
+        case .proxy: return 5
+        case .invalid, nil: return 3
+        }
     }
 
     func recordPeerProbe(_ probe: RelayPeerProbeSummary, role: Role) {

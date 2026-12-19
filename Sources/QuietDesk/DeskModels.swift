@@ -27,6 +27,13 @@ final class DeskServices {
     private var relayRouteConfigs: [AccountRelayConfig] = []
     private var registeredModels: [WeakModel] = []
     private var nativeIDsByAccountPeer: [UUID: UUID] = [:]
+    let reverseDirectViewer = ReverseDirectViewerHub()
+    let reverseDirectHost = ReverseDirectHostHub()
+    private(set) var reverseDirectEnabled = UserDefaults.standard.object(forKey: "accountReverseDirect") as? Bool ?? true
+    private var reverseDirectRevision = UUID()
+    private var reverseDirectBackoff: [UUID: (version: String, until: TimeInterval)] = [:]
+    private var reverseDirectUnreachablePeers: Set<UUID> = []
+    private var reverseDirectUnreachableUntil: TimeInterval = 0
     private(set) var mediaTCPOnly = UserDefaults.standard.bool(forKey: "mediaTCPOnly")
     private(set) var autoReconnect = UserDefaults.standard.object(forKey: "autoReconnect") as? Bool ?? true
     private(set) var relayNodeChoice = UserDefaults.standard.string(forKey: "relayNodeChoice") ?? ""
@@ -36,6 +43,80 @@ final class DeskServices {
         relayNodeChoice = choice
         UserDefaults.standard.set(manual ? choice : "", forKey: "relayNodeChoice")
         for model in allModels { model.objectWillChange.send() }
+    }
+
+    func setReverseDirectEnabled(_ enabled: Bool) {
+        guard reverseDirectEnabled != enabled else { return }
+        reverseDirectEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "accountReverseDirect")
+        resetReverseDirectBackoff()
+        if !enabled {
+            reverseDirectHost.stopAll()
+            reverseDirectViewer.stopAll()
+        }
+        for model in allModels { model.objectWillChange.send() }
+    }
+
+    /// A changed endpoint or setting deserves a fresh attempt with every device.
+    func resetReverseDirectBackoff() {
+        reverseDirectRevision = UUID()
+        reverseDirectBackoff.removeAll()
+        reverseDirectUnreachablePeers.removeAll()
+        reverseDirectUnreachableUntil = 0
+    }
+
+    var allowsReverseDirect: Bool {
+        reverseDirectEnabled && account.snapshot?.phase == .loggedIn && account.snapshot?.server.features.publicDirect == true
+            && account.snapshot?.settings.accountDirect == true && account.managedHostAccess.mode == .personal
+    }
+
+    /// The listener the public endpoint forwards to, while it is published and dial-back is allowed.
+    func reverseDirectOffering(tcpOnly: Bool) -> AccountRouteRunner.ReverseDirectOffering? {
+        guard allowsReverseDirect, account.hostPublicationError == nil, let owner = AccountInstallationBinding(snapshot: account.snapshot),
+              SessionClock.now >= reverseDirectUnreachableUntil,
+              let host = allModels.first(where: { $0.mode == .host && $0.activeHostListenerPort != nil }),
+              let port = host.activeHostListenerPort, let endpoint = host.accountPublicEndpoint else { return nil }
+        let revision = reverseDirectRevision
+        return .init(endpoint: endpoint, localDatagramPort: tcpOnly ? nil : port, hub: reverseDirectViewer, mayOffer: { [weak self, weak host] peer in
+            // Account approval can take long enough for sharing, the address or the peer to change.
+            guard let self, self.allowsReverseDirect, self.account.hostPublicationError == nil, self.reverseDirectRevision == revision,
+                  host?.activeHostListenerPort == port, host?.accountPublicEndpoint == endpoint,
+                  SessionClock.now >= self.reverseDirectUnreachableUntil, let state = self.account.snapshot,
+                  AccountInstallationBinding(snapshot: state) == owner,
+                  state.devices.contains(where: { $0.uuid == peer.uuid && $0.nid == peer.nid && $0.dialBack == true }) else { return false }
+            guard let backoff = self.reverseDirectBackoff[peer.uuid] else { return true }
+            return backoff.version != peer.appVersion || SessionClock.now >= backoff.until
+        }, record: { [weak self] peer, outcome in
+            self?.recordReverseDirect(outcome, peer: peer)
+        })
+    }
+
+    /// Every failed offer delays the connection it was made for, so each kind of failure rests for a while.
+    func recordReverseDirect(_ outcome: AccountRouteRunner.ReverseDirectOffering.Outcome, peer: AccountPeerState) {
+        let rest: TimeInterval
+        let code: Int
+        switch outcome {
+        case .established: (rest, code) = (0, 0)
+        case .refused(let reason):
+            // A peer's directory can briefly lag behind a just-published address.
+            rest = reason == .busy || reason == .invalid ? 30 : 600
+            code = DiagnosticLog.reverseDirectCode(.refused(reason ?? .invalid))
+        // Versions without this route close the request; a version change is asked again at once.
+        case .unsupported: (rest, code) = (1800, 6)
+        case .failed: (rest, code) = (120, 7)
+        }
+        DiagnosticLog.shared.record(.reverseDirect, role: .viewer, state: code == 0 ? .succeeded : .failed, values: [.statusCode: code])
+        if outcome == .refused(.unreachable) {
+            // Two devices in a row that cannot reach the endpoint point at the endpoint, not at them.
+            reverseDirectUnreachablePeers.insert(peer.uuid)
+            if reverseDirectUnreachablePeers.count >= 2 { reverseDirectUnreachableUntil = SessionClock.now + 300 }
+        } else if outcome == .established {
+            reverseDirectUnreachablePeers.removeAll()
+            reverseDirectUnreachableUntil = 0
+        }
+        guard rest > 0 else { reverseDirectBackoff[peer.uuid] = nil; return }
+        if reverseDirectBackoff.count >= 64 { reverseDirectBackoff.removeAll() }
+        reverseDirectBackoff[peer.uuid] = (peer.appVersion, SessionClock.now + rest)
     }
 
     func setMediaTCPOnly(_ enabled: Bool) {

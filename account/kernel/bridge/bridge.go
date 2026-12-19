@@ -469,6 +469,15 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 			return nil, kernel.ErrInvalid
 		}
 		return k.SetPublicNetworkMode(params.Mode, params.FixedNodeID)
+	case "account.dialBack.check":
+		var params struct {
+			UUID     string                    `json:"uuid"`
+			Endpoint wire.PublicDirectEndpoint `json:"endpoint"`
+		}
+		if err := read(request.Params, &params); err != nil {
+			return nil, err
+		}
+		return ok{k.MatchesDialBackEndpoint(params.UUID, params.Endpoint)}, nil
 	case "account.routes":
 		var params struct {
 			UUID         string `json:"uuid"`

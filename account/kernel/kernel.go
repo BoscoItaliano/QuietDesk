@@ -361,6 +361,7 @@ func (k *Kernel) refreshLocked() {
 		for _, device := range s.Directory.Devices {
 			next.Devices = append(next.Devices, PeerSnapshot{UUID: device.UUID, NID: device.NID, Name: device.Name,
 				RelaySwitchable: device.Relay != nil && device.Relay.Online && device.Relay.Switchable,
+				DialBack:        slices.Contains(device.Caps, wire.CapDialBack),
 				NativeDeviceID:  device.NativeDeviceID, ManagedMachine: machinePresenceAt(device.ManagedMachine, now.Unix()),
 				Platform: device.Platform, Model: device.Model, AppVersion: device.AppVersion, Self: device.UUID == s.Identity.UUID,
 				Online: device.Online, LastSeen: device.LastSeen, Status: peerStatus(device)})

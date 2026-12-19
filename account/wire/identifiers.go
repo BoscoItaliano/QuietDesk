@@ -84,6 +84,10 @@ func ValidKID(s string) bool {
 	return len(s) >= 1 && len(s) <= 16 && lowerAlnum(s)
 }
 
+// CapDialBack marks a host that, asked over an authenticated same-account route, dials the
+// viewer's published public endpoint. Viewers do not ask devices without it.
+const CapDialBack = "dial-back1"
+
 const (
 	CapPublicNodes   = "public-nodes1"
 	MaxPlatformLines = 8

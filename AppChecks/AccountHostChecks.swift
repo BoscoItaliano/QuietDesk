@@ -98,6 +98,14 @@ private final class HostCheckListener {
                 let exchange = self.access.beginExchange()
                 do {
                     let first = try await AccountHostExchange.firstUnsecuredByte(on: connection)
+                    if first == ReverseDirect.firstByte {
+                        guard try await ReverseDirect.ingress(on: connection, firstByte: first) == .offer else { return }
+                        // Authenticate the offer with the real QDAX grant, without dialing any address.
+                        try await ReverseDirect.serveOffer(on: connection, credentialKey: { credentials.reverseDirectKey(for: $0) }) {
+                            _, _ in .refused(.disabled)
+                        }
+                        return
+                    }
                     let host = AccountHostExchange(credentials: credentials, owner: self.unattended?.owner,
                                                    unattendedPassword: self.unattended?.password, isOnConsole: { true })
                     if first == AccountExchange.previewPrefix.first {
@@ -280,6 +288,13 @@ struct AccountHostChecks {
             try requireHost(direct == thumbnail && captures == 1 && listener.confirmationCount == 0,
                             "Silent same-account direct access did not return one frame")
             let initial = try credential(from: await exchange())
+            let offer = try ReverseDirectOffer(link: Data(PairingKey.generate().data.prefix(16)), key: PairingKey.generate().data,
+                                               endpoint: .init(host: "viewer.invalid", port: 5908), udp: false)
+            let reply = try await withConnection(to: endpoint) { connection in
+                try await ReverseDirect.request(offer, over: connection, credential: initial)
+            }
+            try requireHost(reply == .refused(.disabled) && listener.credentials.reverseDirectKey(for: listener.formerApproval.id) == nil,
+                            "Dial-back did not distinguish an active same-account credential from a saved pairing")
             let channels = try MediaChannelRole.allCases.map { try HostCheckChannel(initial.pairingKey, endpoint: endpoint, role: $0) }
             defer { channels.forEach { $0.close() } }
             for channel in channels {
@@ -297,6 +312,8 @@ struct AccountHostChecks {
             try await update(host, direct: false, confirm: nil)
             listener.access.apply(try await state(host))
             try await closed(channels, label: "Direct disable closes all open channels")
+            try requireHost(listener.credentials.reverseDirectKey(for: initial.id) == nil, "Disabling account access kept dial-back authorized")
+            print("PASS same-account dial-back authentication and withdrawal when account access is disabled")
             try reject(try await exchange(), reason: "not_allowed")
             try await assertReject(try HostCheckChannel(initial.pairingKey, endpoint: endpoint, role: .control))
             print("PASS code-free account host, all ALPNs, direct disable and legacy rejection")
@@ -359,6 +376,7 @@ struct AccountHostChecks {
             try requireHost(opened, "Confirmed credentials did not open control")
             listener.credentials.removeExpired(at: ContinuousClock.now + .seconds(12 * 60 * 60))
             try await closed([expiring], label: "Expiry closes an existing TLS channel")
+            try requireHost(listener.credentials.reverseDirectKey(for: allowed.id) == nil, "An expired credential still permits dial-back")
             try await assertReject(try HostCheckChannel(allowed.pairingKey, endpoint: endpoint, role: .control))
 
             try await restartHost(host, pids: pids)
@@ -379,6 +397,7 @@ struct AccountHostChecks {
             } while true
             try await closed([revoking], label: "Device revocation closes live TLS",
                              before: startedRevocation + .seconds(10))
+            try requireHost(listener.credentials.reverseDirectKey(for: fresh.id) == nil, "A removed device still has dial-back access")
             try await assertReject(try HostCheckChannel(fresh.pairingKey, endpoint: endpoint, role: .control))
             print("PASS expiry, sharing replay after helper restart and real service revocation")
         } catch {
@@ -516,6 +535,7 @@ struct AccountHostChecks {
             guard case .approved(let grant, _) = result, grant.scope == .desktop, !grant.persistent else {
                 throw HostCheckFailure("Native organization credential unavailable")
             }
+            try requireHost(listener.credentials.reverseDirectKey(for: grant.id) == nil, "An organization grant permitted dial-back")
             let channel = try HostCheckChannel(grant.pairingKey, endpoint: endpoint, role: .control)
             let opened = try await channel.open()
             try requireHost(opened, "Organization credential did not open the native control channel")

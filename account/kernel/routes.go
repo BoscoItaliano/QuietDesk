@@ -386,6 +386,27 @@ func (k *Kernel) routeTargetLocked(uuid string) (wire.DirectoryDevice, bool) {
 	return wire.DirectoryDevice{}, false
 }
 
+// MatchesDialBackEndpoint checks the local account directory without opening a route or requesting a ticket.
+// The caller takes uuid from the authenticated session, never from the proposed endpoint.
+func (k *Kernel) MatchesDialBackEndpoint(uuid string, proposed wire.PublicDirectEndpoint) bool {
+	endpoint, valid := proposed.Canonical()
+	if !valid {
+		return false
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.closed || k.loggingOut || k.phase != LoggedIn || !k.host.Sharing || !k.directAllowedLocked() ||
+		!k.state.Info.Features.PublicDirect || uuid == k.state.Identity.UUID {
+		return false
+	}
+	peer, found := k.routeTargetLocked(uuid)
+	if !found || peerStatus(peer) != "connectable" || peer.PublicDirect == nil || !slices.Contains(peer.Caps, wire.CapDialBack) {
+		return false
+	}
+	published, valid := peer.PublicDirect.Canonical()
+	return valid && published == endpoint
+}
+
 func (k *Kernel) linePeerOnline(line string, ip netip.Addr) bool {
 	var online bool
 	err := k.nodes.call(func(c NodeController) error {

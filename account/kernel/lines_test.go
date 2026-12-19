@@ -47,6 +47,7 @@ type lineFixture struct {
 	relayQuota       bool
 	relayReady       bool
 	publicDirect     bool
+	dialBack         bool
 	mode             atomic.Int32
 	enrolled         atomic.Int32
 	viewerTickets    atomic.Int32
@@ -68,6 +69,7 @@ type lineFixtureOptions struct {
 	relayQuota          bool
 	relayReady          bool
 	publicDirect        bool
+	dialBack            bool
 	failLogin           bool
 	emitAssignmentEvent bool
 	hideInterfaces      bool
@@ -81,7 +83,7 @@ func lineTestKernel(t *testing.T, options lineFixtureOptions) (*kernel.Kernel, *
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &lineFixture{public: public, private: private, legacy: options.legacy, relayQuota: options.relayQuota, relayReady: options.relayReady, publicDirect: options.publicDirect, nodes: nodetest.New("100.64.0.92"),
+	f := &lineFixture{public: public, private: private, legacy: options.legacy, relayQuota: options.relayQuota, relayReady: options.relayReady, publicDirect: options.publicDirect, dialBack: options.dialBack, nodes: nodetest.New("100.64.0.92"),
 		listStarted: make(chan struct{}, 1), listCanceled: make(chan struct{}, 1),
 		personal: options.personal, personalReported: make(map[string]int)}
 	if options.emitAssignmentEvent {
@@ -180,6 +182,9 @@ func (f *lineFixture) serve(w http.ResponseWriter, r *http.Request) {
 			directory.Devices[1].Relay = &wire.RelayPresence{Node: "rquota", Online: true}
 		}
 		directory.Devices[1].PublicDirect = &wire.PublicDirectEndpoint{IP: "93.184.216.34", Port: 15908}
+		if f.dialBack {
+			directory.Devices[1].Caps = append(directory.Devices[1].Caps, wire.CapDialBack)
+		}
 		value = directory
 	case "/api/v1/relay/tickets":
 		f.viewerTickets.Add(1)
@@ -454,6 +459,41 @@ func TestAccountRoutesPreferLANAndRequireOnlineVerifiedPeer(t *testing.T) {
 	}
 	if _, err := k.LineOpen("platform", ip.String(), 2222); err == nil {
 		t.Fatal("accepted unadvertised destination port")
+	}
+}
+
+func TestPeerSnapshotExposesTheDialBackCapabilityOnlyWhenAdvertised(t *testing.T) {
+	for _, advertised := range []bool{false, true} {
+		k, _ := lineTestKernel(t, lineFixtureOptions{dialBack: advertised})
+		waitLineCheck(t, "authenticated directory", func() bool { return len(k.Snapshot().Devices) == 2 })
+		for _, device := range k.Snapshot().Devices {
+			if device.DialBack != (advertised && device.UUID == routePeer) {
+				t.Fatalf("advertised=%v: device %s reported dialBack=%v", advertised, device.UUID, device.DialBack)
+			}
+			encoded, err := json.Marshal(device)
+			if err != nil || strings.Contains(string(encoded), `"dialBack"`) != device.DialBack {
+				t.Fatalf("advertised=%v: snapshot JSON does not omit an absent capability: %s, %v", advertised, encoded, err)
+			}
+		}
+	}
+}
+
+func TestDialBackChecksTheAuthenticatedPeersPublishedEndpoint(t *testing.T) {
+	k, f := lineTestKernel(t, lineFixtureOptions{dialBack: true, publicDirect: true})
+	waitLineCheck(t, "authenticated directory", func() bool { return len(k.Snapshot().Devices) == 2 })
+	endpoint := wire.PublicDirectEndpoint{IP: "93.184.216.34", Port: 15908}
+	if k.MatchesDialBackEndpoint(routePeer, endpoint) {
+		t.Fatal("accepted a callback without sharing")
+	}
+	if err := k.SetHost(kernel.HostStatus{Sharing: true, Port: 5908}); err != nil {
+		t.Fatal(err)
+	}
+	if !k.MatchesDialBackEndpoint(routePeer, endpoint) || k.MatchesDialBackEndpoint(k.Snapshot().Device.UUID, endpoint) ||
+		k.MatchesDialBackEndpoint(routePeer, wire.PublicDirectEndpoint{IP: endpoint.IP, Port: 15909}) ||
+		k.MatchesDialBackEndpoint(routePeer, wire.PublicDirectEndpoint{IP: "different.example", Port: endpoint.Port}) ||
+		k.MatchesDialBackEndpoint(routePeer, wire.PublicDirectEndpoint{IP: "127.0.0.1", Port: endpoint.Port}) ||
+		f.viewerTickets.Load() != 0 {
+		t.Fatal("dial-back must match the authenticated peer and exact published endpoint without acquiring a ticket")
 	}
 }
 

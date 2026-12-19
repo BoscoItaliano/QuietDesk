@@ -1075,6 +1075,11 @@ final class RelayPeerSocket {
         try self.init(queue: queue, boundInterfaceIndex: boundInterfaceIndex, useIPv6BindingOptionOnly: false)
     }
 
+    /// Binds one fixed local port, as a port-forwarded listener needs; fails while another socket holds it.
+    convenience init(queue: DispatchQueue, localPort: UInt16) throws {
+        try self.init(queue: queue, boundInterfaceIndex: nil, useIPv6BindingOptionOnly: false, localPort: localPort)
+    }
+
     static func bound(to index: UInt32, queue: DispatchQueue) throws -> RelayPeerSocket {
         do {
             return try RelayPeerSocket(queue: queue, boundInterfaceIndex: index)
@@ -1084,7 +1089,7 @@ final class RelayPeerSocket {
         }
     }
 
-    private init(queue: DispatchQueue, boundInterfaceIndex: UInt32?, useIPv6BindingOptionOnly: Bool) throws {
+    private init(queue: DispatchQueue, boundInterfaceIndex: UInt32?, useIPv6BindingOptionOnly: Bool, localPort: UInt16 = 0) throws {
         let descriptor = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP)
         guard descriptor >= 0 else { throw RelayTransportError.network }
         func option(_ level: Int32, _ name: Int32, _ value: Int32) -> Bool {
@@ -1094,6 +1099,7 @@ final class RelayPeerSocket {
         var address = sockaddr_in6()
         address.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size); address.sin6_family = sa_family_t(AF_INET6)
         address.sin6_addr = in6addr_any
+        address.sin6_port = localPort.bigEndian
         var length = socklen_t(MemoryLayout<sockaddr_in6>.size)
         let bound = option(IPPROTO_IPV6, IPV6_V6ONLY, 0) && option(SOL_SOCKET, SO_NOSIGPIPE, 1) &&
             withUnsafeMutablePointer(to: &address) { pointer in
@@ -1171,6 +1177,14 @@ final class RelayPeerSocket {
     func close() {
         guard !closed else { return }
         closed = true; onPacket = nil; source.cancel()
+    }
+
+    /// Closes and reports once the descriptor is gone and its port can be bound again.
+    func close(then released: @escaping @Sendable () -> Void) {
+        guard !closed else { released(); return }
+        let descriptor = descriptor
+        source.setCancelHandler { Darwin.close(descriptor); released() }
+        close()
     }
 
     deinit { close() }

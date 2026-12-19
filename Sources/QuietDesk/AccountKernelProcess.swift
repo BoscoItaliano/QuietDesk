@@ -49,7 +49,7 @@ struct AccountKernelStart: Encodable, Sendable {
         return Self(storageKey: key, device: Device(
             name: name, platform: "macos", model: hardwareModel(), appVersion: version,
             osVersion: "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)",
-            caps: ["host", "viewer", "qdax1", "scope-full1", "org-grant1", "org-policy1", "managed-host-access1", "org-data-rules1", "org-idle-lock1", "public-nodes1"], nativeDeviceID: nativeDeviceID?.uuidString.lowercased()
+            caps: ["host", "viewer", "qdax1", "scope-full1", "org-grant1", "org-policy1", "managed-host-access1", "org-data-rules1", "org-idle-lock1", "public-nodes1", "dial-back1"], nativeDeviceID: nativeDeviceID?.uuidString.lowercased()
         ), defaultServer: defaultServer, foreground: true, outboundProxy: try OutboundProxyRouting.proxy(.account))
     }
 
@@ -68,6 +68,22 @@ struct AccountHostPublication: Encodable, Equatable, Sendable {
     let udp: Bool
     let lan: [String]
     var publicDirect: AccountPublicDirectEndpoint?
+}
+
+private struct DialBackEndpointCheck: Encodable {
+    struct Reply: Decodable { let ok: Bool }
+    let uuid: String
+    let endpoint: AccountPublicDirectEndpoint
+}
+
+extension AccountKernelBridge {
+    /// Consult only the helper's current directory. A missing publication or an old helper keeps the original route.
+    func matchesDialBackEndpoint(_ endpoint: ReverseDirectOffer.Endpoint, for peer: UUID) async -> Bool {
+        guard let address = AccountPublicDirectEndpoint(ip: endpoint.host, port: endpoint.port) else { return false }
+        let check = DialBackEndpointCheck(uuid: peer.uuidString.lowercased(), endpoint: address)
+        let result: DialBackEndpointCheck.Reply? = try? await call("account.dialBack.check", params: check)
+        return result?.ok == true
+    }
 }
 
 actor AccountKernelProcess: AccountKernelBridge {

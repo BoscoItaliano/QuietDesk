@@ -84,6 +84,7 @@ final class DeskModel: ObservableObject, Identifiable {
         accountPublicEndpoint = endpoint
         UserDefaults.standard.set(endpoint?.ip, forKey: "accountPublicDirectIP")
         UserDefaults.standard.set(endpoint.map { Int($0.port) }, forKey: "accountPublicDirectPort")
+        services.resetReverseDirectBackoff()
         publishAccountHost()
     }
     /// The default quality of new sessions the owner chose; nil leaves it to `StreamSettings.automaticDefault`
@@ -421,6 +422,10 @@ final class DeskModel: ObservableObject, Identifiable {
     var mediaTCPOnly: Bool {
         get { services.mediaTCPOnly }
         set { services.setMediaTCPOnly(newValue) }
+    }
+    var reverseDirectEnabled: Bool {
+        get { services.reverseDirectEnabled }
+        set { services.setReverseDirectEnabled(newValue) }
     }
     // Live UDP leases can use the desktop control exchange. Host registration is refreshed when idle.
     @Published var relayPeerAssist = RelayPeerAssistMode(rawValue: UserDefaults.standard.string(forKey: "relayPeerAssist") ?? "") ?? .automatic {
@@ -1555,6 +1560,7 @@ final class DeskModel: ObservableObject, Identifiable {
         var reusedCredential = false
         var requiresProxy = false
         var allowsPublicDirect = true
+        var allowsReverseDirect = true
         var serviceSession: String?
         var secret: String?
         var label = ""
@@ -3573,6 +3579,7 @@ final class DeskModel: ObservableObject, Identifiable {
         cancelConnectionApproval()
         cancelAccountApproval()
         accountHost.stopSharing()
+        services.reverseDirectHost.stopAll()
         stopPlatformRelay()
         hostDatagramListener = nil
         hostNetworkMonitor?.cancel()
@@ -3863,6 +3870,17 @@ final class DeskModel: ObservableObject, Identifiable {
         do {
             let first = try await AccountHostExchange.firstUnsecuredByte(on: connection)
             guard generation == token, pending[id] === candidate else { return }
+            if first == ReverseDirect.firstByte {
+                switch try await ReverseDirect.ingress(on: connection, firstByte: first) {
+                case .link:
+                    // A host dialled this Mac's published endpoint for a session this Mac started. The stream
+                    // stays open for that session, so it leaves the pending handshake budget once it is proven.
+                    await services.reverseDirectViewer.adopt(connection) { reservation.finishRaw(approved: true) }
+                case .offer:
+                    approved = try await serveReverseDirectOffer(on: connection, candidate: candidate, generation: token, id: id)
+                }
+                return
+            }
             if first == AccountExchange.previewPrefix.first {
                 guard let owner = AccountInstallationBinding(snapshot: services.account.snapshot) else { return }
                 let exchange = accountHost.beginExchange()
@@ -3883,7 +3901,8 @@ final class DeskModel: ObservableObject, Identifiable {
                 let owner = AccountInstallationBinding(snapshot: services.account.snapshot)
                 let relay = platformRegistrations.contains { $0.ownsLocalEndpoint(connection.endpoint) }
                 let line = RelayHostRegistration.loopbackPort(of: connection.endpoint) != nil &&
-                    !relayHostRegistrations.contains { $0.ownsLocalEndpoint(connection.endpoint) }
+                    !relayHostRegistrations.contains { $0.ownsLocalEndpoint(connection.endpoint) } &&
+                    !services.reverseDirectHost.ownsLocalEndpoint(connection.endpoint)
                 let result = try await AccountHostExchange(credentials: accountHost.credentials, approvals: approvedConnectionStore,
                                                            owner: owner, unattendedPassword: managedMac.recoveryEnabled ? nil : .shared)
                     .serve(on: connection, firstByte: first, bridge: services.account.bridge,
@@ -3909,6 +3928,52 @@ final class DeskModel: ObservableObject, Identifiable {
         } catch {
             candidate.close(error.localizedDescription)
         }
+    }
+
+    /// A device of this account that reached this Mac through a relay or a line asks it to dial the
+    /// requester's public endpoint. The link only forwards streams to the local listener; each of them
+    /// still has to pass the session credential's TLS handshake there.
+    private func serveReverseDirectOffer(on connection: NWConnection, candidate: Peer, generation token: UUID, id: UUID) async throws -> Bool {
+        guard mayAcceptAccountHandshake, services.account.snapshot?.phase == .loggedIn else { return false }
+        let credentials = accountHost.credentials
+        let hub = services.reverseDirectHost
+        var accepted = false
+        try await ReverseDirect.serveOffer(on: connection, credentialKey: { credentials.reverseDirectKey(for: $0) }) {
+            @MainActor [weak self, weak candidate] offer, credential in
+            guard let self, let candidate, self.generation == token, self.pending[id] === candidate, self.mayAcceptAccountHandshake,
+                  let port = self.activeHostListenerPort else { return .refused(.invalid) }
+            guard self.services.allowsReverseDirect, !self.managedMac.recoveryEnabled else { return .refused(.disabled) }
+            guard !OutboundProxyRouting.required(.direct) else { return .refused(.proxy) }
+            // Revoking or expiring the credential ends the link with the sessions that used it.
+            let attachment = UUID()
+            guard let entry = credentials.attach(connection: attachment, credential: credential, close: { _ in
+                hub.stop(link: offer.link, attemptID: attachment)
+            }) else {
+                return .refused(.invalid)
+            }
+            defer { if !accepted { credentials.detach(connection: attachment, credential: credential) } }
+            @MainActor func stillAllowed() -> Bool {
+                self.generation == token && self.pending[id] === candidate && self.mayAcceptAccountHandshake
+                    && self.activeHostListenerPort == port && self.services.allowsReverseDirect && !self.managedMac.recoveryEnabled
+                    && !OutboundProxyRouting.required(.direct) && credentials.isCurrent(credential)
+            }
+            guard await self.services.account.bridge.matchesDialBackEndpoint(offer.endpoint, for: entry.peer.uuid),
+                  stillAllowed() else { return .refused(.invalid) }
+            let reply = await hub.accept(offer, localPort: port, attemptID: attachment, isCurrent: { credentials.isCurrent(credential) }) {
+                credentials.detach(connection: attachment, credential: credential)
+            }
+            if reply.ok {
+                guard stillAllowed() else {
+                    hub.stop(link: offer.link, attemptID: attachment)
+                    return .refused(.invalid)
+                }
+                accepted = true
+            }
+            DiagnosticLog.shared.record(.reverseDirect, role: .host, state: reply.ok ? .succeeded : .failed,
+                                        values: [.statusCode: DiagnosticLog.reverseDirectCode(reply)])
+            return reply
+        }
+        return accepted
     }
 
     private var mayShareDevicePreview: Bool {
@@ -4014,6 +4079,7 @@ final class DeskModel: ObservableObject, Identifiable {
         let credentialStore = approvedConnectionStore
         let access = services.account.managedHostAccess
         let credentials = accountHost.credentials
+        let dialBackLinks = services.reverseDirectHost
         let reservation = AccountHostHandshakeReservation(gate: admission, id: id)
         let immediateInputs = HostImmediateInputQueue()
         let reliableInputs = ReliableInputReceiver()
@@ -4074,6 +4140,8 @@ final class DeskModel: ObservableObject, Identifiable {
             let relayRegistration = relayRegistrations.first { $0.ownsLocalEndpoint(connection.endpoint) }
             let relayed = relayRegistration != nil
             let platformRelayed = platformRegistrations.contains { $0 === relayRegistration }
+            // This Mac dialled the viewer's public endpoint; the loopback stream is the local end of that link.
+            let dialledBack = !relayed && dialBackLinks.ownsLocalEndpoint(connection.endpoint)
             if relayed { candidate?.setTransportDiagnosticsSupported(false) }
             let role = MediaSecureTransport.negotiatedRole(on: connection)
             guard let candidate,
@@ -4230,11 +4298,11 @@ final class DeskModel: ObservableObject, Identifiable {
                     }
                     host.accountConnection = AccountHostSession(
                         credentialID: account.credential.id, peer: account.peer,
-                        route: relayed ? .relay : (loopback ? .line : .lan), startedAt: Date(),
+                        route: relayed ? .relay : (loopback && !dialledBack ? .line : .lan), startedAt: Date(),
                         organization: account.mode == .organization
                     )
                 } else if identity.account?.session != nil || trustedIDViewer != nil {
-                    guard let id = key.approvedConnectionID, platformRelayed || (loopback && !relayed),
+                    guard let id = key.approvedConnectionID, platformRelayed || (loopback && !relayed && !dialledBack),
                           root.services.account.snapshot?.idConnect?.available == true,
                           trustedIDViewer.map({ $0.owner == AccountInstallationBinding(snapshot: root.services.account.snapshot) }) ?? true,
                           let attestedPeer = identity.account?.peer ?? trustedIDViewer?.peer else {
@@ -4487,7 +4555,8 @@ final class DeskModel: ObservableObject, Identifiable {
                     candidate.close("共享画面准备超过 30 秒未完成，重新建立会话", retryable: true)
                 }
                 host.usesRelayControl = relayed
-                owner.controlTransportStatus = relayed ? "中继控制" : (loopback ? "本机转接控制" : "直连控制")
+                owner.controlTransportStatus = relayed ? "中继控制"
+                    : dialledBack ? QuietDeskText.text("公网直连（回拨）") + " 控制" : (loopback ? "本机转接控制" : "直连控制")
                 host.prepareCapture(after: root.effectsCleanupTask, and: root.hostCaptureCleanup) { [weak self = owner, weak candidate] host in
                     guard let self, let candidate else { return }
                     do {
@@ -4554,8 +4623,12 @@ final class DeskModel: ObservableObject, Identifiable {
                                                           applicationOnly: applicationOnly,
                                                           hostAllowsSensitiveTraffic: allowsSensitiveTraffic)
                         let tailnet = self.services.tailnet
+                        let dialBackViewer = self.services.reverseDirectViewer
                         media.beforeHostDatagramBind = { begin in
-                            DispatchQueue.main.async { tailnet.afterSharingChanges(begin) }
+                            // Inbound video keeps this port; a dial-back session this Mac started moves its video to TCP.
+                            dialBackViewer.releaseDatagramPort(listeningPort) {
+                                DispatchQueue.main.async { tailnet.afterSharingChanges(begin) }
+                            }
                         }
                         media.onHostDatagramReadiness = { [weak self, weak host] listener, ready in
                             DispatchQueue.main.async {
@@ -5997,10 +6070,12 @@ final class DeskModel: ObservableObject, Identifiable {
         attempt.work = Task { [weak self, weak attempt] in
             guard let self, let attempt else { return }
             do {
+                let dialBack = attempt.allowsReverseDirect && screenWallTile == nil && activeRouteBenchmarkOverride == nil
+                    ? services.reverseDirectOffering(tcpOnly: effectiveMediaTCPOnly) : nil
                 let resolved = try await runner.connect(requested, cached: allowCachedCredential ? attempt.cache : nil,
                     secret: secret, trusted: trusted, peerAssist: screenWallTile == nil ? effectiveRelayPeerAssist : .off,
                     requireProxy: attempt.requiresProxy,
-                    allowPublicDirect: attempt.allowsPublicDirect, selectedRelay: attempt.selectedRelay,
+                    allowPublicDirect: attempt.allowsPublicDirect, selectedRelay: attempt.selectedRelay, reverseDirect: dialBack,
                     onMandatoryProxyAttempt: { [weak attempt] in attempt?.requiresProxy = true },
                     onAwaitingHostResult: { [weak self, weak attempt] in
                         await self?.waitingForIDResult(attempt, generation: token)
@@ -6057,7 +6132,21 @@ final class DeskModel: ObservableObject, Identifiable {
         }
     }
 
+    /// A dial-back link that never carried the session, or dropped it within a minute, is not tried again
+    /// for this connection and rests for this device. Returns whether it failed before the session began.
+    private func dialBackFailed(_ attempt: AccountViewerAttempt, wasConnected: Bool) -> Bool {
+        guard attempt.lease?.reverse != nil else { return false }
+        if !wasConnected || attempt.startedAt.map({ Date().timeIntervalSince($0) < 60 }) != false {
+            attempt.allowsReverseDirect = false
+            if let peer = attempt.destination.peer { services.recordReverseDirect(.failed, peer: peer) }
+        }
+        return !wasConnected
+    }
+
     private func accountEndpoint(_ resolved: AccountRouteRunner.Resolved) throws -> TrafficEndpoint {
+        // A dial-back link is a loopback port here; count its traffic under the address the host dialled from.
+        if let remote = resolved.lease.reverse?.remoteEndpoint,
+           let endpoint = try? TrafficEndpoint(remoteEndpoint: remote, listeningPort: resolved.lease.route.port) { return endpoint }
         do { return try TrafficEndpoint(address: resolved.lease.host, port: resolved.lease.port) }
         catch { resolved.lease.close(); throw error }
     }
@@ -6073,7 +6162,7 @@ final class DeskModel: ObservableObject, Identifiable {
         attempt.serviceSession = resolved.session
         attempt.reusedCredential = resolved.reusedCredential
         attempt.startedAt = Date()
-        attempt.label = AccountRouteRunner.label(resolved.lease.route, lines: services.account.snapshot?.lines ?? [])
+        attempt.label = AccountRouteRunner.label(resolved.lease, lines: services.account.snapshot?.lines ?? [])
         let target = Target(address: requested.address, port: 5908, key: resolved.cache.credential.pairingKey,
                             recordID: requested.recordID, trafficEndpoint: endpoint,
                             routeSelectionReason: resolved.selectionReason)
@@ -6228,7 +6317,8 @@ final class DeskModel: ObservableObject, Identifiable {
             self?.managedIdleCanvasCovered == true
         }, makeDecoder: { VideoDecoder(diagnostics: $0, allowsScrollPatches: true) })
         let media = try MediaSession.viewer(control: peer, key: target.key, host: viewer.transportHost ?? target.address, port: viewer.transportPort ?? target.port,
-                                            settings: settings, udpEnabled: !effectiveMediaTCPOnly && (!viewer.usesRelayControl || viewer.relayBridge?.datagramsAvailable == true),
+                                            settings: settings, udpEnabled: !effectiveMediaTCPOnly && (!viewer.usesRelayControl || viewer.relayBridge?.datagramsAvailable == true)
+                                                && accountAttempt?.lease?.reverse?.datagramsAvailable != false,
                                             relayRouting: relayRouting,
                                             relayedDatagram: viewer.usesRelayControl, outboundProxy: viewer.directProxy)
         media.acceptsScrollPatches = true
@@ -7270,6 +7360,8 @@ final class DeskModel: ObservableObject, Identifiable {
         guard peer == nil, !systemSleeping, !expireHostUpdateWaitIfNeeded() else { return }
         let diagnostics = PerformanceDiagnostics(enabled: performanceDiagnosticsEnabled)
         let accountLine = accountAttempt?.lease?.route.kind == .line
+        // The session's sockets end at the loopback side of a link the host dialled.
+        let dialBack = accountAttempt?.lease?.reverse != nil
         let wallTile = screenWallTile
         let applicationOnly = wallTile == nil && lastSessionLaunch?.applicationOnly == true
         let parameters: NWParameters
@@ -7294,7 +7386,7 @@ final class DeskModel: ObservableObject, Identifiable {
         let directProxy: OutboundProxy?
         let endpoint: NWEndpoint
         do {
-            directProxy = viaRelay || target.tailnetHost != nil || accountLine ? nil : try OutboundProxyRouting.proxy(.direct)
+            directProxy = viaRelay || target.tailnetHost != nil || accountLine || dialBack ? nil : try OutboundProxyRouting.proxy(.direct)
             let port = NWEndpoint.Port(rawValue: port)!
             endpoint = try directProxy?.endpoint(for: host, port: port, using: parameters)
                 ?? .hostPort(host: NWEndpoint.Host(host), port: port)
@@ -7308,7 +7400,7 @@ final class DeskModel: ObservableObject, Identifiable {
         let handshakeTimeout: TimeInterval = accountAttempt?.reusedCredential == true ? 4 : (viaRelay ? 25 : 15)
         let candidate = Peer(connection: connection, idleTimeout: wallTile == nil ? 30 : 8, handshakeTimeout: handshakeTimeout,
                              heartbeatInterval: wallTile == nil ? 5 : 2, diagnostics: diagnostics,
-                             transportDiagnosticsSupported: !viaRelay && target.tailnetHost == nil && !accountLine && directProxy == nil,
+                             transportDiagnosticsSupported: !viaRelay && target.tailnetHost == nil && !accountLine && !dialBack && directProxy == nil,
                              usesProxy: directProxy != nil, requireApplicationOnly: applicationOnly)
         attachPerformanceDiagnostics(diagnostics, role: .viewer)
         DiagnosticLog.shared.record(.connectionStarted, role: .viewer, state: .requested)
@@ -7593,12 +7685,13 @@ final class DeskModel: ObservableObject, Identifiable {
                     if let account = self.accountAttempt {
                         let rejectedCache = !wasConnected && account.reusedCredential && viewer?.helloReceived != true
                         let crossAccount = account.serviceSession != nil
+                        let failedDialBack = self.dialBackFailed(account, wasConnected: wasConnected) && viewer?.helloReceived != true
                         let failedPublicDirect = !wasConnected && viewer?.helloReceived != true && account.lease?.route.kind == .publicDirect
                         // A restarting host drops its in-memory account credentials; never keep retrying a stale cache.
                         account.cache = nil
                         if failedPublicDirect {
                             self.clearSession()
-                            account.allowsPublicDirect = false
+                            if !failedDialBack { account.allowsPublicDirect = false }
                             self.beginAccountConnection(account, reuseCredential: false)
                             return
                         }
@@ -7632,6 +7725,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 if let account = self.accountAttempt {
                     let rejectedCache = !wasConnected && account.reusedCredential && viewer?.helloReceived != true
                     let crossAccount = account.serviceSession != nil
+                    let failedDialBack = self.dialBackFailed(account, wasConnected: wasConnected) && viewer?.helloReceived != true
                     let failedPublicDirect = !wasConnected && viewer?.helloReceived != true && account.lease?.route.kind == .publicDirect
                     self.clearSession()
                     if let previous = account.restoreRelay, !wasConnected, retryable, viewer?.helloReceived != true {
@@ -7639,6 +7733,9 @@ final class DeskModel: ObservableObject, Identifiable {
                         account.selectedRelay = previous
                         account.cache = nil
                         self.beginAccountConnection(account, reuseCredential: false)
+                    } else if failedDialBack {
+                        // The host accepted the offer under this credential, so the link failed, not the credential.
+                        self.beginAccountConnection(account)
                     } else if failedPublicDirect {
                         account.allowsPublicDirect = false
                         account.cache = nil
@@ -12630,6 +12727,7 @@ final class DeskModel: ObservableObject, Identifiable {
             cancelConnectionApproval()
             cancelAccountApproval()
             accountHost.stopSharing()
+            services.reverseDirectViewer.stopAll()
             if !mappingHosting && !fileTransferHosting { closeHostListener() }
             else if !fileTransferHosting { services.tailnet.setSharing(port: 0) }
             else if !mappingHosting { mappingServer = nil; portMappings.shutdownHost() }

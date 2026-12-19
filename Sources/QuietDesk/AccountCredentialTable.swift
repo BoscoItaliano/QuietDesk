@@ -87,6 +87,16 @@ final class AccountCredentialTable: @unchecked Sendable {
         }
     }
 
+    /// Only a live session credential of a device on this account may ask this Mac to dial out.
+    func reverseDirectKey(for id: UUID) -> Data? {
+        lock.withLock {
+            guard let entry = storage[id]?.entry, entry.deadline > ContinuousClock.now, entry.mode == .account,
+                  entry.session == nil, entry.peer.sameAccount, entry.credential.scope == .full,
+                  !entry.credential.persistent else { return nil }
+            return entry.credential.key
+        }
+    }
+
     private struct OrganizationStatus: Decodable {
         let ok: Bool
         let state: String?
