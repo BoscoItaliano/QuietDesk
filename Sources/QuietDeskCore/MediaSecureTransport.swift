@@ -121,6 +121,7 @@ public final class BoundedDatagramPeer: @unchecked Sendable {
         let bytes: Int
         let completion: ((Bool) -> Void)?
     }
+    private static let queueIdentity = DispatchSpecificKey<ObjectIdentifier>()
     private let queue: DispatchQueue
     private let lock = NSLock()
     private let connection: NWConnection
@@ -130,7 +131,8 @@ public final class BoundedDatagramPeer: @unchecked Sendable {
     private var phase = Phase.created
     private var reservedBytes = 0
     private var effectiveDatagramBytes = 0
-    private var sends: [UUID: PendingSend] = [:]
+    private var nextSendID: UInt64 = 0
+    private var sends: [UInt64: PendingSend] = [:]
     private var relayLink: RelayMediaLink?
 
     // Called only on the media queue after the authenticated UDP challenge.
@@ -160,6 +162,8 @@ public final class BoundedDatagramPeer: @unchecked Sendable {
         self.maximumDatagramBytes = maximumDatagramBytes
         self.maximumPendingBytes = maximumPendingBytes
         self.handshakeTimeout = handshakeTimeout
+        self.sends.reserveCapacity(64)
+        self.queue.setSpecific(key: Self.queueIdentity, value: ObjectIdentifier(self))
     }
 
     public var pendingBytes: Int { lock.withLock { reservedBytes } }
@@ -209,6 +213,7 @@ public final class BoundedDatagramPeer: @unchecked Sendable {
     // Credit is reserved before dispatching, so callers cannot enqueue unbounded Data closures.
     @discardableResult
     public func send(_ data: Data, completion: ((Bool) -> Void)? = nil) -> Bool {
+        let onQueue = DispatchQueue.getSpecific(key: Self.queueIdentity) == ObjectIdentifier(self)
         let accepted = lock.withLock { () -> Bool in
             guard phase == .ready, !data.isEmpty, data.count <= effectiveDatagramBytes,
                   reservedBytes <= maximumPendingBytes - data.count else { return false }
@@ -219,28 +224,37 @@ public final class BoundedDatagramPeer: @unchecked Sendable {
             if let completion { queue.async { completion(false) } }
             return false
         }
-        queue.async { [weak self] in
-            guard let self else { completion?(false); return }
-            guard !self.closed, !self.closeRequested else {
-                self.release(data.count)
-                completion?(false)
-                return
+        if onQueue {
+            submitOnQueue(data, completion: completion)
+        } else {
+            queue.async { [weak self] in
+                guard let self else { completion?(false); return }
+                self.submitOnQueue(data, completion: completion)
             }
-            let identifier = UUID()
-            self.sends[identifier] = PendingSend(bytes: data.count, completion: completion)
-            if self.relayLink?.send(data, completion: { [weak self] success in
-                guard let self, let pending = self.sends.removeValue(forKey: identifier) else { return }
-                self.release(pending.bytes)
-                pending.completion?(success && !self.closed && !self.closeRequested)
-            }) == true { return }
-            self.connection.send(content: data, completion: .contentProcessed { [weak self] error in
-                guard let self, let pending = self.sends.removeValue(forKey: identifier) else { return }
-                self.release(pending.bytes)
-                pending.completion?(error == nil && !self.closed && !self.closeRequested)
-                if let error { self.finish("媒体发送失败：\(error.localizedDescription)") }
-            })
         }
         return true
+    }
+
+    private func submitOnQueue(_ data: Data, completion: ((Bool) -> Void)?) {
+        guard !closed, !closeRequested else {
+            release(data.count)
+            if let completion { queue.async { completion(false) } }
+            return
+        }
+        nextSendID &+= 1
+        let identifier = nextSendID
+        sends[identifier] = PendingSend(bytes: data.count, completion: completion)
+        if relayLink?.send(data, completion: { [weak self] success in
+            guard let self, let pending = self.sends.removeValue(forKey: identifier) else { return }
+            self.release(pending.bytes)
+            pending.completion?(success && !self.closed && !self.closeRequested)
+        }) == true { return }
+        connection.send(content: data, completion: .contentProcessed { [weak self] error in
+            guard let self, let pending = self.sends.removeValue(forKey: identifier) else { return }
+            self.release(pending.bytes)
+            pending.completion?(error == nil && !self.closed && !self.closeRequested)
+            if let error { self.finish("媒体发送失败：\(error.localizedDescription)") }
+        })
     }
 
     public func close(_ reason: String = "媒体连接已关闭") {

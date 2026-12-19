@@ -431,12 +431,14 @@ public struct RelayDatagram: Sendable {
     public func encode(key: Data) throws -> Data {
         guard key.count == 32 else { throw RelayServiceError.invalid }
         if short {
-            var data = Data([0xa0 | side << 1 | (downstream ? 1 : 0)])
+            var data = Data(capacity: Self.shortOverhead + payload.count)
+            data.append(0xa0 | side << 1 | (downstream ? 1 : 0))
             data.append(id); data.put(UInt16(sequence >> 32)); data.put(UInt32(truncatingIfNeeded: sequence)); data.append(payload)
             data.append(contentsOf: HMAC<SHA256>.authenticationCode(for: data, using: SymmetricKey(data: key)).prefix(16))
             return data
         }
-        var data = Data("QDR1".utf8)
+        var data = Data(capacity: Self.overhead + payload.count)
+        data.append(contentsOf: "QDR1".utf8)
         data.append(side); data.append(downstream ? 1 : 0); data.put(sequence); data.append(id)
         data.put(UInt16(payload.count)); data.append(payload)
         data.append(contentsOf: HMAC<SHA256>.authenticationCode(for: data, using: SymmetricKey(data: key)))
@@ -446,10 +448,11 @@ public struct RelayDatagram: Sendable {
     public static func decode(_ data: Data, key: Data) throws -> RelayDatagram {
         if isShort(data) {
             guard key.count == 32, data.count <= shortOverhead + maximumPayloadBytes else { throw RelayServiceError.invalid }
-            let authenticated = Data(data.dropLast(16))
-            let tag = Data(HMAC<SHA256>.authenticationCode(for: authenticated, using: SymmetricKey(data: key)).prefix(16))
+            let tagStart = data.endIndex - 16
+            let authenticated = data[data.startIndex..<tagStart]
+            let tag = HMAC<SHA256>.authenticationCode(for: authenticated, using: SymmetricKey(data: key))
             var difference: UInt8 = 0
-            for (left, right) in zip(tag, data.suffix(16)) { difference |= left ^ right }
+            for (left, right) in zip(tag.prefix(16), data[tagStart...]) { difference |= left ^ right }
             guard difference == 0 else { throw RelayServiceError.invalid }
             var reader = ByteReader(authenticated)
             let flags: UInt8 = try reader.take(), id = try reader.bytes(16)
@@ -458,8 +461,9 @@ public struct RelayDatagram: Sendable {
                             payload: reader.bytes(reader.remaining), short: true)
         }
         guard key.count == 32, data.count >= overhead, data.count <= overhead + maximumPayloadBytes else { throw RelayServiceError.invalid }
-        let authenticated = Data(data.dropLast(32))
-        guard HMAC<SHA256>.isValidAuthenticationCode(Data(data.suffix(32)), authenticating: authenticated, using: SymmetricKey(data: key)) else {
+        let tagStart = data.endIndex - 32
+        let authenticated = data[data.startIndex..<tagStart]
+        guard HMAC<SHA256>.isValidAuthenticationCode(data[tagStart...], authenticating: authenticated, using: SymmetricKey(data: key)) else {
             throw RelayServiceError.invalid
         }
         var reader = ByteReader(authenticated)

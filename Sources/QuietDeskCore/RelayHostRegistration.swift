@@ -126,7 +126,7 @@ public final class RelayHostRegistration: @unchecked Sendable {
                 peerAssist: RelayPeerAssistMode = .off, peerInterfaceCandidates: Bool = true) throws {
         try credential.validateConfiguration()
         guard ownerKey.count == 32, localPort > 0 else { throw RelayServiceError.invalid }
-        queue = DispatchQueue(label: "quietdesk.relay-host", qos: .userInitiated)
+        queue = DispatchQueue(label: "quietdesk.relay-host", qos: .userInteractive)
         datagramBindings = RelayHostDatagramBindings(queue: queue)
         self.endpoint = endpoint; self.credential = credential; self.deviceID = deviceID
         self.ownerKey = ownerKey; self.localPort = localPort; authorities = certificateAuthorities

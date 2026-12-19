@@ -858,7 +858,8 @@ public final class RelayPeerAgent {
             guard directSequence < .max else { return nil }
             directSequence += 1; sequence = directSequence
         }
-        var data = Self.magic
+        var data = Data(capacity: Self.overhead + payload.count)
+        data.append(Self.magic)
         data.append(side); data.append(kind.rawValue | (viaRelay ? 0x80 : 0))
         data.put(sequence); data.append(leaseID); data.put(UInt16(payload.count)); data.append(payload)
         data.append(contentsOf: HMAC<SHA256>.authenticationCode(for: data, using: sendKey))
@@ -867,15 +868,16 @@ public final class RelayPeerAgent {
 
     private func open(_ data: Data, viaRelay: Bool) -> (Kind, Data)? {
         guard data.count >= Self.overhead, data.count <= Self.overhead + Self.maximumPayloadBytes, Self.isPeerPacket(data) else { return nil }
-        let body = Data(data.dropLast(32))
-        guard HMAC<SHA256>.isValidAuthenticationCode(Data(data.suffix(32)), authenticating: body, using: receiveKey) else { return nil }
+        let tagStart = data.endIndex - 32
+        let body = data[data.startIndex..<tagStart]
+        guard HMAC<SHA256>.isValidAuthenticationCode(data[tagStart...], authenticating: body, using: receiveKey) else { return nil }
         var reader = ByteReader(body)
         guard (try? reader.skip(4)) != nil, let sender: UInt8 = try? reader.take(), let flags: UInt8 = try? reader.take(),
               let sequence: UInt64 = try? reader.take(), let lease = try? reader.bytes(16), let length: UInt16 = try? reader.take(),
               sender == 1 - side, lease == leaseID, Int(length) == reader.remaining, (flags & 0x80 != 0) == viaRelay,
               let kind = Kind(rawValue: flags & 0x7f), let payload = try? reader.bytes(Int(length)) else { return nil }
         let fresh = viaRelay ? relayReplay.accept(sequence) : directReplay.accept(sequence)
-        return fresh ? (kind, Data(payload)) : nil
+        return fresh ? (kind, payload) : nil
     }
 }
 
@@ -939,7 +941,8 @@ final class RelayPeerSocket {
             }
         }
         // Video bursts are much larger than the default UDP buffers; a smaller system limit only means more drops.
-        _ = option(SOL_SOCKET, SO_RCVBUF, 2 << 20); _ = option(SOL_SOCKET, SO_SNDBUF, 2 << 20)
+        if !option(SOL_SOCKET, SO_RCVBUF, 4 << 20) { _ = option(SOL_SOCKET, SO_RCVBUF, 2 << 20) }
+        if !option(SOL_SOCKET, SO_SNDBUF, 4 << 20) { _ = option(SOL_SOCKET, SO_SNDBUF, 2 << 20) }
         // The punched path carries the same interactive video as the relayed one.
         _ = option(SOL_SOCKET, SO_NET_SERVICE_TYPE, NET_SERVICE_TYPE_VI)
         self.descriptor = descriptor
@@ -967,13 +970,23 @@ final class RelayPeerSocket {
 
     func send(_ data: Data, to destination: RelayPeerAddress) -> SendResult {
         guard !closed else { return .failed }
-        let written = data.withUnsafeBytes { bytes in
-            destination.withSocketAddress { sendto(descriptor, bytes.baseAddress, bytes.count, 0, $0, $1) }
+        var written: Int?
+        var error: Int32 = 0
+        for attempt in 0..<2 {
+            written = data.withUnsafeBytes { bytes in
+                destination.withSocketAddress { sendto(descriptor, bytes.baseAddress, bytes.count, 0, $0, $1) }
+            }
+            guard let current = written else { return .failed }
+            if current == data.count { return .sent }
+            guard current < 0 else { return .failed }
+            error = errno
+            if error == EINTR { continue }
+            if attempt == 0 && error == ENOBUFS {
+                sched_yield()
+                continue
+            }
+            break
         }
-        guard let written else { return .failed }
-        if written == data.count { return .sent }
-        guard written < 0 else { return .failed }
-        let error = errno
         if error == EAGAIN || error == EWOULDBLOCK || error == ENOBUFS { return .dropped }
         if error == EPERM || error == EACCES || error == EHOSTUNREACH,
            IPv4Address(destination.host)?.isPrivateLAN == true { return .localNetworkBlocked }
@@ -1249,7 +1262,7 @@ final class RelayAssistedPipe {
         // Neither CONNECT nor our SOCKS5 stream transport carries relay datagrams.
         guard !OutboundProxyRouting.required(.relay) else { finish(OutboundProxy.Failure.configuration); return }
         let host = endpoint.host, port = endpoint.port
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
             let addresses = RelayPeerAddress.resolve(host: host, port: port)
             self?.queue.async { self?.open(relays: addresses) }
         }

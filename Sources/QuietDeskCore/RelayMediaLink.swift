@@ -25,7 +25,8 @@ struct RelayMediaRecords {
     mutating func seal(_ bytes: Data) -> Data? {
         guard !bytes.isEmpty, bytes.count <= Self.maximumBytes + 1, sequence < UInt64.max else { return nil }
         sequence += 1
-        var nonce = Self.magic
+        var nonce = Data(capacity: 12)
+        nonce.append(Self.magic)
         nonce.put(sequence)
         return try? ChaChaPoly.seal(bytes, using: outbound, nonce: ChaChaPoly.Nonce(data: nonce)).combined
     }
@@ -52,7 +53,8 @@ public final class RelayMediaLink: @unchecked Sendable {
     // Installed exactly once under lock, then read only on the pipe queue.
     private var sendOnPipe: ((Data, @escaping @Sendable (Bool) -> Void) -> Void)?
     private var counter: RelayPeerTrafficCounter?
-    private var pending = 0
+    private var inbox: [Data] = []
+    private var drainScheduled = false
     // Everything below is confined to the DTLS peer's serial queue.
     private var records: RelayMediaRecords
     private var pipeQueue: DispatchQueue?
@@ -107,7 +109,11 @@ public final class RelayMediaLink: @unchecked Sendable {
     }
 
     func send(_ payload: Data, completion: @escaping @Sendable (Bool) -> Void) -> Bool {
-        guard confirmed, let packet = records.seal(Data([2]) + payload) else { return false }
+        guard confirmed else { return false }
+        var plain = Data(capacity: 1 + payload.count)
+        plain.append(2)
+        plain.append(payload)
+        guard let packet = records.seal(plain) else { return false }
         transmit(packet) { [weak self] success in
             self?.queue.async { [weak self] in
                 if !success { self?.confirmed = false }
@@ -118,21 +124,40 @@ public final class RelayMediaLink: @unchecked Sendable {
     }
 
     func enqueue(_ packet: Data) {
-        guard lock.withLock({ if pending >= 1024 { return false }; pending += 1; return true }) else { return }
-        queue.async { [weak self] in
-            guard let self else { return }
-            defer { self.lock.withLock { self.pending -= 1 } }
-            guard let body = self.records.open(packet) else { return }
+        let shouldSchedule = lock.withLock { () -> Bool in
+            guard inbox.count < 1024 else { return false }
+            inbox.append(packet)
+            guard !drainScheduled else { return false }
+            drainScheduled = true
+            return true
+        }
+        guard shouldSchedule else { return }
+        queue.async { [weak self] in self?.drainInbox() }
+    }
+
+    private func drainInbox() {
+        let batch: [Data] = lock.withLock {
+            let count = min(inbox.count, 64)
+            let taken = Array(inbox.prefix(count))
+            inbox.removeFirst(count)
+            drainScheduled = !inbox.isEmpty
+            return taken
+        }
+        for packet in batch {
+            guard let body = records.open(packet) else { continue }
             switch body.first {
-            case 0 where body.count == 1 && self.answers < 6:
-                self.answers += 1
-                if let reply = self.records.seal(Data([1])) { self.transmit(reply) { _ in } }
-            case 1 where body.count == 1: self.confirmed = true
+            case 0 where body.count == 1 && answers < 6:
+                answers += 1
+                if let reply = records.seal(Data([1])) { transmit(reply) { _ in } }
+            case 1 where body.count == 1: confirmed = true
             case 2 where body.count > 1:
-                self.counter?.recordInProcess()
-                self.receive(Data(body.dropFirst()))
+                counter?.recordInProcess()
+                receive(Data(body.dropFirst()))
             default: break
             }
+        }
+        if lock.withLock({ drainScheduled }) {
+            queue.async { [weak self] in self?.drainInbox() }
         }
     }
 }
