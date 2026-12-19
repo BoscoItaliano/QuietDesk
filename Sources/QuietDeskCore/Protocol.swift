@@ -443,6 +443,14 @@ public struct Hello: Codable, Sendable {
                 throw DeskError.invalid("仅应用会话声明无效")
             }
         }
+        // Even inactive preferences can seed the viewer's initial selection. Keep
+        // the historical Hello range for peers that omit the optional refinement.
+        for case let value? in [settings, preferredSettings, preferredHighRefreshSettings,
+                               preferredHigherFrameRateSettings, maximumVideoSettings]
+            where value.relayVideoKbpsV1 != nil {
+            guard subMegabitVideoV1 == true else { throw DeskError.invalid("对端未声明低码率视频支持") }
+            try value.validateControlValues()
+        }
         try maximumVideoSettings?.validateControlValues()
         if extendedVideoSettings == true, let preferredSettings { try preferredSettings.validateControlValues() }
         if highRefreshVideoSettings == true, let preferredHighRefreshSettings { try preferredHighRefreshSettings.validateControlValues() }

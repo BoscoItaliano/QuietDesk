@@ -204,6 +204,32 @@ func runRelayProtocolChecks() {
         regular.megabits = 3; regular.relayVideoKbpsV1 = 200
         try rejects("Conflicting video rates accepted") { try regular.validateControlValues() }
     }
+    run("Hello validates refined relay rates even when preferred settings are inactive") {
+        let legacy = StreamSettings()
+        func receive(_ index: Int, _ kbps: Int?, _ advertised: Bool?, megabits: Int = 1) throws {
+            var selected = StreamSettings(megabits: megabits)
+            selected.relayVideoKbpsV1 = kbps
+            var hello = Hello(name: "Mac", width: 1920, height: 1080, settings: index == 0 ? selected : legacy,
+                              canControl: false, liveSettings: false, extendedVideoSettings: false,
+                              preferredSettings: index == 1 ? selected : nil, highRefreshVideoSettings: false,
+                              preferredHighRefreshSettings: index == 2 ? selected : nil, higherFrameRateVideoV1: false,
+                              preferredHigherFrameRateSettings: index == 3 ? selected : nil,
+                              maximumVideoSettings: index == 4 ? selected : nil)
+            hello.subMegabitVideoV1 = advertised
+            let received = try Wire.readJSON(Hello.self, hello.announceCapabilities().message.payload)
+            try received.validateApplicationMode(requested: false)
+        }
+        for index in 0...4 {
+            try receive(index, nil, nil)
+            for rate in [1, 195, 999] { try receive(index, rate, true) }
+            for rate in [-1, 0, 1000] {
+                try rejects("Invalid Hello rate in field \(index)") { try receive(index, rate, true) }
+            }
+            try rejects("Conflicting base rate") { try receive(index, 195, true, megabits: 3) }
+            try rejects("Capability missing") { try receive(index, 195, nil) }
+            try rejects("Capability disabled") { try receive(index, 195, false) }
+        }
+    }
     run("Short relay datagrams match the server wire vector and reject every modified byte") {
         let key = Data(count: 32), id = Data(count: 15) + [7]
         let packet = try RelayDatagram(side: 1, downstream: true, sequence: 0x0102_0304_0506, id: id, payload: Data([0, 128, 255]), short: true)
