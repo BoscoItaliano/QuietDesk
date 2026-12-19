@@ -43,7 +43,12 @@ func TestIssueSwiftRelayFixtureTickets(t *testing.T) {
 	viewer := os.Getenv("QUIETDESK_SWIFT_RELAY_VIEWER_ID")
 	other := os.Getenv("QUIETDESK_SWIFT_RELAY_OTHER_ID")
 	var kbps int64
-	if os.Getenv("QUIETDESK_RELAY_QUOTA_INTEROP") == "1" {
+	switch os.Getenv("QUIETDESK_RELAY_QUOTA_INTEROP") {
+	case "250":
+		kbps = 250
+	case "500":
+		kbps = 500
+	case "1", "1000": // Keep the original opt-in used by account interop.
 		kbps = 1000
 	}
 	signed := func(kind TicketKind, device, target string, lifetime, rate int64) string {

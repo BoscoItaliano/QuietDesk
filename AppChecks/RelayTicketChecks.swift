@@ -148,10 +148,19 @@ private final class TicketLocalHost: @unchecked Sendable {
 private enum RelayTicketChecks {
     private struct Acknowledgement: Decodable {}
 
+    private static var quotaKbps: Int? {
+        switch ProcessInfo.processInfo.environment["QUIETDESK_RELAY_QUOTA_INTEROP"] {
+        case "250": return 250
+        case "500": return 500
+        case "1", "1000": return 1000
+        default: return nil
+        }
+    }
+
     static func main() async {
         do {
             try await run()
-            let count = ProcessInfo.processInfo.environment["QUIETDESK_RELAY_QUOTA_INTEROP"] == "1" ? 7 : 6
+            let count = quotaKbps == nil ? 6 : 7
             print("Relay ticket checks: \(count) groups passed")
         } catch {
             print("FAIL Relay ticket checks: \(error.localizedDescription)")
@@ -187,6 +196,7 @@ private enum RelayTicketChecks {
             let assist = RelayAssistedCredentials(host: sources.host, viewer: sources.viewer, deviceID: hostID, leafPin: pin)
             let mediaFixture = Fixture(address: fixture.address, accessKey: Data(), authorities: [])
             let rate = RelayTicketRateLimit.parseKbps(tickets.fresh)
+            try requireTicket(rate == quotaKbps, "Unexpected signed ticket ceiling")
             try exerciseAssistedRelay(mediaFixture, ticketCredentials: assist)
             print("PASS actual ticket UDP lease and authenticated peer assistance")
             // Vary only the UDP lease. Control and reliable video bind at full speed.
@@ -202,11 +212,11 @@ private enum RelayTicketChecks {
                 try exerciseRelay(mediaFixture, udp: scenario, ticketCredentials: scoped, ticketKbps: rate)
             }
             print("PASS ticket relay UDP first, late promotion, explicit lease refusal and startup reconfiguration")
-            if env["QUIETDESK_RELAY_QUOTA_INTEROP"] == "1" {
+            if let rate = quotaKbps {
                 try await waitUnregistered(endpoint: endpoint, pin: pin, hostID: hostID, credential: sources.viewer)
-                try requireTicket(rate == 1000, "Missing 1000 kbps ticket")
                 try exerciseRelay(mediaFixture, udp: .disabled, ticketCredentials: assist, ticketKbps: rate)
-                print("PASS 1000 kbps ticket carried synthetic TCP video paced at 780 kbps and reliable data")
+                let budget = RelayTicketRateLimit.videoBudgetKbps(forTicketKbps: rate)
+                print("PASS \(rate) kbps ticket carried synthetic TCP video paced at \(budget) kbps and reliable data")
             }
         } catch {
             await host.stop()

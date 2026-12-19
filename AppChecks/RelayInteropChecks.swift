@@ -137,8 +137,13 @@ func exerciseRelay(_ fixture: Fixture, udp: RelayUDPCheck, wrongPairing: Bool = 
     } else {
         settings = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: ticketCredentials == nil ? 8 : 1)
     }
-    // Use a fragmented keyframe for the rate-limited ticket fixture.
-    let keyframeBytes = ticketCredentials == nil ? 2 : 32 * 1024
+    // At 195 kbps a real dense 720p IDR can take over six seconds.
+    // The late case crosses the original UDP probe deadline while the
+    // first TCP picture is in flight. Keep these slow cases opt-in.
+    let largeFrames = ticketKbps == 250 && (udp == .reconfigure || udp == .disabled)
+    let keyframeKiB = largeFrames ? 156 : (ticketKbps == 250 && udp == .late ? 96 : 32)
+    let keyframeBytes = ticketCredentials == nil ? 2 : keyframeKiB * 1024
+    let predictionBytes = largeFrames ? 53 * 1024 : 2
     let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.desktopRoles)
     parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
     let hostPort = RelayBox<UInt16>(0)
@@ -176,7 +181,8 @@ func exerciseRelay(_ fixture: Fixture, udp: RelayUDPCheck, wrongPairing: Bool = 
                     sequence.update { $0 += 1 }; media?.sendVideo(relayPacket(sequence.read(), idr: true, payloadBytes: keyframeBytes))
                 }
                 media.onResumeFrames = { [weak media] in
-                    sequence.update { $0 += 1 }; media?.sendVideo(relayPacket(sequence.read(), idr: false))
+                    sequence.update { $0 += 1 }
+                    media?.sendVideo(relayPacket(sequence.read(), idr: false, payloadBytes: predictionBytes))
                 }
                 media.onReliableData = { message in
                     if message.kind == .clipboardCancel && message.payload == Data([1, 7, 255]) { data.signal() }
@@ -230,9 +236,11 @@ func exerciseRelay(_ fixture: Fixture, udp: RelayUDPCheck, wrongPairing: Bool = 
             let started = ProcessInfo.processInfo.systemUptime
             viewerMedia.update { $0 = media }
             media.onVideo = { frame, complete in
-                if !frame.header.isIDR && frame.packet.avcc.count > 6,
-                   frame.packet.avcc != relayPacket(frame.packet.sequence, idr: false, payloadBytes: 96 * 1024).avcc {
-                    errors.update { $0.append("In-process frame payload changed") }
+                if ticketCredentials != nil || (!frame.header.isIDR && frame.packet.avcc.count > 6) {
+                    let bytes = frame.header.isIDR ? keyframeBytes : (ticketCredentials == nil ? 96 * 1024 : predictionBytes)
+                    if frame.packet.avcc != relayPacket(frame.packet.sequence, idr: frame.header.isIDR, payloadBytes: bytes).avcc {
+                        errors.update { $0.append("Relay frame payload changed") }
+                    }
                 }
                 complete(true)
                 if !frame.header.isIDR { predicted.signal() }
