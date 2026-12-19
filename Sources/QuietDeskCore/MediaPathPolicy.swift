@@ -798,6 +798,7 @@ public struct MediaQualityPolicy: Sendable {
 
     public private(set) var preferred: StreamSettings?
     public private(set) var routeBitrateLimit: Int?
+    private var routeSubMegabitKbps: Int?
     private var fallbackBitrateLimit: Int?
     public var upperBound: StreamSettings {
         var bound = Self.limited(preferred ?? hostDefault, to: hostLimit)
@@ -924,7 +925,7 @@ public struct MediaQualityPolicy: Sendable {
                 sourceLongestEdge: Int? = nil, bitRates: [Int] = StreamSettings.bitRates,
                 appliedSize: (width: Int, height: Int)? = nil, sustained: SustainedVideoSize? = nil,
                 choosesTrueColor: Bool = false, prefersSharpness: Bool = false,
-                initialRouteBitrateLimit: Int? = nil, now: TimeInterval) throws {
+                initialRouteBitrateLimit: Int? = nil, initialSubMegabitKbps: Int? = nil, now: TimeInterval) throws {
         try hostDefault.validateControlValues()
         if let preferred { try preferred.validateControlValues() }
         if let applied { try applied.validateControlValues() }
@@ -941,6 +942,7 @@ public struct MediaQualityPolicy: Sendable {
         // The first request is selected from the saved preference, not the host's
         // current stream. Installing the ceiling must not register a second request.
         routeBitrateLimit = normalizedRouteLimit(initialRouteBitrateLimit)
+        routeSubMegabitKbps = Self.subMegabit(initialSubMegabitKbps, limit: routeBitrateLimit)
         if let appliedSize { learn(appliedSize, for: effective) }
         self.prefersSharpness = prefersSharpness
         if let sustained, sustained.sharpnessFirst == prefersSharpness { resume(from: sustained, choosesTrueColor: choosesTrueColor) }
@@ -999,8 +1001,16 @@ public struct MediaQualityPolicy: Sendable {
         var start = upperBound
         if let capped = bitRates.last(where: { $0 <= maximumMegabits }), capped < start.megabits { start.megabits = capped }
         if let sustained = sustainedSize { start.longestEdge = sustained.longestEdge }
-        if routeBitrateLimit != nil { start = readableSettings(from: start) }
+        if routeBitrateLimit != nil {
+            start.relayVideoKbpsV1 = routeSubMegabitKbps
+            start = readableSettings(from: start)
+        }
         return start
+    }
+
+    private static func subMegabit(_ kbps: Int?, limit: Int?) -> Int? {
+        guard limit == 1, let kbps, (1...999).contains(kbps) else { return nil }
+        return kbps
     }
 
     private func normalizedRouteLimit(_ megabits: Int?) -> Int? {
@@ -1009,12 +1019,14 @@ public struct MediaQualityPolicy: Sendable {
     }
 
     @discardableResult
-    public mutating func setRouteBitrateLimit(_ megabits: Int?, fallbackMaximum: Int? = nil,
+    public mutating func setRouteBitrateLimit(_ megabits: Int?, subMegabitKbps: Int? = nil, fallbackMaximum: Int? = nil,
                                                now: TimeInterval) -> StreamSettings? {
         guard accept(now) else { return nil }
         let normalized = normalizedRouteLimit(megabits)
-        guard normalized != routeBitrateLimit || fallbackMaximum != nil else { return nil }
+        let refined = Self.subMegabit(subMegabitKbps, limit: normalized)
+        guard normalized != routeBitrateLimit || refined != routeSubMegabitKbps || fallbackMaximum != nil else { return nil }
         routeBitrateLimit = normalized
+        routeSubMegabitKbps = refined
         if let fallbackMaximum {
             setLocalNetwork(false, now: now)
             resetObservation(now: now)
@@ -1025,12 +1037,17 @@ public struct MediaQualityPolicy: Sendable {
         guard pending == nil else { return nil }
         let next = settingsForRoute(effective)
         guard next != effective else { return nil }
+        if next.videoKbps > effective.videoKbps {
+            lastAdjustment = .raise
+            return recommend(next, now: now)
+        }
         return recommendReduction(next, adjustment: .network, now: now)
     }
 
     @discardableResult
     public mutating func clampAfterDirectFallback(maximumMegabits: Int, now: TimeInterval) -> StreamSettings? {
-        setRouteBitrateLimit(routeBitrateLimit, fallbackMaximum: maximumMegabits, now: now)
+        setRouteBitrateLimit(routeBitrateLimit, subMegabitKbps: routeSubMegabitKbps,
+                             fallbackMaximum: maximumMegabits, now: now)
     }
 
     public mutating func videoRouteChanged(now: TimeInterval) {
@@ -1041,9 +1058,10 @@ public struct MediaQualityPolicy: Sendable {
 
     public func settingsForRoute(_ requested: StreamSettings) -> StreamSettings {
         let ceiling = min(routeBitrateLimit ?? Int.max, fallbackBitrateLimit ?? Int.max)
-        guard requested.megabits > ceiling else { return requested }
         var bounded = requested
-        bounded.megabits = ceiling
+        bounded.megabits = min(requested.megabits, ceiling)
+        bounded.relayVideoKbpsV1 = routeSubMegabitKbps
+        guard bounded.megabits < requested.megabits || routeSubMegabitKbps != nil else { return bounded }
         return readableSettings(from: bounded)
     }
 
@@ -1068,7 +1086,7 @@ public struct MediaQualityPolicy: Sendable {
 
     private func readableSettings(from current: StreamSettings) -> StreamSettings {
         var next = current
-        while Double(next.megabits) < megabits(Self.minimumBitsPerPixel, for: next) {
+        while Double(next.videoKbps) / 1000 < megabits(Self.minimumBitsPerPixel, for: next) {
             if next.framesPerSecond > 30 {
                 next.framesPerSecond = StreamSettings.frameRates.last(where: { $0 < next.framesPerSecond && $0 >= 30 }) ?? 30
             } else if let lower = StreamSettings.longestEdges.last(where: { $0 < shownEdge(next) }), lower >= 1280 {

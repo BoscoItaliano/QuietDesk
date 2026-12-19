@@ -232,7 +232,10 @@ public struct VideoTuningSession {
             let selected = pending.settings
             let actual = result.state.settings
             guard actual.longestEdge <= selected.longestEdge, actual.framesPerSecond <= selected.framesPerSecond,
-                  actual.megabits <= selected.megabits else { throw DeskError.invalid("画质回复超过所请求的上限") }
+                  actual.videoKbps <= selected.videoKbps else { throw DeskError.invalid("画质回复超过所请求的上限") }
+        }
+        if result.error == nil, let cap = pending.settings.relayVideoKbpsV1, result.state.settings.videoKbps > cap {
+            throw DeskError.invalid("主机未应用已协商的中继视频码率")
         }
         if result.error == nil, let viewport = pending.viewport,
            result.state.width > viewport.width || result.state.height > viewport.height {

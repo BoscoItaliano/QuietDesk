@@ -728,12 +728,12 @@ public final class MediaSession: @unchecked Sendable {
             guard let self, !self.stopped else { return }
             let changed = self.settings != value
             let oldRate = self.bytesPerSecond
-            if value.megabits != self.settings.megabits { self.lowRatePacing = LowRateUDPPacing() }
+            if value.videoKbps != self.settings.videoKbps { self.lowRatePacing = LowRateUDPPacing() }
             if value.framesPerSecond != self.settings.framesPerSecond { self.decodeWindow = MediaDecodeWindow() }
             self.settings = value
             if !restartsStream { self.accountForSlowerPacing(from: oldRate) }
             if restartsStream { self.policy.mediaConfigurationChanged(now: self.mediaTime) }
-            self.videoPeer?.setVideoPacing(VideoSendPacing(megabits: value.megabits))
+            self.videoPeer?.setVideoPacing(VideoSendPacing(settings: value))
             if self.side == .viewer { self.receiver?.updateLimits(self.bufferLimits) }
             else { self.refreshHostFrameWindow() }
             if changed, restartsStream, self.active != nil, !self.configurationSuspended { self.requestRecovery() }
@@ -1358,7 +1358,7 @@ public final class MediaSession: @unchecked Sendable {
                 ?? .hostPort(host: NWEndpoint.Host(host), port: port)
             let connection = NWConnection(to: endpoint, using: parameters)
             let peer = Peer(connection: connection, handshakeTimeout: 5, usesProxy: outboundProxy != nil)
-            if role == .video { videoPeer = peer; peer.setVideoPacing(VideoSendPacing(megabits: settings.megabits)) }
+            if role == .video { videoPeer = peer; peer.setVideoPacing(VideoSendPacing(settings: settings)) }
             else { bulkPeer = peer }
             installAuxiliaryHandlers(peer, role: role, accepting: false)
             peer.onReady = { [weak self, weak peer] in
@@ -1460,7 +1460,7 @@ public final class MediaSession: @unchecked Sendable {
             self.grant = grant
             if role == .video {
                 videoPeer = peer; videoBound = true
-                peer.setVideoPacing(VideoSendPacing(megabits: settings.megabits))
+                peer.setVideoPacing(VideoSendPacing(settings: settings))
             } else { bulkPeer = peer; bulkBound = true }
             pendingAuxiliary.removeValue(forKey: ObjectIdentifier(peer))
             peer.send(try MediaControl(.bound, sessionID: sessionID, token: value.token, role: role).message())
@@ -1881,14 +1881,14 @@ public final class MediaSession: @unchecked Sendable {
     // the pacer drains. With sustained repairs, use the actual wire rate
     // and straddle the 100 ms bitrate brake instead.
     package static func limitForPacing(queuedBytes: Int, megabits: Int, framesPerSecond: Int, limited: Bool,
-                                       repairLoad: Bool, bytesPerSecond: Double) -> Bool {
+                                       repairLoad: Bool, bytesPerSecond: Double, targetBytesPerSecond: Double? = nil) -> Bool {
         guard (1...2).contains(megabits), queuedBytes > 0 else { return false }
         if repairLoad {
             let seconds = Double(queuedBytes) / bytesPerSecond
             return limited ? seconds > 0.080 : seconds >= 0.120
         }
         let windows = Double(2 * MediaBufferLimits.receiveFrameWindow) / Double(max(1, framesPerSecond))
-        let high = min(0.300, max(0.120, windows)) * udpPacingBytesPerSecond(megabits: megabits)
+        let high = min(0.300, max(0.120, windows)) * (targetBytesPerSecond ?? udpPacingBytesPerSecond(megabits: megabits))
         return limited ? Double(queuedBytes) > high * 2 / 3 : Double(queuedBytes) >= high
     }
 
@@ -1896,7 +1896,8 @@ public final class MediaSession: @unchecked Sendable {
         guard tracksLowRatePacing, !recoveryHold, pendingDatagramBytes > 0 else { return false }
         return Self.limitForPacing(queuedBytes: pendingDatagramBytes, megabits: settings.megabits,
                                    framesPerSecond: settings.framesPerSecond, limited: pacingWindowLimited,
-                                   repairLoad: hasRepairLoad, bytesPerSecond: bytesPerSecond)
+                                   repairLoad: hasRepairLoad, bytesPerSecond: bytesPerSecond,
+                                   targetBytesPerSecond: VideoSendPacing(settings: settings).bytesPerSecond)
     }
 
     private func refreshHostFrameWindow(forceNotify: Bool = false) {
@@ -1929,7 +1930,7 @@ public final class MediaSession: @unchecked Sendable {
                                        frameTimeToLive: udp ? max(0.25, udpPredictionFeedbackBudget) : 5,
                                        keyFrameTimeToLive: 5, reorderDelay: udpJitter.reorderDelay, completedFrameTimeToLive: 5,
                                        maximumConcurrentDecodes: side == .viewer ? (settings.framesPerSecond >= 60 ? 3 : 2) : 1)
-        if udp { limits.udpPacing = VideoSendPacing(megabits: settings.megabits) }
+        if udp { limits.udpPacing = VideoSendPacing(settings: settings) }
         return limits
     }
 
@@ -2038,7 +2039,7 @@ public final class MediaSession: @unchecked Sendable {
             return min(rawParity, 2)
         }
         let fps = Double(max(1, settings.framesPerSecond))
-        let perFrameBudget = (Double(max(1, settings.megabits)) * 125_000.0) / fps
+        let perFrameBudget = (Double(settings.videoKbps) * 125.0) / fps
         let budgetScale = (recentLoss || roundTrip >= 0.015) ? 1.35 : 1.15
         let singleBlockBurst = recentLoss && !backlogged && settings.megabits > 2
             && (3...BlockFECPlanner.maximumBlockDataCount).contains(fragmentCount)
@@ -2076,7 +2077,7 @@ public final class MediaSession: @unchecked Sendable {
         guard !blockFECNegotiated, parityFECNegotiated, !isIDR, (2...MediaFrameParity.maximumProtectedFragments).contains(fragmentCount),
               pendingDatagramBytes == 0 else { return false }
         let fps = Double(max(1, settings.framesPerSecond))
-        let perFrameBudget = (Double(max(1, settings.megabits)) * 125_000.0) / fps
+        let perFrameBudget = (Double(settings.videoKbps) * 125.0) / fps
         let recentLoss = lastHostNackAt.map { SessionClock.now - $0 <= 8.0 } ?? false
         let budgetScale = (recentLoss || roundTrip >= 0.015) ? 1.0 : 0.85
         let maxCount = (recentLoss || roundTrip >= 0.015) ? MediaFrameParity.maximumProtectedFragments : 6
@@ -2148,7 +2149,7 @@ public final class MediaSession: @unchecked Sendable {
                 observedDeliveryRoundTrip = nil
             }
             if !isIDR, deliverySentAt.count < 16 {
-                let pacedSpan = target.1 == .udp ? paced : Double(bytes) / VideoSendPacing(megabits: settings.megabits).bytesPerSecond
+                let pacedSpan = target.1 == .udp ? paced : Double(bytes) / VideoSendPacing(settings: settings).bytesPerSecond
                 deliverySentAt[header] = (SessionClock.now, mediaTime, pacedSpan, queued)
             }
             if transaction != nil { transaction?.frameSubmitted = true }
@@ -2230,7 +2231,7 @@ public final class MediaSession: @unchecked Sendable {
                         datagramTrend.record(queueMilliseconds: delay * 1000)
                     } else if !feedback.header.isIDR, receiver?.wasRepaired(feedback.header) != true {
                         let paced = Self.udpPacingSpan(payloadBytes: receiver?.fragmentedBytes(of: feedback.header) ?? 0,
-                                                       megabits: settings.megabits,
+                                                       rate: VideoSendPacing(settings: settings).bytesPerSecond,
                                                        parityShards: receiver?.parityShardCount(of: feedback.header) ?? 0)
                         let excess = max(0, waited - paced) * 1000
                         sampleWaitMilliseconds = max(sampleWaitMilliseconds, excess)
@@ -2560,6 +2561,7 @@ public final class MediaSession: @unchecked Sendable {
     }
 
     private var bytesPerSecond: Double {
+        if settings.relayVideoKbpsV1 != nil { return VideoSendPacing(settings: settings).bytesPerSecond }
         // A metered relay drops packets above its burst allowance. After a failed
         // opening IDR, retry without the burst multiplier and
         // reserve 10% of the video target for DTLS overhead and other traffic.
@@ -2596,7 +2598,7 @@ public final class MediaSession: @unchecked Sendable {
         guard !negotiated || active != nil else { return nil }
         let peer = active?.path == .tcp ? videoPeer : control
         guard let peer else { return nil }
-        return Double(peer.queuedSendBytes) / VideoSendPacing(megabits: settings.megabits).bytesPerSecond
+        return Double(peer.queuedSendBytes) / VideoSendPacing(settings: settings).bytesPerSecond
     }
 
     private func noteVideoSendBacklog() {

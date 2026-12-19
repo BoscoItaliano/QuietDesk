@@ -186,6 +186,7 @@ private enum RelayTicketChecks {
             // The same real node serves the existing assisted DTLS exercise with freshly scoped tickets.
             let assist = RelayAssistedCredentials(host: sources.host, viewer: sources.viewer, deviceID: hostID, leafPin: pin)
             let mediaFixture = Fixture(address: fixture.address, accessKey: Data(), authorities: [])
+            let rate = RelayTicketRateLimit.parseKbps(tickets.fresh)
             try exerciseAssistedRelay(mediaFixture, ticketCredentials: assist)
             print("PASS actual ticket UDP lease and authenticated peer assistance")
             // Vary only the UDP lease. Control and reliable video bind at full speed.
@@ -198,13 +199,14 @@ private enum RelayTicketChecks {
                     }
                     return tickets.fresh
                 }, deviceID: hostID, leafPin: pin)
-                try exerciseRelay(mediaFixture, udp: scenario, ticketCredentials: scoped)
+                try exerciseRelay(mediaFixture, udp: scenario, ticketCredentials: scoped, ticketKbps: rate)
             }
             print("PASS ticket relay UDP first, late promotion, explicit lease refusal and startup reconfiguration")
             if env["QUIETDESK_RELAY_QUOTA_INTEROP"] == "1" {
                 try await waitUnregistered(endpoint: endpoint, pin: pin, hostID: hostID, credential: sources.viewer)
-                try exerciseRelay(mediaFixture, udp: .disabled, ticketCredentials: assist)
-                print("PASS 1000 kbps ticket carried synthetic TCP video and reliable data")
+                try requireTicket(rate == 1000, "Missing 1000 kbps ticket")
+                try exerciseRelay(mediaFixture, udp: .disabled, ticketCredentials: assist, ticketKbps: rate)
+                print("PASS 1000 kbps ticket carried synthetic TCP video paced at 780 kbps and reliable data")
             }
         } catch {
             await host.stop()

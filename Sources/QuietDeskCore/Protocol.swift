@@ -214,6 +214,11 @@ public struct StreamSettings: Codable, Equatable, Sendable {
     public var longestEdge: Int
     public var framesPerSecond: Int
     public var megabits: Int
+    /// Session-only refinement of the 1 Mbps rung when both ends support
+    /// sub-megabit video. Omitted for all regular streams and preferences.
+    public var relayVideoKbpsV1: Int?
+    public var videoKbps: Int { relayVideoKbpsV1 ?? min(100, max(1, megabits)) * 1000 }
+    public var bitrateLabel: String { relayVideoKbpsV1.map { "\($0) kbps" } ?? "\(megabits) Mbps" }
     public init(longestEdge: Int = 1920, framesPerSecond: Int = 15, megabits: Int = 3) {
         self.longestEdge = longestEdge
         self.framesPerSecond = framesPerSecond
@@ -223,13 +228,16 @@ public struct StreamSettings: Codable, Equatable, Sendable {
     public func validateControlValues() throws {
         guard Self.longestEdges.contains(longestEdge), Self.frameRates.contains(framesPerSecond),
               Self.adaptiveBitRates.contains(megabits) else { throw DeskError.invalid("不支持的画质参数") }
+        if let relayVideoKbpsV1, megabits != 1 || !(1...999).contains(relayVideoKbpsV1) {
+            throw DeskError.invalid("不支持的中继视频码率")
+        }
     }
 
     public static func resolutionLabel(_ longestEdge: Int) -> String {
         longestEdge == nativeLongestEdge ? "原分辨率（上限 8K）" : "\(longestEdge)"
     }
 
-    public var summary: String { "\(Self.resolutionLabel(longestEdge)) / \(framesPerSecond) fps / \(megabits) Mbps" }
+    public var summary: String { "\(Self.resolutionLabel(longestEdge)) / \(framesPerSecond) fps / \(bitrateLabel)" }
 
     public var legacyCompatible: StreamSettings {
         StreamSettings(longestEdge: min(longestEdge, Self.legacyLongestEdges.last!),
@@ -289,6 +297,7 @@ public struct Hello: Codable, Sendable {
     // The host accepts adaptiveBitRates, applies bitrate-only changes to the running encoder without a new
     // keyframe, and reports frame delivery delay in media stats.
     public let adaptiveVideoV1: Bool?
+    public var subMegabitVideoV1: Bool?
     // The host types a lock screen password the viewer sends, and reports whether it was locked when this hello was sent.
     public let sessionUnlockV1: Bool?
     public let screenLocked: Bool?

@@ -1604,8 +1604,8 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 let change = CaptureFrameRateChange(previous: configuration(for: currentSettings), requested: configuration(for: settings))
                 return (state, (stream, encoder, change))
             }
-            if settings.megabits != currentSettings.megabits {
-                try encoder.updateBitrate(megabits: settings.megabits)
+            if settings.videoKbps != currentSettings.videoKbps {
+                try encoder.updateBitrate(megabits: settings.megabits, relayVideoKbpsV1: settings.relayVideoKbpsV1)
             }
             currentSettings = settings
             return (state, nil)

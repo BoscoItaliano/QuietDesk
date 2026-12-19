@@ -146,7 +146,7 @@ struct SessionQualityReceipt {
     }
 
     var rate: String {
-        let stream = "编码上限 \(state.settings.framesPerSecond) fps · 目标 \(state.settings.megabits) Mbps"
+        let stream = "编码上限 \(state.settings.framesPerSecond) fps · 目标 \(state.settings.bitrateLabel)"
         return stream + (displayRefreshLimit.map { " · 本机屏幕上限 \($0) Hz" } ?? "")
     }
 

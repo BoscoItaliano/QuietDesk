@@ -163,6 +163,47 @@ func runRelayProtocolChecks() {
                   && RelayTicketRateLimit.safeVideoMegabits(forTicketKbps: 15_000) == 10,
                   "Safe video megabits did not leave pacer and FEC headroom below relay bucket")
     }
+    run("Sub-megabit relay budgets round down without changing the legacy settings shape") {
+        var regular = StreamSettings(longestEdge: 1280, framesPerSecond: 10, megabits: 1)
+        let encoder = JSONEncoder(), decoder = JSONDecoder()
+        let legacy = try encoder.encode(regular)
+        try check(!String(decoding: legacy, as: UTF8.self).contains("relayVideoKbpsV1"), "Unexpected legacy field")
+        try check(try decoder.decode(StreamSettings.self, from: legacy) == regular, "Legacy shape changed")
+        for ticket in [250, 500, 1000, 1282, 1283, 2000, 5000, 10000, 15000, Int.max] {
+            let budget = RelayTicketRateLimit.videoBudgetKbps(forTicketKbps: ticket)
+            let rung = RelayTicketRateLimit.safeVideoMegabits(forTicketKbps: ticket)
+            try check(budget > 0 && budget < ticket && rung * 1000 <= budget, "Budget overflow or rounding up")
+            if ticket >= 1283 { try check(rung >= 1, "Missing whole-megabit gear"); continue }
+            try check(rung == 0 && budget == ticket * 78 / 100, "Wrong fractional budget")
+            regular.relayVideoKbpsV1 = budget
+            let request = StreamSettingsRequest(settings: regular)
+            let sent = try decoder.decode(StreamSettingsRequest.self, from: encoder.encode(request))
+            try sent.validate()
+            try check(sent.settings.videoKbps == budget && sent.settings.summary.contains("\(budget) kbps"),
+                      "The wire or status dropped the exact budget")
+            let pacing = VideoSendPacing(settings: sent.settings)
+            var pacer = VideoSendPacer(pacing, now: 0)
+            var now = 0.0, bytes = 0
+            for _ in 0..<1000 {
+                if now >= 10 { break }
+                let part = pacer.next(remaining: 32_768, now: now)
+                bytes += part.bytes
+                if part.bytes == 0 {
+                    try check(part.delay > 0 && part.delay <= 0.041, "Long TCP submission gap")
+                    now += part.delay
+                }
+            }
+            let target = Double(budget * 125)
+            try check(pacing.bytesPerSecond == target && (target * 9.99...target * 10.1).contains(Double(bytes)),
+                      "The sub-megabit pacer did not honor the budget")
+        }
+        for invalid in [-1, 0, 1000, Int.max] {
+            regular.relayVideoKbpsV1 = invalid
+            try rejects("Invalid fractional rate accepted") { try regular.validateControlValues() }
+        }
+        regular.megabits = 3; regular.relayVideoKbpsV1 = 200
+        try rejects("Conflicting video rates accepted") { try regular.validateControlValues() }
+    }
     run("Short relay datagrams match the server wire vector and reject every modified byte") {
         let key = Data(count: 32), id = Data(count: 15) + [7]
         let packet = try RelayDatagram(side: 1, downstream: true, sequence: 0x0102_0304_0506, id: id, payload: Data([0, 128, 255]), short: true)

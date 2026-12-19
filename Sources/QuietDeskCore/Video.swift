@@ -184,6 +184,7 @@ public final class VideoEncoder {
          h264Baseline: Bool = false, main10PQ: Bool = false, lowLatencyRateControl: Bool = false, screenRateLimits: Bool = false,
          writeProperty: @escaping (VTCompressionSession, CFString, CFTypeRef?) -> OSStatus) throws {
         guard codec != .av1 else { throw DeskError.invalid("AV1 编码器不可用") }
+        if settings.relayVideoKbpsV1 != nil { try settings.validateControlValues() }
         guard chromaSubsampling == .yuv420 || codec == .hevc else {
             throw DeskError.invalid("4:4:4 真彩模式需要 HEVC 编码")
         }
@@ -251,8 +252,8 @@ public final class VideoEncoder {
             // Probe the second window only at creation. A failed live update must
             // still roll back both properties rather than silently change modes.
             if screenRateLimits {
-                try set(kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: settings.megabits * 1_000_000))
-                shortWindowAccepted = true
+                try set(kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: settings.videoKbps * 1000))
+                shortWindowAccepted = settings.relayVideoKbpsV1 == nil
                 do { try set(kVTCompressionPropertyKey_DataRateLimits, limits(for: settings.megabits)) }
                 catch {
                     shortWindowAccepted = false
@@ -329,9 +330,13 @@ public final class VideoEncoder {
         }
     }
 
-    public func updateBitrate(megabits: Int) throws {
-        try updateProperties { try self.setBitrate(effectiveBitrate(megabits), using: $0) }
-        configuredSettings.megabits = megabits
+    public func updateBitrate(megabits: Int, relayVideoKbpsV1: Int? = nil) throws {
+        var next = configuredSettings
+        next.megabits = megabits
+        next.relayVideoKbpsV1 = relayVideoKbpsV1
+        if relayVideoKbpsV1 != nil { try next.validateControlValues() }
+        try updateProperties { try self.setBitrate(effectiveBitrate(megabits), settings: next, using: $0) }
+        configuredSettings = next
         resetScrollRate()
     }
 
@@ -407,11 +412,12 @@ public final class VideoEncoder {
     }
 
     public func updateEncodingParameters(settings: StreamSettings) throws {
+        if settings.relayVideoKbpsV1 != nil { try settings.validateControlValues() }
         try updateProperties { set in
             try set(kVTCompressionPropertyKey_RealTime,
                     Self.usesRealTimeMode(framesPerSecond: settings.framesPerSecond) ? kCFBooleanTrue : kCFBooleanFalse)
             try set(kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: settings.framesPerSecond))
-            try self.setBitrate(effectiveBitrate(settings.megabits), using: set)
+            try self.setBitrate(effectiveBitrate(settings.megabits), settings: settings, using: set)
             try Self.setKeyFrameInterval(framesPerSecond: settings.framesPerSecond, using: set)
         }
         configuredSettings = settings
@@ -445,7 +451,10 @@ public final class VideoEncoder {
         max(1, megabits) * 150_000
     }
 
-    private func limits(for megabits: Int) -> CFArray {
+    private func limits(for megabits: Int, settings: StreamSettings? = nil) -> CFArray {
+        if let kbps = (settings ?? configuredSettings).relayVideoKbpsV1, (1...999).contains(kbps) {
+            return [kbps * 125, 1] as CFArray
+        }
         let rate = max(1, megabits)
         // Non-desktop encoders (including recording and cameras) retain their original window.
         let bytes = screenRateLimits ? Self.dataRateLimitBytes(megabits: rate) : rate * 187_500
@@ -456,9 +465,10 @@ public final class VideoEncoder {
         return values as CFArray
     }
 
-    private func setBitrate(_ megabits: Int, using set: SetProperty) throws {
-        try set(kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: megabits * 1_000_000))
-        try set(kVTCompressionPropertyKey_DataRateLimits, limits(for: megabits))
+    private func setBitrate(_ megabits: Int, settings: StreamSettings? = nil, using set: SetProperty) throws {
+        let rate = (settings ?? configuredSettings).relayVideoKbpsV1.map { $0 * 1000 } ?? megabits * 1_000_000
+        try set(kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: rate))
+        try set(kVTCompressionPropertyKey_DataRateLimits, limits(for: megabits, settings: settings))
     }
 
     private static func setKeyFrameInterval(framesPerSecond: Int, using set: SetProperty) throws {
@@ -638,7 +648,7 @@ public final class VideoEncoder {
         }
         try updateLowRateMotion(session, moving: paceMotion && refinementPass == nil)
         let leavingStillness = refinementBoostActive
-        if let pass = refinementPass, !forceKeyFrame, !videoSendBacklogLimited {
+        if let pass = refinementPass, !forceKeyFrame, !videoSendBacklogLimited, configuredSettings.relayVideoKbpsV1 == nil {
             resetScrollRate()
             if paceMotion {
                 scrollControl.prime(buffer, at: time.seconds, fps: fps, still: true)

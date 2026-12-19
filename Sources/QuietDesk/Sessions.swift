@@ -471,6 +471,7 @@ final class ViewerSession {
     var mediaQuality: MediaQualityPolicy?
     var videoPath: MediaSession.DiagnosticVideoPath = .preparing
     var videoRoute: MediaSession.VideoRoute?
+    var supportsSubMegabitVideo = false
     var manualVideoChoice: StreamSettings?
     /// Identifies this session's video route for the starting-bitrate memory; nil when it takes no part.
     var startingBitrateRoute: String?

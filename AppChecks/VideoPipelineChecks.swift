@@ -1948,6 +1948,32 @@ private struct VideoPipelineChecks {
             try require(bytes == 1_800_000 && encoder.scrollBitrateLimit == nil, "Stop did not restore the original allowance")
         }
 
+        run("Sub-megabit relay video keeps its exact encoder rate through live changes, backlog and refinement") {
+            var settings = StreamSettings(longestEdge: 1280, framesPerSecond: 10, megabits: 1)
+            settings.relayVideoKbpsV1 = 195
+            var average = 0, peak = 0
+            let encoder = try VideoEncoder(width: 1280, height: 720, settings: settings, screenRateLimits: true) { session, key, value in
+                let status = VTSessionSetProperty(session, key: key, value: value)
+                if status == noErr, key == kVTCompressionPropertyKey_AverageBitRate { average = (value as? NSNumber)?.intValue ?? 0 }
+                if status == noErr, key == kVTCompressionPropertyKey_DataRateLimits { peak = (value as? [NSNumber])?.first?.intValue ?? 0 }
+                return status
+            }
+            defer { encoder.stop() }
+            let image = try scrollingPixels(offset: 0, width: 1280, height: 720, bgra: false)
+            for (index, kbps) in [195, 390, 780].enumerated() {
+                if index > 0 { try encoder.updateBitrate(megabits: 1, relayVideoKbpsV1: kbps) }
+                try require(average == kbps * 1000 && peak == kbps * 125, "Whole Mbps used instead of \(kbps) kbps")
+                try encoder.setVideoSendBacklogLimited(true)
+                try encoder.setVideoSendBacklogLimited(false)
+                try encoder.encode(image, time: CMTime(value: Int64(index), timescale: 10), sequence: UInt32(index + 1),
+                                   forceKeyFrame: index == 0, refinementPass: index == 0 ? nil : 1)
+                try encoder.completePendingFrames()
+                try require(average == kbps * 1000 && peak == kbps * 125, "Boost broke the relay limit")
+            }
+            try encoder.updateBitrate(megabits: 1)
+            try require(average == 1_000_000 && peak == 150_000, "Direct video retained the relay cap")
+        }
+
         run("A drained full-chroma retry restores only the peak window for one prediction") {
             guard VideoEncoder.hardwareHEVC444Available else { return }
             for reject in [false, true] {

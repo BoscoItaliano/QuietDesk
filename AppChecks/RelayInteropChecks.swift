@@ -122,11 +122,21 @@ enum RelayLinkCheck { case enabled, legacy, unattached }
 
 func exerciseRelay(_ fixture: Fixture, udp: RelayUDPCheck, wrongPairing: Bool = false,
                    pinned: Bool = false, testMapping: Bool = false, link: RelayLinkCheck = .enabled,
-                   ticketCredentials: RelayAssistedCredentials? = nil) throws {
+                   ticketCredentials: RelayAssistedCredentials? = nil, ticketKbps: Int? = nil) throws {
     let expectUDP = udp == .available || udp == .reconfigure || udp == .late
     let queue = DispatchQueue(label: "checks.relay.host-listener")
     let key = try PairingKey.generate(), device = ticketCredentials?.deviceID ?? UUID()
-    let settings = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: ticketCredentials == nil ? 8 : 1)
+    let settings: StreamSettings
+    if let ticketKbps {
+        let budget = RelayTicketRateLimit.videoBudgetKbps(forTicketKbps: ticketKbps)
+        let policy = try MediaQualityPolicy(hostDefault: .automaticDefault, appliedSize: (1920, 1080),
+            initialRouteBitrateLimit: max(1, RelayTicketRateLimit.safeVideoMegabits(forTicketKbps: ticketKbps)),
+            initialSubMegabitKbps: budget, now: 0)
+        settings = policy.startingSettings(maximumMegabits: MediaQualityPolicy.relayStartingMegabits)
+        try requireRelay(settings.videoKbps <= budget, "Synthetic relay settings exceeded the ticket")
+    } else {
+        settings = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: ticketCredentials == nil ? 8 : 1)
+    }
     // Use a fragmented keyframe for the rate-limited ticket fixture.
     let keyframeBytes = ticketCredentials == nil ? 2 : 32 * 1024
     let parameters = try MediaSecureTransport.tlsParameters(key: key, roles: MediaChannelRole.desktopRoles)
@@ -257,6 +267,9 @@ func exerciseRelay(_ fixture: Fixture, udp: RelayUDPCheck, wrongPairing: Bool = 
     try waitRelay(predicted, "Relay media did not resume its P-frame chain")
     viewerMedia.read()?.sendReliableData(Message(.clipboardCancel, Data([1, 7, 255])))
     try waitRelay(data, "Relay bulk channel did not preserve reliable payload")
+    if let ticketKbps {
+        try requireRelay(bridge.ticketRateLimitKbps == ticketKbps, "Active bridge lost the ticket ceiling")
+    }
     try requireRelay(verifiedSource.read(), "Relayed host source was mistaken for an ordinary loopback client")
     let expected = expectUDP ? "中继 UDP 视频" : "TCP 视频"
     for _ in 0..<(udp == .late ? 500 : 100) where !states.read().contains(expected) { Thread.sleep(forTimeInterval: 0.01) }

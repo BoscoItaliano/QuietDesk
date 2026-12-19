@@ -453,12 +453,17 @@ final class DeskModel: ObservableObject, Identifiable {
     }
     var activeVideoFormatSuffix: String {
         let badge = activeVideoFormatBadge
-        return badge.isEmpty ? "" : " · " + badge
+        return (badge.isEmpty ? "" : " · " + badge) + legacyRelayRateNote
+    }
+    private var legacyRelayRateNote: String {
+        guard !viewerSession.supportsSubMegabitVideo,
+              let rate = activeRelayVideoBudget(for: viewerSession, ladder: viewerBitRates)?.fractional else { return "" }
+        return " · 中继视频预算 \(rate) kbps，旧主机最低 1 Mbps"
     }
     // Applied frame rate and bitrate next to the video size; automatic changes never exceed the chosen ceiling.
     var videoQualitySummary: String {
         guard let settings = activeVideoState?.settings else { return "" }
-        let summary = "\(settings.framesPerSecond) fps · \(settings.megabits) Mbps"
+        let summary = "\(settings.framesPerSecond) fps · \(settings.bitrateLabel)" + legacyRelayRateNote
         let badge = activeVideoFormatBadge
         return badge.isEmpty ? summary : badge + " · " + summary
     }
@@ -1969,7 +1974,7 @@ final class DeskModel: ObservableObject, Identifiable {
     private func recordVideoConfiguration(_ state: VideoStreamState, succeeded: Bool = true,
                                           adjustment: MediaQualityPolicy.Adjustment? = nil) {
         var values: [DiagnosticLog.Field: Int] = [.width: state.width, .height: state.height, .fps: state.settings.framesPerSecond,
-                                                   .targetBitrate: state.settings.megabits * 1_000_000,
+                                                   .targetBitrate: state.settings.videoKbps * 1000,
                                                    .maximumDimension: state.settings.longestEdge,
                                                    .videoCodec: activeVideoCodec == .av1 ? 4 : (activeVideoCodec == .hevc ? (activeVideoChroma == .yuv444 ? 3 : 2) : 1)]
         switch adjustment {
@@ -4709,13 +4714,14 @@ final class DeskModel: ObservableObject, Identifiable {
                             inputOnlyV1: roomID == nil ? true : nil)
                         announcement.presentationV1 = roomID == nil ? nil : true
                         announcement.applicationInputActionsV1 = roomID == nil ? true : nil
+                        announcement.subMegabitVideoV1 = true
                         let hello = try announcement.announceCapabilities()
                         self.refreshHostToolPermissions()
                         host.extensions.beginHost(advertised: hello.advertised,
                             limitingTo: LoginWindowHost.active ? LoginWindowHost.capabilities : host.applications.allowedCapabilities)
                         candidate.send(hello.message)
                         self.hostRoot.publishInboundSessions()
-                        candidate.setVideoPacing(VideoSendPacing(megabits: settings.megabits))
+                        candidate.setVideoPacing(VideoSendPacing(settings: settings))
                         // A legacy viewer may never subscribe. Its first validated frame acknowledgement
                         // establishes readiness after any ordered quality-probe request.
                         var acknowledgedInitialFrame = false
@@ -4836,7 +4842,7 @@ final class DeskModel: ObservableObject, Identifiable {
                                 self.resolution = "\(updatedState.width) × \(updatedState.height)"
                                 self.recordVideoConfiguration(updatedState)
                                 self.videoSettingsStatus = "控制端已调整：\(updatedState.settings.summary)" + self.activeVideoFormatSuffix
-                                candidate.setVideoPacing(VideoSendPacing(megabits: updatedState.settings.megabits))
+                                candidate.setVideoPacing(VideoSendPacing(settings: updatedState.settings))
                                 media.updateSettings(updatedState.settings, restartsStream: false)
                             }
                             candidate.send(try Wire.json(.streamSettingsResult, StreamSettingsResult(
@@ -6262,12 +6268,14 @@ final class DeskModel: ObservableObject, Identifiable {
         // Keep the saved preference for reconnects; this session's ceiling must fit the host's capabilities.
         let bitRates = supportsAdaptiveVideo ? StreamSettings.adaptiveBitRates : viewerBitRates + [hostDefault.megabits]
         viewer.videoRoute = videoRoute(for: viewer)
+        let budget = activeRelayVideoBudget(for: viewer, ladder: bitRates)
         viewer.mediaQuality = try MediaQualityPolicy(hostDefault: hostDefault, preferred: viewerQualityPolicy.preferred == nil ? nil : preferred,
                                                    applied: settings, bitRates: bitRates,
                                                    appliedSize: activeVideoState.map { ($0.width, $0.height) },
                                                    sustained: sustained, choosesTrueColor: videoTuning?.desiredChroma == .yuv444,
                                                    prefersSharpness: videoPrefersSharpness,
-                                                   initialRouteBitrateLimit: activeRelayTicketBitrateLimit(for: viewer, ladder: bitRates),
+                                                   initialRouteBitrateLimit: budget?.rung,
+                                                   initialSubMegabitKbps: viewer.supportsSubMegabitVideo ? budget?.fractional : nil,
                                                    now: SessionClock.now)
         channel.configureMedia { [weak media] in media?.receive($0) ?? false }
         channel.configureReliableData { [weak media] in media?.sendReliableData($0) }
@@ -6486,10 +6494,12 @@ final class DeskModel: ObservableObject, Identifiable {
         return viewer.videoPath.videoRoute(relayControl: viewer.usesRelayControl, directPeer: directPeer)
     }
 
-    private func activeRelayTicketBitrateLimit(for viewer: ViewerSession, ladder: [Int]) -> Int? {
+    private func activeRelayVideoBudget(for viewer: ViewerSession, ladder: [Int]) -> (rung: Int, fractional: Int?)? {
         guard activeRouteBenchmarkOverride == nil, viewer.videoRoute == .relay else { return nil }
         guard let kbps = (viewer.mediaRelayBridge ?? viewer.relayBridge)?.ticketRateLimitKbps else { return nil }
-        return RelayTicketRateLimit.safeVideoMegabits(forTicketKbps: kbps, ladder: ladder)
+        let rung = RelayTicketRateLimit.safeVideoMegabits(forTicketKbps: kbps, ladder: ladder)
+        let usable = RelayTicketRateLimit.videoBudgetKbps(forTicketKbps: kbps)
+        return (max(1, rung), usable < 1000 ? max(1, usable) : nil)
     }
 
     private func syncRelayTicketBitrateLimit(for viewer: ViewerSession) {
@@ -6508,8 +6518,9 @@ final class DeskModel: ObservableObject, Identifiable {
             }
         }
         let bitRates = supportsAdaptiveVideo ? StreamSettings.adaptiveBitRates : viewerBitRates
-        let limit = activeRelayTicketBitrateLimit(for: viewer, ladder: bitRates)
-        if let next = viewer.mediaQuality?.setRouteBitrateLimit(limit, fallbackMaximum: fallbackMaximum, now: now) {
+        let budget = activeRelayVideoBudget(for: viewer, ladder: bitRates)
+        if let next = viewer.mediaQuality?.setRouteBitrateLimit(budget?.rung,
+            subMegabitKbps: viewer.supportsSubMegabitVideo ? budget?.fractional : nil, fallbackMaximum: fallbackMaximum, now: now) {
             applyAutomaticMediaSettings(next)
         }
     }
@@ -8987,6 +8998,7 @@ final class DeskModel: ObservableObject, Identifiable {
             supportsDisplayDimming = supportsSessionEffects && hello.displayDimmingV1 == true
             hostDisplayDimmable = supportsDisplayDimming && hello.builtInDisplayDimmable == true
             supportsAdaptiveVideo = supportsHighRefreshVideoSettings && hello.adaptiveVideoV1 == true
+            viewerSession.supportsSubMegabitVideo = hello.subMegabitVideoV1 == true
             viewerSession.supportsVideoViewport = supportsLiveSettings && hello.videoViewportV1 == true
                 && activeRouteBenchmarkOverride == nil
             supportsSessionUnlock = hello.sessionUnlockV1 == true
@@ -9600,7 +9612,8 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func confirmVideoChoice(_ settings: StreamSettings, tuning: VideoTuningSession) {
         let plan = viewerSession.selectedPresetPlan
-        let confirmed = plan?.settings ?? settings
+        var confirmed = plan?.settings ?? settings
+        confirmed.relayVideoKbpsV1 = nil
         if savedChromaPreference != nil || plan != nil { savedChromaPreference = plan?.chroma ?? tuning.appliedChroma }
         savedVideoPreset = viewerSession.selectedPreset
         _ = viewerQualityPolicy.confirm(confirmed, maySave: true)
@@ -10786,9 +10799,11 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func hostVideoBudget(_ settings: StreamSettings, keepingDisplay: Bool = false) -> StreamSettings {
         guard hostParent != nil || hostSession.presentationID != nil || hostSession.keepsDisplay || keepingDisplay else { return settings }
-        return StreamSettings(longestEdge: min(settings.longestEdge, 1920),
-                              framesPerSecond: min(settings.framesPerSecond, 30),
-                              megabits: min(settings.megabits, 6))
+        var limited = settings
+        limited.longestEdge = min(settings.longestEdge, 1920)
+        limited.framesPerSecond = min(settings.framesPerSecond, 30)
+        limited.megabits = min(settings.megabits, 6)
+        return limited
     }
 
     private func applyHostVideoSettings(_ incoming: StreamSettingsRequest, peer: Peer) {
@@ -10912,7 +10927,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     self.activeVideoState = updated
                     self.recordVideoConfiguration(updated)
                     self.videoSettingsStatus = "\(changeLabel)：\(updated.settings.summary)" + self.activeVideoFormatSuffix
-                    peer.setVideoPacing(VideoSendPacing(megabits: updated.settings.megabits))
+                    peer.setVideoPacing(VideoSendPacing(settings: updated.settings))
                     host.media?.updateSettings(updated.settings, restartsStream: false)
                     peer.send(try Wire.json(.streamSettingsResult, reply(updated, nil, false)))
                     return
@@ -10932,7 +10947,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 self.recordVideoConfiguration(updated)
                 self.resolution = "\(updated.width) × \(updated.height)"
                 self.videoSettingsStatus = "\(changeLabel)：\(updated.settings.summary)" + self.activeVideoFormatSuffix
-                peer.setVideoPacing(VideoSendPacing(megabits: updated.settings.megabits))
+                peer.setVideoPacing(VideoSendPacing(settings: updated.settings))
                 host.media?.updateSettings(updated.settings)
                 peer.send(try Wire.json(.streamSettingsResult, reply(updated, nil, true)))
                 streamer.resumeAfterReconfiguration()
@@ -11119,7 +11134,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 if sources.applicationOnly {
                     self.status = self.hostControlSharingStatus(effectiveControl: host.canControl,
                                                                accessibilityGranted: self.localAccessibility)
-                    peer.setVideoPacing(VideoSendPacing(megabits: settings.megabits))
+                    peer.setVideoPacing(VideoSendPacing(settings: settings))
                 }
                 host.publishesDisplayBinding = true
                 self.activeVideoState = state
@@ -11335,7 +11350,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 self.resolution = "\(updated.width) × \(updated.height)"
                 self.recordVideoConfiguration(updated)
                 DiagnosticLog.shared.record(.displayChanged, role: .host, state: .succeeded)
-                peer.setVideoPacing(VideoSendPacing(megabits: updated.settings.megabits))
+                peer.setVideoPacing(VideoSendPacing(settings: updated.settings))
                 host.media?.updateSettings(updated.settings)
                 let currentScreens = NSScreen.screens.compactMap { screen -> (id: CGDirectDisplayID, name: String)? in
                     guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
@@ -12250,7 +12265,7 @@ final class DeskModel: ObservableObject, Identifiable {
             }
             if let state = activeVideoState {
                 activeRouteBenchmarkOverride?.lastAppliedQualitySummary =
-                    "\(state.width)×\(state.height) · \(state.settings.framesPerSecond) fps · \(state.settings.megabits) Mbps" + activeVideoFormatSuffix
+                    "\(state.width)×\(state.height) · \(state.settings.framesPerSecond) fps · \(state.settings.bitrateLabel)" + activeVideoFormatSuffix
             }
         }
         reconnectWait = nil

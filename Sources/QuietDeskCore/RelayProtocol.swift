@@ -269,12 +269,21 @@ public enum RelayTicketRateLimit {
         return Int(min(Int64(Int.max), claims.kbps))
     }
 
+    /// Round down at the wire precision. Split before multiplying so a
+    /// syntactically valid, extremely large claim cannot overflow.
+    public static func videoBudgetKbps(forTicketKbps kbps: Int) -> Int {
+        guard kbps > 0 else { return 0 }
+        return (kbps / 100) * 78 + (kbps % 100) * 78 / 100
+    }
+
+    /// Zero means no whole-megabit rung fits. Use the negotiated kbps
+    /// budget, or explicitly identify a legacy host's minimum.
     public static func safeVideoMegabits(forTicketKbps kbps: Int,
                                          ladder: [Int] = StreamSettings.adaptiveBitRates) -> Int {
         let sorted = ladder.filter { $0 > 0 }.sorted()
         guard kbps > 0 else { return sorted.last ?? 1 }
-        let usable = Double(kbps) * 0.78 / 1_000.0
-        return sorted.last(where: { Double($0) <= usable }) ?? sorted.first ?? 1
+        let usable = videoBudgetKbps(forTicketKbps: kbps) / 1000
+        return sorted.last(where: { $0 <= usable }) ?? 0
     }
 
     private static func decodeBase64URL(_ slice: Substring) -> Data? {

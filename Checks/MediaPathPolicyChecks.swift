@@ -834,6 +834,39 @@ func runMediaPathPolicyChecks() {
         }
     }
 
+    run("Exact relay rates survive initial confirmation, a changed ticket and a return to direct video") {
+        let high = StreamSettings(longestEdge: 1920, framesPerSecond: 60, megabits: 30)
+        var policy = try MediaQualityPolicy(hostDefault: high, preferred: high, applied: high, bitRates: StreamSettings.adaptiveBitRates,
+                                           appliedSize: (1920, 1080), initialRouteBitrateLimit: 1, initialSubMegabitKbps: 195, now: 0)
+        var tuning = try VideoTuningSession(applied: .init(settings: high, width: 1920, height: 1080))
+        let start = policy.startingSettings(maximumMegabits: 15)
+        try check(start.videoKbps == 195 && start.megabits == 1 && policy.preferred == high, "Failed to bound startup")
+        try tuning.choose(start)
+        for (index, kbps) in [195, 390, 780, 195, 1000].enumerated() {
+            let now = Double(index * 2 + 1)
+            if index > 0 {
+                let next = policy.setRouteBitrateLimit(kbps < 1000 ? 1 : nil, subMegabitKbps: kbps, now: now)
+                guard let next else { throw CheckFailure("Missing adjustment for \(kbps) kbps") }
+                try tuning.choose(next)
+            }
+            try policy.constrainNextRequest(&tuning)
+            guard let sent = tuning.nextRequest() else { throw CheckFailure("No rate request") }
+            try check(sent.settings.videoKbps == kbps, "Stale kbps request")
+            if kbps < 1000 {
+                var ignored = sent.settings
+                ignored.relayVideoKbpsV1 = nil
+                try rejects("Missing negotiated rate was accepted") {
+                    _ = try tuning.completeRequest(.init(id: sent.id, state: .init(settings: ignored, width: 1280, height: 720)))
+                }
+            }
+            let result = StreamSettingsResult(id: sent.id, state: .init(settings: sent.settings, width: 1280, height: 720))
+            _ = try tuning.completeRequest(result)
+            policy.receiveSettingsResult(result, for: sent.settings, now: now + 1)
+            try check(policy.pending == nil && policy.effective.videoKbps == kbps && policy.preferred == high, "Bad rate ack")
+        }
+        try check(policy.upperBound == high && policy.settingsForRoute(high) == high, "Persistent fractional rate")
+    }
+
     run("Peer-assisted UDP never lifts a relayed TCP video ceiling and alternate UDP never caps direct TCP") {
         for peer in [false, true] {
             for control in [false, true] {
