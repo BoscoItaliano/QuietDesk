@@ -22,12 +22,13 @@ final class RelayOpaqueProxy: @unchecked Sendable {
     var acceptedConnections: Int { lock.withLock { accepted } }
     var onReady: (() -> Void)?
 
-    init(target: UInt16, abortFirstHandshake: Bool = false, downlinkBytesPerSecond: Double? = nil) throws {
+    init(target: UInt16, abortFirstHandshake: Bool = false, downlinkBytesPerSecond: Double? = nil,
+         listenPort: NWEndpoint.Port = .any) throws {
         self.target = NWEndpoint.Port(rawValue: target)!
         self.abortFirstHandshake = abortFirstHandshake
         self.downlinkBytesPerSecond = downlinkBytesPerSecond
         let parameters = NWParameters.tcp
-        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: listenPort)
         listener = try NWListener(using: parameters)
     }
     func dropVideo() { lock.withLock { drop = true } }
