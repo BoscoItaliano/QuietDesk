@@ -67,7 +67,9 @@ private struct DiagnosticLogChecks {
             let record = try entries(at: output).first { $0["event"] as? String == "peerProbeCompleted" }
             let values = record?["values"] as? [String: Int]
             try require(values?["observedIPv4"] == 1 && values?["directReplies"] == 0 && values?["peerPath"] == 4 &&
-                        values?.count == 12 && record?["role"] as? String == "viewer", "Invalid counters")
+                        values?["remoteMapping"] == 1 && values?["remotePortStep"] == nil && values?["predictedTargets"] == 0 &&
+                        values?["unlistedSourceChecks"] == 0 && values?.count == 18 && record?["role"] as? String == "viewer",
+                        "Invalid counters")
             let text = try String(contentsOf: output, encoding: .utf8)
             try require(!text.contains("192.0.2.87") && !text.contains("51234") && !text.contains("leaseID"),
                         "Sensitive endpoint data was exported")

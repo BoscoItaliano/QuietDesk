@@ -45,6 +45,17 @@ public struct RelayPeerProbeSummary: Equatable, Sendable {
     public fileprivate(set) var nomination = false
     public fileprivate(set) var auxiliaryOffered = false
     public fileprivate(set) var refreshRequested = false
+    public fileprivate(set) var remoteMapping = RelayPeerMappingClass.unobserved
+    public fileprivate(set) var remotePortStep: Int?
+    public fileprivate(set) var predictedTargets = 0
+    public fileprivate(set) var targetsIPv6 = 0
+    public fileprivate(set) var checksReceivedIPv6 = 0
+    public fileprivate(set) var checksFromUnlistedSources = 0
+    public fileprivate(set) var directRepliesIPv6 = 0
+}
+
+public enum RelayPeerMappingClass: Int, Sendable {
+    case unobserved = 0, stable = 1, steppedPorts = 2, irregular = 3
 }
 
 public enum RelayPeerPathDiagnostic: Equatable, Sendable {
@@ -420,6 +431,9 @@ public final class RelayPeerAgent {
     private var round = RelayPeerProbeSummary()
     private var observedIPv4 = 0
     private var observedIPv6 = 0
+    private var remoteMapping = RelayPeerMappingClass.unobserved
+    private var remotePortStep: Int?
+    private var predictedTargets = 0
     public private(set) var directRoundTrip: TimeInterval?
     public private(set) var relayRoundTrip: TimeInterval?
     public var isSelectedPrivateLAN: Bool {
@@ -485,11 +499,24 @@ public final class RelayPeerAgent {
         // Count only unique observations, before any prediction or peer learning.
         observedIPv4 = Set(srflxAddresses).count
         observedIPv6 = merged.filter { $0.kind == .srflx && IPv6Address($0.address.host) != nil }.count
-        if srflxAddresses.count >= 2, let latest = srflxAddresses.last {
+        remoteMapping = .unobserved; remotePortStep = nil; predictedTargets = 0
+        if let first = srflxAddresses.first, let latest = srflxAddresses.last {
             let remoteNAT = NATClassifier.classify(mappedAddresses: srflxAddresses)
-            for address in HolePunchingMatrix.predictAddresses(base: latest, remoteNAT: remoteNAT)
-                where merged.count < Self.maximumRemotes && !merged.contains(where: { $0.address == address }) {
-                merged.append(Remote(address: address, kind: .srflx, due: now))
+            switch remoteNAT {
+            case .cone: remoteMapping = .stable
+            case .linearSymmetric: remoteMapping = .steppedPorts
+            case .randomSymmetric: remoteMapping = .irregular
+            case .blockedOrUnknown: break
+            }
+            if srflxAddresses.count >= 2 {
+                if srflxAddresses.allSatisfy({ $0.host == first.host }) {
+                    remotePortStep = max(-4096, min(4096, Int(latest.port) - Int(first.port)))
+                }
+                for address in HolePunchingMatrix.predictAddresses(base: latest, remoteNAT: remoteNAT)
+                    where merged.count < Self.maximumRemotes && !merged.contains(where: { $0.address == address }) {
+                    merged.append(Remote(address: address, kind: .srflx, due: now))
+                    predictedTargets += 1
+                }
             }
         }
         let hasSignalledTarget = !merged.isEmpty
@@ -616,7 +643,11 @@ public final class RelayPeerAgent {
         case .check:
             guard mode != .off, payload.count == 8 else { return (nil, []) }
             if let source {
-                if state == .checking { round.checksReceived += 1 }
+                if state == .checking {
+                    round.checksReceived += 1
+                    if IPv4Address(source.host) == nil { round.checksReceivedIPv6 += 1 }
+                    if !remotes.contains(where: { $0.address == source }) { round.checksFromUnlistedSources += 1 }
+                }
                 lastDirectCheckReceived = now
                 if !verified(source), let challenge = newChallenge(to: source, now: now) {
                     return (nil, challenge)
@@ -634,7 +665,10 @@ public final class RelayPeerAgent {
             }
             guard source != nil else { return (nil, []) }
             lastDirectCheckReceived = now
-            if state == .checking, !entry.keepalive { round.directReplies += 1 }
+            if state == .checking, !entry.keepalive {
+                round.directReplies += 1
+                if IPv4Address(target.host) == nil { round.directRepliesIPv6 += 1 }
+            }
             if entry.keepalive {
                 directRoundTrip = Self.smooth(directRoundTrip, roundTrip); Self.record(&directSamples, true, limit: 40)
                 // A symmetric NAT may answer from another mapping; the completed round trip still proves the path.
@@ -939,8 +973,12 @@ public final class RelayPeerAgent {
         } else if state == .checking {
             round.outcome = next
             round.targets = remotes.count
+            round.targetsIPv6 = remotes.filter { IPv4Address($0.address.host) == nil }.count
+            round.predictedTargets = predictedTargets
             round.observedIPv4 = observedIPv4
             round.observedIPv6 = observedIPv6
+            round.remoteMapping = remoteMapping
+            round.remotePortStep = remotePortStep
             lastProbeSummary = round
         }
         state = next

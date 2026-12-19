@@ -510,11 +510,52 @@ func runRelayPeerPathChecks() {
                   failed.observedIPv6 == 1 && failed.targets == 3 && failed.checksIssued > 0 && host.checksIssued > 0 &&
                   failed.checksReceived == 0 && failed.directReplies == 0 && failed.relayReplies > 0 && !failed.nomination,
                   "A blocked peer was mistaken for a successful handshake")
+        try check(failed.remoteMapping == .stable && failed.remotePortStep == nil && failed.predictedTargets == 0 &&
+                  failed.targetsIPv6 == 1 && failed.checksReceivedIPv6 == 0 && failed.checksFromUnlistedSources == 0 &&
+                  failed.directRepliesIPv6 == 0, "A single stable mapping was not summarised as such")
         net.blackhole = false
         net.run(for: 27)
         guard let good = net.viewer.agent.lastProbeSummary else { throw CheckFailure("Missing recovered probe summary") }
         try check(net.bothDirect && good.directReplies > 0 && good.nomination && good.checksIssued < failed.checksIssued,
                   "Counters leaked across attempts or missed the acknowledgement")
+        try check(good.directRepliesIPv6 == 0 && good.checksFromUnlistedSources == 0, "An IPv4 srflx reply was attributed to another class")
+    }
+    run("Probe summaries classify the peer's observed mappings and count checks from unlisted sources") {
+        let stepped = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .linearSymmetric(step: 4))
+        stepped.blackhole = true
+        stepped.announce(includeInterfaceCandidates: false, includeProbe: true)
+        stepped.run(for: 6)
+        guard let linear = stepped.viewer.agent.lastProbeSummary else { throw CheckFailure("Missing stepped summary") }
+        try check(linear.remoteMapping == .steppedPorts && linear.remotePortStep == 4 && linear.predictedTargets == 4 &&
+                  linear.observedIPv4 == 2 && linear.targets == 6 && linear.targetsIPv6 == 0,
+                  "A stepped mapping lost its class, step or predicted targets: \(linear)")
+
+        func summary(_ candidates: [RelayCandidate]) throws -> RelayPeerProbeSummary {
+            let agent = try RelayPeerAgent(side: 0, leaseID: Data(count: 16), secret: Data(count: 32), mode: .automatic)
+            _ = agent.updateCandidates(candidates, now: 0)
+            _ = agent.tick(now: 6)
+            guard let summary = agent.lastProbeSummary else { throw CheckFailure("Missing crafted summary") }
+            return summary
+        }
+        func srflx(_ host: String, _ port: UInt16) -> RelayCandidate { RelayCandidate(kind: .srflx, address: host, port: port) }
+        let backwards = try summary([srflx("203.0.113.1", 41_000), srflx("203.0.113.1", 40_000)])
+        try check(backwards.remoteMapping == .irregular && backwards.remotePortStep == -1000, "A backwards port step was not irregular")
+        let far = try summary([srflx("203.0.113.1", 1_100), srflx("203.0.113.1", 60_000)])
+        try check(far.remoteMapping == .irregular && far.remotePortStep == 4096, "A distant port step was not clamped")
+        let pooled = try summary([srflx("203.0.113.1", 41_000), srflx("203.0.113.2", 41_000)])
+        try check(pooled.remoteMapping == .irregular && pooled.remotePortStep == nil, "Two public addresses reported a port step")
+        let hostOnly = try summary([RelayCandidate(kind: .host, address: "192.168.1.9", port: 50_000),
+                                    RelayCandidate(kind: .host, address: "2001:db8::9", port: 50_000)])
+        try check(hostOnly.remoteMapping == .unobserved && hostOnly.remotePortStep == nil && hostOnly.targetsIPv6 == 1,
+                  "Interface candidates were mistaken for observed mappings")
+
+        let learned = try SimulatedPeerNetwork(viewerNAT: .fullCone, hostNAT: .symmetric)
+        learned.announce(includeInterfaceCandidates: false)
+        learned.run(for: 2)
+        guard let viewer = learned.viewer.agent.lastProbeSummary else { throw CheckFailure("Missing learned summary") }
+        try check(learned.bothDirect && viewer.outcome == .direct(.prflx) && viewer.checksReceived > 0 &&
+                  viewer.checksFromUnlistedSources > 0 && viewer.checksReceivedIPv6 == 0,
+                  "Checks from a symmetric peer's new mapping were not counted as unlisted: \(viewer)")
     }
     run("Mapping refresh is limited to retries on either endpoint, never an established path") {
         for failure in [RelayPeerPathState.unreachable, .relay] {

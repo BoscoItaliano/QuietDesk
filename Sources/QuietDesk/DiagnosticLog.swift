@@ -34,6 +34,8 @@ final class DiagnosticLog: @unchecked Sendable {
         case qualityCause, computeMicroseconds, videoCodec
         case peerTargets, observedIPv4, observedIPv6, checksIssued, checksSent, checksReceived
         case directReplies, relayReplies, nomination, auxiliaryOffered, refreshRequested
+        case remoteMapping, remotePortStep, predictedTargets, targetsIPv6
+        case checksReceivedIPv6, unlistedSourceChecks, directRepliesIPv6
     }
     enum Counter: String {
         case scrollObserved, scrollSent, scrollReceived, scrollSuppressed
@@ -145,14 +147,19 @@ final class DiagnosticLog: @unchecked Sendable {
     }
 
     func recordPeerProbe(_ probe: RelayPeerProbeSummary, role: Role) {
-        record(.peerProbeCompleted, role: role, values: [
+        var values: [Field: Int] = [
             .peerPath: probe.outcome.diagnosticCode, .peerTargets: probe.targets,
             .observedIPv4: probe.observedIPv4, .observedIPv6: probe.observedIPv6,
             .checksIssued: probe.checksIssued, .checksSent: probe.checksSent,
             .checksReceived: probe.checksReceived, .directReplies: probe.directReplies,
             .relayReplies: probe.relayReplies, .nomination: probe.nomination ? 1 : 0,
-            .auxiliaryOffered: probe.auxiliaryOffered ? 1 : 0, .refreshRequested: probe.refreshRequested ? 1 : 0
-        ])
+            .auxiliaryOffered: probe.auxiliaryOffered ? 1 : 0, .refreshRequested: probe.refreshRequested ? 1 : 0,
+            .remoteMapping: probe.remoteMapping.rawValue, .predictedTargets: probe.predictedTargets,
+            .targetsIPv6: probe.targetsIPv6, .checksReceivedIPv6: probe.checksReceivedIPv6,
+            .unlistedSourceChecks: probe.checksFromUnlistedSources, .directRepliesIPv6: probe.directRepliesIPv6
+        ]
+        if let step = probe.remotePortStep { values[.remotePortStep] = step }
+        record(.peerProbeCompleted, role: role, values: values)
     }
 
     func recordTerminalActivity(started: Bool, role: Role) {
