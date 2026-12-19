@@ -1629,6 +1629,30 @@ impl Workspace {
         if self.page.get() == Page::Connection { HomeGrid::connection(height) } else { HomeGrid::new(height) }
     }
 
+    fn connection_tool_slots(&self, theme: &Theme, extent: i32) -> [(i32, i32); 4] {
+        let ids = [LAN_DISCOVER, LAN_WAKE, MANUAL_RELAY, SYSTEM_CLIENT];
+        let pad = theme.scale(22);
+        let dc = unsafe { GetDC(Some(self.window)) };
+        let minimums = unsafe {
+            let saved = windows::Win32::Graphics::Gdi::SaveDC(dc);
+            windows::Win32::Graphics::Gdi::SelectObject(dc, theme.font(FontRole::Emphasis).into());
+            let widths = ids.map(|id| {
+                let Some(hwnd) = GetDlgItem(Some(self.window), id as i32).ok() else {
+                    return theme.scale(110);
+                };
+                let mut label = [0u16; 128];
+                let len = GetWindowTextW(hwnd, &mut label) as usize;
+                let mut size = SIZE::default();
+                let _ = windows::Win32::Graphics::Gdi::GetTextExtentPoint32W(dc, &label[..len], &mut size);
+                size.cx + pad
+            });
+            let _ = windows::Win32::Graphics::Gdi::RestoreDC(dc, saved);
+            ReleaseDC(Some(self.window), dc);
+            widths
+        };
+        HomeGrid::proportional_slots(extent, theme.scale(8), theme.scale(6), minimums)
+    }
+
     pub(super) fn layout(&self) {
         let client = self.client_rect();
         if client.right <= 0 || client.bottom <= 0 {
@@ -1646,6 +1670,13 @@ impl Workspace {
         let content_shift = self.content_shift_dips(client.bottom);
         let grid = self.home_grid(client.bottom);
         let preview = self.preview_rect(&self.theme.borrow(), client);
+        let conn_tool_slots = if page == Page::Connection {
+            let theme = self.theme.borrow();
+            let (_, extent) = Self::area_geometry(Area::Page(Page::Connection), &theme, client.right);
+            self.connection_tool_slots(&theme, extent)
+        } else {
+            [(0, 0); 4]
+        };
         let badge_width = if page == Page::Detail {
             let badge = unsafe { GetDlgItem(Some(self.window), DETAIL_BADGE as i32) }.unwrap_or_default();
             let mut label = [0; 64];
@@ -1773,7 +1804,7 @@ impl Workspace {
                 } else if let Some(index) = [COPY_CODE, NEW_CODE, AUTHORIZED_DEVICES, HOST_SESSION_TOOLS].iter().position(|&id| id == control.id) {
                     HomeGrid::slot(extent, theme.scale(14), theme.scale(8), (index % 2) as i32, 2)
                 } else if let Some(index) = [LAN_DISCOVER, LAN_WAKE, MANUAL_RELAY, SYSTEM_CLIENT].iter().position(|&id| id == control.id) {
-                    HomeGrid::slot(extent, theme.scale(8), theme.scale(6), index as i32, 4)
+                    conn_tool_slots[index]
                 } else {
                     (x, width)
                 };
@@ -2417,8 +2448,8 @@ impl Workspace {
                 theme.draw_icon(dc, NavigationIcon::Computer, at(18), y(279), theme.color(TextTone::Muted));
                 theme.draw_icon(dc, NavigationIcon::Keyboard, at(18), y(314), theme.color(TextTone::Muted));
                 box_at(Area::Page(page), y(433), y(483));
-                for index in 1..4 {
-                    let (slot, _) = HomeGrid::slot(width, theme.scale(8), theme.scale(6), index, 4);
+                let tool_slots = self.connection_tool_slots(&theme, width);
+                for &(slot, _) in &tool_slots[1..] {
                     let x = left + slot - theme.scale(3);
                     theme.fill(dc, &RECT { left: x, top: y(448), right: x + 1, bottom: y(468) }, Surface::Hairline);
                 }

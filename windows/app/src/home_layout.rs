@@ -106,6 +106,38 @@ impl HomeGrid {
         (left, (right - left).max(0))
     }
 
+    /// Distribute a row across `N` controls so every item receives at least its `minimum` width
+    /// when `width` permits, splitting any surplus evenly and keeping exact `gap` spacing.
+    pub(crate) fn proportional_slots<const N: usize>(width: i32, margin: i32, gap: i32, minimums: [i32; N]) -> [(i32, i32); N] {
+        if N == 0 {
+            return [(margin, 0); N];
+        }
+        let total_gaps = gap * (N as i32 - 1);
+        let usable = (width - 2 * margin - total_gaps).max(0);
+        let min_sum: i32 = minimums.iter().map(|&m| m.max(1)).sum();
+        let mut out = [(0, 0); N];
+        let mut cursor = margin;
+        let mut allocated = 0;
+        let surplus = usable - min_sum;
+        let mut acc_min = 0;
+        for i in 0..N {
+            let m = minimums[i].max(1);
+            acc_min += m;
+            let target_end = if i + 1 == N {
+                usable
+            } else if surplus >= 0 {
+                acc_min + surplus * (i as i32 + 1) / N as i32
+            } else {
+                (i64::from(usable) * i64::from(acc_min) / i64::from(min_sum.max(1))) as i32
+            };
+            let w = (target_end - allocated).max(0);
+            out[i] = (cursor, w);
+            cursor += w + gap;
+            allocated = target_end;
+        }
+        out
+    }
+
     pub(crate) fn form_width(available: i32) -> i32 {
         available * 59 / 100
     }
@@ -209,5 +241,36 @@ mod tests {
         // If record 2 was removed, falls back cleanly to detail_selection or None.
         assert_eq!(resolve_device_table_row(true, Some(2), Some(0), &[0, 1]), Some(0));
         assert_eq!(resolve_device_table_row(true, Some(2), None, &[0, 1]), None);
+    }
+
+    #[test]
+    fn proportional_connection_tool_slots_fit_lan_discover_across_all_dpi_scales() {
+        for dpi in [84u32, 96, 108, 120, 132, 144, 156, 168, 180, 192, 216, 240] {
+            let scale = |v: i32| (v as f32 * dpi as f32 / 96.0).round() as i32;
+            let page_w = scale(596);
+            let margin = scale(8);
+            let gap = scale(6);
+            let pad = scale(20);
+            // Worst-case measured widths (including 84->108, 108->139, 120->154 from Windows DirectWrite/GDI)
+            let lan_discover_text = match dpi {
+                84 => 108,
+                108 => 139,
+                120 => 154,
+                _ => scale(124),
+            };
+            let zh_needed = [lan_discover_text + pad, scale(92) + pad, scale(78) + pad, scale(108) + pad];
+            let en_needed = [scale(84) + pad, scale(108) + pad, scale(112) + pad, scale(88) + pad];
+
+            for needed in [zh_needed, en_needed] {
+                let slots = HomeGrid::proportional_slots(page_w, margin, gap, needed);
+                let mut prev_end = margin - gap;
+                for (i, &(left, w)) in slots.iter().enumerate() {
+                    assert_eq!(left, prev_end + gap, "gap mismatch at slot {i} ({dpi} dpi)");
+                    assert!(w >= needed[i], "slot {i} width {w} < needed {} at {dpi} dpi", needed[i]);
+                    prev_end = left + w;
+                }
+                assert_eq!(prev_end, page_w - margin, "slots must end at right margin at {dpi} dpi");
+            }
+        }
     }
 }
