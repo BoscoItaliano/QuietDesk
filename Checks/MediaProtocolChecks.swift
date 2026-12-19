@@ -977,6 +977,31 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
         time.now = 0.41
         try require(feedback(receiver.poll(), .expired).count == 1 && receiver.requiresRecovery,
                     "The decode budget prolonged an incomplete UDP frame")
+
+        let pipelined = try MediaFrameReassembler(
+            stream: stream,
+            limits: MediaBufferLimits(maximumFrames: 8, completedFrameTimeToLive: 5, maximumConcurrentDecodes: 3),
+            clock: { time.now }
+        )
+        let p1 = try frame(1, idr: true)
+        let p2 = try frame(2), p3 = try frame(3), p4 = try frame(4)
+        let p2Parts = try MediaFragment.fragment(frame: p2)
+        try require(ready(try pipelined.receive(p1)).map(\.header.frameID) == [1], "IDR did not serialize before commit")
+        _ = try pipelined.receive(p3)
+        _ = try pipelined.receive(p4)
+        try require(ready(pipelined.decoded(p1.header, success: true)).isEmpty, "Later P frames bypassed missing frame 2")
+        var burstEvents: [MediaReceiveEvent] = []
+        for fragment in p2Parts { burstEvents += try pipelined.receive(fragment) }
+        try require(ready(burstEvents).map(\.header.frameID) == [2, 3, 4],
+                    "Pipelined reassembler did not release consecutive buffered frames together after hole repair")
+        try require(feedback(pipelined.decoded(p3.header, success: true), .decoded).isEmpty,
+                    "Out-of-order async decode completion acknowledged ahead of frame 2")
+        let cumulative = feedback(pipelined.decoded(p2.header, success: true), .decoded)
+        try require(cumulative.map(\.header.frameID) == [3],
+                    "Completing head frame 2 did not advance cumulative decode receipt through completed frame 3: \(cumulative)")
+        try require(feedback(pipelined.decoded(p4.header, success: true), .decoded).map(\.header.frameID) == [4]
+                    && pipelined.bufferedBytes == 0,
+                    "Final pipelined decode did not release buffered bytes")
     }
 
     run("Complete frames and reassembly acknowledgements cannot extend a stalled decoder indefinitely") {

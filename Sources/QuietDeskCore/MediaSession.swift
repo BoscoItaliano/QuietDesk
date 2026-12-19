@@ -1914,7 +1914,8 @@ public final class MediaSession: @unchecked Sendable {
         let udp = (transaction?.path ?? active?.path) == .udp
         var limits = MediaBufferLimits(maximumFrames: maximumFrames,
                                        frameTimeToLive: udp ? max(0.25, udpPredictionFeedbackBudget) : 5,
-                                       keyFrameTimeToLive: 5, reorderDelay: udpJitter.reorderDelay, completedFrameTimeToLive: 5)
+                                       keyFrameTimeToLive: 5, reorderDelay: udpJitter.reorderDelay, completedFrameTimeToLive: 5,
+                                       maximumConcurrentDecodes: side == .viewer ? (settings.framesPerSecond >= 60 ? 3 : 2) : 1)
         if udp { limits.udpPacing = VideoSendPacing(megabits: settings.megabits) }
         return limits
     }

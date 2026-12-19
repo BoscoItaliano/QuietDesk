@@ -29,6 +29,7 @@ public struct MediaBufferLimits: Sendable {
     // asking again for what is still missing is the cheaper way.
     public let maximumKeyFrameRepairRounds: Int
     public let repairSafetyMargin: TimeInterval
+    public var maximumConcurrentDecodes: Int
     // Live UDP only. IDRs, reference refreshes and callers using custom
     // repair limits retain their existing retransmission budgets.
     package var udpPacing: VideoSendPacing?
@@ -37,12 +38,13 @@ public struct MediaBufferLimits: Sendable {
     fileprivate var predictionRepairGrace: TimeInterval { min(0.125, frameTimeToLive / 2) }
 
     public init(maximumFrameBytes: Int = MediaFrame.maximumPacketBytes,
-                maximumBufferedBytes: Int = 32 * 1_024 * 1_024, maximumFrames: Int = Self.legacyFrameWindow,
+                maximumBufferedBytes: Int = 32 * 1_024 * 1024, maximumFrames: Int = Self.legacyFrameWindow,
                 frameTimeToLive: TimeInterval = 0.15, keyFrameTimeToLive: TimeInterval = 2.0,
                 reorderDelay: TimeInterval = 0.003,
                 nackInterval: TimeInterval = 0.01, acknowledgementRepeatInterval: TimeInterval = 0.02,
                 maximumRepairRounds: Int = 2, repairSafetyMargin: TimeInterval = 0.005,
-                completedFrameTimeToLive: TimeInterval? = nil, maximumKeyFrameRepairRounds: Int = 6) {
+                completedFrameTimeToLive: TimeInterval? = nil, maximumKeyFrameRepairRounds: Int = 6,
+                maximumConcurrentDecodes: Int = 1) {
         self.maximumFrameBytes = maximumFrameBytes
         self.maximumBufferedBytes = maximumBufferedBytes
         self.maximumFrames = maximumFrames
@@ -55,6 +57,7 @@ public struct MediaBufferLimits: Sendable {
         self.maximumRepairRounds = maximumRepairRounds
         self.maximumKeyFrameRepairRounds = maximumKeyFrameRepairRounds
         self.repairSafetyMargin = repairSafetyMargin
+        self.maximumConcurrentDecodes = maximumConcurrentDecodes
     }
 
     fileprivate func validate() throws {
@@ -66,6 +69,7 @@ public struct MediaBufferLimits: Sendable {
               nackInterval.isFinite, nackInterval > 0,
               acknowledgementRepeatInterval.isFinite, acknowledgementRepeatInterval > 0,
               (0...16).contains(maximumRepairRounds), (0...16).contains(maximumKeyFrameRepairRounds),
+              (1...4).contains(maximumConcurrentDecodes),
               repairSafetyMargin.isFinite, repairSafetyMargin >= 0 else {
             throw DeskError.invalid("媒体缓存或时限配置无效")
         }
@@ -124,7 +128,8 @@ public final class MediaFrameReassembler {
     private var lastNow: TimeInterval
     private var expectedFrameID: UInt64
     private var waitingForFirstIDR = true
-    private var awaitingDecode: MediaFrameHeader?
+    private var inFlightDecodes: [MediaFrameHeader] = []
+    private var completedDecodes: Set<MediaFrameHeader> = []
     private var gapStartedAt: TimeInterval?
     private struct MissingFrame {
         let firstSeenAt: TimeInterval
@@ -453,7 +458,8 @@ public final class MediaFrameReassembler {
         assemblies.removeAll()
         missingFrames.removeAll()
         bufferedBytes = 0
-        awaitingDecode = nil
+        inFlightDecodes.removeAll()
+        completedDecodes.removeAll()
         gapStartedAt = nil
     }
 
@@ -470,7 +476,8 @@ public final class MediaFrameReassembler {
         assemblies.removeAll()
         missingFrames.removeAll()
         bufferedBytes = 0
-        awaitingDecode = nil
+        inFlightDecodes.removeAll()
+        completedDecodes.removeAll()
         gapStartedAt = nil
         waitingForFirstIDR = true
         requiresRecovery = firstFrameID == UInt64.max
@@ -481,7 +488,7 @@ public final class MediaFrameReassembler {
     /// Only a negotiated refresh on the same authenticated stream may skip a
     /// gap. Never jump the first IDR, a decode in progress or the credit window.
     package func resumeFromReference(_ header: MediaFrameHeader) -> Bool {
-        guard header.stream == stream, !waitingForFirstIDR, lastDecoded != nil, awaitingDecode == nil,
+        guard header.stream == stream, !waitingForFirstIDR, lastDecoded != nil, inFlightDecodes.isEmpty,
               header.frameID >= expectedFrameID, header.frameID < UInt64.max,
               header.frameID - expectedFrameID <= UInt64(limits.maximumFrames) else { return false }
         abandon()
@@ -954,21 +961,28 @@ public final class MediaFrameReassembler {
         return events
     }
 
-    // decoded is cumulative only because frames are offered one at a time in reference order.
+    // decoded is cumulative only because frames are offered and retired in reference order.
     public func decoded(_ header: MediaFrameHeader, success: Bool) -> [MediaReceiveEvent] {
-        guard header.stream == stream, !requiresRecovery, awaitingDecode == header else { return [] }
+        guard header.stream == stream, !requiresRecovery, inFlightDecodes.contains(header) else { return [] }
         let now = currentTime()
         guard success else { return invalidate(at: header) }
         var events = expire(at: now)
         guard !requiresRecovery else { return events }
-        if let removed = assemblies.removeValue(forKey: header.frameID) { bufferedBytes -= removed.totalBytes }
-        awaitingDecode = nil
-        waitingForFirstIDR = false
-        lastDecoded = header
-        lastAcknowledgementAt = now
-        events.append(.feedback(try! MediaFeedback(kind: .decoded, header: header)))
-        expectedFrameID += 1
-        updateGap(at: now)
+        completedDecodes.insert(header)
+        var newestConfirmed: MediaFrameHeader?
+        while let head = inFlightDecodes.first, completedDecodes.remove(head) != nil {
+            inFlightDecodes.removeFirst()
+            if let removed = assemblies.removeValue(forKey: head.frameID) { bufferedBytes -= removed.totalBytes }
+            waitingForFirstIDR = false
+            lastDecoded = head
+            newestConfirmed = head
+            expectedFrameID += 1
+        }
+        if let newestConfirmed {
+            lastAcknowledgementAt = now
+            events.append(.feedback(try! MediaFeedback(kind: .decoded, header: newestConfirmed)))
+            updateGap(at: now)
+        }
         events += readyFrame()
         return events
     }
@@ -992,10 +1006,16 @@ public final class MediaFrameReassembler {
     }
 
     private func readyFrame() -> [MediaReceiveEvent] {
-        guard awaitingDecode == nil, let frame = assemblies[expectedFrameID]?.frame else { return [] }
-        if waitingForFirstIDR, !frame.header.isIDR { return invalidate(at: frame.header) }
-        awaitingDecode = frame.header
-        return [.frameReady(frame)]
+        let limit = waitingForFirstIDR ? 1 : max(1, limits.maximumConcurrentDecodes)
+        var offered: [MediaReceiveEvent] = []
+        while inFlightDecodes.count < limit {
+            let nextID = expectedFrameID + UInt64(inFlightDecodes.count)
+            guard let frame = assemblies[nextID]?.frame else { break }
+            if waitingForFirstIDR, !frame.header.isIDR { return offered + invalidate(at: frame.header) }
+            inFlightDecodes.append(frame.header)
+            offered.append(.frameReady(frame))
+        }
+        return offered
     }
 
     private func expire(at now: TimeInterval) -> [MediaReceiveEvent] {
@@ -1058,7 +1078,8 @@ public final class MediaFrameReassembler {
         assemblies.removeAll()
         missingFrames.removeAll()
         bufferedBytes = 0
-        awaitingDecode = nil
+        inFlightDecodes.removeAll()
+        completedDecodes.removeAll()
         gapStartedAt = nil
         return [.feedback(try! MediaFeedback(kind: .expired, header: header)), .recoveryRequired(header)]
     }

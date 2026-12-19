@@ -366,6 +366,7 @@ struct StaticFrameRefinement {
 struct TimeBudgetFrameDropper {
     static let standardFrameRates = [30, 60, 90, 120, 144, 240]
     private(set) var lastSubmittedAt: TimeInterval?
+    private(set) var lastSubmittedSampleSeconds: TimeInterval?
 
     static func normalizedFramesPerSecond(_ fps: Int) -> Int {
         let clamped = max(1, fps)
@@ -388,33 +389,42 @@ struct TimeBudgetFrameDropper {
         }
     }
 
-    func retryDelay(at now: TimeInterval, framesPerSecond: Int, forceKeyFrame: Bool, isRefinement: Bool) -> TimeInterval? {
+    func retryDelay(at now: TimeInterval, sampleSeconds: TimeInterval? = nil,
+                    framesPerSecond: Int, forceKeyFrame: Bool, isRefinement: Bool) -> TimeInterval? {
         guard now.isFinite, !forceKeyFrame, !isRefinement,
               let last = lastSubmittedAt, now >= last else { return nil }
         let interval = Self.minimumInterval(framesPerSecond: framesPerSecond)
         let elapsed = now - last
         guard elapsed + 0.000_5 < interval else { return nil }
+        if let sampleSeconds, sampleSeconds.isFinite,
+           let lastSample = lastSubmittedSampleSeconds, sampleSeconds > lastSample,
+           sampleSeconds - lastSample + 0.000_5 >= interval, elapsed >= interval * 0.5 {
+            return nil
+        }
         return max(0.001, interval - elapsed)
     }
 
-    mutating func recordSubmission(at now: TimeInterval, isRefinement: Bool) {
+    mutating func recordSubmission(at now: TimeInterval, sampleSeconds: TimeInterval? = nil, isRefinement: Bool) {
         if !isRefinement, now.isFinite {
             lastSubmittedAt = now
+            lastSubmittedSampleSeconds = sampleSeconds?.isFinite == true ? sampleSeconds : nil
         }
     }
 
-    mutating func shouldSubmit(at now: TimeInterval, framesPerSecond: Int, forceKeyFrame: Bool,
+    mutating func shouldSubmit(at now: TimeInterval, sampleSeconds: TimeInterval? = nil,
+                               framesPerSecond: Int, forceKeyFrame: Bool,
                                isRefinement: Bool) -> (allow: Bool, retryAfter: TimeInterval?) {
-        if let delay = retryDelay(at: now, framesPerSecond: framesPerSecond,
+        if let delay = retryDelay(at: now, sampleSeconds: sampleSeconds, framesPerSecond: framesPerSecond,
                                   forceKeyFrame: forceKeyFrame, isRefinement: isRefinement) {
             return (false, delay)
         }
-        recordSubmission(at: now, isRefinement: isRefinement)
+        recordSubmission(at: now, sampleSeconds: sampleSeconds, isRefinement: isRefinement)
         return (true, nil)
     }
 
     mutating func reset() {
         lastSubmittedAt = nil
+        lastSubmittedSampleSeconds = nil
     }
 }
 
@@ -2596,7 +2606,9 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             armRefinementTimer()
             return
         }
-        if let delay = frameDropper.retryDelay(at: now, framesPerSecond: currentSettings.framesPerSecond,
+        let sampleSeconds = !retryingLastCapture && latest.1.isNumeric ? latest.1.seconds : nil
+        if let delay = frameDropper.retryDelay(at: now, sampleSeconds: sampleSeconds,
+                                               framesPerSecond: currentSettings.framesPerSecond,
                                                forceKeyFrame: frameFlow.forceKeyFrame || frameFlow.mediaHold,
                                                isRefinement: latestIsRefinement) {
             armFramePacingTimer(after: delay)
@@ -2615,7 +2627,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             return
         }
         if retryingLastCapture { lastCaptureRetry.submitted() }
-        frameDropper.recordSubmission(at: now, isRefinement: latestIsRefinement)
+        frameDropper.recordSubmission(at: now, sampleSeconds: sampleSeconds, isRefinement: latestIsRefinement)
         let submittedRefinementPass = latestIsRefinement ? latestRefinementPass : nil
         self.latest = nil
         latestIsRefinement = false

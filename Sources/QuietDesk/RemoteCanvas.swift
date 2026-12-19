@@ -427,6 +427,8 @@ final class RemoteCanvas: NSView {
     private let videoLayer: AVSampleBufferDisplayLayer
     private var displayLink: CADisplayLink?
     private var lastPresentedAt: TimeInterval = 0
+    private typealias StagedPresentation = (frame: CVPixelBuffer, sampleBuffer: CMSampleBuffer?, decodedAt: PerformanceDiagnostics.Token?, sequence: UInt32?, codec: VideoCodec?, stagedAt: TimeInterval)
+    private var stagedPresentation: StagedPresentation?
     private var decoder: MediaCanvasDecoding = VideoDecoder()
     private var mailbox = LatestFrameMailbox()
     private var formatCache = VideoDisplayFormatCache()
@@ -952,7 +954,7 @@ final class RemoteCanvas: NSView {
         updateLayerFrame()
         updateAnnotationLayers()
         updateAnnotationReadiness()
-        if videoLayer.status == .failed || displayedFrame == nil || mailbox.hasPendingFrame {
+        if videoLayer.status == .failed || displayedFrame == nil || (stagedPresentation == nil && mailbox.hasPendingFrame) {
             showLatestFrame()
         }
         let currentPictureRect = pictureRect
@@ -1319,6 +1321,7 @@ final class RemoteCanvas: NSView {
         mediaReceiver = nil
         decoder.stop()
         mailbox.stopDiagnostics()
+        stagedPresentation = nil
         cancelDisplayReadiness()
         decoder = makeDecoder(diagnostics)
         mailbox = LatestFrameMailbox(diagnostics: diagnostics)
@@ -1375,6 +1378,7 @@ final class RemoteCanvas: NSView {
             if self.mailbox !== inbox {
                 self.decoder.stop()
                 self.mailbox.stopDiagnostics()
+                self.stagedPresentation = nil
                 self.cancelDisplayReadiness()
                 self.screenshotCandidates.removeAll()
                 self.videoLayer.flush()
@@ -1391,10 +1395,19 @@ final class RemoteCanvas: NSView {
     }
 
     private func ensureDisplayLink() -> CADisplayLink? {
-        if let displayLink { return displayLink }
+        let maxFPS = max(60, window?.screen?.maximumFramesPerSecond ?? 60)
+        if let displayLink {
+            if maxFPS > 60 {
+                displayLink.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: Float(maxFPS), preferred: Float(maxFPS))
+            }
+            return displayLink
+        }
         guard window != nil else { return nil }
         let target = DisplayLinkTarget(self)
         let link = self.displayLink(target: target, selector: #selector(DisplayLinkTarget.step(_:)))
+        if maxFPS > 60 {
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: Float(maxFPS), preferred: Float(maxFPS))
+        }
         link.isPaused = true
         link.add(to: .main, forMode: .common)
         displayLink = link
@@ -1403,7 +1416,7 @@ final class RemoteCanvas: NSView {
 
     fileprivate func displayLinkFired(_ link: CADisplayLink) {
         updateAnnotationReadiness()
-        guard mailbox.hasPendingFrame else {
+        guard stagedPresentation != nil || mailbox.hasPendingFrame else {
             link.isPaused = !waitingForAnnotationPresentation
             return
         }
@@ -1417,11 +1430,15 @@ final class RemoteCanvas: NSView {
         }
         let maxFPS = max(60, window.screen?.maximumFramesPerSecond ?? 60)
         let vsyncInterval = 1.0 / Double(maxFPS)
-        if SessionClock.uptime - lastPresentedAt >= vsyncInterval * 0.75 {
+        let now = SessionClock.uptime
+        if stagedPresentation == nil, now - lastPresentedAt >= vsyncInterval * 0.85 {
             showLatestFrame()
             return
         }
         if let link = ensureDisplayLink() {
+            if stagedPresentation == nil, let next = mailbox.takeSampleWithTiming() {
+                stagedPresentation = (next.frame, next.sampleBuffer, next.decodedAt, next.sequence, next.codec, now)
+            }
             link.isPaused = false
         } else {
             showLatestFrame()
@@ -1450,11 +1467,32 @@ final class RemoteCanvas: NSView {
             return
         }
         cancelDisplayReadiness()
-        guard let received = mailbox.takeSampleWithTiming() else {
-            displayLink?.isPaused = true
+        let now = SessionClock.uptime
+        let maxFPS = max(60, window?.screen?.maximumFramesPerSecond ?? 60)
+        let vsyncInterval = 1.0 / Double(maxFPS)
+        let received: (frame: CVPixelBuffer, sampleBuffer: CMSampleBuffer?, decodedAt: PerformanceDiagnostics.Token?, sequence: UInt32?, codec: VideoCodec?)
+        if let staged = stagedPresentation {
+            stagedPresentation = nil
+            if now - staged.stagedAt > vsyncInterval * 1.6, let newer = mailbox.takeSampleWithTiming() {
+                diagnostics?.recordValue(.displayReplaced, 1)
+                received = newer
+            } else {
+                received = (staged.frame, staged.sampleBuffer, staged.decodedAt, staged.sequence, staged.codec)
+            }
+        } else if let latest = mailbox.takeSampleWithTiming() {
+            received = latest
+        } else {
+            displayLink?.isPaused = !waitingForAnnotationPresentation
             return
         }
-        if !mailbox.hasPendingFrame { displayLink?.isPaused = true }
+        if stagedPresentation == nil, mailbox.hasPendingFrame,
+           let window, window.isVisible, window.occlusionState.contains(.visible),
+           let next = mailbox.takeSampleWithTiming() {
+            stagedPresentation = (next.frame, next.sampleBuffer, next.decodedAt, next.sequence, next.codec, now)
+            ensureDisplayLink()?.isPaused = false
+        } else if stagedPresentation == nil, !mailbox.hasPendingFrame {
+            displayLink?.isPaused = !waitingForAnnotationPresentation
+        }
         let enqueueStarted = diagnostics?.start()
         guard let input = received.sampleBuffer ?? formatCache.sampleBuffer(for: received.frame) else { return }
         let hdr = VideoColorProfile.isPQDecoded(received.frame)
@@ -1505,6 +1543,7 @@ final class RemoteCanvas: NSView {
         displayLink?.invalidate()
         displayLink = nil
         lastPresentedAt = 0
+        stagedPresentation = nil
         disengageRelativeMouseCapture()
         cancelPointerMoves()
         activeScroll = nil

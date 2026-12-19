@@ -2676,6 +2676,14 @@ private struct VideoPipelineChecks {
             let onTime = dropper.shouldSubmit(at: 1.021, framesPerSecond: 60, forceKeyFrame: false, isRefinement: false)
             try require(onTime.allow && onTime.retryAfter == nil,
                         "Frame arriving after the 85% budget interval should be allowed")
+
+            var ptsDropper = TimeBudgetFrameDropper()
+            let ptsFirst = ptsDropper.shouldSubmit(at: 2.003, sampleSeconds: 2.000_00, framesPerSecond: 60,
+                                                   forceKeyFrame: false, isRefinement: false)
+            let ptsJittered = ptsDropper.shouldSubmit(at: 2.016, sampleSeconds: 2.016_67, framesPerSecond: 60,
+                                                      forceKeyFrame: false, isRefinement: false)
+            try require(ptsFirst.allow && ptsJittered.allow && ptsJittered.retryAfter == nil,
+                        "Hardware VSync capture with 16.67 ms PTS delta was falsely held due to queue jitter")
         }
 
         run("ScreenStreamer 4:4:4 configuration selects BGRA without YCbCr colorMatrix and tracks progressive refinement passes") {
