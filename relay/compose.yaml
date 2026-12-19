@@ -25,6 +25,7 @@ services:
     ports:
       - "${QUIETDESK_RELAY_PORT:-7443}:7443/tcp"
       - "${QUIETDESK_RELAY_PORT:-7443}:7443/udp"
+      - "${QUIETDESK_RELAY_PROBE_PORT:-7444}:7444/udp"
     volumes:
       - state:/var/lib/quietdesk-relay
       - tls:/etc/quietdesk-relay:ro

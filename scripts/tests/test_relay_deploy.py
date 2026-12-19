@@ -35,6 +35,12 @@ if os.environ.get('QUIETDESK_DOCKER_TEST_FAIL') in arguments:
     sys.exit(42)
 if os.environ.get('QUIETDESK_DOCKER_TEST_TICKET_ONLY') == '1' and 'exec' in arguments:
     sys.exit(1)
+if 'ps' in arguments and os.environ.get("FIXTURE_BUSY"):
+    print("container")
+if 'exec' in arguments and os.environ.get("FIXTURE_BUSY"):
+    print('{"activeTunnels":1,"datagramSessions":0,"pendingTunnels":0}')
+if 'up' in arguments:
+    Path(os.environ['QUIETDESK_DOCKER_TEST_LOG'] + ".ports").write_text(os.environ.get("QUIETDESK_RELAY_PROBE_PORT", ""))
 if 'run' in arguments:
     Path(os.environ['QUIETDESK_DOCKER_TEST_ARCHIVE']).write_bytes(sys.stdin.buffer.read())
 """)
@@ -71,6 +77,15 @@ if 'run' in arguments:
         self.assertTrue(all("compose.yaml" not in call for call in calls))
         self.assertEqual({path.name for path in self.deployment.iterdir()}, {"deploy.sh", "compose.image.yaml"})
         self.assertEqual(list((self.root / "work").iterdir()), [])
+
+    def test_custom_port_and_busy_upgrade(self):
+        self.environment["QUIETDESK_RELAY_PORT"] = "9009"
+        self.deploy("--ip", "192.0.2.10")
+        self.assertEqual(Path(str(self.log)+".ports").read_text(), "9010")
+        self.log.unlink()
+        self.environment["FIXTURE_BUSY"] = "1"
+        _, calls = self.deploy("--ip", "192.0.2.10", success=False)
+        self.assertFalse(any("up" in c or "run" in c for c in calls))
 
     def test_source_default_remains_build_and_explicit_pull_uses_image_configuration(self):
         shutil.copy2(ROOT / "relay/compose.yaml", self.deployment / "compose.yaml")

@@ -104,9 +104,51 @@ if [ "$#" -gt 0 ]; then
 fi
 
 cd "$deployment"
-compose() { docker compose -f "$configuration" "$@"; }
+compose() {
+    if [ -f "$staging/single-port.yaml" ]; then
+        docker compose -f "$configuration" -f "$staging/single-port.yaml" "$@"
+    else
+        docker compose -f "$configuration" "$@"
+    fi
+}
 docker compose version >/dev/null
 docker info >/dev/null
+# Resolve the same .env interpolation as Compose. Do not source the file or print
+# other environment values. External ports must preserve the advertised offset.
+port="${QUIETDESK_RELAY_PORT:-}"
+if [ -z "$port" ]; then
+    port="$(compose config --environment | sed -n 's/^QUIETDESK_RELAY_PORT=//p' | tail -1)"
+fi
+port="${port:-7443}"
+case "$port" in *[!0-9]*) echo 'Invalid primary port.' >&2; exit 1 ;; esac
+port="$(printf '%s' "$port" | sed 's/^0*//')"
+[ -n "$port" ] && [ "${#port}" -le 5 ] && [ "$port" -le 65535 ] || { echo 'Invalid primary port.' >&2; exit 1; }
+export QUIETDESK_RELAY_PORT="$port"
+if [ "$port" = 65535 ]; then
+    printf '%s\n' 'services:' '  relay:' '    ports: !override ["65535:7443/tcp", "65535:7443/udp"]' > "$staging/single-port.yaml"
+else
+    export QUIETDESK_RELAY_PROBE_PORT="$((port+1))"
+fi
+
+ensure_idle() {
+    running="$(compose ps -q --status running relay)"
+    [ -n "$running" ] || return 0
+    health="$(docker exec "$running" wget -q -T 3 -O - http://127.0.0.1:9091/healthz)"
+    for field in activeTunnels pendingTunnels datagramSessions; do
+        printf '%s\n' "$health" | grep -Eq '"'"$field"'"[[:space:]]*:[[:space:]]*0[[:space:]]*[,}]' ||
+            { echo 'Relay busy or health unknown. Retry when idle.' >&2; exit 1; }
+    done
+    if [ "$port" -lt 65535 ]; then
+        mapped="$(docker inspect -f '{{range index .HostConfig.PortBindings "7444/udp"}}{{.HostIp}}:{{.HostPort}}{{end}}' "$running")"
+        if [ -n "$mapped" ] && [ "$mapped" != ":$((port+1))" ]; then
+            echo 'Custom auxiliary UDP binding detected. Original deployment retained.' >&2; exit 1
+        fi
+        if [ -z "$mapped" ] && command -v ss >/dev/null && [ -n "$(ss -H -lun "sport = :$((port+1))" 2>/dev/null)" ]; then
+            echo 'Auxiliary UDP port is occupied. Original deployment retained.' >&2; exit 1
+        fi
+    fi
+}
+ensure_idle
 if [ "$pull" = true ]; then
     compose pull relay
 else
@@ -120,6 +162,7 @@ if [ -n "$ticket_file" ]; then
 fi
 if [ -n "$ip" ]; then set -- "$@" --ip "$ip"; fi
 compose run --rm --no-deps --pull never -T "$provision" "$@" < "${archive:-/dev/null}"
+ensure_idle
 compose up -d --no-build --pull never --force-recreate --wait --wait-timeout 60 relay
 if compose exec -T relay test -r /var/lib/quietdesk-relay/access.key; then
     echo 'Relay is healthy. Retrieve the access key privately with:'
