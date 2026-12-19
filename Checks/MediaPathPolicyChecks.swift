@@ -793,6 +793,47 @@ func runMediaPathPolicyChecks() {
         try check(quality.preferred == .highest, "Confirmation persisted an automatic reduction")
     }
 
+    run("Initial relay ceilings leave only the actual startup request to confirm across 120 saved preferences") {
+        let host = StreamSettings.automaticDefault
+        for ticket in [0, 2000, 5000, 10000, 15000] {
+            let limit = ticket == 0 ? nil : RelayTicketRateLimit.safeVideoMegabits(forTicketKbps: ticket)
+            for edge in [1920, 3840] {
+                for fps in [30, 60, 120] {
+                    for rate in [5, 12, 30, 60] {
+                        let saved = StreamSettings(longestEdge: edge, framesPerSecond: fps, megabits: rate)
+                        var policy = ViewerQualityPolicy(preferred: saved)
+                        let choice = policy.settingsForConnection(hostDefault: host, defaultIsAutomatic: true,
+                            supportsExtended: true, supportsHighRefresh: true, supportsHigherFrameRate: true)
+                        var tuning = try VideoTuningSession(applied: .init(settings: host, width: 1920, height: 1080),
+                                                           preferred: choice, supportsInPlaceBitrate: true)
+                        var quality = try MediaQualityPolicy(hostDefault: host, preferred: choice, applied: host,
+                            bitRates: StreamSettings.adaptiveBitRates, appliedSize: (1920, 1080),
+                            initialRouteBitrateLimit: limit, now: 0)
+                        let start = quality.startingSettings(maximumMegabits: MediaQualityPolicy.relayStartingMegabits)
+                        try check(quality.pending == nil && start.megabits <= (limit ?? 15), "Unsent startup adjustment")
+                        try tuning.choose(start)
+                        guard let request = tuning.initialConfirmationRequest() else { throw CheckFailure("No startup request") }
+                        let (width, height) = request.settings.dimensions(width: 3840, height: 2160)
+                        let reply = StreamSettingsResult(id: request.id, state: .init(settings: request.settings,
+                                                                                    width: width, height: height))
+                        guard let sent = try tuning.completeRequest(reply) else { throw CheckFailure("No startup reply") }
+                        quality.receiveSettingsResult(reply, for: sent.settings, now: 0.1)
+                        try check(tuning.pending == nil && quality.pending == nil && quality.preferred == choice,
+                                  "Startup left a stale request or displaced the saved choice")
+                        if start.megabits > 1 {
+                            let severe = sample(frames: 15, loss: 0.15, jitter: 55, queue: 150, delivery: 600,
+                                                received: 1, roundTrip: 350)
+                            for second in 1...30 where quality.pending == nil {
+                                _ = quality.observe(severe, now: Double(second))
+                            }
+                            try check((quality.pending?.megabits ?? rate) < start.megabits, "Congestion could not lower \(start)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     run("A matched quality reply with a host clamp lets congestion adaptation continue") {
         let limit = StreamSettings(longestEdge: 2560, framesPerSecond: 60, megabits: 30)
         let requested = StreamSettings(longestEdge: 3840, framesPerSecond: 60, megabits: 100)

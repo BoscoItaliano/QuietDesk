@@ -922,7 +922,8 @@ public struct MediaQualityPolicy: Sendable {
     public init(hostDefault: StreamSettings, preferred: StreamSettings? = nil, applied: StreamSettings? = nil,
                 sourceLongestEdge: Int? = nil, bitRates: [Int] = StreamSettings.bitRates,
                 appliedSize: (width: Int, height: Int)? = nil, sustained: SustainedVideoSize? = nil,
-                choosesTrueColor: Bool = false, prefersSharpness: Bool = false, now: TimeInterval) throws {
+                choosesTrueColor: Bool = false, prefersSharpness: Bool = false,
+                initialRouteBitrateLimit: Int? = nil, now: TimeInterval) throws {
         try hostDefault.validateControlValues()
         if let preferred { try preferred.validateControlValues() }
         if let applied { try applied.validateControlValues() }
@@ -936,6 +937,9 @@ public struct MediaQualityPolicy: Sendable {
         self.sourceLongestEdge = sourceLongestEdge.flatMap { (2...8192).contains($0) ? $0 : nil }
         lastNow = now.isFinite ? now : 0
         lastObservationAt = lastNow; lastChangeAt = lastNow
+        // The first request is selected from the saved preference, not the host's
+        // current stream. Installing the ceiling must not register a second request.
+        routeBitrateLimit = normalizedRouteLimit(initialRouteBitrateLimit)
         if let appliedSize { learn(appliedSize, for: effective) }
         self.prefersSharpness = prefersSharpness
         if let sustained, sustained.sharpnessFirst == prefersSharpness { resume(from: sustained, choosesTrueColor: choosesTrueColor) }
@@ -998,13 +1002,15 @@ public struct MediaQualityPolicy: Sendable {
         return start
     }
 
+    private func normalizedRouteLimit(_ megabits: Int?) -> Int? {
+        guard let megabits, megabits > 0 else { return nil }
+        return bitRates.last(where: { $0 <= megabits }) ?? bitRates.first
+    }
+
     @discardableResult
     public mutating func setRouteBitrateLimit(_ megabits: Int?, now: TimeInterval) -> StreamSettings? {
         guard accept(now) else { return nil }
-        let normalized = megabits.flatMap { limit -> Int? in
-            guard limit > 0 else { return nil }
-            return bitRates.last(where: { $0 <= limit }) ?? bitRates.first
-        }
+        let normalized = normalizedRouteLimit(megabits)
         guard normalized != routeBitrateLimit else { return nil }
         routeBitrateLimit = normalized
         lossProbe = nil

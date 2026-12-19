@@ -6259,9 +6259,8 @@ final class DeskModel: ObservableObject, Identifiable {
                                                    appliedSize: activeVideoState.map { ($0.width, $0.height) },
                                                    sustained: sustained, choosesTrueColor: videoTuning?.desiredChroma == .yuv444,
                                                    prefersSharpness: videoPrefersSharpness,
+                                                   initialRouteBitrateLimit: activeRelayTicketBitrateLimit(for: viewer, ladder: bitRates),
                                                    now: SessionClock.now)
-        _ = viewer.mediaQuality?.setRouteBitrateLimit(activeRelayTicketBitrateLimit(for: viewer, ladder: bitRates),
-                                                      now: SessionClock.now)
         channel.configureMedia { [weak media] in media?.receive($0) ?? false }
         channel.configureReliableData { [weak media] in media?.sendReliableData($0) }
         renderer.reportDecodeTime { [weak media] milliseconds in media?.recordComputeTiming(decodeMilliseconds: milliseconds) }
