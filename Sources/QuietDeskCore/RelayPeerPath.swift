@@ -401,6 +401,12 @@ public final class RelayPeerAgent {
     public private(set) var selected: RelayPeerAddress?
     public private(set) var directRoundTrip: TimeInterval?
     public private(set) var relayRoundTrip: TimeInterval?
+    public var isSelectedPrivateLAN: Bool {
+        guard case .direct(.host) = state, let selected,
+              IPv4Address(selected.host)?.isPrivateLAN == true,
+              let rtt = directRoundTrip else { return false }
+        return rtt <= 0.05
+    }
     private let timing: Timing
     private let leaseID: Data
     private let sendKey: SymmetricKey
@@ -421,6 +427,7 @@ public final class RelayPeerAgent {
     private var lastRelayProbe: TimeInterval = -.infinity
     private var candidatesChanged: TimeInterval = -.infinity
     private var degradedSince: TimeInterval?
+    private var mediaLossSample: (loss: Double, at: TimeInterval)?
     private var directSamples: [Bool] = []
     private var relaySamples: [Bool] = []
     private var directSequence: UInt64 = 0
@@ -482,6 +489,7 @@ public final class RelayPeerAgent {
         let previous = mode
         mode = newMode
         degradedSince = nil
+        mediaLossSample = nil
         if newMode == .off {
             let actions = releaseNotice()
             pending.removeAll()
@@ -512,6 +520,15 @@ public final class RelayPeerAgent {
         if side == 1 { selected = nil; phase = .idle(next: nil); return setState(.relay) }
         if case .direct(let since) = phase { return lost(now, since: since) }
         return []
+    }
+
+    public func observeMediaLoss(_ loss: Double?, now: TimeInterval) {
+        guard side == 0, now.isFinite else { return }
+        if case .direct = phase, let loss, loss.isFinite, (0...1).contains(loss) {
+            mediaLossSample = (loss, now)
+        } else {
+            mediaLossSample = nil
+        }
     }
 
     public func sealData(_ payload: Data) -> (Data, RelayPeerAddress)? {
@@ -585,7 +602,7 @@ public final class RelayPeerAgent {
             guard side == 0, source != nil, case .nominating(let target, let kind, let id, _, _) = phase,
                   Self.transaction(payload) == id else { return (nil, []) }
             selected = target; phase = .direct(since: now)
-            lastDirectReceive = now; lastKeepalive = now; lastRenominate = now; degradedSince = nil; directSamples.removeAll()
+            lastDirectReceive = now; lastKeepalive = now; lastRenominate = now; degradedSince = nil; mediaLossSample = nil; directSamples.removeAll()
             directRoundTrip = remotes.first { $0.address == target }?.roundTrip
             return (nil, setState(.direct(kind)))
         case .release:
@@ -664,7 +681,7 @@ public final class RelayPeerAgent {
             }
             if mode == .automatic, degraded(now) {
                 actions += releaseNotice()
-                self.selected = nil; phase = .relayPreferred(until: now + timing.reevaluate)
+                self.selected = nil; mediaLossSample = nil; phase = .relayPreferred(until: now + timing.reevaluate)
                 actions += setState(.relayFaster)
             }
             return actions
@@ -683,7 +700,7 @@ public final class RelayPeerAgent {
     }
 
     private func fail(_ now: TimeInterval) -> [Action] {
-        selected = nil; failures += 1
+        selected = nil; mediaLossSample = nil; failures += 1
         phase = .idle(next: now + timing.retry[min(failures - 1, timing.retry.count - 1)])
         return setState(.unreachable)
     }
@@ -693,7 +710,7 @@ public final class RelayPeerAgent {
         let actions = releaseNotice()
         if now - since >= timing.stableReset { failures = 0 }
         if now - candidatesChanged < 10 {
-            selected = nil; phase = .idle(next: now + 1)
+            selected = nil; mediaLossSample = nil; phase = .idle(next: now + 1)
             return actions + setState(.unreachable)
         }
         return actions + fail(now)
@@ -702,8 +719,10 @@ public final class RelayPeerAgent {
     private func degraded(_ now: TimeInterval) -> Bool {
         guard let direct = directRoundTrip, let relay = relayRoundTrip else { degradedSince = nil; return false }
         let directLoss = Self.loss(directSamples), relayLoss = Self.loss(relaySamples)
-        let lossy = directSamples.count >= 10 && relaySamples.count >= 5 && directLoss >= 0.1 && directLoss > relayLoss + 0.05
-        guard Self.slower(direct, than: relay) || lossy else { degradedSince = nil; return false }
+        let probeLossy = directSamples.count >= 10 && relaySamples.count >= 5 && directLoss >= 0.1 && directLoss > relayLoss + 0.05
+        let mediaLoss = mediaLossSample.flatMap { now - $0.at <= 3 ? $0.loss : nil } ?? 0
+        let mediaLossy = relaySamples.count >= 5 && mediaLoss >= 0.08 && mediaLoss > relayLoss + 0.05
+        guard Self.slower(direct, than: relay) || probeLossy || mediaLossy else { degradedSince = nil; return false }
         let since = degradedSince ?? now
         degradedSince = since
         return now - since >= timing.degradedFor
@@ -1326,6 +1345,13 @@ final class RelayAssistedPipe {
         guard !closed, secret.count == 32 else { return }
         self.secret = secret
         activateIfAllowed()
+    }
+
+    var isSelectedPrivateLAN: Bool { agent?.isSelectedPrivateLAN == true }
+
+    func observeMediaLoss(_ loss: Double?) {
+        guard !closed else { return }
+        agent?.observeMediaLoss(loss, now: SessionClock.now)
     }
 
     func receivePeerCandidates(_ candidates: [RelayCandidate]) {

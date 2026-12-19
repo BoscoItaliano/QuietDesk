@@ -6354,6 +6354,11 @@ final class DeskModel: ObservableObject, Identifiable {
         media.onSample = { [weak self, weak viewer] sample in
             DispatchQueue.main.async {
                 guard let self, let viewer, self.viewerSession === viewer else { return }
+                if case .direct = self.peerPathState {
+                    (viewer.mediaRelayBridge ?? viewer.relayBridge)?.observeMediaLoss(sample.measuredLoss)
+                } else {
+                    (viewer.mediaRelayBridge ?? viewer.relayBridge)?.observeMediaLoss(nil)
+                }
                 self.portMappings.observeVideo(sample)
                 guard let next = viewer.mediaQuality?.observe(sample, now: SessionClock.now) else { return }
                 self.applyAutomaticMediaSettings(next)
@@ -6499,9 +6504,32 @@ final class DeskModel: ObservableObject, Identifiable {
     // the direct path was nominated and confirmed, and returns as soon as video is back on the node.
     private func setPeerPath(_ state: RelayPeerPathState, role: DiagnosticLog.Role) {
         guard state != peerPathState else { return }
+        let wasDirect: Bool
+        if case .direct = peerPathState { wasDirect = true } else { wasDirect = false }
+        let isDirect: Bool
+        if case .direct = state { isDirect = true } else { isDirect = false }
         peerPathState = state
         connectionDiagnostics?.setPeerPath(state)
-        if role == .viewer { syncRelayTicketBitrateLimit(for: viewerSession) }
+        if role == .viewer {
+            let activeBridge = viewerSession.mediaRelayBridge ?? viewerSession.relayBridge
+            if wasDirect != isDirect {
+                viewerSession.media?.outerPeerPathChanged(direct: isDirect,
+                                                          localLAN: isDirect && activeBridge?.isDirectPrivateLAN == true)
+                let now = SessionClock.now
+                viewerSession.mediaQuality?.resetObservation(now: now)
+                if wasDirect && !isDirect && activeRouteBenchmarkOverride == nil {
+                    let routeMax = viewerSession.startingBitrateRoute.map {
+                        startingBitrates.maximum(route: $0, fallback: MediaQualityPolicy.relayStartingMegabits, now: now)
+                    } ?? MediaQualityPolicy.relayStartingMegabits
+                    if let clamped = viewerSession.mediaQuality?.clampAfterDirectFallback(maximumMegabits: routeMax, now: now) {
+                        applyAutomaticMediaSettings(clamped)
+                    }
+                }
+            }
+            syncRelayTicketBitrateLimit(for: viewerSession)
+        } else if wasDirect != isDirect {
+            hostSession.media?.outerPeerPathChanged(direct: isDirect)
+        }
         refreshRelayPeerStatus()
         if !mediaRouteValue.isEmpty {
             let status = Self.peerRouteLabel(mediaRouteValue, peerPath: state)

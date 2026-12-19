@@ -1015,6 +1015,21 @@ public struct MediaQualityPolicy: Sendable {
         return recommendReduction(next, adjustment: .network, now: now)
     }
 
+    @discardableResult
+    public mutating func clampAfterDirectFallback(maximumMegabits: Int, now: TimeInterval) -> StreamSettings? {
+        guard accept(now) else { return nil }
+        setLocalNetwork(false, now: now)
+        resetObservation(now: now)
+        guard pending == nil, maximumMegabits > 0 else { return nil }
+        let cap = min(upperBound.megabits, bitRates.last(where: { $0 <= maximumMegabits }) ?? bitRates.first ?? maximumMegabits)
+        guard effective.megabits > cap else { return nil }
+        var next = withinCeiling(effective)
+        next.megabits = min(next.megabits, cap)
+        next = readableSettings(from: next)
+        guard next != effective else { return nil }
+        return recommendReduction(next, adjustment: .network, now: now)
+    }
+
     private func readableSettings(from current: StreamSettings) -> StreamSettings {
         var next = current
         while Double(next.megabits) < megabits(Self.minimumBitsPerPixel, for: next) {

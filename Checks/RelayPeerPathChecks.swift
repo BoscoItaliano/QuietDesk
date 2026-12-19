@@ -568,6 +568,16 @@ func runRelayPeerPathChecks() {
         network.run(for: 4)
         try check(network.viewer.agent.state == .relayFaster && network.host.agent.selected == nil && !network.sendVideo(Data([23])),
                   "A persistently slower direct path kept carrying video: \(network.viewer.states)")
+
+        let mediaLossNet = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .portRestricted)
+        mediaLossNet.announce(); mediaLossNet.run(for: 6)
+        try check(mediaLossNet.bothDirect, "Direct path did not establish before media loss test")
+        for _ in 0..<12 {
+            mediaLossNet.viewer.agent.observeMediaLoss(0.10, now: mediaLossNet.now)
+            mediaLossNet.run(for: 0.5)
+        }
+        try check(mediaLossNet.viewer.agent.state == .relayFaster && mediaLossNet.host.agent.selected == nil,
+                  "Sustained video fragment loss on P2P did not fall back to clean relay: \(mediaLossNet.viewer.states)")
     }
     run("A dead direct path falls back to the warm relay within a second and retries later") {
         let network = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .portRestricted)

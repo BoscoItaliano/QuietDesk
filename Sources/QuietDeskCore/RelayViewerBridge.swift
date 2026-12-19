@@ -62,9 +62,11 @@ public final class RelayViewerBridge: @unchecked Sendable {
     private var pendingDatagrams: [Data] = []
     private let failureLock = NSLock()
     private var datagramsReady = false
+    private var directPrivateLAN = false
     private var latestTicketKbps: Int?
     /// The published loopback port may be TCP-only after a bind failure or a proxy requirement.
     public var datagramsAvailable: Bool { failureLock.withLock { datagramsReady } }
+    public var isDirectPrivateLAN: Bool { failureLock.withLock { directPrivateLAN } }
     public var ticketRateLimitKbps: Int? { failureLock.withLock { latestTicketKbps } }
     private var failure: Error?
     private var serviceSetupFailure = false
@@ -179,12 +181,21 @@ public final class RelayViewerBridge: @unchecked Sendable {
         }
     }
 
+    public func observeMediaLoss(_ loss: Double?) {
+        queue.async { [self] in
+            guard !stopped else { return }
+            datagramPipe?.observeMediaLoss(loss)
+        }
+    }
+
     private func matchesDatagramEndpoint(_ endpoint: NWEndpoint) -> Bool {
         guard let port = RelayHostRegistration.loopbackPort(of: endpoint) else { return false }
         return udpListener?.port?.rawValue == port
     }
 
     private func reportPeerPath(_ state: RelayPeerPathState) {
+        let lan = datagramPipe?.isSelectedPrivateLAN == true
+        failureLock.withLock { directPrivateLAN = lan }
         guard state != peerPath else { return }
         peerPath = state; onPeerPath?(state)
     }

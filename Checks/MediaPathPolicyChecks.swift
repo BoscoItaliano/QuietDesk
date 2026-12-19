@@ -1979,6 +1979,19 @@ func runMediaPathPolicyChecks() {
         }
         try check(cappedPolicy.setRouteBitrateLimit(nil, now: 25) == nil && cappedPolicy.upperBound.megabits == 30,
                   "Lifting relay cap on P2P direct path did not restore upperBound")
+
+        var p2pPolicy = try MediaQualityPolicy(
+            hostDefault: StreamSettings(longestEdge: 3840, framesPerSecond: 120, megabits: 80),
+            preferred: StreamSettings(longestEdge: 3840, framesPerSecond: 120, megabits: 80),
+            applied: StreamSettings(longestEdge: 3840, framesPerSecond: 120, megabits: 80),
+            bitRates: StreamSettings.adaptiveBitRates,
+            appliedSize: (3840, 2160),
+            now: 30
+        )
+        p2pPolicy.setLocalNetwork(true, now: 30.1)
+        let fallbackSettings = p2pPolicy.clampAfterDirectFallback(maximumMegabits: MediaQualityPolicy.relayStartingMegabits, now: 40)
+        try check(fallbackSettings?.megabits == 15 && fallbackSettings?.framesPerSecond == 90 && !p2pPolicy.isLocalNetwork,
+                  "Falling back from high-rate P2P to relay did not clamp bitrate to safe relay start: \(String(describing: fallbackSettings))")
     }
 
     run("Degraded desktop sessions escape low-resolution bitrate deadlocks, classify non-LAN hosts and give encoder burst headroom") {

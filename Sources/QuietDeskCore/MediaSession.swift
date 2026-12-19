@@ -331,6 +331,8 @@ public final class MediaSession: @unchecked Sendable {
     private var reliableFailureNotified = false
     private var hostAssist: ((Data) -> Void)?
     private var udpRelayed = false
+    private var udpDirectPeer = false
+    private var udpDirectLocalLAN = false
     private var settings: StreamSettings
     private var stopped = false
     private var started = false
@@ -808,11 +810,42 @@ public final class MediaSession: @unchecked Sendable {
             self.alternateEndpoint = nil; self.alternateProbePending = false; self.alternateRequested = false
             guard usingAlternate else { return }
             self.udpVerified = false; self.receivedChallenge = false; self.challenges.clear()
+            self.udpDirectPeer = false; self.udpDirectLocalLAN = false
             self.observedDeliveryRoundTrip = nil
             self.refreshInteractiveDatagramAvailability()
             self.udpJitter.reset()
             self.udpPeer?.close("中继媒体路径已关闭")
             self.clearDatagrams()
+        }
+    }
+
+    public func outerPeerPathChanged(direct: Bool, localLAN: Bool = false) {
+        queue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            let normalizedLAN = direct && localLAN
+            guard self.udpDirectPeer != direct || self.udpDirectLocalLAN != normalizedLAN else { return }
+            self.udpDirectPeer = direct
+            self.udpDirectLocalLAN = normalizedLAN
+            self.observedDeliveryRoundTrip = nil
+            self.deliveryEstimator.reset()
+            self.deliverySentAt.removeAll()
+            self.udpJitter.reset()
+            self.datagramTrend = MediaDatagramTrend()
+            self.lowRatePacing = LowRateUDPPacing()
+            self.lossWindow.reset()
+            self.sampleSettledFragments = 0
+            self.sampleLostFragments = 0
+            self.sampleWaitMilliseconds = 0
+            self.sampleDeliveryMilliseconds = nil
+            if self.side == .viewer {
+                self.receiver?.updateLimits(self.bufferLimits)
+                _ = self.reportLocalNetwork()
+            } else {
+                self.refreshHostFrameWindow()
+            }
+            if self.udpPeer != nil, self.udpVerified, !self.paused, !self.configurationSuspended {
+                self.sendPing()
+            }
         }
     }
 
@@ -1428,6 +1461,7 @@ public final class MediaSession: @unchecked Sendable {
     private func installDatagram(_ peer: BoundedDatagramPeer, hostBinding: ((Data) -> Void)? = nil, start: Bool = true, release: @escaping () -> Void = {}) {
         lowRatePacing = LowRateUDPPacing()
         if side == .host { hostAssist = hostBinding; udpRelayed = hostBinding != nil }
+        udpDirectPeer = false; udpDirectLocalLAN = false
         retryRelayKeyframeAtTargetRate = false
         udpPeer = peer; udpVerified = false; receivedChallenge = false; challenges.clear(); lastPongAt = 0
         lastAnsweredChallengeAt = 0
@@ -2942,7 +2976,7 @@ public final class MediaSession: @unchecked Sendable {
 
     private func localNetworkClassification(_ path: Path) -> Bool? {
         switch path {
-        case .udp: return udpRelayed ? false : udpPeer?.localNetworkClassification
+        case .udp: return udpRelayed ? (udpDirectPeer && udpDirectLocalLAN) : udpPeer?.localNetworkClassification
         case .tcp: return initialDatagramRelayed ? false : videoPeer?.localNetworkClassification
         case .shared: return initialDatagramRelayed ? false : control.localNetworkClassification
         }
@@ -2961,6 +2995,7 @@ public final class MediaSession: @unchecked Sendable {
     private func retireDatagramPath() {
         let previous = udpPeer
         udpPeer = nil; udpVerified = false; receivedChallenge = false; challenges.clear(); lastPongAt = 0
+        udpDirectPeer = false; udpDirectLocalLAN = false
         observedDeliveryRoundTrip = nil
         refreshInteractiveDatagramAvailability()
         udpJitter.reset()
