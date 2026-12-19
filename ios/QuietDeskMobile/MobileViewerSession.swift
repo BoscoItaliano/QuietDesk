@@ -2266,10 +2266,10 @@ public final class MobileViewerSession: ObservableObject {
                             case .success(let pixelBuffer):
                                 let w = CVPixelBufferGetWidth(pixelBuffer)
                                 let h = CVPixelBufferGetHeight(pixelBuffer)
-                                guard frameMailbox.offer(pixelBuffer, stream: frame.header.stream, connectionToken: frameToken,
-                                                         frameID: frame.header.frameID)
-                                else { ack(false); return }
-                                ack(true)
+                                let offered = frameMailbox.offerDecoded(pixelBuffer, stream: frame.header.stream,
+                                                                        connectionToken: frameToken, frameID: frame.header.frameID)
+                                ack(offered.decodedSuccessfully)
+                                guard offered == .enqueued else { return }
                                 Task { @MainActor [weak self] in
                                     guard let self, self.attemptGeneration == generation else { return }
                                     self.didDecodeVideo(width: w, height: h, codec: frame.packet.codec, receivedAt: receivedAt)

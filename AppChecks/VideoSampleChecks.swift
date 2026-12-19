@@ -110,6 +110,31 @@ private struct VideoSampleChecks {
             catch { failed += 1; print("FAIL \(name): \(error)") }
         }
 
+        run("Mobile late decodes acknowledge their reference without replacing newer pixels or accepting an old connection") {
+            let mailbox = LatestMobileFrameMailbox()
+            let session = UUID()
+            let stream = MediaStreamID(sessionID: session, transportEpoch: 2, codecEpoch: 2)
+            let token = mailbox.activeConnectionToken
+            let older = try main10ColorChart(), newest = try main10ColorChart()
+            for id: UInt64 in [1, 4, 3, 2] {
+                let result = mailbox.offerDecoded(id == 4 ? newest : older, stream: stream, connectionToken: token, frameID: id)
+                try require(result.decodedSuccessfully && result == (id == 1 || id == 4 ? .enqueued : .superseded),
+                            "Mobile decode acknowledgement followed presentation order")
+            }
+            let shown = mailbox.takeLatest()
+            try require(shown?.generation == 2 && shown.map { CMSampleBufferGetImageBuffer($0.sample) === newest } == true,
+                        "A late decode displaced later pixels")
+            for retired in [MediaStreamID(sessionID: session, transportEpoch: 1, codecEpoch: 3),
+                            MediaStreamID(sessionID: session, transportEpoch: 2, codecEpoch: 1),
+                            MediaStreamID(sessionID: UUID(), transportEpoch: 3, codecEpoch: 3)] {
+                try require(!mailbox.offerDecoded(older, stream: retired, connectionToken: token, frameID: 5).decodedSuccessfully,
+                            "An unrelated stream was acknowledged")
+            }
+            mailbox.retireConnection()
+            try require(!mailbox.offerDecoded(older, stream: stream, connectionToken: token, frameID: 5).decodedSuccessfully
+                        && mailbox.takeLatest() == nil, "Retired connection published a frame")
+        }
+
         run("Main10 PQ chart keeps 10-bit samples and color through wire decode, tone maps to SDR and switches cleanly") {
             #if arch(arm64)
             try require(VideoEncoder.hardwareMain10PQAvailable && VideoDecoder.hardwareMain10PQAvailable,

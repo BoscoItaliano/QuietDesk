@@ -52,23 +52,35 @@ public final class LatestMobileFrameMailbox: @unchecked Sendable {
 
     public init() {}
 
+    enum OfferResult {
+        case enqueued, superseded, rejected
+        var decodedSuccessfully: Bool { self != .rejected }
+    }
+
     @discardableResult
     public func offer(_ pixelBuffer: CVPixelBuffer, stream: MediaStreamID? = nil,
                       connectionToken: UInt64? = nil, frameID: UInt64? = nil) -> Bool {
+        offerDecoded(pixelBuffer, stream: stream, connectionToken: connectionToken, frameID: frameID) == .enqueued
+    }
+
+    func offerDecoded(_ pixelBuffer: CVPixelBuffer, stream: MediaStreamID?,
+                      connectionToken: UInt64?, frameID: UInt64?) -> OfferResult {
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
         let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
 
         return lock.withLock {
-            if let connectionToken, connectionToken != self.connectionToken { return false }
+            if let connectionToken, connectionToken != self.connectionToken { return .rejected }
             if let stream, let previous = sampleStream {
-                guard stream.sessionID == previous.sessionID else { return false }
+                guard stream.sessionID == previous.sessionID else { return .rejected }
                 if stream == previous {
-                    if let frameID, let latestFrameID, frameID <= latestFrameID { return false }
+                    // A later prediction has already produced pixels. This older
+                    // decode remains a successful reference for the stream.
+                    if let frameID, let latestFrameID, frameID <= latestFrameID { return .superseded }
                 } else {
                     guard stream.transportEpoch > previous.transportEpoch
                         || (stream.transportEpoch == previous.transportEpoch && stream.codecEpoch > previous.codecEpoch)
-                    else { return false }
+                    else { return .rejected }
                 }
             }
             let description: CMVideoFormatDescription
@@ -83,7 +95,7 @@ public final class LatestMobileFrameMailbox: @unchecked Sendable {
                     imageBuffer: pixelBuffer,
                     formatDescriptionOut: &created
                 ) == noErr, let created else {
-                    return false
+                    return .rejected
                 }
                 formatCache = (width, height, pixelFormat, created)
                 description = created
@@ -105,7 +117,7 @@ public final class LatestMobileFrameMailbox: @unchecked Sendable {
                 sampleTiming: &timing,
                 sampleBufferOut: &sample
             ) == noErr, let sample else {
-                return false
+                return .rejected
             }
             if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: true),
                CFArrayGetCount(attachments) > 0 {
@@ -121,7 +133,7 @@ public final class LatestMobileFrameMailbox: @unchecked Sendable {
             latestFrameID = frameID
             latestDimensions = (width, height)
             generation &+= 1
-            return true
+            return .enqueued
         }
     }
 
