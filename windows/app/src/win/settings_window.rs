@@ -4,10 +4,12 @@ use super::settings::Settings;
 use super::workspace_style::{
     CaptionButton, FontRole, NavigationIcon, Surface, TextTone, Theme, caption_button_at, caption_button_rects, handle_nccalcsize, hit_test_custom_frame,
 };
+use std::cell::RefCell;
+use std::rc::Rc;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
@@ -41,6 +43,7 @@ impl SettingsTab {
     }
 }
 
+#[derive(Clone)]
 pub struct SettingsViewState {
     pub tab: SettingsTab,
     pub auto_launch: bool,
@@ -354,230 +357,333 @@ pub fn paint_settings_window(dc: HDC, client: RECT, theme: &Theme, state: &Setti
     }
 }
 
-/// Opens the standalone 4-tab Settings window bound to `Settings`.
-pub fn open_settings_window(owner: HWND, initial_tab: SettingsTab, settings: &mut Settings) {
-    struct State {
-        theme: Theme,
-        view: SettingsViewState,
-        hovered: Option<CaptionButton>,
-        running: bool,
-        changed: bool,
-    }
+struct SharedSettingsState {
+    view: SettingsViewState,
+    dirty: bool,
+}
 
-    fn hit_toggle(rect: RECT, pt: POINT) -> bool {
-        pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom
-    }
+struct WindowData {
+    owner: HWND,
+    changed_msg: u32,
+    closed_msg: u32,
+    theme: Theme,
+    shared: Rc<RefCell<SharedSettingsState>>,
+    hovered: Option<CaptionButton>,
+}
 
-    fn handle_content_click(client: RECT, theme: &Theme, view: &mut SettingsViewState, pt: POINT) -> bool {
-        let s = |v: i32| theme.scale(v);
-        let pad = s(22);
-        let content_top = s(106);
-        let card_r = client.right - pad;
-        let sw_left = card_r - s(56);
-        let sw_right = card_r - s(16);
-        match view.tab {
-            SettingsTab::General => {
-                let row_h = s(54);
-                let top = content_top + s(12);
-                for (i, field) in [0usize, 1, 2].into_iter().enumerate() {
-                    let r = RECT { left: sw_left, top: top + i as i32 * row_h, right: sw_right, bottom: top + (i as i32 + 1) * row_h };
-                    if hit_toggle(r, pt) {
-                        match field {
-                            0 => view.auto_launch = !view.auto_launch,
-                            1 => view.show_network_hud = !view.show_network_hud,
-                            _ => view.clipboard_sync = !view.clipboard_sync,
-                        }
-                        return true;
-                    }
-                }
-                let card2_top = top + row_h * 3 + s(40);
-                let upd = RECT { left: card_r - s(144), top: card2_top + row_h, right: card_r - s(92), bottom: card2_top + row_h * 2 };
-                if hit_toggle(upd, pt) {
-                    view.auto_update = !view.auto_update;
-                    return true;
-                }
-            }
-            SettingsTab::Security => {
-                let row_h = s(54);
-                let top = content_top + s(12);
-                for i in 0..4 {
-                    let r = RECT { left: sw_left, top: top + i * row_h, right: sw_right, bottom: top + (i + 1) * row_h };
-                    if hit_toggle(r, pt) {
-                        match i {
-                            0 => view.auto_share = !view.auto_share,
-                            1 => view.default_view_only = !view.default_view_only,
-                            2 => view.privacy_curtain = !view.privacy_curtain,
-                            _ => view.lock_on_disconnect = !view.lock_on_disconnect,
-                        }
-                        return true;
-                    }
-                }
-            }
-            SettingsTab::Keyboard => {
-                let top = content_top + s(32);
-                let row_h = s(40);
-                let card2_top = top + row_h * 7 + s(44) + s(34);
-                let r2_h = s(46);
-                for i in 0..2 {
-                    let r = RECT { left: sw_left, top: card2_top + i * r2_h, right: sw_right, bottom: card2_top + (i + 1) * r2_h };
-                    if hit_toggle(r, pt) {
-                        if i == 0 {
-                            view.forward_system_shortcuts = !view.forward_system_shortcuts;
-                        } else {
-                            view.caps_forwarding = !view.caps_forwarding;
-                        }
-                        return true;
-                    }
-                }
-            }
-            SettingsTab::Network => {}
+/// Modeless standalone Settings window driven by the main thread's message loop.
+pub struct SettingsWindow {
+    hwnd: HWND,
+    shared: Rc<RefCell<SharedSettingsState>>,
+}
+
+impl SettingsWindow {
+    pub fn open_or_focus(owner: HWND, initial_tab: SettingsTab, mut view: SettingsViewState, changed_msg: u32, closed_msg: u32) -> Option<Self> {
+        fn hit_toggle(rect: RECT, pt: POINT) -> bool {
+            pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom
         }
-        false
-    }
 
-    unsafe extern "system" fn proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        unsafe {
-            if message == WM_NCCREATE {
-                let create = &*(lparam.0 as *const CREATESTRUCTW);
-                SetWindowLongPtrW(window, GWLP_USERDATA, create.lpCreateParams as isize);
-                return DefWindowProcW(window, message, wparam, lparam);
-            }
-            let ptr = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut State;
-            if ptr.is_null() {
-                return DefWindowProcW(window, message, wparam, lparam);
-            }
-            let state = &mut *ptr;
-            match message {
-                WM_NCCALCSIZE => {
-                    if let Some(res) = handle_nccalcsize(window, wparam, lparam) {
-                        return res;
-                    }
-                    DefWindowProcW(window, message, wparam, lparam)
-                }
-                WM_NCHITTEST => {
-                    let mut client = RECT::default();
-                    let _ = GetClientRect(window, &mut client);
-                    let mut rects = Vec::new();
-                    rects.extend_from_slice(&caption_button_rects(&client, &state.theme, false));
-                    rects.extend_from_slice(&tab_rects(&client, &state.theme));
-                    if let Some(res) = hit_test_custom_frame(window, lparam, state.theme.scale(44), &rects) {
-                        return res;
-                    }
-                    DefWindowProcW(window, message, wparam, lparam)
-                }
-                WM_MOUSEMOVE => {
-                    let mut client = RECT::default();
-                    let _ = GetClientRect(window, &mut client);
-                    let pt = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
-                    let cap = caption_button_at(pt, &client, &state.theme, false);
-                    if cap != state.hovered {
-                        state.hovered = cap;
-                        let _ = InvalidateRect(Some(window), None, false);
-                    }
-                    LRESULT(0)
-                }
-                WM_LBUTTONDOWN => {
-                    let mut client = RECT::default();
-                    let _ = GetClientRect(window, &mut client);
-                    let pt = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
-                    if let Some(cap) = caption_button_at(pt, &client, &state.theme, false) {
-                        match cap {
-                            CaptionButton::Minimize => {
-                                let _ = ShowWindow(window, SW_MINIMIZE);
+        fn handle_content_click(client: RECT, theme: &Theme, view: &mut SettingsViewState, pt: POINT) -> bool {
+            let s = |v: i32| theme.scale(v);
+            let pad = s(22);
+            let content_top = s(106);
+            let card_r = client.right - pad;
+            let sw_left = card_r - s(56);
+            let sw_right = card_r - s(16);
+            match view.tab {
+                SettingsTab::General => {
+                    let row_h = s(54);
+                    let top = content_top + s(12);
+                    for (i, field) in [0usize, 1, 2].into_iter().enumerate() {
+                        let r = RECT { left: sw_left, top: top + i as i32 * row_h, right: sw_right, bottom: top + (i as i32 + 1) * row_h };
+                        if hit_toggle(r, pt) {
+                            match field {
+                                0 => view.auto_launch = !view.auto_launch,
+                                1 => view.show_network_hud = !view.show_network_hud,
+                                _ => view.clipboard_sync = !view.clipboard_sync,
                             }
-                            CaptionButton::Close => {
-                                let _ = DestroyWindow(window);
-                            }
-                            CaptionButton::Maximize => {}
+                            return true;
                         }
-                        return LRESULT(0);
                     }
-                    for (i, r) in tab_rects(&client, &state.theme).iter().enumerate() {
-                        if pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom {
-                            state.view.tab = SettingsTab::ALL[i];
+                    let card2_top = top + row_h * 3 + s(40);
+                    let upd = RECT { left: card_r - s(144), top: card2_top + row_h, right: card_r - s(92), bottom: card2_top + row_h * 2 };
+                    if hit_toggle(upd, pt) {
+                        view.auto_update = !view.auto_update;
+                        return true;
+                    }
+                }
+                SettingsTab::Security => {
+                    let row_h = s(54);
+                    let top = content_top + s(12);
+                    for i in 0..4 {
+                        let r = RECT { left: sw_left, top: top + i * row_h, right: sw_right, bottom: top + (i + 1) * row_h };
+                        if hit_toggle(r, pt) {
+                            match i {
+                                0 => view.auto_share = !view.auto_share,
+                                1 => view.default_view_only = !view.default_view_only,
+                                2 => view.privacy_curtain = !view.privacy_curtain,
+                                _ => view.lock_on_disconnect = !view.lock_on_disconnect,
+                            }
+                            return true;
+                        }
+                    }
+                }
+                SettingsTab::Keyboard => {
+                    let top = content_top + s(32);
+                    let row_h = s(40);
+                    let card2_top = top + row_h * 7 + s(44) + s(34);
+                    let r2_h = s(46);
+                    for i in 0..2 {
+                        let r = RECT { left: sw_left, top: card2_top + i * r2_h, right: sw_right, bottom: card2_top + (i + 1) * r2_h };
+                        if hit_toggle(r, pt) {
+                            if i == 0 {
+                                view.forward_system_shortcuts = !view.forward_system_shortcuts;
+                            } else {
+                                view.caps_forwarding = !view.caps_forwarding;
+                            }
+                            return true;
+                        }
+                    }
+                }
+                SettingsTab::Network => {}
+            }
+            false
+        }
+
+        unsafe extern "system" fn proc(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+            unsafe {
+                if message == WM_NCCREATE {
+                    let create = &*(lparam.0 as *const CREATESTRUCTW);
+                    SetWindowLongPtrW(window, GWLP_USERDATA, create.lpCreateParams as isize);
+                    return DefWindowProcW(window, message, wparam, lparam);
+                }
+                let ptr = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut WindowData;
+                if ptr.is_null() {
+                    return DefWindowProcW(window, message, wparam, lparam);
+                }
+                if message == WM_NCDESTROY {
+                    SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+                    let data = Box::from_raw(ptr);
+                    if IsWindow(Some(data.owner)).as_bool() {
+                        let _ = PostMessageW(Some(data.owner), data.closed_msg, WPARAM(window.0 as usize), LPARAM(0));
+                    }
+                    return DefWindowProcW(window, message, wparam, lparam);
+                }
+                let state = &mut *ptr;
+                match message {
+                    WM_NCCALCSIZE => {
+                        if let Some(res) = handle_nccalcsize(window, wparam, lparam) {
+                            return res;
+                        }
+                        DefWindowProcW(window, message, wparam, lparam)
+                    }
+                    WM_NCHITTEST => {
+                        let mut client = RECT::default();
+                        let _ = GetClientRect(window, &mut client);
+                        let mut rects = Vec::new();
+                        rects.extend_from_slice(&caption_button_rects(&client, &state.theme, false));
+                        rects.extend_from_slice(&tab_rects(&client, &state.theme));
+                        if let Some(res) = hit_test_custom_frame(window, lparam, state.theme.scale(44), &rects) {
+                            return res;
+                        }
+                        DefWindowProcW(window, message, wparam, lparam)
+                    }
+                    WM_DPICHANGED if lparam.0 != 0 => {
+                        let dpi = (wparam.0 & 0xffff) as u32;
+                        state.theme = Theme::new(dpi.max(84));
+                        state.theme.apply_window_frame(window);
+                        let suggested = &*(lparam.0 as *const RECT);
+                        let _ = SetWindowPos(
+                            window,
+                            None,
+                            suggested.left,
+                            suggested.top,
+                            suggested.right - suggested.left,
+                            suggested.bottom - suggested.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                        let _ = InvalidateRect(Some(window), None, false);
+                        LRESULT(0)
+                    }
+                    WM_MOUSEMOVE => {
+                        let mut client = RECT::default();
+                        let _ = GetClientRect(window, &mut client);
+                        let pt = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
+                        let cap = caption_button_at(pt, &client, &state.theme, false);
+                        if cap != state.hovered {
+                            state.hovered = cap;
                             let _ = InvalidateRect(Some(window), None, false);
+                        }
+                        LRESULT(0)
+                    }
+                    WM_LBUTTONDOWN => {
+                        let mut client = RECT::default();
+                        let _ = GetClientRect(window, &mut client);
+                        let pt = POINT { x: lparam.0 as i16 as i32, y: (lparam.0 >> 16) as i16 as i32 };
+                        if let Some(cap) = caption_button_at(pt, &client, &state.theme, false) {
+                            match cap {
+                                CaptionButton::Minimize => {
+                                    let _ = ShowWindow(window, SW_MINIMIZE);
+                                }
+                                CaptionButton::Close => {
+                                    let _ = DestroyWindow(window);
+                                }
+                                CaptionButton::Maximize => {}
+                            }
                             return LRESULT(0);
                         }
+                        for (i, r) in tab_rects(&client, &state.theme).iter().enumerate() {
+                            if pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom {
+                                if let Ok(mut shared) = state.shared.try_borrow_mut() {
+                                    shared.view.tab = SettingsTab::ALL[i];
+                                }
+                                let _ = InvalidateRect(Some(window), None, false);
+                                return LRESULT(0);
+                            }
+                        }
+                        let changed = if let Ok(mut shared) = state.shared.try_borrow_mut() {
+                            let hit = handle_content_click(client, &state.theme, &mut shared.view, pt);
+                            if hit {
+                                shared.dirty = true;
+                            }
+                            hit
+                        } else {
+                            false
+                        };
+                        if changed {
+                            let _ = InvalidateRect(Some(window), None, false);
+                            if IsWindow(Some(state.owner)).as_bool() {
+                                let _ = PostMessageW(Some(state.owner), state.changed_msg, WPARAM(0), LPARAM(0));
+                            }
+                        }
+                        LRESULT(0)
                     }
-                    if handle_content_click(client, &state.theme, &mut state.view, pt) {
-                        state.changed = true;
-                        let _ = InvalidateRect(Some(window), None, false);
+                    WM_PAINT => {
+                        let mut ps = PAINTSTRUCT::default();
+                        let dc = BeginPaint(window, &mut ps);
+                        let mut client = RECT::default();
+                        let _ = GetClientRect(window, &mut client);
+                        if let Ok(shared) = state.shared.try_borrow() {
+                            paint_settings_window(dc, client, &state.theme, &shared.view, state.hovered);
+                        }
+                        let _ = EndPaint(window, &ps);
+                        LRESULT(0)
                     }
-                    LRESULT(0)
+                    WM_ERASEBKGND => LRESULT(1),
+                    WM_CLOSE => {
+                        let _ = DestroyWindow(window);
+                        LRESULT(0)
+                    }
+                    _ => DefWindowProcW(window, message, wparam, lparam),
                 }
-                WM_PAINT => {
-                    let mut ps = PAINTSTRUCT::default();
-                    let dc = BeginPaint(window, &mut ps);
-                    let mut client = RECT::default();
-                    let _ = GetClientRect(window, &mut client);
-                    paint_settings_window(dc, client, &state.theme, &state.view, state.hovered);
-                    let _ = EndPaint(window, &ps);
-                    LRESULT(0)
+            }
+        }
+
+        let dpi = unsafe { if IsWindow(Some(owner)).as_bool() { GetDpiForWindow(owner) } else { GetDpiForSystem() } }.max(84);
+        let theme = Theme::new(dpi);
+        view.tab = initial_tab;
+        let shared = Rc::new(RefCell::new(SharedSettingsState { view, dirty: false }));
+        let data = Box::new(WindowData { owner, changed_msg, closed_msg, theme, shared: shared.clone(), hovered: None });
+        let raw = Box::into_raw(data);
+        unsafe {
+            let instance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+            let class = w!("QuietDeskSettingsWindow");
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(proc),
+                hInstance: instance,
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: class,
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+            let w = (*raw).theme.scale(520);
+            let h = (*raw).theme.scale(648);
+            let mut parent_rect = RECT::default();
+            let (left, top) = if GetWindowRect(owner, &mut parent_rect).is_ok() {
+                (parent_rect.left + (parent_rect.right - parent_rect.left - w) / 2, parent_rect.top + (parent_rect.bottom - parent_rect.top - h) / 2)
+            } else {
+                (CW_USEDEFAULT, CW_USEDEFAULT)
+            };
+            match CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                w!("设置"),
+                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
+                left,
+                top,
+                w,
+                h,
+                Some(owner),
+                None,
+                Some(instance),
+                Some(raw.cast()),
+            ) {
+                Ok(hwnd) => {
+                    (*raw).theme.apply_window_frame(hwnd);
+                    let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+                    let _ = SetForegroundWindow(hwnd);
+                    Some(Self { hwnd, shared })
                 }
-                WM_ERASEBKGND => LRESULT(1),
-                WM_CLOSE => {
-                    let _ = DestroyWindow(window);
-                    LRESULT(0)
+                Err(_) => {
+                    drop(Box::from_raw(raw));
+                    None
                 }
-                WM_DESTROY => {
-                    state.running = false;
-                    SetWindowLongPtrW(window, GWLP_USERDATA, 0);
-                    LRESULT(0)
-                }
-                _ => DefWindowProcW(window, message, wparam, lparam),
             }
         }
     }
 
-    let dpi = unsafe { GetDpiForSystem() };
-    let theme = Theme::new(dpi);
-    let mut view = SettingsViewState::from_settings(settings);
-    view.tab = initial_tab;
-    let mut state = Box::new(State { theme, view, hovered: None, running: true, changed: false });
-    unsafe {
-        let instance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-        let class = w!("QuietDeskSettingsWindow");
-        let wc = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(proc),
-            hInstance: instance,
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            lpszClassName: class,
-            ..Default::default()
-        };
-        let _ = RegisterClassExW(&wc);
-        let w = state.theme.scale(520);
-        let h = state.theme.scale(620);
-        let mut parent_rect = RECT::default();
-        let (left, top) = if GetWindowRect(owner, &mut parent_rect).is_ok() {
-            (parent_rect.left + (parent_rect.right - parent_rect.left - w) / 2, parent_rect.top + (parent_rect.bottom - parent_rect.top - h) / 2)
-        } else {
-            (CW_USEDEFAULT, CW_USEDEFAULT)
-        };
-        if let Ok(hwnd) = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            class,
-            w!("设置"),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
-            left,
-            top,
-            w,
-            h,
-            Some(owner),
-            None,
-            Some(instance),
-            Some((&mut *state as *mut State).cast()),
-        ) {
-            state.theme.apply_window_frame(hwnd);
-            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
-            let mut msg = MSG::default();
-            while state.running && GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+    pub fn is_open(&self) -> bool {
+        unsafe { IsWindow(Some(self.hwnd)).as_bool() }
+    }
+
+    pub fn window_handle(&self) -> HWND {
+        self.hwnd
+    }
+
+    pub fn focus_and_sync(&self, mut view: SettingsViewState, switch_tab: Option<SettingsTab>) {
+        if !self.is_open() {
+            return;
+        }
+        if let Ok(mut shared) = self.shared.try_borrow_mut() {
+            view.tab = switch_tab.unwrap_or(shared.view.tab);
+            shared.view = view;
+            shared.dirty = false;
+        }
+        unsafe {
+            if IsIconic(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
             }
-            if state.changed {
-                state.view.apply_to(settings);
-            }
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    pub fn sync_view(&self, mut view: SettingsViewState) {
+        if !self.is_open() {
+            return;
+        }
+        if let Ok(mut shared) = self.shared.try_borrow_mut() {
+            view.tab = shared.view.tab;
+            shared.view = view;
+        }
+        let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+    }
+
+    pub fn take_dirty_view(&self) -> Option<SettingsViewState> {
+        let mut shared = self.shared.try_borrow_mut().ok()?;
+        if !shared.dirty {
+            return None;
+        }
+        shared.dirty = false;
+        Some(shared.view.clone())
+    }
+
+    pub fn close(&self) {
+        if self.is_open() {
+            let _ = unsafe { DestroyWindow(self.hwnd) };
         }
     }
 }

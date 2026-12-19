@@ -5,6 +5,7 @@ impl Main {
         let checked = |main: &Self, id: usize| main.message(id, BM_GETCHECK, 0, 0) == 1;
         let chosen = |main: &Self, id: usize| main.message(id, CB_GETCURSEL, 0, 0).max(0) as usize;
         match (id, notification) {
+            (OPEN_SETTINGS_WINDOW, BN_CLICKED) => self.open_settings(crate::win::settings_window::SettingsTab::General),
             (NAV_ACCOUNT, BN_CLICKED) => {
                 self.workspace.navigate(NAV_ACCOUNT);
                 self.ensure_account();

@@ -60,6 +60,9 @@ use windows::core::{HRESULT, PCWSTR, w};
 
 const WM_HOST_NOTICE: u32 = WM_APP + 10;
 const WM_UPDATE_EVENT: u32 = WM_APP + 40;
+const WM_SETTINGS_CHANGED: u32 = WM_APP + 41;
+const WM_SETTINGS_CLOSED: u32 = WM_APP + 42;
+const OPEN_SETTINGS_WINDOW: usize = 1390;
 const TIMER_UPDATE_TICK: usize = 1;
 const TIMER_TAILNET_TICK: usize = 2;
 
@@ -300,6 +303,7 @@ struct Main {
     directory: super::device_directory::Directory,
     directory_member: Option<(super::account::Membership, u64)>,
     account_share: ShareState,
+    settings_window: Option<super::settings_window::SettingsWindow>,
 }
 
 fn machine_state_label(state: &Value) -> &str {
@@ -315,6 +319,9 @@ fn machine_state_label(state: &Value) -> &str {
 
 impl Drop for Main {
     fn drop(&mut self) {
+        if let Some(settings) = self.settings_window.take() {
+            settings.close();
+        }
         self.account.stop();
     }
 }

@@ -9,19 +9,26 @@ struct WindowState {
     pending: RefCell<VecDeque<(u32, WPARAM, LPARAM)>>,
 }
 
+fn queue_pending_event(pending: &mut VecDeque<(u32, WPARAM, LPARAM)>, message: u32, wparam: WPARAM, lparam: LPARAM) {
+    // SetWindowText and list updates send synchronous non-zero notifications (EN_CHANGE, CBN_SELCHANGE, etc.).
+    // Never replay those as user edits, while preserving BN_CLICKED / menu commands and coalesced timers.
+    if message == WM_COMMAND {
+        let notification = ((wparam.0 >> 16) & 0xFFFF) as u32;
+        if notification != BN_CLICKED {
+            return;
+        }
+    } else if message == WM_TIMER {
+        pending.retain(|(kind, wp, _)| !(*kind == WM_TIMER && *wp == wparam));
+    } else if matches!(message, WM_HOST_NOTICE | WM_DISPLAYCHANGE | WM_UPDATE_EVENT | WM_ACTIVATEAPP | WM_SETTINGS_CHANGED | WM_SETTINGS_CLOSED) {
+        pending.retain(|(kind, _, _)| *kind != message);
+    }
+    pending.push_back((message, wparam, lparam));
+}
+
 impl WindowState {
     fn dispatch(&self, message: u32, wparam: WPARAM, lparam: LPARAM) {
         let Ok(mut main) = self.main.try_borrow_mut() else {
-            // SetWindowText and list updates send synchronous notifications.
-            // Never replay those as user edits, nor store borrowed NMHDRs.
-            if matches!(message, WM_COMMAND | WM_TIMER) {
-                return;
-            }
-            let mut pending = self.pending.borrow_mut();
-            if matches!(message, WM_HOST_NOTICE | WM_DISPLAYCHANGE | WM_UPDATE_EVENT | WM_ACTIVATEAPP) {
-                pending.retain(|(kind, _, _)| *kind != message);
-            }
-            pending.push_back((message, wparam, lparam));
+            queue_pending_event(&mut self.pending.borrow_mut(), message, wparam, lparam);
             return;
         };
         let mut event = Some((message, wparam, lparam));
@@ -176,14 +183,7 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                             state.dispatch(WM_COMMAND, WPARAM(NAV_ACCOUNT), LPARAM(0));
                         }
                         MainChromeAction::TopSettings => {
-                            if let Ok(mut main) = state.main.try_borrow_mut() {
-                                crate::win::settings_window::open_settings_window(
-                                    window,
-                                    crate::win::settings_window::SettingsTab::General,
-                                    &mut main.settings,
-                                );
-                                main.save();
-                            }
+                            state.dispatch(WM_COMMAND, WPARAM(OPEN_SETTINGS_WINDOW), LPARAM(0));
                         }
                         MainChromeAction::DisconnectControlled => {
                             if let Ok(mut main) = state.main.try_borrow_mut() {
@@ -255,6 +255,11 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
                 return default();
             }
             WM_DESTROY => {
+                if let Ok(mut main) = state.main.try_borrow_mut()
+                    && let Some(settings) = main.settings_window.take()
+                {
+                    settings.close();
+                }
                 state.tray.remove();
                 let _ = KillTimer(Some(window), TIMER_UPDATE_TICK);
                 let _ = KillTimer(Some(window), TIMER_TAILNET_TICK);
@@ -264,6 +269,8 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
             | WM_ACTIVATEAPP
             | WM_HOST_NOTICE
             | WM_UPDATE_EVENT
+            | WM_SETTINGS_CHANGED
+            | WM_SETTINGS_CLOSED
             | WM_TIMER
             | WM_CANVAS_RECORDS
             | WM_CANVAS_OPEN_DISPLAY
@@ -421,6 +428,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             directory: Default::default(),
             directory_member: None,
             account_share: ShareState::default(),
+            settings_window: None,
         };
         main.account.share_passwords().replace(&main.settings.share_passwords);
         main.initialize_controls();
@@ -478,5 +486,26 @@ unsafe fn run_window() -> windows::core::Result<()> {
         main.sharing = None;
         main.updater.shutdown();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_dispatch_preserves_click_commands_and_timers_while_filtering_edit_reentrancy() {
+        let mut pending = VecDeque::new();
+        queue_pending_event(&mut pending, WM_COMMAND, WPARAM(NAV_SHARING), LPARAM(0));
+        let en_change = WPARAM(ADDRESS | ((EN_CHANGE as usize) << 16));
+        queue_pending_event(&mut pending, WM_COMMAND, en_change, LPARAM(0));
+        queue_pending_event(&mut pending, WM_TIMER, WPARAM(TIMER_TAILNET_TICK), LPARAM(0));
+        queue_pending_event(&mut pending, WM_TIMER, WPARAM(TIMER_UPDATE_TICK), LPARAM(0));
+        queue_pending_event(&mut pending, WM_TIMER, WPARAM(TIMER_TAILNET_TICK), LPARAM(1));
+        queue_pending_event(&mut pending, WM_HOST_NOTICE, WPARAM(0), LPARAM(0));
+        queue_pending_event(&mut pending, WM_HOST_NOTICE, WPARAM(0), LPARAM(1));
+
+        let items: Vec<_> = pending.into_iter().map(|(msg, wp, lp)| (msg, wp.0, lp.0)).collect();
+        assert_eq!(items, vec![(WM_COMMAND, NAV_SHARING, 0), (WM_TIMER, TIMER_UPDATE_TICK, 0), (WM_TIMER, TIMER_TAILNET_TICK, 1), (WM_HOST_NOTICE, 0, 1),]);
     }
 }

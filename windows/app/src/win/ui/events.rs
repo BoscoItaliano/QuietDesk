@@ -83,9 +83,40 @@ impl Main {
             WM_CAPS_PREFERENCE => {
                 self.settings.caps_forwarding = wparam.0 != 0;
                 self.save();
+                self.sync_settings_window();
+            }
+            WM_SETTINGS_CHANGED => self.apply_settings_window_changes(),
+            WM_SETTINGS_CLOSED if self.settings_window.as_ref().is_some_and(|w| w.window_handle().0 as usize == wparam.0 || !w.is_open()) => {
+                self.settings_window = None;
             }
             _ => {}
         }
+    }
+
+    pub(super) fn open_settings(&mut self, tab: crate::win::settings_window::SettingsTab) {
+        let view = crate::win::settings_window::SettingsViewState::from_settings(&self.settings);
+        if let Some(existing) = &self.settings_window
+            && existing.is_open()
+        {
+            existing.focus_and_sync(view, Some(tab));
+            return;
+        }
+        self.settings_window = crate::win::settings_window::SettingsWindow::open_or_focus(self.window, tab, view, WM_SETTINGS_CHANGED, WM_SETTINGS_CLOSED);
+    }
+
+    pub(super) fn sync_settings_window(&self) {
+        if let Some(existing) = &self.settings_window
+            && existing.is_open()
+        {
+            existing.sync_view(crate::win::settings_window::SettingsViewState::from_settings(&self.settings));
+        }
+    }
+
+    fn apply_settings_window_changes(&mut self) {
+        let Some(dirty) = self.settings_window.as_ref().and_then(|w| w.take_dirty_view()) else { return };
+        dirty.apply_to(&mut self.settings);
+        self.save();
+        self.sync_settings_window();
     }
 
     pub(super) fn remember_viewer_updates(&mut self, window: usize) {
