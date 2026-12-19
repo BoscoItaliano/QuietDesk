@@ -21,7 +21,7 @@ from pathlib import Path
 arguments = sys.argv[1:]
 state_path = Path(os.environ["FAKE_DOCKER_STATE"])
 state = json.loads(state_path.read_text())
-environment = {key: os.environ.get(key) for key in ["QUIETDESK_RELAY_IMAGE", "QUIETDESK_RELAY_PORT", "COMPOSE_PROJECT_NAME"]}
+environment = {key: os.environ.get(key) for key in ["QUIETDESK_RELAY_IMAGE", "QUIETDESK_RELAY_PORT", "QUIETDESK_RELAY_PROBE_PORT", "COMPOSE_PROJECT_NAME"]}
 with open(os.environ["FAKE_DOCKER_LOG"], "a") as log:
     log.write(json.dumps({"arguments": arguments, "environment": environment}) + "\n")
 project = state.get("project", "quietdesk-relay")
@@ -79,6 +79,7 @@ elif command == "compose":
             if container: container["running"] = False
             save(); sys.exit(1)
         state["container"] = {"id": "c0ffee", "image": resolved, "running": True,
+                              "probe": environment["QUIETDESK_RELAY_PROBE_PORT"] if "7444/udp" in Path(arguments[2]).read_text() else "",
                               "port": environment["QUIETDESK_RELAY_PORT"], "revision": state["revisions"].get(resolved, "")}
     else:
         sys.exit(2)
@@ -87,7 +88,8 @@ elif command == "ps":
 elif command == "inspect":
     template, target = arguments[arguments.index("--format") + 1], arguments[-1]
     if not container or target != container["id"]: sys.exit(1)
-    if "PortBindings" in template: print(container["port"] + " ")
+    if "7444/udp" in template: print(":" + container["probe"] if container.get("probe") else "")
+    elif "PortBindings" in template: print(container["port"] + " ")
     elif "State.Running" in template: print("true" if container["running"] else "false")
     elif "State.Status" in template: print("running / healthy" if container["running"] else "exited")
     elif "{{.Image}}" in template: print(container["image"])
@@ -184,7 +186,8 @@ class RelayManagerTests(unittest.TestCase):
         self.temporary.cleanup()
 
     def installed(self, port="443", image="sha256:old"):
-        self.state.update(container={"id": "c0ffee", "image": image, "running": True, "port": port, "revision": "d0f21a9"},
+        self.state["health"] = dict(HEALTH, activeTunnels=0, datagramSessions=0)
+        self.state.update(container={"id": "c0ffee", "image": image, "running": True, "port": port, "revision": "d0f21a9", "probe":str(int(port)+1)},
                           images={"ghcr.io/nxiaok/quietdesk-relay:latest": image},
                           volumes=["quietdesk-relay_state", "quietdesk-relay_tls"], san="IP Address:198.51.100.7")
 
@@ -293,6 +296,34 @@ class RelayManagerTests(unittest.TestCase):
         self.assertIn("已是最新版本", output)
         self.assertFalse(self.compose(calls, "up"))
         self.assertFalse([call for call in calls if call["arguments"][:1] in (["run"], ["tag"])])
+
+    def test_missing_probe_triggers_idle_repair_on_same_image(self):
+        self.installed(port="8443")
+        self.state["pull"] = "sha256:old"
+        self.state["container"].pop("probe")
+        self.state["health"] = HEALTH
+        _, calls = self.run_manager("upgrade", success=False)
+        self.assertFalse(self.compose(calls,"up"))
+        self.state["health"] = dict(HEALTH, activeTunnels=0, datagramSessions=0)
+        _, calls = self.run_manager("upgrade")
+        self.assertEqual(len(self.compose(calls, "up")), 1)
+        self.assertEqual(self.state["container"]["probe"], "8444")
+        self.assertIn("QUIETDESK_RELAY_PROBE_PORT=8444", (self.directory / ".env").read_text())
+        _, calls = self.run_manager("upgrade")
+        self.assertFalse(self.compose(calls, "up"))
+
+    def test_failed_repair_restores_primary_only(self):
+        self.installed(port="7443")
+        self.state["container"].pop("probe")
+        self.state["fail_up_for"] = "sha256:new"
+        self.run_manager("upgrade", success=False)
+        self.assertTrue(self.state["container"]["running"])
+        self.assertFalse(self.state["container"]["probe"])
+
+    def test_last_port_has_no_overflow(self):
+        self.run_manager("install", "--ip", "198.51.100.7", "--port", "65535")
+        self.assertFalse(self.state["container"]["probe"])
+        self.assertNotIn("65536", (self.directory / ".env").read_text())
 
     def test_failed_upgrade_rolls_back_to_the_previous_image(self):
         self.installed()
@@ -409,6 +440,7 @@ class RelayManagerTests(unittest.TestCase):
         self.assertEqual((self.directory / "compose.image.yaml").read_bytes(), (ROOT / "relay/compose.image.yaml").read_bytes())
         self.assertEqual((self.directory / "quietdesk-relay.sh").read_bytes(), (ROOT / "relay/quietdesk-relay.sh").read_bytes())
         # The installed copy refreshes the deployment file and keeps its own file in place on upgrade.
+        self.state["health"] = dict(HEALTH, activeTunnels=0, datagramSessions=0)
         self.state["pull"] = "sha256:newer"
         self.state["revisions"]["sha256:newer"] = "abcdef0"
         output, calls = self.run_manager("upgrade", script=self.directory / "quietdesk-relay.sh",

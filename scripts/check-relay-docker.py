@@ -118,8 +118,10 @@ def main():
             candidate.bind(("127.0.0.1", 0))
             port = candidate.getsockname()[1]
             udp.bind(("127.0.0.1", port))
+            with socket.socket(type=socket.SOCK_DGRAM) as auxiliary:
+                auxiliary.bind(("127.0.0.1", port + 1))
         project = "qdr-check-" + secrets.token_hex(6)
-        environment = {**os.environ, "COMPOSE_PROJECT_NAME": project, "QUIETDESK_RELAY_PORT": str(port),
+        environment = {**os.environ, "COMPOSE_PROJECT_NAME": project, "QUIETDESK_RELAY_PORT": str(port), "QUIETDESK_RELAY_PROBE_PORT": str(port+1),
                        "QUIETDESK_RELAY_IMAGE": arguments.image or project + ":test"}
 
         def compose(*arguments, **options):
@@ -152,7 +154,9 @@ def main():
             container = compose("ps", "-q", "relay").strip()
             inspect = json.loads(subprocess.check_output(["docker", "inspect", container], text=True))[0]
             require(inspect["HostConfig"]["ReadonlyRootfs"], "Root filesystem is writable")
-            require(set(inspect["HostConfig"]["PortBindings"]) == {"7443/tcp", "7443/udp"}, "Unexpected published ports")
+            bindings = inspect["HostConfig"]["PortBindings"]
+            require(set(bindings) == {"7443/tcp", "7443/udp", "7444/udp"}, "Unexpected published ports")
+            require(bindings["7444/udp"][0]["HostPort"] == str(port + 1), "Wrong auxiliary UDP port")
             context, expected_leaf = relay_tls_context(certificate, automatic)
             owner = base64.b64encode(secrets.token_bytes(32)).decode()
 

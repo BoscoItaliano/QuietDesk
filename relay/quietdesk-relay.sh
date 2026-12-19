@@ -142,7 +142,8 @@ validate_ip() {
 
 validate_port() {
     case "$port" in ''|*[!0-9]*) die "端口无效：$port" ;; esac
-    [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die "端口无效：$port"
+    port="$(printf '%s' "$port" | sed 's/^0*//')"
+    [ -n "$port" ] && [ "${#port}" -le 5 ] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die "端口无效：$port"
 }
 
 require_root() { [ "$(id -u)" -eq 0 ] || die '请使用 root 运行，例如：sudo sh quietdesk-relay.sh'; }
@@ -165,7 +166,7 @@ ensure_docker() {
 }
 
 compose() {
-    QUIETDESK_RELAY_IMAGE="$image" QUIETDESK_RELAY_PORT="$port" COMPOSE_PROJECT_NAME="$project" \
+    QUIETDESK_RELAY_PROBE_PORT="$((port + 1))" QUIETDESK_RELAY_IMAGE="$image" QUIETDESK_RELAY_PORT="$port" COMPOSE_PROJECT_NAME="$project" \
         docker compose -f "$directory/compose.image.yaml" "$@"
 }
 
@@ -208,6 +209,7 @@ write_env() {
     {
         say '# quietdesk-relay.sh 生成；docker compose 会读取这些值'
         say "QUIETDESK_RELAY_PORT=$port"
+        if [ "$port" -lt 65535 ]; then say "QUIETDESK_RELAY_PROBE_PORT=$((port + 1))"; fi
         [ -z "$ip" ] || say "QUIETDESK_RELAY_PUBLIC_ADDRESS=$ip"
     } > "$directory/.env.new"
     mv "$directory/.env.new" "$directory/.env"
@@ -254,6 +256,16 @@ prepare_directory() {
         die "无法下载部署配置：$raw_base/$ref/relay/compose.image.yaml"
     fi
     [ ! -f "$directory/compose.image.yaml.new" ] || mv "$directory/compose.image.yaml.new" "$directory/compose.image.yaml"
+    if [ "$port" = 65535 ]; then
+        remove_probe_mapping
+    elif ! grep -q 'QUIETDESK_RELAY_PROBE_PORT' "$directory/compose.image.yaml"; then
+        # An offline upgrade may have retained the old manager's template.
+        sed '/:7443\/udp"/a\
+      - "${QUIETDESK_RELAY_PROBE_PORT:-7444}:7444/udp"
+' "$directory/compose.image.yaml" > "$directory/compose.image.yaml.new"
+        grep -q 'QUIETDESK_RELAY_PROBE_PORT' "$directory/compose.image.yaml.new" || die '无法识别端口配置，已保留原服务'
+        mv "$directory/compose.image.yaml.new" "$directory/compose.image.yaml"
+    fi
     chmod 644 "$directory/compose.image.yaml"
     if [ -n "$here" ] && [ "$here" = "$target" ]; then
         :
@@ -269,6 +281,27 @@ prepare_directory() {
         chmod 755 "$directory/quietdesk-relay.sh.new"
         mv "$directory/quietdesk-relay.sh.new" "$directory/quietdesk-relay.sh"
     fi
+}
+
+remove_probe_mapping() {
+    sed '/QUIETDESK_RELAY_PROBE_PORT/d' "$directory/compose.image.yaml" > "$directory/compose.image.yaml.new"
+    mv "$directory/compose.image.yaml.new" "$directory/compose.image.yaml"
+}
+
+check_probe_free() {
+    [ "$port" -lt 65535 ] || return 0
+    if command -v ss >/dev/null && [ -n "$(ss -lun "sport = :$((port + 1))" 2>/dev/null | tail -n +2)" ]; then
+        die "辅助 UDP 端口 $((port + 1)) 已被占用，未启动或重建节点"
+    fi
+}
+
+require_idle() {
+    container_running || return 0
+    load="$(docker exec "$container" wget -q -T 3 -O - http://127.0.0.1:9091/healthz)" || die '无法确认节点空闲，保留现有服务'
+    for field in activeTunnels pendingTunnels datagramSessions; do
+        printf '%s\n' "$load" | grep -Eq '"'"$field"'"[[:space:]]*:[[:space:]]*0[[:space:]]*[,}]' ||
+            die '节点正在使用或无法确认空闲，未重建容器，请稍后重试'
+    done
 }
 
 check_port_free() {
@@ -357,6 +390,9 @@ show_info() {
         say "云服务器还需在安全组或防火墙放行 TCP 和 UDP $port 端口。"
         say '接入码相当于节点密码，只发给你自己的 Mac，不要发到群聊或公开场合。'
     fi
+    if [ -n "$port" ] && [ "$port" -lt 65535 ]; then
+        say "双端口打洞还需映射并放行辅助 UDP $((port + 1))。"
+    fi
     say "之后可运行 sudo sh $directory/quietdesk-relay.sh 选择升级、查看接入信息或卸载。"
 }
 
@@ -375,6 +411,7 @@ cmd_install() {
     port="${port:-7443}"
     validate_port
     check_port_free
+    check_probe_free
     # A kept identity (uninstall without --purge) already names its address in the certificate.
     retained=false
     if docker volume inspect "${project}_tls" >/dev/null 2>&1; then retained=true; fi
@@ -408,6 +445,18 @@ cmd_upgrade() {
     [ -z "$ip$port" ] || warn '升级不会更改地址或端口，已忽略 --ip/--port'
     port="$(container_port "$container")"
     port="${port:-7443}"
+    validate_port
+    adding_probe=false
+    if [ "$port" -lt 65535 ]; then
+        binding="$(docker inspect --format '{{range index .HostConfig.PortBindings "7444/udp"}}{{.HostIp}}:{{.HostPort}}{{end}}' "$container")"
+        if [ -z "$binding" ]; then
+            require_idle
+            check_probe_free
+            adding_probe=true
+        elif [ "$binding" != ":$((port + 1))" ]; then
+            die '检测到自定义辅助端口映射，已保留现有服务'
+        fi
+    fi
     ip="$(env_value QUIETDESK_RELAY_PUBLIC_ADDRESS)"
     [ -n "$ip" ] || ip="$(in_relay openssl x509 -in /etc/quietdesk-relay/fullchain.pem -noout -ext subjectAltName 2>/dev/null | certificate_address)" || ip=''
     old="$(docker inspect --format '{{.Image}}' "$container")"
@@ -416,18 +465,21 @@ cmd_upgrade() {
     say '正在检查新版本……'
     compose pull relay || die '拉取节点镜像失败，节点未做任何改动'
     new="$(docker image inspect --format '{{.Id}}' "$image")"
-    if [ "$new" = "$old" ] && container_running; then
+    if [ "$adding_probe" = false ] && [ "$new" = "$old" ] && container_running; then
         say '已是最新版本，节点无需重启。'
         show_info
         return
     fi
+    require_idle
     require_compatible_image "$new"
     backup_volumes "$old"
     docker tag "$old" "$previous"
-    say '正在启动新版本（当前中继连接会断开，两台 Mac 会自动或手动重新连接）……'
+    require_idle
+    say '正在更新空闲节点的容器与端口映射……'
     if ! start_relay; then
         warn '新版本未能正常启动，正在回退到升级前的版本……'
         image="$previous"
+        if [ "$adding_probe" = true ]; then remove_probe_mapping; fi
         start_relay || die "回退也失败了。数据备份在 $directory/backups，可查看日志：docker compose -f $directory/compose.image.yaml logs --tail 100 relay"
         die '升级失败，已回退到升级前的版本，接入码和证书未改变'
     fi

@@ -5,7 +5,7 @@ QuietDesk 中继是独立的 Linux 服务。它让不能直接互访的设备通
 ## 准备服务器
 
 - 选择两端都可主动访问的 Linux amd64 或 arm64 服务器。一个节点即可开始使用。
-- 在云安全组及主机防火墙开放 `7443/TCP` 和 `7443/UDP`，或开放你选的同一个自定义端口。TCP 承载服务鉴权、登记及可靠转发，UDP 承载加密媒体。两台客户端只需能出站到节点。
+- 在云安全组及主机防火墙开放主端口 `7443/TCP`、`7443/UDP` 和辅助端口 `7444/UDP`。辅助端口供中继观测另一条公网映射，主端口为 P 时使用 P+1。缺少辅助端口不影响正常中继，但可能降低部分网络的打洞成功率。TCP 承载服务鉴权、登记及可靠转发，UDP 承载加密媒体。两台客户端只需能出站到节点。
 - 准备稳定的 IP 或域名。可由脚本为固定 IP 生成带 SAN 的自签证书，或提供匹配域名的现有证书链和私钥。普通 HTTP 反向代理无法承载该服务。使用网关时要能透传 TCP 字节流和 UDP 数据报。
 - 从 [QuietDesk Releases](https://github.com/nXiaoK/QuietDesk/releases) 下载节点包，按同一发行版的 `SHA256SUMS.txt` 核对归档。选择适合你的部署方式。
 
@@ -35,7 +35,7 @@ QuietDesk 中继是独立的 Linux 服务。它让不能直接互访的设备通
 sudo sh quietdesk-relay.sh install --ip 203.0.113.10
 ```
 
-省略 `--ip` 时，脚本会尝试通过公网 IP 查询服务或本机网卡识别地址，按提示确认。显式传入地址可跳过外部查询。默认目录为 `/opt/quietdesk-relay`，端口为 `7443`。首次安装可用 `--port` 选 TCP 和 UDP 端口，用 `--dir` 选专用空目录。升级沿用首次配置。
+省略 `--ip` 时，脚本会尝试通过公网 IP 查询服务或本机网卡识别地址，按提示确认。显式传入地址可跳过外部查询。默认目录为 `/opt/quietdesk-relay`，端口为 `7443`。首次安装可用 `--port` 选 TCP 和 UDP 端口，用 `--dir` 选专用空目录。升级沿用首次配置。使用新版 `quietdesk-relay.sh upgrade` 时，即使镜像版本相同，也会为空闲的旧节点补齐辅助端口映射。若有活动或待接通会话，脚本退出并保留原服务。重建会短暂中断节点注册，请在维护窗口执行。平台一键安装的 `quietdesk-enrolled-relay-…` 容器应使用管理端的「补齐辅助 UDP 映射」命令。
 
 | 命令 | 操作 |
 | --- | --- |
@@ -56,7 +56,7 @@ sudo sh quietdesk-relay.sh install --ip 203.0.113.10
 sh deploy.sh --ip 203.0.113.10
 ```
 
-自定义外部端口时，在部署及后续手工运维时沿用 `QUIETDESK_RELAY_PORT`。例如 `QUIETDESK_RELAY_PORT=443 sh deploy.sh --ip 203.0.113.10` 同时映射 `443/TCP` 与 `443/UDP`，容器内仍监听 `7443`。如果 GHCR 包为私有，部署账户需已有镜像读取权限。
+自定义外部端口时，在部署及后续手工运维时沿用 `QUIETDESK_RELAY_PORT`。例如 `QUIETDESK_RELAY_PORT=443 sh deploy.sh --ip 203.0.113.10` 同时映射 `443/TCP`、`443/UDP` 和 `444/UDP`，容器内监听 `7443` 和 `7444/UDP`。直接运行 Compose 时须同时设置 `QUIETDESK_RELAY_PROBE_PORT=444`，脚本会自动计算。主端口为 65535 时，脚本只映射主端口。如果 GHCR 包为私有，部署账户需已有镜像读取权限。
 
 默认拉取 `latest`。需要精确固定时，可将 `QUIETDESK_RELAY_IMAGE` 设为对应发行的 `sha-<完整提交号>` 标签或 `ghcr.io/nxiaok/quietdesk-relay@sha256:<镜像摘要>`，并使用与该镜像配套的部署文件。
 
