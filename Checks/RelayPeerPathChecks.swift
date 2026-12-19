@@ -498,6 +498,24 @@ func runRelayPeerPathChecks() {
         network.run(for: 5)
         try check(network.viewer.states.filter { $0 == .checking }.count == 2, "Backoff never retried")
     }
+    run("Probe summaries distinguish unreturned checks, relay replies and nomination per round") {
+        let net = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .portRestricted)
+        net.blackhole = true
+        net.announce(includeInterfaceCandidates: true, includeIPv6Mapping: true)
+        net.run(for: 10)
+        guard let failed = net.viewer.agent.lastProbeSummary, let host = net.host.agent.lastProbeSummary else {
+            throw CheckFailure("Missing completed probe summaries")
+        }
+        try check(failed.outcome == .unreachable && host.outcome == .relay && failed.observedIPv4 == 1 &&
+                  failed.observedIPv6 == 1 && failed.targets == 3 && failed.checksIssued > 0 && host.checksIssued > 0 &&
+                  failed.checksReceived == 0 && failed.directReplies == 0 && failed.relayReplies > 0 && !failed.nomination,
+                  "A blocked peer was mistaken for a successful handshake")
+        net.blackhole = false
+        net.run(for: 27)
+        guard let good = net.viewer.agent.lastProbeSummary else { throw CheckFailure("Missing recovered probe summary") }
+        try check(net.bothDirect && good.directReplies > 0 && good.nomination && good.checksIssued < failed.checksIssued,
+                  "Counters leaked across attempts or missed the acknowledgement")
+    }
     run("Mapping refresh is limited to retries on either endpoint, never an established path") {
         for failure in [RelayPeerPathState.unreachable, .relay] {
             var policy = RelayMappingRefresh()

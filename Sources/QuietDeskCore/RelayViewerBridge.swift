@@ -8,6 +8,7 @@ public final class RelayViewerBridge: @unchecked Sendable {
     public var onClose: ((Error) -> Void)?
     public var onDatagramFailure: ((Error) -> Void)?
     /// Outer path of the current assisted video lease; reported on the bridge queue.
+    public var onPeerProbe: ((RelayPeerProbeSummary) -> Void)?
     public var onPeerPath: ((RelayPeerPathState) -> Void)?
     public var onPeerPathDiagnostic: ((RelayPeerPathDiagnostic?) -> Void)?
     private final class TicketRateBox: @unchecked Sendable {
@@ -458,6 +459,10 @@ public final class RelayViewerBridge: @unchecked Sendable {
                         pipe.onDirectCandidates = { [weak self] id, candidates in
                             guard let self, self.datagramGeneration == token else { return }
                             (self.datagramOnDirectCandidates ?? self.onDirectCandidates)?(id, candidates)
+                        }
+                        pipe.onProbeSummary = { [weak self] summary in
+                            guard let self, self.datagramGeneration == token else { return }
+                            self.onPeerProbe?(summary)
                         }
                         pipe.onPathState = { [weak self] state in
                             guard let self, self.datagramGeneration == token else { return }

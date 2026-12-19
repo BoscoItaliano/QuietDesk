@@ -2953,6 +2953,7 @@ final class DeskModel: ObservableObject, Identifiable {
                                                             peerAssist: relayPeerAssist)
                 relayHostRegistrations.append(registration)
                 added.append(registration)
+                registration.onPeerProbe = { DiagnosticLog.shared.recordPeerProbe($0, role: .host) }
                 registration.onPeerPath = { [weak self, weak registration] state in
                     DispatchQueue.main.async {
                         guard let self, let registration, self.relayHostRegistrations.contains(where: { $0 === registration }) else { return }
@@ -3163,6 +3164,7 @@ final class DeskModel: ObservableObject, Identifiable {
                             }
                         }
                     }
+                    registration.onPeerProbe = { DiagnosticLog.shared.recordPeerProbe($0, role: .host) }
                     registration.onPeerPath = { [weak self, weak registration] path in
                         Task { @MainActor in
                             guard let self, let registration, self.platformRelay === registration else { return }
@@ -3191,6 +3193,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 let registration = try AccountIDConnection.hostRegistration(for: ticket, localPort: port,
                     through: bridge, peerAssist: self.relayPeerAssist, additional: true)
                 self.extraPlatformRelays[node] = registration
+                registration.onPeerProbe = { DiagnosticLog.shared.recordPeerProbe($0, role: .host) }
                 registration.onStatus = { [weak self, weak registration] status in
                     Task { @MainActor in
                         guard let self, let registration, self.extraPlatformRelays[node] === registration else { return }
@@ -6457,6 +6460,7 @@ final class DeskModel: ObservableObject, Identifiable {
         // A new lease starts on the relay even if its predecessor had confirmed a punched path.
         setPeerPathDiagnostic(nil)
         setPeerPath(.relay, role: .viewer)
+        bridge.onPeerProbe = { DiagnosticLog.shared.recordPeerProbe($0, role: .viewer) }
         bridge.onPeerPath = { [weak self, weak viewer, weak bridge] state in
             DispatchQueue.main.async {
                 guard let self, let viewer, let bridge, self.viewerSession === viewer,
