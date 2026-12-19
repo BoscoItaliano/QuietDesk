@@ -407,6 +407,7 @@ public final class MediaSession: @unchecked Sendable {
     private var pacingTimer: DispatchSourceTimer?
     private var pacingGeneration: UInt64 = 0
     private var pollScheduled = false
+    private var pollDueAt: TimeInterval = .infinity
     private var pollTimer: DispatchSourceTimer?
     private var decoding: Set<MediaFrameHeader> = []
     private var reassembledLocally: Set<MediaFrameHeader> = []
@@ -889,7 +890,7 @@ public final class MediaSession: @unchecked Sendable {
             self.refreshInteractiveDatagramAvailability()
             _ = self.policy.stop()
             self.timer?.cancel(); self.timer = nil
-            self.pollTimer?.cancel(); self.pollTimer = nil; self.pollScheduled = false
+            self.pollTimer?.cancel(); self.pollTimer = nil; self.pollScheduled = false; self.pollDueAt = .infinity
             self.pathMonitor?.cancel(); self.pathMonitor = nil
             self.releaseHostDatagramListener()
             self.udpPeer?.close(); self.udpPeer = nil
@@ -2641,10 +2642,12 @@ public final class MediaSession: @unchecked Sendable {
 
     private func scheduleReceiverPoll() {
         guard side == .viewer, !stopped, !paused, !configurationSuspended,
-              let delay = receiver?.nextPollDelay, delay < 0.009 else { return }
+              let delay = receiver?.nextPollDelay, delay <= 0.045 else { return }
         let wait = max(0.0005, delay)
-        guard !pollScheduled else { return }
+        let targetDue = SessionClock.uptime + wait
+        if pollScheduled, targetDue + 0.0005 >= pollDueAt { return }
         pollScheduled = true
+        pollDueAt = targetDue
         if let pollTimer {
             pollTimer.schedule(deadline: .now() + wait, leeway: .microseconds(300))
             return
@@ -2653,6 +2656,7 @@ public final class MediaSession: @unchecked Sendable {
         timer.setEventHandler { [weak self] in
             guard let self, !self.stopped else { return }
             self.pollScheduled = false
+            self.pollDueAt = .infinity
             guard self.side == .viewer, !self.paused, !self.configurationSuspended else { return }
             self.observeLocalScheduling()
             self.handleReceiveEvents(self.receiver?.poll() ?? [])
@@ -2667,7 +2671,7 @@ public final class MediaSession: @unchecked Sendable {
         resetReferenceAttempt()
         pacingGeneration &+= 1
         pacingTimer?.cancel(); pacingTimer = nil; pacingScheduled = false
-        pollTimer?.cancel(); pollTimer = nil; pollScheduled = false
+        pollTimer?.cancel(); pollTimer = nil; pollScheduled = false; pollDueAt = .infinity
         pendingDatagrams.removeAll(); datagramOffset = 0; pendingDatagramBytes = 0
         pacingCredit = 0; pacingUpdatedAt = SessionClock.now
         originalSubmittedCounts.removeAll()

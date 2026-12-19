@@ -165,7 +165,7 @@ func WriteMessage(w io.Writer, message Message) error {
 	return nil
 }
 
-const ReplayWindowSize = 512
+const ReplayWindowSize = 2048
 
 type ReplayWindow struct {
 	highest uint64
