@@ -542,6 +542,7 @@ struct SessionFloatingStatusHUD: View {
     }
 }
 
+#if SWIFT_PACKAGE
 struct SessionSecurityPopover: View {
     @ObservedObject var model: DeskModel
     let openDetails: () -> Void
@@ -631,3 +632,4 @@ struct SessionSecurityPopover: View {
         }
     }
 }
+#endif
