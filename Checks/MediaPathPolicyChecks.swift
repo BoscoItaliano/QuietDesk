@@ -867,6 +867,51 @@ func runMediaPathPolicyChecks() {
         try check(policy.upperBound == high && policy.settingsForRoute(high) == high, "Persistent fractional rate")
     }
 
+    run("Fractional relays preserve the video budget during decoder and congestion reductions") {
+        let high = StreamSettings(longestEdge: 1920, framesPerSecond: 60, megabits: 30)
+        var low = StreamSettings(longestEdge: 1280, framesPerSecond: 30, megabits: 1)
+        low.relayVideoKbpsV1 = 780
+        var policy = try MediaQualityPolicy(hostDefault: high, preferred: high, applied: low,
+            bitRates: StreamSettings.adaptiveBitRates, appliedSize: (1280, 720),
+            initialRouteBitrateLimit: 1, initialSubMegabitKbps: 780, now: 0)
+        guard let next = policy.reduceLoad(for: .decoder, now: 4) else {
+            throw CheckFailure("A decoder under pressure could not lower the frame rate")
+        }
+        try check(next.videoKbps == 780 && next.framesPerSecond == 15,
+                  "The decoder sent a redundant bitrate request instead of reducing load: \(next)")
+        try check(policy.confirmApplied(next, now: 4.1), "Decoder reduction was not confirmed")
+        let redundant = policy.reduceLoad(for: .network, severe: true, now: 6)
+        try check(redundant == nil && policy.pending == nil, "Congestion tried to raise the minimum bitrate")
+        try check(policy.upperBound.videoKbps == 780 && policy.preferred == high, "Ceiling or preferred rate lost")
+    }
+
+    run("A healthy fractional relay does not keep proposing pixel upgrades beyond its video budget") {
+        let high = StreamSettings(longestEdge: 1920, framesPerSecond: 60, megabits: 30)
+        var low = StreamSettings(longestEdge: 1280, framesPerSecond: 10, megabits: 1)
+        low.relayVideoKbpsV1 = 195
+        var policy = try MediaQualityPolicy(hostDefault: high, preferred: high, applied: low,
+            bitRates: StreamSettings.adaptiveBitRates, appliedSize: (1280, 720),
+            initialRouteBitrateLimit: 1, initialSubMegabitKbps: 195, now: 0)
+        for tick in 1...60 {
+            let next = policy.observe(sample(count: 10, frames: 10, received: 0.19), now: Double(tick))
+            try check(next == nil && policy.pending == nil,
+                      "A 195 kbps ticket was treated as 1 Mbps at \(tick)s: \(String(describing: next))")
+        }
+        guard let raised = policy.setRouteBitrateLimit(1, subMegabitKbps: 780, now: 61) else {
+            throw CheckFailure("Budget increase was not proposed")
+        }
+        try check(policy.confirmApplied(raised, now: 61.1), "Budget increase was not confirmed")
+        var recovered = false
+        for tick in 62...100 {
+            if let next = policy.observe(sample(count: 10, frames: 10, received: 0.75), now: Double(tick)) {
+                try check(next.videoKbps == 780 && next.framesPerSecond == 15, "Unfunded upgrade or stale limit")
+                recovered = true
+                break
+            }
+        }
+        try check(recovered, "A larger ticket did not let the frame rate recover")
+    }
+
     run("Peer-assisted UDP never lifts a relayed TCP video ceiling and alternate UDP never caps direct TCP") {
         for peer in [false, true] {
             for control in [false, true] {

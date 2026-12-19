@@ -673,6 +673,11 @@ public struct SustainedVideoSize: Codable, Equatable, Sendable {
     }
 }
 
+private extension StreamSettings {
+    // Keep ladder steps integral, but compare traffic and pixel load with the negotiated rate.
+    var videoMegabits: Double { Double(videoKbps) / 1_000 }
+}
+
 // Automatic recommendations change pending/effective settings, never the user's preferred ceiling.
 // The coordinator serializes requests and confirms only settings actually applied by the host.
 //
@@ -803,6 +808,7 @@ public struct MediaQualityPolicy: Sendable {
     public var upperBound: StreamSettings {
         var bound = Self.limited(preferred ?? hostDefault, to: hostLimit)
         if let cap = routeBitrateLimit { bound.megabits = min(bound.megabits, cap) }
+        bound.relayVideoKbpsV1 = routeSubMegabitKbps
         return bound
     }
     public private(set) var effective: StreamSettings
@@ -1002,7 +1008,6 @@ public struct MediaQualityPolicy: Sendable {
         if let capped = bitRates.last(where: { $0 <= maximumMegabits }), capped < start.megabits { start.megabits = capped }
         if let sustained = sustainedSize { start.longestEdge = sustained.longestEdge }
         if routeBitrateLimit != nil {
-            start.relayVideoKbpsV1 = routeSubMegabitKbps
             start = readableSettings(from: start)
         }
         return start
@@ -1086,7 +1091,7 @@ public struct MediaQualityPolicy: Sendable {
 
     private func readableSettings(from current: StreamSettings) -> StreamSettings {
         var next = current
-        while Double(next.videoKbps) / 1000 < megabits(Self.minimumBitsPerPixel, for: next) {
+        while next.videoMegabits < megabits(Self.minimumBitsPerPixel, for: next) {
             if next.framesPerSecond > 30 {
                 next.framesPerSecond = StreamSettings.frameRates.last(where: { $0 < next.framesPerSecond && $0 >= 30 }) ?? 30
             } else if let lower = StreamSettings.longestEdges.last(where: { $0 < shownEdge(next) }), lower >= 1280 {
@@ -1257,8 +1262,8 @@ public struct MediaQualityPolicy: Sendable {
             // Delay already showed what this route carries. A quiet screen has low delay at any bitrate,
             // so climb one step at a time, and only on windows in which video used a real share of it.
             if let received = sample.receivedMegabits {
-                if received >= Double(effective.megabits) * Self.filledShare { filledDuration += elapsed }
-                if received >= min(Double(effective.megabits) * Self.filledShare, megabits(Self.minimumBitsPerPixel, for: effective)) {
+                if received >= effective.videoMegabits * Self.filledShare { filledDuration += elapsed }
+                if received >= min(effective.videoMegabits * Self.filledShare, megabits(Self.minimumBitsPerPixel, for: effective)) {
                     activeDuration += elapsed
                 }
             }
@@ -1318,8 +1323,8 @@ public struct MediaQualityPolicy: Sendable {
             healthyDuration += elapsed
             if let compute = sample.computeMilliseconds { peakComputeMilliseconds = max(peakComputeMilliseconds ?? 0, compute) }
             if let received = sample.receivedMegabits {
-                if received >= Double(effective.megabits) * Self.filledShare { filledDuration += elapsed }
-                if received >= min(Double(effective.megabits) * Self.filledShare, megabits(Self.minimumBitsPerPixel, for: effective)) {
+                if received >= effective.videoMegabits * Self.filledShare { filledDuration += elapsed }
+                if received >= min(effective.videoMegabits * Self.filledShare, megabits(Self.minimumBitsPerPixel, for: effective)) {
                     activeDuration += elapsed
                 }
             }
@@ -1361,7 +1366,7 @@ public struct MediaQualityPolicy: Sendable {
                 }
                 // The loss stayed and the path still delivers as much: it is full below the probe as well.
                 var carried = withinCeiling(effective)
-                if let received = probe.measured.received, received < Double(carried.megabits) {
+                if let received = probe.measured.received, received < carried.videoMegabits {
                     carried.megabits = max(1, Int(received.rounded(.up)))
                 }
                 let next = networkReduction(from: carried, factor: 0.75)
@@ -1387,7 +1392,7 @@ public struct MediaQualityPolicy: Sendable {
         // arrived is also what a full path carries, so three quarters of it leaves room for repair and
         // parity without giving up more than congestion requires.
         var sent = current
-        if let received = evidence.received, received < Double(current.megabits) { sent.megabits = max(1, Int(received.rounded(.up))) }
+        if let received = evidence.received, received < current.videoMegabits { sent.megabits = max(1, Int(received.rounded(.up))) }
         var next = networkReduction(from: sent, factor: 0.75)
         next.megabits = min(next.megabits, current.megabits)
         // A probe is an experiment, and a new frame rate or size would restart the stream on a path that is
@@ -1409,7 +1414,9 @@ public struct MediaQualityPolicy: Sendable {
     }
 
     private func withinCeiling(_ settings: StreamSettings) -> StreamSettings {
-        Self.limited(settings, to: upperBound)
+        var next = Self.limited(settings, to: upperBound)
+        next.relayVideoKbpsV1 = routeSubMegabitKbps
+        return next
     }
 
     private static func limited(_ settings: StreamSettings, to limit: StreamSettings) -> StreamSettings {
@@ -1427,7 +1434,7 @@ public struct MediaQualityPolicy: Sendable {
     private mutating func relieveMappedFrameWait(_ sample: MediaPathSample, elapsed: TimeInterval, now: TimeInterval) -> StreamSettings? {
         guard sample.mappedTransfer == .waitingForVideoCredit, now >= mappedBitrateHoldUntil,
               Double(sample.decodedFrames) / sample.duration < Double(effective.framesPerSecond) * 0.88,
-              let received = sample.receivedMegabits, received >= Double(effective.megabits) * 0.80,
+              let received = sample.receivedMegabits, received >= effective.videoMegabits * 0.80,
               let compute = sample.computeMilliseconds, compute < sample.frameBudgetMilliseconds,
               let lower = bitRates.last(where: { $0 < effective.megabits }),
               Double(lower) >= megabits(Self.minimumBitsPerPixel, for: effective) else {
@@ -1684,21 +1691,11 @@ public struct MediaQualityPolicy: Sendable {
 
     private func networkReduction(from current: StreamSettings, factor: Double) -> StreamSettings {
         var next = current
-        let target = Double(current.megabits) * factor
+        let target = current.videoMegabits * factor
         if let lower = bitRates.last(where: { Double($0) <= target && $0 < current.megabits }) ?? bitRates.last(where: { $0 < current.megabits }) {
             next.megabits = lower
         }
-        // Keep text readable at a low bitrate: 30 fps first, then a smaller image, then fewer frames.
-        while Double(next.megabits) < megabits(Self.minimumBitsPerPixel, for: next) {
-            if next.framesPerSecond > 30 {
-                next.framesPerSecond = StreamSettings.frameRates.last(where: { $0 < next.framesPerSecond && $0 >= 30 }) ?? 30
-            } else if let lower = StreamSettings.longestEdges.last(where: { $0 < shownEdge(next) }), lower >= 1280 {
-                next.longestEdge = lower
-            } else if let lower = StreamSettings.frameRates.last(where: { $0 < next.framesPerSecond }) {
-                next.framesPerSecond = lower
-            } else { break }
-        }
-        return next
+        return readableSettings(from: next)
     }
 
     // Smoothness, then sharpness, once the bitrate leaves room for them; otherwise a larger bitrate.
@@ -1719,7 +1716,7 @@ public struct MediaQualityPolicy: Sendable {
             if let higher = StreamSettings.frameRates.first(where: { $0 > next.framesPerSecond && $0 <= upperBound.framesPerSecond }),
                computeFits(higher) {
                 var candidate = next; candidate.framesPerSecond = higher
-                if Double(next.megabits) >= megabits(Self.comfortableBitsPerPixel, for: candidate) {
+                if next.videoMegabits >= megabits(Self.comfortableBitsPerPixel, for: candidate) {
                     return recommendUpgrade(candidate, kind: .pixels, now: now)
                 }
                 blockedByBitrate = true
@@ -1728,7 +1725,7 @@ public struct MediaQualityPolicy: Sendable {
                let higher = StreamSettings.longestEdges.first(where: { $0 > next.longestEdge && $0 <= upperBound.longestEdge }) {
                 var candidate = next; candidate.longestEdge = higher
                 if !recentlySlow(candidate, now: now), computeFits(size: candidate, now: now) {
-                    if Double(next.megabits) >= megabits(Self.comfortableBitsPerPixel, for: candidate) {
+                    if next.videoMegabits >= megabits(Self.comfortableBitsPerPixel, for: candidate) {
                         slowEdges[shownEdge(candidate)]?.retriedFor = 0
                         return recommendUpgrade(candidate, kind: .pixels, now: now)
                     }

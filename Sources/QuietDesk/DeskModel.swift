@@ -9548,9 +9548,13 @@ final class DeskModel: ObservableObject, Identifiable {
                                      chroma: chroma, preset: preset, plan: plan)
     }
 
-    private func applyManualViewerVideoChoice(settings: StreamSettings, chroma: VideoChromaSubsampling?,
+    private func applyManualViewerVideoChoice(settings selected: StreamSettings, chroma: VideoChromaSubsampling?,
                                               preset: SessionQualityPreset? = nil, plan: SessionPresetPlan? = nil) {
         guard viewerMayTuneVideo, var tuning = videoTuning else { return }
+        // A picker edits a copy of the current ceiling. Keep any fractional relay
+        // rate out of that choice and reapply the current route before sending.
+        var settings = selected
+        settings.relayVideoKbpsV1 = nil
         guard supportsExtendedVideoSettings || settings == settings.legacyCompatible else {
             videoSettingsStatus = "共享端需更新后才能使用原分辨率和 30 Mbps"
             return
