@@ -1731,7 +1731,7 @@ impl Workspace {
             if !visible {
                 if control.id == DETAIL_BADGE && page == Page::Detail {
                     let h = self.theme.borrow().scale(control.bounds.3);
-                    let _ = unsafe { SetWindowPos(control.window, None, 0, 0, badge_width, h, SWP_NOZORDER | SWP_NOACTIVATE) };
+                    let _ = unsafe { SetWindowPos(control.window, None, 0, 0, badge_width, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS) };
                 }
                 control.frame.set(None);
                 let _ = unsafe { ShowWindow(control.window, SW_HIDE) };
@@ -1832,7 +1832,7 @@ impl Workspace {
             };
             let hidden = unsafe { GetWindowLongPtrW(control.window, GWL_STYLE) } as u32 & WS_VISIBLE.0 == 0;
             unsafe {
-                let _ = SetWindowPos(control.window, None, x, y, width, height, SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
+                let _ = SetWindowPos(control.window, None, x, y, width, height, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOCOPYBITS | SWP_SHOWWINDOW);
             }
             if matches!(control.id, DETAIL_CONNECT | NEW_CONNECTION_PAGE | HOME_ID) {
                 Self::shape_action(control.window, action.is_some(), width, height);
@@ -1846,7 +1846,7 @@ impl Workspace {
                 device_table::resize(control.window, width, self.dpi.get());
             }
         }
-        let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
+        let _ = unsafe { RedrawWindow(Some(self.window), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN) };
     }
 
     pub(super) fn refresh_palette(&self) {
@@ -1875,7 +1875,6 @@ impl Workspace {
         if changed {
             self.layout();
         }
-        let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
     }
 
     pub(super) fn set_more_tools_open(&self, open: bool) {
@@ -1884,7 +1883,6 @@ impl Workspace {
         if changed {
             self.layout();
         }
-        let _ = unsafe { InvalidateRect(Some(self.window), None, false) };
     }
 
     pub(super) fn is_more_tools_open(&self) -> bool {
@@ -3585,6 +3583,25 @@ mod localization_checks {
         assert!(matches!(workspace.hit_test_chrome(tool_pt(1)), Some(MainChromeAction::MoreTool(1))));
         assert!(workspace.hit_test_chrome(tool_pt(4)).is_none(), "Speed Test must be disabled");
         assert!(matches!(workspace.hit_test_chrome(tool_pt(5)), Some(MainChromeAction::MoreTool(5))));
+
+        workspace.set_more_tools_open(false);
+        workspace.show_account(true);
+        for collapsed in [false, true] {
+            if workspace.banner_collapsed.get() != collapsed {
+                workspace.toggle_banner_collapsed();
+            }
+            let banner = workspace.banner_rect(&workspace.theme.borrow(), client).unwrap();
+            let sidebar = Workspace::sidebar_width(&workspace.theme.borrow(), client.right);
+            for page in [Page::Sharing, Page::HostQuality, Page::Background, Page::IdSharing] {
+                workspace.select(page);
+                let placed = placed_controls(&workspace, parent, "sharing tabs with controlled banner");
+                for (id, rect) in &placed {
+                    if rect.left >= sidebar {
+                        assert!(rect.top >= banner.bottom, "control {id} ({rect:?}) overlaps controlled banner {banner:?} on {}", page.crumb());
+                    }
+                }
+            }
+        }
 
         unsafe { DestroyWindow(parent) }.unwrap();
     }
