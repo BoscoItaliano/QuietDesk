@@ -130,7 +130,7 @@ class WindowsInstallerPackagingTests(unittest.TestCase):
         self.assertIn("RegQueryStringValue(HKCU, UserRunKey, 'QuietDesk', StartupCommand)", text)
         self.assertIn('CompareText(StartupCommand, ExpandConstant(\'"{app}\\QuietDesk-Managed.exe" --background\')) = 0', text)
         self.assertIn("RegDeleteValue(HKCU, UserRunKey, 'QuietDesk')", text)
-        self.assertIn("skipifsilent", text)
+        self.assertIn('Filename: "{app}\\QuietDesk.exe"; Description: "立即启动 QuietDesk"; Flags: nowait postinstall shellexec skipifsilent', text)
 
     def test_packages_x64_and_arm64_installers_and_checksums(self):
         dist = self.work / "dist"

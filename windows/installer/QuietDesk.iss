@@ -183,7 +183,7 @@ Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: n
 Type: files; Name: "{app}\.QuietDesk-update-backup-*.exe"
 
 [Run]
-Filename: "{app}\QuietDesk.exe"; Description: "立即启动 QuietDesk"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\QuietDesk.exe"; Description: "立即启动 QuietDesk"; Flags: nowait postinstall shellexec skipifsilent
 
 [Code]
 const

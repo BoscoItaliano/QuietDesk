@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
-use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ELEVATION_REQUIRED, ERROR_INSUFFICIENT_BUFFER, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW};
 use windows::Win32::System::Threading::{
@@ -752,6 +752,34 @@ fn wait_for_process_exit(pid: u32, timeout: Duration) -> Result<(), String> {
     Err("等待原 QuietDesk 进程退出超时；更新未安装".into())
 }
 
+fn is_elevation_required(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED.0 as i32)
+}
+
+fn spawn_application(application_exe: &Path, arg: Option<&str>) -> std::io::Result<()> {
+    let mut command = Command::new(application_exe);
+    if let Some(arg) = arg {
+        command.arg(arg);
+    }
+    match command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+        Ok(_) => Ok(()),
+        Err(error) if is_elevation_required(&error) => {
+            let file_wide = wide_path(application_exe);
+            let params_wide = arg.map(wide);
+            let mut info = SHELLEXECUTEINFOW {
+                cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+                lpVerb: w!("open"),
+                lpFile: PCWSTR(file_wide.as_ptr()),
+                lpParameters: params_wide.as_ref().map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
+                nShow: SW_SHOWNORMAL.0,
+                ..Default::default()
+            };
+            unsafe { ShellExecuteExW(&mut info) }.map_err(|_| std::io::Error::last_os_error())
+        }
+        Err(error) => Err(error),
+    }
+}
+
 pub fn perform_installation(plan: &InstallPlan, plan_path: &Path, wait_timeout: Duration, restart_timeout: Duration) -> Result<(), String> {
     validate_plan(plan, plan_path)?;
     wait_for_process_exit(plan.parent_pid, wait_timeout)?;
@@ -840,7 +868,7 @@ pub fn perform_installation(plan: &InstallPlan, plan_path: &Path, wait_timeout: 
         return Ok(());
     }
 
-    if let Err(e) = Command::new(&plan.application_exe).arg(POST_UPDATE_ARG).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+    if let Err(e) = spawn_application(&plan.application_exe, Some(POST_UPDATE_ARG)) {
         let fallback =
             InstallationResult {
                 succeeded: true, message: format!("已更新到 {}，但自动重启失败（{e}），请手动重新打开 QuietDesk", plan.version), ..result
@@ -889,7 +917,7 @@ pub fn run_special_mode_if_requested() -> bool {
         if plan.reopen_after_install && plan.application_exe.is_file() {
             let parent_gone = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, plan.parent_pid) }.is_err();
             if parent_gone {
-                let _ = Command::new(&plan.application_exe).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+                let _ = spawn_application(&plan.application_exe, None);
             }
         }
     }
@@ -1736,5 +1764,11 @@ mod tests {
         let _ = std::net::TcpStream::connect(("127.0.0.1", port));
         let _ = server_thread.join();
         let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn elevation_required_matches_win32_error_740() {
+        assert!(is_elevation_required(&std::io::Error::from_raw_os_error(740)));
+        assert!(!is_elevation_required(&std::io::Error::from_raw_os_error(5)));
     }
 }
