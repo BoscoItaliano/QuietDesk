@@ -206,10 +206,23 @@ public final class MediaSession: @unchecked Sendable {
 
     private enum Side { case host, viewer }
     public enum Path: String, Sendable { case udp, tcp, shared }
+    public enum VideoRoute: Sendable { case direct, peer, relay }
     public enum DiagnosticVideoPath: Equatable, Sendable {
         case preparing
         case trialUDP(relayed: Bool)
         case committed(Path, relayedUDP: Bool)
+
+        /// Peer assist only bypasses the node on the bridge's datagrams. A
+        /// healthy UDP keepalive says nothing about a TCP video stream.
+        public func videoRoute(relayControl: Bool, directPeer: Bool) -> VideoRoute {
+            switch self {
+            case .trialUDP(let relayed), .committed(.udp, let relayed):
+                guard relayed else { return .direct }
+                return directPeer ? .peer : .relay
+            case .preparing, .committed(.tcp, _), .committed(.shared, _):
+                return relayControl ? .relay : .direct
+            }
+        }
     }
     private enum Stage { case preparing, ready, producing, decoded, committed }
     private struct Transaction {

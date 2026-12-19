@@ -798,6 +798,7 @@ public struct MediaQualityPolicy: Sendable {
 
     public private(set) var preferred: StreamSettings?
     public private(set) var routeBitrateLimit: Int?
+    private var fallbackBitrateLimit: Int?
     public var upperBound: StreamSettings {
         var bound = Self.limited(preferred ?? hostDefault, to: hostLimit)
         if let cap = routeBitrateLimit { bound.megabits = min(bound.megabits, cap) }
@@ -1008,32 +1009,61 @@ public struct MediaQualityPolicy: Sendable {
     }
 
     @discardableResult
-    public mutating func setRouteBitrateLimit(_ megabits: Int?, now: TimeInterval) -> StreamSettings? {
+    public mutating func setRouteBitrateLimit(_ megabits: Int?, fallbackMaximum: Int? = nil,
+                                               now: TimeInterval) -> StreamSettings? {
         guard accept(now) else { return nil }
         let normalized = normalizedRouteLimit(megabits)
-        guard normalized != routeBitrateLimit else { return nil }
+        guard normalized != routeBitrateLimit || fallbackMaximum != nil else { return nil }
         routeBitrateLimit = normalized
+        if let fallbackMaximum {
+            setLocalNetwork(false, now: now)
+            resetObservation(now: now)
+            fallbackBitrateLimit = normalizedRouteLimit(fallbackMaximum)
+        }
         lossProbe = nil
         resetEvidence()
         guard pending == nil else { return nil }
-        let next = readableSettings(from: withinCeiling(effective))
+        let next = settingsForRoute(effective)
         guard next != effective else { return nil }
         return recommendReduction(next, adjustment: .network, now: now)
     }
 
     @discardableResult
     public mutating func clampAfterDirectFallback(maximumMegabits: Int, now: TimeInterval) -> StreamSettings? {
-        guard accept(now) else { return nil }
-        setLocalNetwork(false, now: now)
+        setRouteBitrateLimit(routeBitrateLimit, fallbackMaximum: maximumMegabits, now: now)
+    }
+
+    public mutating func videoRouteChanged(now: TimeInterval) {
+        guard accept(now) else { return }
+        settledMegabits = nil; carriedBitrate = nil; fallbackBitrateLimit = nil
         resetObservation(now: now)
-        guard pending == nil, maximumMegabits > 0 else { return nil }
-        let cap = min(upperBound.megabits, bitRates.last(where: { $0 <= maximumMegabits }) ?? bitRates.first ?? maximumMegabits)
-        guard effective.megabits > cap else { return nil }
-        var next = withinCeiling(effective)
-        next.megabits = min(next.megabits, cap)
-        next = readableSettings(from: next)
-        guard next != effective else { return nil }
-        return recommendReduction(next, adjustment: .network, now: now)
+    }
+
+    public func settingsForRoute(_ requested: StreamSettings) -> StreamSettings {
+        let ceiling = min(routeBitrateLimit ?? Int.max, fallbackBitrateLimit ?? Int.max)
+        guard requested.megabits > ceiling else { return requested }
+        var bounded = requested
+        bounded.megabits = ceiling
+        return readableSettings(from: bounded)
+    }
+
+    /// Re-evaluate the queued choice immediately before sending. A previous
+    /// in-flight request must keep its original ID and settings until its reply.
+    @discardableResult
+    public mutating func constrainNextRequest(_ tuning: inout VideoTuningSession) throws -> Bool {
+        guard tuning.pending == nil else { return false }
+        let original = tuning.desired
+        let bounded = settingsForRoute(original)
+        if bounded != original {
+            try tuning.choose(bounded)
+            if pending == original { pending = bounded }
+        }
+        if bounded != original, bounded == tuning.applied.settings, pending == bounded,
+           tuning.appliedChroma == tuning.desiredChroma, tuning.appliedCodec == tuning.desiredCodec {
+            pending = nil; pendingUpgrade = nil; pendingTrueColor = nil
+        }
+        fallbackBitrateLimit = nil
+        return bounded != original
     }
 
     private func readableSettings(from current: StreamSettings) -> StreamSettings {
@@ -1061,8 +1091,9 @@ public struct MediaQualityPolicy: Sendable {
         lastAdjustment = nil; localLatencyLimited = false; localRoundTrip = nil
         mappedBitrateHoldUntil = -.infinity
         forgetLoss()
-        pending = effective == settings ? nil : settings
-        pendingUpgrade = nil
+        let target = settingsForRoute(settings)
+        pending = effective == target ? nil : target
+        pendingUpgrade = nil; pendingTrueColor = nil
         return pending
     }
 
@@ -1449,6 +1480,7 @@ public struct MediaQualityPolicy: Sendable {
 
     private mutating func updateApplied(_ settings: StreamSettings, size: (width: Int, height: Int)? = nil, now: TimeInterval) {
         effective = settings
+        if let fallbackBitrateLimit, settings.megabits <= fallbackBitrateLimit { self.fallbackBitrateLimit = nil }
         hostLimit.longestEdge = max(hostLimit.longestEdge, settings.longestEdge)
         hostLimit.framesPerSecond = max(hostLimit.framesPerSecond, settings.framesPerSecond)
         hostLimit.megabits = max(hostLimit.megabits, settings.megabits)

@@ -834,6 +834,92 @@ func runMediaPathPolicyChecks() {
         }
     }
 
+    run("Peer-assisted UDP never lifts a relayed TCP video ceiling and alternate UDP never caps direct TCP") {
+        for peer in [false, true] {
+            for control in [false, true] {
+                for path in [MediaSession.DiagnosticVideoPath.preparing, .committed(.tcp, relayedUDP: false),
+                             .committed(.shared, relayedUDP: false)] {
+                    try check(path.videoRoute(relayControl: control, directPeer: peer) == (control ? .relay : .direct),
+                              "UDP status overrode the reliable video carrier")
+                }
+                for relayed in [false, true] {
+                    for path in [MediaSession.DiagnosticVideoPath.trialUDP(relayed: relayed),
+                                 .committed(.udp, relayedUDP: relayed)] {
+                        let expected: MediaSession.VideoRoute = !relayed ? .direct : peer ? .peer : .relay
+                        try check(path.videoRoute(relayControl: control, directPeer: peer) == expected, "Wrong datagram route")
+                    }
+                }
+            }
+        }
+    }
+
+    run("Fallback and manual choices respect the current ticket at dispatch without replacing user preferences") {
+        let high = StreamSettings(longestEdge: 1920, framesPerSecond: 60, megabits: 30)
+        let limit = RelayTicketRateLimit.safeVideoMegabits(forTicketKbps: 5000)
+        var policy = try MediaQualityPolicy(hostDefault: high, preferred: high, applied: high,
+            bitRates: StreamSettings.adaptiveBitRates, appliedSize: (1920, 1080), now: 0)
+        var tuning = try VideoTuningSession(applied: .init(settings: high, width: 1920, height: 1080))
+        for second in 1...40 { _ = policy.observe(sample(received: 30), now: Double(second)) }
+        try check(policy.settledMegabits == 30, "WAN peer did not settle")
+        policy.videoRouteChanged(now: 41)
+        try check(policy.settledMegabits == nil, "WAN peer capacity carried over to relay")
+        guard let down = policy.setRouteBitrateLimit(limit, fallbackMaximum: 15, now: 41) else {
+            throw CheckFailure("No fallback request")
+        }
+        try check(down.megabits == 3 && policy.pending == down, "Fallback sent a temporary 15 Mbps request")
+        try tuning.choose(down)
+        try policy.constrainNextRequest(&tuning)
+        guard let sent = tuning.nextRequest() else { throw CheckFailure("No bounded request") }
+        let reply = StreamSettingsResult(id: sent.id, state: .init(settings: sent.settings, width: 1920, height: 1080))
+        _ = try tuning.completeRequest(reply)
+        policy.receiveSettingsResult(reply, for: sent.settings, now: 42)
+        for second in 43...72 {
+            if let change = policy.observe(sample(received: 2.8), now: Double(second)) {
+                try check(change.megabits <= 3, "Healthy samples broke the ticket")
+                _ = policy.confirmApplied(change, now: Double(second))
+            }
+        }
+        let manual = try policy.chooseManually(high, now: 73)
+        try check(policy.preferred == high && (manual ?? policy.effective).megabits <= 3, "Manual cap displaced its preference")
+        policy.videoRouteChanged(now: 74)
+        _ = policy.setRouteBitrateLimit(nil, now: 74)
+        try check(policy.upperBound == high && policy.settingsForRoute(high) == high, "Peer did not lift the ceiling")
+    }
+
+    run("A tightening route bounds both a debounced choice and the request following a delayed host reply") {
+        let high = StreamSettings(longestEdge: 1920, framesPerSecond: 60, megabits: 30)
+        let low = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: 3)
+        for inflight in [false, true] {
+            for limit in [nil, 3, 1] as [Int?] {
+                var policy = try MediaQualityPolicy(hostDefault: low, applied: low, bitRates: StreamSettings.adaptiveBitRates,
+                                                    appliedSize: (1920, 1080), now: 0)
+                var tuning = try VideoTuningSession(applied: .init(settings: low, width: 1920, height: 1080))
+                try tuning.choose(high)
+                _ = try policy.chooseManually(high, now: 1)
+                let first = inflight ? tuning.nextRequest() : nil
+                policy.videoRouteChanged(now: 2)
+                _ = policy.setRouteBitrateLimit(limit, fallbackMaximum: 15, now: 2)
+                if let first {
+                    try check(try !policy.constrainNextRequest(&tuning) && tuning.pending?.id == first.id,
+                              "Replaced an in-flight request")
+                    let reply = StreamSettingsResult(id: first.id, state: .init(settings: high, width: 1920, height: 1080))
+                    _ = try tuning.completeRequest(reply)
+                    policy.receiveSettingsResult(reply, for: first.settings, now: 3)
+                }
+                try policy.constrainNextRequest(&tuning)
+                let next = tuning.nextRequest()
+                try check((next?.settings ?? tuning.applied.settings).megabits == (limit ?? 15), "Stale queued bitrate")
+                if let next {
+                    let reply = StreamSettingsResult(id: next.id, state: .init(settings: next.settings, width: 1920, height: 1080))
+                    _ = try tuning.completeRequest(reply)
+                    policy.receiveSettingsResult(reply, for: next.settings, now: 4)
+                }
+                try check(policy.pending == nil && policy.preferred == high && tuning.nextRequest() == nil,
+                          "A corrected request stayed pending or displaced its preference")
+            }
+        }
+    }
+
     run("A matched quality reply with a host clamp lets congestion adaptation continue") {
         let limit = StreamSettings(longestEdge: 2560, framesPerSecond: 60, megabits: 30)
         let requested = StreamSettings(longestEdge: 3840, framesPerSecond: 60, megabits: 100)

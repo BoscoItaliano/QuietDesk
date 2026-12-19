@@ -6198,8 +6198,15 @@ final class DeskModel: ObservableObject, Identifiable {
         media.acceptsScrollPatches = true
         media.acceptsReferenceRefresh = true
         media.diagnostics = performanceDiagnostics
+        media.onDiagnosticVideoPath = { [weak self, weak viewer, diagnostics = connectionDiagnostics] path in
+            diagnostics?.setVideoPath(path, on: channel)
+            DispatchQueue.main.async {
+                guard let self, let viewer, self.viewerSession === viewer else { return }
+                viewer.videoPath = path
+                self.syncRelayTicketBitrateLimit(for: viewer)
+            }
+        }
         if let diagnostics = connectionDiagnostics {
-            media.onDiagnosticVideoPath = { diagnostics.setVideoPath($0, on: channel) }
             media.onDiagnosticUDPRoundTrip = { diagnostics.recordVideoRTT($0, on: channel) }
             media.onDiagnosticUDPLoss = { channel.recordDiagnosticFragments(settled: $0, lost: $1) }
         }
@@ -6254,6 +6261,7 @@ final class DeskModel: ObservableObject, Identifiable {
         supportsMediaTransport = true
         // Keep the saved preference for reconnects; this session's ceiling must fit the host's capabilities.
         let bitRates = supportsAdaptiveVideo ? StreamSettings.adaptiveBitRates : viewerBitRates + [hostDefault.megabits]
+        viewer.videoRoute = videoRoute(for: viewer)
         viewer.mediaQuality = try MediaQualityPolicy(hostDefault: hostDefault, preferred: viewerQualityPolicy.preferred == nil ? nil : preferred,
                                                    applied: settings, bitRates: bitRates,
                                                    appliedSize: activeVideoState.map { ($0.width, $0.height) },
@@ -6353,7 +6361,7 @@ final class DeskModel: ObservableObject, Identifiable {
         media.onSample = { [weak self, weak viewer] sample in
             DispatchQueue.main.async {
                 guard let self, let viewer, self.viewerSession === viewer else { return }
-                if case .direct = self.peerPathState {
+                if viewer.videoRoute == .peer {
                     (viewer.mediaRelayBridge ?? viewer.relayBridge)?.observeMediaLoss(sample.measuredLoss)
                 } else {
                     (viewer.mediaRelayBridge ?? viewer.relayBridge)?.observeMediaLoss(nil)
@@ -6472,18 +6480,36 @@ final class DeskModel: ObservableObject, Identifiable {
         }
     }
 
+    private func videoRoute(for viewer: ViewerSession) -> MediaSession.VideoRoute {
+        let directPeer: Bool
+        if case .direct = peerPathState { directPeer = true } else { directPeer = false }
+        return viewer.videoPath.videoRoute(relayControl: viewer.usesRelayControl, directPeer: directPeer)
+    }
+
     private func activeRelayTicketBitrateLimit(for viewer: ViewerSession, ladder: [Int]) -> Int? {
-        guard activeRouteBenchmarkOverride == nil else { return nil }
-        if case .direct = peerPathState { return nil }
+        guard activeRouteBenchmarkOverride == nil, viewer.videoRoute == .relay else { return nil }
         guard let kbps = (viewer.mediaRelayBridge ?? viewer.relayBridge)?.ticketRateLimitKbps else { return nil }
         return RelayTicketRateLimit.safeVideoMegabits(forTicketKbps: kbps, ladder: ladder)
     }
 
     private func syncRelayTicketBitrateLimit(for viewer: ViewerSession) {
         guard viewerSession === viewer, viewer.mediaQuality != nil else { return }
+        let now = SessionClock.now
+        let route = videoRoute(for: viewer)
+        var fallbackMaximum: Int?
+        if viewer.videoRoute != route {
+            viewer.videoRoute = route
+            viewer.mediaQuality?.videoRouteChanged(now: now)
+            if route == .relay, activeRouteBenchmarkOverride == nil {
+                fallbackMaximum = viewer.usesRelayControl ? viewer.startingBitrateRoute.map {
+                    startingBitrates.maximum(route: $0, fallback: MediaQualityPolicy.relayStartingMegabits, now: now)
+                } : nil
+                fallbackMaximum = fallbackMaximum ?? MediaQualityPolicy.relayStartingMegabits
+            }
+        }
         let bitRates = supportsAdaptiveVideo ? StreamSettings.adaptiveBitRates : viewerBitRates
         let limit = activeRelayTicketBitrateLimit(for: viewer, ladder: bitRates)
-        if let next = viewer.mediaQuality?.setRouteBitrateLimit(limit, now: SessionClock.now) {
+        if let next = viewer.mediaQuality?.setRouteBitrateLimit(limit, fallbackMaximum: fallbackMaximum, now: now) {
             applyAutomaticMediaSettings(next)
         }
     }
@@ -6514,16 +6540,6 @@ final class DeskModel: ObservableObject, Identifiable {
             if wasDirect != isDirect {
                 viewerSession.media?.outerPeerPathChanged(direct: isDirect,
                                                           localLAN: isDirect && activeBridge?.isDirectPrivateLAN == true)
-                let now = SessionClock.now
-                viewerSession.mediaQuality?.resetObservation(now: now)
-                if wasDirect && !isDirect && activeRouteBenchmarkOverride == nil {
-                    let routeMax = viewerSession.startingBitrateRoute.map {
-                        startingBitrates.maximum(route: $0, fallback: MediaQualityPolicy.relayStartingMegabits, now: now)
-                    } ?? MediaQualityPolicy.relayStartingMegabits
-                    if let clamped = viewerSession.mediaQuality?.clampAfterDirectFallback(maximumMegabits: routeMax, now: now) {
-                        applyAutomaticMediaSettings(clamped)
-                    }
-                }
             }
             syncRelayTicketBitrateLimit(for: viewerSession)
         } else if wasDirect != isDirect {
@@ -7375,6 +7391,7 @@ final class DeskModel: ObservableObject, Identifiable {
                     viewer.camera.stop()
                     viewer.pendingVideoPreferenceCanSave = false
                     viewer.pendingPreset = nil
+                    viewer.manualVideoChoice = nil
                     self.observedVideoColor = nil
                     self.observedVideoCodec = nil
                 }
@@ -9305,18 +9322,20 @@ final class DeskModel: ObservableObject, Identifiable {
             else {
                 videoSettingsStatus = "已生效：\(result.state.settings.summary)" + activeVideoFormatSuffix
                 if viewerSession.pendingVideoPreferenceCanSave {
-                    let plan = viewerSession.selectedPresetPlan
-                    let confirmed = plan?.settings ?? result.state.settings
-                    if savedChromaPreference != nil || plan != nil {
-                        savedChromaPreference = plan?.chroma ?? tuning.appliedChroma
-                    }
-                    savedVideoPreset = viewerSession.selectedPreset
-                    _ = viewerQualityPolicy.confirm(confirmed, maySave: true)
-                    saveVideoPreference(confirmed)
+                    let manual = viewerSession.manualVideoChoice
+                    let limited = manual != nil && manual != request.settings && request.settings == result.state.settings
+                    confirmVideoChoice(limited ? (manual ?? result.state.settings) : result.state.settings, tuning: tuning)
                 }
                 saveSustainedVideoSize()
             }
-            sendNextVideoSettings()
+            if viewerSession.pendingVideoPreferenceCanSave { viewerSession.manualVideoChoice = nil }
+            // A ticket may have arrived while this request was in flight. Avoid
+            // retrying the same rejected ceiling without a new user or route change.
+            let rejectedLimit = result.error != nil && request.settings != result.state.settings && tuning.desired == result.state.settings
+                && tuning.desiredCodec == tuning.appliedCodec && tuning.desiredChroma == tuning.appliedChroma
+                && tuning.desiredViewport == tuning.appliedViewport && !tuning.colorPreferenceChanged
+                && viewerSession.mediaQuality?.settingsForRoute(tuning.desired) == request.settings
+            if !rejectedLimit { sendNextVideoSettings() }
             if !viewerSession.cursorConfigured { sendCursorRequest() }
         case .displayControl:
             guard viewerSession.helloReceived, supportsDisplaySwitching || viewerApplications.applicationOnly,
@@ -9535,7 +9554,8 @@ final class DeskModel: ObservableObject, Identifiable {
             videoSettingsStatus = "超过 60 fps 的档位需两端更新后使用"
             return
         }
-        do { try tuning.choose(settings) }
+        let target = viewerSession.mediaQuality?.settingsForRoute(settings) ?? settings
+        do { try settings.validateControlValues(); try tuning.choose(target) }
         catch { videoSettingsStatus = error.localizedDescription; return }
         tuning.applyPresetFormat(plan)
         // Choosing again also brings back the 4:4:4 that compute pressure gave up.
@@ -9547,13 +9567,14 @@ final class DeskModel: ObservableObject, Identifiable {
         viewerSession.didChooseVideoManually = true
         viewerSession.selectedPreset = preset.flatMap { $0.isScenario ? $0 : nil }
         viewerSession.selectedPresetPlan = plan
-        viewerSession.pendingPreset = preset.map { ($0, settings) }
+        viewerSession.manualVideoChoice = settings
+        viewerSession.pendingPreset = preset.map { ($0, target) }
         viewerQualityPolicy.chooseManually()
         viewerSession.automaticVideoSettings = nil
         viewerSession.automaticVideoAdjustment = nil
         _ = try? viewerSession.mediaQuality?.chooseManually(settings, now: SessionClock.now)
         if let pending = tuning.pending {
-            viewerSession.pendingVideoPreferenceCanSave = pending.settings == settings
+            viewerSession.pendingVideoPreferenceCanSave = pending.settings == target
                 && (pending.codec ?? .h264) == tuning.desiredCodec
                 && (pending.chromaSubsampling ?? .yuv420) == tuning.desiredChroma
                 && (pending.main10DecodeColorV1 == .main10PQ) == tuning.acceptsMain10PQ
@@ -9561,14 +9582,12 @@ final class DeskModel: ObservableObject, Identifiable {
         videoTuning = tuning
         viewerSession.videoDebounceTask?.cancel()
         if tuning.pending == nil,
-           tuning.applied.settings == settings,
+           tuning.applied.settings == target,
            tuning.desiredCodec == tuning.appliedCodec,
            tuning.desiredChroma == tuning.appliedChroma, !tuning.colorPreferenceChanged {
             viewerSession.pendingPreset = nil
-            savedVideoPreset = viewerSession.selectedPreset
-            if let plan { savedChromaPreference = plan.chroma }
-            _ = viewerQualityPolicy.confirm(settings, maySave: true)
-            saveVideoPreference(settings)
+            viewerSession.manualVideoChoice = nil
+            confirmVideoChoice(settings, tuning: tuning)
             return
         }
         let viewer = viewerSession
@@ -9577,6 +9596,15 @@ final class DeskModel: ObservableObject, Identifiable {
             guard let self, let viewer, self.viewerSession === viewer else { return }
             self.sendNextVideoSettings()
         }
+    }
+
+    private func confirmVideoChoice(_ settings: StreamSettings, tuning: VideoTuningSession) {
+        let plan = viewerSession.selectedPresetPlan
+        let confirmed = plan?.settings ?? settings
+        if savedChromaPreference != nil || plan != nil { savedChromaPreference = plan?.chroma ?? tuning.appliedChroma }
+        savedVideoPreset = viewerSession.selectedPreset
+        _ = viewerQualityPolicy.confirm(confirmed, maySave: true)
+        saveVideoPreference(confirmed)
     }
 
     private func applyInitialVideoQualityIfReady() {
@@ -10297,6 +10325,19 @@ final class DeskModel: ObservableObject, Identifiable {
 
     private func sendNextVideoSettings() {
         guard viewerMayTuneVideo, let peer, var tuning = videoTuning else { return }
+        let original = tuning.desired
+        do {
+            if try viewerSession.mediaQuality?.constrainNextRequest(&tuning) == true {
+                if viewerSession.manualVideoChoice == nil {
+                    viewerSession.automaticVideoSettings = tuning.desired
+                    viewerSession.automaticVideoAdjustment = .network
+                }
+                if viewerSession.pendingPreset?.settings == original {
+                    viewerSession.pendingPreset?.settings = tuning.desired
+                }
+                videoTuning = tuning
+            }
+        } catch { videoSettingsStatus = error.localizedDescription; return }
         if viewerSession.awaitingInitialViewport {
             viewerSession.awaitingInitialViewport = false
             viewerSession.initialViewportSettleTask?.cancel()
@@ -10310,7 +10351,16 @@ final class DeskModel: ObservableObject, Identifiable {
                     || tuning.desiredChroma != tuning.appliedChroma || tuning.colorPreferenceChanged {
             tuning.chooseViewport(canvas.videoViewport)
         }
-        guard var request = tuning.nextRequest() else { return }
+        guard var request = tuning.nextRequest() else {
+            // A tighter ticket can turn a debounced manual change into a no-op.
+            if tuning.pending == nil, let manual = viewerSession.manualVideoChoice,
+               tuning.desired == tuning.applied.settings, viewerQualityPolicy.maySaveCurrentChoice {
+                confirmVideoChoice(manual, tuning: tuning)
+                viewerSession.manualVideoChoice = nil
+                viewerSession.pendingPreset = nil
+            }
+            return
+        }
         if let pending = viewerSession.pendingPreset, request.settings == pending.settings {
             viewerSession.pendingPreset = nil
             if let capabilities = viewerSession.extensions.capabilities {
@@ -12186,6 +12236,7 @@ final class DeskModel: ObservableObject, Identifiable {
         }
         // Only a session whose video ran on a path that is not the local network says what the route carries.
         if let route = viewerSession.startingBitrateRoute, viewerSession.mediaCommitted,
+           viewerSession.videoRoute == (viewerSession.usesRelayControl ? .relay : .direct),
            let quality = viewerSession.mediaQuality, !quality.isLocalNetwork, let settled = quality.settledMegabits {
             startingBitrates.remember(settled, reducing: quality.effective.megabits < settled, route: route, now: SessionClock.now)
         }
