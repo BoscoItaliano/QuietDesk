@@ -301,6 +301,10 @@ struct LastCaptureRetry {
 // times lets the encoder sharpen it; every new frame postpones the next pass until the screen is still again.
 struct StaticFrameRefinement {
     static let delays: [TimeInterval] = [0.25, 0.25, 0.5, 1]
+    static func frameBudgetBytes(for settings: StreamSettings) -> Int {
+        settings.videoKbps * 125 / max(1, min(settings.framesPerSecond, 60))
+    }
+
     private(set) var remaining = 0
     private(set) var dueAt: TimeInterval?
     private var scrollDistance = 0
@@ -2427,7 +2431,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         if isRefinement {
             refinement.refined(at: now)
         } else {
-            let budget = currentSettings.megabits * 125_000 / max(1, min(currentSettings.framesPerSecond, 60))
+            let budget = StaticFrameRefinement.frameBudgetBytes(for: currentSettings)
             refinement.encoded(bytes: packet.payloadBytes, keyFrame: !packet.sps.isEmpty, budgetBytes: budget, at: now,
                                scrollDisplacement: packet.isScrollPatch ? packet.scrollDisplacement : nil, height: outputHeight)
         }

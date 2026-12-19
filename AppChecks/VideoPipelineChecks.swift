@@ -723,6 +723,20 @@ private struct VideoPipelineChecks {
             try require(flow.isIdle, "All acknowledged frames did not drain the boundary")
         }
 
+        run("Static refinement measures half a frame using the negotiated fractional video rate") {
+            for (rate, fps) in [(195, 10), (390, 15), (780, 30), (1000, 30), (5000, 120)] {
+                var settings = StreamSettings(longestEdge: 1280, framesPerSecond: fps, megabits: max(1, rate / 1000))
+                if rate < 1000 { settings.relayVideoKbpsV1 = rate }
+                let budget = StaticFrameRefinement.frameBudgetBytes(for: settings)
+                let half = rate * 125 / min(60, fps) / 2
+                var refinement = StaticFrameRefinement()
+                refinement.encoded(bytes: half - 1, keyFrame: false, budgetBytes: budget, at: 0)
+                try require(refinement.remaining == 0, "Smaller changes earned an extra pass at \(rate) kbps")
+                refinement.encoded(bytes: half, keyFrame: false, budgetBytes: budget, at: 1)
+                try require(refinement.remaining == 4, "A half-budget delta lost static refinement at \(rate) kbps")
+            }
+        }
+
         run("A keyframe or a large frame earns four refinement passes once the screen stays still") {
             var refinement = StaticFrameRefinement()
             refinement.encoded(bytes: 10_000, keyFrame: false, budgetBytes: 100_000, at: 0)
