@@ -434,6 +434,48 @@ func runRelayPeerPathChecks() {
         _ = routeHost.receive(probe, from: source, now: 0.01, onAuthenticatedSource: remember)
         try check(acceptedSources == [source], "Unauthenticated, wrong-path or replayed packets selected an ingress socket")
     }
+    run("Mixed public and interface targets share the existing probe budget without starving LAN") {
+        let local = (1...5).map { RelayCandidate(kind: .host, address: "192.168.1.\($0)", port: 5000) }
+        let v4 = RelayCandidate(kind: .srflx, address: "203.0.113.1", port: 41555)
+        let v6 = RelayCandidate(kind: .host, address: "2001:db8::1", port: 5000)
+        func schedule(_ candidates: [RelayCandidate], side: UInt8) throws -> [(Int, String)] {
+            let agent = try RelayPeerAgent(side: side, leaseID: Data(count: 16), secret: Data(count: 32), mode: .automatic)
+            var result: [(Int, String)] = []
+            for step in 0...99 {
+                let actions = step == 0 ? agent.updateCandidates(candidates, now: 0) : agent.tick(now: Double(step) * 0.05)
+                for case .send(_, let address) in actions { result.append((step, address.host)) }
+            }
+            return result
+        }
+        for side: UInt8 in [0, 1] {
+            let mixed = try schedule(local + [v4], side: side)
+            let baseline = try schedule(local + [.init(kind: .host, address: "100.70.1.2", port: 5000)], side: side)
+            try check(mixed.map { $0.0 } == baseline.map { $0.0 }, "Mixed targets changed the send schedule")
+            let publicSlots = mixed.filter { $0.1 == v4.address }.map { $0.0 }
+            try check(publicSlots.count * 2 >= mixed.count && zip(publicSlots, publicSlots.dropFirst()).allSatisfy { $1 - $0 >= 2 },
+                      "Public mapping lost its share or was probed too quickly")
+            let dual = try schedule(local + [v4, v6], side: side)
+            for address in [v4, v6] {
+                try check(dual.filter { $0.1 == address.address }.count >= 18, "A public family was starved")
+            }
+            for address in local {
+                try check(mixed.prefix(12).contains { $0.1 == address.address } && dual.prefix(12).contains { $0.1 == address.address },
+                          "LAN target was starved")
+            }
+        }
+    }
+    run("A first signalling list matching a learned mapping starts the viewer exactly once") {
+        let net = try SimulatedPeerNetwork(viewerNAT: .fullCone, hostNAT: .fullCone)
+        let viewer = net.mapping(net.viewer, toward: net.relay), host = net.mapping(net.host, toward: net.relay)
+        let target = [RelayCandidate(kind: .srflx, address: host.host, port: host.port)]
+        net.perform(net.host.agent.updateCandidates([.init(kind: .srflx, address: viewer.host, port: viewer.port)], now: 0), by: net.host)
+        net.run(for: 0.2)
+        try check(net.viewer.agent.state == .relay, "Authenticated source started a round before signalling")
+        net.perform(net.viewer.agent.updateCandidates(target, now: net.now), by: net.viewer)
+        try check(net.viewer.agent.updateCandidates(target, now: net.now).isEmpty, "Repeated list reset a round")
+        net.run(for: 1)
+        try check(net.bothDirect && net.viewer.states.filter { $0 == .checking }.count == 1, "Prelearned mapping blocked nomination")
+    }
     run("Port-restricted NATs on both sides punch through and move video off the relay") {
         let network = try SimulatedPeerNetwork(viewerNAT: .portRestricted, hostNAT: .portRestricted)
         network.announce(); network.run(for: 2)
