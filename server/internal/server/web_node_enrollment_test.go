@@ -97,6 +97,11 @@ func TestDockerNodeEnrollment(t *testing.T) {
 	if err != nil || node.State(f.clock()) != "ready" || !node.UsageConfigured {
 		t.Fatal("healthy relay was not enabled with usage reporting")
 	}
+	repairPage := root.get("/admin/relays", http.StatusOK).body
+	if !strings.Contains(repairPage, "repair-probe") || !strings.Contains(repairPage, "trusted.example:8443/node-enrollment/install.sh") ||
+		strings.Contains(repairPage, valid) || strings.Contains(admin.get("/admin/relays", http.StatusOK).body, "repair-probe") {
+		t.Fatal("probe repair must be superadmin-only and independent of enrollment secrets")
+	}
 	root.post(relayMint, url.Values{"name": {"Bad host"}, "address": {"tls://Relay.Example.com:7443"},
 		"csrf": {hidden(t, root.get("/admin/relays", http.StatusOK).body, "csrf")}}, http.StatusBadRequest)
 	ticket(relayMint, "/admin/relays", url.Values{"name": {"Named relay"}, "address": {"tls://relay.example.com:7443"}})

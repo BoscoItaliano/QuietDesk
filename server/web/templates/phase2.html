@@ -42,7 +42,14 @@
   </details>
   <button class="secondary btn-sm" type="button" data-copy="relay-flags-{{.ID}}" aria-label="复制{{.Name}}启动参数">复制参数</button>
   <small class="badge badge-neutral copy-status" role="status"></small>
-</div></td>
+</div>
+{{if and $d.Super .ProbeRepairCommand (ne .Health.ProbeUDPState "confirmed")}}
+<details><summary>补齐辅助 UDP 映射</summary>
+<p class="foot-note">仅适用于本管理端一键安装的节点。在原 Linux 宿主机运行一次。最多等待空闲 30 分钟，缺少映射时短暂重建容器，保留证书和登记。请检查云安全组和防火墙后再点探测。</p>
+<div class="cmd-inline"><textarea class="copy-source" id="relay-probe-{{.ID}}" aria-label="补齐{{.Name}}辅助端口" readonly rows="4">{{.ProbeRepairCommand}}</textarea>
+<button class="secondary btn-sm" type="button" data-copy="relay-probe-{{.ID}}">复制修复命令</button>
+<small class="badge badge-neutral copy-status" role="status"></small></div></details>
+{{end}}</td>
 <td>{{template "relay-badge" .}}
 {{if .Health.Capabilities}}<small>能力{{range .Health.Capabilities}} · <code>{{.}}</code>{{end}}</small>{{end}}
 {{with .Health}}{{if .ProbeUDPState}}<small>辅助 UDP{{if .ProbeUDPPort}} · {{.ProbeUDPPort}}{{end}} · {{if eq .ProbeUDPState "confirmed"}}已收到管理端探测{{else if eq .ProbeUDPState "unconfirmed"}}未确认送达，请检查端口映射、安全组和防火墙{{else if eq .ProbeUDPState "unsupported"}}节点未声明双端口支持{{else if eq .ProbeUDPState "unavailable"}}主端口无可用相邻端口{{else}}尚未实测，请检查管理端网络和中继版本{{end}}。仅反映管理端到节点的路径，不参与中继可用性判定。</small>{{end}}{{end}}

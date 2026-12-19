@@ -148,21 +148,30 @@ func (w *Web) mintNodeEnrollment(response http.ResponseWriter, request *http.Req
 		"command": item.command(origin, token, w.Relay.ServerID)})
 }
 
+func quoteNodeArg(arg string) string { return "'" + strings.ReplaceAll(arg, "'", "'\\''") + "'" }
+
+func fetchNodeInstaller(origin string) string {
+	return `(set +x; umask 077; f=$(mktemp) && trap 'rm -f "$f"' 0 && curl -q -fsS --proto '=https' --tlsv1.2 --max-time 30 -o "$f" ` +
+		quoteNodeArg(origin+"/node-enrollment/install.sh")
+}
+
+func repairProbeCommand(origin, id, address string) string {
+	return fetchNodeInstaller(origin) + ` && sh "$f" repair-probe ` + quoteNodeArg(id) + " " + quoteNodeArg(origin) + " " + quoteNodeArg(address) + ")"
+}
+
 func (item nodeEnrollment) command(origin, token, issuer string) string {
-	quote := func(arg string) string { return "'" + strings.ReplaceAll(arg, "'", "'\\''") + "'" }
 	args := []string{item.Kind, origin, item.Address}
 	if item.Kind == "relay" {
 		endpoint, _ := url.Parse(item.Address)
 		args = append(args, item.ID, issuer, endpoint.Hostname(), endpoint.Port())
 	}
 	for i := range args {
-		args[i] = quote(args[i])
+		args[i] = quoteNodeArg(args[i])
 	}
 	if item.Migrate {
 		args = append(args, "--migrate")
 	}
-	return `(set +x; umask 077; f=$(mktemp) && trap 'rm -f "$f"' 0 && curl -q -fsS --proto '=https' --tlsv1.2 --max-time 30 -o "$f" ` +
-		quote(origin+"/node-enrollment/install.sh") + ` && printf '%s\n' ` + quote(token) + ` | sh "$f" ` + strings.Join(args, " ") + ")"
+	return fetchNodeInstaller(origin) + ` && printf '%s\n' ` + quoteNodeArg(token) + ` | sh "$f" ` + strings.Join(args, " ") + ")"
 }
 
 func (w *Web) nodeInstaller(response http.ResponseWriter, _ *http.Request) {

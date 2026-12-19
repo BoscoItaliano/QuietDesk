@@ -12,7 +12,7 @@ LATEST_IMAGE_ID = "sha256:" + "a" * 64
 
 
 class NodeEnrollmentTests(unittest.TestCase):
-    def run_installer(self, directory, statuses=(), redeem_status=204, healthy=True, reason="", *, relay=False, redeem_body="", migrate=False):
+    def run_installer(self, directory, statuses=(), redeem_status=204, healthy=True, reason="", *, relay=False, redeem_body="", migrate=False, repair=False, port=7443):
         installer = directory / "install.sh"
         source = (ROOT / "server/deploy/enroll-node.sh").read_text()
         installer.write_text(source.replace("/var/lib/quietdesk-node-enrollment/$project",
@@ -21,7 +21,8 @@ class NodeEnrollmentTests(unittest.TestCase):
             "uname": 'case "$1" in -m) echo x86_64 ;; *) echo Linux ;; esac',
             "id": "echo 0",
             "flock": "exit 0",
-            "sleep": "exit 0",
+            "sleep": 'if [ "$1" = 15 ]; then rm -f "$FIXTURE/wait-idle"; fi',
+            "ss": 'if [ -f "$FIXTURE/conflict" ]; then echo occupied; fi',
             "docker": """
 echo "$*" >>"$FIXTURE/docker-calls"
 case "$1 $2" in
@@ -42,20 +43,31 @@ case "$1 $2" in
         case "$*" in *usage.key*) [ ! -e "$FIXTURE/usage-write-fails" ] || exit 1; cat >"$FIXTURE/usage.key" ;; esac
         ;;
     'run -d')
+        if [ -f "$FIXTURE/run-failure" ]; then exit 1; fi
         echo "$LATEST_IMAGE_ID" >"$FIXTURE/container"
+        case "$*" in *:7444/udp*) echo ":$((PORT + 1))" >"$FIXTURE/probe" ;; esac
         echo 'Status: Downloaded newer image' >&2
         ;;
     'inspect -f')
         case "$3" in
-            *Config.Labels*) echo "${4%-before-update}" ;;
+            *Config.Labels*) if [ -f "$FIXTURE/not-owned" ]; then echo foreign; else echo "${4%-before-update}"; fi ;;
+            *Config.Cmd*) printf '%s\\n' --ticket-issuer fixture-issuer ;;
+            *State.Running*) echo true ;;
+            *7444/udp*) if [ -s "$FIXTURE/probe" ]; then cat "$FIXTURE/probe"; fi ;;
+            *7443/tcp*) echo ":$PORT/:$PORT" ;;
+            *Mounts*) echo "$4-state /var/lib/quietdesk-relay true"; echo "$4-tls /etc/quietdesk-relay false" ;;
             *'{{.Image}}'*) cat "$FIXTURE/container" ;;
             *State.Health*) if [ -e "$FIXTURE/fail-new" ] && grep -qx "$LATEST_IMAGE_ID" "$FIXTURE/container"; then echo unhealthy; else echo healthy; fi ;;
             *) echo 'Container status: restarting (exit code 1)' ;;
         esac
         ;;
-    'exec quietdesk-enrolled-relay-r1')
+    'exec quietdesk-enrolled-relay-r1'*)
         if [ "$3" = wget ]; then
-            echo '{"activeTunnels":0,"pendingTunnels":0,"datagramSessions":0}'
+            if [ -f "$FIXTURE/wait-idle" ] || [ -f "$FIXTURE/busy" ]; then
+                echo '{"activeTunnels":0,"pendingTunnels":0,"datagramSessions":1}'
+            elif [ -e "$FIXTURE/busy-after-rename" ] && [ -e "$FIXTURE/backup" ]; then
+                echo '{"activeTunnels":0,"pendingTunnels":1,"datagramSessions":0}'
+            else echo '{"activeTunnels":0,"pendingTunnels":0,"datagramSessions":0}'; fi
         else echo 'sha256 Fingerprint=AA:BB'; fi ;;
     'exec quietdesk-enrolled-headscale')
         case "$4" in
@@ -112,12 +124,14 @@ esac
             executable.chmod(0o755)
         (directory / "statuses").write_text("".join(f"{status}\n" for status in statuses))
         environment = {**os.environ, "PATH": f"{directory}{os.pathsep}{os.environ['PATH']}",
-                       "FIXTURE": str(directory), "TMPDIR": str(directory),
+                       "FIXTURE": str(directory), "TMPDIR": str(directory), "PORT":str(port),
                        "REDEEM_STATUS": str(redeem_status), "HEALTHY": str(int(healthy)),
                        "REDEEM_REASON": reason, "REDEEM_BODY": redeem_body, "LATEST_IMAGE_ID": LATEST_IMAGE_ID}
         args = ["headscale", ADMIN, HEADSCALE]
         if relay:
-            args = ["relay", ADMIN, "tls://192.0.2.1:7443", "r1", "fixture-issuer", "192.0.2.1", "7443"]
+            args = ["relay", ADMIN, f"tls://192.0.2.1:{port}", "r1", "fixture-issuer", "192.0.2.1", str(port)]
+        if repair:
+            args = ["repair-probe", "r1"]
         if migrate:
             args.append("--migrate")
         result = subprocess.run(["sh", str(installer), *args],
@@ -242,6 +256,55 @@ esac
                 self.assertFalse((root / "migrating").exists())
                 self.assertEqual((directory / "requests").read_text().splitlines(),
                                  [f"{ADMIN}/node-enrollment/relay-image/amd64"])
+
+    def test_probe_repair_reuses_image_and_waits_without_reenrollment(self):
+        for port, mode in [(7443, "repair"), (8443, "rerun"), (7443, "migrate"), (65535, "repair")]:
+            with self.subTest(port=port, mode=mode), tempfile.TemporaryDirectory() as fixture:
+                d = Path(fixture)
+                result = self.run_installer(d, relay=True, port=port, redeem_status=200, redeem_body="ab" * 32)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = d / "docker-calls"
+                self.assertEqual(f"-p {port+1}:7444/udp" in calls.read_text(), port < 65535)
+                (d / "probe").unlink(missing_ok=True)
+                (d / "requests").write_text("")
+                calls.write_text("")
+                if mode == "repair":
+                    (d / "wait-idle").touch()
+                result = self.run_installer(d, relay=True, port=port, migrate=mode=="migrate", repair=mode=="repair")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if mode != "migrate":
+                    self.assertEqual((d / "requests").read_text(), "")
+                if port == 65535:
+                    self.assertNotIn("stop ", calls.read_text())
+                    continue
+                self.assertIn(f"-p {port+1}:7444/udp {LATEST_IMAGE_ID} --listen", calls.read_text())
+                self.assertEqual(calls.read_text().count("run -d "), 1)
+                calls.write_text("")
+                result = self.run_installer(d, relay=True, repair=True, port=port)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("stop ", calls.read_text())
+                self.assertNotIn("run -d ", calls.read_text())
+
+    def test_probe_repair_preserves_original_on_conflict_or_unsafe_switch(self):
+        for flag in ["not-owned", "busy", "busy-after-rename", "conflict", "run-failure", "fail-new", "custom"]:
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as fixture:
+                d = Path(fixture)
+                initial = self.run_installer(d, relay=True)
+                self.assertEqual(initial.returncode, 0, initial.stderr)
+                (d / "probe").write_text(":9000" if flag=="custom" else "")
+                (d / flag).touch()
+                calls = d / "docker-calls"
+                calls.write_text("")
+                result = self.run_installer(d, relay=True, repair=flag!="busy")
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertEqual((d / "container").read_text().strip(), LATEST_IMAGE_ID)
+                self.assertFalse((d / "backup").exists())
+                self.assertFalse((d / "state/migrating").exists())
+                if flag not in ("run-failure", "fail-new"):
+                    self.assertNotIn("stop ", calls.read_text())
+                else:
+                    self.assertIn("restored the previous container", result.stderr)
+                    self.assertIn("start quietdesk-enrolled-relay-r1", calls.read_text())
 
     def test_public_proxy_unready_does_not_submit_ticket_and_can_resume(self):
         with tempfile.TemporaryDirectory() as fixture:
