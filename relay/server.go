@@ -1348,6 +1348,7 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 			observed = normalizeAddrPort(wireAddress)
 		} else {
 			observed = observedUDPAddress(packetAddr)
+			wireAddress = observed
 		}
 		if err != nil || !observed.IsValid() {
 			s.rejected.Add(1)
@@ -1394,11 +1395,11 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 				lease.probeAddresses[side] = previous
 			}
 			lease.addresses[side] = observed
-			if isUDPConn {
-				lease.wireAddresses[side] = wireAddress
-			} else {
-				lease.packetAddresses[side] = packetAddr
-			}
+			// Shards sharing a port may have different reader types. Always
+			// replace both representations, including clearing an old PacketConn
+			// address on a native rebind. Keep the native fast path allocation-free.
+			lease.wireAddresses[side] = wireAddress
+			lease.packetAddresses[side] = packetAddr
 			// A side that sends short datagrams reads them; one that has not keeps getting QDR1.
 			lease.short[side] = packet.Short
 		}
@@ -1441,6 +1442,9 @@ func (s *Server) serveDatagramSocket(conn net.PacketConn, probeOnly bool) {
 			if isUDPConn {
 				written, err = udpConn.WriteToUDPAddrPort(outgoing, destinationWire)
 			} else {
+				if destinationPacket == nil {
+					destinationPacket = net.UDPAddrFromAddrPort(destinationWire)
+				}
 				written, err = conn.WriteTo(outgoing, destinationPacket)
 			}
 			if err == nil && written == len(outgoing) {

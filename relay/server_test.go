@@ -1148,6 +1148,69 @@ func TestShortDatagramsReachOnlyTheSideThatSendsThem(t *testing.T) {
 	}
 }
 
+type wrappedDatagramSocket struct{ net.PacketConn }
+
+func TestDatagramsForwardBetweenNativeAndWrappedReaders(t *testing.T) {
+	// Force a different reader on each side without relying on the kernel's
+	// SO_REUSEPORT distribution. The clients accept replies from either shard.
+	listen := func() *net.UDPConn {
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		return c
+	}
+	native, wrapped, host, viewer := listen(), listen(), listen(), listen()
+	id := [16]byte{7}
+	d := &datagramLease{hostReady: make(chan struct{})}
+	for side := range d.keys {
+		copy(d.keys[side][:], randomKey(t))
+	}
+	s := &Server{datagrams: map[[16]byte]*datagramLease{id: d}}
+	go s.serveUDP(native)
+	go s.serveUDP(wrappedDatagramSocket{wrapped})
+	send := func(client, reader *net.UDPConn, side byte, seq uint64, data string) {
+		t.Helper()
+		packet, err := EncodeDatagram(Datagram{Side: side, Sequence: seq, ID: id, Payload: []byte(data)}, d.keys[side][:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.WriteToUDP(packet, reader.LocalAddr().(*net.UDPAddr)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	receive := func(client *net.UDPConn, side byte, expected string) {
+		t.Helper()
+		var b [2048]byte
+		client.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, _, err := client.ReadFromUDP(b[:])
+		if err != nil {
+			t.Fatalf("%q missing: %v", expected, err)
+		}
+		packet, err := DecodeDatagram(b[:n], d.keys[side][:])
+		if err != nil || !packet.Downstream || packet.Side != side || string(packet.Payload) != expected {
+			t.Fatalf("invalid mixed-reader delivery for side %d: %v", side, err)
+		}
+	}
+	send(host, native, 1, 1, "")
+	select {
+	case <-d.hostReady:
+	case <-time.After(2 * time.Second):
+		t.Fatal("native listener did not bind host")
+	}
+	send(viewer, wrapped, 0, 1, "wrapped to native")
+	receive(host, 1, "wrapped to native")
+	send(host, native, 1, 2, "native to wrapped")
+	receive(viewer, 0, "native to wrapped")
+	// Rebind via the other reader and ensure no stale cached destination survives.
+	rebound := listen()
+	send(rebound, wrapped, 1, 3, "new port")
+	receive(viewer, 0, "new port")
+	send(viewer, native, 0, 2, "after rebind")
+	receive(rebound, 1, "after rebind")
+}
+
 func TestDatagramsForwardAcrossSocketsSharingThePort(t *testing.T) {
 	fixtureDatagramSockets = 4
 	defer func() { fixtureDatagramSockets = 1 }()
