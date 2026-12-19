@@ -1991,6 +1991,80 @@ private struct VideoPipelineChecks {
             try require(average == 1_000_000 && peak == 150_000, "Direct video retained the relay cap")
         }
 
+        run("Oversized relay IDRs retry once on the same permit without retiring a picture the peer never saw") {
+            var flow = VideoFrameFlow()
+            flow.prepareMediaRecovery()
+            flow.requestMediaRecoveryFrame()
+            guard let first = flow.begin(at: 0) else { throw VideoCheckFailure("Missing recovery permit") }
+            var settings = StreamSettings(longestEdge: 1280, framesPerSecond: 10, megabits: 1)
+            try require(!flow.retryOversizedRelayIDR(first.sequence, bytes: 300_000, settings: settings), "Direct IDR was retried")
+            settings.relayVideoKbpsV1 = 195
+            try require(!flow.retryOversizedRelayIDR(first.sequence, bytes: 159_744, settings: settings),
+                        "A deliverable first picture lost quality")
+            try require(!flow.retryOversizedRelayIDR(first.sequence + 1, bytes: 300_000, settings: settings),
+                        "Wrong submission consumed the permit")
+            try require(flow.retryOversizedRelayIDR(first.sequence, bytes: 300_000, settings: settings)
+                        && flow.waiting.isEmpty && !flow.mediaRecoveryFrameEncoded, "Unsent IDR required an acknowledgement")
+            guard let second = flow.begin(at: 0.1) else { throw VideoCheckFailure("Lost retry permit") }
+            try require(second.forceKeyFrame && flow.retryingOversizedRelayIDR
+                        && !flow.retryOversizedRelayIDR(second.sequence, bytes: 300_000, settings: settings),
+                        "Repeated IDR retry")
+            try require(flow.encoded(second.sequence, at: 0.2) && flow.acknowledge(second.sequence)
+                        && flow.resumeMediaFrames() && !flow.retryingOversizedRelayIDR, "Retry kept the stream suspended")
+        }
+
+        run("Only a retried fractional IDR limits quantization and restores it before prediction or direct video") {
+            let image = try scrollingPixels(offset: 0, width: 1280, height: 720)
+            for codec in [VideoCodec.h264, .hevc] {
+                for reject in [false, true] {
+                    var settings = StreamSettings(longestEdge: 1280, framesPerSecond: 10, megabits: 1)
+                    settings.relayVideoKbpsV1 = 195
+                    var writes = [Int](), supported = false, applied = false
+                    guard let encoder = try? VideoEncoder(width: 1280, height: 720, settings: settings, codec: codec,
+                        lowLatencyRateControl: true, screenRateLimits: true, writeProperty: { session, key, value in
+                            if key == kVTCompressionPropertyKey_MinAllowedFrameQP, let qp = value as? NSNumber {
+                                writes.append(qp.intValue)
+                                if reject { return kVTPropertyNotSupportedErr }
+                            }
+                            let result = VTSessionSetProperty(session, key: key, value: value)
+                            if key == kVTCompressionPropertyKey_MinAllowedFrameQP,
+                               let value = value as? NSNumber, value.intValue >= 44 { applied = result == noErr }
+                            if key == kVTCompressionPropertyKey_DataRateLimits {
+                                var saved: Unmanaged<CFTypeRef>?
+                                if VTSessionCopyProperty(session, key: kVTCompressionPropertyKey_MinAllowedFrameQP,
+                                                         allocator: nil, valueOut: &saved) == noErr,
+                                   let initial = saved?.takeRetainedValue() as? NSNumber, initial.intValue < 44 {
+                                    supported = true
+                                }
+                            }
+                            return result
+                        }) else { continue }
+                    defer { encoder.stop() }
+                    func submit(_ index: Int, key: Bool, retry: Bool = false) throws {
+                        try encoder.encode(image, time: CMTime(value: Int64(index), timescale: 10),
+                                           sequence: UInt32(index + 1), forceKeyFrame: key, recoveryFrame: retry)
+                        try encoder.completePendingFrames()
+                    }
+                    try submit(0, key: true)
+                    if !supported { continue }
+                    try require(writes.isEmpty, "A normal opening frame lost quality")
+                    try submit(1, key: true, retry: true)
+                    try require(writes == [46], "A 195 kbps IDR retry did not request a temporary QP floor")
+                    try submit(2, key: false)
+                    try require(!applied ? writes == [46] : writes.count == 2 && writes[1] < 44,
+                                "An unsupported or stale QP floor leaked into prediction")
+                    writes.removeAll()
+                    try encoder.updateBitrate(megabits: 1, relayVideoKbpsV1: 390)
+                    try submit(3, key: true, retry: true)
+                    try require(writes == [44], "IDR limit did not follow a changed ticket")
+                    try encoder.updateBitrate(megabits: 1)
+                    try submit(4, key: true)
+                    try require(!applied ? writes == [44] : writes.count == 2 && writes[1] < 44,
+                                "Direct video retained the relay IDR limit")
+                }
+            }
+        }
+
         run("A drained full-chroma retry restores only the peak window for one prediction") {
             guard VideoEncoder.hardwareHEVC444Available else { return }
             for reject in [false, true] {

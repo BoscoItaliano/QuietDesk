@@ -43,6 +43,7 @@ struct VideoFrameFlow {
     private var lastRepairAt: TimeInterval?
     private(set) var mediaHold = false
     private(set) var mediaRecoveryFrameEncoded = false
+    private(set) var retryingOversizedRelayIDR = false
     private var mediaRecoveryRequested = false
     private var mediaRecoveryIssued = false
 
@@ -180,6 +181,7 @@ struct VideoFrameFlow {
 
     mutating func prepareMediaRecovery() {
         cancelEncoding(); encodingFailed = false
+        retryingOversizedRelayIDR = false
         waiting.removeAll()
         requiredKeyFrame = true
         recoveringDrops = false
@@ -198,10 +200,21 @@ struct VideoFrameFlow {
         mediaRecoveryRequested = true
     }
 
+    // An eight-second transaction also has to carry headers, parity and
+    // feedback. Retry at most once, before handing the IDR to the sender.
+    mutating func retryOversizedRelayIDR(_ number: UInt32, bytes: Int, settings: StreamSettings) -> Bool {
+        guard mediaHold, !retryingOversizedRelayIDR, encoding.first?.forceKeyFrame == true,
+              let kbps = settings.relayVideoKbpsV1, (1...999).contains(kbps),
+              bytes > kbps * 125 * 7, dropped(number) else { return false }
+        retryingOversizedRelayIDR = true
+        return true
+    }
+
     @discardableResult
     mutating func resumeMediaFrames() -> Bool {
         guard mediaHold, mediaRecoveryFrameEncoded else { return false }
         mediaHold = false
+        retryingOversizedRelayIDR = false
         mediaRecoveryRequested = false
         mediaRecoveryIssued = false
         return true
@@ -1117,6 +1130,20 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                           (try? MediaFrame.containsIDR(packet.avcc, codec: packet.codec)) == true else {
                         failEncoding(DeskError.invalid("媒体恢复未产生独立 IDR 帧"))
                         return
+                    }
+                    if currentSettings.relayVideoKbpsV1 != nil, !reconfiguring, !sessionPaused,
+                       !recordingRequested, encoder?.main10PQ == false, let lastCapture {
+                        // A rejected picture still consumes VT's rate window.
+                        // Retry on a fresh encoder, retaining the original
+                        // permit and packet if the exact format is unavailable.
+                        var retry = frameFlow
+                        if retry.retryOversizedRelayIDR(frame.sequence, bytes: packet.payloadBytes, settings: currentSettings),
+                           replaceRecoveryEncoder(requireSameFormat: true) {
+                            frameFlow = retry
+                            latest = lastCapture
+                            frameDropper.reset()
+                            continue
+                        }
                     }
                 }
                 guard frameFlow.encoded(frame.sequence, at: SessionClock.now) else { return }
@@ -2097,9 +2124,36 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
     }
 
-    // Completion runs on the capture queue. When the running encoder is healthy, it emits the next
-    // recovery IDR directly while VideoFrameFlow fences any earlier in-flight callbacks; only a failed
-    // or missing encoder requires a replacement VTCompressionSession.
+    private func replaceRecoveryEncoder(requireSameFormat: Bool) -> Bool {
+        let id = UUID()
+        let old = encoder
+        let replacement: VideoEncoder
+        do {
+            replacement = try makeEncoder(width: outputWidth, height: outputHeight, settings: currentSettings,
+                                          codec: old?.codec ?? .h264, chromaSubsampling: old?.chromaSubsampling ?? .yuv420,
+                                          colorSpace: captureColorSpace, id: id, main10PQ: old?.main10PQ == true)
+        } catch {
+            onDiagnosticError?(error)
+            return false
+        }
+        guard replacement.main10PQ == (old?.main10PQ == true),
+              !requireSameFormat || (replacement.codec == old?.codec && replacement.chromaSubsampling == old?.chromaSubsampling) else {
+            replacement.stop()
+            return false
+        }
+        encoderID = id
+        encoder = replacement
+        encoderHardwareChecked = false
+        encoderHardware = nil
+        encodingTimingLock.withLock { encodingStarted.removeAll(); encodeTiming.cancel() }
+        presentationTimeline = VideoPresentationTimeline()
+        // Completing an old encoder must not block the new epoch or wait for a lost decoder ACK.
+        encoderCleanupQueue.async { old?.stop() }
+        return true
+    }
+
+    // Reuse the running encoder on a normal recovery. VideoFrameFlow fences
+    // any earlier in-flight callbacks on the capture queue.
     func prepareMediaRecovery(completion: @escaping (Bool) -> Void) {
         queue.async { [weak self] in
             guard let self, self.running, self.captureStarted, !self.reconfiguring, !self.sessionPaused else {
@@ -2108,35 +2162,9 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             }
             if !self.frameFlow.encodingFailed, self.encoder != nil {
                 self.encodingTimingLock.withLock { self.encodingStarted.removeAll(); self.encodeTiming.cancel() }
-            } else {
-                let id = UUID()
-                let replacement: VideoEncoder
-                do {
-                    replacement = try self.makeEncoder(width: self.outputWidth, height: self.outputHeight,
-                                                       settings: self.currentSettings,
-                                                       codec: self.encoder?.codec ?? .h264,
-                                                       chromaSubsampling: self.encoder?.chromaSubsampling ?? .yuv420,
-                                                       colorSpace: self.captureColorSpace, id: id, main10PQ: self.encoder?.main10PQ == true)
-                }
-                catch {
-                    self.onDiagnosticError?(error)
-                    completion(false)
-                    return
-                }
-                guard replacement.main10PQ == (self.encoder?.main10PQ == true) else {
-                    replacement.stop()
-                    completion(false)
-                    return
-                }
-                let old = self.encoder
-                self.encoderID = id
-                self.encoder = replacement
-                self.encoderHardwareChecked = false
-                self.encoderHardware = nil
-                self.encodingTimingLock.withLock { self.encodingStarted.removeAll(); self.encodeTiming.cancel() }
-                self.presentationTimeline = VideoPresentationTimeline()
-                // Completing an old encoder must not block the new epoch or wait for a lost decoder ACK.
-                self.encoderCleanupQueue.async { old?.stop() }
+            } else if !self.replaceRecoveryEncoder(requireSameFormat: false) {
+                completion(false)
+                return
             }
             self.lastCaptureDiagnostics = nil
             self.acknowledgements.removeAll()
@@ -2666,7 +2694,9 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                                previousScreenFrameBytes: previous?.bytes,
                                scrollReferenceSequence: scrollPatchesNegotiated && !recordingRequested ? previous?.sequence : nil,
                                refreshReference: refreshReference,
-                               recoveryFrame: adaptiveScreen && (frame.recoveringDrops || (frameFlow.mediaHold && frame.sequence > 1)),
+                               recoveryFrame: currentSettings.relayVideoKbpsV1 == nil
+                                   ? adaptiveScreen && (frame.recoveringDrops || (frameFlow.mediaHold && frame.sequence > 1))
+                                   : frameFlow.retryingOversizedRelayIDR,
                                paceScreenMotion: adaptiveScreen && (!retryingLastCapture || retryPrediction),
                                drainedScreenRetry: adaptiveScreen && drainedRetry)
             if encoder.scrollBitrateLimit != nil { refinement.noteScroll() }

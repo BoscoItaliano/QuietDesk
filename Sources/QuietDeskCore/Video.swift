@@ -715,8 +715,13 @@ public final class VideoEncoder {
             if refreshReference { options[kVTEncodeFrameOptionKey_ForceLTRRefresh] = true }
         }
         let properties = options.isEmpty ? nil : options as CFDictionary
-        let recovering = recoveryFrame && forceKeyFrame && screenRateLimits && codec == .hevc && !main10PQ
-        if recovering {
+        let recovering = recoveryFrame && forceKeyFrame && screenRateLimits && !main10PQ
+            && (codec == .hevc || configuredSettings.relayVideoKbpsV1 != nil)
+        if recovering, let kbps = configuredSettings.relayVideoKbpsV1 {
+            // Only a measured oversized IDR is retried. Applying this floor
+            // to normal opening pictures would blur stationary text.
+            raiseMinimumQP(kbps < 250 ? 46 : 44, on: session)
+        } else if recovering {
             try prepareRecoveryPicture(session, pixels: CVPixelBufferGetWidth(buffer) * CVPixelBufferGetHeight(buffer))
         } else if drainedScreenRetry, videoSendBacklogLimited, screenRateLimits, codec == .hevc,
                   chromaSubsampling == .yuv444, !main10PQ, !forceKeyFrame, !refreshReference, refinementPass == nil {
