@@ -245,6 +245,79 @@ func runMediaProtocolChecks(check run: (String, () throws -> Void) -> Void) {
         try require(!feedback(receiver.poll(), .expired).isEmpty, "Repeated fragment extended frame lifetime")
     }
 
+    run("A fractional relay does not NACK unsent tails but still exposes a real hole") {
+        let time = MediaCheckClock()
+        var limits = MediaBufferLimits(frameTimeToLive: 0.25, keyFrameTimeToLive: 5)
+        var settings = StreamSettings(longestEdge: 1280, framesPerSecond: 10, megabits: 1)
+        settings.relayVideoKbpsV1 = 195
+        limits.udpPacing = VideoSendPacing(settings: settings)
+        let receiver = try MediaFrameReassembler(stream: stream, limits: limits, clock: { time.now })
+        let parts = try MediaFragment.fragment(frame: frame(1, idr: true, bytes: 16_000))
+        _ = try receiver.receive(parts[0])
+        time.now = 0.045
+        try require(feedback(receiver.poll(), .nack).isEmpty, "NACK arrived before one paced packet could leave")
+        time.now = 0.091
+        _ = try receiver.receive(parts[2])
+        time.now += 0.004
+        let holes = feedback(receiver.poll(), .nack)
+        try require(holes.count == 1 && holes[0].missingRanges == [.init(first: 1, count: 1)],
+                    "A true hole waited for another paced tail")
+    }
+
+    for key in [true, false] {
+        run("Paced sub-megabit \(key ? "IDR" : "prediction") survives while unique fragments keep arriving") {
+            let time = MediaCheckClock()
+            var limits = MediaBufferLimits(frameTimeToLive: 0.25, keyFrameTimeToLive: 5, completedFrameTimeToLive: 5)
+            var settings = StreamSettings(longestEdge: 1280, framesPerSecond: 10, megabits: 1)
+            settings.relayVideoKbpsV1 = 195
+            let pacing = VideoSendPacing(settings: settings)
+            limits.udpPacing = pacing
+            let receiver = try MediaFrameReassembler(stream: stream, limits: limits, clock: { time.now })
+            if !key {
+                let initial = try frame(1, idr: true)
+                _ = try receiver.receive(initial)
+                _ = receiver.decoded(initial.header, success: true)
+            }
+            let current = try frame(key ? 1 : 2, idr: key, bytes: key ? 159_744 : 54_000)
+            let parts = try MediaFragment.fragment(frame: current)
+            let interval = Double(MediaFragment.maximumDatagramBytes + 1) / pacing.bytesPerSecond
+            var frames = [MediaFrame]()
+            for (index, part) in parts.enumerated() {
+                time.now = Double(index) * interval
+                frames += ready(try receiver.receive(part))
+                time.now += interval * 0.95
+                let events = receiver.poll()
+                try require(!receiver.requiresRecovery, "Paced \(key ? "IDR" : "delta") expired at \(time.now)")
+                try require(feedback(events, .expired).isEmpty, "A paced picture triggered recovery")
+            }
+            try require(frames.count == 1 && frames.first?.packet.avcc == current.packet.avcc, "Reassembly changed the frame")
+            _ = receiver.decoded(current.header, success: true)
+            try require(receiver.bufferedBytes == 0, "Retained completed low-rate frame")
+        }
+    }
+
+    run("Partial low-rate IDRs earn no extra time from size, duplicate fragments or silence") {
+        var settings = StreamSettings(longestEdge: 1280, framesPerSecond: 10, megabits: 1)
+        settings.relayVideoKbpsV1 = 195
+        let parts = try MediaFragment.fragment(frame: frame(1, idr: true, bytes: 250_000))
+        var limits = MediaBufferLimits(frameTimeToLive: 0.25, keyFrameTimeToLive: 5, completedFrameTimeToLive: 5)
+        limits.udpPacing = VideoSendPacing(settings: settings)
+        for (count, deadline) in [(1, 5.01), (101, 5.01), (175, 8.01)] {
+            let time = MediaCheckClock()
+            let receiver = try MediaFrameReassembler(stream: stream, limits: limits, clock: { time.now })
+            for index in 0..<count {
+                time.now = Double(index) * 0.045
+                _ = try receiver.receive(parts[index])
+            }
+            try require(!receiver.requiresRecovery, "Expired before the progress deadline")
+            time.now = deadline - 0.02
+            _ = try receiver.receive(parts[0])
+            time.now = deadline
+            try require(feedback(receiver.poll(), .expired).count == 1 && receiver.bufferedBytes == 0,
+                        "A duplicate or an oversized IDR retained the whole chain")
+        }
+    }
+
     run("Fragment wait stays measurable after repeated, late and expired fragments") {
         let time = MediaCheckClock()
         let receiver = try MediaFrameReassembler(stream: stream, clock: { time.now })

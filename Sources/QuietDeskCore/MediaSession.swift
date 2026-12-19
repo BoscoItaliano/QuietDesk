@@ -2146,9 +2146,17 @@ public final class MediaSession: @unchecked Sendable {
             // sustained queueing behind earlier frames is load the quality policy lowers.
             let paced = Self.udpPacingSpan(payloadBytes: bytes, rate: pacingRate, parityShards: parityShards)
             let queued = target.1 == .udp ? Double(pendingDatagramBytes) / pacingRate : 0
-            let budget = target.1 != .udp ? 5
-                : isIDR ? max(1, queued + paced + udpDeliveryRoundTrip * 2 + 0.2) : max(0.25, queued + paced + udpPredictionFeedbackBudget)
-            let fragments = try cache!.insert(frame, deadline: deliveryTime(for: target.1) + min(5, budget),
+            let slowIDR = isIDR && settings.relayVideoKbpsV1 != nil
+            let ceiling = slowIDR ? MediaBufferLimits.transactionLifetime : 5
+            let budget: TimeInterval
+            if target.1 != .udp {
+                budget = slowIDR ? max(5, Double(bytes) / pacingRate + 0.5) : 5
+            } else if isIDR {
+                budget = max(1, queued + paced + udpDeliveryRoundTrip * 2 + (slowIDR ? max(0.2, paced * 0.1) : 0.2))
+            } else {
+                budget = max(0.25, queued + paced + udpPredictionFeedbackBudget)
+            }
+            let fragments = try cache!.insert(frame, deadline: deliveryTime(for: target.1) + min(ceiling, budget),
                                               pacingRate: target.1 == .udp ? pacingRate : nil)
             if deliveryPath != target.1 {
                 deliveryPath = target.1
@@ -2827,7 +2835,7 @@ public final class MediaSession: @unchecked Sendable {
         if let pending = transaction, pending.awaitingUDPVerification, mediaTime - pending.started >= 0.35 {
             abortTransaction(retry: true)
         } else if let pending = transaction, (pending.path != .udp || side == .host),
-                  deliveryTime(for: pending.path) - pending.started > 8 {
+                  deliveryTime(for: pending.path) - pending.started > MediaBufferLimits.transactionLifetime {
             let header = MediaFrameHeader(stream: pending.stream, frameID: 1, isIDR: true)
             abortTransaction(retry: true, mediaFailure: pending.path != .udp && hasDeliveryFailureEvidence && pending.frameSubmitted && pending.stage == .producing && !reassembledAtPeer.contains(header))
         }

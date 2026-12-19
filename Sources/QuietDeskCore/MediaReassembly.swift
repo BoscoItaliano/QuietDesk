@@ -36,6 +36,13 @@ public struct MediaBufferLimits: Sendable {
     fileprivate static let largePredictionFragments = 2 * BlockFECPlanner.maximumBlockDataCount
     fileprivate static let maximumPacedLifetime: TimeInterval = 1.5
     fileprivate var predictionRepairGrace: TimeInterval { min(0.125, frameTimeToLive / 2) }
+    // Match the outer media transaction. A slow IDR may take longer than
+    // five seconds, but must never keep a dead transaction alive.
+    static let transactionLifetime: TimeInterval = 8
+    fileprivate var subMegabitPacketTime: TimeInterval? {
+        guard let rate = udpPacing?.bytesPerSecond, rate > 0, rate < 125_000 else { return nil }
+        return Double(MediaFragment.maximumDatagramBytes + 1) / rate
+    }
 
     public init(maximumFrameBytes: Int = MediaFrame.maximumPacketBytes,
                 maximumBufferedBytes: Int = 32 * 1_024 * 1024, maximumFrames: Int = Self.legacyFrameWindow,
@@ -314,6 +321,12 @@ public final class MediaFrameReassembler {
 
         private func tailRepairAt(_ limits: MediaBufferLimits) -> TimeInterval {
             let idle = max(limits.reorderDelay, limits.nackInterval)
+            // At 195 kbps a single packet takes 45 ms. Do not request
+            // unsent originals on the 10 ms repair timer, even at the tail.
+            // Holes exposed by later fragments still use reorderDelay.
+            if let interval = limits.subMegabitPacketTime {
+                return lastProgressAt + max(idle, min(0.25, 3 * interval))
+            }
             // At low rates a lost burst can silence the pacer for longer
             // than one NACK interval. Allow one four-packet burst plus two
             // packet times for progress. Exposed holes and a short final
@@ -1050,6 +1063,14 @@ public final class MediaFrameReassembler {
             let active = now - $0.lastProgressAt < max(limits.reorderDelay, limits.nackInterval) * 2
             let age = now - $0.firstReceivedAt
             guard age >= baseTTL else { return false }
+            if let interval = limits.subMegabitPacketTime, $0.frame == nil {
+                // Earn delivery time only from distinct received shards.
+                // Neither an advertised length nor repeats can extend it.
+                let idle = min(0.5, max(limits.predictionRepairGrace, interval * 6))
+                let span = Double($0.receivedCount) * interval * 1.5 + idle
+                let cap = $0.header.isIDR ? MediaBufferLimits.transactionLifetime : limits.keyFrameTimeToLive
+                return $0.receivedCount < 2 || now - $0.lastProgressAt >= idle || age >= min(cap, span)
+            }
             guard !$0.header.isIDR, $0.receivedCount > 4,
                   active || repairingTail || $0.awaitingPacedTail(at: now, limits: limits) else { return true }
             let progress = $0.lastProgressAt - $0.firstReceivedAt
