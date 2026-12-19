@@ -15,7 +15,7 @@
 <div class="panel install-launch" id="relay-install"><div><h2>Docker 安装与迁移</h2><p class="panel-sub">安装平台中继，或为已通过此管理端安装的容器启用托管更新。</p></div><button type="button" data-open-enrollment="relay-enrollment" aria-haspopup="dialog">生成中继命令</button></div>
 <dialog class="enrollment-dialog" id="relay-enrollment" aria-labelledby="relay-enrollment-title">
 <div class="dialog-header"><div><span class="eyebrow">平台中继</span><h2 id="relay-enrollment-title">Docker 安装与迁移</h2></div><button type="button" class="secondary btn-sm" data-close-enrollment autofocus>关闭</button></div>
-<p class="panel-sub">填入节点可达的 IP 或域名和端口，放行对应的 TCP 和 UDP。安装命令从管理端下载已验证的中继镜像。节点使用自动生成并固定指纹的证书，仅接受平台票据。</p>
+<p class="panel-sub">填入节点可达的 IP 或域名和端口，放行主端口的 TCP 和 UDP 及相邻的辅助 UDP 端口。默认使用 7443 和 7444，主端口为 65535 时仅启用主端口。安装命令从管理端下载已验证的中继镜像。节点使用自动生成并固定指纹的证书，仅接受平台票据。</p>
 {{if not (and .Data.Catalog .Data.Catalog.Version)}}<p class="notice">管理端还没有可下发的镜像。请先在「中继程序更新」中同步发行包，再执行安装或迁移命令。</p>{{end}}
 <form method="post" action="/admin/node-enrollment/relay" class="form-grid" data-node-enrollment>
 <input type="hidden" name="csrf" value="{{.CSRF}}">

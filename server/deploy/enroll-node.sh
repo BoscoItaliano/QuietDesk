@@ -6,6 +6,25 @@ umask 077
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 https() { curl -q -fsS --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 60 "$@"; }
 
+# A previous installation can be repaired from the host, without credentials,
+# downloads, or granting the relay access to the Docker daemon.
+repair=false
+if [ "${1:-}" = repair-probe ]; then
+    [ "$#" = 2 ] || [ "$#" = 4 ] || fail 'Usage: repair-probe NODE_ID [ORIGIN ADDRESS]'
+    case "$2" in r[0-9a-z]*) ;; *) fail 'Invalid relay node ID.' ;; esac
+    case "$2" in *[!0-9a-z]*) fail 'Invalid relay node ID.' ;; esac
+    project="quietdesk-enrolled-relay-$2"
+    root="/var/lib/quietdesk-node-enrollment/$project"
+    [ -s "$root/identity" ] && [ -f "$root/enrolled" ] && [ ! -f "$root/usage.pending" ] ||
+        fail 'No completed enrollment at this host. Use the original installer for this node.'
+    origin="$(sed -n '1p' "$root/identity")"
+    address="$(sed -n '2p' "$root/identity")"
+    if [ "$#" = 4 ]; then
+        [ "$origin" = "$3" ] && [ "$address" = "$4" ] || fail 'Unexpected management origin or relay address.'
+    fi
+    repair=true
+    set -- relay "$origin" "$address" "$2" '' local "${address##*:}"
+fi
 [ "$#" -ge 3 ] || fail 'Invalid installer arguments.'
 kind=$1 origin=$2 address=$3
 migrate=false
@@ -23,10 +42,14 @@ case "$kind" in
         node=$4 issuer=$5 host=$6 port=$7
         case "$node" in r[0-9a-z]*) ;; *) fail 'Invalid relay node ID.' ;; esac
         case "$node" in *[!0-9a-z]*) fail 'Invalid relay node ID.' ;; esac
-        case "$host" in ''|-*|.*|*[!0-9a-zA-F:.-]*) fail 'Invalid relay host.' ;; esac
+        case "$host" in ''|-*|.*|*[!0-9a-zA-Z:.-]*) fail 'Invalid relay host.' ;; esac
         # IPv6 literals contain a colon and IPv4 literals only digits and dots; anything else is a DNS name.
         case "$host" in *:*) named= ;; *[!0-9.]*) named=1 ;; *) named= ;; esac
         case "$port" in ''|*[!0-9]*) fail 'Invalid relay port.' ;; esac
+        port="$(printf '%s' "$port" | sed 's/^0*//')"
+        [ -n "$port" ] && [ "${#port}" -le 5 ] && [ "$port" -le 65535 ] || fail 'Invalid relay port.'
+        probe=''
+        if [ "$port" -lt 65535 ]; then probe=$((port + 1)); fi
         project="quietdesk-enrolled-relay-$node"
         ;;
     *) fail 'Unknown node kind.' ;;
@@ -60,7 +83,9 @@ run_relay() {
         --read-only --cap-drop ALL --security-opt no-new-privileges \
         --tmpfs /tmp:rw,noexec,nosuid,nodev,mode=1777 \
         -p "$port:7443/tcp" -p "$port:7443/udp" \
-        -v "$project-state:/var/lib/quietdesk-relay" -v "$project-tls:/etc/quietdesk-relay:ro" "$image"
+        -v "$project-state:/var/lib/quietdesk-relay" -v "$project-tls:/etc/quietdesk-relay:ro"
+    if [ -n "$probe" ]; then set -- "$@" -p "$probe:7444/udp"; fi
+    set -- "$@" "$image"
     if [ -f "$root/usage" ]; then
         set -- "$@" --listen :7443 --cert /etc/quietdesk-relay/fullchain.pem --key /etc/quietdesk-relay/privkey.pem \
             --ticket-key-file /etc/quietdesk-relay/tickets.conf --ticket-issuer "$issuer" --node-id "$node" \
@@ -165,9 +190,97 @@ restore_migration() {
     rm -f "$root/migrating"
 }
 
+relay_idle() {
+    health="$(docker exec "$1" wget -q -T 3 -O - http://127.0.0.1:9091/healthz)" || return 1
+    for field in activeTunnels pendingTunnels datagramSessions; do
+        printf '%s\n' "$health" | grep -Eq '"'"$field"'"[[:space:]]*:[[:space:]]*0[[:space:]]*[,}]' || return 1
+    done
+}
+
+probe_binding() {
+    docker inspect -f '{{range index .HostConfig.PortBindings "7444/udp"}}{{.HostIp}}:{{.HostPort}}{{end}}' "$project"
+}
+
+probe_published() {
+    [ -z "$probe" ] || [ "$(probe_binding)" = ":$probe" ]
+}
+
+reconcile_relay() {
+    [ "$(docker inspect -f '{{index .Config.Labels "local.quietdesk.enrollment"}}' "$project")" = "$project" ] ||
+        fail 'Existing container does not belong to this enrollment.'
+    old="$(docker inspect -f '{{.Image}}' "$project")"
+    [ -n "$old" ] || fail 'Cannot read the current image.'
+    if [ "$migrate" = false ]; then image="$old"; fi
+    mapping="$(probe_binding)" || fail 'Cannot read the current UDP binding.'
+    if [ -n "$mapping" ] && [ "$mapping" != ":$probe" ]; then
+        fail 'Custom probe mapping detected. Refusing to overwrite it.'
+    fi
+    if [ "$old" = "$image" ] && { [ -z "$probe" ] || [ -n "$mapping" ]; }; then
+        wait_healthy
+        if [ -z "$probe" ]; then printf '%s\n' 'Port 65535 has no adjacent probe port; primary service unchanged.'
+        else printf 'Node already enrolled and healthy. UDP %s -> 7444 already published.\n' "$probe"; fi
+        exit 0
+    fi
+    if docker container inspect "$backup" >/dev/null 2>&1; then fail 'Rollback container name already in use.'; fi
+    main="$(docker inspect -f '{{range index .HostConfig.PortBindings "7443/tcp"}}{{.HostIp}}:{{.HostPort}}{{end}}/{{range index .HostConfig.PortBindings "7443/udp"}}{{.HostIp}}:{{.HostPort}}{{end}}' "$project")"
+    [ "$main" = ":$port/:$port" ] || fail 'Unexpected primary mappings. Refusing to replace this container.'
+    mounts="$(docker inspect -f '{{range .Mounts}}{{println .Name .Destination .RW}}{{end}}' "$project")"
+    printf '%s\n' "$mounts" | grep -Fqx "$project-state /var/lib/quietdesk-relay true" &&
+        printf '%s\n' "$mounts" | grep -Fqx "$project-tls /etc/quietdesk-relay false" ||
+        fail 'Unexpected relay volumes. Refusing to replace this container.'
+    if [ -f "$root/usage" ]; then
+        saved_issuer="$(docker inspect -f '{{range .Config.Cmd}}{{println .}}{{end}}' "$project" | awk '$0=="--ticket-issuer"{getline;print;exit}')"
+        [ -n "$saved_issuer" ] && { [ -z "$issuer" ] || [ "$issuer" = "$saved_issuer" ]; } ||
+            fail 'Cannot verify the previous ticket issuer.'
+        issuer="$saved_issuer"
+    fi
+    remaining=0
+    if [ "$repair" = true ]; then remaining=120; fi
+    while ! relay_idle "$project"; do
+        [ "$remaining" -gt 0 ] || fail 'The relay has active sessions or unrecognized health data; retry during a maintenance window.'
+        if [ "$remaining" = 120 ]; then printf '%s\n' 'Waiting up to 30 minutes for idle relay. Ctrl+C cancels.'; fi
+        sleep 15
+        remaining=$((remaining-1))
+    done
+    if [ -n "$probe" ] && [ -z "$mapping" ]; then
+        if command -v ss >/dev/null && [ -n "$(ss -H -lun "sport = :$probe" 2>/dev/null)" ]; then
+            fail "UDP $probe is occupied. Original container retained."
+        fi
+        if docker ps --format '{{.Ports}}' | grep -Eq ":$probe->[0-9]+/udp"; then
+            fail "Docker already publishes UDP $probe. Original container retained."
+        fi
+    fi
+    docker image inspect "$image" >/dev/null || fail 'The selected local image is missing.'
+    sleep 2
+    relay_idle "$project" || fail 'Relay is no longer idle. Original container retained.'
+    printf '%s\n' "$old" >"$root/migrating"
+    trap 'restore_migration; exit 1' HUP INT TERM
+    docker rename "$project" "$backup"
+    # Check again after rename, immediately before stopping the old process.
+    if ! relay_idle "$backup"; then
+        docker rename "$backup" "$project"
+        rm -f "$root/migrating"
+        fail 'Relay became busy. Original container retained.'
+    fi
+    if docker stop "$backup" >/dev/null && (run_relay && wait_healthy && probe_published); then
+        printf '%s\n' "$image" >"$root/image.next" && mv "$root/image.next" "$root/image"
+        docker rm "$backup" >/dev/null
+        rm -f "$root/migrating"
+        printf '%s\n' 'Existing relay migrated; certificates, registration and usage key retained.'
+        if [ -n "$probe" ]; then printf 'Published UDP %s -> 7444. Check firewall and cloud rules separately.\n' "$probe"; fi
+        exit 0
+    fi
+    restore_migration
+    fail 'The new relay failed its health check; restored the previous container.'
+}
+
 if [ "$kind" = relay ] && [ -f "$root/migrating" ]; then restore_migration; fi
 image=''
 if [ "$kind" = relay ] && [ -s "$root/image" ]; then image="$(cat "$root/image")"; fi
+if [ "$repair" = true ]; then
+    [ "$(docker inspect -f '{{.State.Running}}' "$project")" = true ] || fail 'Existing relay is not running.'
+    reconcile_relay
+fi
 if [ "$kind" = relay ] && [ -s "$root/usage.pending" ]; then
     [ -n "$image" ] || fail 'Missing local image for interrupted relay enrollment.'
     finish_usage_setup
@@ -183,6 +296,7 @@ if [ -f "$root/enrolled" ] && [ "$migrate" = false ]; then
         start_existing
     fi
     wait_healthy
+    if [ "$kind" = relay ]; then reconcile_relay; fi
     printf '%s\n' 'Node already enrolled and healthy.'
     exit 0
 fi
@@ -200,29 +314,7 @@ if [ "$migrate" = true ]; then
     [ "$(docker inspect -f '{{index .Config.Labels "local.quietdesk.enrollment"}}' "$project")" = "$project" ] ||
         fail 'Existing container does not belong to this enrollment.'
     load_managed_image
-    old="$(docker inspect -f '{{.Image}}' "$project")"
-    if [ "$old" = "$image" ]; then
-        wait_healthy
-        printf '%s\n' 'The selected management image is already running.'
-        exit 0
-    fi
-    if docker container inspect "$backup" >/dev/null 2>&1; then fail 'Rollback container name already in use.'; fi
-    health="$(docker exec "$project" wget -q -T 3 -O - http://127.0.0.1:9091/healthz)" || fail 'Existing relay is unavailable.'
-    for field in activeTunnels pendingTunnels datagramSessions; do
-        printf '%s\n' "$health" | grep -Eq '"'"$field"'"[[:space:]]*:[[:space:]]*0[[:space:]]*[,}]' ||
-            fail 'The relay has active sessions or unrecognized health data; retry during a maintenance window.'
-    done
-    printf '%s\n' "$old" >"$root/migrating"
-    docker rename "$project" "$backup"
-    if docker stop "$backup" >/dev/null && (run_relay && wait_healthy); then
-        printf '%s\n' "$image" >"$root/image.next" && mv "$root/image.next" "$root/image"
-        docker rm "$backup" >/dev/null
-        rm -f "$root/migrating"
-        printf '%s\n' 'Existing relay migrated; certificates, registration and usage key retained.'
-        exit 0
-    fi
-    restore_migration
-    fail 'The new relay failed its health check; restored the previous container.'
+    reconcile_relay
 fi
 
 if docker container inspect "$project" >/dev/null 2>&1; then

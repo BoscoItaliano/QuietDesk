@@ -23,14 +23,14 @@ import (
 
 type relayRow struct {
 	relay.Node
-	State, Command         string
-	CheckCurrentKey        bool
-	BeatFresh              bool
-	Usage                  relay.DailyUsage
-	Version, VersionSource string
-	VersionAt              int64
-	NewerVersion           string
-	DispatchVersion        string
+	State, Command, ProbeRepairCommand string
+	CheckCurrentKey                    bool
+	BeatFresh                          bool
+	Usage                              relay.DailyUsage
+	Version, VersionSource             string
+	VersionAt                          int64
+	NewerVersion                       string
+	DispatchVersion                    string
 }
 
 type relayPage struct {
@@ -70,6 +70,11 @@ func (w *Web) relayRows(ctx context.Context, currentKey string) ([]relayRow, err
 		}
 		row := relayRow{Node: node, State: node.State(now), BeatFresh: node.Beat.Fresh(now), CheckCurrentKey: node.Enabled && currentKey != "" && node.Health.SignerKID != currentKey,
 			Command: command, Usage: usage, Version: node.Health.Version, VersionSource: "TLS 探测", VersionAt: node.Health.CheckedAt}
+		if _, ok := nodeEnrollmentInput("relay", node.ID, node.Name, node.Address); ok && wire.ValidServerURL(origin, false) && node.CertSHA256 != nil {
+			if port, _ := strconv.Atoi(endpoint.Port()); port < 65535 {
+				row.ProbeRepairCommand = repairProbeCommand(origin, node.ID, node.Address)
+			}
+		}
 		if node.Beat.RelayVersion != "" && (row.Version == "" || node.Beat.At >= row.VersionAt) {
 			row.Version, row.VersionSource, row.VersionAt = node.Beat.RelayVersion, "节点心跳", node.Beat.At
 		}
