@@ -200,7 +200,8 @@ struct ToolbarLayout<const N: usize> {
 }
 
 struct TopBarGeometry {
-    tabs: Vec<RECT>,
+    name_right: i32,
+    tabs: Vec<(usize, RECT)>,
     add_btn: RECT,
     net_pill: RECT,
     mic_btn: RECT,
@@ -374,7 +375,7 @@ impl Chrome {
                 network_popover_open: false,
                 fullscreen_shortcut: "Ctrl+Alt+Enter".to_string(),
                 host_name: std::cell::RefCell::new(L::remote_desktop.text().to_string()),
-                display_labels: vec!["显示屏 1".to_string()],
+                display_labels: Vec::new(),
                 active_display: 0,
                 bitrate: String::new(),
                 loss: String::new(),
@@ -413,12 +414,16 @@ impl Chrome {
         drop(previous);
     }
 
+    pub(super) fn shows_status_bar(&self) -> bool {
+        self.recording.is_some() || !self.notice.trim().is_empty() || matches!(self.mode, Mode::Paused | Mode::ViewOnly | Mode::Reconnecting)
+    }
+
     pub(super) fn viewport(&self, mut client: RECT, full_screen: bool) -> RECT {
         if !full_screen {
             let extra = if self.wrapped.get() { EXTRA_ROW } else { 0 };
             client.top = self.theme.scale(TOOLBAR_HEIGHT + extra).min(client.bottom);
         }
-        if self.recording.is_some() {
+        if self.shows_status_bar() {
             client.bottom = (client.bottom - self.theme.scale(STATUS_HEIGHT)).max(client.top);
         }
         client
@@ -441,7 +446,7 @@ impl Chrome {
     }
 
     pub(super) fn set_display_tabs(&mut self, labels: Vec<String>, active: usize) {
-        self.display_labels = if labels.is_empty() { vec!["显示屏 1".to_string()] } else { labels };
+        self.display_labels = labels;
         self.active_display = active.min(self.display_labels.len().saturating_sub(1));
     }
 
@@ -606,7 +611,7 @@ impl Chrome {
             if full_screen {
                 let _ = SetWindowPos(self.heading, None, 0, 0, 0, 0, hide);
                 let _ = SetWindowPos(self.metrics, None, 0, 0, 0, 0, hide);
-                let status_flags = if self.recording.is_some() { SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW } else { hide };
+                let status_flags = if self.shows_status_bar() { SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW } else { hide };
                 let footer_y = self.viewport(client, true).bottom + px(1) + px(STATUS_HEIGHT - 26) / 2;
                 let _ = SetWindowPos(self.status, None, inset, footer_y, (client.right - 2 * inset).max(0), px(26), status_flags);
                 let show_dock = self.full_screen_pinned || self.full_screen_revealed;
@@ -664,7 +669,7 @@ impl Chrome {
             self.wrapped.set(false);
             self.groups.set([RECT::default(); 2]);
             let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW;
-            if self.recording.is_some() {
+            if self.shows_status_bar() {
                 let footer_y = self.viewport(client, false).bottom + px(1) + px(STATUS_HEIGHT - 26) / 2;
                 let metrics_width = (client.right * 11 / 20).min(px(540));
                 let _ = SetWindowPos(self.status, None, inset, footer_y, (client.right - metrics_width - 2 * inset).max(0), px(26), flags);
@@ -677,24 +682,19 @@ impl Chrome {
     }
 
     fn topbar_rects(&self, client: RECT) -> TopBarGeometry {
-        let px = |v: i32| self.theme.scale(v);
-        let h = px(TOOLBAR_HEIGHT);
+        let dpi = ((self.theme.scale(960) + 5) / 10).max(84) as u32;
         let name = self.host_name.borrow();
-        let name_w = (name.chars().count() as i32 * px(8)).clamp(px(72), px(180));
-        let mut x = px(14) + name_w + px(28);
-        let mut tabs = Vec::with_capacity(self.display_labels.len());
-        for label in &self.display_labels {
-            let tw = (label.chars().count() as i32 * px(10) + px(24)).clamp(px(74), px(128));
-            tabs.push(RECT { left: x, top: px(6), right: x + tw, bottom: h - px(6) });
-            x += tw + px(4);
+        let char_counts: Vec<usize> = self.display_labels.iter().map(|s| s.chars().count()).collect();
+        let layout = crate::settings_layout::compute_viewer_topbar(client.right, dpi, TOOLBAR_HEIGHT, name.chars().count(), &char_counts, self.active_display);
+        let to_win = |r: crate::settings_layout::LayoutRect| RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+        TopBarGeometry {
+            name_right: layout.name_right,
+            tabs: layout.tabs.into_iter().map(|(idx, r)| (idx, to_win(r))).collect(),
+            add_btn: to_win(layout.add_btn),
+            net_pill: to_win(layout.net_pill),
+            mic_btn: to_win(layout.mic_btn),
+            control_center: to_win(layout.control_center),
         }
-        let add_btn = RECT { left: x, top: px(7), right: x + px(26), bottom: h - px(7) };
-        x += px(34);
-        let net_pill = RECT { left: x, top: px(6), right: x + px(96), bottom: h - px(6) };
-        let cc_w = px(92);
-        let control_center = RECT { left: client.right - px(12) - cc_w, top: px(6), right: client.right - px(12), bottom: h - px(6) };
-        let mic_btn = RECT { left: control_center.left - px(36), top: px(6), right: control_center.left - px(8), bottom: h - px(6) };
-        TopBarGeometry { tabs, add_btn, net_pill, mic_btn, control_center }
     }
 
     fn popover_rect(&self, client: RECT, viewport: RECT) -> RECT {
@@ -727,7 +727,7 @@ impl Chrome {
             return None;
         }
         let g = self.topbar_rects(client);
-        for (idx, r) in g.tabs.iter().enumerate() {
+        for &(idx, ref r) in &g.tabs {
             if contains(r) {
                 return Some(TopBarAction::DisplayTab(idx));
             }
@@ -784,7 +784,8 @@ impl Chrome {
             let _ = AppendMenuW(root, MF_POPUP, self.clipboard.0.0 as usize, w!("剪贴板"));
             let _ = AppendMenuW(root, MF_POPUP, self.more.0.0 as usize, w!("工具 / 更多"));
             let _ = AppendMenuW(root, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(root, MF_STRING, MENU_FULL_SCREEN, w!("进入全屏\tCtrl+Alt+F"));
+            let root_fs = wide(&format!("{}\t{}", if self.full_screen { "退出全屏" } else { "进入全屏" }, self.fullscreen_shortcut));
+            let _ = AppendMenuW(root, MF_STRING, MENU_FULL_SCREEN, PCWSTR(root_fs.as_ptr()));
             let _ = AppendMenuW(root, MF_STRING, MENU_DISCONNECT, w!("退出远控"));
 
             let mut screen = anchor;
@@ -817,11 +818,12 @@ impl Chrome {
                 let px = |v: i32| self.theme.scale(v);
                 let g = self.topbar_rects(client);
                 let name = self.host_name.borrow();
-                let name_r = RECT { left: px(14), top: 0, right: g.tabs.first().map_or(px(180), |t| t.left - px(24)), bottom: viewport.top };
+                let name_r = RECT { left: px(14), top: 0, right: g.name_right.max(px(40)), bottom: viewport.top };
                 draw_text_str(dc, &self.theme, &name, &name_r, FontRole::Emphasis, TextTone::Ink, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                 self.theme.draw_icon(dc, NavigationIcon::Shield, name_r.right + px(2), px(12), COLORREF(0x005CC628));
 
-                for (idx, (label, r)) in self.display_labels.iter().zip(&g.tabs).enumerate() {
+                for &(idx, ref r) in &g.tabs {
+                    let Some(label) = self.display_labels.get(idx) else { continue };
                     let active = idx == self.active_display;
                     let bg = if active { self.theme.surface_color(Surface::Card) } else { self.theme.surface_color(Surface::Sidebar) };
                     let border = if active { self.theme.surface_color(Surface::Hairline) } else { bg };
@@ -1230,6 +1232,12 @@ impl Chrome {
         self.frame_rate = None;
         self.connected_for = None;
         self.tailnet_route = None;
+        self.bitrate.clear();
+        self.loss.clear();
+        self.bandwidth.clear();
+        self.network_popover_open = false;
+        self.display_labels.clear();
+        self.active_display = 0;
         self.update_metrics_text();
     }
 
@@ -1238,6 +1246,16 @@ impl Chrome {
         let detail = if self.notice.is_empty() || self.notice == headline { String::new() } else { format!("   ·   {}", self.notice) };
         let text = wide(&format!("●  {headline}{detail}"));
         let _ = unsafe { SetWindowTextW(self.status, PCWSTR(text.as_ptr())) };
+        unsafe {
+            if let Ok(parent) = GetParent(self.status)
+                && parent != HWND::default()
+            {
+                let mut client = RECT::default();
+                if GetClientRect(parent, &mut client).is_ok() && client.right > 0 && client.bottom > 0 {
+                    self.layout(client, self.full_screen);
+                }
+            }
+        }
     }
 
     fn update_metrics_text(&self) {
@@ -1457,6 +1475,45 @@ mod tests {
 
         assert!(chrome.update_full_screen_hover(2));
         assert!(chrome.full_screen_toolbar_visible());
+
+        unsafe { DestroyWindow(parent) }.unwrap();
+    }
+
+    #[test]
+    fn reconnect_reset_status_visibility_shortcut_labels_and_many_displays_behave_consistently() {
+        let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }.unwrap().0);
+        let parent = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""), WS_POPUP, 0, 0, 960, 600, None, None, None, None) }.unwrap();
+        let mut chrome = unsafe { Chrome::new(parent, instance, 96, true) }.unwrap();
+        let client = RECT { right: 960, bottom: 600, ..Default::default() };
+
+        // P2-20: Default fullscreen shortcut label matches Ctrl+Alt+Enter.
+        assert!(chrome.fullscreen_menu_text().ends_with("\tCtrl+Alt+Enter"));
+
+        // P1-15: 6 long display names at 960px never cover Control Center or Network Pill.
+        let labels = (1..=6).map(|i| format!("UltraWide Studio Display #{i}")).collect();
+        chrome.set_display_tabs(labels, 5);
+        let viewport = chrome.viewport(client, false);
+        let g = chrome.topbar_rects(client);
+        let cc_pt = POINT { x: (g.control_center.left + g.control_center.right) / 2, y: (g.control_center.top + g.control_center.bottom) / 2 };
+        assert!(matches!(chrome.hit_test_topbar(client, viewport, cc_pt), Some(TopBarAction::OpenControlCenter(_))));
+        let net_pt = POINT { x: (g.net_pill.left + g.net_pill.right) / 2, y: (g.net_pill.top + g.net_pill.bottom) / 2 };
+        assert!(matches!(chrome.hit_test_topbar(client, viewport, net_pt), Some(TopBarAction::ToggleNetworkPopover)));
+
+        // P1-16: reset_metrics clears stale display tabs and closes network popover.
+        chrome.toggle_network_popover();
+        assert!(chrome.network_popover_open);
+        chrome.reset_metrics();
+        assert!(!chrome.network_popover_open);
+        assert!(chrome.display_labels.is_empty());
+
+        // P2-19: Non-recording status notice makes status control visible.
+        assert!(!unsafe { IsWindowVisible(chrome.status) }.as_bool());
+        chrome.set_notice("被控端未开放控制");
+        unsafe { chrome.layout(client, false) };
+        assert!(unsafe { IsWindowVisible(chrome.status) }.as_bool());
+        chrome.set_notice("");
+        unsafe { chrome.layout(client, false) };
+        assert!(!unsafe { IsWindowVisible(chrome.status) }.as_bool());
 
         unsafe { DestroyWindow(parent) }.unwrap();
     }

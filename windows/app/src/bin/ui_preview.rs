@@ -671,7 +671,7 @@ mod windows_preview {
                 Entry::Item(NavigationIcon::Folder, "工具", "", true, false),
                 Entry::Item(NavigationIcon::More, "更多", "", true, false),
                 Entry::Sep,
-                Entry::Item(NavigationIcon::FullScreen, "进入全屏", "Ctrl+Alt+F", false, false),
+                Entry::Item(NavigationIcon::FullScreen, "进入全屏", "Ctrl+Alt+Enter", false, false),
                 Entry::Item(NavigationIcon::ExitDoor, "退出远控", "", false, true),
             ];
             let mut cy = menu.top + s(8);

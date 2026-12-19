@@ -1381,8 +1381,12 @@ impl Canvas {
     }
 
     fn set_status(&mut self, status: &str) {
+        let was_shown = self.chrome.shows_status_bar();
         self.refresh_status_mode();
         self.chrome.set_notice(status);
+        if self.chrome.shows_status_bar() != was_shown {
+            unsafe { self.layout_chrome() };
+        }
     }
 
     fn refresh_status_mode(&mut self) {
