@@ -393,7 +393,14 @@ impl ViewerTarget {
             return Err(DeskError::invalid("账号中继线路的目标设备不一致"));
         }
         let cutoff = self.peer_cutoff(target)?;
-        let ordered = self.history.ranked_account_routes(&routes, self.proxy_fence.load(Ordering::Acquire), requires_proxy, |route| (target, route.clone()));
+        let mut ordered =
+            self.history.ranked_account_routes(&routes, self.proxy_fence.load(Ordering::Acquire), requires_proxy, |route| (target, route.clone()));
+        if !prefer_lan_direct() {
+            let (mut non_direct, direct): (Vec<_>, Vec<_>) =
+                ordered.into_iter().partition(|((_, route), _)| !matches!(route, AccountRoute::Lan { .. } | AccountRoute::PublicDirect { .. }));
+            non_direct.extend(direct);
+            ordered = non_direct;
+        }
         let mut failure = no_route();
         let mut old_host = !ordered.is_empty();
         let mut fallback = None;
@@ -639,9 +646,19 @@ fn requires_proxy(route: &AccountRoute) -> bool {
     }
 }
 
-/// A viewer that must go through its outbound proxy does not ask for the host's public address.
+static PREFER_LAN_DIRECT: AtomicBool = AtomicBool::new(true);
+
+pub(super) fn set_prefer_lan_direct(enabled: bool) {
+    PREFER_LAN_DIRECT.store(enabled, Ordering::Release);
+}
+
+pub(super) fn prefer_lan_direct() -> bool {
+    PREFER_LAN_DIRECT.load(Ordering::Acquire)
+}
+
+/// A viewer that must go through its outbound proxy or disabled direct preference does not ask for the host's public address.
 fn allows_public_direct() -> bool {
-    !outbound_proxy::required(Scope::Direct)
+    !outbound_proxy::required(Scope::Direct) && prefer_lan_direct()
 }
 
 fn offers_public_direct(routes: &[AccountRoute]) -> bool {

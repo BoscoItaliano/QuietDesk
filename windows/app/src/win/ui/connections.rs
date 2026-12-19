@@ -414,6 +414,7 @@ impl Main {
             return self.alert(&error.to_string());
         }
         self.account.set_synced_relay_enabled(!previous);
+        self.sync_settings_window();
     }
 
     pub(super) fn relay_available(&self, reference: &RelayReference) -> bool {

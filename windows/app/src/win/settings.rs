@@ -214,6 +214,8 @@ pub struct Settings {
     #[serde(default = "default_true")]
     pub show_network_hud: bool,
     #[serde(default)]
+    pub auto_share: bool,
+    #[serde(default)]
     pub default_view_only: bool,
     #[serde(default)]
     pub privacy_curtain: bool,
@@ -221,6 +223,10 @@ pub struct Settings {
     pub lock_on_disconnect: bool,
     #[serde(default = "default_true")]
     pub forward_system_shortcuts: bool,
+    #[serde(default = "default_true")]
+    pub prefer_lan_direct: bool,
+    #[serde(default)]
+    pub shortcuts: crate::shortcuts::ShortcutSettings,
     pub connections: Vec<Connection>,
     #[serde(skip)]
     saved_snapshot: RefCell<Option<serde_json::Value>>,
@@ -257,10 +263,13 @@ impl Default for Settings {
             synced_relay_enabled: false,
             outbound_proxies: Default::default(),
             show_network_hud: true,
+            auto_share: false,
             default_view_only: false,
             privacy_curtain: false,
             lock_on_disconnect: false,
             forward_system_shortcuts: true,
+            prefer_lan_direct: true,
+            shortcuts: Default::default(),
             connections: Vec::new(),
             saved_snapshot: RefCell::default(),
         }

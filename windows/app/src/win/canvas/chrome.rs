@@ -270,6 +270,7 @@ pub(super) struct Chrome {
     tailnet_route: Option<String>,
     hud_visible: bool,
     network_popover_open: bool,
+    fullscreen_shortcut: String,
     host_name: std::cell::RefCell<String>,
     display_labels: Vec<String>,
     active_display: usize,
@@ -369,6 +370,7 @@ impl Chrome {
                 tailnet_route: None,
                 hud_visible: true,
                 network_popover_open: false,
+                fullscreen_shortcut: "Ctrl+Alt+Enter".to_string(),
                 host_name: std::cell::RefCell::new(L::remote_desktop.text().to_string()),
                 display_labels: vec!["显示屏 1".to_string()],
                 active_display: 0,
@@ -524,15 +526,30 @@ impl Chrome {
         let _ = unsafe { SetWindowTextW(self.heading, PCWSTR(text.as_ptr())) };
     }
 
+    pub(super) fn set_fullscreen_shortcut(&mut self, shortcut: &str) {
+        self.fullscreen_shortcut = shortcut.to_string();
+        self.refresh_fullscreen_menu_label();
+    }
+
+    fn fullscreen_menu_text(&self) -> String {
+        let base = if self.full_screen { L::bar_exit_key.text() } else { L::bar_fullscreen_key.text() };
+        let title = base.split_once('\t').map_or(base, |(prefix, _)| prefix);
+        format!("{title}\t{}", self.fullscreen_shortcut)
+    }
+
+    fn refresh_fullscreen_menu_label(&self) {
+        let menu_label = wide(&self.fullscreen_menu_text());
+        let _ = unsafe { ModifyMenuW(self.settings.0, MENU_FULL_SCREEN as u32, MF_BYCOMMAND | MF_STRING, MENU_FULL_SCREEN, PCWSTR(menu_label.as_ptr())) };
+    }
+
     pub(super) fn set_full_screen(&mut self, full_screen: bool) {
         self.full_screen = full_screen;
         self.full_screen_revealed = true;
         let button_label = if full_screen { L::bar_exit_fullscreen.wide() } else { L::bar_fullscreen.wide() };
-        let menu_label = if full_screen { L::bar_exit_key.wide() } else { L::bar_fullscreen_key.wide() };
         unsafe {
             let _ = SetWindowTextW(self.button(MENU_FULL_SCREEN), button_label);
-            let _ = ModifyMenuW(self.settings.0, MENU_FULL_SCREEN as u32, MF_BYCOMMAND | MF_STRING, MENU_FULL_SCREEN, menu_label);
         }
+        self.refresh_fullscreen_menu_label();
     }
 
     pub(super) fn toggle_full_screen_pin(&mut self) -> bool {
@@ -746,7 +763,8 @@ impl Chrome {
                 let _ = DestroyMenu(root);
                 return;
             };
-            let _ = AppendMenuW(window_menu, MF_STRING, MENU_FULL_SCREEN, w!("进入/退出全屏\tCtrl+Alt+F"));
+            let fs_item = wide(&format!("进入/退出全屏\t{}", self.fullscreen_shortcut));
+            let _ = AppendMenuW(window_menu, MF_STRING, MENU_FULL_SCREEN, PCWSTR(fs_item.as_ptr()));
             let _ = AppendMenuW(audio_menu, MF_STRING, MENU_REMOTE_AUDIO, w!("远端声音开关"));
             let _ = AppendMenuW(audio_menu, MF_STRING, MENU_TALK, L::hold_to_talk.wide());
             let _ = AppendMenuW(audio_menu, MF_STRING, MENU_LISTEN, L::listen.wide());

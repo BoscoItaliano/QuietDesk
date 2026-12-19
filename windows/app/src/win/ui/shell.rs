@@ -73,6 +73,29 @@ impl WindowState {
         {
             return true;
         }
+        if matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN) && message.lParam.0 & (1 << 30) == 0 {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+            let ctrl = unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0;
+            let alt = unsafe { GetKeyState(i32::from(VK_MENU.0)) } < 0;
+            let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
+            let vk = (message.wParam.0 & 0xffff) as u16;
+            let shortcut_cmd = self.main.try_borrow().ok().and_then(|main| {
+                let s = &main.settings.shortcuts;
+                if s.switch_device.matches_vk(ctrl, alt, shift, vk) {
+                    Some(CYCLE_DEVICE)
+                } else if s.connect_selected.matches_vk(ctrl, alt, shift, vk) {
+                    Some(CONNECT_QUICK_SELECTED)
+                } else if s.open_file_transfer.matches_vk(ctrl, alt, shift, vk) {
+                    Some(ACCOUNT_FILES)
+                } else {
+                    None
+                }
+            });
+            if let Some(cmd) = shortcut_cmd {
+                self.dispatch(WM_COMMAND, WPARAM(cmd), LPARAM(0));
+                return true;
+            }
+        }
         if message.message == WM_KEYDOWN && message.wParam.0 == VK_RETURN.0 as usize && unsafe { GetParent(message.hwnd) }.ok() == Some(window) {
             let field = unsafe { GetDlgCtrlID(message.hwnd) } as usize;
             let action = match field {
@@ -364,6 +387,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
         let settings = Settings::load();
         crate::win::localization::initialize(&settings.language);
         crate::win::outbound_proxy::install(&settings);
+        crate::win::account_routes::set_prefer_lan_direct(settings.prefer_lan_direct);
         let managed_install = crate::managed::is_managed_app();
         let mut updater = crate::win::update::WindowUpdater::new();
         let post_update_options = if managed_install {
@@ -444,6 +468,19 @@ unsafe fn run_window() -> windows::core::Result<()> {
             main.requested_share = Some(access);
             main.share_recovery = Some(recovery);
             let _ = EnableWindow(main.item(HOST_LOCK_NEXT), false);
+        } else if main.settings.auto_share && DesktopLease::acquire().initial_status().is_ok() {
+            let auto_access = if main.settings.host_code.is_none() && main.settings.account_configured {
+                Some(ShareAccess::Account(None))
+            } else if main.saved_host_key().is_some() {
+                Some(ShareAccess::Pairing)
+            } else {
+                None
+            };
+            if let Some(access) = auto_access {
+                main.requested_share = Some(access);
+                main.share_recovery = Some(ShareRecovery::ready());
+                let _ = EnableWindow(main.item(HOST_LOCK_NEXT), false);
+            }
         }
         if main.settings.account_configured || matches!(main.requested_share, Some(ShareAccess::Account(_))) {
             main.ensure_account();

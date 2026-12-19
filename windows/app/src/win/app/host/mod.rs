@@ -577,14 +577,9 @@ pub(in crate::win) async fn serve_host_with_account(
     let file_consent = input_suspended.clone();
     let file_account = account.clone();
     let file_namespace = account.clone();
-    let file_host = crate::win::clipboard_session::storage_root()
+    let file_host = crate::win::clipboard_session::received_files_directory()
         .and_then(|path| {
-            quietdesk_core::file_transfer::FileTransferHost::new(
-                &path.with_file_name("Files").join("Received"),
-                Arc::new(crate::win::clipboard_storage::WindowsStorage),
-                &host_name,
-                "Windows",
-            )
+            quietdesk_core::file_transfer::FileTransferHost::new(&path, Arc::new(crate::win::clipboard_storage::WindowsStorage), &host_name, "Windows")
         })
         .ok()
         // The unattended host offers the screen and input only.

@@ -28,3 +28,9 @@ mod native_inbox;
 
 #[cfg(any(windows, test))]
 mod session_runtime;
+
+#[cfg(any(windows, test))]
+pub mod shortcuts;
+
+#[cfg(any(windows, test))]
+pub mod settings_layout;

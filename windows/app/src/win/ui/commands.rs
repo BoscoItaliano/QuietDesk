@@ -6,6 +6,22 @@ impl Main {
         let chosen = |main: &Self, id: usize| main.message(id, CB_GETCURSEL, 0, 0).max(0) as usize;
         match (id, notification) {
             (OPEN_SETTINGS_WINDOW, BN_CLICKED) => self.open_settings(crate::win::settings_window::SettingsTab::General),
+            (CYCLE_DEVICE, BN_CLICKED) => {
+                let len = self.settings.connections.len();
+                if len > 0 {
+                    let next = self.selected().map_or(0, |idx| (idx + 1) % len);
+                    self.open_device(next);
+                }
+            }
+            (CONNECT_QUICK_SELECTED, BN_CLICKED) => {
+                if self.selected().is_some() {
+                    self.connect_selected();
+                } else if let Some(index) = self.table_selection()
+                    && self.open_device(index)
+                {
+                    self.connect_selected();
+                }
+            }
             (NAV_ACCOUNT, BN_CLICKED) => {
                 self.workspace.navigate(NAV_ACCOUNT);
                 self.ensure_account();
@@ -406,6 +422,7 @@ impl Main {
                 if let Some(sharing) = &self.sharing {
                     let _ = sharing.send(HostCommand::Clipboard(self.settings.clipboard));
                 }
+                self.sync_settings_window();
             }
             (VIEWER_QUALITY | DRAFT_QUALITY, CBN_SELCHANGE) => {
                 self.settings.viewer_quality = chosen(self, id);

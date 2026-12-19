@@ -63,6 +63,8 @@ const WM_UPDATE_EVENT: u32 = WM_APP + 40;
 const WM_SETTINGS_CHANGED: u32 = WM_APP + 41;
 const WM_SETTINGS_CLOSED: u32 = WM_APP + 42;
 const OPEN_SETTINGS_WINDOW: usize = 1390;
+const CYCLE_DEVICE: usize = 1391;
+const CONNECT_QUICK_SELECTED: usize = 1392;
 const TIMER_UPDATE_TICK: usize = 1;
 const TIMER_TAILNET_TICK: usize = 2;
 

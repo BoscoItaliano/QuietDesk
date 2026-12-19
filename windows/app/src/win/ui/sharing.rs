@@ -306,7 +306,8 @@ impl Main {
                 log::info!("host listener ready");
                 let port = listener.local_addr().map_or(self.settings.port, |a| a.port());
                 self.tailnet.share(Some(listener));
-                self.account_share = ShareState { sharing: true, port, udp: false, lan: local_addresses() };
+                let lan = if self.settings.prefer_lan_direct { local_addresses() } else { Vec::new() };
+                self.account_share = ShareState { sharing: true, port, udp: false, lan };
                 self.account.share(self.account_share.clone());
                 self.remember_login_sharing();
                 self.set_text(HOST_PORT, &port.to_string());

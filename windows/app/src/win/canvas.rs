@@ -387,6 +387,27 @@ impl ViewerWindow {
     pub(super) fn take_record_updates(&self) -> VecDeque<RecordUpdate> {
         std::mem::take(&mut self.records.lock().unwrap().pending)
     }
+
+    pub(super) fn apply_preferences(&self, settings: &Settings) {
+        unsafe {
+            if !IsWindow(Some(self.window)).as_bool() {
+                return;
+            }
+            let Some(canvas) = (GetWindowLongPtrW(self.window, GWLP_USERDATA) as *mut Canvas).as_mut() else { return };
+            canvas.shortcuts = settings.shortcuts.clone();
+            canvas.chrome.set_fullscreen_shortcut(&settings.shortcuts.toggle_fullscreen.accelerator_text());
+            canvas.chrome.set_hud_visible(settings.show_network_hud);
+            canvas.mailbox.clipboard_enabled.store(settings.clipboard, Ordering::Relaxed);
+            canvas.update_clipboard_preference();
+            if canvas.caps_forwarding != settings.caps_forwarding {
+                canvas.release();
+                canvas.caps_forwarding = settings.caps_forwarding;
+                canvas.capture_keyboard();
+            }
+            canvas.update_input_menu();
+            canvas.draw();
+        }
+    }
 }
 
 pub(super) enum RecordUpdate {
@@ -519,6 +540,7 @@ struct Canvas {
     caps_lock: bool,
     caps_press: CapsLockPress,
     caps_forwarding: bool,
+    shortcuts: crate::shortcuts::ShortcutSettings,
     supports_input_actions: bool,
     hook: Option<HHOOK>,
     relative_supported: bool,
@@ -643,13 +665,14 @@ fn open_window(
             let retry = RetryPanel::new(window, instance, &chrome)?;
             Ok((chrome, retry))
         });
-        let (chrome, retry_panel) = match controls {
+        let (mut chrome, retry_panel) = match controls {
             Ok(controls) => controls,
             Err(error) => {
                 let _ = DestroyWindow(window);
                 return Err(error);
             }
         };
+        chrome.set_fullscreen_shortcut(&settings.shortcuts.toggle_fullscreen.accelerator_text());
         let (commands, queue) = unbounded_channel();
         let frame = Arc::new(Mutex::new(Frame::default()));
         let diagnostic = Arc::new(super::diagnostic_export::Recording::begin());
@@ -767,6 +790,7 @@ fn open_window(
             caps_lock: false,
             caps_press: CapsLockPress::default(),
             caps_forwarding: settings.caps_forwarding,
+            shortcuts: settings.shortcuts.clone(),
             supports_input_actions: false,
             hook: None,
             pending_move: None,
@@ -1794,20 +1818,22 @@ impl Canvas {
         if physical_key == VK_F8.0 && self.talk_key(down, repeat) {
             return true;
         }
-        let (control, alt) =
-            (self.held.contains(&(0x1D, false)) || self.held.contains(&(0x1D, true)), self.held.contains(&(0x38, false)) || self.held.contains(&(0x38, true)));
-        if control && alt && down && (virtual_key == u32::from(VK_RETURN.0) || virtual_key == u32::from(VK_ESCAPE.0)) {
+        let (control, alt, shift) = (
+            self.held.contains(&(0x1D, false)) || self.held.contains(&(0x1D, true)),
+            self.held.contains(&(0x38, false)) || self.held.contains(&(0x38, true)),
+            self.held.contains(&(0x2A, false)) || self.held.contains(&(0x36, false)),
+        );
+        if control && alt && !shift && down && virtual_key == u32::from(VK_ESCAPE.0) {
             self.held.remove(&(scan_code, extended));
             unsafe {
-                if virtual_key == u32::from(VK_RETURN.0) {
-                    // Defer resizing the window until this keyboard callback has returned.
-                    let _ = PostMessageW(Some(self.window), WM_COMMAND, WPARAM(MENU_FULL_SCREEN), LPARAM(0));
-                } else {
-                    self.release();
-                    self.draw();
-                    self.set_status("点击画面继续");
-                }
+                self.release();
+                self.draw();
+                self.set_status("点击画面继续");
             }
+            return true;
+        }
+        if down && !repeat && self.dispatch_viewer_shortcut(control, alt, shift, virtual_key as u16) {
+            self.held.remove(&(scan_code, extended));
             return true;
         }
         if scan_code == 0x3A && !extended {
@@ -1828,6 +1854,56 @@ impl Canvas {
             self.send(ViewerCommand::Input(input));
         }
         true
+    }
+
+    fn dispatch_viewer_shortcut(&mut self, ctrl: bool, alt: bool, shift: bool, vk: u16) -> bool {
+        let s = &self.shortcuts;
+        if s.toggle_fullscreen.matches_vk(ctrl, alt, shift, vk) {
+            let _ = unsafe { PostMessageW(Some(self.window), WM_COMMAND, WPARAM(MENU_FULL_SCREEN), LPARAM(0)) };
+            return true;
+        }
+        if s.next_display.matches_vk(ctrl, alt, shift, vk) {
+            if self.display_window.is_none() && self.displays.ids.len() > 1 {
+                let current_idx = self.displays.selected.and_then(|sel| self.displays.ids.iter().position(|&id| id == sel.id)).unwrap_or(0);
+                let next_idx = (current_idx + 1) % self.displays.ids.len();
+                let _ = unsafe { PostMessageW(Some(self.window), WM_COMMAND, WPARAM(MENU_DISPLAY + next_idx), LPARAM(0)) };
+            }
+            return true;
+        }
+        if s.send_ctrl_alt_del.matches_vk(ctrl, alt, shift, vk) {
+            if self.controlling() {
+                self.flush_move();
+                self.translator.release_all();
+                for (sc, ext, vkey, down) in [
+                    (0x1D, false, VK_LCONTROL.0, true),
+                    (0x38, false, VK_LMENU.0, true),
+                    (0x53, true, 0x2E, true),
+                    (0x53, true, 0x2E, false),
+                    (0x38, false, VK_LMENU.0, false),
+                    (0x1D, false, VK_LCONTROL.0, false),
+                ] {
+                    if let Some(input) =
+                        self.translator.key(PcKeyEvent { scan_code: sc, extended: ext, virtual_key: vkey, down, repeat: false }, self.caps_lock)
+                    {
+                        self.send(ViewerCommand::Input(input));
+                    }
+                }
+                self.set_status("已发送远端 Ctrl+Alt+Del");
+            }
+            return true;
+        }
+        if s.toggle_mute.matches_vk(ctrl, alt, shift, vk) {
+            let _ = unsafe { PostMessageW(Some(self.window), WM_COMMAND, WPARAM(MENU_REMOTE_AUDIO), LPARAM(0)) };
+            return true;
+        }
+        if s.open_file_transfer.matches_vk(ctrl, alt, shift, vk) {
+            if unsafe { IsWindow(Some(self.owner)).as_bool() } {
+                let _ = unsafe { PostMessageW(Some(self.owner), WM_COMMAND, WPARAM(super::account_ui::ACCOUNT_FILES), LPARAM(0)) };
+                let _ = unsafe { SetForegroundWindow(self.owner) };
+            }
+            return true;
+        }
+        false
     }
 
     /// Runs once a second while connected. Only the status bar text changes, so only that control repaints.
@@ -2246,10 +2322,10 @@ pub(super) unsafe fn dialog_message(message: &MSG) -> bool {
     if mapping::dialog_message(message) {
         return true;
     }
-    let key = VIRTUAL_KEY(message.wParam.0 as u16);
-    if !matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN) || !matches!(key, VK_TAB | VK_F10 | VK_RETURN) {
+    if !matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
         return false;
     }
+    let key = VIRTUAL_KEY(message.wParam.0 as u16);
     unsafe {
         let window = GetAncestor(message.hwnd, GA_ROOT);
         let mut class = [0; 32];
@@ -2257,14 +2333,21 @@ pub(super) unsafe fn dialog_message(message: &MSG) -> bool {
         if class.get(..len) != Some(CANVAS_CLASS.as_wide()) {
             return false;
         }
-        let canvas = GetWindowLongPtrW(window, GWLP_USERDATA) as *const Canvas;
-        let Some(canvas) = canvas.as_ref() else { return false };
+        let canvas = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Canvas;
+        let Some(canvas) = canvas.as_mut() else { return false };
         if canvas.owns_input() {
             return false;
         }
-        if key == VK_RETURN && GetKeyState(i32::from(VK_CONTROL.0)) < 0 && GetKeyState(i32::from(VK_MENU.0)) < 0 {
-            let _ = PostMessageW(Some(window), WM_COMMAND, WPARAM(MENU_FULL_SCREEN), LPARAM(0));
-            return true;
+        if message.lParam.0 & (1 << 30) == 0 {
+            let ctrl = GetKeyState(i32::from(VK_CONTROL.0)) < 0;
+            let alt = GetKeyState(i32::from(VK_MENU.0)) < 0;
+            let shift = GetKeyState(i32::from(VK_SHIFT.0)) < 0;
+            if canvas.dispatch_viewer_shortcut(ctrl, alt, shift, key.0) {
+                return true;
+            }
+        }
+        if !matches!(key, VK_TAB | VK_F10 | VK_RETURN) {
+            return false;
         }
         if message.hwnd != window {
             return IsDialogMessageW(window, message).as_bool();

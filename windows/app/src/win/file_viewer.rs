@@ -713,7 +713,7 @@ pub(super) fn approve_unattended(request: DistributionRequest, peer: Uuid, reply
     let (label, folder) = match request.destination {
         Some((path, folder)) => (format!("接收文件{path}"), folder),
         None => {
-            let path = super::clipboard_session::storage_root().ok()?.with_file_name("Files").join("Received");
+            let path = super::clipboard_session::received_files_directory().ok()?;
             std::fs::create_dir_all(&path).ok()?;
             let folder = LocalFolder::open(&path, Arc::new(super::clipboard_storage::WindowsStorage)).ok()?;
             (path.display().to_string(), folder)
