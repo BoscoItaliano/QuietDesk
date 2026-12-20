@@ -152,13 +152,22 @@
     <main class="workspace-main" id="workspace">
       <div class="page-hero">
         <div{{with .ContentLanguage}} lang="{{.}}"{{end}}>
-          <h1>{{.Title}}</h1>
+          {{$monitor := and (or (eq .View "relays") (eq .View "networks")) .Data.Summary}}
+          <h1>{{with $monitor}}<span class="monitor-dot{{if .Total}}{{if .Attention}} attention{{else}} healthy{{end}}{{end}}" aria-hidden="true"></span>{{end}}{{.Title}}</h1>
           {{with pageLead .View $adminShell .Title}}<p class="page-lead">{{.}}</p>{{end}}
+          {{with $monitor}}<p class="page-lead">{{.Total}} {{if eq $.View "relays"}}个节点 · {{.Healthy}} 个可用{{else}}个实例 · {{.Healthy}} 个正常{{end}}</p>{{end}}
         </div>
         {{if and $adminShell (eq .View "overview")}}
         <div class="overview-tools">
           <span>{{template "icon-calendar"}}{{formatDate .Data.Day}} UTC</span>
           <a class="btn" href="/admin" aria-label="刷新运营概览">{{template "icon-refresh"}}刷新</a>
+        </div>
+        {{else if and (eq .View "relays") .Data.Super}}
+        <a class="btn btn-primary" href="/admin/relays#edit-relay">{{template "icon-add"}}新增中继</a>
+        {{else if eq .View "networks"}}
+        <div class="action-row">
+          <button class="btn" type="button" data-open-enrollment="headscale-enrollment" aria-haspopup="dialog" title="安装 Headscale">Docker 一键安装</button>
+          <a class="btn btn-primary" href="/admin/networks#edit-network">{{template "icon-add"}}接入 Headscale</a>
         </div>
         {{else if and $adminShell (eq .View "accounts")}}
         <a class="btn btn-primary" href="#create-account">{{template "icon-add"}}创建账号</a>

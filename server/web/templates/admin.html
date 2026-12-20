@@ -1,6 +1,6 @@
 {{define "role-badge"}}<span class="badge {{if or (eq . "superadmin") (eq . "admin")}}badge-info{{else}}badge-neutral{{end}}">{{role .}}</span>{{end}}
 {{define "account-status"}}{{if eq . "active"}}<span class="badge badge-ok status-dot">正常</span>{{else if eq . "pending"}}<span class="badge badge-warn status-dot">待验证</span>{{else}}<span class="badge badge-danger status-dot">已停用</span>{{end}}{{end}}
-{{define "network-badge"}}<span class="badge status-dot {{if not .Enabled}}badge-neutral{{else if or (ge .Health.Failures 3) .Health.PolicyFailed}}badge-danger{{else if eq .Health.CheckedAt 0}}badge-warn{{else}}badge-ok{{end}}">{{if not .Enabled}}已停用{{else if or (ge .Health.Failures 3) .Health.PolicyFailed}}异常{{else if eq .Health.CheckedAt 0}}待检查{{else}}正常{{if .Health.Version}} {{.Health.Version}}{{end}}{{end}}</span>{{end}}
+{{define "network-badge"}}<span class="badge status-dot {{if not .Enabled}}badge-neutral{{else if or (ge .Health.Failures 3) .Health.PolicyFailed}}badge-danger{{else if networkHealthy .}}badge-ok{{else}}badge-warn{{end}}">{{if not .Enabled}}已停用{{else if or (ge .Health.Failures 3) .Health.PolicyFailed}}异常{{else if networkHealthy .}}正常{{if .Health.Version}} {{.Health.Version}}{{end}}{{else}}待检查{{end}}</span>{{end}}
 
 {{define "accounts"}}{{$d := .Data}}
 <form method="get" class="filters">
@@ -124,7 +124,87 @@
 <button class="btn btn-danger" name="action" value="delete" data-confirm="删除账号、关联设备及其拥有的组织？">删除账号</button></form></section></div>{{end}}
 {{define "networks"}}{{$d:=.Data}}
 {{template "headscale-docker-enrollment" .}}
-{{if $d.Instances}}<section class="panel" id="network-routing">
+{{$migrate := or (gt (len $d.Instances) 1) $d.Migrations $d.MigrationBatches}}
+<nav data-tabs class="section-jumps" aria-label="公共网络章节">
+  <a href="#network-instances">实例</a>
+  {{if $d.Instances}}<a href="#network-routing">调度模式</a>{{end}}
+  {{if $migrate}}<a href="#network-migrations">迁移账号</a>{{end}}
+  <a href="#edit-network">{{if $d.Form.ID}}编辑实例{{else}}接入 Headscale{{end}}</a>
+</nav>
+<section id="network-instances" data-tab-panel="default">
+{{$stats := $d.Summary}}
+<div class="monitor-stats">
+  <div class="panel"><div>正常实例<strong>{{$stats.Healthy}} / {{$stats.Total}}</strong></div><span class="stat-icon">{{template "icon-network"}}</span></div>
+  <div class="panel"><div>账号占用<strong>{{$stats.Accounts}} / {{$stats.MaxAccounts}}</strong></div><span class="stat-icon">{{template "icon-accounts"}}</span></div>
+  <div class="panel"><div>节点<strong>{{$stats.Nodes}} / {{$stats.MaxNodes}}</strong></div><span class="stat-icon">{{template "icon-devices"}}</span></div>
+  <div class="panel"><div>有效互通授权<strong>{{if $stats.GrantsEnabled}}{{$stats.Grants}} / {{$stats.MaxGrants}}{{else}}已关闭{{end}}</strong></div><span class="stat-icon">{{template "icon-security"}}</span></div>
+</div>
+<div class="panel monitor-list">
+  <div class="panel-head"><div><h2>公共组网实例</h2><p class="panel-sub">停止新分配后，已有账号仍可使用。停用实例会阻止所有账号通过该实例互通，并保留账号和节点记录。</p></div>
+    {{if $stats.Total}}{{if $stats.Attention}}<span class="badge badge-warn status-dot">{{$stats.Attention}} 个实例需关注</span>{{else}}<span class="badge badge-ok status-dot">全部正常</span>{{end}}{{end}}
+  </div>
+  {{range $index, $instance := $d.Instances}}
+  {{$fixed := and (eq $d.RoutingMode "fixed") (eq $d.FixedNodeID .ID)}}
+  <article class="monitor-row">
+    <div class="monitor-actions">
+      {{template "network-badge" .}}
+      <form method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
+        <button class="btn btn-sm" name="action" value="check">自检</button>
+      </form>
+      <button type="button" class="btn btn-ghost btn-icon btn-sm" aria-label="{{.Name}} 的操作" popovertarget="network-menu-{{$index}}">{{template "icon-more"}}</button>
+      <div class="menu" popover id="network-menu-{{$index}}">
+        <form method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
+          <a href="/admin/networks?id={{.ID}}#edit-network">编辑</a>
+          {{if .Enabled}}
+          {{if .Drain}}<button class="menu-item" name="action" value="resume">恢复新分配</button>{{else}}<button class="menu-item" name="action" value="drain">停止新分配</button>{{end}}
+          {{if $fixed}}<a href="#network-routing">停用前先更改固定节点</a>{{else}}
+          <button class="menu-danger" name="action" value="disable" data-confirm="停用「{{.Name}}」？所有账号都将无法通过此实例互通，现有连接可能中断。账号和节点记录会保留。">停用实例</button>{{end}}
+          {{else}}<button class="menu-item" name="action" value="enable" data-confirm="启用「{{.Name}}」？{{if .Drain}}将仅恢复已分配账号的访问。{{else}}将恢复已有账号的访问和新账号分配。{{end}}">启用实例</button>{{end}}
+          <hr><button class="menu-danger" name="action" value="delete" data-confirm="删除此公共网络实例？">删除</button>
+        </form>
+      </div>
+    </div>
+    <details>
+      <summary>
+        <span class="monitor-heading">
+          <span class="monitor-name">
+            <span class="node-icon">{{template "icon-network"}}</span>
+            <span><strong>{{.Name}}</strong><small class="mono">{{.ControlURL}}</small>{{if $fixed}}<small class="badge badge-info">{{if $d.AllowClientOverride}}默认固定节点{{else}}强制固定节点{{end}}</small>{{end}}
+{{if not .Enabled}}<small>已保留账号和节点记录{{if .Drain}}，启用后仍停止新分配{{end}}</small>{{else if .Drain}}<small class="badge badge-warn">仅限已分配账号</small>{{end}}
+              {{if or (ge .OccupiedAccounts .MaxAccounts) (ge .Health.Nodes .MaxNodes)}}<small class="badge badge-danger">容量已满</small>{{end}}
+            </span>
+          </span>
+        </span>
+        <span class="health-meta">
+          <span>
+            <span>{{.OccupiedAccounts}} / {{.MaxAccounts}} 账号</span>
+            <progress class="meter{{with meterLevel .OccupiedAccounts .MaxAccounts}} meter-{{.}}{{end}}" value="{{.OccupiedAccounts}}" max="{{.MaxAccounts}}" aria-label="{{.Name}}账号容量"></progress>
+          </span>
+          <span>
+            <span>{{.Health.Nodes}} / {{.MaxNodes}} 节点</span>
+            <progress class="meter{{with meterLevel .Health.Nodes .MaxNodes}} meter-{{.}}{{end}}" value="{{.Health.Nodes}}" max="{{.MaxNodes}}" aria-label="{{.Name}}节点容量"></progress>
+          </span>
+        </span>
+      </summary>
+      <div class="monitor-info">
+        {{if .ReservedAccounts}}<small>其中迁移保留 {{.ReservedAccounts}}</small>{{end}}
+        <small>{{if .GrantsEnabled}}有效互通授权 {{index $d.GrantCounts .ID}} / {{.MaxActiveGrants}}{{else}}临时互通授权已关闭{{end}}</small>
+        {{if .Health.Version}}<small>版本 {{.Health.Version}}</small>{{end}}
+        {{if .APIKeyExpiresAt}}<small>密钥到期 {{formatTime .APIKeyExpiresAt}}</small>{{end}}
+        {{range .Health.Orphans}}
+        <div class="health-heading"><span>孤儿节点 {{.Hostname}} · {{.User}}</span>
+        <form method="post" class="inline justify-end">
+        <input type="hidden" name="csrf" value="{{$.CSRF}}">
+        <input type="hidden" name="id" value="{{$instance.ID}}">
+        <input type="hidden" name="node" value="{{.ID}}">
+        <button class="btn btn-danger btn-sm" name="action" value="orphan" data-confirm="清理此孤儿节点？">清理</button></form></div>{{end}}
+      </div>
+    </details>
+  </article>
+  {{else}}<div class="empty-hint">{{template "icon-network"}}尚未接入 Headscale</div>{{end}}
+</div>
+</section>
+{{if $d.Instances}}<section class="panel" id="network-routing" data-tab-panel>
 <div class="panel-head">
   <div><h2>节点调度模式</h2><p class="panel-sub">支持接入多个自建 Headscale 节点；自动模式按主控与被控双端实测延迟自动选最优节点，固定模式指定使用单个节点</p></div>
   <span class="badge {{if eq $d.RoutingMode "fixed"}}badge-info{{else}}badge-ok{{end}}">{{if eq $d.RoutingMode "fixed"}}固定节点{{else}}自动择优{{end}}</span>
@@ -142,48 +222,8 @@
 <div class="check-row span-all"><label class="checkbox">
 <input type="checkbox" name="allowClientOverride"{{if $d.AllowClientOverride}} checked{{end}}>允许客户端在「账号线路」中单独切换自动 / 固定节点</label></div>
 <div class="form-actions"><span class="foot-note">保存后将实时推送至在线客户端；关闭客户端自选后所有设备统一遵循此模式。</span><button class="btn btn-primary" name="action" value="routing">保存调度模式</button></div></form></section>{{end}}
-<section class="panel record-panel"><div class="panel-head"><div><h2>公共组网实例</h2><p class="panel-sub">停止新分配后，已有账号仍可使用。停用实例会阻止所有账号通过该实例互通，并保留账号和节点记录。</p></div><a class="btn btn-sm" href="/admin/networks#edit-network">接入 Headscale</a></div>
-<div class="table-wrap" tabindex="0" role="region" aria-label="公共组网实例">
-<table class="networks-table">
-<thead>
-<tr>
-<th>实例</th>
-<th>账号 / 节点</th>
-<th>健康与密钥</th>
-<th class="col-actions">操作</th></tr></thead>
-<tbody>{{range $instance := $d.Instances}}
-{{$fixed := and (eq $d.RoutingMode "fixed") (eq $d.FixedNodeID .ID)}}
-<tr>
-<td><strong>{{.Name}}</strong><small class="mono">{{.ControlURL}}</small>{{if $fixed}}<small class="badge badge-info">{{if $d.AllowClientOverride}}默认固定节点{{else}}强制固定节点{{end}}</small>{{end}}
-{{if not .Enabled}}<small>已保留账号和节点记录{{if .Drain}}，启用后仍停止新分配{{end}}</small>{{else if .Drain}}<small class="badge badge-warn">仅限已分配账号</small>{{end}}</td>
-<td class="capacity-cell"><div class="cap-line"><span>{{.OccupiedAccounts}} / {{.MaxAccounts}} 账号</span></div>
-<progress class="meter{{if ge .OccupiedAccounts .MaxAccounts}} meter-danger{{else if .CapacityWarning}} meter-warn{{end}}" value="{{.OccupiedAccounts}}" max="{{.MaxAccounts}}" aria-label="{{.Name}}账号容量"></progress>{{if .ReservedAccounts}}<small>其中迁移保留 {{.ReservedAccounts}}</small>{{end}}<div class="cap-line"><span>{{.Health.Nodes}} / {{.MaxNodes}} 节点</span></div>
-<progress class="meter{{if ge .Health.Nodes .MaxNodes}} meter-danger{{else if .CapacityWarning}} meter-warn{{end}}" value="{{.Health.Nodes}}" max="{{.MaxNodes}}" aria-label="{{.Name}}节点容量"></progress>{{if or (ge .OccupiedAccounts .MaxAccounts) (ge .Health.Nodes .MaxNodes)}}<small class="badge badge-danger">容量已满</small>{{end}}<small>{{if .GrantsEnabled}}有效互通授权 {{index $d.GrantCounts .ID}} / {{.MaxActiveGrants}}{{else}}临时互通授权已关闭{{end}}</small></td>
-<td>{{template "network-badge" .}}{{if and .Health.Version (or (not .Enabled) (ge .Health.Failures 3) .Health.PolicyFailed (eq .Health.CheckedAt 0))}}<small>版本 {{.Health.Version}}</small>{{end}}{{if .APIKeyExpiresAt}}<small>密钥到期 {{formatTime .APIKeyExpiresAt}}</small>{{end}}</td>
-<td class="col-actions">
-<form method="post" class="action-row justify-end">
-<input type="hidden" name="csrf" value="{{$.CSRF}}">
-<input type="hidden" name="id" value="{{.ID}}"><a class="btn btn-sm" href="/admin/networks?id={{.ID}}#edit-network">编辑</a>
-<button class="btn btn-sm" name="action" value="check">自检</button>
-{{if .Enabled}}
-{{if .Drain}}<button class="btn btn-sm" name="action" value="resume">恢复新分配</button>{{else}}<button class="btn btn-sm" name="action" value="drain">停止新分配</button>{{end}}
-{{if $fixed}}<a class="btn btn-sm" href="#network-routing">停用前先更改固定节点</a>{{else}}
-<button class="btn btn-danger btn-sm" name="action" value="disable" data-confirm="停用「{{.Name}}」？所有账号都将无法通过此实例互通，现有连接可能中断。账号和节点记录会保留。">停用实例</button>{{end}}
-{{else}}<button class="btn btn-sm" name="action" value="enable" data-confirm="启用「{{.Name}}」？{{if .Drain}}将仅恢复已分配账号的访问。{{else}}将恢复已有账号的访问和新账号分配。{{end}}">启用实例</button>{{end}}
-<button class="btn btn-danger btn-sm" name="action" value="delete" data-confirm="删除此公共网络实例？">删除</button></form></td></tr>
-{{range .Health.Orphans}}
-<tr>
-<td colspan="3">孤儿节点 {{.Hostname}} · {{.User}}</td>
-<td class="col-actions">
-<form method="post" class="inline justify-end">
-<input type="hidden" name="csrf" value="{{$.CSRF}}">
-<input type="hidden" name="id" value="{{$instance.ID}}">
-<input type="hidden" name="node" value="{{.ID}}">
-<button class="btn btn-danger btn-sm" name="action" value="orphan" data-confirm="清理此孤儿节点？">清理</button></form></td></tr>{{end}}{{else}}
-<tr>
-<td colspan="4" class="empty-cell">尚未接入 Headscale</td></tr>{{end}}</tbody></table></div></section>
-{{template "network-migrations" .}}
-<section class="panel" id="edit-network">
+{{if $migrate}}<div id="network-migrations" data-tab-panel>{{template "network-migrations" .}}</div>{{end}}
+<section class="panel" id="edit-network" data-tab-panel>
 <div class="panel-head"><div><h2>{{if $d.Form.ID}}编辑实例{{else}}接入 Headscale{{end}}</h2><p class="panel-sub">登记 Headscale 控制面地址、管理 API Key、容量阈值与访问控制隔离模式</p></div></div>
 <form method="post" class="form-grid">
 <input type="hidden" name="csrf" value="{{.CSRF}}">

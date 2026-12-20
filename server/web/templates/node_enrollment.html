@@ -1,7 +1,7 @@
 {{define "headscale-docker-enrollment"}}
-<div class="panel install-launch"><div><h2>Docker 一键安装</h2><p class="panel-sub">为新的 Headscale 节点生成一次性安装命令。</p></div><button class="btn" type="button" data-open-enrollment="headscale-enrollment" aria-haspopup="dialog">安装 Headscale</button></div>
 <dialog class="enrollment-dialog" id="headscale-enrollment" aria-labelledby="headscale-enrollment-title">
 <div class="dialog-header"><div><span class="eyebrow">公共网络</span><h2 id="headscale-enrollment-title">Docker 一键安装 Headscale</h2></div><button type="button" class="btn btn-sm" data-close-enrollment autofocus>关闭</button></div>
+<p class="panel-sub">为新的 Headscale 节点生成一次性安装命令。</p>
 <p class="panel-sub">提前将所填 HTTPS 地址反向代理到节点的 127.0.0.1:8080，放行 UDP 3478。账号服务须能通过此地址访问 Headscale 管理 API。</p>
 <form method="post" action="/admin/node-enrollment/headscale" class="form-grid cols-2" data-node-enrollment>
 <input type="hidden" name="csrf" value="{{.CSRF}}">
