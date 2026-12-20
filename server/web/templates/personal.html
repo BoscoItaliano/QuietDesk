@@ -19,16 +19,25 @@
 <section class="panel"><div class="panel-head"><h2>今日平台中继用量（UTC）</h2></div><p class="stat-line">{{$d.RelayUsed}} 字节已上报</p>
 <p class="muted">每日上限 {{if $d.RelayLimit}}{{$d.RelayLimit}} 字节{{else}}不限{{end}}</p></section></div>
 <p class="muted">已登录 {{$d.Username}}</p>{{end}}{{end}}
+{{define "device-filter"}}<a href="{{.URL}}"{{if .Selected}} aria-current="true"{{end}}>{{.Label}}<span>{{.Count}}</span></a>{{end}}
 {{define "devices"}}{{$d := .Data}}{{if $d.Admin}}
+<div class="device-browser">
+<nav class="device-tree" aria-label="设备筛选">
+  {{template "device-filter" $d.All}}
+  <div><h2>在线状态</h2>{{range $d.States}}{{template "device-filter" .}}{{end}}</div>
+  <div><h2>平台</h2>{{range $d.Platforms}}{{template "device-filter" .}}{{end}}</div>
+</nav>
+<div class="device-results">
 <form method="get" class="filters">
-<label>设备 ID 或名称
+<input type="hidden" name="size" value="{{$d.Pager.Size}}">
+<label><span class="sr-only">设备 ID 或名称</span>
 <input name="q" value="{{$d.Query}}" placeholder="9 位 ID 或设备名"></label>
-<label>平台<select name="platform"><option value="">全部平台</option>{{range $p := (listPlatforms)}}<option value="{{$p}}"{{if eq $d.Platform $p}} selected{{end}}>{{$p}}</option>{{end}}</select></label>
-<label>版本
+<input type="hidden" name="platform" value="{{$d.Platform}}">
+<label><span class="sr-only">版本</span>
 <input name="version" value="{{$d.Version}}" placeholder="例如 0.7.3"></label>
-<label>所属账号
+<label><span class="sr-only">所属账号</span>
 <input name="account" value="{{$d.Account}}" placeholder="用户名或 UUID"></label>
-<label>在线状态<select name="online"><option value="">全部状态</option><option value="yes"{{if eq $d.Online "yes"}} selected{{end}}>在线</option><option value="no"{{if eq $d.Online "no"}} selected{{end}}>离线</option></select></label>
+<input type="hidden" name="online" value="{{$d.Online}}">
 <div class="filter-actions"><button class="btn">查询</button>{{if or $d.Query $d.Platform $d.Version $d.Account $d.Online}}<a class="btn btn-ghost" href="/admin/devices">重置</a>{{end}}</div></form>{{end}}
 {{if $d.Approvals}}
 <section class="panel"><div class="panel-head"><h2>待批准的新设备</h2></div>
@@ -39,7 +48,7 @@
 <button class="btn btn-sm" name="action" value="approve-new">批准登录</button>
 <button class="btn btn-sm" name="action" value="deny-new">拒绝</button>
 </form></li>{{end}}</ul></section>{{end}}
-{{if $d.Admin}}<section class="panel record-panel" aria-labelledby="registered-devices"><div class="panel-head"><h2 id="registered-devices">登记设备</h2></div>{{end}}
+{{if $d.Admin}}<section class="record-panel list-table" aria-label="登记设备">{{end}}
 <div class="table-wrap" tabindex="0" role="region" aria-label="设备列表">
 <table>
 <thead>
@@ -50,22 +59,33 @@
 <th>状态</th>
 <th>最近在线</th>
 <th class="col-actions">操作</th></tr></thead>
-<tbody>{{range $d.Items}}
+<tbody>{{range $index, $item := $d.Items}}
 <tr>
 <td><div class="entity-cell"><span class="entity-avatar entity-device" aria-hidden="true">{{template "icon-device"}}</span><div><strong>{{.Name}}</strong><small class="mono">{{nid .NID}}</small></div></div></td>{{if $d.Admin}}
 <td><span class="mono">{{.Username}}</span></td>{{end}}
 <td><span class="badge badge-neutral">{{.Platform}}</span> <span class="mono muted">{{.Version}}</span></td>
 <td>{{if eq .Status "revoked"}}<span class="badge badge-danger status-dot">已撤销</span>{{else if .Online}}<span class="badge badge-ok status-dot">在线</span>{{else}}<span class="badge badge-neutral status-dot">离线</span>{{end}}</td>
 <td class="nowrap muted">{{formatTime .LastSeen}}</td>
-<td class="col-actions">{{if .Manageable}}
-<form method="post" class="inline justify-end">
+<td class="col-actions">
+{{if $d.Admin}}
+  <button type="button" class="btn btn-ghost btn-icon btn-sm" popovertarget="device-{{$index}}" aria-label="{{.Name}} 的操作">{{template "icon-more"}}</button>
+  <div class="menu" popover id="device-{{$index}}">{{$links := .Links}}
+    <a href="{{$links.Devices}}">查看该账号的设备</a>
+    <a href="{{$links.Sessions}}">查看连接会话</a>
+    <a href="{{$links.Audit}}">查看审计记录</a>
+    {{if .Manageable}}<hr>{{end}}
+{{end}}
+{{if .Manageable}}
+<form method="post"{{if not $d.Admin}} class="inline justify-end"{{end}}>
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
 <input type="hidden" name="uuid" value="{{.UUID}}">{{if not $d.Admin}}
 <input name="name" value="{{.Name}}" aria-label="设备名称" maxlength="64">
 <button class="btn btn-sm" name="action" value="rename">改名</button>{{end}}
-<button class="btn btn-danger btn-sm" name="action" value="remove" data-confirm="移除此设备并终止其账号连接？">移除并下线</button></form>{{end}}</td></tr>{{else}}
+<button class="{{if $d.Admin}}menu-danger{{else}}btn btn-danger btn-sm{{end}}" name="action" value="remove" data-confirm="移除此设备并终止其账号连接？">移除并下线</button></form>{{end}}{{if $d.Admin}}</div>{{end}}</td></tr>{{else}}
 <tr>
-<td colspan="{{if $d.Admin}}6{{else}}5{{end}}" class="empty-cell">没有匹配的设备</td></tr>{{end}}</tbody></table></div>{{if $d.Admin}}</section>{{end}}{{if $d.MatchesLimit}}
+<td colspan="{{if $d.Admin}}6{{else}}5{{end}}" class="empty-cell">没有匹配的设备</td></tr>{{end}}</tbody></table></div>{{if $d.Admin}}</section>
+{{template "pagination" $d.Pager}}
+</div></div>{{end}}{{if $d.MatchesLimit}}
 <p class="muted">仅显示前 250 个匹配设备，请缩小查询范围。</p>{{end}}{{end}}
 {{define "enroll"}}{{$d := .Data}}
 <div class="cards">
