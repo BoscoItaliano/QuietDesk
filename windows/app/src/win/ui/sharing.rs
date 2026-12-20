@@ -1,6 +1,10 @@
 use super::*;
 
 impl Main {
+    pub(super) fn refresh_host_power(&mut self) {
+        self.host_power.refresh(self.requested_share.is_some(), self.settings.prevent_sleep_on_external_power);
+    }
+
     pub(super) fn stop_sharing(&mut self, status: &str) {
         self.requested_share = None;
         self.share_recovery = None;
@@ -20,6 +24,7 @@ impl Main {
 
     pub(super) fn clear_listener(&mut self, status: &str) {
         self.sharing = None;
+        self.refresh_host_power();
         self.notices = Arc::default();
         self.viewer_name = None;
         self.file_grants.clear();
@@ -189,6 +194,7 @@ impl Main {
         ));
         let _ = unsafe { EnableWindow(self.item(HOST_LOCK_NEXT), self.end_lock.is_some()) };
         self.sharing = Some(commands);
+        self.refresh_host_power();
         self.set_text(HOST_STATUS, L::starting_share.text());
         self.refresh_sharing_summary();
     }
@@ -305,6 +311,7 @@ impl Main {
                     return self.login_restore_blocked(reason);
                 }
                 self.share_recovery = Some(ShareRecovery::ready());
+                self.refresh_host_power();
                 log::info!("host listener ready");
                 let port = listener.local_addr().map_or(self.settings.port, |a| a.port());
                 self.tailnet.share(Some(listener));

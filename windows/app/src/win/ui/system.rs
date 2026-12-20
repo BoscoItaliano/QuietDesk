@@ -203,6 +203,7 @@ impl Main {
 
     pub(super) fn finish_for_update_restart(&mut self) {
         self.requested_share = None;
+        self.refresh_host_power();
         self.share_recovery = None;
         self.tailnet.share(None);
         self.sharing = None;

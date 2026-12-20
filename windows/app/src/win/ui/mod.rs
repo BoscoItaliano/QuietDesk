@@ -64,7 +64,7 @@ const WM_HOST_NOTICE: u32 = WM_APP + 10;
 const WM_UPDATE_EVENT: u32 = WM_APP + 40;
 const WM_SETTINGS_CHANGED: u32 = WM_APP + 41;
 const WM_SETTINGS_CLOSED: u32 = WM_APP + 42;
-const OPEN_SETTINGS_WINDOW: usize = 1390;
+pub(super) const OPEN_SETTINGS_WINDOW: usize = 1390;
 const CYCLE_DEVICE: usize = 1391;
 const CONNECT_QUICK_SELECTED: usize = 1392;
 const DETAIL_CONNECT_VIEW_ONLY: usize = 1393;
@@ -291,6 +291,7 @@ struct Main {
     auto_reconnect: watch::Sender<bool>,
     runtime: tokio::runtime::Handle,
     requested_share: Option<ShareAccess>,
+    host_power: crate::win::host_power::HostPower,
     share_recovery: Option<ShareRecovery>,
     /// Present while this PC is shared; closing it stops the listener and ends the session.
     sharing: Option<UnboundedSender<HostCommand>>,

@@ -55,6 +55,7 @@ pub enum SettingsAction {
     CheckForUpdates,
     ToggleAutoInstallUpdates,
     ToggleAutoShare,
+    TogglePreventSleep,
     ToggleDefaultViewOnly,
     TogglePrivacyCurtain,
     ToggleLockOnDisconnect,
@@ -94,7 +95,7 @@ pub struct GeneralTabLayout {
 #[derive(Clone, Debug)]
 pub struct SecurityTabLayout {
     pub card: LayoutRect,
-    pub toggles: [ToggleRowSpec; 4],
+    pub toggles: [ToggleRowSpec; 5],
 }
 
 #[derive(Clone, Debug)]
@@ -197,12 +198,13 @@ pub fn security_layout(client_width: i32, dpi: u32) -> SecurityTabLayout {
     let right = client_width - pad;
     let y0 = sep_y + s(16);
     let row_h = s(60);
-    let card = LayoutRect { left, top: y0, right, bottom: y0 + row_h * 4 };
+    let card = LayoutRect { left, top: y0, right, bottom: y0 + row_h * 5 };
     let toggles = [
         make_toggle_row(dpi, left, right, y0, row_h, SettingsAction::ToggleAutoShare),
-        make_toggle_row(dpi, left, right, y0 + row_h, row_h, SettingsAction::ToggleDefaultViewOnly),
-        make_toggle_row(dpi, left, right, y0 + row_h * 2, row_h, SettingsAction::TogglePrivacyCurtain),
-        make_toggle_row(dpi, left, right, y0 + row_h * 3, row_h, SettingsAction::ToggleLockOnDisconnect),
+        make_toggle_row(dpi, left, right, y0 + row_h, row_h, SettingsAction::TogglePreventSleep),
+        make_toggle_row(dpi, left, right, y0 + row_h * 2, row_h, SettingsAction::ToggleDefaultViewOnly),
+        make_toggle_row(dpi, left, right, y0 + row_h * 3, row_h, SettingsAction::TogglePrivacyCurtain),
+        make_toggle_row(dpi, left, right, y0 + row_h * 4, row_h, SettingsAction::ToggleLockOnDisconnect),
     ];
     SecurityTabLayout { card, toggles }
 }
@@ -381,6 +383,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn security_toggles_follow_visual_order_and_hit_their_switches() {
+        for dpi in [84, 96, 108, 120, 144, 192] {
+            let width = scale_px(dpi, 520);
+            let layout = security_layout(width, dpi);
+            assert_eq!(layout.toggles[1].action, SettingsAction::TogglePreventSleep);
+            let mut bottom = layout.card.top;
+            for toggle in layout.toggles {
+                assert!(toggle.row_rect.top >= bottom && toggle.row_rect.bottom <= layout.card.bottom);
+                bottom = toggle.row_rect.bottom;
+                let (x, y) = toggle.switch_rect.center();
+                assert_eq!(hit_test_tab_content(width, dpi, SettingsTab::Security, x, y), Some(toggle.action));
+            }
+        }
+    }
+
+    #[test]
     fn every_visible_settings_control_hits_its_exact_action_across_all_dpis() {
         for dpi in [84, 96, 108, 120, 144, 192] {
             let width = scale_px(dpi, 520);
@@ -393,7 +411,7 @@ mod tests {
                 }
             }
 
-            let expected_counts = [(SettingsTab::General, 7), (SettingsTab::Security, 4), (SettingsTab::Keyboard, 10), (SettingsTab::Network, 3)];
+            let expected_counts = [(SettingsTab::General, 7), (SettingsTab::Security, 5), (SettingsTab::Keyboard, 10), (SettingsTab::Network, 3)];
             for (tab, expected_len) in expected_counts {
                 let targets = hit_targets_for_tab(width, dpi, tab);
                 assert_eq!(targets.len(), expected_len, "unexpected target count on {tab:?} at {dpi} dpi");

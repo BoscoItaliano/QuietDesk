@@ -215,6 +215,8 @@ pub struct Settings {
     pub show_network_hud: bool,
     #[serde(default)]
     pub auto_share: bool,
+    #[serde(default = "default_true")]
+    pub prevent_sleep_on_external_power: bool,
     #[serde(default)]
     pub default_view_only: bool,
     #[serde(default)]
@@ -264,6 +266,7 @@ impl Default for Settings {
             outbound_proxies: Default::default(),
             show_network_hud: true,
             auto_share: false,
+            prevent_sleep_on_external_power: true,
             default_view_only: false,
             privacy_curtain: false,
             lock_on_disconnect: false,
@@ -784,6 +787,22 @@ mod tests {
         settings.remember(record(expected));
         assert_eq!(settings.connections[0].video_preset_id.as_deref(), Some("highRefresh"));
         assert_eq!(settings.connections.len(), 1);
+    }
+
+    #[test]
+    fn external_power_sleep_prevention_defaults_on_and_persists_opt_out() {
+        assert!(Settings::default().prevent_sleep_on_external_power);
+        let directory = TemporaryDirectory::new();
+        let path = directory.0.join("settings.json");
+        std::fs::write(&path, r#"{"port":49123}"#).unwrap();
+        let mut settings = Settings::load_from(&path);
+        assert_eq!(settings.port, 49123);
+        assert!(settings.prevent_sleep_on_external_power);
+        settings.prevent_sleep_on_external_power = false;
+        settings.save_to(&path).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(json["preventSleepOnExternalPower"], false);
+        assert!(!Settings::load_from(&path).prevent_sleep_on_external_power);
     }
 
     #[test]

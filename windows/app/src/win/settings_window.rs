@@ -48,6 +48,7 @@ pub struct SettingsViewState {
     pub check_updates_enabled: bool,
     pub check_updates_label: String,
     pub auto_share: bool,
+    pub prevent_sleep_on_external_power: bool,
     pub default_view_only: bool,
     pub privacy_curtain: bool,
     pub lock_on_disconnect: bool,
@@ -94,6 +95,7 @@ impl SettingsViewState {
             check_updates_enabled: true,
             check_updates_label: "检查更新".to_string(),
             auto_share: settings.auto_share,
+            prevent_sleep_on_external_power: settings.prevent_sleep_on_external_power,
             default_view_only: settings.default_view_only,
             privacy_curtain: settings.privacy_curtain,
             lock_on_disconnect: settings.lock_on_disconnect,
@@ -120,6 +122,7 @@ impl SettingsViewState {
         settings.auto_check_updates = self.auto_check_updates;
         settings.auto_install_updates = self.auto_install_updates;
         settings.auto_share = self.auto_share;
+        settings.prevent_sleep_on_external_power = self.prevent_sleep_on_external_power;
         settings.default_view_only = self.default_view_only;
         settings.privacy_curtain = self.privacy_curtain;
         settings.lock_on_disconnect = self.lock_on_disconnect;
@@ -338,9 +341,15 @@ pub fn paint_settings_window(dc: HDC, client: RECT, theme: &Theme, state: &Setti
             let sec = security_layout(client.right, dpi);
             theme.draw_round_box(dc, &to_rect(sec.card), 10, theme.surface_color(Surface::Card), theme.surface_color(Surface::Hairline));
             draw_toggle_spec(&sec.toggles[0], "自动开启本机共享", "启动应用后自动恢复或允许已授权设备连接", state.auto_share, true, true);
-            draw_toggle_spec(&sec.toggles[1], "新会话默认仅观看", "连接远端时默认禁用键盘与鼠标控制，避免误操作", state.default_view_only, true, true);
-            draw_toggle_spec(&sec.toggles[2], "防窥模式（黑屏遮罩）", "被控期间自动遮挡本机物理显示器内容", state.privacy_curtain, true, true);
-            draw_toggle_spec(&sec.toggles[3], "结束后自动锁屏", "远程控制断开后立即锁定 Windows 会话", state.lock_on_disconnect, true, false);
+            let (title, hint) = if super::localization::english() {
+                ("Prevent idle sleep on external power", "Keep this PC awake while sharing on AC power only")
+            } else {
+                ("接通外部电源时阻止空闲睡眠", "共享开启且接通电源时不让电脑空闲睡眠，使用电池时不生效")
+            };
+            draw_toggle_spec(&sec.toggles[1], title, hint, state.prevent_sleep_on_external_power, true, true);
+            draw_toggle_spec(&sec.toggles[2], "新会话默认仅观看", "连接远端时默认禁用键盘与鼠标控制，避免误操作", state.default_view_only, true, true);
+            draw_toggle_spec(&sec.toggles[3], "防窥模式（黑屏遮罩）", "被控期间自动遮挡本机物理显示器内容", state.privacy_curtain, true, true);
+            draw_toggle_spec(&sec.toggles[4], "结束后自动锁屏", "远程控制断开后立即锁定 Windows 会话", state.lock_on_disconnect, true, false);
         }
         SettingsTab::Keyboard => {
             let k = keyboard_layout(client.right, dpi);
@@ -795,6 +804,8 @@ mod tests {
         let mut view = SettingsViewState::from_settings(&settings);
         view.show_network_hud = false;
         view.auto_share = true;
+        assert!(view.prevent_sleep_on_external_power);
+        view.prevent_sleep_on_external_power = false;
         view.apply_to(&mut settings);
 
         assert!(!settings.show_network_hud);
@@ -802,5 +813,6 @@ mod tests {
         assert!(!settings.auto_install_updates, "saving unrelated settings must not turn on auto_install_updates");
         assert!(settings.allow_control, "auto_share must not overwrite allow_control");
         assert!(settings.auto_share);
+        assert!(!settings.prevent_sleep_on_external_power);
     }
 }
