@@ -34,6 +34,8 @@ for (const trigger of document.querySelectorAll("[popovertarget]")) {
     const next = event.key === "ArrowDown" ? index + 1 : (index < 0 ? -1 : index - 1);
     items[(next + items.length) % items.length]?.focus();
   };
+  // WebKit does not focus buttons on pointer clicks.
+  trigger.addEventListener("click", () => trigger.focus({ preventScroll: true }));
   trigger.addEventListener("keydown", navigate);
   menu.addEventListener("keydown", navigate);
 }
@@ -41,14 +43,40 @@ for (const trigger of document.querySelectorAll("[popovertarget]")) {
 for (const button of document.querySelectorAll("[data-dismiss]")) {
   button.addEventListener("click", () => button.closest("dialog").close());
 }
+for (const size of document.querySelectorAll(".pagination select[name=size]")) {
+  size.addEventListener("change", () => size.form.requestSubmit());
+}
+
+const create = document.getElementById("create-account");
+if (create) {
+  const trigger = document.querySelector('a[href="#create-account"]');
+  const open = () => {
+    trigger.focus();
+    create.showModal();
+    create.querySelector("[name=username]").focus();
+  };
+  trigger.addEventListener("click", event => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    open();
+  });
+  if (location.hash === "#create-account") open();
+}
+
 const confirmation = document.getElementById("confirmation");
 for (const button of document.querySelectorAll("[data-confirm]")) {
   button.addEventListener("click", event => {
     event.preventDefault();
-    button.focus();
+    const menu = button.closest("[popover]");
+    if (menu) {
+      menu.hidePopover();
+      document.querySelector(`[popovertarget="${menu.id}"]`).focus();
+    } else {
+      button.focus();
+    }
     confirmation.querySelector("p").textContent = button.dataset.confirm;
     const accept = confirmation.querySelector(".dialog-actions button:last-child");
-    accept.className = button.classList.contains("btn-danger") ? "btn btn-destructive" : "btn btn-primary";
+    accept.className = button.matches(".btn-danger, .menu-danger") ? "btn btn-destructive" : "btn btn-primary";
     accept.onclick = () => {
       confirmation.close();
       button.form.requestSubmit(button);

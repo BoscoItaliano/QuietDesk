@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"math"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -96,9 +97,16 @@ type accountItem struct {
 }
 
 type accountsPage struct {
-	Items []accountItem
-	Query string
-	Super bool
+	Items               []accountItem
+	Query, Role, Status string
+	Super               bool
+	Pager               pagination
+}
+
+func (p *accountsPage) paginate(total int) {
+	p.Pager.finish("/admin/accounts", "个账号", total, url.Values{
+		"q": {p.Query}, "role": {p.Role}, "status": {p.Status},
+	})
 }
 
 func (w *Web) adminAccounts(response http.ResponseWriter, request *http.Request, session *Session) {
@@ -119,11 +127,28 @@ func (w *Web) adminAccounts(response http.ResponseWriter, request *http.Request,
 		http.Redirect(response, request, "/admin/accounts/"+account.ID, http.StatusSeeOther)
 		return
 	}
-	data := accountsPage{Query: strings.TrimSpace(request.URL.Query().Get("q")), Super: super}
+	query := request.URL.Query()
+	data := accountsPage{Query: strings.TrimSpace(query.Get("q")), Super: super, Pager: pageRequest(query)}
+	switch role := query.Get("role"); role {
+	case "user", "admin", "superadmin":
+		data.Role = role
+	}
+	switch status := query.Get("status"); status {
+	case "active", "pending", "disabled":
+		data.Status = status
+	}
+	const matching = ` FROM accounts a
+		WHERE (?1='' OR instr(lower(a.username||' '||a.display_name||' '||COALESCE(a.email,'')),lower(?1))>0)
+		AND (?2='' OR a.role=?2) AND (?3='' OR a.status=?3)`
+	var total int
+	if err := w.DB.QueryRowContext(ctx, "SELECT count(*)"+matching, data.Query, data.Role, data.Status).Scan(&total); err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
+	data.paginate(total)
 	rows, err := w.DB.QueryContext(ctx, `SELECT a.id,a.username,COALESCE(a.email,''),a.display_name,a.role,a.status,
-		(SELECT count(*) FROM devices d WHERE d.account_id=a.id AND d.status='active')
-		FROM accounts a WHERE ?='' OR instr(lower(a.username||' '||a.display_name||' '||COALESCE(a.email,'')),lower(?))>0
-		ORDER BY a.username LIMIT 250`, data.Query, data.Query)
+		(SELECT count(*) FROM devices d WHERE d.account_id=a.id AND d.status='active')`+matching+
+		` ORDER BY a.username LIMIT ?4 OFFSET ?5`, data.Query, data.Role, data.Status, data.Pager.Size, data.Pager.offset())
 	if err != nil {
 		w.fail(response, request, session, err)
 		return
@@ -314,7 +339,15 @@ func (w *Web) adminDevices(response http.ResponseWriter, request *http.Request, 
 		return
 	}
 	query := request.URL.Query()
-	filters := devicePage{Admin: true, Query: normalDeviceQuery(strings.TrimSpace(query.Get("q"))), Platform: query.Get("platform"), Online: query.Get("online"), Version: strings.TrimSpace(query.Get("version")), Account: strings.TrimSpace(query.Get("account"))}
+	filters := devicePage{
+		Admin: true, Pager: pageRequest(query),
+		Query: normalDeviceQuery(strings.TrimSpace(query.Get("q"))), Platform: query.Get("platform"),
+		Version: strings.TrimSpace(query.Get("version")), Account: strings.TrimSpace(query.Get("account")),
+	}
+	switch online := query.Get("online"); online {
+	case "yes", "no":
+		filters.Online = online
+	}
 	list, err := w.deviceList(ctx, session, filters)
 	if err != nil {
 		w.fail(response, request, session, err)

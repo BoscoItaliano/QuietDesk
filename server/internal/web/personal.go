@@ -7,6 +7,7 @@ import (
 	"html/template"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 
 	"quietdesk/account/wire"
@@ -32,13 +33,85 @@ type deviceItem struct {
 	Online, Manageable                                         bool
 }
 
+type deviceFilter struct {
+	Label, URL string
+	Count      int
+	Selected   bool
+}
+
 type devicePage struct {
+	Pager                                     pagination
+	All                                       deviceFilter
+	States, Platforms                         []deviceFilter
 	Admin                                     bool
 	Items                                     []deviceItem
 	Query, Platform, Online, Version, Account string
 	MatchesLimit                              bool
 	Total, OnlineCount                        int
 	Approvals                                 []wire.DeviceApprovalSummary
+}
+
+// Each dimension counts rows matching the other dimension, before pagination.
+type deviceCounts struct {
+	online, offline int
+	byPlatform      map[string]int
+}
+
+func (c *deviceCounts) match(p *devicePage, item deviceItem) bool {
+	platform := p.Platform == "" || p.Platform == item.Platform
+	online := p.Online == "" || (p.Online == "yes") == item.Online
+	if platform {
+		if item.Online {
+			c.online++
+		} else {
+			c.offline++
+		}
+	}
+	if online {
+		c.byPlatform[item.Platform]++
+	} else {
+		// Keep the platform listed with a zero count while the other state is selected.
+		c.byPlatform[item.Platform] += 0
+	}
+	return platform && online
+}
+
+func (p *devicePage) paginate(total int, counts deviceCounts) {
+	const path = "/admin/devices"
+	p.Pager.finish(path, "台设备", total, url.Values{
+		"q": {p.Query}, "platform": {p.Platform}, "version": {p.Version}, "account": {p.Account}, "online": {p.Online},
+	})
+	node := func(label, key, value string, count int) deviceFilter {
+		query := p.Pager.query()
+		selected := query.Get(key) == value
+		switch {
+		case key == "":
+			selected = p.Platform == "" && p.Online == ""
+			query.Del("online")
+			query.Del("platform")
+		case selected:
+			query.Del(key)
+		default:
+			query.Set(key, value)
+		}
+		return deviceFilter{Label: label, URL: path + "?" + query.Encode(), Count: count, Selected: selected}
+	}
+	p.All = node("全部设备", "", "", p.Total)
+	p.States = []deviceFilter{node("在线", "online", "yes", counts.online), node("离线", "online", "no", counts.offline)}
+	for _, platform := range platforms {
+		p.Platforms = append(p.Platforms, node(platform, "platform", platform, counts.byPlatform[platform]))
+	}
+	// Devices also report platforms that have no minimum-version policy, such as linux.
+	var reported []string
+	for platform := range counts.byPlatform {
+		if !slices.Contains(platforms, platform) {
+			reported = append(reported, platform)
+		}
+	}
+	slices.Sort(reported)
+	for _, platform := range reported {
+		p.Platforms = append(p.Platforms, node(platform, "platform", platform, counts.byPlatform[platform]))
+	}
 }
 
 func (w *Web) deviceList(ctx context.Context, session *Session, filters devicePage) (devicePage, error) {
@@ -51,9 +124,9 @@ func (w *Web) deviceList(ctx context.Context, session *Session, filters devicePa
 		FROM devices d JOIN accounts a ON a.id=d.account_id
 		WHERE (?='' OR (d.account_id=? AND d.status='active'))
 		AND (?='' OR cast(d.nid AS TEXT)=? OR instr(lower(d.name),lower(?))>0)
-		AND (?='' OR d.platform=?) AND (?='' OR d.app_version=?) AND (?='' OR a.username=?)
+		AND (?='' OR d.app_version=?) AND (?='' OR a.username=?)
 		ORDER BY d.status,d.nid`, account, account, filters.Query, filters.Query, filters.Query,
-		filters.Platform, filters.Platform, filters.Version, filters.Version, filters.Account, filters.Account)
+		filters.Version, filters.Version, filters.Account, filters.Account)
 	if err != nil {
 		return filters, err
 	}
@@ -77,22 +150,41 @@ func (w *Web) deviceList(ctx context.Context, session *Session, filters devicePa
 		return filters, err
 	}
 	rows.Close()
+	// admin() needs only totals. The two personal views still share the original 250-row limit.
+	paged := filters.Admin && filters.Pager.Size != 0
+	var counts deviceCounts
+	if paged {
+		counts.byPlatform = make(map[string]int)
+	}
+	matched := items[:0]
 	for _, data := range items {
-		i := data.item
+		i := &data.item
 		i.Online = i.Status == "active" && w.Presence.IsOnline(i.AccountID, i.UUID, data.epoch)
 		filters.Total++
 		if i.Online {
 			filters.OnlineCount++
 		}
-		if (filters.Online == "yes" && !i.Online) || (filters.Online == "no" && i.Online) {
+		if filters.Admin {
+			if paged && counts.match(&filters, *i) {
+				matched = append(matched, data)
+			}
 			continue
 		}
-		i.Manageable = i.Status == "active" && (!filters.Admin || session.Account.Role == "superadmin" || data.role == "user")
 		if len(filters.Items) >= 250 {
 			filters.MatchesLimit = true
 			continue
 		}
-		filters.Items = append(filters.Items, i)
+		i.Manageable = i.Status == "active"
+		filters.Items = append(filters.Items, *i)
+	}
+	if paged {
+		filters.paginate(len(matched), counts)
+		start := filters.Pager.offset()
+		for _, data := range matched[start:min(start+filters.Pager.Size, len(matched))] {
+			item := data.item
+			item.Manageable = item.Status == "active" && (session.Account.Role == "superadmin" || data.role == "user")
+			filters.Items = append(filters.Items, item)
+		}
 	}
 	return filters, nil
 }

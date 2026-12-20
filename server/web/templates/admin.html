@@ -4,10 +4,23 @@
 
 {{define "accounts"}}{{$d := .Data}}
 <form method="get" class="filters">
-<label>用户名、名称或邮箱
+<label><span class="sr-only">用户名、名称或邮箱</span>
 <input name="q" value="{{$d.Query}}" placeholder="搜索账号用户名、显示名称或邮箱…"></label>
-<div class="filter-actions"><button class="btn">查询</button>{{if $d.Query}}<a class="btn btn-ghost" href="/admin/accounts">重置</a>{{end}}</div></form>
-<section class="panel record-panel" aria-labelledby="registered-accounts"><div class="panel-head"><h2 id="registered-accounts">账号列表</h2></div>
+<label><span class="sr-only">角色</span><select name="role">
+  <option value=""{{if eq $d.Role ""}} selected{{end}}>全部角色</option>
+  <option value="user"{{if eq $d.Role "user"}} selected{{end}}>普通用户</option>
+  <option value="admin"{{if eq $d.Role "admin"}} selected{{end}}>管理员</option>
+  <option value="superadmin"{{if eq $d.Role "superadmin"}} selected{{end}}>超级管理员</option>
+</select></label>
+<label><span class="sr-only">状态</span><select name="status">
+  <option value=""{{if eq $d.Status ""}} selected{{end}}>全部状态</option>
+  <option value="active"{{if eq $d.Status "active"}} selected{{end}}>正常</option>
+  <option value="pending"{{if eq $d.Status "pending"}} selected{{end}}>待验证</option>
+  <option value="disabled"{{if eq $d.Status "disabled"}} selected{{end}}>已停用</option>
+</select></label>
+{{if ne $d.Pager.Size 50}}<input type="hidden" name="size" value="{{$d.Pager.Size}}">{{end}}
+<div class="filter-actions"><button class="btn">查询</button>{{if or $d.Query $d.Role $d.Status}}<a class="btn btn-ghost" href="/admin/accounts">重置</a>{{end}}</div></form>
+<section class="record-panel list-table" aria-label="账号列表">
 <div class="table-wrap" tabindex="0" role="region" aria-label="账号列表">
 <table>
 <thead>
@@ -18,18 +31,27 @@
 <th>状态</th>
 <th class="numeric">设备</th>
 <th class="col-actions">操作</th></tr></thead>
-<tbody>{{range $d.Items}}
+<tbody>{{range $index, $item := $d.Items}}
 <tr>
 <td><div class="entity-cell"><span class="entity-avatar" aria-hidden="true">{{initial .Username}}</span><div><strong>{{.Username}}</strong><small>{{.Name}}</small></div></div></td>
 <td class="muted">{{if .Email}}{{.Email}}{{else}}—{{end}}</td>
 <td>{{template "role-badge" .Role}}</td>
 <td>{{template "account-status" .Status}}</td>
 <td class="mono numeric">{{.Devices}}</td>
-<td class="col-actions">{{if .Manageable}}<a class="btn btn-sm" href="/admin/accounts/{{.ID}}">管理</a>{{end}}</td></tr>{{else}}
+<td class="col-actions">
+  <button type="button" class="btn btn-ghost btn-icon btn-sm" popovertarget="account-{{$index}}" aria-label="{{.Username}} 的操作">{{template "icon-more"}}</button>
+  <div class="menu" popover id="account-{{$index}}">{{$links := .Links}}
+    {{if .Manageable}}<a href="{{$links.Manage}}">管理账号</a>{{end}}
+    <a href="{{$links.Devices}}">查看设备</a>
+    <a href="{{$links.Sessions}}">查看连接会话</a>
+    <a href="{{$links.Audit}}">查看审计记录</a>
+  </div>
+</td></tr>{{else}}
 <tr>
 <td colspan="6" class="empty-cell">没有匹配的账号</td></tr>{{end}}</tbody></table></div></section>
-<section class="panel" id="create-account">
-<div class="panel-head"><div><h2>创建账号</h2><p class="panel-sub">手动开通新成员或管理员账号并下发初始登录密码</p></div></div>
+{{template "pagination" $d.Pager}}
+<dialog id="create-account" aria-labelledby="create-title">
+<div class="panel-head"><div><h2 id="create-title">创建账号</h2><p class="panel-sub">手动开通新成员或管理员账号并下发初始登录密码</p></div><button type="button" class="btn btn-ghost btn-sm" data-dismiss>取消</button></div>
 <form method="post" class="form-grid">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label>用户名
@@ -41,7 +63,7 @@
 <label>初始密码
 <input type="password" name="password" autocomplete="new-password" placeholder="设置初始登录密码" required></label>
 <label>角色<select name="role"><option value="user">普通用户</option>{{if $d.Super}}<option value="admin">管理员</option><option value="superadmin">超级管理员</option>{{end}}</select></label>
-<div class="form-actions"><span class="foot-note">创建后可在账号详情中进一步调整中继带宽与功能权限。</span><button class="btn btn-primary">创建</button></div></form></section>{{end}}
+<div class="form-actions"><span class="foot-note">创建后可在账号详情中进一步调整中继带宽与功能权限。</span><button class="btn btn-primary">创建</button></div></form></dialog>{{end}}
 {{define "account"}}{{$d := .Data}}
 <div class="panel account-summary">
   <div class="account-identity">
