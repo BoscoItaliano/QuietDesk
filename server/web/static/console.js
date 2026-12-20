@@ -75,17 +75,22 @@ for (const size of document.querySelectorAll(".pagination select[name=size]")) {
 
 for (const create of document.querySelectorAll("dialog.create-dialog")) {
   const trigger = document.querySelector(`a[href="#${create.id}"]`);
+  const first = create.querySelector("input:not([type=hidden])");
   const open = () => {
     trigger.focus();
     create.showModal();
-    create.querySelector("input:not([type=hidden])").focus();
+    first.focus();
   };
   trigger.addEventListener("click", event => {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
     open();
   });
-  if (location.hash === trigger.hash) open();
+  if (location.hash === trigger.hash) {
+    open();
+    // Fragment navigation focuses the dialog itself once scripts have run.
+    create.addEventListener("focus", () => first.focus(), { once: true });
+  }
 }
 
 const confirmation = document.getElementById("confirmation");
