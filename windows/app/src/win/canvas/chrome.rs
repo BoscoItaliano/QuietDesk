@@ -261,6 +261,7 @@ pub(super) struct Chrome {
     full_screen_dock: Cell<RECT>,
     full_screen_dividers: Cell<[i32; 2]>,
     status: HWND,
+    input_notice: HWND,
     metrics: HWND,
     mode: Mode,
     notice: String,
@@ -362,6 +363,8 @@ impl Chrome {
                 full_screen_dock: Cell::default(),
                 full_screen_dividers: Cell::default(),
                 status: control(w!("STATIC"), w!(""), 0, STATUS_STYLE)?,
+                // The normal single-line status uses ellipsis. Keep both remedies visible at narrow widths.
+                input_notice: control(w!("STATIC"), L::input_blocked_elevated.wide(), 0, WINDOW_STYLE(0x0080))?,
                 metrics: control(w!("STATIC"), w!(""), 0, STATUS_STYLE | STATUS_ALIGN_RIGHT)?,
                 mode: Mode::Connecting,
                 notice: String::new(),
@@ -399,7 +402,7 @@ impl Chrome {
                 (self.buttons.as_slice(), FontRole::Body),
                 (&[self.pin_button], FontRole::Body),
                 (&[self.heading], FontRole::Emphasis),
-                (&[self.status, self.metrics], FontRole::Small),
+                (&[self.status, self.input_notice, self.metrics], FontRole::Small),
             ] {
                 for &control in controls {
                     SendMessageW(control, WM_SETFONT, Some(WPARAM(self.theme.font(role).0 as usize)), Some(LPARAM(1)));
@@ -418,13 +421,24 @@ impl Chrome {
         self.recording.is_some() || !self.notice.trim().is_empty() || matches!(self.mode, Mode::Paused | Mode::ViewOnly | Mode::Reconnecting)
     }
 
+    pub(super) fn shows_input_notice(&self) -> bool {
+        self.notice == L::input_blocked_elevated.text()
+    }
+
+    fn input_notice_height(&self, width: i32) -> i32 {
+        if !self.shows_input_notice() {
+            return 0;
+        }
+        self.theme.scale(if width < self.theme.scale(700) { 56 } else { 40 })
+    }
+
     pub(super) fn viewport(&self, mut client: RECT, full_screen: bool) -> RECT {
         if !full_screen {
             let extra = if self.wrapped.get() { EXTRA_ROW } else { 0 };
             client.top = self.theme.scale(TOOLBAR_HEIGHT + extra).min(client.bottom);
         }
         if self.shows_status_bar() {
-            client.bottom = (client.bottom - self.theme.scale(STATUS_HEIGHT)).max(client.top);
+            client.bottom = (client.bottom - self.theme.scale(STATUS_HEIGHT) - self.input_notice_height(client.right)).max(client.top);
         }
         client
     }
@@ -608,6 +622,9 @@ impl Chrome {
             let px = |value| self.theme.scale(value);
             let inset = px(14);
             let hide = SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW;
+            let height = self.input_notice_height(client.right);
+            let notice_flags = if height > 0 { SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW } else { hide };
+            let _ = SetWindowPos(self.input_notice, None, inset, client.bottom - height, (client.right - 2 * inset).max(0), height, notice_flags);
             if full_screen {
                 let _ = SetWindowPos(self.heading, None, 0, 0, 0, 0, hide);
                 let _ = SetWindowPos(self.metrics, None, 0, 0, 0, 0, hide);
@@ -1139,7 +1156,7 @@ impl Chrome {
         if control == self.heading {
             return Some(self.theme.control_colors(hdc, Surface::Toolbar, TextTone::Ink));
         }
-        let tone = if control == self.status {
+        let tone = if control == self.status || control == self.input_notice {
             self.mode.tone()
         } else if control == self.metrics {
             TextTone::Muted
@@ -1243,7 +1260,8 @@ impl Chrome {
 
     fn update_status_text(&self) {
         let headline = self.recording.unwrap_or_else(|| self.mode.label());
-        let detail = if self.notice.is_empty() || self.notice == headline { String::new() } else { format!("   ·   {}", self.notice) };
+        let detail =
+            if self.shows_input_notice() || self.notice.is_empty() || self.notice == headline { String::new() } else { format!("   ·   {}", self.notice) };
         let text = wide(&format!("●  {headline}{detail}"));
         let _ = unsafe { SetWindowTextW(self.status, PCWSTR(text.as_ptr())) };
         unsafe {
@@ -1275,7 +1293,7 @@ impl Chrome {
         self.theme.refresh_palette();
         self.theme.apply_window_frame(window);
         unsafe {
-            for control in self.buttons.into_iter().chain([self.pin_button, self.heading, self.status, self.metrics]) {
+            for control in self.buttons.into_iter().chain([self.pin_button, self.heading, self.status, self.input_notice, self.metrics]) {
                 let _ = InvalidateRect(Some(control), None, true);
             }
         }
@@ -1517,8 +1535,14 @@ mod tests {
         chrome.set_notice("被控端未开放控制");
         unsafe { chrome.layout(client, false) };
         assert!(has_visible_style(chrome.status));
+        let ordinary = chrome.viewport(client, false);
+        chrome.set_notice(L::input_blocked_elevated.text());
+        unsafe { chrome.layout(client, false) };
+        assert!(has_visible_style(chrome.input_notice));
+        assert!(chrome.viewport(client, false).bottom < ordinary.bottom);
         chrome.set_notice("");
         unsafe { chrome.layout(client, false) };
+        assert!(!has_visible_style(chrome.input_notice));
         assert!(!has_visible_style(chrome.status));
 
         unsafe { DestroyWindow(parent) }.unwrap();

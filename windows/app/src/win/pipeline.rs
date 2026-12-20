@@ -798,6 +798,7 @@ impl HostPlatform for WindowsHost {
         } else if self.session_tool_identity.is_some() {
             &[
                 SessionCapability::SessionPermissions,
+                SessionCapability::InputBlockNotice,
                 SessionCapability::Annotation,
                 SessionCapability::PenInput,
                 SessionCapability::TouchInput,
@@ -811,7 +812,7 @@ impl HostPlatform for WindowsHost {
                 SessionCapability::RecordingConsent,
             ]
         } else {
-            &[SessionCapability::QualityPreset, SessionCapability::SurroundSystemAudio]
+            &[SessionCapability::QualityPreset, SessionCapability::SurroundSystemAudio, SessionCapability::InputBlockNotice]
         }
     }
 
@@ -1031,6 +1032,10 @@ impl HostPlatform for WindowsHost {
         let bounds = self.input_bounds().map(|shared| if self.pointer_spans_desktop { inject::virtual_desktop() } else { shared });
         self.monitor.check(operations, bounds);
         inject::inject(operations, bounds, &mut self.buttons, &mut self.gestures) && !self.monitor.blocked
+    }
+
+    fn input_blocked_by_elevated_window(&self) -> bool {
+        self.monitor.blocked
     }
 
     fn release_input(&mut self, operations: &[InjectOp]) {

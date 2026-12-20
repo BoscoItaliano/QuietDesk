@@ -7456,6 +7456,7 @@ final class DeskModel: ObservableObject, Identifiable {
             viewer.camera.register(in: viewer.extensions, allowed: { [weak viewer] in
                 viewer?.tools.allows(.view) == true
             }) { [weak candidate] message in candidate?.send(message) }
+            registerInputBlockNotice(in: viewer.extensions)
             viewer.extensions.registerOutbound(.powerActionOutcome)
             viewer.directPaste.register(in: viewer.extensions) { [weak candidate] in candidate?.send($0) }
             viewer.directPaste.notice = { [weak self, weak viewer] message in
@@ -10067,13 +10068,23 @@ final class DeskModel: ObservableObject, Identifiable {
         }
     }
 
+    func registerInputBlockNotice(in extensions: AppleSessionExtensions) {
+        extensions.register(.inputBlockNotice, requiring: .inputBlockNotice, consent: {
+            .init(hostAllows: true, viewerAllows: true)
+        }) { [weak self] message in
+            guard message.payload == Data([1]) else { return }
+            let notice = QuietDeskText.text("远端的管理员权限窗口拦截了键盘和鼠标输入。请在被控电脑上以管理员身份运行 QuietDesk，或改用开机无人值守连接。")
+            self?.showDesktopActionNotice(notice, duration: .seconds(8))
+        }
+    }
+
     // Success shows only on the remote picture; the full-screen panel shows desktopActionStatus instead.
-    private func showDesktopActionNotice(_ text: String?) {
+    private func showDesktopActionNotice(_ text: String?, duration: Duration = .seconds(5)) {
         desktopActionNoticeTask?.cancel()
         desktopActionNotice = text
         guard text != nil else { return }
         desktopActionNoticeTask = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            do { try await Task.sleep(for: duration) } catch { return }
             self?.desktopActionNotice = nil
         }
     }

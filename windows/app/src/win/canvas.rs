@@ -1382,9 +1382,10 @@ impl Canvas {
 
     fn set_status(&mut self, status: &str) {
         let was_shown = self.chrome.shows_status_bar();
+        let was_blocked = self.chrome.shows_input_notice();
         self.refresh_status_mode();
         self.chrome.set_notice(status);
-        if self.chrome.shows_status_bar() != was_shown {
+        if self.chrome.shows_status_bar() != was_shown || self.chrome.shows_input_notice() != was_blocked {
             unsafe { self.layout_chrome() };
         }
     }
@@ -2265,6 +2266,7 @@ impl Canvas {
                     request_paint(self.window);
                 }
             }
+            ViewerEvent::InputBlockedByElevatedWindow => self.set_status(L::input_blocked_elevated.text()),
             ViewerEvent::InputStatus(feedback) => {
                 if self.uses_caps_actions() {
                     self.set_status(&feedback.message);
