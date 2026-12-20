@@ -48,8 +48,8 @@ extension RemoteDesktopAction {
         case .missionControl: return "在远端打开调度中心，再点按画面选择桌面（远端默认 ⌃↑）"
         case .showDesktop: return "移开远端窗口，显示桌面（远端默认 Fn-F11）"
         case .lockScreen: return "立即锁定远端屏幕"
-        case .restartSystem: return "请求远端系统正常重启"
-        case .shutDownSystem: return "请求远端系统正常关机"
+        case .restartSystem: return "请求远端电脑重启，未保存的内容可能丢失。"
+        case .shutDownSystem: return "请求远端电脑关机，未保存的内容可能丢失。"
         }
     }
 

@@ -28,7 +28,8 @@ use windows::Win32::Security::{
 use windows::Win32::System::IO::DeviceIoControl;
 use windows::Win32::System::RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId};
 use windows::Win32::System::Shutdown::{
-    EWX_POWEROFF, EWX_REBOOT, EXIT_WINDOWS_FLAGS, ExitWindowsEx, LockWorkStation, SHTDN_REASON_FLAG_PLANNED, SHTDN_REASON_MAJOR_OTHER, SHTDN_REASON_MINOR_OTHER,
+    EWX_FORCEIFHUNG, EWX_POWEROFF, EWX_REBOOT, EXIT_WINDOWS_FLAGS, ExitWindowsEx, LockWorkStation, SHTDN_REASON_FLAG_PLANNED, SHTDN_REASON_MAJOR_OTHER,
+    SHTDN_REASON_MINOR_OTHER,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -305,6 +306,10 @@ pub(super) fn desktop_action(action: RemoteDesktopAction) -> Result<()> {
     }
 }
 
+fn power_flags(action: EXIT_WINDOWS_FLAGS) -> EXIT_WINDOWS_FLAGS {
+    action | EWX_FORCEIFHUNG
+}
+
 fn system_power(flags: EXIT_WINDOWS_FLAGS) -> Result<()> {
     unsafe {
         let mut token = HANDLE::default();
@@ -323,7 +328,7 @@ fn system_power(flags: EXIT_WINDOWS_FLAGS) -> Result<()> {
         })();
         let _ = CloseHandle(token);
         privilege?;
-        ExitWindowsEx(flags, SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_MINOR_OTHER | SHTDN_REASON_FLAG_PLANNED)
+        ExitWindowsEx(power_flags(flags), SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_MINOR_OTHER | SHTDN_REASON_FLAG_PLANNED)
             .map_err(|e| DeskError::platform(format!("无法请求系统关机或重启：{e}")))
     }
 }
@@ -723,6 +728,12 @@ mod tests {
     use super::*;
     use InputAction::{SwitchInputSource, ToggleCapsLock};
     use InputActionOutcome::{Confirmed, Unconfirmed};
+
+    #[test]
+    fn remote_power_forces_hung_apps_for_both_actions() {
+        assert_eq!(power_flags(EWX_REBOOT), EWX_REBOOT | EWX_FORCEIFHUNG);
+        assert_eq!(power_flags(EWX_POWEROFF), EWX_POWEROFF | EWX_FORCEIFHUNG);
+    }
 
     #[test]
     fn desktop_shortcuts_use_the_windows_shell_controls() {

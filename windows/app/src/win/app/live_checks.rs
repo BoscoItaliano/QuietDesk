@@ -4,6 +4,7 @@
 //! require a second explicit opt-in and a dedicated foreground window.
 mod cadence;
 pub(super) mod input;
+mod restart;
 pub(super) mod window;
 use super::{Frame, HostNotice, ViewerSink, network_runtime, run_viewer, serve_host_with_account};
 use quietdesk_core::keymap::MacModifierMapping;
@@ -38,6 +39,7 @@ enum Signal {
     PictureRetired,
     Released,
     Retry(RetryStatus),
+    DesktopAction(quietdesk_core::messages::DesktopActionResult),
     Failure(String),
 }
 
@@ -54,6 +56,7 @@ impl ViewerSink for View {
 
     fn event(&self, event: ViewerEvent) {
         let signal = match event {
+            ViewerEvent::DesktopAction(result) => Signal::DesktopAction(result),
             ViewerEvent::Cursor(state) => return cadence::INDEPENDENT.store(state.enabled, std::sync::atomic::Ordering::Relaxed),
             ViewerEvent::MediaCommitted(id) => Signal::Committed(id),
             ViewerEvent::Stream { stream, error: None } => Signal::Settings(stream.settings),
