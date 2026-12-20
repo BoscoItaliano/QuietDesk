@@ -4768,8 +4768,8 @@ final class DeskModel: ObservableObject, Identifiable {
                         media.onState = { [weak self, weak host] value in
                             DispatchQueue.main.async {
                                 guard let self, let host, self.hostSession === host else { return }
-                                self.setMediaRoute(Self.mediaRouteLabel(value, relayed: host.usesRelayControl))
-                                self.recordMediaRoute(value, role: .host, relayed: host.usesRelayControl)
+                                self.setMediaRoute(Self.mediaRouteLabel(value, relayed: host.usesRelayControl, dialBack: dialledBack))
+                                self.recordMediaRoute(value, role: .host, relayed: host.usesRelayControl, dialBack: dialledBack)
                             }
                         }
                         media.start()
@@ -6450,13 +6450,13 @@ final class DeskModel: ObservableObject, Identifiable {
             do { _ = try channel.receive(message) }
             catch { peer?.close(error.localizedDescription) }
         }
-        media.onState = { [weak self, weak viewer] value in
+        media.onState = { [weak self, weak viewer, dialBack = dialBackLink != nil] value in
             DispatchQueue.main.async {
                 guard let self, let viewer, self.viewerSession === viewer else { return }
                 self.setMediaRoute(target.tailnetHost != nil
                     ? (viewer.tailnetBridge?.source.title ?? "Tailscale") + " " + value
-                    : Self.mediaRouteLabel(value, relayed: viewer.usesRelayControl))
-                self.recordMediaRoute(value, role: .viewer, relayed: viewer.usesRelayControl)
+                    : Self.mediaRouteLabel(value, relayed: viewer.usesRelayControl, dialBack: dialBack))
+                self.recordMediaRoute(value, role: .viewer, relayed: viewer.usesRelayControl, dialBack: dialBack)
             }
         }
         media.onPathSwitch = { [weak self, weak viewer] value, cause in
@@ -6566,8 +6566,8 @@ final class DeskModel: ObservableObject, Identifiable {
         media.start()
     }
 
-    private static func mediaRouteLabel(_ value: String, relayed: Bool) -> String {
-        guard relayed else { return value }
+    private static func mediaRouteLabel(_ value: String, relayed: Bool, dialBack: Bool) -> String {
+        guard relayed else { return dialBack ? AccountRouteRunner.dialBackMediaLabel(value) : value }
         switch value {
         case "UDP 视频", "TCP 视频", "TCP 兼容模式": return "中继 " + value
         default: return value
@@ -6740,8 +6740,8 @@ final class DeskModel: ObservableObject, Identifiable {
         switch value { case "UDP 视频", "中继 UDP 视频": return 1; case "TCP 视频": return 2; case "TCP 兼容模式": return 3; default: return nil }
     }
 
-    private func recordMediaRoute(_ value: String, role: DiagnosticLog.Role, relayed: Bool) {
-        guard relayEnabled || relayed, let path = Self.mediaPathCode(value) else { return }
+    private func recordMediaRoute(_ value: String, role: DiagnosticLog.Role, relayed: Bool, dialBack: Bool) {
+        guard relayEnabled || relayed || dialBack, let path = Self.mediaPathCode(value) else { return }
         DiagnosticLog.shared.record(.mediaRouteChanged, role: role, state: .ready,
                                     values: [.relayControl: relayed ? 1 : 0, .relayVideo: relayed || value == "中继 UDP 视频" ? 1 : 0, .videoPath: path])
     }

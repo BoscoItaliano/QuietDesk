@@ -214,6 +214,12 @@ private struct AccountDialBackChecks {
                     && host.offers.read()[0].link == link.id && adopted.read() == 1, "The offer did not carry the published endpoint and this link")
         try require(AccountRouteRunner.label(resolved.lease) == QuietDeskText.text("公网直连（回拨）") &&
                     AccountRouteRunner.label(resolved.lease.route) == QuietDeskText.text("公网直连"), "The dial-back route has no label of its own")
+        try require(AccountRouteRunner.dialBackMediaLabel("UDP 视频") == QuietDeskText.text("UDP 回拨") &&
+                    AccountRouteRunner.dialBackMediaLabel("TCP 视频") == QuietDeskText.text("TCP 回拨") &&
+                    AccountRouteRunner.dialBackMediaLabel("TCP 兼容模式") == QuietDeskText.text("TCP 回拨（兼容模式）") &&
+                    AccountRouteRunner.dialBackMediaLabel("正在准备视频") == "正在准备视频" &&
+                    AccountRouteRunner.dialBackMediaLabel("中继 UDP 视频") == "中继 UDP 视频",
+                    "Dial-back media labels lost the selected path or masked a separate relay")
         try await eventually("The line the offer travelled over was not released") { await bridge.operations.contains("account.line.close") }
 
         let greeted = Locked("")

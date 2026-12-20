@@ -534,6 +534,17 @@ struct AccountRouteRunner {
         lease.reverse == nil ? label(lease.route, lines: lines) : QuietDeskText.text("公网直连（回拨）")
     }
 
+    /// Only label the selected media transport. A dial-back control connection can
+    /// still be preparing video, recovering, or carrying video over a separate relay.
+    static func dialBackMediaLabel(_ value: String) -> String {
+        switch value {
+        case "UDP 视频": return QuietDeskText.text("UDP 回拨")
+        case "TCP 视频": return QuietDeskText.text("TCP 回拨")
+        case "TCP 兼容模式": return QuietDeskText.text("TCP 回拨（兼容模式）")
+        default: return value
+        }
+    }
+
     static func label(_ route: AccountRoutePlan.Route, path: String? = nil, lines: [AccountLineState] = []) -> String {
         if route.kind == .lan { return "局域网直连" }
         if route.kind == .publicDirect { return QuietDeskText.text("公网直连") }
