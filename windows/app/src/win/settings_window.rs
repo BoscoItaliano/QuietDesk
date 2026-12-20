@@ -462,7 +462,6 @@ struct WindowData {
     theme: Theme,
     shared: Rc<RefCell<SharedSettingsState>>,
     hovered: Option<CaptionButton>,
-    security_focus: Option<usize>,
 }
 
 /// Modeless standalone Settings window driven by the main thread's message loop.
@@ -541,34 +540,6 @@ impl SettingsWindow {
                         LRESULT(0)
                     }
                     WM_KEYDOWN | WM_SYSKEYDOWN => {
-                        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_RETURN, VK_SPACE, VK_TAB};
-                        if message == WM_KEYDOWN
-                            && let Ok(mut shared) = state.shared.try_borrow_mut()
-                            && shared.view.tab == SettingsTab::Security
-                        {
-                            let mut client = RECT::default();
-                            let _ = GetClientRect(window, &mut client);
-                            let rows = security_layout(client.right, state.dpi).toggles;
-                            let key = wparam.0 as u16;
-                            if key == VK_TAB.0 {
-                                let back = GetKeyState(i32::from(VK_SHIFT.0)) < 0;
-                                let count = rows.len();
-                                state.security_focus = Some(if back {
-                                    (state.security_focus.unwrap_or(0) + count - 1) % count
-                                } else {
-                                    (state.security_focus.unwrap_or(count - 1) + 1) % count
-                                });
-                                let _ = InvalidateRect(Some(window), None, false);
-                                return LRESULT(0);
-                            }
-                            if (key == VK_SPACE.0 || key == VK_RETURN.0)
-                                && let Some(index) = state.security_focus
-                            {
-                                shared.actions.push_back(rows[index].action.clone());
-                                let _ = PostMessageW(Some(state.owner), state.changed_msg, WPARAM(0), LPARAM(0));
-                                return LRESULT(0);
-                            }
-                        }
                         let mut notify_owner = false;
                         let mut repaint = false;
                         if let Ok(mut shared) = state.shared.try_borrow_mut()
@@ -641,7 +612,6 @@ impl SettingsWindow {
                             if pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom {
                                 if let Ok(mut shared) = state.shared.try_borrow_mut() {
                                     shared.view.tab = SettingsTab::ALL[i];
-                                    state.security_focus = None;
                                     shared.view.recording_shortcut = None;
                                     shared.view.shortcut_hint.clear();
                                 }
@@ -653,7 +623,6 @@ impl SettingsWindow {
                         if let Ok(mut shared) = state.shared.try_borrow_mut() {
                             let tab = shared.view.tab;
                             if let Some(action) = hit_test_tab_content(client.right, state.dpi, tab, pt.x, pt.y) {
-                                state.security_focus = security_layout(client.right, state.dpi).toggles.iter().position(|row| row.action == action);
                                 match action {
                                     SettingsAction::EditShortcut(idx) => {
                                         if shared.view.recording_shortcut == Some(idx) {
@@ -697,11 +666,6 @@ impl SettingsWindow {
                         let _ = GetClientRect(window, &mut client);
                         if let Ok(shared) = state.shared.try_borrow() {
                             paint_settings_window(dc, client, &state.theme, &shared.view, state.hovered);
-                            if shared.view.tab == SettingsTab::Security
-                                && let Some(index) = state.security_focus
-                            {
-                                let _ = DrawFocusRect(dc, &to_rect(security_layout(client.right, state.dpi).toggles[index].hit_rect));
-                            }
                         }
                         let _ = EndPaint(window, &ps);
                         LRESULT(0)
@@ -720,7 +684,7 @@ impl SettingsWindow {
         let theme = Theme::new(dpi);
         view.tab = initial_tab;
         let shared = Rc::new(RefCell::new(SharedSettingsState { view, actions: VecDeque::new() }));
-        let data = Box::new(WindowData { owner, changed_msg, closed_msg, dpi, theme, shared: shared.clone(), hovered: None, security_focus: None });
+        let data = Box::new(WindowData { owner, changed_msg, closed_msg, dpi, theme, shared: shared.clone(), hovered: None });
         let raw = Box::into_raw(data);
         unsafe {
             let instance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
