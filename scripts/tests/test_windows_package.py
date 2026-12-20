@@ -1,6 +1,7 @@
 import hashlib
 import importlib.util
 from pathlib import Path
+import re
 import stat
 import struct
 import subprocess
@@ -132,6 +133,16 @@ class WindowsInstallerPackagingTests(unittest.TestCase):
         self.assertIn("RegDeleteValue(HKCU, UserRunKey, 'QuietDesk')", text)
         self.assertIn('Filename: "{app}\\QuietDesk.exe"; Description: "立即启动 QuietDesk"; Flags: nowait postinstall shellexec skipifsilent', text)
 
+    def test_ordinary_setup_has_no_local_const_or_type_sections(self):
+        script = (ROOT / "windows/installer/QuietDesk.iss").read_text(encoding="utf-8-sig")
+        ordinary = script.split("[Code]", 2)[1]
+        routines = re.split(r"(?im)^[ \t]*(?=(?:function|procedure)\b)", ordinary)[1:]
+        self.assertTrue(routines)
+        for routine in routines:
+            declarations = re.split(r"(?im)^[ \t]*begin\b", routine, maxsplit=1)[0]
+            with self.subTest(routine=routine.splitlines()[0]):
+                self.assertNotRegex(declarations, r"(?im)^[ \t]*(?:const|type)[ \t]*$")
+
     def test_ordinary_setup_scopes_unattended_service_to_the_all_users_image(self):
         script = (ROOT / "windows/installer/QuietDesk.iss").read_text(encoding="utf-8-sig")
         ordinary = script.split("[Code]", 2)[1]
@@ -142,10 +153,17 @@ class WindowsInstallerPackagingTests(unittest.TestCase):
         self.assertIn("not OwnsBootService(Image)", ordinary)
         prepare = ordinary.split("function PrepareToInstall", 1)[1].split("procedure CurStepChanged", 1)[0]
         self.assertIn("ChangeBootService(Image, False, False)", prepare)
+        self.assertLess(prepare.index("DeleteFile(Image + '.unattended-backup')"),
+                        prepare.index("CopyFileW(Image, Image + '.unattended-backup', True)"))
         for event in ("CurStepChanged", "DeinitializeSetup"):
             self.assertIn("ResumeBootService;", ordinary.split("procedure " + event, 1)[1].split("procedure ", 1)[0])
         cleanup = ordinary.split("procedure RemoveBootService", 1)[1].split("function OwnsStartup", 1)[0]
-        self.assertLess(cleanup.index("not OwnsBootService(Image)"), cleanup.index("--unattended-setup disable"))
+        self.assertLess(cleanup.index("if not IsAdminInstallMode then"), cleanup.index("--unattended-setup disable"))
+        self.assertIn("if DirExists(State) and FileExists(Image) and", cleanup)
+        self.assertIn(r"{commonpf}\QuietDesk\QuietDesk.exe", cleanup.split("--unattended-setup disable", 1)[0])
+        self.assertNotIn("OwnsBootService", cleanup.split("--unattended-setup disable", 1)[0])
+        self.assertIn("if OwnsBootService(Image) then\n    if not ChangeBootService(Image, False, True)", cleanup)
+        self.assertIn("DeleteFile(Image + '.unattended-backup')", cleanup)
         self.assertLess(cleanup.index("ewWaitUntilTerminated"), cleanup.index("ChangeBootService(Image, False, True)"))
         self.assertIn("DelTree(State, True, True, True)", cleanup)
 

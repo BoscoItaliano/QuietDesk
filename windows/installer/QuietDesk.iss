@@ -188,6 +188,10 @@ Filename: "{app}\QuietDesk.exe"; Description: "立即启动 QuietDesk"; Flags: n
 [Code]
 const
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  Stopped = 1;
+  StartPending = 2;
+  StopPending = 3;
+  Running = 4;
 
 var
   TasksInitialized: Boolean;
@@ -241,11 +245,6 @@ end;
 { Recheck ImagePath while holding the service handle. The handle prevents
   another registration from taking this service name during the operation. }
 function ChangeBootService(const Image: String; Resume, Remove: Boolean): Boolean;
-const
-  Stopped = 1;
-  StartPending = 2;
-  StopPending = 3;
-  Running = 4;
 var
   Manager, Service: TServiceHandle;
   Access: Cardinal;
@@ -342,6 +341,8 @@ begin
       Never restore a SYSTEM executable from a user-writable staging directory. }
     if (PausedImage <> '') and (PreviousImage = '') then
     begin
+      { Discard any interrupted upgrade's backup before creating a fresh file. }
+      DeleteFile(Image + '.unattended-backup');
       if CopyFileW(Image, Image + '.unattended-backup', True) then
         PreviousImage := Image + '.unattended-backup'
       else
@@ -381,16 +382,20 @@ var
   Image, State: String;
   ExitCode: Integer;
 begin
-  Image := ExpandConstant('{app}\QuietDesk.exe');
-  if not OwnsBootService(Image) then
+  if not IsAdminInstallMode then
     Exit;
+  Image := ExpandConstant('{app}\QuietDesk.exe');
   State := ExpandConstant('{app}\UnattendedState');
-  if DirExists(State) then
+  { The profile can outlive registration. Never elevate an executable from
+    a custom installation directory, which may be writable by other users. }
+  if DirExists(State) and FileExists(Image) and
+     (CompareText(Image, ExpandConstant('{commonpf}\QuietDesk\QuietDesk.exe')) = 0) then
     Exec(Image, '--unattended-setup disable', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode);
   { The account helper may fail or the executable may be missing. }
   if OwnsBootService(Image) then
     if not ChangeBootService(Image, False, True) then
       RaiseException('无法移除开机无人值守服务。请检查服务状态后重试卸载。');
+  DeleteFile(Image + '.unattended-backup');
   if DirExists(State) then
     if not DelTree(State, True, True, True) then
       RaiseException('无法清除开机无人值守状态。请关闭占用目录的程序后重试卸载。');
