@@ -186,9 +186,10 @@ var templates = template.Must(template.New("pages").Funcs(template.FuncMap{
 			return "QuietDesk 账号与零信任连接控制中心"
 		}
 	},
-	"listPlatforms": func() []string { return platforms },
-	"meterLevel":    meterLevel,
-	"formatDate":    func(seconds int64) string { return time.Unix(seconds, 0).UTC().Format("2006-01-02") },
+	"listPlatforms":  func() []string { return platforms },
+	"meterLevel":     meterLevel,
+	"networkHealthy": networkHealthy,
+	"formatDate":     func(seconds int64) string { return time.Unix(seconds, 0).UTC().Format("2006-01-02") },
 	"formatTime": func(seconds int64) string {
 		if seconds == 0 {
 			return "—"

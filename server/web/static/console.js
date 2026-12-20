@@ -11,6 +11,9 @@ for (const trigger of document.querySelectorAll("[popovertarget]")) {
     menu.style.left = Math.max(8, Math.min(box.left, innerWidth - menu.offsetWidth - 8)) + "px";
     menu.style.margin = "0";
   };
+  menu.addEventListener("click", event => {
+    if (event.target.closest('a[href^="#"]')) menu.hidePopover();
+  });
   menu.addEventListener("beforetoggle", event => {
     if (event.newState === "open") requestAnimationFrame(place);
   });

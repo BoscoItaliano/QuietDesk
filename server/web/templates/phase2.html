@@ -31,59 +31,106 @@
   <a href="#relay-route-switch">切换线路</a>{{if $d.Super}}<a href="#relay-install">安装与迁移</a>{{end}}
   <a href="#relay-programs">程序更新</a><a href="#relay-keys">票据公钥</a>
 </nav>
-<section class="panel record-panel" id="relay-nodes" data-tab-panel="default"><div class="panel-head"><h2>中继节点 <span class="count">{{len $d.Rows}}</span></h2>{{if $d.Super}}<a class="btn btn-primary btn-sm" href="/admin/relays#edit-relay">{{template "icon-add"}}新增中继</a>{{end}}</div>
-<div class="table-wrap" tabindex="0" role="region" aria-label="中继节点"><table class="relay-table"><thead><tr><th>节点</th><th>健康与能力</th><th>运行版本与更新</th>{{if $d.Super}}<th class="col-actions">操作</th>{{end}}</tr></thead>
-<tbody>{{range $d.Rows}}<tr>
-<td><strong>{{.Name}}</strong><small>{{.ID}}{{if .Region}} · {{.Region}}{{end}}</small><small class="mono">{{.Address}}</small>{{if .CertSHA256}}<small>已固定证书指纹</small>{{end}}
-<div class="cmd-inline">
-  <details>
-    <summary>启动参数</summary>
-    <textarea class="copy-source" id="relay-flags-{{.ID}}" aria-label="{{.Name}}启动参数" readonly rows="4">{{.Command}}</textarea>
-  </details>
-  <button class="btn btn-sm" type="button" data-copy="relay-flags-{{.ID}}" aria-label="复制{{.Name}}启动参数">复制参数</button>
-  <small class="badge badge-neutral copy-status" role="status"></small>
+<section id="relay-nodes" data-tab-panel="default">
+{{$stats := $d.Summary}}
+<div class="monitor-stats">
+  <div class="panel"><div>可用节点<strong>{{$stats.Healthy}} / {{$stats.Total}}</strong></div><span class="stat-icon">{{template "icon-server"}}</span></div>
+  <div class="panel"><div>在线设备<strong>{{if $stats.Fresh}}{{$stats.Devices}}{{else}}—{{end}}</strong></div><span class="stat-icon">{{template "icon-devices"}}</span></div>
+  <div class="panel"><div>通道<strong>{{if $stats.Fresh}}{{$stats.Tunnels}}{{else}}—{{end}}</strong></div><span class="stat-icon">{{template "icon-connection"}}</span></div>
+  <div class="panel"><div>今日已上报流量（UTC）<strong title="{{$stats.Usage.Bytes}} 字节">{{$stats.Usage.Display}}</strong></div><span class="stat-icon">{{template "icon-traffic"}}</span></div>
 </div>
-{{if and $d.Super .ProbeRepairCommand (ne .Health.ProbeUDPState "confirmed")}}
-<details><summary>补齐辅助 UDP 映射</summary>
-<p class="foot-note">仅适用于本管理端一键安装的节点。在原 Linux 宿主机运行一次。最多等待空闲 30 分钟，缺少映射时短暂重建容器，保留证书和登记。请检查云安全组和防火墙后再点探测。</p>
-<div class="cmd-inline"><textarea class="copy-source" id="relay-probe-{{.ID}}" aria-label="补齐{{.Name}}辅助端口" readonly rows="4">{{.ProbeRepairCommand}}</textarea>
-<button class="btn btn-sm" type="button" data-copy="relay-probe-{{.ID}}">复制修复命令</button>
-<small class="badge badge-neutral copy-status" role="status"></small></div></details>
-{{end}}</td>
-<td>{{template "relay-badge" .}}
-{{if .Health.Capabilities}}<small>能力{{range .Health.Capabilities}} · <code>{{.}}</code>{{end}}</small>{{end}}
-{{with .Health}}{{if .ProbeUDPState}}<small>辅助 UDP{{if .ProbeUDPPort}} · {{.ProbeUDPPort}}{{end}} · {{if eq .ProbeUDPState "confirmed"}}已收到管理端探测{{else if eq .ProbeUDPState "unconfirmed"}}未确认送达，请检查端口映射、安全组和防火墙{{else if eq .ProbeUDPState "unsupported"}}节点未声明双端口支持{{else if eq .ProbeUDPState "unavailable"}}主端口无可用相邻端口{{else}}尚未实测，请检查管理端网络和中继版本{{end}}。仅反映管理端到节点的路径，不参与中继可用性判定。</small>{{end}}{{end}}
-{{if .Health.CheckedAt}}<small>上次探测 {{formatTime .Health.CheckedAt}}</small>{{end}}
-{{if .Beat.At}}<small>{{if .BeatFresh}}自报负载 {{.Beat.Devices}} 台在线设备 · {{.Beat.Tunnels}} 条通道{{else}}上次心跳 {{formatTime .Beat.At}}{{end}}</small>{{end}}
-{{if and .BeatFresh .Beat.SlotCapacity}}<small>连接名额 {{.Beat.SlotsUsed}} / {{.Beat.SlotCapacity}} · 待接通 {{.Beat.PendingTunnels}}</small>
-<small>本次启动以来，满载拒绝 {{.Beat.SlotRejections}} 次，UDP 转发 {{.Beat.ForwardedDatagramBytes}} 字节，限速丢弃 {{.Beat.RateLimitedDatagrams}} 包</small>{{end}}
-{{if .CheckCurrentKey}}<small>尚未验证当前签名键</small>{{end}}
-{{if .UsageConfigured}}<small>今日 UTC 已上报 {{.Usage.Bytes}} 字节</small>{{else}}<small>用量密钥未配置</small>{{end}}</td>
-<td>{{if .Version}}<strong>运行版本 {{.Version}}</strong><small>{{.VersionSource}} · {{formatTime .VersionAt}}</small>{{else}}<strong>运行版本未知</strong>{{end}}
-{{if .NewerVersion}}<small>管理端有新版本 {{.NewerVersion}}</small>{{end}}
-{{if .Beat.Platform}}<small>{{.Beat.Platform}}</small>{{end}}
-<small>自动下发：{{if .AutoUpdate}}已开启{{else}}已关闭{{end}}</small>
-<small>{{template "relay-update-state" .}}</small>
-{{if .ManualUpdateVersion}}<small role="status">手动下发 {{.ManualUpdateVersion}} · {{if and $d.Catalog (ne .ManualUpdateVersion $d.Catalog.Version)}}版本已变更，请重新选择{{else}}等待运行版本确认{{end}}</small>{{end}}
-{{if $d.Super}}
-{{if .DispatchVersion}}<form method="post" class="inline"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="version" value="{{.DispatchVersion}}">
-<button class="btn btn-sm" name="action" value="send-update" aria-label="向{{.Name}}手动下发 {{.DispatchVersion}}">手动下发 {{.DispatchVersion}}</button></form>{{end}}
-{{if .ManualUpdateVersion}}<form method="post" class="inline"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="version" value="{{.ManualUpdateVersion}}">
-<button class="btn btn-sm" name="action" value="cancel-update" aria-label="撤销向{{.Name}}手动下发 {{.ManualUpdateVersion}}">撤销手动下发</button></form>{{end}}
-{{end}}
-{{if $d.Super}}<form method="post" class="inline"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
-{{if .AutoUpdate}}<button class="btn btn-sm" name="action" value="disable-auto-update" aria-label="暂停向{{.Name}}自动下发更新">暂停自动下发</button>
-{{else}}<button class="btn btn-sm" name="action" value="enable-auto-update" aria-label="向{{.Name}}自动下发更新">开启自动下发</button>{{end}}</form>{{end}}
-<details data-relay-log="/admin/relay-update-log/{{.ID}}"{{if eq $d.LogNode .ID}} open{{end}}><summary>更新日志（实时）</summary>
-<pre role="log" aria-label="{{.Name}} 的更新日志">正在读取…</pre>
-<small>管理端重启后日志清空。节点每 30 秒心跳一次，状态不变时不重复记录。</small></details></td>
-{{if $d.Super}}<td class="col-actions"><form method="post" class="action-row justify-end">
-<input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
-<a class="btn btn-sm" href="/admin/relays?id={{.ID}}#edit-relay">编辑</a>
-{{if not .UsageConfigured}}<button class="btn btn-sm" name="action" value="provision-usage">生成用量密钥</button>{{end}}
-{{if .Enabled}}<button class="btn btn-sm" name="action" value="check">探测版本与能力</button><button class="btn btn-danger btn-sm" name="action" value="disable">停用</button>{{else}}<button class="btn btn-sm" name="action" value="enable">启用</button>{{end}}
-<button class="btn btn-danger btn-sm" name="action" value="delete" data-confirm="删除此平台中继节点？">删除</button></form></td>{{end}}
-</tr>{{else}}<tr><td colspan="{{if $d.Super}}4{{else}}3{{end}}" class="empty-cell">尚未登记中继节点</td></tr>{{end}}</tbody></table></div></section>
+<div class="panel monitor-list">
+  <div class="panel-head"><h2>中继节点</h2>{{if $stats.Total}}{{if $stats.Attention}}<span class="badge badge-warn status-dot">{{$stats.Attention}} 个节点需关注</span>{{else}}<span class="badge badge-ok status-dot">全部可用</span>{{end}}{{end}}</div>
+  {{range $index, $row := $d.Rows}}
+  <article class="monitor-row">
+    <div class="monitor-actions">
+      {{template "relay-badge" .}}
+      {{if $d.Super}}
+      {{if .Enabled}}<form method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
+        <button class="btn btn-sm" name="action" value="check">探测版本与能力</button>
+      </form>{{end}}
+      <button type="button" class="btn btn-ghost btn-icon btn-sm" aria-label="{{.Name}} 的操作" popovertarget="relay-menu-{{$index}}">{{template "icon-more"}}</button>
+      <div class="menu" popover id="relay-menu-{{$index}}">
+        <form method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
+          <a href="/admin/relays?id={{.ID}}#edit-relay">编辑</a>
+          {{if not .UsageConfigured}}<button class="menu-item" name="action" value="provision-usage">生成用量密钥</button>{{end}}
+          {{if .Enabled}}<button class="menu-danger" name="action" value="disable">停用</button>{{else}}<button class="menu-item" name="action" value="enable">启用</button>{{end}}
+          {{if .AutoUpdate}}<button class="menu-item" name="action" value="disable-auto-update" aria-label="暂停向{{.Name}}自动下发更新">暂停自动下发</button>
+          {{else}}<button class="menu-item" name="action" value="enable-auto-update" aria-label="向{{.Name}}自动下发更新">开启自动下发</button>{{end}}
+        </form>
+        {{if .DispatchVersion}}<form method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="version" value="{{.DispatchVersion}}">
+        <button class="menu-item" name="action" value="send-update" aria-label="向{{.Name}}手动下发 {{.DispatchVersion}}">手动下发 {{.DispatchVersion}}</button></form>{{end}}
+        {{if .ManualUpdateVersion}}<form method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="version" value="{{.ManualUpdateVersion}}">
+        <button class="menu-item" name="action" value="cancel-update" aria-label="撤销向{{.Name}}手动下发 {{.ManualUpdateVersion}}">撤销手动下发</button></form>{{end}}
+        <hr>
+        <form method="post"><input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
+          <button class="menu-danger" name="action" value="delete" data-confirm="删除此平台中继节点？">删除</button>
+        </form>
+      </div>
+      {{end}}
+    </div>
+    <details{{if eq $d.LogNode .ID}} open{{end}}>
+      <summary>
+        <span class="monitor-heading">
+          <span class="monitor-name">
+            <span class="node-icon">{{template "icon-server"}}</span>
+            <span><strong>{{.Name}}</strong><small>{{.ID}}{{if .Region}} · {{.Region}}{{end}}</small><small class="mono">{{.Address}}</small></span>
+          </span>
+          <span class="monitor-readings">
+            <span>运行版本<b>{{if .Version}}{{.Version}}{{else}}—{{end}}</b></span>
+            <span>在线设备<b>{{if .BeatFresh}}{{.Beat.Devices}}{{else}}—{{end}}</b></span>
+            <span>通道<b>{{if .BeatFresh}}{{.Beat.Tunnels}}{{else}}—{{end}}</b></span>
+          </span>
+        </span>
+        {{if and .BeatFresh (gt .Beat.SlotCapacity 0)}}
+        <span class="slot-meter">连接名额 <b>{{.Beat.SlotsUsed}}</b> / {{.Beat.SlotCapacity}}
+          <progress class="meter{{with meterLevel .Beat.SlotsUsed .Beat.SlotCapacity}} meter-{{.}}{{end}}" value="{{.Beat.SlotsUsed}}" max="{{.Beat.SlotCapacity}}" aria-label="{{.Name}}连接名额"></progress>
+        </span>{{end}}
+      </summary>
+      <div class="monitor-detail">
+        <div><h3>健康与能力</h3>
+          {{if .CertSHA256}}<small>已固定证书指纹</small>{{end}}
+          {{if .Health.Capabilities}}<small>能力{{range .Health.Capabilities}} · <code>{{.}}</code>{{end}}</small>{{end}}
+          {{with .Health}}{{if .ProbeUDPState}}<small>辅助 UDP{{if .ProbeUDPPort}} · {{.ProbeUDPPort}}{{end}} · {{if eq .ProbeUDPState "confirmed"}}已收到管理端探测{{else if eq .ProbeUDPState "unconfirmed"}}未确认送达，请检查端口映射、安全组和防火墙{{else if eq .ProbeUDPState "unsupported"}}节点未声明双端口支持{{else if eq .ProbeUDPState "unavailable"}}主端口无可用相邻端口{{else}}尚未实测，请检查管理端网络和中继版本{{end}}。仅反映管理端到节点的路径，不参与中继可用性判定。</small>{{end}}{{end}}
+          {{if .Health.CheckedAt}}<small>上次探测 {{formatTime .Health.CheckedAt}}</small>{{end}}
+          {{if .Beat.At}}<small>{{if .BeatFresh}}自报负载 {{.Beat.Devices}} 台在线设备 · {{.Beat.Tunnels}} 条通道{{else}}上次心跳 {{formatTime .Beat.At}}{{end}}</small>{{end}}
+          {{if and .BeatFresh .Beat.SlotCapacity}}<small>连接名额 {{.Beat.SlotsUsed}} / {{.Beat.SlotCapacity}} · 待接通 {{.Beat.PendingTunnels}}</small>
+          <small>本次启动以来，满载拒绝 {{.Beat.SlotRejections}} 次，UDP 转发 {{.Beat.ForwardedDatagramBytes}} 字节，限速丢弃 {{.Beat.RateLimitedDatagrams}} 包</small>{{end}}
+          {{if .CheckCurrentKey}}<small>尚未验证当前签名键</small>{{end}}
+          {{if .UsageConfigured}}<small>今日 UTC 已上报 {{.Usage.Bytes}} 字节</small>{{else}}<small>用量密钥未配置</small>{{end}}
+        </div>
+        <div><h3>运行版本与更新</h3>
+          {{if .Version}}<strong>运行版本 {{.Version}}</strong><small>{{.VersionSource}} · {{formatTime .VersionAt}}</small>{{else}}<strong>运行版本未知</strong>{{end}}
+          {{if .NewerVersion}}<small>管理端有新版本 {{.NewerVersion}}</small>{{end}}
+          {{if .Beat.Platform}}<small>{{.Beat.Platform}}</small>{{end}}
+          <small>自动下发：{{if .AutoUpdate}}已开启{{else}}已关闭{{end}}</small>
+          <small>{{template "relay-update-state" .}}</small>
+          {{if .ManualUpdateVersion}}<small role="status">手动下发 {{.ManualUpdateVersion}} · {{if and $d.Catalog (ne .ManualUpdateVersion $d.Catalog.Version)}}版本已变更，请重新选择{{else}}等待运行版本确认{{end}}</small>{{end}}
+          <details data-relay-log="/admin/relay-update-log/{{.ID}}"{{if eq $d.LogNode .ID}} open{{end}}><summary>更新日志（实时）</summary>
+          <pre role="log" aria-label="{{.Name}} 的更新日志">正在读取…</pre>
+          <small>管理端重启后日志清空。节点每 30 秒心跳一次，状态不变时不重复记录。</small></details>
+        </div>
+        <div>
+          <div class="cmd-inline">
+            <h3>启动参数</h3>
+            <textarea class="copy-source" id="relay-flags-{{.ID}}" aria-label="{{.Name}}启动参数" readonly rows="4">{{.Command}}</textarea>
+            <button class="btn btn-sm" type="button" data-copy="relay-flags-{{.ID}}" aria-label="复制{{.Name}}启动参数">复制参数</button>
+            <small class="badge badge-neutral copy-status" role="status"></small>
+          </div>
+          {{if and $d.Super .ProbeRepairCommand (ne .Health.ProbeUDPState "confirmed")}}
+          <details><summary>补齐辅助 UDP 映射</summary>
+          <p class="foot-note">仅适用于本管理端一键安装的节点。在原 Linux 宿主机运行一次。最多等待空闲 30 分钟，缺少映射时短暂重建容器，保留证书和登记。请检查云安全组和防火墙后再点探测。</p>
+          <div class="cmd-inline"><textarea class="copy-source" id="relay-probe-{{.ID}}" aria-label="补齐{{.Name}}辅助端口" readonly rows="4">{{.ProbeRepairCommand}}</textarea>
+          <button class="btn btn-sm" type="button" data-copy="relay-probe-{{.ID}}">复制修复命令</button>
+          <small class="badge badge-neutral copy-status" role="status"></small></div></details>
+          {{end}}
+        </div>
+      </div>
+    </details>
+  </article>
+  {{else}}<div class="empty-hint">{{template "icon-server"}}尚未登记中继节点</div>{{end}}
+</div>
+</section>
 {{if $d.Super}}<section class="panel" id="edit-relay" data-tab-panel>
 <div class="panel-head"><div><h2>{{if $d.Editing}}编辑中继{{else}}新增中继{{end}}</h2><p class="panel-sub">填写中继的 TLS 地址。需要固定证书时，可同时填写 SHA-256 指纹。</p></div></div>
 <form method="post" class="form-grid"><input type="hidden" name="csrf" value="{{.CSRF}}">
