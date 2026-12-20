@@ -1288,6 +1288,12 @@ mod tests {
     use windows::Win32::Graphics::Gdi::MapWindowPoints;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
+    fn has_visible_style(control: HWND) -> bool {
+        let style = unsafe { GetWindowLongW(control, GWL_STYLE) } as u32;
+        assert_ne!(style & WS_CHILD.0, 0);
+        style & WS_VISIBLE.0 != 0
+    }
+
     fn placed(parent: HWND, control: HWND) -> RECT {
         let mut rect = RECT::default();
         unsafe {
@@ -1402,7 +1408,7 @@ mod tests {
                 assert_eq!(viewport.top, chrome.theme.scale(TOOLBAR_HEIGHT));
                 assert_eq!(viewport.bottom, client.bottom);
                 for &button in &chrome.buttons {
-                    assert!(!unsafe { IsWindowVisible(button) }.as_bool());
+                    assert!(!has_visible_style(button));
                 }
                 let geom = chrome.topbar_rects(client);
                 assert!(geom.control_center.right <= client.right);
@@ -1507,13 +1513,13 @@ mod tests {
         assert!(chrome.display_labels.is_empty());
 
         // P2-19: Non-recording status notice makes status control visible.
-        assert!(!unsafe { IsWindowVisible(chrome.status) }.as_bool());
+        assert!(!has_visible_style(chrome.status));
         chrome.set_notice("被控端未开放控制");
         unsafe { chrome.layout(client, false) };
-        assert!(unsafe { IsWindowVisible(chrome.status) }.as_bool());
+        assert!(has_visible_style(chrome.status));
         chrome.set_notice("");
         unsafe { chrome.layout(client, false) };
-        assert!(!unsafe { IsWindowVisible(chrome.status) }.as_bool());
+        assert!(!has_visible_style(chrome.status));
 
         unsafe { DestroyWindow(parent) }.unwrap();
     }
