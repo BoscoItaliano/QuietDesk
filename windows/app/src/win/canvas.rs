@@ -1921,13 +1921,18 @@ impl Canvas {
         false
     }
 
-    /// Runs once a second while connected. Only the status bar text changes, so only that control repaints.
+    /// The existing connected-session tick also retires transient input notices.
     unsafe fn update_session_metrics(&mut self) {
         if !self.connected {
             self.session_metrics = SessionMetrics::default();
             let _ = unsafe { KillTimer(Some(self.window), METRICS_TIMER) };
         }
-        self.chrome.set_session_metrics(self.session_metrics.sample(Instant::now()));
+        let now = Instant::now();
+        self.chrome.set_session_metrics(self.session_metrics.sample(now));
+        if self.chrome.notice_expired(now) {
+            self.set_status("");
+            unsafe { self.draw() };
+        }
     }
 
     unsafe fn update_retry_title(&mut self) {

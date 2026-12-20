@@ -5,6 +5,7 @@ use super::super::workspace_style::{ButtonKind, FontRole, NavigationIcon, Surfac
 use quietdesk_core::messages::VideoStreamState;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
@@ -246,6 +247,22 @@ fn fill_round_rect(dc: HDC, rect: &RECT, radius: i32, fill: COLORREF, border: CO
     }
 }
 
+#[derive(Default)]
+struct StatusNotice {
+    text: String,
+    input_until: Option<Instant>,
+}
+
+impl StatusNotice {
+    fn new(text: &str, now: Instant) -> Self {
+        Self { text: text.replace(char::is_control, " "), input_until: (text == L::input_blocked_elevated.text()).then(|| now + Duration::from_secs(8)) }
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        self.input_until.is_some_and(|deadline| now >= deadline)
+    }
+}
+
 pub(super) struct Chrome {
     pub(super) theme: Theme,
     heading: HWND,
@@ -264,7 +281,7 @@ pub(super) struct Chrome {
     input_notice: HWND,
     metrics: HWND,
     mode: Mode,
-    notice: String,
+    notice: StatusNotice,
     recording: Option<&'static str>,
     resolution: String,
     latency: Option<String>,
@@ -367,7 +384,7 @@ impl Chrome {
                 input_notice: control(w!("STATIC"), L::input_blocked_elevated.wide(), 0, WINDOW_STYLE(0x0080))?,
                 metrics: control(w!("STATIC"), w!(""), 0, STATUS_STYLE | STATUS_ALIGN_RIGHT)?,
                 mode: Mode::Connecting,
-                notice: String::new(),
+                notice: StatusNotice::default(),
                 recording: None,
                 resolution: String::new(),
                 latency: None,
@@ -418,11 +435,11 @@ impl Chrome {
     }
 
     pub(super) fn shows_status_bar(&self) -> bool {
-        self.recording.is_some() || !self.notice.trim().is_empty() || matches!(self.mode, Mode::Paused | Mode::ViewOnly | Mode::Reconnecting)
+        self.recording.is_some() || !self.notice.text.trim().is_empty() || matches!(self.mode, Mode::Paused | Mode::ViewOnly | Mode::Reconnecting)
     }
 
     pub(super) fn shows_input_notice(&self) -> bool {
-        self.notice == L::input_blocked_elevated.text()
+        self.notice.input_until.is_some()
     }
 
     fn input_notice_height(&self, width: i32) -> i32 {
@@ -1171,8 +1188,12 @@ impl Chrome {
         self.update_status_text();
     }
 
+    pub(super) fn notice_expired(&self, now: Instant) -> bool {
+        self.notice.expired(now)
+    }
+
     pub(super) fn set_notice(&mut self, notice: &str) {
-        self.notice = notice.replace(char::is_control, " ");
+        self.notice = StatusNotice::new(notice, Instant::now());
         self.update_status_text();
     }
 
@@ -1260,8 +1281,11 @@ impl Chrome {
 
     fn update_status_text(&self) {
         let headline = self.recording.unwrap_or_else(|| self.mode.label());
-        let detail =
-            if self.shows_input_notice() || self.notice.is_empty() || self.notice == headline { String::new() } else { format!("   ·   {}", self.notice) };
+        let detail = if self.shows_input_notice() || self.notice.text.is_empty() || self.notice.text == headline {
+            String::new()
+        } else {
+            format!("   ·   {}", self.notice.text)
+        };
         let text = wide(&format!("●  {headline}{detail}"));
         let _ = unsafe { SetWindowTextW(self.status, PCWSTR(text.as_ptr())) };
         unsafe {
@@ -1305,6 +1329,22 @@ mod tests {
     use super::*;
     use windows::Win32::Graphics::Gdi::MapWindowPoints;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+
+    #[test]
+    fn input_notice_expires_only_eight_seconds_after_its_latest_delivery() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut notice = StatusNotice::new(L::input_blocked_elevated.text(), start);
+        assert!(!notice.expired(at(7)));
+        assert!(notice.expired(at(8)));
+        notice = StatusNotice::new(L::input_blocked_elevated.text(), at(4));
+        assert!(!notice.expired(at(8)));
+        assert!(notice.expired(at(12)));
+        for replacement in ["another status", ""] {
+            notice = StatusNotice::new(replacement, at(6));
+            assert!(!notice.expired(at(120)));
+        }
+    }
 
     fn has_visible_style(control: HWND) -> bool {
         let style = unsafe { GetWindowLongW(control, GWL_STYLE) } as u32;
