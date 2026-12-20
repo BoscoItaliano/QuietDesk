@@ -50,7 +50,7 @@
 <tr>
 <td colspan="6" class="empty-cell">没有匹配的账号</td></tr>{{end}}</tbody></table></div></section>
 {{template "pagination" $d.Pager}}
-<dialog id="create-account" aria-labelledby="create-title">
+<dialog class="create-dialog" id="create-account" aria-labelledby="create-title">
 <div class="panel-head"><div><h2 id="create-title">创建账号</h2><p class="panel-sub">手动开通新成员或管理员账号并下发初始登录密码</p></div><button type="button" class="btn btn-ghost btn-sm" data-dismiss>取消</button></div>
 <form method="post" class="form-grid">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
@@ -65,7 +65,8 @@
 <label>角色<select name="role"><option value="user">普通用户</option>{{if $d.Super}}<option value="admin">管理员</option><option value="superadmin">超级管理员</option>{{end}}</select></label>
 <div class="form-actions"><span class="foot-note">创建后可在账号详情中进一步调整中继带宽与功能权限。</span><button class="btn btn-primary">创建</button></div></form></dialog>{{end}}
 {{define "account"}}{{$d := .Data}}
-<div class="panel account-summary">
+<div class="settings-stack">
+<div class="account-summary">
   <div class="account-identity">
     <span class="entity-avatar entity-avatar-lg" aria-hidden="true">{{initial $d.Item.Username}}</span>
     <div>
@@ -75,9 +76,9 @@
   </div>
   <a class="btn btn-sm" href="/admin/accounts">← 返回账号列表</a>
 </div>
-<section class="panel">
+<section class="settings-section">
 <div class="panel-head"><div><h2>角色、设备与权限</h2><p class="panel-sub">控制账号的系统管理级别、最大登记设备数及连接能力开关</p></div></div>
-<form method="post" class="form-grid cols-2">
+<form method="post" class="fields">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label>角色<select name="role">{{if $d.Super}}<option value="user"{{if eq $d.Item.Role "user"}} selected{{end}}>普通用户</option><option value="admin"{{if eq $d.Item.Role "admin"}} selected{{end}}>管理员</option><option value="superadmin"{{if eq $d.Item.Role "superadmin"}} selected{{end}}>超级管理员</option>{{else}}<option value="user">普通用户</option>{{end}}</select></label>
 <label>设备数上限
@@ -95,9 +96,9 @@
 {{if $d.SuspendedUntil}}<div class="callout callout-warn action-row"><span>发起 ID 连接已自动暂停至 {{formatTime $d.SuspendedUntil}}。</span>
 <form method="post" class="inline"><input type="hidden" name="csrf" value="{{.CSRF}}"><button class="btn btn-sm" name="action" value="clear-id-suspension">解除暂停</button></form></div>{{else}}
 <p class="callout muted">发起 ID 连接当前未自动暂停。</p>{{end}}</section>
-<section class="panel">
+<section class="settings-section record-panel">
 <div class="panel-head"><div><h2>平台中继用量</h2><p class="panel-sub">单独覆盖单账号转发带宽与日流量配额，并审阅近 30 日用量流水</p></div></div>
-<form method="post" class="form-grid cols-2">
+<form method="post" class="fields">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label>限速（kbps）<input type="number" min="0" name="relayKbps" value="{{with $d.RelayUsage.Overrides.Kbps}}{{.}}{{end}}" placeholder="继承默认值"></label>
 <label>每日上限（字节）<input type="number" min="0" name="relayDailyBytes" value="{{with $d.RelayUsage.Overrides.DailyBytes}}{{.}}{{end}}" placeholder="继承默认值"></label>
@@ -107,15 +108,14 @@
 <div class="table-wrap"><table class="traffic-table"><thead><tr><th>日期</th><th>TCP 字节</th><th>UDP 字节</th><th>累计转接秒</th></tr></thead>
 <tbody>{{range $d.RelayUsage.History}}<tr><td>{{.Date}}</td><td>{{.TCP}}</td><td>{{.UDP}}</td><td>{{.Seconds}}</td></tr>{{else}}
 <tr><td colspan="4" class="empty-cell">暂无已上报用量</td></tr>{{end}}</tbody></table></div></section>
-<div class="cards account-actions">
-<section class="panel">
+<section class="settings-section">
 <div class="panel-head"><div><h2>重置密码</h2><p class="panel-sub">强制重设登录口令并立即登出该账号全部已绑定终端</p></div></div>
 <form method="post" class="fields">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label>新密码
 <input type="password" name="password" autocomplete="new-password" placeholder="输入新登录密码" required></label>
 <div class="form-actions"><button class="btn btn-danger" name="action" value="reset">重置并登出设备</button></div></form></section>
-<section class="panel danger-panel">
+<section class="settings-section danger-panel">
 <div class="panel-head"><div><h2>账号状态</h2><p class="panel-sub">停用账号后可随时重新恢复；删除账号会清理关联设备、成员资格和该账号仍拥有的组织。删除前可由所有者移交组织。</p></div></div>
 <form method="post" class="form-actions">
 <input type="hidden" name="csrf" value="{{.CSRF}}">{{if eq $d.Item.Status "disabled"}}
@@ -253,9 +253,13 @@
 <input type="checkbox" name="confirmPolicy"{{if $d.RequiresConfirmation}} required{{end}}>确认用 QuietDesk 规则覆盖已有策略</label></div>
 <div class="form-actions"><span class="foot-note">保存后将立即连接实例验证版本、节点列表与 ACL 策略写入权限。</span><div class="action-row"><button class="btn btn-primary" name="action" value="save">保存并自检</button>{{if $d.Form.ID}}<a class="btn" href="/admin/networks">取消编辑</a>{{end}}</div></div></form></section>{{end}}
 {{define "invites"}}{{$d:=.Data}}
-<section class="panel">
-<div class="panel-head"><div><h2>创建邀请码</h2><p class="panel-sub">当服务处于凭邀请码注册模式时，新成员须凭有效邀请码完成注册</p></div></div>
-<form method="post" class="form-grid invite-grid align-end">
+{{if $d.NewCode}}
+<div class="callout callout-success"><label for="new-invite">邀请码（仅此时显示）</label>
+<input class="copy-source" id="new-invite" value="{{$d.NewCode}}" readonly>
+<div class="action-row"><button class="btn btn-sm" type="button" data-copy="new-invite">复制邀请码</button><small class="badge badge-neutral copy-status" role="status"></small></div></div>{{end}}
+<dialog class="create-dialog" id="create-invite" aria-labelledby="create-title">
+<div class="panel-head"><div><h2 id="create-title">创建邀请码</h2><p class="panel-sub">当服务处于凭邀请码注册模式时，新成员须凭有效邀请码完成注册</p></div><button type="button" class="btn btn-ghost btn-sm" data-dismiss>取消</button></div>
+<form method="post" class="fields">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label>可用次数
 <input type="number" name="uses" value="1" min="1" required></label>
@@ -263,11 +267,8 @@
 <input type="number" name="hours" value="24" min="1" required></label>
 <label>备注
 <input name="note" maxlength="256" placeholder="例如：支持团队入职批次"></label>
-<button class="btn btn-primary">创建</button></form>{{if $d.NewCode}}
-<div class="callout callout-success"><label for="new-invite">邀请码（仅此时显示）</label>
-<input class="copy-source" id="new-invite" value="{{$d.NewCode}}" readonly>
-<div class="action-row"><button class="btn btn-sm" type="button" data-copy="new-invite">复制邀请码</button><small class="badge badge-neutral copy-status" role="status"></small></div></div>{{end}}</section>
-<section class="panel record-panel"><div class="panel-head"><h2>已创建的邀请码</h2></div>
+<button class="btn btn-primary">创建</button></form></dialog>
+<section class="record-panel"><div class="panel-head"><h2>已创建的邀请码</h2></div>
 <div class="table-wrap" tabindex="0" role="region" aria-label="邀请码列表">
 <table>
 <thead>

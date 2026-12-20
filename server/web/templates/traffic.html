@@ -13,6 +13,7 @@
 <td>{{template "traffic-amount" .Carried}}</td></tr>{{else}}<tr><td class="empty-cell" colspan="5">此范围内暂无匹配记录</td></tr>{{end}}</tbody></table></div></section>
 {{if gt $d.Pages 1}}
 {{template "pagination" $d.Pagination}}{{end}}
-<p class="foot-note">平台中继按主控票据归属，统计节点上报的双向转发字节。公共节点按发送设备及其所属公共线路归属，统计支持用量上报的设备经 DERP 发送的字节。两项独立计量，每个方向各计一次。公共线路直连是设备之间点对点发送的字节，不经过任何节点，由发送设备上报；连接走直连时 DERP 一栏为 0 属正常。{{if and (ne .Session.Account.Role "superadmin") (or (eq $d.Group "account") $d.Account)}}当前只显示可管理用户和匿名历史用量。{{end}}</p>
+<details class="foot-note"><summary>统计口径说明</summary>
+<p>平台中继按主控票据归属，统计节点上报的双向转发字节。公共节点按发送设备及其所属公共线路归属，统计支持用量上报的设备经 DERP 发送的字节。两项独立计量，每个方向各计一次。公共线路直连是设备之间点对点发送的字节，不经过任何节点，由发送设备上报；连接走直连时 DERP 一栏为 0 属正常。{{if and (ne .Session.Account.Role "superadmin") (or (eq $d.Group "account") $d.Account)}}当前只显示可管理用户和匿名历史用量。{{end}}</p></details>
 {{end}}
 {{define "traffic-amount"}}<span{{if .Reported}} title="{{.Bytes}} 字节"{{end}}>{{.Display}}</span>{{end}}

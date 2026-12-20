@@ -169,6 +169,8 @@
           <button class="btn" type="button" data-open-enrollment="headscale-enrollment" aria-haspopup="dialog" title="安装 Headscale">Docker 一键安装</button>
           <a class="btn btn-primary" href="/admin/networks#edit-network">{{template "icon-add"}}接入 Headscale</a>
         </div>
+        {{else if and $adminShell (eq .View "invites")}}
+        <a class="btn btn-primary" href="#create-invite">{{template "icon-add"}}创建邀请码</a>
         {{else if and $adminShell (eq .View "accounts")}}
         <a class="btn btn-primary" href="#create-account">{{template "icon-add"}}创建账号</a>
         {{end}}

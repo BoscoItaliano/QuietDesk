@@ -1,14 +1,14 @@
 {{define "personal-lines"}}{{$page := .Data}}
-<section class="panel">
+<div class="line-settings record-panel">
+<section class="settings-section">
 {{if $page.CanCreate}}
 <p class="links"><a class="btn" href="/me/lines?kind=headscale">新增个人 Headscale</a><a class="btn" href="/me/lines?kind=tailscale">新增官方 Tailscale</a></p>
 {{else}}<p class="muted">当前账号暂时无法新增个人线路。</p>{{end}}
 {{if not $page.Items}}<p>暂无个人线路。</p>{{end}}
-</section>
 {{if $page.Items}}<div class="table-wrap">
 <table>
-<thead><tr><th>线路</th><th>接入方式</th><th>凭据</th><th>状态</th><th>操作</th></tr></thead>
-<tbody>{{range $page.Items}}
+<thead><tr><th>线路</th><th>接入方式</th><th>凭据</th><th>状态</th><th class="col-actions">操作</th></tr></thead>
+<tbody>{{range $i, $line := $page.Items}}
 <tr>
 <td>{{.Name}}<small>{{if eq .Kind "headscale"}}Headscale · {{.ControlURL}}{{else}}官方 Tailscale{{end}}</small></td>
 <td>{{if eq .Enrollment "managed"}}托管签发{{else if eq .Enrollment "shared_key"}}共享密钥{{else}}仅同步地址{{end}}</td>
@@ -16,20 +16,22 @@
 {{if .CredentialExpiresAt}}<small>到期时间 {{formatTime .CredentialExpiresAt}}</small>{{end}}
 {{if .Expired}}<small>凭据已到期</small>{{else if .Expiring}}<small>凭据即将到期</small>{{end}}</td>
 <td>{{if not .Enabled}}已停用{{else if .Available}}可用{{else if eq .Reason "disabled"}}受账号或服务策略限制{{else}}暂不可用{{end}}</td>
-<td>
-<form method="post" action="/me/lines" class="inline">
+<td class="col-actions">
+<button type="button" class="btn btn-ghost btn-icon btn-sm" popovertarget="line-{{$i}}" aria-label="{{.Name}} 的操作">{{template "icon-more"}}</button>
+<div class="menu" popover id="line-{{$i}}">
+<form method="post" action="/me/lines">
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
 <input type="hidden" name="id" value="{{.ID}}">
-<a class="btn btn-sm" href="/me/lines?edit={{.ID}}">编辑</a>
-{{if .Enabled}}<button class="btn btn-danger btn-sm" name="action" value="disable">停用</button>{{else}}<button class="btn btn-sm" name="action" value="enable">启用</button>{{end}}
-<button class="btn btn-danger btn-sm" name="action" value="delete" data-confirm="删除此个人线路？">删除</button>
-</form>
+<a class="menu-item" href="/me/lines?edit={{.ID}}">编辑</a>
+{{if .Enabled}}<button class="menu-danger" name="action" value="disable">停用</button>{{else}}<button class="menu-item" name="action" value="enable">启用</button>{{end}}
+<button class="menu-danger" name="action" value="delete" data-confirm="删除此个人线路？">删除</button>
+</form></div>
 </td>
 </tr>{{end}}</tbody>
-</table></div>{{end}}
+</table></div>{{end}}</section>
 {{with $page.Form}}
-<section class="panel">
-<h2>{{if .ID}}编辑个人线路{{else}}新增个人线路{{end}}</h2>
+<section class="settings-section settings-stack">
+<div class="panel-head"><h2>{{if .ID}}编辑个人线路{{else}}新增个人线路{{end}}</h2></div>
 <form method="get" action="/me/lines" class="filters">
 {{if .ID}}<input type="hidden" name="edit" value="{{.ID}}">{{end}}
 <label>线路类型<select name="kind">
@@ -76,4 +78,5 @@
 </form>
 </section>{{end}}
 {{template "personal-relays" .}}
+</div>
 {{end}}

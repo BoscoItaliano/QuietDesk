@@ -1,6 +1,6 @@
 {{define "personal-relays"}}{{$page := .Data}}
-<section class="panel" id="personal-relays">
-<h2>自托管中继节点</h2>
+<section class="settings-section" id="personal-relays">
+<div class="panel-head"><h2>自托管中继节点</h2></div>
 {{if not $page.Relays.Allowed}}
 <p class="muted">当前账号不能配置自托管中继。</p>
 {{else}}
@@ -9,23 +9,22 @@
 {{else}}<p class="muted">已达到 8 个节点的上限。</p>{{end}}
 {{if not $page.Relays.Nodes}}<p>暂无自托管中继节点。</p>{{end}}
 {{end}}
-</section>
 {{if $page.Relays.Nodes}}<div class="table-wrap"><table>
-<thead><tr><th>名称</th><th>地址</th><th>证书</th><th>操作</th></tr></thead>
+<thead><tr><th>名称</th><th>地址</th><th>证书</th><th class="col-actions">操作</th></tr></thead>
 <tbody>{{range $page.Relays.Nodes}}<tr>
 <td>{{.Name}}</td><td><code>{{.Address}}</code></td>
 <td>{{if .CertSHA256}}<code>{{.CertSHA256}}</code>{{else}}系统信任{{end}}</td>
-<td><form method="post" action="/me/lines" class="inline">
+<td class="col-actions"><form method="post" action="/me/lines" class="inline justify-end">
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
 <input type="hidden" name="id" value="{{.ID}}">
 <a class="btn btn-sm" href="/me/lines?relay={{.ID}}#relay-form">编辑</a>
 <button class="btn btn-danger btn-sm" name="action" value="delete-relay" data-confirm="删除此自托管中继节点？">删除</button>
 </form></td>
 </tr>{{end}}</tbody>
-</table></div>{{end}}
+</table></div>{{end}}</section>
 {{with $page.RelayForm}}
-<section class="panel" id="relay-form">
-<h2>{{if .ID}}编辑自托管中继{{else}}新增自托管中继{{end}}</h2>
+<section class="settings-section settings-stack" id="relay-form">
+<div class="panel-head"><h2>{{if .ID}}编辑自托管中继{{else}}新增自托管中继{{end}}</h2></div>
 <form method="post" action="/me/lines" class="fields" autocomplete="off">
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
 {{if .ID}}<input type="hidden" name="id" value="{{.ID}}">{{end}}

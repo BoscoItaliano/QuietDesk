@@ -1,12 +1,12 @@
 {{define "oidc-forward"}}
-<div class="panel fields">
+<div class="settings-stack fields">
 <a id="oidc-provider-link" class="btn" href="{{.Data.URL}}" rel="noreferrer">前往 {{.Data.Name}}</a>
 <a href="{{if .Session}}/me/oidc{{else}}/login{{end}}">返回</a>
 </div>
 {{end}}
 
 {{define "oidc-confirm"}}{{$d := .Data}}
-<form method="post" action="{{if $d.Link}}/me{{end}}/oidc/confirm" class="panel fields"{{with $d.Challenge}} data-pow="login" data-proof-id="{{.ID}}" data-proof-salt="{{.Salt}}" data-proof-bits="{{.Bits}}"{{end}}>
+<form method="post" action="{{if $d.Link}}/me{{end}}/oidc/confirm" class="settings-stack fields"{{with $d.Challenge}} data-pow="login" data-proof-id="{{.ID}}" data-proof-salt="{{.Salt}}" data-proof-bits="{{.Bits}}"{{end}}>
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <input type="hidden" name="pow-id">
 <input type="hidden" name="pow-nonce">
@@ -26,15 +26,16 @@
 {{end}}
 
 {{define "oidc-settings"}}{{$d := .Data}}
+<div class="settings-stack">
 {{if $d.Providers}}
-<form method="post" action="/me/oidc/start" class="panel fields">
+<form method="post" action="/me/oidc/start" class="fields">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label>企业身份提供方<select name="provider">{{range $d.Providers}}<option value="{{.ID}}">{{.Name}}</option>{{end}}</select></label>
 <button class="btn btn-primary">关联企业账号</button>
 </form>
 {{end}}
 {{range $d.Links}}
-<form method="post" action="/me/oidc/unlink" class="panel fields">
+<form method="post" action="/me/oidc/unlink" class="linked-account">
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
 <input type="hidden" name="link" value="{{.ID}}">
 <p>{{.Organization}} · {{.Issuer}}</p>
@@ -42,11 +43,11 @@
 </form>
 {{else}}
 <p>当前账号还没有关联企业身份。</p>
-{{end}}
+{{end}}</div>
 {{end}}
 
 {{define "ldap-credentials"}}
-<form method="post" action="{{if .Session}}/me{{end}}/oidc/start" class="panel fields">
+<form method="post" action="{{if .Session}}/me{{end}}/oidc/start" class="settings-stack fields">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <input type="hidden" name="provider" value="{{.Data.ID}}">
 <input type="hidden" name="directory_attempt" value="1">
