@@ -15,6 +15,10 @@
 | [开机服务](../windows/app/src/win/unattended_service.rs) | 不持有连接。用自身令牌在物理控制台会话启动一个被控进程，进程退出或控制台会话更换时重新启动。 |
 | [被控进程](../windows/app/src/win/unattended.rs) | 捕获和输入线程跟随当前输入桌面，覆盖登录界面、锁屏和用户桌面。 |
 
+排障时，开机服务和被控进程的日志都在 `<安装目录>\UnattendedState\Local\QuietDesk\logs`，文件名分别为 `quietdesk-unattended-service*.log` 和 `quietdesk*.log`。管理员设置日志在调用者的 `%LOCALAPPDATA%\QuietDesk\logs\quietdesk-unattended-setup*.log`。被控进程拒绝启动时不写日志，服务记录退出码。41 表示非受管安装，42 表示非 LocalSystem，43 表示机器目录不可用。
+
+服务注册时设置失败恢复策略，每次启动时核对并修正。服务异常退出后，Windows 首次等待 5 秒重启，第二次等待 30 秒，此后每次等待 60 秒。连续 3600 秒无故障后重置计数。
+
 连接规则：
 
 - 只接受同账号设备，且必须提供无人值守密码。连接码、组织授权和需要本机确认的请求一律拒绝。

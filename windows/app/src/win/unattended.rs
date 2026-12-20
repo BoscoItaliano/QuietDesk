@@ -3,6 +3,7 @@
 //! Windows credentials are never stored or typed; Windows still signs the user in.
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::StationsAndDesktops::*;
 
@@ -107,10 +108,23 @@ pub(super) use crate::managed::unattended_state_directory as state_directory;
 /// Points this process at the machine profile. Call before any other thread starts.
 pub(super) fn enter_machine_profile() -> std::io::Result<()> {
     let root = state_directory().ok_or_else(|| std::io::Error::other("找不到受管安装目录"))?;
-    for (variable, name) in [("APPDATA", "Roaming"), ("LOCALAPPDATA", "Local")] {
-        let directory = root.join(name);
-        std::fs::create_dir_all(&directory)?;
-        // SAFETY: both entry points call this first, while the process has one thread.
+    // Only setup may create the ACL-protected root. Undo a partial first initialization.
+    let roaming = root.join("Roaming");
+    let local = root.join("Local");
+    let ensure = |path: &std::path::Path| match std::fs::create_dir(path) {
+        Ok(()) => Ok(true),
+        Err(_) if path.is_dir() => Ok(false),
+        Err(error) => Err(error),
+    };
+    let created = ensure(&roaming)?;
+    if let Err(error) = ensure(&local) {
+        if created {
+            let _ = std::fs::remove_dir(roaming);
+        }
+        return Err(error);
+    }
+    for (variable, directory) in [("APPDATA", roaming), ("LOCALAPPDATA", local)] {
+        // SAFETY: setup uses synchronous logging and neither entry point has started workers.
         unsafe { std::env::set_var(variable, directory) };
     }
     MACHINE_PROFILE.store(true, Ordering::Release);
@@ -132,17 +146,79 @@ fn is_local_system() -> bool {
     read.is_ok() && unsafe { IsWellKnownSid((*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid, WinLocalSystemSid) }.as_bool()
 }
 
+const NOT_MANAGED: u32 = 41;
+const NOT_SYSTEM: u32 = 42;
+const PROFILE_UNAVAILABLE: u32 = 43;
+
+pub(super) fn refusal(code: u32) -> Option<&'static str> {
+    match code {
+        NOT_MANAGED => Some("not a managed installation"),
+        NOT_SYSTEM => Some("not LocalSystem"),
+        PROFILE_UNAVAILABLE => Some("machine profile unavailable"),
+        _ => None,
+    }
+}
+
+#[test]
+fn refusal_codes() {
+    assert_eq!(refusal(41), Some("not a managed installation"));
+    assert_eq!(refusal(42), Some("not LocalSystem"));
+    assert_eq!(refusal(43), Some("machine profile unavailable"));
+    assert_eq!(refusal(0), None);
+    assert_eq!(refusal(1), None);
+}
+
 /// Runs the unattended host when the boot service started this process for it.
 pub fn run_host_if_requested() -> bool {
     if std::env::args().nth(1).as_deref() != Some(HOST) {
         return false;
     }
     // Only the service's SYSTEM token and the administrator-installed copy may serve sign-in screens.
-    if crate::managed::is_managed_app() && is_local_system() && enter_machine_profile().is_ok() {
-        activate();
-        host();
+    if !crate::managed::is_managed_app() {
+        std::process::exit(NOT_MANAGED as i32);
     }
+    if !is_local_system() {
+        std::process::exit(NOT_SYSTEM as i32);
+    }
+    if enter_machine_profile().is_err() {
+        std::process::exit(PROFILE_UNAVAILABLE as i32);
+    }
+    super::app::start_logging();
+    let mut session = 0;
+    match unsafe { windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(std::process::id(), &mut session) } {
+        Ok(()) => log::info!("unattended host session={session}"),
+        Err(error) => log::warn!("unattended host session unknown: {error}"),
+    }
+    if let Some(report) = super::crash_report::recent().filter(|r| matches!(r.kind, "panic" | "nativeCrash")) {
+        log::warn!(
+            "previous {} version={} build={} stage={} reason={} site={:?}",
+            report.kind,
+            report.version,
+            report.build,
+            report.stage,
+            report.reason,
+            report.site
+        );
+    }
+    activate();
+    host();
     true
+}
+
+fn changed_error(previous: &mut Option<String>, next: Option<String>) -> bool {
+    let changed = next.is_some() && *previous != next;
+    *previous = next;
+    changed
+}
+
+#[test]
+fn report_changes_and_recurrence_after_success() {
+    let mut last = None;
+    assert!(changed_error(&mut last, Some("key".into())));
+    assert!(!changed_error(&mut last, Some("key".into())));
+    assert!(changed_error(&mut last, Some("helper".into())));
+    assert!(!changed_error(&mut last, None));
+    assert!(changed_error(&mut last, Some("helper".into())));
 }
 
 fn host() {
@@ -151,21 +227,27 @@ fn host() {
     use super::settings::{Settings, local_device_id};
     use quietdesk_core::host::HostOptions;
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     let mut settings = Settings::load();
     let slot = AccountSlot::for_gui();
     slot.share_passwords().replace(&settings.share_passwords);
     let name = quietdesk_core::messages::device_display_name(&super::app::computer_name());
     let device = local_device_id();
+    let mut last_error = None;
     loop {
         // The account helper restores the sign-in an administrator enrolled; without one nothing is offered.
-        let started = settings.account_key().is_ok_and(|mut key| {
-            let started = slot.start(key, name.clone(), device).is_ok();
-            key.fill(0);
-            started
-        });
-        if started {
+        let failure = match settings.account_key() {
+            Err(error) => Some(format!("account storage key unavailable: {error}")),
+            Ok(mut key) => {
+                let account = slot.start(key, name.clone(), device);
+                key.fill(0);
+                account.err().map(|error| format!("account helper start failed: {} ({})", error.message, error.code))
+            }
+        };
+        if changed_error(&mut last_error, failure) {
+            log::warn!("unattended host: {}", last_error.as_deref().unwrap());
+        }
+        if last_error.is_none() {
             let options = HostOptions {
                 name: name.clone(),
                 device_id: device,
@@ -181,6 +263,7 @@ fn host() {
             let notify = move |notice: HostNotice| match notice {
                 HostNotice::Listening(listener) => {
                     if let Ok(address) = listener.local_addr() {
+                        log::info!("unattended host listening port={}", address.port());
                         account.share(ShareState { sharing: true, port: address.port(), udp: false, lan: super::ui::local_addresses() });
                     }
                 }
@@ -224,17 +307,32 @@ pub fn run_setup_if_requested() -> bool {
     if arguments.next().as_deref() != Some(SETUP) {
         return false;
     }
-    let result = if !crate::managed::is_managed_app() || !super::inject::is_process_elevated() {
-        Err("需要管理员权限和受管安装".into())
+    // No cleanup thread before enter_machine_profile changes the environment. Only
+    // this module logs setup events, never helper responses or request contents.
+    super::app::start_file_logging(super::app::local_logs(), "quietdesk-unattended-setup", concat!(module_path!(), "=info"), false);
+    let operation = arguments.next();
+    log::info!(
+        "unattended setup operation={}",
+        match operation.as_deref() {
+            Some(ENABLE) => ENABLE,
+            Some(DISABLE) => DISABLE,
+            _ => "unknown",
+        }
+    );
+    let result = if !crate::managed::is_managed_app() {
+        Err("not a managed installation")
+    } else if !super::inject::is_process_elevated() {
+        Err("administrator privileges required")
     } else {
-        match (arguments.next().as_deref(), arguments.next()) {
+        match (operation.as_deref(), arguments.next()) {
             (Some(ENABLE), Some(request)) => enable(std::path::Path::new(&request)),
             (Some(DISABLE), None) => disable(),
-            _ => Err("未知操作".into()),
+            _ => Err("invalid operation or arguments"),
         }
     };
-    if let Err(error) = &result {
-        log::error!("unattended setup failed: {error}");
+    match result {
+        Err(error) => log::error!("unattended setup failed: {error}"),
+        Ok(()) => log::info!("unattended setup succeeded"),
     }
     std::process::exit(i32::from(result.is_err()));
 }
@@ -258,74 +356,183 @@ fn create_private_directory(path: &std::path::Path) -> Outcome {
     }
 }
 
-fn enable(request: &std::path::Path) -> Outcome {
+// JSON errors may quote input and account messages can contain server-provided
+// text. Only include the account code when it matches the identifier format.
+fn setup_error(error: &(dyn std::error::Error + 'static)) -> String {
+    if let Some(error) = error.downcast_ref::<std::io::Error>() {
+        format!("I/O {:?} (OS code {:?})", error.kind(), error.raw_os_error())
+    } else if let Some(error) = error.downcast_ref::<windows_service::Error>() {
+        match error {
+            windows_service::Error::Winapi(error) => format!("service OS code {:?}", error.raw_os_error()),
+            _ => "service configuration error".into(),
+        }
+    } else if let Some(error) = error.downcast_ref::<windows::core::Error>() {
+        format!("Windows HRESULT {:#x}", error.code().0)
+    } else if let Some(error) = error.downcast_ref::<serde_json::Error>() {
+        format!("JSON {:?}", error.classify())
+    } else if let Some(error) = error.downcast_ref::<quietdesk_core::account::AccountBridgeError>() {
+        let code = &error.code;
+        if (1..=32).contains(&code.len()) && code.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'_') {
+            format!("account helper error ({code})")
+        } else {
+            "account helper error".into()
+        }
+    } else {
+        "local configuration error".into()
+    }
+}
+
+#[test]
+fn setup_does_not_log_dynamic_fields() {
+    let mut error = quietdesk_core::account::AccountBridgeError { code: "private-link".into(), message: "123456".into() };
+    assert_eq!(setup_error(&error), "account helper error");
+    for code in ["network", "not_started", "a", &"a".repeat(32)] {
+        error.code = code.into();
+        assert_eq!(setup_error(&error), format!("account helper error ({code})"));
+    }
+    for code in ["network2", &"a".repeat(33), "", "Network", "网络", "network\n"] {
+        error.code = code.into();
+        assert_eq!(setup_error(&error), "account helper error");
+    }
+    let json = serde_json::from_str::<Request>(r#"{"link":123456}"#).err().unwrap();
+    assert_eq!(setup_error(&json), "JSON Data");
+    assert!(!setup_error(&std::io::Error::other("secret")).contains("secret"));
+}
+
+fn step<T, E: Into<Box<dyn std::error::Error>>>(stage: &'static str, result: Result<T, E>) -> Result<T, &'static str> {
+    match result {
+        Ok(value) => {
+            log::info!("{stage} succeeded");
+            Ok(value)
+        }
+        Err(error) => {
+            log::warn!("{stage} failed: {}", setup_error(error.into().as_ref()));
+            Err(stage)
+        }
+    }
+}
+
+// The helper executable lives under the profile and can remain mapped briefly
+// after slot.stop(). Share one wait budget across cleanup and rollback.
+const CLEANUP_WAIT: Duration = Duration::from_secs(9);
+
+fn retry_cleanup(error: &std::io::Error, remaining: Duration) -> bool {
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, WIN32_ERROR};
+    remaining >= Duration::from_millis(100)
+        && matches!(
+            error.raw_os_error().map(|code| WIN32_ERROR(code as u32)),
+            Some(ERROR_ACCESS_DENIED | ERROR_DIR_NOT_EMPTY | ERROR_LOCK_VIOLATION | ERROR_SHARING_VIOLATION)
+        )
+}
+
+#[test]
+fn cleanup_only_retries_transient_windows_errors_with_time_left() {
+    for code in [5, 32, 33, 145] {
+        let error = std::io::Error::from_raw_os_error(code);
+        assert!(retry_cleanup(&error, Duration::from_millis(100)));
+        assert!(!retry_cleanup(&error, Duration::from_millis(99)));
+        assert!(!retry_cleanup(&error, Duration::ZERO));
+    }
+    for code in [2, 3, 87, 112] {
+        assert!(!retry_cleanup(&std::io::Error::from_raw_os_error(code), CLEANUP_WAIT));
+    }
+    assert!(!retry_cleanup(&std::io::Error::other("unknown"), CLEANUP_WAIT));
+}
+
+fn remove_machine_state(remaining: &mut Duration) -> Outcome {
+    let mut retries = 0;
+    let before = *remaining;
+    let result = crate::managed::remove_unattended_with_retry(|error| {
+        if !retry_cleanup(error, *remaining) {
+            return false;
+        }
+        let start = Instant::now();
+        std::thread::sleep(Duration::from_millis(100));
+        *remaining = remaining.saturating_sub(start.elapsed());
+        retries += 1;
+        true
+    });
+    if retries > 0 {
+        log::info!("machine directory cleanup retries={retries} waited_ms={}", (before - *remaining).as_millis());
+    }
+    result
+}
+
+fn enable(request: &std::path::Path) -> Result<(), &'static str> {
     use super::account::AccountSlot;
     use quietdesk_core::account::AccountBridge;
-    use std::time::{Duration, Instant};
 
     let bytes = std::fs::read(request);
-    let _ = std::fs::remove_file(request);
-    let Request { link, pin } = serde_json::from_slice(&bytes?)?;
-    crate::managed::remove_unattended()?;
-    create_private_directory(&state_directory().ok_or("找不到受管安装目录")?)?;
-    let enrolled = (|| -> Outcome {
-        enter_machine_profile()?;
+    let _ = step("delete request", std::fs::remove_file(request));
+    let Request { link, pin } = step("parse request JSON", serde_json::from_slice(&step("read request", bytes)?))?;
+    let mut remaining = CLEANUP_WAIT;
+    step("remove previous state", remove_machine_state(&mut remaining))?;
+    step("create machine directory", create_private_directory(&state_directory().ok_or("missing installation directory")?))?;
+    let enrolled = (|| -> Result<(), &'static str> {
+        step("open machine profile", enter_machine_profile())?;
         let mut settings = super::settings::Settings::load();
         let slot = AccountSlot::for_gui();
-        let mut key = settings.account_key()?;
+        let mut key = step("obtain account storage key", settings.account_key())?;
         let name = quietdesk_core::messages::device_display_name(&super::app::computer_name());
         let account = slot.start(key, name, super::settings::local_device_id());
         key.fill(0);
-        let account = account?;
-        let enrolled = (|| -> Outcome {
-            account.request("account.login.link", serde_json::json!({ "link": link }))?;
+        let account = step("start account helper", account)?;
+        let enrolled = (|| -> Result<(), &'static str> {
+            step("account enrollment request", account.request("account.login.link", serde_json::json!({ "link": link })))?;
             let deadline = Instant::now() + Duration::from_secs(60);
             let member = loop {
                 if let Some(member) = account.snapshot().and_then(|state| state.membership()) {
                     break member;
                 }
                 if Instant::now() >= deadline {
-                    return Err("账号登记未在预期时间内完成".into());
+                    return Err("account enrollment timed out");
                 }
                 std::thread::sleep(Duration::from_millis(250));
             };
             // The password replaces the local confirmation nobody is present to give.
-            account.request("account.settings.set", serde_json::json!({ "accountDirect": true, "confirmAccountDirect": false }))?;
+            log::info!("account enrollment succeeded");
+            step(
+                "configure direct access",
+                account.request("account.settings.set", serde_json::json!({ "accountDirect": true, "confirmAccountDirect": false })),
+            )?;
             let sealed = super::share_password::seal(&pin, &super::share_password::scope(&member)).ok_or("无法保存无人值守密码")?;
             settings.share_passwords = [(super::share_password::scope(&member), sealed)].into_iter().collect();
-            Ok(settings.save()?)
+            step("save password verifier", settings.save())
         })();
         if enrolled.is_err() {
-            let _ = account.request("account.logout", serde_json::json!({}));
+            let _ = step("account logout", account.request("account.logout", serde_json::json!({})));
         }
         slot.stop();
         enrolled
     })();
-    let installed = enrolled.and_then(|()| Ok(crate::managed::allow_secure_attention()?)).and_then(|()| super::unattended_service::install());
+    let installed = enrolled
+        .and_then(|()| step("allow service Ctrl+Alt+Del", crate::managed::allow_secure_attention()))
+        .and_then(|()| step("register and start service", super::unattended_service::install()));
     if installed.is_err() {
-        let _ = crate::managed::remove_unattended();
+        let _ = step("rollback machine state", remove_machine_state(&mut remaining));
     }
     installed
 }
 
-fn disable() -> Outcome {
+fn disable() -> Result<(), &'static str> {
     use quietdesk_core::account::AccountBridge;
     // Stop the host first; only one helper may hold the machine sign-in.
-    let stopped = crate::managed::pause_unattended()?;
-    if state_directory().is_some_and(|state| state.is_dir()) && enter_machine_profile().is_ok() {
+    let stopped = step("stop service", crate::managed::pause_unattended())?;
+    if state_directory().is_some_and(|state| state.is_dir()) && step("open machine profile", enter_machine_profile()).is_ok() {
         let slot = super::account::AccountSlot::for_gui();
-        if let Ok(mut key) = super::settings::Settings::load().account_key() {
+        if let Ok(mut key) = step("obtain account storage key", super::settings::Settings::load().account_key()) {
             let name = quietdesk_core::messages::device_display_name(&super::app::computer_name());
             // Removing the device from the account is best effort; the local sign-in is deleted either way.
-            if let Ok(account) = slot.start(key, name, super::settings::local_device_id()) {
-                let _ = account.request("account.logout", serde_json::json!({}));
+            if let Ok(account) = step("start account helper", slot.start(key, name, super::settings::local_device_id())) {
+                let _ = step("account logout", account.request("account.logout", serde_json::json!({})));
             }
             key.fill(0);
             slot.stop();
         }
     }
     std::mem::forget(stopped);
-    crate::managed::remove_unattended()
+    let mut remaining = CLEANUP_WAIT;
+    step("remove service and machine state", remove_machine_state(&mut remaining))
 }
 
 fn run_elevated(window: windows::Win32::Foundation::HWND, parameters: &str) -> bool {
