@@ -9,8 +9,8 @@
     <input type="hidden" name="csrf" value="{{$.CSRF}}">
     <input type="hidden" name="id" value="{{.ID}}">
     <div><div>请求 {{.ID}}</div><div>设备 {{.Machine}}</div><div>{{if eq .Reason "connectivity"}}连接排查{{else}}协助查看{{end}} · {{if eq .State "pending"}}待确认{{else if eq .State "approved"}}已批准{{else if eq .State "rejected"}}已拒绝{{else}}已撤销{{end}}</div></div>
-    {{if eq .State "pending"}}<button name="action" value="approved">批准继续沟通</button><button class="secondary" name="action" value="rejected">拒绝</button>{{end}}
-    {{if eq .State "approved"}}<button class="secondary" name="action" value="revoked">撤销批准</button>{{end}}
+    {{if eq .State "pending"}}<button class="btn" name="action" value="approved">批准继续沟通</button><button class="btn" name="action" value="rejected">拒绝</button>{{end}}
+    {{if eq .State "approved"}}<button class="btn btn-danger" name="action" value="revoked">撤销批准</button>{{end}}
   </form>
   {{else}}<p>当前没有协助请求。</p>{{end}}
 </section>
@@ -29,14 +29,14 @@
       <label class="checkbox"><input type="checkbox" name="scope" value="assist:read">查询请求状态</label>
       <label class="checkbox"><input type="checkbox" name="scope" value="assist:revoke">撤销请求</label>
     </fieldset>
-    <button name="action" value="issue">签发令牌</button>
+    <button class="btn btn-primary" name="action" value="issue">签发令牌</button>
   </form>
   {{range $d.Keys}}
   <form method="post" action="{{$d.Path}}" class="action-row">
     <input type="hidden" name="csrf" value="{{$.CSRF}}">
     <input type="hidden" name="id" value="{{.ID}}">
     <span>设备 {{.Machine}} · {{.Scopes}} · 到期（Unix 秒）{{.ExpiresAt}}</span>
-    <button class="secondary" name="action" value="revoke-key">撤销令牌</button>
+    <button class="btn btn-danger" name="action" value="revoke-key">撤销令牌</button>
   </form>
   {{end}}
 </section>

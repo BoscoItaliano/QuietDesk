@@ -1,8 +1,59 @@
 "use strict";
 
+// Native popovers keep links and POST actions accessible without scripting.
+for (const trigger of document.querySelectorAll("[popovertarget]")) {
+  const menu = document.getElementById(trigger.getAttribute("popovertarget"));
+  const place = () => {
+    const box = trigger.getBoundingClientRect();
+    const top = box.bottom + 4 + menu.offsetHeight <= innerHeight - 8
+      ? box.bottom + 4 : box.top - menu.offsetHeight - 4;
+    menu.style.top = Math.max(8, top) + "px";
+    menu.style.left = Math.max(8, Math.min(box.left, innerWidth - menu.offsetWidth - 8)) + "px";
+    menu.style.margin = "0";
+  };
+  menu.addEventListener("beforetoggle", event => {
+    if (event.newState === "open") requestAnimationFrame(place);
+  });
+  menu.addEventListener("toggle", event => {
+    const open = event.newState === "open";
+    if (open) {
+      addEventListener("resize", place);
+      addEventListener("scroll", place, true);
+    } else {
+      removeEventListener("resize", place);
+      removeEventListener("scroll", place, true);
+      if (document.activeElement === document.body || menu.contains(document.activeElement)) trigger.focus();
+    }
+  });
+  const navigate = event => {
+    if (!["ArrowDown", "ArrowUp"].includes(event.key) || !menu.showPopover) return;
+    event.preventDefault();
+    if (!menu.matches(":popover-open")) menu.showPopover();
+    const items = [...menu.querySelectorAll("a[href],button:enabled")];
+    const index = items.indexOf(event.target);
+    const next = event.key === "ArrowDown" ? index + 1 : (index < 0 ? -1 : index - 1);
+    items[(next + items.length) % items.length]?.focus();
+  };
+  trigger.addEventListener("keydown", navigate);
+  menu.addEventListener("keydown", navigate);
+}
+
+for (const button of document.querySelectorAll("[data-dismiss]")) {
+  button.addEventListener("click", () => button.closest("dialog").close());
+}
+const confirmation = document.getElementById("confirmation");
 for (const button of document.querySelectorAll("[data-confirm]")) {
   button.addEventListener("click", event => {
-    if (!window.confirm(button.dataset.confirm)) event.preventDefault();
+    event.preventDefault();
+    button.focus();
+    confirmation.querySelector("p").textContent = button.dataset.confirm;
+    const accept = confirmation.querySelector(".dialog-actions button:last-child");
+    accept.className = button.classList.contains("btn-danger") ? "btn btn-destructive" : "btn btn-primary";
+    accept.onclick = () => {
+      confirmation.close();
+      button.form.requestSubmit(button);
+    };
+    confirmation.showModal();
   });
 }
 for (const form of document.querySelectorAll("[data-auto-submit]")) form.requestSubmit();
@@ -103,7 +154,7 @@ for (const button of document.querySelectorAll("[data-copy]")) {
 for (const button of document.querySelectorAll("[data-open-enrollment]")) {
   const dialog = document.getElementById(button.dataset.openEnrollment);
   if (!(dialog instanceof HTMLDialogElement)) continue;
-  button.addEventListener("click", () => dialog.showModal());
+  button.addEventListener("click", () => { button.focus(); dialog.showModal(); });
   dialog.querySelector("[data-close-enrollment]").addEventListener("click", () => dialog.close());
 }
 
@@ -221,54 +272,70 @@ if (shell) {
   const toggle = shell.querySelector("[data-rail-toggle]");
   const stage = shell.querySelector(".workspace-stage");
   const rail = shell.querySelector(".rail");
-  const compact = window.matchMedia("(max-width: 980px)");
-  const showRail = open => {
+  const compact = matchMedia("(width < 1024px)");
+  const key = "quietdesk.railCollapsed";
+  let collapsed = document.documentElement.classList.contains("collapsed");
+  const update = (open = false) => {
     const modal = compact.matches && open;
-    toggle.setAttribute("aria-expanded", String(open));
-    rail.hidden = !open;
     stage.inert = modal;
     shell.classList.toggle("rail-open", modal);
+    document.documentElement.classList.toggle("collapsed", collapsed);
+    toggle.setAttribute("aria-expanded", String(compact.matches ? modal : !collapsed));
     if (modal) rail.querySelector(".rail-close").focus();
   };
-  toggle.hidden = false;
-  shell.classList.add("with-toggle");
-  showRail(!compact.matches);
-  compact.addEventListener("change", () => showRail(!compact.matches));
-  toggle.addEventListener("click", () => showRail(rail.hidden));
+  update();
+  compact.addEventListener("change", () => update());
+  toggle.addEventListener("click", () => {
+    if (compact.matches) return update(true);
+    collapsed = !collapsed;
+    try { localStorage.setItem(key, collapsed ? "1" : "0"); } catch {}
+    update();
+  });
   const closeRail = () => {
-    showRail(false);
+    update();
     toggle.focus();
   };
-  for (const close of shell.querySelectorAll("[data-rail-close]")) {
-    close.addEventListener("click", closeRail);
-  }
-
-  const search = rail.querySelector(".nav-search input");
-  if (search) {
-    const groups = rail.querySelectorAll(".nav-group");
-    const empty = rail.querySelector(".nav-empty");
-    search.parentElement.hidden = false;
-    search.addEventListener("input", () => {
-      const term = search.value.trim().toLowerCase();
-      for (const group of groups) {
-        for (const link of group.querySelectorAll("a")) {
-          link.hidden = !link.textContent.toLowerCase().includes(term);
-        }
-        group.hidden = !group.querySelector("a:not([hidden])");
-      }
-      empty.hidden = !!rail.querySelector(".nav-group:not([hidden])");
-    });
-    search.addEventListener("keydown", event => {
-      if (event.key === "Enter" && !event.isComposing && search.value.trim()) {
-        rail.querySelector(".nav-group a:not([hidden])")?.click();
-      }
-    });
-  }
+  for (const close of shell.querySelectorAll("[data-rail-close]")) close.addEventListener("click", closeRail);
   rail.addEventListener("keydown", event => {
-    if (event.key !== "Escape" || event.isComposing || !compact.matches) return;
-    if (event.target === search && search.value) return;
-    closeRail();
+    if (event.key === "Escape" && !event.isComposing && compact.matches &&
+        !rail.querySelector(":popover-open")) closeRail();
   });
+
+  const commands = document.getElementById("commands");
+  if (commands) {
+    const trigger = shell.querySelector(".search-trigger");
+    const input = commands.querySelector("input");
+    const results = commands.querySelector("nav");
+    for (const link of rail.querySelectorAll(".nav-group a")) results.append(link.cloneNode(true));
+    const filter = () => {
+      const term = input.value.trim().toLowerCase();
+      for (const link of results.children) link.hidden = !link.textContent.toLowerCase().includes(term);
+      commands.querySelector("p").hidden = !!results.querySelector("a:not([hidden])");
+    };
+    const open = () => {
+      input.value = "";
+      filter();
+      trigger.focus();
+      commands.showModal();
+    };
+    if (/Mac|iPhone|iPad/.test(navigator.platform)) trigger.querySelector("kbd").textContent = "⌘ K";
+    trigger.addEventListener("click", open);
+    input.addEventListener("input", filter);
+    input.addEventListener("keydown", event => {
+      if (event.key === "Escape" && !event.isComposing) {
+        event.preventDefault();
+        commands.close();
+      }
+      if (event.key === "Enter" && !event.isComposing) results.querySelector("a:not([hidden])")?.click();
+    });
+    document.addEventListener("keydown", event => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k" && !event.isComposing &&
+          !stage.inert && !document.querySelector("dialog[open]")) {
+        event.preventDefault();
+        open();
+      }
+    });
+  }
 }
 
 // Reuse the rendered column names on narrow screens. No JS keeps a scrollable table.

@@ -23,7 +23,7 @@
     <label>开始时间（UTC）<input type="datetime-local" name="start" required></label>
     <label>结束时间（UTC）<input type="datetime-local" name="end" required></label>
     <label><input type="checkbox" name="confirmed" value="yes" required> 我已核对发行来源、签名、版本与恢复要求。</label>
-    <div class="form-actions"><button name="action" value="approve">批准计划</button></div>
+    <div class="form-actions"><button class="btn btn-primary" name="action" value="approve">批准计划</button></div>
   </form>
   {{else}}<p>暂无通过设备入组登记且已分组的 Windows 设备。</p>{{end}}
 </section>
@@ -45,8 +45,8 @@
     {{template "organization-fields" $.CSRF}}
     <input type="hidden" name="rollout" value="{{.ID}}">
     <input type="hidden" name="wave" value="{{.Wave}}">
-    {{if .HasNext}}<button name="action" value="advance">放行下一批</button>{{end}}
-    <button class="secondary" name="action" value="stop" data-confirm="停止放行尚未开始的安装？">停止计划</button>
+    {{if .HasNext}}<button class="btn" name="action" value="advance">放行下一批</button>{{end}}
+    <button class="btn btn-danger" name="action" value="stop" data-confirm="停止放行尚未开始的安装？">停止计划</button>
   </form>
   {{end}}
 </section>

@@ -16,7 +16,7 @@
     <input type="hidden" name="id" value="{{organizationMutation}}">
     <label>HTTPS 接收地址<input name="endpoint" type="url" maxlength="2048" required></label>
     <label>事件范围<select name="scope"><option value="audit:export">授权审计（SIEM）</option><option value="helpdesk:signal">服务台建单信号</option></select></label>
-    <button name="action" value="create">创建订阅</button>
+    <button class="btn btn-primary" name="action" value="create">创建订阅</button>
   </form>
 </section>
 {{with $d.Selected}}{{if .ID}}
@@ -32,8 +32,8 @@
     <input type="hidden" name="csrf" value="{{$.CSRF}}">
     <input type="hidden" name="id" value="{{.ID}}">
     <input type="hidden" name="kid" value="{{.KeyID}}">
-    <button class="secondary" name="action" value="rotate">轮换签名密钥</button>
-    <button class="secondary" name="action" value="revoke">撤销订阅</button>
+    <button class="btn" name="action" value="rotate">轮换签名密钥</button>
+    <button class="btn btn-danger" name="action" value="revoke">撤销订阅</button>
   </form>
   {{end}}
   <div class="table-wrap"><table>
@@ -46,7 +46,7 @@
         <input type="hidden" name="id" value="{{$d.Selected.ID}}">
         <input type="hidden" name="audit" value="{{.AuditID}}">
         <input type="hidden" name="replays" value="{{.Replays}}">
-        <button class="secondary" name="action" value="replay">重放</button>
+        <button class="btn" name="action" value="replay">重放</button>
       </form>
       {{end}}
     </td></tr>

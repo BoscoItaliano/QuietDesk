@@ -21,11 +21,11 @@
   <form method="post" action="{{$h.Path}}" class="action-row">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     {{if $h.Enabled}}
-    <button class="secondary" name="action" value="disable" data-confirm="停用健康上报并删除当前资产与健康数据？">停用并删除数据</button>
-    {{if $h.Quiet}}<button class="secondary" name="action" value="resume">结束静默</button>
-    {{else}}<button class="secondary" name="action" value="quiet">静默健康与上下线通知 1 小时</button>{{end}}
+    <button class="btn btn-danger" name="action" value="disable" data-confirm="停用健康上报并删除当前资产与健康数据？">停用并删除数据</button>
+    {{if $h.Quiet}}<button class="btn" name="action" value="resume">结束静默</button>
+    {{else}}<button class="btn" name="action" value="quiet">静默健康与上下线通知 1 小时</button>{{end}}
     <a href="{{$h.Path}}&amp;format=csv">导出该设备 CSV</a>
-    {{else}}<button name="action" value="enable">启用资产与健康上报</button>{{end}}
+    {{else}}<button class="btn btn-primary" name="action" value="enable">启用资产与健康上报</button>{{end}}
   </form>
 </section>
 {{end}}

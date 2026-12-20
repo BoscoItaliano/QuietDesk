@@ -1,6 +1,6 @@
 {{define "oidc-forward"}}
 <div class="panel fields">
-<a id="oidc-provider-link" class="btn-secondary" href="{{.Data.URL}}" rel="noreferrer">前往 {{.Data.Name}}</a>
+<a id="oidc-provider-link" class="btn" href="{{.Data.URL}}" rel="noreferrer">前往 {{.Data.Name}}</a>
 <a href="{{if .Session}}/me/oidc{{else}}/login{{end}}">返回</a>
 </div>
 {{end}}
@@ -20,7 +20,7 @@
 <input name="totp" autocomplete="one-time-code" {{if not $d.Link}}required{{end}}></label>
 {{end}}
 <span data-proof-status class="muted" role="status"></span>
-<button>{{if $d.Link}}确认关联{{else}}继续登录{{end}}</button>
+<button class="btn btn-primary">{{if $d.Link}}确认关联{{else}}继续登录{{end}}</button>
 <a href="{{if $d.Link}}/me/oidc{{else}}/login{{end}}">返回</a>
 </form>
 {{end}}
@@ -30,7 +30,7 @@
 <form method="post" action="/me/oidc/start" class="panel fields">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label>企业身份提供方<select name="provider">{{range $d.Providers}}<option value="{{.ID}}">{{.Name}}</option>{{end}}</select></label>
-<button>关联企业账号</button>
+<button class="btn btn-primary">关联企业账号</button>
 </form>
 {{end}}
 {{range $d.Links}}
@@ -38,7 +38,7 @@
 <input type="hidden" name="csrf" value="{{$.CSRF}}">
 <input type="hidden" name="link" value="{{.ID}}">
 <p>{{.Organization}} · {{.Issuer}}</p>
-<button>解除关联并退出该方式建立的会话</button>
+<button class="btn btn-danger">解除关联并退出该方式建立的会话</button>
 </form>
 {{else}}
 <p>当前账号还没有关联企业身份。</p>
@@ -53,7 +53,7 @@
 <p>目录提供方　{{.Data.Name}}</p>
 <label>目录用户名<input name="directory_username" autocomplete="username" maxlength="255" required></label>
 <label>目录密码<input name="directory_password" type="password" autocomplete="current-password" maxlength="1024" required></label>
-<button>验证目录账号</button>
+<button class="btn btn-primary">验证目录账号</button>
 <a href="{{if .Session}}/me/oidc{{else}}/login{{end}}">返回</a>
 </form>
 {{end}}

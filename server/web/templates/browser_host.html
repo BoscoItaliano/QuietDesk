@@ -9,7 +9,7 @@
         <option value="zh-CN" lang="zh-CN" {{if eq $locale.Choice "zh-CN"}}selected{{end}}>简体中文</option>
       </select>
     </label>
-    <button type="submit">{{$locale.Text "language"}}</button>
+    <button class="btn" type="submit">{{$locale.Text "language"}}</button>
   </form>
   {{if .Data.Token}}
   <p>{{$locale.Text "ticket_instructions"}}</p>
@@ -25,9 +25,9 @@
       <input type="hidden" name="csrf" value="{{$.CSRF}}">
       <input type="hidden" name="route" value="{{.Route}}">
       {{if .Issued}}
-      <button name="action" value="revoke">{{$locale.Text "revoke"}}</button>
+      <button class="btn btn-danger" name="action" value="revoke">{{$locale.Text "revoke"}}</button>
       {{else}}
-      <button name="action" value="grant">{{$locale.Text "grant"}}</button>
+      <button class="btn btn-primary" name="action" value="grant">{{$locale.Text "grant"}}</button>
       {{end}}
     </form>
   </article>

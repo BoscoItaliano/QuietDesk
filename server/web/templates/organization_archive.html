@@ -15,7 +15,7 @@
     {{template "organization-fields" $.CSRF}}
     <input type="hidden" name="source" value="{{.Source}}">
     <label>同一组织、由这两位参与者处理的开放工单编号<input name="ticket" required maxlength="36"></label>
-    <button name="action" value="confirm">确认摘录并关联工单</button>
+    <button class="btn btn-primary" name="action" value="confirm">确认摘录并关联工单</button>
   </form>
   {{else}}
   <h2>组织事件归档</h2>
@@ -34,12 +34,12 @@
       {{template "organization-fields" $.CSRF}}
       <input type="hidden" name="source" value="{{.Source}}">
       {{if .Participant}}
-        {{if and (eq .State "pending") (not .Approved)}}<button name="action" value="approve">同意归档此事件</button>{{end}}
-        <button class="secondary" name="action" value="revoke"{{if .Approved}} data-confirm="撤回同意并清除归档和工单引用？"{{end}}>{{if .Approved}}撤回同意并清除归档{{else}}拒绝归档{{end}}</button>
+        {{if and (eq .State "pending") (not .Approved)}}<button class="btn btn-primary" name="action" value="approve">同意归档此事件</button>{{end}}
+        <button class="btn btn-danger" name="action" value="revoke"{{if .Approved}} data-confirm="撤回同意并清除归档和工单引用？"{{end}}>{{if .Approved}}撤回同意并清除归档{{else}}拒绝归档{{end}}</button>
       {{end}}
       {{if and $d.Manage (eq .State "archived")}}
-      <button class="danger" name="action" value="delete" data-confirm="删除此归档和工单引用？">删除归档</button>
-      {{if .Ticket}}<button class="secondary" name="action" value="unlink">取消工单关联</button>{{end}}
+      <button class="btn btn-danger" name="action" value="delete" data-confirm="删除此归档和工单引用？">删除归档</button>
+      {{if .Ticket}}<button class="btn btn-danger" name="action" value="unlink">取消工单关联</button>{{end}}
       {{end}}
     </form>
   </section>

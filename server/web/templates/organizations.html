@@ -6,7 +6,7 @@
 {{define "organizations"}}
 {{$d := .Data}}
 {{if .Problem}}
-<section class="panel"><a class="btn-secondary" href="{{$d.Back}}">返回组织管理</a></section>
+<section class="panel"><a class="btn" href="{{$d.Back}}">返回组织管理</a></section>
 {{else if $d.Activity}}
 {{template "organization-activity" .}}
 {{else if $d.Access}}
@@ -28,12 +28,12 @@
   <p>将邀请码私下发给要邀请的成员。邀请码在 24 小时内有效，可供一个账号使用。</p>
   <label>组织邀请码<input type="text" readonly value="{{$d.InviteCode}}" spellcheck="false"></label>
   {{end}}
-  <div class="form-actions"><a class="btn-secondary" href="{{$d.Back}}">返回邀请列表</a></div>
+  <div class="form-actions"><a class="btn" href="{{$d.Back}}">返回邀请列表</a></div>
 </section>
 {{else if $d.Organization}}
 {{$org := $d.Organization}}
 <section class="panel">
-  <nav class="action-row" aria-label="组织管理">
+  <nav class="section-jumps" aria-label="组织管理">
     <a href="/me/organizations">我的组织</a>
     <a href="{{organizationURL $org.ID "machines" "" ""}}"{{if eq $d.View "machines"}} aria-current="page"{{end}}>设备</a>
     <a href="{{organizationURL $org.ID "groups" "" ""}}"{{if eq $d.View "groups"}} aria-current="page"{{end}}>设备组</a>
@@ -52,19 +52,19 @@
 </section>
 {{if eq $d.View "machines"}}
 <section class="panel">
-  <div class="panel-head"><h2>组织设备</h2><a class="btn-secondary" href="{{organizationURL $org.ID "personal-machines" "" ""}}">加入自己的设备</a></div>
+  <div class="panel-head"><h2>组织设备</h2><a class="btn" href="{{organizationURL $org.ID "personal-machines" "" ""}}">加入自己的设备</a></div>
   <div class="table-wrap"><table>
     <thead><tr><th scope="col">设备</th><th scope="col">设备组</th><th scope="col">操作</th></tr></thead>
     <tbody>{{range $d.Entries}}<tr>
       <td><strong>{{.Name}}</strong>{{if not .Active}} <span class="muted">持有账号未启用</span>{{end}}</td>
       <td>{{if .GroupName}}{{.GroupName}}{{else}}未分组{{end}}</td>
       <td><div class="action-row">
-        {{if $org.Role.Manages}}<a href="{{organizationURL $org.ID "groups" "" .ID}}" aria-label="更改 {{.Name}} 的设备组">更改组</a>{{end}}
-        {{if and $org.Role.Manages .Active}}<a href="{{organizationURL $org.ID "health" "" .ID}}" aria-label="查看 {{.Name}} 的资产与健康">资产与健康</a>{{end}}
+        {{if $org.Role.Manages}}<a class="btn btn-sm" href="{{organizationURL $org.ID "groups" "" .ID}}" aria-label="更改 {{.Name}} 的设备组">更改组</a>{{end}}
+        {{if and $org.Role.Manages .Active}}<a class="btn btn-sm" href="{{organizationURL $org.ID "health" "" .ID}}" aria-label="查看 {{.Name}} 的资产与健康">资产与健康</a>{{end}}
         {{if or $org.Role.Manages (eq .Custodian $d.Actor)}}
         <form method="post" class="inline">{{template "organization-fields" $.CSRF}}
           <input type="hidden" name="target" value="{{.ID}}">
-          <button class="secondary btn-sm" name="action" value="release-machine" data-confirm="将此设备移出组织？">移出组织</button>
+          <button class="btn btn-sm" name="action" value="release-machine" data-confirm="将此设备移出组织？">移出组织</button>
         </form>{{end}}
       </div></td>
     </tr>{{else}}<tr><td colspan="3" class="empty-cell">暂无组织设备</td></tr>{{end}}</tbody>
@@ -78,7 +78,7 @@
   <tbody>{{range $d.Entries}}<tr><td>{{.Name}}</td><td>
     <form method="post" class="inline">{{template "organization-fields" $.CSRF}}
       <input type="hidden" name="target" value="{{.ID}}">
-      <button name="action" value="assign-machine" aria-label="将 {{.Name}} 加入组织">加入组织</button>
+      <button class="btn" name="action" value="assign-machine" aria-label="将 {{.Name}} 加入组织">加入组织</button>
     </form>
   </td></tr>{{else}}<tr><td colspan="2" class="empty-cell">暂无可加入的设备</td></tr>{{end}}</tbody></table></div>
 </section>
@@ -88,14 +88,14 @@
   <div class="panel-head"><h2>为设备选择组</h2><a href="{{organizationURL $org.ID "machines" "" ""}}">取消</a></div>
   <form method="post" class="inline">{{template "organization-fields" $.CSRF}}
     <input type="hidden" name="target" value="{{$d.MoveTarget}}">
-    <button class="secondary" name="action" value="move-machine">设为未分组</button>
+    <button class="btn" name="action" value="move-machine">设为未分组</button>
   </form>
   {{else}}
   <div class="panel-head"><h2>设备组</h2></div>
   {{if $org.Role.Manages}}
   <form method="post" class="fields">{{template "organization-fields" $.CSRF}}
     <label>新设备组名称<input name="name" maxlength="80" required></label>
-    <div class="form-actions"><button name="action" value="create-group">创建设备组</button></div>
+    <div class="form-actions"><button class="btn btn-primary" name="action" value="create-group">创建设备组</button></div>
   </form>
   {{end}}{{end}}
   <div class="table-wrap"><table><thead><tr><th scope="col">设备组</th>{{if $org.Role.Manages}}<th scope="col">操作</th>{{end}}</tr></thead>
@@ -105,7 +105,7 @@
     <form method="post" class="inline">{{template "organization-fields" $.CSRF}}
       <input type="hidden" name="target" value="{{$d.MoveTarget}}">
       <input type="hidden" name="group" value="{{.ID}}">
-      <button name="action" value="move-machine" aria-label="移到 {{.Name}}">移到此组</button>
+      <button class="btn" name="action" value="move-machine" aria-label="移到 {{.Name}}">移到此组</button>
     </form>
     {{else}}
     <div class="action-row">
@@ -113,11 +113,11 @@
       <form method="post" class="inline">{{template "organization-fields" $.CSRF}}
         <input type="hidden" name="target" value="{{.ID}}">
         <label>组名称<input name="name" value="{{.Name}}" maxlength="80" required></label>
-        <button class="secondary btn-sm" name="action" value="rename-group">保存名称</button>
+        <button class="btn btn-sm" name="action" value="rename-group">保存名称</button>
       </form>
       <form method="post" class="inline">{{template "organization-fields" $.CSRF}}
         <input type="hidden" name="target" value="{{.ID}}">
-        <button class="danger btn-sm" name="action" value="delete-group" data-confirm="删除此组？组内设备将保留在组织内，设为未分组。">删除组</button>
+        <button class="btn btn-danger btn-sm" name="action" value="delete-group" data-confirm="删除此组？组内设备将保留在组织内，设为未分组。">删除组</button>
       </form>
     </div>
     {{end}}
@@ -138,16 +138,16 @@
         <form method="post" class="inline">{{template "organization-fields" $.CSRF}}
           <input type="hidden" name="target" value="{{.ID}}">
           <input type="hidden" name="role" value="{{if eq .Role "admin"}}member{{else}}admin{{end}}">
-          <button class="secondary btn-sm" name="action" value="set-role">{{if eq .Role "admin"}}设为成员{{else}}设为管理员{{end}}</button>
+          <button class="btn btn-sm" name="action" value="set-role">{{if eq .Role "admin"}}设为成员{{else}}设为管理员{{end}}</button>
         </form>
         {{if .Active}}<form method="post" class="inline">{{template "organization-fields" $.CSRF}}
           <input type="hidden" name="target" value="{{.ID}}">
-          <button class="secondary btn-sm" name="action" value="transfer" data-confirm="将组织所有权移交给 {{.Name}}？移交后你将成为组织管理员。">移交所有权</button>
+          <button class="btn btn-sm" name="action" value="transfer" data-confirm="将组织所有权移交给 {{.Name}}？移交后你将成为组织管理员。">移交所有权</button>
         </form>{{end}}{{end}}
         {{if or (eq $org.Role "owner") (eq .Role "member")}}
         <form method="post" class="inline">{{template "organization-fields" $.CSRF}}
           <input type="hidden" name="target" value="{{.ID}}">
-          <button class="danger btn-sm" name="action" value="remove-member" data-confirm="移除 {{.Name}}？该成员的设备也会离开组织。">移除成员</button>
+          <button class="btn btn-danger btn-sm" name="action" value="remove-member" data-confirm="移除 {{.Name}}？该成员的设备也会离开组织。">移除成员</button>
         </form>{{end}}
       </div>{{end}}
     </td>{{end}}
@@ -156,7 +156,7 @@
     <p class="muted">所有者退出前，须先向一名已启用的成员移交所有权。</p>
   {{else}}
     <form method="post" class="form-actions">{{template "organization-fields" $.CSRF}}
-      <button class="danger" name="action" value="leave" data-confirm="退出此组织？你加入的设备也会离开组织。">退出组织</button>
+      <button class="btn btn-danger" name="action" value="leave" data-confirm="退出此组织？你加入的设备也会离开组织。">退出组织</button>
     </form>
   {{end}}
 </section>
@@ -165,7 +165,7 @@
   <h2>组织名称</h2>
   <form method="post" class="fields">{{template "organization-fields" $.CSRF}}
     <label>名称<input name="name" value="{{$org.Name}}" maxlength="80" required></label>
-    <div class="form-actions"><button name="action" value="rename">保存名称</button></div>
+    <div class="form-actions"><button class="btn btn-primary" name="action" value="rename">保存名称</button></div>
   </form>
 </section>{{end}}
 {{else if eq $d.View "deployment"}}
@@ -177,7 +177,7 @@
     <label>设备持有成员 ID<input name="target" required minlength="36" maxlength="36"></label>
     <label>可登记设备数<input name="uses" type="number" min="1" max="1000" value="1" required></label>
     <label>有效分钟数<input name="minutes" type="number" min="1" max="1440" value="30" required></label>
-    <div class="form-actions"><button name="action" value="issue-deployment-invite">生成设备入组邀请</button></div>
+    <div class="form-actions"><button class="btn btn-primary" name="action" value="issue-deployment-invite">生成设备入组邀请</button></div>
   </form>
   <div class="table-wrap"><table>
     <thead><tr><th scope="col">邀请 ID</th><th scope="col">设备组</th><th scope="col">持有账号</th><th scope="col">剩余次数</th><th scope="col">截止及状态</th><th scope="col">操作</th></tr></thead>
@@ -186,7 +186,7 @@
       <td>{{formatTime .ExpiresAt}} · {{if eq .Status "open"}}可用{{else if eq .Status "used"}}已用完{{else if eq .Status "revoked"}}已撤销{{else}}已过期{{end}}</td>
       <td>{{if eq .Status "open"}}<form method="post" class="inline">{{template "organization-fields" $.CSRF}}
         <input type="hidden" name="target" value="{{.ID}}">
-        <button class="danger btn-sm" name="action" value="revoke-deployment-invite" data-confirm="撤销此设备入组邀请？">撤销</button>
+        <button class="btn btn-danger btn-sm" name="action" value="revoke-deployment-invite" data-confirm="撤销此设备入组邀请？">撤销</button>
       </form>{{end}}</td>
     </tr>{{else}}<tr><td colspan="6" class="empty-cell">暂无设备入组邀请</td></tr>{{end}}</tbody>
   </table></div>
@@ -196,14 +196,14 @@
   <div class="panel-head"><h2>组织邀请</h2>
   <form method="post" class="inline">{{template "organization-fields" $.CSRF}}
     <input type="hidden" name="code" value="{{organizationToken}}">
-    <button name="action" value="issue-invite">生成邀请码</button>
+    <button class="btn btn-primary" name="action" value="issue-invite">生成邀请码</button>
   </form></div>
   <div class="table-wrap"><table><thead><tr><th scope="col">截止时间</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead>
   <tbody>{{range $d.Entries}}<tr><td>{{formatTime .ExpiresAt}}</td>
     <td>{{if eq .Status "open"}}可用{{else if eq .Status "used"}}已使用{{else if eq .Status "revoked"}}已撤销{{else}}已过期{{end}}</td>
     <td>{{if eq .Status "open"}}<form method="post" class="inline">{{template "organization-fields" $.CSRF}}
       <input type="hidden" name="target" value="{{.ID}}">
-      <button class="danger btn-sm" name="action" value="revoke-invite" data-confirm="撤销此邀请码？">撤销</button>
+      <button class="btn btn-danger btn-sm" name="action" value="revoke-invite" data-confirm="撤销此邀请码？">撤销</button>
     </form>{{end}}</td>
   </tr>{{else}}<tr><td colspan="3" class="empty-cell">暂无邀请</td></tr>{{end}}</tbody></table></div>
 </section>
@@ -221,18 +221,18 @@
     <h2>创建组织</h2>
     <form method="post" class="fields">{{template "organization-fields" $.CSRF}}
       <label>组织名称<input name="name" maxlength="80" required></label>
-      <div class="form-actions"><button name="action" value="create">创建组织</button></div>
+      <div class="form-actions"><button class="btn btn-primary" name="action" value="create">创建组织</button></div>
     </form>
   </section>
   <section class="panel">
     <h2>加入组织</h2>
     <form method="post" class="fields">{{template "organization-fields" $.CSRF}}
       <label>组织邀请码<input name="code" minlength="43" maxlength="43" autocomplete="off" spellcheck="false" required></label>
-      <div class="form-actions"><button name="action" value="accept">加入组织</button></div>
+      <div class="form-actions"><button class="btn btn-primary" name="action" value="accept">加入组织</button></div>
     </form>
   </section>
 </div>
 {{end}}
 {{end}}
-{{if $d.NextURL}}<div class="form-actions"><a class="btn-secondary" href="{{$d.NextURL}}">下一页</a></div>{{end}}
+{{if $d.NextURL}}<div class="form-actions"><a class="btn" href="{{$d.NextURL}}">下一页</a></div>{{end}}
 {{end}}
