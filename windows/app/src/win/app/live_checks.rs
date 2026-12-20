@@ -2,6 +2,7 @@
 //! The test pair shares one process and uses a fresh in-memory key. No
 //! clipboard exchange, account or saved device identity. Input tests also
 //! require a second explicit opt-in and a dedicated foreground window.
+mod cadence;
 pub(super) mod input;
 pub(super) mod window;
 use super::{Frame, HostNotice, ViewerSink, network_runtime, run_viewer, serve_host_with_account};
@@ -115,13 +116,23 @@ fn listen_with_control(
     send: &mpsc::UnboundedSender<Signal>,
     allow_control: bool,
 ) -> (mpsc::UnboundedSender<HostCommand>, tokio::task::JoinHandle<()>) {
+    listen_with_settings(port, key, send, allow_control, SETTINGS)
+}
+
+fn listen_with_settings(
+    port: u16,
+    key: PairingKey,
+    send: &mpsc::UnboundedSender<Signal>,
+    allow_control: bool,
+    settings: StreamSettings,
+) -> (mpsc::UnboundedSender<HostCommand>, tokio::task::JoinHandle<()>) {
     let options = HostOptions {
         name: "QuietDesk loopback".into(),
         device_id: None,
         allow_control,
         clipboard: false,
-        preferred: SETTINGS,
-        limit: SETTINGS,
+        preferred: settings,
+        limit: settings,
         modifiers: MacModifierMapping::CommandAsControl,
         preferred_display: None,
     };

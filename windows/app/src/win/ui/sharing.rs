@@ -139,13 +139,17 @@ impl Main {
 
     pub(super) fn start_listener(&mut self, key: Option<PairingKey>) {
         let port = self.settings.port;
+        let quality = self.settings.quality_limit();
+        #[cfg(test)]
+        let quality =
+            if std::env::var("QUIETDESK_CADENCE_HOST").as_deref() == Ok("1") { quietdesk_core::messages::StreamSettings::new(1280, 60, 8) } else { quality };
         let options = HostOptions {
             name: computer_name(),
             device_id: self.local_identity.as_ref().map(|device| device.id),
             allow_control: self.settings.allow_control,
             clipboard: self.settings.clipboard,
-            preferred: self.settings.quality_limit(),
-            limit: self.settings.quality_limit(),
+            preferred: quality,
+            limit: quality,
             modifiers: self.settings.mac_modifiers,
             preferred_display: self.settings.shared_display,
         };

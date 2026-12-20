@@ -50,6 +50,8 @@ pub(super) struct VideoStats {
     source: &'static str,
     capture: Stage,
     waited: Duration,
+    wake: Stage,
+    wake_max: Option<Duration>,
     changed: u64,
     desktop_images: u64,
     desktop_coalesced: u64,
@@ -73,6 +75,8 @@ impl VideoStats {
             source,
             capture: Stage::default(),
             waited: Duration::ZERO,
+            wake: Stage::default(),
+            wake_max: None,
             changed: 0,
             desktop_images: 0,
             desktop_coalesced: 0,
@@ -82,6 +86,14 @@ impl VideoStats {
             repeats: 0,
             queued: 0,
             dropped: 0,
+        }
+    }
+
+    pub(super) fn timed_out(&mut self, requested: Duration, elapsed: Duration) {
+        if !requested.is_zero() {
+            let late = elapsed.saturating_sub(requested);
+            self.wake.record(late);
+            self.wake_max = self.wake_max.max(Some(late));
         }
     }
 
@@ -112,14 +124,14 @@ impl VideoStats {
         }
     }
 
-    pub(super) fn report_if_due(&mut self, now: Instant, source: &'static str) {
+    pub(super) fn report_if_due(&mut self, now: Instant, source: &'static str, target_fps: i64) {
         let window = now.duration_since(self.started);
         if window < Duration::from_secs(1) {
             return;
         }
         let cpu = process_cpu_ticks();
         log::info!(
-            "host video stats window_ms={} source={} capture_calls={} changed={} dxgi_acquired_images={} dxgi_coalesced={} convert_calls={} encode_calls={} gpu_inputs={} repeats={} output={} queued={} dropped={} capture_avg_ms={} capture_wait_avg_ms={} capture_work_avg_ms={} convert_avg_ms={} encode_avg_ms={} process_cpu_ms_per_s={}",
+            "host video stats window_ms={} source={} capture_calls={} changed={} dxgi_acquired_images={} dxgi_coalesced={} convert_calls={} encode_calls={} gpu_inputs={} repeats={} output={} queued={} dropped={} capture_avg_ms={} capture_wait_avg_ms={} capture_work_avg_ms={} convert_avg_ms={} encode_avg_ms={} process_cpu_ms_per_s={} target_fps={} wake_calls={} wake_late_avg_ms={} wake_late_max_ms={}",
             window.as_millis(),
             self.source,
             self.capture.calls,
@@ -139,6 +151,10 @@ impl VideoStats {
             decimal(self.convert.avg_ms()),
             decimal(self.encode.avg_ms()),
             decimal(cpu_ms_per_second(self.cpu, cpu, window)),
+            target_fps,
+            self.wake.calls,
+            decimal(self.wake.avg_ms()),
+            decimal(self.wake_max.map(|d| d.as_secs_f64() * 1000.0)),
         );
         *self = Self::start(now, source, cpu);
     }
@@ -166,6 +182,17 @@ mod tests {
         assert_eq!(mean_ms(stats.capture.elapsed - stats.waited, stats.capture.calls), Some(3.0));
         assert_eq!((stats.convert.avg_ms(), stats.encode.avg_ms()), (Some(4.0), Some(5.0)));
         assert_eq!((stats.changed, stats.repeats, stats.queued, stats.dropped), (1, 1, 1, 2));
+    }
+
+    #[test]
+    fn wake_lateness_excludes_polls_and_clamps_early_timeouts() {
+        let mut stats = VideoStats::start(Instant::now(), "dxgi", None);
+        let ms = Duration::from_millis;
+        stats.timed_out(Duration::ZERO, ms(10));
+        assert_eq!((stats.wake.avg_ms(), stats.wake_max), (None, None));
+        stats.timed_out(ms(2), ms(1));
+        stats.timed_out(ms(2), ms(6));
+        assert_eq!((stats.wake.calls, stats.wake.avg_ms(), stats.wake_max), (2, Some(2.0), Some(ms(4))));
     }
 
     #[test]

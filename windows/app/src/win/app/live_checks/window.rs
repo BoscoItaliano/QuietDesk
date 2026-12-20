@@ -39,6 +39,10 @@ pub(super) struct WindowHost {
 
 impl WindowHost {
     pub(super) fn launch(key: &PairingKey) -> Self {
+        Self::launch_profile(key, false)
+    }
+
+    pub(super) fn launch_profile(key: &PairingKey, cadence: bool) -> Self {
         let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
         let root = std::env::temp_dir().join(format!("qd-preview-host-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
@@ -46,11 +50,12 @@ impl WindowHost {
         std::fs::create_dir_all(&profile).unwrap();
         std::fs::create_dir(root.join("LOCALAPPDATA")).unwrap();
         let data = serde_json::json!({"port":port,"hostCode":settings::protect(&key.code()).unwrap(),
-            "allowControl":true,"clipboard":false,"autoCheckUpdates":false,"autoInstallUpdates":false});
+            "allowControl":!cadence,"clipboard":false,"autoCheckUpdates":false,"autoInstallUpdates":false});
         std::fs::write(profile.join("settings.json"), serde_json::to_vec(&data).unwrap()).unwrap();
         let child = Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", "win::app::isolated_remote_window_host", "--test-threads=1"])
             .env(CHILD, &root)
+            .env("QUIETDESK_CADENCE_HOST", if cadence { "1" } else { "0" })
             .env("APPDATA", root.join("APPDATA"))
             .env("LOCALAPPDATA", root.join("LOCALAPPDATA"))
             .stdout(Stdio::null())
@@ -78,6 +83,37 @@ impl WindowHost {
             sleep(Duration::from_millis(100));
         }
         host
+    }
+
+    pub(super) fn stats(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        for file in std::fs::read_dir(self.root.join("LOCALAPPDATA/QuietDesk/logs")).unwrap() {
+            let path = file.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "log") {
+                let bytes = std::fs::read(path).unwrap();
+                let text = String::from_utf8_lossy(&bytes);
+                // Ignore a partial line while the child is still writing.
+                let text = text.rsplit_once('\n').map_or("", |(complete, _)| complete);
+                lines.extend(text.lines().filter(|line| line.contains("host video stats ")).map(str::to_owned));
+            }
+        }
+        lines
+    }
+
+    pub(super) fn minimize(&mut self) {
+        self.send(WM_SYSCOMMAND, SC_MINIMIZE as usize);
+        self.assert_background();
+    }
+
+    pub(super) fn assert_background(&self) {
+        unsafe extern "system" fn visit(hwnd: HWND, param: LPARAM) -> windows::core::BOOL {
+            let mut pid = 0;
+            unsafe {
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                (pid != param.0 as u32 || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool()).into()
+            }
+        }
+        unsafe { EnumWindows(Some(visit), LPARAM(self.child.id() as isize)) }.expect("host still has a visible window");
     }
 
     fn running(&mut self) {

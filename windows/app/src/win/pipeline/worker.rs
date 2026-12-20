@@ -65,6 +65,16 @@ pub(super) fn run(commands: Receiver<Command>, preferred: Option<u32>, lost: imp
     while !worker.stop.load(Ordering::Acquire) {
         let wait = worker.next_wake(Instant::now());
         let command = match wait {
+            Some(wait) if !wait.is_zero() => {
+                let start = Instant::now();
+                let result = commands.recv_timeout(wait);
+                if matches!(result, Err(RecvTimeoutError::Timeout))
+                    && let Some(stats) = worker.stream.as_mut().and_then(|stream| stream.stats.as_mut())
+                {
+                    stats.timed_out(wait, start.elapsed());
+                }
+                result
+            }
             Some(wait) => commands.recv_timeout(wait),
             None => commands.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
@@ -434,7 +444,7 @@ impl Worker {
         }
         let stream = self.stream.as_mut().ok_or_else(stopped)?;
         let now = Instant::now();
-        stream.stats.get_or_insert_with(|| VideoStats::new(now, screen.backend())).report_if_due(now, screen.backend());
+        stream.stats.get_or_insert_with(|| VideoStats::new(now, screen.backend())).report_if_due(now, screen.backend(), stream.settings.frames_per_second);
         let _encoding = Stage::Encode.enter();
         match stream.poll(&mut self.frames, &mut self.hardware) {
             Ok(true) => {}
