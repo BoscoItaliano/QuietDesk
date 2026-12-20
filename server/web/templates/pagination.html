@@ -1,7 +1,7 @@
 {{define "pagination"}}
 <nav class="pagination" aria-label="{{.Label}}">
   <span>{{.Summary}}</span>
-  {{if .Filters}}
+  {{if ne .Filters nil}}
   <form method="get" class="inline">
     {{range $key, $values := .Filters}}{{with index $values 0}}<input type="hidden" name="{{$key}}" value="{{.}}">{{end}}{{end}}
     <label>每页行数<select name="size">
@@ -15,7 +15,7 @@
   {{else}}
   <label>每页行数<select disabled><option>{{.Size}}</option></select></label>
   {{end}}
-  <span>第 {{.Page}} / {{.Pages}} 页</span>
+  <span>第 {{.Page}}{{if .Pages}} / {{.Pages}}{{end}} 页</span>
   <div class="action-row">
     {{if .First}}<a class="btn btn-icon btn-sm" aria-label="首页" href="{{.First}}">{{template "icon-first"}}</a>
     {{else}}<span class="btn btn-icon btn-sm" aria-disabled="true" aria-label="首页">{{template "icon-first"}}</span>{{end}}

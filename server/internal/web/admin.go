@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/csv"
@@ -408,10 +409,26 @@ type auditItem struct {
 	At                                      int64
 	Kind, Actor, Action, Target, IP, Detail string
 }
+
+func (i auditItem) PrettyDetail() string {
+	var out bytes.Buffer
+	if err := json.Indent(&out, []byte(i.Detail), "", "  "); err != nil {
+		return i.Detail
+	}
+	return out.String()
+}
+
 type auditPage struct {
 	Items                             []auditItem
 	Query, Actor, Account, Device, IP string
-	More                              bool
+	Pager                             pagination
+}
+
+func (p *auditPage) paginate() {
+	p.Pager.finishLog("/admin/audit", len(p.Items), url.Values{
+		"q": {p.Query}, "actor": {p.Actor}, "account": {p.Account}, "device": {p.Device}, "ip": {p.IP},
+	})
+	p.Items = p.Items[:min(len(p.Items), p.Pager.Size)]
 }
 
 func spreadsheetCell(value string) string {
@@ -426,10 +443,11 @@ func (w *Web) auditPage(response http.ResponseWriter, request *http.Request, ses
 	query := request.URL.Query()
 	data := auditPage{Query: strings.TrimSpace(query.Get("q")), Actor: strings.TrimSpace(query.Get("actor")),
 		Account: strings.TrimSpace(query.Get("account")), Device: strings.TrimSpace(query.Get("device")), IP: strings.TrimSpace(query.Get("ip"))}
-	limit := 251
+	limit, offset := 10000, 0
 	export := query.Get("format") == "csv"
-	if export {
-		limit = 10000
+	if !export {
+		data.Pager = pageRequest(query)
+		limit, offset = data.Pager.Size+1, data.Pager.offset()
 	}
 	rows, err := w.DB.QueryContext(request.Context(), `SELECT at,actor_kind,actor_id,action,target,ip,detail_json FROM audit
 		WHERE (?1='' OR instr(action,?1)>0) AND (?2='' OR actor_id=?2)
@@ -440,7 +458,7 @@ func (w *Web) auditPage(response http.ResponseWriter, request *http.Request, ses
 			OR (action LIKE 'abuse.report.%' AND EXISTS(SELECT 1 FROM reports r WHERE r.id=audit.target
 				AND (r.reporter_device=?4 OR r.target_device=?4))))
 		AND (?5='' OR ip=?5 OR target=?5)
-		ORDER BY at DESC,id DESC LIMIT ?6`, data.Query, data.Actor, data.Account, data.Device, data.IP, limit)
+		ORDER BY at DESC,id DESC LIMIT ?6 OFFSET ?7`, data.Query, data.Actor, data.Account, data.Device, data.IP, limit, offset)
 	if err != nil {
 		w.fail(response, request, session, err)
 		return
@@ -473,10 +491,7 @@ func (w *Web) auditPage(response http.ResponseWriter, request *http.Request, ses
 		writer.Flush()
 		return
 	}
-	if len(data.Items) == limit {
-		data.More = true
-		data.Items = data.Items[:len(data.Items)-1]
-	}
+	data.paginate()
 	w.render(response, request, http.StatusOK, Page{Title: "审计记录", View: "audit", Session: session, Data: data})
 }
 

@@ -185,17 +185,17 @@
 <label>至（UTC）<input name="to" type="date" value="{{$d.To}}"></label>
 <label>结果<select name="result"><option value="">全部结果</option>{{range $d.Results}}<option value="{{.Value}}"{{if eq .Value $d.Result}} selected{{end}}>{{.Label}}</option>{{end}}</select></label>
 <div class="filter-actions"><button class="btn">查询</button>{{if or $d.Account $d.Device $d.From $d.To $d.Result}}<a class="btn btn-ghost" href="/admin/sessions">重置</a>{{end}}</div></form>{{end}}
-{{if $d.Admin}}<section class="panel record-panel"><div class="panel-head"><h2>会话记录</h2></div>{{end}}
+<section class="session-log record-panel" aria-label="会话记录">
 <div class="table-wrap" tabindex="0" role="region" aria-label="会话记录"><table><thead><tr>{{if $d.Admin}}<th>主控</th><th>被控</th>{{else}}<th>本方角色</th><th>对端设备 ID</th>{{end}}
 <th>申请时间</th><th>线路</th><th class="numeric">时长</th><th>状态</th><th>结果</th>{{if $d.Admin}}<th class="col-actions">操作</th>{{end}}</tr></thead>
 <tbody>{{range $d.Rows}}<tr>{{if $d.Admin}}<td><strong>{{.Viewer}}</strong><small class="mono">{{nid .ViewerNID}}</small></td><td><strong>{{.Host}}</strong><small class="mono">{{nid .HostNID}}</small></td>{{else}}
 <td>{{.Direction}}</td><td class="mono">{{nid .CounterpartNID}}</td>{{end}}
-<td class="nowrap">{{formatTime .Created}}{{if .Ended}}<small>结束 {{formatTime .Ended}}</small>{{end}}</td>
+<td class="mono nowrap">{{formatTime .Created}}{{if .Ended}}<small>结束 {{formatTime .Ended}}</small>{{end}}</td>
 <td class="nowrap">{{if .Route}}<span class="badge {{if eq .Route "平台中继"}}badge-info{{else}}badge-neutral{{end}}">{{.Route}}</span>{{else}}—{{end}}</td><td class="nowrap mono numeric">{{if .Duration}}{{.Duration}}{{else}}—{{end}}</td>
 <td><span class="badge status-dot {{if eq .Status "连接中"}}badge-ok{{else if eq .Status "已结束"}}badge-neutral{{else}}badge-warn{{end}}">{{.Status}}</span></td>
 <td>{{if .Result}}<span class="badge {{if eq .Result "成功"}}badge-ok{{else if eq .Result "管理员结束"}}badge-neutral{{else if eq .Result "超时"}}badge-warn{{else}}badge-danger{{end}}">{{.Result}}</span>{{else}}—{{end}}</td>{{if $d.Admin}}<td class="col-actions">{{if .CanEnd}}<form method="post" class="inline justify-end">
 <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
 <button class="btn btn-danger btn-sm" name="action" value="end" data-confirm="结束此会话并撤销其临时互通授权？">结束会话</button></form>{{end}}</td>{{end}}
-</tr>{{else}}<tr><td colspan="{{if $d.Admin}}8{{else}}7{{end}}" class="empty-cell">没有匹配的连接记录</td></tr>{{end}}</tbody></table></div>{{if $d.Admin}}</section>{{end}}
-{{if $d.More}}<p class="muted">仅显示前 250 条记录。</p>{{end}}
+</tr>{{else}}<tr><td colspan="{{if $d.Admin}}8{{else}}7{{end}}" class="empty-cell">没有匹配的连接记录</td></tr>{{end}}</tbody></table></div></section>
+{{template "pagination" $d.Pager}}
 {{end}}

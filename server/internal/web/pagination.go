@@ -2,6 +2,7 @@ package web
 
 import (
 	"fmt"
+	"math"
 	"net/url"
 	"strconv"
 )
@@ -27,7 +28,13 @@ func pageRequest(query url.Values) pagination {
 	return pagination{Page: page, Size: size}
 }
 
-func (p pagination) offset() int { return (p.Page - 1) * p.Size }
+func (p pagination) offset() int {
+	// Very large untrusted page numbers must not wrap back to earlier rows.
+	if p.Page-1 > math.MaxInt/p.Size {
+		return math.MaxInt
+	}
+	return (p.Page - 1) * p.Size
+}
 
 func (p *pagination) finish(path, unit string, total int, filters url.Values) {
 	p.Total = total
@@ -37,7 +44,16 @@ func (p *pagination) finish(path, unit string, total int, filters url.Values) {
 	p.Label = "列表分页"
 	p.Filters = filters
 	query := p.query()
-	p.links(path, query)
+	p.links(path, query, p.Page < p.Pages)
+}
+
+// Logs have no total (Pages == 0). The extra row only indicates whether
+// there is another page. Out-of-range requests keep their original page.
+func (p *pagination) finishLog(path string, fetched int, filters url.Values) {
+	p.Summary = fmt.Sprintf("本页 %d 条", min(fetched, p.Size))
+	p.Label = "日志分页"
+	p.Filters = filters
+	p.links(path, p.query(), fetched > p.Size)
 }
 
 func (p pagination) query() url.Values {
@@ -50,7 +66,7 @@ func (p pagination) query() url.Values {
 	return q
 }
 
-func (p *pagination) links(path string, query url.Values) {
+func (p *pagination) links(path string, query url.Values, more bool) {
 	link := func(page int) string {
 		query.Set("page", strconv.Itoa(page))
 		return path + "?" + query.Encode()
@@ -58,15 +74,18 @@ func (p *pagination) links(path string, query url.Values) {
 	if p.Page > 1 {
 		p.First, p.Previous = link(1), link(p.Page-1)
 	}
-	if p.Page < p.Pages {
-		p.Next, p.Last = link(p.Page+1), link(p.Pages)
+	if more {
+		p.Next = link(p.Page + 1)
+		if p.Pages > 0 {
+			p.Last = link(p.Pages)
+		}
 	}
 }
 
 // Traffic has fixed-size pages and exposes only the current page's row count.
 func (t trafficPage) Pagination() pagination {
 	p := pagination{Page: t.Page, Pages: t.Pages, Size: 50, Label: "统计分页", Summary: fmt.Sprintf("本页 %d 条", len(t.Rows))}
-	p.links("/admin/traffic", url.Values{"group": {t.Group}, "days": {strconv.Itoa(t.Days)}, "account": {t.Account}, "node": {t.Node}})
+	p.links("/admin/traffic", url.Values{"group": {t.Group}, "days": {strconv.Itoa(t.Days)}, "account": {t.Account}, "node": {t.Node}}, p.Page < p.Pages)
 	p.Previous, p.Next = t.Previous, t.Next
 	return p
 }

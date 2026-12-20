@@ -370,7 +370,7 @@ if (shell) {
 }
 
 // Reuse the rendered column names on narrow screens. No JS keeps a scrollable table.
-for (const table of document.querySelectorAll(".admin-shell .record-panel table")) {
+for (const table of document.querySelectorAll(".admin-shell .record-panel table, .session-log table")) {
   const headers = table.tHead?.rows[0]?.cells;
   if (!headers || !table.tBodies.length) continue;
   for (const row of table.tBodies[0].rows) {
