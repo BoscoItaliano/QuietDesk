@@ -54,6 +54,7 @@ impl ViewerSink for View {
 
     fn event(&self, event: ViewerEvent) {
         let signal = match event {
+            ViewerEvent::Cursor(state) => return cadence::INDEPENDENT.store(state.enabled, std::sync::atomic::Ordering::Relaxed),
             ViewerEvent::MediaCommitted(id) => Signal::Committed(id),
             ViewerEvent::Stream { stream, error: None } => Signal::Settings(stream.settings),
             ViewerEvent::Stream { error: Some(error), .. } => Signal::Failure(error),

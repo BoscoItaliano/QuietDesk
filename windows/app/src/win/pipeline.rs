@@ -259,7 +259,11 @@ impl Stream {
     }
 
     fn video_wait(&self, now: Instant) -> Duration {
-        let mut wait = if self.can_capture() { self.cadence.wait(now) } else { Duration::from_millis(2) };
+        let wait = if self.can_capture() { self.cadence.wait(now) } else { Duration::from_millis(2) };
+        self.limit_encoder_wait(wait)
+    }
+
+    fn limit_encoder_wait(&self, mut wait: Duration) -> Duration {
         if let Encoder::Hardware(hardware) = &self.encoder
             && (hardware.encoder.pending() != 0 || !hardware.encoder.can_submit())
         {
@@ -463,14 +467,7 @@ struct CaptureSubscription {
 }
 
 impl CaptureSubscription {
-    fn sample(&mut self, screen: &mut ScreenCapture, waited: &mut Duration, interval: Duration) -> Result<(Option<Arc<CapturedPixels>>, bool)> {
-        // An exclusive viewer keeps the native GPU path. When multiple encoders are active,
-        // viewers copy the current raw picture and perform conversion outside the capture lock.
-        if Arc::strong_count(&self.surface) == 1 {
-            *self.surface.latest.lock().unwrap() = CaptureLatest::default();
-            let shared = self.seen.take().is_some();
-            return if shared { screen.refresh_local_picture(waited) } else { screen.grab_timed(0, waited) }.map(|changed| (None, changed));
-        }
+    fn sample_shared(&mut self, screen: &mut ScreenCapture, waited: &mut Duration, interval: Duration) -> Result<(Option<Arc<CapturedPixels>>, bool)> {
         screen.disable_gpu_capture()?;
         let mut latest = self.surface.latest.lock().unwrap();
         let now = Instant::now();
