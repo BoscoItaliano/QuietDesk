@@ -9,22 +9,20 @@
 
 {{define "helpdesk"}}
 {{$d := .Data}}
-<section class="panel">
-  <nav class="action-row" aria-label="服务台">
+<nav class="section-jumps org-nav" aria-label="服务台">
     <a href="/me/organizations/{{$d.Organization.ID}}/booking">排班与预约</a>
     <a href="{{organizationURL $d.Organization.ID "machines" "" ""}}">{{$d.Organization.Name}}</a>
-    <a href="{{$d.Base}}{{$d.Suffix}}"{{if not $d.Ticket}} aria-current="page"{{end}}>工单队列</a>
-  </nav>
-</section>
+    <a href="{{$d.Base}}{{$d.Suffix}}"{{if not $d.Ticket}} aria-current="page"{{end}}>工单队列</a>{{if $d.Ticket}}<span aria-current="page">服务台</span>{{end}}
+</nav>
 {{with $d.Ticket}}
-<section class="panel">
+<section class="org-section settings-section settings-stack">
   <h2>{{.Subject}}</h2>
   {{if and $d.Organization.Role.Manages (eq .State "open")}}<a href="/me/organizations/{{$d.Organization.ID}}/booking?ticket={{.ID}}">安排此工单的预约</a>{{end}}
   <dl>
-    <dt>工单号</dt><dd><code>{{.ID}}</code></dd>
-    <dt>状态</dt><dd>{{template "helpdesk-state" .State}}</dd>
-    <dt>技术员</dt><dd>{{if .TechnicianName}}{{.TechnicianName}}{{else}}未分配{{end}}</dd>
-    <dt>解决期限</dt><dd>{{$d.DateTime .Due}}{{if .Overdue}} · 已逾期{{end}}</dd>
+    <dt>工单号</dt><dd class="org-id"><input class="copy-source" id="ticket-id" aria-label="工单号" readonly value="{{.ID}}">{{template "org-copy" "ticket-id"}}</dd>
+    <dt>状态</dt><dd><span class="badge badge-neutral">{{template "helpdesk-state" .State}}</span></dd>
+    <dt>技术员</dt><dd>{{if .TechnicianName}}{{.TechnicianName}}{{else}}<span class="badge badge-neutral">未分配</span>{{end}}</dd>
+    <dt>解决期限</dt><dd>{{$d.DateTime .Due}}{{if .Overdue}} · <span class="badge badge-danger">已逾期</span>{{end}}</dd>
     <dt>关闭时间</dt><dd>{{$d.DateTime .Closed}}</dd>
     <dt>累计协助时长</dt><dd>{{.ServiceSeconds}} 秒</dd>
     {{if .Rating}}<dt>评价</dt><dd>{{.Rating}} / 5</dd>{{end}}
@@ -39,14 +37,19 @@
     <p>邀请已关联。请把受助设备上的邀请码私下发给当前技术员，并在受助设备上确认。</p>
   {{end}}
   <div class="action-row">
-    {{if $d.CanClaim}}<form method="post">{{template "helpdesk-fields" $}}<button class="btn" name="action" value="claim">领取工单</button></form>{{end}}
-    {{if $d.CanClose}}<form method="post">{{template "helpdesk-fields" $}}<button class="btn" name="action" value="close">关闭工单</button></form>{{end}}
-    {{if $d.CanCancel}}<form method="post">{{template "helpdesk-fields" $}}<button class="btn btn-danger" name="action" value="cancel" data-confirm="取消工单并撤销协助授权？">取消工单</button></form>{{end}}
+    {{$more := and $d.CanClaim $d.CanClose $d.CanCancel}}
+    {{if $more}}<button type="button" class="btn btn-ghost btn-icon btn-sm" popovertarget="ticket-actions" aria-label="工单操作">{{template "icon-more"}}</button>
+        <div class="menu" popover id="ticket-actions">{{end}}
+    {{if $d.CanClaim}}<form method="post">{{template "helpdesk-fields" $}}<button class="{{if $more}}menu-item{{else}}btn btn-sm{{end}}" name="action" value="claim">领取工单</button></form>{{end}}
+    {{if $d.CanClose}}<form method="post">{{template "helpdesk-fields" $}}<button class="{{if $more}}menu-item{{else}}btn btn-sm{{end}}" name="action" value="close">关闭工单</button></form>{{end}}
+    {{if $more}}<hr>{{end}}
+    {{if $d.CanCancel}}<form method="post">{{template "helpdesk-fields" $}}<button class="{{if $more}}menu-danger{{else}}btn btn-sm btn-danger{{end}}" name="action" value="cancel" data-confirm="取消工单并撤销协助授权？">取消工单</button></form>{{end}}
     {{if $d.CanReopen}}<form method="post">{{template "helpdesk-fields" $}}<button class="btn" name="action" value="reopen">重开工单</button></form>{{end}}
+    {{if $more}}</div>{{end}}
   </div>
 </section>
 {{if $d.CanLink}}
-<section class="panel">
+<section class="org-section settings-section settings-stack">
   <h2>关联临时协助</h2>
   <p>先在受助设备生成邀请。工单分配后，请把邀请码私下发给技术员。技术员在客户端输入邀请码后，受助设备会要求现场确认。</p>
   <form method="post" class="fields">{{template "helpdesk-fields" $}}
@@ -56,7 +59,7 @@
 </section>
 {{end}}
 {{if $d.CanTransfer}}
-<section class="panel">
+<section class="org-section settings-section settings-stack">
   <h2>分配给技术员</h2>
   <form method="post" class="fields">{{template "helpdesk-fields" $}}
     <label>组织成员登录用户名<input name="technician" maxlength="128" required autocomplete="off" spellcheck="false"></label>
@@ -65,7 +68,7 @@
 </section>
 {{end}}
 {{if $d.CanRate}}
-<section class="panel">
+<section class="org-section settings-section settings-stack">
   <h2>评价服务</h2>
   <form method="post" class="fields">{{template "helpdesk-fields" $}}
     <label>满意度<select name="rating" required><option value="">请选择</option><option value="5">5 · 很满意</option><option value="4">4 · 满意</option><option value="3">3 · 一般</option><option value="2">2 · 不满意</option><option value="1">1 · 很不满意</option></select></label>
@@ -74,26 +77,26 @@
 </section>
 {{end}}
 {{if $d.Attempts}}
-<section class="panel">
+<section class="org-section record-panel">
   <h2>最近的协助会话</h2>
   <div class="table-wrap"><table>
     <thead><tr><th scope="col">邀请编号</th><th scope="col">会话编号</th><th scope="col">状态</th><th scope="col">关联时间</th><th scope="col">开始时间</th><th scope="col">结束时间</th></tr></thead>
-    <tbody>{{range $d.Attempts}}<tr><td><code>{{.Invite}}</code></td><td>{{if .Session}}<code>{{.Session}}</code>{{else}}—{{end}}</td><td>{{$d.SessionState .State}}</td><td>{{$d.DateTime .Linked}}</td><td>{{$d.DateTime .Active}}</td><td>{{$d.DateTime .Ended}}</td></tr>{{end}}</tbody>
+    <tbody>{{range $d.Attempts}}<tr><td><code>{{.Invite}}</code></td><td>{{if .Session}}<code>{{.Session}}</code>{{else}}—{{end}}</td><td><span class="badge badge-neutral">{{$d.SessionState .State}}</span></td><td>{{$d.DateTime .Linked}}</td><td>{{$d.DateTime .Active}}</td><td>{{$d.DateTime .Ended}}</td></tr>{{end}}</tbody>
   </table></div>
 </section>
 {{end}}
 {{else}}
-<section class="panel">
+<section class="org-section record-panel">
   <h2>新建工单</h2>
-  <form method="post" class="fields">{{template "organization-fields" .CSRF}}
+  <form method="post" class="filters org-toolbar">{{template "organization-fields" .CSRF}}
     <label>问题摘要<input name="subject" maxlength="120" required></label>
     <label>解决时限（分钟）<input type="number" name="sla" min="1" max="43200" required></label>
     <div class="form-actions"><button class="btn btn-primary" name="action" value="create">创建工单</button></div>
   </form>
 </section>
-<section class="panel">
+<section class="org-section record-panel">
   <h2>工单队列</h2>
-  <form method="get" class="fields">
+  <form method="get" class="filters org-toolbar">
     <label>创建日期<input type="date" name="date" value="{{$d.Date}}"></label>
     <label>IANA 时区<input name="tz" value="{{$d.Zone}}" placeholder="Asia/Shanghai"></label>
     <div class="form-actions"><button class="btn">查看工单</button></div>
@@ -102,11 +105,11 @@
     <thead><tr><th scope="col">问题摘要</th><th scope="col">状态</th><th scope="col">技术员</th><th scope="col">创建时间</th><th scope="col">解决期限</th><th scope="col">累计协助时长</th></tr></thead>
     <tbody>{{range $d.Rows}}<tr>
       <td><a href="{{$d.Base}}/{{.ID}}{{$d.Suffix}}">{{.Subject}}</a></td>
-      <td>{{template "helpdesk-state" .State}}</td><td>{{if .TechnicianName}}{{.TechnicianName}}{{else}}未分配{{end}}</td>
-      <td>{{$d.DateTime .Created}}</td><td>{{$d.DateTime .Due}}{{if .Overdue}} · 已逾期{{end}}</td><td>{{.ServiceSeconds}} 秒</td>
+      <td><span class="badge badge-neutral">{{template "helpdesk-state" .State}}</span></td><td>{{if .TechnicianName}}{{.TechnicianName}}{{else}}<span class="badge badge-neutral">未分配</span>{{end}}</td>
+      <td>{{$d.DateTime .Created}}</td><td>{{$d.DateTime .Due}}{{if .Overdue}} · <span class="badge badge-danger">已逾期</span>{{end}}</td><td>{{.ServiceSeconds}} 秒</td>
     </tr>{{else}}<tr><td colspan="6" class="empty-cell">没有符合条件的工单</td></tr>{{end}}</tbody>
   </table></div>
-  {{if $d.Next}}<a class="btn" href="{{$d.Next}}">下一页</a>{{end}}
+  {{template "org-pagination" $d.Next}}
 </section>
 {{end}}
 {{end}}

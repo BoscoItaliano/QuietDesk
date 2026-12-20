@@ -1,7 +1,7 @@
 {{define "organization-archive"}}
 {{$d := .Data}}
-<section class="panel">
-  <nav class="action-row"><a href="/me/organizations">我的组织</a>{{if $d.Excerpt}}<a href="{{$d.Path}}">归档列表</a>{{end}}</nav>
+<section class="org-section {{if $d.Excerpt}}settings-section settings-stack{{else}}record-panel{{end}}">
+  <nav class="section-jumps org-nav"><a href="/me/organizations">我的组织</a>{{if $d.Excerpt}}<a href="{{$d.Path}}">归档列表</a>{{end}}<span aria-current="page">事件归档</span></nav>
   {{with $d.Excerpt}}
   <h2>授权已领取</h2>
   <dl>
@@ -20,30 +20,38 @@
   {{else}}
   <h2>组织事件归档</h2>
   <p>控制端和被控端均同意后，本组织才会保存所列的“授权已领取”事件。组织管理员可以查阅，最多保留 30 天。双方可撤回。画面、音频和本地录制文件不会上传。</p>
-  {{range $d.Rows}}
-  <section class="panel">
-    <h3>审计记录 {{.Source}}</h3>
+  <div class="table-wrap"><table>
+    <thead><tr><th>审计记录</th><th>状态</th><th>操作</th></tr></thead>
+    <tbody>
+  {{range $i, $row := $d.Rows}}
+  <tr><td>审计记录 <code>{{.Source}}</code></td><td>
     {{if eq .State "pending"}}
-    <p>授权已领取 · {{$d.Time .At}} · 会话授权编号 <code>{{.Session}}</code></p>
+    <p><span class="badge badge-neutral">授权已领取</span> · {{$d.Time .At}} · 会话授权编号 <code>{{.Session}}</code></p>
     {{if .Approved}}<p role="status">已同意，等待另一端确认。</p>{{end}}
     {{else}}
-    <p>已归档 · 到期 {{$d.Time .Expires}}</p>
-    {{if $d.Manage}}<a href="{{$d.Path}}/{{.Source}}">查阅事件摘录</a>{{end}}
+    <p><span class="badge badge-ok">已归档</span> · 到期 {{$d.Time .Expires}}</p>
     {{end}}
+    </td><td>
+    {{$read := and $d.Manage (ne .State "pending")}}
+    {{$more := and $read (eq .State "archived") (or .Participant .Ticket)}}
+    {{if $more}}<button type="button" class="btn btn-ghost btn-icon btn-sm" popovertarget="archive-{{$i}}" aria-label="审计记录 {{.Source}} 的操作">{{template "icon-more"}}</button>
+        <div class="menu" popover id="archive-{{$i}}">{{else}}<div class="action-row">{{end}}
+    {{if $read}}<a class="btn btn-sm" href="{{$d.Path}}/{{.Source}}">查阅事件摘录</a>{{end}}
+    {{if $more}}<hr>{{end}}
     <form method="post" action="{{$d.Path}}" class="action-row">
       {{template "organization-fields" $.CSRF}}
       <input type="hidden" name="source" value="{{.Source}}">
       {{if .Participant}}
-        {{if and (eq .State "pending") (not .Approved)}}<button class="btn btn-primary" name="action" value="approve">同意归档此事件</button>{{end}}
-        <button class="btn btn-danger" name="action" value="revoke"{{if .Approved}} data-confirm="撤回同意并清除归档和工单引用？"{{end}}>{{if .Approved}}撤回同意并清除归档{{else}}拒绝归档{{end}}</button>
+        {{if and (eq .State "pending") (not .Approved)}}<button class="btn btn-primary btn-sm" name="action" value="approve">同意归档此事件</button>{{end}}
+        <button class="{{if $more}}menu-danger{{else}}btn btn-danger btn-sm{{end}}" name="action" value="revoke"{{if .Approved}} data-confirm="撤回同意并清除归档和工单引用？"{{end}}>{{if .Approved}}撤回同意并清除归档{{else}}拒绝归档{{end}}</button>
       {{end}}
       {{if and $d.Manage (eq .State "archived")}}
-      <button class="btn btn-danger" name="action" value="delete" data-confirm="删除此归档和工单引用？">删除归档</button>
-      {{if .Ticket}}<button class="btn btn-danger" name="action" value="unlink">取消工单关联</button>{{end}}
+      <button class="{{if $more}}menu-danger{{else}}btn btn-danger btn-sm{{end}}" name="action" value="delete" data-confirm="删除此归档和工单引用？">删除归档</button>
+      {{if .Ticket}}<button class="{{if $more}}menu-danger{{else}}btn btn-danger btn-sm{{end}}" name="action" value="unlink">取消工单关联</button>{{end}}
       {{end}}
     </form>
-  </section>
-  {{else}}<p>暂无待确认或已归档的事件。</p>{{end}}
+  </div></td></tr>
+  {{else}}<tr><td colspan="3" class="empty-cell">暂无待确认或已归档的事件。</td></tr>{{end}}</tbody></table></div>
   {{end}}
 </section>
 {{end}}

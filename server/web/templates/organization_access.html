@@ -2,16 +2,14 @@
 {{$d := .Data}}
 {{$page := $d.Access}}
 {{$org := $page.Organization}}
-<section class="panel">
-  <nav class="action-row" aria-label="客户组织">
+<nav class="section-jumps org-nav" aria-label="客户组织">
     <a href="/me/organizations">切换客户组织</a>
     {{if $org.Role.Manages}}<a href="{{organizationURL $org.ID "machines" "" ""}}">组织设备</a>
     <a href="{{organizationURL $org.ID "groups" "" ""}}">设备组</a>{{end}}
-  </nav>
-  <p>当前客户 <strong>{{$org.Name}}</strong> · {{organizationRole $org.Role}}</p>
-</section>
+    <span aria-current="page">委派与审批</span>
+</nav>
 {{if and $page.DataRules (or $page.DataRules.VerifyViewer $page.DataRules.IdleLockSeconds)}}
-<section class="panel">
+<section class="org-section settings-section settings-stack">
   <h2>验证桌面连接</h2>
   <p>核对目标组织设备和本人的观看设备后选择可用的验证方式。验证五分钟内有效，只能签发一次授权。请保持此网页会话登录。{{if $page.DataRules.IdleLockSeconds}}恢复空闲锁定时，请同时填写 QuietDesk 显示的会话 ID 和挑战 ID。{{end}}</p>
   <form method="post" action="{{$d.Back}}" class="fields" {{if and $page.DesktopPasskeyEnabled $d.PasskeysAvailable}}data-passkey="get"{{end}}>
@@ -32,7 +30,7 @@
 </section>
 {{end}}
 {{if $org.Role.Manages}}
-<section class="panel">
+<section class="org-section settings-section settings-stack">
   <h2>桌面验证与数据传输</h2>
   <p>启用任一选项后，受管主机只接受团队桌面连接。兼容主机会在策略变更后终止现有会话。独立文件中心、打印和映射入口不可用。受管桌面数据规则目前支持兼容的 macOS 主机。</p>
   <form method="post" action="{{$d.Back}}" class="fields">
@@ -53,7 +51,7 @@
     <button class="btn btn-primary" name="action" value="save-data-rules">保存桌面策略</button>
   </form>
 </section>
-<section class="panel">
+<section class="org-section settings-section settings-stack">
   <h2>受管主机条件访问</h2>
   <p>开启后，兼容的受管主机只接受经审批且现场确认的团队桌面连接。旧配对、独立文件和映射服务将关闭。目前支持兼容的 macOS 主机。组织包含 Windows 或 Android 被控设备时无法启用。</p>
   <form method="post" action="{{$d.Back}}" class="fields">
@@ -65,7 +63,7 @@
     {{end}}
   </form>
 </section>
-<section class="panel">
+<section class="org-section settings-section settings-stack">
   <h2>新建技术员委派</h2>
   <form method="post" action="{{$d.Back}}" class="fields">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
@@ -79,10 +77,10 @@
   </form>
 </section>
 {{else}}
-<section class="panel">
+<section class="org-section record-panel">
   <h2>申请桌面访问</h2>
   <p>在客户端的团队设备中选择此客户，查看获分配的设备。批准后须从登记设备和允许的网段发起一次连接，被控端仍须现场确认。</p>
-  <form method="post" action="{{$d.Back}}" class="fields">
+  <form method="post" action="{{$d.Back}}" class="filters org-toolbar">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <label>委派<select name="delegation" required>
       <option value="">选择委派</option>
@@ -97,13 +95,13 @@
   </form>
 </section>
 {{end}}
-<section class="panel">
+<section class="org-section record-panel">
   <h2>技术员委派</h2>
   <div class="table-wrap"><table><thead><tr><th scope="col">委派及设备组</th><th scope="col">登录账号及登记设备</th><th scope="col">来源及有效时间</th>{{if $org.Role.Manages}}<th scope="col">操作</th>{{end}}</tr></thead><tbody>
   {{range $page.Delegations}}<tr>
     <td><code>{{.ID}}</code><br><code>{{.GroupID}}</code></td>
     <td><code>{{.AccountID}}</code><br><code>{{.DeviceUUID}}</code></td>
-    <td><code>{{.Source}}</code><br>{{formatTime .StartsAt}} 至 {{formatTime .EndsAt}}{{if .Revoked}} · 已撤销{{else if .Expired}} · 已过期{{end}}</td>
+    <td><code>{{.Source}}</code><br>{{formatTime .StartsAt}} 至 {{formatTime .EndsAt}}{{if .Revoked}} · <span class="badge badge-danger">已撤销</span>{{else if .Expired}} · <span class="badge badge-warn">已过期</span>{{end}}</td>
     {{if $org.Role.Manages}}<td>{{if not .Revoked}}<form method="post" action="{{$d.Back}}">
       <input type="hidden" name="csrf" value="{{$.CSRF}}">
       <input type="hidden" name="delegation" value="{{.ID}}">
@@ -111,27 +109,35 @@
     </form>{{end}}</td>{{end}}
   </tr>{{else}}<tr><td colspan="{{if $org.Role.Manages}}4{{else}}3{{end}}" class="empty-cell">暂无委派</td></tr>{{end}}
   </tbody></table></div>
-  {{if $d.DelegationNext}}<a href="{{$d.DelegationNext}}">下一页委派</a>{{end}}
+  {{if $d.DelegationNext}}<nav class="pagination org-pagination" aria-label="下一页委派">
+    {{template "org-prev"}}
+    <a class="btn btn-icon btn-sm" aria-label="下一页委派" href="{{$d.DelegationNext}}">{{template "icon-next"}}</a>
+    {{template "org-last"}}
+  </nav>{{end}}
 </section>
-<section class="panel">
+<section class="org-section record-panel">
   <h2>访问审批</h2>
   <div class="table-wrap"><table><thead><tr><th scope="col">设备及动作</th><th scope="col">账号、设备及来源</th><th scope="col">结果、截止及策略版本</th>{{if $org.Role.Manages}}<th scope="col">复核</th>{{end}}</tr></thead><tbody>
   {{range $page.Requests}}<tr>
     <td>{{.MachineName}}<br><code>{{.MachineID}}</code><br>桌面访问</td>
     <td><code>{{.AccountID}}</code><br><code>{{.DeviceUUID}}</code><br><code>{{.Source}}</code></td>
-    <td>{{if eq .State "pending"}}待复核{{else if eq .State "approved"}}已批准{{if .Used}} · 已用于发起连接{{end}}{{else if eq .State "rejected"}}已拒绝{{else if eq .State "expired"}}已过期{{else if eq .State "stale"}}策略或设备已变化{{else}}已撤销{{end}}
+    <td><span class="badge badge-neutral">{{if eq .State "pending"}}待复核{{else if eq .State "approved"}}已批准{{if .Used}} · 已用于发起连接{{end}}{{else if eq .State "rejected"}}已拒绝{{else if eq .State "expired"}}已过期{{else if eq .State "stale"}}策略或设备已变化{{else}}已撤销{{end}}</span>
       <br>{{formatTime .ExpiresAt}} · 版本 {{.PolicyRevision}}</td>
     {{if $org.Role.Manages}}<td>
       {{if or (eq .State "pending") (eq .State "approved")}}<form method="post" action="{{$d.Back}}" class="action-row">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="approval" value="{{.ID}}">
-        {{if eq .State "pending"}}<button class="btn" name="action" value="approved">批准一次连接</button>
-        <button class="btn" name="action" value="rejected">拒绝</button>{{else}}
-        <button class="btn btn-danger" name="action" value="revoked">撤销审批</button>{{end}}
+        {{if eq .State "pending"}}<button class="btn btn-sm" name="action" value="approved">批准一次连接</button>
+        <button class="btn btn-sm" name="action" value="rejected">拒绝</button>{{else}}
+        <button class="btn btn-danger btn-sm" name="action" value="revoked">撤销审批</button>{{end}}
       </form>{{end}}
     </td>{{end}}
   </tr>{{else}}<tr><td colspan="{{if $org.Role.Manages}}4{{else}}3{{end}}" class="empty-cell">暂无申请</td></tr>{{end}}
   </tbody></table></div>
-  {{if $d.RequestNext}}<a href="{{$d.RequestNext}}">下一页申请</a>{{end}}
+  {{if $d.RequestNext}}<nav class="pagination org-pagination" aria-label="下一页申请">
+    {{template "org-prev"}}
+    <a class="btn btn-icon btn-sm" aria-label="下一页申请" href="{{$d.RequestNext}}">{{template "icon-next"}}</a>
+    {{template "org-last"}}
+  </nav>{{end}}
 </section>
 {{end}}

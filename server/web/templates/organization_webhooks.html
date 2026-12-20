@@ -1,33 +1,36 @@
 {{define "organization-webhooks"}}
 {{$d := .Data}}
-<section class="panel">
-  <nav class="action-row"><a href="{{$d.Activity}}">组织审计</a></nav>
+<section class="org-section record-panel">
+  <nav class="section-jumps org-nav"><a href="{{$d.Activity}}">组织审计</a><span aria-current="page">出站订阅</span></nav>
   {{if $d.Secret}}
   <p>复制签名密钥和密钥 ID。签名密钥仅在此页显示一次。</p>
-  <label>签名密钥<input readonly value="{{$d.Secret}}" spellcheck="false" autocomplete="off"></label>
+  <label>签名密钥<input class="copy-source" id="org-secret" readonly value="{{$d.Secret}}" spellcheck="false" autocomplete="off"></label>{{template "org-copy" "org-secret"}}
   {{end}}
-  <ul>
-    {{range $d.Destinations}}
-    <li><a href="{{$d.Path}}?destination={{.ID}}">{{.Endpoint}}</a> · {{.Scope}}</li>
-    {{else}}<li>暂无有效订阅</li>{{end}}
-  </ul>
-  <form method="post" action="{{$d.Path}}">
+  <form method="post" action="{{$d.Path}}" class="filters org-toolbar">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <input type="hidden" name="id" value="{{organizationMutation}}">
     <label>HTTPS 接收地址<input name="endpoint" type="url" maxlength="2048" required></label>
     <label>事件范围<select name="scope"><option value="audit:export">授权审计（SIEM）</option><option value="helpdesk:signal">服务台建单信号</option></select></label>
     <button class="btn btn-primary" name="action" value="create">创建订阅</button>
   </form>
+  <div class="table-wrap"><table>
+    <thead><tr><th>HTTPS 接收地址</th><th>事件范围</th></tr></thead>
+    <tbody>
+    {{range $d.Destinations}}
+    <tr><td><a href="{{$d.Path}}?destination={{.ID}}">{{.Endpoint}}</a></td><td>{{.Scope}}</td></tr>
+    {{else}}<tr><td colspan="2" class="empty-cell">暂无有效订阅</td></tr>{{end}}
+    </tbody></table></div>
 </section>
 {{with $d.Selected}}{{if .ID}}
-<section class="panel">
+<section class="org-section record-panel">
   <h2>投递记录</h2>
-  <nav class="action-row" aria-label="投递筛选">
+  <nav class="section-jumps org-nav" aria-label="投递筛选">
     {{if $d.DeadOnly}}<a href="{{$d.Path}}?destination={{.ID}}">全部投递</a>
     {{else}}<a href="{{$d.Path}}?destination={{.ID}}&amp;state=dead">查看死信</a>{{end}}
   </nav>
-  <p>{{.Endpoint}} · {{.Scope}} · {{if .Revoked}}已撤销{{else}}密钥 ID {{.KeyID}}{{end}}</p>
+  <p>{{.Endpoint}} · {{.Scope}} · {{if .Revoked}}<span class="badge badge-danger">已撤销</span>{{else}}密钥 ID{{end}}</p>
   {{if not .Revoked}}
+  <div class="org-id"><input class="copy-source" readonly value="{{.KeyID}}" aria-label="密钥 ID" id="key-id">{{template "org-copy" "key-id"}}</div>
   <form method="post" action="{{$d.Path}}" class="action-row">
     <input type="hidden" name="csrf" value="{{$.CSRF}}">
     <input type="hidden" name="id" value="{{.ID}}">
@@ -39,20 +42,20 @@
   <div class="table-wrap"><table>
     <thead><tr><th>审计 ID</th><th>事件</th><th>状态</th><th>尝试次数</th><th>HTTP 状态</th><th>操作</th></tr></thead>
     <tbody>{{range $d.Deliveries}}
-    <tr><td>{{.AuditID}}</td><td>{{.Action}}</td><td>{{.State}}</td><td>{{.Attempts}}</td><td>{{if .HTTPStatus}}{{.HTTPStatus}}{{else}}—{{end}}</td><td>
+    <tr><td>{{.AuditID}}</td><td>{{.Action}}</td><td><span class="badge badge-neutral">{{.State}}</span></td><td>{{.Attempts}}</td><td>{{if .HTTPStatus}}{{.HTTPStatus}}{{else}}—{{end}}</td><td>
       {{if and (not $d.Selected.Revoked) (or (eq .State "dead") (eq .State "delivered"))}}
       <form method="post" action="{{$d.Path}}">
         <input type="hidden" name="csrf" value="{{$.CSRF}}">
         <input type="hidden" name="id" value="{{$d.Selected.ID}}">
         <input type="hidden" name="audit" value="{{.AuditID}}">
         <input type="hidden" name="replays" value="{{.Replays}}">
-        <button class="btn" name="action" value="replay">重放</button>
+        <button class="btn btn-sm" name="action" value="replay">重放</button>
       </form>
       {{end}}
     </td></tr>
-    {{else}}<tr><td colspan="6">暂无投递记录</td></tr>{{end}}</tbody>
+    {{else}}<tr><td colspan="6" class="empty-cell">暂无投递记录</td></tr>{{end}}</tbody>
   </table></div>
-  {{if $d.Next}}<a href="{{$d.Next}}">下一页</a>{{end}}
+  {{template "org-pagination" $d.Next}}
 </section>
 {{end}}{{end}}
 {{end}}
