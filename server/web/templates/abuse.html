@@ -104,7 +104,7 @@
 {{end}}
 
 {{define "abuse-settings"}}{{$d := .Data}}
-<section class="panel" id="sec-abuse" data-tab-panel><div class="panel-head"><div><h2>滥用防护策略</h2><p class="panel-sub">按业务入口覆盖工作量证明（PoW）哈希难度，留空则继承上方全局难度</p></div></div><form method="post" class="form-grid">
+<section class="settings-section" id="sec-abuse" data-tab-panel><div class="panel-head"><div><h2>滥用防护策略</h2><p class="panel-sub">按业务入口覆盖工作量证明（PoW）哈希难度，留空则继承上方全局难度</p></div></div><form method="post" class="fields">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label>公开注册<input name="pow-register" type="number" min="8" max="26" value="{{with $d.Settings.POWOverrides.Register}}{{.}}{{end}}" placeholder="沿用全局"></label>
 <label>登录<input name="pow-login" type="number" min="8" max="26" value="{{with $d.Settings.POWOverrides.Login}}{{.}}{{end}}" placeholder="沿用全局"></label>
