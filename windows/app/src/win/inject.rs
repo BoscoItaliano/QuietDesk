@@ -67,29 +67,87 @@ pub(super) fn uipi_blocked_count() -> u64 {
     UIPI_BLOCKED_EVENTS.load(Ordering::Relaxed)
 }
 
-fn target_window_elevated(point: Option<POINT>) -> bool {
-    if is_process_elevated() {
-        return false;
-    }
-    let window = match point {
-        Some(p) => unsafe { WindowFromPoint(p) },
-        None => unsafe { GetForegroundWindow() },
-    };
-    if window.is_invalid() {
-        return false;
-    }
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
-    if pid == 0 || pid == std::process::id() {
-        return false;
-    }
-    match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
-        Ok(process) => {
-            let elevated = token_is_elevated(process).unwrap_or(true);
-            let _ = unsafe { CloseHandle(process) };
-            elevated
+#[derive(Default)]
+pub(super) struct InputMonitor {
+    foreground: WindowElevation,
+    pointer: WindowElevation,
+    last_warning: Option<std::time::Instant>,
+    pub(super) blocked: bool,
+}
+
+#[derive(Default)]
+struct WindowElevation {
+    cached: Option<(usize, u32, bool)>,
+}
+
+fn blocked_by_uipi(own: bool, foreground: bool, pointer: bool, down: bool) -> bool {
+    !own && (foreground || (down && pointer))
+}
+
+impl InputMonitor {
+    pub(super) fn check(&mut self, operations: &[InjectOp], display: Option<RECT>) {
+        self.blocked = false;
+        if operations.is_empty() || is_process_elevated() {
+            return;
         }
-        Err(_) => unsafe { GetLastError() == ERROR_ACCESS_DENIED },
+        let foreground = self.foreground.elevated(unsafe { GetForegroundWindow() });
+        let down = operations.iter().any(|op| matches!(op, InjectOp::Button { down: true, .. }));
+        let pointer = !foreground
+            && down
+            && display.is_some_and(|rect| {
+                // Absolute movement and button-down can share a single SendInput call.
+                let point = operations
+                    .iter()
+                    .rev()
+                    .find_map(|op| match *op {
+                        InjectOp::Move { x, y } => Some(display_point(rect, x, y)),
+                        _ => None,
+                    })
+                    .or_else(|| {
+                        let mut cursor = POINT::default();
+                        unsafe { GetCursorPos(&mut cursor) }.ok().map(|()| cursor)
+                    });
+                point.is_some_and(|p| self.pointer.elevated(unsafe { WindowFromPoint(p) }))
+            });
+        self.blocked = blocked_by_uipi(false, foreground, pointer, down);
+        if self.blocked {
+            UIPI_BLOCKED_EVENTS.fetch_add(1, Ordering::Relaxed);
+            if self.last_warning.is_none_or(|last| last.elapsed() >= Duration::from_secs(10)) {
+                self.last_warning = Some(std::time::Instant::now());
+                log::warn!("Remote input blocked by Windows UIPI while QuietDesk runs without administrator privileges");
+            }
+        }
+    }
+}
+
+impl WindowElevation {
+    fn elevated(&mut self, window: HWND) -> bool {
+        if window.is_invalid() {
+            self.cached = None;
+            return false;
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+        if pid == 0 || pid == std::process::id() {
+            self.cached = None;
+            return false;
+        }
+        if let Some((hwnd, owner, elevated)) = self.cached
+            && hwnd == window.0 as usize
+            && owner == pid
+        {
+            return elevated;
+        }
+        let elevated = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+            Ok(process) => {
+                let elevated = token_is_elevated(process).unwrap_or(true);
+                let _ = unsafe { CloseHandle(process) };
+                elevated
+            }
+            Err(_) => unsafe { GetLastError() == ERROR_ACCESS_DENIED },
+        };
+        self.cached = Some((window.0 as usize, pid, elevated));
+        elevated
     }
 }
 
@@ -706,18 +764,7 @@ fn send(inputs: &mut Vec<INPUT>) -> bool {
     let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) } as usize;
     let complete = sent == inputs.len();
     if !complete {
-        let mut cursor = POINT::default();
-        let point = unsafe { GetCursorPos(&mut cursor) }.ok().map(|()| cursor);
-        if !is_process_elevated() && (target_window_elevated(point) || target_window_elevated(None)) {
-            UIPI_BLOCKED_EVENTS.fetch_add(1, Ordering::Relaxed);
-            log::warn!(
-                "{} of {} input events were blocked by Windows UIPI (an elevated window is targeted while QuietDesk runs without administrator privileges)",
-                inputs.len() - sent,
-                inputs.len()
-            );
-        } else {
-            log::warn!("{} of {} input events were not accepted, for example because a protected window has the focus", inputs.len() - sent, inputs.len());
-        }
+        log::warn!("{} of {} input events were not accepted", inputs.len() - sent, inputs.len());
     }
     inputs.clear();
     complete
@@ -725,6 +772,18 @@ fn send(inputs: &mut Vec<INPUT>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn elevated_foreground_blocks_everything_but_hover_only_blocks_presses() {
+        for own in [false, true] {
+            for down in [false, true] {
+                for pointer in [false, true] {
+                    assert_eq!(super::blocked_by_uipi(own, true, pointer, down), !own);
+                    assert_eq!(super::blocked_by_uipi(own, false, pointer, down), !own && pointer && down);
+                }
+            }
+        }
+    }
+
     use super::*;
     use InputAction::{SwitchInputSource, ToggleCapsLock};
     use InputActionOutcome::{Confirmed, Unconfirmed};

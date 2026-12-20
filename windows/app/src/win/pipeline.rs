@@ -543,6 +543,7 @@ pub struct WindowsHost {
     _timer: super::timer_resolution::TimerResolution,
     stopping: Arc<std::sync::atomic::AtomicBool>,
     commands: Sender<Command>,
+    monitor: inject::InputMonitor,
     buttons: inject::MouseButtons,
     pointer_spans_desktop: bool,
     gestures: GestureHost,
@@ -647,6 +648,7 @@ impl WindowsHost {
             _timer: timer,
             stopping,
             commands,
+            monitor: inject::InputMonitor::default(),
             buttons: inject::MouseButtons::default(),
             pointer_spans_desktop: false,
             gestures: GestureHost::new(),
@@ -1016,6 +1018,7 @@ impl HostPlatform for WindowsHost {
     }
 
     fn inject(&mut self, operations: &[InjectOp]) -> bool {
+        self.monitor.blocked = false;
         let _stage = super::crash_report::Stage::Input.enter();
         if self.desktop.check().is_err() {
             return false;
@@ -1026,7 +1029,8 @@ impl HostPlatform for WindowsHost {
             return false;
         }
         let bounds = self.input_bounds().map(|shared| if self.pointer_spans_desktop { inject::virtual_desktop() } else { shared });
-        inject::inject(operations, bounds, &mut self.buttons, &mut self.gestures)
+        self.monitor.check(operations, bounds);
+        inject::inject(operations, bounds, &mut self.buttons, &mut self.gestures) && !self.monitor.blocked
     }
 
     fn release_input(&mut self, operations: &[InjectOp]) {
