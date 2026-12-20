@@ -43,6 +43,29 @@ for (const trigger of document.querySelectorAll("[popovertarget]")) {
   menu.addEventListener("keydown", navigate);
 }
 
+const themeMenu = document.getElementById("theme-menu");
+if (themeMenu) {
+  const choices = themeMenu.querySelectorAll("[data-choice]");
+  const markChoice = () => {
+    for (const item of choices) {
+      item.setAttribute("aria-checked", String(item.dataset.choice === document.documentElement.dataset.theme));
+    }
+  };
+  markChoice();
+  for (const item of choices) {
+    item.addEventListener("click", () => {
+      document.documentElement.dataset.theme = item.dataset.choice;
+      markChoice();
+      themeMenu.hidePopover();
+      try {
+        localStorage.setItem("quietdesk.theme", item.dataset.choice);
+      } catch {
+        // The selection still applies to this page.
+      }
+    });
+  }
+}
+
 for (const button of document.querySelectorAll("[data-dismiss]")) {
   button.addEventListener("click", () => button.closest("dialog").close());
 }
