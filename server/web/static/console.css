@@ -448,6 +448,13 @@ input:is([type="checkbox"], [type="radio"]) {
 input[type="checkbox"] {
   border-radius: 4px;
 }
+input:is([type="checkbox"], [type="radio"]):focus {
+  box-shadow: none;
+}
+input:is([type="checkbox"], [type="radio"]):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
 .checkbox,
 label:has(> input:is([type="checkbox"], [type="radio"])) {
   flex-direction: row;
