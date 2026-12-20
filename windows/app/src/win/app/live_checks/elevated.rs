@@ -349,3 +349,16 @@ fn blocked_input_on_an_elevated_window_reaches_the_viewer() {
         timeout(seconds(5), listener).await.unwrap().unwrap();
     });
 }
+
+/// Run separately with QUIETDESK_NOTICE_LANGUAGE=zh-CN and =en.
+/// The application language is selected once per process.
+#[test]
+#[ignore = "requires an isolated, interactive Windows preview desktop"]
+fn viewer_window_shows_the_input_block_notice() {
+    isolated();
+    let language = std::env::var("QUIETDESK_NOTICE_LANGUAGE").unwrap_or_else(|_| "zh-CN".into());
+    assert!(matches!(language.as_str(), "zh-CN" | "en"));
+    crate::win::localization::initialize(&language);
+    assert_eq!(crate::win::localization::english(), language == "en");
+    crate::win::canvas::show_input_notice_preview();
+}

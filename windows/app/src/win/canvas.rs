@@ -54,6 +54,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
 mod chrome;
+#[cfg(test)]
+pub(super) use chrome::show_input_notice_preview;
 mod reconnect;
 use reconnect::RetryPanel;
 mod display_overview;
@@ -1385,8 +1387,13 @@ impl Canvas {
         let was_blocked = self.chrome.shows_input_notice();
         self.refresh_status_mode();
         self.chrome.set_notice(status);
-        if self.chrome.shows_status_bar() != was_shown || self.chrome.shows_input_notice() != was_blocked {
+        let notice_resized = self.chrome.shows_input_notice() != was_blocked;
+        if self.chrome.shows_status_bar() != was_shown || notice_resized {
             unsafe { self.layout_chrome() };
+        }
+        if notice_resized {
+            // A stationary remote desktop may not send another frame to repaint the bands.
+            request_paint(self.window);
         }
     }
 
@@ -1931,7 +1938,6 @@ impl Canvas {
         self.chrome.set_session_metrics(self.session_metrics.sample(now));
         if self.chrome.notice_expired(now) {
             self.set_status("");
-            unsafe { self.draw() };
         }
     }
 

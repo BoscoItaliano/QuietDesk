@@ -12,8 +12,9 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_DC_INITIALIZE_MODE_COPY, D2D1_ROUNDED_RECT, ID2D1GdiInteropRenderTarget, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, CreatePen, CreateSolidBrush, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW,
-    GetDC, HBRUSH, HDC, InvalidateRect, PS_SOLID, ReleaseDC, RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    ClientToScreen, CreatePen, CreateSolidBrush, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+    DT_WORDBREAK, DeleteObject, DrawTextW, GetDC, HBRUSH, HDC, InvalidateRect, PS_SOLID, ReleaseDC, RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
@@ -279,6 +280,7 @@ pub(super) struct Chrome {
     full_screen_dividers: Cell<[i32; 2]>,
     status: HWND,
     input_notice: HWND,
+    notice_measurement: Cell<Option<(i32, i32)>>,
     metrics: HWND,
     mode: Mode,
     notice: StatusNotice,
@@ -381,6 +383,7 @@ impl Chrome {
                 full_screen_dividers: Cell::default(),
                 status: control(w!("STATIC"), w!(""), 0, STATUS_STYLE)?,
                 // The normal single-line status uses ellipsis. Keep both remedies visible at narrow widths.
+                notice_measurement: Cell::new(None),
                 input_notice: control(w!("STATIC"), L::input_blocked_elevated.wide(), 0, WINDOW_STYLE(0x0080))?,
                 metrics: control(w!("STATIC"), w!(""), 0, STATUS_STYLE | STATUS_ALIGN_RIGHT)?,
                 mode: Mode::Connecting,
@@ -429,6 +432,7 @@ impl Chrome {
     }
 
     pub(super) unsafe fn set_dpi(&mut self, dpi: u32) {
+        self.notice_measurement.set(None);
         let previous = std::mem::replace(&mut self.theme, Theme::new(dpi));
         unsafe { self.apply_fonts() };
         drop(previous);
@@ -446,7 +450,29 @@ impl Chrome {
         if !self.shows_input_notice() {
             return 0;
         }
-        self.theme.scale(if width < self.theme.scale(700) { 56 } else { 40 })
+        // viewport() also runs for each pointer event and video frame.
+        let available = (width - 2 * self.theme.scale(14)).max(1);
+        if let Some((measured, height)) = self.notice_measurement.get()
+            && measured == available
+        {
+            return height;
+        }
+        let mut area = RECT { right: available, ..Default::default() };
+        let mut text: Vec<u16> = self.notice.text.encode_utf16().collect();
+        let required = unsafe {
+            let dc = GetDC(Some(self.input_notice));
+            let old = SelectObject(dc, self.theme.font(FontRole::Small).into());
+            let height = DrawTextW(dc, &mut text, &mut area, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+            SelectObject(dc, old);
+            ReleaseDC(Some(self.input_notice), dc);
+            height
+        };
+        if required <= 0 {
+            return self.theme.scale(56);
+        }
+        let height = required + self.theme.scale(8);
+        self.notice_measurement.set(Some((available, height)));
+        height
     }
 
     pub(super) fn viewport(&self, mut client: RECT, full_screen: bool) -> RECT {
@@ -1323,6 +1349,11 @@ impl Chrome {
         }
     }
 }
+
+#[cfg(test)]
+mod notice_preview;
+#[cfg(test)]
+pub(in crate::win) use notice_preview::show_input_notice_preview;
 
 #[cfg(test)]
 mod tests {
