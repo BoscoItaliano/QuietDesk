@@ -3,6 +3,7 @@ package web
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -21,11 +22,23 @@ var sessionResults = []resultOption{
 }
 
 type sessionPage struct {
-	Admin, More               bool
+	Admin                     bool
+	Pager                     pagination
 	Account, Device, From, To string
 	Result                    wire.SessionResult
 	Results                   []resultOption
 	Rows                      []sessionRow
+}
+
+func (p *sessionPage) paginate() {
+	path := "/me/sessions"
+	filters := url.Values{}
+	if p.Admin {
+		path = "/admin/sessions"
+		filters = url.Values{"account": {p.Account}, "device": {p.Device}, "from": {p.From}, "to": {p.To}, "result": {string(p.Result)}}
+	}
+	p.Pager.finishLog(path, len(p.Rows), filters)
+	p.Rows = p.Rows[:min(len(p.Rows), p.Pager.Size)]
 }
 
 type sessionRow struct {
@@ -124,7 +137,7 @@ func (w *Web) renderSessions(response http.ResponseWriter, r *http.Request, page
 	} else {
 		owner = page.Session.Account.ID
 	}
-	const limit = 251
+	data.Pager = pageRequest(r.URL.Query())
 	now := w.Clock.Now().Unix()
 	rows, err := w.DB.QueryContext(ctx, `SELECT x.id,x.viewer_account,x.host_account,x.viewer_nid,x.host_nid,
 		COALESCE(v.username,''),COALESCE(h.username,''),COALESCE(v.role,'user'),COALESCE(h.role,'user'),
@@ -133,9 +146,9 @@ func (w *Web) renderSessions(response http.ResponseWriter, r *http.Request, page
 		WHERE x.state<>'preparing' AND (?='' OR x.viewer_account=? OR x.host_account=?)
 		AND (?='' OR x.viewer_account=? OR x.host_account=? OR v.username=? OR h.username=?)
 		AND (?=0 OR x.viewer_nid=? OR x.host_nid=?) AND (?='' OR x.created_at>=?) AND (?='' OR x.created_at<?)
-		AND (?='' OR x.result=?) ORDER BY (x.state<>'ended' AND x.expires_at>?) DESC,x.created_at DESC,x.id DESC LIMIT ?`,
+		AND (?='' OR x.result=?) ORDER BY (x.state<>'ended' AND x.expires_at>?) DESC,x.created_at DESC,x.id DESC LIMIT ? OFFSET ?`,
 		owner, owner, owner, data.Account, data.Account, data.Account, data.Account, data.Account, device, device, device,
-		data.From, since, data.To, until, data.Result, data.Result, now, limit)
+		data.From, since, data.To, until, data.Result, data.Result, now, data.Pager.Size+1, data.Pager.offset())
 	if err != nil {
 		w.fail(response, r, page.Session, err)
 		return
@@ -196,10 +209,7 @@ func (w *Web) renderSessions(response http.ResponseWriter, r *http.Request, page
 		w.fail(response, r, page.Session, err)
 		return
 	}
-	if len(data.Rows) == limit {
-		data.Rows = data.Rows[:limit-1]
-		data.More = true
-	}
+	data.paginate()
 	page.Data = data
 	w.render(response, r, http.StatusOK, page)
 }

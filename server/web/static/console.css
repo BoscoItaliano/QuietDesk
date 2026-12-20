@@ -661,22 +661,10 @@ td.muted {
 .capacity-cell {
   min-width: 144px;
 }
-.audit-detail {
-  display: block;
-  min-width: 160px;
-  overflow-wrap: anywhere;
-}
 @media (width >= 768px) {
-  .audit-table :is(.code-pill, .audit-target, td:first-child, td:nth-child(5)),
   .traffic-table td,
   .table-wrap .badge {
     white-space: nowrap;
-  }
-  .audit-table td:last-child {
-    width: 35%;
-  }
-  .audit-table td:nth-child(2) {
-    min-width: 128px;
   }
 }
 .empty-cell,
@@ -1316,6 +1304,162 @@ kbd {
     flex-basis: 100%;
   }
 }
+/* Session and audit logs */
+.session-log,
+.audit-log {
+  margin-block: 16px;
+  container: logs / inline-size;
+}
+.session-log td {
+  line-height: 1.25;
+  min-width: 0;
+  height: 40px;
+  padding: 4px 8px;
+  overflow-wrap: anywhere;
+}
+.session-log th {
+  padding-inline: 8px;
+}
+.session-log small {
+  margin-top: 0;
+}
+.session-log .mono {
+  white-space: nowrap;
+}
+.session-log .mono small {
+  font-family: inherit;
+}
+.audit-log {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+.audit-columns {
+  display: grid;
+  grid-template-columns: 152px 88px minmax(0, 1.4fr) repeat(2, minmax(0, 1fr)) minmax(120px, 1fr);
+  align-items: center;
+  min-height: 40px;
+  padding: 8px 12px 8px 36px;
+  gap: 12px;
+}
+div.audit-columns {
+  font-weight: 500;
+  color: var(--muted-foreground);
+}
+.audit-log details {
+  border-top: 1px solid var(--border);
+}
+summary.audit-columns {
+  position: relative;
+  list-style: none;
+  font-weight: 400;
+  font-size: 12px;
+}
+summary.audit-columns::-webkit-details-marker {
+  display: none;
+}
+summary.audit-columns::before {
+  content: "";
+  position: absolute;
+  left: 16px;
+  width: 8px;
+  height: 8px;
+  border: solid var(--muted-foreground);
+  border-width: 0 2px 2px 0;
+  transform: rotate(-45deg);
+}
+details[open] > .audit-columns::before {
+  transform: rotate(45deg);
+}
+summary.audit-columns:hover,
+details[open] > .audit-columns {
+  background: color-mix(in srgb, var(--muted) 50%, transparent);
+}
+.audit-columns > span,
+.audit-columns .code-pill,
+.audit-columns .badge {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.audit-columns :is(.code-pill, .badge) {
+  display: block;
+  width: fit-content;
+}
+.audit-body {
+  padding: 16px 16px 16px 36px;
+}
+.audit-body dl {
+  grid-template-columns: max-content minmax(0, 1fr);
+  font-size: 12px;
+  gap: 8px 16px;
+  margin-bottom: 16px;
+}
+.audit-body pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+@container logs (width < 940px) {
+  .audit-columns {
+    grid-template-columns: 148px 80px minmax(0, 1.6fr) repeat(2, minmax(0, 1fr)) 104px;
+    gap: 8px;
+  }
+  .session-log :is(th, td) {
+    padding-inline: 4px;
+  }
+  .session-log .mono {
+    font-size: 12px;
+  }
+}
+@container logs (700px <= width < 840px) {
+  .session-log td .badge {
+    padding-inline: 4px;
+  }
+  .session-log td:not(.nowrap) .badge {
+    white-space: normal;
+    text-wrap: balance;
+    overflow-wrap: normal;
+  }
+  .session-log td .btn {
+    padding-inline: 4px;
+  }
+}
+@container logs (width < 700px) {
+  div.audit-columns {
+    display: none;
+  }
+  .audit-log details:first-of-type {
+    border-top: none;
+  }
+  .audit-columns {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    padding-block: 12px;
+  }
+  .audit-columns > :nth-child(2) {
+    grid-column: 1;
+    grid-row: 2;
+    max-width: 76px;
+  }
+  .audit-columns > :nth-child(3) {
+    grid-column: 1/-1;
+    grid-row: 2;
+    margin-left: 84px;
+  }
+  .audit-columns > :last-child {
+    grid-column: 1/-1;
+    grid-row: 1;
+    margin-left: 152px;
+    text-align: right;
+  }
+  .audit-columns > :first-child {
+    grid-column: 1/-1;
+    grid-row: 1;
+    width: 148px;
+  }
+  .audit-body {
+    padding: 12px;
+  }
+}
+
 /* Relay and network monitoring */
 .monitor-dot {
   display: inline-block;
@@ -1988,9 +2132,6 @@ details[open] > summary .monitor-name::before {
   }
   .responsive-table {
     overflow-wrap: anywhere;
-  }
-  .responsive-table .audit-detail {
-    min-width: 0;
   }
   .responsive-table .entity-cell {
     min-width: 0;

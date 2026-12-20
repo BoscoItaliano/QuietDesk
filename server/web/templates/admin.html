@@ -399,25 +399,32 @@
 <label>IP 或已记录网段<input name="ip" value="{{$d.IP}}" placeholder="192.0.2.1"></label>
 <div class="filter-actions"><button class="btn">查询</button>{{if or $d.Query $d.Actor $d.Account $d.Device $d.IP}}<a class="btn btn-ghost" href="/admin/audit">重置</a>{{end}}
 <button class="btn" name="format" value="csv">导出 CSV</button></div></form>
-<section class="panel record-panel"><div class="panel-head"><h2>审计事件</h2></div>
-<div class="table-wrap" tabindex="0" role="region" aria-label="审计事件">
-<table class="audit-table">
-<thead>
-<tr>
-<th>时间</th>
-<th>操作者</th>
-<th>操作</th>
-<th>目标</th>
-<th>来源 IP</th>
-<th>详情</th></tr></thead>
-<tbody>{{range $d.Items}}
-<tr>
-<td class="nowrap muted">{{formatTime .At}}</td>
-<td><span class="badge badge-neutral">{{.Kind}}</span><small class="mono">{{.Actor}}</small></td>
-<td><code class="code-pill">{{.Action}}</code></td>
-<td class="mono audit-target">{{.Target}}</td>
-<td class="mono nowrap">{{.IP}}</td>
-<td><code class="audit-detail">{{.Detail}}</code></td></tr>{{else}}
-<tr>
-<td colspan="6" class="empty-cell">没有符合条件的审计记录</td></tr>{{end}}</tbody></table></div></section>{{if $d.More}}
-<p class="muted">页面显示最近 250 条结果，导出时最多保留 10,000 条匹配记录。</p>{{end}}{{end}}
+<section class="audit-log" aria-label="审计事件">
+  <div class="audit-columns" aria-hidden="true">
+    <span>时间</span><span>操作者类型</span><span>操作</span><span>操作者</span><span>目标</span><span>来源 IP</span>
+  </div>
+  {{range $d.Items}}
+  <details>
+    <summary class="audit-columns">
+      <span><span class="sr-only">时间</span><time class="mono">{{formatTime .At}}</time></span>
+      <span><span class="sr-only">操作者类型</span><span class="badge badge-neutral">{{.Kind}}</span></span>
+      <span><span class="sr-only">操作</span><code class="code-pill" title="{{.Action}}">{{.Action}}</code></span>
+      <span class="mono"><span class="sr-only">操作者</span>{{.Actor}}</span>
+      <span class="mono"><span class="sr-only">目标</span>{{.Target}}</span>
+      <span class="mono"><span class="sr-only">来源 IP</span><span>{{.IP}}</span></span>
+    </summary>
+    <div class="audit-body">
+      <dl>
+        <dt>操作</dt><dd class="mono">{{.Action}}</dd>
+        <dt>操作者</dt><dd class="mono">{{.Actor}}</dd>
+        <dt>目标</dt><dd class="mono">{{.Target}}</dd>
+        <dt>来源 IP</dt><dd class="mono">{{.IP}}</dd>
+      </dl>
+      <pre aria-label="详情">{{.PrettyDetail}}</pre>
+    </div>
+  </details>
+  {{else}}<p class="empty-cell">没有符合条件的审计记录</p>{{end}}
+</section>
+{{template "pagination" $d.Pager}}
+<p class="foot-note">导出时最多保留 10,000 条匹配记录。</p>
+{{end}}
