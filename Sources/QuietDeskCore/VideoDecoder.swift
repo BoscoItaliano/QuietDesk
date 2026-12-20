@@ -123,6 +123,14 @@ public final class VideoDecoder {
     }()
 
     public func decode(_ packet: VideoPacket, completion: @escaping (Result<CVPixelBuffer, Error>) -> Void) {
+        #if QUIETDESK_LAN_CHECK
+        let completion = { [diagnostics, codec = packet.codec] (result: Result<CVPixelBuffer, Error>) in
+            if case .success(let image) = result {
+                diagnostics?.checkDecoded?(CVPixelBufferGetWidth(image), CVPixelBufferGetHeight(image), codec)
+            }
+            completion(result)
+        }
+        #endif
         let timingID: UUID? = diagnostics?.start().flatMap { token in
             timingLock.withLock {
                 guard !timingStopped, timings.count < 3 else { return nil }

@@ -51,6 +51,11 @@ public struct PerformanceSummary: Codable, Sendable {
 
 // Each connection has fixed metric/kind keys and fixed histograms, never a per-frame log or buffer.
 public final class PerformanceDiagnostics: @unchecked Sendable {
+    #if QUIETDESK_LAN_CHECK
+    // Installed before the viewer starts its peer. Never call back into diagnostics from these hooks.
+    public var checkSample: (@Sendable (PerformanceMetric, Int) -> Void)?
+    public var checkDecoded: (@Sendable (Int, Int, VideoCodec) -> Void)?
+    #endif
     public struct Token: Sendable {
         public let startedAt: TimeInterval
         fileprivate let owner: ObjectIdentifier
@@ -152,6 +157,9 @@ public final class PerformanceDiagnostics: @unchecked Sendable {
         guard elapsed.isFinite, elapsed >= 0, let value = Int(exactly: (elapsed * 1_000_000).rounded()) else { return }
         lock.withLock {
             guard enabled, token.generation == generation else { return }
+            #if QUIETDESK_LAN_CHECK
+            checkSample?(metric, value)
+            #endif
             statistics[Key(metric: metric, kind: kind?.rawValue), default: Statistics()].add(value, identifier: identifier)
         }
     }
@@ -161,6 +169,9 @@ public final class PerformanceDiagnostics: @unchecked Sendable {
         lock.withLock {
             guard enabled else { return }
             if let token { guard token.owner == ObjectIdentifier(self), token.generation == generation else { return } }
+            #if QUIETDESK_LAN_CHECK
+            checkSample?(metric, value)
+            #endif
             statistics[Key(metric: metric, kind: kind?.rawValue), default: Statistics()].add(value, identifier: identifier)
         }
     }

@@ -1447,6 +1447,15 @@ final class DeskModel: ObservableObject, Identifiable {
     private var hostPowerMonitor: HostPowerMonitor?
     private var hostActivity: HostActivityController?
     private var metricsTimer: Timer?
+    #if QUIETDESK_LAN_CHECK
+    var checkQuality: StreamSettings?
+    var checkDiagnostics: ((PerformanceDiagnostics) -> Void)?
+    var checkTransport: String? {
+        guard viewerSession.media != nil else { return connected ? "shared" : nil }
+        if case .committed(let path, _) = viewerSession.videoPath { return path.rawValue }
+        return nil
+    }
+    #endif
     private var performanceDiagnostics: PerformanceDiagnostics?
     private let performanceQueue = DispatchQueue(label: "quietdesk.performance", qos: .utility)
     private var screenshotSavePending = false
@@ -1962,6 +1971,9 @@ final class DeskModel: ObservableObject, Identifiable {
         performanceConnectionID += 1
         let connectionID = performanceConnectionID
         performanceRole = role
+        #if QUIETDESK_LAN_CHECK
+        checkDiagnostics?(diagnostics)
+        #endif
         performanceDiagnostics = diagnostics
         diagnostics.setEnabled(performanceDiagnosticsEnabled)
         let timer = DispatchSource.makeTimerSource(queue: performanceQueue)
@@ -2126,6 +2138,7 @@ final class DeskModel: ObservableObject, Identifiable {
 
     func refreshPermissions(checkScreenCapture: Bool = false, retryCapsLock: Bool = false,
                             managedDesktop: ManagedMacDesktop? = nil) {
+        #if !QUIETDESK_LAN_CHECK
         permissionRefreshTask?.cancel()
         permissionRefreshTask = nil
         let readScreen = checkScreenCapture && mode == .host
@@ -2133,9 +2146,11 @@ final class DeskModel: ObservableObject, Identifiable {
                          inputMonitoring: mode == .viewer && IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted,
                          screenRecording: readScreen ? managedDesktop?.screenRecording ?? CGPreflightScreenCaptureAccess() : nil,
                          retryCapsLock: retryCapsLock)
+        #endif
     }
 
     private func refreshPermissionsAsync(checkScreenCapture: Bool = false, retryCapsLock: Bool = false) {
+        #if !QUIETDESK_LAN_CHECK
         permissionRefreshTask?.cancel()
         let expectedRevision = permissionRefreshRevision
         let isHost = mode == .host
@@ -2157,6 +2172,7 @@ final class DeskModel: ObservableObject, Identifiable {
                 retryCapsLock: retryCapsLock
             )
         }
+        #endif
     }
 
     private func recordAccessibility(_ trusted: Bool) {
@@ -5995,7 +6011,11 @@ final class DeskModel: ObservableObject, Identifiable {
         reconnectDeferredForIdle = false
         freshFrameRequiredOnReconnect = false
         clipboardHandledChange = nil
+        #if QUIETDESK_LAN_CHECK
+        let saved = checkQuality
+        #else
         let saved = accountPreference?.videoSettings ?? preference?.videoSettings
+        #endif
         viewerQualityPolicy = ViewerQualityPolicy(preferred: saved.flatMap { (try? $0.validateControlValues()) != nil ? $0 : nil })
         let savedPresetID = accountPreference != nil ? accountPreference?.videoPresetID : preference?.videoPresetID
         savedVideoPreset = savedPresetID.flatMap(SessionQualityPreset.init(rawValue:))
@@ -9077,8 +9097,10 @@ final class DeskModel: ObservableObject, Identifiable {
             }
             if freshFrameRequiredOnReconnect { pauseTransmission.requireFreshFrame() }
             defer { reloadDeviceKeyboardPreset() }
+            #if !QUIETDESK_LAN_CHECK
             saveConnection(name: hello.name, remoteDeviceID: hello.deviceID,
                            remoteRelayDeviceID: hello.relayDeviceID, hostRelayNodeDigests: hello.relayNodeDigests)
+            #endif
             reloadSessionEffectsMemory()
             if activeRouteBenchmarkOverride == nil, hello.deviceIdentityExchange == true, let id = trafficHistoryStore.localDeviceID {
                 peer.send(try Wire.json(.deviceIdentity, DeviceIdentity(id: id, name: Host.current().localizedName ?? "这台 Mac")))
@@ -9301,7 +9323,9 @@ final class DeskModel: ObservableObject, Identifiable {
             if !viewerSession.cursorConfigured {
                 sendCursorRequest()
             }
+            #if !QUIETDESK_LAN_CHECK
             supportsRemoteAudio = hello.remoteAudioV1 == true
+            #endif
             if supportsRemoteAudio, activeRouteBenchmarkOverride == nil {
                 let viewer = viewerSession
                 let player = ViewerAudioPlayer(onError: { [weak self, weak viewer] message in
