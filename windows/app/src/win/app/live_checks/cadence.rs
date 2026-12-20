@@ -141,6 +141,8 @@ fn report(scenario: &str, lines: &[String], seconds: f64, frames: u64, active: f
         released
     );
     assert!(frames > 0);
+    assert!(late.parse::<f64>().unwrap() <= 3.0, "average wake lateness: {late} ms");
+    assert!(active <= 6.0, "2 ms wait median: {active} ms");
 }
 
 fn exercise(minimized: bool) {
@@ -210,6 +212,7 @@ fn exercise(minimized: bool) {
 #[ignore = "requires an isolated interactive Windows preview desktop and its own test process"]
 fn host_capture_keeps_the_requested_cadence() {
     exercise(false);
+    assert_eq!(crate::win::timer_resolution::users(), 0);
 }
 
 #[test]

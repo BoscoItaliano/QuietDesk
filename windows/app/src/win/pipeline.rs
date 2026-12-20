@@ -543,6 +543,7 @@ impl DisplayModeControl {
 }
 
 pub struct WindowsHost {
+    _timer: super::timer_resolution::TimerResolution,
     stopping: Arc<std::sync::atomic::AtomicBool>,
     commands: Sender<Command>,
     buttons: inject::MouseButtons,
@@ -626,6 +627,7 @@ impl WindowsHost {
         shared: Option<SharedCaptures>,
         auto_privacy: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Self {
+        let timer = super::timer_resolution::TimerResolution::acquire();
         let (commands, queue) = channel();
         let input_display = Arc::new(Mutex::new(None));
         let privacy = Arc::new(PrivacyState::default());
@@ -645,6 +647,7 @@ impl WindowsHost {
             log::error!("capture worker could not start: {error}");
         }
         Self {
+            _timer: timer,
             stopping,
             commands,
             buttons: inject::MouseButtons::default(),

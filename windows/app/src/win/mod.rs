@@ -60,6 +60,7 @@ mod site_wake;
 mod startup;
 mod system_client;
 mod tailnet;
+mod timer_resolution;
 mod tray;
 pub mod ui;
 pub mod unattended;

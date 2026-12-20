@@ -412,6 +412,7 @@ pub(in crate::win) async fn run_prepared_viewer<S: ViewerSink>(
             let (frame, sink) = (frame.clone(), sink.clone());
             async move {
                 use crate::win::tailnet::ViewerRoute;
+                let _timer = crate::win::timer_resolution::TimerResolution::acquire();
                 let options = ViewerSessionOptions {
                     display_window,
                     observe_round_trip: match &connection.route {
