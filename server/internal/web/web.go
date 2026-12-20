@@ -187,6 +187,7 @@ var templates = template.Must(template.New("pages").Funcs(template.FuncMap{
 		}
 	},
 	"listPlatforms": func() []string { return platforms },
+	"meterLevel":    meterLevel,
 	"formatDate":    func(seconds int64) string { return time.Unix(seconds, 0).UTC().Format("2006-01-02") },
 	"formatTime": func(seconds int64) string {
 		if seconds == 0 {

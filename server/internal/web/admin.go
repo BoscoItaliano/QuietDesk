@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/csv"
 	"encoding/json"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -30,6 +31,31 @@ type overview struct {
 	IDSessions, IDFailures int
 	RelayUsed, RelayLimit  int64
 	Retention              []retention.Status
+}
+
+// OnlineRate is also the filled length of the gauge's 100-unit path.
+func (o overview) OnlineRate() int {
+	if o.Devices <= 0 {
+		return 0
+	}
+	online := min(max(o.Online, 0), o.Devices)
+	return int(math.Round(100 * float64(online) / float64(o.Devices)))
+}
+
+func (o overview) Offline() int {
+	return max(0, o.Devices-o.Online)
+}
+
+// meterLevel grades one capacity bar by its own usage: full is "danger" and
+// four fifths or more is "warn", the threshold lines.Instance.CapacityWarning uses.
+func meterLevel(used, limit int) string {
+	switch {
+	case used >= limit:
+		return "danger"
+	case 5*used >= 4*limit:
+		return "warn"
+	}
+	return ""
 }
 
 func (w *Web) admin(response http.ResponseWriter, request *http.Request, session *Session) {
