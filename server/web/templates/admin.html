@@ -283,11 +283,12 @@
 <tr>
 <td colspan="3" class="empty-cell">暂无邀请码</td></tr>{{end}}</tbody></table></div></section>{{end}}
 {{define "settings"}}{{$d:=.Data}}
-<nav data-tabs class="section-jumps" aria-label="服务设置章节">
+<div class="settings-layout">
+<nav data-tabs class="settings-nav" aria-label="服务设置章节">
 <a href="#sec-auth">认证与邮件</a><a href="#sec-policy">注册与限流</a><a href="#sec-id">ID 连接与安全</a><a href="#sec-abuse">滥用防护</a><a href="#sec-lines">线路与留存</a>
 </nav>
-<div class="settings-pair" id="sec-auth" data-tab-panel="default">
-<section class="panel">
+<div id="sec-auth" data-tab-panel="default">
+<section class="settings-section">
 <div class="panel-head"><div><h2>强制两步验证</h2><p class="panel-sub">所选范围内的账号须先完成 TOTP 绑定，才允许访问其他业务功能</p></div></div>
 <form method="post" class="fields">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
@@ -299,7 +300,7 @@
 </select></label>
 <div class="form-actions"><button class="btn btn-primary" name="action" value="two-factor-policy">保存两步验证策略</button></div>
 </form></section>
-<section class="panel">
+<section class="settings-section">
 <div class="panel-head">
   <div><h2>邮件服务</h2><p class="panel-sub">{{if $d.SMTPAvailable}}{{if $d.SMTPStored}}已保存服务器端加密 SMTP 配置{{else}}当前使用启动参数配置的邮件服务{{end}}{{else}}邮件服务未配置，公开和邀请注册暂不可选。{{end}}</p></div>
   {{if $d.SMTPAvailable}}<span class="badge badge-ok status-dot">已就绪</span>{{else}}<span class="badge badge-neutral">未配置</span>{{end}}
@@ -314,17 +315,17 @@
 <input name="from" type="email" value="{{$d.SMTP.From}}" placeholder="noreply@example.com" required></label>
 <label>用户名
 <input name="username" value="{{$d.SMTP.Username}}" autocomplete="off"></label>
-<label>密码
+<label class="span-all">密码
 <input name="password" type="password" autocomplete="off" placeholder="{{if $d.SMTPStored}}留空保留原密码{{end}}"></label>
-<label class="checkbox align-self-end">
+<label class="checkbox span-all">
 <input type="checkbox" name="implicitTLS"{{if $d.SMTP.ImplicitTLS}} checked{{end}}>使用隐式 TLS</label>
 <div class="form-actions"><span class="foot-note">SMTP 口令使用服务端主密钥加密落盘。</span><button class="btn btn-primary" name="action" value="smtp">保存邮件服务</button></div></form>{{if $d.SMTPStored}}
-<form method="post" class="links">
+<form method="post" class="remove-mail">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <button class="btn btn-danger btn-sm" name="action" value="smtp-clear">移除邮件服务</button></form>{{end}}</section></div>
-<section class="panel" id="sec-policy" data-tab-panel>
+<section class="settings-section" id="sec-policy" data-tab-panel>
 <div class="panel-head"><div><h2>注册与服务策略</h2><p class="panel-sub">控制账号准入模式、设备证书生命周期、最低客户端版本与多维入口限流</p></div></div>
-<form method="post" class="form-grid">
+<form method="post" class="fields">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label>注册方式<select name="registration"><option value="closed"{{if eq $d.Settings.Registration "closed"}} selected{{end}}>仅管理员创建</option><option value="invite"{{if eq $d.Settings.Registration "invite"}} selected{{end}}{{if not $d.SMTPAvailable}} disabled{{end}}>凭邀请码注册</option><option value="open"{{if eq $d.Settings.Registration "open"}} selected{{end}}{{if not $d.SMTPAvailable}} disabled{{end}}>公开注册</option></select></label>
 <label>对外 HTTPS 地址
@@ -337,18 +338,20 @@
 <input name="auditDays" type="number" min="1" max="3650" value="{{$d.Settings.AuditDays}}" required></label>
 <label>工作量证明难度
 <input name="powBits" type="number" min="8" max="26" value="{{$d.Settings.POWBits}}" required></label>
-<fieldset class="span-all"><legend>最低客户端版本</legend><div class="form-grid version-grid">{{range $d.Platforms}}
+<fieldset class="span-all"><legend>最低客户端版本</legend><div class="form-grid cols-2">{{range $d.Platforms}}
 <label>{{.}}
 <input name="min-{{.}}" value="{{index $d.Settings.Policy.MinClient .}}" placeholder="不限制"></label>{{end}}</div></fieldset>
-<fieldset class="span-all"><legend>限流次数与时间窗</legend><div class="rate-grid">{{range $d.RateLimits}}
-<div class="rate-tile form-grid cols-2"><strong class="span-all">{{.Label}}</strong>
-<label>次数
+<fieldset class="span-all"><legend>限流次数与时间窗</legend>
+<div class="rate-row rate-labels" aria-hidden="true"><span></span><span>次数</span><span>时间窗（秒）</span></div>
+{{range $d.RateLimits}}
+<div class="rate-row"><span>{{.Label}}</span>
+<label><span class="sr-only">{{.Label}} 次数</span>
 <input name="{{.ID}}-count" type="number" min="1" value="{{.Value.Count}}" required></label>
-<label>时间窗（秒）
-<input name="{{.ID}}-seconds" type="number" min="1" value="{{.Value.Seconds}}" required></label></div>{{end}}</div></fieldset>
+<label><span class="sr-only">{{.Label}} 时间窗（秒）</span>
+<input name="{{.ID}}-seconds" type="number" min="1" value="{{.Value.Seconds}}" required></label></div>{{end}}</fieldset>
 <div class="form-actions"><span class="foot-note">保存后策略变更将自动广播至在线设备终端。</span><button class="btn btn-primary" name="action" value="policy">保存策略</button></div></form></section>
-<div class="settings-pair" id="sec-id" data-tab-panel>
-<section class="panel"><div class="panel-head"><div><h2>ID 连接策略</h2><p class="panel-sub">管理跨账号 ID 远程连接的并发度、呼叫频次与错误熔断阈值</p></div></div><form method="post" class="form-grid cols-2">
+<div id="sec-id" data-tab-panel>
+<section class="settings-section"><div class="panel-head"><div><h2>ID 连接策略</h2><p class="panel-sub">管理跨账号 ID 远程连接的并发度、呼叫频次与错误熔断阈值</p></div></div><form method="post" class="fields">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label class="checkbox span-all"><input type="checkbox" name="idConnect"{{if $d.Settings.IDConnect}} checked{{end}}>开启 ID 连接</label>
 <label class="checkbox span-all"><input type="checkbox" name="temporaryAssist"{{if $d.Settings.TemporaryAssist}} checked{{end}}>允许一次性临时协助（需要 ID 连接和平台中继）</label>
@@ -358,8 +361,8 @@
 <label>自动暂停阈值（24 小时内验证失败次数）<input name="failureThreshold" type="number" min="1" max="100000" value="{{$d.Settings.Limits.SessionFailureThreshold}}" required></label>
 <label>自动暂停时长（秒）<input name="suspendSeconds" type="number" min="1" max="31536000" value="{{$d.Settings.Limits.SessionSuspendSeconds}}" required></label>
 <div class="form-actions"><button class="btn btn-primary" name="action" value="id-policy">保存 ID 连接策略</button></div></form></section>
-<section class="panel"><div class="panel-head"><div><h2>ID 连接最低安全策略</h2><p class="panel-sub">约束受控端连接验证码复杂度与固定无人值守密码强度下限</p></div></div>
-<form method="post" class="form-grid cols-2">
+<section class="settings-section"><div class="panel-head"><div><h2>ID 连接最低安全策略</h2><p class="panel-sub">约束受控端连接验证码复杂度与固定无人值守密码强度下限</p></div></div>
+<form method="post" class="fields">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label>验证码最低形态<select name="idMinCodeStyle">
 <option value="digits6"{{if eq $d.IDSecurity.MinCodeStyle "digits6"}} selected{{end}}>6 位数字</option>
@@ -372,14 +375,14 @@
 <div class="form-actions"><button class="btn btn-primary" name="action" value="id-security-policy">保存最低安全策略</button></div>
 </form></section></div>
 {{template "abuse-settings" .}}
-<div id="sec-lines" data-tab-panel><div class="settings-pair">
-<section class="panel"><div class="panel-head"><div><h2>平台中继策略</h2><p class="panel-sub">设定未单独配置覆盖项的账号默认转发限速与日流量额度</p></div></div>
-<form method="post" class="form-grid cols-2"><input type="hidden" name="csrf" value="{{.CSRF}}">
+<div id="sec-lines" data-tab-panel>
+<section class="settings-section"><div class="panel-head"><div><h2>平台中继策略</h2><p class="panel-sub">设定未单独配置覆盖项的账号默认转发限速与日流量额度</p></div></div>
+<form method="post" class="fields"><input type="hidden" name="csrf" value="{{.CSRF}}">
 <label>默认每方向限速（kbps）<input name="relayKbps" type="number" min="0" value="{{$d.Settings.Relay.Kbps}}" required></label>
 <label>默认每账号每日流量上限（字节）<input name="relayDailyBytes" type="number" min="0" value="{{$d.Settings.Relay.DailyBytes}}" required></label>
 <p class="callout span-all">填写 0 表示不限。每日额度按 UTC 所在日的已上报流量计算。</p>
 <div class="form-actions"><button class="btn btn-primary" name="action" value="relay-usage">保存平台中继策略</button></div></form></section>
-<section class="panel"><div class="panel-head"><div><h2>个人线路策略</h2><p class="panel-sub">管理用户自建组网功能开关及托管签发出站目标白名单</p></div></div>
+<section class="settings-section"><div class="panel-head"><div><h2>个人线路策略</h2><p class="panel-sub">管理用户自建组网功能开关及托管签发出站目标白名单</p></div></div>
 <form method="post" class="fields">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label class="checkbox"><input type="checkbox" name="personalLines"{{if $d.Settings.PersonalLines}} checked{{end}}>开放个人线路</label>
@@ -387,7 +390,11 @@
 <textarea name="personalLineAllowlist" rows="3" placeholder="每行一个 IP 或 CIDR，例如 203.0.113.0/24">{{$d.PersonalLineAllowlist}}</textarea>
 <small>每行填一个 IP 地址或 CIDR。只对托管签发访问的解析地址生效，仍须使用有效的 HTTPS 连接。留空时使用默认出站限制。</small></label>
 <div class="form-actions"><button class="btn btn-primary" name="action" value="personal-lines">保存个人线路策略</button></div>
-</form></section></div>{{template "retention-settings" .}}</div>{{end}}
+</form></section>
+{{template "retention-settings" .}}
+</div>
+</div>
+{{end}}
 {{define "audit"}}{{$d:=.Data}}
 <form method="get" class="filters">
 <label>操作
