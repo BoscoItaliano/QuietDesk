@@ -153,7 +153,7 @@ pub(super) unsafe fn command(window: HWND, canvas: *mut Canvas, id: usize) -> bo
     };
     let command = if let Some(index) = desktop {
         let (_, action, label) = DESKTOP[index];
-        let confirmed = if action.is_power_action() { confirm_power(window, &name, label) } else { Ok(true) };
+        let confirmed = if action.is_power_action() { confirm_power(window, &name, label, action) } else { Ok(true) };
         confirmed.map(|yes| yes.then_some(ViewerCommand::DesktopAction(action)))
     } else {
         typing_dialog(window).map(|text| text.map(|text| ViewerCommand::TypeText { text, submit_return: false }))
@@ -194,8 +194,17 @@ pub(super) unsafe fn command(window: HWND, canvas: *mut Canvas, id: usize) -> bo
     true
 }
 
-fn confirm_power(parent: HWND, name: &str, label: &str) -> windows::core::Result<bool> {
-    let prompt = wide(&format!("要对「{name}」执行“{label}”吗？会话可能断开，远端 Windows 会强制关闭阻止关机的程序，这些程序中未保存的内容会丢失。"));
+fn power_warning(action: RemoteDesktopAction) -> &'static str {
+    match action {
+        RemoteDesktopAction::RestartSystem | RemoteDesktopAction::ShutDownSystem => {
+            "会话会断开，远端电脑上未保存的内容可能丢失。被控端是 Windows 时，阻止关机的程序会被强制关闭。"
+        }
+        _ => "会话可能断开，远端未保存的工作可能受到影响。",
+    }
+}
+
+fn confirm_power(parent: HWND, name: &str, label: &str, action: RemoteDesktopAction) -> windows::core::Result<bool> {
+    let prompt = wide(&format!("要对「{name}」执行“{label}”吗？{}", power_warning(action)));
     let answer = unsafe { MessageBoxW(Some(parent), PCWSTR(prompt.as_ptr()), w!("确认远端电源操作"), MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) };
     if answer.0 == 0 { Err(windows::core::Error::from_thread()) } else { Ok(answer == IDYES) }
 }
@@ -247,6 +256,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_restart_and_shutdown_warn_about_forced_closure() {
+        assert!(!power_warning(RemoteDesktopAction::LockScreen).contains("强制关闭"));
+        for action in [RemoteDesktopAction::RestartSystem, RemoteDesktopAction::ShutDownSystem] {
+            let warning = power_warning(action);
+            assert!(warning.contains("未保存的内容可能丢失"));
+            assert!(warning.contains("被控端是 Windows 时，阻止关机的程序会被强制关闭"));
+        }
+    }
+
+    #[test]
     #[ignore = "opens a confirmation dialog on an isolated interactive desktop"]
     fn power_confirmation_defaults_to_no_and_returns_cancelled() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetFocus};
@@ -269,7 +288,7 @@ mod tests {
         // This only opens the confirmation dialog. The test never queues a session command.
         let timer = unsafe { SetTimer(None, 0, 100, Some(choose_default)) };
         assert_ne!(timer, 0);
-        let result = confirm_power(HWND::default(), "SYNTHETIC", "重启远端设备");
+        let result = confirm_power(HWND::default(), "SYNTHETIC", "重启远端设备", RemoteDesktopAction::RestartSystem);
         let _ = unsafe { KillTimer(None, timer) };
         assert!(!result.unwrap());
     }
