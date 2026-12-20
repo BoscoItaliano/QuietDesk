@@ -1,29 +1,56 @@
 {{define "admin-overview"}}{{$d := .Data}}
-<div class="overview-stats">
+<div class="dashboard">
   <section class="panel day-stat">
-    <h2><a href="/admin/devices">登记设备 {{template "icon-arrow"}}</a></h2>
-    <p class="metric">{{$d.Devices}}</p>
-    <a href="/admin/devices?online=yes" class="online-link">在线设备 <strong>{{$d.Online}}</strong></a>
+    <span class="stat-icon">{{template "icon-devices"}}</span>
+    <div class="stat-values">
+      <h2><a href="/admin/devices">登记设备</a></h2><p class="metric">{{$d.Devices}}</p>
+      <a href="/admin/devices?online=yes" class="badge badge-ok status-dot">在线设备 {{$d.Online}}</a>
+    </div>
   </section>
   <section class="panel day-stat">
     <span class="stat-icon">{{template "icon-login"}}</span>
-    <h2>今日登录</h2><p class="metric">{{$d.Today}}</p>
-    <a href="/admin/audit?q=auth.login">登录记录 {{template "icon-arrow"}}</a>
+    <div class="stat-values">
+      <h2>今日登录</h2><p class="metric">{{$d.Today}}</p>
+      <a href="/admin/audit?q=auth.login">登录记录 {{template "icon-arrow"}}</a>
+    </div>
   </section>
   <section class="panel day-stat">
     <span class="stat-icon">{{template "icon-connection"}}</span>
-    <h2>今日 ID 会话</h2><p class="metric">{{$d.IDSessions}}</p>
-    <a href="/admin/sessions?from={{formatDate $d.Day}}&amp;to={{formatDate $d.Day}}">今日会话 {{template "icon-arrow"}}</a>
+    <div class="stat-values">
+      <h2>今日 ID 会话</h2><p class="metric">{{$d.IDSessions}}</p>
+      <a href="/admin/sessions?from={{formatDate $d.Day}}&amp;to={{formatDate $d.Day}}">今日会话 {{template "icon-arrow"}}</a>
+    </div>
   </section>
   <section class="panel day-stat{{if gt $d.IDFailures 0}} has-failures{{end}}">
     <span class="stat-icon">{{template "icon-failure"}}</span>
-    <h2>今日 ID 会话失败</h2><p class="metric">{{$d.IDFailures}}</p>
-    <a href="/admin/sessions" title="按结束时间统计失败次数，排除管理员结束的会话">全部会话 {{template "icon-arrow"}}</a>
+    <div class="stat-values">
+      <h2>今日 ID 会话失败</h2><p class="metric">{{$d.IDFailures}}</p>
+      <a href="/admin/sessions" title="按结束时间统计失败次数，排除管理员结束的会话">全部会话 {{template "icon-arrow"}}</a>
+    </div>
   </section>
-</div>
 
-<div class="ops-grid">
-  <section class="panel">
+  <section class="panel online-panel">
+    <div class="panel-head">
+      <div><h2>设备在线率</h2><p class="panel-sub">当前在线设备占登记设备的比例</p></div>
+    </div>
+    {{if gt $d.Devices 0}}
+    {{$rate := $d.OnlineRate}}
+    <div class="gauge">
+      <svg viewBox="0 0 240 128" role="img" aria-label="设备在线率 {{$rate}}%">
+        <path d="M10 118a110 110 0 0 1 220 0"/>
+        {{if gt $rate 0}}<path class="gauge-value" pathLength="100" stroke-dasharray="{{$rate}} 100" d="M10 118a110 110 0 0 1 220 0"/>{{end}}
+      </svg>
+      <strong aria-hidden="true">{{$rate}}%</strong>
+    </div>
+    <dl class="device-totals">
+      <div><dt>登记</dt><dd>{{$d.Devices}}</dd></div>
+      <div><dt>在线</dt><dd>{{$d.Online}}</dd></div>
+      <div><dt>离线</dt><dd>{{$d.Offline}}</dd></div>
+    </dl>
+    {{else}}<div class="empty-hint">{{template "icon-devices"}}尚未登记设备</div>{{end}}
+  </section>
+
+  <section class="panel network-health">
     <div class="panel-head">
       <h2>{{template "icon-network"}}公共网络健康 <span class="count">{{len $d.Instances}}</span></h2>
       {{if eq .Session.Account.Role "superadmin"}}<a class="panel-link" href="/admin/networks">管理网络 {{template "icon-arrow"}}</a>{{end}}
@@ -31,45 +58,65 @@
     {{range $d.Instances}}
     <div class="network-row">
       <div class="health-heading"><strong>{{.Name}}</strong>{{template "network-badge" .}}</div>
-      <div class="health-meta"><span>账号 <b>{{.OccupiedAccounts}}</b> / {{.MaxAccounts}}</span><span>节点 <b>{{.Health.Nodes}}</b> / {{.MaxNodes}}</span></div>
-      <progress class="meter{{if ge .Health.Nodes .MaxNodes}} meter-danger{{else if .CapacityWarning}} meter-warn{{end}}" value="{{.Health.Nodes}}" max="{{.MaxNodes}}" aria-label="{{.Name}}节点容量"></progress>
+      <div class="health-meta">
+        <div>
+          <span>账号 <b>{{.OccupiedAccounts}}</b> / {{.MaxAccounts}}</span>
+          <progress class="meter{{with meterLevel .OccupiedAccounts .MaxAccounts}} meter-{{.}}{{end}}" value="{{.OccupiedAccounts}}" max="{{.MaxAccounts}}" aria-label="{{.Name}}账号容量"></progress>
+        </div>
+        <div>
+          <span>节点 <b>{{.Health.Nodes}}</b> / {{.MaxNodes}}</span>
+          <progress class="meter{{with meterLevel .Health.Nodes .MaxNodes}} meter-{{.}}{{end}}" value="{{.Health.Nodes}}" max="{{.MaxNodes}}" aria-label="{{.Name}}节点容量"></progress>
+        </div>
+      </div>
       {{if .CapacityWarning}}<p class="callout callout-warn">{{.Name}} 容量已达 80%</p>{{end}}
     </div>
     {{else}}<div class="empty-hint">{{template "icon-network"}}尚未接入实例</div>{{end}}
   </section>
-  <section class="panel">
+
+  <section class="panel relay-health">
     <div class="panel-head">
       <h2>{{template "icon-server"}}平台中继健康 <span class="count">{{len $d.Relays}}</span></h2>
       <a class="panel-link" href="/admin/relays">{{if eq .Session.Account.Role "superadmin"}}管理中继{{else}}查看中继{{end}} {{template "icon-arrow"}}</a>
     </div>
-    {{range $d.Relays}}
-    <div class="health-heading relay-row">
-      <div class="relay-identity">
-        <span class="node-icon">{{template "icon-server"}}</span>
-        <div><strong>{{.Name}}</strong><small>{{if .Region}}{{.Region}} · {{end}}<span class="mono">{{.Address}}</span></small></div>
-      </div>
-      {{template "relay-badge" .}}
-    </div>
+    {{if $d.Relays}}
+    <table>
+      <thead><tr><th scope="col">节点</th><th scope="col" class="numeric">在线设备</th><th scope="col" class="numeric">通道</th><th scope="col">状态</th></tr></thead>
+      <tbody>
+      {{range $d.Relays}}
+        <tr>
+          <td>
+            <div class="relay-identity">
+              <span class="node-icon">{{template "icon-server"}}</span>
+              <div><strong>{{.Name}}</strong><small>{{if .Region}}{{.Region}} · {{end}}<span class="mono">{{.Address}}</span></small></div>
+            </div>
+          </td>
+          <td class="numeric"><span aria-hidden="true">在线设备</span>{{if .BeatFresh}}{{.Beat.Devices}}{{else}}—{{end}}</td>
+          <td class="numeric"><span aria-hidden="true">通道</span>{{if .BeatFresh}}{{.Beat.Tunnels}}{{else}}—{{end}}</td>
+          <td>{{template "relay-badge" .}}</td>
+        </tr>
+      {{end}}
+      </tbody>
+    </table>
     {{else}}<div class="empty-hint">{{template "icon-server"}}尚未登记中继节点</div>{{end}}
   </section>
-</div>
 
-<section class="panel">
-  <div class="panel-head">
-    <h2>{{template "icon-cleanup"}}数据清理</h2>
-    <span>最近一次执行结果</span>
-  </div>
-  <ul class="retention-list">
-    {{range $d.Retention}}
-    <li>
-      <strong>{{.Title}}</strong>
-      {{if .RanAt}}
-      {{if .Succeeded}}<span class="cleanup-result">{{template "icon-success"}}删除 {{.Removed}} 条</span>
-      {{else}}<span class="badge badge-danger">清理失败</span>{{end}}
-      <small>{{formatTime .RanAt}}</small>
-      {{else}}<small>等待首次清理</small>{{end}}
-    </li>
-    {{end}}
-  </ul>
-</section>
+  <section class="panel cleanup-panel">
+    <div class="panel-head">
+      <h2>{{template "icon-cleanup"}}数据清理</h2>
+      <span class="muted">最近一次执行结果</span>
+    </div>
+    <ul class="retention-list">
+      {{range $d.Retention}}
+      <li>
+        <strong>{{.Title}}</strong>
+        {{if .RanAt}}
+        {{if .Succeeded}}<span class="cleanup-result">{{template "icon-success"}}删除 {{.Removed}} 条</span>
+        {{else}}<span class="badge badge-danger">清理失败</span>{{end}}
+        <small>{{formatTime .RanAt}}</small>
+        {{else}}<small>等待首次清理</small>{{end}}
+      </li>
+      {{end}}
+    </ul>
+  </section>
+</div>
 {{end}}
