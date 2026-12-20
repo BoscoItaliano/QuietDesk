@@ -986,6 +986,16 @@
       "requires": "Mac application selection, candidate panel of current input source and active keyboard control",
       "max_payload_bytes": 98320,
       "example": "RemoteApplication.md"
+    },
+    {
+      "id": 82,
+      "swift": "inputBlockNotice",
+      "rust": "InputBlockNotice",
+      "direction": "host",
+      "channels": ["control"],
+      "max_payload_bytes": 1,
+      "requires": "negotiated inputBlockNotice and blocked remote input",
+      "example": "README.md"
     }
   ],
   "capabilities": [
@@ -1228,6 +1238,14 @@
       "direction": "viewer",
       "requires": "Committed keyboard text for the selected single Mac window with remoteApplication and sessionPermissions",
       "example": "RemoteApplication.md"
+    },
+    {
+      "id": 31,
+      "swift": "inputBlockNotice",
+      "rust": "InputBlockNotice",
+      "direction": "host",
+      "requires": "negotiated inputBlockNotice and blocked remote input",
+      "example": "README.md"
     }
   ],
   "fixtures": "fixtures/rwp-01",

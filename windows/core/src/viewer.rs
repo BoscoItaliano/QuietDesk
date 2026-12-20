@@ -232,6 +232,7 @@ pub enum ViewerEvent {
     },
     GamepadAccess(Option<u64>),
     GamepadFeedback(crate::gamepad::Feedback),
+    InputBlockedByElevatedWindow,
     InputStatus(InputFeedback),
     InputActionTimeout,
     Displays {
@@ -1158,6 +1159,11 @@ impl<P: ViewerPlatform> ViewerSession<'_, P> {
                 let feedback: crate::gamepad::Feedback = message.read_json()?;
                 feedback.device.index()?;
                 self.platform.event(ViewerEvent::GamepadFeedback(feedback));
+            }
+            MessageKind::InputBlockNotice if self.capabilities.supports(SessionCapability::InputBlockNotice) => {
+                if message.payload == [1] {
+                    self.platform.event(ViewerEvent::InputBlockedByElevatedWindow);
+                }
             }
             MessageKind::InputStatus if hello.supports_input_actions() => {
                 let feedback: InputFeedback = message.read_json()?;
@@ -3004,7 +3010,7 @@ mod tests {
     struct Observer(mpsc::UnboundedSender<ViewerEvent>, bool);
     impl ViewerPlatform for Observer {
         fn session_capabilities(&self) -> &[SessionCapability] {
-            &[SessionCapability::QualityPreset]
+            &[SessionCapability::QualityPreset, SessionCapability::InputBlockNotice]
         }
         fn tracks_tool_replies(&self) -> bool {
             self.1
@@ -3018,6 +3024,45 @@ mod tests {
         fn event(&mut self, event: ViewerEvent) {
             self.0.send(event).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn unknown_block_reason_is_ignored_before_a_known_notice_on_the_same_connection() {
+        let (left, right) = tokio::io::duplex(8192);
+        let (host, mut requests) = peer::spawn(left, PeerConfig::default());
+        let (viewer, incoming) = peer::spawn(right, PeerConfig::default());
+        let (input, commands) = mpsc::unbounded_channel();
+        let (_decoder, acks) = mpsc::unbounded_channel();
+        let (notices, mut events) = mpsc::unbounded_channel();
+        let mut observer = Observer(notices, true);
+        let quality = StreamSettings::new(1920, 30, 8);
+        let exchange = async {
+            let hello = serde_json::json!({"version":1,"name":"host","width":1280,"height":720,"settings":quality,"canControl":true,
+                "capabilityNegotiationV1":true,"controlStatusUpdates":true});
+            host.send(&Message::json(MessageKind::Hello, &hello).unwrap()).unwrap();
+            assert!(matches!(events.recv().await.unwrap(), ViewerEvent::Connected { .. }));
+            let offer = next(&mut requests).await;
+            assert_eq!(offer.kind, MessageKind::CapabilityOffer);
+            let mut caps = SessionCapabilities::host(true, &[SessionCapability::InputBlockNotice]);
+            host.send(&caps.receive(&offer.payload).unwrap().unwrap()).unwrap();
+            for reason in [255, 1] {
+                host.send(&Message::new(MessageKind::InputBlockNotice, vec![reason])).unwrap();
+                host.send(&Message::json(MessageKind::ControlStatus, &ControlStatus { can_control: true, managed_idle_locked: None }).unwrap()).unwrap();
+                let mut count = 0;
+                loop {
+                    match events.recv().await.unwrap() {
+                        ViewerEvent::Control(true) => break,
+                        ViewerEvent::InputBlockedByElevatedWindow => count += 1,
+                        _ => {}
+                    }
+                }
+                assert_eq!(count, usize::from(reason == 1));
+            }
+            input.send(ViewerCommand::Disconnect).unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(run(viewer, incoming, &mut observer, quality, commands, acks), exchange) })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

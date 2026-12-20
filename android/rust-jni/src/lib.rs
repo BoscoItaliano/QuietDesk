@@ -1056,6 +1056,7 @@ impl ViewerPlatform for BridgeViewerPlatform {
                 guard.events.push_back(ev);
                 return;
             }
+            ViewerEvent::InputBlockedByElevatedWindow => return,
             ViewerEvent::InputStatus(feedback) => json!({
                 "event": "inputStatus",
                 "message": feedback.message,

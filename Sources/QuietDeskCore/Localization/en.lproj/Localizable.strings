@@ -682,3 +682,4 @@
 "用于新建连接的显示和传输设置。即时调整请在对应会话窗口进行。" = "Display and transport defaults for new connections. Use the session window to adjust an active connection.";
 "管理会话期间的隐私策略和本机保存的凭据。" = "Manage privacy during sessions and credentials saved on this Mac.";
 "查看版本与更新策略。" = "Review the current version and update preferences.";
+"远端的管理员权限窗口拦截了键盘和鼠标输入。请在被控电脑上以管理员身份运行 QuietDesk，或改用开机无人值守连接。" = "An administrator window on the remote PC is blocking keyboard and mouse input. Run QuietDesk as administrator on that PC, or connect through unattended access.";

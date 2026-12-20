@@ -3,6 +3,7 @@
 //! clipboard exchange, account or saved device identity. Input tests also
 //! require a second explicit opt-in and a dedicated foreground window.
 mod cadence;
+mod elevated;
 pub(super) mod input;
 mod power;
 mod restart;
@@ -41,6 +42,7 @@ enum Signal {
     PictureRetired,
     Released,
     Retry(RetryStatus),
+    Blocked,
     DesktopAction(quietdesk_core::messages::DesktopActionResult),
     Failure(String),
 }
@@ -58,6 +60,7 @@ impl ViewerSink for View {
 
     fn event(&self, event: ViewerEvent) {
         let signal = match event {
+            ViewerEvent::InputBlockedByElevatedWindow => Signal::Blocked,
             ViewerEvent::DesktopAction(result) => Signal::DesktopAction(result),
             ViewerEvent::Cursor(state) => return cadence::INDEPENDENT.store(state.enabled, std::sync::atomic::Ordering::Relaxed),
             ViewerEvent::MediaCommitted(id) => Signal::Committed(id),

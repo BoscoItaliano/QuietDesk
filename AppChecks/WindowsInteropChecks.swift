@@ -593,6 +593,7 @@ private final class MacViewer: @unchecked Sendable {
         var ready = false
         var closed: (reason: String, retryable: Bool)?
         var hello: Hello?
+        var blocked = false
         var capabilities = SessionCapabilities.viewer(hostAdvertised: false)
         var receivedCapabilityOffer = false
         var media: MediaSession?
@@ -683,6 +684,9 @@ private final class MacViewer: @unchecked Sendable {
             if media.receive(message) { return }
         }
         switch message.kind {
+        case .inputBlockNotice:
+            try require(state.get().capabilities.negotiated.contains(.inputBlockNotice) && message.payload == Data([1]), "Unexpected input block notice")
+            state.update { $0.blocked = true }
         case .capabilityOffer:
             try state.update { state in
                 _ = try state.capabilities.receive(message.payload)
@@ -691,7 +695,7 @@ private final class MacViewer: @unchecked Sendable {
         case .hello:
             let hello = try Wire.readJSON(Hello.self, message.payload)
             try hello.validate()
-            let negotiation = SessionCapabilities.viewer(hostAdvertised: negotiateCapabilities && hello.capabilityNegotiationV1 == true, local: [.textChat])
+            let negotiation = SessionCapabilities.viewer(hostAdvertised: negotiateCapabilities && hello.capabilityNegotiationV1 == true, local: [.textChat, .inputBlockNotice])
             state.update { $0.capabilities = negotiation }
             if let offer = negotiation.initialOffer() { peer.send(offer) }
             if let clipboard {
@@ -2483,9 +2487,9 @@ private struct WindowsInteropChecks {
         let key = try PairingKey.generate()
         let quality = StreamSettings(longestEdge: 1920, framesPerSecond: 30, megabits: 8)
 
-        func rustHost(_ path: String, viewerSupports: Bool, expectOffer: Bool, proxy: Bool = false, rejectDuplicate: Bool = false) throws {
+        func rustHost(_ path: String, viewerSupports: Bool, expectOffer: Bool, proxy: Bool = false, rejectDuplicate: Bool = false, blocked: Bool = false) throws {
             let probe = try Probe(path, ["host", "--code", key.code, "--recording", recording,
-                                        "--size", "\(size.width)x\(size.height)", "--no-udp"])
+                                        "--size", "\(size.width)x\(size.height)", "--no-udp"] + (blocked ? ["--synthetic-input-block"] : []))
             defer { probe.stop() }
             guard let number = try probe.next("listening")["port"] as? Int, let port = UInt16(exactly: number) else {
                 throw Failure("Rust host did not report its port")
@@ -2510,9 +2514,14 @@ private struct WindowsInteropChecks {
                 let state = viewer.state.get()
                 return state.decoded.first?.sequence == 1 && state.decoded.first?.key == true
                     && state.receivedCapabilityOffer == expectOffer
-                    && state.capabilities.negotiated.isEmpty
+                    && state.capabilities.negotiated == (blocked ? [.inputBlockNotice] : [])
             }
             try require(viewer.state.get().failures.isEmpty, "Swift viewer rejected a host message")
+            if blocked {
+                try viewer.send(RemoteInput(kind: .move))
+                try until("Swift receives elevated window notice") { viewer.state.get().blocked }
+                print("PASS Rust host reported blocked input to Swift viewer")
+            }
             if rejectDuplicate {
                 viewer.peer.send(Message(.capabilityOffer, Data([0, 1])))
                 let end = try probe.next("ended")
@@ -2541,6 +2550,7 @@ private struct WindowsInteropChecks {
             print("PASS Swift host → Rust viewer. Capability offer: \(expectOffer)")
         }
 
+        try rustHost(probePath, viewerSupports: true, expectOffer: true, blocked: true)
         try rustHost(probePath, viewerSupports: true, expectOffer: true, proxy: true, rejectDuplicate: true)
         try swiftHost(probePath, hostSupports: true, expectOffer: true)
         try rustHost(probePath, viewerSupports: false, expectOffer: false)
