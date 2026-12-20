@@ -191,17 +191,28 @@ pub(crate) fn allow_secure_attention() -> std::io::Result<()> {
 
 /// Removes the boot service and the machine sign-in it used. Requires an administrator.
 pub fn remove_unattended() -> Result<(), Box<dyn std::error::Error>> {
+    remove_unattended_with_retry(|_| false)
+}
+
+pub(crate) fn remove_unattended_with_retry(mut retry: impl FnMut(&std::io::Error) -> bool) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(service) = unattended_service(ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE)? {
         stop_unattended(&service)?;
         service.delete()?;
     }
     let Some(state) = unattended_state_directory() else { return Ok(()) };
     secure_attention::restore(&state)?;
-    match std::fs::symlink_metadata(&state) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-        // A link is removed without following it.
-        Ok(metadata) if !metadata.file_type().is_dir() => Ok(std::fs::remove_file(&state)?),
-        Ok(_) => Ok(std::fs::remove_dir_all(&state)?),
+    loop {
+        // Recheck the entry on every attempt. Never repeat service or policy changes.
+        let result = match std::fs::symlink_metadata(&state) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+            // A link is removed without following it.
+            Ok(metadata) if !metadata.file_type().is_dir() => std::fs::remove_file(&state),
+            Ok(_) => std::fs::remove_dir_all(&state),
+        };
+        match result {
+            Err(error) if retry(&error) => continue,
+            other => return Ok(other?),
+        }
     }
 }

@@ -3,6 +3,7 @@
 //! Windows credentials are never stored or typed; Windows still signs the user in.
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::StationsAndDesktops::*;
 
@@ -226,7 +227,6 @@ fn host() {
     use super::settings::{Settings, local_device_id};
     use quietdesk_core::host::HostOptions;
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     let mut settings = Settings::load();
     let slot = AccountSlot::for_gui();
@@ -399,15 +399,61 @@ fn step<T, E: Into<Box<dyn std::error::Error>>>(stage: &'static str, result: Res
     }
 }
 
+// The helper executable lives under the profile and can remain mapped briefly
+// after slot.stop(). Share one wait budget across cleanup and rollback.
+const CLEANUP_WAIT: Duration = Duration::from_secs(9);
+
+fn retry_cleanup(error: &std::io::Error, remaining: Duration) -> bool {
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, WIN32_ERROR};
+    remaining >= Duration::from_millis(100)
+        && matches!(
+            error.raw_os_error().map(|code| WIN32_ERROR(code as u32)),
+            Some(ERROR_ACCESS_DENIED | ERROR_DIR_NOT_EMPTY | ERROR_LOCK_VIOLATION | ERROR_SHARING_VIOLATION)
+        )
+}
+
+#[test]
+fn cleanup_only_retries_transient_windows_errors_with_time_left() {
+    for code in [5, 32, 33, 145] {
+        let error = std::io::Error::from_raw_os_error(code);
+        assert!(retry_cleanup(&error, Duration::from_millis(100)));
+        assert!(!retry_cleanup(&error, Duration::from_millis(99)));
+        assert!(!retry_cleanup(&error, Duration::ZERO));
+    }
+    for code in [2, 3, 87, 112] {
+        assert!(!retry_cleanup(&std::io::Error::from_raw_os_error(code), CLEANUP_WAIT));
+    }
+    assert!(!retry_cleanup(&std::io::Error::other("unknown"), CLEANUP_WAIT));
+}
+
+fn remove_machine_state(remaining: &mut Duration) -> Outcome {
+    let mut retries = 0;
+    let before = *remaining;
+    let result = crate::managed::remove_unattended_with_retry(|error| {
+        if !retry_cleanup(error, *remaining) {
+            return false;
+        }
+        let start = Instant::now();
+        std::thread::sleep(Duration::from_millis(100));
+        *remaining = remaining.saturating_sub(start.elapsed());
+        retries += 1;
+        true
+    });
+    if retries > 0 {
+        log::info!("machine directory cleanup retries={retries} waited_ms={}", (before - *remaining).as_millis());
+    }
+    result
+}
+
 fn enable(request: &std::path::Path) -> Result<(), &'static str> {
     use super::account::AccountSlot;
     use quietdesk_core::account::AccountBridge;
-    use std::time::{Duration, Instant};
 
     let bytes = std::fs::read(request);
     let _ = step("delete request", std::fs::remove_file(request));
     let Request { link, pin } = step("parse request JSON", serde_json::from_slice(&step("read request", bytes)?))?;
-    step("remove previous state", crate::managed::remove_unattended())?;
+    let mut remaining = CLEANUP_WAIT;
+    step("remove previous state", remove_machine_state(&mut remaining))?;
     step("create machine directory", create_private_directory(&state_directory().ok_or("missing installation directory")?))?;
     let enrolled = (|| -> Result<(), &'static str> {
         step("open machine profile", enter_machine_profile())?;
@@ -450,7 +496,7 @@ fn enable(request: &std::path::Path) -> Result<(), &'static str> {
         .and_then(|()| step("allow service Ctrl+Alt+Del", crate::managed::allow_secure_attention()))
         .and_then(|()| step("register and start service", super::unattended_service::install()));
     if installed.is_err() {
-        let _ = step("rollback machine state", crate::managed::remove_unattended());
+        let _ = step("rollback machine state", remove_machine_state(&mut remaining));
     }
     installed
 }
@@ -472,7 +518,8 @@ fn disable() -> Result<(), &'static str> {
         }
     }
     std::mem::forget(stopped);
-    step("remove service and machine state", crate::managed::remove_unattended())
+    let mut remaining = CLEANUP_WAIT;
+    step("remove service and machine state", remove_machine_state(&mut remaining))
 }
 
 fn run_elevated(window: windows::Win32::Foundation::HWND, parameters: &str) -> bool {
