@@ -356,8 +356,8 @@ fn create_private_directory(path: &std::path::Path) -> Outcome {
     }
 }
 
-// Only static descriptions cross this boundary. In particular JSON errors may
-// quote input, and account errors can contain arbitrary server-provided text.
+// JSON errors may quote input and account messages can contain server-provided
+// text. Only include the account code when it matches the identifier format.
 fn setup_error(error: &(dyn std::error::Error + 'static)) -> String {
     if let Some(error) = error.downcast_ref::<std::io::Error>() {
         format!("I/O {:?} (OS code {:?})", error.kind(), error.raw_os_error())
@@ -370,8 +370,13 @@ fn setup_error(error: &(dyn std::error::Error + 'static)) -> String {
         format!("Windows HRESULT {:#x}", error.code().0)
     } else if let Some(error) = error.downcast_ref::<serde_json::Error>() {
         format!("JSON {:?}", error.classify())
-    } else if error.is::<quietdesk_core::account::AccountBridgeError>() {
-        "account helper error".into()
+    } else if let Some(error) = error.downcast_ref::<quietdesk_core::account::AccountBridgeError>() {
+        let code = &error.code;
+        if (1..=32).contains(&code.len()) && code.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'_') {
+            format!("account helper error ({code})")
+        } else {
+            "account helper error".into()
+        }
     } else {
         "local configuration error".into()
     }
@@ -379,8 +384,16 @@ fn setup_error(error: &(dyn std::error::Error + 'static)) -> String {
 
 #[test]
 fn setup_does_not_log_dynamic_fields() {
-    let error = quietdesk_core::account::AccountBridgeError { code: "private-link".into(), message: "123456".into() };
+    let mut error = quietdesk_core::account::AccountBridgeError { code: "private-link".into(), message: "123456".into() };
     assert_eq!(setup_error(&error), "account helper error");
+    for code in ["network", "not_started", "a", &"a".repeat(32)] {
+        error.code = code.into();
+        assert_eq!(setup_error(&error), format!("account helper error ({code})"));
+    }
+    for code in ["network2", &"a".repeat(33), "", "Network", "网络", "network\n"] {
+        error.code = code.into();
+        assert_eq!(setup_error(&error), "account helper error");
+    }
     let json = serde_json::from_str::<Request>(r#"{"link":123456}"#).err().unwrap();
     assert_eq!(setup_error(&json), "JSON Data");
     assert!(!setup_error(&std::io::Error::other("secret")).contains("secret"));
