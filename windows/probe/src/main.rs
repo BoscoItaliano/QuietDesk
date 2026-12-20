@@ -117,6 +117,7 @@ const EXTERNAL_SIZE: (u32, u32) = (320, 240);
 
 /// Stands in for capture and encoding: replays recorded encoder output from its first keyframe.
 struct ReplayHost {
+    synthetic_input_block: bool,
     size: (u32, u32),
     replay: Arc<Mutex<Replay>>,
     clipboard: Option<String>,
@@ -276,6 +277,14 @@ impl HostPlatform for ReplayHost {
         std::future::ready(Ok(InputActionOutcome::Confirmed(InputFeedback { message: message.into(), caps_locked: self.caps_locked })))
     }
 
+    fn session_capabilities(&self) -> &[quietdesk_core::capabilities::SessionCapability] {
+        if self.synthetic_input_block { &[quietdesk_core::capabilities::SessionCapability::InputBlockNotice] } else { &[] }
+    }
+
+    fn input_blocked_by_elevated_window(&self) -> bool {
+        self.synthetic_input_block
+    }
+
     fn inject(&mut self, operations: &[InjectOp]) -> bool {
         for operation in operations {
             if let InjectOp::CapsLock(value) = operation {
@@ -286,7 +295,7 @@ impl HostPlatform for ReplayHost {
             let operations: Vec<String> = operations.iter().map(|operation| format!("{operation:?}")).collect();
             emit(json!({ "event": "inject", "operations": operations }));
         }
-        true
+        !self.synthetic_input_block
     }
 
     fn clipboard_text(&mut self) -> Option<String> {
@@ -412,6 +421,7 @@ async fn run_host(arguments: &HashMap<String, String>) -> Result<()> {
         let (commands, command_queue) = mpsc::unbounded_channel();
         let clipboard = arguments.get("synthetic-clipboard").map(|directory| SyntheticClipboard::new(directory));
         let mut platform = ReplayHost {
+            synthetic_input_block: arguments.contains_key("synthetic-input-block"),
             size: (width, height),
             replay: replay.clone(),
             clipboard: Some("probe host clipboard 剪贴板".to_string()),
@@ -580,6 +590,7 @@ impl ViewerPlatform for ReportingViewer {
                     "remoteAudio": remote_audio, "inputActions": input_actions, "relativeMouse": relative_mouse, "trackpadGestures": trackpad_gestures, "deviceID": device_id })
             }
             ViewerEvent::Audio { enabled, pending, error } => json!({"event":"audio","enabled":enabled,"pending":pending,"error":error}),
+            ViewerEvent::InputBlockedByElevatedWindow => json!({"event":"inputBlocked"}),
             ViewerEvent::InputStatus(feedback) => json!({ "event": "inputStatus", "message": feedback.message, "capsLocked": feedback.caps_locked }),
             ViewerEvent::InputActionTimeout => json!({ "event": "inputActionTimeout" }),
             ViewerEvent::Stream { stream, error } => json!({ "event": "stream", "stream": stream_json(stream), "error": error }),

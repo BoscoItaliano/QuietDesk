@@ -28,6 +28,7 @@ pub enum SessionCapability {
     DesktopTransitionV1 = 25,
     RemoteApplication = 26,
     ApplicationOnly = 27,
+    InputBlockNotice = 31,
 }
 
 const MAXIMUM_CAPABILITY_OFFER_BYTES: usize = 128;

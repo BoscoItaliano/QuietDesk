@@ -54,6 +54,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
 
 mod chrome;
+#[cfg(test)]
+pub(super) use chrome::show_input_notice_preview;
 mod reconnect;
 use reconnect::RetryPanel;
 mod display_overview;
@@ -1382,10 +1384,16 @@ impl Canvas {
 
     fn set_status(&mut self, status: &str) {
         let was_shown = self.chrome.shows_status_bar();
+        let was_blocked = self.chrome.shows_input_notice();
         self.refresh_status_mode();
         self.chrome.set_notice(status);
-        if self.chrome.shows_status_bar() != was_shown {
+        let notice_resized = self.chrome.shows_input_notice() != was_blocked;
+        if self.chrome.shows_status_bar() != was_shown || notice_resized {
             unsafe { self.layout_chrome() };
+        }
+        if notice_resized {
+            // A stationary remote desktop may not send another frame to repaint the bands.
+            request_paint(self.window);
         }
     }
 
@@ -1920,13 +1928,17 @@ impl Canvas {
         false
     }
 
-    /// Runs once a second while connected. Only the status bar text changes, so only that control repaints.
+    /// The existing connected-session tick also retires transient input notices.
     unsafe fn update_session_metrics(&mut self) {
         if !self.connected {
             self.session_metrics = SessionMetrics::default();
             let _ = unsafe { KillTimer(Some(self.window), METRICS_TIMER) };
         }
-        self.chrome.set_session_metrics(self.session_metrics.sample(Instant::now()));
+        let now = Instant::now();
+        self.chrome.set_session_metrics(self.session_metrics.sample(now));
+        if self.chrome.notice_expired(now) {
+            self.set_status("");
+        }
     }
 
     unsafe fn update_retry_title(&mut self) {
@@ -2265,6 +2277,7 @@ impl Canvas {
                     request_paint(self.window);
                 }
             }
+            ViewerEvent::InputBlockedByElevatedWindow => self.set_status(L::input_blocked_elevated.text()),
             ViewerEvent::InputStatus(feedback) => {
                 if self.uses_caps_actions() {
                     self.set_status(&feedback.message);

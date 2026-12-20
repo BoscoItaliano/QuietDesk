@@ -439,6 +439,10 @@ pub trait HostPlatform {
     fn set_paused(&mut self, paused: bool) -> impl Future<Output = Result<()>> + Send;
     /// Returns true when the system accepted the complete batch for the shared display.
     fn inject(&mut self, operations: &[InjectOp]) -> bool;
+    /// Applies only to the immediately preceding injection on this connection.
+    fn input_blocked_by_elevated_window(&self) -> bool {
+        false
+    }
     fn release_input(&mut self, operations: &[InjectOp]) {
         self.inject(operations);
     }
@@ -616,6 +620,22 @@ pub enum InputActionOutcome {
 
 type PendingInputAction = Pin<Box<dyn Future<Output = Result<InputActionOutcome>> + Send>>;
 
+#[derive(Default)]
+struct InputBlockNotices {
+    last: Option<Instant>,
+}
+
+impl InputBlockNotices {
+    fn notify(&mut self, peer: &PeerHandle, caps: &SessionCapabilities, now: Instant) {
+        if !caps.supports(SessionCapability::InputBlockNotice) || self.last.is_some_and(|last| now.duration_since(last) < Duration::from_secs(10)) {
+            return;
+        }
+        if peer.send(&Message::new(MessageKind::InputBlockNotice, vec![1])).is_ok() {
+            self.last = Some(now);
+        }
+    }
+}
+
 struct HostSession<'a, P: HostPlatform> {
     assist: Option<&'a AssistScope>,
     deny_control: bool,
@@ -646,6 +666,7 @@ struct HostSession<'a, P: HostPlatform> {
     trackpad_gestures: bool,
     input_action: Option<PendingInputAction>,
     queued_input: VecDeque<(RemoteInput, bool)>,
+    input_block_notices: InputBlockNotices,
     keyboard_needs_click: bool,
     hevc_offered: bool,
     main10_offered: bool,
@@ -822,6 +843,7 @@ async fn run_session<P: HostPlatform>(
         trackpad_gestures,
         input_action: None,
         queued_input: VecDeque::new(),
+        input_block_notices: InputBlockNotices::default(),
         keyboard_needs_click: false,
         hevc_offered: false,
         main10_offered: false,
@@ -1133,7 +1155,11 @@ impl<P: HostPlatform> HostSession<'_, P> {
         }
         .announce_capabilities()?;
         let mut local = if self.assist.is_some() {
-            vec![SessionCapability::SessionPermissions]
+            let mut local = vec![SessionCapability::SessionPermissions];
+            if self.platform.session_capabilities().contains(&SessionCapability::InputBlockNotice) {
+                local.push(SessionCapability::InputBlockNotice);
+            }
+            local
         } else {
             self.platform.session_capabilities().iter().copied().filter(|capability| *capability != SessionCapability::Gamepad).collect()
         };
@@ -2073,7 +2099,11 @@ impl<P: HostPlatform> HostSession<'_, P> {
 
     fn apply_input(&mut self, input: &RemoteInput) {
         let operations = self.translator.translate(input);
-        if self.platform.inject(&operations) && self.keyboard_needs_click && operations.iter().any(|op| matches!(op, InjectOp::Button { down: true, .. })) {
+        if !self.platform.inject(&operations) {
+            if self.platform.input_blocked_by_elevated_window() {
+                self.input_block_notices.notify(self.peer, &self.capabilities, Instant::now());
+            }
+        } else if self.keyboard_needs_click && operations.iter().any(|op| matches!(op, InjectOp::Button { down: true, .. })) {
             self.keyboard_needs_click = false;
         }
     }
@@ -2632,6 +2662,51 @@ async fn next_frame(frames: &mut Option<mpsc::UnboundedReceiver<CapturedFrame>>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn blocked_notices_require_agreement_and_have_independent_ten_second_windows() {
+        use crate::peer::{self, PeerConfig};
+        fn pair() -> (PeerHandle, PeerHandle, mpsc::Receiver<PeerEvent>) {
+            let (a, b) = tokio::io::duplex(4096);
+            let (sender, _) = peer::spawn(a, PeerConfig::default());
+            let (receiver, events) = peer::spawn(b, PeerConfig::default());
+            (sender, receiver, events)
+        }
+        async fn expect(events: &mut mpsc::Receiver<PeerEvent>, kind: MessageKind) {
+            let Some(PeerEvent::Message(message)) = tokio::time::timeout(Duration::from_secs(2), events.recv()).await.unwrap() else {
+                panic!("missing {kind:?}")
+            };
+            assert_eq!(message.kind, kind);
+            if kind == MessageKind::InputBlockNotice {
+                assert_eq!(message.payload, [1]);
+            }
+        }
+        let (a, _left, mut first) = pair();
+        let (b, _right, mut second) = pair();
+        let (mut one, mut two) = (InputBlockNotices::default(), InputBlockNotices::default());
+        let now = Instant::now();
+        let local = &[SessionCapability::InputBlockNotice];
+        let mut caps = SessionCapabilities::host(true, local);
+        one.notify(&a, &caps, now);
+        let mut legacy = caps.clone();
+        legacy.receive(&[]).unwrap();
+        one.notify(&a, &legacy, now);
+        let marker = Message::empty(MessageKind::ReleaseInput);
+        a.send(&marker).unwrap();
+        expect(&mut first, marker.kind).await;
+        caps.receive(&SessionCapabilities::viewer(true, local).initial_offer().unwrap().payload).unwrap();
+        one.notify(&a, &caps, now);
+        one.notify(&a, &caps, now + Duration::from_millis(9999));
+        a.send(&marker).unwrap();
+        b.send(&marker).unwrap();
+        expect(&mut first, MessageKind::InputBlockNotice).await;
+        expect(&mut first, marker.kind).await;
+        expect(&mut second, marker.kind).await;
+        two.notify(&b, &caps, now + Duration::from_secs(1));
+        expect(&mut second, MessageKind::InputBlockNotice).await;
+        one.notify(&a, &caps, now + Duration::from_secs(10));
+        expect(&mut first, MessageKind::InputBlockNotice).await;
+    }
 
     #[test]
     fn delivery_delay_excludes_repaired_frames_and_relearns_the_baseline_on_switch() {

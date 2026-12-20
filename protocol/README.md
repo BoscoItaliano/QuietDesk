@@ -254,3 +254,12 @@ registered IDs and the cross-language fixtures are shared by those endpoints.
 | 23 | [Windows system-audio surround](#windows-system-audio-surround) |
 | 25 | [Desktop transition confirmations](DesktopTransition.md) |
 | 26, 27 | [Mac remote applications, windows and apps-only sessions](RemoteApplication.md) |
+
+### Input blocked by an elevated window
+
+After both endpoints negotiate `inputBlockNotice` (31), the host may send
+control message `inputBlockNotice` (82) only to the viewer whose input was
+blocked. The payload is one unsigned byte. Code 1 means an elevated Windows
+window blocked input. Ignore unknown codes. No window, process or pointer
+metadata is transmitted. Send immediately, then at most once per 10 seconds
+per connection.

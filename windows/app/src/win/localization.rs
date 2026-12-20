@@ -263,7 +263,8 @@ messages! {
     running_as_admin: "已是管理员权限", "Running as admin";
     privilege_admin_hint: "管理员权限 · 可远程操作常规窗口与管理员窗口。", "Administrator privileges · Can control standard and elevated windows.";
     privilege_standard_hint: "普通权限下无法操作管理员窗口和 UAC 提示。", "Standard access cannot control elevated windows or UAC prompts.";
-    privilege_uipi_blocked_hint: "检测到远程点击被高权限窗口拦截（UIPI），请点击右上角「以管理员身份重启」。", "Remote clicks were blocked by an elevated window (UIPI). Click Restart as admin.";
+    input_blocked_elevated: "远端的管理员权限窗口拦截了键盘和鼠标输入。请在被控电脑上以管理员身份运行 QuietDesk，或改用开机无人值守连接。", "An administrator window on the remote PC is blocking keyboard and mouse input. Run QuietDesk as administrator on that PC, or connect through unattended access.";
+    privilege_uipi_blocked_hint: "检测到远程键盘和鼠标输入被高权限窗口拦截（UIPI），请点击右上角「以管理员身份重启」。", "Remote keyboard and mouse input was blocked by an elevated window (UIPI). Click Restart as admin.";
     start_share: "开始共享", "Start sharing";
     stop_share: "停止共享", "Stop sharing";
     not_sharing: "未共享", "Sharing is off";

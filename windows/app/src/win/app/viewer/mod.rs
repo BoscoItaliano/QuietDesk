@@ -198,6 +198,7 @@ impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
             use quietdesk_core::capabilities::SessionCapability::*;
             const TOOLS: &[quietdesk_core::capabilities::SessionCapability] = &[
                 SurroundSystemAudio,
+                InputBlockNotice,
                 SessionPermissions,
                 TextChat,
                 SystemSummary,
@@ -217,9 +218,11 @@ impl<S: ViewerSink> ViewerPlatform for WindowsViewer<S> {
             let end = TOOLS.len() - if self.pdf_print { 0 } else { 2 };
             &TOOLS[start..end]
         } else if self.sink.plays_audio() {
-            &[quietdesk_core::capabilities::SessionCapability::QualityPreset, quietdesk_core::capabilities::SessionCapability::SurroundSystemAudio]
+            use quietdesk_core::capabilities::SessionCapability::*;
+            &[QualityPreset, SurroundSystemAudio, InputBlockNotice]
         } else {
-            &[quietdesk_core::capabilities::SessionCapability::QualityPreset]
+            use quietdesk_core::capabilities::SessionCapability::*;
+            &[QualityPreset, InputBlockNotice]
         }
     }
     fn pdf_print_event(&mut self, event: pdf_print::Event) {
