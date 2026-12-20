@@ -156,7 +156,9 @@ fn report(scenario: Scenario, extra: &str, lines: &[String], seconds: f64, frame
     for row in &rows {
         assert_eq!(row["target_fps"].parse::<i64>().unwrap(), target);
     }
-    assert!(sum("wake_calls") > 0);
+    if scenario.animated() || scenario == Scenario::Static {
+        assert!(sum("wake_calls") > 0);
+    }
     let late = mean("wake_late_avg_ms", "wake_calls");
     let max = rows.iter().filter(|row| row["wake_calls"] != "0").map(|row| row["wake_late_max_ms"].parse::<f64>().unwrap()).fold(0.0, f64::max);
     let source = if rows.iter().all(|row| row["source"] == rows[0]["source"]) { rows[0]["source"] } else { "mixed" };
@@ -188,10 +190,26 @@ fn report(scenario: Scenario, extra: &str, lines: &[String], seconds: f64, frame
         extra
     );
     assert!(rate("queued") <= target as f64 + 2.0);
+    match scenario {
+        Scenario::Static => {
+            assert!(rate("changed") <= 3.0);
+            assert!(rate("capture_calls") <= 120.0);
+        }
+        Scenario::Pointer => assert!(rate("capture_calls") <= 600.0),
+        _ => {}
+    }
     if scenario.animated() {
         assert!(frames > 0);
         assert!(late.parse::<f64>().unwrap() <= 3.0, "average wake lateness: {late} ms");
         assert!(active <= 6.0, "2 ms wait median: {active} ms");
+        if cfg!(not(debug_assertions)) {
+            if scenario == Scenario::LowerRate {
+                assert!(rate("changed") >= 27.0);
+            } else {
+                assert!(rate("changed") >= 55.0);
+                assert!(rate("dxgi_coalesced") <= 5.0);
+            }
+        }
     }
 }
 

@@ -38,6 +38,7 @@ struct Duplication {
     position: Option<POINT>,
     fallback: Option<Gdi>,
     frame_from_gdi: bool,
+    timed_out: bool,
 }
 
 struct GpuCapture {
@@ -392,6 +393,7 @@ impl ScreenCapture {
                         position: None,
                         fallback: None,
                         frame_from_gdi: false,
+                        timed_out: false,
                     });
                     return Ok(Self {
                         source,
@@ -418,6 +420,10 @@ impl ScreenCapture {
     /// pointer differs from the last call; an error means the capture has to be opened again.
     pub fn grab(&mut self, wait_milliseconds: u32) -> Result<bool> {
         self.grab_timed(wait_milliseconds, &mut Duration::default())
+    }
+
+    pub(super) fn acquisition_timed_out(&self) -> bool {
+        matches!(&self.source, Source::Duplication(source) if source.timed_out)
     }
 
     pub(super) fn accumulated_frames(&self) -> u32 {
@@ -526,6 +532,7 @@ impl ScreenCapture {
                     Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => false,
                     Err(error) => return Err(failed("获取桌面画面")(error)),
                 };
+                source.timed_out = !acquired;
                 self.accumulated_frames = if acquired { info.AccumulatedFrames } else { 0 };
                 let mut changed = false;
                 if acquired && info.LastMouseUpdateTime != 0 {

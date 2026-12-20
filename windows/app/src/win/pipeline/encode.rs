@@ -37,6 +37,7 @@ impl Stream {
 
     pub(super) fn sample(
         &mut self,
+        slot: Instant,
         screen: &mut ScreenCapture,
         subscription: &mut Option<CaptureSubscription>,
         independent: bool,
@@ -50,6 +51,11 @@ impl Stream {
         } else {
             self.picture.prepare(screen)?;
         }
+        let mut wait_ms = if self.fresh || self.flush > 0 || screen.is_plain_gdi() || assist.is_some() {
+            0
+        } else {
+            self.limit_encoder_wait(self.cadence.frame_wait()).as_millis() as u32
+        };
         let stats = self.stats.as_mut().ok_or_else(stopped)?;
         let mut waited = Duration::ZERO;
         let start = Instant::now();
@@ -57,12 +63,42 @@ impl Stream {
             (Some(scope), _) => {
                 scope.perform(SessionPermission::VIEW, || screen.grab_timed(0, &mut waited)).ok_or_else(stopped)?.map(|changed| (None, changed))
             }
-            (None, Some(sub)) => sub.sample(screen, &mut waited, Duration::from_secs_f64(1.0 / self.settings.frames_per_second as f64)),
-            _ => screen.grab_timed(0, &mut waited).map(|changed| (None, changed)),
+            (None, Some(sub)) if Arc::strong_count(&sub.surface) > 1 => {
+                // Never wait for a desktop update under the shared capture lock.
+                wait_ms = 0;
+                sub.sample_shared(screen, &mut waited, Duration::from_secs_f64(1.0 / self.settings.frames_per_second as f64))
+            }
+            (None, sub) => {
+                let refresh = sub.is_some_and(|sub| {
+                    *sub.surface.latest.lock().unwrap() = CaptureLatest::default();
+                    sub.seen.take().is_some()
+                });
+                if refresh {
+                    wait_ms = 0;
+                    screen.refresh_local_picture(&mut waited)
+                } else {
+                    screen.grab_timed(wait_ms, &mut waited)
+                }
+                .map(|changed| (None, changed))
+            }
         };
         stats.captured(screen.backend(), start.elapsed(), waited, matches!(captured, Ok((_, true))));
         stats.desktop_updates(screen.accumulated_frames());
         let (shared, mut changed) = captured?;
+        if wait_ms == 0 {
+            self.cadence.take_slot(slot);
+        } else {
+            let timeout = screen.acquisition_timed_out();
+            if timeout {
+                stats.timed_out(Duration::from_millis(u64::from(wait_ms)), waited);
+            }
+            if changed {
+                // Use the acquisition time, excluding texture readback and conversion.
+                self.cadence.take_slot(start + waited);
+            } else if !timeout {
+                self.cadence.defer_retry(Instant::now());
+            }
+        }
         let start = Instant::now();
         let size = (screen.width(), screen.height());
         if let Some(picture) = shared {

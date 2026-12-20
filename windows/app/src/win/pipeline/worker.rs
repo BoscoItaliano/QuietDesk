@@ -458,12 +458,13 @@ impl Worker {
                 return Ok(());
             }
         }
-        if !stream.can_capture() || !stream.cadence.take_slot(Instant::now()) {
+        let slot = Instant::now();
+        if !stream.can_capture() || !stream.cadence.wait(slot).is_zero() {
             return Ok(());
         }
         let frame = {
             let _sampling = Stage::Capture.enter();
-            stream.sample(screen, &mut self.subscription, self.cursor.is_some(), self.owner.assist.as_deref())?
+            stream.sample(slot, screen, &mut self.subscription, self.cursor.is_some(), self.owner.assist.as_deref())?
         };
         if self.stop.load(Ordering::Acquire) || self.owner.desktop.check().is_err() || !screen.display.still_on_surface() {
             return Err(stopped());
