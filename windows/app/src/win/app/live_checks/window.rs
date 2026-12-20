@@ -17,6 +17,12 @@ pub(in crate::win::app) fn exercise() {
     isolated();
     assert_eq!(std::env::var("QUIETDESK_ISOLATED_INPUT_CHECK").as_deref(), Ok("1"));
     assert_eq!(std::env::var("QUIETDESK_ISOLATED_WINDOW_CHECK").as_deref(), Ok("1"));
+    if !run_ui_child(None) {
+        input::exercise(true);
+    }
+}
+
+pub(super) fn run_ui_child(locale: Option<&str>) -> bool {
     if let Some(root) = std::env::var_os(CHILD) {
         let root = PathBuf::from(root);
         assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
@@ -24,11 +30,14 @@ pub(in crate::win::app) fn exercise() {
         for folder in ["APPDATA", "LOCALAPPDATA"] {
             assert_eq!(std::env::var_os(folder).unwrap(), root.join(folder));
         }
+        if let Some(locale) = locale {
+            crate::win::localization::initialize(locale);
+        }
         ui::run();
         assert!(crate::win::crash_report::clean_test_exit(), "expected a clean exit marker and no background panic");
-        return;
+        return true;
     }
-    input::exercise(true);
+    false
 }
 
 pub(super) struct WindowHost {
@@ -43,6 +52,24 @@ impl WindowHost {
     }
 
     pub(super) fn launch_profile(key: &PairingKey, cadence: bool) -> Self {
+        let mut host = Self::launch_ui(key, cadence, "win::app::isolated_remote_window_host");
+        let port = host.port;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        // Keep the owner-drawn display picker visible while each viewer
+        // connects and disconnects, so rebuilding its list actually paints.
+        host.send(WM_COMMAND, workspace::NAV_SHARING);
+        let display = unsafe { GetDlgItem(host.window(), workspace::SHARING_DISPLAY as i32) }.unwrap();
+        assert!(unsafe { IsWindowVisible(display) }.as_bool());
+        host.send(WM_COMMAND, workspace::SHARE);
+        while TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), Duration::from_millis(150)).is_err() {
+            host.running();
+            assert!(Instant::now() < deadline, "preview host did not open the listener");
+            sleep(Duration::from_millis(100));
+        }
+        host
+    }
+
+    pub(super) fn launch_ui(key: &PairingKey, cadence: bool, child_test: &str) -> Self {
         let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
         let root = std::env::temp_dir().join(format!("qd-preview-host-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
@@ -53,7 +80,7 @@ impl WindowHost {
             "allowControl":!cadence,"clipboard":false,"autoCheckUpdates":false,"autoInstallUpdates":false});
         std::fs::write(profile.join("settings.json"), serde_json::to_vec(&data).unwrap()).unwrap();
         let child = Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "win::app::isolated_remote_window_host", "--test-threads=1"])
+            .args(["--ignored", "--exact", child_test, "--test-threads=1"])
             .env(CHILD, &root)
             .env("QUIETDESK_CADENCE_HOST", if cadence { "1" } else { "0" })
             .env("APPDATA", root.join("APPDATA"))
@@ -70,17 +97,6 @@ impl WindowHost {
             }
             assert!(Instant::now() < deadline, "preview host did not display its window");
             sleep(Duration::from_millis(50));
-        }
-        // Keep the owner-drawn display picker visible while each viewer
-        // connects and disconnects, so rebuilding its list actually paints.
-        host.send(WM_COMMAND, workspace::NAV_SHARING);
-        let display = unsafe { GetDlgItem(host.window(), workspace::SHARING_DISPLAY as i32) }.unwrap();
-        assert!(unsafe { IsWindowVisible(display) }.as_bool());
-        host.send(WM_COMMAND, workspace::SHARE);
-        while TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), Duration::from_millis(150)).is_err() {
-            host.running();
-            assert!(Instant::now() < deadline, "preview host did not open the listener");
-            sleep(Duration::from_millis(100));
         }
         host
     }
@@ -122,7 +138,7 @@ impl WindowHost {
         }
     }
 
-    fn window(&self) -> Option<HWND> {
+    pub(super) fn window(&self) -> Option<HWND> {
         let class = crate::win::util::wide(concat!(env!("QUIETDESK_WINDOWS_APP_ID"), ".Main"));
         unsafe {
             let window = FindWindowW(PCWSTR(class.as_ptr()), None).ok()?;
@@ -132,7 +148,7 @@ impl WindowHost {
         }
     }
 
-    fn send(&mut self, message: u32, value: usize) {
+    pub(super) fn send(&mut self, message: u32, value: usize) {
         self.running();
         let window = self.window().expect("lost the preview host window");
         let ok = unsafe { SendMessageTimeoutW(window, message, WPARAM(value), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 5000, None) };
@@ -145,6 +161,10 @@ impl WindowHost {
 
     pub(super) fn finish(mut self) {
         self.send(WM_COMMAND, workspace::SHARE);
+        self.quit_ui();
+    }
+
+    pub(super) fn quit_ui(mut self) {
         self.send(WM_SYSCOMMAND, tray::EXIT);
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {

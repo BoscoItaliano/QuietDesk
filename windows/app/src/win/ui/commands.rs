@@ -444,7 +444,10 @@ impl Main {
                 self.save();
             }
             (MACHINE_ID, EN_CHANGE) if self.managed_install => self.refresh_machine_controls(),
-            (MACHINE_UNATTENDED, BN_CLICKED) if self.managed_install => self.configure_unattended(),
+            (MACHINE_UNATTENDED, BN_CLICKED) if self.workspace.refresh_unattended() => {
+                self.configure_unattended();
+                self.workspace.refresh_unattended();
+            }
             (MACHINE_DISABLE | MACHINE_RESERVE | MACHINE_DEVICE | MACHINE_LOOKUP | MACHINE_CONFIRM | MACHINE_REVOKE, BN_CLICKED) if self.managed_install => {
                 self.machine_command(id)
             }

@@ -106,6 +106,12 @@ messages! {
     share_pin_remove: "移除密码…", "Remove PIN…";
     share_pin_save: "保存", "Save";
     share_pin_warning: "移除共享密码？同账号设备将按当前直连设置连接。如果未开启每次确认，连接时无需再输入密码或在本机批准。", "Remove this PIN? Same-account devices will follow your existing direct access settings. Without local approval, they can connect without entering a PIN.";
+    boot_access: "开机无人值守…", "Unattended access…";
+    boot_off: "未启用。启用后重启无人登录也能连接，需要管理员确认。", "Off. Allow connections before Windows sign-in after restart. Administrator approval required.";
+    boot_on: "已启用：重启后无人登录也能连接，包括登录界面和锁屏。", "On. Connect after restart before anyone signs in, including at the sign-in and lock screens.";
+    boot_unavailable: "仅在用安装包为所有用户安装到 Program Files 时可用。", "Available only when installed for all users in Program Files using the installer.";
+    boot_other: "已由另一个 QuietDesk 安装启用，请在那个版本里管理。", "Enabled by another QuietDesk installation. Manage it in that version.";
+    boot_unknown: "无法读取开机无人值守服务状态。", "Unable to read the unattended access service status.";
     login_start: "登录 Windows 后在后台启动", "Start in the background at Windows sign-in";
     boot_service: "开机服务在线", "Boot service online";
     boot_check: "检查开机服务", "Check boot service";
