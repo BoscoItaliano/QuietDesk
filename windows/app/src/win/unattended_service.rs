@@ -19,8 +19,12 @@ use windows::Win32::System::Threading::{
     WaitForSingleObject,
 };
 use windows::core::{PCWSTR, PWSTR};
-use windows_service::service::{ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType};
+use windows_service::service::{
+    ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod,
+    ServiceState, ServiceStatus, ServiceType,
+};
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
+use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
 
 use crate::managed::UNATTENDED_SERVICE as SERVICE_NAME;
@@ -281,6 +285,11 @@ fn serve() -> windows_service::Result<()> {
         process_id: None,
     };
     status.set_service_status(state.clone())?;
+    match reconcile_recovery() {
+        Ok(true) => log::info!("updated service recovery: restart after 5/30/60 seconds, reset after 3600 seconds"),
+        Ok(false) => log::info!("service recovery verified: restart after 5/30/60 seconds, reset after 3600 seconds"),
+        Err(error) => log::warn!("could not verify or update service recovery: {error}"),
+    }
     std::thread::spawn(serve_secure_attention);
     let mut host: Option<Host> = None;
     let mut previous_session = None;
@@ -329,10 +338,7 @@ fn serve() -> windows_service::Result<()> {
 
 /// Registers the boot service for this installed copy and starts it. Requires an administrator.
 pub(super) fn install() -> std::result::Result<(), Box<dyn std::error::Error>> {
-    use windows_service::service::{
-        ServiceAccess, ServiceAction, ServiceActionType, ServiceErrorControl, ServiceFailureActions, ServiceFailureResetPeriod, ServiceInfo, ServiceStartType,
-    };
-    use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+    use windows_service::service::{ServiceErrorControl, ServiceInfo, ServiceStartType};
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
     let service = manager.create_service(
         &ServiceInfo {
@@ -351,15 +357,40 @@ pub(super) fn install() -> std::result::Result<(), Box<dyn std::error::Error>> {
         ServiceAccess::CHANGE_CONFIG | ServiceAccess::START | ServiceAccess::QUERY_STATUS,
     )?;
     service.set_description("Lets devices of the enrolled QuietDesk account reach this computer before a user signs in.")?;
-    service.update_failure_actions(ServiceFailureActions {
+    service.update_failure_actions(recovery_policy())?;
+    Ok(service.start::<&str>(&[])?)
+}
+
+// SCM repeats the final action for all subsequent failures.
+fn recovery_policy() -> ServiceFailureActions {
+    ServiceFailureActions {
         reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(3600)),
         reboot_msg: None,
         command: None,
-        actions: Some(vec![
-            ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_secs(5) },
-            ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_secs(30) },
-            ServiceAction { action_type: ServiceActionType::None, delay: Duration::ZERO },
-        ]),
-    })?;
-    Ok(service.start::<&str>(&[])?)
+        actions: Some(
+            [5, 30, 60].into_iter().map(|seconds| ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_secs(seconds) }).collect(),
+        ),
+    }
+}
+
+fn reconcile_recovery() -> windows_service::Result<bool> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    let service = manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_CONFIG | ServiceAccess::CHANGE_CONFIG | ServiceAccess::START)?;
+    let current = service.get_failure_actions()?;
+    let expected = recovery_policy();
+    // None leaves any unrelated command and reboot message untouched.
+    if current.reset_period == expected.reset_period && current.actions == expected.actions {
+        return Ok(false);
+    }
+    service.update_failure_actions(expected)?;
+    Ok(true)
+}
+
+#[test]
+fn recovery_keeps_restarting() {
+    let policy = recovery_policy();
+    assert_eq!(policy.reset_period, ServiceFailureResetPeriod::After(Duration::from_secs(3600)));
+    let actions = policy.actions.unwrap();
+    assert!(actions.iter().all(|action| action.action_type == ServiceActionType::Restart));
+    assert_eq!(actions.iter().map(|action| action.delay.as_millis()).collect::<Vec<_>>(), [5000, 30000, 60000]);
 }
