@@ -449,6 +449,54 @@ func runReverseDirectChecks() {
         try rejects("The loopback bridge outlived its link") { _ = try echo(Data([1]), over: stream(to: link.port), seconds: 1) }
     }
 
+    run("Dial-back never resets the first UDP flow and waits for the matching pong before a retry") {
+        let linked = try linkedViewer()
+        let link = linked.link
+        let control = try stream(to: linked.ingress.port)
+        defer { control.cancel(); link.stop(); linked.ingress.stop() }
+        let hello = ReverseDirectHello(link: link.id, kind: .control, key: link.key)
+        let wire = TCPByteStream(control)
+        let reply = try blocking {
+            try await wire.send(hello.wire)
+            return try await wire.read(count: ReverseDirect.acknowledgementBytes)
+        }
+        try check(hello.accepts(reply, key: link.key), "Missing control acknowledgement")
+        func datagram(_ port: UInt16) -> NWConnection {
+            let socket = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!, using: .udp)
+            socket.start(queue: .global())
+            return socket
+        }
+        let host = datagram(linked.ingress.port)
+        let first = datagram(link.port), retry = datagram(link.port)
+        defer { first.cancel(); retry.cancel(); host.cancel() }
+        let messages = Box<[Data]>([])
+        let arrived = DispatchSemaphore(value: 0)
+        @Sendable func receive() {
+            host.receiveMessage { data, _, _, error in
+                if let data { messages.update { $0.append(data) }; arrived.signal() }
+                if error == nil { receive() }
+            }
+        }
+        receive()
+        host.send(content: ReverseDirectBinding.encode(.bind, link: link.id, counter: 1, key: link.key), completion: .idempotent)
+        try wait(arrived, seconds: 2, "No UDP binding acknowledgement")
+        first.send(content: Data([1]), completion: .idempotent)
+        try wait(arrived, seconds: 2, "First flow waited for an unnecessary reset")
+        retry.send(content: Data([2]), completion: .idempotent)
+        let nonce = try blocking(3) {
+            let reset = try await wire.read(count: 3)
+            let ping = try await wire.read(count: 3)
+            try check(reset == ReverseDirect.frame(.datagramReset) && ping == Data([ReverseDirect.Frame.ping.rawValue, 0, 16]),
+                      "A new flow did not issue exactly one ordered reset and ping")
+            return try await wire.read(count: 16)
+        }
+        try blocking { try await wire.send(ReverseDirect.frame(.pong, Data(nonce.dropLast()))) }
+        try check(arrived.wait(timeout: .now() + 0.15) == .timedOut, "UDP overtook the reset or a stale pong released it")
+        try blocking { try await wire.send(ReverseDirect.frame(.pong, nonce)) }
+        try wait(arrived, seconds: 2, "The first datagram of the retry was lost")
+        try check(Array(messages.read().dropFirst()) == [Data([1]), Data([2])], "Unexpected UDP order")
+    }
+
     run("Dial-back viewers never attach unknown links, forged hellos or a second control stream") {
         let viewer = ReverseDirectViewerHub()
         let ingress = try PublicIngress(hub: viewer)

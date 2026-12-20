@@ -67,7 +67,8 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
               recoveryConfiguration: RecoveryConfigurationCheck = .none, retryHints: Bool = false,
               schedulingStall: Bool = false, sendBacklog: Bool = false, managedIdle: Bool = false,
               applicationOnly: Bool = false, patchHost: Bool = false, patchViewer: Bool = false,
-              interruptVideoBinding: Bool = false) throws {
+              interruptVideoBinding: Bool = false, delayedDatagramBinding: Bool = false) throws {
+    let bindingReady = Box(!delayedDatagramBinding)
     let patchesAgreed = Box(false)
     let pickerRequest = DispatchSemaphore(value: 0), discarded = DispatchSemaphore(value: 0)
     let pickerTraffic = Box<[MessageKind]>([])
@@ -239,6 +240,7 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
         }
         do {
             let session=try MediaSession.viewer(control:client,key:key,host:"127.0.0.1",port:listener.port!.rawValue,settings:settings,udpEnabled:udp,relayRouting:deliveryHints)
+            if delayedDatagramBinding { session.initialDatagramPathReady = { bindingReady.get() } }
             session.acceptsScrollPatches = patchViewer
             viewerSession.update{$0=session}
             session.diagnostics=diagnostics
@@ -422,6 +424,16 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
     try wait(committed,"No committed media stream; states \(states.get()), errors \(errors.get())",seconds:10)
     try wait(pathStable,"Committed path state was not published")
     try wait(hostResumed,"Initial host commit did not resume")
+    if delayedDatagramBinding {
+        try require(states.get().last == "TCP 视频" && pathSwitches.get().count == 1,
+                    "Video did not start on TCP while the UDP binding was pending")
+        bindingReady.update { $0 = true }
+        try wait(committed, "A late UDP binding did not promote video", seconds: 5)
+        try wait(pathStable, "Late UDP selection never committed")
+        try wait(hostResumed, "Host did not resume after promotion")
+        try require(states.get().last == "UDP 视频" && pathSwitches.get().count == 2,
+                    "A late UDP binding interrupted video or failed to switch")
+    }
     try require(patchesAgreed.get() == (patchHost && patchViewer), "Scroll patch negotiation did not match both endpoints")
     Thread.sleep(forTimeInterval:0.1)
     let expected = udp ? "UDP 视频" : auxiliary ? "TCP 视频" : "TCP 兼容模式"
@@ -931,6 +943,9 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
     }
   }
   if !CommandLine.arguments.contains("--skip-network") {
+   run("Late dial-back binding starts on TCP and commits verified UDP without reconnecting") {
+       try exercise(udp: true, auxiliary: true, rejectFirst: false, reconfigure: false, delayedDatagramBinding: true)
+   }
    run("Local-network classification excludes loopback UDP and reports authenticated RTT") { try exercise(udp:true,auxiliary:true,rejectFirst:false,reconfigure:false,inspectRoundTrip:true) }
    run("Local-network classification excludes loopback TCP and counts a control RTT only in its own window") { try exercise(udp:false,auxiliary:true,rejectFirst:false,reconfigure:false,inspectRoundTrip:true) }
    run("Local-network classification excludes framed shared loopback TCP and samples fresh control RTT") { try exercise(udp:false,auxiliary:false,rejectFirst:false,reconfigure:false,inspectRoundTrip:true) }

@@ -6316,11 +6316,15 @@ final class DeskModel: ObservableObject, Identifiable {
         }, clearRetainedImage: { [weak self] in
             self?.managedIdleCanvasCovered == true
         }, makeDecoder: { VideoDecoder(diagnostics: $0, allowsScrollPatches: true) })
+        let dialBackLink = accountAttempt?.lease?.reverse
         let media = try MediaSession.viewer(control: peer, key: target.key, host: viewer.transportHost ?? target.address, port: viewer.transportPort ?? target.port,
                                             settings: settings, udpEnabled: !effectiveMediaTCPOnly && (!viewer.usesRelayControl || viewer.relayBridge?.datagramsAvailable == true)
-                                                && accountAttempt?.lease?.reverse?.datagramsAvailable != false,
+                                                && dialBackLink?.offersDatagrams != false,
                                             relayRouting: relayRouting,
                                             relayedDatagram: viewer.usesRelayControl, outboundProxy: viewer.directProxy)
+        if let dialBackLink {
+            media.initialDatagramPathReady = { dialBackLink.datagramsAvailable }
+        }
         media.acceptsScrollPatches = true
         media.acceptsReferenceRefresh = true
         media.diagnostics = performanceDiagnostics

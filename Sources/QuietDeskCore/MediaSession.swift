@@ -146,6 +146,9 @@ public final class MediaSession: @unchecked Sendable {
     public var onState: ((String) -> Void)?
     // Viewer only, on the media queue: a new transaction moves video to another path (labels match onState).
     public var onPathSwitch: ((String, MediaSwitchCause) -> Void)?
+    /// Viewer only, set before start. A bridge can still be waiting for an authenticated
+    /// UDP mapping when the host offers video. Let TCP start without spending the UDP probe.
+    public var initialDatagramPathReady: (@Sendable () -> Bool)?
     public var onBytes: ((Int) -> Void)?
     /// Application payload in (channel, sent, received) order, on the transport delivering it.
     /// Use the control Peer to observe its own TCP traffic.
@@ -366,6 +369,7 @@ public final class MediaSession: @unchecked Sendable {
     private var bindingToken: Data?
     private var offerSent = false
     private var udpAvailable = false
+    private var waitingForDatagramPath = false
     private var udpListener: NWListener?
     private var udpPeer: BoundedDatagramPeer?
     private weak var assistAnnouncedPeer: BoundedDatagramPeer?
@@ -1053,6 +1057,10 @@ public final class MediaSession: @unchecked Sendable {
             relayMediaNegotiated = value.relayMediaV1 == true && onRelayMediaLink != nil && udpEnabled
             timedFragments = value.timedFragmentsV1 == true
             negotiated = true; udpAvailable = udpEnabled && value.path != "tcp"
+            if udpAvailable, initialDatagramPathReady?() == false {
+                udpAvailable = false
+                waitingForDatagramPath = true
+            }
             relayRoutingNegotiated = relayRoutingEnabled && value.relayRouting == true
             peerAssistV1Negotiated = relayRoutingNegotiated && udpEnabled && value.peerAssistV1 == true
             datagramInteractiveNegotiated = value.datagramInteractive == true
@@ -2864,6 +2872,12 @@ public final class MediaSession: @unchecked Sendable {
             udpPeer?.close("媒体路径保活超时")
         }
         if side == .viewer {
+            // Do not interrupt a TCP keyframe transaction when the binding arrives late.
+            if waitingForDatagramPath, transaction == nil, pendingReliableSwitch == nil,
+               retryAt == 0, initialDatagramPathReady?() == true {
+                waitingForDatagramPath = false
+                udpAvailable = true
+            }
             if alternateProbePending, pendingReliableSwitch == nil, transaction == nil, policy.probeID == nil {
                 let actions = policy.probeAlternateRoute(now: mediaTime)
                 if !actions.isEmpty {

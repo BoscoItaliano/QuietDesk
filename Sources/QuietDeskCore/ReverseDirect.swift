@@ -458,6 +458,8 @@ public final class ReverseDirectViewerLink: @unchecked Sendable {
     private var pending: [Data: PendingCircuit] = [:]
     private var splices: [Data: ReverseDirectSplice] = [:]
     private var localDatagram: NWConnection?
+    private var startedDatagramFlow = false
+    private var pendingDatagramReset: Data?
     private var peerDatagram: RelayPeerAddress?
     private var lastBinding: UInt64 = 0
     private var lastPong = SessionClock.uptime
@@ -622,7 +624,12 @@ public final class ReverseDirectViewerLink: @unchecked Sendable {
             case .failure(let error): self.fail(error)
             case .success((let kind, let payload)):
                 switch ReverseDirect.Frame(rawValue: kind) {
-                case .pong: self.lastPong = SessionClock.uptime
+                case .pong:
+                    self.lastPong = SessionClock.uptime
+                    if payload == self.pendingDatagramReset, let local = self.localDatagram {
+                        self.pendingDatagramReset = nil
+                        self.receiveLocalDatagram(local)
+                    }
                 case .openFailed: self.dropPending(payload)
                 case .close: self.fail(nil); return
                 default: break
@@ -656,7 +663,7 @@ public final class ReverseDirectViewerLink: @unchecked Sendable {
     func datagramsLost() {
         guard !closed, usesDatagrams else { return }
         let waitingForUDP = opening != nil && datagramListener != nil
-        usesDatagrams = false; peerDatagram = nil
+        usesDatagrams = false; peerDatagram = nil; pendingDatagramReset = nil
         stateLock.withLock { datagramsReady = false; datagramsOffered = false }
         datagramListener?.stateUpdateHandler = nil; datagramListener?.newConnectionHandler = nil
         datagramListener?.cancel(); datagramListener = nil
@@ -670,13 +677,12 @@ public final class ReverseDirectViewerLink: @unchecked Sendable {
     }
 
     func receivePublicDatagram(_ data: Data) {
-        guard !closed else { return }
+        guard !closed, pendingDatagramReset == nil else { return }
         localDatagram?.send(content: data, completion: .idempotent)
     }
 
     private func acceptLocalDatagrams(_ local: NWConnection) {
-        guard !closed else { local.cancel(); return }
-        // A new local flow is a new DTLS attempt; the host must not feed it into its previous one.
+        guard !closed, usesDatagrams, control != nil else { local.cancel(); return }
         localDatagram?.stateUpdateHandler = nil; localDatagram?.cancel()
         localDatagram = local
         local.stateUpdateHandler = { [weak self, weak local] state in
@@ -687,8 +693,19 @@ public final class ReverseDirectViewerLink: @unchecked Sendable {
             }
         }
         local.start(queue: queue)
+        // The first DTLS flow has nothing to reset. A reset sent alongside its ClientHello
+        // can arrive later over TCP and tear down the very flow we just created.
+        guard startedDatagramFlow else {
+            startedDatagramFlow = true
+            receiveLocalDatagram(local)
+            return
+        }
+        // On retries, the host handles reset and ping in order on the same stream. Wait for
+        // this flow's pong before reading its first datagram, even with an older host.
+        let nonce = ReverseDirect.randomBytes(16)
+        pendingDatagramReset = nonce
         send(.datagramReset)
-        receiveLocalDatagram(local)
+        send(.ping, nonce)
     }
 
     private func receiveLocalDatagram(_ local: NWConnection) {
