@@ -195,7 +195,7 @@ pub(super) unsafe fn command(window: HWND, canvas: *mut Canvas, id: usize) -> bo
 }
 
 fn confirm_power(parent: HWND, name: &str, label: &str) -> windows::core::Result<bool> {
-    let prompt = wide(&format!("要对「{name}」执行“{label}”吗？会话可能断开，远端未保存的工作可能受到影响。"));
+    let prompt = wide(&format!("要对「{name}」执行“{label}”吗？会话可能断开，远端 Windows 会强制关闭阻止关机的程序，这些程序中未保存的内容会丢失。"));
     let answer = unsafe { MessageBoxW(Some(parent), PCWSTR(prompt.as_ptr()), w!("确认远端电源操作"), MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) };
     if answer.0 == 0 { Err(windows::core::Error::from_thread()) } else { Ok(answer == IDYES) }
 }
