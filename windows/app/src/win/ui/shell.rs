@@ -143,6 +143,12 @@ unsafe extern "system" fn window_procedure(window: HWND, message: u32, wparam: W
         }
         match message {
             WM_CLOSE => state.tray.hide(),
+            WM_POWERBROADCAST
+                if matches!(wparam.0 as u32, PBT_APMPOWERSTATUSCHANGE | PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND | PBT_APMRESUMECRITICAL) =>
+            {
+                state.dispatch(message, wparam, LPARAM(0));
+                return LRESULT(1);
+            }
             tray::REOPEN => state.tray.open(),
             tray::CALLBACK if IsWindowEnabled(window).as_bool() => state.tray.click(lparam),
             tray::CALLBACK => {
@@ -438,6 +444,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             modal_prompt_open: AtomicBool::new(false),
             runtime: network_runtime(),
             requested_share: None,
+            host_power: Default::default(),
             share_recovery: None,
             sharing: None,
             end_lock: None,
@@ -521,6 +528,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             let _ = DestroyWindow(window);
         }
         let mut main = state.main.into_inner();
+        main.host_power.refresh(false, main.settings.prevent_sleep_on_external_power);
         main.tailnet.share(None);
         main.sharing = None;
         main.updater.shutdown();

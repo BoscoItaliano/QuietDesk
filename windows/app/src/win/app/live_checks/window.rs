@@ -86,6 +86,10 @@ impl WindowHost {
     }
 
     pub(super) fn stats(&self) -> Vec<String> {
+        self.log_lines("host video stats ")
+    }
+
+    pub(super) fn log_lines(&self, marker: &str) -> Vec<String> {
         let mut lines = Vec::new();
         for file in std::fs::read_dir(self.root.join("LOCALAPPDATA/QuietDesk/logs")).unwrap() {
             let path = file.unwrap().path();
@@ -94,7 +98,7 @@ impl WindowHost {
                 let text = String::from_utf8_lossy(&bytes);
                 // Ignore a partial line while the child is still writing.
                 let text = text.rsplit_once('\n').map_or("", |(complete, _)| complete);
-                lines.extend(text.lines().filter(|line| line.contains("host video stats ")).map(str::to_owned));
+                lines.extend(text.lines().filter(|line| line.contains(marker)).map(str::to_owned));
             }
         }
         lines
@@ -132,7 +136,7 @@ impl WindowHost {
         }
     }
 
-    fn send(&mut self, message: u32, value: usize) {
+    pub(super) fn send(&mut self, message: u32, value: usize) {
         self.running();
         let window = self.window().expect("lost the preview host window");
         let ok = unsafe { SendMessageTimeoutW(window, message, WPARAM(value), LPARAM(0), SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 5000, None) };
@@ -145,6 +149,14 @@ impl WindowHost {
 
     pub(super) fn finish(mut self) {
         self.send(WM_COMMAND, workspace::SHARE);
+        self.quit();
+    }
+
+    pub(super) fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub(super) fn quit(&mut self) {
         self.send(WM_SYSCOMMAND, tray::EXIT);
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {

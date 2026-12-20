@@ -228,6 +228,16 @@ fn host() {
     use quietdesk_core::host::HostOptions;
     use std::sync::{Arc, Mutex};
 
+    if let Err(error) = std::thread::Builder::new().name("host-power".into()).spawn(|| {
+        let mut power = super::host_power::HostPower::default();
+        loop {
+            power.refresh(true, true);
+            std::thread::sleep(Duration::from_secs(30));
+        }
+    }) {
+        log::warn!("cannot monitor unattended host power: {error}");
+    }
+
     let mut settings = Settings::load();
     let slot = AccountSlot::for_gui();
     slot.share_passwords().replace(&settings.share_passwords);

@@ -4,6 +4,7 @@
 //! require a second explicit opt-in and a dedicated foreground window.
 mod cadence;
 pub(super) mod input;
+mod power;
 pub(super) mod window;
 use super::{Frame, HostNotice, ViewerSink, network_runtime, run_viewer, serve_host_with_account};
 use quietdesk_core::keymap::MacModifierMapping;

@@ -48,6 +48,7 @@ pub struct SettingsViewState {
     pub check_updates_enabled: bool,
     pub check_updates_label: String,
     pub auto_share: bool,
+    pub prevent_sleep_on_external_power: bool,
     pub default_view_only: bool,
     pub privacy_curtain: bool,
     pub lock_on_disconnect: bool,
@@ -94,6 +95,7 @@ impl SettingsViewState {
             check_updates_enabled: true,
             check_updates_label: "检查更新".to_string(),
             auto_share: settings.auto_share,
+            prevent_sleep_on_external_power: settings.prevent_sleep_on_external_power,
             default_view_only: settings.default_view_only,
             privacy_curtain: settings.privacy_curtain,
             lock_on_disconnect: settings.lock_on_disconnect,
@@ -120,6 +122,7 @@ impl SettingsViewState {
         settings.auto_check_updates = self.auto_check_updates;
         settings.auto_install_updates = self.auto_install_updates;
         settings.auto_share = self.auto_share;
+        settings.prevent_sleep_on_external_power = self.prevent_sleep_on_external_power;
         settings.default_view_only = self.default_view_only;
         settings.privacy_curtain = self.privacy_curtain;
         settings.lock_on_disconnect = self.lock_on_disconnect;
@@ -338,9 +341,15 @@ pub fn paint_settings_window(dc: HDC, client: RECT, theme: &Theme, state: &Setti
             let sec = security_layout(client.right, dpi);
             theme.draw_round_box(dc, &to_rect(sec.card), 10, theme.surface_color(Surface::Card), theme.surface_color(Surface::Hairline));
             draw_toggle_spec(&sec.toggles[0], "自动开启本机共享", "启动应用后自动恢复或允许已授权设备连接", state.auto_share, true, true);
-            draw_toggle_spec(&sec.toggles[1], "新会话默认仅观看", "连接远端时默认禁用键盘与鼠标控制，避免误操作", state.default_view_only, true, true);
-            draw_toggle_spec(&sec.toggles[2], "防窥模式（黑屏遮罩）", "被控期间自动遮挡本机物理显示器内容", state.privacy_curtain, true, true);
-            draw_toggle_spec(&sec.toggles[3], "结束后自动锁屏", "远程控制断开后立即锁定 Windows 会话", state.lock_on_disconnect, true, false);
+            let (title, hint) = if super::localization::english() {
+                ("Prevent idle sleep on external power", "Keep this PC awake while sharing on AC power only")
+            } else {
+                ("接通外部电源时阻止空闲睡眠", "共享开启且接通电源时不让电脑空闲睡眠，使用电池时不生效")
+            };
+            draw_toggle_spec(&sec.toggles[1], title, hint, state.prevent_sleep_on_external_power, true, true);
+            draw_toggle_spec(&sec.toggles[2], "新会话默认仅观看", "连接远端时默认禁用键盘与鼠标控制，避免误操作", state.default_view_only, true, true);
+            draw_toggle_spec(&sec.toggles[3], "防窥模式（黑屏遮罩）", "被控期间自动遮挡本机物理显示器内容", state.privacy_curtain, true, true);
+            draw_toggle_spec(&sec.toggles[4], "结束后自动锁屏", "远程控制断开后立即锁定 Windows 会话", state.lock_on_disconnect, true, false);
         }
         SettingsTab::Keyboard => {
             let k = keyboard_layout(client.right, dpi);
@@ -453,6 +462,7 @@ struct WindowData {
     theme: Theme,
     shared: Rc<RefCell<SharedSettingsState>>,
     hovered: Option<CaptionButton>,
+    security_focus: Option<usize>,
 }
 
 /// Modeless standalone Settings window driven by the main thread's message loop.
@@ -531,6 +541,34 @@ impl SettingsWindow {
                         LRESULT(0)
                     }
                     WM_KEYDOWN | WM_SYSKEYDOWN => {
+                        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_RETURN, VK_SPACE, VK_TAB};
+                        if message == WM_KEYDOWN
+                            && let Ok(mut shared) = state.shared.try_borrow_mut()
+                            && shared.view.tab == SettingsTab::Security
+                        {
+                            let mut client = RECT::default();
+                            let _ = GetClientRect(window, &mut client);
+                            let rows = security_layout(client.right, state.dpi).toggles;
+                            let key = wparam.0 as u16;
+                            if key == VK_TAB.0 {
+                                let back = GetKeyState(i32::from(VK_SHIFT.0)) < 0;
+                                let count = rows.len();
+                                state.security_focus = Some(if back {
+                                    (state.security_focus.unwrap_or(0) + count - 1) % count
+                                } else {
+                                    (state.security_focus.unwrap_or(count - 1) + 1) % count
+                                });
+                                let _ = InvalidateRect(Some(window), None, false);
+                                return LRESULT(0);
+                            }
+                            if (key == VK_SPACE.0 || key == VK_RETURN.0)
+                                && let Some(index) = state.security_focus
+                            {
+                                shared.actions.push_back(rows[index].action.clone());
+                                let _ = PostMessageW(Some(state.owner), state.changed_msg, WPARAM(0), LPARAM(0));
+                                return LRESULT(0);
+                            }
+                        }
                         let mut notify_owner = false;
                         let mut repaint = false;
                         if let Ok(mut shared) = state.shared.try_borrow_mut()
@@ -603,6 +641,7 @@ impl SettingsWindow {
                             if pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom {
                                 if let Ok(mut shared) = state.shared.try_borrow_mut() {
                                     shared.view.tab = SettingsTab::ALL[i];
+                                    state.security_focus = None;
                                     shared.view.recording_shortcut = None;
                                     shared.view.shortcut_hint.clear();
                                 }
@@ -614,6 +653,7 @@ impl SettingsWindow {
                         if let Ok(mut shared) = state.shared.try_borrow_mut() {
                             let tab = shared.view.tab;
                             if let Some(action) = hit_test_tab_content(client.right, state.dpi, tab, pt.x, pt.y) {
+                                state.security_focus = security_layout(client.right, state.dpi).toggles.iter().position(|row| row.action == action);
                                 match action {
                                     SettingsAction::EditShortcut(idx) => {
                                         if shared.view.recording_shortcut == Some(idx) {
@@ -657,6 +697,11 @@ impl SettingsWindow {
                         let _ = GetClientRect(window, &mut client);
                         if let Ok(shared) = state.shared.try_borrow() {
                             paint_settings_window(dc, client, &state.theme, &shared.view, state.hovered);
+                            if shared.view.tab == SettingsTab::Security
+                                && let Some(index) = state.security_focus
+                            {
+                                let _ = DrawFocusRect(dc, &to_rect(security_layout(client.right, state.dpi).toggles[index].hit_rect));
+                            }
                         }
                         let _ = EndPaint(window, &ps);
                         LRESULT(0)
@@ -675,7 +720,7 @@ impl SettingsWindow {
         let theme = Theme::new(dpi);
         view.tab = initial_tab;
         let shared = Rc::new(RefCell::new(SharedSettingsState { view, actions: VecDeque::new() }));
-        let data = Box::new(WindowData { owner, changed_msg, closed_msg, dpi, theme, shared: shared.clone(), hovered: None });
+        let data = Box::new(WindowData { owner, changed_msg, closed_msg, dpi, theme, shared: shared.clone(), hovered: None, security_focus: None });
         let raw = Box::into_raw(data);
         unsafe {
             let instance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
@@ -795,6 +840,8 @@ mod tests {
         let mut view = SettingsViewState::from_settings(&settings);
         view.show_network_hud = false;
         view.auto_share = true;
+        assert!(view.prevent_sleep_on_external_power);
+        view.prevent_sleep_on_external_power = false;
         view.apply_to(&mut settings);
 
         assert!(!settings.show_network_hud);
@@ -802,5 +849,6 @@ mod tests {
         assert!(!settings.auto_install_updates, "saving unrelated settings must not turn on auto_install_updates");
         assert!(settings.allow_control, "auto_share must not overwrite allow_control");
         assert!(settings.auto_share);
+        assert!(!settings.prevent_sleep_on_external_power);
     }
 }

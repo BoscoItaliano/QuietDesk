@@ -34,3 +34,6 @@ pub mod shortcuts;
 
 #[cfg(any(windows, test))]
 pub mod settings_layout;
+
+#[cfg(any(windows, test))]
+mod sleep_policy;

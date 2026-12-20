@@ -6,6 +6,7 @@ impl Main {
             WM_COMMAND => self.command(wparam.0 & 0xFFFF, ((wparam.0 >> 16) & 0xFFFF) as u32),
             WM_ACTIVATEAPP if wparam.0 != 0 => self.refresh_startup(),
             WM_HOST_NOTICE => self.drain_host_notices(),
+            WM_POWERBROADCAST => self.refresh_host_power(),
             WM_UPDATE_EVENT => {
                 let events = std::mem::take(&mut *self.updater.events.lock().unwrap());
                 let mut should_save = false;
@@ -267,6 +268,11 @@ impl Main {
                         }
                         self.tick_updater();
                     }
+                }
+                SettingsAction::TogglePreventSleep => {
+                    self.settings.prevent_sleep_on_external_power = !self.settings.prevent_sleep_on_external_power;
+                    self.refresh_host_power();
+                    self.save();
                 }
                 SettingsAction::ToggleAutoShare => {
                     self.settings.auto_share = !self.settings.auto_share;

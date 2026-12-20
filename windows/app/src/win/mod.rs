@@ -50,6 +50,7 @@ mod qr_dialog;
 mod relative_mouse;
 mod relay_dialog;
 use quietdesk_core::route_history;
+mod host_power;
 mod session_effects;
 mod session_notes;
 mod session_tools;
