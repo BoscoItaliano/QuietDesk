@@ -132,6 +132,23 @@ class WindowsInstallerPackagingTests(unittest.TestCase):
         self.assertIn("RegDeleteValue(HKCU, UserRunKey, 'QuietDesk')", text)
         self.assertIn('Filename: "{app}\\QuietDesk.exe"; Description: "立即启动 QuietDesk"; Flags: nowait postinstall shellexec skipifsilent', text)
 
+    def test_ordinary_setup_scopes_unattended_service_to_the_all_users_image(self):
+        script = (ROOT / "windows/installer/QuietDesk.iss").read_text(encoding="utf-8-sig")
+        ordinary = script.split("[Code]", 2)[1]
+        owner = ordinary.split("function OwnsBootService", 1)[1].split("function ChangeBootService", 1)[0]
+        self.assertIn("not IsAdminInstallMode", owner)
+        self.assertIn(r"{commonpf}\QuietDesk\QuietDesk.exe", owner)
+        self.assertIn(r"Services\QuietDeskUnattended', 'ImagePath'", owner)
+        self.assertIn("not OwnsBootService(Image)", ordinary)
+        prepare = ordinary.split("function PrepareToInstall", 1)[1].split("procedure CurStepChanged", 1)[0]
+        self.assertIn("ChangeBootService(Image, False, False)", prepare)
+        for event in ("CurStepChanged", "DeinitializeSetup"):
+            self.assertIn("ResumeBootService;", ordinary.split("procedure " + event, 1)[1].split("procedure ", 1)[0])
+        cleanup = ordinary.split("procedure RemoveBootService", 1)[1].split("function OwnsStartup", 1)[0]
+        self.assertLess(cleanup.index("not OwnsBootService(Image)"), cleanup.index("--unattended-setup disable"))
+        self.assertLess(cleanup.index("ewWaitUntilTerminated"), cleanup.index("ChangeBootService(Image, False, True)"))
+        self.assertIn("DelTree(State, True, True, True)", cleanup)
+
     def test_packages_x64_and_arm64_installers_and_checksums(self):
         dist = self.work / "dist"
         self.make_portable_zip(dist, "0.8.0", "x64", synthetic_pe(0x8664))
