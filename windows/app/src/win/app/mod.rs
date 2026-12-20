@@ -50,12 +50,34 @@ pub fn computer_name() -> String {
 
 /// Where the log goes, and what the log must never contain: pairing codes, addresses, clipboard text or keys.
 pub fn start_logging() {
+    start_file_logging(local_logs(), "quietdesk", "info", true);
+    super::crash_report::install();
+    log::info!("QuietDesk for Windows {} (build {})", env!("QUIETDESK_VERSION"), env!("QUIETDESK_BUILD_NUMBER"));
+}
+
+pub(super) fn local_logs() -> std::path::PathBuf {
+    log_directory(std::path::Path::new(&std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into())))
+}
+
+pub(super) fn log_directory(local: &std::path::Path) -> std::path::PathBuf {
+    local.join("QuietDesk").join("logs")
+}
+
+#[test]
+fn logs_follow_the_selected_profile() {
+    use std::path::Path;
+    for root in ["user", "UnattendedState/Local"] {
+        assert_eq!(log_directory(Path::new(root)), Path::new(root).join("QuietDesk/logs"));
+    }
+}
+
+pub(super) fn start_file_logging(directory: std::path::PathBuf, basename: &str, filter: &str, background_cleanup: bool) {
     use flexi_logger::{Cleanup, Criterion, FileSpec, Logger, Naming};
-    let directory = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into())).join("QuietDesk").join("logs");
-    let started = Logger::try_with_str("info").and_then(|logger| {
+    let started = Logger::try_with_str(filter).and_then(|logger| {
         logger
-            .log_to_file(FileSpec::default().directory(&directory).basename("quietdesk"))
+            .log_to_file(FileSpec::default().directory(&directory).basename(basename))
             .rotate(Criterion::Size(2 * 1024 * 1024), Naming::Numbers, Cleanup::KeepLogFiles(3))
+            .cleanup_in_background_thread(background_cleanup)
             .format_for_files(flexi_logger::detailed_format)
             .start()
     });
@@ -64,6 +86,4 @@ pub fn start_logging() {
         Ok(handle) => std::mem::forget(handle),
         Err(error) => eprintln!("logging is unavailable: {error}"),
     }
-    super::crash_report::install();
-    log::info!("QuietDesk for Windows {} (build {})", env!("QUIETDESK_VERSION"), env!("QUIETDESK_BUILD_NUMBER"));
 }

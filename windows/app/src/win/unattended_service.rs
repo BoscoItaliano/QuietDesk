@@ -35,7 +35,20 @@ pub fn run_service_if_requested() -> bool {
         return false;
     }
     if crate::managed::is_managed_app() {
-        let _ = service_dispatcher::start(SERVICE_NAME, service_entry);
+        if let Some(root) = crate::managed::unattended_state_directory().filter(|root| root.is_dir()) {
+            // Hold the existing private root against deletion while the logger creates its children.
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE};
+            if let Ok(_root) =
+                std::fs::OpenOptions::new().read(true).share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(&root)
+            {
+                super::app::start_file_logging(super::app::log_directory(&root.join("Local")), "quietdesk-unattended-service", "info", true);
+                log::info!("unattended service starting {} (build {})", env!("QUIETDESK_VERSION"), env!("QUIETDESK_BUILD_NUMBER"));
+            }
+        }
+        if let Err(error) = service_dispatcher::start(SERVICE_NAME, service_entry) {
+            log::error!("unattended service dispatcher failed: {error}");
+        }
     }
     true
 }
@@ -51,6 +64,7 @@ struct Host {
     process: HANDLE,
     job: HANDLE,
     session: u32,
+    started: Instant,
 }
 
 impl Host {
@@ -102,7 +116,7 @@ impl Host {
                 let _ = CloseHandle(job);
                 return Err(error);
             }
-            let host = Self { process: created.hProcess, job, session };
+            let host = Self { process: created.hProcess, job, session, started: Instant::now() };
             let assigned = AssignProcessToJobObject(job, created.hProcess);
             if assigned.is_ok() {
                 ResumeThread(created.hThread);
@@ -116,6 +130,66 @@ impl Host {
     fn running(&self) -> bool {
         unsafe { WaitForSingleObject(self.process, 0) != WAIT_OBJECT_0 }
     }
+
+    fn finish(self, refusals: &mut Refusals) {
+        let requested = self.running();
+        if requested {
+            unsafe {
+                let _ = TerminateJobObject(self.job, 0);
+                if WaitForSingleObject(self.process, 1000) != WAIT_OBJECT_0 {
+                    log::warn!("unattended host session={} service termination pending", self.session);
+                    return;
+                }
+            }
+        }
+        let mut code = 0;
+        if let Err(error) = unsafe { windows::Win32::System::Threading::GetExitCodeProcess(self.process, &mut code) } {
+            log::warn!("unattended host exit code unavailable: {error}");
+            return;
+        }
+        let reason = super::unattended::refusal(code);
+        if refusals.record(reason) {
+            log::info!(
+                "unattended host exited session={} code={code} runtime_ms={} service_requested={requested} reason={} consecutive_refusals={}",
+                self.session,
+                self.started.elapsed().as_millis(),
+                reason.unwrap_or("other"),
+                refusals.count
+            );
+        }
+    }
+}
+
+#[derive(Default)]
+struct Refusals {
+    last: Option<&'static str>,
+    count: u64,
+}
+
+impl Refusals {
+    fn record(&mut self, reason: Option<&'static str>) -> bool {
+        if self.last != reason || reason.is_none() {
+            self.count = 0;
+        }
+        self.last = reason;
+        if reason.is_some() {
+            self.count += 1;
+        }
+        self.count <= 1 || self.count.is_multiple_of(20)
+    }
+}
+
+#[test]
+fn repeated_refusals() {
+    let mut refusals = Refusals::default();
+    for n in 1..=41 {
+        assert_eq!(refusals.record(Some("profile")), matches!(n, 1 | 20 | 40));
+    }
+    assert!(refusals.record(Some("token")));
+    assert!(refusals.record(None));
+    assert!(refusals.record(Some("token")));
+    assert!(refusals.record(None));
+    assert!(refusals.record(None));
 }
 
 impl Drop for Host {
@@ -150,12 +224,19 @@ fn serve_secure_attention() {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE};
     use windows::core::{s, w};
     // sas.dll is absent from some Windows editions.
-    let Ok(library) = (unsafe { LoadLibraryExW(w!("sas.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }) else { return };
-    let Some(send) = (unsafe { GetProcAddress(library, s!("SendSAS")) }) else { return };
+    let Ok(library) = (unsafe { LoadLibraryExW(w!("sas.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }) else {
+        log::warn!("Ctrl+Alt+Del unavailable: sas.dll missing or inaccessible");
+        return;
+    };
+    let Some(send) = (unsafe { GetProcAddress(library, s!("SendSAS")) }) else {
+        log::warn!("Ctrl+Alt+Del unavailable: SendSAS missing");
+        return;
+    };
     let send: unsafe extern "system" fn(i32) = unsafe { std::mem::transmute(send) };
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
     // Only LocalSystem, which the host runs as, may signal the event.
     if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(w!("D:P(A;;GA;;;SY)"), SDDL_REVISION_1, &mut descriptor, None) }.is_err() {
+        log::warn!("secure attention event security descriptor failed");
         return;
     }
     let attributes = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: descriptor.0, bInheritHandle: false.into() };
@@ -163,13 +244,18 @@ fn serve_secure_attention() {
     // An event that already existed was not created with this access list.
     let foreign = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     let _ = unsafe { LocalFree(Some(HLOCAL(descriptor.0))) };
-    let Ok(event) = event else { return };
+    let Ok(event) = event else {
+        log::warn!("secure attention event creation failed");
+        return;
+    };
     if foreign {
         log::warn!("unattended secure attention event already exists");
         return;
     }
+    log::info!("Ctrl+Alt+Del channel ready");
     while unsafe { WaitForSingleObject(event, INFINITE) } == WAIT_OBJECT_0 {
         // FALSE: the caller is a service, not an application of the signed-in user.
+        log::info!("forwarding Ctrl+Alt+Del via SendSAS");
         unsafe { send(0) };
     }
 }
@@ -178,6 +264,7 @@ fn serve() -> windows_service::Result<()> {
     let (stop, stopped) = std::sync::mpsc::sync_channel(1);
     let status = service_control_handler::register(SERVICE_NAME, move |control| match control {
         ServiceControl::Stop | ServiceControl::Shutdown => {
+            log::info!("unattended service received {control:?}");
             let _ = stop.try_send(());
             ServiceControlHandlerResult::NoError
         }
@@ -196,23 +283,45 @@ fn serve() -> windows_service::Result<()> {
     status.set_service_status(state.clone())?;
     std::thread::spawn(serve_secure_attention);
     let mut host: Option<Host> = None;
+    let mut previous_session = None;
+    let mut refusals = Refusals::default();
     let mut next_start = Instant::now();
     while stopped.recv_timeout(Duration::from_millis(500)).is_err() {
         // The host cannot leave its session. A new console session gets a new host,
         // and the viewer reconnects through the account as it would after a restart.
         let session = unsafe { WTSGetActiveConsoleSessionId() };
         if host.as_ref().is_some_and(|host| host.session != session || !host.running()) {
-            host = None;
+            host.take().unwrap().finish(&mut refusals);
+        }
+        if previous_session != Some(session) {
+            log::info!("console session changed from {previous_session:?} to {session}");
+            previous_session = Some(session);
+            refusals = Refusals::default();
+        }
+        // A retry that lives through the restart interval has recovered. Report
+        // its launch even when short-lived, identical refusals were suppressed.
+        if refusals.count != 0 && host.is_some() && Instant::now() >= next_start {
+            log::info!("unattended host running after retry session={session}");
+            refusals = Refusals::default();
         }
         if host.is_none() && session != NO_CONSOLE && Instant::now() >= next_start {
             next_start = Instant::now() + Duration::from_secs(3);
             match Host::start(session) {
-                Ok(started) => host = Some(started),
+                Ok(started) => {
+                    // Sample retries along with the corresponding repeated refusal.
+                    if refusals.count == 0 {
+                        log::info!("started unattended host session={session}");
+                    }
+                    host = Some(started);
+                }
                 Err(error) => log::warn!("unattended host could not start in session {session}: {error}"),
             }
         }
     }
-    drop(host);
+    if let Some(host) = host {
+        host.finish(&mut refusals);
+    }
+    log::info!("unattended service stopped");
     state.current_state = ServiceState::Stopped;
     state.controls_accepted = ServiceControlAccept::empty();
     status.set_service_status(state)
