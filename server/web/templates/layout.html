@@ -147,6 +147,14 @@
         <button type="button" class="btn btn-sm" data-dismiss>关闭</button>
       </dialog>
       {{end}}
+      <button class="btn btn-sm btn-icon btn-ghost theme-trigger" type="button" popovertarget="theme-menu" aria-label="切换主题" aria-haspopup="menu">
+        {{template "icon-sun"}}{{template "icon-moon"}}{{template "icon-monitor"}}
+      </button>
+      <div class="menu" id="theme-menu" popover role="menu" aria-label="切换主题">
+        <button class="menu-item" type="button" role="menuitemradio" aria-checked="true" data-choice="light">{{template "icon-sun"}}浅色{{template "icon-check"}}</button>
+        <button class="menu-item" type="button" role="menuitemradio" aria-checked="false" data-choice="dark">{{template "icon-moon"}}深色{{template "icon-check"}}</button>
+        <button class="menu-item" type="button" role="menuitemradio" aria-checked="false" data-choice="system">{{template "icon-monitor"}}跟随系统{{template "icon-check"}}</button>
+      </div>
     </header>
 
     <main class="workspace-main" id="workspace">

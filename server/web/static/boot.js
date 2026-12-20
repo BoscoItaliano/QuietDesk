@@ -1,5 +1,12 @@
 // Establish the layout before the browser paints the document.
 document.documentElement.classList.add("js");
+document.documentElement.dataset.theme = "light";
+try {
+  const theme = localStorage.getItem("quietdesk.theme");
+  if (theme === "dark" || theme === "system") document.documentElement.dataset.theme = theme;
+} catch {
+  // Keep the light default when storage is blocked.
+}
 try {
   if (localStorage.getItem("quietdesk.railCollapsed") === "1") {
     document.documentElement.classList.add("collapsed");

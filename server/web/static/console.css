@@ -1,4 +1,5 @@
 :root {
+  color-scheme: light;
   --background: #ffffff;
   --foreground: #020617;
   --card: #ffffff;
@@ -10,14 +11,14 @@
   --secondary: #f1f5f9;
   --secondary-foreground: #0f172a;
   --muted: #f1f5f9;
-  --muted-foreground: #64748b;
+  --muted-foreground: #58687e;
   --accent: #f1f5f9;
   --accent-foreground: #0f172a;
   --destructive: #dc2626;
   --destructive-foreground: #ffffff;
   --border: #e2e8f0;
   --input: #e2e8f0;
-  --ring: #94a3b8;
+  --ring: #64748b;
   --sidebar: #f8fafc;
   --sidebar-foreground: #020617;
   --sidebar-border: #e2e8f0;
@@ -42,6 +43,10 @@
   --chart-3: #d97706;
   --chart-4: #dc2626;
   --chart-5: #64748b;
+  --qr-background: #ffffff;
+  --overlay: rgb(0 0 0 / 0.45);
+  --showcase: #0f172a;
+  --showcase-foreground: #f8fafc;
   --radius-sm: 6px;
   --radius-md: 8px;
   --radius-lg: 12px;
@@ -49,6 +54,114 @@
   --shadow-md: 0 4px 16px rgb(15 23 42 / 0.12);
   --shadow-lg: 0 16px 48px rgb(15 23 42 / 0.18);
   --space: 24px;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --background: #020617;
+  --foreground: #f8fafc;
+  --card: #0b1220;
+  --card-foreground: #f8fafc;
+  --popover: #0f172a;
+  --popover-foreground: #f8fafc;
+  --primary: #e2e8f0;
+  --primary-foreground: #0f172a;
+  --secondary: #1e293b;
+  --secondary-foreground: #f8fafc;
+  --muted: #1e293b;
+  --muted-foreground: #94a3b8;
+  --accent: #1e293b;
+  --accent-foreground: #f8fafc;
+  --destructive: #dc2626;
+  --destructive-foreground: #ffffff;
+  --border: #1e293b;
+  --input: #334155;
+  --ring: #64748b;
+  --sidebar: #0b1220;
+  --sidebar-foreground: #f8fafc;
+  --sidebar-border: #1e293b;
+  --sidebar-accent: #1e293b;
+  --sidebar-accent-foreground: #f8fafc;
+  --brand: #6366f1;
+  --brand-foreground: #ffffff;
+  --success: #4ade80;
+  --success-bg: #052e16;
+  --success-border: #166534;
+  --warning: #fbbf24;
+  --warning-bg: #451a03;
+  --warning-border: #92400e;
+  --danger: #f87171;
+  --danger-bg: #450a0a;
+  --danger-border: #991b1b;
+  --info: #60a5fa;
+  --info-bg: #172554;
+  --info-border: #1e40af;
+  --chart-1: #818cf8;
+  --chart-2: #2dd4bf;
+  --chart-3: #fbbf24;
+  --chart-4: #f87171;
+  --chart-5: #94a3b8;
+  --qr-background: #ffffff;
+  --overlay: rgb(0 0 0 / 0.45);
+  --showcase: #0f172a;
+  --showcase-foreground: #f8fafc;
+  --shadow-xs: 0 1px 2px rgb(0 0 0 / 0.2);
+  --shadow-md: 0 4px 16px rgb(0 0 0 / 0.36);
+  --shadow-lg: 0 16px 48px rgb(0 0 0 / 0.5);
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="system"] {
+    color-scheme: dark;
+    --background: #020617;
+    --foreground: #f8fafc;
+    --card: #0b1220;
+    --card-foreground: #f8fafc;
+    --popover: #0f172a;
+    --popover-foreground: #f8fafc;
+    --primary: #e2e8f0;
+    --primary-foreground: #0f172a;
+    --secondary: #1e293b;
+    --secondary-foreground: #f8fafc;
+    --muted: #1e293b;
+    --muted-foreground: #94a3b8;
+    --accent: #1e293b;
+    --accent-foreground: #f8fafc;
+    --destructive: #dc2626;
+    --destructive-foreground: #ffffff;
+    --border: #1e293b;
+    --input: #334155;
+    --ring: #64748b;
+    --sidebar: #0b1220;
+    --sidebar-foreground: #f8fafc;
+    --sidebar-border: #1e293b;
+    --sidebar-accent: #1e293b;
+    --sidebar-accent-foreground: #f8fafc;
+    --brand: #6366f1;
+    --brand-foreground: #ffffff;
+    --success: #4ade80;
+    --success-bg: #052e16;
+    --success-border: #166534;
+    --warning: #fbbf24;
+    --warning-bg: #451a03;
+    --warning-border: #92400e;
+    --danger: #f87171;
+    --danger-bg: #450a0a;
+    --danger-border: #991b1b;
+    --info: #60a5fa;
+    --info-bg: #172554;
+    --info-border: #1e40af;
+    --chart-1: #818cf8;
+    --chart-2: #2dd4bf;
+    --chart-3: #fbbf24;
+    --chart-4: #f87171;
+    --chart-5: #94a3b8;
+    --qr-background: #ffffff;
+    --overlay: rgb(0 0 0 / 0.45);
+    --showcase: #0f172a;
+    --showcase-foreground: #f8fafc;
+    --shadow-xs: 0 1px 2px rgb(0 0 0 / 0.2);
+    --shadow-md: 0 4px 16px rgb(0 0 0 / 0.36);
+    --shadow-lg: 0 16px 48px rgb(0 0 0 / 0.5);
+  }
 }
 *,
 *::before,
@@ -181,7 +294,7 @@ button {
 }
 :disabled,
 [aria-disabled="true"] {
-  opacity: 0.55;
+  opacity: 0.75;
   cursor: default;
 }
 .btn,
@@ -334,6 +447,13 @@ input:is([type="checkbox"], [type="radio"]) {
 }
 input[type="checkbox"] {
   border-radius: 4px;
+}
+input:is([type="checkbox"], [type="radio"]):focus {
+  box-shadow: none;
+}
+input:is([type="checkbox"], [type="radio"]):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
 }
 .checkbox,
 label:has(> input:is([type="checkbox"], [type="radio"])) {
@@ -570,7 +690,7 @@ dl {
   padding: 8px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border);
-  background: var(--background);
+  background: var(--qr-background);
   image-rendering: pixelated;
   margin: 16px auto;
 }
@@ -863,7 +983,7 @@ dialog {
 }
 dialog::backdrop,
 .rail-backdrop {
-  background: color-mix(in srgb, var(--foreground) 45%, transparent);
+  background: var(--overlay);
 }
 dialog h2 {
   font-size: 18px;
@@ -875,7 +995,7 @@ dialog h2 {
   width: 640px;
 }
 html:not(.js)
-  :is(.rail-toggle, .divider, .search-trigger, [data-open-enrollment], [data-close-enrollment], .create-dialog [data-dismiss]) {
+  :is(.rail-toggle, .divider, .search-trigger, .theme-trigger, [data-open-enrollment], [data-close-enrollment], .create-dialog [data-dismiss]) {
   display: none;
 }
 html:not(.js) :is(.enrollment-dialog, .create-dialog) {
@@ -1026,7 +1146,20 @@ html:not(.js) :is(.enrollment-dialog, .create-dialog) {
   background: var(--background);
   border-bottom: 1px solid var(--border);
 }
+.theme-trigger svg,
+#theme-menu [aria-checked="false"] svg:last-child {
+  display: none;
+}
+:root[data-theme="light"] .theme-trigger .sun,
+:root[data-theme="dark"] .theme-trigger .moon,
+:root[data-theme="system"] .theme-trigger .monitor {
+  display: block;
+}
+#theme-menu svg:last-child {
+  margin-left: auto;
+}
 .topbar-crumbs {
+  margin-right: auto;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -1080,8 +1213,8 @@ kbd {
   flex-direction: column;
   align-items: start;
   padding: 40px;
-  background: var(--primary);
-  color: var(--primary-foreground);
+  background: var(--showcase);
+  color: var(--showcase-foreground);
 }
 .showcase-body {
   text-align: center;
@@ -1107,6 +1240,7 @@ kbd {
 .auth-main > .auth-enterprise {
   border: none;
   padding: 0;
+  background: none;
   box-shadow: none;
 }
 .auth-main :is(input:not([type="checkbox"], [type="radio"]), select, .btn) {
