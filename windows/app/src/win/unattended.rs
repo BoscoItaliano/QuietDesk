@@ -107,7 +107,7 @@ pub(super) use crate::managed::unattended_state_directory as state_directory;
 
 /// Points this process at the machine profile. Call before any other thread starts.
 pub(super) fn enter_machine_profile() -> std::io::Result<()> {
-    let root = state_directory().ok_or_else(|| std::io::Error::other("找不到受管安装目录"))?;
+    let root = state_directory().ok_or_else(|| std::io::Error::other("找不到管理员安装的无人值守程序目录"))?;
     // Only setup may create the ACL-protected root. Undo a partial first initialization.
     let roaming = root.join("Roaming");
     let local = root.join("Local");
@@ -146,13 +146,13 @@ fn is_local_system() -> bool {
     read.is_ok() && unsafe { IsWellKnownSid((*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid, WinLocalSystemSid) }.as_bool()
 }
 
-const NOT_MANAGED: u32 = 41;
+const NOT_INSTALLED: u32 = 41;
 const NOT_SYSTEM: u32 = 42;
 const PROFILE_UNAVAILABLE: u32 = 43;
 
 pub(super) fn refusal(code: u32) -> Option<&'static str> {
     match code {
-        NOT_MANAGED => Some("not a managed installation"),
+        NOT_INSTALLED => Some("not an administrator-installed copy"),
         NOT_SYSTEM => Some("not LocalSystem"),
         PROFILE_UNAVAILABLE => Some("machine profile unavailable"),
         _ => None,
@@ -161,7 +161,7 @@ pub(super) fn refusal(code: u32) -> Option<&'static str> {
 
 #[test]
 fn refusal_codes() {
-    assert_eq!(refusal(41), Some("not a managed installation"));
+    assert_eq!(refusal(41), Some("not an administrator-installed copy"));
     assert_eq!(refusal(42), Some("not LocalSystem"));
     assert_eq!(refusal(43), Some("machine profile unavailable"));
     assert_eq!(refusal(0), None);
@@ -174,8 +174,8 @@ pub fn run_host_if_requested() -> bool {
         return false;
     }
     // Only the service's SYSTEM token and the administrator-installed copy may serve sign-in screens.
-    if !crate::managed::is_managed_app() {
-        std::process::exit(NOT_MANAGED as i32);
+    if !crate::managed::unattended_available() {
+        std::process::exit(NOT_INSTALLED as i32);
     }
     if !is_local_system() {
         std::process::exit(NOT_SYSTEM as i32);
@@ -329,10 +329,12 @@ pub fn run_setup_if_requested() -> bool {
             _ => "unknown",
         }
     );
-    let result = if !crate::managed::is_managed_app() {
-        Err("not a managed installation")
+    let result = if !crate::managed::unattended_available() {
+        Err("not an administrator-installed copy")
     } else if !super::inject::is_process_elevated() {
         Err("administrator privileges required")
+    } else if !matches!(crate::managed::unattended_owner(), Ok(crate::managed::Ownership::Current | crate::managed::Ownership::Missing)) {
+        Err("check service ownership: another installation or inaccessible service")
     } else {
         match (operation.as_deref(), arguments.next()) {
             (Some(ENABLE), Some(request)) => enable(std::path::Path::new(&request)),
@@ -527,7 +529,7 @@ fn enable(request: &std::path::Path) -> Result<(), &'static str> {
 fn disable() -> Result<(), &'static str> {
     use quietdesk_core::account::AccountBridge;
     // Stop the host first; only one helper may hold the machine sign-in.
-    let stopped = step("stop service", crate::managed::pause_unattended())?;
+    let stopped = step("stop service", crate::managed::pause_current_unattended())?;
     if state_directory().is_some_and(|state| state.is_dir()) && step("open machine profile", enter_machine_profile()).is_ok() {
         let slot = super::account::AccountSlot::for_gui();
         if let Ok(mut key) = step("obtain account storage key", super::settings::Settings::load().account_key()) {
@@ -551,7 +553,7 @@ fn run_elevated(window: windows::Win32::Foundation::HWND, parameters: &str) -> b
     use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
     use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
     use windows::core::{PCWSTR, w};
-    let Ok(executable) = std::env::current_exe() else { return false };
+    let Some(executable) = crate::managed::unattended_executable() else { return false };
     let file = super::util::wide(&executable.to_string_lossy());
     let parameters = super::util::wide(parameters);
     let mut info = SHELLEXECUTEINFOW {

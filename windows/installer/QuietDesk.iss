@@ -111,7 +111,7 @@ WelcomeLabel1=欢迎使用 [name] 安装向导
 #ifdef ManagedServicePath
 WelcomeLabel2=本向导将为整台电脑安装 [name/ver]（{#TargetArch}）及本机状态服务。需要管理员批准。%n%n便携版和按用户安装可继续使用。相同 Windows 账户下请一次只运行一个版本，个人配对与连接记录沿用原有设置。
 #else
-WelcomeLabel2=本向导将在你的电脑上安装 [name/ver]（{#TargetArch}）。%n%n默认安装到当前用户目录，无需管理员权限，并支持后续在软件内直接检查与安装更新。
+WelcomeLabel2=本向导将在你的电脑上安装 [name/ver]（{#TargetArch}）。%n%n默认安装到当前用户目录，无需管理员权限，并支持后续在软件内直接检查与安装更新。%n%n选择为所有用户安装到默认的 Program Files 目录后，可在应用里启用开机无人值守。
 #endif
 ClickNext=点击“下一步”继续，或点击“取消”退出安装。
 ButtonNext=下一步(&N) >
@@ -188,9 +188,218 @@ Filename: "{app}\QuietDesk.exe"; Description: "立即启动 QuietDesk"; Flags: n
 [Code]
 const
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  Stopped = 1;
+  StartPending = 2;
+  StopPending = 3;
+  Running = 4;
 
 var
   TasksInitialized: Boolean;
+  PausedImage, PreviousImage: String;
+  InstallationCompleted: Boolean;
+
+type
+#if Ver >= 0x07000000
+  TServiceHandle = THandle;
+#else
+  TServiceHandle = LongWord;
+#endif
+  TBootStatus = record
+    ServiceType, CurrentState, ControlsAccepted, Win32ExitCode: Cardinal;
+    ServiceSpecificExitCode, CheckPoint, WaitHint: Cardinal;
+  end;
+
+function CopyFileW(Source, Destination: String; FailIfExists: Boolean): Boolean;
+  external 'CopyFileW@kernel32.dll stdcall';
+function OpenSCManagerW(Machine, Database: TServiceHandle; Access: Cardinal): TServiceHandle;
+  external 'OpenSCManagerW@advapi32.dll stdcall';
+function OpenServiceW(Manager: TServiceHandle; Name: String; Access: Cardinal): TServiceHandle;
+  external 'OpenServiceW@advapi32.dll stdcall';
+function QueryServiceStatus(Service: TServiceHandle; var Status: TBootStatus): Boolean;
+  external 'QueryServiceStatus@advapi32.dll stdcall';
+function ControlService(Service: TServiceHandle; Control: Cardinal; var Status: TBootStatus): Boolean;
+  external 'ControlService@advapi32.dll stdcall';
+function StartServiceW(Service: TServiceHandle; Count: Cardinal; Args: TServiceHandle): Boolean;
+  external 'StartServiceW@advapi32.dll stdcall';
+function DeleteService(Service: TServiceHandle): Boolean;
+  external 'DeleteService@advapi32.dll stdcall';
+function CloseServiceHandle(Handle: TServiceHandle): Boolean;
+  external 'CloseServiceHandle@advapi32.dll stdcall';
+
+function OwnsBootService(const Image: String): Boolean;
+var
+  Command, Quoted: String;
+begin
+  Result := False;
+  if not IsAdminInstallMode or (CompareText(Image, ExpandConstant('{commonpf}\QuietDesk\QuietDesk.exe')) <> 0) then
+    Exit;
+  if not RegQueryStringValue(HKLM, 'SYSTEM\CurrentControlSet\Services\QuietDeskUnattended', 'ImagePath', Command) then
+    Exit;
+  Command := Trim(Command) + ' ';
+  StringChangeEx(Command, #9, ' ', True);
+  Quoted := '"' + Image + '" ';
+  Result := (CompareText(Copy(Command, 1, Length(Quoted)), Quoted) = 0) or
+            (CompareText(Copy(Command, 1, Length(Image) + 1), Image + ' ') = 0);
+end;
+
+{ Recheck ImagePath while holding the service handle. The handle prevents
+  another registration from taking this service name during the operation. }
+function ChangeBootService(const Image: String; Resume, Remove: Boolean): Boolean;
+var
+  Manager, Service: TServiceHandle;
+  Access: Cardinal;
+  Status: TBootStatus;
+  I: Integer;
+  Sent: Boolean;
+begin
+  Result := False;
+  Manager := OpenSCManagerW(0, 0, 1);
+  if Manager = 0 then
+    Exit;
+  try
+    Access := $0004; { SERVICE_QUERY_STATUS }
+    if Resume then
+      Access := Access or $0010
+    else
+      Access := Access or $0020;
+    if Remove then
+      Access := Access or $10000;
+    Service := OpenServiceW(Manager, 'QuietDeskUnattended', Access);
+    if Service = 0 then
+      Exit;
+    try
+      Sent := False;
+      for I := 1 to 150 do
+      begin
+        if not QueryServiceStatus(Service, Status) or not OwnsBootService(Image) then
+          Exit;
+        if Resume then
+        begin
+          if Status.CurrentState = Running then
+          begin
+            Result := True;
+            Exit;
+          end;
+          if Status.CurrentState = Stopped then
+          begin
+            if Sent or not StartServiceW(Service, 0, 0) then
+              Exit;
+            Sent := True;
+          end;
+        end
+        else if Status.CurrentState = Stopped then
+        begin
+          Result := True;
+          if Remove then
+            Result := DeleteService(Service);
+          Exit;
+        end
+        else if not Sent and (Status.CurrentState <> StopPending) and (Status.CurrentState <> StartPending) then
+        begin
+          if not ControlService(Service, 1, Status) then
+            Exit;
+          Sent := True;
+          if not Remove then
+            PausedImage := Image;
+        end;
+        Sleep(200);
+      end;
+    finally
+      CloseServiceHandle(Service);
+    end;
+  finally
+    CloseServiceHandle(Manager);
+  end;
+end;
+
+procedure ResumeBootService;
+begin
+  if PausedImage <> '' then
+  begin
+    if ChangeBootService(PausedImage, True, False) then
+      PausedImage := ''
+    else
+      Log('Unable to restart QuietDeskUnattended. Check service ownership and status.');
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Image: String;
+begin
+  Result := '';
+  Image := ExpandConstant('{app}\QuietDesk.exe');
+  if OwnsBootService(Image) then
+  begin
+    if not ChangeBootService(Image, False, False) then
+    begin
+      ResumeBootService;
+      Result := '无法暂停开机无人值守服务。请稍后重试。';
+      Exit;
+    end;
+    { Keep the previous image in the protected install directory until commit.
+      Never restore a SYSTEM executable from a user-writable staging directory. }
+    if (PausedImage <> '') and (PreviousImage = '') then
+    begin
+      { Discard any interrupted upgrade's backup before creating a fresh file. }
+      DeleteFile(Image + '.unattended-backup');
+      if CopyFileW(Image, Image + '.unattended-backup', True) then
+        PreviousImage := Image + '.unattended-backup'
+      else
+      begin
+        ResumeBootService;
+        Result := '无法备份开机无人值守程序。请检查安装目录和可用磁盘空间。';
+      end;
+    end;
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+  begin
+    InstallationCompleted := True;
+    ResumeBootService;
+  end;
+end;
+
+procedure DeinitializeSetup;
+begin
+  { Cancellation, failed installation or a failed first restart. }
+  if (PreviousImage <> '') and not InstallationCompleted and (PausedImage <> '') then
+    if OwnsBootService(PausedImage) then
+      if not CopyFileW(PreviousImage, PausedImage, False) then
+        Log('Could not restore the previous unattended executable.');
+  ResumeBootService;
+  if (PreviousImage <> '') and (PausedImage = '') then
+    DeleteFile(PreviousImage);
+  if PausedImage <> '' then
+    SuppressibleMsgBox('开机无人值守服务未能重新启动。请检查服务状态。', mbError, MB_OK, IDOK);
+end;
+
+procedure RemoveBootService;
+var
+  Image, State: String;
+  ExitCode: Integer;
+begin
+  if not IsAdminInstallMode then
+    Exit;
+  Image := ExpandConstant('{app}\QuietDesk.exe');
+  State := ExpandConstant('{app}\UnattendedState');
+  { The profile can outlive registration. Never elevate an executable from
+    a custom installation directory, which may be writable by other users. }
+  if DirExists(State) and FileExists(Image) and
+     (CompareText(Image, ExpandConstant('{commonpf}\QuietDesk\QuietDesk.exe')) = 0) then
+    Exec(Image, '--unattended-setup disable', ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode);
+  { The account helper may fail or the executable may be missing. }
+  if OwnsBootService(Image) then
+    if not ChangeBootService(Image, False, True) then
+      RaiseException('无法移除开机无人值守服务。请检查服务状态后重试卸载。');
+  DeleteFile(Image + '.unattended-backup');
+  if DirExists(State) then
+    if not DelTree(State, True, True, True) then
+      RaiseException('无法清除开机无人值守状态。请关闭占用目录的程序后重试卸载。');
+end;
 
 function OwnsStartup: Boolean;
 var
@@ -241,6 +450,8 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
+  if CurUninstallStep = usUninstall then
+    RemoveBootService;
   if (CurUninstallStep = usUninstall) and OwnsStartup then
     RegDeleteValue(HKA, RunKey, 'QuietDesk');
 end;

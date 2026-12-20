@@ -1,10 +1,17 @@
 # Windows 原生无人值守与登录后连接延续
 
-**2026-12-16 更新。受管版新增“开机无人值守”：重启后无人登录也能建立连接，并可操作 Windows 登录界面和锁屏。这部分代码已在一台 Windows Server 2022（x64）上做过部分实机验证，范围见下节；**下文的验收条件和发布门槛仍未满足，其余章节描述的是完整目标。
+**开机无人值守**允许同一 QuietDesk 账号下的设备在 Windows 重启后、无人登录时连接，并操作登录界面和锁屏。受管版曾在一台 Windows Server 2022（x64）上做过部分实机验证，范围见下节。普通安装包的接入仍待 Windows 验收。下文的完整目标和发布门槛仍未全部满足。
 
 ## 已实现的开机无人值守（部分实机验证）
 
-在受管版“更新”页点“开机无人值守…”，登录的 QuietDesk 账号即为授权账号。管理员确认 UAC 后，本机做三件事：
+登录 QuietDesk 后，在对应安装的页面点击“开机无人值守…”。
+
+- 普通安装包选择“为所有用户安装”，保留默认路径 `%ProgramFiles%\QuietDesk\QuietDesk.exe`，入口在“本机共享 → 后台与传输”。按用户安装、便携版和其他目录不提供此功能。
+- 受管版使用 `%ProgramFiles%\QuietDesk Managed\QuietDesk-Managed.exe`，入口仍在“设置 → 软件更新”。
+
+整台电脑只有一个 `QuietDeskUnattended` 服务。服务登记的程序路径决定归属，只有对应的安装可以管理它。要换版本，先在原版本停用，再在新版本启用。两份安装各自使用安装目录下的 `UnattendedState`。
+
+当前登录的 QuietDesk 账号即为授权账号。设置密码并确认管理员授权后，本机做三件事：
 
 1. 用一次性登记链接把本机登记为该账号下的一台独立设备，登录状态保存在 `UnattendedState` 目录，仅 SYSTEM 和管理员可访问。
 2. 保存六位无人值守密码的校验值。QuietDesk 不保存也不代填 Windows 密码，登录仍由 Windows 完成。
@@ -15,7 +22,7 @@
 | [开机服务](../windows/app/src/win/unattended_service.rs) | 不持有连接。用自身令牌在物理控制台会话启动一个被控进程，进程退出或控制台会话更换时重新启动。 |
 | [被控进程](../windows/app/src/win/unattended.rs) | 捕获和输入线程跟随当前输入桌面，覆盖登录界面、锁屏和用户桌面。 |
 
-排障时，开机服务和被控进程的日志都在 `<安装目录>\UnattendedState\Local\QuietDesk\logs`，文件名分别为 `quietdesk-unattended-service*.log` 和 `quietdesk*.log`。管理员设置日志在调用者的 `%LOCALAPPDATA%\QuietDesk\logs\quietdesk-unattended-setup*.log`。被控进程拒绝启动时不写日志，服务记录退出码。41 表示非受管安装，42 表示非 LocalSystem，43 表示机器目录不可用。
+排障时，开机服务和被控进程的日志都在 `<安装目录>\UnattendedState\Local\QuietDesk\logs`，文件名分别为 `quietdesk-unattended-service*.log` 和 `quietdesk*.log`。管理员设置日志在调用者的 `%LOCALAPPDATA%\QuietDesk\logs\quietdesk-unattended-setup*.log`。被控进程拒绝启动时不写日志，服务记录退出码。41 表示当前程序不是管理员安装到上述指定路径的副本，42 表示非 LocalSystem，43 表示机器目录不可用。
 
 服务注册时设置失败恢复策略，每次启动时核对并修正。服务异常退出后，Windows 首次等待 5 秒重启，第二次等待 30 秒，此后每次等待 60 秒。连续 3600 秒无故障后重置计数。
 
@@ -26,7 +33,8 @@
 - 只接受同账号设备，且必须提供无人值守密码。连接码、组织授权和需要本机确认的请求一律拒绝。
 - 只提供画面和键鼠。剪贴板、文件、音频、语音和会话工具关闭。
 - 主控按下 Ctrl+Alt+Del 或 Ctrl+Alt+End 时，被控进程通知开机服务，由会话 0 的服务请求 Windows 的安全注意序列（`SendSAS`），用于要求先按 Ctrl+Alt+Del 的登录界面；控制台会话内的进程直接请求不生效。通知用的事件对象只允许 LocalSystem 触发。Windows 主控无法送出 Ctrl+Alt+Del，请用 Ctrl+Alt+End。启用时会打开本机策略 `SoftwareSASGeneration` 的“服务”位，停用或卸载时恢复原值；域策略若关闭该项，此功能无效。
-- 再点一次按钮即可停用：删除服务、从账号移除本机并清除 `UnattendedState`。卸载受管版时同样清除。
+- 再点一次按钮即可停用：删除服务、从账号移除本机并清除 `UnattendedState`。卸载拥有服务的版本时也会尝试从账号移除本机，并清除本地服务和机器状态。
+- 普通版为所有用户升级或重装时，安装程序先等待本版服务停止，再替换文件。由安装程序停止的服务会在安装完成后重新启动。安装失败或取消时，安装程序尝试恢复原程序并重启服务。按用户安装和卸载不会操作该服务。
 
 与完整目标的差距：
 
@@ -77,7 +85,7 @@
 
 ## 安装与授权
 
-首版建议仅面向签名受管安装、同一 QuietDesk 个人账号、指定主控设备与指定 Windows 用户。默认关闭。普通版、便携版、临时协助、原有设备信任、连接码和“登录后恢复共享”都不自动获得这项权限。现有[组织强制策略限制](windows-managed-installation.md#organization-conditional-access)继续生效。
+完整目标还要求限定同一 QuietDesk 个人账号、指定主控设备与指定 Windows 用户。默认关闭。便携版、临时协助、原有设备信任、连接码和“登录后恢复共享”都不自动获得这项权限。现有[组织强制策略限制](windows-managed-installation.md#organization-conditional-access)继续生效。
 
 - 安装管理员允许本机使用此能力。随后由目标 Windows 用户在本机确认账号、具体主控设备、允许登录前查看和操作、允许该用户登录后继续。任何一项未确认都不开放完整流程。更换主控密钥、重装或换绑机器须重新授权。
 - 从另一台已授权设备的机器详情发起连接。先验证 QuietDesk 身份和设备，再呈现系统自己的登录界面。正常 Windows 验证仍然必需。没有自制的密码框，不保存、代填或重放系统凭据。需要现场生物识别、安全密钥触碰、开机前解锁等操作时，提示需要本机操作，不承诺远程完成。

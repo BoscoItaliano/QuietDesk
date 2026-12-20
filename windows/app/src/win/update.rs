@@ -673,7 +673,9 @@ pub fn launch_detached_installer(
 
 fn run_elevated_setup(installer_exe: &Path, install_dir: &Path) -> Result<(), String> {
     let file_wide = wide_path(installer_exe);
-    let params = format!("/SP- /SILENT /SUPPRESSMSGBOXES /CLOSEAPPLICATIONS /DIR=\"{}\"", install_dir.display());
+    // Elevation alone does not select Inno's all-users install mode.
+    let scope = if crate::managed::unattended_available() && !crate::managed::is_managed_app() { "/ALLUSERS " } else { "" };
+    let params = format!("{scope}/SP- /SILENT /SUPPRESSMSGBOXES /CLOSEAPPLICATIONS /DIR=\"{}\"", install_dir.display());
     let params_wide = wide(&params);
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,

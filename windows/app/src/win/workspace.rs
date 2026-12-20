@@ -112,6 +112,7 @@ const DEVICE_ROW_HEIGHT: i32 = 46;
 
 pub(super) const APP_LANGUAGE: usize = 1370;
 pub(super) const LOGIN_START: usize = 1371;
+pub(super) const UNATTENDED_HINT: usize = 1377;
 pub(super) const LOGIN_HINT: usize = 1372;
 pub(super) const INCIDENT_STATUS: usize = 1373;
 pub(super) const CLEAR_INCIDENT: usize = 1374;
@@ -926,6 +927,12 @@ impl Workspace {
                 (small, LOGIN_HINT, "", 14, 282, -14, 23),
             ],
         )?;
+        if !managed_install {
+            add(
+                Area::Page(Background),
+                &[(Button, MACHINE_UNATTENDED, L::boot_access.text(), 14, 336, 172, 32), (multiline, UNATTENDED_HINT, "", 198, 331, -14, 52)],
+            )?;
+        }
         add(
             Area::NetworkTabs,
             &[
@@ -1285,7 +1292,33 @@ impl Workspace {
         }
     }
 
+    pub(super) fn refresh_unattended(&self) -> bool {
+        use crate::managed::{Ownership, unattended_available, unattended_owner};
+        use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+        if self.managed_install {
+            return true;
+        }
+        let (hint, enabled) = if !unattended_available() {
+            (L::boot_unavailable, false)
+        } else {
+            match unattended_owner() {
+                Ok(Ownership::Current) => (L::boot_on, true),
+                Ok(Ownership::Missing) => (L::boot_off, true),
+                Ok(Ownership::Other) => (L::boot_other, false),
+                Err(_) => (L::boot_unknown, false),
+            }
+        };
+        self.set_label(UNATTENDED_HINT, hint.text());
+        if let Ok(button) = unsafe { GetDlgItem(Some(self.window), MACHINE_UNATTENDED as i32) } {
+            let _ = unsafe { EnableWindow(button, enabled) };
+        }
+        enabled
+    }
+
     pub(super) fn select(&self, page: Page) {
+        if page == Page::Background {
+            self.refresh_unattended();
+        }
         let closed_modal = self.more_tools_open.replace(false);
         if self.page.replace(page) == page {
             if closed_modal {
@@ -2474,6 +2507,9 @@ impl Workspace {
             Page::Background => {
                 full(184, 228);
                 full(243, 314);
+                if !self.managed_install {
+                    full(324, 390);
+                }
             }
             Page::Privacy => {
                 full(184, 278);
@@ -3054,6 +3090,9 @@ mod localization_checks {
                         assert!(rects.iter().all(|rect| rect.top > theme.scale(34) && rect.bottom < theme.scale(84)));
                     }
                     if page == Page::Background {
+                        for expected in [MACHINE_UNATTENDED, UNATTENDED_HINT] {
+                            assert_eq!(controls.iter().any(|(id, _)| *id == expected), !managed);
+                        }
                         for expected in [LOGIN_START, LOGIN_HINT] {
                             assert!(controls.iter().any(|(id, _)| *id == expected));
                         }

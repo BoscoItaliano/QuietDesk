@@ -38,7 +38,7 @@ pub fn run_service_if_requested() -> bool {
     if std::env::args().nth(1).as_deref() != Some(SERVICE) {
         return false;
     }
-    if crate::managed::is_managed_app() {
+    if crate::managed::unattended_available() {
         if let Some(root) = crate::managed::unattended_state_directory().filter(|root| root.is_dir()) {
             // Hold the existing private root against deletion while the logger creates its children.
             use std::os::windows::fs::OpenOptionsExt;
@@ -73,7 +73,7 @@ struct Host {
 
 impl Host {
     fn start(session: u32) -> windows::core::Result<Self> {
-        let executable = std::env::current_exe()?;
+        let executable = crate::managed::unattended_executable().ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_ACCESSDENIED))?;
         let directory = executable.parent().map(|parent| wide(&parent.to_string_lossy()));
         let mut command = wide(&format!("\"{}\" {HOST}", executable.display()));
         let mut desktop = wide("winsta0\\default");
@@ -347,7 +347,7 @@ pub(super) fn install() -> std::result::Result<(), Box<dyn std::error::Error>> {
             service_type: ServiceType::OWN_PROCESS,
             start_type: ServiceStartType::AutoStart,
             error_control: ServiceErrorControl::Normal,
-            executable_path: std::env::current_exe()?,
+            executable_path: crate::managed::unattended_executable().ok_or("missing installation directory")?,
             launch_arguments: vec![SERVICE.into()],
             dependencies: vec![],
             // LocalSystem: the only account that may start a process on the sign-in desktop.

@@ -8,12 +8,14 @@ QuietDesk for Windows 是原生 Rust / Win32 应用。Windows 10 / 11 的 x64 �
 
 首次使用时，从 [GitHub Releases](https://github.com/nXiaoK/QuietDesk/releases) 下载匹配系统架构的安装包或便携包即可，无需预装其他版本。「设置 → 系统 → 关于 → 系统类型」可查看架构。
 
-| 架构 | 当前用户安装包 | 便携包 |
+| 架构 | 安装包 | 便携包 |
 | --- | --- | --- |
 | x64（Intel / AMD） | `QuietDesk-<版本>-Windows-x64-Setup.exe` | `QuietDesk-<版本>-Windows-x64.zip` |
 | ARM64（Windows on Arm） | `QuietDesk-<版本>-Windows-arm64-Setup.exe` | `QuietDesk-<版本>-Windows-arm64.zip` |
 
 安装包默认写入 `%LOCALAPPDATA%\Programs\QuietDesk`，创建开始菜单入口，可选桌面快捷方式和登录自启。便携包解压后直接运行 `QuietDesk.exe`，使用系统自带组件。可用同一发行版的 `SHA256SUMS-<版本>-Windows.txt` 核对包。QuietDesk 使用签名清单验证应用内更新。配置了 Windows 代码签名的发行版还会对安装包和程序做 Authenticode 签名，可在文件属性中查看发布者及时间戳。兼容系统的安装位置、策略和权限限制仍由 Windows 决定。
+
+**需要在重启后无人登录时连接？** 运行普通安装包，选择「为所有用户安装」，保留默认目录 `%ProgramFiles%\QuietDesk`。登录 QuietDesk 账号后，打开「本机共享 → 后台与传输 → 开机无人值守…」，设置六位无人值守密码并确认 Windows 管理员授权。只有同账号设备输入该密码才能连接，Windows 登录仍需自己的凭据。再次点击可停用。按用户安装、便携包和自选的其他目录不支持此功能。
 
 ## 把 Windows 设为被控端
 
@@ -30,7 +32,7 @@ Windows 已登录账号时，可以开启允许同账号连接的无配对码共
 
 ### 重启后何时可以连接
 
-**默认情况下无法在 QuietDesk 内查看或操作 Windows 登录界面。** 重启后要等共享用户正常登录、桌面解锁，并且 QuietDesk 恢复共享，才能控制桌面。受管版可另行启用[开机无人值守](windows-native-unattended.md#已实现的开机无人值守部分实机验证)，该功能只做过部分实机验证。这里的开机服务检查不依赖 Windows 远程桌面。
+**默认情况下无法在 QuietDesk 内查看或操作 Windows 登录界面。** 重启后要等共享用户正常登录、桌面解锁，并且 QuietDesk 恢复共享，才能控制桌面。受管版和为所有用户安装到默认目录的普通版可另行启用[开机无人值守](windows-native-unattended.md#已实现的开机无人值守部分实机验证)，该功能只做过部分实机验证。这里的开机服务检查不依赖 Windows 远程桌面。
 
 | 设备上看到的状态 | 已确认的内容 |
 | --- | --- |

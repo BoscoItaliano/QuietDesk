@@ -78,8 +78,16 @@ impl Main {
 impl Main {
     /// Turns sign-in screen access on or off. An administrator approves either change.
     pub(super) fn configure_unattended(&mut self) {
+        use crate::managed::{Ownership, unattended_owner};
         use quietdesk_core::account::AccountBridge;
-        if crate::managed::unattended_enabled() {
+        // Check before asking the account to issue a machine enrollment link.
+        let enabled = match unattended_owner() {
+            Ok(Ownership::Current) => true,
+            Ok(Ownership::Missing) => false,
+            Ok(Ownership::Other) => return self.alert(L::boot_other.text()),
+            Err(_) => return self.alert(L::boot_unknown.text()),
+        };
+        if enabled {
             if self.confirm_account_action("停用开机无人值守？本机将从账号设备中移除，重启后需有人登录 Windows 才能连接。")
                 && !crate::win::unattended::request_disable(self.window)
             {
