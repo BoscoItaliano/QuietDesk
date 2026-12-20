@@ -50,20 +50,19 @@ for (const size of document.querySelectorAll(".pagination select[name=size]")) {
   size.addEventListener("change", () => size.form.requestSubmit());
 }
 
-const create = document.getElementById("create-account");
-if (create) {
-  const trigger = document.querySelector('a[href="#create-account"]');
+for (const create of document.querySelectorAll("dialog.create-dialog")) {
+  const trigger = document.querySelector(`a[href="#${create.id}"]`);
   const open = () => {
     trigger.focus();
     create.showModal();
-    create.querySelector("[name=username]").focus();
+    create.querySelector("input:not([type=hidden])").focus();
   };
   trigger.addEventListener("click", event => {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
     open();
   });
-  if (location.hash === "#create-account") open();
+  if (location.hash === trigger.hash) open();
 }
 
 const confirmation = document.getElementById("confirmation");
@@ -370,7 +369,7 @@ if (shell) {
 }
 
 // Reuse the rendered column names on narrow screens. No JS keeps a scrollable table.
-for (const table of document.querySelectorAll(".admin-shell .record-panel table, .session-log table")) {
+for (const table of document.querySelectorAll(".record-panel table, .session-log table")) {
   const headers = table.tHead?.rows[0]?.cells;
   if (!headers || !table.tBodies.length) continue;
   for (const row of table.tBodies[0].rows) {

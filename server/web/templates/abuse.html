@@ -2,10 +2,10 @@
 {{define "report-status"}}{{if eq . "pending"}}待处理{{else if eq . "handled"}}已处理{{else}}已忽略{{end}}{{end}}
 {{define "report-status-badge"}}<span class="badge status-dot {{if eq . "pending"}}badge-warn{{else if eq . "handled"}}badge-ok{{else}}badge-neutral{{end}}">{{template "report-status" .}}</span>{{end}}
 {{define "abuse"}}{{$d := .Data}}
-<nav class="section-jumps" aria-label="滥用管理章节"><a href="#sec-bans">封禁与拦截</a><a href="#sec-reports">举报队列</a><a href="#sec-signals">风险信号</a></nav>
-<div class="section-heading" id="sec-bans"><h2>封禁与拦截</h2></div>
-<div class="abuse-grid">
-<section class="panel">
+<nav data-tabs class="section-jumps" aria-label="滥用管理章节"><a href="#sec-bans">封禁与拦截</a><a href="#sec-reports">举报队列</a><a href="#sec-signals">风险信号</a></nav>
+<div class="settings-stack record-panel" id="sec-bans" data-tab-panel="default">
+<h2 class="sr-only">封禁与拦截</h2>
+<section class="settings-section">
 <div class="panel-head"><div><h2>账号封禁</h2><p class="panel-sub">按账号 UUID 执行临时或永久封禁并吊销活跃连接</p></div></div>
 <form method="post" action="/admin/abuse" class="fields">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
@@ -23,7 +23,7 @@
 </td></tr>{{end}}</tbody></table></div>{{end}}
 </section>
 
-<section class="panel">
+<section class="settings-section">
 <div class="panel-head"><div><h2>设备封禁</h2><p class="panel-sub">按终端硬件/设备 UUID 阻断特定恶意设备接入</p></div></div>
 <form method="post" action="/admin/abuse" class="fields">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
@@ -39,7 +39,7 @@
 </td></tr>{{end}}</tbody></table></div>{{end}}
 </section>
 
-<section class="panel">
+<section class="settings-section">
 <div class="panel-head"><div><h2>IP 黑名单</h2><p class="panel-sub">拦截特定来源 IP 或 CIDR 网段的认证与注册请求</p></div></div>
 <form method="post" action="/admin/abuse" class="fields">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
@@ -53,19 +53,20 @@
 </td></tr>{{end}}</tbody></table></div>{{end}}
 </section>
 
-<section class="panel">
+<section class="settings-section">
 <div class="panel-head"><div><h2>邮箱域名黑名单</h2><p class="panel-sub">禁止一次性邮箱或高风险域名用于新账号注册</p></div></div>
 <form method="post" action="/admin/abuse" class="fields">
 <input type="hidden" name="csrf" value="{{.CSRF}}">
 <label>完整邮箱域名<input name="domain" placeholder="例如 disposable.example" required></label>
 <div class="form-actions"><button class="btn btn-danger" name="action" value="block-domain">加入域名黑名单</button></div></form>
-{{if $d.Domains}}<ul class="domain-list">{{range $d.Domains}}<li><code>{{.}}</code>
-<form method="post" action="/admin/abuse" class="inline"><input type="hidden" name="csrf" value="{{$.CSRF}}">
-<input type="hidden" name="id" value="{{.}}"><button class="btn btn-sm" name="action" value="unblock-domain">移除</button></form></li>{{end}}</ul>{{end}}
+{{if $d.Domains}}<div class="table-wrap"><table><thead><tr><th>完整邮箱域名</th><th class="col-actions">操作</th></tr></thead><tbody>
+{{range $d.Domains}}<tr><td><code>{{.}}</code></td><td class="col-actions">
+<form method="post" action="/admin/abuse" class="inline justify-end"><input type="hidden" name="csrf" value="{{$.CSRF}}">
+<input type="hidden" name="id" value="{{.}}"><button class="btn btn-sm" name="action" value="unblock-domain">移除</button></form></td></tr>{{end}}</tbody></table></div>{{end}}
 </section>
 
 </div>
-<section class="panel" id="sec-reports">
+<section class="settings-section record-panel" id="sec-reports" data-tab-panel>
 <div class="panel-head"><div><h2>举报队列</h2><p class="panel-sub">审理受控端上报的异常连接举报并联动执行封禁处置</p></div></div>
 {{with $d.Selected}}
 <div class="callout report-workbench">
@@ -82,19 +83,19 @@
 </div>{{end}}
 {{if $d.Reports}}<div class="table-wrap"><table><thead><tr><th>时间</th><th>目标设备</th><th>分类</th><th>状态</th><th class="col-actions">操作</th></tr></thead><tbody>
 {{range $d.Reports}}<tr><td class="nowrap">{{formatTime .Created}}</td><td class="mono">{{nid .NID}}</td><td><span class="badge badge-neutral">{{template "report-reason" .Reason}}</span></td>
-<td>{{template "report-status-badge" .Status}}</td><td class="col-actions"><a class="btn btn-sm" href="/admin/abuse?report={{.ID}}">查看举报</a></td></tr>{{end}}</tbody></table></div>
+<td>{{template "report-status-badge" .Status}}</td><td class="col-actions"><a class="btn btn-sm" href="/admin/abuse?report={{.ID}}#sec-reports">查看举报</a></td></tr>{{end}}</tbody></table></div>
 {{else}}<p class="empty-hint">暂无举报。</p>{{end}}
 </section>
 
-<div class="section-heading" id="sec-signals"><h2>风险信号</h2></div>
-<div class="abuse-grid">
-<section class="panel"><div class="panel-head"><div><h2>验证失败目标</h2><p class="panel-sub">过去 1 小时被多账号高频试探验证码的目标设备</p></div></div>
+<div class="record-panel" id="sec-signals" data-tab-panel>
+<h2 class="sr-only">风险信号</h2>
+<section class="settings-section"><div class="panel-head"><div><h2>验证失败目标</h2><p class="panel-sub">过去 1 小时被多账号高频试探验证码的目标设备</p></div></div>
 {{if $d.Flags}}<div class="table-wrap"><table><thead><tr><th>设备</th><th>过去一小时触发的账号数</th></tr></thead><tbody>
 {{range $d.Flags}}<tr><td><span class="mono">{{nid .NID}}</span><small class="mono">{{.UUID}}</small></td><td class="mono">{{.Count}}</td></tr>{{end}}</tbody></table></div>
 {{else}}<p class="empty-hint">暂无达到阈值的设备。</p>{{end}}
 </section>
 
-<section class="panel"><div class="panel-head"><div><h2>自动暂停的账号</h2><p class="panel-sub">因连续验证失败达到熔断阈值而被暂停发起 ID 连接的账号</p></div></div>
+<section class="settings-section"><div class="panel-head"><div><h2>自动暂停的账号</h2><p class="panel-sub">因连续验证失败达到熔断阈值而被暂停发起 ID 连接的账号</p></div></div>
 {{if $d.Suspensions}}<div class="table-wrap"><table><thead><tr><th>账号</th><th>暂停至</th><th class="col-actions">操作</th></tr></thead><tbody>
 {{range $d.Suspensions}}<tr><td><a class="mono" href="/admin/accounts/{{.Account}}">{{.Account}}</a></td><td class="nowrap">{{formatTime .Until}}</td><td class="col-actions">
 <form method="post" action="/admin/abuse" class="inline justify-end"><input type="hidden" name="csrf" value="{{$.CSRF}}">

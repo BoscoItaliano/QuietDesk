@@ -46,3 +46,12 @@ func TestMeterLevel(t *testing.T) {
 		}
 	}
 }
+
+func TestOverviewRelayAmount(t *testing.T) {
+	for _, used := range []int64{0, 123456789} {
+		got := (overview{RelayUsed: used}).RelayAmount()
+		if got.Bytes != used || !got.Reported {
+			t.Errorf("RelayAmount() = %+v, want %d reported bytes", got, used)
+		}
+	}
+}

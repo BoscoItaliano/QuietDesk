@@ -135,7 +135,6 @@ small,
 .foot-note,
 .label-hint,
 .eyebrow,
-.kpi-sub,
 .copy-status,
 dt {
   color: var(--muted-foreground);
@@ -352,7 +351,6 @@ dialog {
 }
 .panel,
 .filters,
-.section-heading,
 .section-jumps,
 .page-hero,
 .auth-header {
@@ -424,12 +422,8 @@ dialog form,
 }
 .cols-2,
 .check-grid,
-.abuse-grid,
 .account-actions {
   grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-.invite-grid {
-  grid-template-columns: repeat(3, minmax(0, 1fr)) auto;
 }
 .span-2 {
   grid-column: span 2;
@@ -437,9 +431,6 @@ dialog form,
 .span-all,
 .form-actions {
   grid-column: 1/-1;
-}
-.align-end {
-  align-items: end;
 }
 .form-actions {
   justify-content: flex-end;
@@ -575,6 +566,13 @@ dl {
 }
 .qr {
   display: block;
+  width: 224px;
+  aspect-ratio: 1;
+  padding: 8px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--background);
+  image-rendering: pixelated;
   margin: 16px auto;
 }
 
@@ -694,6 +692,7 @@ td .entity-cell {
 .node-icon {
   border-radius: var(--radius-md);
 }
+.web-sessions td > small,
 .badge,
 .count,
 .code-pill {
@@ -707,6 +706,7 @@ td .entity-cell {
   font-size: 12px;
   border-radius: var(--radius-sm);
 }
+.web-sessions td > small,
 .badge,
 .badge-neutral,
 .count,
@@ -872,14 +872,14 @@ dialog h2 {
 .dialog-actions {
   margin-top: 24px;
 }
-:is(.enrollment-dialog, #create-account) {
+:is(.enrollment-dialog, .create-dialog) {
   width: 640px;
 }
 html:not(.js)
-  :is(.rail-toggle, .divider, .search-trigger, [data-open-enrollment], [data-close-enrollment], #create-account [data-dismiss]) {
+  :is(.rail-toggle, .divider, .search-trigger, [data-open-enrollment], [data-close-enrollment], .create-dialog [data-dismiss]) {
   display: none;
 }
-html:not(.js) :is(.enrollment-dialog, #create-account) {
+html:not(.js) :is(.enrollment-dialog, .create-dialog) {
   display: block;
   position: static;
   max-height: none;
@@ -1257,6 +1257,157 @@ html:not(.js) .settings-layout [data-tab-panel] + [data-tab-panel] {
   }
 }
 
+/* Account and personal settings */
+.settings-stack {
+  max-width: 720px;
+}
+.settings-stack.fields,
+.settings-stack > .fields {
+  justify-items: start;
+}
+.settings-stack.fields > label,
+.settings-stack > .fields > label {
+  width: 100%;
+}
+.settings-section > :is(form, p, ul, h3, .table-wrap, .callout) + :not([hidden]),
+.settings-stack > p + form,
+.line-settings p + p {
+  margin-top: 16px;
+}
+.settings-section > h3 {
+  margin-top: 24px;
+}
+.settings-section > .table-wrap + .form-actions {
+  padding-top: 0;
+}
+.account-summary,
+.language-form,
+.personal-stats {
+  margin-bottom: var(--space);
+}
+.danger-panel {
+  padding: var(--space);
+  border: 1px solid var(--danger-border);
+  border-radius: var(--radius-lg);
+}
+.danger-panel h2 {
+  color: var(--danger);
+}
+.personal-stats .stat-values .metric {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.personal-stats .stat-values .network-name {
+  font-size: 18px;
+}
+.personal-stats small {
+  margin-top: 8px;
+}
+.approval-list {
+  list-style: none;
+  padding: 0;
+}
+.approval-list li,
+.linked-account {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.approval-list form {
+  margin-left: auto;
+}
+.approval-list li + li,
+.linked-account,
+.passkey-row {
+  border-top: 1px solid var(--border);
+  padding-top: 16px;
+  margin-top: 16px;
+}
+.personal-devices td {
+  min-width: 0;
+  padding-inline: 8px;
+}
+.personal-devices .entity-cell {
+  min-width: 132px;
+  overflow-wrap: anywhere;
+}
+.personal-devices .nowrap {
+  white-space: normal;
+}
+.line-settings td {
+  overflow-wrap: anywhere;
+}
+.rename-device {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: end;
+}
+.rename-device input {
+  width: clamp(96px, 10vw, 144px);
+  height: 32px;
+  min-width: 0;
+}
+.rename-device .btn {
+  flex: none;
+}
+.enroll-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  column-gap: var(--space);
+  align-items: start;
+}
+.web-sessions td > small {
+  margin-inline-start: 4px;
+}
+.codes {
+  list-style: none;
+  padding: 16px;
+  background: var(--muted);
+  border-radius: var(--radius-md);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 16px;
+}
+.passkey-row {
+  display: grid;
+  align-items: end;
+  gap: 12px;
+  grid-template-columns: 1fr 160px auto;
+}
+.language-form {
+  align-items: end;
+}
+.line-settings .menu {
+  white-space: nowrap;
+  text-align: left;
+}
+.line-settings .menu :is(a, button) {
+  display: flex;
+}
+html:not(.js) :is(#sec-reports, #sec-signals) {
+  margin-top: 40px;
+}
+#new-invite {
+  margin-block: 12px;
+}
+@media (width < 768px) {
+  .rename-device {
+    justify-content: start;
+  }
+  .rename-device input {
+    flex: 1;
+  }
+  .enroll-grid,
+  .passkey-row {
+    grid-template-columns: 1fr;
+  }
+  .passkey-row .btn {
+    justify-self: start;
+  }
+}
+
 /* Container upgrade */
 .upgrade-root {
   container: upgrade / inline-size;
@@ -1445,23 +1596,14 @@ html:not(.js) .settings-layout [data-tab-panel] + [data-tab-panel] {
 }
 
 /* Dashboard and page-specific groups */
-.cards,
-.abuse-grid {
+.cards {
   display: grid;
   column-gap: 16px;
   align-items: start;
 }
-.cards:not(.account-actions) {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
-}
-.day-stat h2,
-.kpi-card h2 {
+.day-stat h2 {
   font-size: 14px;
   font-weight: 500;
-}
-.kpi-icon {
-  float: right;
-  color: var(--muted-foreground);
 }
 .metric {
   margin-block: 8px;
@@ -2241,10 +2383,6 @@ details[open] > summary .monitor-name::before {
   gap: 16px;
   flex-wrap: wrap;
 }
-.stat-line {
-  font-size: 18px;
-  font-weight: 600;
-}
 .auth-footer {
   margin-top: 24px;
 }
@@ -2253,19 +2391,10 @@ details[open] > summary .monitor-name::before {
   list-style: none;
   padding: 0;
 }
-.upgrade-notes,
-.domain-list {
+.upgrade-notes {
   padding-left: 20px;
 }
-.danger-panel {
-  border-color: var(--danger-border);
-}
 
-@media (width < 1200px) {
-  .abuse-grid {
-    grid-template-columns: 1fr;
-  }
-}
 @media (width < 1024px) {
   .console-shell {
     display: block;

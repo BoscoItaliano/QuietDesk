@@ -1,7 +1,7 @@
 {{define "browser"}}
 {{$locale := .Data.Locale}}
-<section class="panel" lang="{{$locale.Tag}}">
-  <form method="get" action="/me/browser" class="fields">
+<section class="settings-stack" lang="{{$locale.Tag}}">
+  <form method="get" action="/me/browser" class="inline language-form">
     <label>{{$locale.Text "language"}}
       <select name="lang">
         <option value="system" {{if eq $locale.Choice "system"}}selected{{end}}>{{$locale.Text "system_language"}}</option>
@@ -12,13 +12,15 @@
     <button class="btn" type="submit">{{$locale.Text "language"}}</button>
   </form>
   {{if .Data.Token}}
+  <div class="fields">
   <p>{{$locale.Text "ticket_instructions"}}</p>
   <label>{{$locale.Text "account_ticket"}} <input id="browser-account-ticket" readonly value="{{.Data.Token}}" autocomplete="off"></label>
   <p><a href="/me/browser?lang={{$locale.Choice}}">{{$locale.Text "return"}}</a></p>
+  </div>
   {{else if not .Problem}}
   {{range .Data.Targets}}
-  <article>
-    <h2>{{.Name}}</h2>
+  <article class="settings-section">
+    <div class="panel-head"><h2>{{.Name}}</h2></div>
     <p>{{$locale.Text "origin_warning"}} <a href="{{.Origin}}" target="_blank" rel="noopener noreferrer">{{$locale.Text "open_controller"}}</a> <code>{{.Origin}}</code></p>
     <p>{{$locale.Text "fingerprint"}} <code>{{.Fingerprint}}</code></p>
     <form method="post" action="/me/browser?lang={{$locale.Choice}}">

@@ -35,6 +35,10 @@ type overview struct {
 	Retention              []retention.Status
 }
 
+func (o overview) RelayAmount() trafficAmount {
+	return trafficAmount{Bytes: o.RelayUsed, Reported: true}
+}
+
 // OnlineRate is also the filled length of the gauge's 100-unit path.
 func (o overview) OnlineRate() int {
 	if o.Devices <= 0 {
