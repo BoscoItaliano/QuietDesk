@@ -153,7 +153,13 @@
       <div class="page-hero">
         <div{{with .ContentLanguage}} lang="{{.}}"{{end}}>
           {{$monitor := and (or (eq .View "relays") (eq .View "networks")) .Data.Summary}}
+          {{$access := and (eq .View "organizations") .Data.Access}}
+          {{$org := or (and $access $access.Organization) (and (or (eq .View "organizations") (eq .View "booking") (eq .View "helpdesk")) .Data.Organization)}}
+          {{with $org}}
+          <div class="identity-row">{{if $access}}<span class="muted">当前客户</span>{{end}}<h1>{{.Name}}</h1><span class="badge badge-neutral">{{organizationRole .Role}}</span></div>
+          {{else}}
           <h1>{{with $monitor}}<span class="monitor-dot{{if .Total}}{{if .Attention}} attention{{else}} healthy{{end}}{{end}}" aria-hidden="true"></span>{{end}}{{.Title}}</h1>
+          {{end}}
           {{with pageLead .View $adminShell .Title}}<p class="page-lead">{{.}}</p>{{end}}
           {{with $monitor}}<p class="page-lead">{{.Total}} {{if eq $.View "relays"}}个节点 · {{.Healthy}} 个可用{{else}}个实例 · {{.Healthy}} 个正常{{end}}</p>{{end}}
         </div>

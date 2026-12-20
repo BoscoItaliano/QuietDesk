@@ -6,7 +6,7 @@
 {{define "organizations"}}
 {{$d := .Data}}
 {{if .Problem}}
-<section class="panel"><a class="btn" href="{{$d.Back}}">返回组织管理</a></section>
+<a class="btn" href="{{$d.Back}}">返回组织管理</a>
 {{else if $d.Activity}}
 {{template "organization-activity" .}}
 {{else if $d.Access}}
@@ -16,26 +16,25 @@
 {{else if $d.Health}}
 {{template "organization-health" .}}
 {{else if $d.InviteCode}}
-<section class="panel">
+<section class="callout callout-success fields settings-stack org-credentials">
   {{if $d.DeploymentInviteID}}
   <h2>设备入组邀请</h2>
   <p>请将凭据通过管理平台的受保护通道下发。</p>
-  <label>邀请 ID<input readonly value="{{$d.DeploymentInviteID}}"></label>
-  <label>组织 ID<input readonly value="{{$d.DeploymentOrganization}}"></label>
-  <label>设备组 ID<input readonly value="{{$d.DeploymentGroup}}"></label>
-  <label>入组凭据<input readonly value="{{$d.InviteCode}}" spellcheck="false" autocomplete="off"></label>
+  <div class="org-id"><label>邀请 ID<input id="org-0" class="copy-source" readonly value="{{$d.DeploymentInviteID}}"></label>{{template "org-copy" "org-0"}}</div>
+  <div class="org-id"><label>组织 ID<input id="org-1" class="copy-source" readonly value="{{$d.DeploymentOrganization}}"></label>{{template "org-copy" "org-1"}}</div>
+  <div class="org-id"><label>设备组 ID<input id="org-2" class="copy-source" readonly value="{{$d.DeploymentGroup}}"></label>{{template "org-copy" "org-2"}}</div>
+  <div class="org-id"><label>入组凭据<input id="org-3" class="copy-source" readonly value="{{$d.InviteCode}}" spellcheck="false" autocomplete="off"></label>{{template "org-copy" "org-3"}}</div>
   {{else}}
   <p>将邀请码私下发给要邀请的成员。邀请码在 24 小时内有效，可供一个账号使用。</p>
-  <label>组织邀请码<input type="text" readonly value="{{$d.InviteCode}}" spellcheck="false"></label>
+  <div class="org-id"><label>组织邀请码<input id="org-3" class="copy-source" type="text" readonly value="{{$d.InviteCode}}" spellcheck="false"></label>{{template "org-copy" "org-3"}}</div>
   {{end}}
-  <div class="form-actions"><a class="btn" href="{{$d.Back}}">返回邀请列表</a></div>
+  <div class="action-row"><a class="btn" href="{{$d.Back}}">返回邀请列表</a></div>
 </section>
 {{else if $d.Organization}}
 {{$org := $d.Organization}}
-<section class="panel">
-  <nav class="section-jumps" aria-label="组织管理">
+<nav class="section-jumps org-nav" aria-label="组织管理">
     <a href="/me/organizations">我的组织</a>
-    <a href="{{organizationURL $org.ID "machines" "" ""}}"{{if eq $d.View "machines"}} aria-current="page"{{end}}>设备</a>
+    <a href="{{organizationURL $org.ID "machines" "" ""}}"{{if or (eq $d.View "machines") (eq $d.View "personal-machines")}} aria-current="page"{{end}}>设备</a>
     <a href="{{organizationURL $org.ID "groups" "" ""}}"{{if eq $d.View "groups"}} aria-current="page"{{end}}>设备组</a>
     <a href="{{organizationURL $org.ID "members" "" ""}}"{{if eq $d.View "members"}} aria-current="page"{{end}}>成员</a>
     {{if $org.Role.Manages}}<a href="{{organizationURL $org.ID "invites" "" ""}}"{{if eq $d.View "invites"}} aria-current="page"{{end}}>邀请</a>{{end}}
@@ -47,69 +46,70 @@
     <a href="/me/organizations/{{$org.ID}}/archive">事件归档</a>
     {{if $org.Role.Manages}}<a href="/me/organizations/{{$org.ID}}/activity">审计与管理令牌</a>
     <a href="{{organizationURL $org.ID "access" "" ""}}">委派与审批</a>{{end}}
-  </nav>
-  <p>{{organizationRole $org.Role}}</p>
-</section>
+</nav>
 {{if eq $d.View "machines"}}
-<section class="panel">
-  <div class="panel-head"><h2>组织设备</h2><a class="btn" href="{{organizationURL $org.ID "personal-machines" "" ""}}">加入自己的设备</a></div>
+<section class="org-section record-panel">
+  <div class="panel-head"><h2>组织设备</h2><a class="btn btn-primary" href="{{organizationURL $org.ID "personal-machines" "" ""}}">加入自己的设备</a></div>
   <div class="table-wrap"><table>
     <thead><tr><th scope="col">设备</th><th scope="col">设备组</th><th scope="col">操作</th></tr></thead>
-    <tbody>{{range $d.Entries}}<tr>
-      <td><strong>{{.Name}}</strong>{{if not .Active}} <span class="muted">持有账号未启用</span>{{end}}</td>
+    <tbody>{{range $i, $_ := $d.Entries}}<tr>
+      <td><strong>{{.Name}}</strong>{{if not .Active}} <span class="badge badge-warn">持有账号未启用</span>{{end}}</td>
       <td>{{if .GroupName}}{{.GroupName}}{{else}}未分组{{end}}</td>
-      <td><div class="action-row">
+      <td>
+        {{$more := and $org.Role.Manages .Active}}
+        {{if $more}}<button type="button" class="btn btn-ghost btn-icon btn-sm" popovertarget="machine-{{$i}}" aria-label="{{.Name}} 的操作">{{template "icon-more"}}</button>
+        <div class="menu" popover id="machine-{{$i}}">{{else}}<div class="action-row">{{end}}
         {{if $org.Role.Manages}}<a class="btn btn-sm" href="{{organizationURL $org.ID "groups" "" .ID}}" aria-label="更改 {{.Name}} 的设备组">更改组</a>{{end}}
         {{if and $org.Role.Manages .Active}}<a class="btn btn-sm" href="{{organizationURL $org.ID "health" "" .ID}}" aria-label="查看 {{.Name}} 的资产与健康">资产与健康</a>{{end}}
         {{if or $org.Role.Manages (eq .Custodian $d.Actor)}}
+        {{if $more}}<hr>{{end}}
         <form method="post" class="inline">{{template "organization-fields" $.CSRF}}
           <input type="hidden" name="target" value="{{.ID}}">
-          <button class="btn btn-sm" name="action" value="release-machine" data-confirm="将此设备移出组织？">移出组织</button>
+          <button class="{{if $more}}menu-danger{{else}}btn btn-danger btn-sm{{end}}" name="action" value="release-machine" data-confirm="将此设备移出组织？">移出组织</button>
         </form>{{end}}
       </div></td>
     </tr>{{else}}<tr><td colspan="3" class="empty-cell">暂无组织设备</td></tr>{{end}}</tbody>
   </table></div>
 </section>
 {{else if eq $d.View "personal-machines"}}
-<section class="panel">
+<section class="org-section record-panel">
   <div class="panel-head"><h2>加入自己的设备</h2><a href="{{organizationURL $org.ID "machines" "" ""}}">返回组织设备</a></div>
   <p>可加入已绑定机器身份且尚未归属组织的设备。组织成员可以查看加入后的设备。</p>
   <div class="table-wrap"><table><thead><tr><th scope="col">设备</th><th scope="col">操作</th></tr></thead>
   <tbody>{{range $d.Entries}}<tr><td>{{.Name}}</td><td>
     <form method="post" class="inline">{{template "organization-fields" $.CSRF}}
       <input type="hidden" name="target" value="{{.ID}}">
-      <button class="btn" name="action" value="assign-machine" aria-label="将 {{.Name}} 加入组织">加入组织</button>
+      <button class="btn btn-sm" name="action" value="assign-machine" aria-label="将 {{.Name}} 加入组织">加入组织</button>
     </form>
   </td></tr>{{else}}<tr><td colspan="2" class="empty-cell">暂无可加入的设备</td></tr>{{end}}</tbody></table></div>
 </section>
 {{else if eq $d.View "groups"}}
-<section class="panel">
+<section class="org-section record-panel">
   {{if $d.MoveTarget}}
-  <div class="panel-head"><h2>为设备选择组</h2><a href="{{organizationURL $org.ID "machines" "" ""}}">取消</a></div>
+  <div class="panel-head"><h2>为设备选择组</h2><a class="btn btn-sm" href="{{organizationURL $org.ID "machines" "" ""}}">取消</a></div>
   <form method="post" class="inline">{{template "organization-fields" $.CSRF}}
     <input type="hidden" name="target" value="{{$d.MoveTarget}}">
-    <button class="btn" name="action" value="move-machine">设为未分组</button>
+    <button class="btn btn-sm" name="action" value="move-machine">设为未分组</button>
   </form>
   {{else}}
   <div class="panel-head"><h2>设备组</h2></div>
   {{if $org.Role.Manages}}
-  <form method="post" class="fields">{{template "organization-fields" $.CSRF}}
+  <form method="post" class="filters org-toolbar">{{template "organization-fields" $.CSRF}}
     <label>新设备组名称<input name="name" maxlength="80" required></label>
     <div class="form-actions"><button class="btn btn-primary" name="action" value="create-group">创建设备组</button></div>
   </form>
   {{end}}{{end}}
   <div class="table-wrap"><table><thead><tr><th scope="col">设备组</th>{{if $org.Role.Manages}}<th scope="col">操作</th>{{end}}</tr></thead>
-  <tbody>{{range $d.Entries}}<tr><td>{{.Name}}</td>
+  <tbody>{{range $i, $_ := $d.Entries}}<tr><td>{{.Name}}{{if and $org.Role.Manages (not $d.MoveTarget)}}<div class="org-id"><input class="copy-source" id="group-id-{{$i}}" aria-label="设备组 ID" readonly value="{{.ID}}">{{template "org-copy" (printf "group-id-%d" $i)}}</div>{{end}}</td>
   {{if $org.Role.Manages}}<td>
     {{if $d.MoveTarget}}
     <form method="post" class="inline">{{template "organization-fields" $.CSRF}}
       <input type="hidden" name="target" value="{{$d.MoveTarget}}">
       <input type="hidden" name="group" value="{{.ID}}">
-      <button class="btn" name="action" value="move-machine" aria-label="移到 {{.Name}}">移到此组</button>
+      <button class="btn btn-sm" name="action" value="move-machine" aria-label="移到 {{.Name}}">移到此组</button>
     </form>
     {{else}}
     <div class="action-row">
-      <code>{{.ID}}</code>
       <form method="post" class="inline">{{template "organization-fields" $.CSRF}}
         <input type="hidden" name="target" value="{{.ID}}">
         <label>组名称<input name="name" value="{{.Name}}" maxlength="80" required></label>
@@ -124,30 +124,33 @@
   </td>{{end}}</tr>{{else}}<tr><td colspan="{{if $org.Role.Manages}}2{{else}}1{{end}}" class="empty-cell">暂无设备组</td></tr>{{end}}</tbody></table></div>
 </section>
 {{else if eq $d.View "members"}}
-<section class="panel">
+<section class="org-section record-panel">
   <div class="panel-head"><h2>组织成员</h2></div>
   <div class="table-wrap"><table><thead><tr><th scope="col">账号</th><th scope="col">角色</th>{{if $org.Role.Manages}}<th scope="col">操作</th>{{end}}</tr></thead>
-  <tbody>{{range $d.Entries}}<tr>
-    <td>{{.Name}}{{if eq .ID $d.Actor}}（你）{{end}}{{if not .Active}} <span class="muted">未启用</span>{{end}}</td>
-    <td>{{organizationRole .Role}}</td>
+  <tbody>{{range $i, $_ := $d.Entries}}<tr>
+    <td>{{.Name}}{{if eq .ID $d.Actor}}<span class="badge badge-info">（你）</span>{{end}}{{if not .Active}} <span class="badge badge-warn">未启用</span>{{end}}
+      {{if $org.Role.Manages}}<div class="org-id"><input class="copy-source" id="member-id-{{$i}}" aria-label="账号 ID" readonly value="{{.ID}}">{{template "org-copy" (printf "member-id-%d" $i)}}</div>{{end}}
+    </td>
+    <td><span class="badge badge-neutral">{{organizationRole .Role}}</span></td>
     {{if $org.Role.Manages}}<td>
-      <code>{{.ID}}</code>
       {{if and (ne .ID $d.Actor) (ne .Role "owner")}}
-      <div class="action-row">
+      {{$more := and (eq $org.Role "owner") .Active}}
+      {{if $more}}<button type="button" class="btn btn-ghost btn-icon btn-sm" popovertarget="member-{{$i}}" aria-label="{{.Name}} 的操作">{{template "icon-more"}}</button>
+        <div class="menu" popover id="member-{{$i}}">{{else}}<div class="action-row">{{end}}
         {{if eq $org.Role "owner"}}
         <form method="post" class="inline">{{template "organization-fields" $.CSRF}}
           <input type="hidden" name="target" value="{{.ID}}">
           <input type="hidden" name="role" value="{{if eq .Role "admin"}}member{{else}}admin{{end}}">
-          <button class="btn btn-sm" name="action" value="set-role">{{if eq .Role "admin"}}设为成员{{else}}设为管理员{{end}}</button>
+          <button class="{{if $more}}menu-item{{else}}btn btn-sm{{end}}" name="action" value="set-role">{{if eq .Role "admin"}}设为成员{{else}}设为管理员{{end}}</button>
         </form>
-        {{if .Active}}<form method="post" class="inline">{{template "organization-fields" $.CSRF}}
+        {{if .Active}}<hr><form method="post" class="inline">{{template "organization-fields" $.CSRF}}
           <input type="hidden" name="target" value="{{.ID}}">
-          <button class="btn btn-sm" name="action" value="transfer" data-confirm="将组织所有权移交给 {{.Name}}？移交后你将成为组织管理员。">移交所有权</button>
+          <button class="menu-danger" name="action" value="transfer" data-confirm="将组织所有权移交给 {{.Name}}？移交后你将成为组织管理员。">移交所有权</button>
         </form>{{end}}{{end}}
         {{if or (eq $org.Role "owner") (eq .Role "member")}}
         <form method="post" class="inline">{{template "organization-fields" $.CSRF}}
           <input type="hidden" name="target" value="{{.ID}}">
-          <button class="btn btn-danger btn-sm" name="action" value="remove-member" data-confirm="移除 {{.Name}}？该成员的设备也会离开组织。">移除成员</button>
+          <button class="{{if $more}}menu-danger{{else}}btn btn-danger btn-sm{{end}}" name="action" value="remove-member" data-confirm="移除 {{.Name}}？该成员的设备也会离开组织。">移除成员</button>
         </form>{{end}}
       </div>{{end}}
     </td>{{end}}
@@ -161,7 +164,7 @@
   {{end}}
 </section>
 {{if $org.Role.Manages}}
-<section class="panel">
+<section class="settings-section settings-stack org-section">
   <h2>组织名称</h2>
   <form method="post" class="fields">{{template "organization-fields" $.CSRF}}
     <label>名称<input name="name" value="{{$org.Name}}" maxlength="80" required></label>
@@ -169,9 +172,9 @@
   </form>
 </section>{{end}}
 {{else if eq $d.View "deployment"}}
-<section class="panel">
+<section class="org-section record-panel">
   <h2>设备入组邀请</h2>
-  <form method="post" class="fields">{{template "organization-fields" $.CSRF}}
+  <form method="post" class="fields settings-stack">{{template "organization-fields" $.CSRF}}
     <input type="hidden" name="code" value="{{organizationToken}}">
     <label>目标设备组 ID<input name="group" required minlength="36" maxlength="36"></label>
     <label>设备持有成员 ID<input name="target" required minlength="36" maxlength="36"></label>
@@ -183,7 +186,7 @@
     <thead><tr><th scope="col">邀请 ID</th><th scope="col">设备组</th><th scope="col">持有账号</th><th scope="col">剩余次数</th><th scope="col">截止及状态</th><th scope="col">操作</th></tr></thead>
     <tbody>{{range $d.Entries}}<tr>
       <td><code>{{.ID}}</code></td><td>{{.GroupName}}</td><td>{{.Name}}</td><td>{{.Remaining}}</td>
-      <td>{{formatTime .ExpiresAt}} · {{if eq .Status "open"}}可用{{else if eq .Status "used"}}已用完{{else if eq .Status "revoked"}}已撤销{{else}}已过期{{end}}</td>
+      <td>{{formatTime .ExpiresAt}} · {{if eq .Status "open"}}<span class="badge badge-ok">可用</span>{{else if eq .Status "used"}}<span class="badge badge-neutral">已用完</span>{{else if eq .Status "revoked"}}<span class="badge badge-danger">已撤销</span>{{else}}<span class="badge badge-warn">已过期</span>{{end}}</td>
       <td>{{if eq .Status "open"}}<form method="post" class="inline">{{template "organization-fields" $.CSRF}}
         <input type="hidden" name="target" value="{{.ID}}">
         <button class="btn btn-danger btn-sm" name="action" value="revoke-deployment-invite" data-confirm="撤销此设备入组邀请？">撤销</button>
@@ -192,7 +195,7 @@
   </table></div>
 </section>
 {{else if eq $d.View "invites"}}
-<section class="panel">
+<section class="org-section record-panel">
   <div class="panel-head"><h2>组织邀请</h2>
   <form method="post" class="inline">{{template "organization-fields" $.CSRF}}
     <input type="hidden" name="code" value="{{organizationToken}}">
@@ -200,7 +203,7 @@
   </form></div>
   <div class="table-wrap"><table><thead><tr><th scope="col">截止时间</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead>
   <tbody>{{range $d.Entries}}<tr><td>{{formatTime .ExpiresAt}}</td>
-    <td>{{if eq .Status "open"}}可用{{else if eq .Status "used"}}已使用{{else if eq .Status "revoked"}}已撤销{{else}}已过期{{end}}</td>
+    <td>{{if eq .Status "open"}}<span class="badge badge-ok">可用</span>{{else if eq .Status "used"}}<span class="badge badge-neutral">已使用</span>{{else if eq .Status "revoked"}}<span class="badge badge-danger">已撤销</span>{{else}}<span class="badge badge-warn">已过期</span>{{end}}</td>
     <td>{{if eq .Status "open"}}<form method="post" class="inline">{{template "organization-fields" $.CSRF}}
       <input type="hidden" name="target" value="{{.ID}}">
       <button class="btn btn-danger btn-sm" name="action" value="revoke-invite" data-confirm="撤销此邀请码？">撤销</button>
@@ -209,30 +212,46 @@
 </section>
 {{end}}
 {{else}}
-<section class="panel">
-  <div class="panel-head"><h2>组织列表</h2></div>
-  <div class="table-wrap"><table><thead><tr><th scope="col">组织</th><th scope="col">我的角色</th></tr></thead>
-  <tbody>{{range $d.Entries}}<tr><td><a href="{{if eq .Role "technician"}}{{organizationURL .ID "access" "" ""}}{{else}}{{organizationURL .ID "machines" "" ""}}{{end}}">{{.Name}}</a></td><td>{{organizationRole .Role}}</td></tr>
-    {{else}}<tr><td colspan="2" class="empty-cell">你还没有加入任何组织</td></tr>{{end}}</tbody></table></div>
-</section>
 {{if not .Session.EnterpriseOrg}}
-<div class="cards account-actions">
-  <section class="panel">
+<div class="org-join">
+  <section class="org-section">
     <h2>创建组织</h2>
-    <form method="post" class="fields">{{template "organization-fields" $.CSRF}}
+    <form method="post" class="filters org-toolbar">{{template "organization-fields" $.CSRF}}
       <label>组织名称<input name="name" maxlength="80" required></label>
       <div class="form-actions"><button class="btn btn-primary" name="action" value="create">创建组织</button></div>
     </form>
   </section>
-  <section class="panel">
+  <section class="org-section">
     <h2>加入组织</h2>
-    <form method="post" class="fields">{{template "organization-fields" $.CSRF}}
+    <form method="post" class="filters org-toolbar">{{template "organization-fields" $.CSRF}}
       <label>组织邀请码<input name="code" minlength="43" maxlength="43" autocomplete="off" spellcheck="false" required></label>
       <div class="form-actions"><button class="btn btn-primary" name="action" value="accept">加入组织</button></div>
     </form>
   </section>
 </div>
 {{end}}
+<section class="org-section record-panel">
+  <div class="panel-head"><h2>组织列表</h2></div>
+  <div class="table-wrap"><table><thead><tr><th scope="col">组织</th><th scope="col">我的角色</th></tr></thead>
+  <tbody>{{range $d.Entries}}<tr><td><a href="{{if eq .Role "technician"}}{{organizationURL .ID "access" "" ""}}{{else}}{{organizationURL .ID "machines" "" ""}}{{end}}">{{.Name}}</a></td><td><span class="badge badge-neutral">{{organizationRole .Role}}</span></td></tr>
+    {{else}}<tr><td colspan="2" class="empty-cell">你还没有加入任何组织</td></tr>{{end}}</tbody></table></div>
+</section>
 {{end}}
-{{if $d.NextURL}}<div class="form-actions"><a class="btn" href="{{$d.NextURL}}">下一页</a></div>{{end}}
+{{template "org-pagination" $d.NextURL}}
 {{end}}
+
+{{define "org-copy"}}<button type="button" class="btn btn-sm" data-copy="{{.}}">复制</button><small class="copy-status" role="status"></small>{{end}}
+
+{{define "org-pagination"}}{{with .}}
+<nav class="pagination org-pagination" aria-label="分页">
+  {{template "org-prev"}}
+  <a class="btn btn-icon btn-sm" href="{{.}}" aria-label="下一页">{{template "icon-next"}}</a>
+  {{template "org-last"}}
+</nav>
+{{end}}{{end}}
+
+{{define "org-prev"}}
+  <span class="btn btn-icon btn-sm" aria-disabled="true" aria-label="首页">{{template "icon-first"}}</span>
+  <span class="btn btn-icon btn-sm" aria-disabled="true" aria-label="上一页">{{template "icon-previous"}}</span>
+{{end}}
+{{define "org-last"}}<span class="btn btn-icon btn-sm" aria-disabled="true" aria-label="末页">{{template "icon-last"}}</span>{{end}}

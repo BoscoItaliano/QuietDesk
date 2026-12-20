@@ -421,8 +421,7 @@ dialog form,
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 .cols-2,
-.check-grid,
-.account-actions {
+.check-grid {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 .span-2 {
@@ -1179,12 +1178,14 @@ html:not(.js) .settings-layout [data-tab-panel] + [data-tab-panel] {
 .settings-section .panel-head .badge {
   flex: none;
 }
-.settings-section .form-actions {
+.settings-section .form-actions,
+.settings-stack .form-actions {
   justify-content: start;
   border: 0;
   padding-top: 4px;
 }
-.settings-section .form-actions > .btn {
+.settings-section .form-actions > .btn,
+.settings-stack .form-actions > .btn {
   margin-left: 0;
 }
 .settings-section .form-actions > .foot-note {
@@ -1408,6 +1409,164 @@ html:not(.js) :is(#sec-reports, #sec-signals) {
   }
 }
 
+/* Organization pages */
+.org-nav {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  white-space: nowrap;
+}
+.org-nav > * {
+  flex: none;
+}
+.org-nav > a[href="/me/organizations"] {
+  border-right: 1px solid var(--ring);
+  margin-right: 4px;
+}
+.org-nav > span[aria-current] {
+  padding: 4px 12px;
+  line-height: 24px;
+  background: var(--background);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-xs);
+  font-weight: 500;
+}
+.org-section {
+  margin-bottom: 32px;
+}
+.org-section > :is(h2, h3) {
+  margin-bottom: 16px;
+}
+.org-section > h2 {
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--border);
+}
+.org-section > :is(h3, label, p, dl, form, .table-wrap, .org-id, .action-row) + :not([hidden]) {
+  margin-top: 16px;
+}
+.org-section > p {
+  color: var(--muted-foreground);
+  max-width: 720px;
+}
+.org-section .form-actions {
+  justify-content: start;
+}
+.org-section .fields > button {
+  justify-self: start;
+}
+.org-section .form-actions > .btn {
+  margin-left: 0;
+}
+.org-section :is(td, .copy-source) {
+  overflow-wrap: anywhere;
+}
+.org-section td > .action-row,
+.org-section td .inline {
+  align-items: end;
+}
+.org-section td .inline input:not([type="hidden"]) {
+  height: 32px;
+  width: 180px;
+  max-width: 100%;
+}
+.org-section td :is(summary, .btn) {
+  white-space: normal;
+}
+.org-section details + details {
+  margin-top: 8px;
+}
+.org-section details[open] {
+  width: min(320px, 100%);
+}
+.org-section .menu :is(a, .menu-danger, .action-row, .inline) {
+  display: flex;
+  width: 100%;
+}
+.org-section .menu a {
+  background: transparent;
+  min-height: 32px;
+  justify-content: start;
+  border: none;
+  box-shadow: none;
+}
+.org-section .menu a:hover {
+  background: var(--accent);
+}
+.org-section .menu summary {
+  padding: 4px 8px;
+  line-height: 24px;
+}
+.org-section .menu:has(details[open]) {
+  inset: 0 !important;
+  margin: auto !important;
+  width: min(360px, 92vw);
+  max-height: 88dvh;
+  padding: 16px;
+  overflow: auto;
+}
+.org-section .menu .fields button {
+  width: auto;
+}
+.org-join {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  column-gap: var(--space);
+}
+.org-toolbar .form-actions {
+  border: none;
+  padding: 0;
+}
+.org-toolbar label {
+  flex: 1 1 160px;
+  max-width: 320px;
+}
+.org-toolbar .btn {
+  min-height: 32px;
+}
+.org-id {
+  display: flex;
+  align-items: end;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-block: 4px;
+}
+.org-id .copy-source {
+  width: min(300px, 100%);
+  height: 32px;
+}
+html:not(.js) :is(.org-section, .org-credentials) [data-copy] {
+  display: none;
+}
+.org-credentials .org-id {
+  width: 100%;
+}
+.org-credentials .org-id label {
+  flex: 1 1 160px;
+}
+.org-credentials .org-id input {
+  width: 100%;
+}
+.org-section .org-id > input {
+  flex: 1 1 156px;
+  max-width: 300px;
+}
+.org-section .org-id > label {
+  max-width: 100%;
+}
+.org-section .org-id > .copy-status {
+  flex-basis: 100%;
+}
+.org-section .org-id > button {
+  flex: none;
+}
+.pagination.org-pagination {
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+.org-pagination > span:first-child {
+  margin-right: 0;
+}
+
 /* Container upgrade */
 .upgrade-root {
   container: upgrade / inline-size;
@@ -1596,11 +1755,6 @@ html:not(.js) :is(#sec-reports, #sec-signals) {
 }
 
 /* Dashboard and page-specific groups */
-.cards {
-  display: grid;
-  column-gap: 16px;
-  align-items: start;
-}
 .day-stat h2 {
   font-size: 14px;
   font-weight: 500;
@@ -2456,8 +2610,7 @@ details[open] > summary .monitor-name::before {
     display: none;
   }
   .form-grid,
-  .check-grid,
-  .account-actions {
+  .check-grid {
     grid-template-columns: 1fr;
   }
   .span-2 {

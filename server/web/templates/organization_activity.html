@@ -1,42 +1,43 @@
 {{define "organization-activity"}}
 {{$d := .Data.Activity}}
-<section class="panel">
-  <nav class="action-row"><a href="/me/organizations">我的组织</a><a href="{{$d.Export}}">下载此页 CSV</a><a href="{{$d.Webhooks}}">出站订阅</a></nav>
-  <form method="get" action="{{$d.Path}}">
+<section class="org-section record-panel">
+  <nav class="section-jumps org-nav"><a href="/me/organizations">我的组织</a><a href="{{$d.Export}}">下载此页 CSV</a><a href="{{$d.Webhooks}}">出站订阅</a><span aria-current="page">审计与管理令牌</span></nav>
+  <form method="get" class="filters" action="{{$d.Path}}">
     <label>起始时间（Unix 秒，含）<input type="number" name="from" min="1" value="{{$d.Filter.From}}" required></label>
     <label>截止时间（Unix 秒，不含）<input type="number" name="until" min="1" value="{{$d.Filter.Until}}" required></label>
     <button class="btn">筛选</button>
   </form>
   <div class="table-wrap"><table>
     <thead><tr><th>编号</th><th>时间（Unix 秒）</th><th>操作者</th><th>目标</th><th>操作</th><th>结果</th><th>关联 ID</th></tr></thead>
-    <tbody>{{range $d.Records}}<tr><td>{{.ID}}</td><td>{{.At}}</td><td>{{.ActorKind}} {{.Actor}}</td><td>{{.Target}}</td><td>{{.Action}}</td><td>{{.Outcome}}</td><td>{{.CorrelationID}}</td></tr>
-    {{else}}<tr><td colspan="7">此时间段暂无记录</td></tr>{{end}}</tbody>
+    <tbody>{{range $d.Records}}<tr><td><code>{{.ID}}</code></td><td>{{.At}}</td><td>{{.ActorKind}} <code>{{.Actor}}</code></td><td><code>{{.Target}}</code></td><td>{{.Action}}</td><td><span class="badge badge-neutral">{{.Outcome}}</span></td><td><code>{{.CorrelationID}}</code></td></tr>
+    {{else}}<tr><td colspan="7" class="empty-cell">此时间段暂无记录</td></tr>{{end}}</tbody>
   </table></div>
-  {{if $d.Next}}<a href="{{$d.Next}}">下一页</a>{{end}}
+  {{template "org-pagination" $d.Next}}
 </section>
-<section class="panel">
+<section class="org-section settings-section settings-stack">
   <h2>来访、设备在线状态与磁盘通知</h2>
   <form method="post" action="{{$d.Path}}">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     {{if $d.Subscribed}}<button class="btn" name="action" value="notice-off">关闭邮件通知</button>{{else}}<button class="btn" name="action" value="notice-on">向我的已验证邮箱发送通知</button>{{end}}
   </form>
 </section>
-<section class="panel">
+<section class="org-section record-panel">
   <h2>我的管理令牌</h2>
-  {{if $d.Secret}}<label>立即复制令牌，此页仅显示一次<input type="text" readonly value="{{$d.Secret}}" spellcheck="false"></label>{{end}}
-  {{if not .Session.EnterpriseOrg}}<form method="post" action="{{$d.Path}}">
+  {{if $d.Secret}}<label>立即复制令牌，此页仅显示一次<input class="copy-source" id="org-secret" type="text" readonly value="{{$d.Secret}}" spellcheck="false"></label>{{template "org-copy" "org-secret"}}{{end}}
+  {{if not .Session.EnterpriseOrg}}<form method="post" action="{{$d.Path}}" class="filters org-toolbar">
     <input type="hidden" name="csrf" value="{{.CSRF}}">
     <label>权限<select name="scope"><option value="audit:read">查询审计</option><option value="audit:export">下载 CSV</option></select></label>
     <label>有效小时数<input type="number" name="hours" min="1" max="24" value="1" required></label>
     <button class="btn btn-primary" name="action" value="issue">签发令牌</button>
   </form>{{end}}
-  {{range $d.Tokens}}
+  {{if $d.Tokens}}<div class="table-wrap"><table>
+    <thead><tr><th>令牌</th><th>权限</th><th>到期</th><th>操作</th></tr></thead>
+    <tbody>{{range $d.Tokens}}<tr><td><code>{{.ID}}</code></td><td>{{.Scope}}</td><td>到期 {{.ExpiresAt}}</td><td>
   <form method="post" action="{{$d.Path}}" class="action-row">
     <input type="hidden" name="csrf" value="{{$.CSRF}}">
     <input type="hidden" name="id" value="{{.ID}}">
-    <span>{{.ID}} · {{.Scope}} · 到期 {{.ExpiresAt}}</span>
-    <button class="btn btn-danger" name="action" value="revoke">撤销</button>
-  </form>
-  {{end}}
+    <button class="btn btn-danger btn-sm" name="action" value="revoke">撤销</button>
+  </form></td></tr>
+  {{end}}</tbody></table></div>{{end}}
 </section>
 {{end}}
