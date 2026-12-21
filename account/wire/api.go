@@ -341,15 +341,40 @@ type PresenceResponse struct {
 	Rev      int64 `json:"rev"`
 }
 
+// SessionTraffic counts bytes on the reporting device across all session channels.
+type SessionTraffic struct {
+	Sent     int64 `json:"sent"`
+	Received int64 `json:"received"`
+	// LAN, public direct and hole-punched UDP, excluding relays and tailnets.
+	DirectSent     *int64 `json:"directSent,omitempty"`
+	DirectReceived *int64 `json:"directReceived,omitempty"`
+}
+
+func (t *SessionTraffic) Normalize() bool {
+	valid := func(n int64) bool { return n >= 0 && n <= 1<<50 }
+	if !valid(t.Sent) || !valid(t.Received) || (t.DirectSent == nil) != (t.DirectReceived == nil) {
+		return false
+	}
+	if t.DirectSent != nil {
+		if !valid(*t.DirectSent) || !valid(*t.DirectReceived) {
+			return false
+		}
+		sent, received := min(*t.DirectSent, t.Sent), min(*t.DirectReceived, t.Received)
+		t.DirectSent, t.DirectReceived = &sent, &received
+	}
+	return true
+}
+
 type SessionAuditRequest struct {
-	Peer      string `json:"peer"`
-	Role      string `json:"role"`
-	Mode      string `json:"mode"`
-	Route     string `json:"route"`
-	StartedAt int64  `json:"startedAt"`
-	EndedAt   int64  `json:"endedAt"`
-	Result    string `json:"result"`
-	Reason    string `json:"reason"`
+	Peer      string          `json:"peer"`
+	Role      string          `json:"role"`
+	Mode      string          `json:"mode"`
+	Route     string          `json:"route"`
+	StartedAt int64           `json:"startedAt"`
+	EndedAt   int64           `json:"endedAt"`
+	Result    string          `json:"result"`
+	Reason    string          `json:"reason"`
+	Traffic   *SessionTraffic `json:"traffic,omitempty"`
 }
 
 func (r SessionAuditRequest) ValidRoute() bool {

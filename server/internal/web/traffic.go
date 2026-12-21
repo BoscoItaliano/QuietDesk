@@ -29,7 +29,7 @@ func (a trafficAmount) Display() string {
 type trafficRow struct {
 	ID, Name, Kind string
 	// Direct is peer-to-peer traffic of public lines; it never crosses a relay or DERP node.
-	Relay, Public, Direct trafficAmount
+	Relay, Public, Direct, Sessions trafficAmount
 }
 
 func (r trafficRow) Total() trafficAmount {
@@ -38,7 +38,8 @@ func (r trafficRow) Total() trafficAmount {
 
 // Carried adds the direct traffic to what the relays and DERP nodes forwarded.
 func (r trafficRow) Carried() trafficAmount {
-	return trafficAmount{relay.SumUsage(r.Total().Bytes, r.Direct.Bytes), r.Total().Reported || r.Direct.Reported}
+	total := r.Total()
+	return trafficAmount{relay.SumUsage(total.Bytes, relay.SumUsage(r.Direct.Bytes, r.Sessions.Bytes)), total.Reported || r.Direct.Reported || r.Sessions.Reported}
 }
 
 type trafficPage struct {
@@ -54,7 +55,9 @@ const trafficRecords = `WITH nodes(kind,id,name) AS (
 ), traffic(kind,node,account,bytes,udp,direct) AS (
 	SELECT 'relay',node,account,tcp,udp,0 FROM relay_usage_daily WHERE day BETWEEN ?1 AND ?2
 	UNION ALL SELECT 'public',node,account,bytes,0,direct FROM public_derp_usage_daily WHERE day BETWEEN ?1 AND ?2
-	UNION ALL SELECT kind,id,NULL,NULL,0,0 FROM nodes WHERE ?3='node' AND ?4=''
+	UNION ALL SELECT 'session','',account_id,direct_bytes,0,0 FROM account_sessions
+ WHERE ?3='account' AND ?5='' AND direct_bytes IS NOT NULL AND ended_at>=?1*86400 AND ended_at<(?2+1)*86400
+ UNION ALL SELECT kind,id,NULL,NULL,0,0 FROM nodes WHERE ?3='node' AND ?4=''
 )
 SELECT t.kind,t.node,coalesce(n.name,t.node),coalesce(t.account,''),coalesce(a.username,'已注销账号'),t.bytes,t.udp,t.direct
 FROM traffic t LEFT JOIN accounts a ON t.account=a.id LEFT JOIN nodes n ON t.node=n.id AND t.kind=n.kind
@@ -107,6 +110,8 @@ func (w *Web) traffic(response http.ResponseWriter, request *http.Request, sessi
 			counter := &row.Relay
 			if kind == "public" {
 				counter = &row.Public
+			} else if kind == "session" {
+				counter = &row.Sessions
 			}
 			counter.Bytes = relay.SumUsage(counter.Bytes, relay.SumUsage(amount.Int64, udp))
 			counter.Reported = true

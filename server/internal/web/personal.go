@@ -13,6 +13,7 @@ import (
 	"quietdesk/account/wire"
 	"quietdesk/server/internal/auth"
 	"quietdesk/server/internal/config"
+	"quietdesk/server/internal/relay"
 	"quietdesk/server/internal/store"
 
 	"rsc.io/qr"
@@ -263,9 +264,32 @@ func (w *Web) me(response http.ResponseWriter, request *http.Request, session *S
 	if len(usage.History) != 0 {
 		used = usage.History[0].Bytes()
 	}
+	total, err := w.todayTraffic(ctx, session.Account.ID, usage.Today, used)
+	if err != nil {
+		w.fail(response, request, session, err)
+		return
+	}
 	w.render(response, request, http.StatusOK, Page{Title: "个人中心", View: "overview", Session: session,
 		Data: overview{Username: accountName, Devices: len(list.Items), Online: online, Network: network,
-			RelayUsed: used, RelayLimit: usage.Effective.DailyBytes}})
+			TodayTraffic: trafficAmount{Bytes: total, Reported: true}, RelayUsed: used, RelayLimit: usage.Effective.DailyBytes}})
+}
+
+func (w *Web) todayTraffic(ctx context.Context, account string, day, used int64) (int64, error) {
+	rows, err := w.DB.QueryContext(ctx, `SELECT bytes,direct FROM public_derp_usage_daily WHERE account=?1 AND day=?2
+ UNION ALL SELECT direct_bytes,0 FROM account_sessions WHERE account_id=?1 AND direct_bytes IS NOT NULL
+ AND ended_at>=?2*86400 AND ended_at<(?2+1)*86400`, account, day)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var amount, direct int64
+		if err := rows.Scan(&amount, &direct); err != nil {
+			return 0, err
+		}
+		used = relay.SumUsage(used, relay.SumUsage(amount, direct))
+	}
+	return used, rows.Err()
 }
 
 func (w *Web) myDevices(response http.ResponseWriter, request *http.Request, session *Session) {

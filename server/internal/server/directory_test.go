@@ -219,6 +219,10 @@ func TestPresenceDirectoryAndRevisionFollowOnlineTransitions(t *testing.T) {
 	signed[map[string]bool](t, host, http.MethodPost, "/audit/sessions", forwarded, http.StatusOK)
 	direct := report
 	direct.Route = "publicDirect"
+	amount := int64(9)
+	direct.Traffic = &wire.SessionTraffic{Sent: 5, Received: 20, DirectSent: &amount}
+	fail(t, viewer, http.MethodPost, "/audit/sessions", direct, wire.CodeBadRequest)
+	direct.Traffic.DirectReceived = &amount
 	signed[map[string]bool](t, viewer, http.MethodPost, "/audit/sessions", direct, http.StatusOK)
 
 	spoofed := report
@@ -227,7 +231,7 @@ func TestPresenceDirectoryAndRevisionFollowOnlineTransitions(t *testing.T) {
 	assertScalar(t, f, "SELECT count(*) FROM account_sessions", 1)
 	var merged int
 	if err := f.db.QueryRow(`SELECT count(*) FROM account_sessions WHERE viewer_device=? AND host_device=? AND route='publicDirect'
-		AND viewer_started_at=? AND host_started_at=? AND result='ok'`, viewer.Device.UUID, host.Device.UUID, seen, seen).Scan(&merged); err != nil || merged != 1 {
+		AND viewer_started_at=? AND host_started_at=? AND result='ok' AND bytes=25 AND direct_bytes=14`, viewer.Device.UUID, host.Device.UUID, seen, seen).Scan(&merged); err != nil || merged != 1 {
 		t.Fatalf("merged reports: %d, %v", merged, err)
 	}
 	var audits int

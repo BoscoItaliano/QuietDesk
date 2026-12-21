@@ -124,3 +124,31 @@ func TestAccountSessionsUpgradeLargeHistory(t *testing.T) {
 		t.Fatalf("upgrade took %s, want < 10s", elapsed)
 	}
 }
+
+func TestAccountSessionTrafficUpgrade48(t *testing.T) {
+	root, old := accountSessionDatabase47(t)
+	ddl, err := migrations.ReadFile("migrations/048_account_sessions.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = old.Exec(string(ddl) + `
+ UPDATE meta SET value='48' WHERE key='schema_version';
+ INSERT INTO account_sessions(account_id,viewer_device,host_device,route,result,started_at,ended_at,viewer_started_at,received_at)
+ VALUES('owner','v','h','lan','ok',1,2,1,2)`); err != nil {
+		t.Fatal(err)
+	}
+	if err = old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := Open(t.Context(), root, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var n int
+	if err = db.QueryRow(`UPDATE account_sessions SET viewer_sent=3,viewer_received=4,bytes=7
+ WHERE coalesce(viewer_sent,viewer_received,viewer_direct_sent,viewer_direct_received,
+ host_sent,host_received,host_direct_sent,host_direct_received,bytes,direct_bytes) IS NULL RETURNING bytes`).Scan(&n); err != nil || n != 7 {
+		t.Fatalf("upgraded traffic %d: %v", n, err)
+	}
+}

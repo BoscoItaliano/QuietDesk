@@ -34,6 +34,7 @@ func relayUsageFields(request *http.Request, optional bool) (relay.UsageOverride
 }
 
 type accountRelayUsage struct {
+	Today     int64
 	Overrides relay.UsageOverrides
 	Effective config.RelayPolicy
 	History   []relay.DailyUsage
@@ -50,7 +51,7 @@ func (w *Web) relayUsageFor(ctx context.Context, account string, days int64) (ac
 	}
 	today := protocol.UsageDay(w.Clock.Now())
 	history, err := relay.AccountUsage(ctx, w.DB, account, today-days+1, today)
-	return accountRelayUsage{Overrides: overrides, Effective: overrides.Apply(settings.Relay), History: history}, err
+	return accountRelayUsage{Today: today, Overrides: overrides, Effective: overrides.Apply(settings.Relay), History: history}, err
 }
 
 func (w *Web) updateRelayUsage(ctx context.Context, request *http.Request, session *Session, item accountItem) error {

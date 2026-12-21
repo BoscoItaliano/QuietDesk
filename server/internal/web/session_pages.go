@@ -1,12 +1,14 @@
 package web
 
 import (
+	"database/sql"
 	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
+	"github.com/dustin/go-humanize"
 	"quietdesk/account/wire"
 	"quietdesk/server/internal/sessions"
 )
@@ -42,6 +44,7 @@ func (p *sessionPage) paginate() {
 }
 
 type sessionRow struct {
+	Traffic, TrafficTitle                                   string
 	ID, Viewer, Host, Kind, Status, Result, Route, Duration string
 	ViewerNID, HostNID                                      int
 	Created, Ended                                          int64
@@ -175,18 +178,18 @@ func (w *Web) renderSessions(response http.ResponseWriter, r *http.Request, page
 	now := w.Clock.Now().Unix()
 	rows, err := w.DB.QueryContext(ctx, `WITH history AS (
 		SELECT 'id' AS kind,id,viewer_account,host_account,viewer_device,host_device,viewer_nid,host_nid,
-			state,result,ended_by,route,created_at,started_at,ended_at,expires_at,0 AS reported
+			state,result,ended_by,route,created_at,started_at,ended_at,expires_at,0 AS reported,NULL AS bytes,NULL AS direct_bytes
 		FROM sessions WHERE state<>'preparing'
 		UNION ALL
 		SELECT 'account',a.id,a.account_id,a.account_id,a.viewer_device,a.host_device,NULL,NULL,
-			'ended',a.result,'',a.route,a.started_at,a.started_at,a.ended_at,0,a.viewer_started_at IS NOT NULL
+			'ended',a.result,'',a.route,a.started_at,a.started_at,a.ended_at,0,a.viewer_started_at IS NOT NULL,a.bytes,a.direct_bytes
 		FROM account_sessions a
 		)
 		SELECT x.kind,x.reported,x.id,COALESCE(x.viewer_nid,vd.nid,0),COALESCE(x.host_nid,hd.nid,0),
 		CASE WHEN ?='' THEN COALESCE(v.username,x.viewer_account) WHEN ?=x.viewer_account THEN COALESCE(vd.name,'本方设备') ELSE '对方设备' END,
 		CASE WHEN ?='' THEN COALESCE(h.username,x.host_account) WHEN ?=x.host_account THEN COALESCE(hd.name,'本方设备') ELSE '对方设备' END,
 		COALESCE(v.role,'user'),COALESCE(h.role,'user'),
-		x.state,COALESCE(x.result,''),COALESCE(x.ended_by,''),x.route,x.created_at,COALESCE(x.started_at,0),COALESCE(x.ended_at,0),x.expires_at
+		x.state,COALESCE(x.result,''),COALESCE(x.ended_by,''),x.route,x.created_at,COALESCE(x.started_at,0),COALESCE(x.ended_at,0),x.expires_at,x.bytes,x.direct_bytes
 		FROM history x LEFT JOIN accounts v ON v.id=x.viewer_account LEFT JOIN accounts h ON h.id=x.host_account
 		LEFT JOIN devices vd ON vd.uuid=x.viewer_device AND vd.account_id=x.viewer_account
 		LEFT JOIN devices hd ON hd.uuid=x.host_device AND hd.account_id=x.host_account
@@ -204,13 +207,21 @@ func (w *Web) renderSessions(response http.ResponseWriter, r *http.Request, page
 	for rows.Next() {
 		var row sessionRow
 		var reported bool
+		var total, direct sql.NullInt64
 		var vrole, hrole, state, endedBy, route string
 		var result wire.SessionResult
 		var started, expires int64
 		if err := rows.Scan(&row.Kind, &reported, &row.ID, &row.ViewerNID, &row.HostNID, &row.Viewer, &row.Host, &vrole, &hrole,
-			&state, &result, &endedBy, &route, &row.Created, &started, &row.Ended, &expires); err != nil {
+			&state, &result, &endedBy, &route, &row.Created, &started, &row.Ended, &expires, &total, &direct); err != nil {
 			w.fail(response, r, page.Session, err)
 			return
+		}
+		if total.Valid {
+			row.Traffic = humanize.IBytes(uint64(total.Int64))
+			row.TrafficTitle = fmt.Sprintf("共 %d 字节", total.Int64)
+			if direct.Valid {
+				row.TrafficTitle += fmt.Sprintf("，其中直连 %d 字节", direct.Int64)
+			}
 		}
 		row.Result = sessionResult(result)
 		switch {

@@ -176,6 +176,13 @@ func (k *Kernel) WebLink(ctx context.Context) (string, error) {
 }
 
 func (k *Kernel) ReportSession(report wire.SessionAuditRequest) error {
+	if report.Traffic != nil {
+		traffic := *report.Traffic
+		if !traffic.Normalize() {
+			return ErrInvalid
+		}
+		report.Traffic = &traffic
+	}
 	if !wire.ValidDeviceUUID(report.Peer) || (report.Role != "viewer" && report.Role != "host") || report.Mode != "account" ||
 		!report.ValidRoute() || report.StartedAt <= 0 || report.EndedAt < report.StartedAt || len(report.Reason) > 128 ||
 		(report.Result != "ok" && report.Result != "failed" && report.Result != "denied") {

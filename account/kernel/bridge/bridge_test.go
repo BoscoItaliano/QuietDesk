@@ -116,6 +116,8 @@ func TestBridgeRejectsMalformedParametersAndReportsScope(t *testing.T) {
 		{"account.notices.dismiss", `{"id":""}`, "invalid"},
 		{"account.host.set", `{"sharing":true,"port":70000,"udp":true,"lan":[]}`, "invalid"},
 		{"account.session.report", `{"peer":"bad","role":"viewer"}`, "invalid"},
+		{"account.session.report", `{"peer":"9272ef7c-4137-4d49-9439-8dabe8e3bdfa","role":"viewer","mode":"account","route":"lan","startedAt":1,"endedAt":2,"result":"ok","traffic":{"sent":-1,"received":1}}`, "invalid"},
+		{"account.session.report", `{"peer":"9272ef7c-4137-4d49-9439-8dabe8e3bdfa","role":"viewer","mode":"account","route":"lan","startedAt":1,"endedAt":2,"result":"ok","traffic":{"sent":3,"received":1}}`, "not_logged_in"},
 		{"account.unknown", `{}`, "invalid"},
 	} {
 		reply := exchange(t, b, uint64(index+10), item.op, item.params)

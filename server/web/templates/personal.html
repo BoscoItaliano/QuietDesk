@@ -17,8 +17,8 @@
 </section>
 <section class="panel day-stat">
   <span class="stat-icon" aria-hidden="true">{{template "icon-traffic"}}</span>
-  <div class="stat-values"><h2>今日平台中继用量（UTC）</h2><p class="metric" title="{{$d.RelayUsed}} 字节已上报">{{$d.RelayAmount.Display}}</p></div>
-  <small>每日上限 {{if $d.RelayLimit}}{{$d.RelayLimit}} 字节{{else}}不限{{end}}</small>
+  <div class="stat-values"><h2>今日流量（UTC）</h2><p class="metric" title="{{$d.TodayTraffic.Bytes}} 字节已上报">{{$d.TodayTraffic.Display}}</p></div>
+  <small>平台中继 {{$d.RelayAmount.Display}} · 每日上限 {{if $d.RelayLimit}}{{$d.RelayLimit}} 字节{{else}}不限{{end}}</small>
 </section></div>
 <p class="muted">已登录 {{$d.Username}}</p>{{end}}{{end}}
 {{define "device-filter"}}<a href="{{.URL}}"{{if .Selected}} aria-current="true"{{end}}>{{.Label}}<span>{{.Count}}</span></a>{{end}}

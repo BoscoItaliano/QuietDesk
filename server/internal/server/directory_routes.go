@@ -190,7 +190,7 @@ func (s *Services) auditSession(w http.ResponseWriter, r *http.Request) {
 
 func validSessionReport(r wire.SessionAuditRequest) bool {
 	return wire.ValidDeviceUUID(r.Peer) && (r.Role == "viewer" || r.Role == "host") &&
-		r.Mode == "account" && r.ValidRoute() &&
+		r.Mode == "account" && r.ValidRoute() && (r.Traffic == nil || r.Traffic.Normalize()) &&
 		r.StartedAt > 0 && r.EndedAt >= r.StartedAt &&
 		(r.Result == "ok" || r.Result == "failed" || r.Result == "denied") &&
 		len(r.Reason) <= 256 && !strings.ContainsFunc(r.Reason, unicode.IsControl)

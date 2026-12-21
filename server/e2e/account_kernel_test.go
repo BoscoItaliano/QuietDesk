@@ -265,9 +265,16 @@ func TestRealAccountServerThreeLoginsDirectoryRevocationAndPasswordChange(t *tes
 	}
 	now := time.Now().Unix()
 	if err := first.ReportSession(wire.SessionAuditRequest{Peer: thirdView.Device.UUID, Role: "viewer",
-		Mode: "account", Route: "lan", StartedAt: now - 1, EndedAt: now, Result: "ok"}); err != nil {
+		Mode: "account", Route: "lan", StartedAt: now - 1, EndedAt: now, Result: "ok", Traffic: &wire.SessionTraffic{Sent: 42, Received: 7}}); err != nil {
 		t.Fatal(err)
 	}
+	waitIDCondition(t, "account session traffic", func() bool {
+		var n int
+		if err := f.db.QueryRow(`SELECT count(*) FROM account_sessions WHERE host_device=? AND viewer_sent=42 AND viewer_received=7 AND bytes=49 AND direct_bytes=49`, thirdView.Device.UUID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n == 1
+	})
 	if err := first.RenameDevice(t.Context(), secondView.Device.UUID, "Renamed in directory"); err != nil {
 		t.Fatal(err)
 	}

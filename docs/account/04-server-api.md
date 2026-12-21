@@ -160,8 +160,13 @@
 
 ```json
 {"peer": "<deviceUUID>", "role": "viewer", "mode": "account", "route": "line:platform",
- "startedAt": 1764460800, "endedAt": 1764461400, "result": "ok", "reason": ""}
+ "startedAt": 1764460800, "endedAt": 1764461400, "result": "ok", "reason": "",
+ "traffic": {"sent": 4096, "received": 8192, "directSent": 1024, "directReceived": 2048}}
 ```
+
+可选的 `traffic` 记录本设备在本场会话的流量。旧客户端省略它，旧服务端忽略它。`sent`、`received` 分别为本设备经过直连、中继和组网发送、接收的总字节数，包含控制、媒体和文件通道。`directSent`、`directReceived` 是其中不经过中继节点或组网（公共线路、个人线路）的部分，包括局域网、公网直连（含回拨）和打洞 P2P。四项均为 0 至 2^50（含）的整数，直连值超过对应总量时截到总量。
+
+直连两项须同时提供或同时省略。省略时，服务端按本次上报方自己的 `route` 推断。主控的 `lan`、`publicDirect` 和被控的 `lan` 按全部直连计算，其他线路的直连量未知。总量和直连量分别合并，每个方向取发送端与接收端已报数值的较大值，再将两个方向相加。两端均无数据时保留未知状态。
 
 主控端 `route` 取 `lan`、`publicDirect`、`line:<线路 ID>`、`relay`。被控端（`role: "host"`）确认连接来自本机线路转接、但转接层未提供线路 ID 时，可以上报 `line`。`result` 取 `ok`、`failed`、`denied`。同账号会话结束后尽力上报，失败不重试。
 

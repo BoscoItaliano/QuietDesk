@@ -214,6 +214,8 @@ func TestWebAccountSessionLog(t *testing.T) {
 	opsWrite(t, f, `INSERT INTO account_sessions(account_id,viewer_device,host_device,route,result,started_at,ended_at,viewer_started_at,host_started_at,received_at)
  VALUES(?,'主控电脑','被控电脑','publicDirect','denied',?,?,?,NULL,?),
  (?,'私密设备','其他设备','line','failed',?,?,NULL,?,?)`, owner.ID, now-10, now, now-10, now, peer.ID, now-40, now, now-40, now)
+	opsWrite(t, f, "UPDATE account_sessions SET bytes=2048,direct_bytes=512 WHERE account_id=?", owner.ID)
+	const trafficTitle = `title="共 2048 字节，其中直连 512 字节">2.0 KiB`
 	var all, mine []string
 	for i := 0; i < 23; i++ {
 		opsWrite(t, f, `INSERT INTO sessions(id,viewer_device,viewer_account,viewer_nid,viewer_epoch,host_device,host_account,host_nid,host_epoch,state,result,created_at,expires_at)
@@ -232,7 +234,7 @@ func TestWebAccountSessionLog(t *testing.T) {
 	walkLog(root, path, url.Values{"size": {"20"}, "kind": {"id"}}, pattern, append(append([]string{}, mine[:10]...), mine[11:]...))
 	for _, q := range []string{"account=" + owner.Username, "account=" + owner.ID, "device=234567890", "device=234567891", "result=denied", "from=2026-12-21&to=2026-12-21"} {
 		body := root.get(path+"?kind=account&"+q, http.StatusOK).body
-		if !strings.Contains(body, ">公网直连<") || !strings.Contains(body, ">已拒绝<") || !strings.Contains(body, ">同账号<") || strings.Contains(body, ">设备 ID</span>") || !strings.Contains(body, "重置") {
+		if !strings.Contains(body, ">流量<") || !strings.Contains(body, trafficTitle) || !strings.Contains(body, ">公网直连<") || !strings.Contains(body, ">已拒绝<") || !strings.Contains(body, ">同账号<") || strings.Contains(body, ">设备 ID</span>") || !strings.Contains(body, "重置") {
 			t.Fatalf("account filter %s", q)
 		}
 		if !strings.HasPrefix(q, "from") && strings.Contains(body, ">组网线路<") {
@@ -246,7 +248,7 @@ func TestWebAccountSessionLog(t *testing.T) {
 	}
 	root.get(path+"?kind=other", http.StatusBadRequest)
 	body := personal.get("/me/sessions", http.StatusOK).body
-	for _, label := range []string{"主控电脑", "被控电脑", "对方设备", "同账号", "公网直连", "已拒绝", "10 秒", ">设备 ID<"} {
+	for _, label := range []string{">流量<", trafficTitle, "主控电脑", "被控电脑", "对方设备", "同账号", "公网直连", "已拒绝", "10 秒", ">设备 ID<"} {
 		if !strings.Contains(body, label) {
 			t.Errorf("missing %s", label)
 		}

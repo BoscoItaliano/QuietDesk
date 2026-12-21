@@ -24,6 +24,7 @@ import (
 )
 
 type overview struct {
+	TodayTraffic                 trafficAmount
 	Day                          int64
 	Admin                        bool
 	Username, Network            string

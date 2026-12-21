@@ -114,3 +114,55 @@ func TestRecordAccountReportLargeHistory(t *testing.T) {
 		t.Fatalf("200 reports took %s, want < 2s", elapsed)
 	}
 }
+
+func TestAccountSessionTraffic(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(ctx, t.TempDir(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err = tx.Exec(`INSERT INTO accounts(id,username,display_name,password_hash,created_at,updated_at)
+ VALUES('owner','owner','Owner','synthetic',1,1)`); err != nil {
+		t.Fatal(err)
+	}
+	send := func(role, route string, traffic *wire.SessionTraffic, total, direct int64) {
+		t.Helper()
+		reporter, peer := "v", "h"
+		if role == "host" {
+			reporter, peer = peer, reporter
+		}
+		r := wire.SessionAuditRequest{Peer: peer, Role: role, Mode: "account", Route: route, Result: "ok", StartedAt: 1, EndedAt: 2, Traffic: traffic}
+		if err := RecordAccountReport(ctx, tx, "owner", reporter, r, 3); err != nil {
+			t.Fatal(err)
+		}
+		var count, b, d int64
+		if err := tx.QueryRow("SELECT count(*),ifnull(bytes,-1),ifnull(direct_bytes,-1) FROM account_sessions").Scan(&count, &b, &d); err != nil || count != 1 || b != total || d != direct {
+			t.Fatalf("%s %s: rows=%d bytes=%d direct=%d, want 1 %d %d: %v", role, route, count, b, d, total, direct, err)
+		}
+	}
+	a, b := int64(4), int64(5)
+	split := &wire.SessionTraffic{Sent: 10, Received: 20, DirectSent: &a, DirectReceived: &b}
+	full := &wire.SessionTraffic{Sent: 25, Received: 3}
+	send("viewer", "relay", split, 30, 9)
+	send("host", "lan", full, 35, 29)
+	send("viewer", "publicDirect", nil, 28, 28)
+	send("host", "relay", full, 28, -1)
+	send("viewer", "publicDirect", split, 35, 9)
+	send("viewer", "publicDirect", full, 50, 28)
+	send("host", "relay", nil, 28, 28)
+	send("viewer", "lan", nil, -1, -1)
+	send("viewer", "lan", &wire.SessionTraffic{}, 0, 0)
+
+	if _, err := tx.Exec("DELETE FROM account_sessions"); err != nil {
+		t.Fatal(err)
+	}
+	send("host", "lan", full, 28, 28)
+	send("host", "relay", full, 28, -1)
+	send("viewer", "relay", split, 35, 9)
+}

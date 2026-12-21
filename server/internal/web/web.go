@@ -145,7 +145,7 @@ var templates = template.Must(template.New("pages").Funcs(template.FuncMap{
 			if admin {
 				return ""
 			}
-			return "查看当前账号关联设备、公共网络接入状态与今日平台中继流量配额"
+			return "查看当前账号关联设备、公共网络接入状态与今日流量"
 		case "accounts":
 			return "查找成员，管理角色、权限和账号状态。"
 		case "account":
@@ -160,7 +160,7 @@ var templates = template.Must(template.New("pages").Funcs(template.FuncMap{
 		case "relays":
 			return "查看中继节点的运行状态、版本和连接能力。"
 		case "traffic":
-			return "按 UTC 自然日查看中继转发和公共线路直连流量。"
+			return "按 UTC 自然日查看中继转发、公共线路和设备上报的直连会话流量。"
 		case "sessions":
 			if admin {
 				return "查询设备 ID 连接和同账号设备连接的记录，查看结果或结束进行中的 ID 会话。"

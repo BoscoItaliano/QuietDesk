@@ -76,3 +76,47 @@ func TestPublicDERPUsageAndTrafficConsole(t *testing.T) {
 	assertScalar(t, f, "SELECT count(*) FROM public_derp_usage_series", 0)
 	assertScalar(t, f, "SELECT sum(bytes) FROM public_derp_usage_daily WHERE account=''", 148)
 }
+
+func TestDirectSessionTrafficConsole(t *testing.T) {
+	f := newFixture(t, false)
+	root := phaseBrowser(f, phaseAccount(t, f, "traffic-root", "superadmin"))
+	operator := phaseAccount(t, f, "traffic-operator", "admin")
+	admin := phaseBrowser(f, operator)
+	only := phaseAccount(t, f, "traffic-only", "user")
+	mixed := phaseAccount(t, f, "traffic-mixed", "user")
+	member := phaseBrowser(f, mixed)
+	day := f.clock().Unix() / 86400
+	record := func(account string, offset, amount int64) {
+		end := (day - offset) * 86400
+		opsWrite(t, f, `INSERT INTO account_sessions(account_id,viewer_device,host_device,route,result,started_at,ended_at,viewer_started_at,received_at,bytes,direct_bytes)
+ VALUES(?,'v','h','lan','ok',?,?,?,?,?,?)`, account, end-1, end, end-1, end, amount, amount)
+	}
+	record(only.ID, 0, 101)
+	record(operator.ID, 0, 102)
+	record(mixed.ID, 0, 103)
+	record(mixed.ID, 6, 200)
+	record(mixed.ID, 7, 400)
+	opsWrite(t, f, `INSERT INTO relay_usage_daily(node,account,day,tcp,udp,seconds) VALUES('rtest',?,?,10,20,2)`, mixed.ID, day)
+	opsWrite(t, f, `INSERT INTO public_derp_usage_daily(node,account,day,bytes,direct) VALUES('ptest',?,?,40,50)`, mixed.ID, day)
+	check := func(b *browserFixture, path string, want, exclude []string) {
+		t.Helper()
+		body := b.get(path, http.StatusOK).body
+		for _, s := range want {
+			if !strings.Contains(body, s) {
+				t.Errorf("%s missing %q", path, s)
+			}
+		}
+		for _, s := range exclude {
+			if strings.Contains(body, s) {
+				t.Errorf("%s unexpected %q", path, s)
+			}
+		}
+	}
+	const today = "/admin/traffic?days=1"
+	check(root, today, []string{">直连会话<", only.Username, "101 字节", "102 字节", "103 字节", "223 字节"}, []string{"423 字节"})
+	check(root, "/admin/traffic?days=7&account=traffic-mixed", []string{"303 字节", "423 字节"}, []string{only.Username, operator.Username})
+	check(root, today+"&node=rtest", []string{"30 字节", "暂无上报"}, []string{only.Username, "103 字节", "223 字节"})
+	check(root, today+"&group=node", []string{"rtest", "ptest"}, []string{">直连会话<", "103 字节"})
+	check(admin, today, []string{only.Username, "223 字节"}, []string{"102 字节"})
+	check(member, "/me", []string{"今日流量（UTC）", "223 字节已上报", "平台中继 30 B · 每日上限"}, nil)
+}
