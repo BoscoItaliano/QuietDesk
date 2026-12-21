@@ -85,7 +85,7 @@ func (w *Web) admin(response http.ResponseWriter, request *http.Request, session
 			now.Unix(), now.Unix(), now.Unix(), now.Unix()).Scan(&data.TodaySessions, &data.TodayFailures)
 	}
 	if err == nil {
-		data.Relays, err = w.relayRows(ctx, "")
+		data.Relays, err = w.relayRows(ctx, "", false)
 	}
 	if err == nil {
 		data.Retention, err = retention.Last(ctx, w.DB)

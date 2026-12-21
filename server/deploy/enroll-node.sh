@@ -77,6 +77,10 @@ start_existing() {
     docker start "$project" >/dev/null
 }
 
+# The bootstrap address is scoped to management requests. Never export a
+# generic container proxy (it would also affect the loopback health check).
+management_proxy=${QUIETDESK_RELAY_MANAGEMENT_PROXY:-}
+proxy_epoch=''
 # With a stored usage key the relay reports traffic to the account server, which enables rate and quota policies.
 run_relay() {
     set -- --name "$project" --label "local.quietdesk.enrollment=$project" --restart unless-stopped \
@@ -85,6 +89,12 @@ run_relay() {
         -p "$port:7443/tcp" -p "$port:7443/udp" \
         -v "$project-state:/var/lib/quietdesk-relay" -v "$project-tls:/etc/quietdesk-relay:ro"
     if [ -n "$probe" ]; then set -- "$@" -p "$probe:7444/udp"; fi
+    if [ -n "$management_proxy" ]; then
+        set -- "$@" -e "QUIETDESK_RELAY_MANAGEMENT_PROXY=$management_proxy"
+    fi
+    if [ -n "$proxy_epoch" ]; then
+        set -- "$@" -e "QUIETDESK_RELAY_PROXY_EPOCH=$proxy_epoch"
+    fi
     set -- "$@" "$image"
     if [ -f "$root/usage" ]; then
         set -- "$@" --listen :7443 --cert /etc/quietdesk-relay/fullchain.pem --key /etc/quietdesk-relay/privkey.pem \
@@ -100,7 +110,17 @@ wait_healthy() {
         if [ "$kind" = headscale ]; then
             docker exec "$project" /ko-app/headscale health >/dev/null 2>&1 && return 0
         else
-            [ "$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$project")" = healthy ] && return 0
+            if [ "$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$project")" = healthy ]; then
+                # A successful pull from the host does not prove the container
+                # can reach the proxy. Verify the authenticated return path.
+                if [ -z "$management_proxy" ] || [ ! -f "$root/usage" ] ||
+                    { [ "$migrate" = false ] && [ -f "$root/enrolled" ]; }; then return 0; fi
+                if docker exec "$project" wget -q -T 3 -O - http://127.0.0.1:9091/healthz |
+                    grep -Eq '"managementReady"[[:space:]]*:[[:space:]]*true[[:space:]]*[,}]'; then return 0; fi
+                if [ "$attempt" -ge 15 ]; then
+                    fail 'Management heartbeat not confirmed. Check the relay image version and proxy access from the container.'
+                fi
+            fi
         fi
         if [ "$attempt" -ge 90 ]; then
             docker inspect -f 'Container status: {{.State.Status}} (exit code {{.State.ExitCode}})' "$project" >&2 || true
@@ -153,6 +173,14 @@ load_managed_image() {
         fail 'Unexpected relay image tag.'
     [ "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image_tag")" = "linux/$arch" ] || fail 'Unexpected relay image architecture.'
     image="$(docker image inspect --format '{{.Id}}' "$image_tag")"
+    if [ -n "$management_proxy" ]; then
+        # Refuse a stale cached release before redeeming a ticket or stopping
+        # a working relay. Old images silently ignore the bootstrap setting.
+        docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --entrypoint /usr/local/bin/quietdesk-relay "$image" --help 2>&1 |
+            grep -Eq '^[[:space:]]+-management-proxy[[:space:]]' ||
+            fail 'The cached relay image does not support management proxies. Sync a newer signed release first.'
+    fi
 }
 
 finish_usage_setup() {
@@ -210,12 +238,26 @@ reconcile_relay() {
         fail 'Existing container does not belong to this enrollment.'
     old="$(docker inspect -f '{{.Image}}' "$project")"
     [ -n "$old" ] || fail 'Cannot read the current image.'
-    if [ "$migrate" = false ]; then image="$old"; fi
+    if [ "$migrate" = false ]; then
+        image="$old"
+        # Rebuilding just the UDP mapping must preserve the installed
+        # bootstrap and the settings accepted since that installation.
+        relay_env="$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$project")" ||
+            fail 'Cannot inspect the existing relay settings.'
+        management_proxy="$(printf '%s\n' "$relay_env" | sed -n 's/^QUIETDESK_RELAY_MANAGEMENT_PROXY=//p')"
+        proxy_epoch="$(printf '%s\n' "$relay_env" | sed -n 's/^QUIETDESK_RELAY_PROXY_EPOCH=//p')"
+        unset relay_env
+    elif [ -n "$management_proxy" ]; then
+        # An explicit migration can recover an unreachable cached proxy,
+        # even if the operator reuses the same image and bootstrap address.
+        proxy_epoch="$(date +%s)"
+    fi
     mapping="$(probe_binding)" || fail 'Cannot read the current UDP binding.'
     if [ -n "$mapping" ] && [ "$mapping" != ":$probe" ]; then
         fail 'Custom probe mapping detected. Refusing to overwrite it.'
     fi
-    if [ "$old" = "$image" ] && { [ -z "$probe" ] || [ -n "$mapping" ]; }; then
+    if [ "$old" = "$image" ] && { [ "$migrate" = false ] || [ -z "$management_proxy" ]; } &&
+        { [ -z "$probe" ] || [ -n "$mapping" ]; }; then
         wait_healthy
         if [ -z "$probe" ]; then printf '%s\n' 'Port 65535 has no adjacent probe port; primary service unchanged.'
         else printf 'Node already enrolled and healthy. UDP %s -> 7444 already published.\n' "$probe"; fi

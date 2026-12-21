@@ -11,16 +11,19 @@ import (
 	"net/url"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
 type usageReporter struct {
-	node    string
-	url     string
-	key     []byte
-	boot    string
-	client  *http.Client
-	updates *NodeUpdates
+	node          string
+	url           string
+	key           []byte
+	boot          string
+	client        *http.Client
+	updates       *NodeUpdates
+	proxy         managementProxy
+	lastHeartbeat atomic.Int64
 }
 
 func newUsageReporter(cfg Config) (*usageReporter, error) {
@@ -37,17 +40,21 @@ func newUsageReporter(cfg Config) (*usageReporter, error) {
 	if err != nil {
 		return nil, err
 	}
-	client := cfg.usageClient
-	if client == nil {
-		client = &http.Client{
-			Timeout:   5 * time.Second,
-			Transport: &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}},
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
+	r := &usageReporter{node: cfg.NodeID, url: cfg.UsageURL, key: bytes.Clone(cfg.UsageKey), boot: boot, updates: cfg.Updates}
+	if err := r.proxy.init(cfg, u); err != nil {
+		return nil, err
 	}
-	return &usageReporter{node: cfg.NodeID, url: cfg.UsageURL, key: bytes.Clone(cfg.UsageKey), boot: boot, client: client, updates: cfg.Updates}, nil
+	transport := &http.Transport{TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12}}
+	if cfg.usageClient != nil {
+		// Test servers may supply private trust roots.
+		transport = cfg.usageClient.Transport.(*http.Transport).Clone()
+	}
+	transport.Proxy = r.proxy.route
+	r.client = &http.Client{
+		Timeout: 5 * time.Second, Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	return r, nil
 }
 
 const (
@@ -117,11 +124,6 @@ func (r *usageReporter) heartbeat(ctx context.Context, load Snapshot, draining b
 	return err
 }
 
-type reportAck struct {
-	OK     bool            `json:"ok"`
-	Update json.RawMessage `json:"update,omitempty"`
-}
-
 func (r *usageReporter) sendHeartbeat(ctx context.Context, load Snapshot, draining bool) (json.RawMessage, error) {
 	beat := Heartbeat{Version: 1, Boot: r.boot, RelayVersion: NormalizedServerVersion(), Platform: runtime.GOOS + "-" + runtime.GOARCH,
 		SlotsUsed: load.SlotsUsed, SlotCapacity: load.SlotCapacity, SlotRejections: load.SlotRejections, PendingTunnels: load.PendingTunnels,
@@ -131,12 +133,22 @@ func (r *usageReporter) sendHeartbeat(ctx context.Context, load Snapshot, draini
 		beat.ManagedUpdate = true
 		beat.UpdateStatus, beat.UpdateDetail = r.updates.report()
 	}
-	reply, err := r.post(ctx, strings.TrimSuffix(r.url, UsagePath)+HeartbeatPath, heartbeatMACLabel, beat, MaxRelayManifestBytes+1024)
+	beat.ProxyRoute, beat.ProxyIssue = ProxyRouteID(r.proxy.state.Address), r.proxy.issue
+	target := strings.TrimSuffix(r.url, UsagePath) + HeartbeatPath
+	reply, err := r.post(ctx, r.client, target, heartbeatMACLabel, beat, MaxRelayManifestBytes+1024)
+	if err == nil && !draining {
+		if reply.ManagementProxy != nil {
+			r.applyProxy(ctx, target, beat, &reply)
+		}
+		if r.proxy.issue == "" {
+			r.lastHeartbeat.Store(time.Now().Unix())
+		}
+	}
 	return reply.Update, err
 }
 
 func (r *usageReporter) send(ctx context.Context, report UsageReport) error {
-	_, err := r.post(ctx, r.url, usageMACLabel, report, 1024)
+	_, err := r.post(ctx, r.client, r.url, usageMACLabel, report, 1024)
 	return err
 }
 
@@ -156,20 +168,20 @@ func (r *usageReporter) signedPost(ctx context.Context, target, label string, pa
 	return request, nil
 }
 
-func (r *usageReporter) post(ctx context.Context, target, label string, payload any, limit int64) (reportAck, error) {
-	var ack reportAck
+func (r *usageReporter) post(ctx context.Context, client *http.Client, target, label string, payload any, limit int64) (HeartbeatReply, error) {
+	var ack HeartbeatReply
 	request, err := r.signedPost(ctx, target, label, payload)
 	if err != nil {
 		return ack, err
 	}
-	response, err := r.client.Do(request)
+	response, err := client.Do(request)
 	if err != nil {
 		return ack, errors.New("relay usage request failed")
 	}
 	defer response.Body.Close()
 	reply, err := io.ReadAll(io.LimitReader(response.Body, limit+1))
 	if response.StatusCode != http.StatusOK || err != nil || int64(len(reply)) > limit || json.Unmarshal(reply, &ack) != nil || !ack.OK {
-		return reportAck{}, errors.New("relay usage request was not acknowledged")
+		return HeartbeatReply{}, errors.New("relay usage request was not acknowledged")
 	}
 	return ack, nil
 }

@@ -69,7 +69,7 @@
       </div>
       {{end}}
     </div>
-    <details{{if eq $d.LogNode .ID}} open{{end}}>
+    <details{{if or (eq $d.LogNode .ID) (eq $d.ProxyNode .ID)}} open{{end}}>
       <summary>
         <span class="monitor-heading">
           <span class="monitor-name">
@@ -125,6 +125,19 @@
           <small class="badge badge-neutral copy-status" role="status"></small></div></details>
           {{end}}
         </div>
+        {{if $d.Super}}
+        <form method="post" class="relay-proxy">
+          <input type="hidden" name="csrf" value="{{$.CSRF}}"><input type="hidden" name="id" value="{{.ID}}">
+          <input type="hidden" name="action" value="management-proxy">
+          <div><h3>管理端出站代理</h3><small>{{.ProxyStatus}}</small></div>
+          <label>代理地址<input type="url" name="managementProxy" value="{{with .ManagementProxy}}{{.}}{{end}}" maxlength="320" placeholder="http://proxy.example.com:3128" autocomplete="off" spellcheck="false"></label>
+          <div class="action-row">
+            <button class="btn btn-primary btn-sm" type="submit">保存代理</button>
+            {{if .UsageConfigured}}<button class="btn btn-sm" type="button" data-open-enrollment="relay-enrollment" data-relay-id="{{.ID}}" data-relay-name="{{.Name}}" data-relay-address="{{.Address}}" aria-haspopup="dialog">生成迁移命令</button>{{end}}
+          </div>
+          <small class="span-all">仅用于心跳、用量和更新下载。支持 HTTP、HTTPS、SOCKS5，需填写端口，不含账号密码。清空后保存可切回直连。迁移命令仅用于后台一键安装的容器。</small>
+        </form>
+        {{else}}<div class="span-all"><h3>管理端出站代理</h3><small>{{.ProxyStatus}}</small></div>{{end}}
       </div>
     </details>
   </article>

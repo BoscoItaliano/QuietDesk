@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"quietdesk/account/wire"
+	protocol "quietdesk/relay"
 	"quietdesk/server/deploy"
 	"quietdesk/server/internal/audit"
 	"quietdesk/server/internal/auth"
@@ -33,6 +34,7 @@ const validNodeEnrollment = `digest=? AND kind=? AND expires_at>? AND issuer IN
 type nodeEnrollment struct {
 	Kind, ID, Name, Address, Issuer string
 	Migrate                         bool
+	ManagementProxy                 *string
 }
 
 func nodeEnrollmentInput(kind, id, name, address string) (nodeEnrollment, bool) {
@@ -111,7 +113,14 @@ func (w *Web) mintNodeEnrollment(response http.ResponseWriter, request *http.Req
 			http.Error(response, "Relay ID and address must match the existing registration", http.StatusBadRequest)
 			return
 		}
-		item.Name, item.Migrate = saved.Name, true
+		item.Name, item.Migrate, item.ManagementProxy = saved.Name, true, saved.ManagementProxy
+	} else if raw := collected(request, "managementProxy"); raw != "" {
+		proxy, err := protocol.NormalizeManagementProxy(raw)
+		if item.Kind != "relay" || err != nil {
+			http.Error(response, "Invalid relay proxy", http.StatusBadRequest)
+			return
+		}
+		item.ManagementProxy = &proxy
 	}
 	origin, err := w.nodeEnrollmentOrigin(ctx)
 	if err != nil {
@@ -133,8 +142,8 @@ func (w *Web) mintNodeEnrollment(response http.ResponseWriter, request *http.Req
 		if _, err := tx.ExecContext(ctx, "DELETE FROM docker_node_enrollments WHERE expires_at<=?", now.Unix()); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO docker_node_enrollments(digest,kind,issuer,node_id,name,address,expires_at,migrate)
-			VALUES(?,?,?,?,?,?,?,?)`, digest, item.Kind, session.Account.ID, item.ID, item.Name, item.Address, expires, item.Migrate); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO docker_node_enrollments(digest,kind,issuer,node_id,name,address,expires_at,migrate,management_proxy)
+			VALUES(?,?,?,?,?,?,?,?,?)`, digest, item.Kind, session.Account.ID, item.ID, item.Name, item.Address, expires, item.Migrate, item.ManagementProxy); err != nil {
 			return err
 		}
 		return w.record(ctx, tx, session, request, "node.enrollment.mint", item.ID)
@@ -150,13 +159,34 @@ func (w *Web) mintNodeEnrollment(response http.ResponseWriter, request *http.Req
 
 func quoteNodeArg(arg string) string { return "'" + strings.ReplaceAll(arg, "'", "'\\''") + "'" }
 
-func fetchNodeInstaller(origin string) string {
-	return `(set +x; umask 077; f=$(mktemp) && trap 'rm -f "$f"' 0 && curl -q -fsS --proto '=https' --tlsv1.2 --max-time 30 -o "$f" ` +
+func proxyArgument(proxy *string) string {
+	if proxy == nil {
+		return ""
+	}
+	if *proxy == "" {
+		return "direct"
+	}
+	return *proxy
+}
+
+func fetchNodeInstaller(origin string, proxy *string) string {
+	// Scope the proxy to the installer. The first download and every request
+	// made by the child shell must use the same route, even with NO_PROXY set.
+	prefix := "(set +x; umask 077; "
+	if address := proxyArgument(proxy); address != "" {
+		prefix += "export QUIETDESK_RELAY_MANAGEMENT_PROXY=" + quoteNodeArg(address) + "; "
+		if address == "direct" {
+			prefix += "export no_proxy='*' NO_PROXY='*'; "
+		} else {
+			prefix += `export https_proxy="$QUIETDESK_RELAY_MANAGEMENT_PROXY" HTTPS_PROXY="$QUIETDESK_RELAY_MANAGEMENT_PROXY" no_proxy='' NO_PROXY=''; `
+		}
+	}
+	return prefix + `f=$(mktemp) && trap 'rm -f "$f"' 0 && curl -q -fsS --proto '=https' --tlsv1.2 --max-time 30 -o "$f" ` +
 		quoteNodeArg(origin+"/node-enrollment/install.sh")
 }
 
-func repairProbeCommand(origin, id, address string) string {
-	return fetchNodeInstaller(origin) + ` && sh "$f" repair-probe ` + quoteNodeArg(id) + " " + quoteNodeArg(origin) + " " + quoteNodeArg(address) + ")"
+func repairProbeCommand(origin, id, address string, proxy *string) string {
+	return fetchNodeInstaller(origin, proxy) + ` && sh "$f" repair-probe ` + quoteNodeArg(id) + " " + quoteNodeArg(origin) + " " + quoteNodeArg(address) + ")"
 }
 
 func (item nodeEnrollment) command(origin, token, issuer string) string {
@@ -171,7 +201,7 @@ func (item nodeEnrollment) command(origin, token, issuer string) string {
 	if item.Migrate {
 		args = append(args, "--migrate")
 	}
-	return fetchNodeInstaller(origin) + ` && printf '%s\n' ` + quoteNodeArg(token) + ` | sh "$f" ` + strings.Join(args, " ") + ")"
+	return fetchNodeInstaller(origin, item.ManagementProxy) + ` && printf '%s\n' ` + quoteNodeArg(token) + ` | sh "$f" ` + strings.Join(args, " ") + ")"
 }
 
 func (w *Web) nodeInstaller(response http.ResponseWriter, _ *http.Request) {
@@ -204,7 +234,7 @@ func (w *Web) nodeRelayImage(response http.ResponseWriter, request *http.Request
 	err = w.DB.QueryRowContext(request.Context(), `SELECT EXISTS(
 		SELECT 1 FROM docker_node_enrollments WHERE `+validNodeEnrollment+`
 		AND (migrate=0 OR EXISTS(SELECT 1 FROM relay_nodes r
-			WHERE r.id=docker_node_enrollments.node_id AND r.address=docker_node_enrollments.address)))`,
+			WHERE r.id=docker_node_enrollments.node_id AND r.address=docker_node_enrollments.address AND r.management_proxy IS docker_node_enrollments.management_proxy)))`,
 		digest, "relay", w.Clock.Now().Unix()).Scan(&valid)
 	if err != nil {
 		http.Error(response, "Cannot check relay enrollment", http.StatusServiceUnavailable)
@@ -259,8 +289,8 @@ func (w *Web) claimNodeEnrollment(ctx context.Context, request *http.Request, di
 	item.Kind = kind
 	err := store.Transaction(ctx, w.DB, func(tx *sql.Tx) error {
 		err := tx.QueryRowContext(ctx, `DELETE FROM docker_node_enrollments
-			WHERE `+validNodeEnrollment+` AND migrate=0 RETURNING issuer,node_id,name,address`,
-			digest, kind, w.Clock.Now().Unix()).Scan(&item.Issuer, &item.ID, &item.Name, &item.Address)
+			WHERE `+validNodeEnrollment+` AND migrate=0 RETURNING issuer,node_id,name,address,management_proxy`,
+			digest, kind, w.Clock.Now().Unix()).Scan(&item.Issuer, &item.ID, &item.Name, &item.Address, &item.ManagementProxy)
 		if err != nil {
 			return err
 		}
@@ -305,7 +335,7 @@ func (w *Web) redeemNodeEnrollment(response http.ResponseWriter, request *http.R
 		cfg.Name, cfg.ControlURL, cfg.APIKey, cfg.APIKeyExpiresAt = item.Name, item.Address, credential, &expiry
 		_, err = w.Lines.UpsertInstance(ctx, cfg, false)
 	} else {
-		usageKey, err = w.Relay.Enroll(ctx, relay.Node{ID: item.ID, Name: item.Name, Address: item.Address, CertSHA256: &credential})
+		usageKey, err = w.Relay.Enroll(ctx, relay.Node{ID: item.ID, Name: item.Name, Address: item.Address, CertSHA256: &credential, ManagementProxy: item.ManagementProxy})
 	}
 	outcome := "success"
 	var detail map[string]any

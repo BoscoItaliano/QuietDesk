@@ -12,7 +12,7 @@ LATEST_IMAGE_ID = "sha256:" + "a" * 64
 
 
 class NodeEnrollmentTests(unittest.TestCase):
-    def run_installer(self, directory, statuses=(), redeem_status=204, healthy=True, reason="", *, relay=False, redeem_body="", migrate=False, repair=False, port=7443):
+    def run_installer(self, directory, statuses=(), redeem_status=204, healthy=True, reason="", *, relay=False, redeem_body="", migrate=False, repair=False, port=7443, proxy=""):
         installer = directory / "install.sh"
         source = (ROOT / "server/deploy/enroll-node.sh").read_text()
         installer.write_text(source.replace("/var/lib/quietdesk-node-enrollment/$project",
@@ -40,17 +40,20 @@ case "$1 $2" in
     'image inspect') case "$4" in *Architecture*) echo 'linux/amd64' ;; *) cat "$FIXTURE/image-id" ;; esac ;;
     'rm -f') rm -f "$FIXTURE/container" ;;
     'run --rm')
+        case "$*" in *--help) [ -f "$FIXTURE/old-image" ] || echo '  -management-proxy string' ;; esac
         case "$*" in *usage.key*) [ ! -e "$FIXTURE/usage-write-fails" ] || exit 1; cat >"$FIXTURE/usage.key" ;; esac
         ;;
     'run -d')
         if [ -f "$FIXTURE/run-failure" ]; then exit 1; fi
         echo "$LATEST_IMAGE_ID" >"$FIXTURE/container"
+        printf '%s\\n' "$@" | grep '^QUIETDESK_RELAY_.*PROXY.*=' >"$FIXTURE/env" || :
         case "$*" in *:7444/udp*) if [ ! -e "$FIXTURE/missing-binding" ]; then echo ":$((PORT + 1))" >"$FIXTURE/probe"; fi ;; esac
         echo 'Status: Downloaded newer image' >&2
         ;;
     'inspect -f')
         case "$3" in
             *Config.Labels*) if [ -f "$FIXTURE/not-owned" ]; then echo foreign; else echo "${4%-before-update}"; fi ;;
+            *Config.Env*) cat "$FIXTURE/env" 2>/dev/null || : ;;
             *Config.Cmd*) printf '%s\\n' --ticket-issuer fixture-issuer ;;
             *State.Running*) echo true ;;
             *7444/udp*) if [ -s "$FIXTURE/probe" ]; then cat "$FIXTURE/probe"; fi ;;
@@ -72,7 +75,8 @@ case "$1 $2" in
                 echo '{"activeTunnels":0,"pendingTunnels":0,"datagramSessions":1}'
             elif [ -e "$FIXTURE/busy-after-rename" ] && [ -e "$FIXTURE/backup" ]; then
                 echo '{"activeTunnels":0,"pendingTunnels":1,"datagramSessions":0}'
-            else echo '{"activeTunnels":0,"pendingTunnels":0,"datagramSessions":0}'; fi
+            elif [ -e "$FIXTURE/proxy-unreachable" ]; then echo '{"activeTunnels":0,"pendingTunnels":0,"datagramSessions":0}'
+            else echo '{"activeTunnels":0,"pendingTunnels":0,"datagramSessions":0,"managementReady":true}'; fi
         else echo 'sha256 Fingerprint=AA:BB'; fi ;;
     'exec quietdesk-enrolled-headscale')
         case "$4" in
@@ -130,6 +134,7 @@ esac
         (directory / "statuses").write_text("".join(f"{status}\n" for status in statuses))
         environment = {**os.environ, "PATH": f"{directory}{os.pathsep}{os.environ['PATH']}",
                        "FIXTURE": str(directory), "TMPDIR": str(directory), "PORT":str(port),
+                       "QUIETDESK_RELAY_MANAGEMENT_PROXY": proxy,
                        "REDEEM_STATUS": str(redeem_status), "HEALTHY": str(int(healthy)),
                        "REDEEM_REASON": reason, "REDEEM_BODY": redeem_body, "LATEST_IMAGE_ID": LATEST_IMAGE_ID}
         args = ["headscale", ADMIN, HEADSCALE]
@@ -267,6 +272,40 @@ esac
                 self.assertFalse((root / "migrating").exists())
                 self.assertEqual((directory / "requests").read_text().splitlines(),
                                  [f"{ADMIN}/node-enrollment/relay-image/amd64"])
+
+    def test_relay_proxy_bootstrap_migration_and_heartbeat_rollback(self):
+        proxy = "http://proxy.example:3128"
+        with tempfile.TemporaryDirectory() as fixture:
+            d = Path(fixture)
+            result = self.run_installer(d, relay=True, proxy=proxy, redeem_status=200, redeem_body="ab" * 32)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("QUIETDESK_RELAY_MANAGEMENT_PROXY=" + proxy, (d / "env").read_text())
+            # Changing the route alone must work even with the same image.
+            calls = d / "docker-calls"
+            calls.write_text("")
+            (d / "old-image").touch()
+            result = self.run_installer(d, relay=True, proxy=proxy, migrate=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("does not support management proxies", result.stderr)
+            self.assertNotIn("stop ", calls.read_text())
+            (d / "old-image").unlink()
+            result = self.run_installer(d, relay=True, proxy="http://new.example:8081", migrate=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("stop quietdesk-enrolled-relay-r1-before-update", calls.read_text())
+            saved = (d / "env").read_text()
+            self.assertIn("QUIETDESK_RELAY_MANAGEMENT_PROXY=http://new.example:8081", saved)
+            self.assertIn("QUIETDESK_RELAY_PROXY_EPOCH=", saved)
+            (d / "probe").unlink()
+            # A UDP-only repair still works when the management server is temporarily offline.
+            (d / "proxy-unreachable").touch()
+            result = self.run_installer(d, relay=True, repair=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(saved, (d / "env").read_text())
+            result = self.run_installer(d, relay=True, proxy="direct", migrate=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("heartbeat not confirmed", result.stderr)
+            self.assertIn("restored the previous container", result.stderr)
+            self.assertFalse((d / "state/migrating").exists())
 
     def test_probe_repair_reuses_image_and_waits_without_reenrollment(self):
         for port, mode in [(7443, "repair"), (8443, "rerun"), (7443, "migrate"), (65535, "repair")]:

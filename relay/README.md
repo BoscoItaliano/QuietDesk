@@ -23,6 +23,15 @@ QuietDesk 中继是独立的 Linux 服务。它让不能直接互访的设备通
 - **自行运行的 Docker / 1Panel 平台节点**：从管理页「旧节点首次启用托管更新」下载本架构的离线 Docker 镜像，传到节点后执行 `docker load -i <镜像文件>`。在原 Compose 项目或 1Panel 中选择导入的 `quietdesk-relay-bootstrap:<版本>-<架构>`，保留已有端口、授权参数和两个卷，使用本地镜像重建容器（Compose 可用 `docker compose up -d --pull never relay`）。保留已有的 `--usage-url` 和 `--usage-key-file`。采用镜像默认入口和参数时，可设置 `QUIETDESK_RELAY_USAGE_URL=https://管理域名/api/v1/relay/usage` 并把管理端为该节点签发的私有用量密钥挂载到 `/etc/quietdesk-relay/usage-key.txt`，仅允许容器服务用户读取。更新器在原状态卷的 `updates/` 保存已验证程序。
 - **独立二进制 / systemd**：从同一页下载本架构中继程序，在维护窗口替换原可执行文件，沿用原有证书、票据公钥、节点 ID、用量地址和密钥参数。启动参数加上 `--update-dir /var/lib/quietdesk-relay/updates`，或设置 `QUIETDESK_RELAY_UPDATE_DIR`。目录应由服务用户独占读写（0700），所在文件系统应允许执行。可用 `quietdesk-relay --version` 查看指定文件版本，实际在跑的版本以管理端心跳为准。
 
+### 管理端出站代理
+
+在「平台中继」展开目标节点，超级管理员可以单独设置「管理端出站代理」。代理只承载节点到管理端的 HTTPS 心跳、用量上报和程序下载。客户端的 TCP、UDP 中继、管理端对节点的入站探测和 Docker 镜像仓库访问沿用各自的网络配置。
+
+- 后台一键安装的节点无法直连管理端时，先保存代理，再点该节点的「生成迁移命令」，到原宿主机运行。新装节点可在「安装与迁移」直接填写代理。宿主机和容器都要能访问代理，HTTP 代理需允许 CONNECT 到管理端的 HTTPS 端口。
+- 独立程序可用 `--management-proxy http://proxy.example.com:3128`，Docker Compose 可设置 `QUIETDESK_RELAY_MANAGEMENT_PROXY=http://proxy.example.com:3128` 后重建原服务。支持 HTTP、HTTPS、SOCKS5 和 SOCKS5H，地址必须带端口，不含账号、密码或路径。SOCKS5 通过代理解析管理域名。填 `direct` 可显式直连。未指定时遵循中继进程的 `HTTPS_PROXY` 和 `NO_PROXY`，宿主机 Docker 守护进程的代理设置不会传给中继。
+- 节点会先通过新线路发送签名心跳，管理端确认后才切换。试连失败会保留原线路并重试。配置了 `--update-dir` 的节点会在该私有目录保存通过验证的线路，重启后优先恢复。更换启动代理或执行带代理设置的迁移可重新指定首次连接线路。没有更新目录时，重启先使用本机配置，再通过心跳取回管理端设置。
+- 保存空地址会要求节点试连并切回直连。未设置过代理的节点保留本机设置。管理端显示的确认结果来自最近一次有效心跳，容器本地 `/healthz` 的 `managementReady` 为 true 表示最近 90 秒内管理端已响应。
+
 只用接入码、未登记到管理端的私人中继可继续按以下方式安装和升级。
 
 ## 一键脚本

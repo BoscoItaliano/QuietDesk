@@ -212,13 +212,52 @@ for (const button of document.querySelectorAll("[data-copy]")) {
 for (const button of document.querySelectorAll("[data-open-enrollment]")) {
   const dialog = document.getElementById(button.dataset.openEnrollment);
   if (!(dialog instanceof HTMLDialogElement)) continue;
-  button.addEventListener("click", () => { button.focus(); dialog.showModal(); });
-  dialog.querySelector("[data-close-enrollment]").addEventListener("click", () => dialog.close());
+  const proxy = button.form?.elements.namedItem("managementProxy");
+  if (proxy) {
+    proxy.addEventListener("input", () => {
+      button.disabled = proxy.value !== proxy.defaultValue;
+      button.textContent = button.disabled ? "请先保存代理" : "生成迁移命令";
+    });
+  }
+  button.addEventListener("click", () => {
+    button.focus();
+    const form = dialog.querySelector("[data-node-enrollment]");
+    const migrate = form.elements.namedItem("migrate");
+    if (migrate) {
+      form.reset();
+      migrate.checked = !!button.dataset.relayId;
+      form.elements.namedItem("id").value = button.dataset.relayId || "";
+      form.elements.namedItem("name").value = button.dataset.relayName || "";
+      form.elements.namedItem("address").value = button.dataset.relayAddress || "";
+      migrate.dispatchEvent(new Event("change"));
+    }
+    dialog.showModal();
+  });
 }
 
 for (const form of document.querySelectorAll("[data-node-enrollment]")) {
+  const dialog = form.closest("dialog");
+  dialog.querySelector("[data-close-enrollment]").addEventListener("click", () => dialog.close());
+  const migrate = form.elements.namedItem("migrate");
+  if (migrate) {
+    migrate.addEventListener("change", () => {
+      form.querySelector("[data-relay-proxy]").hidden = migrate.checked;
+      form.elements.namedItem("managementProxy").disabled = migrate.checked;
+      form.querySelector("[data-migration-proxy]").hidden = !migrate.checked;
+    });
+  }
+  let revision = 0;
+  const invalidate = () => {
+    revision++;
+    form.querySelector("[data-enrollment-result]").hidden = true;
+    form.querySelector("[data-enrollment-command]").value = "";
+    form.querySelector("[data-enrollment-status]").textContent = "";
+  };
+  form.addEventListener("input", invalidate);
+  dialog.addEventListener("close", invalidate);
   form.addEventListener("submit", async event => {
     event.preventDefault();
+    const requestRevision = ++revision;
     const button = form.querySelector('button[type="submit"]');
     const status = form.querySelector("[data-enrollment-status]");
     const result = form.querySelector("[data-enrollment-result]");
@@ -237,13 +276,15 @@ for (const form of document.querySelectorAll("[data-node-enrollment]")) {
       });
       if (!reply.ok) throw new Error("enrollment");
       const data = await reply.json();
+      if (requestRevision !== revision) return;
       command.value = data.command;
       result.hidden = false;
       status.textContent = migrating ? "迁移命令已生成。" : "安装命令已生成。";
     } catch {
+      if (requestRevision !== revision) return;
       status.textContent = migrating
         ? "无法生成迁移命令。请核对已登记的节点标识、TLS 地址和管理员会话。"
-        : "无法生成命令。请检查字段、管理员会话和已配置的 HTTPS 管理地址。";
+        : "无法生成命令。请检查节点地址、代理格式、管理员会话和 HTTPS 管理地址。";
     } finally {
       button.disabled = false;
     }

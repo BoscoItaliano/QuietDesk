@@ -1,7 +1,6 @@
 package server
 
 import (
-	"encoding/json"
 	"io"
 	"net/http"
 	"strconv"
@@ -39,13 +38,9 @@ func (s *Services) relayUsage(w http.ResponseWriter, r *http.Request) {
 
 func (s *Services) relayHeartbeat(w http.ResponseWriter, r *http.Request) {
 	identity, body, err := readRelayRequest(w, r, 1024)
-	var ack struct {
-		OK     bool            `json:"ok"`
-		Update json.RawMessage `json:"update,omitempty"`
-	}
-	ack.OK = true
+	var ack protocol.HeartbeatReply
 	if err == nil {
-		ack.Update, err = s.Relay.AcceptHeartbeat(r.Context(), identity, body)
+		ack, err = s.Relay.AcceptHeartbeat(r.Context(), identity, body)
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	s.reply(w, http.StatusOK, ack, err)

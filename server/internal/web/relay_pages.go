@@ -33,6 +33,32 @@ type relayRow struct {
 	DispatchVersion                    string
 }
 
+func (r relayRow) ProxyStatus() string {
+	switch {
+	case !r.UsageConfigured:
+		return "需要先配置用量密钥和 HTTPS 心跳"
+	case !r.Enabled:
+		return "节点已停用"
+	case !r.BeatFresh:
+		return "等待心跳确认。无法直连管理端时，请在宿主机执行迁移命令"
+	case r.Beat.ProxyRoute == "":
+		return "当前程序未报告代理能力，请先更新中继程序"
+	case r.Beat.ProxyIssue == "storage":
+		return "无法保存代理配置，请检查更新目录权限"
+	case r.Beat.ProxyIssue == "invalid":
+		return "节点拒绝了无效的代理地址"
+	case r.ManagementProxy != nil && protocol.ProxyRouteID(*r.ManagementProxy) != r.Beat.ProxyRoute:
+		if r.Beat.ProxyIssue == "unreachable" {
+			return "新线路试连失败，节点仍使用原线路，下次心跳会重试"
+		}
+		return "已保存，等待节点试连并确认"
+	case r.Beat.ProxyRoute == "direct":
+		return "节点已确认直连"
+	default:
+		return "节点已确认使用代理"
+	}
+}
+
 type relayPage struct {
 	Rows                []relayRow
 	Form                relay.Node
@@ -40,12 +66,13 @@ type relayPage struct {
 	KeyFile, CurrentKey string
 	UsageKey, UsageNode string
 	LogNode             string
+	ProxyNode           string
 	Catalog             *relay.UpdateCatalogStatus
 	PlatformRelayList   bool
 	ClientRouteSwitch   bool
 }
 
-func (w *Web) relayRows(ctx context.Context, currentKey string) ([]relayRow, error) {
+func (w *Web) relayRows(ctx context.Context, currentKey string, super bool) ([]relayRow, error) {
 	nodes, err := w.Relay.List(ctx)
 	if err != nil {
 		return nil, err
@@ -69,11 +96,14 @@ func (w *Web) relayRows(ctx context.Context, currentKey string) ([]relayRow, err
 			urlArgument := "'" + strings.ReplaceAll(origin+protocol.UsagePath, "'", "'\\''") + "'"
 			command += " --usage-url " + urlArgument + " --usage-key-file /path/usage-key.txt --update-dir /var/lib/quietdesk-relay/updates"
 		}
+		if super && node.UsageConfigured && strings.HasPrefix(origin, "https://") && node.ManagementProxy != nil {
+			command += " --management-proxy " + quoteNodeArg(proxyArgument(node.ManagementProxy))
+		}
 		row := relayRow{Node: node, State: node.State(now), BeatFresh: node.Beat.Fresh(now), CheckCurrentKey: node.Enabled && currentKey != "" && node.Health.SignerKID != currentKey,
 			Command: command, Usage: usage, Version: node.Health.Version, VersionSource: "TLS 探测", VersionAt: node.Health.CheckedAt}
-		if _, ok := nodeEnrollmentInput("relay", node.ID, node.Name, node.Address); ok && wire.ValidServerURL(origin, false) && node.CertSHA256 != nil {
+		if _, ok := nodeEnrollmentInput("relay", node.ID, node.Name, node.Address); super && ok && wire.ValidServerURL(origin, false) && node.CertSHA256 != nil {
 			if port, _ := strconv.Atoi(endpoint.Port()); port < 65535 {
-				row.ProbeRepairCommand = repairProbeCommand(origin, node.ID, node.Address)
+				row.ProbeRepairCommand = repairProbeCommand(origin, node.ID, node.Address, node.ManagementProxy)
 			}
 		}
 		if node.Beat.RelayVersion != "" && (row.Version == "" || node.Beat.At >= row.VersionAt) {
@@ -164,6 +194,17 @@ func (w *Web) relays(response http.ResponseWriter, request *http.Request, sessio
 			} else {
 				page.Message = "已暂停向该节点下发新的更新。"
 			}
+		case "management-proxy":
+			if len(request.PostForm["managementProxy"]) != 1 {
+				err = badInput("请输入代理地址，或清空地址改为直连")
+				break
+			}
+			err = w.Relay.SetManagementProxy(ctx, id, collected(request, "managementProxy"))
+			if errors.Is(err, protocol.ErrManagementProxy) {
+				err = badInput("请填写带端口的 HTTP、HTTPS 或 SOCKS5 地址。不能包含账号、密码、路径或参数。")
+			}
+			data.ProxyNode = id
+			page.Message = "已保存此节点的出站设置。请查看节点心跳确认结果。"
 		case "save":
 			node := relay.Node{ID: id, Name: collected(request, "name"), Address: collected(request, "address"), Region: collected(request, "region"), Enabled: request.PostForm.Has("enabled")}
 			if pin := collected(request, "certSHA256"); pin != "" {
@@ -237,7 +278,7 @@ func (w *Web) relays(response http.ResponseWriter, request *http.Request, sessio
 		}
 		data.KeyFile = content.String()
 	}
-	data.Rows, err = w.relayRows(ctx, data.CurrentKey)
+	data.Rows, err = w.relayRows(ctx, data.CurrentKey, data.Super)
 	if err != nil {
 		w.fail(response, request, session, err)
 		return

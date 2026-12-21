@@ -31,6 +31,7 @@ func main() {
 	ticketIssuer := flag.String("ticket-issuer", "", "32-character account service server ID")
 	nodeID := flag.String("node-id", "", "relay node ID used by the account service")
 	usageURL := flag.String("usage-url", "", "HTTPS account service relay usage endpoint")
+	managementProxy := flag.String("management-proxy", os.Getenv("QUIETDESK_RELAY_MANAGEMENT_PROXY"), "bootstrap proxy for management HTTPS only (HTTP, HTTPS, SOCKS5 or direct)")
 	usageKeyFile := flag.String("usage-key-file", "", "private file containing the 256-bit hexadecimal usage key")
 	state := flag.String("state", "relay-state/state.json", "private durable device ownership state")
 	health := flag.String("health", "127.0.0.1:9091", "loopback HTTP health address; empty disables")
@@ -62,7 +63,7 @@ func main() {
 		}
 	}
 	if err == nil {
-		err = run(*listen, *certificate, *privateKey, *accessFile, *ticketFile, *ticketIssuer, *nodeID, *usageURL, *usageKeyFile,
+		err = run(*listen, *certificate, *privateKey, *accessFile, *ticketFile, *ticketIssuer, *nodeID, *usageURL, *managementProxy, *usageKeyFile,
 			*state, *health, *maxConnections, *maxDevices, *check, updates)
 	}
 	if errors.Is(err, errUpdateRestart) {
@@ -75,7 +76,7 @@ func main() {
 
 }
 
-func run(address, certificate, privateKey, accessFile, ticketFile, ticketIssuer, nodeID, usageURL, usageKeyFile, state, health string, maxConnections, maxDevices int, check bool, updates *relay.NodeUpdates) error {
+func run(address, certificate, privateKey, accessFile, ticketFile, ticketIssuer, nodeID, usageURL, managementProxy, usageKeyFile, state, health string, maxConnections, maxDevices int, check bool, updates *relay.NodeUpdates) error {
 	if certificate == "" || privateKey == "" {
 		return fmt.Errorf("cert and key are required")
 	}
@@ -124,7 +125,8 @@ func run(address, certificate, privateKey, accessFile, ticketFile, ticketIssuer,
 	server, err := relay.NewServer(relay.Config{
 		AccessKey: access, TicketKeys: keys, TicketIssuer: ticketIssuer, NodeID: nodeID,
 		StatePath: state, MaxConnections: maxConnections, MaxDevices: maxDevices,
-		UsageURL: usageURL, UsageKey: usageKey, Updates: updates,
+		UsageURL: usageURL, ManagementProxy: managementProxy, ProxyEpoch: os.Getenv("QUIETDESK_RELAY_PROXY_EPOCH"),
+		UsageKey: usageKey, Updates: updates,
 	})
 	if err != nil {
 		return err

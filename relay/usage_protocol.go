@@ -57,6 +57,16 @@ type Heartbeat struct {
 	UpdateStatus           string `json:"updateStatus,omitempty"`
 	// UpdateDetail is the node's reason for a failed status, shown to the administrator only.
 	UpdateDetail string `json:"updateDetail,omitempty"`
+	// Non-empty only on nodes supporting manager-provided proxy changes.
+	ProxyRoute string `json:"proxyRoute,omitempty"`
+	ProxyIssue string `json:"proxyIssue,omitempty"`
+}
+
+// ManagementProxy is omitted for older peers. An explicit empty value selects direct HTTPS.
+type HeartbeatReply struct {
+	OK              bool            `json:"ok"`
+	Update          json.RawMessage `json:"update,omitempty"`
+	ManagementProxy *string         `json:"managementProxy,omitempty"`
 }
 
 const heartbeatMaxCount = 1 << 20
@@ -68,6 +78,16 @@ func DecodeHeartbeat(body []byte) (Heartbeat, error) {
 		beat.SlotCapacity < 0 || beat.SlotCapacity > 65536 || beat.SlotsUsed < 0 || beat.SlotsUsed > beat.SlotCapacity ||
 		beat.PendingTunnels < 0 || beat.PendingTunnels > heartbeatMaxCount ||
 		beat.Devices < 0 || beat.Devices > heartbeatMaxCount || beat.Tunnels < 0 || beat.Tunnels > heartbeatMaxCount {
+		return Heartbeat{}, ErrUsageFormat
+	}
+	if beat.ProxyRoute != "" && beat.ProxyRoute != "direct" {
+		if _, err := hex.DecodeString(beat.ProxyRoute); len(beat.ProxyRoute) != 32 || err != nil {
+			return Heartbeat{}, ErrUsageFormat
+		}
+	}
+	switch beat.ProxyIssue {
+	case "", "invalid", "unreachable", "storage":
+	default:
 		return Heartbeat{}, ErrUsageFormat
 	}
 	return beat, nil

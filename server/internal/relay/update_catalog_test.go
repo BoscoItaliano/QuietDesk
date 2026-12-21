@@ -172,11 +172,11 @@ func TestNodeUpdateUsesSignedHeartbeatAndServesOnlyOfferedArchitecture(t *testin
 	beat := protocol.Heartbeat{Version: 1, Boot: boot}
 	beatRequest := func() json.RawMessage {
 		data, _ := json.Marshal(beat)
-		offer, err := svc.AcceptHeartbeat(context.Background(), sign("QuietDesk relay heartbeat v1", data), data)
+		reply, err := svc.AcceptHeartbeat(context.Background(), sign("QuietDesk relay heartbeat v1", data), data)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return offer
+		return reply.Update
 	}
 	if offer := beatRequest(); len(offer) != 0 {
 		t.Fatal("legacy node received a new payload")

@@ -75,7 +75,7 @@ func TestManagedRelayUpdateOnlyDownloadsFromManager(t *testing.T) {
 				t.Error("heartbeat missing current version, capabilities or auth")
 			}
 			acknowledgements = append(acknowledgements, beat.UpdateStatus)
-			json.NewEncoder(w).Encode(reportAck{OK: true, Update: envelope})
+			json.NewEncoder(w).Encode(HeartbeatReply{OK: true, Update: envelope})
 		case UpdateDownloadPath:
 			var request struct {
 				SHA256 string `json:"sha256"`

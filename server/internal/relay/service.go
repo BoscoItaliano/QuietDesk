@@ -65,6 +65,8 @@ type Beat struct {
 	ManagedUpdate          bool   `json:"managedUpdate,omitempty"`
 	UpdateStatus           string `json:"updateStatus,omitempty"`
 	UpdateDetail           string `json:"updateDetail,omitempty"`
+	ProxyRoute             string `json:"proxyRoute,omitempty"`
+	ProxyIssue             string `json:"proxyIssue,omitempty"`
 }
 
 func (b Beat) Fresh(now time.Time) bool { return b.At > now.Add(-heartbeatLifetime).Unix() }
@@ -87,6 +89,7 @@ type Node struct {
 	UsageConfigured           bool
 	AutoUpdate                bool
 	ManualUpdateVersion       string
+	ManagementProxy           *string `json:"-"`
 }
 
 type Service struct {
@@ -123,14 +126,14 @@ func (s *Service) TicketKeys(ctx context.Context) ([]wire.SigningKey, error) {
 	return tickets, err
 }
 
-const nodeFields = `id,name,address,region,cert_sha256,enabled,health_json,heartbeat_json,usage_key_ciphertext IS NOT NULL,auto_update,manual_update_version`
+const nodeFields = `id,name,address,region,cert_sha256,enabled,health_json,heartbeat_json,usage_key_ciphertext IS NOT NULL,auto_update,manual_update_version,management_proxy`
 
 type scanner interface{ Scan(...any) error }
 
 func readNode(row scanner) (Node, error) {
 	var node Node
 	var raw, beat []byte
-	if err := row.Scan(&node.ID, &node.Name, &node.Address, &node.Region, &node.CertSHA256, &node.Enabled, &raw, &beat, &node.UsageConfigured, &node.AutoUpdate, &node.ManualUpdateVersion); err != nil {
+	if err := row.Scan(&node.ID, &node.Name, &node.Address, &node.Region, &node.CertSHA256, &node.Enabled, &raw, &beat, &node.UsageConfigured, &node.AutoUpdate, &node.ManualUpdateVersion, &node.ManagementProxy); err != nil {
 		return node, err
 	}
 	if err := json.Unmarshal(beat, &node.Beat); err != nil {
@@ -326,6 +329,22 @@ func (s *Service) SetEnabled(ctx context.Context, id string, enabled bool) error
 		}
 		return (audit.Log{Clock: s.Ring.Clock}).Write(ctx, tx, audit.Entry{ActorKind: "service", ActorID: s.ServerID,
 			Action: "relay.enabled", Target: changed, Detail: map[string]any{"enabled": enabled}})
+	})
+}
+
+// A proxy-only change must not invalidate probe results, live tickets or a pending update.
+func (s *Service) SetManagementProxy(ctx context.Context, id, address string) error {
+	address, err := protocol.NormalizeManagementProxy(address)
+	if err != nil {
+		return err
+	}
+	return store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
+		var changed string
+		if err := tx.QueryRowContext(ctx, "UPDATE relay_nodes SET management_proxy=? WHERE id=? RETURNING id", address, id).Scan(&changed); err != nil {
+			return err
+		}
+		return (audit.Log{Clock: s.Ring.Clock}).Write(ctx, tx, audit.Entry{ActorKind: "service", ActorID: s.ServerID,
+			Action: "relay.management-proxy", Target: changed, Detail: map[string]any{"enabled": address != ""}})
 	})
 }
 

@@ -22,6 +22,7 @@ services:
     restart: unless-stopped
     environment:
       QUIETDESK_RELAY_USAGE_URL: ${QUIETDESK_RELAY_USAGE_URL:-}
+      QUIETDESK_RELAY_MANAGEMENT_PROXY: ${QUIETDESK_RELAY_MANAGEMENT_PROXY:-}
     ports:
       - "${QUIETDESK_RELAY_PORT:-7443}:7443/tcp"
       - "${QUIETDESK_RELAY_PORT:-7443}:7443/udp"

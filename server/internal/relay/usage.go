@@ -165,8 +165,8 @@ func (s *Service) admit(ctx context.Context, tx *sql.Tx, identity protocol.Usage
 }
 
 // AcceptHeartbeat records the authenticated report before issuing an offer under the node's current policy.
-func (s *Service) AcceptHeartbeat(ctx context.Context, identity protocol.UsageAuth, body []byte) (json.RawMessage, error) {
-	var offer json.RawMessage
+func (s *Service) AcceptHeartbeat(ctx context.Context, identity protocol.UsageAuth, body []byte) (protocol.HeartbeatReply, error) {
+	var reply protocol.HeartbeatReply
 	var note string
 	err := store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
 		var beat protocol.Heartbeat
@@ -179,14 +179,16 @@ func (s *Service) AcceptHeartbeat(ctx context.Context, identity protocol.UsageAu
 		state := Beat{At: s.Ring.Clock.Now().Unix(), Devices: beat.Devices, Tunnels: beat.Tunnels, Draining: beat.Draining,
 			SlotsUsed: beat.SlotsUsed, SlotCapacity: beat.SlotCapacity, SlotRejections: beat.SlotRejections, PendingTunnels: beat.PendingTunnels,
 			ForwardedDatagramBytes: beat.ForwardedDatagramBytes, RateLimitedDatagrams: beat.RateLimitedDatagrams,
-			RelayVersion: beat.RelayVersion, Platform: beat.Platform, ManagedUpdate: beat.ManagedUpdate, UpdateStatus: beat.UpdateStatus, UpdateDetail: beat.UpdateDetail}
+			RelayVersion: beat.RelayVersion, Platform: beat.Platform, ManagedUpdate: beat.ManagedUpdate, UpdateStatus: beat.UpdateStatus, UpdateDetail: beat.UpdateDetail,
+			ProxyRoute: beat.ProxyRoute, ProxyIssue: beat.ProxyIssue}
 		raw, err := json.Marshal(state)
 		if err != nil {
 			return err
 		}
 		var enabled, automatic bool
 		var target string
-		if err := tx.QueryRowContext(ctx, "UPDATE relay_nodes SET heartbeat_json=? WHERE id=? RETURNING enabled,auto_update,manual_update_version", string(raw), identity.Node).Scan(&enabled, &automatic, &target); err != nil {
+		var proxy *string
+		if err := tx.QueryRowContext(ctx, "UPDATE relay_nodes SET heartbeat_json=? WHERE id=? RETURNING enabled,auto_update,manual_update_version,management_proxy", string(raw), identity.Node).Scan(&enabled, &automatic, &target, &proxy); err != nil {
 			return err
 		}
 		// Download and staging are not installation. Wait for the new worker's signed heartbeat.
@@ -197,15 +199,19 @@ func (s *Service) AcceptHeartbeat(ctx context.Context, identity protocol.UsageAu
 			target = ""
 		}
 		if enabled && (automatic || target != "") && s.Updates != nil {
-			offer = s.Updates.offer(state, automatic, target)
+			reply.Update = s.Updates.offer(state, automatic, target)
 		}
-		note = beatSummary(state) + "；" + s.Updates.decision(state, enabled, automatic, target, len(offer) != 0)
+		if enabled && !state.Draining && state.ProxyRoute != "" {
+			reply.ManagementProxy = proxy
+		}
+		note = beatSummary(state) + "；" + s.Updates.decision(state, enabled, automatic, target, len(reply.Update) != 0)
 		return nil
 	})
 	if err == nil {
+		reply.OK = true
 		s.Log.state(identity.Node, note)
 	}
-	return offer, err
+	return reply, err
 }
 
 func (s *Service) OpenNodeUpdate(ctx context.Context, identity protocol.UsageAuth, body []byte) (file *os.File, size int64, err error) {

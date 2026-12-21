@@ -45,6 +45,8 @@ type Config struct {
 	// DatagramReadyTimeout bounds the wait for a host's first authenticated datagram.
 	DatagramReadyTimeout time.Duration
 	UsageURL             string
+	ManagementProxy      string
+	ProxyEpoch           string
 	UsageKey             []byte
 	Updates              *NodeUpdates
 	ticketNow            func() time.Time
@@ -52,6 +54,7 @@ type Config struct {
 }
 
 type Snapshot struct {
+	ManagementReady        bool    `json:"managementReady,omitempty"`
 	SlotsUsed              int     `json:"slotsUsed"`
 	SlotCapacity           int     `json:"slotCapacity"`
 	SlotRejections         uint64  `json:"slotRejections"`
@@ -451,6 +454,9 @@ func (s *Server) Snapshot() Snapshot {
 		ActiveTunnels: s.activeTunnels, DatagramSessions: len(s.datagrams), ForwardedDatagramBytes: s.forwarded.Load(),
 		RejectedDatagrams: s.rejected.Load(), AssistedLeases: assisted,
 		RateLimitedDatagrams: s.rateDropped.Load(),
+	}
+	if s.reporter != nil {
+		snapshot.ManagementReady = s.reporter.lastHeartbeat.Load() > time.Now().Add(-3*heartbeatInterval).Unix()
 	}
 	if len(s.cfg.TicketKeys) != 0 {
 		accepted, rejected := s.acceptedTickets.Load(), s.rejectedTickets.Load()

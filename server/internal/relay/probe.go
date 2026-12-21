@@ -37,6 +37,13 @@ func (s *Service) Enroll(ctx context.Context, node Node) (string, error) {
 	if err != nil || node.CertSHA256 == nil {
 		return "", ErrInvalidNode
 	}
+	if node.ManagementProxy != nil {
+		proxy, err := protocol.NormalizeManagementProxy(*node.ManagementProxy)
+		if err != nil {
+			return "", err
+		}
+		node.ManagementProxy = &proxy
+	}
 	health, err := s.probe(ctx, node)
 	if err != nil {
 		return "", err
@@ -48,8 +55,8 @@ func (s *Service) Enroll(ctx context.Context, node Node) (string, error) {
 	}
 	var usageKey string
 	err = s.changeNode(ctx, node.ID, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO relay_nodes(id,name,address,region,cert_sha256,enabled,health_json)
-			VALUES(?,?,?,?,?,1,?)`, node.ID, node.Name, node.Address, node.Region, node.CertSHA256, string(raw)); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO relay_nodes(id,name,address,region,cert_sha256,enabled,health_json,management_proxy)
+			VALUES(?,?,?,?,?,1,?,?)`, node.ID, node.Name, node.Address, node.Region, node.CertSHA256, string(raw), node.ManagementProxy); err != nil {
 			return err
 		}
 		usageKey, err = s.provisionUsage(ctx, tx, node.ID)

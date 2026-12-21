@@ -23,6 +23,9 @@
 <label>节点标识（新节点可留空）<input name="id" pattern="r[a-z0-9]{1,15}" placeholder="新节点可自动生成"></label>
 <label>节点名称<input name="name" maxlength="64" required></label>
 <label>TLS 地址<input name="address" maxlength="512" placeholder="tls://203.0.113.10:7443 或 tls://relay.example.com:7443" required></label>
+<label class="span-all" data-relay-proxy>管理端出站代理（选填）<input type="url" name="managementProxy" maxlength="320" placeholder="http://proxy.example.com:3128" autocomplete="off" spellcheck="false">
+<small>支持 HTTP、HTTPS 和 SOCKS5，需填写端口，不含账号密码。安装脚本和中继访问管理端时使用此代理。</small></label>
+<p class="foot-note span-all" data-migration-proxy hidden>迁移命令使用此节点已保存的出站设置。请先在节点详情中保存代理，再复制命令到原宿主机执行。</p>
 {{template "node-enrollment-command" "relay"}}
 </form></dialog>
 {{end}}

@@ -242,7 +242,7 @@ func TestRelayUsageWebShowsSecretOnceAndAccountOverrides(t *testing.T) {
 	}
 }
 
-func postHeartbeat(t *testing.T, f *fixture, node, label string, beat protocol.Heartbeat, nonce string, key []byte, expected int) {
+func postHeartbeat(t *testing.T, f *fixture, node, label string, beat protocol.Heartbeat, nonce string, key []byte, expected int) protocol.HeartbeatReply {
 	t.Helper()
 	body, err := json.Marshal(beat)
 	if err != nil {
@@ -269,6 +269,13 @@ func postHeartbeat(t *testing.T, f *fixture, node, label string, beat protocol.H
 	if response.StatusCode != expected {
 		t.Fatalf("heartbeat returned %d, expected %d", response.StatusCode, expected)
 	}
+	var reply protocol.HeartbeatReply
+	if expected == http.StatusOK {
+		if err := json.NewDecoder(response.Body).Decode(&reply); err != nil || !reply.OK {
+			t.Fatal("expected a valid heartbeat acknowledgment")
+		}
+	}
+	return reply
 }
 
 func TestRelayHeartbeatSteersNewHostsByLoadAndShutdown(t *testing.T) {

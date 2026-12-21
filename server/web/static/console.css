@@ -2348,8 +2348,18 @@ details[open] > summary .monitor-name::before {
 .monitor-detail pre {
   background: var(--card);
 }
+.relay-proxy {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: center;
+  gap: 8px 24px;
+  border-top: 1px solid var(--border);
+  padding-top: 16px;
+}
 @container monitor (width < 840px) {
-  .monitor-detail {
+  .monitor-detail,
+  .relay-proxy {
     grid-template-columns: 1fr;
   }
   .monitor-readings {
