@@ -50,6 +50,7 @@ pub const MAX_DATAGRAM: usize = 1 + crate::media::fragment::MAX_RECORD_BYTES;
 const WIRE_LIMIT: usize = 2048;
 const LINK_MTU: u32 = 1200;
 const QUEUE: usize = 1024;
+const CONTROL_BACKLOG: usize = 32;
 const AUDIO_BACKLOG: usize = 5;
 const HANDSHAKE: Duration = Duration::from_secs(2);
 const MAX_CANDIDATES: usize = 4;
@@ -97,11 +98,13 @@ impl DatagramTransport {
 #[derive(Clone)]
 pub(crate) struct DatagramSender {
     outgoing: mpsc::Sender<Box<[u8]>>,
+    control: mpsc::Sender<Box<[u8]>>,
     audio: mpsc::Sender<Box<[u8]>>,
     ready: Arc<AtomicBool>,
 }
 
 struct OutgoingDatagrams {
+    control: mpsc::Receiver<Box<[u8]>>,
     audio: mpsc::Receiver<Box<[u8]>>,
     other: mpsc::Receiver<Box<[u8]>>,
 }
@@ -110,6 +113,7 @@ impl OutgoingDatagrams {
     async fn recv(&mut self) -> Option<Box<[u8]>> {
         tokio::select! {
             biased;
+            packet = self.control.recv() => packet,
             packet = self.audio.recv() => packet,
             packet = self.other.recv() => packet,
         }
@@ -118,9 +122,10 @@ impl OutgoingDatagrams {
 
 impl DatagramSender {
     fn channel(ready: Arc<AtomicBool>) -> (Self, OutgoingDatagrams) {
+        let (control, control_rx) = mpsc::channel(CONTROL_BACKLOG);
         let (audio, audio_rx) = mpsc::channel(AUDIO_BACKLOG);
         let (outgoing, other_rx) = mpsc::channel(QUEUE - AUDIO_BACKLOG);
-        (Self { outgoing, audio, ready }, OutgoingDatagrams { audio: audio_rx, other: other_rx })
+        (Self { outgoing, control, audio, ready }, OutgoingDatagrams { control: control_rx, audio: audio_rx, other: other_rx })
     }
 
     pub(crate) fn authenticated(&self) -> bool {
@@ -133,7 +138,11 @@ impl DatagramSender {
             return false;
         }
         // Audio gets five 20 ms slots within the existing datagram budget.
-        let destination = if data[0] == crate::audio::DATAGRAM_KIND { &self.audio } else { &self.outgoing };
+        let destination = match data[0] {
+            1 | 2 | 4 | 11 | 12 | 13 => &self.control,
+            crate::audio::DATAGRAM_KIND => &self.audio,
+            _ => &self.outgoing,
+        };
         destination.try_send(data.into_boxed_slice()).is_ok()
     }
 }
@@ -176,6 +185,26 @@ pub(crate) fn observed_host(local: SocketAddr, key: [u8; 32], id: Uuid, observer
 // Size both ends of the relay bridge as well as direct DTLS. Kernel caps vary
 // by host, so a rejected request must never make the path unavailable.
 pub(crate) fn tune_media_socket(socket: socket2::SockRef<'_>) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{SIO_UDP_CONNRESET, WSAIoctl};
+        let disabled = 0u32;
+        let mut returned = 0;
+        unsafe {
+            WSAIoctl(
+                socket.as_raw_socket() as usize,
+                SIO_UDP_CONNRESET,
+                std::ptr::addr_of!(disabled).cast(),
+                4,
+                std::ptr::null_mut(),
+                0,
+                &mut returned,
+                std::ptr::null_mut(),
+                None,
+            );
+        }
+    }
     const TARGET: usize = 2 * 1024 * 1024;
     for (current, set_size) in [
         (socket.recv_buffer_size(), socket2::Socket::set_recv_buffer_size as fn(&socket2::Socket, usize) -> io::Result<()>),
@@ -439,6 +468,14 @@ async fn flush_flight<S: PacketSocket>(socket: &S, addr: SocketAddr, flight: &mu
     while let Some(packet) = flight.pop_front() {
         match timeout_at(deadline, socket.send_to(&packet, addr)).await {
             Ok(Ok(len)) if len == packet.len() => {}
+            Ok(Err(error))
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
             Ok(_) => return None,
             Err(_) => {
                 // Treat send backpressure past the 20 ms bound as packet loss; DTLS timers and media NACK/FEC recover.
