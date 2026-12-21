@@ -171,26 +171,54 @@ struct HardwareVideo {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     flush_cpu_upload: bool,
+    pool: Vec<ID3D11Texture2D>,
+    pool_index: usize,
+    pool_format: Option<((u32, u32), bool)>,
 }
 
 impl HardwareVideo {
+    const TEXTURE_POOL_SIZE: usize = HardwareEncoder::MAX_IN_FLIGHT + 2;
+
     fn new(device: &ID3D11Device, width: u32, height: u32, settings: StreamSettings, codec: VideoCodec, main10_pq: bool) -> Result<Self> {
         let context = unsafe { device.GetImmediateContext() }.map_err(failed("读取硬件编码设备上下文"))?;
         let adapter = unsafe { device.cast::<IDXGIDevice>().and_then(|device| device.GetAdapter()).and_then(|adapter| adapter.GetDesc()) }
             .map_err(failed("读取硬件编码显卡"))?;
         let encoder = HardwareEncoder::new(width, height, settings, device, codec, main10_pq)?;
-        Ok(Self { encoder, device: device.clone(), context, flush_cpu_upload: adapter.VendorId == 0x10de })
+        Ok(Self {
+            encoder,
+            device: device.clone(),
+            context,
+            flush_cpu_upload: adapter.VendorId == 0x10de,
+            pool: Vec::with_capacity(Self::TEXTURE_POOL_SIZE),
+            pool_index: 0,
+            pool_format: None,
+        })
     }
 
     fn submit(&mut self, picture: &PictureConversion) -> Result<bool> {
+        if !self.encoder.can_submit() {
+            return Ok(false);
+        }
         let pq = self.encoder.main10_pq;
-        let pixels = if pq { &picture.p010 } else { &picture.nv12 };
-        let texture = encoder_texture(&self.device, picture.size, (!picture.gpu_picture).then_some(pixels), pq)?;
         if picture.gpu_picture {
-            // The transform may still own the submitted texture at the next desktop update.
             let scaled = picture.gpu.as_ref().ok_or_else(|| DeskError::platform("GPU 画面已失效"))?.texture();
-            unsafe { self.context.CopyResource(&texture, scaled) };
-        } else if self.flush_cpu_upload {
+            if self.pool_format != Some((picture.size, pq)) {
+                self.pool.clear();
+                self.pool_index = 0;
+                self.pool_format = Some((picture.size, pq));
+            }
+            // Rotate beyond the in-flight window so consecutive samples use distinct surfaces.
+            if self.pool.len() < Self::TEXTURE_POOL_SIZE {
+                self.pool.push(encoder_texture(&self.device, picture.size, None, pq)?);
+            }
+            let texture = &self.pool[self.pool_index];
+            self.pool_index = (self.pool_index + 1) % Self::TEXTURE_POOL_SIZE;
+            unsafe { self.context.CopyResource(texture, scaled) };
+            return self.encoder.submit(texture);
+        }
+        let pixels = if pq { &picture.p010 } else { &picture.nv12 };
+        let texture = encoder_texture(&self.device, picture.size, Some(pixels), pq)?;
+        if self.flush_cpu_upload {
             // The NVIDIA transform can access a CPU-initialized texture before its upload is submitted.
             unsafe { self.context.Flush() };
         }
@@ -267,7 +295,7 @@ impl Stream {
 
     fn video_wait(&self, now: Instant) -> Duration {
         let wait =
-            if self.can_capture() { self.cadence.wait(now).min(self.refinement.next_wait(now).unwrap_or(Duration::MAX)) } else { Duration::from_millis(2) };
+            if self.can_capture() { self.cadence.wait(now).min(self.refinement.next_wait(now).unwrap_or(Duration::MAX)) } else { Duration::from_millis(1) };
         self.limit_encoder_wait(wait)
     }
 
@@ -275,7 +303,7 @@ impl Stream {
         if let Encoder::Hardware(hardware) = &self.encoder
             && (hardware.encoder.pending() != 0 || !hardware.encoder.can_submit())
         {
-            wait = wait.min(Duration::from_millis(2));
+            wait = wait.min(Duration::from_millis(1));
         }
         wait
     }

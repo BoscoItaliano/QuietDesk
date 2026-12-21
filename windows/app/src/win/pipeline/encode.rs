@@ -183,6 +183,7 @@ impl Stream {
                     Ok(true) => {
                         stats.encoded(start.elapsed(), !changed, self.picture.gpu_picture);
                         self.fed += 1;
+                        return self.poll(frames, hardware);
                     }
                     Ok(false) => {}
                     Err(error) => {

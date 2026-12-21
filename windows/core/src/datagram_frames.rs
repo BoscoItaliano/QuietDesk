@@ -57,7 +57,7 @@ pub(crate) struct DatagramFrames {
 impl DatagramFrames {
     fn pacing_limits(megabits: i64) -> (f64, f64) {
         let rate = (megabits.max(1) as f64 * 1.25).min(200.0) * 125_000.0;
-        let burst = (rate * 0.008).clamp(((MAX_RECORD_BYTES + 1) * 4) as f64, 32_768.0);
+        let burst = (rate * 0.008).clamp(((MAX_RECORD_BYTES + 1) * 4) as f64, 65_536.0);
         (rate, burst)
     }
 
@@ -292,6 +292,14 @@ mod tests {
     use crate::media::FragmentRange;
     use crate::video::{EncodedFrame, VideoPacket};
     use uuid::Uuid;
+
+    #[test]
+    fn pacing_keeps_small_bursts_and_caps_high_rates_at_64_kib() {
+        assert_eq!(DatagramFrames::pacing_limits(20).1, 25_000.0);
+        assert_eq!(DatagramFrames::pacing_limits(40).1, 50_000.0);
+        assert_eq!(DatagramFrames::pacing_limits(60).1, 65_536.0);
+        assert_eq!(DatagramFrames::pacing_limits(100).1, 65_536.0);
+    }
 
     #[test]
     fn bitrate_change_paces_new_frames_without_delaying_already_queued_originals() {

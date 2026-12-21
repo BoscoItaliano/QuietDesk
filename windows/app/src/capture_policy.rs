@@ -3,6 +3,11 @@
 use quietdesk_core::messages::StreamSettings;
 use std::time::{Duration, Instant};
 
+pub(crate) fn hardware_quality_vs_speed(width: u32, height: u32, rate: u32) -> u32 {
+    let pixels_per_sec = (u64::from(width) * u64::from(height)).saturating_mul(u64::from(rate));
+    if pixels_per_sec > 1920 * 1080 * 60 { 33 } else { 50 }
+}
+
 /// Keep the requested native setting when a smaller edge yields the same pixels.
 pub(crate) fn encoder_candidates(settings: StreamSettings, source: (usize, usize)) -> Vec<((u32, u32), StreamSettings)> {
     let mut candidates = Vec::new();
@@ -141,6 +146,17 @@ impl StaticRefinement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hardware_speed_changes_above_full_hd_at_sixty_fps() {
+        assert_eq!(hardware_quality_vs_speed(1280, 720, 60), 50);
+        assert_eq!(hardware_quality_vs_speed(1920, 1080, 60), 50);
+        assert_eq!(hardware_quality_vs_speed(1920, 1080, 61), 33);
+        assert_eq!(hardware_quality_vs_speed(2560, 1440, 60), 33);
+        assert_eq!(hardware_quality_vs_speed(3840, 2160, 15), 50);
+        assert_eq!(hardware_quality_vs_speed(3840, 2160, 30), 33);
+        assert_eq!(hardware_quality_vs_speed(3840, 2160, 60), 33);
+    }
 
     #[test]
     fn encoder_sizes_keep_native_and_never_upscale_or_repeat() {

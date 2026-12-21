@@ -1,7 +1,7 @@
 //! The pixels of one display: desktop duplication where the system offers it, GDI otherwise.
 
 use super::displays::{self, Display};
-use super::host_cursor::{CursorIcon, cursor_info, location};
+use super::host_cursor::CursorIcon;
 use super::util::failed;
 use quietdesk_core::error::{DeskError, Result};
 use quietdesk_core::pixel::{PointerKind, PointerShape};
@@ -16,7 +16,6 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::*;
-use windows::Win32::UI::WindowsAndMessaging::{CURSOR_SHOWING, CURSORINFO};
 use windows::core::Interface;
 
 /// A pointer image and where its top-left corner is on the display.
@@ -184,8 +183,8 @@ impl Gdi {
     }
 }
 
-fn needs_cursorless_capture(independent: bool, dxgi_pointer: Option<POINT>, bounds: RECT, system_cursor: impl FnOnce() -> Option<CURSORINFO>) -> bool {
-    independent && dxgi_pointer.is_none() && system_cursor().is_some_and(|info| info.flags == CURSOR_SHOWING && location(info.ptScreenPos, bounds).0)
+fn should_copy_dxgi(acquired: bool, presented: bool, first: bool, frame_from_gdi: bool) -> bool {
+    acquired && (presented || first || frame_from_gdi)
 }
 
 /// A top-down 32-bit DIB selected into its own memory DC.
@@ -300,19 +299,31 @@ impl ScreenCapture {
 
     pub(super) fn for_cursor_mode(display: &Display, independent: bool) -> Result<Self> {
         let mut screen = Self::open_display(display)?;
-        if independent {
-            screen.set_cursor_mode(true)?;
-        }
+        screen.independent = independent;
         Ok(screen)
     }
 
-    /// A mode switch on a still desktop also needs a fresh surface.
     pub(super) fn set_cursor_mode(&mut self, independent: bool) -> Result<()> {
-        if !independent && matches!(self.source, Source::Gdi(_)) {
-            *self = Self::open_display(&self.display)?.ready()?;
-        } else {
-            self.grab_source(0, true, independent, &mut Duration::default())?;
-            self.independent = independent;
+        if self.independent == independent {
+            return Ok(());
+        }
+        match &self.source {
+            Source::Gdi(_) if !independent => {
+                *self = Self::open_display(&self.display)?.ready()?;
+            }
+            Source::Duplication(_) if !independent => {
+                self.disable_gpu_capture()?;
+                self.independent = false;
+                if !self.has_frame {
+                    self.grab_source(0, true, false, &mut Duration::default())?;
+                }
+            }
+            Source::Duplication(source) if !source.frame_from_gdi => self.independent = true,
+            _ => {
+                // Only GDI surfaces can retain a cursor painted by the previous mode.
+                self.grab_source(0, true, true, &mut Duration::default())?;
+                self.independent = true;
+            }
         }
         Ok(())
     }
@@ -586,9 +597,7 @@ impl ScreenCapture {
                         source.shape = image.filter(PointerShape::is_complete);
                     }
                 }
-                // An invisible hardware pointer can be hidden, on another output, or drawn into the surface.
-                let cursorless = needs_cursorless_capture(independent, source.position, self.display.bounds, || cursor_info().ok());
-                let copied = if acquired && !cursorless && (info.LastPresentTime != 0 || first || source.frame_from_gdi) {
+                let copied = if should_copy_dxgi(acquired, info.LastPresentTime != 0, first, source.frame_from_gdi) {
                     resource.and_then(|resource| resource.cast::<ID3D11Texture2D>().ok()).map(|texture| {
                         let mut incoming = D3D11_TEXTURE2D_DESC::default();
                         let mut staging = D3D11_TEXTURE2D_DESC::default();
@@ -626,7 +635,7 @@ impl ScreenCapture {
                 if acquired {
                     source.duplication.ReleaseFrame().map_err(failed("释放桌面画面"))?;
                 }
-                if cursorless || (refresh_surface && copied.is_none() && self.scrgb.is_empty()) {
+                if refresh_surface && copied.is_none() && self.scrgb.is_empty() {
                     let fallback = match &mut source.fallback {
                         Some(fallback) => fallback,
                         None => source.fallback.insert(Gdi::open(self.display.bounds)?),
@@ -681,19 +690,13 @@ impl ScreenCapture {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::UI::WindowsAndMessaging::{CURSOR_SUPPRESSED, CURSORINFO_FLAGS};
 
     #[test]
-    fn only_a_shown_cursor_on_the_shared_output_can_require_cursorless_capture() {
-        let bounds = RECT { left: -1600, top: -200, right: 0, bottom: 700 };
-        let inside = POINT { x: -10, y: 250 };
-        let check = |flags, point| needs_cursorless_capture(true, None, bounds, || Some(CURSORINFO { flags, ptScreenPos: point, ..Default::default() }));
-
-        assert!(check(CURSOR_SHOWING, inside));
-        assert!(!check(CURSOR_SHOWING, POINT { x: 0, ..inside }));
-        assert!(!check(CURSORINFO_FLAGS(0), inside));
-        assert!(!check(CURSOR_SUPPRESSED, inside));
-        assert!(!needs_cursorless_capture(true, None, bounds, || None));
-        assert!(!needs_cursorless_capture(true, Some(inside), bounds, || unreachable!("DXGI reported the hardware pointer")));
+    fn first_acquisition_after_gdi_restores_dxgi_even_on_pointer_only_updates() {
+        assert!(!should_copy_dxgi(false, false, true, true));
+        assert!(should_copy_dxgi(true, false, false, true));
+        assert!(!should_copy_dxgi(true, false, false, false));
+        assert!(should_copy_dxgi(true, true, false, false));
+        assert!(should_copy_dxgi(true, false, true, false));
     }
 }

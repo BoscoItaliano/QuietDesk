@@ -106,7 +106,7 @@ pub struct HardwareEncoder {
 }
 
 impl HardwareEncoder {
-    const MAX_IN_FLIGHT: usize = 2;
+    pub(in crate::win) const MAX_IN_FLIGHT: usize = 3;
     const STALL_LIMIT: Duration = Duration::from_millis(500);
 
     pub fn new(width: u32, height: u32, settings: StreamSettings, device: &ID3D11Device, codec: VideoCodec, main10_pq: bool) -> Result<Self> {
@@ -178,7 +178,11 @@ impl HardwareEncoder {
 
                 let control = transform.cast::<ICodecAPI>()?;
                 let configure_options = |after_types: bool| {
-                    let quality = [("quality vs speed", &CODECAPI_AVEncCommonQualityVsSpeed, VARIANT::from(75u32))];
+                    let quality = [(
+                        "quality vs speed",
+                        &CODECAPI_AVEncCommonQualityVsSpeed,
+                        VARIANT::from(crate::capture_policy::hardware_quality_vs_speed(width, height, rate)),
+                    )];
                     let cabac = (codec == VideoCodec::H264).then(|| ("CABAC", &CODECAPI_AVEncH264CABACEnable, VARIANT::from(true)));
                     for (label, name, value) in encoder_options(rate, bits)
                         .into_iter()

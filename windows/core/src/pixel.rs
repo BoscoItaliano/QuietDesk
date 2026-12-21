@@ -92,9 +92,15 @@ impl Nv12Converter {
         let (luma_plane, chroma_plane) = nv12.split_at_mut(width * height);
         // Bands hold whole pairs of rows, since each chroma row belongs to two luma rows.
         let band_rows = (height / worker_count(height)).div_ceil(2) * 2;
+        let bands = luma_plane.chunks_mut(band_rows * width).zip(chroma_plane.chunks_mut(band_rows / 2 * width)).enumerate();
+        if bands.len() == 1 {
+            return self.convert_band(bgra, stride, 0, luma_plane, chroma_plane);
+        }
+        #[cfg(windows)]
+        windows_pool::for_each(bands, |(band, (luma, chroma))| self.convert_band(bgra, stride, band * band_rows, luma, chroma));
+        #[cfg(not(windows))]
         thread::scope(|scope| {
-            let bands = luma_plane.chunks_mut(band_rows * width).zip(chroma_plane.chunks_mut(band_rows / 2 * width));
-            for (band, (luma_band, chroma_band)) in bands.enumerate() {
+            for (band, (luma_band, chroma_band)) in bands {
                 scope.spawn(move || self.convert_band(bgra, stride, band * band_rows, luma_band, chroma_band));
             }
         });
