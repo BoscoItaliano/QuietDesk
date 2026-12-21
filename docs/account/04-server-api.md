@@ -371,3 +371,9 @@
 | 举报 | 每账号滚动 24 小时 10 条已接受的举报 |
 
 注册身份额度使用与登记相同的用户名、邮箱规范化规则，在工作量证明通过后、查询账号或邮箱是否存在前合并检查。注册三个维度共用注册限流设置。找回密码来源额度使用登录来源限流设置，且与登录分别计数。设备码三个维度共用设备码限流设置，分别计数。
+
+## 平台中继节点可见性
+
+同时启用平台中继与节点可见性时，`/server/info` 返回 `features.platformRelayList: true`，登录设备的 `GET /api/v1/lines` 可返回 `platformRelays`，按 ID 升序最多 32 项。每项仅含 `id`、`name`、可选 `region` 和 `state`（`ready`、`disabled`、`unavailable`）。关闭、无节点或读取失败时省略列表。
+
+`POST /api/v1/relay/tickets` 的宿主请求可用 `avoidNodes` 硬排除最多 32 个不同的合法节点 ID，不能与 `node` 同用，不依赖可见性。主备候选和 `avoidNode` 的回退均遵守排除集合。全部排除返回 `relay_unavailable`，参数非法返回 `bad_request`。

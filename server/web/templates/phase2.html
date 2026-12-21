@@ -28,7 +28,7 @@
 </section>{{end}}
 <nav data-tabs class="section-jumps" aria-label="中继管理章节">
   <a href="#relay-nodes">中继节点</a>{{if $d.Super}}<a href="#edit-relay">{{if $d.Editing}}编辑中继{{else}}新增中继{{end}}</a>{{end}}
-  <a href="#relay-route-switch">切换线路</a>{{if $d.Super}}<a href="#relay-install">安装与迁移</a>{{end}}
+  <a href="#relay-route-switch">切换线路</a><a href="#relay-node-list">节点可见性</a>{{if $d.Super}}<a href="#relay-install">安装与迁移</a>{{end}}
   <a href="#relay-programs">程序更新</a><a href="#relay-keys">票据公钥</a>
 </nav>
 <section id="relay-nodes" data-tab-panel="default">
@@ -148,6 +148,13 @@
 <input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="route-switch-policy">
 <button type="submit" name="enabled" role="switch" aria-label="允许客户端切换线路" aria-checked="{{$d.ClientRouteSwitch}}" value="{{if $d.ClientRouteSwitch}}0{{else}}1{{end}}" class="btn btn-sm">{{if $d.ClientRouteSwitch}}已开启 · 点击关闭{{else}}已关闭 · 点击开启{{end}}</button>
 </form>{{else}}<span class="badge">{{if $d.ClientRouteSwitch}}已开启{{else}}已关闭{{end}}</span>{{end}}</div></section>
+<section class="panel" id="relay-node-list" data-tab-panel>
+<div class="panel-head"><div><h2>向用户显示平台中继节点</h2>
+<p class="panel-sub">开启后，已登录的客户端可在「账号线路」中看到平台中继节点的名称、区域和可用状态，并可在本机停用某个节点来排查线路。不显示节点地址和证书指纹。</p></div>
+{{if $d.Super}}<form method="post" class="inline">
+<input type="hidden" name="csrf" value="{{.CSRF}}"><input type="hidden" name="action" value="relay-list-policy">
+<button type="submit" name="enabled" role="switch" aria-label="向用户显示平台中继节点" aria-checked="{{$d.PlatformRelayList}}" value="{{if $d.PlatformRelayList}}0{{else}}1{{end}}" class="btn btn-sm">{{if $d.PlatformRelayList}}已开启 · 点击关闭{{else}}已关闭 · 点击开启{{end}}</button>
+</form>{{else}}<span class="badge">{{if $d.PlatformRelayList}}已开启{{else}}已关闭{{end}}</span>{{end}}</div></section>
 {{if $d.Super}}{{template "relay-docker-enrollment" .}}{{end}}
 <section class="panel" id="relay-programs" data-tab-panel>
 <div class="panel-head"><div><h2>中继程序更新</h2><p class="panel-sub">节点通过心跳获取已校验的程序，现有连接结束后安装。手动下发只针对选定版本，不改变自动下发设置。</p></div>

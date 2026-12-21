@@ -41,6 +41,7 @@ type relayPage struct {
 	UsageKey, UsageNode string
 	LogNode             string
 	Catalog             *relay.UpdateCatalogStatus
+	PlatformRelayList   bool
 	ClientRouteSwitch   bool
 }
 
@@ -90,24 +91,37 @@ func (w *Web) relays(response http.ResponseWriter, request *http.Request, sessio
 	if request.Method == http.MethodPost {
 		id, action := collected(request, "id"), request.PostForm.Get("action")
 		ctx = audit.WithOperator(ctx, session.Account.ID, w.ClientIP(request))
-		if action != "refresh-release" && action != "route-switch-policy" && !wire.ValidRelayNodeID(id) {
+		if action != "refresh-release" && action != "route-switch-policy" && action != "relay-list-policy" && !wire.ValidRelayNodeID(id) {
 			w.fail(response, request, session, badInput("请输入有效的中继节点标识"))
 			return
 		}
 		var err error
 		shouldCheck := false
 		switch action {
-		case "route-switch-policy":
+		case "route-switch-policy", "relay-list-policy":
+			list := action == "relay-list-policy"
+			audit := "relay.route-switch"
+			problem := "请选择是否允许切换线路"
+			page.Message = "已更新同账号远控的线路切换策略。"
+			if list {
+				audit = "relay.node-list"
+				problem = "请选择是否向用户显示平台中继节点"
+				page.Message = "已更新平台中继节点的用户可见性。"
+			}
 			value := request.PostForm.Get("enabled")
 			if value != "1" && value != "0" {
-				w.fail(response, request, session, badInput("请选择是否允许切换线路"))
+				w.fail(response, request, session, badInput(problem))
 				return
 			}
 			err = store.Transaction(ctx, w.DB, func(tx *sql.Tx) error {
 				var changed bool
 				if err := config.UpdateTx(ctx, tx, func(settings *config.Settings) error {
-					changed = settings.ClientRouteSwitch != (value == "1")
-					settings.ClientRouteSwitch = value == "1"
+					target := &settings.ClientRouteSwitch
+					if list {
+						target = &settings.PlatformRelayList
+					}
+					changed = *target != (value == "1")
+					*target = value == "1"
 					return nil
 				}); err != nil || !changed {
 					return err
@@ -115,9 +129,9 @@ func (w *Web) relays(response http.ResponseWriter, request *http.Request, sessio
 				if err := w.publishAccountPolicyChange(ctx, tx); err != nil {
 					return err
 				}
-				return w.record(ctx, tx, session, request, "relay.route-switch", value)
+				return w.record(ctx, tx, session, request, audit, value)
 			})
-			page.Message = "已更新同账号远控的线路切换策略。"
+
 		case "refresh-release":
 			if w.Relay.Updates == nil {
 				page.Problem = "管理端尚未配置中继程序更新源。"
@@ -208,6 +222,7 @@ func (w *Web) relays(response http.ResponseWriter, request *http.Request, sessio
 		w.fail(response, request, session, err)
 		return
 	}
+	data.PlatformRelayList = settings.PlatformRelayList
 	data.ClientRouteSwitch = settings.ClientRouteSwitch
 	keys, err := w.Relay.TicketKeys(ctx)
 	if err != nil {

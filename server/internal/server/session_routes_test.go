@@ -727,3 +727,57 @@ func TestRetiredRelayTargetsOnlyRegisteredHosts(t *testing.T) {
 		})
 	}
 }
+
+func TestPlatformRelayListAndHostExclusions(t *testing.T) {
+	f := newFixture(t, false)
+	f.now.Store(time.Now().Unix())
+	host, _ := sessionDevice(f, "avoidance")
+	for _, id := range []string{"rc", "rb", "ra"} {
+		platformRelay(t, f, id)
+	}
+	report := hostReport()
+	report.Relay = &wire.RelayPresence{Node: "ra", Online: true}
+	publishPresence(t, host, report)
+	get := func(soft string, avoid ...string) wire.RelayTicketResponse {
+		return signed[wire.RelayTicketResponse](t, host, http.MethodPost, "/relay/tickets", wire.RelayTicketRequest{Kind: wire.TicketHost, AvoidNode: soft, AvoidNodes: avoid}, http.StatusOK)
+	}
+	if get("").Node != "ra" || get("rb", "ra").Node != "rc" || get("rc", "ra", "rb").Node != "rc" {
+		t.Fatal("unexpected host selection")
+	}
+	if r := get("", "ra", "rb"); r.Node != "rc" || r.Alternative != nil {
+		t.Fatal("excluded candidate")
+	}
+	fail(t, host, http.MethodPost, "/relay/tickets", wire.RelayTicketRequest{Kind: wire.TicketHost, AvoidNode: "ra", AvoidNodes: []string{"ra", "rb", "rc"}}, wire.CodeRelayUnavailable)
+	for _, r := range []wire.RelayTicketRequest{
+		{Kind: wire.TicketHost, AvoidNodes: []string{"bad"}},
+		{Kind: wire.TicketHost, AvoidNodes: []string{"ra", "ra"}},
+		{Kind: wire.TicketHost, AvoidNodes: make([]string, 33)},
+		{Kind: wire.TicketHost, Node: "rb", AvoidNodes: []string{"ra"}},
+		{Kind: wire.TicketViewer, Target: host.Device.UUID, AvoidNodes: []string{"ra"}},
+	} {
+		fail(t, host, http.MethodPost, "/relay/tickets", r, wire.CodeBadRequest)
+	}
+	if err := f.service.Relay.SetEnabled(t.Context(), "rb", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.service.Relay.Upsert(t.Context(), relay.Node{ID: "rc", Name: "Other", Region: "East", Enabled: true, Address: "tls://127.0.0.1:1"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, flags := range [][2]bool{{false, true}, {true, true}, {true, false}} {
+		if err := config.Update(t.Context(), f.db, func(s *config.Settings) error { s.PlatformRelayList, s.PlatformRelay = flags[0], flags[1]; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		want := flags[0] && flags[1]
+		lines := signed[map[string]json.RawMessage](t, host, http.MethodGet, "/lines", nil, http.StatusOK)
+		raw, ok := lines["platformRelays"]
+		if ok != want || sessionFeatures(t, f).PlatformRelayList != want {
+			t.Fatal("list visibility")
+		}
+		if want {
+			var nodes []wire.PlatformRelayNode
+			if json.Unmarshal(raw, &nodes) != nil || len(nodes) != 3 || nodes[0].ID != "ra" || nodes[0].State != "ready" || nodes[1].State != "disabled" || nodes[2].State != "unavailable" || nodes[2].Region != "East" || strings.Contains(string(raw), "tls://") {
+				t.Fatalf("list %s", raw)
+			}
+		}
+	}
+}

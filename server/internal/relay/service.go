@@ -402,9 +402,9 @@ func (s *Service) Ready(ctx context.Context, db store.DBTX, preferred, host stri
 }
 
 // InitialHost ranks both candidates in one pass without issuing a second host ticket.
-func (s *Service) InitialHost(ctx context.Context, db store.DBTX, host string) (Node, *wire.RelayCandidate, error) {
+func (s *Service) InitialHost(ctx context.Context, db store.DBTX, host string, avoid ...string) (Node, *wire.RelayCandidate, error) {
 	var second Node
-	node, err := s.ready(ctx, db, "", host, "", &second)
+	node, err := s.ready(ctx, db, "", host, "", &second, avoid...)
 	if err != nil || second.ID == "" || second.Address == node.Address {
 		return node, nil, err
 	}
@@ -422,15 +422,15 @@ func (s *Service) InitialHost(ctx context.Context, db store.DBTX, host string) (
 }
 
 // Replacement keeps the previous node as a last resort in single-node deployments.
-func (s *Service) Replacement(ctx context.Context, db store.DBTX, host, previous string) (Node, error) {
-	node, err := s.ready(ctx, db, "", host, previous, nil)
-	if errors.Is(err, sql.ErrNoRows) {
+func (s *Service) Replacement(ctx context.Context, db store.DBTX, host, previous string, avoid ...string) (Node, error) {
+	node, err := s.ready(ctx, db, "", host, previous, nil, avoid...)
+	if errors.Is(err, sql.ErrNoRows) && !slices.Contains(avoid, previous) {
 		return s.Ready(ctx, db, previous, host)
 	}
 	return node, err
 }
 
-func (s *Service) ready(ctx context.Context, db store.DBTX, preferred, host, exclude string, second *Node) (Node, error) {
+func (s *Service) ready(ctx context.Context, db store.DBTX, preferred, host, exclude string, second *Node, avoid ...string) (Node, error) {
 	rows, err := db.QueryContext(ctx, `SELECT `+nodeFields+` FROM relay_nodes
 		WHERE enabled=1 AND json_extract(health_json,'$.ticket')=1 AND json_extract(health_json,'$.checkedAt')>?
 		AND (?='' OR id=?) AND id<>? ORDER BY id`, s.Ring.Clock.Now().Add(-healthLifetime).Unix(), preferred, preferred, exclude)
@@ -445,6 +445,9 @@ func (s *Service) ready(ctx context.Context, db store.DBTX, preferred, host, exc
 		node, err := readNode(rows)
 		if err != nil {
 			return Node{}, err
+		}
+		if slices.Contains(avoid, node.ID) {
+			continue
 		}
 		share := 1.0
 		if node.Beat.Fresh(now) {

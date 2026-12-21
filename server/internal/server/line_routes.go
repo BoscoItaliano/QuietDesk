@@ -39,6 +39,20 @@ func (s *Services) listLines(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	actor, _ := auth.DeviceActor(ctx)
 	result, err := s.Lines.List(ctx, actor)
+	if err == nil {
+		if settings, e := config.Read(ctx, s.db); e == nil && settings.PlatformRelayList && settings.PlatformRelay {
+			if nodes, e := s.Relay.List(ctx); e == nil {
+				now := s.Relay.Ring.Clock.Now()
+				for _, n := range nodes[:min(len(nodes), wire.MaxPlatformRelays)] {
+					state := n.State(now)
+					if state != "ready" && state != "disabled" {
+						state = "unavailable"
+					}
+					result.PlatformRelays = append(result.PlatformRelays, wire.PlatformRelayNode{ID: n.ID, Name: n.Name, Region: n.Region, State: state})
+				}
+			}
+		}
+	}
 	if ctx.Err() == context.Canceled {
 		return
 	}

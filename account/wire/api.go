@@ -31,6 +31,8 @@ type ServerInfo struct {
 }
 
 type ServerFeatures struct {
+	PlatformRelayList bool `json:"platformRelayList,omitempty"`
+
 	Organizations       bool  `json:"organizations,omitempty"`
 	PlatformNetwork     bool  `json:"platformNetwork"`
 	PlatformRelay       bool  `json:"platformRelay"`
@@ -447,10 +449,20 @@ type NewDeviceEvent struct {
 	At       int64  `json:"at"`
 }
 
+const MaxPlatformRelays = 32
+
+type PlatformRelayNode struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Region string `json:"region,omitempty"`
+	State  string `json:"state"`
+}
+
 type LinesResponse struct {
-	Rev           int64                `json:"rev"`
-	Lines         []Line               `json:"lines"`
-	PublicNetwork *PublicNetworkPolicy `json:"publicNetwork,omitempty"`
+	PlatformRelays []PlatformRelayNode  `json:"platformRelays,omitempty"`
+	Rev            int64                `json:"rev"`
+	Lines          []Line               `json:"lines"`
+	PublicNetwork  *PublicNetworkPolicy `json:"publicNetwork,omitempty"`
 }
 
 type Line struct {

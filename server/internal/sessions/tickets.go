@@ -22,6 +22,16 @@ func (s *Service) Ticket(ctx context.Context, actor auth.Actor, request wire.Rel
 	if request.AvoidNode != "" && (request.Kind != wire.TicketHost || !wire.ValidRelayNodeID(request.AvoidNode)) {
 		return response, badRequest
 	}
+	if len(request.AvoidNodes) > 0 {
+		if request.Kind != wire.TicketHost || request.Node != "" || len(request.AvoidNodes) > wire.MaxPlatformRelays {
+			return response, badRequest
+		}
+		for i, id := range request.AvoidNodes {
+			if !wire.ValidRelayNodeID(id) || slices.Contains(request.AvoidNodes[:i], id) {
+				return response, badRequest
+			}
+		}
+	}
 	switch request.Kind {
 	case wire.TicketHost:
 		if request.Target != "" || request.Session != "" {
@@ -77,21 +87,21 @@ func (s *Service) Ticket(ctx context.Context, actor auth.Actor, request wire.Rel
 					return err
 				}
 			} else if request.AvoidNode != "" {
-				node, err = s.Relay.Replacement(ctx, tx, actor.DeviceUUID, request.AvoidNode)
+				node, err = s.Relay.Replacement(ctx, tx, actor.DeviceUUID, request.AvoidNode, request.AvoidNodes...)
 				if errors.Is(err, sql.ErrNoRows) {
 					return relayUnavailable
 				}
 				if err != nil {
 					return err
 				}
-			} else if report, visible := lookup(actor.AccountID, actor.DeviceUUID, local.epoch); visible {
+			} else if report, visible := lookup(actor.AccountID, actor.DeviceUUID, local.epoch); visible && report.Relay != nil && !slices.Contains(request.AvoidNodes, report.Relay.Node) {
 				node, err = s.readyRelay(ctx, tx, report)
 				if err != nil && !errors.Is(err, sql.ErrNoRows) {
 					return err
 				}
 			}
 			if node.ID == "" {
-				node, alternative, err = s.Relay.InitialHost(ctx, tx, actor.DeviceUUID)
+				node, alternative, err = s.Relay.InitialHost(ctx, tx, actor.DeviceUUID, request.AvoidNodes...)
 				if errors.Is(err, sql.ErrNoRows) {
 					return relayUnavailable
 				}

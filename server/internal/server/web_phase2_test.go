@@ -340,3 +340,34 @@ func TestWebPhaseTwoPolicyAndSuspension(t *testing.T) {
 		t.Fatal("dashboard did not render measured relay and session statistics")
 	}
 }
+
+func TestWebPlatformRelayListPolicy(t *testing.T) {
+	f := newFixture(t, false)
+	root := phaseBrowser(f, phaseAccount(t, f, "switch-super", "superadmin"))
+	admin := phaseBrowser(f, phaseAccount(t, f, "switch-admin", "admin"))
+	device, _ := sessionDevice(f, "switch-member")
+	cursor := currentCursor(t, device)
+	const path = "/admin/relays"
+	if sessionFeatures(t, f).PlatformRelayList || strings.Contains(admin.get(path, http.StatusOK).body, `value="relay-list-policy"`) {
+		t.Fatal("switch enabled by default or editable by a read-only admin")
+	}
+	form := url.Values{"action": {"relay-list-policy"}, "enabled": {"1"}}
+	phaseRequest(admin, path, form, http.StatusForbidden)
+	form.Del("csrf")
+	root.post(path, form, http.StatusForbidden)
+	view := phaseRequest(root, path, form, http.StatusOK).body
+	if !sessionFeatures(t, f).PlatformRelayList || !strings.Contains(view, `aria-label="向用户显示平台中继节点" aria-checked="true"`) {
+		t.Fatal("enabled policy not visible")
+	}
+	msg := signed[wire.EventsResponse](t, device, http.MethodGet, fmt.Sprintf("/events?cursor=%d", cursor), nil, http.StatusOK)
+	if len(msg.Events) == 0 || msg.Events[len(msg.Events)-1].Type != wire.EventPolicyChanged {
+		t.Fatal("client not notified")
+	}
+	phaseRequest(root, path, form, http.StatusOK)
+	form.Set("enabled", "0")
+	phaseRequest(root, path, form, http.StatusOK)
+	if sessionFeatures(t, f).PlatformRelayList {
+		t.Fatal("switch did not turn off")
+	}
+	assertScalar(t, f, "SELECT COUNT(*) FROM audit WHERE action='relay.node-list' AND actor_kind='admin'", 2)
+}
