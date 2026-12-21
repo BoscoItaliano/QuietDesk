@@ -45,14 +45,13 @@ impl LossHistory {
         }
         let backlog = frame.queued != 0;
         let multi = features.interleaved_fec && count > fec::SEND_BLOCK;
-        if multi && count <= features.block_limit && backlog && recent && !frame.key && settings.megabits > 2 {
+        if multi && count <= features.block_limit && frame.queued as f64 > bytes_per_second * 0.1 && recent && !frame.key && settings.megabits > 2 {
             let rate = super::DatagramFrames::pacing_limits(settings.megabits).0;
             let originals = (count * (super::MAX_RECORD_BYTES + 1)) as f64 / rate;
             let one = Protection::Block { parity_per_block: 1 };
             let parity = (count.div_ceil(fec::SEND_BLOCK) * one.wire_len()) as f64 / rate;
             let queued = frame.queued as f64 / rate;
-            return (queued <= 0.1 || (originals >= 0.1 && parity <= 0.025_f64.min(frame.rtt.as_secs_f64() / 2.0) && queued + originals + parity <= 0.5))
-                .then_some(one);
+            return (originals >= 0.1 && parity <= 0.025_f64.min(frame.rtt.as_secs_f64() / 2.0) && queued + originals + parity <= 0.5).then_some(one);
         }
         if !(2..=features.block_limit).contains(&count) || (backlog && (!recent || frame.queued as f64 > bytes_per_second * 0.1)) {
             return None;
@@ -161,6 +160,12 @@ mod tests {
         load.queued = 140_000;
         load.rtt = Duration::from_millis(40);
         loss.note_repair(now, 1);
+        assert_eq!(loss.protection(caps, quality(30, 8), load, now), rows(1));
+        loss.note_repair(now, 5);
+        let mut short = FrameLoad { queued: 100_000, ..frame(12, false) };
+        assert_eq!(loss.protection(caps, quality(30, 8), short, now), rows(2));
+        short.queued += 1;
+        assert_eq!(loss.protection(caps, quality(30, 8), short, now), None);
         assert_eq!(loss.protection(caps, quality(30, 8), load, now), rows(1));
         load.queued = 600_000;
         assert_eq!(loss.protection(caps, quality(30, 8), load, now), None);

@@ -233,8 +233,7 @@ impl DatagramFrames {
 
     fn send_batch(&mut self, now: Instant, mut send: impl FnMut(Vec<u8>) -> bool) {
         self.next_send = now;
-        loop {
-            let Some(pending) = self.pending.front() else { break };
+        while let Some(pending) = self.pending.front() {
             if self.pace_change_after.is_some_and(|previous| pending.header().frame_id > previous) {
                 self.pace_change_after = None;
                 let (rate, burst) = Self::pacing_limits(self.settings.megabits);

@@ -378,6 +378,10 @@ pub trait HostPlatform {
     fn displays(&mut self) -> impl Future<Output = Result<Option<HostDisplays>>> + Send + 'static {
         std::future::ready(Ok(None))
     }
+    /// A background scan may return None to keep the last known topology during a desktop transition.
+    fn refresh_displays(&mut self) -> impl Future<Output = Result<Option<HostDisplays>>> + Send + 'static {
+        self.displays()
+    }
     /// Atomically replaces the frame sink, capture and input bounds, preserving the current pause and cursor modes.
     fn switch_display(&mut self, _id: u32, _settings: StreamSettings, _frames: FrameSink) -> impl Future<Output = Result<DisplaySwitch>> + Send {
         std::future::ready(Err(DeskError::platform("当前采集方式不支持切换显示器")))
@@ -620,6 +624,7 @@ pub enum InputActionOutcome {
     Unconfirmed(InputFeedback),
 }
 
+type DisplayQuery = Pin<Box<dyn Future<Output = Result<Option<HostDisplays>>> + Send>>;
 type PendingInputAction = Pin<Box<dyn Future<Output = Result<InputActionOutcome>> + Send>>;
 
 #[derive(Default)]
@@ -686,7 +691,7 @@ struct HostSession<'a, P: HostPlatform> {
     udp_frames: Option<DatagramFrames>,
     udp_loss: LossHistory,
     backlog: UdpBacklog,
-    display_query: Option<Pin<Box<dyn Future<Output = Result<Option<HostDisplays>>> + Send>>>,
+    display_query: Option<DisplayQuery>,
     fragment_features: Option<FragmentFeatures>,
     displays: Option<HostDisplays>,
     display_subscribed: bool,
@@ -1089,7 +1094,10 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 },
                 result = async { self.display_query.as_mut().unwrap().await }, if self.display_query.is_some() => {
                     self.display_query = None;
-                    self.apply_display(DisplayChange::Refresh, result, events).await
+                    match result {
+                        Ok(None) => Ok(()),
+                        other => self.apply_display(DisplayChange::Refresh, other, events).await,
+                    }
                 }
                 command = commands.recv() => match command {
                     Some(HostCommand::End) | None => Err(self.end()),
@@ -1109,7 +1117,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
                     Some(HostCommand::Tool(id, command)) => self.tool_command(id, command, events).await,
                     Some(HostCommand::RefreshDisplays) => {
                         if self.displays.is_some() && self.display_query.is_none() {
-                            self.display_query = Some(Box::pin(self.platform.displays()));
+                            self.display_query = Some(Box::pin(self.platform.refresh_displays()));
                         }
                         Ok(())
                     }

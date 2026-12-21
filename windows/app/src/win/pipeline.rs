@@ -540,6 +540,7 @@ impl DisplayModeControl {
 }
 
 pub struct WindowsHost {
+    display_queries: Option<Sender<DisplayRequest>>,
     _timer: super::timer_resolution::TimerResolution,
     stopping: Arc<std::sync::atomic::AtomicBool>,
     commands: Sender<Command>,
@@ -564,7 +565,64 @@ impl Drop for WindowsHost {
     }
 }
 
+struct DisplayRequest {
+    background: bool,
+    reply: oneshot::Sender<Result<Option<Vec<Display>>>>,
+}
+
+fn display_worker(desktop: DesktopLease, queries: Receiver<DisplayRequest>) {
+    for DisplayRequest { background, reply } in queries {
+        if reply.is_closed() {
+            continue;
+        }
+        if let Err(wait) = desktop.check() {
+            let _ = reply.send(Err(DeskError::platform(wait.message())));
+            continue;
+        }
+        // A transient UAC switch must not publish the old desktop or look like a dead capture worker.
+        let bound = super::unattended::follow_input_desktop();
+        let result = if background && !bound {
+            Ok(None)
+        } else {
+            match displays::outputs() {
+                Err(error) if background && super::unattended::active() => {
+                    log::debug!("deferring display refresh during desktop transition: {error}");
+                    Ok(None)
+                }
+                result => result.map(Some),
+            }
+        };
+        let _ = reply.send(result);
+    }
+}
+
 impl WindowsHost {
+    fn query_displays(&mut self, background: bool) -> impl Future<Output = Result<Option<HostDisplays>>> + Send + 'static {
+        let commands = self.commands.clone();
+        let (reply, answer) = oneshot::channel();
+        let queries = self.display_queries.get_or_insert_with(|| {
+            let (sender, receiver) = channel();
+            let desktop = self.desktop.clone();
+            if let Err(error) = std::thread::Builder::new().name("display-query".into()).spawn(move || display_worker(desktop, receiver)) {
+                log::error!("display worker could not start: {error}");
+            }
+            sender
+        });
+        let sent = queries.send(DisplayRequest { background, reply });
+        async move {
+            let unavailable = || DeskError::platform("显示器查询线程不可用");
+            sent.map_err(|_| unavailable())?;
+            let outputs = tokio::time::timeout(Duration::from_secs(10), answer)
+                .await
+                .map_err(|_| DeskError::platform("显示器查询超时"))?
+                .map_err(|_| unavailable())??;
+            match outputs {
+                Some(outputs) => display_topology(&commands, outputs).await.map(Some),
+                None => Ok(None),
+            }
+        }
+    }
+
     fn stop_capture(&self) {
         if !self.stopping.swap(true, std::sync::atomic::Ordering::AcqRel) {
             *self.input_display.lock().unwrap() = None;
@@ -645,6 +703,7 @@ impl WindowsHost {
             log::error!("capture worker could not start: {error}");
         }
         Self {
+            display_queries: None,
             _timer: timer,
             stopping,
             commands,
@@ -927,22 +986,11 @@ impl HostPlatform for WindowsHost {
     }
 
     fn displays(&mut self) -> impl Future<Output = Result<Option<HostDisplays>>> + Send + 'static {
-        let commands = self.commands.clone();
-        let desktop = self.desktop.clone();
-        async move {
-            // Keep desktop binding off pooled Tokio threads and GDI enumeration off the capture worker.
-            let (reply, answer) = oneshot::channel();
-            std::thread::Builder::new()
-                .name("display-query".into())
-                .spawn(move || {
-                    if desktop.check().is_ok() && super::unattended::follow_input_desktop() {
-                        let _ = reply.send(displays::outputs());
-                    }
-                })
-                .map_err(|_| stopped())?;
-            let outputs = tokio::time::timeout(Duration::from_secs(10), answer).await.map_err(|_| stopped())?.map_err(|_| stopped())??;
-            display_topology(&commands, outputs).await.map(Some)
-        }
+        self.query_displays(false)
+    }
+
+    fn refresh_displays(&mut self) -> impl Future<Output = Result<Option<HostDisplays>>> + Send + 'static {
+        self.query_displays(true)
     }
 
     async fn switch_display(&mut self, id: u32, settings: StreamSettings, sink: FrameSink) -> Result<DisplaySwitch> {

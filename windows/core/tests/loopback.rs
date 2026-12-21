@@ -1127,6 +1127,40 @@ async fn a_failed_quality_change_keeps_the_previous_stream_and_reports_why() {
 }
 
 #[tokio::test]
+async fn transient_empty_display_refresh_keeps_video_and_accepts_the_next_scan() {
+    run_sessions(StreamSettings::new(1920, 30, 8), None, |fixture| async move {
+        until("the stream commits", || !fixture.viewer_log.lock().unwrap().commits.is_empty()).await;
+        let (release, hold) = oneshot::channel();
+        let mut screens = {
+            let mut log = fixture.host_log.lock().unwrap();
+            log.hold_display = Some(hold);
+            std::mem::take(&mut log.displays)
+        };
+        fixture.host_commands.send(HostCommand::RefreshDisplays).unwrap();
+        until("the empty snapshot is taken", || fixture.host_log.lock().unwrap().hold_display.is_none()).await;
+        screens[1].name = "Restored".into();
+        fixture.host_log.lock().unwrap().displays = screens;
+        release.send(()).unwrap();
+        let count = fixture.packet_count();
+        until("video continues after an empty scan", || fixture.packet_count() > count + 3).await;
+        fixture.host_commands.send(HostCommand::RefreshDisplays).unwrap();
+        until("the next topology is published", || {
+            fixture
+                .viewer_log
+                .lock()
+                .unwrap()
+                .events
+                .iter()
+                .any(|event| matches!(event, ViewerEvent::Displays { displays, .. } if displays.iter().any(|screen| screen.name == "Restored")))
+        })
+        .await;
+        assert_eq!(fixture.viewer_log.lock().unwrap().commits.len(), 1);
+        fixture.viewer_commands.send(ViewerCommand::Disconnect).unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn pending_display_refresh_allows_video_and_is_cancelled_by_selection() {
     run_sessions(StreamSettings::new(1920, 30, 8), None, |fixture| async move {
         until("the stream commits", || !fixture.viewer_log.lock().unwrap().commits.is_empty()).await;
