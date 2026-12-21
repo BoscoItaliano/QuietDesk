@@ -122,11 +122,16 @@ class UpdateReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("timeout-minutes: >- ${{ (" + local + ") && 45 || 90 }}", windows)
         self.assertIn("needs: [release-version, select-macos]", windows)
 
-    def test_hosted_apple_packaging_jobs_use_separate_pools_and_switch_on_retry(self):
-        for job, first, retry in (("macos-package", "macos-26-intel", "macos-26"),
-                                  ("ios-package", "macos-26", "macos-26-intel")):
-            with self.subTest(job=job):
-                self.assertIn(f".{job} || (github.run_attempt == '1' && '{first}' || '{retry}')", self.jobs[job])
+    def test_universal_build_prefers_hosted_arm_unless_ios_needs_it(self):
+        routes = "fromJSON(needs.select-macos.outputs.routes || '{}')"
+        arm_first = "(github.run_attempt == '1' && 'macos-26' || 'macos-26-intel')"
+        intel_first = "(github.run_attempt == '1' && 'macos-26-intel' || 'macos-26')"
+        self.assertIn(f"{routes}.ios-package || {arm_first}", self.jobs["ios-package"])
+        ios_off_hosted = f"(needs.release-version.outputs.ios != 'true' || {routes}.ios-package)"
+        self.assertIn(
+            "runs-on: >- ${{ " + f"{routes}.macos-package || ({ios_off_hosted} && {arm_first}) || {intel_first}" + " }}",
+            " ".join(self.jobs["macos-package"].split()),
+        )
 
     def test_android_falls_back_to_ubuntu_and_installs_its_pinned_sdk_before_signing(self):
         android = self.jobs["android-package"]

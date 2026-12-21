@@ -190,7 +190,11 @@ python3 scripts/check-update-tool.py \
 
 完整回归测试由独立的 **CI** 工作流手动触发。`check` 作业运行 `./scripts/run-all-checks.sh`，时限为 35 分钟，没有可用的本机时使用 `macos-26`。自动和手动发布均无需等待完整回归测试。选中 macOS 时，发布仍须完成 Universal 双架构编译、签名和打包，并在发布前校验产物和更新清单。
 
-在 **CI** 工作流页面选择 **Run workflow** 启动检查。只有推送到 `main` 或在 `main` 上手动运行工作流时，才会选用本机运行器。每个运行器同一时间只执行一个作业。正式发布中，未分配本机的 Mac 通用包使用托管 Intel Mac，iOS 设备包使用托管 ARM64 Mac，Android 使用 Ubuntu 24.04。Mac 通用包与 iOS 包在托管环境重试时切换到另一架构的 Mac。已配置的 Windows 签名作业使用指定的运行器。打包结束后，首次发布会再次查询本机是否可用。如果客户端构建已通过、最终发布作业失败，选择 **Re-run failed jobs** 即可沿用构建产物，在 GitHub 托管 Intel Mac 上重试发布。
+在 **CI** 工作流页面选择 **Run workflow** 启动检查。只有推送到 `main` 或在 `main` 上手动运行工作流时，才会选用本机运行器。每个运行器同一时间只执行一个作业。
+
+没有可用的本机签名运行器时，Mac 通用包优先使用托管 ARM64 Mac。若 iOS 也需要托管运行器，首轮由 ARM64 Mac 打包 iOS，Intel Mac 构建通用包。这两项托管作业在重试时切换到另一架构的 Mac。通用包始终包含 arm64 和 x86_64 两种架构。未分配本机的 Android 作业使用 Ubuntu 24.04。已配置的 Windows 签名作业使用指定的运行器。
+
+打包结束后，首次发布会再次查询本机是否可用。如果客户端构建已通过、最终发布作业失败，选择 **Re-run failed jobs** 即可沿用构建产物，在 GitHub 托管 Intel Mac 上重试发布。
 
 删除 `QUIETDESK_RUNNER_READ_TOKEN` 后，后续运行将使用默认托管环境。如果本机断线或被另一个工作流占用，导致已分配的作业一直排队，可以取消本次运行，再选择 **Re-run all jobs**，让 GitHub 重新选择运行器。
 

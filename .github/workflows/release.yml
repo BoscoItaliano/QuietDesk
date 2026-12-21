@@ -481,7 +481,13 @@ jobs:
     if: >-
       !cancelled() && github.ref == 'refs/heads/main'
       && needs.release-version.result == 'success' && needs.release-version.outputs.macos == 'true'
-    runs-on: ${{ fromJSON(needs.select-macos.outputs.routes || '{}').macos-package || (github.run_attempt == '1' && 'macos-26-intel' || 'macos-26') }}
+    # Prefer hosted ARM64 for the Universal build when iOS isn't using that pool.
+    # Keep concurrent hosted builds on separate pools and swap them on retry.
+    runs-on: >-
+      ${{ fromJSON(needs.select-macos.outputs.routes || '{}').macos-package
+          || ((needs.release-version.outputs.ios != 'true' || fromJSON(needs.select-macos.outputs.routes || '{}').ios-package)
+              && (github.run_attempt == '1' && 'macos-26' || 'macos-26-intel'))
+          || (github.run_attempt == '1' && 'macos-26-intel' || 'macos-26') }}
     timeout-minutes: 100
     outputs:
       notarized: ${{ steps.notarize.outputs.verified }}
