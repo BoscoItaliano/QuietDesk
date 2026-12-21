@@ -9,6 +9,12 @@ pub enum SendEvent {
     Expired(MediaFrameHeader),
 }
 
+#[derive(Clone, Default)]
+struct RepairEntry {
+    count: u8,
+    last_sent: Option<Instant>,
+}
+
 struct Cached {
     header: MediaFrameHeader,
     bytes: Arc<[u8]>,
@@ -16,8 +22,9 @@ struct Cached {
     count: u16,
     submitted: u16,
     sent_at: Option<Instant>,
-    last_repair: Option<Instant>,
-    rounds: u8,
+    repairs: Vec<RepairEntry>,
+    tail_repairs: usize,
+    any_repaired: bool,
     probes: u8,
     probe_at: Option<Instant>,
     heard: bool,
@@ -86,8 +93,9 @@ impl RepairCache {
             count,
             submitted: 0,
             sent_at: None,
-            last_repair: None,
-            rounds: 0,
+            repairs: vec![RepairEntry::default(); usize::from(count)],
+            tail_repairs: 0,
+            any_repaired: false,
             probes: 0,
             probe_at: None,
             heard: false,
@@ -118,7 +126,7 @@ impl RepairCache {
     }
 
     pub(crate) fn needed_no_repair(&self, header: MediaFrameHeader) -> bool {
-        self.frames.get(&header.frame_id).is_some_and(|cached| cached.header == header && cached.rounds == 0 && cached.probes == 0)
+        self.frames.get(&header.frame_id).is_some_and(|cached| cached.header == header && !cached.any_repaired && cached.probes == 0)
     }
 
     pub fn submitted(&mut self, header: MediaFrameHeader, index: u16, now: Instant) {
@@ -127,7 +135,17 @@ impl RepairCache {
             && index == c.submitted
             && index < c.count
         {
-            c.submitted += 1;
+            self.submit_prefix(header, index + 1, now);
+        }
+    }
+
+    pub(crate) fn submit_prefix(&mut self, header: MediaFrameHeader, prefix: u16, now: Instant) {
+        if let Some(c) = self.frames.get_mut(&header.frame_id)
+            && c.header == header
+            && prefix > c.submitted
+            && prefix <= c.count
+        {
+            c.submitted = prefix;
             if c.submitted == c.count {
                 if header.frame_id == 1 {
                     self.opener_submitted = true;
@@ -179,25 +197,44 @@ impl RepairCache {
                 }
             }
             FeedbackKind::Nack => {
-                if c.reassembled
-                    || !c.time_to_repair(now, rtt)
-                    || c.rounds >= if c.header.is_idr { 6 } else { 2 }
-                    || c.last_repair.is_some_and(|last| now - last < rtt.max(NACK_INTERVAL))
-                {
+                let ranges = feedback.missing_ranges();
+                let end = |r: &FragmentRange| u32::from(r.first) + u32::from(r.count);
+                if c.reassembled || !c.time_to_repair(now, rtt) || ranges.iter().any(|r| end(r) > u32::from(c.count)) {
                     return None;
                 }
-                if feedback.missing_ranges().last().is_some_and(|r| u32::from(r.first) + u32::from(r.count) > u32::from(c.count)) {
-                    return None;
-                }
+                let newest = id == self.next_frame - 1;
+                let limit = if c.header.is_idr { 6 } else { 2 };
+                let size_budget = (usize::from(c.count) / 20).min(4);
+                let tail_budget = if newest { size_budget.max(1) } else { size_budget };
+                let holes: usize = ranges.iter().map(|r| usize::from(r.count)).sum();
+                let tail = !c.header.is_idr && c.submitted == c.count && holes <= tail_budget;
+                let interval = rtt.max(NACK_INTERVAL);
+                let retry_pair = newest && holes == 2 && c.tail_repairs + holes <= tail_budget && c.deadline - now <= interval * 3;
                 let mut repairs = Vec::new();
-                for range in feedback.missing_ranges() {
-                    let end = (u32::from(range.first) + u32::from(range.count)).min(u32::from(c.submitted)) as u16;
-                    repairs.extend((range.first..end).map(|i| c.fragment(i)));
+                for range in ranges {
+                    // A range extending into unsent data is a speculative tail request.
+                    if end(range) > u32::from(c.submitted) {
+                        continue;
+                    }
+                    for i in range.first..end(range) as u16 {
+                        let entry = &mut c.repairs[usize::from(i)];
+                        if entry.last_sent.is_some_and(|last| now.saturating_duration_since(last) < interval) {
+                            continue;
+                        }
+                        if entry.count >= limit {
+                            if !tail || c.tail_repairs >= tail_budget || entry.count > limit + u8::from(holes == 1 || retry_pair) {
+                                continue;
+                            }
+                            c.tail_repairs += 1;
+                        }
+                        entry.count += 1;
+                        entry.last_sent = Some(now);
+                        repairs.push(c.fragment(i));
+                    }
                 }
                 if !repairs.is_empty() {
                     c.heard = true;
-                    c.last_repair = Some(now);
-                    c.rounds += 1;
+                    c.any_repaired = true;
                     return Some(SendEvent::Repair(repairs));
                 }
             }

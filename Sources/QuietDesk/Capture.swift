@@ -3475,7 +3475,7 @@ final class InputInjector: @unchecked Sendable {
     private let engine: Engine
 
     /// Set once at launch by the login-window host, before any injector exists.
-    nonisolated(unsafe) static var loginWindowPost: ((CGEvent) -> Void)?
+    nonisolated(unsafe) static var loginWindowPost: (@Sendable (CGEvent) -> Void)?
 
     convenience init(displayID: CGDirectDisplayID) {
         if let post = Self.loginWindowPost {

@@ -37,7 +37,7 @@ pub struct MediaFrameHeader {
 
 const MAGIC: u16 = 0x514D;
 const VERSION: u8 = 1;
-const HEADER_BYTES: usize = 37;
+pub(crate) const HEADER_BYTES: usize = 37;
 const FRAME_RECORD: u8 = 1;
 const FEEDBACK_RECORD: u8 = 3;
 /// A feedback record fits one datagram of the macOS implementation, whatever carries it.
@@ -357,6 +357,10 @@ pub struct MediaControl {
     pub fec_fragment_limit: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marked_repairs: Option<bool>,
+    #[serde(rename = "timedFragmentsV1", default, skip_serializing_if = "Option::is_none")]
+    pub timed_fragments_v1: Option<bool>,
+    #[serde(rename = "interleavedFECV1", default, skip_serializing_if = "Option::is_none")]
+    pub interleaved_fec_v1: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_routing: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -380,6 +384,8 @@ pub struct MediaControl {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct FragmentFeatures {
     pub marked_repairs: bool,
+    pub timed_fragments: bool,
+    pub interleaved_fec: bool,
     pub xor: bool,
     pub block_limit: usize,
 }
@@ -392,10 +398,18 @@ impl FragmentFeatures {
         } else {
             0
         };
-        Self { marked_repairs: control.marked_repairs == Some(true), xor: control.parity_fec == Some(true), block_limit }
+        Self {
+            timed_fragments: control.marked_repairs == Some(true) && control.timed_fragments_v1 == Some(true),
+            interleaved_fec: block_limit > 0 && control.interleaved_fec_v1 == Some(true),
+            marked_repairs: control.marked_repairs == Some(true),
+            xor: control.parity_fec == Some(true),
+            block_limit,
+        }
     }
 
     pub fn advertise(self, offer: &mut MediaControl) {
+        offer.timed_fragments_v1 = (self.marked_repairs && self.timed_fragments).then_some(true);
+        offer.interleaved_fec_v1 = (self.block_limit > 0 && self.interleaved_fec).then_some(true);
         offer.parity_fec = self.xor.then_some(true);
         offer.block_fec = (self.block_limit > 0).then_some(true);
     }
@@ -428,6 +442,8 @@ impl MediaControl {
             receive_frame_window: None,
             fec_fragment_limit: None,
             marked_repairs: None,
+            timed_fragments_v1: None,
+            interleaved_fec_v1: None,
             relay_routing: None,
             datagram_interactive: None,
             dynamic_frame_window: None,
@@ -486,6 +502,8 @@ impl MediaControl {
             self.dynamic_frame_window,
             self.parity_fec,
             self.block_fec,
+            self.timed_fragments_v1,
+            self.interleaved_fec_v1,
             self.datagram_audio,
             self.fast_recovery,
         ];
@@ -497,6 +515,8 @@ impl MediaControl {
             && self.receive_frame_window.is_none_or(|window| operation == Request && window > 0)
             && (self.decode_window_v1.is_none() || operation == Request && self.dynamic_frame_window == Some(true))
             && self.fec_fragment_limit.is_none_or(|limit| operation == Request && limit > 0)
+            && (self.timed_fragments_v1.is_none() || (operation == Request && self.marked_repairs == Some(true)) || operation == Offer)
+            && (self.interleaved_fec_v1.is_none() || self.block_fec == Some(true))
             && (self.marked_repairs.is_none() || operation == Request)
             && (self.fast.is_none() || operation == Prepare)
             && (operation == Stats || (self.encode_milliseconds.is_none() && self.encode_idle.is_none() && self.mapped_transfer.is_none()))
@@ -1573,6 +1593,22 @@ impl ViewerMedia {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extended_fragments_require_negotiated_dependencies() {
+        let mut request = ViewerMedia::request();
+        request.timed_fragments_v1 = Some(true);
+        assert!(request.validate().is_err());
+        request.marked_repairs = Some(true);
+        request.interleaved_fec_v1 = Some(false);
+        assert!(request.validate().is_err());
+        request.block_fec = Some(true);
+        request.interleaved_fec_v1 = Some(true);
+        request.validate().unwrap();
+        let json = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["interleavedFECV1"], true);
+        assert_eq!(json["timedFragmentsV1"], true);
+    }
 
     #[test]
     fn fec_negotiation_keeps_the_first_offer_and_respects_older_receiver_limits() {

@@ -14,17 +14,18 @@ use std::collections::VecDeque;
 use std::time::Duration;
 use tokio::time::Instant;
 
+const INTERLEAVED_KIND: u8 = 14;
+
 enum Pending {
-    Fragment { fragment: OutgoingFragment, repair: bool },
-    Block { header: MediaFrameHeader, block: ParityBlock, bytes: usize },
-    Parity { header: MediaFrameHeader, datagram: Vec<u8> },
+    Fragment { fragment: OutgoingFragment, repair: bool, interleaved: bool, prefix: u16 },
+    Block { header: MediaFrameHeader, block: ParityBlock, row: usize, bytes: usize },
 }
 
 impl Pending {
     fn header(&self) -> MediaFrameHeader {
         match self {
             Self::Fragment { fragment, .. } => fragment.header(),
-            Self::Block { header, .. } | Self::Parity { header, .. } => *header,
+            Self::Block { header, .. } => *header,
         }
     }
 
@@ -32,7 +33,6 @@ impl Pending {
         match self {
             Self::Fragment { fragment, .. } => fragment.wire_len(),
             Self::Block { bytes, .. } => *bytes,
-            Self::Parity { datagram, .. } => datagram.len(),
         }
     }
 }
@@ -45,6 +45,8 @@ pub(crate) struct DatagramFrames {
     pacing: ByteCredit,
     // Frames queued under the previous setting keep their submission deadlines.
     pace_change_after: Option<u64>,
+    sequence_origin: Instant,
+    last_original_stamp: u64,
     next_send: Instant,
     next_poll: Instant,
     settings: StreamSettings,
@@ -54,7 +56,7 @@ pub(crate) struct DatagramFrames {
 
 impl DatagramFrames {
     fn pacing_limits(megabits: i64) -> (f64, f64) {
-        let rate = (megabits as f64 * 200_000.0).max(250_000.0);
+        let rate = (megabits.max(1) as f64 * 1.25).min(200.0) * 125_000.0;
         let burst = (rate * 0.008).clamp(((MAX_RECORD_BYTES + 1) * 4) as f64, 32_768.0);
         (rate, burst)
     }
@@ -69,6 +71,8 @@ impl DatagramFrames {
             cache: RepairCache::new(stream),
             pending: VecDeque::new(),
             pending_bytes: 0,
+            sequence_origin: now,
+            last_original_stamp: 0,
             next_send: now,
             next_poll: now,
             settings,
@@ -113,21 +117,55 @@ impl DatagramFrames {
         let minimum = if header.is_idr { Duration::from_secs(1) } else { Duration::from_millis(250) };
         let ttl = (wire_time + rtt * 3 + Duration::from_millis(80)).clamp(minimum, Duration::from_secs(5));
         let fragments = self.cache.insert(&frame, now, now + ttl)?;
-        let mut blocks = match protection {
+        let blocks = match protection {
             Some(mode) => fec::plan(&fragments, mode)?,
             None => Vec::new(),
-        }
-        .into_iter()
-        .peekable();
-        for fragment in fragments {
-            let index = fragment.index();
-            self.pending.push_back(Pending::Fragment { fragment, repair: false });
-            if let Some(block) = blocks.next_if(|block| block.after_index() == index) {
-                self.pending.push_back(Pending::Block { header, bytes: block.shard_count() * shard_bytes, block });
+        };
+        if blocks.is_empty() {
+            for fragment in fragments {
+                self.pending.push_back(Pending::Fragment { prefix: fragment.index() + 1, fragment, repair: false, interleaved: false });
+            }
+        } else {
+            let interleaved = self.features.interleaved_fec && blocks.len() > 1;
+            let mut start = 0;
+            while start < blocks.len() {
+                let end = if !interleaved {
+                    start + 1
+                } else if blocks.len() - start < 8 {
+                    blocks.len()
+                } else {
+                    start + 4
+                };
+                let group = &blocks[start..end];
+                let longest = group[0].data_count();
+                let last_long = group.iter().rposition(|block| block.data_count() == longest).unwrap();
+                for row in 0..longest + group[0].shard_count() {
+                    for (index, block) in group.iter().enumerate() {
+                        let count = block.data_count();
+                        if row < count {
+                            let fragment = fragments[usize::from(block.after_index()) + 1 - count + row].clone();
+                            let prefix = if !interleaved {
+                                fragment.index() + 1
+                            } else if row + 1 == longest && index == last_long {
+                                blocks[end - 1].after_index() + 1
+                            } else {
+                                0
+                            };
+                            self.pending.push_back(Pending::Fragment { fragment, repair: false, interleaved, prefix });
+                        } else if row - count < block.shard_count() {
+                            self.pending.push_back(Pending::Block { header, block: block.clone(), row: row - count, bytes: shard_bytes });
+                        }
+                    }
+                }
+                start = end;
             }
         }
         self.pending_bytes += bytes;
         Ok(serialization)
+    }
+
+    pub fn backlog_duration(&self) -> Duration {
+        self.pacing.duration(self.pending_bytes)
     }
 
     pub fn deadline(&self) -> Instant {
@@ -145,7 +183,7 @@ impl DatagramFrames {
                 self.loss.note_repair(now, if tail_probe { 0 } else { fragments.len() });
                 self.pending_bytes += bytes;
                 for fragment in fragments.into_iter().rev() {
-                    self.pending.push_front(Pending::Fragment { fragment, repair: true });
+                    self.pending.push_front(Pending::Fragment { fragment, repair: true, prefix: 0, interleaved: false });
                 }
             }
             None => {}
@@ -194,47 +232,52 @@ impl DatagramFrames {
     }
 
     fn send_batch(&mut self, now: Instant, mut send: impl FnMut(Vec<u8>) -> bool) {
-        let mut encoded_block = false;
         self.next_send = now;
-        // Yield to control between bursts; a large key frame computes at most one group per turn.
-        loop {
-            if !encoded_block && let Some(Pending::Block { header, block, .. }) = self.pending.pop_front_if(|item| matches!(item, Pending::Block { .. })) {
-                for shard in block.encode().into_iter().rev() {
-                    self.pending.push_front(Pending::Parity { header, datagram: shard.datagram() });
-                }
-                encoded_block = true;
-            }
-            let Some(pending) = self.pending.front() else { break };
+        while let Some(pending) = self.pending.front() {
             if self.pace_change_after.is_some_and(|previous| pending.header().frame_id > previous) {
                 self.pace_change_after = None;
                 let (rate, burst) = Self::pacing_limits(self.settings.megabits);
                 self.pacing.retarget(rate, burst, now);
-            }
-            if matches!(pending, Pending::Block { .. }) {
-                self.next_send = now + Duration::from_micros(200);
-                break;
             }
             let size = pending.bytes();
             if let Some(delay) = self.pacing.wait(size, now) {
                 self.next_send = now + delay.max(Duration::from_micros(200));
                 break;
             }
+            let mut stamp = None;
             let datagram = match pending {
-                Pending::Fragment { fragment, repair } => {
+                Pending::Fragment { fragment, repair, interleaved, .. } => {
                     let mut datagram = Vec::with_capacity(fragment.wire_len());
-                    datagram.push(if *repair && self.features.marked_repairs { 5 } else { 3 });
+                    datagram.push(if *repair && self.features.marked_repairs {
+                        5
+                    } else if *interleaved {
+                        INTERLEAVED_KIND
+                    } else {
+                        3
+                    });
                     datagram.extend_from_slice(&fragment.record());
+                    if !repair && self.features.timed_fragments {
+                        let micros = now.saturating_duration_since(self.sequence_origin).as_micros() as u64;
+                        let value = (self.last_original_stamp + 1).max(micros);
+                        let offset = 1 + crate::media::HEADER_BYTES;
+                        datagram[offset..offset + 8].copy_from_slice(&value.to_be_bytes());
+                        stamp = Some(value);
+                    }
                     datagram
                 }
-                Pending::Parity { datagram, .. } => datagram.clone(),
-                Pending::Block { .. } => unreachable!("handled before submitting parity"),
+                Pending::Block { block, row, .. } => block.encode_row(*row).datagram(),
             };
             if !send(datagram) {
                 self.next_send = now + Duration::from_millis(1);
                 break;
             }
-            if let Pending::Fragment { fragment, repair: false } = pending {
-                self.cache.submitted(fragment.header(), fragment.index(), now);
+            if let Some(value) = stamp {
+                self.last_original_stamp = value;
+            }
+            if let Pending::Fragment { fragment, prefix, .. } = pending
+                && *prefix > 0
+            {
+                self.cache.submit_prefix(fragment.header(), *prefix, now);
             }
             self.pending.pop_front();
             self.pending_bytes -= size;
@@ -308,11 +351,15 @@ mod tests {
             assert!(queue.feedback(&ack, now, Duration::ZERO));
             assert_eq!(queue.pending.len(), total - 4);
             assert!(!queue.fully_submitted(header));
+            let mixed = MediaFeedback::nack(header, vec![FragmentRange { first: 0, count: 1 }, FragmentRange { first: 3, count: 2 }]).unwrap();
+            assert!(queue.feedback(&mixed, now, Duration::ZERO));
+            assert_eq!(queue.pending.len(), total - 3);
+            assert!(matches!(queue.pending.front(), Some(Pending::Fragment { fragment, .. }) if fragment.index() == 0));
             while !queue.pending.is_empty() {
                 queue.send_batch(queue.next_send, |_| true);
             }
             assert!(queue.fully_submitted(header));
-            let later = now + Duration::from_millis(40);
+            let later = queue.next_send + Duration::from_millis(40);
             let nack = MediaFeedback::nack(header, vec![FragmentRange { first: 2, count: 1 }]).unwrap();
             assert!(queue.feedback(&nack, later, Duration::ZERO));
             let mut repair = Vec::new();
@@ -331,7 +378,7 @@ mod tests {
     fn parity_is_paced_after_its_own_block_and_never_acknowledges_an_original() {
         let stream = MediaStreamId { session_id: Uuid::new_v4(), transport_epoch: 1, codec_epoch: 1 };
         let settings = StreamSettings::new(1920, 60, 8);
-        let features = FragmentFeatures { marked_repairs: true, xor: true, block_limit: 4096 };
+        let features = FragmentFeatures { marked_repairs: true, xor: true, block_limit: 4096, ..Default::default() };
         let now = Instant::now();
         let mut queue = DatagramFrames::new(stream, settings, features, now, LossHistory::default());
         let size: usize = 14 * PAYLOAD - 200;
@@ -346,6 +393,36 @@ mod tests {
         .unwrap();
         let header = f.header;
         let original_bytes = f.packet.encoded_len() + 14 * (MAX_RECORD_BYTES + 1 - PAYLOAD);
+        let mut timed = DatagramFrames::new(
+            stream,
+            StreamSettings::new(1920, 30, 100),
+            FragmentFeatures { timed_fragments: true, interleaved_fec: true, ..features },
+            now,
+            LossHistory::default(),
+        );
+        timed.insert(f.clone(), now, Duration::ZERO).unwrap();
+        timed.send_batch(now, |_| false);
+        assert_eq!(timed.last_original_stamp, 0);
+        let mut indices = Vec::new();
+        timed.send_batch(now + Duration::from_millis(2), |d| {
+            assert_eq!(d[0], 14);
+            assert_eq!(u64::from_be_bytes(d[38..46].try_into().unwrap()), 2000 + indices.len() as u64);
+            indices.push(u16::from_be_bytes([d[50], d[51]]));
+            indices.len() < 14
+        });
+        assert_eq!(indices, [0, 7, 1, 8, 2, 9, 3, 10, 4, 11, 5, 12, 6, 13]);
+        let nack = MediaFeedback::nack(header, vec![FragmentRange { first: 0, count: 1 }]).unwrap();
+        assert!(timed.feedback(&nack, now, Duration::ZERO));
+        assert!(timed.needed_no_repair(header));
+        let mut kinds = Vec::new();
+        timed.send_batch(now + Duration::from_millis(3), |d| {
+            kinds.push(d[0]);
+            true
+        });
+        assert_eq!(kinds, [14, 10, 10]);
+        assert!(timed.fully_submitted(header));
+        assert_eq!(timed.last_original_stamp, 3000);
+        assert_eq!(timed.pending_bytes, 0);
         queue.insert(f, now, Duration::ZERO).unwrap();
         let shard_bytes = fec::Protection::Block { parity_per_block: 1 }.wire_len();
         assert_eq!(queue.pending_bytes, original_bytes + 2 * shard_bytes);

@@ -359,19 +359,20 @@ impl HostPlatform for Platform {
         self.source.size().map(dimensions)
     }
 
-    async fn displays(&mut self) -> Result<Option<HostDisplays>> {
-        let size = self.source.size()?;
-        let (width, height) = dimensions(size);
-        Ok(Some(HostDisplays {
-            displays: vec![RemoteDisplayInfo::new(
-                DISPLAY_ID,
-                self.source.name(),
-                width,
-                height,
-                true,
-            )],
-            selected_display_id: DISPLAY_ID,
-            needs_restart: self.canvas.is_some_and(|canvas| canvas != size),
+    fn displays(&mut self) -> impl Future<Output = Result<Option<HostDisplays>>> + Send + 'static {
+        std::future::ready(self.source.size().map(|size| {
+            let (width, height) = dimensions(size);
+            Some(HostDisplays {
+                displays: vec![RemoteDisplayInfo::new(
+                    DISPLAY_ID,
+                    self.source.name(),
+                    width,
+                    height,
+                    true,
+                )],
+                selected_display_id: DISPLAY_ID,
+                needs_restart: self.canvas.is_some_and(|canvas| canvas != size),
+            })
         }))
     }
 

@@ -111,7 +111,7 @@ async fn the_authenticated_endpoint_remains_bound_for_the_session() {
 }
 
 #[tokio::test]
-async fn video_backlog_leaves_bounded_priority_capacity_for_audio() {
+async fn video_backlog_leaves_bounded_priority_capacity_for_control_and_audio() {
     let (sender, mut outgoing) = DatagramSender::channel(Arc::new(AtomicBool::new(true)));
     assert_eq!(sender.outgoing.capacity() + sender.audio.capacity(), 1024);
     for sequence in 0..QUEUE - AUDIO_BACKLOG {
@@ -123,6 +123,14 @@ async fn video_backlog_leaves_bounded_priority_capacity_for_audio() {
         assert!(sender.try_send(vec![crate::audio::DATAGRAM_KIND, sequence as u8]));
     }
     assert!(!sender.try_send(vec![crate::audio::DATAGRAM_KIND, u8::MAX]));
+    let kinds = [1, 2, 4, 11, 12, 13];
+    for sequence in 0..CONTROL_BACKLOG {
+        assert!(sender.try_send(vec![kinds[sequence % kinds.len()], sequence as u8]));
+    }
+    assert!(!sender.try_send(vec![1]));
+    for sequence in 0..CONTROL_BACKLOG {
+        assert_eq!(outgoing.recv().await.unwrap().as_ref(), [kinds[sequence % kinds.len()], sequence as u8]);
+    }
     for sequence in 0..AUDIO_BACKLOG {
         assert_eq!(outgoing.recv().await.unwrap().as_ref(), [crate::audio::DATAGRAM_KIND, sequence as u8]);
     }
@@ -268,6 +276,25 @@ impl PacketSocket for StallingSendSocket {
             std::future::pending::<()>().await;
         }
         self.inner.send_to(buf, target).await
+    }
+}
+
+#[tokio::test]
+async fn transient_udp_send_errors_only_drop_the_packet() {
+    struct Fault(io::ErrorKind);
+    impl PacketSocket for Fault {
+        async fn recv_from(&self, _: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+            unreachable!()
+        }
+        async fn send_to(&self, _: &[u8], _: SocketAddr) -> io::Result<usize> {
+            Err(self.0.into())
+        }
+    }
+    use io::ErrorKind::*;
+    for kind in [ConnectionReset, ConnectionRefused, WouldBlock, Interrupted, PermissionDenied] {
+        let mut flight = VecDeque::from([vec![1]]);
+        assert_eq!(flush_flight(&Fault(kind), loopback(), &mut flight).await.is_some(), kind != PermissionDenied);
+        assert!(flight.is_empty());
     }
 }
 

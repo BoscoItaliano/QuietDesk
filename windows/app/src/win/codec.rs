@@ -103,11 +103,12 @@ fn encoder_rate(settings: StreamSettings) -> (u32, u32) {
     (settings.frames_per_second.clamp(1, 60) as u32, (settings.megabits.clamp(1, 100) * 1_000_000) as u32)
 }
 
-fn encoder_options(rate: u32, bits: u32) -> [(&'static str, &'static GUID, VARIANT); 5] {
+fn encoder_options(rate: u32, bits: u32) -> [(&'static str, &'static GUID, VARIANT); 6] {
     [
         ("low latency", &CODECAPI_AVLowLatencyMode, VARIANT::from(true)),
         ("constant bit rate", &CODECAPI_AVEncCommonRateControlMode, VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32)),
         ("bit rate", &CODECAPI_AVEncCommonMeanBitRate, VARIANT::from(bits)),
+        ("buffer size", &CODECAPI_AVEncCommonBufferSize, VARIANT::from((bits / 1_000_000) * 39_062)),
         ("no B frames", &CODECAPI_AVEncMPVDefaultBPictureCount, VARIANT::from(0u32)),
         ("keyframe distance", &CODECAPI_AVEncMPVGOPSize, VARIANT::from(rate * 3600)),
     ]
@@ -120,7 +121,15 @@ fn codec_option(control: &ICodecAPI, name: &GUID, value: &VARIANT) -> HRESULT {
 fn set_encoder_bitrate(control: &ICodecAPI, megabits: i64) -> Result<()> {
     // SetValue may return S_FALSE for a read-only property.
     let status = codec_option(control, &CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from((megabits * 1_000_000) as u32));
-    if status == S_OK { Ok(()) } else { Err(DeskError::platform(format!("编码器未接受动态码率：{status:?}"))) }
+    if status != S_OK {
+        return Err(DeskError::platform(format!("编码器未接受动态码率：{status:?}")));
+    }
+    let buffer = VARIANT::from(megabits.clamp(1, 100) as u32 * 39_062);
+    let status = codec_option(control, &CODECAPI_AVEncCommonBufferSize, &buffer);
+    if status != S_OK {
+        log::debug!("encoder buffer size was not accepted: {status:?}");
+    }
+    Ok(())
 }
 
 fn compressed_subtype(codec: VideoCodec) -> &'static GUID {
@@ -254,7 +263,10 @@ impl H264Encoder {
             let control = transform.cast::<ICodecAPI>().ok();
             if let Some(control) = &control {
                 for (label, name, value) in encoder_options(rate, bits) {
-                    if let Err(error) = codec_option(control, name, &value).ok() {
+                    let status = codec_option(control, name, &value);
+                    if name == &CODECAPI_AVEncCommonBufferSize && status != S_OK {
+                        log::debug!("encoder buffer size was not accepted: {status:?}");
+                    } else if let Err(error) = status.ok() {
                         log::warn!("encoder option {label} was not accepted: {error}");
                     }
                 }

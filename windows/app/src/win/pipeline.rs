@@ -40,7 +40,7 @@ enum Command {
     Privacy(bool, Option<oneshot::Sender<Result<()>>>),
     Size(Sender<Result<(u32, u32)>>),
     InitialSize(oneshot::Sender<Result<(u32, u32)>>),
-    Displays(oneshot::Sender<Result<HostDisplays>>),
+    Displays(Vec<Display>, oneshot::Sender<Result<HostDisplays>>),
     SwitchDisplay(u32, StreamSettings, FrameSink, oneshot::Sender<Result<DisplaySwitch>>),
     ProbeCodec(StreamSettings, VideoCodec, bool, oneshot::Sender<bool>),
     Configure(StreamSettings, VideoCodec, bool, FrameSink, oneshot::Sender<Result<(VideoStreamState, VideoCodec)>>),
@@ -540,6 +540,7 @@ impl DisplayModeControl {
 }
 
 pub struct WindowsHost {
+    display_queries: Option<Sender<DisplayRequest>>,
     _timer: super::timer_resolution::TimerResolution,
     stopping: Arc<std::sync::atomic::AtomicBool>,
     commands: Sender<Command>,
@@ -564,7 +565,64 @@ impl Drop for WindowsHost {
     }
 }
 
+struct DisplayRequest {
+    background: bool,
+    reply: oneshot::Sender<Result<Option<Vec<Display>>>>,
+}
+
+fn display_worker(desktop: DesktopLease, queries: Receiver<DisplayRequest>) {
+    for DisplayRequest { background, reply } in queries {
+        if reply.is_closed() {
+            continue;
+        }
+        if let Err(wait) = desktop.check() {
+            let _ = reply.send(Err(DeskError::platform(wait.message())));
+            continue;
+        }
+        // A transient UAC switch must not publish the old desktop or look like a dead capture worker.
+        let bound = super::unattended::follow_input_desktop();
+        let result = if background && !bound {
+            Ok(None)
+        } else {
+            match displays::outputs() {
+                Err(error) if background && super::unattended::active() => {
+                    log::debug!("deferring display refresh during desktop transition: {error}");
+                    Ok(None)
+                }
+                result => result.map(Some),
+            }
+        };
+        let _ = reply.send(result);
+    }
+}
+
 impl WindowsHost {
+    fn query_displays(&mut self, background: bool) -> impl Future<Output = Result<Option<HostDisplays>>> + Send + 'static {
+        let commands = self.commands.clone();
+        let (reply, answer) = oneshot::channel();
+        let queries = self.display_queries.get_or_insert_with(|| {
+            let (sender, receiver) = channel();
+            let desktop = self.desktop.clone();
+            if let Err(error) = std::thread::Builder::new().name("display-query".into()).spawn(move || display_worker(desktop, receiver)) {
+                log::error!("display worker could not start: {error}");
+            }
+            sender
+        });
+        let sent = queries.send(DisplayRequest { background, reply });
+        async move {
+            let unavailable = || DeskError::platform("显示器查询线程不可用");
+            sent.map_err(|_| unavailable())?;
+            let outputs = tokio::time::timeout(Duration::from_secs(10), answer)
+                .await
+                .map_err(|_| DeskError::platform("显示器查询超时"))?
+                .map_err(|_| unavailable())??;
+            match outputs {
+                Some(outputs) => display_topology(&commands, outputs).await.map(Some),
+                None => Ok(None),
+            }
+        }
+    }
+
     fn stop_capture(&self) {
         if !self.stopping.swap(true, std::sync::atomic::Ordering::AcqRel) {
             *self.input_display.lock().unwrap() = None;
@@ -645,6 +703,7 @@ impl WindowsHost {
             log::error!("capture worker could not start: {error}");
         }
         Self {
+            display_queries: None,
             _timer: timer,
             stopping,
             commands,
@@ -687,9 +746,9 @@ fn stopped() -> DeskError {
     DeskError::platform("屏幕采集线程已停止")
 }
 
-async fn display_topology(commands: &Sender<Command>) -> Result<HostDisplays> {
+async fn display_topology(commands: &Sender<Command>, outputs: Vec<Display>) -> Result<HostDisplays> {
     let (reply, answer) = oneshot::channel();
-    commands.send(Command::Displays(reply)).map_err(|_| stopped())?;
+    commands.send(Command::Displays(outputs, reply)).map_err(|_| stopped())?;
     tokio::time::timeout(Duration::from_secs(10), answer).await.map_err(|_| stopped())?.map_err(|_| stopped())?
 }
 
@@ -926,8 +985,12 @@ impl HostPlatform for WindowsHost {
         })
     }
 
-    async fn displays(&mut self) -> Result<Option<HostDisplays>> {
-        display_topology(&self.commands).await.map(Some)
+    fn displays(&mut self) -> impl Future<Output = Result<Option<HostDisplays>>> + Send + 'static {
+        self.query_displays(false)
+    }
+
+    fn refresh_displays(&mut self) -> impl Future<Output = Result<Option<HostDisplays>>> + Send + 'static {
+        self.query_displays(true)
     }
 
     async fn switch_display(&mut self, id: u32, settings: StreamSettings, sink: FrameSink) -> Result<DisplaySwitch> {
@@ -998,6 +1061,11 @@ impl HostPlatform for WindowsHost {
 
     fn supports_adaptive_video(&self) -> bool {
         true
+    }
+
+    fn queue_bitrate(&mut self, megabits: i64) {
+        let (reply, _) = oneshot::channel();
+        let _ = self.commands.send(Command::Bitrate(megabits, reply));
     }
 
     async fn set_bitrate(&mut self, megabits: i64) -> Result<()> {
@@ -1082,14 +1150,14 @@ mod tests {
     #[tokio::test]
     async fn slow_display_enumeration_yields_the_network_thread_and_preserves_worker_errors() {
         let (commands, capture) = channel();
-        let query = display_topology(&commands);
+        let query = display_topology(&commands, Vec::new());
         tokio::pin!(query);
         tokio::select! {
             biased;
             _ = &mut query => panic!("the capture worker has not replied"),
             () = tokio::task::yield_now() => {}
         }
-        let Ok(Command::Displays(reply)) = capture.try_recv() else { panic!("missing topology request") };
+        let Ok(Command::Displays(_, reply)) = capture.try_recv() else { panic!("missing topology request") };
         reply.send(Err(DeskError::platform("synthetic display failure"))).unwrap();
         assert!(query.await.unwrap_err().to_string().contains("synthetic display failure"));
     }
