@@ -79,6 +79,11 @@ public struct DiagnosticTrafficBucket: Codable, Equatable, Sendable {
         receivedBytes = diagnosticSum(receivedBytes, received)
     }
 
+    public func subtracting(_ baseline: Self) -> Self {
+        .init(sentBytes: sentBytes - min(sentBytes, baseline.sentBytes),
+              receivedBytes: receivedBytes - min(receivedBytes, baseline.receivedBytes))
+    }
+
     public mutating func merge(_ other: Self) {
         add(sent: other.sentBytes, received: other.receivedBytes)
     }
@@ -164,8 +169,59 @@ public struct DiagnosticTrafficBreakdown: Codable, Equatable, Sendable {
         bulkChannel.merge(other.bulkChannel)
     }
 
+    public func subtracting(_ baseline: Self) -> Self {
+        var delta = Self()
+        delta.directTCP = directTCP.subtracting(baseline.directTCP)
+        delta.directUDP = directUDP.subtracting(baseline.directUDP)
+        delta.relayTCP = relayTCP.subtracting(baseline.relayTCP)
+        delta.relayUDP = relayUDP.subtracting(baseline.relayUDP)
+        delta.punchedUDP = punchedUDP.subtracting(baseline.punchedUDP)
+        delta.tailnetDirectTCP = tailnetDirectTCP.subtracting(baseline.tailnetDirectTCP)
+        delta.tailnetDirectUDP = tailnetDirectUDP.subtracting(baseline.tailnetDirectUDP)
+        delta.tailnetDERPTCP = tailnetDERPTCP.subtracting(baseline.tailnetDERPTCP)
+        delta.tailnetDERPUDP = tailnetDERPUDP.subtracting(baseline.tailnetDERPUDP)
+        delta.tailnetUnknownTCP = tailnetUnknownTCP.subtracting(baseline.tailnetUnknownTCP)
+        delta.tailnetUnknownUDP = tailnetUnknownUDP.subtracting(baseline.tailnetUnknownUDP)
+        delta.controlChannel = controlChannel.subtracting(baseline.controlChannel)
+        delta.videoChannel = videoChannel.subtracting(baseline.videoChannel)
+        delta.bulkChannel = bulkChannel.subtracting(baseline.bulkChannel)
+        return delta
+    }
+
     private static func combined(_ buckets: [DiagnosticTrafficBucket]) -> DiagnosticTrafficBucket {
         buckets.reduce(into: DiagnosticTrafficBucket()) { $0.merge($1) }
+    }
+}
+
+public struct SessionTrafficReport: Encodable, Equatable, Sendable {
+    private static let limit: UInt64 = 1 << 50
+    public let sent: UInt64
+    public let received: UInt64
+    public let directSent: UInt64?
+    public let directReceived: UInt64?
+
+    public init(_ totals: TrafficTotals) {
+        sent = min(Self.limit, totals.sentBytes)
+        received = min(Self.limit, totals.receivedBytes)
+        directSent = nil
+        directReceived = nil
+    }
+
+    public init(_ traffic: DiagnosticTrafficBreakdown) {
+        sent = min(Self.limit, traffic.totalSentBytes)
+        received = min(Self.limit, traffic.totalReceivedBytes)
+        // The account kernel reports tailnet peer traffic separately.
+        var direct = traffic.directTCP
+        direct.merge(traffic.directUDP)
+        direct.merge(traffic.punchedUDP)
+        directSent = min(sent, direct.sentBytes)
+        directReceived = min(received, direct.receivedBytes)
+    }
+
+    public static func viewer(baseline: DiagnosticTrafficBreakdown?, current: DiagnosticTrafficBreakdown?,
+                              finished: DiagnosticTrafficBreakdown?) -> Self? {
+        guard let end = current ?? finished else { return nil }
+        return Self(end.subtracting(baseline ?? .init()))
     }
 }
 
@@ -540,6 +596,9 @@ public final class ConnectionDiagnosticRecorder {
     private var indices: [DiagnosticRoute: Int]
     private var summaries: [DiagnosticRouteSummary]
     public var route: DiagnosticRoute { summaries[currentRouteIndex].route }
+    public var traffic: DiagnosticTrafficBreakdown {
+        summaries.reduce(into: DiagnosticTrafficBreakdown()) { $0.merge($1.quality.traffic) }
+    }
     private var bucketWidth: TimeInterval = 1
     private var buckets: [Bucket] = []
     private static let bucketLimit = 256

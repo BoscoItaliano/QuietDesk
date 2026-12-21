@@ -1564,6 +1564,8 @@ final class DeskModel: ObservableObject, Identifiable {
         var relaySwitchAllowed = false
         var subscription: AnyCancellable?
         var startedAt: Date?
+        var trafficBaseline: DiagnosticTrafficBreakdown?
+        var finishedTraffic: DiagnosticTrafficBreakdown?
         var lastPathProbe: ContinuousClock.Instant?
         var linePath: String?
         var reusedCredential = false
@@ -6182,6 +6184,7 @@ final class DeskModel: ObservableObject, Identifiable {
         attempt.serviceSession = resolved.session
         attempt.reusedCredential = resolved.reusedCredential
         attempt.startedAt = Date()
+        attempt.trafficBaseline = connectionDiagnostics?.cumulativeTraffic()
         attempt.label = AccountRouteRunner.label(resolved.lease, lines: services.account.snapshot?.lines ?? [])
         let target = Target(address: requested.address, port: 5908, key: resolved.cache.credential.pairingKey,
                             recordID: requested.recordID, trafficEndpoint: endpoint,
@@ -12383,7 +12386,8 @@ final class DeskModel: ObservableObject, Identifiable {
         var lockAfterID = false
         if let hosted = hostSession.accountConnection {
             hostSession.accountConnection = nil
-            hosted.report(using: services.account.bridge, success: connected)
+            let traffic = hostSession.peer.map { SessionTrafficReport($0.trafficMeter.snapshot().totals) }
+            hosted.report(using: services.account.bridge, success: connected, traffic: traffic)
             if let session = hosted.session {
                 root.accountHost.credentials.removeSessions([session], reason: "账号会话已结束")
                 lockAfterID = connected && hosted.lockAfterSession
@@ -12426,13 +12430,18 @@ final class DeskModel: ObservableObject, Identifiable {
                     let result: AccountIDConnection.Result = connected ? .ok : .failed
                     Task.detached { try? await AccountIDConnection.end(id, result: result, seconds: seconds, through: bridge) }
                 } else {
+                    let traffic = SessionTrafficReport.viewer(baseline: attempt.trafficBaseline,
+                        current: connectionDiagnostics?.cumulativeTraffic(), finished: attempt.finishedTraffic)
                     AccountRouteRunner(bridge: services.account.bridge).report(target: attempt.destination, route: lease.route,
-                                                                              startedAt: started, success: connected)
+                                                                              startedAt: started, success: connected,
+                                                                              traffic: traffic)
                 }
                 lease.close()
             }
             attempt.lease = nil
             attempt.startedAt = nil
+            attempt.trafficBaseline = nil
+            attempt.finishedTraffic = nil
             attempt.label = ""
         }
         if mode == .viewer, connected, activeRouteBenchmarkOverride == nil {
@@ -12749,6 +12758,7 @@ final class DeskModel: ObservableObject, Identifiable {
             else { name = "远端 Mac" }
             let end = reason ?? (reconnecting ? "已停止重连" : connected ? "已主动断开连接" : "已取消连接")
             report = diagnostics.finish(remoteName: name, endpointLabel: target?.trafficEndpoint.label ?? "", reason: end)
+            accountAttempt?.finishedTraffic = report?.traffic
             connectionDiagnostics = nil
         } else { report = nil }
         if peer != nil { DiagnosticLog.shared.record(.connectionClosed, role: diagnosticRole, state: .cancelled) }

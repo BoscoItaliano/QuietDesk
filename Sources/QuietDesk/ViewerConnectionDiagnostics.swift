@@ -137,6 +137,13 @@ final class ViewerConnectionDiagnostics: @unchecked Sendable {
 
     func sample() { lock.withLock { sample(at: clock()) } }
 
+    func cumulativeTraffic() -> DiagnosticTrafficBreakdown {
+        lock.withLock {
+            sample(at: clock())
+            return recorder.traffic
+        }
+    }
+
     func detach() {
         lock.withLock {
             sample(at: clock())
@@ -211,8 +218,7 @@ final class ViewerConnectionDiagnostics: @unchecked Sendable {
     }
 
     private static func delta(_ current: DiagnosticTrafficBucket, _ previous: DiagnosticTrafficBucket) -> DiagnosticTrafficBucket {
-        .init(sentBytes: delta(current.sentBytes, previous.sentBytes),
-              receivedBytes: delta(current.receivedBytes, previous.receivedBytes))
+        current.subtracting(previous)
     }
 
     private static func delta(_ current: UInt64, _ previous: UInt64) -> UInt64 {

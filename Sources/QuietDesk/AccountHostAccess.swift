@@ -192,6 +192,7 @@ struct AccountHostSession {
         let endedAt: Int64
         let result: String
         let reason = ""
+        let traffic: SessionTrafficReport?
     }
 
     private struct Acknowledgement: Decodable {}
@@ -204,7 +205,7 @@ struct AccountHostSession {
     var organization = false
     var lockAfterSession = false
 
-    func report(using bridge: any AccountKernelBridge, success: Bool) {
+    func report(using bridge: any AccountKernelBridge, success: Bool, traffic: SessionTrafficReport? = nil) {
         guard !organization else { return }
         if let session {
             let seconds = max(0, Int64(Date().timeIntervalSince(startedAt)))
@@ -213,7 +214,8 @@ struct AccountHostSession {
         }
         let start = Int64(startedAt.timeIntervalSince1970)
         let report = Audit(peer: peer.uuid.uuidString.lowercased(), route: route, startedAt: start,
-                           endedAt: max(start, Int64(Date().timeIntervalSince1970)), result: success ? "ok" : "failed")
+                           endedAt: max(start, Int64(Date().timeIntervalSince1970)), result: success ? "ok" : "failed",
+                           traffic: traffic)
         Task { _ = try? await bridge.call("account.session.report", params: report, as: Acknowledgement.self) }
     }
 }

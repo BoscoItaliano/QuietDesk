@@ -103,6 +103,29 @@ private enum ConnectionReportHistoryChecks {
             }
         }
 
+        run("Account reconnect drains live counters and excludes the previous direct connection") {
+            let viewer = ViewerConnectionDiagnostics(clock: { 0 })
+            let first = newChannel()
+            viewer.attach(first, relayed: false, node: nil)
+            first.recordChannelTraffic(.controlTCP, sent: 100, received: 200)
+            let initial = viewer.cumulativeTraffic()
+            try require(initial.directTCP == .init(sentBytes: 100, receivedBytes: 200), "Missing live TCP bytes")
+            viewer.detach()
+            let baseline = viewer.cumulativeTraffic()
+            let second = newChannel(), counter = RelayPeerTrafficCounter()
+            viewer.attachRelayTrafficCounter(counter)
+            viewer.attach(second, relayed: true, node: nil)
+            second.recordChannelTraffic(.controlTCP, sent: 1, received: 2)
+            second.recordDatagramTraffic(relayed: true, sent: 10, received: 12)
+            counter.record(relayedSent: 3, relayedReceived: 4, directSent: 7, directReceived: 8)
+            let current = viewer.cumulativeTraffic()
+            let audit = SessionTrafficReport.viewer(baseline: baseline, current: current, finished: nil)
+            try require(audit?.sent == 11 && audit?.received == 14 && audit?.directSent == 7 && audit?.directReceived == 8,
+                        "Reconnect included prior traffic or lost relay and punched bytes")
+            let report = viewer.finish(remoteName: "", reason: "Stopped")
+            try require(report.traffic == current && current.totalBytes == 325, "Sampling changed the final totals")
+        }
+
         run("Relay TCP and mixed UDP paths keep directions and count at the forwarding boundary once") {
             var now: TimeInterval = 0
             let viewer = ViewerConnectionDiagnostics(clock: { now })

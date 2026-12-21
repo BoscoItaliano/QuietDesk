@@ -25,6 +25,7 @@ private actor DialBackBridge: AccountKernelBridge {
 
     let peer: AccountPeerState
     let forward: UInt16
+    private(set) var reports: [Data] = []
     private(set) var operations: [String] = []
 
     init(peer: AccountPeerState, forward: UInt16) { self.peer = peer; self.forward = forward }
@@ -41,7 +42,11 @@ private actor DialBackBridge: AccountKernelBridge {
             result = ["mode": "account", "routes": [Self.line()],
                       "target": ["uuid": peer.uuid.uuidString, "nid": peer.nid, "name": peer.name, "platform": peer.platform]]
         case "account.line.open": result = ["localPort": Int(forward)]
-        case "account.line.close", "account.session.report": result = ["ok": true]
+        case "account.line.close": result = ["ok": true]
+        case "account.session.report":
+            guard let params = request["params"] else { throw Failure.unexpectedRequest }
+            reports.append(try JSONSerialization.data(withJSONObject: params))
+            result = ["ok": true]
         default: throw Failure.unexpectedRequest
         }
         return try JSONSerialization.data(withJSONObject: ["id": id, "result": result])
@@ -202,6 +207,20 @@ private struct AccountDialBackChecks {
         let capable = peer(dialBack: true)
         let bridge = DialBackBridge(peer: capable, forward: host.localPort)
         let runner = AccountRouteRunner(bridge: bridge)
+        var bytes = DiagnosticTrafficBreakdown()
+        bytes.directTCP.add(sent: 3, received: 4)
+        bytes.relayUDP.add(sent: 10, received: 20)
+        runner.report(target: target(capable), route: line, startedAt: Date(), success: true,
+                      traffic: SessionTrafficReport(bytes))
+        try await eventually("Missing viewer traffic report") { await bridge.reports.count == 1 }
+        runner.report(target: target(capable), route: line, startedAt: Date(), success: false)
+        try await eventually("Missing legacy viewer report") { await bridge.reports.count == 2 }
+        let reports = try await bridge.reports.compactMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        try require(reports.count == 2 && reports[0]["traffic"] as? [String: Int] ==
+                    ["sent": 13, "received": 24, "directSent": 3, "directReceived": 4] && reports[1]["traffic"] == nil,
+                    "Viewer audit traffic was malformed or nil was encoded")
+        print("PASS viewer session reports include optional directional traffic")
+
         let resolved = try await runner.connect(target(capable), cached: cache(capable), reverseDirect: offering)
         guard let link = resolved.lease.reverse else { throw DialBackCheckFailure("A capable device was not asked to dial back") }
         try require(resolved.lease.host == "127.0.0.1" && resolved.lease.port == link.port && resolved.lease.port != host.localPort &&

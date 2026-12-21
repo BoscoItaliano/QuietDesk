@@ -74,6 +74,36 @@ func runConnectionDiagnosticsChecks() {
                   "First or last observations were lost after compaction")
     }
 
+    run("Connection diagnostics session traffic caps counters and uses one connection interval") {
+        let limit: UInt64 = 1 << 50
+        let host = SessionTrafficReport(TrafficTotals(sentBytes: .max, receivedBytes: 7))
+        let encoded = try JSONEncoder().encode(host)
+        try check(JSONDecoder().decode([String: UInt64].self, from: encoded) == ["sent": limit, "received": 7],
+                  "Host totals exceeded the limit or included direct fields")
+        var baseline = DiagnosticTrafficBreakdown()
+        baseline.directTCP.add(sent: .max, received: 8)
+        baseline.bulkChannel.add(sent: 7, received: 9)
+        var live = DiagnosticTrafficBreakdown()
+        live.directTCP.add(sent: 1, received: 10)
+        live.relayUDP.add(sent: 6, received: 3)
+        live.bulkChannel.add(sent: 8, received: 2)
+        let delta = live.subtracting(baseline)
+        try check(delta.directTCP == .init(receivedBytes: 2) && delta.bulkChannel == .init(sentBytes: 1),
+                  "Subtraction must saturate separately per bucket and direction")
+        let viewer = SessionTrafficReport.viewer(baseline: baseline, current: live, finished: baseline)
+        try check(viewer?.sent == 6 && viewer?.received == 5 && viewer?.directSent == 0 && viewer?.directReceived == 2,
+                  "Live counters did not take priority")
+        try check(SessionTrafficReport.viewer(baseline: baseline, current: nil, finished: live) == viewer &&
+                  SessionTrafficReport.viewer(baseline: baseline, current: nil, finished: nil) == nil,
+                  "Missing or finished counters were handled incorrectly")
+        try check(SessionTrafficReport.viewer(baseline: baseline, current: .init(), finished: nil)
+                  == SessionTrafficReport(DiagnosticTrafficBreakdown()), "Counter reset underflowed")
+        baseline.punchedUDP.add(sent: 1, received: .max)
+        let capped = SessionTrafficReport(baseline)
+        try check(capped.sent == limit && capped.received == limit && capped.directSent == capped.sent &&
+                  capped.directReceived == capped.received, "Direct counters exceeded capped totals")
+    }
+
     run("Connection diagnostics traffic partitions protocols and paths without counting channels twice") {
         var breakdown = DiagnosticTrafficBreakdown()
         let paths: [WritableKeyPath<DiagnosticTrafficBreakdown, DiagnosticTrafficBucket>] = [
@@ -86,6 +116,14 @@ func runConnectionDiagnosticsChecks() {
         }
         breakdown.controlChannel.add(sent: 28, received: 280)
         breakdown.videoChannel.add(sent: 38, received: 380)
+        let encoded = try JSONEncoder().encode(SessionTrafficReport(breakdown))
+        try check(JSONDecoder().decode([String: UInt64].self, from: encoded) ==
+                  ["sent": 66, "received": 660, "directSent": 8, "directReceived": 80], "Wrong audit traffic partition")
+        var tailnet = DiagnosticTrafficBreakdown()
+        for path in paths.dropFirst(5) { tailnet[keyPath: path] = breakdown[keyPath: path] }
+        let line = SessionTrafficReport(tailnet)
+        try check(line.sent == 51 && line.received == 510 && line.directSent == 0 && line.directReceived == 0,
+                  "Tailnet bytes were reported as direct")
         try check(breakdown.tcp == .init(sentBytes: 28, receivedBytes: 280)
                   && breakdown.udp == .init(sentBytes: 38, receivedBytes: 380), "TCP and UDP were misclassified")
         try check(breakdown.totalSentBytes == 66 && breakdown.totalReceivedBytes == 660 && breakdown.totalBytes == 726
@@ -145,7 +183,9 @@ func runConnectionDiagnosticsChecks() {
         recorder.recordDetailedTraffic(.init(), frames: 0, seconds: 1, at: 4)
         recorder.recordDetailedTraffic(derp, frames: 0, seconds: 0, at: 4)
         recorder.recordRoundTrip(milliseconds: 40, at: 640)
+        let cumulative = recorder.traffic
         let report = recorder.finish(remoteName: "Test Mac", endpointLabel: "[fd00::1]:7443", reason: "Disconnect", at: 640)
+        try check(cumulative == report.traffic, "Live route totals differ from the finished report")
         try check(report.endedAt == start.addingTimeInterval(640)
                   && report.totals.bytes == 285 && report.traffic.totalBytes == 285, "Detailed and legacy byte totals diverged")
         try check(report.frameRate.activeSamples == 2 && report.frameRate.idleSeconds == 1,

@@ -29,6 +29,12 @@ swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
 
 swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
     -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
+    "${core_objects[@]}" Sources/QuietDesk/{AppDataLocation,KeyStore,AccountCredentialTable,AccountHostAccess,ManagedHostAccess,HostScreenUnlocker}.swift \
+    AppChecks/AccountHostReportChecks.swift -o "$build_directory/AccountHostReportChecks"
+"$build_directory/AccountHostReportChecks"
+
+swiftc -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
+    -module-cache-path "$build_directory/ModuleCache" -I "$build_directory/Modules" \
     "${core_objects[@]}" Sources/QuietDesk/AppDataLocation.swift Sources/QuietDesk/KeyStore.swift \
     Sources/QuietDesk/{AccountKernelProcess,AccountModel,ManagedHostAccess}.swift \
     Sources/QuietDesk/{FileTransferManager,PortMappingManager,PortMappingApprovalPanel,DeskTheme}.swift \

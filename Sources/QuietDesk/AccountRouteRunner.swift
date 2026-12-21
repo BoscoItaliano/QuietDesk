@@ -123,6 +123,7 @@ struct AccountRouteRunner {
         let endedAt: Int64
         let result: String
         let reason: String
+        let traffic: SessionTrafficReport?
     }
 
     let bridge: any AccountKernelBridge
@@ -556,13 +557,14 @@ struct AccountRouteRunner {
         return title
     }
 
-    func report(target: AccountLaunchTarget, route: AccountRoutePlan.Route, startedAt: Date, success: Bool) {
+    func report(target: AccountLaunchTarget, route: AccountRoutePlan.Route, startedAt: Date, success: Bool,
+                traffic: SessionTrafficReport? = nil) {
         guard let peer = target.peer else { return }
         let end = Int64(Date().timeIntervalSince1970)
         let start = min(end, Int64(startedAt.timeIntervalSince1970))
         let routeName = route.line.map { "line:\($0)" } ?? route.kind.rawValue
         let report = Report(peer: peer.uuid.uuidString.lowercased(), route: routeName,
-            startedAt: start, endedAt: end, result: success ? "ok" : "failed", reason: "")
+            startedAt: start, endedAt: end, result: success ? "ok" : "failed", reason: "", traffic: traffic)
         let bridge = bridge
         Task { let _: OK? = try? await bridge.call("account.session.report", params: report) }
     }
