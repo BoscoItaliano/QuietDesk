@@ -75,15 +75,6 @@ enum SessionToolAction: CaseIterable {
         }
     }
 
-    var shortcut: String? {
-        switch self {
-        case .releaseControl: return "⌃⌥Esc"
-        case .fullScreen: return "⌃⌘F"
-        case .captureFrame: return "⌃⌘S"
-        default: return nil
-        }
-    }
-
     var help: String {
         switch self {
         case .releaseControl: return QuietDeskText.text("在本机释放键盘鼠标（⌃⌥Esc）；点按远程画面后才重新控制")
@@ -132,12 +123,6 @@ struct SessionToolsPresentation {
         default: return true
         }
     }
-
-    func perform(_ action: SessionToolAction, releaseControl: () -> Void, operation: () -> Void) {
-        guard isEnabled(action) else { return }
-        releaseControl()
-        operation()
-    }
 }
 
 enum SessionOptionSection: String, CaseIterable {
@@ -154,215 +139,79 @@ enum SessionOptionSection: String, CaseIterable {
     }
 }
 
-struct SessionToolsView<Settings: View, Tools: View, Keyboard: View, Desktop: View>: View {
-    let presentation: SessionToolsPresentation
-    @ViewBuilder let settings: (SessionOptionSection) -> Settings
-    let tools: Tools
-    let keyboard: Keyboard
-    let desktop: Desktop
-    let perform: (SessionToolAction) -> Void
-    let close: () -> Void
-    @State private var page = Page.main
+enum SessionPanel: Hashable, Identifiable {
+    case options(SessionOptionSection)
+    case network, peripherals, information, collaboration
 
-    private enum Page: Hashable { case main, options(SessionOptionSection), keyboard }
+    var id: Self { self }
 
-    private var title: String {
-        switch page {
-        case .main: return QuietDeskText.text("控制中心")
+    var title: String {
+        switch self {
         case .options(let section): return QuietDeskText.text(section.rawValue)
-        case .keyboard: return SessionToolAction.keyboard.title()
+        case .network: return QuietDeskText.text("网络状态与线路")
+        case .peripherals: return QuietDeskText.text("PDF 打印与摄像头")
+        case .information: return QuietDeskText.text("会话信息")
+        case .collaboration: return QuietDeskText.text("协作")
         }
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 11) {
-            HStack(spacing: 6) {
-                if page != .main {
-                    Button {
-                        if page == .keyboard { perform(.releaseControl) }
-                        page = .main
-                    } label: {
-                        Image(systemName: "chevron.left")
-                    }
-                    .buttonStyle(DeskButtonStyle(.quiet))
-                    .help(QuietDeskText.text("返回会话设置"))
-                    .accessibilityLabel(QuietDeskText.text("返回会话设置"))
-                }
-                Text(title)
-                    .font(.system(size: 14, weight: .semibold))
-                    .accessibilityAddTraits(.isHeader)
-                Spacer(minLength: 5)
-                Button(action: close) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11.5, weight: .semibold))
-                }
-                .buttonStyle(DeskButtonStyle(.quiet))
-                .accessibilityLabel(QuietDeskText.text("收起会话设置"))
-                .help(QuietDeskText.text("收起会话设置"))
-            }
-            .padding(.horizontal, 15)
-
-            HStack(spacing: 6) {
-                Image(systemName: presentation.control.symbol)
-                    .accessibilityHidden(true)
-                Text(presentation.control.title)
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer(minLength: 6)
-                Text(presentation.connectionSummary)
-                    .monospacedDigit()
-                    .foregroundStyle(DeskPalette.muted)
-            }
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(presentation.control.state == .controlling ? DeskPalette.emerald : DeskPalette.secondary)
-            .padding(.horizontal, 15)
-
-            Divider()
-            ScrollView {
-                VStack(alignment: .leading, spacing: 11) {
-                    switch page {
-                    case .keyboard:
-                        keyboard
-                    case .options(let section):
-                        if !presentation.readOnlyPresentation { settings(section) }
-                    case .main:
-                        if presentation.readOnlyPresentation { tools }
-                        VStack(spacing: 1) {
-                            ForEach(presentation.optionSections, id: \.self) { section in
-                                menuRow(QuietDeskText.text(section.rawValue), symbol: section.symbol) {
-                                    page = .options(section)
-                                }
-                            }
-                            navigationRow(.keyboard, detail: presentation.keyboardSummary)
-                            navigationRow(.privacy)
-                            Divider().padding(.vertical, 4)
-                            if presentation.standaloneServicesAvailable {
-                                navigationRow(.fileTransfer)
-                                navigationRow(.portMapping)
-                            }
-                            navigationRow(.traffic)
-                        }
-
-                        Divider()
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(QuietDeskText.text("远端空间与快捷操作"))
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(DeskPalette.secondary)
-
-                            HStack(spacing: 6) {
-                                quickAction(.releaseControl)
-                                quickAction(.fullScreen)
-                                quickAction(.captureFrame, shortLabel: QuietDeskText.text("截图"))
-                            }
-                            HStack(spacing: 6) {
-                                quickAction(.sendText)
-                                quickAction(.receiveText)
-                            }
-                            desktop
-                        }
-
-                        if !presentation.readOnlyPresentation { tools }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 15)
-                .padding(.vertical, 2)
-            }
-            .id(page)
-            .scrollBounceBehavior(.basedOnSize)
-            .frame(minHeight: 0)
-
-            if page == .main {
-                Divider()
-                HStack {
-                    if !presentation.remoteName.isEmpty {
-                        Text(presentation.remoteName)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(DeskPalette.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                    Spacer(minLength: 6)
-                    Button(presentation.hasSession ? QuietDeskText.text("断开连接") : QuietDeskText.text("返回连接")) { activate(.endSession) }
-                        .buttonStyle(DeskButtonStyle(presentation.hasSession ? .danger : .secondary))
-                        .disabled(!presentation.isEnabled(.endSession))
-                        .help(SessionToolAction.endSession.help)
-                }
-                .padding(.horizontal, 15)
-            }
+    var symbol: String {
+        switch self {
+        case .options(let section): return section.symbol
+        case .network: return "cellularbars"
+        case .peripherals: return "printer"
+        case .information: return "info.circle"
+        case .collaboration: return "person.2"
         }
-        .font(.system(size: 12.5))
-        .padding(.vertical, 15)
-        .frame(width: 396)
-        .frame(idealHeight: 648, maxHeight: 720)
-        .foregroundStyle(DeskPalette.ink)
-        .background(DeskPalette.canvasBackground)
-        .tint(DeskPalette.accent)
-        .onChange(of: presentation.readOnlyPresentation) { _, _ in page = .main }
-        .onExitCommand(perform: close)
     }
 
-    private func activate(_ action: SessionToolAction) {
-        guard presentation.isEnabled(action) else { return }
-        perform(action)
-        if action == .keyboard { page = .keyboard }
-    }
-
-    private func quickAction(_ action: SessionToolAction, shortLabel: String? = nil) -> some View {
-        Button { activate(action) } label: {
-            Label(shortLabel ?? action.title(fullScreen: presentation.fullScreen),
-                  systemImage: action.symbol(fullScreen: presentation.fullScreen))
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity)
+    func available(in state: SessionToolsPresentation) -> Bool {
+        switch self {
+        case .options(let section): return state.optionSections.contains(section)
+        case .network: return state.connected
+        case .peripherals: return state.connected && !state.readOnlyPresentation
+        case .information: return true
+        case .collaboration: return state.connected
         }
-        .buttonStyle(DeskButtonStyle(.secondary, compact: true))
-        .help(action.shortcut.map { action.help + " · " + $0 } ?? action.help)
-        .disabled(!presentation.isEnabled(action))
-    }
-
-    private func navigationRow(_ action: SessionToolAction, detail: String? = nil) -> some View {
-        menuRow(action.title(), symbol: action.symbol(), detail: detail) { activate(action) }
-            .help(action.help)
-            .disabled(!presentation.isEnabled(action))
-    }
-
-    private func menuRow(_ title: String, symbol: String, detail: String? = nil,
-                         action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                Image(systemName: symbol)
-                    .font(.system(size: 12))
-                    .frame(width: 16)
-                Text(title)
-                    .font(.system(size: 12.5, weight: .medium))
-                Spacer(minLength: 0)
-                if let detail {
-                    Text(detail)
-                        .font(.system(size: 11))
-                        .opacity(0.8)
-                }
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .semibold))
-                    .opacity(0.75)
-            }
-            .padding(.horizontal, 10)
-            .frame(minHeight: 31)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(SessionMenuRowStyle())
     }
 }
 
-private struct SessionMenuRowStyle: ButtonStyle {
-    @Environment(\.isEnabled) private var enabled
-    @State private var hovering = false
+/// Only the controls for the selected menu item. AppKit owns the entire navigation hierarchy.
+struct SessionDetailView<Content: View>: View {
+    let panel: SessionPanel
+    let close: () -> Void
+    @ViewBuilder let content: Content
+    @State private var contentHeight: CGFloat = 0
 
-    func makeBody(configuration: Configuration) -> some View {
-        let highlighted = enabled && (hovering || configuration.isPressed)
-        configuration.label
-            .foregroundStyle(highlighted ? .white : DeskPalette.ink)
-            .background(highlighted ? DeskPalette.actionFill : .clear, in: RoundedRectangle(cornerRadius: 6))
-            .opacity(enabled ? 1 : 0.5)
-            .onHover { hovering = $0 }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Label(panel.title, systemImage: panel.symbol)
+                    .font(.system(size: 13, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button(action: close) { Image(systemName: "xmark") }
+                    .buttonStyle(DeskButtonStyle(.quiet, compact: true))
+                    .accessibilityLabel(QuietDeskText.text("收起会话设置"))
+            }
+            .padding(.horizontal, 15)
+            .padding(.vertical, 10)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) { content }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(15)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(height: contentHeight > 0 ? min(contentHeight, 520) : 240)
+        }
+        .font(.system(size: 12.5))
+        .frame(width: 396)
+        .foregroundStyle(DeskPalette.ink)
+        .background(DeskPalette.canvasBackground)
+        .tint(DeskPalette.accent)
+        .onExitCommand(perform: close)
     }
 }
 

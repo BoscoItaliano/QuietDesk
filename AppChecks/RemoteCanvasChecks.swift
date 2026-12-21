@@ -862,23 +862,19 @@ private struct RemoteCanvasChecks {
             }
         }
 
-        run("Shared session tools consume only their panel and button while exposed video remains remote") {
+        run("Focused session settings consume only their panel and button while exposed video remains remote") {
             let canvas = RemoteCanvas(frame: NSRect(x: 0, y: 0, width: 900, height: 600))
             let window = NSWindow(contentRect: canvas.bounds, styleMask: .borderless, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             defer { window.close() }
             canvas.canControl = true
-            let presentation = SessionToolsPresentation(connected: true, reconnecting: false, hasSession: true,
-                fullScreen: true, remoteName: "Synthetic Mac", latency: "12 ms",
-                control: SessionControlPresentation(reconnecting: false, sessionPaused: false,
-                    inputSuspended: false, canControl: true, controlling: false), keyboardSummary: "Caps Lock 待生效")
             let hosting = NSHostingView(rootView: CanvasView(canvas: canvas).overlay {
                 GeometryReader { geometry in
                     HStack(spacing: 16) {
                         Spacer(minLength: 0)
-                        SessionToolsView(presentation: presentation, settings: { _ in Text("Synthetic settings") }, tools: EmptyView(),
-                            keyboard: Text("Synthetic keyboard"), desktop: Text("Synthetic desktop"), perform: { _ in }, close: {})
-                            .frame(height: min(568, max(0, geometry.size.height - 32)))
+                        SessionDetailView(panel: .options(.input), close: {}) {
+                            Text("Synthetic input settings")
+                        }
                         Button {} label: { Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44) }
                     }.padding(.trailing, 16).frame(maxHeight: .infinity)
                 }

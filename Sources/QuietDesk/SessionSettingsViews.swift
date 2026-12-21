@@ -850,204 +850,96 @@ struct CapsLockSettingsView: View {
     }
 }
 
-/// A titled card for the session tools, which come from separate views with their own controls: it gives
-/// them one size and style, and takes no room when none of them has anything to show.
-private struct SessionToolGroup<Content: View>: View {
-    let title: String
-    @ViewBuilder let content: Content
-    @State private var empty = false
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        SessionToolStack(inset: 10, titled: true) {
-            Text(QuietDeskText.text(title))
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(DeskPalette.secondary)
-            content
-        }
-        .font(.system(size: 12.5))
-        .foregroundStyle(DeskPalette.ink)
-        .buttonStyle(DeskButtonStyle(.secondary, compact: true))
-        .toggleStyle(SessionToolToggleStyle())
-        .controlSize(.small)
-        .background(DeskPalette.insetBackground, in: shape)
-        .overlay { shape.strokeBorder(DeskPalette.hairline, lineWidth: 1) }
-        .clipped()
-        .onGeometryChange(for: Bool.self) { $0.size.height == 0 } action: { empty = $0 }
-        .accessibilityHidden(empty)
-    }
-}
-
-/// The label on the left and the switch at the right edge, so the switches of a card line up. A click
-/// anywhere on the row flips the switch, as a click on a checkbox label does.
-private struct SessionToolToggleStyle: ToggleStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: 8) {
-            configuration.label.accessibilityHidden(true)
-            Spacer(minLength: 8)
-            Toggle(isOn: configuration.$isOn) { configuration.label }
-                .labelsHidden()
-                .toggleStyle(.switch)
-        }
-        .contentShape(Rectangle())
-        .onTapGesture { configuration.isOn.toggle() }
-    }
-}
-
-/// A leading-aligned column that leaves out subviews with no height. With `titled`, the first subview is a
-/// title and the column is empty when nothing follows it.
-private struct SessionToolStack: Layout {
-    var inset: CGFloat = 0
-    var titled = false
-    private let spacing: CGFloat = 8
-
-    private func shown(_ subviews: Subviews, _ inner: ProposedViewSize) -> [(Int, CGSize)] {
-        let all = subviews.indices.map { ($0, subviews[$0].sizeThatFits(inner)) }.filter { $0.1.height > 0 }
-        return all.count > (titled ? 1 : 0) ? all : []
-    }
-
-    private func inner(_ width: CGFloat?) -> ProposedViewSize {
-        ProposedViewSize(width: width.map { max(0, $0 - inset * 2) }, height: nil)
-    }
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let items = shown(subviews, inner(proposal.width))
-        guard !items.isEmpty else { return .zero }
-        return CGSize(width: proposal.width ?? (items.map(\.1.width).max() ?? 0) + inset * 2,
-                      height: items.map(\.1.height).reduce(0, +) + spacing * CGFloat(items.count - 1) + inset * 2)
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        let width = inner(bounds.width)
-        let items = shown(subviews, width)
-        let kept = Dictionary(uniqueKeysWithValues: items)
-        var y = bounds.minY + inset
-        for index in subviews.indices {
-            guard let size = kept[index] else {
-                subviews[index].place(at: bounds.origin, proposal: .zero)
-                continue
-            }
-            subviews[index].place(at: CGPoint(x: bounds.minX + inset, y: y), proposal: width)
-            y += size.height + spacing
-        }
-    }
-}
-
-struct SessionControlsView: View {
-    @ObservedObject var model: DeskModel
-    let close: () -> Void
-    let openTraffic: () -> Void
-    let openEffects: () -> Void
-    let openPortMapping: () -> Void
-    var openFileTransfer: () -> Void = {}
-    var openDisplayOverview: ((Bool) -> Void)? = nil
-    var endSession: (() -> Void)? = nil
-
+extension DeskModel {
     private var keyboardSummary: String {
-        if let missing = model.missingShortcutPermission { return "\(missing.title)未生效" }
-        if !model.capsLockEnabled { return "Caps Lock 关闭" }
-        return model.capsLockRunning ? "Caps Lock 已就绪" : "Caps Lock 待生效"
+        if let missing = missingShortcutPermission { return "\(missing.title)未生效" }
+        if !capsLockEnabled { return "Caps Lock 关闭" }
+        return capsLockRunning ? "Caps Lock 已就绪" : "Caps Lock 待生效"
     }
 
-    private var presentation: SessionToolsPresentation {
-        SessionToolsPresentation(connected: model.connected, reconnecting: model.reconnecting,
-            hasSession: model.active || model.working || model.reconnecting,
-            fullScreen: model.isFullScreen, remoteName: model.remoteName, latency: model.metrics.latency,
-            control: SessionControlPresentation(reconnecting: model.reconnecting, sessionPaused: model.sessionPaused,
-                inputSuspended: model.sessionInputSuspended, canControl: model.canControl, controlling: model.controlling,
-                localViewOnly: model.viewerViewOnlyLock),
+    var sessionToolsPresentation: SessionToolsPresentation {
+        SessionToolsPresentation(connected: connected, reconnecting: reconnecting,
+            hasSession: active || working || reconnecting,
+            fullScreen: isFullScreen, remoteName: remoteName, latency: metrics.latency,
+            control: SessionControlPresentation(reconnecting: reconnecting, sessionPaused: sessionPaused,
+                inputSuspended: sessionInputSuspended, canControl: canControl, controlling: controlling,
+                localViewOnly: viewerViewOnlyLock),
             keyboardSummary: keyboardSummary,
-            fileTransferAvailable: model.activeAccountFileTransferTarget != nil || model.selectedFileTransferRecord != nil || model.activeFileTransferDraft != nil,
-            standaloneServicesAvailable: !model.isDesktopIDSession, readOnlyPresentation: model.viewerInPresentation)
+            fileTransferAvailable: activeAccountFileTransferTarget != nil || selectedFileTransferRecord != nil || activeFileTransferDraft != nil,
+            standaloneServicesAvailable: !isDesktopIDSession, readOnlyPresentation: viewerInPresentation)
     }
+
+    var hasSessionCollaboration: Bool {
+        let collaboration = viewerCollaboration
+        return viewerReverseShare.available || collaboration.annotationAvailable
+            || collaboration.canOfferTalkSend || collaboration.canOfferTalkReceive
+            || (!viewerInPresentation && (viewerControlHandoff.available || collaboration.penAvailable))
+    }
+}
+
+struct SessionSettingsPanel<Network: View>: View {
+    @ObservedObject var model: DeskModel
+    let panel: SessionPanel
+    let close: () -> Void
+    let openDisplayOverview: (Bool) -> Void
+    @ViewBuilder let network: () -> Network
 
     var body: some View {
-        SessionToolsView(presentation: presentation,
-            settings: { section in
-                ConnectionOptionsSections(model: model, section: section, openDisplayOverview: openDisplayOverview.map { open in
-                    { stitched in close(); open(stitched) }
-                })
-            },
-            tools: VStack(alignment: .leading, spacing: 8) {
-                if model.viewerInPresentation {
-                    HStack {
-                        Text("只读演示").font(.headline)
-                        Spacer()
-                        if let participant = model.viewerPresentation {
-                            Button(participant.raised ? "放下手" : "举手") {
-                                model.setPresentationHand(raised: !participant.raised)
-                            }
-                        }
-                        Button("退出演示", role: .destructive) { perform(.endSession) }
+        if panel == .network {
+            network()
+        } else {
+            SessionDetailView(panel: panel, close: close) {
+                switch panel {
+                case .options(let section):
+                    if !model.viewerInPresentation {
+                        ConnectionOptionsSections(model: model, section: section, openDisplayOverview: { stitched in
+                            close()
+                            openDisplayOverview(stitched)
+                        })
                     }
-                    SessionToolGroup(title: "协作") {
-                        MacAnnotationControls(collaboration: model.viewerCollaboration,
-                                              drawingChanged: model.setViewerAnnotationDrawing)
-                        MacTalkControls(collaboration: model.viewerCollaboration)
-                        MacReverseShareControls(share: model.viewerReverseShare)
+                case .peripherals:
+                    if !model.viewerInPresentation {
+                        MacSessionPDFPrintControls(printer: model.viewerPDFPrint, host: false)
+                        Divider()
+                        MacCameraAvailability(camera: model.viewerCamera)
                     }
-                } else {
-                    SessionToolStack {
-                        SessionToolGroup(title: "远程工具") {
-                            MacTerminalEntry(terminal: model.viewerTerminal, open: model.openViewerTerminal)
-                            MacSerialBridgeEntry(bridge: model.viewerSerialBridge, open: model.openViewerSerialBridge)
-                            MacSessionPDFPrintControls(printer: model.viewerPDFPrint, host: false)
-                            MacCameraAvailability(camera: model.viewerCamera)
-                        }
-                        SessionToolGroup(title: "会话信息") {
-                            MacViewerSessionToolsControls(tools: model.viewerSessionTools)
-                        }
-                        SessionToolGroup(title: "协作") {
-                            MacReverseShareControls(share: model.viewerReverseShare)
-                            MacControlHandoffControls(handoff: model.viewerControlHandoff,
-                                controlling: model.canControl && model.viewerPermits(.input),
-                                canRequest: model.connected && !model.viewerViewOnlyLock,
-                                request: model.requestViewerControlHandoff)
-                            MacAnnotationControls(collaboration: model.viewerCollaboration,
-                                                  drawingChanged: model.setViewerAnnotationDrawing)
-                            MacPenControls(collaboration: model.viewerCollaboration)
-                            MacTalkControls(collaboration: model.viewerCollaboration)
-                        }
-                    }
-                }
-            },
-            keyboard: CapsLockDetails(model: model, compact: true),
-            desktop: RemoteDesktopActionsView(unavailableReason: model.desktopActionUnavailableReason,
-                status: model.desktopActionStatus, privacyEnabled: model.sessionEffects.privacy,
-                perform: { action in
-                    model.canvas.releaseControl()
-                    model.sendDesktopAction(action)
-                }),
-            perform: perform, close: close)
-        .onChange(of: model.active) { _, active in if !active { close() } }
-    }
-
-    private func perform(_ action: SessionToolAction) {
-        presentation.perform(action, releaseControl: {
-            if action == .releaseControl { model.releaseControlByChoice() } else { model.canvas.releaseControl() }
-        }) {
-            switch action {
-            case .releaseControl: break
-            case .fullScreen: close(); model.toggleFullScreen()
-            case .sendText: model.pushClipboard()
-            case .receiveText: model.pullClipboard()
-            case .captureFrame: model.saveRemoteScreenshot()
-            case .keyboard: model.refreshPermissions(checkScreenCapture: true, retryCapsLock: true)
-            case .portMapping: openPortMapping()
-            case .fileTransfer: close(); openFileTransfer()
-            case .privacy: openEffects()
-            case .traffic: openTraffic()
-            case .endSession:
-                close()
-                if let endSession {
-                    endSession()
-                } else if model.active || model.working || model.reconnecting {
-                    model.stop()
-                } else if model.isFullScreen {
-                    model.toggleFullScreen()
+                case .information:
+                    sessionInformation
+                case .collaboration:
+                    collaboration
+                case .network:
+                    EmptyView()
                 }
             }
+            .buttonStyle(DeskButtonStyle(.secondary, compact: true))
+            .toggleStyle(.switch)
+            .controlSize(.small)
         }
+    }
+
+    @ViewBuilder private var sessionInformation: some View {
+        let state = model.sessionToolsPresentation
+        if !state.remoteName.isEmpty {
+            Text(verbatim: state.remoteName).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+        }
+        LabeledContent(QuietDeskText.text("连接信息"), value: state.connectionSummary)
+        Label(state.control.title, systemImage: state.control.symbol).foregroundStyle(DeskPalette.secondary)
+        if !state.readOnlyPresentation {
+            MacViewerSessionToolsControls(tools: model.viewerSessionTools)
+        }
+    }
+
+    @ViewBuilder private var collaboration: some View {
+        MacReverseShareControls(share: model.viewerReverseShare)
+        if !model.viewerInPresentation {
+            MacControlHandoffControls(handoff: model.viewerControlHandoff,
+                controlling: model.canControl && model.viewerPermits(.input),
+                canRequest: model.connected && !model.viewerViewOnlyLock,
+                request: model.requestViewerControlHandoff)
+            MacPenControls(collaboration: model.viewerCollaboration)
+        }
+        MacAnnotationControls(collaboration: model.viewerCollaboration, drawingChanged: model.setViewerAnnotationDrawing)
+        MacTalkControls(collaboration: model.viewerCollaboration)
     }
 }
 

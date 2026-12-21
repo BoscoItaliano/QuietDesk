@@ -21,6 +21,40 @@ struct SessionMenu {
 
     func divider() { menu.addItem(.separator()) }
 
+    func addChoices<Value: Equatable>(_ title: String, _ symbol: String, values: [Value], selected: Value,
+                                     label: (Value) -> String, select: @escaping @MainActor (Value) -> Void) {
+        let choices = group(title, symbol, enabled: !values.isEmpty)
+        for value in values {
+            choices.add(label(value), checked: value == selected) { select(value) }
+        }
+    }
+
+    func addPanel(_ panel: SessionPanel, in state: SessionToolsPresentation,
+                  open: @escaping @MainActor (SessionPanel) -> Void) {
+        guard panel.available(in: state) else { return }
+        add(panel.title + "…", panel.symbol) { open(panel) }
+    }
+
+    func addTool(_ tool: SessionToolAction, in state: SessionToolsPresentation,
+                 title: String? = nil, enabled: Bool = true, action: @escaping @MainActor () -> Void) {
+        let item = add(title ?? tool.title(fullScreen: state.fullScreen, hasSession: state.hasSession),
+                       tool.symbol(fullScreen: state.fullScreen),
+                       enabled: enabled && state.isEnabled(tool), action: action)
+        item.toolTip = tool.help
+        switch tool {
+        case .releaseControl:
+            item.keyEquivalent = "\u{1b}"
+            item.keyEquivalentModifierMask = [.control, .option]
+        case .captureFrame:
+            item.keyEquivalent = "s"
+            item.keyEquivalentModifierMask = [.control, .command]
+        case .fullScreen:
+            item.keyEquivalent = "f"
+            item.keyEquivalentModifierMask = [.control, .command]
+        default: break
+        }
+    }
+
     @discardableResult
     func add(_ title: String, _ symbol: String? = nil, checked: Bool = false,
              enabled: Bool = true, key: String = "", modifiers: NSEvent.ModifierFlags = [],
@@ -34,7 +68,7 @@ struct SessionMenu {
             item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
                 .withSymbolConfiguration(config)
         }
-        if let action {
+        if enabled, let action {
             item.handler = action
             item.target = item
             item.action = #selector(ActionItem.invoke)

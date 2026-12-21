@@ -84,10 +84,15 @@ private struct SessionToolsChecks {
                 try require(action.title(fullScreen: false) == action.title(fullScreen: true), "Window and full-screen names differ")
                 try require(!action.symbol().isEmpty && !action.help.isEmpty, "Missing accessible action description")
             }
-            try require(SessionToolAction.releaseControl.shortcut == "⌃⌥Esc"
-                && SessionToolAction.fullScreen.shortcut == "⌃⌘F"
-                && SessionToolAction.captureFrame.shortcut == "⌃⌘S", "Existing shortcuts changed")
-            try require(SessionToolAction.allCases.filter { $0.shortcut != nil }.count == 3, "Added a conflicting shortcut")
+            try MainActor.assumeIsolated {
+                _ = NSApplication.shared
+                let menu = SessionMenu()
+                for action in SessionToolAction.allCases { menu.addTool(action, in: tools()) {} }
+                let shortcuts = menu.menu.items.filter { !$0.keyEquivalent.isEmpty }
+                try require(shortcuts.map(\.keyEquivalent) == ["\u{1b}", "f", "s"], "Local shortcuts changed")
+                try require(shortcuts.map(\.keyEquivalentModifierMask) == [[.control, .option], [.control, .command],
+                                                                      [.control, .command]], "Local modifiers changed")
+            }
         }
         run("Screen switching and ending the session retain separate labels and meanings") {
             try require(SessionToolAction.fullScreen.title() == "进入全屏"
@@ -96,18 +101,29 @@ private struct SessionToolsChecks {
                 && SessionToolAction.endSession.title() == "断开", "Return confused with disconnect")
             try require(SessionToolAction.fullScreen.help.contains("不结束连接"), "Screen switching implies disconnect")
         }
-        run("Every enabled local tool releases remote input before its operation exactly once") {
-            for action in SessionToolAction.allCases {
-                var calls: [String] = []
-                tools().perform(action, releaseControl: { calls.append("release") }, operation: { calls.append("operation") })
-                try require(calls == ["release", "operation"], "Release ordering changed for \(action)")
+        run("Native tool selections dispatch exactly once and retain their accessibility help") {
+            try MainActor.assumeIsolated {
+                for action in SessionToolAction.allCases {
+                    let menu = SessionMenu()
+                    var calls = 0
+                    menu.addTool(action, in: tools()) { calls += 1 }
+                    try require(menu.menu.items.first?.toolTip == action.help, "Missing tool help")
+                    menu.menu.performActionForItem(at: 0)
+                    try require(calls == 1, "Unexpected dispatch count for \(action)")
+                }
             }
         }
-        run("Disconnected clipboard and screenshot callbacks remain blocked even if invoked directly") {
-            for action in [SessionToolAction.sendText, .receiveText, .captureFrame] {
-                var calls: [String] = []
-                tools(connected: false).perform(action, releaseControl: { calls.append("release") }, operation: { calls.append("operation") })
-                try require(calls.isEmpty, "A disabled tool still invoked a callback")
+        run("Disconnected, unpermitted and unavailable tools cannot dispatch a stale callback") {
+            try MainActor.assumeIsolated {
+                let menu = SessionMenu()
+                var offline = tools(connected: false)
+                offline.standaloneServicesAvailable = false
+                for action in [SessionToolAction.sendText, .receiveText, .captureFrame, .portMapping, .fileTransfer] {
+                    menu.addTool(action, in: offline) { fatalError("Disabled action") }
+                }
+                menu.addTool(.sendText, in: tools(), enabled: false) { fatalError("No grant") }
+                menu.menu.update()
+                try require(menu.menu.items.allSatisfy { !$0.isEnabled && $0.action == nil }, "Disabled tool has an action")
             }
         }
         run("Read-only sessions keep clipboard and screenshots independent of remote input permission") {
@@ -130,6 +146,19 @@ private struct SessionToolsChecks {
             try require(normal.optionSections.isEmpty, "Offered full session options in a presentation")
             normal.standaloneServicesAvailable = false
             try require(!normal.isEnabled(.portMapping) && !normal.isEnabled(.fileTransfer), "Desktop ID exposed standalone services")
+        }
+        run("Native parameter submenus keep the negotiated choices and dispatch only the selected value") {
+            try MainActor.assumeIsolated {
+                var selected: [Int] = []
+                let root = SessionMenu()
+                root.addChoices("帧率上限", "film", values: [30, 15, 10], selected: 15,
+                                label: { "\($0) fps" }) { selected.append($0) }
+                guard let choices = root.menu.items.first?.submenu else { throw ToolsCheckFailure("Missing choices") }
+                try require(choices.items.map(\.title) == ["30 fps", "15 fps", "10 fps"], "Invented a frame rate")
+                try require(choices.items.map(\.state) == [.off, .on, .off], "Incorrect checkmark")
+                choices.performActionForItem(at: 0)
+                try require(selected == [30], "Wrong frame rate dispatched")
+            }
         }
         run("Session menu keeps its submenu and checkmarks until the next opening") {
             try MainActor.assumeIsolated {
@@ -176,47 +205,36 @@ private struct SessionToolsChecks {
                 }
             }
         }
-        run("Remote desktop actions render inline on the main page without requiring subpage navigation") {
-            final class DesktopMountProbe: NSView {
-                var mountedInWindow = false
-                override func viewDidMoveToWindow() {
-                    super.viewDidMoveToWindow()
-                    if window != nil { mountedInWindow = true }
+        run("Windowed and full-screen menus open individual settings directly and scope read-only sessions") {
+            try MainActor.assumeIsolated {
+                let panels: [SessionPanel] = [.options(.display), .options(.input), .options(.connection),
+                                              .network, .peripherals, .information, .collaboration]
+                for fullScreen in [false, true] {
+                    for presentation in [false, true] {
+                        var state = tools(fullScreen: fullScreen)
+                        state.readOnlyPresentation = presentation
+                        let menu = SessionMenu()
+                        var opened: [SessionPanel] = []
+                        for panel in panels {
+                            menu.addPanel(panel, in: state) { opened.append($0) }
+                        }
+                        let expected = presentation ? [.network, .information, .collaboration] : panels
+                        try require(menu.menu.items.map(\.title) == expected.map { $0.title + "…" }, "Wrong panel entries")
+                        for (index, item) in menu.menu.items.enumerated() {
+                            try require(item.image != nil && item.submenu == nil, "Expected a direct settings action")
+                            menu.menu.performActionForItem(at: index)
+                        }
+                        try require(opened == expected, "Wrong panel opened")
+                    }
                 }
+                let offline = tools(connected: false, reconnecting: true)
+                try require(!SessionPanel.network.available(in: offline) && SessionPanel.options(.connection).available(in: offline),
+                            "Offline connection settings should remain accessible without a live route")
             }
-            struct InlineDesktopFixture: NSViewRepresentable {
-                let probe: DesktopMountProbe
-                func makeNSView(context: Context) -> DesktopMountProbe { probe }
-                func updateNSView(_ nsView: DesktopMountProbe, context: Context) {}
-            }
-            let mounted = MainActor.assumeIsolated {
-                let probe = DesktopMountProbe(frame: NSRect(x: 0, y: 0, width: 120, height: 32))
-                let view = SessionToolsView(
-                    presentation: tools(fullScreen: true),
-                    settings: { _ in Text("Synthetic settings") }, tools: EmptyView(),
-                    keyboard: Text("Synthetic keyboard"),
-                    desktop: InlineDesktopFixture(probe: probe),
-                    perform: { _ in },
-                    close: {}
-                )
-                let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 340, height: 560),
-                                      styleMask: .borderless, backing: .buffered, defer: false)
-                window.isReleasedWhenClosed = false
-                defer { window.close() }
-                let hosting = NSHostingView(rootView: view)
-                window.contentView = hosting
-                hosting.layoutSubtreeIfNeeded()
-                return probe.mountedInWindow
-            }
-            try require(mounted, "Desktop actions were hidden behind a subpage instead of inline on main")
         }
         run("Return is unavailable in an idle window and remains available in disconnected full screen") {
             try require(!tools(connected: false, hasSession: false).isEnabled(.endSession), "Idle window disconnect is active")
             try require(tools(connected: false, hasSession: false, fullScreen: true).isEnabled(.endSession), "No return from disconnected full screen")
-            var calls: [String] = []
-            tools(connected: false, hasSession: false).perform(.endSession,
-                releaseControl: { calls.append("release") }, operation: { calls.append("end") })
-            try require(calls.isEmpty, "Disabled return had side effects")
         }
         run("Keyboard summary is real supplied state rather than a grant inferred by the panel") {
             let value = tools()
