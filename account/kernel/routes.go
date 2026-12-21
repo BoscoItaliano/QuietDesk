@@ -284,9 +284,9 @@ func (k *Kernel) routeBatch(ctx context.Context, uuid string, ticketRelay bool, 
 		}
 	}
 	var relayQuota error
-	if blocked != "" && len(result.Routes) > 0 {
-		result.NextStage = "relay"
-	} else if useRelay && stage != "" && len(result.Routes) > 0 {
+	// A locally disabled relay keeps its place in the stage order: lines are
+	// still tried first, and the relay stage then reports why it was skipped.
+	if (useRelay || blocked != "") && stage != "" && len(result.Routes) > 0 {
 		if result.NextStage == "" {
 			result.NextStage = "relay"
 		}
@@ -326,9 +326,6 @@ func (k *Kernel) routeBatch(ctx context.Context, uuid string, ticketRelay bool, 
 	if useRelay && k.relayDisabledLocked(target.Relay.Node) {
 		blocked = k.relayReasonLocked(target.Relay.Node)
 		result.Routes = slices.DeleteFunc(result.Routes, func(r Route) bool { return r.Kind == "relay" })
-		if len(result.Routes) > 0 {
-			result.NextStage = "relay"
-		}
 	}
 	if len(result.Routes) == 0 {
 		if blocked != "" {

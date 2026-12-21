@@ -609,14 +609,24 @@ func TestPlatformRelayInventoryIsolationAndRoutes(t *testing.T) {
 	if !strings.Contains(string(data), `"enabled":false`) || !slices.ContainsFunc(s.Devices, func(d kernel.PeerSnapshot) bool { return d.RelayNode == "rquota" }) {
 		t.Fatal("disabled node missing")
 	}
-	f.nodes.SetPeer(netip.MustParseAddr("100.64.0.51"), false)
-	for _, stage := range []string{"preferred", "", "lines", "relay"} {
-		plan, err := k.RouteBatch(t.Context(), routePeer, true, stage)
-		if stage == "preferred" || stage == "" {
-			if err != nil || plan.NextStage != "relay" {
-				t.Fatalf("%s: %v %s", stage, err, plan.NextStage)
-			}
-		} else if kernel.PublicError(err).Message != "对方登记的平台中继节点「West」已在本机停用" {
+	const blocked = "对方登记的平台中继节点「West」已在本机停用"
+	peer := netip.MustParseAddr("100.64.0.51")
+	// A disabled relay must not hide a usable line behind a failing LAN candidate.
+	f.nodes.SetPeer(peer, true)
+	if plan, err := k.RouteBatch(t.Context(), routePeer, true, "preferred"); err != nil || len(plan.Routes) == 0 || plan.NextStage != "lines" {
+		t.Fatalf("preferred: %v %+v", err, plan)
+	}
+	if plan, err := k.RouteBatch(t.Context(), routePeer, true, "lines"); err != nil || len(plan.Routes) != 1 ||
+		plan.Routes[0].Kind != "line" || plan.NextStage != "relay" {
+		t.Fatalf("lines: %v %+v", err, plan)
+	}
+	f.nodes.SetPeer(peer, false)
+	if plan, err := k.RouteBatch(t.Context(), routePeer, true, ""); err != nil || len(plan.Routes) == 0 || plan.NextStage != "" ||
+		slices.ContainsFunc(plan.Routes, func(r kernel.Route) bool { return r.Kind == "relay" }) {
+		t.Fatalf("unstaged: %v %+v", err, plan)
+	}
+	for _, stage := range []string{"lines", "relay"} {
+		if _, err := k.RouteBatch(t.Context(), routePeer, true, stage); kernel.PublicError(err).Message != blocked {
 			t.Fatal(stage, err)
 		}
 	}
