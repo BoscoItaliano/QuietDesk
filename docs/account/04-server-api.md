@@ -156,12 +156,14 @@
 
 **会话记录**
 
+账号服务将同账号会话上报保存为连接记录，按主控设备、被控设备和连接时间将两端上报合并为一条。管理后台「连接会话」和个人空间「连接记录」同时展示同账号连接与设备 ID 会话，保留期限按连接记录设置执行。
+
 ```json
 {"peer": "<deviceUUID>", "role": "viewer", "mode": "account", "route": "line:platform",
  "startedAt": 1764460800, "endedAt": 1764461400, "result": "ok", "reason": ""}
 ```
 
-`route` 取 `lan`、`line:<线路 ID>`、`relay`。被控端（`role: "host"`）确认连接来自本机线路转接、但转接层未提供线路 ID 时，可以上报 `line`。`result` 取 `ok`、`failed`、`denied`。同账号会话结束后尽力上报，失败不重试。
+主控端 `route` 取 `lan`、`publicDirect`、`line:<线路 ID>`、`relay`。被控端（`role: "host"`）确认连接来自本机线路转接、但转接层未提供线路 ID 时，可以上报 `line`。`result` 取 `ok`、`failed`、`denied`。同账号会话结束后尽力上报，失败不重试。
 
 ## 5. 事件
 

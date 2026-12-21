@@ -194,3 +194,67 @@ func TestWebAuditLog(t *testing.T) {
 		t.Fatalf("CSV cap: rows %d, %v", len(records), err)
 	}
 }
+
+func TestWebAccountSessionLog(t *testing.T) {
+	f := newFixture(t, false)
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC).Unix()
+	f.now.Store(now)
+	root := phaseBrowser(f, phaseAccount(t, f, "logs-root", "superadmin"))
+	owner := phaseAccount(t, f, "logs-user", "user")
+	peer := phaseAccount(t, f, "logs-peer", "user")
+	personal := phaseBrowser(f, owner)
+	for i, name := range []string{"主控电脑", "被控电脑", "私密设备", "其他设备"} {
+		account := owner.ID
+		if i >= 2 {
+			account = peer.ID
+		}
+		opsWrite(t, f, `INSERT INTO devices(uuid,account_id,nid,name,platform,model,app_version,os_version,sign_pub,caps_json,created_at)
+ VALUES(?,?,?,?,'mac','','','',X'01','{}',1)`, name, account, 234567890+i, name)
+	}
+	opsWrite(t, f, `INSERT INTO account_sessions(account_id,viewer_device,host_device,route,result,started_at,ended_at,viewer_started_at,host_started_at,received_at)
+ VALUES(?,'主控电脑','被控电脑','publicDirect','denied',?,?,?,NULL,?),
+ (?,'私密设备','其他设备','line','failed',?,?,NULL,?,?)`, owner.ID, now-10, now, now-10, now, peer.ID, now-40, now, now-40, now)
+	var all, mine []string
+	for i := 0; i < 23; i++ {
+		opsWrite(t, f, `INSERT INTO sessions(id,viewer_device,viewer_account,viewer_nid,viewer_epoch,host_device,host_account,host_nid,host_epoch,state,result,created_at,expires_at)
+ VALUES(?,'主控电脑',?,234567890,1,'私密设备',?,?,1,'ended','ok',?,?)`, fmt.Sprint(i), owner.ID, peer.ID, 123456000+i, now-int64(i), now)
+		if i == 10 {
+			all = append(all, "234 567 891")
+		}
+		all = append(all, fmt.Sprintf("123 456 %03d", i))
+	}
+	mine = append(mine, all...)
+	all = append(all, "234 567 893")
+	const path = "/admin/sessions"
+	const pattern = `>(123 456 [0-9]{3}|234 567 89[13])<`
+	walkLog(root, path, url.Values{"size": {"20"}}, pattern, all)
+	walkLog(personal, "/me/sessions", url.Values{"size": {"20"}}, pattern, mine)
+	walkLog(root, path, url.Values{"size": {"20"}, "kind": {"id"}}, pattern, append(append([]string{}, mine[:10]...), mine[11:]...))
+	for _, q := range []string{"account=" + owner.Username, "account=" + owner.ID, "device=234567890", "device=234567891", "result=denied", "from=2026-12-21&to=2026-12-21"} {
+		body := root.get(path+"?kind=account&"+q, http.StatusOK).body
+		if !strings.Contains(body, ">公网直连<") || !strings.Contains(body, ">已拒绝<") || !strings.Contains(body, ">同账号<") || strings.Contains(body, ">设备 ID</span>") || !strings.Contains(body, "重置") {
+			t.Fatalf("account filter %s", q)
+		}
+		if !strings.HasPrefix(q, "from") && strings.Contains(body, ">组网线路<") {
+			t.Fatalf("peer leaked for %s", q)
+		}
+	}
+	for _, q := range []string{"result=bad_secret", "to=2026-12-20", "from=2026-12-22", "device=999999999", "account=absent"} {
+		if !strings.Contains(root.get(path+"?kind=account&"+q, http.StatusOK).body, "没有匹配的连接记录") {
+			t.Fatalf("unexpected match %s", q)
+		}
+	}
+	root.get(path+"?kind=other", http.StatusBadRequest)
+	body := personal.get("/me/sessions", http.StatusOK).body
+	for _, label := range []string{"主控电脑", "被控电脑", "对方设备", "同账号", "公网直连", "已拒绝", "10 秒", ">设备 ID<"} {
+		if !strings.Contains(body, label) {
+			t.Errorf("missing %s", label)
+		}
+	}
+	if strings.Contains(body, "私密设备") || strings.Contains(body, "组网线路") {
+		t.Fatal("exposed peer data")
+	}
+	if body = root.get("/admin", http.StatusOK).body; !strings.Contains(body, `今日会话</h2><p class="metric">25</p>`) || !strings.Contains(body, `今日会话失败</h2><p class="metric">2</p>`) {
+		t.Fatal("incorrect session totals")
+	}
+}

@@ -251,6 +251,8 @@ quietdesk-server keys rewrap --new-master-key-file /path/to/new-master.key
 
 直连 HTTPS 部署可从本机访问 `/metrics`。为远程采集或反向代理模式设置 `--metrics-token-file` 或 `QUIETDESK_SERVER_METRICS_TOKEN_FILE`，提供权限 `0600` 的令牌文件。令牌为 32–256 个无空格 ASCII 字符。容器部署可用 Compose 覆盖文件设置这个环境变量并将令牌文件只读挂载给账号容器，确保 UID 65532 可读。采集请求使用 `Authorization: Bearer <令牌>`，通过 HTTPS 发送。
 
+管理后台「连接会话」和个人空间「连接记录」同时展示设备 ID 会话与同账号连接。同账号连接结束后，服务按设备对和时间合并两端上报，计入运营概览的「今日会话」和「今日会话失败」统计。
+
 超级管理员可在「服务设置」调整审计、连接记录、事件及已失效或用尽令牌的保留设置。最近清理时间和删除条数见「运营概览」。
 
 ### 容量规划和监控

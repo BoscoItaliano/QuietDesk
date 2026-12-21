@@ -18,6 +18,7 @@ import (
 	"quietdesk/server/internal/auth"
 	"quietdesk/server/internal/config"
 	"quietdesk/server/internal/httpx"
+	"quietdesk/server/internal/sessions"
 	"quietdesk/server/internal/store"
 )
 
@@ -174,12 +175,15 @@ func (s *Services) auditSession(w http.ResponseWriter, r *http.Request) {
 		if !peerInAccount {
 			return auth.Reject(wire.CodeNotFound, "设备不存在")
 		}
-		return log.Write(ctx, tx, audit.Entry{ActorKind: "device", ActorID: actor.DeviceUUID,
+		if err := log.Write(ctx, tx, audit.Entry{ActorKind: "device", ActorID: actor.DeviceUUID,
 			Action: "session.report", Target: request.Peer, IP: actor.IP, Detail: map[string]any{
 				"role": request.Role, "mode": request.Mode, "route": request.Route,
 				"startedAt": request.StartedAt, "endedAt": request.EndedAt,
 				"result": request.Result, "reason": request.Reason,
-			}})
+			}}); err != nil {
+			return err
+		}
+		return sessions.RecordAccountReport(ctx, tx, actor.AccountID, actor.DeviceUUID, request, s.ring.Clock.Now().Unix())
 	})
 	s.reply(w, http.StatusOK, wire.OKResponse{OK: true}, err)
 }

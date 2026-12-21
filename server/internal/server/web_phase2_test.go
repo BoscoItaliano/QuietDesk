@@ -336,7 +336,7 @@ func TestWebPhaseTwoPolicyAndSuspension(t *testing.T) {
 	if len(policyEvent.Events) != 1 || policyEvent.Events[0].Type != wire.EventPolicyChanged {
 		t.Fatal("account permission change did not publish its private policy event")
 	}
-	if body := root.get("/admin", http.StatusOK).body; !strings.Contains(body, "今日 ID 会话失败</h2><p class=\"metric\">2</p>") || !strings.Contains(body, "平台中继健康") {
+	if body := root.get("/admin", http.StatusOK).body; !strings.Contains(body, "今日会话失败</h2><p class=\"metric\">2</p>") || !strings.Contains(body, "平台中继健康") {
 		t.Fatal("dashboard did not render measured relay and session statistics")
 	}
 }

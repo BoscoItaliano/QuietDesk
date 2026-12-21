@@ -163,7 +163,7 @@ var templates = template.Must(template.New("pages").Funcs(template.FuncMap{
 			return "按 UTC 自然日查看中继转发和公共线路直连流量。"
 		case "sessions":
 			if admin {
-				return "查询 ID 连接记录，查看结果或结束进行中的会话。"
+				return "查询设备 ID 连接和同账号设备连接的记录，查看结果或结束进行中的 ID 会话。"
 			}
 			return "查看当前账号参与的主控与被控远程连接历史记录"
 		case "invites":

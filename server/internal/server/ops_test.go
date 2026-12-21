@@ -306,3 +306,24 @@ func opsWrite(t *testing.T, f *fixture, query string, args ...any) {
 		t.Fatal(err)
 	}
 }
+
+func TestAccountSessionRetentionAndDeletion(t *testing.T) {
+	f := newFixture(t, false)
+	a := f.create("retention-user")
+	f.update(func(s *config.Settings) { s.SessionDays = 7 })
+	now := f.clock()
+	cutoff := now.AddDate(0, 0, -7).Unix()
+	for _, end := range []int64{cutoff, cutoff + 1} {
+		opsWrite(t, f, `INSERT INTO account_sessions(account_id,viewer_device,host_device,route,result,started_at,ended_at,viewer_started_at,received_at)
+ VALUES(?,'v','h','lan','ok',?,?,?,?)`, a.ID, end-1, end, end-1, end)
+	}
+	opsWrite(t, f, `INSERT INTO sessions(id,viewer_device,viewer_account,viewer_nid,viewer_epoch,host_device,host_account,host_nid,host_epoch,state,result,created_at,ended_at,expires_at)
+ VALUES('id','v',?,234567891,1,'h','other',123456789,1,'ended','ok',1,2,3)`, a.ID)
+	if err := retention.Sweep(t.Context(), f.db, now); err != nil {
+		t.Fatal(err)
+	}
+	assertScalar(t, f, "SELECT removed FROM ops_retention_status WHERE kind='sessions'", 2)
+	assertScalar(t, f, "SELECT count(*) FROM account_sessions", 1)
+	opsWrite(t, f, "DELETE FROM accounts WHERE id=?", a.ID)
+	assertScalar(t, f, "SELECT count(*) FROM account_sessions", 0)
+}

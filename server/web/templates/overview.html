@@ -17,14 +17,14 @@
   <section class="panel day-stat">
     <span class="stat-icon">{{template "icon-connection"}}</span>
     <div class="stat-values">
-      <h2>今日 ID 会话</h2><p class="metric">{{$d.IDSessions}}</p>
+      <h2>今日会话</h2><p class="metric">{{$d.TodaySessions}}</p>
       <a href="/admin/sessions?from={{formatDate $d.Day}}&amp;to={{formatDate $d.Day}}">今日会话 {{template "icon-arrow"}}</a>
     </div>
   </section>
-  <section class="panel day-stat{{if gt $d.IDFailures 0}} has-failures{{end}}">
+  <section class="panel day-stat{{if gt $d.TodayFailures 0}} has-failures{{end}}">
     <span class="stat-icon">{{template "icon-failure"}}</span>
     <div class="stat-values">
-      <h2>今日 ID 会话失败</h2><p class="metric">{{$d.IDFailures}}</p>
+      <h2>今日会话失败</h2><p class="metric">{{$d.TodayFailures}}</p>
       <a href="/admin/sessions" title="按结束时间统计失败次数，排除管理员结束的会话">全部会话 {{template "icon-arrow"}}</a>
     </div>
   </section>

@@ -12,3 +12,19 @@ func TestAuditPrettyDetail(t *testing.T) {
 		}
 	}
 }
+
+func TestAccountRoute(t *testing.T) {
+	for _, tc := range []struct{ route, viewer, host string }{
+		{"lan", "局域网直连", "直连"},
+		{"relay", "平台中继", "中继"},
+		{"publicDirect", "公网直连", ""},
+		{"line", "", "组网线路"},
+		{"line:platform", "公共网络", ""},
+		{"line:ln_abcdefghijkl", "个人线路", ""},
+		{"unknown", "", ""},
+	} {
+		if viewer, host := accountRoute(tc.route, true), accountRoute(tc.route, false); viewer != tc.viewer || host != tc.host {
+			t.Errorf("route %q: viewer %q, host %q", tc.route, viewer, host)
+		}
+	}
+}

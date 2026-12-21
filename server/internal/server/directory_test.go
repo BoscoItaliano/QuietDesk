@@ -224,6 +224,12 @@ func TestPresenceDirectoryAndRevisionFollowOnlineTransitions(t *testing.T) {
 	spoofed := report
 	spoofed.Peer = outsider.Device.UUID
 	fail(t, viewer, http.MethodPost, "/audit/sessions", spoofed, wire.CodeNotFound)
+	assertScalar(t, f, "SELECT count(*) FROM account_sessions", 1)
+	var merged int
+	if err := f.db.QueryRow(`SELECT count(*) FROM account_sessions WHERE viewer_device=? AND host_device=? AND route='publicDirect'
+		AND viewer_started_at=? AND host_started_at=? AND result='ok'`, viewer.Device.UUID, host.Device.UUID, seen, seen).Scan(&merged); err != nil || merged != 1 {
+		t.Fatalf("merged reports: %d, %v", merged, err)
+	}
 	var audits int
 	if err := f.db.QueryRow(`SELECT count(*) FROM audit WHERE action='session.report' AND actor_id=? AND target=?`,
 		viewer.Device.UUID, host.Device.UUID).Scan(&audits); err != nil || audits != 2 {

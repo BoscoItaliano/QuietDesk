@@ -24,15 +24,15 @@ import (
 )
 
 type overview struct {
-	Day                    int64
-	Admin                  bool
-	Username, Network      string
-	Devices, Online, Today int
-	Instances              []lines.Instance
-	Relays                 []relayRow
-	IDSessions, IDFailures int
-	RelayUsed, RelayLimit  int64
-	Retention              []retention.Status
+	Day                          int64
+	Admin                        bool
+	Username, Network            string
+	Devices, Online, Today       int
+	Instances                    []lines.Instance
+	Relays                       []relayRow
+	TodaySessions, TodayFailures int
+	RelayUsed, RelayLimit        int64
+	Retention                    []retention.Status
 }
 
 func (o overview) RelayAmount() trafficAmount {
@@ -78,9 +78,10 @@ func (w *Web) admin(response http.ResponseWriter, request *http.Request, session
 	}
 	if err == nil {
 		err = w.DB.QueryRowContext(ctx, `SELECT
-			(SELECT count(*) FROM sessions WHERE created_at>=? AND state<>'preparing'),
-			(SELECT count(*) FROM sessions WHERE ended_at>=? AND state='ended' AND result<>'ok' AND ended_by<>'admin')`,
-			now.Unix(), now.Unix()).Scan(&data.IDSessions, &data.IDFailures)
+			(SELECT count(*) FROM sessions WHERE created_at>=? AND state<>'preparing') + (SELECT count(*) FROM account_sessions WHERE started_at>=?),
+			(SELECT count(*) FROM sessions WHERE ended_at>=? AND state='ended' AND result<>'ok' AND ended_by<>'admin') +
+			(SELECT count(*) FROM account_sessions WHERE ended_at>=? AND result<>'ok')`,
+			now.Unix(), now.Unix(), now.Unix(), now.Unix()).Scan(&data.TodaySessions, &data.TodayFailures)
 	}
 	if err == nil {
 		data.Relays, err = w.relayRows(ctx, "")

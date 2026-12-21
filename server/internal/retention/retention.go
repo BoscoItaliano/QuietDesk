@@ -111,8 +111,14 @@ func pruneAudit(ctx context.Context, tx *sql.Tx, now time.Time, settings config.
 }
 
 func pruneSessions(ctx context.Context, tx *sql.Tx, now time.Time, settings config.Settings) (int64, error) {
-	return remove(ctx, tx, `DELETE FROM sessions WHERE state='ended' AND ended_at<=? AND COALESCE(bad_secret_at,0)<=?`,
-		now.Unix()-int64(settings.ConnectionDays())*86400, now.Unix()-86400)
+	cutoff := now.Unix() - int64(settings.ConnectionDays())*86400
+	n, err := remove(ctx, tx, `DELETE FROM sessions WHERE state='ended' AND ended_at<=? AND COALESCE(bad_secret_at,0)<=?`,
+		cutoff, now.Unix()-86400)
+	if err != nil {
+		return 0, err
+	}
+	m, err := remove(ctx, tx, "DELETE FROM account_sessions WHERE ended_at<=?", cutoff)
+	return n + m, err
 }
 
 func pruneEvents(ctx context.Context, tx *sql.Tx, now time.Time, settings config.Settings) (int64, error) {
