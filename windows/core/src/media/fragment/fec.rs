@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 pub const MAX_PROTECTED_FRAGMENTS: usize = 4096;
 pub const LEGACY_PROTECTED_FRAGMENTS: usize = 256;
 pub const MAX_XOR_FRAGMENTS: usize = 8;
-const SEND_BLOCK: usize = 10;
+pub(crate) const SEND_BLOCK: usize = 10;
 const MAX_BLOCK: usize = 16;
 const MAX_PARITY: usize = 4;
 pub const XOR_KIND: u8 = 8;
@@ -73,6 +73,7 @@ fn xor(into: &mut [u8], data: &[u8]) {
     }
 }
 
+#[derive(Clone)]
 pub struct ParityBlock {
     frame: Arc<[u8]>,
     header: MediaFrameHeader,
@@ -85,12 +86,20 @@ impl ParityBlock {
         (self.layout.start + self.layout.count - 1) as u16
     }
 
+    pub(crate) fn data_count(&self) -> usize {
+        self.layout.count
+    }
+
     pub fn shard_count(&self) -> usize {
         self.layout.parity
     }
 
     /// Called as the sender reaches the block's last original fragment.
     pub fn encode(self) -> Vec<ParityShard> {
+        (0..self.layout.parity).map(|row| self.encode_row(row)).collect()
+    }
+
+    pub(crate) fn encode_row(&self, row: usize) -> ParityShard {
         let frame_count = self.frame.len().div_ceil(PAYLOAD);
         let block = self.layout;
         let start = block.start * PAYLOAD;
@@ -100,30 +109,27 @@ impl ParityBlock {
             Protection::Xor => (XOR_KIND, 4),
             Protection::Block { .. } => (BLOCK_KIND, 5),
         };
-        (0..block.parity)
-            .map(|row| {
-                let mut wire = Vec::with_capacity(self.protection.wire_len());
-                wire.push(outer);
-                wire.extend_from_slice(&begin(inner, &self.header, 0));
-                wire.extend_from_slice(&(self.frame.len() as u32).to_be_bytes());
-                wire.extend_from_slice(&(frame_count as u16).to_be_bytes());
-                match self.protection {
-                    Protection::Xor => {
-                        let offset = wire.len();
-                        wire.resize(offset + PAYLOAD, 0);
-                        for p in pieces.clone() {
-                            xor(&mut wire[offset..], p);
-                        }
-                    }
-                    Protection::Block { .. } => {
-                        wire.extend_from_slice(&(block.start as u16).to_be_bytes());
-                        wire.extend_from_slice(&[block.count as u8, row as u8, block.parity as u8, 0]);
-                        wire.extend_from_slice(&galois::encode(pieces.clone(), row));
-                    }
+
+        let mut wire = Vec::with_capacity(self.protection.wire_len());
+        wire.push(outer);
+        wire.extend_from_slice(&begin(inner, &self.header, 0));
+        wire.extend_from_slice(&(self.frame.len() as u32).to_be_bytes());
+        wire.extend_from_slice(&(frame_count as u16).to_be_bytes());
+        match self.protection {
+            Protection::Xor => {
+                let offset = wire.len();
+                wire.resize(offset + PAYLOAD, 0);
+                for p in pieces.clone() {
+                    xor(&mut wire[offset..], p);
                 }
-                ParityShard { after: self.after_index(), datagram: wire }
-            })
-            .collect()
+            }
+            Protection::Block { .. } => {
+                wire.extend_from_slice(&(block.start as u16).to_be_bytes());
+                wire.extend_from_slice(&[block.count as u8, row as u8, block.parity as u8, 0]);
+                wire.extend_from_slice(&galois::encode(pieces.clone(), row));
+            }
+        }
+        ParityShard { after: self.after_index(), datagram: wire }
     }
 }
 

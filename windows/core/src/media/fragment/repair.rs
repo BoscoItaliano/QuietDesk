@@ -135,7 +135,17 @@ impl RepairCache {
             && index == c.submitted
             && index < c.count
         {
-            c.submitted += 1;
+            self.submit_prefix(header, index + 1, now);
+        }
+    }
+
+    pub(crate) fn submit_prefix(&mut self, header: MediaFrameHeader, prefix: u16, now: Instant) {
+        if let Some(c) = self.frames.get_mut(&header.frame_id)
+            && c.header == header
+            && prefix > c.submitted
+            && prefix <= c.count
+        {
+            c.submitted = prefix;
             if c.submitted == c.count {
                 if header.frame_id == 1 {
                     self.opener_submitted = true;

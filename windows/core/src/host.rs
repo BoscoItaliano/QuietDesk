@@ -1287,9 +1287,16 @@ impl<P: HostPlatform> HostSession<'_, P> {
                     self.udp_frames = Some(queue);
                 }
                 let header = frame.header;
-                match self.udp_frames.as_mut().expect("active UDP stream").insert(frame, now, self.datagrams.rtt()) {
-                    Ok(serialization) if self.adaptive_viewer => self.delivery.submitted(header, now, serialization),
-                    Ok(_) => {}
+                let queue = self.udp_frames.as_mut().expect("active UDP stream");
+                match queue.insert(frame, now, self.datagrams.rtt()) {
+                    Ok(serialization) => {
+                        if self.adaptive_viewer {
+                            self.delivery.submitted(header, now, serialization);
+                        }
+                        if !queue.pump(&self.datagrams, now) {
+                            self.interrupt_datagram_stream()?;
+                        }
+                    }
                     Err(_) => self.interrupt_datagram_stream()?,
                 }
             }

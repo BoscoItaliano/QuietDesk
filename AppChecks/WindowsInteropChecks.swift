@@ -826,7 +826,8 @@ private final class MacViewer: @unchecked Sendable {
     func requestMedia(markedRepairs: Bool? = nil, fec: CheckFEC = .legacy, dynamic: Bool? = nil, fast: Bool? = nil) throws -> MediaControl {
         state.update { $0.inspectedControls = [] }
         peer.send(try MediaControl(.request, receiveFrameWindow: dynamic == true ? 6 : nil, markedRepairs: markedRepairs, dynamicFrameWindow: dynamic, parityFEC: fec == .xor ? true : nil,
-                                   blockFEC: fec == .block ? true : nil, fecFragmentLimit: fec == .block ? 256 : nil, fastRecovery: fast).message())
+                                   blockFEC: fec == .block ? true : nil, fecFragmentLimit: fec == .block ? 256 : nil, fastRecovery: fast,
+                                   timedFragmentsV1: fec == .block ? true : nil, interleavedFECV1: fec == .block ? true : nil).message())
         try until("the Windows host offers media") { self.state.get().inspectedControls?.first != nil }
         guard let offer = state.get().inspectedControls?.first, offer.operation == .offer else { throw Failure("Missing media offer") }
         return offer
@@ -1022,6 +1023,8 @@ private final class MacViewer: @unchecked Sendable {
 
     func checkDatagramRepair(recording: [Data], fec: CheckFEC = .legacy) throws {
         let offer = try requestMedia(markedRepairs: true, fec: fec)
+        try require((offer.timedFragmentsV1 == true) == (fec == .block) && (offer.interleavedFECV1 == true) == (fec == .block),
+                    "Unexpected timed or interleaved fragment negotiation")
         try require((offer.parityFEC == true) == (fec == .xor) && (offer.blockFEC == true) == (fec == .block),
                     "The host's FEC offer did not match this viewer's request")
         guard offer.path == "udp", let session = offer.sessionID, let secret = offer.datagramKey else {
@@ -1107,10 +1110,10 @@ private final class MacViewer: @unchecked Sendable {
                     events += try receiver.receive(shard)
                     continue
                 }
-                guard kind == 3 || kind == 5 else { throw Failure("Received a UDP record outside the negotiated FEC mode") }
+                guard kind == 3 || kind == 5 || (kind == 14 && fec == .block) else { throw Failure("Received a UDP record outside the negotiated FEC mode") }
                 let fragment = try MediaFragment.decode(body)
                 if fragment.header.frameID == damaged && fragment.fragmentIndex == hole {
-                    if kind == 3, omitted == nil {
+                    if kind != 5, omitted == nil {
                         try require(Int(fragment.fragmentCount) >= Int(hole) + 2, "The fixture has too few fragments to expose the selected hole")
                         omitted = fragment
                         continue
@@ -1119,7 +1122,7 @@ private final class MacViewer: @unchecked Sendable {
                     try require(kind == 5 && requested && fragment == omitted, "The omitted bytes arrived without a marked reply to the matching NACK")
                     repaired = true
                 }
-                events += try receiver.receive(fragment, isRepair: kind == 5)
+                events += try receiver.receive(fragment, isRepair: kind == 5, interleaved: kind == 14)
             }
             events += receiver.poll()
             func handle(_ events: [MediaReceiveEvent]) throws {
