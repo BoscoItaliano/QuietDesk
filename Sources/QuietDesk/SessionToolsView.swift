@@ -367,7 +367,8 @@ private struct SessionMenuRowStyle: ButtonStyle {
 }
 
 /// A shared layout for the title bar and the connection status button. Only show measured fields.
-struct SessionMetricsPanel: View {
+struct SessionMetricsPanel<Controls: View>: View {
+    @Environment(\.dismiss) private var dismiss
     let connectedSince: Date?
     let latency, frameRate, traffic, sessionTraffic: String
     let route, transport, loss: String
@@ -375,6 +376,7 @@ struct SessionMetricsPanel: View {
     let resolution, quality, qualityHelp: String
     var showFloatingHUD: Binding<Bool>? = nil
     var openDetails: (() -> Void)? = nil
+    @ViewBuilder let controls: Controls
 
     private var statusHeadline: String {
         highLoss ? "网络存在波动" : "当前网络流畅"
@@ -408,7 +410,7 @@ struct SessionMetricsPanel: View {
                 metricCell(title: "延迟", value: latency.isEmpty ? "—" : latency, tint: highLoss ? DeskPalette.coral : DeskPalette.ink)
                 metricCell(title: "帧率", value: frameRate.isEmpty ? "—" : frameRate)
                 metricCell(title: "实时速率", value: traffic.isEmpty ? "—" : traffic)
-                metricCell(title: "丢包率", value: loss.isEmpty ? "0.0%" : loss, tint: highLoss ? DeskPalette.coral : DeskPalette.ink)
+                metricCell(title: "丢包率", value: loss.isEmpty ? "—" : loss.replacingOccurrences(of: "丢包 ", with: ""), tint: highLoss ? DeskPalette.coral : DeskPalette.ink)
             }
 
             if !resolution.isEmpty || !quality.isEmpty || !transport.isEmpty {
@@ -434,18 +436,24 @@ struct SessionMetricsPanel: View {
 
             Divider()
 
+            controls
+
             if let showFloatingHUD {
                 Toggle(isOn: showFloatingHUD) {
                     Text(QuietDeskText.text("右下角悬浮展示状态信息"))
                         .font(.system(size: 12))
                         .foregroundStyle(DeskPalette.ink)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .toggleStyle(.switch)
                 .controlSize(.small)
             }
 
             if let openDetails {
-                Button(action: openDetails) {
+                Button {
+                    dismiss()
+                    openDetails()
+                } label: {
                     HStack {
                         Text(QuietDeskText.text("查看详细数据"))
                         Spacer(minLength: 0)
@@ -489,6 +497,105 @@ struct SessionMetricsPanel: View {
         }
     }
 }
+
+#if SWIFT_PACKAGE || QUIETDESK_LINKED_CORE
+/// The session owns a switch in progress, even if the user closes and reopens the popover.
+struct SessionRelayControls: View {
+    let current: String
+    let pending: String?
+    @Binding var automatic: Bool
+    let load: () async throws -> [AccountIDConnection.RelayNode]
+    let select: (String) -> Void
+    let cancel: () -> Void
+    @State private var nodes: [AccountIDConnection.RelayNode]?
+    @State private var failure: String?
+    @State private var refresh = 0
+
+    private var hasAlternative: Bool { nodes?.contains { $0.id != current } == true }
+
+    private func label(_ id: String) -> String {
+        guard let name = nodes?.first(where: { $0.id == id })?.name, !name.isEmpty,
+              nodes?.filter({ $0.name == name }).count == 1 else { return id }
+        return name
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                if let pending {
+                    ProgressView().controlSize(.small)
+                    Text(QuietDeskText.format("正在准备 %@", label(pending)))
+                        .lineLimit(1).truncationMode(.middle)
+                        .help(nodes?.first { $0.id == pending }?.title ?? pending)
+                    Spacer(minLength: 0)
+                    Button(QuietDeskText.text("取消"), action: cancel)
+                } else {
+                    Text(QuietDeskText.text("切换线路"))
+                        .fontWeight(.medium)
+                        .fixedSize()
+                    Spacer(minLength: 0)
+                    if let nodes, hasAlternative {
+                        Menu {
+                            ForEach(nodes) { node in
+                                Button { select(node.id) } label: {
+                                    if node.id == current { Label(node.title, systemImage: "checkmark") }
+                                    else { Text(verbatim: node.title) }
+                                }
+                                .disabled(node.id == current)
+                            }
+                        } label: {
+                            Text(verbatim: label(current)).lineLimit(1).truncationMode(.middle)
+                        }
+                        .menuStyle(.borderlessButton)
+                        .accessibilityLabel(QuietDeskText.text("切换线路"))
+                        .accessibilityValue(label(current))
+                        .help(nodes.first { $0.id == current }?.title ?? current)
+                    } else {
+                        Text(verbatim: label(current)).lineLimit(1).truncationMode(.middle)
+                            .foregroundStyle(DeskPalette.secondary).help(current)
+                    }
+                    if nodes == nil && failure == nil {
+                        ProgressView().controlSize(.small)
+                            .accessibilityLabel(QuietDeskText.text("正在获取节点…"))
+                    } else {
+                        Button { refresh += 1 } label: { Image(systemName: "arrow.clockwise") }
+                            .buttonStyle(.borderless)
+                            .help(QuietDeskText.text("刷新平台中继节点"))
+                            .accessibilityLabel(QuietDeskText.text("刷新平台中继节点"))
+                    }
+                }
+            }
+            if let failure, pending == nil {
+                Text(verbatim: failure).lineLimit(2).help(failure)
+                    .font(.caption).foregroundStyle(DeskPalette.secondary)
+            } else if nodes != nil || pending != nil {
+                Text(QuietDeskText.text(hasAlternative || pending != nil
+                    ? "仅本次会话生效，切换时画面会短暂中断。" : "暂无其他可用节点"))
+                    .font(.caption).foregroundStyle(DeskPalette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Toggle(isOn: $automatic) {
+                Text(QuietDeskText.text("卡顿时自动切换节点"))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .toggleStyle(.switch)
+            .help(QuietDeskText.text("当前节点延迟持续偏高时，自动换到其他可用节点；各节点都慢时保持不动"))
+        }
+        .font(.system(size: 12))
+        .controlSize(.small)
+        .task(id: refresh) {
+            failure = nil
+            nodes = nil
+            do {
+                let options = try await load()
+                if !Task.isCancelled { nodes = options }
+            } catch {
+                if !Task.isCancelled { failure = error.localizedDescription }
+            }
+        }
+    }
+}
+#endif
 
 struct SessionFloatingStatusHUD: View {
     let connectedSince: Date?

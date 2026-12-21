@@ -477,6 +477,7 @@ struct DeskView: View {
     @State private var showSecurityPopover = false
     @State private var controlCenterAnchor = SessionMenuAnchor()
     @State private var trackingControlCenter = false
+    @State private var showNetworkStatus = false
     @State private var showFullScreenSettings = false
     @State private var showEndSessionConfirmation = false
     @StateObject private var fullScreenToolbar = FullScreenToolbarController()
@@ -629,7 +630,7 @@ struct DeskView: View {
     }
 
     private var localUIPresented: Bool {
-        showOptions || showSecurityPopover || showRemoteApplications || showCapsSettings || showTrafficStatistics || showSessionEffects
+        showOptions || showNetworkStatus || showSecurityPopover || showRemoteApplications || showCapsSettings || showTrafficStatistics || showSessionEffects
             || showDisplayOverview || showPortMapping || showTypeTextSheet || showFullScreenSettings || showEndSessionConfirmation
             || showNewConnection || recordToRename != nil || routeBenchmarkRunner != nil
     }
@@ -700,6 +701,7 @@ struct DeskView: View {
         .onChange(of: model.connectedSince) { _, _ in controlCenterAnchor.cancel() }
         .onChange(of: immersive) { _, _ in
             controlCenterAnchor.cancel()
+            showNetworkStatus = false
             showFullScreenSettings = false
             showOptions = false
             showEndSessionConfirmation = false
@@ -715,6 +717,7 @@ struct DeskView: View {
             routeBenchmarkRunner = nil
         }
         .onReceive(NotificationCenter.default.publisher(for: SystemQuitHandler.dismissSheets)) { _ in
+            showNetworkStatus = false
             showCapsSettings = false
             showTrafficStatistics = false
             showSessionEffects = false
@@ -920,7 +923,7 @@ struct DeskView: View {
 
                 SessionMetricsTriggerPopover(
                     onOpen: { model.releaseControlForLocalUI() },
-                    onClose: { model.resumeControlAfterLocalUI() },
+                    onClose: { if !localUIPresented { model.resumeControlAfterLocalUI() } },
                     label: {
                         HStack(spacing: 5) {
                             if model.connected {
@@ -1125,6 +1128,9 @@ struct DeskView: View {
         }
 
         let more = menu.group(QuietDeskText.text("更多"), "square.grid.2x2")
+        more.add(QuietDeskText.text("网络状态与线路…"), "cellularbars", enabled: model.connected) {
+            showNetworkStatus = true
+        }
         more.add(QuietDeskText.text("显示网络状态 HUD"), "chart.bar", checked: showFloatingStatusHUD) {
             showFloatingStatusHUD.toggle()
         }
@@ -1166,6 +1172,7 @@ struct DeskView: View {
         }
         .buttonStyle(.plain)
         .background { SessionMenuAnchor.Background(anchor: controlCenterAnchor).allowsHitTesting(false) }
+        .popover(isPresented: $showNetworkStatus, arrowEdge: .bottom) { SessionMetricsContent { metrics } }
         .fixedSize()
         .help(QuietDeskText.text("展开控制中心（显示器、画质、窗口、声音、安全、外设、工具与更多）"))
     }
@@ -1652,7 +1659,7 @@ struct DeskView: View {
         (fullScreenToolbarAlwaysVisible ? 0 : FullScreenToolbarReveal.toolbarTop) + FullScreenToolbarReveal.toolbarHeight
     }
     private var fullScreenToolbarVisible: Bool {
-        trackingControlCenter || showFullScreenSettings || showEndSessionConfirmation
+        trackingControlCenter || showNetworkStatus || showFullScreenSettings || showEndSessionConfirmation
             || fullScreenToolbar.isVisible(pinned: fullScreenToolbarAlwaysVisible)
     }
     private var integratesCompactFullScreenMetricsInToolbar: Bool {
@@ -1970,19 +1977,18 @@ struct DeskView: View {
                         FullScreenToolbarDivider(vertical: isVertical)
                         FullScreenToolbarMetricsPopoverButton(
                             config: model.fullScreenToolbarMetrics,
-                            pinned: fullScreenToolbarAlwaysVisible,
                             connected: model.connected,
                             disconnectedLabel: model.sessionPaused ? "空闲暂停" : model.reconnecting ? "正在重连…" : "未连接",
                             vertical: isVertical,
                             popoverEdge: activeEdge.popoverEdge,
                             onOpen: { model.releaseControlForLocalUI() },
-                            onClose: { model.resumeControlAfterLocalUI() },
-                            onToggle: { model.setFullScreenToolbarMetric($0, enabled: $1) },
-                            onReset: { model.resetFullScreenToolbarMetrics() }
+                            onClose: { if !localUIPresented { model.resumeControlAfterLocalUI() } }
                         ) { metric in
                             SessionMetricsContent {
                                 toolbarFullScreenMetricValue(metric, vertical: isVertical)
                             }
+                        } panel: {
+                            SessionMetricsContent { metrics }
                         }
                     }
                     FullScreenToolbarDivider(vertical: isVertical)
@@ -1996,6 +2002,9 @@ struct DeskView: View {
                         openControlCenter(toward: activeEdge.popoverEdge)
                     }
                     .background { SessionMenuAnchor.Background(anchor: controlCenterAnchor).allowsHitTesting(false) }
+                    .popover(isPresented: $showNetworkStatus, arrowEdge: activeEdge.popoverEdge) {
+                        SessionMetricsContent { metrics }
+                    }
                     .confirmationDialog(QuietDeskText.text("断开远程会话？"), isPresented: $showEndSessionConfirmation, titleVisibility: .visible) {
                         disconnectActions
                     }
@@ -2577,13 +2586,46 @@ struct DeskView: View {
                 route: model.accountConnectionPathSummary ?? QuietDeskText.text(model.controlTransportStatus),
                 transport: model.mediaTransportStatus, loss: model.mediaLoss, highLoss: model.mediaLossHigh,
                 resolution: model.resolution, quality: model.videoQualitySummary, qualityHelp: model.videoQualityHelp,
-                showFloatingHUD: $showFloatingStatusHUD,
+                showFloatingHUD: immersive && model.showFullScreenStatistics ? nil : $showFloatingStatusHUD,
                 openDetails: openTrafficStatistics
-            )
+            ) {
+                if let current = model.switchablePlatformNode {
+                    SessionRelayControls(
+                        current: current, pending: model.switchingRelayNode,
+                        automatic: $model.relayAutoSwitchEnabled,
+                        load: model.relayNodeOptions,
+                        select: { node in
+                            guard model.switchablePlatformNode == current else { return }
+                            model.switchPlatformRelay(to: node)
+                        },
+                        cancel: model.cancelRelaySwitch
+                    )
+                    .id(current)
+                    Divider()
+                }
+                if immersive {
+                    DisclosureGroup(QuietDeskText.text("自定义工具条指标")) {
+                        toolbarMetricPicker.padding(.top, 6)
+                    }
+                    .font(.system(size: 12))
+                }
+            }
+            .id(model.connectedSince)
         } else {
-            Text(QuietDeskText.text(model.sessionPaused ? "空闲暂停" : model.reconnecting ? "正在重连" : "未连接"))
-                .padding(15)
+            VStack {
+                Text(QuietDeskText.text(model.sessionPaused ? "空闲暂停" : model.reconnecting ? "正在重连" : "未连接"))
+                if immersive { toolbarMetricPicker.frame(width: 224) }
+            }
+            .padding(15)
         }
+    }
+
+    private var toolbarMetricPicker: some View {
+        FullScreenToolbarMetricPicker(
+            config: model.fullScreenToolbarMetrics, pinned: fullScreenToolbarAlwaysVisible,
+            onToggle: { model.setFullScreenToolbarMetric($0, enabled: $1) },
+            onReset: { model.resetFullScreenToolbarMetrics() }
+        )
     }
 
     /// The full-screen status: one value per line, without labels where the unit already says what it is.

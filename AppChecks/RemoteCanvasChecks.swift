@@ -896,6 +896,36 @@ private struct RemoteCanvasChecks {
             }
         }
 
+        run("Network popover refreshes measurements without reloading nodes or switching the relay") {
+            let nodes = try JSONDecoder().decode([AccountIDConnection.RelayNode].self,
+                from: Data(#"[{"id":"a","name":"Synthetic A"},{"id":"b","name":"Synthetic B"}]"#.utf8))
+            var loads = 0, actions = 0
+            @MainActor func panel(_ rtt: Int, relay: String?) -> some View {
+                SessionMetricsPanel(connectedSince: nil, latency: "\(rtt) ms", frameRate: "", traffic: "", sessionTraffic: "",
+                    route: relay ?? "直连", transport: "", loss: "", highLoss: false,
+                    resolution: "", quality: "", qualityHelp: "") {
+                    if let relay {
+                        SessionRelayControls(current: relay, pending: nil, automatic: .constant(false),
+                            load: { loads += 1; return nodes }, select: { _ in actions += 1 }, cancel: { actions += 1 })
+                            .id(relay)
+                    }
+                }
+            }
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 288, height: 460),
+                                  styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            let host = NSHostingView(rootView: panel(5, relay: nil))
+            window.contentView = host
+            for (index, relay) in [nil, "a", "a", "a", "b", nil].enumerated() {
+                host.rootView = panel(index + 6, relay: relay)
+                host.layoutSubtreeIfNeeded()
+                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+                try require(loads == [0, 1, 1, 1, 2, 2][index] && actions == 0, "Unexpected relay operation at step \(index)")
+                try require(host.fittingSize.width == 288, "Relay controls widened the popover")
+            }
+        }
+
         run("Dragging the status releases control and consumes only the status rectangle") {
             let canvas = RemoteCanvas(frame: NSRect(x: 0, y: 0, width: 900, height: 600))
             let window = NSWindow(contentRect: canvas.bounds, styleMask: .borderless, backing: .buffered, defer: false)

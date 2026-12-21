@@ -612,18 +612,16 @@ struct FullScreenToolbarMetricPicker: View {
     }
 }
 
-struct FullScreenToolbarMetricsPopoverButton<ItemView: View>: View {
+struct FullScreenToolbarMetricsPopoverButton<ItemView: View, Panel: View>: View {
     let config: FullScreenToolbarMetricsConfig
-    let pinned: Bool
     let connected: Bool
     let disconnectedLabel: String
     var vertical = false
     var popoverEdge: Edge = .bottom
     let onOpen: () -> Void
     let onClose: () -> Void
-    let onToggle: (FullScreenToolbarMetric, Bool) -> Void
-    let onReset: () -> Void
     @ViewBuilder let itemView: (FullScreenToolbarMetric) -> ItemView
+    @ViewBuilder let panel: () -> Panel
     @State private var isPresented = false
     @State private var hovering = false
     @FocusState private var keyboardFocused: Bool
@@ -652,18 +650,9 @@ struct FullScreenToolbarMetricsPopoverButton<ItemView: View>: View {
                 .allowsHitTesting(false)
         }
         .onHover { hovering = $0 }
-        .help("实时连接指标；点击自定义显示项（最多 8 项）")
+        .help(QuietDeskText.text("查看网络状态、线路与工具条指标"))
         .accessibilityLabel("全屏工具条实时连接指标")
-        .popover(isPresented: $isPresented, arrowEdge: popoverEdge) {
-            FullScreenToolbarMetricPicker(
-                config: config,
-                pinned: pinned,
-                onToggle: onToggle,
-                onReset: onReset
-            )
-            .padding(12)
-            .frame(width: 248)
-        }
+        .popover(isPresented: $isPresented, arrowEdge: popoverEdge, content: panel)
         .onChange(of: isPresented) { _, presented in
             if !presented { onClose() }
         }
