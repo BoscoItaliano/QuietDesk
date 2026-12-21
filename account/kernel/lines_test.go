@@ -39,6 +39,8 @@ func (c *lineClock) After(d time.Duration) <-chan time.Time {
 func (c *lineClock) advance(d time.Duration) { c.offset.Add(int64(d)) }
 
 type lineFixture struct {
+	inventory        func() any
+	options          kernel.Options
 	clock            lineClock
 	nodes            *nodetest.Controller
 	public           ed25519.PublicKey
@@ -65,6 +67,7 @@ type lineFixture struct {
 }
 
 type lineFixtureOptions struct {
+	inventory           func() any
 	legacy              bool
 	relayQuota          bool
 	relayReady          bool
@@ -83,7 +86,7 @@ func lineTestKernel(t *testing.T, options lineFixtureOptions) (*kernel.Kernel, *
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &lineFixture{public: public, private: private, legacy: options.legacy, relayQuota: options.relayQuota, relayReady: options.relayReady, publicDirect: options.publicDirect, dialBack: options.dialBack, nodes: nodetest.New("100.64.0.92"),
+	f := &lineFixture{inventory: options.inventory, public: public, private: private, legacy: options.legacy, relayQuota: options.relayQuota, relayReady: options.relayReady, publicDirect: options.publicDirect, dialBack: options.dialBack, nodes: nodetest.New("100.64.0.92"),
 		listStarted: make(chan struct{}, 1), listCanceled: make(chan struct{}, 1),
 		personal: options.personal, personalReported: make(map[string]int)}
 	if options.emitAssignmentEvent {
@@ -107,10 +110,11 @@ func lineTestKernel(t *testing.T, options lineFixtureOptions) (*kernel.Kernel, *
 	if options.nodeController != nil {
 		controller = options.nodeController(f.nodes)
 	}
-	k, err := kernel.Open(kernel.Options{StateDir: filepath.Join(t.TempDir(), "state"), StorageKey: storage[:], DefaultServer: server.URL,
+	f.options = kernel.Options{StateDir: filepath.Join(t.TempDir(), "state"), StorageKey: storage[:], DefaultServer: server.URL,
 		AllowLoopbackHTTP: true, Foreground: true, Clock: &f.clock, Nodes: controller,
 		LocalPrefixes: addresses,
-		Device:        kernel.DeviceMetadata{Name: "Fixture", Platform: "android", AppVersion: "0.8.0", Caps: []string{"viewer", "qdax1"}}})
+		Device:        kernel.DeviceMetadata{Name: "Fixture", Platform: "android", AppVersion: "0.8.0", Caps: []string{"viewer", "qdax1"}}}
+	k, err := kernel.Open(f.options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +135,7 @@ func (f *lineFixture) serve(w http.ResponseWriter, r *http.Request) {
 		value = wire.ServerInfo{ServerID: lineIssuer, Name: "Fixture", Registration: "closed", Time: now,
 			WebURL: "http://" + r.Host, CertKeys: []wire.SigningKey{{KID: "key1", Pub: wire.EncodeB64U(f.public)}},
 			TicketKeys: []wire.SigningKey{{KID: "key1", Pub: wire.EncodeB64U(f.public)}},
-			Policy:     wire.ServerPolicy{CertTTL: 86400, PresenceInterval: 30}, Features: wire.ServerFeatures{PlatformRelay: f.relayQuota || f.relayReady, PublicDirect: f.publicDirect}}
+			Policy:     wire.ServerPolicy{CertTTL: 86400, PresenceInterval: 30}, Features: wire.ServerFeatures{PlatformRelayList: f.inventory != nil, PlatformRelay: f.relayQuota || f.relayReady, PublicDirect: f.publicDirect}}
 	case "/api/v1/auth/login":
 		var req wire.LoginRequest
 		if json.NewDecoder(r.Body).Decode(&req) != nil {
@@ -232,6 +236,9 @@ func (f *lineFixture) serve(w http.ResponseWriter, r *http.Request) {
 		lines = append(lines, f.personal...)
 		f.mu.Unlock()
 		value = wire.LinesResponse{Rev: 2, Lines: lines}
+		if f.inventory != nil {
+			value = map[string]any{"rev": 2, "lines": lines, "platformRelays": f.inventory()}
+		}
 	case "/api/v1/lines/platform/enroll":
 		if f.enrolled.Add(1) == 1 && f.assignmentCommitted != nil {
 			var request wire.EmptyRequest
@@ -569,4 +576,59 @@ func TestDisconnectedRunningLineRebindsAndRecoversWithoutRestart(t *testing.T) {
 	if restarts(f) != before {
 		t.Fatal("recovery restarted the node")
 	}
+}
+
+func TestPlatformRelayInventoryIsolationAndRoutes(t *testing.T) {
+	var mode atomic.Int32
+	k, f := lineTestKernel(t, lineFixtureOptions{relayReady: true, inventory: func() any {
+		switch mode.Load() {
+		case 0:
+			return "bad"
+		case 1:
+			return []any{42, wire.PlatformRelayNode{ID: "bad", Name: "bad"}, wire.PlatformRelayNode{ID: "rquota", Name: "East", State: "ready"}, wire.PlatformRelayNode{ID: "rquota", Name: "duplicate"}}
+		default:
+			return []wire.PlatformRelayNode{{ID: "rquota", Name: "West", State: "future"}}
+		}
+	}})
+	waitLineCheck(t, "malformed optional list", func() bool { return lineState(k) == "running" && len(k.Snapshot().Devices) == 2 })
+	if len(k.Snapshot().PlatformRelays) != 0 {
+		t.Fatal("invalid list")
+	}
+	for i, name := range []string{"East", "West"} {
+		mode.Store(int32(i + 1))
+		if err := k.NetworkChanged(); err != nil {
+			t.Fatal(err)
+		}
+		waitLineCheck(t, name, func() bool { n := k.Snapshot().PlatformRelays; return len(n) == 1 && n[0].Name == name })
+	}
+	if err := k.SetPlatformRelayEnabled("rquota", false); err != nil {
+		t.Fatal(err)
+	}
+	s := k.Snapshot()
+	data, _ := json.Marshal(s.PlatformRelays)
+	if !strings.Contains(string(data), `"enabled":false`) || !slices.ContainsFunc(s.Devices, func(d kernel.PeerSnapshot) bool { return d.RelayNode == "rquota" }) {
+		t.Fatal("disabled node missing")
+	}
+	f.nodes.SetPeer(netip.MustParseAddr("100.64.0.51"), false)
+	for _, stage := range []string{"preferred", "", "lines", "relay"} {
+		plan, err := k.RouteBatch(t.Context(), routePeer, true, stage)
+		if stage == "preferred" || stage == "" {
+			if err != nil || plan.NextStage != "relay" {
+				t.Fatalf("%s: %v %s", stage, err, plan.NextStage)
+			}
+		} else if kernel.PublicError(err).Message != "对方登记的平台中继节点「West」已在本机停用" {
+			t.Fatal(stage, err)
+		}
+	}
+	if f.viewerTickets.Load() != 0 {
+		t.Fatal("requested disabled viewer ticket")
+	}
+	k.Close()
+	f.options.Nodes = nodetest.New("100.64.0.92")
+	again, err := kernel.Open(f.options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer again.Close()
+	waitLineCheck(t, "restored disabled inventory", func() bool { n := again.Snapshot().PlatformRelays; return len(n) == 1 && !n[0].Enabled })
 }

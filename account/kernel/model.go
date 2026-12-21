@@ -163,6 +163,7 @@ type DeviceSnapshot struct {
 }
 
 type PeerSnapshot struct {
+	RelayNode       string                       `json:"relayNode,omitempty"`
 	RelaySwitchable bool                         `json:"relaySwitchable,omitempty"`
 	DialBack        bool                         `json:"dialBack,omitempty"`
 	ManagedMachine  *wire.ManagedMachinePresence `json:"managedMachine,omitempty"`
@@ -205,7 +206,8 @@ type Notice struct {
 }
 
 type Snapshot struct {
-	TelemetryRevision string `json:"telemetryRevision,omitempty"`
+	PlatformRelays    []PlatformRelaySnapshot `json:"platformRelays,omitempty"`
+	TelemetryRevision string                  `json:"telemetryRevision,omitempty"`
 
 	DirectoryEpoch uint64                      `json:"directoryEpoch"`
 	Rev            uint64                      `json:"rev"`

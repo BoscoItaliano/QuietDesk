@@ -460,6 +460,15 @@ func dispatch(ctx context.Context, k *kernel.Kernel, request Request) (any, erro
 			return nil, kernel.ErrInvalid
 		}
 		return ok{true}, k.SetLineEnabled(params.Line, *params.Enabled)
+	case "account.platformRelay.setEnabled":
+		var params struct {
+			Node    string `json:"node"`
+			Enabled *bool  `json:"enabled"`
+		}
+		if err := read(request.Params, &params); err != nil || params.Enabled == nil {
+			return nil, kernel.ErrInvalid
+		}
+		return ok{true}, k.SetPlatformRelayEnabled(params.Node, *params.Enabled)
 	case "account.publicNetwork.set":
 		var params struct {
 			Mode        string `json:"mode"`

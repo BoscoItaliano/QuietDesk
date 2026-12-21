@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"quietdesk/account/kernel"
+	"quietdesk/account/kernel/nodetest"
 	"quietdesk/account/wire"
 	"quietdesk/server/internal/accounts"
 	"quietdesk/server/internal/clock"
@@ -165,6 +166,24 @@ func openKernelWithClock(t *testing.T, serverURL, name string, clock kernel.Cloc
 		DefaultServer: serverURL, AllowLoopbackHTTP: true, Clock: clock,
 		Device: kernel.DeviceMetadata{Name: name, Platform: "macos", Model: "Fixture", AppVersion: "0.8.0",
 			OSVersion: "14", Caps: append([]string{"host", "viewer", "qdax1", "scope-full1"}, caps...)}}
+	k, err := kernel.Open(options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(k.Close)
+	return installation{Kernel: k, opts: options}
+}
+
+func openRelayListKernel(t *testing.T, serverURL, name string, ip string) installation {
+	t.Helper()
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatal(err)
+	}
+	options := kernel.Options{StateDir: filepath.Join(t.TempDir(), "account"), StorageKey: key, Foreground: true,
+		DefaultServer: serverURL, AllowLoopbackHTTP: true, Clock: quickPoll{}, Nodes: nodetest.New(ip),
+		Device: kernel.DeviceMetadata{Name: name, Platform: "macos", Model: "Fixture", AppVersion: "0.8.0",
+			OSVersion: "14", Caps: []string{"host", "viewer", "qdax1", "scope-full1"}}}
 	k, err := kernel.Open(options)
 	if err != nil {
 		t.Fatal(err)

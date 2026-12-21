@@ -139,7 +139,8 @@ func (k *Kernel) awaitPendingLines(ctx context.Context, uuid string, ticketRelay
 			k.invalidateLinesLocked()
 			k.notifyLocked()
 		}
-		eligible := ticketRelay && k.state.Info.Features.PlatformRelay && target.Relay != nil && target.Relay.Online &&
+		eligible, _ := k.relayCandidateLocked(target, ticketRelay)
+		eligible = eligible &&
 			uuid != k.state.Identity.UUID && target.Port > 0
 		generation, relayEpoch := k.generation, k.relayEpoch
 		k.mu.Unlock()
@@ -190,7 +191,7 @@ func (k *Kernel) routeBatch(ctx context.Context, uuid string, ticketRelay bool, 
 	}
 	generation := k.lineEpoch
 	target, ok := k.routeTargetLocked(uuid)
-	useRelay := ticketRelay && k.state.Info.Features.PlatformRelay && target.Relay != nil && target.Relay.Online
+	useRelay, blocked := k.relayCandidateLocked(target, ticketRelay)
 	publicDirect = publicDirect && k.state.Info.Features.PublicDirect && (stage == "" || stage == "preferred")
 	hostStatus := k.host
 	pubNet, hasPubNet := k.effectivePublicNetworkLocked()
@@ -283,7 +284,9 @@ func (k *Kernel) routeBatch(ctx context.Context, uuid string, ticketRelay bool, 
 		}
 	}
 	var relayQuota error
-	if useRelay && stage != "" && len(result.Routes) > 0 {
+	if blocked != "" && len(result.Routes) > 0 {
+		result.NextStage = "relay"
+	} else if useRelay && stage != "" && len(result.Routes) > 0 {
 		if result.NextStage == "" {
 			result.NextStage = "relay"
 		}
@@ -320,7 +323,22 @@ func (k *Kernel) routeBatch(ctx context.Context, uuid string, ticketRelay bool, 
 		useRelay && (active.relayEpoch != k.relayEpoch || current.Relay == nil || !current.Relay.Online || current.Relay.Node != target.Relay.Node) {
 		return RoutePlan{}, noRoute("线路状态已变化，请重试")
 	}
+	if useRelay && k.relayDisabledLocked(target.Relay.Node) {
+		blocked = k.relayReasonLocked(target.Relay.Node)
+		result.Routes = slices.DeleteFunc(result.Routes, func(r Route) bool { return r.Kind == "relay" })
+		if len(result.Routes) > 0 {
+			result.NextStage = "relay"
+		}
+	}
 	if len(result.Routes) == 0 {
+		if blocked != "" {
+			if stage != "lines" && stage != "relay" {
+				if detail := k.lineProblemsLocked(current); detail != "双方没有共同的可用线路" {
+					blocked += "；" + detail
+				}
+			}
+			return RoutePlan{}, noRoute(blocked)
+		}
 		if relayQuota != nil {
 			return RoutePlan{}, relayQuota
 		}

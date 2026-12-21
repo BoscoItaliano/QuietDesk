@@ -180,3 +180,13 @@ func TestWakeBridgeMachineCredentialAndOwnerScope(t *testing.T) {
 		t.Fatal("wake owner bridge did not enforce the signed-in account")
 	}
 }
+
+func TestPlatformRelayCommandValidation(t *testing.T) {
+	b, _ := startFixture(t)
+	for _, params := range []string{`{}`, `{"node":"ra"}`, `{"node":"bad","enabled":false}`, `{"node":"ra","enabled":1}`} {
+		r := exchange(t, b, 8, "account.platformRelay.setEnabled", params)
+		if r.Error == nil || r.Error.Code != "invalid" {
+			t.Fatal(params)
+		}
+	}
+}

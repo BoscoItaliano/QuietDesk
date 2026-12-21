@@ -44,6 +44,9 @@ func (k *Kernel) RelayNodes(ctx context.Context, uuid string) (wire.RelayNodesRe
 		}
 		seen[option.ID] = true
 	}
+	k.mu.Lock()
+	response.Nodes = slices.DeleteFunc(response.Nodes, func(n wire.RelayNodeOption) bool { return k.relayDisabledLocked(n.ID) })
+	k.mu.Unlock()
 	return response, nil
 }
 
@@ -56,6 +59,10 @@ func (k *Kernel) SwitchRelay(ctx context.Context, uuid, node string) (RoutePlan,
 		return RoutePlan{}, err
 	}
 	k.mu.Lock()
+	if reason := k.relayReasonLocked(node); reason != "" {
+		k.mu.Unlock()
+		return RoutePlan{}, noRoute(reason)
+	}
 	target, allowed := k.switchPeerLocked(uuid)
 	k.mu.Unlock()
 	if !allowed {
@@ -69,6 +76,10 @@ func (k *Kernel) SwitchRelay(ctx context.Context, uuid, node string) (RoutePlan,
 	}
 	for {
 		k.mu.Lock()
+		if reason := k.relayReasonLocked(node); reason != "" {
+			k.mu.Unlock()
+			return RoutePlan{}, noRoute(reason)
+		}
 		peer, ok := k.switchPeerLocked(uuid)
 		current := ok && k.sessionCurrentLocked(active) && target.NID == peer.NID
 		ready, changed := k.canSwitchToLocked(uuid, node), k.changed
@@ -96,6 +107,9 @@ func (k *Kernel) SwitchRelay(ctx context.Context, uuid, node string) (RoutePlan,
 	if !k.sessionCurrentLocked(active) || active.relayEpoch != k.relayEpoch || !k.canSwitchToLocked(uuid, node) {
 		return RoutePlan{}, ErrNotFound
 	}
+	if reason := k.relayReasonLocked(node); reason != "" {
+		return RoutePlan{}, noRoute(reason)
+	}
 	plan := RoutePlan{Mode: "account", Target: ExchangeTarget{UUID: uuid, NID: target.NID, Name: target.Name, Platform: target.Platform},
 		Routes: []Route{{Kind: "relay", RelayRoute: &ticket.RelayRoute, UDP: ticket.UDP, SelectedNode: node}}}
 	k.prepareViewerStartLocked(plan.Routes, uuid, "")
@@ -116,7 +130,7 @@ func (k *Kernel) addRelayRequestsLocked(requests []wire.RelayRegistrationRequest
 	}
 	k.refreshLocked()
 	for _, request := range requests {
-		if request.ExpiresAt > now && request.ExpiresAt <= now+30 && request.Node != k.platformRelay.Node &&
+		if !k.relayDisabledLocked(request.Node) && request.ExpiresAt > now && request.ExpiresAt <= now+30 && request.Node != k.platformRelay.Node &&
 			!slices.Contains(k.extraRelays, request.Node) && len(k.relayRequests)+len(k.extraRelays) < wire.MaxAdditionalRelays {
 			k.relayRequests[request.Node] = request.ExpiresAt
 		}
@@ -130,7 +144,7 @@ func (k *Kernel) ExtraHostTicket(ctx context.Context, node string) (HostRelayTic
 		return HostRelayTicket{}, err
 	}
 	k.mu.Lock()
-	allowed := k.canRegisterExtraLocked() && node != k.platformRelay.Node && wire.ValidRelayNodeID(node) &&
+	allowed := !k.relayDisabledLocked(node) && k.canRegisterExtraLocked() && node != k.platformRelay.Node && wire.ValidRelayNodeID(node) &&
 		(k.relayRequests[node] > active.client.now().Unix() || slices.Contains(k.extraRelays, node))
 	k.mu.Unlock()
 	if !allowed {
@@ -142,7 +156,7 @@ func (k *Kernel) ExtraHostTicket(ctx context.Context, node string) (HostRelayTic
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if !k.sessionCurrentLocked(active) || active.relayEpoch != k.relayEpoch || !k.canRegisterExtraLocked() || reply.Node != node || node == k.platformRelay.Node {
+	if !k.sessionCurrentLocked(active) || active.relayEpoch != k.relayEpoch || k.relayDisabledLocked(node) || !k.canRegisterExtraLocked() || reply.Node != node || node == k.platformRelay.Node {
 		return HostRelayTicket{}, ErrNotFound
 	}
 	claims, err := k.verifyRelayLocked(&reply.RelayRoute, wire.TicketHost, "", active.client.now())
@@ -167,7 +181,7 @@ func (k *Kernel) ExtraHostStatusAtEpoch(node string, online bool, epoch *uint64)
 		return ErrNotFound
 	}
 	if online {
-		if !k.canRegisterExtraLocked() || node == k.platformRelay.Node {
+		if k.relayDisabledLocked(node) || !k.canRegisterExtraLocked() || node == k.platformRelay.Node {
 			return ErrNotFound
 		}
 		if !slices.Contains(k.extraRelays, node) {

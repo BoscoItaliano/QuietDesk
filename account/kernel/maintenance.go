@@ -481,6 +481,14 @@ func (k *Kernel) commitSynchronized(active session, cursor *int64, refresh syncR
 		if info.ServerID != next.Info.ServerID {
 			return Error{"network", "账号服务器身份已改变，请重新核对配置"}
 		}
+		if !next.Info.Features.PlatformRelayList && info.Features.PlatformRelayList {
+			for node, disabled := range next.DisabledPlatformRelays {
+				if disabled && k.usingRelayLocked(node) {
+					refresh.resetRelay = true
+					break
+				}
+			}
+		}
 		if next.Info.Features.ClientRouteSwitch != info.Features.ClientRouteSwitch {
 			k.relayRequests = nil
 		}
@@ -511,6 +519,12 @@ func (k *Kernel) commitSynchronized(active session, cursor *int64, refresh syncR
 	}
 	if refresh.info {
 		k.infoCheckedAt = k.clock.Now()
+		for node := range k.relayRequests {
+			if k.relayDisabledLocked(node) {
+				delete(k.relayRequests, node)
+				k.refreshLocked()
+			}
+		}
 		if refresh.resetRelay {
 			k.relayEpoch++
 			k.clearPlatformRelayLocked()

@@ -70,6 +70,9 @@ func (k *Kernel) ViewerSelectedTicket(ctx context.Context, uuid, sessionID, id, 
 		if err := ctx.Err(); err != nil {
 			return wire.RelayTicketResponse{}, err
 		}
+		if start != nil && k.relayDisabledLocked(start.route.Node) {
+			return wire.RelayTicketResponse{}, noRoute(k.relayReasonLocked(start.route.Node))
+		}
 		if start == nil || start.used[purpose] {
 			// Expired plans and later circuits always go back to the account service.
 			k.mu.Unlock()

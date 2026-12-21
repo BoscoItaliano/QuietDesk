@@ -2,6 +2,7 @@ package kernel
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"maps"
 	"net"
@@ -299,8 +300,8 @@ func (k *Kernel) watchLines() {
 			}
 			if pass.refresh || !k.clock.Now().Before(fetchAt) {
 				fetchAt = k.clock.Now().Add(lineInterval)
-				if lines, policy, err := k.fetchLines(pass.active); err == nil {
-					if k.cacheLines(pass, lines, policy) {
+				if lines, policy, nodes, err := k.fetchLines(pass.active); err == nil {
+					if k.cacheLines(pass, lines, policy, nodes) {
 						catalogConfirmed = true
 						pass.lines = lines
 						k.mu.Lock()
@@ -394,18 +395,23 @@ func pausedLines(pass linePass, failed bool) lineUpdate {
 	return update
 }
 
-func (k *Kernel) fetchLines(active session) ([]wire.Line, *wire.PublicNetworkPolicy, error) {
-	var output wire.LinesResponse
+func (k *Kernel) fetchLines(active session) ([]wire.Line, *wire.PublicNetworkPolicy, []wire.PlatformRelayNode, error) {
+	var output struct {
+		Rev            int64                     `json:"rev"`
+		Lines          []wire.Line               `json:"lines"`
+		PublicNetwork  *wire.PublicNetworkPolicy `json:"publicNetwork"`
+		PlatformRelays json.RawMessage           `json:"platformRelays"`
+	}
 	if err := k.deviceRequest(active.ctx, active, http.MethodGet, "/lines", nil, &output); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if output.Rev < 0 || output.Lines == nil || len(output.Lines) > wire.MaxLines {
-		return nil, nil, ErrInternal
+		return nil, nil, nil, ErrInternal
 	}
 	var policy *wire.PublicNetworkPolicy
 	if output.PublicNetwork != nil {
 		if !output.PublicNetwork.Valid() {
-			return nil, nil, ErrInternal
+			return nil, nil, nil, ErrInternal
 		}
 		mode, fixedID, allow := output.PublicNetwork.Effective()
 		policy = &wire.PublicNetworkPolicy{Mode: mode, FixedNodeID: fixedID, AllowClientOverride: &allow}
@@ -423,33 +429,33 @@ func (k *Kernel) fetchLines(active session) ([]wire.Line, *wire.PublicNetworkPol
 	multiPlatform := false
 	for _, line := range output.Lines {
 		if !wire.ValidLineID(line.ID) || seen[line.ID] {
-			return nil, nil, ErrInternal
+			return nil, nil, nil, ErrInternal
 		}
 		seen[line.ID] = true
 		switch line.Kind {
 		case "platform":
 			if !wire.IsPlatformLineID(line.ID) || line.Enrollment != "managed" || !wire.ValidDeviceName(line.Name) ||
 				(line.Available && (!wire.ValidServerURL(line.ControlURL, k.loopback) || line.Hostname != expectedHostname)) {
-				return nil, nil, ErrInternal
+				return nil, nil, nil, ErrInternal
 			}
 			platformCount++
 			if nodeID, isMulti := wire.PlatformInstanceID(line.ID); isMulti {
 				if line.NodeID != nodeID {
-					return nil, nil, ErrInternal
+					return nil, nil, nil, ErrInternal
 				}
 				multiPlatform = true
 			} else {
 				if line.NodeID != "" {
-					return nil, nil, ErrInternal
+					return nil, nil, nil, ErrInternal
 				}
 				legacyPlatform = true
 			}
 			if (legacyPlatform && multiPlatform) || platformCount > wire.MaxPlatformLines {
-				return nil, nil, ErrInternal
+				return nil, nil, nil, ErrInternal
 			}
 		case "headscale", "tailscale":
 			if kinds[line.Kind] || !validPersonalLine(line, k.loopback) {
-				return nil, nil, ErrInternal
+				return nil, nil, nil, ErrInternal
 			}
 			kinds[line.Kind] = true
 			line.Hostname = personalHostname
@@ -468,16 +474,20 @@ func (k *Kernel) fetchLines(active session) ([]wire.Line, *wire.PublicNetworkPol
 		}
 		return 1
 	})
-	return result, policy, nil
+	return result, policy, parsePlatformRelays(output.PlatformRelays), nil
 }
 
-func (k *Kernel) cacheLines(pass linePass, lines []wire.Line, policy *wire.PublicNetworkPolicy) bool {
+func (k *Kernel) cacheLines(pass linePass, lines []wire.Line, policy *wire.PublicNetworkPolicy, nodes []wire.PlatformRelayNode) bool {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if !k.sessionCurrentLocked(pass.active) || k.phase != LoggedIn || k.loggingOut || !k.maintenanceAllowed() || pass.epoch != k.lineEpoch {
 		return false
 	}
 	k.lineRefresh = false
+	if !slices.Equal(k.platformRelays, nodes) {
+		k.platformRelays = nodes
+		k.refreshLocked()
+	}
 	if reflect.DeepEqual(lines, k.state.Lines) && reflect.DeepEqual(policy, k.state.PublicNetworkPolicy) {
 		return true
 	}
@@ -784,7 +794,7 @@ func (k *Kernel) enrollLine(pass linePass, r *lineRuntime) (status NodeStatus, e
 	origin := result.ControlURL
 	if origin == "" {
 		var lines []wire.Line
-		lines, _, err = k.fetchLines(pass.active)
+		lines, _, _, err = k.fetchLines(pass.active)
 		if err != nil {
 			return
 		}

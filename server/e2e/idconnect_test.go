@@ -695,8 +695,13 @@ func writeIDFrame(conn net.Conn, data []byte) error {
 }
 
 func TestRetiredRelayMigration(t *testing.T) {
+	testRelayMigration(t, false)
+}
+func TestLocalPlatformRelayMigration(t *testing.T) { testRelayMigration(t, true) }
+func testRelayMigration(t *testing.T, local bool) {
 	f := runServer(t)
 	if err := config.Update(t.Context(), f.db, func(s *config.Settings) error {
+		s.PlatformRelayList = local
 		s.PlatformRelay, s.ClientRouteSwitch = true, true
 		return nil
 	}); err != nil {
@@ -716,11 +721,23 @@ func TestRetiredRelayMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	login := func(label string) installation {
-		client := openKernel(t, f.url, label)
+		var client installation
+		if local {
+			ip := "100.64.0.12"
+			if label == "Switch viewer" {
+				ip = "100.64.0.13"
+			}
+			client = openRelayListKernel(t, f.url, label, ip)
+		} else {
+			client = openKernel(t, f.url, label)
+		}
 		if err := client.LoginPassword(kernel.PasswordLogin{Username: name, Password: password}); err != nil {
 			t.Fatal(err)
 		}
 		waitSnapshot(t, client.Kernel, func(s kernel.Snapshot) bool { return s.Phase == kernel.LoggedIn && s.Server.Features.ClientRouteSwitch })
+		if local {
+			waitSnapshot(t, client.Kernel, func(s kernel.Snapshot) bool { return len(s.PlatformRelays) == 2 })
+		}
 		return client
 	}
 	host, viewer := login("Switch host"), login("Switch viewer")
@@ -767,7 +784,11 @@ func TestRetiredRelayMigration(t *testing.T) {
 	requireRelayUDP(t, regular, primary.Node)
 
 	epoch := host.Snapshot().RelayEpoch
-	if err := f.service.Relay.SetEnabled(t.Context(), primary.Node, false); err != nil {
+	if local {
+		if err := host.SetPlatformRelayEnabled(primary.Node, false); err != nil {
+			t.Fatal(err)
+		}
+	} else if err := f.service.Relay.SetEnabled(t.Context(), primary.Node, false); err != nil {
 		t.Fatal(err)
 	}
 	waitSnapshot(t, host.Kernel, func(s kernel.Snapshot) bool { return s.RelayEpoch > epoch })
@@ -783,4 +804,22 @@ func TestRetiredRelayMigration(t *testing.T) {
 		p, err := viewer.RouteBatch(t.Context(), target, true, "relay")
 		return err == nil && len(p.Routes) == 1 && p.Routes[0].Node == next.Node
 	})
+
+	if local {
+		if err := viewer.SetPlatformRelayEnabled(next.Node, false); err != nil {
+			t.Fatal(err)
+		}
+		plan, err := viewer.RouteBatch(t.Context(), target, true, "relay")
+		if len(plan.Routes) != 0 || kernel.PublicError(err).Message != "对方登记的平台中继节点「Synthetic ID relay」已在本机停用" {
+			t.Fatalf("blocked route: %v", kernel.PublicError(err).Message)
+		}
+		if err := viewer.SetPlatformRelayEnabled(next.Node, true); err != nil {
+			t.Fatal(err)
+		}
+		plan, err = viewer.RouteBatch(t.Context(), target, true, "relay")
+		if err != nil {
+			t.Fatal(err)
+		}
+		requireRelayUDP(t, plan, next.Node)
+	}
 }

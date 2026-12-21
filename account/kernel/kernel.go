@@ -65,6 +65,7 @@ type Kernel struct {
 	viewerStarts       map[string]*viewerStart
 	platformRelay      *wire.RelayPresence
 	switchHost         bool
+	platformRelays     []wire.PlatformRelayNode
 	relayRequests      map[string]int64
 	extraRelays        []string
 	relayConfigs       []wire.RelayConfig
@@ -233,6 +234,7 @@ func (k *Kernel) startLocked(run func()) {
 }
 
 func (k *Kernel) resetWorkLocked() {
+	k.platformRelays = nil
 	k.telemetry.stop()
 	k.cancelWork()
 	if k.stopMaint != nil {
@@ -283,6 +285,7 @@ func (k *Kernel) Snapshot() Snapshot {
 			state.Devices[i].ManagedMachine = &value
 		}
 	}
+	state.PlatformRelays = slices.Clone(state.PlatformRelays)
 	state.Lines = slices.Clone(state.Lines)
 	if state.PublicNetwork != nil {
 		pn := *state.PublicNetwork
@@ -334,6 +337,12 @@ func (k *Kernel) refreshLocked() {
 	}
 	if s.Account != nil {
 		next.Lines = append(next.Lines, k.lineViews...)
+		if s.Info.Features.PlatformRelayList {
+			for _, n := range k.platformRelays {
+				registered := k.platformRelay != nil && k.platformRelay.Online && k.platformRelay.Node == n.ID || slices.Contains(k.extraRelays, n.ID)
+				next.PlatformRelays = append(next.PlatformRelays, PlatformRelaySnapshot{ID: n.ID, Name: n.Name, Region: n.Region, State: n.State, Enabled: !s.DisabledPlatformRelays[n.ID], Registered: registered})
+			}
+		}
 		if pn, ok := k.effectivePublicNetworkLocked(); ok {
 			next.PublicNetwork = &pn
 		}
@@ -359,7 +368,11 @@ func (k *Kernel) refreshLocked() {
 			sort.Strings(next.RelayRequests)
 		}
 		for _, device := range s.Directory.Devices {
-			next.Devices = append(next.Devices, PeerSnapshot{UUID: device.UUID, NID: device.NID, Name: device.Name,
+			var relayNode string
+			if s.Info.Features.PlatformRelayList && device.Relay != nil && device.Relay.Online {
+				relayNode = device.Relay.Node
+			}
+			next.Devices = append(next.Devices, PeerSnapshot{RelayNode: relayNode, UUID: device.UUID, NID: device.NID, Name: device.Name,
 				RelaySwitchable: device.Relay != nil && device.Relay.Online && device.Relay.Switchable,
 				DialBack:        slices.Contains(device.Caps, wire.CapDialBack),
 				NativeDeviceID:  device.NativeDeviceID, ManagedMachine: machinePresenceAt(device.ManagedMachine, now.Unix()),

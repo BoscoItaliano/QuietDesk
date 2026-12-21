@@ -639,3 +639,48 @@ func TestRelayResetSurvivesCoalescedPolicyEvents(t *testing.T) {
 		t.Fatal("coalesced reinstall retained stale relay state")
 	}
 }
+
+func TestPlatformRelayVisibilityResetsDisabledRegistration(t *testing.T) {
+	f := newKernelFixture(t)
+	var reset, visible atomic.Bool
+	f.override = func(w http.ResponseWriter, r *http.Request, _ wire.DeviceRegistration) bool {
+		switch r.URL.Path {
+		case wire.APIPrefix + "/server/info":
+			info := publishedInfo(t, f.url, f.clock.Now(), f.public)
+			info.Features.PlatformRelay = true
+			info.Features.PlatformRelayList = visible.Load()
+			jsonReply(w, http.StatusOK, info)
+			return true
+		case wire.APIPrefix + "/events":
+			if reset.Swap(false) {
+				jsonReply(w, http.StatusOK, wire.EventsResponse{Cursor: 3, Events: []wire.Event{
+					{Seq: 2, Type: wire.EventPolicyChanged, Data: json.RawMessage(`{}`)},
+					{Seq: 3, Type: wire.EventPolicyChanged, Data: json.RawMessage(`{}`)},
+				}})
+				return true
+			}
+		}
+		return false
+	}
+	k, _ := f.open(t)
+	fixtureLogin(t, f, k, 1)
+	waitFor(t, func() bool { return f.clock.waiting(time.Second) })
+	old := k.Snapshot().RelayEpoch
+	k.mu.Lock()
+	k.state.DisabledPlatformRelays = map[string]bool{"rfixture": true}
+	k.hostRelayTicket = &wire.RelayTicketResponse{RelayRoute: wire.RelayRoute{Node: "rfixture"}}
+	k.platformRelay = &wire.RelayPresence{Node: "rfixture", Online: true}
+	k.viewerStarts = map[string]*viewerStart{"old": {}}
+	k.hostRetryAt, k.hostRetryDelay = k.clock.Now().Add(5*time.Minute), 5*time.Minute
+	k.mu.Unlock()
+	visible.Store(true)
+	reset.Store(true)
+	f.clock.advance(time.Second)
+	waitFor(t, func() bool { return k.Snapshot().RelayEpoch == old+1 })
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if !k.state.Info.Features.PlatformRelay || k.hostRelayTicket != nil || k.platformRelay != nil ||
+		len(k.viewerStarts) != 0 || !k.hostRetryAt.IsZero() || k.hostRetryDelay != 0 {
+		t.Fatal("coalesced reinstall retained stale relay state")
+	}
+}

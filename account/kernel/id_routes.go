@@ -101,7 +101,7 @@ func (k *Kernel) acceptIDOffer(active session, offer wire.SessionOffer, nid int,
 			if _, err := k.verifyRelayLocked(&route, wire.TicketViewer, "", now); err != nil {
 				return RoutePlan{}, err
 			}
-			if ticketRelay && active.relayEpoch == k.relayEpoch {
+			if ticketRelay && !k.relayDisabledLocked(route.Node) && active.relayEpoch == k.relayEpoch {
 				routes = append(routes, Route{Kind: "relay", RelayRoute: &route, UDP: offered.UDP})
 			}
 		}
@@ -201,6 +201,23 @@ func (k *Kernel) hostTicket(ctx context.Context, current, preferred string) (Hos
 		k.mu.Unlock()
 		return HostRelayTicket{}, ErrNotFound
 	}
+	if preferred != "" && k.relayDisabledLocked(preferred) {
+		k.mu.Unlock()
+		return HostRelayTicket{}, ErrNotFound
+	}
+	var avoid []string
+	if k.state.Info.Features.PlatformRelayList && len(k.state.DisabledPlatformRelays) > 0 {
+		if len(k.platformRelays) > 0 && !slices.ContainsFunc(k.platformRelays, func(n wire.PlatformRelayNode) bool { return !k.relayDisabledLocked(n.ID) }) {
+			k.mu.Unlock()
+			return HostRelayTicket{}, noEnabledRelay
+		}
+		for id, disabled := range k.state.DisabledPlatformRelays {
+			if disabled {
+				avoid = append(avoid, id)
+			}
+		}
+		slices.Sort(avoid)
+	}
 	next := k.state.idSettings()
 	if len(next.OwnerKey) != 32 {
 		next.OwnerKey = make([]byte, 32)
@@ -223,7 +240,7 @@ func (k *Kernel) hostTicket(ctx context.Context, current, preferred string) (Hos
 			return HostRelayTicket{}, ErrNotFound
 		}
 		k.hostChoiceUntil = time.Time{}
-	} else if old != nil && !reselect && old.Exp-active.client.now().Unix() >= int64((12*time.Hour)/time.Second) {
+	} else if old != nil && !k.relayDisabledLocked(old.Node) && !reselect && old.Exp-active.client.now().Unix() >= int64((12*time.Hour)/time.Second) {
 		copy := *old
 		copy.Alternative = nil
 		copy.RelayRoute = cloneRelayRoute(copy.RelayRoute)
@@ -231,7 +248,7 @@ func (k *Kernel) hostTicket(ctx context.Context, current, preferred string) (Hos
 		k.mu.Unlock()
 		return result, nil
 	}
-	request := wire.RelayTicketRequest{Kind: wire.TicketHost, AvoidNode: current}
+	request := wire.RelayTicketRequest{Kind: wire.TicketHost, AvoidNode: current, AvoidNodes: avoid}
 	if reselect {
 		// Reserve the next retry before releasing the lock. Both the native
 		// registration and the route watcher may ask for a ticket concurrently.
@@ -244,10 +261,16 @@ func (k *Kernel) hostTicket(ctx context.Context, current, preferred string) (Hos
 	k.mu.Unlock()
 	var reply wire.RelayTicketResponse
 	if err := k.deviceRequest(ctx, active, http.MethodPost, "/relay/tickets", request, &reply); err != nil {
+		if len(avoid) > 0 && serviceCode(err) == wire.CodeRelayUnavailable {
+			return HostRelayTicket{}, noEnabledRelay
+		}
 		return HostRelayTicket{}, err
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if k.relayDisabledLocked(reply.Node) {
+		return HostRelayTicket{}, noEnabledRelay
+	}
 	if !k.sessionCurrentLocked(active) || !k.host.Sharing || !k.state.Info.Features.PlatformRelay ||
 		k.relayEpoch != active.relayEpoch || k.hostRelayTicket != old || reselect && (k.platformRelay != nil || k.hostRetryAt.IsZero()) {
 		return HostRelayTicket{}, ErrNotFound
@@ -261,11 +284,12 @@ func (k *Kernel) hostTicket(ctx context.Context, current, preferred string) (Hos
 	}
 	if k.platformRelay != nil && k.platformRelay.Node != reply.Node {
 		k.platformRelay = nil
+		k.refreshLocked()
 		k.signalPresence()
 	}
 	stored := reply
 	stored.RelayRoute = cloneRelayRoute(reply.RelayRoute)
-	if alt := reply.Alternative; old == nil && k.state.Info.Features.RelayReselect && alt != nil && wire.ValidRelayNodeID(alt.Node) &&
+	if alt := reply.Alternative; old == nil && k.state.Info.Features.RelayReselect && alt != nil && !k.relayDisabledLocked(alt.Node) && wire.ValidRelayNodeID(alt.Node) &&
 		alt.Node != reply.Node && alt.Endpoint != reply.Endpoint && validRelayEndpoint(alt.Endpoint) {
 		copy := *alt
 		stored.Alternative = &copy
@@ -294,6 +318,16 @@ func (k *Kernel) viewerTicket(ctx context.Context, uuid, sessionID, node string)
 	var expected *wire.RelayRoute
 	var sessionOffer *idSession
 	k.mu.Lock()
+	checkNode := node
+	if checkNode == "" && uuid != "" && k.state.Info.Features.PlatformRelayList && len(k.state.DisabledPlatformRelays) > 0 {
+		if target, ok := k.routeTargetLocked(uuid); ok && target.Relay != nil && target.Relay.Online {
+			checkNode = target.Relay.Node
+		}
+	}
+	if reason := k.relayReasonLocked(checkNode); reason != "" {
+		k.mu.Unlock()
+		return wire.RelayTicketResponse{}, noRoute(reason)
+	}
 	if !k.sessionCurrentLocked(active) || !k.state.Info.Features.PlatformRelay ||
 		node != "" && (sessionID != "" || !wire.ValidRelayNodeID(node) || !k.canSwitchToLocked(uuid, node)) {
 		k.mu.Unlock()
@@ -308,6 +342,11 @@ func (k *Kernel) viewerTicket(ctx context.Context, uuid, sessionID, node string)
 					break
 				}
 			}
+		}
+		if expected != nil && k.relayDisabledLocked(expected.Node) {
+			reason := k.relayReasonLocked(expected.Node)
+			k.mu.Unlock()
+			return wire.RelayTicketResponse{}, noRoute(reason)
 		}
 		if expected == nil {
 			k.mu.Unlock()
@@ -325,6 +364,9 @@ func (k *Kernel) viewerTicket(ctx context.Context, uuid, sessionID, node string)
 	defer k.mu.Unlock()
 	if !k.sessionCurrentLocked(active) || k.relayEpoch != active.relayEpoch || sessionID != "" && k.liveIDLocked(sessionID, active.client.now().Unix()) != sessionOffer {
 		return wire.RelayTicketResponse{}, ErrNotFound
+	}
+	if reason := k.relayReasonLocked(reply.Node); reason != "" {
+		return wire.RelayTicketResponse{}, noRoute(reason)
 	}
 	claims, err := k.verifyRelayLocked(&reply.RelayRoute, wire.TicketViewer, uuid, active.client.now())
 	if err != nil || reply.Exp != claims.ExpiresAt {
@@ -376,7 +418,7 @@ func (k *Kernel) RelayHostStatusAtEpoch(node string, online, switchable bool, ep
 		return ErrNotFound
 	}
 	if online {
-		if !k.state.Info.Features.PlatformRelay || !k.host.Sharing || k.hostRelayTicket == nil || k.hostRelayTicket.Node != node ||
+		if k.relayDisabledLocked(node) || !k.state.Info.Features.PlatformRelay || !k.host.Sharing || k.hostRelayTicket == nil || k.hostRelayTicket.Node != node ||
 			k.hostRelayTicket.Exp <= k.client.now().Unix() {
 			return ErrNotFound
 		}
@@ -393,6 +435,7 @@ func (k *Kernel) RelayHostStatusAtEpoch(node string, online, switchable bool, ep
 	} else {
 		return nil
 	}
+	k.refreshLocked()
 	k.signalPresence()
 	return nil
 }
