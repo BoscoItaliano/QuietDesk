@@ -477,7 +477,7 @@ struct DeskView: View {
     @State private var showSecurityPopover = false
     @State private var controlCenterAnchor = SessionMenuAnchor()
     @State private var trackingControlCenter = false
-    @State private var showFullScreenMenu = false
+    @State private var showFullScreenSettings = false
     @State private var showEndSessionConfirmation = false
     @StateObject private var fullScreenToolbar = FullScreenToolbarController()
     @AppStorage("fullScreenToolbarAlwaysVisible") private var fullScreenToolbarAlwaysVisible = true
@@ -630,7 +630,7 @@ struct DeskView: View {
 
     private var localUIPresented: Bool {
         showOptions || showSecurityPopover || showRemoteApplications || showCapsSettings || showTrafficStatistics || showSessionEffects
-            || showDisplayOverview || showPortMapping || showTypeTextSheet || showFullScreenMenu || showEndSessionConfirmation
+            || showDisplayOverview || showPortMapping || showTypeTextSheet || showFullScreenSettings || showEndSessionConfirmation
             || showNewConnection || recordToRename != nil || routeBenchmarkRunner != nil
     }
 
@@ -700,7 +700,7 @@ struct DeskView: View {
         .onChange(of: model.connectedSince) { _, _ in controlCenterAnchor.cancel() }
         .onChange(of: immersive) { _, _ in
             controlCenterAnchor.cancel()
-            showFullScreenMenu = false
+            showFullScreenSettings = false
             showOptions = false
             showEndSessionConfirmation = false
             showCapsSettings = false
@@ -746,7 +746,7 @@ struct DeskView: View {
             guard model.receivingFileID == nil, !showKeptFilesFallback else { return }
             dismissedClipboardStatus = message
         }
-        .onChange(of: model.controlling) { _, controlling in if controlling { showFullScreenMenu = false; showOptions = false } }
+        .onChange(of: model.controlling) { _, controlling in if controlling { showFullScreenSettings = false; showOptions = false } }
         .onChange(of: fullScreenToolbarCanvas, initial: true) { _, canvas in
             if canvas != nil { fullScreenToolbar.start(canvas: model.canvas) } else { fullScreenToolbar.stop() }
         }
@@ -1129,6 +1129,9 @@ struct DeskView: View {
             showFloatingStatusHUD.toggle()
         }
         more.add(QuietDeskText.text("流量与指标统计…"), "waveform.path.ecg", action: openTrafficStatistics)
+        if immersive {
+            more.add("高级设置…", "slider.horizontal.3") { showFullScreenSettings = true }
+        }
         more.add(QuietDeskText.text("偏好设置…"), "gearshape") { openWindow(id: "settings") }
 
         menu.divider()
@@ -1611,7 +1614,7 @@ struct DeskView: View {
                 Divider()
                 Button("高级设置…") {
                     model.releaseControlForLocalUI()
-                    if immersive { showFullScreenMenu = true } else { showOptions = true }
+                    if immersive { showFullScreenSettings = true } else { showOptions = true }
                 }
             }
         } label: {
@@ -1649,7 +1652,8 @@ struct DeskView: View {
         (fullScreenToolbarAlwaysVisible ? 0 : FullScreenToolbarReveal.toolbarTop) + FullScreenToolbarReveal.toolbarHeight
     }
     private var fullScreenToolbarVisible: Bool {
-        showFullScreenMenu || fullScreenToolbar.isVisible(pinned: fullScreenToolbarAlwaysVisible)
+        trackingControlCenter || showFullScreenSettings || showEndSessionConfirmation
+            || fullScreenToolbar.isVisible(pinned: fullScreenToolbarAlwaysVisible)
     }
     private var integratesCompactFullScreenMetricsInToolbar: Bool {
         FullScreenToolbarMetricsConfig.shouldIntegrateInToolbar(
@@ -1834,10 +1838,10 @@ struct DeskView: View {
                 if let notice = model.unlockNotice {
                     sessionNotice(notice, symbol: model.unlockWorking ? "lock" : "lock.open")
                 }
-                if !(immersive ? showFullScreenMenu : showOptions), let notice = model.desktopActionNotice {
+                if !(immersive ? showFullScreenSettings : showOptions), let notice = model.desktopActionNotice {
                     sessionNotice(notice, symbol: "exclamationmark.triangle")
                 }
-                if !(immersive ? showFullScreenMenu : showOptions), let notice = model.remoteTypingNotice {
+                if !(immersive ? showFullScreenSettings : showOptions), let notice = model.remoteTypingNotice {
                     sessionNotice(notice, symbol: model.remoteTypingWorking ? "keyboard.badge.ellipsis" : "keyboard")
                 }
             }
@@ -1887,7 +1891,7 @@ struct DeskView: View {
                         fullScreenToolbar.toolbarLength = currentFullScreenToolbarEdge.isVertical ? frame.height : frame.width
                     },
                     onDragStart: {
-                        showFullScreenMenu = false
+                        showFullScreenSettings = false
                         model.releaseControlForLocalUI()
                     }
                 ) { activeEdge in
@@ -1985,17 +1989,20 @@ struct DeskView: View {
                     FullScreenToolbarButton(
                         title: QuietDeskText.text("控制中心"),
                         symbol: "slider.horizontal.3",
-                        selected: showFullScreenMenu,
+                        selected: trackingControlCenter || showFullScreenSettings,
                         iconOnly: isVertical,
                         help: QuietDeskText.text("展开控制中心与全部会话设置")
                     ) {
-                        model.releaseControlForLocalUI()
-                        showFullScreenMenu.toggle()
+                        openControlCenter(toward: activeEdge.popoverEdge)
                     }
-                    .popover(isPresented: $showFullScreenMenu, arrowEdge: activeEdge.popoverEdge) {
+                    .background { SessionMenuAnchor.Background(anchor: controlCenterAnchor).allowsHitTesting(false) }
+                    .confirmationDialog(QuietDeskText.text("断开远程会话？"), isPresented: $showEndSessionConfirmation, titleVisibility: .visible) {
+                        disconnectActions
+                    }
+                    .popover(isPresented: $showFullScreenSettings, arrowEdge: activeEdge.popoverEdge) {
                         SessionControlsView(
                             model: model,
-                            close: { showFullScreenMenu = false },
+                            close: { showFullScreenSettings = false },
                             openTraffic: openTrafficStatistics,
                             openEffects: openSessionEffects,
                             openPortMapping: openPortMapping,
@@ -2297,7 +2304,7 @@ struct DeskView: View {
     private func openPortMapping() {
         model.releaseControlForLocalUI()
         showOptions = false
-        showFullScreenMenu = false
+        showFullScreenSettings = false
         if sessionLayout {
             showPortMapping = true
         } else {
@@ -2309,7 +2316,7 @@ struct DeskView: View {
     private func openTrafficStatistics() {
         model.releaseControlForLocalUI()
         showOptions = false
-        showFullScreenMenu = false
+        showFullScreenSettings = false
         if sessionLayout {
             showTrafficStatistics = true
         } else {
@@ -2321,7 +2328,7 @@ struct DeskView: View {
     private func openSessionEffects() {
         model.releaseControlForLocalUI()
         showOptions = false
-        showFullScreenMenu = false
+        showFullScreenSettings = false
         if sessionLayout {
             showSessionEffects = true
         } else {
@@ -2334,7 +2341,7 @@ struct DeskView: View {
         guard !models.viewer.active, !models.viewer.working, routeBenchmarkRunner == nil else { return }
         model.releaseControlForLocalUI()
         showOptions = false
-        showFullScreenMenu = false
+        showFullScreenSettings = false
         if sessionLayout {
             routeBenchmarkRunner = RouteQualityBenchmarkRunner(model: models.viewer, record: record)
         } else {

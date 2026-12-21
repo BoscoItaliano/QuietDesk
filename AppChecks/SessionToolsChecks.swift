@@ -161,6 +161,21 @@ private struct SessionToolsChecks {
                 try require(build().items.first?.submenu?.items[1].state == .on, "Reopening kept stale state")
             }
         }
+        run("Docked control menus open inward without covering the toolbar button") {
+            try MainActor.assumeIsolated {
+                let button = NSRect(x: 0, y: 0, width: 84, height: 28)
+                let size = NSSize(width: 260, height: 270)
+                for edge in [Edge.top, .bottom, .leading, .trailing] {
+                    let point = SessionMenuAnchor.origin(in: button, size: size, toward: edge)
+                    switch edge {
+                    case .bottom: try require(point.y < button.minY, "Top toolbar covered")
+                    case .top: try require(point.y - size.height > button.maxY, "Bottom toolbar covered")
+                    case .leading: try require(point.x + size.width < button.minX, "Right toolbar covered")
+                    case .trailing: try require(point.x > button.maxX, "Left toolbar covered")
+                    }
+                }
+            }
+        }
         run("Remote desktop actions render inline on the main page without requiring subpage navigation") {
             final class DesktopMountProbe: NSView {
                 var mountedInWindow = false
