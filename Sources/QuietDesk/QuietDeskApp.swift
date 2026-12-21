@@ -208,7 +208,16 @@ private struct FocusedAppPickerKey: FocusedValueKey {
     typealias Value = () -> Void
 }
 
+private struct FocusedNextDisplayKey: FocusedValueKey {
+    typealias Value = () -> Void
+}
+
 private extension FocusedValues {
+    var nextDisplay: (() -> Void)? {
+        get { self[FocusedNextDisplayKey.self] }
+        set { self[FocusedNextDisplayKey.self] = newValue }
+    }
+
     var appPicker: (() -> Void)? {
         get { self[FocusedAppPickerKey.self] }
         set { self[FocusedAppPickerKey.self] = newValue }
@@ -254,6 +263,7 @@ private struct RemoteControlCommands: Commands {
     @ObservedObject var models: DeskModels
     @ObservedObject var host: DeskModel
     @FocusedValue(\.viewerSession) private var focusedSession
+    @FocusedValue(\.nextDisplay) private var nextDisplay
     @FocusedValue(\.appPicker) private var appPicker
 
     private var activeViewer: DeskModel {
@@ -262,6 +272,10 @@ private struct RemoteControlCommands: Commands {
 
     var body: some Commands {
         CommandMenu("远程控制") {
+            if let nextDisplay {
+                Button(QuietDeskText.text("切换下一个屏幕"), action: nextDisplay)
+                    .keyboardShortcut("n", modifiers: [.option, .command])
+            }
             if let appPicker {
                 Button(QuietDeskText.text("切换远程应用或窗口…"), action: appPicker)
             }
@@ -461,6 +475,8 @@ struct DeskView: View {
     @State private var showCapsSettings = false
     @State private var showOptions = false
     @State private var showSecurityPopover = false
+    @State private var controlCenterAnchor = SessionMenuAnchor()
+    @State private var trackingControlCenter = false
     @State private var showFullScreenMenu = false
     @State private var showEndSessionConfirmation = false
     @StateObject private var fullScreenToolbar = FullScreenToolbarController()
@@ -600,6 +616,8 @@ struct DeskView: View {
         )
         .focusedSceneValue(\.viewerSession, isDedicatedSessionWindow ? model : nil)
         .focusedSceneValue(\.appPicker, pickerAction)
+        .focusedSceneValue(\.nextDisplay, sessionLayout && !independentWindow && model.supportsDisplaySwitching
+                           && model.remoteDisplays.count > 1 ? switchToNextRemoteDisplay : nil)
         .frame(minWidth: independentWindow ? 320 : 700, minHeight: independentWindow ? 200 : 560)
         .onChange(of: independentWindow) { _, _ in model.refitAfterWindowModeChange() }
         .ignoresSafeArea(.all, edges: immersive ? .all : (sessionLayout ? .top : []))
@@ -612,7 +630,7 @@ struct DeskView: View {
 
     private var localUIPresented: Bool {
         showOptions || showSecurityPopover || showRemoteApplications || showCapsSettings || showTrafficStatistics || showSessionEffects
-            || showPortMapping || showTypeTextSheet || showFullScreenMenu || showEndSessionConfirmation
+            || showDisplayOverview || showPortMapping || showTypeTextSheet || showFullScreenMenu || showEndSessionConfirmation
             || showNewConnection || recordToRename != nil || routeBenchmarkRunner != nil
     }
 
@@ -679,7 +697,9 @@ struct DeskView: View {
             set: { if !$0 { model.error = nil } })) {
             Button("知道了", role: .cancel) { model.error = nil }
         } message: { Text(model.error ?? "") }
+        .onChange(of: model.connectedSince) { _, _ in controlCenterAnchor.cancel() }
         .onChange(of: immersive) { _, _ in
+            controlCenterAnchor.cancel()
             showFullScreenMenu = false
             showOptions = false
             showEndSessionConfirmation = false
@@ -746,6 +766,7 @@ struct DeskView: View {
             if !presented { model.resumeControlAfterLocalUI() }
         }
         .onDisappear {
+            controlCenterAnchor.cancel()
             updates.interfacePromptVisible = false
             fullScreenToolbar.stop()
         }
@@ -976,302 +997,154 @@ struct DeskView: View {
         .accessibilityLabel(QuietDeskText.text("远程会话工具栏"))
     }
 
+    private func openControlCenter(toward edge: Edge) {
+        guard !trackingControlCenter else { return }
+        trackingControlCenter = true
+        model.releaseControlForLocalUI()
+        defer {
+            trackingControlCenter = false
+            if !localUIPresented { model.resumeControlAfterLocalUI() }
+        }
+        controlCenterAnchor.popUp(makeControlCenterMenu().menu, toward: edge)
+    }
+
+    private func makeControlCenterMenu() -> SessionMenu {
+        let menu = SessionMenu()
+        if model.supportsDisplaySwitching, !model.remoteDisplays.isEmpty {
+            let displays = menu.group(currentDisplayLabel, "display")
+            for (index, display) in model.remoteDisplays.enumerated() {
+                displays.add(windowedDisplayTabTitle(for: display, index: index),
+                             checked: display.id == model.remoteSelectedDisplayID) {
+                    selectOrFocusWindowedDisplay(display)
+                }
+            }
+            if model.remoteDisplays.count > 1 {
+                menu.add(QuietDeskText.text("切换下一个屏幕"), "rectangle.on.rectangle.angled",
+                         key: "n", modifiers: [.option, .command], action: switchToNextRemoteDisplay)
+            }
+        } else {
+            menu.add("显示屏 1", "display", enabled: false)
+        }
+        menu.divider()
+
+        let quality = menu.group(QuietDeskText.text("画质"), "photo", enabled: model.viewerMayTuneVideo)
+        for preset in SessionQualityPreset.allCases {
+            quality.add(QuietDeskText.text(preset.title), checked: model.viewerSettings == model.viewerSettings(for: preset)) {
+                model.chooseViewerPreset(preset)
+            }
+        }
+        quality.divider()
+        for fps in model.viewerFrameRates.reversed() {
+            quality.add("\(fps) 帧", checked: model.viewerSettings.framesPerSecond == fps) {
+                var next = model.viewerSettings
+                next.framesPerSecond = fps
+                model.chooseViewerSettings(next)
+            }
+        }
+        if model.supportsHEVC444Video {
+            quality.divider()
+            quality.add("真彩 (4:4:4)", checked: model.viewerTrueColor) { model.setViewerTrueColor(true) }
+            quality.add("常规色彩 (4:2:0)", checked: !model.viewerTrueColor) { model.setViewerTrueColor(false) }
+        }
+
+        let window = menu.group(QuietDeskText.text("窗口"), "macwindow")
+        window.add(QuietDeskText.text("自适应窗口"), "arrow.up.left.and.arrow.down.right") {
+            model.refitAfterWindowModeChange()
+        }
+        if model.supportsDisplaySwitching, !model.remoteDisplays.isEmpty {
+            window.add(QuietDeskText.text("多屏缩略图…"), "square.grid.2x2") { openDisplayOverview(stitched: false) }
+            window.add(QuietDeskText.text("多屏拼接观看…"), "rectangle.split.2x1") { openDisplayOverview(stitched: true) }
+        }
+        if model.viewerApplications.available {
+            window.divider()
+            window.add(QuietDeskText.text("选择远端应用窗口…"), "macwindow", action: openRemoteApplications)
+        }
+
+        let effectsEnabled = model.connected && model.supportsSessionEffects
+        let sound = menu.group(QuietDeskText.text("声音"), "speaker.wave.2")
+        if model.supportsRemoteAudio {
+            sound.add(model.remoteAudioEnabled ? "开启远端声音" : "远端声音（已关闭）",
+                      model.remoteAudioEnabled ? "speaker.wave.2" : "speaker.slash",
+                      checked: model.remoteAudioEnabled, enabled: model.connected) {
+                model.setRemoteAudioEnabled(!model.remoteAudioEnabled)
+            }
+        }
+        sound.add("被控端本机静音", "speaker.wave.2", checked: model.sessionEffects.muted, enabled: effectsEnabled) {
+            model.setRemoteMuted(!model.sessionEffects.muted)
+        }
+
+        let security = menu.group(QuietDeskText.text("安全"), "checkmark.shield")
+        security.add("防窥模式（黑屏遮罩）", "eye.slash", checked: model.sessionEffects.privacy, enabled: effectsEnabled) {
+            model.setRemotePrivacy(!model.sessionEffects.privacy)
+        }
+        security.add("内建屏幕亮度归零", "sun.min", checked: model.sessionEffects.dimBuiltInDisplay,
+                     enabled: effectsEnabled && (model.hostDisplayDimmable || model.sessionEffects.dimBuiltInDisplay)) {
+            model.setRemoteDisplayDim(!model.sessionEffects.dimBuiltInDisplay)
+        }
+        security.add("结束后自动锁屏", "lock", checked: model.sessionEffects.lockOnDisconnect, enabled: effectsEnabled) {
+            model.setRemoteLockOnDisconnect(!model.sessionEffects.lockOnDisconnect)
+        }
+        security.divider()
+        security.add("自动解锁与隐私策略…", "lock.shield", action: openSessionEffects)
+
+        let devices = menu.group(QuietDeskText.text("外设"), "keyboard")
+        devices.add("Caps Lock 同步", "capslock", checked: model.capsLockEnabled) {
+            model.setCapsLockEnabled(!model.capsLockEnabled)
+        }
+        devices.add("剪贴板同步", "doc.on.clipboard", checked: model.clipboardEnabled) {
+            model.setClipboardEnabled(!model.clipboardEnabled)
+        }
+        let clipboardReady = model.connected && model.clipboardEnabled
+        devices.add("推送本机剪贴板到远端", enabled: clipboardReady) { model.pushClipboard() }
+        devices.add("从远端拉取剪贴板", enabled: clipboardReady) { model.pullClipboard() }
+        if model.canSwitchApplicationInputSource {
+            devices.divider()
+            devices.add("切换远端输入源 (中/英)") { model.switchApplicationInputSource() }
+        }
+        if canComposeLocally {
+            devices.add("本机选词输入…", action: composeLocally)
+        }
+        devices.divider()
+        devices.add("键盘与快捷键设置…") { showCapsSettings = true }
+
+        let tools = menu.group(QuietDeskText.text("工具"), "wrench.and.screwdriver")
+        tools.add(QuietDeskText.text("文件传输"), "folder") { models.openFileTransfer(for: model) }
+        tools.add(model.viewerViewOnlyLock ? "关闭观看模式" : "启用观看模式", "eye", checked: model.viewerViewOnlyLock) {
+            model.setViewerViewOnlyLock(!model.viewerViewOnlyLock)
+        }
+        tools.add(QuietDeskText.text("远程终端"), "terminal", enabled: model.connected) { model.openViewerTerminal() }
+        tools.add(QuietDeskText.text("端口映射"), "point.3.connected.trianglepath.dotted", action: openPortMapping)
+        tools.add(QuietDeskText.text("截取远程画面"), "camera", enabled: model.connected) { model.saveRemoteScreenshot() }
+        tools.divider()
+        let desktopEnabled = model.desktopActionUnavailableReason == nil
+        tools.add(QuietDeskText.text("调度中心"), "rectangle.3.group", enabled: desktopEnabled) {
+            model.sendDesktopAction(.missionControl)
+        }
+        tools.add(QuietDeskText.text("锁定远端屏幕"), "lock.fill", enabled: desktopEnabled) {
+            model.sendDesktopAction(.lockScreen)
+        }
+
+        let more = menu.group(QuietDeskText.text("更多"), "square.grid.2x2")
+        more.add(QuietDeskText.text("显示网络状态 HUD"), "chart.bar", checked: showFloatingStatusHUD) {
+            showFloatingStatusHUD.toggle()
+        }
+        more.add(QuietDeskText.text("流量与指标统计…"), "waveform.path.ecg", action: openTrafficStatistics)
+        more.add(QuietDeskText.text("偏好设置…"), "gearshape") { openWindow(id: "settings") }
+
+        menu.divider()
+        menu.add(QuietDeskText.text(model.isFullScreen ? "退出全屏" : "进入全屏"),
+                 model.isFullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                 key: "f", modifiers: [.control, .command]) { model.toggleFullScreen() }
+        menu.add(QuietDeskText.text(model.viewerInPresentation ? "退出演示" : "退出远控"),
+                 "rectangle.portrait.and.arrow.right") {
+            if model.viewerInPresentation { endCurrentSessionAction() }
+            else { requestDisconnect() }
+        }
+        return menu
+    }
+
     private var controlCenterMenu: some View {
-        Menu {
-            // 1. 顶部显示器切换
-            if model.supportsDisplaySwitching, !model.remoteDisplays.isEmpty {
-                Menu {
-                    ForEach(Array(model.remoteDisplays.enumerated()), id: \.element.id) { index, display in
-                        Button {
-                            selectOrFocusWindowedDisplay(display)
-                        } label: {
-                            if display.id == model.remoteSelectedDisplayID {
-                                Label(windowedDisplayTabTitle(for: display, index: index), systemImage: "checkmark")
-                            } else {
-                                Text(windowedDisplayTabTitle(for: display, index: index))
-                            }
-                        }
-                    }
-                } label: {
-                    Label(currentDisplayLabel, systemImage: "display")
-                }
-                if model.remoteDisplays.count > 1 {
-                    Button {
-                        switchToNextRemoteDisplay()
-                    } label: {
-                        Label(QuietDeskText.text("切换下一个屏幕"), systemImage: "rectangle.on.rectangle.angled")
-                    }
-                    .keyboardShortcut("n", modifiers: [.option, .command])
-                }
-            } else {
-                Label("显示屏 1", systemImage: "display")
-            }
-
-            Divider()
-
-            // 2. 画质
-            Menu {
-                ForEach(SessionQualityPreset.allCases, id: \.self) { preset in
-                    let resolved = model.viewerSettings(for: preset)
-                    let selected = model.viewerSettings == resolved
-                    Button {
-                        sessionAction { model.chooseViewerPreset(preset) }
-                    } label: {
-                        if selected {
-                            Label(QuietDeskText.text(preset.title), systemImage: "checkmark")
-                        } else {
-                            Text(QuietDeskText.text(preset.title))
-                        }
-                    }
-                }
-                Divider()
-                ForEach(model.viewerFrameRates.reversed(), id: \.self) { fps in
-                    Button {
-                        var next = model.viewerSettings
-                        next.framesPerSecond = fps
-                        sessionAction { model.chooseViewerSettings(next) }
-                    } label: {
-                        if model.viewerSettings.framesPerSecond == fps {
-                            Label("\(fps) 帧", systemImage: "checkmark")
-                        } else {
-                            Text("\(fps) 帧")
-                        }
-                    }
-                }
-                if model.supportsHEVC444Video {
-                    Divider()
-                    Button {
-                        sessionAction { model.setViewerTrueColor(true) }
-                    } label: {
-                        if model.viewerTrueColor { Label("真彩 (4:4:4)", systemImage: "checkmark") }
-                        else { Text("真彩 (4:4:4)") }
-                    }
-                    Button {
-                        sessionAction { model.setViewerTrueColor(false) }
-                    } label: {
-                        if !model.viewerTrueColor { Label("常规色彩 (4:2:0)", systemImage: "checkmark") }
-                        else { Text("常规色彩 (4:2:0)") }
-                    }
-                }
-            } label: {
-                Label(QuietDeskText.text("画质"), systemImage: "photo")
-            }
-
-            // 3. 窗口
-            Menu {
-                Button {
-                    sessionAction { model.refitAfterWindowModeChange() }
-                } label: {
-                    Label(QuietDeskText.text("自适应窗口"), systemImage: "arrow.up.left.and.arrow.down.right")
-                }
-                if model.supportsDisplaySwitching, !model.remoteDisplays.isEmpty {
-                    Button {
-                        openDisplayOverview(stitched: false)
-                    } label: {
-                        Label(QuietDeskText.text("多屏缩略图…"), systemImage: "square.grid.2x2")
-                    }
-                    Button {
-                        openDisplayOverview(stitched: true)
-                    } label: {
-                        Label(QuietDeskText.text("多屏拼接观看…"), systemImage: "rectangle.split.2x1")
-                    }
-                }
-                if model.viewerApplications.available {
-                    Divider()
-                    Button {
-                        openRemoteApplications()
-                    } label: {
-                        Label(QuietDeskText.text("选择远端应用窗口…"), systemImage: "macwindow")
-                    }
-                }
-            } label: {
-                Label(QuietDeskText.text("窗口"), systemImage: "macwindow")
-            }
-
-            // 4. 声音
-            Menu {
-                if model.supportsRemoteAudio {
-                    Button {
-                        sessionAction { model.setRemoteAudioEnabled(!model.remoteAudioEnabled) }
-                    } label: {
-                        Label(
-                            model.remoteAudioEnabled ? "开启远端声音" : "远端声音（已关闭）",
-                            systemImage: model.remoteAudioEnabled ? "checkmark" : "speaker.slash"
-                        )
-                    }
-                    .disabled(!model.connected)
-                }
-                Button {
-                    sessionAction { model.setRemoteMuted(!model.sessionEffects.muted) }
-                } label: {
-                    Label(
-                        "被控端本机静音",
-                        systemImage: model.sessionEffects.muted ? "checkmark" : "speaker.wave.2"
-                    )
-                }
-                .disabled(!model.connected || !model.supportsSessionEffects)
-            } label: {
-                Label(QuietDeskText.text("声音"), systemImage: "speaker.wave.2")
-            }
-
-            // 5. 安全
-            Menu {
-                Button {
-                    sessionAction { model.setRemotePrivacy(!model.sessionEffects.privacy) }
-                } label: {
-                    Label("防窥模式（黑屏遮罩）", systemImage: model.sessionEffects.privacy ? "checkmark" : "eye.slash")
-                }
-                .disabled(!model.connected || !model.supportsSessionEffects)
-
-                Button {
-                    sessionAction { model.setRemoteDisplayDim(!model.sessionEffects.dimBuiltInDisplay) }
-                } label: {
-                    Label("内建屏幕亮度归零", systemImage: model.sessionEffects.dimBuiltInDisplay ? "checkmark" : "sun.min")
-                }
-                .disabled(!model.connected || !model.supportsSessionEffects || !(model.hostDisplayDimmable || model.sessionEffects.dimBuiltInDisplay))
-
-                Button {
-                    sessionAction { model.setRemoteLockOnDisconnect(!model.sessionEffects.lockOnDisconnect) }
-                } label: {
-                    Label("结束后自动锁屏", systemImage: model.sessionEffects.lockOnDisconnect ? "checkmark" : "lock")
-                }
-                .disabled(!model.connected || !model.supportsSessionEffects)
-
-                Divider()
-                Button {
-                    openSessionEffects()
-                } label: {
-                    Label("自动解锁与隐私策略…", systemImage: "lock.shield")
-                }
-            } label: {
-                Label(QuietDeskText.text("安全"), systemImage: "checkmark.shield")
-            }
-
-            // 6. 外设
-            Menu {
-                Button {
-                    sessionAction { model.setCapsLockEnabled(!model.capsLockEnabled) }
-                } label: {
-                    Label("Caps Lock 同步", systemImage: model.capsLockEnabled ? "checkmark" : "capslock")
-                }
-                Button {
-                    sessionAction { model.setClipboardEnabled(!model.clipboardEnabled) }
-                } label: {
-                    Label("剪贴板同步", systemImage: model.clipboardEnabled ? "checkmark" : "doc.on.clipboard")
-                }
-                Button("推送本机剪贴板到远端") { sessionAction { model.pushClipboard() } }
-                    .disabled(!model.connected || !model.clipboardEnabled)
-                Button("从远端拉取剪贴板") { sessionAction { model.pullClipboard() } }
-                    .disabled(!model.connected || !model.clipboardEnabled)
-                if model.canSwitchApplicationInputSource {
-                    Divider()
-                    Button("切换远端输入源 (中/英)") { sessionAction { model.switchApplicationInputSource() } }
-                }
-                if canComposeLocally {
-                    Button("本机选词输入…", action: composeLocally)
-                }
-                Divider()
-                Button("键盘与快捷键设置…") {
-                    model.releaseControlForLocalUI()
-                    showCapsSettings = true
-                }
-            } label: {
-                Label(QuietDeskText.text("外设"), systemImage: "keyboard")
-            }
-
-            // 7. 工具
-            Menu {
-                Button {
-                    models.openFileTransfer(for: model)
-                } label: {
-                    Label(QuietDeskText.text("文件传输"), systemImage: "folder")
-                }
-                Button {
-                    sessionAction { model.setViewerViewOnlyLock(!model.viewerViewOnlyLock) }
-                } label: {
-                    Label(
-                        model.viewerViewOnlyLock ? "关闭观看模式" : "启用观看模式",
-                        systemImage: model.viewerViewOnlyLock ? "checkmark" : "eye"
-                    )
-                }
-                Button {
-                    sessionAction { model.openViewerTerminal() }
-                } label: {
-                    Label(QuietDeskText.text("远程终端"), systemImage: "terminal")
-                }
-                .disabled(!model.connected)
-                Button {
-                    openPortMapping()
-                } label: {
-                    Label(QuietDeskText.text("端口映射"), systemImage: "point.3.connected.trianglepath.dotted")
-                }
-                Button {
-                    sessionAction { model.saveRemoteScreenshot() }
-                } label: {
-                    Label(QuietDeskText.text("截取远程画面"), systemImage: "camera")
-                }
-                .disabled(!model.connected)
-                Divider()
-                Button {
-                    sessionAction { model.sendDesktopAction(.missionControl) }
-                } label: {
-                    Label(QuietDeskText.text("调度中心"), systemImage: "rectangle.3.group")
-                }
-                .disabled(model.desktopActionUnavailableReason != nil)
-                Button {
-                    sessionAction { model.sendDesktopAction(.lockScreen) }
-                } label: {
-                    Label(QuietDeskText.text("锁定远端屏幕"), systemImage: "lock.fill")
-                }
-                .disabled(model.desktopActionUnavailableReason != nil)
-            } label: {
-                Label(QuietDeskText.text("工具"), systemImage: "wrench.and.screwdriver")
-            }
-
-            // 8. 更多
-            Menu {
-                Button {
-                    showFloatingStatusHUD.toggle()
-                } label: {
-                    Label(QuietDeskText.text("显示网络状态 HUD"), systemImage: showFloatingStatusHUD ? "checkmark" : "chart.bar")
-                }
-                Button {
-                    openTrafficStatistics()
-                } label: {
-                    Label(QuietDeskText.text("流量与指标统计…"), systemImage: "waveform.path.ecg")
-                }
-                Button {
-                    openWindow(id: "settings")
-                } label: {
-                    Label(QuietDeskText.text("偏好设置…"), systemImage: "gearshape")
-                }
-            } label: {
-                Label(QuietDeskText.text("更多"), systemImage: "square.grid.2x2")
-            }
-
-            Divider()
-
-            // 9. 底部全屏 & 红色退出远控
-            Button {
-                sessionAction { model.toggleFullScreen() }
-            } label: {
-                Label(
-                    model.isFullScreen ? QuietDeskText.text("退出全屏") : QuietDeskText.text("进入全屏"),
-                    systemImage: model.isFullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
-                )
-            }
-            .keyboardShortcut("f", modifiers: [.control, .command])
-
-            Button(role: .destructive) {
-                if model.viewerInPresentation { endCurrentSessionAction() }
-                else { requestDisconnect() }
-            } label: {
-                Label(
-                    model.viewerInPresentation ? QuietDeskText.text("退出演示") : QuietDeskText.text("退出远控"),
-                    systemImage: "rectangle.portrait.and.arrow.right"
-                )
-            }
-        } label: {
+        Button { openControlCenter(toward: .bottom) } label: {
             HStack(spacing: 4) {
                 Image(systemName: "slider.horizontal.3")
                     .font(.system(size: 11.5, weight: .medium))
@@ -1288,8 +1161,8 @@ struct DeskView: View {
             }
             .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
+        .buttonStyle(.plain)
+        .background { SessionMenuAnchor.Background(anchor: controlCenterAnchor).allowsHitTesting(false) }
         .fixedSize()
         .help(QuietDeskText.text("展开控制中心（显示器、画质、窗口、声音、安全、外设、工具与更多）"))
     }

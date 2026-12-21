@@ -131,6 +131,36 @@ private struct SessionToolsChecks {
             normal.standaloneServicesAvailable = false
             try require(!normal.isEnabled(.portMapping) && !normal.isEnabled(.fileTransfer), "Desktop ID exposed standalone services")
         }
+        run("Session menu keeps its submenu and checkmarks until the next opening") {
+            try MainActor.assumeIsolated {
+                _ = NSApplication.shared
+                var fps = 60
+                var calls = 0
+                @MainActor func build() -> NSMenu {
+                    let root = SessionMenu()
+                    let quality = root.group("画质", "photo")
+                    quality.add("60 帧", checked: fps == 60) { calls += 1 }
+                    quality.add("120 帧", checked: fps == 120, enabled: false) {}
+                    root.divider()
+                    root.add("进入全屏", key: "f", modifiers: [.control, .command]) {}
+                    return root.menu
+                }
+                let menu = build()
+                guard let group = menu.items.first, let submenu = group.submenu else {
+                    throw ToolsCheckFailure("Missing quality submenu")
+                }
+                fps = 120
+                for _ in 0..<60 { menu.update(); submenu.update() }
+                try require(menu.items.first === group && group.submenu === submenu, "Replaced an active submenu")
+                try require(group.image != nil && submenu.items[0].state == .on, "Lost the menu snapshot")
+                try require(!submenu.items[1].isEnabled, "Auto-validation enabled an unavailable action")
+                try require(menu.items[2].keyEquivalent == "f"
+                    && menu.items[2].keyEquivalentModifierMask == [.control, .command], "Lost the full-screen shortcut")
+                submenu.performActionForItem(at: 0)
+                try require(calls == 1, "Selected menu action was lost or repeated")
+                try require(build().items.first?.submenu?.items[1].state == .on, "Reopening kept stale state")
+            }
+        }
         run("Remote desktop actions render inline on the main page without requiring subpage navigation") {
             final class DesktopMountProbe: NSView {
                 var mountedInWindow = false
