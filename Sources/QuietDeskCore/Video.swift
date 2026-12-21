@@ -735,8 +735,15 @@ public final class VideoEncoder {
                 recoveryRateActive = true
             }
         }
-        let limitGap = recovering || (paceMotion && refinementPass == nil)
-        let timestamp = screenRateLimits ? compressionClock.next(time, limitGapAt: limitGap ? fps : nil) : time
+        // Profile HEVC budgets future motion from recent frame gaps. Give a still
+        // pass its planned interval without banking the entire wait as credit.
+        let gapFPS: Int?
+        if paceMotion, let pass = refinementPass, !lowLatencyScreenHEVC {
+            gapFPS = Self.refinementParameters(for: configuredSettings, pass: pass).expectedFPS
+        } else {
+            gapFPS = recovering || (paceMotion && refinementPass == nil) ? fps : nil
+        }
+        let timestamp = screenRateLimits ? compressionClock.next(time, limitGapAt: gapFPS) : time
         let status = VTCompressionSessionEncodeFrame(session, imageBuffer: buffer, presentationTimeStamp: timestamp,
             duration: .invalid, frameProperties: properties,
             sourceFrameRefcon: UnsafeMutableRawPointer(bitPattern: UInt(sequence)), infoFlagsOut: nil)

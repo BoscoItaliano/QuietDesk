@@ -2500,6 +2500,41 @@ private struct VideoPipelineChecks {
                         "The temporary cap overwrote a negotiated bitrate or reconfigured the encoder: \(bitrates)")
         }
 
+        run("Sparse full-chroma refinement does not fund a burst in the first second of motion") {
+            guard VideoEncoder.hardwareHEVC444Available else { return }
+            let settings = StreamSettings(framesPerSecond: 60, megabits: 12)
+            let encoder = try VideoEncoder.screen(width: 1920, height: 1080, settings: settings,
+                                                  codec: .hevc, chromaSubsampling: .yuv444)
+            defer { encoder.stop() }
+            var result: Result<VideoPacket, Error>?
+            encoder.onOutput = { result = $0 }
+            var bytes = 0
+            let ticks = [0, 15, 30, 60, 120]
+            for i in 0..<65 {
+                let image = try scrollingPixels(offset: 0, width: 1920, height: 1080, bgra: true)
+                // A deterministic high-detail texture makes the encoder spend its budget.
+                CVPixelBufferLockBaseAddress(image, [])
+                var seed = UInt32(max(0, i - 4))
+                for y in 0..<1080 {
+                    let row = CVPixelBufferGetBaseAddress(image)! + y * CVPixelBufferGetBytesPerRow(image)
+                    if y % 8 != 0 { memcpy(row, row - CVPixelBufferGetBytesPerRow(image), 1920 * 4); continue }
+                    for x in stride(from: 0, to: 1920, by: 8) {
+                        seed = seed &* 1664525 &+ 1013904223
+                        memset(row + x * 4, Int32(seed >> 24), 32)
+                    }
+                }
+                CVPixelBufferUnlockBaseAddress(image, [])
+                result = nil
+                let tick = i < ticks.count ? ticks[i] : 120 + i - 4
+                try encoder.encode(image, time: CMTime(value: Int64(tick), timescale: 60), sequence: UInt32(i + 1),
+                                   forceKeyFrame: i == 0, refinementPass: (1...4).contains(i) ? i : nil, paceScreenMotion: true)
+                try encoder.completePendingFrames()
+                guard let packet = try result?.get() else { throw VideoCheckFailure("Missing full-chroma frame") }
+                if i >= ticks.count { bytes += packet.payloadBytes }
+            }
+            try require(bytes < 3_000_000, "First second exceeded twice the target: \(bytes) bytes")
+        }
+
         run("Screen recovery removes outage credit without moving following frames backwards") {
             var clock = ScreenCompressionClock()
             let t = CMTime(value: 1, timescale: 30)
