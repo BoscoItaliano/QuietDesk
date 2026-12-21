@@ -439,6 +439,12 @@ final class AccountModel: ObservableObject {
         }
     }
 
+    func setPlatformRelayEnabled(_ node: String, enabled: Bool) {
+        perform { owner in
+            try await AccountLineCommands.setPlatformRelayEnabled(node, enabled: enabled, through: owner.bridge)
+        }
+    }
+
     func setLineEnabled(_ line: String, enabled: Bool) {
         perform { owner in
             try await AccountLineCommands.setEnabled(line, enabled: enabled, through: owner.bridge)

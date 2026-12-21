@@ -33,6 +33,7 @@ public enum AccountDeviceStatus: String, Codable, Sendable {
 
 public struct AccountServerFeatures: Codable, Equatable, Sendable {
     public let platformNetwork: Bool
+    public let platformRelayList: Bool?
     public let platformRelay: Bool
     public let clientRouteSwitch: Bool?
     public let idConnect: Bool
@@ -53,7 +54,9 @@ public struct AccountServerFeatures: Codable, Equatable, Sendable {
                 personalLines: Bool = false, publicNodeSelection: Bool? = nil, reports: Bool? = nil,
                 mailConfigured: Bool? = nil, temporaryAssist: Bool? = nil, browserHost: Bool? = nil,
                 addressBook: Bool? = nil, wakeRelay: Bool? = nil, sessionNotes: Bool? = nil, publicDirect: Bool? = nil,
-                clientRouteSwitch: Bool? = nil, clientIncidents: Bool? = nil, windowsBootCheck: Bool? = nil) {
+                clientRouteSwitch: Bool? = nil, clientIncidents: Bool? = nil, windowsBootCheck: Bool? = nil,
+                platformRelayList: Bool? = nil) {
+        self.platformRelayList = platformRelayList
         self.platformNetwork = platformNetwork
         self.platformRelay = platformRelay
         self.clientRouteSwitch = clientRouteSwitch
@@ -241,6 +244,7 @@ public struct AccountPeerState: Codable, Equatable, Identifiable, Sendable {
     public let online: Bool
     public let lastSeen: Int64
     public let status: AccountDeviceStatus
+    public let relayNode: String?
     public let relaySwitchable: Bool?
     /// The device advertises `dial-back1`: asked over an authenticated route, it dials this viewer's public endpoint.
     public let dialBack: Bool?
@@ -249,14 +253,15 @@ public struct AccountPeerState: Codable, Equatable, Identifiable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case uuid, nativeDeviceID, managedMachine, nid, name, platform, model, appVersion, online, lastSeen, status
-        case relaySwitchable, dialBack
+        case relaySwitchable, dialBack, relayNode
         case isSelf = "self"
     }
 
     public init(uuid: UUID, nid: Int, name: String, platform: String, model: String = "",
                 appVersion: String = "", isSelf: Bool = false, online: Bool, lastSeen: Int64 = 0,
                 status: AccountDeviceStatus, nativeDeviceID: UUID? = nil, managedMachine: ManagedMachine? = nil,
-                relaySwitchable: Bool? = nil, dialBack: Bool? = nil) {
+                relaySwitchable: Bool? = nil, dialBack: Bool? = nil, relayNode: String? = nil) {
+        self.relayNode = relayNode
         self.uuid = uuid
         self.nativeDeviceID = nativeDeviceID
         self.managedMachine = managedMachine
@@ -307,6 +312,24 @@ public struct AccountNoticeState: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+public struct AccountPlatformRelayState: Codable, Equatable, Identifiable, Sendable {
+    public let id: String
+    public let name: String
+    public let region: String?
+    public let state: String
+    public let enabled: Bool
+    public let registered: Bool?
+
+    public init(id: String, name: String, region: String? = nil, state: String, enabled: Bool, registered: Bool? = nil) {
+        self.id = id
+        self.name = name
+        self.region = region
+        self.state = state
+        self.enabled = enabled
+        self.registered = registered
+    }
+}
+
 public struct AccountStateSnapshot: Codable, Equatable, Sendable {
     public func allowsRelaySwitch(toDevice uuid: UUID) -> Bool {
         phase == .loggedIn && server.features.platformRelay && server.features.clientRouteSwitch == true &&
@@ -331,6 +354,7 @@ public struct AccountStateSnapshot: Codable, Equatable, Sendable {
     public let endedSessions: [String]?
     public let relayConfigs: [AccountRelayConfig]?
     public let relayEpoch: UInt64?
+    public let platformRelays: [AccountPlatformRelayState]?
     public let relayRequests: [String]?
     private let revokedAt: [String: Int64]?
 
@@ -341,7 +365,9 @@ public struct AccountStateSnapshot: Codable, Equatable, Sendable {
                 settings: AccountSettingsState = .init(), revoked: [UUID] = [], notices: [AccountNoticeState] = [],
                 revokedAt: [String: Int64]? = nil, idConnect: AccountIDConnectState? = nil,
                 endedSessions: [String]? = nil, relayConfigs: [AccountRelayConfig]? = nil, directoryEpoch: UInt64? = nil,
-                relayRequests: [String]? = nil, telemetryRevision: String? = nil, relayEpoch: UInt64? = nil) {
+                relayRequests: [String]? = nil, telemetryRevision: String? = nil, relayEpoch: UInt64? = nil,
+                platformRelays: [AccountPlatformRelayState]? = nil) {
+        self.platformRelays = platformRelays
         self.rev = rev
         self.directoryEpoch = directoryEpoch
         self.telemetryRevision = telemetryRevision

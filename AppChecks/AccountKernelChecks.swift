@@ -137,7 +137,8 @@ struct AccountKernelChecks {
                                        enrollment: "interactive", enabled: true, state: .needsLogin,
                                        controlURL: "https://lines.example.test")
         let initial = AccountStateSnapshot(rev: 1, phase: .loggedIn, server: server, account: account,
-                                           device: device, lines: [running, waiting])
+                                           device: device, lines: [running, waiting],
+                                           platformRelays: [.init(id: "ra", name: "合成中继", state: "ready", enabled: true)])
         let loggedOut = AccountStateSnapshot(rev: 9, phase: .loggedOut, server: server, device: device)
         try check(AccountLinePresentation.showsLines(initial) && !AccountLinePresentation.showsLines(loggedOut),
                   "account lines appeared without a signed-in account")
@@ -161,6 +162,11 @@ struct AccountKernelChecks {
         let mutation = await bridge.lineMutations()
         try check(mutation == ["disabled:\(running.id)"], "line toggle did not send the expected typed command")
 
+        model.setPlatformRelayEnabled("ra", enabled: false)
+        try await until("the platform relay toggle did not reflect the kernel snapshot") {
+            model.snapshot?.platformRelays?.first?.enabled == false && !model.busy
+        }
+
         model.startLineLogin(running.id)
         model.startLineLogin(waiting.id)
         try await until("the login handoff did not wait for the kernel URL") {
@@ -176,7 +182,7 @@ struct AccountKernelChecks {
         try check(opened.map(\.absoluteString) == [authURL] && model.lineLogin == nil,
                   "the fresh kernel URL was not opened exactly once")
         let requests = await bridge.lineMutations()
-        try check(requests == ["disabled:\(running.id)", "login:\(waiting.id)"],
+        try check(requests == ["disabled:\(running.id)", "relay:ra", "login:\(waiting.id)"],
                   "a line without an interactive waiting state received a login command")
 
         guard let pending = AccountLineLoginHandoff(lineID: waiting.id, snapshot: initial) else {
@@ -232,7 +238,7 @@ struct AccountKernelChecks {
 
 private actor LineFixture: AccountKernelBridge {
     private struct Request: Decodable {
-        struct Parameters: Decodable { let line: String?; let enabled: Bool?; let mode: String?; let fixedNodeID: String? }
+        struct Parameters: Decodable { let line: String?; let node: String?; let enabled: Bool?; let mode: String?; let fixedNodeID: String? }
         let id: UInt64
         let op: String
         let params: Parameters
@@ -263,8 +269,16 @@ private actor LineFixture: AccountKernelBridge {
                                                     fixedNodeID: fixed.isEmpty ? nil : fixed,
                                                     override: !mode.isEmpty)
             snapshot = .init(rev: snapshot.rev + 1, phase: snapshot.phase, server: snapshot.server, account: snapshot.account,
-                             device: snapshot.device, lines: snapshot.lines, publicNetwork: updated)
+                             device: snapshot.device, lines: snapshot.lines, publicNetwork: updated, platformRelays: snapshot.platformRelays)
             return try encoder.encode(Reply(id: request.id, result: updated))
+        }
+        if request.op == "account.platformRelay.setEnabled", let id = request.params.node,
+           request.params.enabled == false, let node = snapshot.platformRelays?.first, node.id == id {
+            mutations.append("relay:" + id)
+            snapshot = .init(rev: snapshot.rev + 1, phase: snapshot.phase, server: snapshot.server, account: snapshot.account,
+                             device: snapshot.device, lines: snapshot.lines, publicNetwork: snapshot.publicNetwork,
+                             platformRelays: [.init(id: id, name: node.name, state: node.state, enabled: false)])
+            return try encoder.encode(Reply(id: request.id, result: Acknowledgement()))
         }
         guard let id = request.params.line, let line = snapshot.lines.first(where: { $0.id == id }) else {
             throw AccountKernelError(code: "invalid", message: "Unexpected fixture request")
@@ -275,7 +289,8 @@ private actor LineFixture: AccountKernelBridge {
             let disabled = AccountLineState(id: id, kind: line.kind, name: line.name, enrollment: line.enrollment,
                                             enabled: false, state: .disabled)
             snapshot = .init(rev: snapshot.rev + 1, phase: snapshot.phase, server: snapshot.server, account: snapshot.account,
-                             device: snapshot.device, lines: snapshot.lines.map { $0.id == id ? disabled : $0 })
+                             device: snapshot.device, lines: snapshot.lines.map { $0.id == id ? disabled : $0 },
+                             platformRelays: snapshot.platformRelays)
         case "account.line.login":
             mutations.append("login:" + id)
         default:

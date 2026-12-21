@@ -55,6 +55,31 @@ func runAccountProtocolChecks() {
         }
         """
         let snapshot = try JSONDecoder().decode(AccountStateSnapshot.self, from: Data(json.utf8))
+        try check(!AccountLinePresentation.showsPlatformRelays(snapshot), "Legacy snapshot exposed relay inventory")
+        let input = json.replacingOccurrences(of: #""platformRelay":false"#, with: #""platformRelay":true,"platformRelayList":true"#)
+        var object = try JSONSerialization.jsonObject(with: Data(input.utf8)) as? [String: Any] ?? [:]
+        object["platformRelays"] = [
+            ["id": "ra", "name": "East", "state": "future", "enabled": true],
+            ["id": "rb", "name": "West", "state": "ready", "enabled": false, "region": "West", "registered": true]
+        ] as [[String: Any]]
+        let peers = ["Mac", "Host A", "Host B"].enumerated().map { index, name in
+            AccountPeerState(uuid: UUID(), nid: 123456789 + index, name: name, platform: "macos",
+                             isSelf: index == 0, online: true, status: .connectable, relayNode: "ra")
+        }
+        object["devices"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(peers))
+        let relays = try JSONDecoder().decode(AccountStateSnapshot.self, from: JSONSerialization.data(withJSONObject: object))
+        let nodes = relays.platformRelays ?? []
+        try check(relays.server.features.platformRelayList == true && AccountLinePresentation.showsPlatformRelays(relays) && nodes.count == 2, "Missing inventory")
+        try check(nodes[0].registered == nil && nodes[0].region == nil && nodes[1].registered == true, "Optional node fields")
+        try check(nodes.map(AccountLinePresentation.relayTitle) == ["暂不可用", "已停用"], "Unknown or locally disabled state")
+        try check(AccountLinePresentation.registeredPeers("ra", in: relays) == "Host A、Host B" &&
+                  AccountLinePresentation.registeredPeers("rb", in: relays) == "—", "Registration membership")
+        try check(AccountLinePresentation.relayWarning(nodes)?.contains("当前均不可用") == true &&
+                  AccountLinePresentation.relayWarning([nodes[1]])?.contains("已停用全部") == true, "Relay warnings")
+        let ready = AccountPlatformRelayState(id: "rc", name: "Ready", state: "ready", enabled: true)
+        let retired = AccountPlatformRelayState(id: "rd", name: "Retired", state: "disabled", enabled: true)
+        try check(AccountLinePresentation.relayWarning([ready]) == nil && AccountLinePresentation.relayTitle(ready) == "可用" &&
+                  AccountLinePresentation.relayTitle(retired) == "管理员已停用", "Administrative state")
         try check(snapshot.server.features.publicNodeSelection == true, "Missing publicNodeSelection feature flag")
         try check(AccountLinePresentation.showsPublicNetworkMode(in: snapshot), "Should show public network mode card")
         try check(AccountLinePresentation.defaultFixedNodeID(in: snapshot) == "east", "Default fixed node should prefer lowest-latency running node")

@@ -28,6 +28,58 @@ struct AccountNetworkLinesView: View {
             ForEach(snapshot.lines) { line in
                 card(line, in: snapshot, canManage: canManage)
             }
+            if AccountLinePresentation.showsPlatformRelays(snapshot), let nodes = snapshot.platformRelays {
+                DeskSectionHeading(title: "平台中继", detail: "账号服务提供的中继节点。被控设备只登记在其中一个节点，主控经该节点连接。")
+                if let warning = AccountLinePresentation.relayWarning(nodes) {
+                    DeskCalloutBox(message: warning, symbol: "exclamationmark.triangle", tone: .warning)
+                }
+                DeskCalloutBox(message: "本机开关只影响本机：停用后本机不会在该节点登记，也不会经它连接其他设备。停用本机已登记的节点会让本机重新登记，经平台中继连入本机的现有连接都会中断。")
+                ForEach(nodes) { node in
+                    relayCard(node, in: snapshot, canManage: canManage)
+                }
+            }
+        }
+    }
+
+    private func relayCard(_ node: AccountPlatformRelayState, in snapshot: AccountStateSnapshot, canManage: Bool) -> some View {
+        let subtitle = ["平台中继", node.region ?? "", node.id].filter { !$0.isEmpty }.joined(separator: " · ")
+        return DeskSurfaceCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Text(node.name).font(.headline).accessibilityAddTraits(.isHeader)
+                            if node.registered == true {
+                                Text("本机已登记")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(DeskPalette.accent.opacity(0.14), in: Capsule())
+                                    .foregroundStyle(DeskPalette.accent)
+                            }
+                        }
+                        Text(subtitle).foregroundStyle(DeskPalette.secondary)
+                    }
+                    Spacer(minLength: 12)
+                    Toggle("本机启用", isOn: Binding(
+                        get: { node.enabled },
+                        set: { account.setPlatformRelayEnabled(node.id, enabled: $0) }
+                    ))
+                    .toggleStyle(.switch)
+                    .disabled(!canManage || account.busy)
+                }
+                HStack {
+                    Text(AccountLinePresentation.relayTitle(node)).fontWeight(.medium)
+                        .foregroundStyle(node.enabled && node.state == "ready" ? DeskPalette.emerald : DeskPalette.ink)
+                    if !node.enabled {
+                        Text("本机已停用此节点").foregroundStyle(DeskPalette.secondary)
+                    }
+                }
+                HStack(alignment: .firstTextBaseline) {
+                    Text("登记设备")
+                    Text(AccountLinePresentation.registeredPeers(node.id, in: snapshot)).foregroundStyle(DeskPalette.secondary)
+                }
+            }
         }
     }
 
