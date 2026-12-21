@@ -737,6 +737,44 @@ private struct VideoPipelineChecks {
             }
         }
 
+        run("Static refinement spends extra attempts only while below target and improving") {
+            var plan = StaticFrameRefinement()
+            func start() { plan.encoded(bytes: 100, keyFrame: false, budgetBytes: 100, at: 0) }
+            plan.encoded(bytes: 100, keyFrame: true, budgetBytes: 100, at: 0)
+            plan.refined(at: 0.25, lumaMSE: 20)
+            try require(plan.remaining == 3, "Startup spent an extra motion pass")
+            start()
+            plan.refined(at: 0.25, lumaMSE: 2)
+            try require(plan.remaining == 3, "Already sharp picture earned another pass")
+            start()
+            plan.refined(at: 0.25, lumaMSE: 20)
+            try require(plan.remaining == 4 && plan.dueAt == 0.5, "First soft picture lost its extra attempt")
+            plan.refined(at: 0.5, lumaMSE: 19)
+            try require(plan.remaining == 3, "A gain below 0.3 dB extended the budget")
+            plan.refined(at: 0.75, lumaMSE: 19)
+            try require(plan.remaining == 2 && plan.dueAt == 1.25, "A stall did not restore regular timing")
+            plan.refined(at: 1.25, lumaMSE: 16)
+            try require(plan.remaining == 2 && plan.dueAt == 1.5, "A regular pass could not resume rapid improvement")
+            plan.dropped(isRefinement: true, at: 1.5)
+            for i in 0..<4 { plan.refined(at: 2 + Double(i), lumaMSE: 14 - Double(i) * 2) }
+            try require(plan.remaining == 1, "A drop or an improving pass spent the wrong budget")
+            plan.refined(at: 6, lumaMSE: 6)
+            try require(plan.dueAt == nil && plan.remaining == 0, "More than six extra passes were allowed")
+            start()
+            plan.refined(at: 0.25, lumaMSE: 20)
+            try require(plan.remaining == 4, "New capture inherited the previous quality or count")
+            plan.cancel()
+            plan.noteScroll()
+            plan.refined(at: 1, lumaMSE: 10)
+            try require(plan.remaining == 3, "Cancellation retained motion eligibility")
+            start()
+            for time in [0.25, 0.5, 1, 2] {
+                try require(plan.dueAt == time, "Missing feedback changed the original cadence")
+                plan.refined(at: time)
+            }
+            try require(plan.dueAt == nil, "Missing feedback extended refinement")
+        }
+
         run("A keyframe or a large frame earns four refinement passes once the screen stays still") {
             var refinement = StaticFrameRefinement()
             refinement.encoded(bytes: 10_000, keyFrame: false, budgetBytes: 100_000, at: 0)
@@ -2498,6 +2536,34 @@ private struct VideoPipelineChecks {
             try encoder.setVideoSendBacklogLimited(false)
             try require(bitrates == [12_000_000, 6_000_000, 10_000_000, 20_000_000],
                         "The temporary cap overwrote a negotiated bitrate or reconfigured the encoder: \(bitrates)")
+        }
+
+        run("Only paced profile HEVC returns local quality feedback and it stays off the wire") {
+            guard #available(macOS 14.4, *), VideoEncoder.hardwareHEVC444Available else { return }
+            for (codec, chroma) in [(VideoCodec.hevc, VideoChromaSubsampling.yuv444), (.hevc, .yuv420), (.h264, .yuv420)] {
+                let encoder = try VideoEncoder(width: 1920, height: 1080, settings: .init(framesPerSecond: 60, megabits: 12),
+                                               codec: codec, chromaSubsampling: chroma, lowLatencyRateControl: chroma == .yuv420,
+                                               screenRateLimits: true, writeProperty: VTSessionSetProperty)
+                defer { encoder.stop() }
+                var result: Result<VideoPacket, Error>?
+                encoder.onOutput = { result = $0 }
+                let image = try scrollingPixels(offset: 0, width: 1920, height: 1080, bgra: chroma == .yuv444)
+                for i in 0...2 {
+                    result = nil
+                    let sequence = UInt32.max - UInt32(i)
+                    try encoder.encode(image, time: CMTime(value: Int64(i), timescale: 4), sequence: sequence,
+                                       forceKeyFrame: i == 0, refinementPass: i == 0 ? nil : i, paceScreenMotion: i == 1)
+                    try encoder.completePendingFrames()
+                    guard var packet = try result?.get() else { throw VideoCheckFailure("Missing quality test output") }
+                    try require(packet.sequence == sequence, "Quality reporting changed the sequence")
+                    try require((packet.lumaMSE != nil) == (chroma == .yuv444 && i == 1), "Unexpected quality feedback")
+                    let wire = try packet.encode()
+                    packet.lumaMSE = nil
+                    let plain = try packet.encode()
+                    let received = try VideoPacket.decode(wire)
+                    try require(wire == plain && received.lumaMSE == nil, "Local quality escaped onto the wire")
+                }
+            }
         }
 
         run("Sparse full-chroma refinement does not fund a burst in the first second of motion") {

@@ -322,11 +322,21 @@ struct StaticFrameRefinement {
     private(set) var dueAt: TimeInterval?
     private var scrollDistance = 0
     private var deferredForScroll = false
+    private var followsPrediction = false
+    private var previousMSE: Double?
+    private var extraPasses = 0
+    private static let targetMSE = 255.0 * 255.0 / pow(10.0, 45.0 / 10)
+    private static let minimumGain = pow(10.0, 0.3 / 10)
 
     /// A captured frame left the encoder. A keyframe, or one using at least half the per-frame budget, earns a
     /// full set of passes; a small change keeps the passes left and only waits for stillness again.
     mutating func encoded(bytes: Int, keyFrame: Bool, budgetBytes: Int, at now: TimeInterval,
                           scrollDisplacement: Int? = nil, height: Int = 0) {
+        // A keyframe already has its own startup budget. Only extend refinement
+        // after motion prediction, where tighter pacing can leave detail behind.
+        followsPrediction = !keyFrame
+        previousMSE = nil
+        extraPasses = 0
         // Once a full viewport has scrolled through, the newly exposed text
         // is already sharp. Re-encoding a stale HEVC reference would blur it.
         if let scrollDisplacement, height > 0 {
@@ -353,7 +363,19 @@ struct StaticFrameRefinement {
     }
 
     /// A pass left the encoder.
-    mutating func refined(at now: TimeInterval) {
+    mutating func refined(at now: TimeInterval, lumaMSE: Double? = nil) {
+        // Keep the regular pass budget while a soft picture is still improving.
+        // Charge the extra attempt when scheduled, even if VT drops it.
+        if followsPrediction, let mse = lumaMSE, remaining > 0 {
+            let improving = previousMSE.map { $0 >= mse * Self.minimumGain } ?? true
+            previousMSE = mse
+            if mse > Self.targetMSE, improving, extraPasses < 6, now.isFinite {
+                extraPasses += 1
+                deferredForScroll = false
+                dueAt = now + Self.delays[0]
+                return
+            }
+        }
         remaining = max(0, remaining - 1)
         schedule(at: now)
     }
@@ -372,7 +394,7 @@ struct StaticFrameRefinement {
     /// A pass was handed to the encoder, or a new capture replaced the picture; its output schedules the next.
     mutating func wait() { dueAt = nil }
 
-    mutating func cancel() { remaining = 0; dueAt = nil; scrollDistance = 0 }
+    mutating func cancel() { self = Self() }
 
     private mutating func schedule(at now: TimeInterval) {
         deferredForScroll = false
@@ -2457,7 +2479,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let now = SessionClock.now
         previousScreenFrame = isRefinement || packet.hasParameterSets ? nil : (packet.payloadBytes, packet.sequence)
         if isRefinement {
-            refinement.refined(at: now)
+            refinement.refined(at: now, lumaMSE: packet.lumaMSE)
         } else {
             let budget = StaticFrameRefinement.frameBudgetBytes(for: currentSettings)
             refinement.encoded(bytes: packet.payloadBytes, keyFrame: !packet.sps.isEmpty, budgetBytes: budget, at: now,

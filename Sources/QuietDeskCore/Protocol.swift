@@ -680,6 +680,8 @@ public enum VideoColorSpace: String, Codable, Equatable, Sendable {
 }
 
 public struct VideoPacket: Sendable {
+    // Local encoder feedback only. Never serialized or inferred from received data.
+    public internal(set) var lumaMSE: Double?
     public let sequence: UInt32
     public let codec: VideoCodec
     // Parameter sets travel with keyframes only; HEVC adds a video parameter set that H.264 does not have.

@@ -37,6 +37,9 @@ public final class VideoEncoder {
     private var configuredSettings: StreamSettings
     private let screenRateLimits: Bool
     private let lowLatencyScreenHEVC: Bool
+    private var measuresQuality = false
+    // Carry eligibility with each asynchronous submission above the 32-bit sequence.
+    private static let qualityFlag = UInt(1) << 32
     private var motionQPToRestore: NSNumber?
     private var supportsMotionQP = true
     private var motionFrameRateHint: Int?
@@ -218,8 +221,10 @@ public final class VideoEncoder {
             outputCallback: { context, frameContext, status, info, sample in
                 guard let context else { return }
                 let encoder = Unmanaged<VideoEncoder>.fromOpaque(context).takeUnretainedValue()
-                let sequence = UInt32(UInt(bitPattern: frameContext))
-                switch VideoEncoder.output(status: status, info: info, sample: sample, sequence: sequence, codec: encoder.codec, main10PQ: encoder.main10PQ) {
+                let submission = UInt(bitPattern: frameContext)
+                let sequence = UInt32(truncatingIfNeeded: submission)
+                switch VideoEncoder.output(status: status, info: info, sample: sample, sequence: sequence, codec: encoder.codec,
+                                           main10PQ: encoder.main10PQ, reportQuality: submission & VideoEncoder.qualityFlag != 0) {
                 case .success(let packet?):
                     if let sample { encoder.rememberReference(sample, sequence: sequence, keyFrame: packet.hasParameterSets) }
                     encoder.onOutput?(.success(packet))
@@ -263,6 +268,10 @@ public final class VideoEncoder {
                 try setBitrate(settings.megabits, using: set)
             }
             try Self.setKeyFrameInterval(framesPerSecond: settings.framesPerSecond, using: set)
+            if #available(macOS 14.4, iOS 17.4, *), screenRateLimits, codec == .hevc, !main10PQ,
+               !lowLatencyScreenHEVC, settings.framesPerSecond >= 30, width * height >= 1920 * 1080 {
+                measuresQuality = writeProperty(created, kVTCompressionPropertyKey_CalculateMeanSquaredError, kCFBooleanTrue) == noErr
+            }
             let prepared = VTCompressionSessionPrepareToEncodeFrames(created)
             guard prepared == noErr else { throw DeskError.system("无法准备视频编码器", prepared) }
         } catch {
@@ -285,11 +294,12 @@ public final class VideoEncoder {
     }
 
     static func output(status: OSStatus, info: VTEncodeInfoFlags, sample: CMSampleBuffer?,
-                       sequence: UInt32, codec: VideoCodec = .h264, main10PQ: Bool = false) -> Result<VideoPacket?, Error> {
+                       sequence: UInt32, codec: VideoCodec = .h264, main10PQ: Bool = false,
+                       reportQuality: Bool = false) -> Result<VideoPacket?, Error> {
         guard status == noErr else { return .failure(DeskError.system("视频编码失败", status)) }
         // Real-time rate control may intentionally produce no compressed sample.
         guard !info.contains(.frameDropped), let sample else { return .success(nil) }
-        do { return .success(try packet(from: sample, sequence: sequence, codec: codec, main10PQ: main10PQ)) }
+        do { return .success(try packet(from: sample, sequence: sequence, codec: codec, main10PQ: main10PQ, reportQuality: reportQuality)) }
         catch { return .failure(error) }
     }
 
@@ -744,9 +754,10 @@ public final class VideoEncoder {
             gapFPS = recovering || (paceMotion && refinementPass == nil) ? fps : nil
         }
         let timestamp = screenRateLimits ? compressionClock.next(time, limitGapAt: gapFPS) : time
+        let submission = UInt(sequence) | (paceMotion && measuresQuality ? Self.qualityFlag : 0)
         let status = VTCompressionSessionEncodeFrame(session, imageBuffer: buffer, presentationTimeStamp: timestamp,
             duration: .invalid, frameProperties: properties,
-            sourceFrameRefcon: UnsafeMutableRawPointer(bitPattern: UInt(sequence)), infoFlagsOut: nil)
+            sourceFrameRefcon: UnsafeMutableRawPointer(bitPattern: submission), infoFlagsOut: nil)
         guard status == noErr else { throw DeskError.system("提交视频帧失败", status) }
     }
 
@@ -781,7 +792,8 @@ public final class VideoEncoder {
         return nil
     }
 
-    private static func packet(from sample: CMSampleBuffer, sequence: UInt32, codec: VideoCodec, main10PQ: Bool) throws -> VideoPacket {
+    private static func packet(from sample: CMSampleBuffer, sequence: UInt32, codec: VideoCodec, main10PQ: Bool,
+                               reportQuality: Bool) throws -> VideoPacket {
         guard let format = CMSampleBufferGetFormatDescription(sample),
               let block = CMSampleBufferGetDataBuffer(sample) else {
             throw DeskError.invalid("编码输出为空")
@@ -838,7 +850,15 @@ public final class VideoEncoder {
             CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: size, destination: $0.baseAddress!)
         }
         guard result == noErr else { throw DeskError.system("无法读取视频帧", result) }
-        return VideoPacket(sequence: sequence, codec: codec, vps: vps, sps: sps, pps: pps, avcc: bytes)
+        var packet = VideoPacket(sequence: sequence, codec: codec, vps: vps, sps: sps, pps: pps, avcc: bytes)
+        if #available(macOS 14.4, iOS 17.4, *), reportQuality,
+           let metrics = attachments?.first?[kVTSampleAttachmentKey_QualityMetrics] as? [CFString: Any],
+           let value = metrics[kVTSampleAttachmentQualityMetricsKey_LumaMeanSquaredError],
+           let number = (value as? NSNumber) ?? (value as? [NSNumber])?.first {
+            let mse = number.doubleValue
+            if mse.isFinite && mse >= 0 { packet.lumaMSE = mse }
+        }
+        return packet
     }
 
     deinit { stop() }
