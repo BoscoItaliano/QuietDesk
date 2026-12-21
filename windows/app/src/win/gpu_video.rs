@@ -33,8 +33,8 @@ impl GpuScaler {
             let context = device.GetImmediateContext().map_err(&initialize)?;
             let video_device: ID3D11VideoDevice = device.cast().map_err(&initialize)?;
             let video_context: ID3D11VideoContext1 = context.cast().map_err(&initialize)?;
-            let enumerator = video_device
-                .CreateVideoProcessorEnumerator(&D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+            let create = |usage| {
+                video_device.CreateVideoProcessorEnumerator(&D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
                     InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
                     InputFrameRate: frame_rate,
                     InputWidth: source.0,
@@ -42,9 +42,11 @@ impl GpuScaler {
                     OutputFrameRate: frame_rate,
                     OutputWidth: size.0,
                     OutputHeight: size.1,
-                    Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+                    Usage: usage,
                 })
-                .map_err(&initialize)?;
+            };
+            let normal = || create(D3D11_VIDEO_USAGE_PLAYBACK_NORMAL);
+            let enumerator = if source != size { create(D3D11_VIDEO_USAGE_OPTIMAL_QUALITY).or_else(|_| normal()) } else { normal() }.map_err(&initialize)?;
             let formats: ID3D11VideoProcessorEnumerator1 = enumerator.cast().map_err(&initialize)?;
             if !formats
                 .CheckVideoProcessorFormatConversion(DXGI_FORMAT_B8G8R8A8_UNORM, source_color, DXGI_FORMAT_NV12, target_color)

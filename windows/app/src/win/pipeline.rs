@@ -55,6 +55,7 @@ struct PictureConversion {
     gpu: Option<GpuScaler>,
     gpu_unavailable: bool,
     gpu_picture: bool,
+    has_picture: bool,
     size: (u32, u32),
     fps: u32,
     nv12: Vec<u8>,
@@ -65,7 +66,7 @@ impl PictureConversion {
     fn new(source: (usize, usize), size: (u32, u32), fps: u32) -> Self {
         let cpu = Nv12Converter::new(source, (size.0 as usize, size.1 as usize));
         let nv12 = vec![0; cpu.output_bytes()];
-        Self { cpu, gpu: None, gpu_unavailable: false, gpu_picture: false, size, fps, nv12, p010: Vec::new() }
+        Self { cpu, gpu: None, gpu_unavailable: false, gpu_picture: false, has_picture: false, size, fps, nv12, p010: Vec::new() }
     }
 
     fn prepare(&mut self, screen: &mut ScreenCapture) -> Result<()> {
@@ -95,6 +96,7 @@ impl PictureConversion {
             match scaler.convert(texture).and_then(|()| if hardware { Ok(()) } else { scaler.read_nv12(&mut self.nv12) }) {
                 Ok(()) => {
                     self.gpu_picture = hardware;
+                    self.has_picture = true;
                     return Ok(());
                 }
                 Err(error) => {
@@ -148,6 +150,7 @@ impl PictureConversion {
             patch.restore(pixels, stride);
         }
         self.gpu_picture = false;
+        self.has_picture = true;
     }
 
     fn convert_pixels(&mut self, pixels: &mut [u8], size: (usize, usize), pointer: Option<&Pointer>) {
@@ -156,6 +159,7 @@ impl PictureConversion {
         let patch =
             pointer.and_then(|pointer| draw_pointer(pixels, stride, size, &pointer.shape, pointer.x - pointer.hotspot.0, pointer.y - pointer.hotspot.1));
         self.cpu.convert(pixels, stride, &mut self.nv12);
+        self.has_picture = true;
         if let Some(patch) = patch {
             patch.restore(pixels, stride);
         }
@@ -200,6 +204,7 @@ enum Encoder {
 }
 
 struct Stream {
+    refinement: crate::capture_policy::StaticRefinement,
     progress: crate::capture_policy::EncoderProgress,
     main10_requested: bool,
     stats: Option<VideoStats>,
@@ -243,6 +248,8 @@ impl Stream {
         let (width, height) = self.picture.size;
         log::warn!("{:?} hardware encoding stopped; resuming with software H.264 at {width}x{height}: {error}", self.codec());
         self.encoder = Encoder::Software(H264Encoder::new(width, height, self.settings)?);
+        self.picture.gpu_picture = false;
+        self.picture.has_picture = false;
         self.cadence.resume(Instant::now());
         self.restart_from_key_frame(false)
     }
@@ -259,7 +266,8 @@ impl Stream {
     }
 
     fn video_wait(&self, now: Instant) -> Duration {
-        let wait = if self.can_capture() { self.cadence.wait(now) } else { Duration::from_millis(2) };
+        let wait =
+            if self.can_capture() { self.cadence.wait(now).min(self.refinement.next_wait(now).unwrap_or(Duration::MAX)) } else { Duration::from_millis(2) };
         self.limit_encoder_wait(wait)
     }
 
@@ -305,6 +313,7 @@ impl Stream {
 
     /// After a pause or an interrupted capture the viewer's picture is stale: continue with a keyframe.
     fn restart_from_key_frame(&mut self, discard_software_pending: bool) -> Result<()> {
+        self.refinement.reset();
         self.fresh = true;
         self.refused_key_frames = 0;
         self.fed = 0;
@@ -357,37 +366,26 @@ fn open_stream(
 ) -> Result<(Stream, VideoStreamState)> {
     let source = (screen.width(), screen.height());
     let settings = settings.high_refresh_compatible();
-    let (width, height) = settings.dimensions(source.0 as u32, source.1 as u32);
-    if matches!(codec, VideoCodec::Hevc | VideoCodec::Av1)
-        && let Some(device) = screen.gpu_device().filter(|_| hardware_allowed)
-    {
-        if codec == VideoCodec::Hevc && main10_requested && !screen.scrgb.is_empty() {
-            match HardwareVideo::new(device, width, height, settings, codec, true) {
-                Ok(hardware) => return Ok(build_stream(source, (width, height), settings, Encoder::Hardware(Box::new(hardware)), sink, true)),
-                Err(error) => log::info!("HEVC Main10 PQ at {width}x{height} was unavailable; trying HEVC Main: {error}"),
-            }
-        }
-        match HardwareVideo::new(device, width, height, settings, codec, false) {
-            Ok(hardware) => return Ok(build_stream(source, (width, height), settings, Encoder::Hardware(Box::new(hardware)), sink, main10_requested)),
-            Err(error) => log::info!("{codec:?} at {width}x{height} was unavailable; opening H.264: {error}"),
-        }
-    }
-    let edges = [settings.longest_edge, 3840, 2560, 1920, 1280];
-    let mut failure = None;
-    for edge in edges.into_iter().enumerate().filter(|(index, edge)| *index == 0 || *edge < settings.longest_edge).map(|(_, edge)| edge) {
-        let applied = StreamSettings { longest_edge: edge, ..settings };
-        let (width, height) = applied.dimensions(source.0 as u32, source.1 as u32);
-        match H264Encoder::new(width, height, applied) {
-            Ok(encoder) => {
-                let mut encoder = Encoder::Software(encoder);
-                if let Some(device) = screen.gpu_device().filter(|_| hardware_allowed) {
-                    match HardwareVideo::new(device, width, height, applied, VideoCodec::H264, false) {
-                        Ok(hardware) => encoder = Encoder::Hardware(Box::new(hardware)),
-                        Err(error) => log::info!("H.264 hardware encoding unavailable; using software: {error}"),
+    let candidates = crate::capture_policy::encoder_candidates(settings, source);
+    if let Some(device) = screen.gpu_device().filter(|_| hardware_allowed) {
+        let preferred = matches!(codec, VideoCodec::Hevc | VideoCodec::Av1).then_some(codec);
+        for format in preferred.into_iter().chain([VideoCodec::H264]) {
+            let request_pq = format == VideoCodec::Hevc && main10_requested;
+            for &((width, height), applied) in &candidates {
+                let probe_pq = request_pq && !screen.scrgb.is_empty();
+                for pq in probe_pq.then_some(true).into_iter().chain([false]) {
+                    match HardwareVideo::new(device, width, height, applied, format, pq) {
+                        Ok(hw) => return Ok(build_stream(source, (width, height), applied, Encoder::Hardware(Box::new(hw)), sink, request_pq)),
+                        Err(error) => log::info!("{format:?} hardware encoder unavailable at {width}x{height} (PQ={pq}): {error}"),
                     }
                 }
-                return Ok(build_stream(source, (width, height), applied, encoder, sink, false));
             }
+        }
+    }
+    let mut failure = None;
+    for ((width, height), applied) in candidates {
+        match H264Encoder::new(width, height, applied) {
+            Ok(encoder) => return Ok(build_stream(source, (width, height), applied, Encoder::Software(encoder), sink, false)),
             Err(error) => {
                 log::warn!("H.264 encoder refused {width}x{height}: {error}");
                 failure = Some(error);
@@ -409,6 +407,7 @@ fn build_stream(
     let cadence = CaptureCadence::new(Instant::now(), settings.frames_per_second as u32);
     let stream = Stream {
         progress: Default::default(),
+        refinement: Default::default(),
         main10_requested,
         stats: None,
         picture,

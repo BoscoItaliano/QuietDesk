@@ -460,10 +460,19 @@ impl Worker {
             }
         }
         let slot = Instant::now();
-        if !stream.can_capture() || !stream.cadence.wait(slot).is_zero() {
+        if !stream.video_wait(slot).is_zero() {
             return Ok(());
         }
-        let frame = {
+        let frame = if !stream.cadence.wait(slot).is_zero() {
+            let refined = match self.owner.assist.as_deref() {
+                Some(scope) => scope.perform(SessionPermission::VIEW, || stream.refine()).ok_or_else(stopped)?,
+                None => stream.refine(),
+            };
+            if matches!(refined, encode::Sample::Idle) {
+                return Ok(());
+            }
+            refined
+        } else {
             let _sampling = Stage::Capture.enter();
             stream.sample(slot, screen, &mut self.subscription, self.cursor.is_some(), self.owner.assist.as_deref())?
         };

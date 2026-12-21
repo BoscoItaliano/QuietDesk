@@ -263,7 +263,7 @@ fn host() {
                 device_id: device,
                 allow_control: true,
                 clipboard: false,
-                preferred: settings.quality_limit(),
+                preferred: settings.preferred_host_quality(),
                 limit: settings.quality_limit(),
                 modifiers: settings.mac_modifiers,
                 preferred_display: None,

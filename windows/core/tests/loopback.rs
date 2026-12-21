@@ -577,7 +577,7 @@ where
     S: FnOnce(Arc<Fixture>) -> F,
     F: Future<Output = ()>,
 {
-    run_session_fixture(quality, refuse, (host_hevc, viewer_hevc), main10_pq, None, scenario).await
+    run_session_fixture(quality, refuse, (host_hevc, viewer_hevc), main10_pq, None, (host_options(), (2560, 1440)), scenario).await
 }
 
 async fn run_session_fixture<S, F>(
@@ -586,6 +586,7 @@ async fn run_session_fixture<S, F>(
     (host_hevc, viewer_hevc): (bool, bool),
     main10_pq: bool,
     gamepad_bindings: Option<Arc<Mutex<GamepadLog>>>,
+    (options, (width, height)): (HostOptions, (u32, u32)),
     scenario: S,
 ) -> (DeskError, ViewerEnd, Fixture)
 where
@@ -619,7 +620,7 @@ where
         main10_pq,
         clipboard: Some("来自被控端".to_string()),
         refuse,
-        displays: vec![RemoteDisplayInfo::new(1, "横屏", 2560, 1440, true), RemoteDisplayInfo::new(2, "竖屏", 1080, 1920, false)],
+        displays: vec![RemoteDisplayInfo::new(1, "横屏", width, height, true), RemoteDisplayInfo::new(2, "竖屏", 1080, 1920, false)],
         selected: 1,
         supports_actions: true,
         ..HostLog::default()
@@ -642,7 +643,6 @@ where
         host_commands,
         viewer_commands,
     });
-    let options = host_options();
     let producer = tokio::spawn(produce_frames(sink, host_log));
     let record = move |event| host_events.lock().unwrap().push(event);
     let (host_end, viewer_end, ()) = tokio::join!(
@@ -653,6 +653,19 @@ where
     producer.abort();
     let fixture = Arc::try_unwrap(fixture).ok().expect("the scenario returned its fixture");
     (host_end, viewer_end, fixture)
+}
+
+#[tokio::test]
+async fn windows_native_limit_allows_4k_above_balanced_preference() {
+    for requested in [StreamSettings::new(8192, 60, 60), StreamSettings::new(8192, 60, 100), StreamSettings::new(3840, 60, 60)] {
+        let options = HostOptions { preferred: StreamSettings::new(2560, 60, 30), limit: StreamSettings::new(8192, 60, 100), ..host_options() };
+        run_session_fixture(requested, None, (false, false), false, None, (options, (3840, 2160)), |fixture| async move {
+            until("4K stream committed", || !fixture.viewer_log.lock().unwrap().commits.is_empty()).await;
+            assert_eq!(fixture.stream_events()[0], (requested, (3840, 2160), None));
+            fixture.viewer_commands.send(ViewerCommand::Disconnect).unwrap();
+        })
+        .await;
+    }
 }
 
 fn host_options() -> HostOptions {
@@ -2974,7 +2987,7 @@ async fn rwp46_gamepad_snapshots_follow_focus_permission_and_device_lifetimes_ov
     let log = Arc::new(Mutex::new(Vec::new()));
     let changes = log.clone();
     let quality = StreamSettings::new(1280, 30, 8);
-    run_session_fixture(quality, None, (false, false), false, Some(log.clone()), |fixture| async move {
+    run_session_fixture(quality, None, (false, false), false, Some(log.clone()), (host_options(), (2560, 1440)), |fixture| async move {
         let access = || {
             fixture
                 .viewer_log

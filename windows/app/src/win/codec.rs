@@ -241,8 +241,7 @@ pub struct H264Encoder {
     transform: IMFTransform,
     control: Option<ICodecAPI>,
     assembler: FrameAssembler,
-    frame_duration: i64,
-    frames: i64,
+    clock: crate::capture_policy::SampleClock,
     key_frame_wanted: bool,
     /// Frames taken in that have not come out yet.
     pending: u32,
@@ -262,6 +261,7 @@ impl H264Encoder {
             // it holds more than a dozen frames back before the first one comes out.
             let control = transform.cast::<ICodecAPI>().ok();
             if let Some(control) = &control {
+                let _ = codec_option(control, &CODECAPI_AVEncH264CABACEnable, &VARIANT::from(true));
                 for (label, name, value) in encoder_options(rate, bits) {
                     let status = codec_option(control, name, &value);
                     if name == &CODECAPI_AVEncCommonBufferSize && status != S_OK {
@@ -278,14 +278,16 @@ impl H264Encoder {
                 transform.SetInputType(0, &input, 0)
             };
             configure().map_err(failed(&format!("配置 H.264 编码器（{width}×{height}）")))?;
+            if let Some(control) = &control {
+                let _ = codec_option(control, &CODECAPI_AVEncH264CABACEnable, &VARIANT::from(true));
+            }
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0).map_err(failed("启动 H.264 编码器"))?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0).map_err(failed("启动 H.264 编码器"))?;
             Ok(Self {
                 transform,
                 control,
                 assembler: FrameAssembler::default(),
-                frame_duration: 10_000_000 / i64::from(rate),
-                frames: 0,
+                clock: crate::capture_policy::SampleClock::new(rate),
                 key_frame_wanted: false,
                 pending: 0,
                 size: (width, height),
@@ -320,7 +322,7 @@ impl H264Encoder {
     pub fn encode(&mut self, nv12: &[u8], frames: &mut Vec<EncodedFrame>) -> Result<()> {
         frames.clear();
         unsafe {
-            if std::mem::take(&mut self.key_frame_wanted) && self.frames > 0 {
+            if std::mem::take(&mut self.key_frame_wanted) && !self.clock.first_frame() {
                 let request = VARIANT::from(1u32);
                 let forced = self
                     .control
@@ -331,8 +333,8 @@ impl H264Encoder {
                     self.restart()?;
                 }
             }
-            let sample = sample_with(nv12, self.frames * self.frame_duration, self.frame_duration).map_err(failed("准备编码输入"))?;
-            self.frames += 1;
+            let sample = sample_with(nv12, self.clock.submit(std::time::Instant::now()), self.clock.frame_duration).map_err(failed("准备编码输入"))?;
+
             self.transform.ProcessInput(0, &sample, 0).map_err(failed("提交编码输入"))?;
             self.pending += 1;
             let transform = &self.transform;

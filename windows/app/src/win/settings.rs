@@ -22,10 +22,11 @@ use windows::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
 use windows::core::PCWSTR;
 
 /// The most this PC encodes for a viewer: longest edge, frames per second, megabits per second.
-pub const QUALITY_LIMITS: [(&str, StreamSettings); 3] = [
+pub const QUALITY_LIMITS: [(&str, StreamSettings); 4] = [
     ("流畅（1920 / 60 fps / 20 Mbps）", StreamSettings::new(1920, 60, 20)),
     ("均衡（2560 / 60 fps / 30 Mbps）", StreamSettings::new(2560, 60, 30)),
-    ("高清（3840 / 60 fps / 50 Mbps）", StreamSettings::new(3840, 60, 50)),
+    ("高清（3840 / 60 fps / 60 Mbps）", StreamSettings::new(3840, 60, 60)),
+    ("原画（原分辨率 / 60 fps / 100 Mbps）", StreamSettings::new(StreamSettings::NATIVE_LONGEST_EDGE, 60, 100)),
 ];
 
 /// What this PC asks a host for.
@@ -182,6 +183,8 @@ pub struct Settings {
     pub allow_control: bool,
     pub clipboard: bool,
     pub quality_limit: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub quality_limit_chosen: bool,
     pub shared_display: Option<u32>,
     pub viewer_quality: usize,
     pub auto_reconnect: bool,
@@ -245,7 +248,8 @@ impl Default for Settings {
             share_passwords: Default::default(),
             allow_control: true,
             clipboard: true,
-            quality_limit: 1,
+            quality_limit: 3,
+            quality_limit_chosen: false,
             shared_display: None,
             viewer_quality: 2,
             auto_reconnect: true,
@@ -419,8 +423,17 @@ impl Settings {
         write().map_err(|error| DeskError::platform(format!("无法保存设置：{error}")))
     }
 
+    pub fn quality_limit_index(&self) -> usize {
+        // Older versions persisted 1 even when the user never touched the menu.
+        if !self.quality_limit_chosen && self.quality_limit == 1 { 3 } else { self.quality_limit.min(QUALITY_LIMITS.len() - 1) }
+    }
+
+    pub fn preferred_host_quality(&self) -> StreamSettings {
+        StreamSettings::new(2560, 60, 30).limited_to(&self.quality_limit())
+    }
+
     pub fn quality_limit(&self) -> StreamSettings {
-        QUALITY_LIMITS[self.quality_limit.min(QUALITY_LIMITS.len() - 1)].1
+        QUALITY_LIMITS[self.quality_limit_index()].1
     }
 
     pub fn viewer_quality(&self) -> StreamSettings {
@@ -592,6 +605,27 @@ pub fn verify_account_storage() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_quality_migrates_only_the_unmarked_balanced_default() {
+        let balanced = StreamSettings::new(2560, 60, 30);
+        for settings in [Settings::default(), serde_json::from_str(r#"{"qualityLimit":1}"#).unwrap()] {
+            assert_eq!(settings.quality_limit_index(), 3);
+            assert_eq!(settings.quality_limit(), StreamSettings::new(8192, 60, 100));
+            assert_eq!(settings.preferred_host_quality(), balanced);
+            assert!(serde_json::to_value(settings).unwrap().get("qualityLimitChosen").is_none());
+        }
+        for index in [0, 2] {
+            let settings: Settings = serde_json::from_value(serde_json::json!({"qualityLimit":index})).unwrap();
+            assert_eq!(settings.quality_limit_index(), index);
+            assert_eq!(settings.preferred_host_quality(), if index == 0 { StreamSettings::new(1920, 60, 20) } else { balanced });
+        }
+        let settings = Settings { quality_limit: 1, quality_limit_chosen: true, ..Default::default() };
+        let saved = serde_json::to_value(settings).unwrap();
+        assert_eq!(saved["qualityLimitChosen"], true);
+        let loaded: Settings = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded.quality_limit(), balanced);
+    }
 
     struct TemporaryDirectory(PathBuf);
 

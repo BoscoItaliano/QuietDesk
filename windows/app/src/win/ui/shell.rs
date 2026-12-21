@@ -447,6 +447,7 @@ unsafe fn run_window() -> windows::core::Result<()> {
             host_power: Default::default(),
             share_recovery: None,
             sharing: None,
+            listener_options: None,
             end_lock: None,
             notices: Arc::default(),
             file_grants: Vec::new(),

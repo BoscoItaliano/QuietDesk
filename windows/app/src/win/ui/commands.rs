@@ -433,6 +433,12 @@ impl Main {
             }
             (QUALITY_LIMIT, CBN_SELCHANGE) => {
                 self.settings.quality_limit = chosen(self, id);
+                self.settings.quality_limit_chosen = true;
+                if let Some(options) = &self.listener_options {
+                    let mut options = options.lock().unwrap();
+                    options.preferred = self.settings.preferred_host_quality();
+                    options.limit = self.settings.quality_limit();
+                }
                 self.save();
             }
             (PC_MODIFIERS, CBN_SELCHANGE) => {

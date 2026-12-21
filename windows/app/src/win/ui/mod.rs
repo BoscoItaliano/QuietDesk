@@ -295,6 +295,7 @@ struct Main {
     share_recovery: Option<ShareRecovery>,
     /// Present while this PC is shared; closing it stops the listener and ends the session.
     sharing: Option<UnboundedSender<HostCommand>>,
+    listener_options: Option<Arc<Mutex<HostOptions>>>,
     end_lock: Option<Arc<super::session_effects::EndLock>>,
     notices: Arc<crate::native_inbox::Inbox<HostNotice>>,
     file_grants: Vec<super::file_viewer::IncomingGrant>,
@@ -479,7 +480,7 @@ impl Main {
         for id in [VIEWER_QUALITY, DRAFT_QUALITY] {
             fill(id, &VIEWER_QUALITIES.map(|(label, _)| label), self.settings.viewer_quality);
         }
-        fill(QUALITY_LIMIT, &QUALITY_LIMITS.map(|(label, _)| label), self.settings.quality_limit);
+        fill(QUALITY_LIMIT, &QUALITY_LIMITS.map(|(label, _)| label), self.settings.quality_limit_index());
         for (id, _, choices) in ID_CHOICES {
             fill(id, &choices.iter().map(|(_, label)| *label).collect::<Vec<_>>(), 0);
         }

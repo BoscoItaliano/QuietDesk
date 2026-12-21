@@ -97,8 +97,7 @@ pub struct HardwareEncoder {
     input_id: u32,
     output_id: u32,
     size: (u32, u32),
-    duration: i64,
-    next_time: i64,
+    clock: crate::capture_policy::SampleClock,
     wanted_inputs: usize,
     key_frame_wanted: bool,
     waiting_for_input_since: Option<Instant>,
@@ -116,7 +115,7 @@ impl HardwareEncoder {
         for activate in matches {
             match Self::configure(&activate, device, width, height, settings, codec, main10_pq) {
                 Ok(mut encoder) => {
-                    if codec != VideoCodec::H264
+                    if (codec != VideoCodec::H264 || width > 2048 || height > 2048)
                         && let Err(error) = encoder.probe(device)
                     {
                         log::debug!("{codec:?} hardware encoder failed its opening picture: {error}");
@@ -178,15 +177,28 @@ impl HardwareEncoder {
                 transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize)?;
 
                 let control = transform.cast::<ICodecAPI>()?;
-                for (label, name, value) in encoder_options(rate, bits) {
-                    let status = codec_option(&control, name, &value);
-                    if status != S_OK {
-                        log::debug!("hardware encoder option {label} was not accepted: {status:?}");
+                let configure_options = |after_types: bool| {
+                    let quality = [("quality vs speed", &CODECAPI_AVEncCommonQualityVsSpeed, VARIANT::from(75u32))];
+                    let cabac = (codec == VideoCodec::H264).then(|| ("CABAC", &CODECAPI_AVEncH264CABACEnable, VARIANT::from(true)));
+                    for (label, name, value) in encoder_options(rate, bits)
+                        .into_iter()
+                        .filter(|(_, name, _)| {
+                            !after_types || [CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncMPVGOPSize].contains(name)
+                        })
+                        .chain(quality)
+                        .chain(cabac)
+                    {
+                        let status = codec_option(&control, name, &value);
+                        if status != S_OK {
+                            log::debug!("hardware encoder option {label} was not accepted: {status:?}");
+                        }
                     }
-                }
+                };
+                configure_options(false);
                 let (input, output) = encoder_types(width, height, rate, bits, codec, main10_pq)?;
                 transform.SetOutputType(output_id, &output, 0)?;
                 transform.SetInputType(input_id, &input, 0)?;
+                configure_options(true);
                 transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
                 transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
                 let mut assembler = FrameAssembler::new(codec);
@@ -200,8 +212,7 @@ impl HardwareEncoder {
                     input_id,
                     output_id,
                     size: (width, height),
-                    duration: 10_000_000 / i64::from(rate),
-                    next_time: 0,
+                    clock: crate::capture_policy::SampleClock::new(rate),
                     wanted_inputs: 0,
                     key_frame_wanted: false,
                     waiting_for_input_since: None,
@@ -245,6 +256,7 @@ impl HardwareEncoder {
         while Instant::now() < deadline {
             self.poll(&mut frames)?;
             if frames.iter().any(EncodedFrame::is_key_frame) {
+                self.clock.finish_probe();
                 self.request_key_frame();
                 return Ok(());
             }
@@ -253,7 +265,7 @@ impl HardwareEncoder {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        Err(DeskError::platform("HEVC 编码器未能输出首帧"))
+        Err(DeskError::platform("硬件编码器未能输出首帧"))
     }
 
     /// Releases the previous MFT before opening another. On failure the capture loop starts software encoding.
@@ -289,8 +301,10 @@ impl HardwareEncoder {
         if !self.can_submit() {
             return Ok(false);
         }
+        let first_frame = self.clock.first_frame();
+        let time = self.clock.submit(Instant::now());
         let driver = self.driver();
-        if self.key_frame_wanted && self.next_time != 0 {
+        if self.key_frame_wanted && !first_frame {
             let status = codec_option(&driver.control, &CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32));
             if status != S_OK {
                 return Err(DeskError::platform(format!("硬件编码器未接受关键帧请求：{status:?}")));
@@ -302,16 +316,15 @@ impl HardwareEncoder {
                 buffer.SetCurrentLength(buffer.GetMaxLength()?)?;
                 let sample = MFCreateSample()?;
                 sample.AddBuffer(&buffer)?;
-                sample.SetSampleTime(self.next_time)?;
-                sample.SetSampleDuration(self.duration)?;
+                sample.SetSampleTime(time)?;
+                sample.SetSampleDuration(self.clock.frame_duration)?;
                 let started_at = Instant::now();
                 driver.transform.ProcessInput(self.input_id, &sample, 0)?;
                 Ok(started_at)
             }
         };
         let started_at = input().map_err(failed("提交 硬件视频编码输入"))?;
-        self.in_flight.push_back(SubmittedFrame { time: self.next_time, started_at, needs_idr: self.next_time == 0 || self.key_frame_wanted });
-        self.next_time += self.duration;
+        self.in_flight.push_back(SubmittedFrame { time, started_at, needs_idr: first_frame || self.key_frame_wanted });
         self.wanted_inputs -= 1;
         self.key_frame_wanted = false;
         Ok(true)

@@ -8,7 +8,7 @@ use quietdesk_core::pixel::{PointerKind, PointerShape};
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HMODULE, POINT, RECT};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION_IDENTITY,
@@ -95,6 +95,7 @@ fn finite_half(word: u16) -> f32 {
 }
 
 struct Gdi {
+    device: Option<ID3D11Device>,
     screen: HDC,
     surface: DibSurface,
     /// `unattended::desktop_moves` when `screen` was opened.
@@ -102,13 +103,40 @@ struct Gdi {
 }
 
 impl Gdi {
+    // GDI still works without DXGI, including on drivers without video support.
+    fn encoding_device(monitor: HMONITOR) -> Option<ID3D11Device> {
+        unsafe {
+            let create = |adapter: Option<&IDXGIAdapter>| {
+                let driver = if adapter.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE };
+                let bgra = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+                [bgra | D3D11_CREATE_DEVICE_VIDEO_SUPPORT, bgra].into_iter().find_map(|flags| {
+                    let mut device = None;
+                    D3D11CreateDevice(adapter, driver, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut device), None, None).ok()?;
+                    device
+                })
+            };
+            if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+                for i in 0.. {
+                    let Ok(adapter) = factory.EnumAdapters(i) else { break };
+                    for j in 0.. {
+                        let Ok(output) = adapter.EnumOutputs(j) else { break };
+                        if output.GetDesc().is_ok_and(|desc| desc.Monitor == monitor) {
+                            return create(Some(&adapter)).or_else(|| create(None));
+                        }
+                    }
+                }
+            }
+            create(None)
+        }
+    }
+
     fn open(bounds: RECT) -> Result<Self> {
         let surface = DibSurface::new(bounds.right - bounds.left, bounds.bottom - bounds.top)?;
         let screen = unsafe { GetDC(None) };
         if screen.is_invalid() {
             return Err(DeskError::platform("无法获取桌面设备上下文"));
         }
-        Ok(Self { screen, surface, desktop: super::unattended::desktop_moves() })
+        Ok(Self { device: None, screen, surface, desktop: super::unattended::desktop_moves() })
     }
 
     fn copy_desktop(&mut self, display: &Display) -> Result<()> {
@@ -411,7 +439,8 @@ impl ScreenCapture {
     }
 
     pub(super) fn open_gdi(display: &Display, independent: bool) -> Result<Self> {
-        let gdi = Gdi::open(display.bounds)?;
+        let mut gdi = Gdi::open(display.bounds)?;
+        gdi.device = Gdi::encoding_device(display.monitor());
         let frame = vec![0; gdi.surface.bytes];
         Ok(Self { source: Source::Gdi(gdi), display: display.clone(), frame, scrgb: Vec::new(), has_frame: false, independent, accumulated_frames: 0 })
     }
@@ -454,8 +483,10 @@ impl ScreenCapture {
     }
 
     pub(super) fn gpu_device(&self) -> Option<&ID3D11Device> {
-        let Source::Duplication(source) = &self.source else { return None };
-        Some(&source.device)
+        match &self.source {
+            Source::Duplication(source) => Some(&source.device),
+            Source::Gdi(gdi) => gdi.device.as_ref(),
+        }
     }
 
     pub(super) fn gpu_scaling_device(&self) -> Option<&ID3D11Device> {

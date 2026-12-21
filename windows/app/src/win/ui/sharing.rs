@@ -24,6 +24,7 @@ impl Main {
 
     pub(super) fn clear_listener(&mut self, status: &str) {
         self.sharing = None;
+        self.listener_options = None;
         self.refresh_host_power();
         self.notices = Arc::default();
         self.viewer_name = None;
@@ -144,17 +145,21 @@ impl Main {
 
     pub(super) fn start_listener(&mut self, key: Option<PairingKey>) {
         let port = self.settings.port;
-        let quality = self.settings.quality_limit();
+        let (preferred, limit) = (self.settings.preferred_host_quality(), self.settings.quality_limit());
         #[cfg(test)]
-        let quality =
-            if std::env::var("QUIETDESK_CADENCE_HOST").as_deref() == Ok("1") { quietdesk_core::messages::StreamSettings::new(1280, 60, 8) } else { quality };
+        let (preferred, limit) = if std::env::var("QUIETDESK_CADENCE_HOST").as_deref() == Ok("1") {
+            let quality = quietdesk_core::messages::StreamSettings::new(1280, 60, 8);
+            (quality, quality)
+        } else {
+            (preferred, limit)
+        };
         let options = HostOptions {
             name: computer_name(),
             device_id: self.local_identity.as_ref().map(|device| device.id),
             allow_control: self.settings.allow_control,
             clipboard: self.settings.clipboard,
-            preferred: quality,
-            limit: quality,
+            preferred,
+            limit,
             modifiers: self.settings.mac_modifiers,
             preferred_display: self.settings.shared_display,
         };
@@ -181,10 +186,12 @@ impl Main {
         };
         // The isolated window integration test uses a real GUI listener.
         let address = if cfg!(test) { [127, 0, 0, 1] } else { [0; 4] };
+        let options = Arc::new(Mutex::new(options));
+        self.listener_options = Some(options.clone());
         self.runtime.spawn(serve_host_with_account(
             std::net::SocketAddr::from((address, port)),
             key,
-            Arc::new(Mutex::new(options)),
+            options,
             queue,
             self.host_activity.clone(),
             self.account.clone(),

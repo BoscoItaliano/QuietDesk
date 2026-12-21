@@ -35,6 +35,15 @@ impl Stream {
         }
     }
 
+    pub(super) fn refine(&mut self) -> Sample {
+        let idle = self.sink.outstanding() == 0
+            && match &self.encoder {
+                Encoder::Hardware(hw) => hw.encoder.pending() == 0,
+                Encoder::Software(sw) => sw.pending() == 0,
+            };
+        if self.picture.has_picture && self.refinement.poll_due(Instant::now(), idle) { Sample::Picture { changed: false } } else { Sample::Idle }
+    }
+
     pub(super) fn sample(
         &mut self,
         slot: Instant,
@@ -46,6 +55,11 @@ impl Stream {
         let hardware = matches!(self.encoder, Encoder::Hardware(_));
         let pq = self.main10_pq();
         if subscription.as_ref().is_some_and(|sub| Arc::strong_count(&sub.surface) > 1) {
+            if self.picture.gpu_picture {
+                self.picture.has_picture = false;
+                self.picture.gpu_picture = false;
+                self.refinement.reset();
+            }
             self.picture.gpu = None;
             screen.disable_gpu_capture()?;
         } else {
@@ -54,7 +68,7 @@ impl Stream {
         let mut wait_ms = if self.fresh || self.flush > 0 || screen.is_plain_gdi() || assist.is_some() {
             0
         } else {
-            self.limit_encoder_wait(self.cadence.frame_wait()).as_millis() as u32
+            self.limit_encoder_wait(self.cadence.frame_wait()).min(self.refinement.next_wait(Instant::now()).unwrap_or(Duration::MAX)).as_millis() as u32
         };
         let stats = self.stats.as_mut().ok_or_else(stopped)?;
         let mut waited = Duration::ZERO;
@@ -110,8 +124,8 @@ impl Stream {
                 changed |= moved;
                 pointer
             };
-            if !changed && !self.fresh {
-                return Ok(Sample::Idle);
+            if !changed && !self.fresh && self.picture.has_picture {
+                return Ok(self.refine());
             }
             if pointer.is_some() {
                 sub.pixels.clone_from(&picture.bgra);
@@ -126,10 +140,15 @@ impl Stream {
             } else {
                 self.picture.gpu_picture = false;
                 self.picture.cpu.convert(&picture.bgra, size.0 * 4, &mut self.picture.nv12);
+                self.picture.has_picture = true;
             }
         } else {
-            if !screen.has_frame() || !(changed || self.fresh) {
+            if !screen.has_frame() {
+                self.refinement.reset();
                 return Ok(Sample::Idle);
+            }
+            if !changed && !self.fresh && self.picture.has_picture {
+                return Ok(self.refine());
             }
             if pq {
                 if screen.scrgb.is_empty() {
@@ -142,6 +161,7 @@ impl Stream {
             }
         }
         stats.convert.record(start.elapsed());
+        self.refinement.note_change(Instant::now());
         Ok(Sample::Picture { changed })
     }
 
