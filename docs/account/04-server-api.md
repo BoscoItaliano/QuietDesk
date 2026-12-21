@@ -190,7 +190,7 @@
 | `device.revoked` | 账号下全部设备 | `{"uuid","at"}` | 可选的 `at` 为撤销时的 Unix 秒；是自己则清除本机账号数据；否则更新目录并通知原生层清理该设备的会话凭据 |
 | `account.signedOut` | 账号下全部设备 | `{"reason"}` | 清除本机账号数据 |
 | `lines.changed` | 账号下全部设备 | `{"rev"}` | 重新拉取线路 |
-| `policy.changed` | 全部在线设备 | 可选 `relayReset: true`，默认空对象 | 重新拉取服务信息。收到 `relayReset` 时废弃旧的平台中继登记和启动票据，即使同一批通知中已有新节点上线 |
+| `policy.changed` | 有活动设备的活动账号，或退役节点对应的单台被控设备（定向重置） | 可选 `relayReset: true`，默认空对象 | 重新拉取服务信息。收到 `relayReset` 时废弃旧的平台中继登记和启动票据，即使同一批通知中已有新节点上线 |
 | `notice.newDevice` | 账号下其他设备 | `{"uuid", "name", "platform", "at"}` | 放入通知列表 |
 | `notice.deviceApproval` | 账号下其他活动设备 | `{"id","name","platform","createdAt","expiresAt"}` | 待批准提示，网页可处理申请 |
 | `session.incoming` | 被控设备 | 见 [§ 7](#7-会话牵线与中继票据) | 记录来访事件 |

@@ -93,7 +93,7 @@ type Service struct {
 	DB          *sql.DB
 	Ring        keys.Ring
 	Events      events.Publisher
-	ForgetRelay func(string)
+	ForgetRelay func(context.Context, string, bool)
 	ServerID    string
 	Updates     *UpdateCatalog
 	Log         *UpdateLog
@@ -167,7 +167,7 @@ func (s *Service) Get(ctx context.Context, id string) (Node, error) {
 // changeNode publishes inventory changes in the same transaction. Do not tear
 // down a working host merely because a periodic probe temporarily failed.
 func (s *Service) changeNode(ctx context.Context, id string, change func(*sql.Tx) error) error {
-	var removed bool
+	var removed, global bool
 	err := store.Transaction(ctx, s.DB, func(tx *sql.Tx) error {
 		read := func() (Node, error) {
 			node, err := readNode(tx.QueryRowContext(ctx, "SELECT "+nodeFields+" FROM relay_nodes WHERE id=?", id))
@@ -197,12 +197,13 @@ func (s *Service) changeNode(ctx context.Context, id string, change func(*sql.Tx
 		if _, err := s.ready(ctx, tx, "", "", id, nil); !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
+		global = removed
 		return events.PublishAccountPolicyChange(ctx, tx, s.Events, wire.PolicyChangedEvent{RelayReset: removed})
 	})
 	// Presence readers acquire their lock before opening a transaction.
 	// Withdraw only after commit to preserve lock order and rollback semantics.
 	if err == nil && removed && s.ForgetRelay != nil {
-		s.ForgetRelay(id)
+		s.ForgetRelay(ctx, id, !global)
 	}
 	return err
 }

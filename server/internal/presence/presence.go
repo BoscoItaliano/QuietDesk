@@ -31,6 +31,7 @@ type member struct {
 }
 
 type observation struct {
+	resets    map[string]time.Time
 	state     wire.PresenceRequest
 	seen      time.Time
 	persisted time.Time
@@ -127,6 +128,7 @@ func (s *Service) Report(ctx context.Context, actor auth.Actor, request wire.Pre
 	key := member{actor.AccountID, actor.DeviceUUID}
 	before, exists := s.observations[key]
 	next := observation{state: state, seen: now, ip: actor.IP}
+	var retired string
 	var revision int64
 	err = store.Transaction(ctx, s.db, func(tx *sql.Tx) error {
 		if err := auth.RequireActive(ctx, tx, actor); err != nil {
@@ -138,6 +140,33 @@ func (s *Service) Report(ctx context.Context, actor auth.Actor, request wire.Pre
 		sameEpoch := exists && before.epoch == next.epoch
 		if sameEpoch {
 			next.persisted = before.persisted
+			next.resets = before.resets
+		}
+		if r := next.state.Relay; r != nil {
+			enabled := func(id string) (bool, error) {
+				var ok bool
+				err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM relay_nodes WHERE id=? AND enabled=1)", id).Scan(&ok)
+				return ok, err
+			}
+			if ok, err := enabled(r.Node); err != nil {
+				return err
+			} else if !ok {
+				retired = r.Node
+				next.state.Relay = nil
+			} else {
+				kept := r.Additional[:0]
+				for _, id := range r.Additional {
+					if valid, err := enabled(id); err != nil {
+						return err
+					} else if valid {
+						kept = append(kept, id)
+					}
+				}
+				if len(kept) == 0 {
+					kept = nil
+				}
+				r.Additional = kept
+			}
 		}
 		expired := sameEpoch && !before.online(now)
 		if expired {
@@ -166,6 +195,9 @@ func (s *Service) Report(ctx context.Context, actor auth.Actor, request wire.Pre
 	})
 	if err == nil {
 		s.observations[key] = next
+		if retired != "" && !now.Before(next.resets[retired].Add(5*time.Minute)) {
+			s.notifyRetiredLocked(ctx, retired, []member{key}, false)
+		}
 	}
 	return revision, err
 }

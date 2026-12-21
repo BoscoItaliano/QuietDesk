@@ -15,6 +15,7 @@ import (
 	"quietdesk/account/wire"
 	"quietdesk/server/internal/events"
 	"quietdesk/server/internal/presence"
+	"quietdesk/server/internal/relay"
 	"quietdesk/server/internal/store"
 	"quietdesk/server/internal/testclient"
 )
@@ -83,6 +84,9 @@ func receivePoll(t *testing.T, done <-chan receivedPoll, maximum time.Duration) 
 
 func TestPresenceDirectoryAndRevisionFollowOnlineTransitions(t *testing.T) {
 	f := newFixture(t, false)
+	if _, _, err := f.service.Relay.Register(t.Context(), relay.Node{ID: "r1", Name: "Fixture", Address: "tls://127.0.0.1:7443", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
 	account := f.create("presence-owner")
 	outsideAccount := f.create("presence-outside")
 	viewer, host, outsider := f.device(), f.device(), f.device()

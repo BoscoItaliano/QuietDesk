@@ -649,3 +649,81 @@ func TestRelayInventoryOnlySignalsLastRemovalAndFirstReady(t *testing.T) {
 	publishPresence(t, host, report)
 	signed[wire.RelayTicketResponse](t, device, http.MethodPost, "/relay/tickets", request, http.StatusOK)
 }
+
+func TestRetiredRelayTargetsOnlyRegisteredHosts(t *testing.T) {
+	for _, action := range []string{"disable", "delete", "move", "stale"} {
+		t.Run(action, func(t *testing.T) {
+			f := newFixture(t, false)
+			f.now.Store(time.Now().Unix())
+			viewer, _ := sessionDevice(f, "migration")
+			host := f.device()
+			f.logIn(host, "migration")
+			outside, login := sessionDevice(f, "outside")
+			platformRelay(t, f, "rx")
+			platformRelay(t, f, "ry")
+			report := hostReport()
+			report.Relay = &wire.RelayPresence{Node: "rx", Online: true}
+			publishPresence(t, host, report)
+			if action == "stale" {
+				publishPresence(t, outside, report)
+				if _, err := f.db.Exec("DELETE FROM accounts WHERE id=?", login.Account.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := f.db.Exec("DELETE FROM events"); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			switch action {
+			case "delete":
+				err = f.service.Relay.Delete(t.Context(), "rx")
+			case "move":
+				_, err = f.service.Relay.Upsert(t.Context(), relay.Node{ID: "rx", Name: "Moved", Enabled: true, Address: "tls://127.0.0.1:1"})
+			default:
+				err = f.service.Relay.SetEnabled(t.Context(), "rx", false)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			check := func(n int) {
+				t.Helper()
+				var total, matched int
+				if err := f.db.QueryRow(`SELECT count(*),coalesce(sum(device_uuid=? AND json_extract(data_json,'$.relayReset')=1),0) FROM events WHERE type='policy.changed'`, host.Device.UUID).Scan(&total, &matched); err != nil || total != n || matched != n {
+					t.Fatalf("resets %d/%d want %d: %v", matched, total, n, err)
+				}
+			}
+			check(1)
+			if action == "disable" {
+				publishPresence(t, host, report)
+				check(1)
+				report.Relay.Node = "rgone"
+				send := func() int64 {
+					return signed[wire.PresenceResponse](t, host, http.MethodPost, "/presence", report, http.StatusOK).Rev
+				}
+				if send() != send() {
+					t.Fatal("revision churn")
+				}
+				check(2)
+				if directoryMember(t, signed[wire.DirectoryResponse](t, viewer, http.MethodGet, "/devices", nil, http.StatusOK), host.Device.UUID).Relay != nil {
+					t.Fatal("stale relay")
+				}
+				report.Relay.Node = "rx"
+				publishPresence(t, host, report)
+				check(2)
+				if _, err := f.service.Relay.Upsert(t.Context(), relay.Node{ID: "runchecked", Name: "Unchecked", Enabled: true, Address: "tls://127.0.0.1:1"}); err != nil {
+					t.Fatal(err)
+				}
+				report.Relay.Node = "runchecked"
+				publishPresence(t, host, report)
+				check(2)
+			}
+			ticket := signed[wire.RelayTicketResponse](t, host, http.MethodPost, "/relay/tickets", wire.RelayTicketRequest{Kind: wire.TicketHost}, http.StatusOK)
+			if ticket.Node != "ry" {
+				t.Fatal(ticket.Node)
+			}
+			report.Relay.Node = "ry"
+			publishPresence(t, host, report)
+			signed[wire.RelayTicketResponse](t, viewer, http.MethodPost, "/relay/tickets", wire.RelayTicketRequest{Kind: wire.TicketViewer, Target: host.Device.UUID}, http.StatusOK)
+		})
+	}
+}

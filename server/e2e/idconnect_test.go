@@ -693,3 +693,94 @@ func writeIDFrame(conn net.Conn, data []byte) error {
 	_, err := conn.Write(data)
 	return err
 }
+
+func TestRetiredRelayMigration(t *testing.T) {
+	f := runServer(t)
+	if err := config.Update(t.Context(), f.db, func(s *config.Settings) error {
+		s.PlatformRelay, s.ClientRouteSwitch = true, true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	type endpoint struct {
+		address string
+		trust   *tls.Config
+	}
+	nodes := map[string]endpoint{}
+	for _, id := range []string{"ra", "rb"} {
+		address, trust := namedAccountRelay(t, f, id)
+		nodes[id] = endpoint{address, trust}
+	}
+	const name = "switch-peer"
+	if _, err := f.service.Accounts.CreateAdmin(t.Context(), accounts.NewAccount{Username: name, Password: password}); err != nil {
+		t.Fatal(err)
+	}
+	login := func(label string) installation {
+		client := openKernel(t, f.url, label)
+		if err := client.LoginPassword(kernel.PasswordLogin{Username: name, Password: password}); err != nil {
+			t.Fatal(err)
+		}
+		waitSnapshot(t, client.Kernel, func(s kernel.Snapshot) bool { return s.Phase == kernel.LoggedIn && s.Server.Features.ClientRouteSwitch })
+		return client
+	}
+	host, viewer := login("Switch host"), login("Switch viewer")
+	if err := host.SetHost(kernel.HostStatus{Sharing: true, Port: 5908}); err != nil {
+		t.Fatal(err)
+	}
+	primary, err := host.HostTicket(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := host.Snapshot().Device.UUID
+	dial := func(id string) net.Conn {
+		c, err := tls.Dial("tcp", nodes[id].address, nodes[id].trust)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		c.SetDeadline(time.Now().Add(12 * time.Second))
+		return c
+	}
+	register := func(ticket kernel.HostRelayTicket) (net.Conn, protocol.Message) {
+		c := dial(ticket.Node)
+		if err := protocol.WriteMessage(c, protocol.Message{Op: "register", DeviceID: target, Ticket: &ticket.Ticket, OwnerKey: ticket.OwnerKey}); err != nil {
+			t.Fatal(err)
+		}
+		registered, err := protocol.ReadMessage(c)
+		if err != nil || registered.Op != "registered" {
+			t.Fatal("relay host registration failed")
+		}
+		return c, registered
+	}
+	register(primary)
+	if err := host.RelayHostRegistrationStatus(primary.Node, true, true); err != nil {
+		t.Fatal(err)
+	}
+	waitIDCondition(t, "both authorized relay choices", func() bool {
+		list, err := viewer.RelayNodes(t.Context(), target)
+		return err == nil && len(list.Nodes) == 2
+	})
+	regular, err := viewer.RouteBatch(t.Context(), target, true, "relay")
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireRelayUDP(t, regular, primary.Node)
+
+	epoch := host.Snapshot().RelayEpoch
+	if err := f.service.Relay.SetEnabled(t.Context(), primary.Node, false); err != nil {
+		t.Fatal(err)
+	}
+	waitSnapshot(t, host.Kernel, func(s kernel.Snapshot) bool { return s.RelayEpoch > epoch })
+	next, err := host.HostTicket(t.Context())
+	if err != nil || next.Node == primary.Node {
+		t.Fatalf("migration: %v", err)
+	}
+	register(next)
+	if err := host.RelayHostStatus(next.Node, true); err != nil {
+		t.Fatal(err)
+	}
+	waitIDCondition(t, "migrated plan", func() bool {
+		p, err := viewer.RouteBatch(t.Context(), target, true, "relay")
+		return err == nil && len(p.Routes) == 1 && p.Routes[0].Node == next.Node
+	})
+}
