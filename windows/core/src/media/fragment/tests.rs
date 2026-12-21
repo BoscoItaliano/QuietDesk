@@ -148,6 +148,9 @@ fn only_originals_already_sent_are_repaired_and_feedback_cannot_reopen_the_budge
     tx.submitted(src.header, 0, now);
     let beyond_frame = MediaFeedback::nack(src.header, vec![FragmentRange { first: 0, count: 4 }]).unwrap();
     assert!(tx.feedback(&beyond_frame, now, rtt).is_none());
+    assert!(tx.feedback(&nack, now, rtt).is_none());
+    assert!(tx.needed_no_repair(src.header));
+    let nack = MediaFeedback::nack(src.header, vec![FragmentRange { first: 0, count: 1 }]).unwrap();
     let Some(SendEvent::Repair(repair)) = tx.feedback(&nack, now, rtt) else { panic!("missing repair") };
     assert_eq!(repair.len(), 1);
     for p in &parts[1..] {
@@ -498,4 +501,23 @@ fn each_repaired_p_frame_feeds_a_decoder_that_still_holds_the_prior_picture() {
     }
     let last = rx.poll(now + Duration::from_millis(20));
     assert!(matches!(&last[..],[ReceiveEvent::Feedback(ack)] if ack.kind==FeedbackKind::Decoded && ack.header.frame_id==9));
+}
+
+#[test]
+fn prediction_holes_have_independent_cooldowns_and_bounded_tail_credit() {
+    let now = Instant::now();
+    let mut tx = RepairCache::new(stream());
+    originals(&mut tx, &frame(1, 50), now);
+    let prediction = frame(2, PAYLOAD * 81);
+    originals(&mut tx, &prediction, now);
+    let rtt = Duration::from_millis(30);
+    for first in [0, 12, 35, 57, 80] {
+        let nack = MediaFeedback::nack(prediction.header, vec![FragmentRange { first, count: 1 }]).unwrap();
+        for round in 0..if first < 35 { 4 } else { 2 } {
+            let at = now + rtt * round;
+            assert!(matches!(tx.feedback(&nack, at, rtt), Some(SendEvent::Repair(_))));
+            assert!(tx.feedback(&nack, at, rtt).is_none());
+        }
+        assert!(tx.feedback(&nack, now + rtt * 5, rtt).is_none());
+    }
 }

@@ -308,6 +308,10 @@ mod tests {
             assert!(queue.feedback(&ack, now, Duration::ZERO));
             assert_eq!(queue.pending.len(), total - 4);
             assert!(!queue.fully_submitted(header));
+            let mixed = MediaFeedback::nack(header, vec![FragmentRange { first: 0, count: 1 }, FragmentRange { first: 3, count: 2 }]).unwrap();
+            assert!(queue.feedback(&mixed, now, Duration::ZERO));
+            assert_eq!(queue.pending.len(), total - 3);
+            assert!(matches!(queue.pending.front(), Some(Pending::Fragment { fragment, .. }) if fragment.index() == 0));
             while !queue.pending.is_empty() {
                 queue.send_batch(queue.next_send, |_| true);
             }
