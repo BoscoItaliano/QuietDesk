@@ -253,14 +253,16 @@ impl Main {
                 let mut rows = Vec::new();
                 let mut drawn = Vec::new();
                 if signed_in {
-                    let mut peers = state.devices.iter().filter(|peer| !omit_self || !peer.local).collect::<Vec<_>>();
+                    let mut peers = state.devices.iter().filter(|peer| !omit_self || (!peer.local && peer.represented_by.is_none())).collect::<Vec<_>>();
                     if omit_self {
                         peers.sort_by_key(|peer| self.directory.value("personal", peer.device.uuid)["pinned"] != true);
                     }
                     for peer in peers {
                         let service = peer.boot_service_until(now).is_some();
                         let status = if service && peer.status == DeviceStatus::Offline { L::boot_desktop_offline.text() } else { peer.status.label() };
-                        let offline = if service {
+                        let offline = if peer.windows_unattended {
+                            format!(" · {}", L::boot_access.text().trim_end_matches('…'))
+                        } else if service {
                             let label =
                                 self.account_ui.boot_check.as_ref().and_then(|check| check.label(peer.device.uuid)).unwrap_or_else(|| L::boot_service.text());
                             format!(" · {label}")
@@ -307,7 +309,10 @@ impl Main {
                         });
                     }
                 }
-                let row = selected.and_then(|selected| rows.iter().position(|id| *id == selected));
+                let row = selected.and_then(|id| {
+                    let visible = if omit_self { state.devices.iter().find(|p| p.device.uuid == id).and_then(|p| p.represented_by) } else { None };
+                    rows.iter().position(|row| *row == visible.unwrap_or(id))
+                });
                 self.workspace.set_account_rows(list, drawn);
                 self.message(list, LB_SETCURSEL, row.unwrap_or(usize::MAX), 0);
                 if omit_self {

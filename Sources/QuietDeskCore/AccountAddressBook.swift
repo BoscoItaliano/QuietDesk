@@ -181,7 +181,7 @@ public final class AccountAddressBook: ObservableObject {
     public func ordered(_ peers: [AccountPeerState]) -> [AccountPeerState] {
         var pinned: [AccountPeerState] = []
         var others: [AccountPeerState] = []
-        for peer in peers {
+        for peer in peers where peer.representedBy == nil {
             let machineValue = peer.managedMachine.flatMap { value(.init(.machine, $0.id)) }
             if value(peer.bookReference)?.pinned == true || machineValue?.pinned == true {
                 pinned.append(peer)

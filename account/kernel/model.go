@@ -122,12 +122,13 @@ type SettingsPatch struct {
 }
 
 type HostStatus struct {
-	Sharing      bool                       `json:"sharing"`
-	Port         int                        `json:"port"`
-	UDP          bool                       `json:"udp"`
-	LAN          []string                   `json:"lan"`
-	LANPrefixes  []netip.Prefix             `json:"lanPrefixes,omitempty"`
-	PublicDirect *wire.PublicDirectEndpoint `json:"publicDirect,omitempty"`
+	WindowsDesktopUnavailable bool                       `json:"windowsDesktopUnavailable,omitempty"`
+	Sharing                   bool                       `json:"sharing"`
+	Port                      int                        `json:"port"`
+	UDP                       bool                       `json:"udp"`
+	LAN                       []string                   `json:"lan"`
+	LANPrefixes               []netip.Prefix             `json:"lanPrefixes,omitempty"`
+	PublicDirect              *wire.PublicDirectEndpoint `json:"publicDirect,omitempty"`
 }
 
 type ServerSnapshot struct {
@@ -163,21 +164,25 @@ type DeviceSnapshot struct {
 }
 
 type PeerSnapshot struct {
-	RelayNode       string                       `json:"relayNode,omitempty"`
-	RelaySwitchable bool                         `json:"relaySwitchable,omitempty"`
-	DialBack        bool                         `json:"dialBack,omitempty"`
-	ManagedMachine  *wire.ManagedMachinePresence `json:"managedMachine,omitempty"`
-	UUID            string                       `json:"uuid"`
-	NativeDeviceID  string                       `json:"nativeDeviceID,omitempty"`
-	NID             int                          `json:"nid"`
-	Name            string                       `json:"name"`
-	Platform        string                       `json:"platform"`
-	Model           string                       `json:"model"`
-	AppVersion      string                       `json:"appVersion"`
-	Self            bool                         `json:"self"`
-	Online          bool                         `json:"online"`
-	LastSeen        int64                        `json:"lastSeen"`
-	Status          string                       `json:"status"`
+	// RepresentedBy is only for picking a row in a connection list. Both
+	// identities remain in the directory for authorization and explicit actions.
+	RepresentedBy     string                       `json:"representedBy,omitempty"`
+	WindowsUnattended bool                         `json:"windowsUnattended,omitempty"`
+	RelayNode         string                       `json:"relayNode,omitempty"`
+	RelaySwitchable   bool                         `json:"relaySwitchable,omitempty"`
+	DialBack          bool                         `json:"dialBack,omitempty"`
+	ManagedMachine    *wire.ManagedMachinePresence `json:"managedMachine,omitempty"`
+	UUID              string                       `json:"uuid"`
+	NativeDeviceID    string                       `json:"nativeDeviceID,omitempty"`
+	NID               int                          `json:"nid"`
+	Name              string                       `json:"name"`
+	Platform          string                       `json:"platform"`
+	Model             string                       `json:"model"`
+	AppVersion        string                       `json:"appVersion"`
+	Self              bool                         `json:"self"`
+	Online            bool                         `json:"online"`
+	LastSeen          int64                        `json:"lastSeen"`
+	Status            string                       `json:"status"`
 }
 
 type LineSnapshot struct {

@@ -260,6 +260,7 @@ public final class AccountActivity extends Activity {
                 String uuid = device.optString("uuid");
                 String name = device.optString("name");
                 Button row = button(name + " · " + formatDeviceId(device.optInt("nid"))
+                        + (device.optBoolean("windowsUnattended") ? " · 开机无人值守" : "")
                         + (device.optBoolean("self") ? "（本机）" : ""), false, () -> showDevice(device, uuid, name));
                 row.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
             }

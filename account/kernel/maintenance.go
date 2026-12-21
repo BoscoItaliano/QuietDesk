@@ -126,6 +126,17 @@ func (k *Kernel) watchSuspension(active session) {
 }
 
 func (k *Kernel) watchPresence(active session) {
+	var present func(string) bool
+	if role := windowsIdentity(k.metadata.Platform, k.metadata.Caps).role; role != "" {
+		k.mu.Lock()
+		server := k.state.Info.ServerID
+		k.mu.Unlock()
+		var closeMarker func()
+		present, closeMarker = openCompanionMarker(server, active.accountID, active.identity.UUID, role)
+		if closeMarker != nil {
+			defer closeMarker()
+		}
+	}
 	var delay time.Duration
 	for active.ctx.Err() == nil {
 		if delay > 0 {
@@ -142,6 +153,7 @@ func (k *Kernel) watchPresence(active session) {
 			return
 		}
 		h := k.host
+		devices := k.state.Directory.Devices
 		interval := k.state.Info.Policy.PresenceInterval
 		payload := wire.PresenceRequest{
 			Sharing: h.Sharing, Port: h.Port, UDP: h.UDP, LAN: slices.Clone(h.LAN), Lines: append([]wire.PresenceLine{}, k.linePresence...),
@@ -151,7 +163,10 @@ func (k *Kernel) watchPresence(active session) {
 			payload.NativeDeviceID = k.metadata.NativeDeviceID
 		}
 		payload.AccountDirect = k.directAllowedLocked()
-		if k.state.Info.Features.PublicDirect && h.Sharing && payload.AccountDirect {
+		if k.metadata.Platform == "windows" && h.WindowsDesktopUnavailable {
+			payload.Sharing = false
+		}
+		if k.state.Info.Features.PublicDirect && payload.Sharing && payload.AccountDirect {
 			payload.PublicDirect = h.PublicDirect
 		}
 		if k.state.Info.Features.IDConnect {
@@ -159,7 +174,7 @@ func (k *Kernel) watchPresence(active session) {
 			payload.IDConnect = &wire.IDConnectPresence{Accept: k.codeConnectionAllowedLocked(settings) &&
 				(settings.Verify != "fixed" || len(settings.Hash) == passwordHashBytes), Confirm: settings.Permission == "confirm"}
 		}
-		if k.state.Info.Features.PlatformRelay && h.Sharing && k.platformRelay != nil {
+		if k.state.Info.Features.PlatformRelay && payload.Sharing && k.platformRelay != nil {
 			relay := *k.platformRelay
 			if k.switchHost && k.state.Info.Features.ClientRouteSwitch && payload.AccountDirect {
 				relay.Switchable = true
@@ -172,6 +187,7 @@ func (k *Kernel) watchPresence(active session) {
 			payload.Relay = &relay
 		}
 		k.mu.Unlock()
+		payload.Caps = companionCaps(payload.Caps, active.identity.UUID, devices, present)
 		if payload.LAN == nil {
 			payload.LAN = []string{}
 		}
@@ -548,6 +564,13 @@ func (k *Kernel) commitSynchronized(active session, cursor *int64, refresh syncR
 }
 
 func (k *Kernel) updateDirectoryLocked(state *diskState, next wire.DirectoryResponse, now int64) {
+	// Recheck local markers as soon as a Windows counterpart appears. Do
+	// not echo changes to the pairing hints themselves back into presence.
+	if k.metadata.Platform == "windows" && !slices.EqualFunc(state.Directory.Devices, next.Devices, func(a, b wire.DirectoryDevice) bool {
+		return a.UUID == b.UUID && a.Online == b.Online && windowsIdentity(a.Platform, a.Caps).role == windowsIdentity(b.Platform, b.Caps).role
+	}) {
+		k.signalPresence()
+	}
 	membership := make(map[string]bool, len(next.Devices))
 	for _, device := range next.Devices {
 		membership[device.UUID] = true

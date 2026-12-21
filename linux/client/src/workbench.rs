@@ -47,7 +47,7 @@ fn device_rows(snapshot: &Value) -> impl Iterator<Item = DeviceRow> + '_ {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|device| device["self"] != true)
+        .filter(|device| device["self"] != true && device["representedBy"].is_null())
         .filter_map(|device| {
             let id = device["uuid"].as_str()?.parse().ok()?;
             let name = device["name"]
@@ -114,6 +114,7 @@ mod tests {
         let id = uuid::Uuid::new_v4();
         let snapshot = json!({"devices": [
             {"uuid": id, "name": "设备\t名称\n\u{202e}", "platform": "macos\tconnectable", "status": "connectable"},
+            {"uuid": uuid::Uuid::new_v4(), "name": "设备", "platform": "windows", "representedBy": id},
             {"uuid": "invalid", "name": "ignored"},
             {"uuid": uuid::Uuid::new_v4(), "name": "本机", "self": true}
         ]});

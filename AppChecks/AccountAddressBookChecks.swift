@@ -139,6 +139,7 @@ struct AccountAddressBookChecks {
         precondition(restored.sidebarPeers([local, second], retaining: first.id).isEmpty)
         precondition(restored.sidebarPeers([local, second], retaining: local.id).isEmpty)
         precondition(restored.sidebarPeers([connectable], retaining: connectable.id) == [connectable])
+        try checkWindowsCompanions(restored)
         restored.sync()
         try await until { await fixture.cursors().count >= 5 }
         let cursors = await fixture.cursors()
@@ -157,6 +158,36 @@ struct AccountAddressBookChecks {
         await fixture.release()
         precondition(restored.title(first) == "Workshop" && restored.pendingCount == 0)
         print("Address book: UUID matching, offline scope/restart, stale editor/result, mutation replay, merge and pull cursor passed")
+    }
+
+    @MainActor
+    private static func checkWindowsCompanions(_ book: AccountAddressBook) throws {
+        let desktopID = UUID(), serviceID = UUID()
+        let local = AccountLocalDeviceState(uuid: UUID(), name: "Viewer")
+        let desktop = AccountPeerState(uuid: desktopID, nid: 101, name: "XIAOK", platform: "windows",
+                                       online: true, status: .notSharing, representedBy: serviceID)
+        let service = AccountPeerState(uuid: serviceID, nid: 102, name: "XIAOK", platform: "windows",
+                                       online: true, status: .connectable, windowsUnattended: true)
+        let other = AccountPeerState(uuid: UUID(), nid: 103, name: "XIAOK", platform: "windows",
+                                     online: true, status: .notSharing)
+        let devices = [desktop, other, service]
+        let decoded = try JSONDecoder().decode([AccountPeerState].self, from: JSONEncoder().encode(devices))
+        let snapshot = AccountStateSnapshot(rev: 1, phase: .loggedIn, device: local, devices: decoded)
+        precondition(snapshot.devices == devices)
+        precondition(book.ordered(decoded) == [other, service])
+        precondition(book.sidebarPeers(decoded, retaining: desktopID) == [other, service])
+        precondition(snapshot.connectionListPeer(for: desktopID) == service)
+        precondition(snapshot.connectionListPeer(for: other.id) == other)
+        precondition(!service.matchesSavedDeviceID(desktopID))
+        let sharing = AccountPeerState(uuid: desktopID, nid: 101, name: "XIAOK", platform: "windows",
+                                       online: true, status: .connectable)
+        let standby = AccountPeerState(uuid: serviceID, nid: 102, name: "XIAOK", platform: "windows",
+                                       online: true, status: .connectable, representedBy: desktopID, windowsUnattended: true)
+        let resumed = AccountStateSnapshot(rev: 2, phase: .loggedIn, device: local, devices: [standby, sharing])
+        precondition(book.sidebarPeers(resumed.devices, retaining: serviceID) == [sharing])
+        precondition(resumed.connectionListPeer(for: serviceID) == sharing)
+        precondition(resumed.connectionListPeer(for: other.id) == nil)
+        precondition(book.sidebarPeers([sharing, service]) == [sharing, service])
     }
 
     @MainActor

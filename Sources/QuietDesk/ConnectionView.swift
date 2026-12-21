@@ -124,7 +124,7 @@ struct ConnectionView: View {
     }
 
     var body: some View {
-        let selectedPeer = accountDevices?.first { $0.id == selectedAccountDeviceID }
+        let selectedPeer = account.isLoggedIn ? account.snapshot?.connectionListPeer(for: selectedAccountDeviceID) : nil
         let selection: FocusedDevicePreview.Selection? = {
             guard !model.viewerApplicationOnly else { return nil }
             let isFocused = windowState == .key && scenePhase == .active
@@ -275,7 +275,7 @@ struct ConnectionView: View {
             hasFileTransferCredential: models.canOpenFileTransferWithoutPrompt,
             accountDirectory: accountDevices.map { devices in
                 AccountDeviceSection(
-                    devices: devices, book: account.addressBook, locked: locked || account.snapshot?.phase != .loggedIn,
+                    devices: devices.filter { $0.representedBy == nil }, book: account.addressBook, locked: locked || account.snapshot?.phase != .loggedIn,
                     openAccountDevice: { peer in _ = performAttempt { models.connectAccountDevice(peer) != nil } },
                     openFileTransfer: models.openFileTransfer,
                     openReceivedFiles: {

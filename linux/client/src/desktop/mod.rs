@@ -261,6 +261,9 @@ fn prompt() -> crate::Result<Destination> {
             }
             if let Some(devices) = snapshot["devices"].as_array() {
                 for device in devices {
+                    if !device["representedBy"].is_null() {
+                        continue;
+                    }
                     if let Some(uuid) = device["uuid"]
                         .as_str()
                         .and_then(|uuid| uuid.parse::<uuid::Uuid>().ok())

@@ -464,7 +464,7 @@ struct MobileAccountSheet: View {
             card("设备管理") {
                 ForEach(state.devices) { peer in
                     HStack {
-                        MobileAccountPeerRow(peer: peer, title: peer.name, details: nil, accessory: nil)
+                        MobileAccountPeerRow(peer: peer, title: peer.name, details: peer.windowsUnattended == true ? "开机无人值守" : nil, accessory: nil)
                         Menu {
                             Button("重命名") { editName = peer.name; editDevice = peer }
                             if !peer.isSelf {

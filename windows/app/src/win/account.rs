@@ -93,6 +93,10 @@ pub(super) struct DirectoryDevice {
     pub managed_machine: Option<ManagedMachine>,
     #[serde(default, rename = "nativeDeviceID")]
     pub native_device_id: Option<Uuid>,
+    #[serde(default, rename = "representedBy")]
+    pub represented_by: Option<Uuid>,
+    #[serde(default, rename = "windowsUnattended")]
+    pub windows_unattended: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -330,6 +334,10 @@ impl Membership {
 }
 
 impl Snapshot {
+    fn paired_desktop(&self) -> bool {
+        self.devices.iter().any(|peer| peer.windows_unattended && !peer.local && peer.represented_by == Some(self.device.uuid))
+    }
+
     pub fn revocation_cutoff(&self, peer: Uuid) -> i64 {
         self.revoked_at.get(&peer).copied().unwrap_or_else(|| i64::from(self.revoked.contains(&peer)))
     }
@@ -474,6 +482,7 @@ impl Account {
         let encoded = encode_key(&key);
         let synced_relay_owner = super::account_synced_relay::owner_key(&key);
         key.fill(0);
+        let role = if super::unattended::machine_profile() { "win-unattended1" } else { "win-desktop1" };
         let owner = Arc::new(Owner {
             root,
             test_loopback,
@@ -481,7 +490,7 @@ impl Account {
             startup: json!({
                 "storageKey": encoded?,
                 "device": {"name":name, "platform":"windows", "model":"", "appVersion":env!("QUIETDESK_VERSION"),
-                           "osVersion":"", "caps":["host","viewer","qdax1","scope-full1","org-grant1","org-view-only1","public-nodes1"], "nativeDeviceID":native_device_id},
+                           "osVersion":"", "caps":["host","viewer","qdax1","scope-full1","org-grant1","org-view-only1","public-nodes1",role], "nativeDeviceID":native_device_id},
                 "defaultServer":server, "foreground":true
             }),
             stopped: AtomicBool::new(false),
@@ -514,10 +523,19 @@ impl Account {
                             sent_share = None;
                         }
                         let expected_share = account.0.share.lock().unwrap().clone();
-                        if sent_share.as_ref() != Some(&expected_share) {
-                            let params = serde_json::to_value(&expected_share).map_err(|_| failure("invalid", "共享状态无效"))?;
+                        // The listener survives a lock, but only the unattended host can operate the protected desktop.
+                        let unavailable = expected_share.sharing
+                            && !super::unattended::machine_profile()
+                            && account.current_snapshot().is_some_and(|state| state.paired_desktop())
+                            && super::desktop_session::DesktopLease::acquire().initial_status().is_err();
+                        let publication = (expected_share, unavailable);
+                        if sent_share.as_ref() != Some(&publication) {
+                            let mut params = serde_json::to_value(&publication.0).map_err(|_| failure("invalid", "共享状态无效"))?;
+                            if unavailable {
+                                params["windowsDesktopUnavailable"] = json!(true);
+                            }
                             process.send("account.host.set", params, REQUEST_TIMEOUT)?;
-                            sent_share = Some(expected_share);
+                            sent_share = Some(publication);
                         }
                         let params = revision.map_or_else(|| json!({}), |rev| json!({"since": rev}));
                         let result = process.send("account.state", params, REQUEST_TIMEOUT)?;

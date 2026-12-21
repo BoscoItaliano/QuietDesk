@@ -382,6 +382,7 @@ func (k *Kernel) refreshLocked() {
 				next.Device.Name = device.Name
 			}
 		}
+		pairWindowsRows(s.Directory.Devices, next.Devices)
 		if len(s.Revocations) > 0 {
 			next.RevokedAt = s.Revocations
 		}

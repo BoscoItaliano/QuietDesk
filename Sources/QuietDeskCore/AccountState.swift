@@ -235,6 +235,9 @@ public struct AccountPeerState: Codable, Equatable, Identifiable, Sendable {
 
     public let managedMachine: ManagedMachine?
     public let nativeDeviceID: UUID?
+    /// Presentation only. Explicit connections and credentials always use the original UUID.
+    public let representedBy: UUID?
+    public let windowsUnattended: Bool?
     public let nid: Int
     public let name: String
     public let platform: String
@@ -253,6 +256,7 @@ public struct AccountPeerState: Codable, Equatable, Identifiable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case uuid, nativeDeviceID, managedMachine, nid, name, platform, model, appVersion, online, lastSeen, status
+        case representedBy, windowsUnattended
         case relaySwitchable, dialBack, relayNode
         case isSelf = "self"
     }
@@ -260,7 +264,10 @@ public struct AccountPeerState: Codable, Equatable, Identifiable, Sendable {
     public init(uuid: UUID, nid: Int, name: String, platform: String, model: String = "",
                 appVersion: String = "", isSelf: Bool = false, online: Bool, lastSeen: Int64 = 0,
                 status: AccountDeviceStatus, nativeDeviceID: UUID? = nil, managedMachine: ManagedMachine? = nil,
-                relaySwitchable: Bool? = nil, dialBack: Bool? = nil, relayNode: String? = nil) {
+                relaySwitchable: Bool? = nil, dialBack: Bool? = nil, relayNode: String? = nil,
+                representedBy: UUID? = nil, windowsUnattended: Bool? = nil) {
+        self.representedBy = representedBy
+        self.windowsUnattended = windowsUnattended
         self.relayNode = relayNode
         self.uuid = uuid
         self.nativeDeviceID = nativeDeviceID
@@ -331,6 +338,13 @@ public struct AccountPlatformRelayState: Codable, Equatable, Identifiable, Senda
 }
 
 public struct AccountStateSnapshot: Codable, Equatable, Sendable {
+    /// Keep a selected computer in view as sharing changes between Windows hosts.
+    public func connectionListPeer(for selection: UUID?) -> AccountPeerState? {
+        guard let selection, let peer = devices.first(where: { $0.id == selection && !$0.isSelf }) else { return nil }
+        guard let id = peer.representedBy else { return peer }
+        return devices.first { $0.id == id && !$0.isSelf && $0.representedBy == nil }
+    }
+
     public func allowsRelaySwitch(toDevice uuid: UUID) -> Bool {
         phase == .loggedIn && server.features.platformRelay && server.features.clientRouteSwitch == true &&
             devices.contains { $0.uuid == uuid && !$0.isSelf && $0.status == .connectable && $0.relaySwitchable == true }

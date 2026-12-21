@@ -9,7 +9,7 @@ struct DeskAccountIdentity: View {
         let isOnline = peer.status == .connectable || peer.online
         DeskDeviceIdentity(
             name: book.title(peer),
-            status: QuietDeskText.text(isOnline ? "在线" : "离线"),
+            status: QuietDeskText.text(peer.windowsUnattended == true && peer.status == .connectable ? "开机无人值守" : isOnline ? "在线" : "离线"),
             active: peer.status == .connectable,
             pending: peer.online && peer.status != .connectable
         )
@@ -219,6 +219,15 @@ struct AccountDeviceSection: View {
             }
 
             LazyVGrid(columns: columns, spacing: 10) {
+                if let service = allPeers.first(where: {
+                    $0.representedBy == peer.id && $0.windowsUnattended == true && !$0.isSelf && $0.status == .connectable
+                }) {
+                    accountToolCard("开机无人值守", detail: "输入无人值守安全密码", symbol: "lock.shield") {
+                        moreToolsPeer = nil
+                        openAccountDevice(service)
+                    }
+                    .disabled(locked)
+                }
                 if let openScreenWall {
                     accountToolCard("屏幕墙", detail: "同时监看多台设备", symbol: "rectangle.grid.2x2") {
                         moreToolsPeer = nil

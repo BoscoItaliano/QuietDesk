@@ -595,6 +595,10 @@ public final class MainActivity extends Activity {
                     break;
                 }
             }
+            if (!device.optString("representedBy").isEmpty()) {
+                if (retained != null) merged.add(retained.id);
+                continue;
+            }
             String title = directory.title(uuid, retained == null ? name : retained.displayTitle());
             String labels = directory.details("personal", uuid);
             JSONObject machine = device.optJSONObject("managedMachine");

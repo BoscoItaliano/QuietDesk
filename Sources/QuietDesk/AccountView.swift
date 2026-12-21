@@ -284,7 +284,8 @@ struct AccountView: View {
             ForEach(state.devices) { device in
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(device.name + (device.isSelf ? "（本机）" : "")).fontWeight(.medium)
+                        Text(device.name + (device.isSelf ? "（本机）" : "") +
+                             (device.windowsUnattended == true ? " · " + QuietDeskText.text("开机无人值守") : "")).fontWeight(.medium)
                         Text(peerDescription(device)).font(.system(size: 12)).foregroundStyle(DeskPalette.secondary)
                     }
                     Spacer()

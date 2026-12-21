@@ -3025,7 +3025,8 @@ private struct DeskWorkspaceSidebar: View {
                                 } label: {
                                     HStack(spacing: 5) {
                                         DeskSidebarDeviceIcon(symbol: AccountDeviceSection.deviceSymbol(peer.platform),
-                                                              active: peer.online || peer.status == .connectable)
+                                                              active: peer.status == .connectable,
+                                                              pending: peer.online && peer.status != .connectable)
                                         Text(accountBook.title(peer))
                                             .font(.system(size: 13, weight: selected ? .medium : .regular))
                                             .foregroundStyle(peer.online ? DeskPalette.ink : DeskPalette.secondary)
@@ -3053,9 +3054,9 @@ private struct DeskWorkspaceSidebar: View {
             }
             .padding(.horizontal, 12)
             .padding(.bottom, 10)
-            .onChange(of: snapshot.devices.filter { !$0.isSelf }.map(\.id), initial: true) { _, ids in
-                if let workspaceAccountDeviceID, !ids.contains(workspaceAccountDeviceID) {
-                    self.workspaceAccountDeviceID = nil
+            .onChange(of: snapshot.connectionListPeer(for: workspaceAccountDeviceID)?.id, initial: true) { _, id in
+                if workspaceAccountDeviceID != id {
+                    workspaceAccountDeviceID = id
                 }
             }
         }
