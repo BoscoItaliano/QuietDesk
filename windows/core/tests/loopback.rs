@@ -25,6 +25,7 @@ use tokio::sync::{mpsc, oneshot};
 
 #[derive(Default)]
 struct HostLog {
+    hold_display: Option<oneshot::Receiver<()>>,
     gamepad_bindings: Option<Arc<Mutex<GamepadLog>>>,
     audio_input: Option<(std::num::NonZeroU32, CaptureWorker)>,
     supports_sound: bool,
@@ -216,13 +217,21 @@ impl HostPlatform for FakeHost {
         Ok(log.displays.iter().find(|screen| screen.id == log.selected).map_or((2560, 1440), |screen| (screen.width, screen.height)))
     }
 
-    async fn displays(&mut self) -> Result<Option<HostDisplays>> {
-        let log = self.log.lock().unwrap();
-        if log.displays.is_empty() {
-            return Ok(None);
-        }
+    fn displays(&mut self) -> impl std::future::Future<Output = Result<Option<HostDisplays>>> + Send + 'static {
+        let mut log = self.log.lock().unwrap();
+        let hold = log.hold_display.take();
         let active = log.displays.iter().find(|screen| screen.id == log.selected);
-        Ok(Some(HostDisplays { displays: log.displays.clone(), selected_display_id: active.unwrap_or(&log.displays[0]).id, needs_restart: active.is_none() }))
+        let snapshot = log.displays.first().map(|first| HostDisplays {
+            displays: log.displays.clone(),
+            selected_display_id: active.unwrap_or(first).id,
+            needs_restart: active.is_none(),
+        });
+        async move {
+            if let Some(wait) = hold {
+                let _ = wait.await;
+            }
+            Ok(snapshot)
+        }
     }
 
     async fn switch_display(&mut self, id: u32, settings: StreamSettings, frames: FrameSink) -> Result<DisplaySwitch> {
@@ -1115,6 +1124,24 @@ async fn a_failed_quality_change_keeps_the_previous_stream_and_reports_why() {
     .await;
     assert!(!viewer_end.host_ended);
     assert_eq!(fixture.host_log.lock().unwrap().configured, [StreamSettings::new(1920, 30, 8), StreamSettings::new(1920, 30, 8)]);
+}
+
+#[tokio::test]
+async fn pending_display_refresh_allows_video_and_is_cancelled_by_selection() {
+    run_sessions(StreamSettings::new(1920, 30, 8), None, |fixture| async move {
+        until("the stream commits", || !fixture.viewer_log.lock().unwrap().commits.is_empty()).await;
+        let (release, hold) = oneshot::channel();
+        fixture.host_log.lock().unwrap().hold_display = Some(hold);
+        fixture.host_commands.send(HostCommand::RefreshDisplays).unwrap();
+        until("the display scan starts", || fixture.host_log.lock().unwrap().hold_display.is_none()).await;
+        let count = fixture.packet_count();
+        until("video continues during the scan", || fixture.packet_count() > count + 3).await;
+        fixture.host_commands.send(HostCommand::SelectDisplay(None)).unwrap();
+        until("the stale query is dropped", || release.is_closed()).await;
+        until("selection completes", || fixture.host_events.lock().unwrap().contains(&HostEvent::LocalDisplaySelected(None))).await;
+        fixture.viewer_commands.send(ViewerCommand::Disconnect).unwrap();
+    })
+    .await;
 }
 
 #[tokio::test]

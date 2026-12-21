@@ -164,6 +164,10 @@ impl DatagramFrames {
         Ok(serialization)
     }
 
+    pub fn backlog_duration(&self) -> Duration {
+        self.pacing.duration(self.pending_bytes)
+    }
+
     pub fn deadline(&self) -> Instant {
         if self.pending.is_empty() { self.next_poll } else { self.next_send.min(self.next_poll) }
     }

@@ -375,7 +375,7 @@ pub trait HostPlatform {
         std::future::ready(self.display_size())
     }
     /// Current topology and the actual source (or the available replacement after removal).
-    fn displays(&mut self) -> impl Future<Output = Result<Option<HostDisplays>>> + Send {
+    fn displays(&mut self) -> impl Future<Output = Result<Option<HostDisplays>>> + Send + 'static {
         std::future::ready(Ok(None))
     }
     /// Atomically replaces the frame sink, capture and input bounds, preserving the current pause and cursor modes.
@@ -422,6 +422,8 @@ pub trait HostPlatform {
     fn supports_adaptive_video(&self) -> bool {
         false
     }
+    /// Best-effort transient adjustment, ordered with subsequent encoder commands.
+    fn queue_bitrate(&mut self, _megabits: i64) {}
     /// Changes only the running encoder's bitrate, preserving its prediction state.
     fn set_bitrate(&mut self, _megabits: i64) -> impl Future<Output = Result<()>> + Send {
         std::future::ready(Err(DeskError::platform("当前编码器不支持动态码率")))
@@ -636,6 +638,36 @@ impl InputBlockNotices {
     }
 }
 
+#[derive(Default)]
+struct UdpBacklog {
+    limited: bool,
+    since: Option<Instant>,
+}
+
+impl UdpBacklog {
+    fn reset(&mut self, state: Option<VideoStreamState>) -> Option<i64> {
+        if std::mem::take(self).limited { state.map(|s| s.settings.megabits) } else { None }
+    }
+
+    fn observe(&mut self, now: Instant, queued: Duration, prediction: bool, target: i64) -> Option<i64> {
+        let due = if self.limited { queued <= Duration::from_millis(35) } else { queued >= Duration::from_millis(100) };
+        if !due {
+            self.since = None;
+            return None;
+        }
+        if !self.limited && !prediction {
+            return None;
+        }
+        let threshold = Duration::from_millis(if self.limited { 1000 } else { 50 });
+        if now.duration_since(*self.since.get_or_insert(now)) < threshold {
+            return None;
+        }
+        self.since = None;
+        self.limited = !self.limited;
+        Some(if self.limited { (target / 2).max(1) } else { target })
+    }
+}
+
 struct HostSession<'a, P: HostPlatform> {
     assist: Option<&'a AssistScope>,
     deny_control: bool,
@@ -653,6 +685,8 @@ struct HostSession<'a, P: HostPlatform> {
     datagrams: DatagramPath,
     udp_frames: Option<DatagramFrames>,
     udp_loss: LossHistory,
+    backlog: UdpBacklog,
+    display_query: Option<Pin<Box<dyn Future<Output = Result<Option<HostDisplays>>> + Send>>>,
     fragment_features: Option<FragmentFeatures>,
     displays: Option<HostDisplays>,
     display_subscribed: bool,
@@ -826,6 +860,8 @@ async fn run_session<P: HostPlatform>(
         datagrams: DatagramPath::new(connections.datagram),
         udp_frames: None,
         udp_loss: LossHistory::default(),
+        backlog: UdpBacklog::default(),
+        display_query: None,
         fragment_features: None,
         clipboard,
         peer: &peer,
@@ -955,6 +991,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
             if self.udp_frames.as_ref().is_some_and(|frames| Some(frames.stream) != self.media.udp_frame_stream()) {
                 self.retire_datagram_frames();
             }
+            self.check_backlog(false);
             self.datagrams.probe_transaction(self.media.pending_fast_challenge());
             if self.media.take_fast_keyframe() {
                 if let Err(error) = self.request_opening_frame().await {
@@ -1050,6 +1087,10 @@ impl<P: HostPlatform> HostSession<'_, P> {
                     Ok(None) => Ok(()),
                     Err(error) => Err(error),
                 },
+                result = async { self.display_query.as_mut().unwrap().await }, if self.display_query.is_some() => {
+                    self.display_query = None;
+                    self.apply_display(DisplayChange::Refresh, result, events).await
+                }
                 command = commands.recv() => match command {
                     Some(HostCommand::End) | None => Err(self.end()),
                     Some(HostCommand::AllowControl(allowed)) => self.change_input_permission(allowed, events),
@@ -1066,7 +1107,12 @@ impl<P: HostPlatform> HostSession<'_, P> {
                     }
                     Some(HostCommand::RefreshToolPolicy) => self.publish_tool_policy(events),
                     Some(HostCommand::Tool(id, command)) => self.tool_command(id, command, events).await,
-                    Some(HostCommand::RefreshDisplays) => self.change_display(DisplayChange::Refresh, events).await,
+                    Some(HostCommand::RefreshDisplays) => {
+                        if self.displays.is_some() && self.display_query.is_none() {
+                            self.display_query = Some(Box::pin(self.platform.displays()));
+                        }
+                        Ok(())
+                    }
                     Some(HostCommand::SelectDisplay(id)) => self.change_display(DisplayChange::Local(id), events).await,
                 },
             };
@@ -1176,6 +1222,8 @@ impl<P: HostPlatform> HostSession<'_, P> {
     }
 
     async fn start_codec(&mut self, settings: StreamSettings, codec: VideoCodec, main10_pq: bool, events: &impl Fn(HostEvent)) -> Result<VideoStreamState> {
+        self.display_query = None;
+        self.reset_backlog();
         let previous = self.state.take();
         if previous.is_some() {
             self.interrupt_media()?;
@@ -1275,6 +1323,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 }
             }
             HostFrame::Datagram(frame) => {
+                self.check_backlog(!frame.header.is_idr);
                 self.media_credits.push_back(captured.credit);
                 let now = Instant::now();
                 if self.udp_frames.is_none() {
@@ -1336,7 +1385,27 @@ impl<P: HostPlatform> HostSession<'_, P> {
         self.media_credits.drain(..count);
     }
 
+    fn reset_backlog(&mut self) {
+        if let Some(rate) = self.backlog.reset(self.state) {
+            self.platform.queue_bitrate(rate);
+        }
+    }
+
+    fn check_backlog(&mut self, prediction: bool) {
+        if self.capture_gate() == Gate::Open
+            && self.media.frame_path() == MediaPath::Udp
+            && let (Some(state), Some(frames)) = (self.state, self.udp_frames.as_ref())
+        {
+            if let Some(rate) = self.backlog.observe(Instant::now(), frames.backlog_duration(), prediction, state.settings.megabits) {
+                self.platform.queue_bitrate(rate);
+            }
+        } else {
+            self.reset_backlog();
+        }
+    }
+
     fn retire_datagram_frames(&mut self) {
+        self.reset_backlog();
         if let Some(frames) = self.udp_frames.take() {
             self.udp_loss = frames.into_loss_history();
         }
@@ -1349,6 +1418,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
 
     fn lose_datagrams(&mut self) -> Result<()> {
         self.datagrams.retire();
+        self.reset_backlog();
         self.udp_frames = None;
         self.udp_loss = LossHistory::default();
         let update = self.media.set_udp_verified(false);
@@ -1538,9 +1608,18 @@ impl<P: HostPlatform> HostSession<'_, P> {
     }
 
     async fn change_display(&mut self, change: DisplayChange, events: &impl Fn(HostEvent)) -> Result<()> {
+        self.display_query = None;
+        if self.displays.is_none() {
+            return Ok(());
+        }
+        let result = self.platform.displays().await;
+        self.apply_display(change, result, events).await
+    }
+
+    async fn apply_display(&mut self, change: DisplayChange, result: Result<Option<HostDisplays>>, events: &impl Fn(HostEvent)) -> Result<()> {
         let Some(previous) = &self.displays else { return Ok(()) };
         let previous_id = previous.selected_display_id;
-        let mut next = self.platform.displays().await?.ok_or_else(|| DeskError::platform("当前没有可共享的显示器"))?;
+        let mut next = result?.ok_or_else(|| DeskError::platform("当前没有可共享的显示器"))?;
         next.validate()?;
         let main = next.displays.iter().find(|screen| screen.is_main).map(|screen| screen.id).unwrap_or(next.selected_display_id);
         let available = |id: u32| next.displays.iter().any(|display| display.id == id);
@@ -1639,6 +1718,8 @@ impl<P: HostPlatform> HostSession<'_, P> {
     }
 
     async fn replace_display(&mut self, target: u32, quality: StreamSettings, events: &impl Fn(HostEvent)) -> Result<Option<String>> {
+        self.display_query = None;
+        self.reset_backlog();
         self.release_input();
         self.hold_for_configuration()?;
         let (sender, receiver) = mpsc::unbounded_channel();
@@ -2440,6 +2521,7 @@ impl<P: HostPlatform> HostSession<'_, P> {
                 }
                 let error = match self.platform.set_paused(request.paused).await {
                     Ok(()) => {
+                        self.reset_backlog();
                         self.paused = request.paused;
                         self.paused_keeps_input = self.paused && self.input_only && self.options.allow_control && request.keep_input == Some(true);
                         self.platform.set_pointer_spans_desktop(self.paused_keeps_input);
@@ -2573,6 +2655,8 @@ impl<P: HostPlatform> HostSession<'_, P> {
     }
 
     async fn apply_settings(&mut self, request: StreamSettingsRequest, events: &impl Fn(HostEvent)) -> Result<()> {
+        self.display_query = None;
+        self.reset_backlog();
         let old_window = self.window.clone();
         if self.state.is_some() {
             self.change_display(DisplayChange::Refresh, events).await?;
@@ -2669,6 +2753,56 @@ async fn next_frame(frames: &mut Option<mpsc::UnboundedReceiver<CapturedFrame>>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sustained_udp_backlog_only_limits_the_encoder_and_recovers_after_one_second() {
+        use crate::media::MediaFrame;
+        use crate::video::{EncodedFrame, VideoPacket};
+        let now = Instant::now();
+        let stream = MediaStreamId { session_id: uuid::Uuid::new_v4(), transport_epoch: 1, codec_epoch: 1 };
+        let settings = StreamSettings::new(1920, 60, 8);
+        let state = VideoStreamState { canvas_generation: None, canvas_binding: None, width: 640, height: 360, settings };
+        let mut queue = DatagramFrames::new(stream, settings, FragmentFeatures::default(), now, LossHistory::default());
+        let mut avcc = 130_000u32.to_be_bytes().to_vec();
+        avcc.push(0x65);
+        avcc.resize(130_004, 1);
+        let packet = VideoPacket::h264(1, EncodedFrame { codec: VideoCodec::H264, vps: vec![], avcc, sps: vec![0x67], pps: vec![0x68] });
+        let frame = MediaFrame::new(stream, 1, packet).unwrap();
+        let queued = queue.insert(frame, now, Duration::ZERO).unwrap();
+        assert!(queued >= Duration::from_millis(100));
+        let mut limit = UdpBacklog::default();
+        let mut update = |ms, prediction| limit.observe(now + Duration::from_millis(ms), queue.backlog_duration(), prediction, state.settings.megabits);
+        assert_eq!(update(0, true), None);
+        assert_eq!(update(49, true), None);
+        assert_eq!(update(50, false), None);
+        assert_eq!(update(51, true), Some(4));
+        assert_eq!(state.settings, settings);
+        assert_eq!(queue.backlog_duration(), queued);
+        let mut recover = |ms, depth| limit.observe(now + Duration::from_millis(ms), Duration::from_millis(depth), false, settings.megabits);
+        assert_eq!(recover(60, 35), None);
+        assert_eq!(recover(1059, 36), None);
+        assert_eq!(recover(1060, 35), None);
+        assert_eq!(recover(2059, 0), None);
+        assert_eq!(recover(2060, 0), Some(8));
+    }
+
+    #[test]
+    fn settings_change_clears_udp_limit_and_rebases_future_recovery() {
+        let now = Instant::now();
+        let mut state =
+            VideoStreamState { canvas_generation: None, canvas_binding: None, width: 640, height: 360, settings: StreamSettings::new(1920, 30, 12) };
+        let mut limit = UdpBacklog::default();
+        let mut request = StreamSettingsRequest::new(StreamSettings::new(1920, 30, 6));
+        request.in_place_bitrate_v1 = Some(true);
+        for target in [12, 6] {
+            let depth = Duration::from_millis(100);
+            assert_eq!(limit.observe(now, depth, true, state.settings.megabits), None);
+            assert_eq!(limit.observe(now + Duration::from_millis(50), depth, true, state.settings.megabits), Some(target / 2));
+            assert_eq!(limit.reset(Some(state)), Some(target));
+            assert_eq!(limit.reset(Some(state)), None);
+            state.settings = request.settings;
+        }
+    }
 
     #[tokio::test]
     async fn blocked_notices_require_agreement_and_have_independent_ten_second_windows() {

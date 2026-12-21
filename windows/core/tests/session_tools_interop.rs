@@ -71,12 +71,12 @@ impl HostPlatform for HostModel {
         }
     }
 
-    async fn displays(&mut self) -> Result<Option<HostDisplays>> {
-        Ok(self.marks.as_ref().map(|_| HostDisplays {
+    fn displays(&mut self) -> impl std::future::Future<Output = Result<Option<HostDisplays>>> + Send + 'static {
+        std::future::ready(Ok(self.marks.as_ref().map(|_| HostDisplays {
             displays: vec![RemoteDisplayInfo::new(1, "Synthetic", 640, 360, true)],
             selected_display_id: 1,
             needs_restart: false,
-        }))
+        })))
     }
 
     fn contacts(&mut self, surface: Surface, points: &[Point]) {

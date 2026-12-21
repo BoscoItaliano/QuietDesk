@@ -22,6 +22,7 @@ pub(super) struct Display {
     pub bounds: RECT,
     monitor: isize,
     device: [u16; 32],
+    dpi: Option<(u32, u32)>,
     refresh_hz: Option<i64>,
     mapping: (Option<DEVMODE_DISPLAY_ORIENTATION>, Option<DEVMODE_DISPLAY_FIXED_OUTPUT>),
 }
@@ -36,6 +37,7 @@ impl Display {
             && self.bounds == other.bounds
             && self.device == other.device
             && self.monitor == other.monitor
+            && self.dpi == other.dpi
             && self.mapping == other.mapping
             && self.refresh_hz.zip(other.refresh_hz).is_none_or(|(before, after)| before == after)
     }
@@ -196,7 +198,10 @@ fn enumerate_outputs() -> Result<Vec<Display>> {
             info.bounds = Some(RemoteDisplayBounds { x: bounds.left, y: bounds.top, width, height });
         }
         let mode = current_mode(&source.szDevice);
+        let (mut x, mut y) = (0, 0);
+        let dpi = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) }.ok().filter(|_| x != 0 && y != 0).map(|_| (x, y));
         displays.push(Display {
+            dpi,
             info,
             bounds,
             monitor: monitor.0 as isize,
@@ -246,9 +251,7 @@ pub fn inspect_modes(edge: u32, fps: u32) -> Result<Vec<DisplayModeReport>> {
                 modes
             });
             let current = current.as_ref().and_then(describe_mode);
-            let (mut x, mut y) = (0, 0);
-            let effective_dpi =
-                unsafe { GetDpiForMonitor(display.monitor(), MDT_EFFECTIVE_DPI, &mut x, &mut y) }.ok().filter(|_| x != 0 && y != 0).map(|_| (x, y));
+            let effective_dpi = display.dpi;
             DisplayModeReport {
                 display_id: display.info.id,
                 effective_dpi,
@@ -430,6 +433,7 @@ mod tests {
 
     fn external(id: u32) -> Display {
         Display {
+            dpi: None,
             info: RemoteDisplayInfo::new(id, "External", 1920, 1080, false),
             bounds: RECT { left: -1920, top: 0, right: 0, bottom: 1080 },
             monitor: 1,
@@ -453,6 +457,15 @@ mod tests {
         assert!(original.same_surface(&moved));
         moved.bounds = RECT { left: 0, top: -1080, right: 1920, bottom: 0 };
         assert!(!original.same_surface(&moved));
+    }
+
+    #[test]
+    fn dpi_changes_invalidate_an_otherwise_identical_surface() {
+        let mut before = external(1);
+        before.dpi = Some((96, 96));
+        let mut after = before.clone();
+        after.dpi = Some((144, 144));
+        assert!(!before.same_surface(&after));
     }
 
     #[test]

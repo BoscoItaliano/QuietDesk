@@ -227,8 +227,7 @@ impl Worker {
         Ok((screen.width() as u32, screen.height() as u32))
     }
 
-    fn topology(&mut self) -> Result<HostDisplays> {
-        let outputs = displays::outputs()?;
+    fn topology(&mut self, outputs: Vec<Display>) -> Result<HostDisplays> {
         let target = displays::preferred(&outputs, self.selected.or(self.preferred));
         if !matches!(outputs.as_slice(), [only] if self.capture.as_ref().is_some_and(|s| s.display.same_surface(only))) {
             self.privacy = None;
@@ -385,8 +384,10 @@ impl Worker {
             Command::InitialSize(reply) => {
                 let _ = reply.send(self.ensure_source());
             }
-            Command::Displays(reply) => {
-                let _ = reply.send(self.topology());
+            Command::Displays(outputs, reply) => {
+                if !reply.is_closed() {
+                    let _ = reply.send(self.topology(outputs));
+                }
             }
             Command::SwitchDisplay(id, settings, sink, reply) => {
                 if !reply.is_closed() {

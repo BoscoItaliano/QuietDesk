@@ -157,9 +157,9 @@ impl HostPlatform for ReplayHost {
         Ok(if self.replay.lock().unwrap().display_id == 2 { EXTERNAL_SIZE } else { self.size })
     }
 
-    async fn displays(&mut self) -> Result<Option<HostDisplays>> {
+    fn displays(&mut self) -> impl std::future::Future<Output = Result<Option<HostDisplays>>> + Send + 'static {
         if !self.synthetic_displays {
-            return Ok(None);
+            return std::future::ready(Ok(None));
         }
         let replay = self.replay.lock().unwrap();
         let mut displays = vec![RemoteDisplayInfo::new(1, "Synthetic primary", self.size.0, self.size.1, true)];
@@ -167,7 +167,7 @@ impl HostPlatform for ReplayHost {
             displays.push(RemoteDisplayInfo::new(2, "Synthetic external", EXTERNAL_SIZE.0, EXTERNAL_SIZE.1, false));
         }
         let needs_restart = replay.display_id == 2 && !replay.external_attached;
-        Ok(Some(HostDisplays { displays, selected_display_id: if needs_restart { 1 } else { replay.display_id }, needs_restart }))
+        std::future::ready(Ok(Some(HostDisplays { displays, selected_display_id: if needs_restart { 1 } else { replay.display_id }, needs_restart })))
     }
 
     async fn switch_display(&mut self, id: u32, settings: StreamSettings, frames: FrameSink) -> Result<DisplaySwitch> {
