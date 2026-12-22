@@ -20,7 +20,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1248,6 +1248,45 @@ enum PeerPhase {
     Direct { since_s: f64 },
 }
 
+/// How a peer's NAT assigns public ports, read from its addresses as two node ports observed them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NatType {
+    Cone,
+    LinearSymmetric { step: u16 },
+    RandomSymmetric,
+}
+
+const MAX_LINEAR_STEP: i32 = 16;
+const MAX_PREDICTED_PORTS: usize = 4;
+
+impl NatType {
+    /// Observations are ordered from the node's primary port to its probe port.
+    fn classify(first: SocketAddrV4, second: SocketAddrV4) -> Self {
+        let step = i32::from(second.port()) - i32::from(first.port());
+        if first.ip() != second.ip() {
+            Self::RandomSymmetric
+        } else if step == 0 {
+            Self::Cone
+        } else if (1..=MAX_LINEAR_STEP).contains(&step) {
+            Self::LinearSymmetric { step: step as u16 }
+        } else {
+            Self::RandomSymmetric
+        }
+    }
+
+    /// Ports the peer's NAT is likely to open toward us, given its latest observed one.
+    fn predict(self, latest: SocketAddrV4) -> Vec<SocketAddr> {
+        let port = i32::from(latest.port());
+        let ports: Vec<i32> = match self {
+            Self::Cone => Vec::new(),
+            Self::LinearSymmetric { step } => (1..=MAX_PREDICTED_PORTS as i32).map(|count| port + i32::from(step) * count).collect(),
+            Self::RandomSymmetric => [1, -1, 2, -2].map(|offset| port + offset).to_vec(),
+        };
+        let usable = ports.into_iter().filter(|port| (1024..=65_535).contains(port));
+        usable.map(|port| SocketAddr::from((*latest.ip(), port as u16))).collect()
+    }
+}
+
 pub struct RelayPeerAgent {
     side: u8,
     mode: RelayPeerAssistMode,
@@ -1267,6 +1306,8 @@ pub struct RelayPeerAgent {
     last_direct_check_recv_s: f64,
     last_attempt_sent_s: f64,
     last_keepalive_s: f64,
+    /// When either side last moved networks; a direct path lost right after gets a quick retry.
+    candidates_changed_s: f64,
     direct_seq: u64,
     relay_seq: u64,
     direct_replay: RelayReplayWindow,
@@ -1304,6 +1345,7 @@ impl RelayPeerAgent {
             last_direct_check_recv_s: -1e9,
             last_attempt_sent_s: -1e9,
             last_keepalive_s: 0.0,
+            candidates_changed_s: -1e9,
             direct_seq: 0,
             relay_seq: 0,
             direct_replay: RelayReplayWindow::default(),
@@ -1321,6 +1363,7 @@ impl RelayPeerAgent {
 
     pub fn update_candidates(&mut self, candidates: &[RelayCandidate], now_s: f64) -> Vec<PeerAction> {
         let mut merged: Vec<RemoteEntry> = Vec::new();
+        let mut observed: Vec<SocketAddrV4> = Vec::new();
         for c in candidates.iter().take(MAX_PEER_CANDIDATES) {
             if c.kind == RelayCandidateKind::Prflx || c.port == 0 {
                 continue;
@@ -1330,8 +1373,20 @@ impl RelayPeerAgent {
                 continue;
             };
             let addr = SocketAddr::new(ip, c.port);
+            if c.kind == RelayCandidateKind::Srflx
+                && let SocketAddr::V4(v4) = addr
+            {
+                observed.push(v4);
+            }
             if !merged.iter().any(|r| r.addr == addr) {
                 merged.push(RemoteEntry { addr, kind: c.kind, due_s: now_s, sent: 0, rtt_s: None, last_reply_s: -1e9 });
+            }
+        }
+        if let [first, second, ..] = observed[..] {
+            for addr in NatType::classify(first, second).predict(second) {
+                if !merged.iter().any(|r| r.addr == addr) {
+                    merged.push(RemoteEntry { addr, kind: RelayCandidateKind::Srflx, due_s: now_s, sent: 0, rtt_s: None, last_reply_s: -1e9 });
+                }
             }
         }
         for learned in &self.remotes {
@@ -1342,6 +1397,10 @@ impl RelayPeerAgent {
         let same_set = merged.len() == self.remotes.len() && merged.iter().all(|m| self.remotes.iter().any(|o| o.addr == m.addr));
         if same_set {
             return Vec::new();
+        }
+        // Only a replacement list means the peer moved; the first list is the ordinary start.
+        if !self.remotes.is_empty() {
+            self.candidates_changed_s = now_s;
         }
         self.remotes = merged;
         if self.mode == RelayPeerAssistMode::Off {
@@ -1363,6 +1422,7 @@ impl RelayPeerAgent {
 
     pub fn network_changed(&mut self, now_s: f64) -> Vec<PeerAction> {
         self.failures = 0;
+        self.candidates_changed_s = now_s;
         if self.side == 0 && self.mode != RelayPeerAssistMode::Off && matches!(self.phase, PeerPhase::Idle { .. }) {
             self.phase = PeerPhase::Idle { next_s: Some(now_s + 0.5) };
         }
@@ -1673,6 +1733,12 @@ impl RelayPeerAgent {
         }
         if now_s - since_s >= 300.0 {
             self.failures = 0;
+        }
+        if now_s - self.candidates_changed_s < 10.0 {
+            self.selected = None;
+            self.phase = PeerPhase::Idle { next_s: Some(now_s + 1.0) };
+            actions.extend(self.set_state(RelayPeerPathState::Unreachable));
+            return actions;
         }
         actions.extend(self.fail(now_s));
         actions
@@ -2110,12 +2176,85 @@ async fn forward_viewer_tcp(
     }
 }
 
-async fn resolve_relay_udp_addr(endpoint: &RelayEndpoint) -> Result<SocketAddr> {
-    if let Ok(ip) = endpoint.host.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, endpoint.port));
+/// The node's datagram addresses: the one that carries the lease, and one of the other family if it has one.
+struct RelayUdpAddresses {
+    primary: SocketAddr,
+    alternate: Option<SocketAddr>,
+}
+
+impl RelayUdpAddresses {
+    async fn resolve(endpoint: &RelayEndpoint) -> Result<Self> {
+        let resolved: Vec<SocketAddr> = match endpoint.host.parse::<IpAddr>() {
+            Ok(ip) => vec![SocketAddr::new(ip, endpoint.port)],
+            Err(_) => lookup_host((endpoint.host.as_str(), endpoint.port)).await?.collect(),
+        };
+        Self::select(&resolved, has_route).ok_or_else(|| DeskError::Network("无法解析中继节点 UDP 地址".into()))
     }
-    let mut addrs = lookup_host((endpoint.host.as_str(), endpoint.port)).await?;
-    addrs.next().ok_or_else(|| DeskError::Network("无法解析中继节点 UDP 地址".into()))
+
+    fn select(resolved: &[SocketAddr], routable: impl Fn(SocketAddr) -> bool) -> Option<Self> {
+        let usable = |v4: bool| resolved.iter().copied().find(|address| address.is_ipv4() == v4 && routable(*address));
+        let primary = usable(true).or_else(|| usable(false)).or_else(|| resolved.first().copied())?;
+        Some(Self { primary, alternate: usable(!primary.is_ipv4()) })
+    }
+}
+
+fn has_route(address: SocketAddr) -> bool {
+    let any: SocketAddr = if address.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
+    std::net::UdpSocket::bind(any).is_ok_and(|socket| socket.connect(address).is_ok())
+}
+
+/// The node's second port as seen from here: the node reports its own ports, which a deployment may map.
+fn relay_probe_port(endpoint: &RelayEndpoint, udp_port: Option<u16>, probe_udp_port: Option<u16>) -> Option<u16> {
+    let (primary, probe) = (udp_port.filter(|port| *port > 0)?, probe_udp_port.filter(|port| *port > 0)?);
+    let port = i32::from(endpoint.port) + i32::from(probe) - i32::from(primary);
+    u16::try_from(port).ok().filter(|port| *port > 0 && probe != primary)
+}
+
+/// One port for both families, so an IPv6 candidate reaches the socket that also holds the IPv4 mapping.
+struct PeerSocket {
+    socket: UdpSocket,
+    dual: bool,
+}
+
+impl PeerSocket {
+    fn bind(relay: SocketAddr) -> std::io::Result<Self> {
+        if let Ok(socket) = Self::bind_dual() {
+            return Ok(Self { socket, dual: true });
+        }
+        let any: SocketAddr = if relay.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
+        let socket = std::net::UdpSocket::bind(any)?;
+        socket.set_nonblocking(true)?;
+        Ok(Self { socket: UdpSocket::from_std(socket)?, dual: false })
+    }
+
+    fn bind_dual() -> std::io::Result<UdpSocket> {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+        socket.set_only_v6(false)?;
+        socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)).into())?;
+        socket.set_nonblocking(true)?;
+        UdpSocket::from_std(socket.into())
+    }
+
+    async fn send_to(&self, packet: &[u8], address: SocketAddr) -> std::io::Result<usize> {
+        let address = match address {
+            SocketAddr::V4(v4) if self.dual => (v4.ip().to_ipv6_mapped(), v4.port()).into(),
+            address => address,
+        };
+        self.socket.send_to(packet, address).await
+    }
+
+    async fn recv_from(&self, buffer: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        let (count, address) = self.socket.recv_from(buffer).await?;
+        Ok((count, SocketAddr::new(address.ip().to_canonical(), address.port())))
+    }
+
+    fn local_candidates(&self) -> Vec<RelayCandidate> {
+        let Ok(local) = self.socket.local_addr() else { return Vec::new() };
+        let mut candidates = discover_local_host_candidates(local.port());
+        candidates.retain(|candidate| self.dual || candidate.address.contains(':') == local.is_ipv6());
+        candidates
+    }
 }
 
 /// A UDP socket reports an unreachable destination of an earlier send on its next receive. Windows does so
@@ -2173,8 +2312,10 @@ struct PeerLease<'a> {
     side: u8,
     id: [u8; 16],
     key: LeaseKey,
-    net: UdpSocket,
-    relay: SocketAddr,
+    net: PeerSocket,
+    relay: RelayUdpAddresses,
+    /// The node's second port, whose view of this socket tells the peer how our NAT assigns ports.
+    probe_port: Option<u16>,
     /// The node agreed to assist and this side allows it.
     assist: bool,
     mode: RelayPeerAssistMode,
@@ -2194,15 +2335,28 @@ impl PeerLease<'_> {
         self.started.elapsed().as_secs_f64()
     }
 
-    fn local_candidates(&self) -> Vec<RelayCandidate> {
-        discover_local_host_candidates(self.net.local_addr().map_or(0, |address| address.port()))
+    fn seal_relay(&mut self, payload: Vec<u8>) -> Option<Vec<u8>> {
+        self.sequence += 1;
+        RelayDatagram { side: self.side, downstream: false, sequence: self.sequence, id: self.id, payload }.encode_for(&self.key).ok()
     }
 
     async fn send_relay(&mut self, payload: Vec<u8>) {
-        self.sequence += 1;
-        let datagram = RelayDatagram { side: self.side, downstream: false, sequence: self.sequence, id: self.id, payload };
-        if let Ok(framed) = datagram.encode_for(&self.key) {
-            let _ = self.net.send_to(&framed, self.relay).await;
+        if let Some(framed) = self.seal_relay(payload) {
+            let _ = self.net.send_to(&framed, self.relay.primary).await;
+        }
+    }
+
+    /// Keeps the node's mapping of this socket alive, and shows it the mapping toward another port and family.
+    async fn keep_alive(&mut self) {
+        let Some(framed) = self.seal_relay(Vec::new()) else { return };
+        let _ = self.net.send_to(&framed, self.relay.primary).await;
+        let Some(probe_port) = self.probe_port.filter(|_| self.assist) else { return };
+        // The probe port has its own replay window; the other family shares the primary port's sequence.
+        let _ = self.net.send_to(&framed, SocketAddr::new(self.relay.primary.ip(), probe_port)).await;
+        if let Some(alternate) = self.relay.alternate
+            && let Some(framed) = self.seal_relay(Vec::new())
+        {
+            let _ = self.net.send_to(&framed, alternate).await;
         }
     }
 
@@ -2236,6 +2390,7 @@ impl PeerLease<'_> {
             actions.extend(agent.receive(&packet, None, now).1);
         }
         self.agent = Some(agent);
+        self.keep_alive().await;
         self.perform(actions).await;
         true
     }
@@ -2254,6 +2409,7 @@ impl PeerLease<'_> {
         let now = self.now();
         let Some(agent) = &mut self.agent else { return false };
         let actions = agent.network_changed(now);
+        self.keep_alive().await;
         self.perform(actions).await;
         true
     }
@@ -2336,9 +2492,8 @@ async fn run_viewer_udp_lease(
     // Peer assistance is enabled per lease, once the session authenticated this one.
     while signal_rx.try_recv().is_ok() {}
 
-    let relay_udp_addr = resolve_relay_udp_addr(&cfg.endpoint).await?;
-    let net_udp =
-        UdpSocket::bind(if relay_udp_addr.is_ipv6() { SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)) } else { (Ipv4Addr::UNSPECIFIED, 0).into() }).await?;
+    let relay_udp = RelayUdpAddresses::resolve(&cfg.endpoint).await?;
+    let net_udp = PeerSocket::bind(relay_udp.primary)?;
 
     let mut req = RelayMessage::new(RelayOp::Datagram);
     req.device_id = Some(cfg.device_id.hyphenated().to_string());
@@ -2364,6 +2519,7 @@ async fn run_viewer_udp_lease(
         return Err(DeskError::invalid("中继 datagramKey 无效"));
     };
     let server_assist = ready.assist == Some(true);
+    let probe_port = relay_probe_port(&cfg.endpoint, ready.udp_port, ready.probe_udp_port);
     let mut lease_id = [0u8; 16];
     lease_id.copy_from_slice(&id_vec);
     let mut lease_key = [0u8; 32];
@@ -2375,7 +2531,8 @@ async fn run_viewer_udp_lease(
         id: lease_id,
         key: lease_key,
         net: net_udp,
-        relay: relay_udp_addr,
+        relay: relay_udp,
+        probe_port,
         assist: server_assist && cfg.peer_assist != RelayPeerAssistMode::Off,
         mode: cfg.peer_assist,
         allow_loopback: cfg.endpoint.is_loopback(),
@@ -2409,7 +2566,7 @@ async fn run_viewer_udp_lease(
                 if publish {
                     let mut assist_msg = RelayMessage::new(RelayOp::Assist);
                     assist_msg.datagram_id = Some(lease_id.to_vec());
-                    assist_msg.candidates = Some(lease.local_candidates());
+                    assist_msg.candidates = Some(lease.net.local_candidates());
                     let _ = write_relay_message(&mut tls, &assist_msg).await;
                 }
             }
@@ -2445,6 +2602,7 @@ async fn run_viewer_udp_lease(
                 if write_relay_message(&mut tls, &RelayMessage::new(RelayOp::Ping)).await.is_err() {
                     break;
                 }
+                lease.keep_alive().await;
             }
             _ = peer_tick.tick() => lease.tick().await,
         }
@@ -2807,7 +2965,7 @@ async fn run_host_registration_once(
                         }
                     }
                     RelayOp::IncomingDatagram if !outbound_proxy::required(Scope::Relay) => {
-                        if let (Some(id_vec), Some(key_vec), Some(_udp_port)) = (
+                        if let (Some(id_vec), Some(key_vec), Some(udp_port)) = (
                             msg.datagram_id.filter(|v| v.len() == 16),
                             msg.datagram_key.filter(|v| v.len() == 32),
                             msg.udp_port.filter(|p| (1..=65_535).contains(p)),
@@ -2818,8 +2976,12 @@ async fn run_host_registration_once(
                             if let std::collections::hash_map::Entry::Vacant(e) = udp_leases.entry(lease_id) {
                                 let mut lease_key = [0u8; 32];
                                 lease_key.copy_from_slice(&key_vec);
-                                let lease_key = LeaseKey { key: lease_key, short: short_datagrams };
-                                let server_assist = msg.assist == Some(true);
+                                let grant = LeaseGrant {
+                                    id: lease_id,
+                                    key: LeaseKey { key: lease_key, short: short_datagrams },
+                                    assist: msg.assist == Some(true),
+                                    probe_port: relay_probe_port(&cfg.endpoint, Some(udp_port), msg.probe_udp_port),
+                                };
                                 let (lease_tx, lease_rx) = mpsc::unbounded_channel();
                                 if let Some(sec) = *latest_secret {
                                     let _ = lease_tx.send(HostLeaseSignal::EnableAssist(sec));
@@ -2829,7 +2991,7 @@ async fn run_host_registration_once(
                                 let back_tx = ctrl_sender.clone();
                                 let stop_sub = stop_rx.clone();
                                 tokio::spawn(async move {
-                                    let _ = run_host_udp_lease(c, lease_id, lease_key, server_assist, lease_rx, back_tx.clone(), stop_sub).await;
+                                    let _ = run_host_udp_lease(c, grant, lease_rx, back_tx.clone(), stop_sub).await;
                                     let _ = back_tx.send(HostControlSignal::LeaseEnded(lease_id));
                                 });
                             }
@@ -2910,29 +3072,35 @@ async fn forward_host_tcp(
     Ok(())
 }
 
+/// What the node assigned this side for one lease.
+struct LeaseGrant {
+    id: [u8; 16],
+    key: LeaseKey,
+    assist: bool,
+    probe_port: Option<u16>,
+}
+
 async fn run_host_udp_lease(
     cfg: RelayHostConfig,
-    lease_id: [u8; 16],
-    lease_key: LeaseKey,
-    server_assist: bool,
+    grant: LeaseGrant,
     mut lease_rx: mpsc::UnboundedReceiver<HostLeaseSignal>,
     ctrl_tx: mpsc::UnboundedSender<HostControlSignal>,
     mut stop_rx: watch::Receiver<bool>,
 ) -> Result<()> {
-    let relay_udp_addr = resolve_relay_udp_addr(&cfg.endpoint).await?;
-    let net_udp =
-        UdpSocket::bind(if relay_udp_addr.is_ipv6() { SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)) } else { (Ipv4Addr::UNSPECIFIED, 0).into() }).await?;
+    let relay_udp = RelayUdpAddresses::resolve(&cfg.endpoint).await?;
+    let net_udp = PeerSocket::bind(relay_udp.primary)?;
 
     let local_udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     local_udp.connect((Ipv4Addr::LOCALHOST, cfg.local_port)).await?;
 
     let mut lease = PeerLease {
         side: 1,
-        id: lease_id,
-        key: lease_key,
+        id: grant.id,
+        key: grant.key,
         net: net_udp,
-        relay: relay_udp_addr,
-        assist: server_assist && cfg.peer_assist != RelayPeerAssistMode::Off,
+        relay: relay_udp,
+        probe_port: grant.probe_port,
+        assist: grant.assist && cfg.peer_assist != RelayPeerAssistMode::Off,
         mode: cfg.peer_assist,
         allow_loopback: cfg.endpoint.is_loopback(),
         on_path: cfg.on_peer_path.as_ref(),
@@ -2944,7 +3112,7 @@ async fn run_host_udp_lease(
         early: VecDeque::new(),
     };
     // Immediately announce side=1 UDP binding to the relay node so viewer's initial DTLS ClientHello can flow downstream.
-    lease.send_relay(Vec::new()).await;
+    lease.keep_alive().await;
 
     let mut keepalive = tokio::time::interval(Duration::from_secs(15));
     keepalive.tick().await;
@@ -2960,7 +3128,7 @@ async fn run_host_udp_lease(
                 match maybe_sig {
                     Some(HostLeaseSignal::EnableAssist(secret)) => {
                         if lease.enable_assist(secret).await {
-                            let _ = ctrl_tx.send(HostControlSignal::SendAssist { lease_id, candidates: lease.local_candidates() });
+                            let _ = ctrl_tx.send(HostControlSignal::SendAssist { lease_id: grant.id, candidates: lease.net.local_candidates() });
                         }
                     }
                     Some(HostLeaseSignal::PeerCandidates(candidates)) => lease.update_candidates(candidates).await,
@@ -2977,7 +3145,7 @@ async fn run_host_udp_lease(
                     let _ = local_udp.send(&payload).await;
                 }
             }
-            _ = keepalive.tick() => lease.send_relay(Vec::new()).await,
+            _ = keepalive.tick() => lease.keep_alive().await,
             _ = peer_tick.tick() => lease.tick().await,
         }
     }
@@ -3075,6 +3243,94 @@ mod tests {
             assert!(RelayDatagram::decode(&changed, &short).is_err());
         }
         assert_eq!(pkt.encode_for(&LeaseKey { key: [0; 32], short: false }).unwrap().len(), DATAGRAM_OVERHEAD + 3);
+    }
+
+    fn candidate(kind: RelayCandidateKind, address: &str, port: u16) -> RelayCandidate {
+        RelayCandidate { kind, address: address.into(), port }
+    }
+
+    fn checked(actions: &[PeerAction]) -> Option<SocketAddr> {
+        actions.iter().find_map(|action| if let PeerAction::SendDirect(_, address) = action { Some(*address) } else { None })
+    }
+
+    #[test]
+    fn a_symmetric_nat_seen_from_two_node_ports_has_its_next_ports_checked() {
+        let at = |address: &str| address.parse::<SocketAddrV4>().unwrap();
+        assert_eq!(NatType::classify(at("203.0.113.7:4000"), at("203.0.113.7:4000")), NatType::Cone);
+        assert_eq!(NatType::classify(at("203.0.113.7:4000"), at("203.0.113.7:4002")), NatType::LinearSymmetric { step: 2 });
+        assert_eq!(NatType::classify(at("203.0.113.7:4000"), at("203.0.113.7:3998")), NatType::RandomSymmetric);
+        assert_eq!(NatType::classify(at("203.0.113.7:4000"), at("203.0.113.8:4001")), NatType::RandomSymmetric);
+        assert_eq!(NatType::LinearSymmetric { step: 16 }.predict(at("203.0.113.7:65500")).len(), 2);
+
+        let mut viewer = RelayPeerAgent::new(0, [1; 16], [2; 32], RelayPeerAssistMode::Automatic, false).unwrap();
+        let candidates = [
+            candidate(RelayCandidateKind::Srflx, "203.0.113.7", 4000),
+            candidate(RelayCandidateKind::Srflx, "203.0.113.7", 4002),
+            candidate(RelayCandidateKind::Srflx, "2001:db8::7", 5000),
+        ];
+        let mut targets = Vec::from_iter(checked(&viewer.update_candidates(&candidates, 0.0)));
+        for step in 1..=20 {
+            targets.extend(checked(&viewer.tick(f64::from(step) * 0.05)));
+        }
+        for address in ["203.0.113.7:4000", "[2001:db8::7]:5000", "203.0.113.7:4004", "203.0.113.7:4010"] {
+            assert!(targets.contains(&address.parse().unwrap()), "{address} was not checked: {targets:?}");
+        }
+        assert!(!targets.contains(&"203.0.113.7:4001".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_direct_path_lost_after_a_network_change_is_retried_within_a_second() {
+        for (moved, retry) in [(true, 1.0), (false, 30.0)] {
+            let mut viewer = RelayPeerAgent::new(0, [1; 16], [2; 32], RelayPeerAssistMode::Automatic, false).unwrap();
+            viewer.update_candidates(&[candidate(RelayCandidateKind::Srflx, "203.0.113.7", 4000)], 0.0);
+            viewer.selected = Some("203.0.113.7:4000".parse().unwrap());
+            viewer.phase = PeerPhase::Direct { since_s: 1.0 };
+            viewer.last_direct_recv_s = 20.0;
+            if moved {
+                viewer.network_changed(20.0);
+            }
+            viewer.tick(21.0);
+            assert_eq!(viewer.state(), RelayPeerPathState::Unreachable);
+            viewer.tick(21.0 + retry - 0.1);
+            assert_eq!(viewer.state(), RelayPeerPathState::Unreachable);
+            viewer.tick(21.0 + retry + 0.1);
+            assert_eq!(viewer.state(), RelayPeerPathState::Checking);
+        }
+    }
+
+    #[test]
+    fn relay_datagrams_prefer_a_routable_ipv4_address_and_keep_the_other_family_for_observation() {
+        let v4: SocketAddr = "203.0.113.1:7443".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:7443".parse().unwrap();
+        let both = RelayUdpAddresses::select(&[v6, v4], |_| true).unwrap();
+        assert_eq!((both.primary, both.alternate), (v4, Some(v6)));
+        let only_v6 = RelayUdpAddresses::select(&[v4, v6], |address| address.is_ipv6()).unwrap();
+        assert_eq!((only_v6.primary, only_v6.alternate), (v6, None));
+        let offline = RelayUdpAddresses::select(&[v6, v4], |_| false).unwrap();
+        assert_eq!((offline.primary, offline.alternate), (v6, None));
+        assert!(RelayUdpAddresses::select(&[], |_| true).is_none());
+
+        let endpoint = RelayEndpoint { host: "relay.example".into(), port: 443 };
+        assert_eq!(relay_probe_port(&endpoint, Some(7443), Some(7444)), Some(444));
+        assert_eq!(relay_probe_port(&endpoint, Some(7443), None), None);
+        assert_eq!(relay_probe_port(&endpoint, Some(7443), Some(7443)), None);
+        assert_eq!(relay_probe_port(&endpoint, Some(7443), Some(1)), None);
+    }
+
+    #[tokio::test]
+    async fn one_peer_socket_exchanges_datagrams_with_both_families() {
+        let net = PeerSocket::bind((Ipv4Addr::LOCALHOST, 9).into()).unwrap();
+        assert!(net.dual);
+        let port = net.socket.local_addr().unwrap().port();
+        for local in [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
+            let peer = UdpSocket::bind((local, 0)).await.unwrap();
+            peer.send_to(b"in", (local, port)).await.unwrap();
+            let mut buffer = [0; 8];
+            let (count, source) = net.recv_from(&mut buffer).await.unwrap();
+            assert_eq!((&buffer[..count], source), (&b"in"[..], peer.local_addr().unwrap()));
+            net.send_to(b"out", source).await.unwrap();
+            assert_eq!(peer.recv(&mut buffer).await.unwrap(), 3);
+        }
     }
 
     #[test]
