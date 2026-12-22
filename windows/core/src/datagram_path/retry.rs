@@ -4,10 +4,14 @@ use tokio::time::Instant;
 
 const BACKOFF: [Duration; 4] = [Duration::from_secs(30), Duration::from_secs(60), Duration::from_secs(120), Duration::from_secs(300)];
 const STABLE: Duration = Duration::from_secs(300);
+/// A verified route that falls silent is most often a short radio or roaming gap. It gets one early probe
+/// before the normal backoff.
+const EARLY: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 pub(super) struct Recovery {
     failures: usize,
+    early_used: bool,
     next: Option<Instant>,
     selected: Option<Instant>,
     paused_at: Option<Instant>,
@@ -25,8 +29,15 @@ impl Recovery {
 
     pub fn failed(&mut self, now: Instant) {
         let now = self.paused_at.unwrap_or(now);
-        if self.selected.take().is_some_and(|at| now.saturating_duration_since(at) >= STABLE) {
+        let selected = self.selected.take();
+        if selected.is_some_and(|at| now.saturating_duration_since(at) >= STABLE) {
             self.failures = 0;
+            self.early_used = false;
+        }
+        if selected.is_some() && self.failures == 0 && !self.early_used {
+            self.early_used = true;
+            self.next = Some(now + EARLY);
+            return;
         }
         let delay = BACKOFF[self.failures.min(BACKOFF.len() - 1)];
         self.failures = (self.failures + 1).min(BACKOFF.len());
@@ -57,7 +68,7 @@ mod tests {
         policy.failed(start + Duration::from_secs(10));
         let resumed = start + Duration::from_secs(20);
         policy.pause(false, resumed);
-        assert_eq!(policy.deadline(), Some(resumed + BACKOFF[0]));
+        assert_eq!(policy.deadline(), Some(resumed + EARLY));
     }
 
     #[test]
@@ -86,6 +97,22 @@ mod tests {
         policy.selected(now);
         now += STABLE;
         policy.failed(now);
-        assert_eq!(policy.deadline(), Some(now + BACKOFF[0]));
+        assert_eq!(policy.deadline(), Some(now + EARLY));
+    }
+
+    #[test]
+    fn a_silent_route_gets_one_early_probe_before_the_normal_backoff() {
+        let now = Instant::now();
+        let mut policy = Recovery::default();
+        policy.selected(now);
+        policy.failed(now);
+        assert_eq!(policy.deadline(), Some(now + EARLY));
+        policy.selected(now + EARLY);
+        policy.failed(now + EARLY);
+        assert_eq!(policy.deadline(), Some(now + EARLY + BACKOFF[0]));
+
+        let mut unanswered = Recovery::default();
+        unanswered.failed(now);
+        assert_eq!(unanswered.deadline(), Some(now + BACKOFF[0]));
     }
 }
