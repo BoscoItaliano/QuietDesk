@@ -2192,9 +2192,10 @@ impl RelayUdpAddresses {
     }
 
     fn select(resolved: &[SocketAddr], routable: impl Fn(SocketAddr) -> bool) -> Option<Self> {
-        let usable = |v4: bool| resolved.iter().copied().find(|address| address.is_ipv4() == v4 && routable(*address));
-        let primary = usable(true).or_else(|| usable(false)).or_else(|| resolved.first().copied())?;
-        Some(Self { primary, alternate: usable(!primary.is_ipv4()) })
+        let usable: Vec<SocketAddr> = resolved.iter().copied().filter(|address| routable(*address)).collect();
+        // The resolver's order is the system's preference: a route alone does not prove that UDP gets through.
+        let primary = usable.first().or(resolved.first()).copied()?;
+        Some(Self { primary, alternate: usable.into_iter().find(|address| address.is_ipv4() != primary.is_ipv4()) })
     }
 }
 
@@ -3299,11 +3300,13 @@ mod tests {
     }
 
     #[test]
-    fn relay_datagrams_prefer_a_routable_ipv4_address_and_keep_the_other_family_for_observation() {
+    fn relay_datagrams_follow_the_resolver_order_and_keep_the_other_family_for_observation() {
         let v4: SocketAddr = "203.0.113.1:7443".parse().unwrap();
         let v6: SocketAddr = "[2001:db8::1]:7443".parse().unwrap();
         let both = RelayUdpAddresses::select(&[v6, v4], |_| true).unwrap();
-        assert_eq!((both.primary, both.alternate), (v4, Some(v6)));
+        assert_eq!((both.primary, both.alternate), (v6, Some(v4)));
+        let v4_first = RelayUdpAddresses::select(&[v4, v6], |_| true).unwrap();
+        assert_eq!((v4_first.primary, v4_first.alternate), (v4, Some(v6)));
         let only_v6 = RelayUdpAddresses::select(&[v4, v6], |address| address.is_ipv6()).unwrap();
         assert_eq!((only_v6.primary, only_v6.alternate), (v6, None));
         let offline = RelayUdpAddresses::select(&[v6, v4], |_| false).unwrap();
