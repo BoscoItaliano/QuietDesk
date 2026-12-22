@@ -513,11 +513,11 @@ func exercise(udp: Bool, auxiliary: Bool, rejectFirst: Bool, reconfigure: Bool,
         try require(pathSwitches.get().last?.0=="TCP 视频","UDP fallback did not report its route change \(pathSwitches.get())")
         if restoreUDP {
             let fallbackTime=SessionClock.now
-            try wait(committed,"Healthy UDP did not recover after cooldown",seconds:37)
+            try wait(committed,"Healthy UDP did not recover on its early probe",seconds:20)
             try wait(pathStable,"Recovered UDP state was not published")
             try require(states.get().last=="UDP 视频","Recovered path was not UDP")
             try require(pathSwitches.get().last.map{ $0.0=="UDP 视频" && $0.1 == .policy(.recoveryProbe) } == true,"UDP recovery did not report its probe cause \(pathSwitches.get())")
-            try require(SessionClock.now-fallbackTime>=29,"UDP recovery ignored its cooldown")
+            try require(SessionClock.now-fallbackTime>=4,"UDP recovery ignored its cooldown")
         }
     }
     if sendBacklog {

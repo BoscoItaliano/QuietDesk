@@ -150,10 +150,14 @@ fn certificate(key: &PKey<Private>, issuer: Option<(&X509, &PKey<Private>)>, nam
 }
 
 fn start_relay(directory: &FixtureDir, identity: &Identity, signer: Option<&PKey<Private>>) -> (RelayChild, RelayEndpoint) {
+    start_relay_on(0, directory, identity, signer)
+}
+
+fn start_relay_on(port: u16, directory: &FixtureDir, identity: &Identity, signer: Option<&PKey<Private>>) -> (RelayChild, RelayEndpoint) {
     let mut command = Command::new(relay_program());
     let leaf = directory.write("node.pem", identity.leaf.to_pem().unwrap());
     let private_key = directory.write("node-key.pem", identity.key.private_key_to_pem_pkcs8().unwrap());
-    command.args(["--listen", "127.0.0.1:0", "--health", "", "--cert"]).arg(leaf).arg("--key").arg(private_key);
+    command.args(["--listen", &format!("127.0.0.1:{port}"), "--health", "", "--cert"]).arg(leaf).arg("--key").arg(private_key);
     match signer {
         Some(signer) => {
             let public = directory.write("ticket-public", format!("{KID} {}\n", base64url(&signer.raw_public_key().unwrap())));
@@ -657,4 +661,99 @@ async fn host_requests_share_one_session_that_resumes_on_a_new_connection() {
     })
     .await
     .unwrap();
+}
+
+fn udp_host(endpoint: &RelayEndpoint, trust: RelayTrust, device_id: Uuid, local_port: u16) -> (RelayHostRegistration, watch::Receiver<bool>) {
+    let (online, onlines) = watch::channel(false);
+    let registration = RelayHostRegistration::start(RelayHostConfig {
+        endpoint: endpoint.clone(),
+        credential: RelayCredential::AccessKey([0x42; 32]),
+        trust,
+        device_id,
+        owner_key: [23; 32],
+        local_port,
+        peer_assist: RelayPeerAssistMode::Off,
+        on_status: Some(Arc::new(move |state| {
+            online.send_replace(state == RelayHostStatus::Online);
+        })),
+        on_peer_path: None,
+    });
+    (registration, onlines)
+}
+
+fn echo_datagrams(udp: UdpSocket) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut buffer = [0; 128];
+        while let Ok((count, sender)) = udp.recv_from(&mut buffer).await {
+            udp.send_to(&buffer[..count], sender).await.unwrap();
+        }
+    })
+}
+
+/// Resends like a DTLS client until the desktop answers.
+async fn datagram_round_trip(media: &UdpSocket, data: &[u8]) {
+    let mut received = [0; 64];
+    loop {
+        media.send(data).await.unwrap();
+        if let Ok(Ok(count)) = timeout(Duration::from_millis(200), media.recv(&mut received)).await
+            && &received[..count] == data
+        {
+            return;
+        }
+    }
+}
+
+#[tokio::test]
+async fn datagram_lease_survives_a_desktop_listener_that_is_not_bound_yet() {
+    let directory = FixtureDir::new();
+    let identity = Identity::new();
+    let (_relay, endpoint) = start_relay(&directory, &identity, None);
+    timeout(WAIT, async {
+        let host_id = Uuid::new_v4();
+        let (_listener, udp) = desktop_listeners().await;
+        let local = udp.local_addr().unwrap();
+        drop(udp);
+        let (registration, mut online) = udp_host(&endpoint, identity.pin(), host_id, local.port());
+        online.wait_for(|online| *online).await.unwrap();
+        let bridge = RelayViewerBridge::start(viewer_config(endpoint, identity.pin(), RelayCredential::AccessKey([0x42; 32]), host_id)).await.unwrap();
+        let media = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        media.connect((Ipv4Addr::LOCALHOST, bridge.local_port())).await.unwrap();
+        // Each of these reaches the closed desktop port, which the host's loopback socket reports as an error.
+        for _ in 0..5 {
+            media.send(b"early").await.unwrap();
+            sleep(Duration::from_millis(100)).await;
+        }
+        let echoes = echo_datagrams(UdpSocket::bind(local).await.unwrap());
+        datagram_round_trip(&media, b"bound now").await;
+        echoes.abort();
+        registration.stop();
+    })
+    .await
+    .expect("a refused loopback datagram ended the relay lease");
+}
+
+#[tokio::test]
+async fn viewer_opens_a_new_datagram_lease_after_the_node_restarted() {
+    let directory = FixtureDir::new();
+    let identity = Identity::new();
+    let (relay, endpoint) = start_relay(&directory, &identity, None);
+    timeout(Duration::from_secs(40), async {
+        let host_id = Uuid::new_v4();
+        let (listener, udp) = desktop_listeners().await;
+        let echoes = echo_datagrams(udp);
+        let (registration, mut online) = udp_host(&endpoint, identity.pin(), host_id, listener.local_addr().unwrap().port());
+        online.wait_for(|online| *online).await.unwrap();
+        let bridge = RelayViewerBridge::start(viewer_config(endpoint.clone(), identity.pin(), RelayCredential::AccessKey([0x42; 32]), host_id)).await.unwrap();
+        let media = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        media.connect((Ipv4Addr::LOCALHOST, bridge.local_port())).await.unwrap();
+        datagram_round_trip(&media, b"first lease").await;
+        drop(relay);
+        let (_relay, restarted) = start_relay_on(endpoint.port, &directory, &identity, None);
+        assert_eq!(restarted.port, endpoint.port);
+        datagram_round_trip(&media, b"second lease").await;
+        echoes.abort();
+        registration.stop();
+    })
+    .await
+    .expect("the bridge never carried datagrams again");
 }

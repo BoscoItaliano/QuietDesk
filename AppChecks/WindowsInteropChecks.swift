@@ -2872,9 +2872,9 @@ private struct WindowsInteropChecks {
                 try require(route?.dropped.get() ?? 0 > 0 && reliable.sessionID == original.sessionID && reliable.transportEpoch > original.transportEpoch
                             && viewer.state.get().closed == nil, "UDP loss interrupted control or reused the old epoch")
                 route?.forwardUDP(true)
-                let restored = try check("udp", seconds: 43)
+                let restored = try check("udp", seconds: 20)
                 try require(restored.sessionID == original.sessionID && restored.transportEpoch > reliable.transportEpoch
-                            && restored.codecEpoch > reliable.codecEpoch && SessionClock.uptime - cut >= 30,
+                            && restored.codecEpoch > reliable.codecEpoch && SessionClock.uptime - cut >= 5,
                             "The first scheduled UDP reprobe did not recover the original desktop with a fresh keyframe")
             }
         }
@@ -3908,9 +3908,9 @@ private struct WindowsInteropChecks {
                         route?.forwardUDP(false)
                         let tcp = try check("tcp")
                         route?.forwardUDP(true)
-                        let restored = try check("udp", seconds: 43)
+                        let restored = try check("udp", seconds: 20)
                         try require([fast, tcp, restored].allSatisfy { $0.sessionID == first.sessionID } && (tcp.transportEpoch ?? 0) > (fast.transportEpoch ?? 0)
-                                    && (restored.transportEpoch ?? 0) > (tcp.transportEpoch ?? 0) && SessionClock.uptime - cut >= 30,
+                                    && (restored.transportEpoch ?? 0) > (tcp.transportEpoch ?? 0) && SessionClock.uptime - cut >= 5,
                                     "Windows recovered outside the original session or before its first reprobe")
                     } else {
                         try require((route?.dropped.get() ?? 0) > 0 && host.state.get().commits.allSatisfy { $0.path != "udp" },

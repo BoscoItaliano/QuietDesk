@@ -672,14 +672,19 @@ func runMediaPathPolicyChecks() {
         var policy = try udp()
         _ = policy.tick(now: 1.1)
         try check(policy.mediaBecameUsable(epoch: policy.epoch, path: .tcp, now: 1.1), "TCP fallback missing")
-        try check(policy.tick(now: 31.09).isEmpty, "Recovery ignored 30-second cooldown")
-        _ = policy.tick(now: 31.1)
+        try check(policy.recoveryAttempt == 0 && policy.tick(now: 6.09).isEmpty, "The early probe after lost liveness ignored its delay")
+        _ = policy.tick(now: 6.1)
+        guard let early = policy.probeID else { throw CheckFailure("A silent route got no early probe") }
+        try check(policy.probeFailed(id: early, now: 6.1) == [.cancelProbe(id: early)] && policy.recoveryAttempt == 1
+                  && policy.nextRecoveryAt == 36.1, "A failed early probe did not enter the normal cooldown")
+        try check(policy.tick(now: 36.09).isEmpty, "Recovery ignored 30-second cooldown")
+        _ = policy.tick(now: 36.1)
         guard let id = policy.probeID else { throw CheckFailure("No recovery probe") }
-        _ = policy.probeSucceeded(id: id, now: 32)
+        _ = policy.probeSucceeded(id: id, now: 37)
         try check(policy.activePath == .tcp && policy.phase == .trialUDP, "Probe alone activated UDP")
-        try check(policy.mediaBecameUsable(epoch: policy.epoch, path: .udp, now: 32), "New keyframe was rejected")
+        try check(policy.mediaBecameUsable(epoch: policy.epoch, path: .udp, now: 37), "New keyframe was rejected")
         for step in 1...30 {
-            let now = 32 + Double(step)
+            let now = 37 + Double(step)
             policy.receivedPong(epoch: policy.epoch, now: now)
             _ = policy.observe(sample(), epoch: policy.epoch, now: now)
             if step < 5 { try check(policy.phase == .trialUDP, "Recovery skipped actual media trial") }
@@ -687,22 +692,22 @@ func runMediaPathPolicyChecks() {
         }
         // Thirty healthy seconds are not proof: the logged relay alternated about once a minute this way.
         try check(policy.phase == .udp && policy.recoveryAttempt == 1, "A short healthy UDP run reset backoff")
-        _ = policy.tick(now: 63.5)
-        try check(policy.targetPath == .tcp && policy.recoveryAttempt == 2 && policy.nextRecoveryAt == 123.5,
+        _ = policy.tick(now: 68.5)
+        try check(policy.targetPath == .tcp && policy.recoveryAttempt == 2 && policy.nextRecoveryAt == 128.5,
                   "A UDP route that failed after a minute did not escalate its backoff")
-        try check(policy.mediaBecameUsable(epoch: policy.epoch, path: .tcp, now: 63.6), "Second TCP fallback missing")
-        _ = policy.tick(now: 123.5)
+        try check(policy.mediaBecameUsable(epoch: policy.epoch, path: .tcp, now: 68.6), "Second TCP fallback missing")
+        _ = policy.tick(now: 128.5)
         guard let second = policy.probeID else { throw CheckFailure("No second recovery probe") }
-        _ = policy.probeSucceeded(id: second, now: 124)
-        try check(policy.mediaBecameUsable(epoch: policy.epoch, path: .udp, now: 124), "Recovered keyframe was rejected")
+        _ = policy.probeSucceeded(id: second, now: 129)
+        try check(policy.mediaBecameUsable(epoch: policy.epoch, path: .udp, now: 129), "Recovered keyframe was rejected")
         for step in 1...300 {
-            let now = 124 + Double(step)
+            let now = 129 + Double(step)
             policy.receivedPong(epoch: policy.epoch, now: now)
             _ = policy.observe(sample(active: step % 60 != 0), epoch: policy.epoch, now: now)
         }
         try check(policy.recoveryAttempt == 2, "Backoff reset before UDP lasted five minutes")
-        _ = policy.tick(now: 425.5)
-        try check(policy.targetPath == .tcp && policy.recoveryAttempt == 1 && policy.nextRecoveryAt == 455.5,
+        _ = policy.tick(now: 430.5)
+        try check(policy.targetPath == .tcp && policy.recoveryAttempt == 0 && policy.nextRecoveryAt == 435.5,
                   "UDP that lasted five minutes, including static moments, did not earn a fresh backoff")
     }
 

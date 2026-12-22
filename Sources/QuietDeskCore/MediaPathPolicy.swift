@@ -267,6 +267,10 @@ public struct MediaPathPolicy: Sendable {
     private var pausedAt: TimeInterval?
     private var resumeProbeIsInitial: Bool?
     private var alternateProbeUsed = false
+    // A silent route is most often a short radio or roaming gap. It gets one early probe before the normal
+    // backoff; a route that carried pongs but broke video does not.
+    static let earlyRecoveryDelay: TimeInterval = 5
+    private var earlyRecoveryUsed = false
     // Failed candidate keyframes get lower-quality UDP retries before TCP. Interruptions after
     // a successful commit have their own bounded budget, so intermittent IDRs cannot hide broken playback.
     public static let udpMediaFailureLimit = 3
@@ -501,12 +505,18 @@ public struct MediaPathPolicy: Sendable {
         guard advanceEpoch() else { return [.restartSession(reason: .epochExhausted)] }
         // Only UDP that lasted about five minutes earns a fresh backoff. A route that fails every
         // minute or so keeps escalating, instead of switching paths every 30 seconds forever.
-        if let udpSelectedAt, now - udpSelectedAt + mediaPolicyTimeTolerance >= 300 { recoveryAttempt = 0 }
+        if let udpSelectedAt, now - udpSelectedAt + mediaPolicyTimeTolerance >= 300 {
+            recoveryAttempt = 0; earlyRecoveryUsed = false
+        }
         udpSelectedAt = nil
         udpInterruptions.removeAll()
         targetPath = .tcp; phase = .switchingTCP
         selectionStartedAt = now; lastPongAt = nil; lastObservationAt = now
-        lastReason = reason; scheduleRecovery(now: now); resetEvidence()
+        lastReason = reason; resetEvidence()
+        if reason == .noPong, recoveryAttempt == 0, !earlyRecoveryUsed {
+            earlyRecoveryUsed = true
+            nextRecoveryAt = now + Self.earlyRecoveryDelay
+        } else { scheduleRecovery(now: now) }
         return [.selectPath(.tcp, epoch: epoch, reason: reason)]
     }
 

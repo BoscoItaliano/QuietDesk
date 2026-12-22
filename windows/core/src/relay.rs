@@ -16,10 +16,11 @@ use openssl::x509::store::X509StoreBuilder;
 use openssl::x509::verify::{X509VerifyFlags, X509VerifyParam, X509VerifyParamRef};
 use openssl::x509::{X509, X509PurposeId, X509Ref, X509StoreContext};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1247,6 +1248,45 @@ enum PeerPhase {
     Direct { since_s: f64 },
 }
 
+/// How a peer's NAT assigns public ports, read from its addresses as two node ports observed them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NatType {
+    Cone,
+    LinearSymmetric { step: u16 },
+    RandomSymmetric,
+}
+
+const MAX_LINEAR_STEP: i32 = 16;
+const MAX_PREDICTED_PORTS: usize = 4;
+
+impl NatType {
+    /// Observations are ordered from the node's primary port to its probe port.
+    fn classify(first: SocketAddrV4, second: SocketAddrV4) -> Self {
+        let step = i32::from(second.port()) - i32::from(first.port());
+        if first.ip() != second.ip() {
+            Self::RandomSymmetric
+        } else if step == 0 {
+            Self::Cone
+        } else if (1..=MAX_LINEAR_STEP).contains(&step) {
+            Self::LinearSymmetric { step: step as u16 }
+        } else {
+            Self::RandomSymmetric
+        }
+    }
+
+    /// Ports the peer's NAT is likely to open toward us, given its latest observed one.
+    fn predict(self, latest: SocketAddrV4) -> Vec<SocketAddr> {
+        let port = i32::from(latest.port());
+        let ports: Vec<i32> = match self {
+            Self::Cone => Vec::new(),
+            Self::LinearSymmetric { step } => (1..=MAX_PREDICTED_PORTS as i32).map(|count| port + i32::from(step) * count).collect(),
+            Self::RandomSymmetric => [1, -1, 2, -2].map(|offset| port + offset).to_vec(),
+        };
+        let usable = ports.into_iter().filter(|port| (1024..=65_535).contains(port));
+        usable.map(|port| SocketAddr::from((*latest.ip(), port as u16))).collect()
+    }
+}
+
 pub struct RelayPeerAgent {
     side: u8,
     mode: RelayPeerAssistMode,
@@ -1266,6 +1306,8 @@ pub struct RelayPeerAgent {
     last_direct_check_recv_s: f64,
     last_attempt_sent_s: f64,
     last_keepalive_s: f64,
+    /// When either side last moved networks; a direct path lost right after gets a quick retry.
+    candidates_changed_s: f64,
     direct_seq: u64,
     relay_seq: u64,
     direct_replay: RelayReplayWindow,
@@ -1303,6 +1345,7 @@ impl RelayPeerAgent {
             last_direct_check_recv_s: -1e9,
             last_attempt_sent_s: -1e9,
             last_keepalive_s: 0.0,
+            candidates_changed_s: -1e9,
             direct_seq: 0,
             relay_seq: 0,
             direct_replay: RelayReplayWindow::default(),
@@ -1320,6 +1363,7 @@ impl RelayPeerAgent {
 
     pub fn update_candidates(&mut self, candidates: &[RelayCandidate], now_s: f64) -> Vec<PeerAction> {
         let mut merged: Vec<RemoteEntry> = Vec::new();
+        let mut observed: Vec<SocketAddrV4> = Vec::new();
         for c in candidates.iter().take(MAX_PEER_CANDIDATES) {
             if c.kind == RelayCandidateKind::Prflx || c.port == 0 {
                 continue;
@@ -1329,8 +1373,20 @@ impl RelayPeerAgent {
                 continue;
             };
             let addr = SocketAddr::new(ip, c.port);
+            if c.kind == RelayCandidateKind::Srflx
+                && let SocketAddr::V4(v4) = addr
+            {
+                observed.push(v4);
+            }
             if !merged.iter().any(|r| r.addr == addr) {
                 merged.push(RemoteEntry { addr, kind: c.kind, due_s: now_s, sent: 0, rtt_s: None, last_reply_s: -1e9 });
+            }
+        }
+        if let [first, second, ..] = observed[..] {
+            for addr in NatType::classify(first, second).predict(second) {
+                if !merged.iter().any(|r| r.addr == addr) {
+                    merged.push(RemoteEntry { addr, kind: RelayCandidateKind::Srflx, due_s: now_s, sent: 0, rtt_s: None, last_reply_s: -1e9 });
+                }
             }
         }
         for learned in &self.remotes {
@@ -1341,6 +1397,10 @@ impl RelayPeerAgent {
         let same_set = merged.len() == self.remotes.len() && merged.iter().all(|m| self.remotes.iter().any(|o| o.addr == m.addr));
         if same_set {
             return Vec::new();
+        }
+        // Only a replacement list means the peer moved; the first list is the ordinary start.
+        if !self.remotes.is_empty() {
+            self.candidates_changed_s = now_s;
         }
         self.remotes = merged;
         if self.mode == RelayPeerAssistMode::Off {
@@ -1362,6 +1422,7 @@ impl RelayPeerAgent {
 
     pub fn network_changed(&mut self, now_s: f64) -> Vec<PeerAction> {
         self.failures = 0;
+        self.candidates_changed_s = now_s;
         if self.side == 0 && self.mode != RelayPeerAssistMode::Off && matches!(self.phase, PeerPhase::Idle { .. }) {
             self.phase = PeerPhase::Idle { next_s: Some(now_s + 0.5) };
         }
@@ -1672,6 +1733,12 @@ impl RelayPeerAgent {
         }
         if now_s - since_s >= 300.0 {
             self.failures = 0;
+        }
+        if now_s - self.candidates_changed_s < 10.0 {
+            self.selected = None;
+            self.phase = PeerPhase::Idle { next_s: Some(now_s + 1.0) };
+            actions.extend(self.set_state(RelayPeerPathState::Unreachable));
+            return actions;
         }
         actions.extend(self.fail(now_s));
         actions
@@ -1998,9 +2065,7 @@ impl RelayViewerBridge {
             let err_udp = last_error.clone();
             let link_udp = link.clone();
             tokio::spawn(async move {
-                if let Err(err) = run_viewer_udp_lease(local_udp, config, link_udp, signal_rx, stop_udp).await {
-                    *err_udp.lock().unwrap() = Some(err.to_string());
-                }
+                run_viewer_udp(local_udp, config, link_udp, signal_rx, stop_udp, &err_udp).await;
             });
         }
 
@@ -2111,38 +2176,325 @@ async fn forward_viewer_tcp(
     }
 }
 
-async fn resolve_relay_udp_addr(endpoint: &RelayEndpoint) -> Result<SocketAddr> {
-    if let Ok(ip) = endpoint.host.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, endpoint.port));
-    }
-    let mut addrs = lookup_host((endpoint.host.as_str(), endpoint.port)).await?;
-    addrs.next().ok_or_else(|| DeskError::Network("无法解析中继节点 UDP 地址".into()))
+/// The node's datagram addresses: the one that carries the lease, and one of the other family if it has one.
+struct RelayUdpAddresses {
+    primary: SocketAddr,
+    alternate: Option<SocketAddr>,
 }
 
-async fn run_viewer_udp_lease(
+impl RelayUdpAddresses {
+    async fn resolve(endpoint: &RelayEndpoint) -> Result<Self> {
+        let resolved: Vec<SocketAddr> = match endpoint.host.parse::<IpAddr>() {
+            Ok(ip) => vec![SocketAddr::new(ip, endpoint.port)],
+            Err(_) => lookup_host((endpoint.host.as_str(), endpoint.port)).await?.collect(),
+        };
+        Self::select(&resolved, has_route).ok_or_else(|| DeskError::Network("无法解析中继节点 UDP 地址".into()))
+    }
+
+    fn select(resolved: &[SocketAddr], routable: impl Fn(SocketAddr) -> bool) -> Option<Self> {
+        let usable: Vec<SocketAddr> = resolved.iter().copied().filter(|address| routable(*address)).collect();
+        // The resolver's order is the system's preference: a route alone does not prove that UDP gets through.
+        let primary = usable.first().or(resolved.first()).copied()?;
+        Some(Self { primary, alternate: usable.into_iter().find(|address| address.is_ipv4() != primary.is_ipv4()) })
+    }
+}
+
+fn has_route(address: SocketAddr) -> bool {
+    let any: SocketAddr = if address.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
+    std::net::UdpSocket::bind(any).is_ok_and(|socket| socket.connect(address).is_ok())
+}
+
+/// The node's second port as seen from here: the node reports its own ports, which a deployment may map.
+fn relay_probe_port(endpoint: &RelayEndpoint, udp_port: Option<u16>, probe_udp_port: Option<u16>) -> Option<u16> {
+    let (primary, probe) = (udp_port.filter(|port| *port > 0)?, probe_udp_port.filter(|port| *port > 0)?);
+    let port = i32::from(endpoint.port) + i32::from(probe) - i32::from(primary);
+    u16::try_from(port).ok().filter(|port| *port > 0 && probe != primary)
+}
+
+/// One port for both families, so an IPv6 candidate reaches the socket that also holds the IPv4 mapping.
+struct PeerSocket {
+    socket: UdpSocket,
+    dual: bool,
+}
+
+impl PeerSocket {
+    fn bind(relay: SocketAddr) -> std::io::Result<Self> {
+        if let Ok(socket) = Self::bind_dual() {
+            return Ok(Self { socket, dual: true });
+        }
+        let any: SocketAddr = if relay.is_ipv4() { (Ipv4Addr::UNSPECIFIED, 0).into() } else { (Ipv6Addr::UNSPECIFIED, 0).into() };
+        let socket = std::net::UdpSocket::bind(any)?;
+        socket.set_nonblocking(true)?;
+        Ok(Self { socket: UdpSocket::from_std(socket)?, dual: false })
+    }
+
+    fn bind_dual() -> std::io::Result<UdpSocket> {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+        socket.set_only_v6(false)?;
+        socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)).into())?;
+        socket.set_nonblocking(true)?;
+        UdpSocket::from_std(socket.into())
+    }
+
+    async fn send_to(&self, packet: &[u8], address: SocketAddr) -> std::io::Result<usize> {
+        let address = match address {
+            SocketAddr::V4(v4) if self.dual => (v4.ip().to_ipv6_mapped(), v4.port()).into(),
+            address => address,
+        };
+        self.socket.send_to(packet, address).await
+    }
+
+    async fn recv_from(&self, buffer: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        let (count, address) = self.socket.recv_from(buffer).await?;
+        Ok((count, SocketAddr::new(address.ip().to_canonical(), address.port())))
+    }
+
+    fn local_candidates(&self) -> Vec<RelayCandidate> {
+        let Ok(local) = self.socket.local_addr() else { return Vec::new() };
+        let mut candidates = discover_local_host_candidates(local.port());
+        candidates.retain(|candidate| self.dual || candidate.address.contains(':') == local.is_ipv6());
+        candidates
+    }
+}
+
+/// A UDP socket reports an unreachable destination of an earlier send on its next receive. Windows does so
+/// even for unconnected sockets, where one closed hole-punching candidate must not end the lease.
+fn received<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    use std::io::ErrorKind::{ConnectionRefused, ConnectionReset, HostUnreachable, NetworkDown, NetworkUnreachable};
+    // Windows: an oversized datagram (WSAEMSGSIZE) and an expired TTL (WSAENETRESET).
+    let transient = |error: &std::io::Error| {
+        matches!(error.kind(), ConnectionRefused | ConnectionReset | HostUnreachable | NetworkDown | NetworkUnreachable)
+            || cfg!(windows) && matches!(error.raw_os_error(), Some(10040 | 10052))
+    };
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if transient(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Serves the desktop session's datagrams for the life of the bridge. A lease ends with its control stream;
+/// the session probes UDP again later, and its next datagram opens a new lease.
+async fn run_viewer_udp(
     local_udp: UdpSocket,
     cfg: RelayViewerConfig,
     link: RelayLink,
     mut signal_rx: mpsc::UnboundedReceiver<LeaseSignal>,
+    stop_rx: watch::Receiver<bool>,
+    last_error: &Mutex<Option<String>>,
+) {
+    let mut stopped = stop_rx.clone();
+    let mut first = true;
+    loop {
+        let result = run_viewer_udp_lease(&local_udp, &cfg, &link, &mut signal_rx, stop_rx.clone()).await;
+        if *stop_rx.borrow() || signal_rx.is_closed() {
+            return;
+        }
+        if let Err(error) = result {
+            log::info!("relay datagram lease ended: {error}");
+            if first {
+                *last_error.lock().unwrap() = Some(error.to_string());
+            }
+        }
+        first = false;
+        tokio::select! {
+            _ = stopped.wait_for(|stopped| *stopped) => return,
+            _ = tokio::time::sleep(LEASE_RETRY_DELAY) => {}
+        }
+        // What queued meanwhile belongs to the ended lease.
+        let mut stale = [0u8; 2048];
+        while local_udp.try_recv_from(&mut stale).is_ok() {}
+    }
+}
+
+/// One side's socket and state for a relay datagram lease: QDR1 through the node, QDP1 straight to the peer.
+struct PeerLease<'a> {
+    side: u8,
+    id: [u8; 16],
+    key: LeaseKey,
+    net: PeerSocket,
+    relay: RelayUdpAddresses,
+    /// The node's second port, whose view of this socket tells the peer how our NAT assigns ports.
+    probe_port: Option<u16>,
+    /// The node agreed to assist and this side allows it.
+    assist: bool,
+    mode: RelayPeerAssistMode,
+    allow_loopback: bool,
+    on_path: Option<&'a Arc<dyn Fn(RelayPeerPathState) + Send + Sync>>,
+    sequence: u64,
+    replay: RelayReplayWindow,
+    started: Instant,
+    agent: Option<RelayPeerAgent>,
+    candidates: Vec<RelayCandidate>,
+    /// Peer packets that arrived before this side's session enabled assistance.
+    early: VecDeque<Vec<u8>>,
+}
+
+impl PeerLease<'_> {
+    fn now(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
+    }
+
+    fn seal_relay(&mut self, payload: Vec<u8>) -> Option<Vec<u8>> {
+        self.sequence += 1;
+        RelayDatagram { side: self.side, downstream: false, sequence: self.sequence, id: self.id, payload }.encode_for(&self.key).ok()
+    }
+
+    async fn send_relay(&mut self, payload: Vec<u8>) {
+        if let Some(framed) = self.seal_relay(payload) {
+            let _ = self.net.send_to(&framed, self.relay.primary).await;
+        }
+    }
+
+    /// Keeps the node's mapping of this socket alive, and shows it the mapping toward another port and family.
+    async fn keep_alive(&mut self) {
+        let Some(framed) = self.seal_relay(Vec::new()) else { return };
+        let _ = self.net.send_to(&framed, self.relay.primary).await;
+        let Some(probe_port) = self.probe_port.filter(|_| self.assist) else { return };
+        // The probe port has its own replay window; the other family shares the primary port's sequence.
+        let _ = self.net.send_to(&framed, SocketAddr::new(self.relay.primary.ip(), probe_port)).await;
+        if let Some(alternate) = self.relay.alternate
+            && let Some(framed) = self.seal_relay(Vec::new())
+        {
+            let _ = self.net.send_to(&framed, alternate).await;
+        }
+    }
+
+    async fn perform(&mut self, actions: Vec<PeerAction>) {
+        for action in actions {
+            match action {
+                PeerAction::SendDirect(packet, address) => {
+                    let _ = self.net.send_to(&packet, address).await;
+                }
+                PeerAction::SendViaRelay(packet) => self.send_relay(packet).await,
+                PeerAction::StateChanged(state) => {
+                    if let Some(callback) = self.on_path {
+                        callback(state);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Starts assistance once; true when this side must publish its candidates.
+    async fn enable_assist(&mut self, secret: [u8; 32]) -> bool {
+        if !self.assist || self.agent.is_some() {
+            return false;
+        }
+        let Ok(mut agent) = RelayPeerAgent::new(self.side, self.id, secret, self.mode, self.allow_loopback) else {
+            return false;
+        };
+        let now = self.now();
+        let mut actions = if self.candidates.is_empty() { Vec::new() } else { agent.update_candidates(&self.candidates, now) };
+        for packet in self.early.drain(..) {
+            actions.extend(agent.receive(&packet, None, now).1);
+        }
+        self.agent = Some(agent);
+        self.keep_alive().await;
+        self.perform(actions).await;
+        true
+    }
+
+    async fn update_candidates(&mut self, candidates: Vec<RelayCandidate>) {
+        self.candidates = candidates;
+        let now = self.now();
+        if let Some(agent) = &mut self.agent {
+            let actions = agent.update_candidates(&self.candidates, now);
+            self.perform(actions).await;
+        }
+    }
+
+    /// True when this side must publish its candidates again.
+    async fn network_changed(&mut self) -> bool {
+        let now = self.now();
+        let Some(agent) = &mut self.agent else { return false };
+        let actions = agent.network_changed(now);
+        self.keep_alive().await;
+        self.perform(actions).await;
+        true
+    }
+
+    /// Carries one desktop datagram on the direct path, or through the node when there is none.
+    async fn send(&mut self, payload: &[u8]) {
+        if payload.is_empty() || payload.len() > MAX_DATAGRAM_PAYLOAD {
+            return;
+        }
+        let now = self.now();
+        if let Some(agent) = &mut self.agent
+            && let Some((packet, target)) = agent.seal_data(payload)
+        {
+            if self.net.send_to(&packet, target).await.is_ok() {
+                return;
+            }
+            let actions = agent.direct_send_failed(now);
+            self.perform(actions).await;
+        }
+        self.send_relay(payload.to_vec()).await;
+    }
+
+    /// Authenticates one network packet and returns the desktop datagram it carried.
+    async fn receive(&mut self, raw: &[u8], source: SocketAddr) -> Option<Vec<u8>> {
+        let now = self.now();
+        let (packet, source) = if raw.starts_with(b"QDR1") || RelayDatagram::is_short(raw) {
+            let datagram = RelayDatagram::decode(raw, &self.key).ok()?;
+            if datagram.side != self.side || !datagram.downstream || datagram.id != self.id || !self.replay.accept(datagram.sequence) {
+                return None;
+            }
+            if !RelayPeerAgent::is_peer_packet(&datagram.payload) {
+                return Some(datagram.payload).filter(|payload| !payload.is_empty());
+            }
+            if self.agent.is_none() && self.early.len() < 16 {
+                self.early.push_back(datagram.payload);
+                return None;
+            }
+            (Cow::Owned(datagram.payload), None)
+        } else {
+            (Cow::Borrowed(raw), Some(source))
+        };
+        if !RelayPeerAgent::is_peer_packet(&packet) {
+            return None;
+        }
+        let (payload, actions) = self.agent.as_mut()?.receive(&packet, source, now);
+        self.perform(actions).await;
+        payload
+    }
+
+    async fn tick(&mut self) {
+        let now = self.now();
+        if let Some(agent) = &mut self.agent {
+            let actions = agent.tick(now);
+            self.perform(actions).await;
+        }
+    }
+}
+
+const LEASE_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+async fn run_viewer_udp_lease(
+    local_udp: &UdpSocket,
+    cfg: &RelayViewerConfig,
+    link: &RelayLink,
+    signal_rx: &mut mpsc::UnboundedReceiver<LeaseSignal>,
     mut stop_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut local_buf = [0u8; 2048];
-    let mut pending_first: VecDeque<Vec<u8>> = VecDeque::new();
 
     // Wait for the first local DTLS datagram from our desktop viewer before allocating a relay lease.
-    let local_client_addr = tokio::select! {
-        _ = stop_rx.changed() => return Ok(()),
-        first = local_udp.recv_from(&mut local_buf) => {
-            let (n, addr) = first?;
-            pending_first.push_back(local_buf[..n].to_vec());
-            addr
+    let (local_client_addr, first_datagram) = loop {
+        tokio::select! {
+            _ = stop_rx.changed() => return Ok(()),
+            first = local_udp.recv_from(&mut local_buf) => {
+                let Some((n, addr)) = received(first)? else { continue };
+                break (addr, local_buf[..n].to_vec());
+            }
         }
     };
+    // Peer assistance is enabled per lease, once the session authenticated this one.
+    while signal_rx.try_recv().is_ok() {}
 
-    let relay_udp_addr = resolve_relay_udp_addr(&cfg.endpoint).await?;
-    let bind_addr: SocketAddr = if relay_udp_addr.is_ipv6() { (Ipv6Addr::UNSPECIFIED, 0).into() } else { (Ipv4Addr::UNSPECIFIED, 0).into() };
-    let net_udp = UdpSocket::bind(bind_addr).await?;
-    let net_local_port = net_udp.local_addr().map(|a| a.port()).unwrap_or(0);
+    let relay_udp = RelayUdpAddresses::resolve(&cfg.endpoint).await?;
+    let net_udp = PeerSocket::bind(relay_udp.primary)?;
 
     let mut req = RelayMessage::new(RelayOp::Datagram);
     req.device_id = Some(cfg.device_id.hyphenated().to_string());
@@ -2151,7 +2503,7 @@ async fn run_viewer_udp_lease(
     }
     let (mut tls, ready) = tokio::select! {
         _ = stop_rx.changed() => return Ok(()),
-        reply = cfg.credential.open_on(&link, &cfg.endpoint, &cfg.trust, req, Duration::from_secs(10)) => reply?,
+        reply = cfg.credential.open_on(link, &cfg.endpoint, &cfg.trust, req, Duration::from_secs(10)) => reply?,
     };
     if ready.op == RelayOp::Error {
         forget_ticket_support(&cfg.endpoint, &cfg.trust);
@@ -2168,32 +2520,38 @@ async fn run_viewer_udp_lease(
         return Err(DeskError::invalid("中继 datagramKey 无效"));
     };
     let server_assist = ready.assist == Some(true);
+    let probe_port = relay_probe_port(&cfg.endpoint, ready.udp_port, ready.probe_udp_port);
     let mut lease_id = [0u8; 16];
     lease_id.copy_from_slice(&id_vec);
     let mut lease_key = [0u8; 32];
     lease_key.copy_from_slice(&key_vec);
     let lease_key = LeaseKey { key: lease_key, short: ready.capabilities.as_deref().is_some_and(|caps| caps.iter().any(|cap| cap == "udp2")) };
 
-    let mut qdr_seq: u64 = 0;
-    let mut qdr_replay = RelayReplayWindow::default();
-    let started_at = Instant::now();
-    let mut peer_agent: Option<RelayPeerAgent> = None;
-    let mut cached_candidates: Vec<RelayCandidate> = Vec::new();
-    let mut pending_relay_qdp: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut lease = PeerLease {
+        side: 0,
+        id: lease_id,
+        key: lease_key,
+        net: net_udp,
+        relay: relay_udp,
+        probe_port,
+        assist: server_assist && cfg.peer_assist != RelayPeerAssistMode::Off,
+        mode: cfg.peer_assist,
+        allow_loopback: cfg.endpoint.is_loopback(),
+        on_path: cfg.on_peer_path.as_ref(),
+        sequence: 0,
+        replay: RelayReplayWindow::default(),
+        started: Instant::now(),
+        agent: None,
+        candidates: Vec::new(),
+        early: VecDeque::new(),
+    };
     let mut client_addr = local_client_addr;
-
-    for pkt in pending_first.drain(..) {
-        qdr_seq += 1;
-        if let Ok(framed) = (RelayDatagram { side: 0, downstream: false, sequence: qdr_seq, id: lease_id, payload: pkt }).encode_for(&lease_key) {
-            let _ = net_udp.send_to(&framed, relay_udp_addr).await;
-        }
-    }
+    lease.send(&first_datagram).await;
 
     let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
     heartbeat.tick().await;
     let mut peer_tick = tokio::time::interval(Duration::from_millis(50));
     let mut net_buf = [0u8; 2048];
-
     let mut partial = Vec::new();
     loop {
         tokio::select! {
@@ -2201,164 +2559,27 @@ async fn run_viewer_udp_lease(
                 if *stop_rx.borrow() { break; }
             }
             maybe_sig = signal_rx.recv() => {
-                match maybe_sig {
-                    Some(LeaseSignal::EnableAssist(secret)) => {
-                        if server_assist
-                            && cfg.peer_assist != RelayPeerAssistMode::Off
-                            && peer_agent.is_none()
-                            && let Ok(mut agent) = RelayPeerAgent::new(
-                                0,
-                                lease_id,
-                                secret,
-                                cfg.peer_assist,
-                                cfg.endpoint.is_loopback(),
-                            )
-                        {
-                            let mut assist_msg = RelayMessage::new(RelayOp::Assist);
-                            assist_msg.datagram_id = Some(lease_id.to_vec());
-                            assist_msg.candidates = Some(discover_local_host_candidates(net_local_port));
-                            let _ = write_relay_message(&mut tls, &assist_msg).await;
-                            if !cached_candidates.is_empty() {
-                                let now_s = started_at.elapsed().as_secs_f64();
-                                let actions = agent.update_candidates(&cached_candidates, now_s);
-                                dispatch_peer_actions(
-                                    actions,
-                                    &net_udp,
-                                    relay_udp_addr,
-                                    &mut qdr_seq,
-                                    &lease_id,
-                                    &lease_key,
-                                    cfg.on_peer_path.as_ref(),
-                                )
-                                .await;
-                            }
-                            let now_s = started_at.elapsed().as_secs_f64();
-                            while let Some(pkt) = pending_relay_qdp.pop_front() {
-                                let (_, actions) = agent.receive(&pkt, None, now_s);
-                                dispatch_peer_actions(
-                                    actions,
-                                    &net_udp,
-                                    relay_udp_addr,
-                                    &mut qdr_seq,
-                                    &lease_id,
-                                    &lease_key,
-                                    cfg.on_peer_path.as_ref(),
-                                )
-                                .await;
-                            }
-                            peer_agent = Some(agent);
-                        }
-                    }
-                    Some(LeaseSignal::NetworkChanged) => {
-                        if let Some(agent) = &mut peer_agent {
-                            let now_s = started_at.elapsed().as_secs_f64();
-                            let actions = agent.network_changed(now_s);
-                            dispatch_peer_actions(
-                                actions,
-                                &net_udp,
-                                relay_udp_addr,
-                                &mut qdr_seq,
-                                &lease_id,
-                                &lease_key,
-                                cfg.on_peer_path.as_ref(),
-                            ).await;
-                            let mut assist_msg = RelayMessage::new(RelayOp::Assist);
-                            assist_msg.datagram_id = Some(lease_id.to_vec());
-                            assist_msg.candidates = Some(discover_local_host_candidates(net_local_port));
-                            let _ = write_relay_message(&mut tls, &assist_msg).await;
-                        }
-                    }
+                let publish = match maybe_sig {
+                    Some(LeaseSignal::EnableAssist(secret)) => lease.enable_assist(secret).await,
+                    Some(LeaseSignal::NetworkChanged) => lease.network_changed().await,
                     None => break,
+                };
+                if publish {
+                    let mut assist_msg = RelayMessage::new(RelayOp::Assist);
+                    assist_msg.datagram_id = Some(lease_id.to_vec());
+                    assist_msg.candidates = Some(lease.net.local_candidates());
+                    let _ = write_relay_message(&mut tls, &assist_msg).await;
                 }
             }
             local_pkt = local_udp.recv_from(&mut local_buf) => {
-                let Ok((n, src)) = local_pkt else { break };
+                let Some((n, src)) = received(local_pkt)? else { continue };
                 client_addr = src;
-                let inner = &local_buf[..n];
-                if inner.len() > MAX_DATAGRAM_PAYLOAD {
-                    continue;
-                }
-                let mut sent_direct = false;
-                if let Some(agent) = &mut peer_agent
-                    && let Some((qdp_pkt, target)) = agent.seal_data(inner)
-                {
-                    if net_udp.send_to(&qdp_pkt, target).await.is_ok() {
-                        sent_direct = true;
-                    } else {
-                        let now_s = started_at.elapsed().as_secs_f64();
-                        let actions = agent.direct_send_failed(now_s);
-                        dispatch_peer_actions(
-                            actions,
-                            &net_udp,
-                            relay_udp_addr,
-                            &mut qdr_seq,
-                            &lease_id,
-                            &lease_key,
-                            cfg.on_peer_path.as_ref(),
-                        ).await;
-                    }
-                }
-                if !sent_direct {
-                    qdr_seq += 1;
-                    if let Ok(framed) = (RelayDatagram {
-                        side: 0,
-                        downstream: false,
-                        sequence: qdr_seq,
-                        id: lease_id,
-                        payload: inner.to_vec(),
-                    })
-                    .encode_for(&lease_key)
-                    {
-                        let _ = net_udp.send_to(&framed, relay_udp_addr).await;
-                    }
-                }
+                lease.send(&local_buf[..n]).await;
             }
-            net_pkt = net_udp.recv_from(&mut net_buf) => {
-                let Ok((n, src)) = net_pkt else { break };
-                let raw = &net_buf[..n];
-                let now_s = started_at.elapsed().as_secs_f64();
-                if raw.starts_with(b"QDR1") || RelayDatagram::is_short(raw) {
-                    if let Ok(dgram) = RelayDatagram::decode(raw, &lease_key)
-                        && dgram.side == 0
-                        && dgram.downstream
-                        && dgram.id == lease_id
-                        && qdr_replay.accept(dgram.sequence)
-                    {
-                        if RelayPeerAgent::is_peer_packet(&dgram.payload) {
-                            if let Some(agent) = &mut peer_agent {
-                                let (_, actions) = agent.receive(&dgram.payload, None, now_s);
-                                dispatch_peer_actions(
-                                    actions,
-                                    &net_udp,
-                                    relay_udp_addr,
-                                    &mut qdr_seq,
-                                    &lease_id,
-                                    &lease_key,
-                                    cfg.on_peer_path.as_ref(),
-                                ).await;
-                            } else if pending_relay_qdp.len() < 16 {
-                                pending_relay_qdp.push_back(dgram.payload);
-                            }
-                        } else {
-                            let _ = local_udp.send_to(&dgram.payload, client_addr).await;
-                        }
-                    }
-                } else if RelayPeerAgent::is_peer_packet(raw)
-                    && let Some(agent) = &mut peer_agent
-                {
-                    let (maybe_inner, actions) = agent.receive(raw, Some(src), now_s);
-                    dispatch_peer_actions(
-                        actions,
-                        &net_udp,
-                        relay_udp_addr,
-                        &mut qdr_seq,
-                        &lease_id,
-                        &lease_key,
-                        cfg.on_peer_path.as_ref(),
-                    ).await;
-                    if let Some(inner) = maybe_inner {
-                        let _ = local_udp.send_to(&inner, client_addr).await;
-                    }
+            net_pkt = lease.net.recv_from(&mut net_buf) => {
+                let Some((n, src)) = received(net_pkt)? else { continue };
+                if let Some(payload) = lease.receive(&net_buf[..n], src).await {
+                    let _ = local_udp.send_to(&payload, client_addr).await;
                 }
             }
             ctrl_msg = read_relay_message_into(&mut tls, &mut partial, Duration::from_secs(60)) => {
@@ -2366,29 +2587,15 @@ async fn run_viewer_udp_lease(
                 match msg.op {
                     RelayOp::PeerCandidates => {
                         if msg.datagram_id.as_deref() == Some(&lease_id[..])
-                            && let Some(cands) = msg.candidates
+                            && let Some(candidates) = msg.candidates
                         {
-                            cached_candidates = cands;
-                            if let Some(agent) = &mut peer_agent {
-                                let now_s = started_at.elapsed().as_secs_f64();
-                                let actions = agent.update_candidates(&cached_candidates, now_s);
-                                dispatch_peer_actions(
-                                    actions,
-                                    &net_udp,
-                                    relay_udp_addr,
-                                    &mut qdr_seq,
-                                    &lease_id,
-                                    &lease_key,
-                                    cfg.on_peer_path.as_ref(),
-                                ).await;
-                            }
+                            lease.update_candidates(candidates).await;
                         }
                     }
                     RelayOp::DatagramClosed | RelayOp::Error => break,
                     RelayOp::Ping => {
                         let _ = write_relay_message(&mut tls, &RelayMessage::new(RelayOp::Pong)).await;
                     }
-                    RelayOp::Pong => {}
                     _ => {}
                 }
             }
@@ -2396,69 +2603,12 @@ async fn run_viewer_udp_lease(
                 if write_relay_message(&mut tls, &RelayMessage::new(RelayOp::Ping)).await.is_err() {
                     break;
                 }
+                lease.keep_alive().await;
             }
-            _ = peer_tick.tick(), if peer_agent.is_some() => {
-                if let Some(agent) = &mut peer_agent {
-                    let now_s = started_at.elapsed().as_secs_f64();
-                    let actions = agent.tick(now_s);
-                    dispatch_peer_actions(
-                        actions,
-                        &net_udp,
-                        relay_udp_addr,
-                        &mut qdr_seq,
-                        &lease_id,
-                        &lease_key,
-                        cfg.on_peer_path.as_ref(),
-                    ).await;
-                }
-            }
+            _ = peer_tick.tick() => lease.tick().await,
         }
     }
     Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn dispatch_peer_actions(
-    actions: Vec<PeerAction>,
-    net_udp: &UdpSocket,
-    relay_udp_addr: SocketAddr,
-    qdr_seq: &mut u64,
-    lease_id: &[u8; 16],
-    lease_key: &LeaseKey,
-    on_peer_path: Option<&Arc<dyn Fn(RelayPeerPathState) + Send + Sync>>,
-) {
-    dispatch_peer_actions_for_side(0, actions, net_udp, relay_udp_addr, qdr_seq, lease_id, lease_key, on_peer_path).await;
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn dispatch_peer_actions_for_side(
-    side: u8,
-    actions: Vec<PeerAction>,
-    net_udp: &UdpSocket,
-    relay_udp_addr: SocketAddr,
-    qdr_seq: &mut u64,
-    lease_id: &[u8; 16],
-    lease_key: &LeaseKey,
-    on_peer_path: Option<&Arc<dyn Fn(RelayPeerPathState) + Send + Sync>>,
-) {
-    for action in actions {
-        match action {
-            PeerAction::SendDirect(pkt, addr) => {
-                let _ = net_udp.send_to(&pkt, addr).await;
-            }
-            PeerAction::SendViaRelay(pkt) => {
-                *qdr_seq += 1;
-                if let Ok(framed) = (RelayDatagram { side, downstream: false, sequence: *qdr_seq, id: *lease_id, payload: pkt }).encode_for(lease_key) {
-                    let _ = net_udp.send_to(&framed, relay_udp_addr).await;
-                }
-            }
-            PeerAction::StateChanged(st) => {
-                if let Some(cb) = on_peer_path {
-                    cb(st);
-                }
-            }
-        }
-    }
 }
 
 // MARK: - Host-Side Self-Hosted Relay Registration (`RelayHostRegistration`)
@@ -2816,7 +2966,7 @@ async fn run_host_registration_once(
                         }
                     }
                     RelayOp::IncomingDatagram if !outbound_proxy::required(Scope::Relay) => {
-                        if let (Some(id_vec), Some(key_vec), Some(_udp_port)) = (
+                        if let (Some(id_vec), Some(key_vec), Some(udp_port)) = (
                             msg.datagram_id.filter(|v| v.len() == 16),
                             msg.datagram_key.filter(|v| v.len() == 32),
                             msg.udp_port.filter(|p| (1..=65_535).contains(p)),
@@ -2827,8 +2977,12 @@ async fn run_host_registration_once(
                             if let std::collections::hash_map::Entry::Vacant(e) = udp_leases.entry(lease_id) {
                                 let mut lease_key = [0u8; 32];
                                 lease_key.copy_from_slice(&key_vec);
-                                let lease_key = LeaseKey { key: lease_key, short: short_datagrams };
-                                let server_assist = msg.assist == Some(true);
+                                let grant = LeaseGrant {
+                                    id: lease_id,
+                                    key: LeaseKey { key: lease_key, short: short_datagrams },
+                                    assist: msg.assist == Some(true),
+                                    probe_port: relay_probe_port(&cfg.endpoint, Some(udp_port), msg.probe_udp_port),
+                                };
                                 let (lease_tx, lease_rx) = mpsc::unbounded_channel();
                                 if let Some(sec) = *latest_secret {
                                     let _ = lease_tx.send(HostLeaseSignal::EnableAssist(sec));
@@ -2838,7 +2992,7 @@ async fn run_host_registration_once(
                                 let back_tx = ctrl_sender.clone();
                                 let stop_sub = stop_rx.clone();
                                 tokio::spawn(async move {
-                                    let _ = run_host_udp_lease(c, lease_id, lease_key, server_assist, lease_rx, back_tx.clone(), stop_sub).await;
+                                    let _ = run_host_udp_lease(c, grant, lease_rx, back_tx.clone(), stop_sub).await;
                                     let _ = back_tx.send(HostControlSignal::LeaseEnded(lease_id));
                                 });
                             }
@@ -2919,41 +3073,53 @@ async fn forward_host_tcp(
     Ok(())
 }
 
+/// What the node assigned this side for one lease.
+struct LeaseGrant {
+    id: [u8; 16],
+    key: LeaseKey,
+    assist: bool,
+    probe_port: Option<u16>,
+}
+
 async fn run_host_udp_lease(
     cfg: RelayHostConfig,
-    lease_id: [u8; 16],
-    lease_key: LeaseKey,
-    server_assist: bool,
+    grant: LeaseGrant,
     mut lease_rx: mpsc::UnboundedReceiver<HostLeaseSignal>,
     ctrl_tx: mpsc::UnboundedSender<HostControlSignal>,
     mut stop_rx: watch::Receiver<bool>,
 ) -> Result<()> {
-    let relay_udp_addr = resolve_relay_udp_addr(&cfg.endpoint).await?;
-    let bind_addr: SocketAddr = if relay_udp_addr.is_ipv6() { (Ipv6Addr::UNSPECIFIED, 0).into() } else { (Ipv4Addr::UNSPECIFIED, 0).into() };
-    let net_udp = UdpSocket::bind(bind_addr).await?;
-    let net_local_port = net_udp.local_addr().map(|a| a.port()).unwrap_or(0);
+    let relay_udp = RelayUdpAddresses::resolve(&cfg.endpoint).await?;
+    let net_udp = PeerSocket::bind(relay_udp.primary)?;
 
     let local_udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     local_udp.connect((Ipv4Addr::LOCALHOST, cfg.local_port)).await?;
 
-    let mut qdr_seq: u64 = 1;
-    let mut qdr_replay = RelayReplayWindow::default();
-    let started_at = Instant::now();
-    let mut peer_agent: Option<RelayPeerAgent> = None;
-    let mut cached_candidates: Vec<RelayCandidate> = Vec::new();
-    let mut pending_relay_qdp: VecDeque<Vec<u8>> = VecDeque::new();
-
+    let mut lease = PeerLease {
+        side: 1,
+        id: grant.id,
+        key: grant.key,
+        net: net_udp,
+        relay: relay_udp,
+        probe_port: grant.probe_port,
+        assist: grant.assist && cfg.peer_assist != RelayPeerAssistMode::Off,
+        mode: cfg.peer_assist,
+        allow_loopback: cfg.endpoint.is_loopback(),
+        on_path: cfg.on_peer_path.as_ref(),
+        sequence: 0,
+        replay: RelayReplayWindow::default(),
+        started: Instant::now(),
+        agent: None,
+        candidates: Vec::new(),
+        early: VecDeque::new(),
+    };
     // Immediately announce side=1 UDP binding to the relay node so viewer's initial DTLS ClientHello can flow downstream.
-    if let Ok(initial) = (RelayDatagram { side: 1, downstream: false, sequence: qdr_seq, id: lease_id, payload: Vec::new() }).encode_for(&lease_key) {
-        let _ = net_udp.send_to(&initial, relay_udp_addr).await;
-    }
+    lease.keep_alive().await;
 
     let mut keepalive = tokio::time::interval(Duration::from_secs(15));
     keepalive.tick().await;
     let mut peer_tick = tokio::time::interval(Duration::from_millis(50));
     let mut local_buf = [0u8; 2048];
     let mut net_buf = [0u8; 2048];
-
     loop {
         tokio::select! {
             _ = stop_rx.changed() => {
@@ -2962,189 +3128,26 @@ async fn run_host_udp_lease(
             maybe_sig = lease_rx.recv() => {
                 match maybe_sig {
                     Some(HostLeaseSignal::EnableAssist(secret)) => {
-                        if server_assist
-                            && cfg.peer_assist != RelayPeerAssistMode::Off
-                            && peer_agent.is_none()
-                            && let Ok(mut agent) = RelayPeerAgent::new(
-                                1,
-                                lease_id,
-                                secret,
-                                cfg.peer_assist,
-                                cfg.endpoint.is_loopback(),
-                            )
-                        {
-                            let _ = ctrl_tx.send(HostControlSignal::SendAssist {
-                                lease_id,
-                                candidates: discover_local_host_candidates(net_local_port),
-                            });
-                            if !cached_candidates.is_empty() {
-                                let now_s = started_at.elapsed().as_secs_f64();
-                                let actions = agent.update_candidates(&cached_candidates, now_s);
-                                dispatch_peer_actions_for_side(
-                                    1,
-                                    actions,
-                                    &net_udp,
-                                    relay_udp_addr,
-                                    &mut qdr_seq,
-                                    &lease_id,
-                                    &lease_key,
-                                    cfg.on_peer_path.as_ref(),
-                                ).await;
-                            }
-                            let now_s = started_at.elapsed().as_secs_f64();
-                            while let Some(pkt) = pending_relay_qdp.pop_front() {
-                                let (_, actions) = agent.receive(&pkt, None, now_s);
-                                dispatch_peer_actions_for_side(
-                                    1,
-                                    actions,
-                                    &net_udp,
-                                    relay_udp_addr,
-                                    &mut qdr_seq,
-                                    &lease_id,
-                                    &lease_key,
-                                    cfg.on_peer_path.as_ref(),
-                                ).await;
-                            }
-                            peer_agent = Some(agent);
+                        if lease.enable_assist(secret).await {
+                            let _ = ctrl_tx.send(HostControlSignal::SendAssist { lease_id: grant.id, candidates: lease.net.local_candidates() });
                         }
                     }
-                    Some(HostLeaseSignal::PeerCandidates(cands)) => {
-                        cached_candidates = cands;
-                        if let Some(agent) = &mut peer_agent {
-                            let now_s = started_at.elapsed().as_secs_f64();
-                            let actions = agent.update_candidates(&cached_candidates, now_s);
-                            dispatch_peer_actions_for_side(
-                                1,
-                                actions,
-                                &net_udp,
-                                relay_udp_addr,
-                                &mut qdr_seq,
-                                &lease_id,
-                                &lease_key,
-                                cfg.on_peer_path.as_ref(),
-                            ).await;
-                        }
-                    }
+                    Some(HostLeaseSignal::PeerCandidates(candidates)) => lease.update_candidates(candidates).await,
                     Some(HostLeaseSignal::Close) | None => break,
                 }
             }
             local_pkt = local_udp.recv(&mut local_buf) => {
-                let Ok(n) = local_pkt else { break };
-                let inner = &local_buf[..n];
-                if inner.is_empty() || inner.len() > MAX_DATAGRAM_PAYLOAD {
-                    continue;
-                }
-                let mut sent_direct = false;
-                if let Some(agent) = &mut peer_agent
-                    && let Some((qdp_pkt, target)) = agent.seal_data(inner)
-                {
-                    if net_udp.send_to(&qdp_pkt, target).await.is_ok() {
-                        sent_direct = true;
-                    } else {
-                        let now_s = started_at.elapsed().as_secs_f64();
-                        let actions = agent.direct_send_failed(now_s);
-                        dispatch_peer_actions_for_side(
-                            1,
-                            actions,
-                            &net_udp,
-                            relay_udp_addr,
-                            &mut qdr_seq,
-                            &lease_id,
-                            &lease_key,
-                            cfg.on_peer_path.as_ref(),
-                        ).await;
-                    }
-                }
-                if !sent_direct {
-                    qdr_seq += 1;
-                    if let Ok(framed) = (RelayDatagram {
-                        side: 1,
-                        downstream: false,
-                        sequence: qdr_seq,
-                        id: lease_id,
-                        payload: inner.to_vec(),
-                    })
-                    .encode_for(&lease_key)
-                    {
-                        let _ = net_udp.send_to(&framed, relay_udp_addr).await;
-                    }
+                let Some(n) = received(local_pkt)? else { continue };
+                lease.send(&local_buf[..n]).await;
+            }
+            net_pkt = lease.net.recv_from(&mut net_buf) => {
+                let Some((n, src)) = received(net_pkt)? else { continue };
+                if let Some(payload) = lease.receive(&net_buf[..n], src).await {
+                    let _ = local_udp.send(&payload).await;
                 }
             }
-            net_pkt = net_udp.recv_from(&mut net_buf) => {
-                let Ok((n, src)) = net_pkt else { break };
-                let raw = &net_buf[..n];
-                let now_s = started_at.elapsed().as_secs_f64();
-                if raw.starts_with(b"QDR1") || RelayDatagram::is_short(raw) {
-                    if let Ok(dgram) = RelayDatagram::decode(raw, &lease_key)
-                        && dgram.side == 1
-                        && dgram.downstream
-                        && dgram.id == lease_id
-                        && qdr_replay.accept(dgram.sequence)
-                    {
-                        if dgram.payload.is_empty() {
-                            continue;
-                        }
-                        if RelayPeerAgent::is_peer_packet(&dgram.payload) {
-                            if let Some(agent) = &mut peer_agent {
-                                let (_, actions) = agent.receive(&dgram.payload, None, now_s);
-                                dispatch_peer_actions_for_side(
-                                    1,
-                                    actions,
-                                    &net_udp,
-                                    relay_udp_addr,
-                                    &mut qdr_seq,
-                                    &lease_id,
-                                    &lease_key,
-                                    cfg.on_peer_path.as_ref(),
-                                ).await;
-                            } else if pending_relay_qdp.len() < 16 {
-                                pending_relay_qdp.push_back(dgram.payload);
-                            }
-                        } else {
-                            let _ = local_udp.send(&dgram.payload).await;
-                        }
-                    }
-                } else if RelayPeerAgent::is_peer_packet(raw)
-                    && let Some(agent) = &mut peer_agent
-                {
-                    let (maybe_inner, actions) = agent.receive(raw, Some(src), now_s);
-                    dispatch_peer_actions_for_side(
-                        1,
-                        actions,
-                        &net_udp,
-                        relay_udp_addr,
-                        &mut qdr_seq,
-                        &lease_id,
-                        &lease_key,
-                        cfg.on_peer_path.as_ref(),
-                    ).await;
-                    if let Some(inner) = maybe_inner {
-                        let _ = local_udp.send(&inner).await;
-                    }
-                }
-            }
-            _ = keepalive.tick() => {
-                qdr_seq += 1;
-                if let Ok(ka) = (RelayDatagram { side: 1, downstream: false, sequence: qdr_seq, id: lease_id, payload: Vec::new() }).encode_for(&lease_key) {
-                    let _ = net_udp.send_to(&ka, relay_udp_addr).await;
-                }
-            }
-            _ = peer_tick.tick(), if peer_agent.is_some() => {
-                if let Some(agent) = &mut peer_agent {
-                    let now_s = started_at.elapsed().as_secs_f64();
-                    let actions = agent.tick(now_s);
-                    dispatch_peer_actions_for_side(
-                        1,
-                        actions,
-                        &net_udp,
-                        relay_udp_addr,
-                        &mut qdr_seq,
-                        &lease_id,
-                        &lease_key,
-                        cfg.on_peer_path.as_ref(),
-                    ).await;
-                }
-            }
+            _ = keepalive.tick() => lease.keep_alive().await,
+            _ = peer_tick.tick() => lease.tick().await,
         }
     }
     Ok(())
@@ -3241,6 +3244,96 @@ mod tests {
             assert!(RelayDatagram::decode(&changed, &short).is_err());
         }
         assert_eq!(pkt.encode_for(&LeaseKey { key: [0; 32], short: false }).unwrap().len(), DATAGRAM_OVERHEAD + 3);
+    }
+
+    fn candidate(kind: RelayCandidateKind, address: &str, port: u16) -> RelayCandidate {
+        RelayCandidate { kind, address: address.into(), port }
+    }
+
+    fn checked(actions: &[PeerAction]) -> Option<SocketAddr> {
+        actions.iter().find_map(|action| if let PeerAction::SendDirect(_, address) = action { Some(*address) } else { None })
+    }
+
+    #[test]
+    fn a_symmetric_nat_seen_from_two_node_ports_has_its_next_ports_checked() {
+        let at = |address: &str| address.parse::<SocketAddrV4>().unwrap();
+        assert_eq!(NatType::classify(at("203.0.113.7:4000"), at("203.0.113.7:4000")), NatType::Cone);
+        assert_eq!(NatType::classify(at("203.0.113.7:4000"), at("203.0.113.7:4002")), NatType::LinearSymmetric { step: 2 });
+        assert_eq!(NatType::classify(at("203.0.113.7:4000"), at("203.0.113.7:3998")), NatType::RandomSymmetric);
+        assert_eq!(NatType::classify(at("203.0.113.7:4000"), at("203.0.113.8:4001")), NatType::RandomSymmetric);
+        assert_eq!(NatType::LinearSymmetric { step: 16 }.predict(at("203.0.113.7:65500")).len(), 2);
+
+        let mut viewer = RelayPeerAgent::new(0, [1; 16], [2; 32], RelayPeerAssistMode::Automatic, false).unwrap();
+        let candidates = [
+            candidate(RelayCandidateKind::Srflx, "203.0.113.7", 4000),
+            candidate(RelayCandidateKind::Srflx, "203.0.113.7", 4002),
+            candidate(RelayCandidateKind::Srflx, "2001:db8::7", 5000),
+        ];
+        let mut targets = Vec::from_iter(checked(&viewer.update_candidates(&candidates, 0.0)));
+        for step in 1..=20 {
+            targets.extend(checked(&viewer.tick(f64::from(step) * 0.05)));
+        }
+        for address in ["203.0.113.7:4000", "[2001:db8::7]:5000", "203.0.113.7:4004", "203.0.113.7:4010"] {
+            assert!(targets.contains(&address.parse().unwrap()), "{address} was not checked: {targets:?}");
+        }
+        assert!(!targets.contains(&"203.0.113.7:4001".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_direct_path_lost_after_a_network_change_is_retried_within_a_second() {
+        for (moved, retry) in [(true, 1.0), (false, 30.0)] {
+            let mut viewer = RelayPeerAgent::new(0, [1; 16], [2; 32], RelayPeerAssistMode::Automatic, false).unwrap();
+            viewer.update_candidates(&[candidate(RelayCandidateKind::Srflx, "203.0.113.7", 4000)], 0.0);
+            viewer.selected = Some("203.0.113.7:4000".parse().unwrap());
+            viewer.phase = PeerPhase::Direct { since_s: 1.0 };
+            viewer.last_direct_recv_s = 20.0;
+            if moved {
+                viewer.network_changed(20.0);
+            }
+            viewer.tick(21.0);
+            assert_eq!(viewer.state(), RelayPeerPathState::Unreachable);
+            viewer.tick(21.0 + retry - 0.1);
+            assert_eq!(viewer.state(), RelayPeerPathState::Unreachable);
+            viewer.tick(21.0 + retry + 0.1);
+            assert_eq!(viewer.state(), RelayPeerPathState::Checking);
+        }
+    }
+
+    #[test]
+    fn relay_datagrams_follow_the_resolver_order_and_keep_the_other_family_for_observation() {
+        let v4: SocketAddr = "203.0.113.1:7443".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:7443".parse().unwrap();
+        let both = RelayUdpAddresses::select(&[v6, v4], |_| true).unwrap();
+        assert_eq!((both.primary, both.alternate), (v6, Some(v4)));
+        let v4_first = RelayUdpAddresses::select(&[v4, v6], |_| true).unwrap();
+        assert_eq!((v4_first.primary, v4_first.alternate), (v4, Some(v6)));
+        let only_v6 = RelayUdpAddresses::select(&[v4, v6], |address| address.is_ipv6()).unwrap();
+        assert_eq!((only_v6.primary, only_v6.alternate), (v6, None));
+        let offline = RelayUdpAddresses::select(&[v6, v4], |_| false).unwrap();
+        assert_eq!((offline.primary, offline.alternate), (v6, None));
+        assert!(RelayUdpAddresses::select(&[], |_| true).is_none());
+
+        let endpoint = RelayEndpoint { host: "relay.example".into(), port: 443 };
+        assert_eq!(relay_probe_port(&endpoint, Some(7443), Some(7444)), Some(444));
+        assert_eq!(relay_probe_port(&endpoint, Some(7443), None), None);
+        assert_eq!(relay_probe_port(&endpoint, Some(7443), Some(7443)), None);
+        assert_eq!(relay_probe_port(&endpoint, Some(7443), Some(1)), None);
+    }
+
+    #[tokio::test]
+    async fn one_peer_socket_exchanges_datagrams_with_both_families() {
+        let net = PeerSocket::bind((Ipv4Addr::LOCALHOST, 9).into()).unwrap();
+        assert!(net.dual);
+        let port = net.socket.local_addr().unwrap().port();
+        for local in [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
+            let peer = UdpSocket::bind((local, 0)).await.unwrap();
+            peer.send_to(b"in", (local, port)).await.unwrap();
+            let mut buffer = [0; 8];
+            let (count, source) = net.recv_from(&mut buffer).await.unwrap();
+            assert_eq!((&buffer[..count], source), (&b"in"[..], peer.local_addr().unwrap()));
+            net.send_to(b"out", source).await.unwrap();
+            assert_eq!(peer.recv(&mut buffer).await.unwrap(), 3);
+        }
     }
 
     #[test]
