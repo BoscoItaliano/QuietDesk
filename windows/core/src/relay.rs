@@ -1998,9 +1998,7 @@ impl RelayViewerBridge {
             let err_udp = last_error.clone();
             let link_udp = link.clone();
             tokio::spawn(async move {
-                if let Err(err) = run_viewer_udp_lease(local_udp, config, link_udp, signal_rx, stop_udp).await {
-                    *err_udp.lock().unwrap() = Some(err.to_string());
-                }
+                run_viewer_udp(local_udp, config, link_udp, signal_rx, stop_udp, &err_udp).await;
             });
         }
 
@@ -2119,25 +2117,81 @@ async fn resolve_relay_udp_addr(endpoint: &RelayEndpoint) -> Result<SocketAddr> 
     addrs.next().ok_or_else(|| DeskError::Network("无法解析中继节点 UDP 地址".into()))
 }
 
-async fn run_viewer_udp_lease(
+/// A UDP socket reports an unreachable destination of an earlier send on its next receive. Windows does so
+/// even for unconnected sockets, where one closed hole-punching candidate must not end the lease.
+fn received<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    use std::io::ErrorKind::{ConnectionRefused, ConnectionReset, HostUnreachable, NetworkDown, NetworkUnreachable};
+    // Windows: an oversized datagram (WSAEMSGSIZE) and an expired TTL (WSAENETRESET).
+    let transient = |error: &std::io::Error| {
+        matches!(error.kind(), ConnectionRefused | ConnectionReset | HostUnreachable | NetworkDown | NetworkUnreachable)
+            || cfg!(windows) && matches!(error.raw_os_error(), Some(10040 | 10052))
+    };
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if transient(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Serves the desktop session's datagrams for the life of the bridge. A lease ends with its control stream;
+/// the session probes UDP again later, and its next datagram opens a new lease.
+async fn run_viewer_udp(
     local_udp: UdpSocket,
     cfg: RelayViewerConfig,
     link: RelayLink,
     mut signal_rx: mpsc::UnboundedReceiver<LeaseSignal>,
+    stop_rx: watch::Receiver<bool>,
+    last_error: &Mutex<Option<String>>,
+) {
+    let mut stopped = stop_rx.clone();
+    let mut first = true;
+    loop {
+        let result = run_viewer_udp_lease(&local_udp, &cfg, &link, &mut signal_rx, stop_rx.clone()).await;
+        if *stop_rx.borrow() || signal_rx.is_closed() {
+            return;
+        }
+        if let Err(error) = result {
+            log::info!("relay datagram lease ended: {error}");
+            if first {
+                *last_error.lock().unwrap() = Some(error.to_string());
+            }
+        }
+        first = false;
+        tokio::select! {
+            _ = stopped.wait_for(|stopped| *stopped) => return,
+            _ = tokio::time::sleep(LEASE_RETRY_DELAY) => {}
+        }
+        // What queued meanwhile belongs to the ended lease.
+        let mut stale = [0u8; 2048];
+        while local_udp.try_recv_from(&mut stale).is_ok() {}
+    }
+}
+
+const LEASE_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+async fn run_viewer_udp_lease(
+    local_udp: &UdpSocket,
+    cfg: &RelayViewerConfig,
+    link: &RelayLink,
+    signal_rx: &mut mpsc::UnboundedReceiver<LeaseSignal>,
     mut stop_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let mut local_buf = [0u8; 2048];
     let mut pending_first: VecDeque<Vec<u8>> = VecDeque::new();
 
     // Wait for the first local DTLS datagram from our desktop viewer before allocating a relay lease.
-    let local_client_addr = tokio::select! {
-        _ = stop_rx.changed() => return Ok(()),
-        first = local_udp.recv_from(&mut local_buf) => {
-            let (n, addr) = first?;
-            pending_first.push_back(local_buf[..n].to_vec());
-            addr
+    let local_client_addr = loop {
+        tokio::select! {
+            _ = stop_rx.changed() => return Ok(()),
+            first = local_udp.recv_from(&mut local_buf) => {
+                let Some((n, addr)) = received(first)? else { continue };
+                pending_first.push_back(local_buf[..n].to_vec());
+                break addr;
+            }
         }
     };
+    // Peer assistance is enabled per lease, once the session authenticated this one.
+    while signal_rx.try_recv().is_ok() {}
 
     let relay_udp_addr = resolve_relay_udp_addr(&cfg.endpoint).await?;
     let bind_addr: SocketAddr = if relay_udp_addr.is_ipv6() { (Ipv6Addr::UNSPECIFIED, 0).into() } else { (Ipv4Addr::UNSPECIFIED, 0).into() };
@@ -2151,7 +2205,7 @@ async fn run_viewer_udp_lease(
     }
     let (mut tls, ready) = tokio::select! {
         _ = stop_rx.changed() => return Ok(()),
-        reply = cfg.credential.open_on(&link, &cfg.endpoint, &cfg.trust, req, Duration::from_secs(10)) => reply?,
+        reply = cfg.credential.open_on(link, &cfg.endpoint, &cfg.trust, req, Duration::from_secs(10)) => reply?,
     };
     if ready.op == RelayOp::Error {
         forget_ticket_support(&cfg.endpoint, &cfg.trust);
@@ -2272,7 +2326,7 @@ async fn run_viewer_udp_lease(
                 }
             }
             local_pkt = local_udp.recv_from(&mut local_buf) => {
-                let Ok((n, src)) = local_pkt else { break };
+                let Some((n, src)) = received(local_pkt)? else { continue };
                 client_addr = src;
                 let inner = &local_buf[..n];
                 if inner.len() > MAX_DATAGRAM_PAYLOAD {
@@ -2314,7 +2368,7 @@ async fn run_viewer_udp_lease(
                 }
             }
             net_pkt = net_udp.recv_from(&mut net_buf) => {
-                let Ok((n, src)) = net_pkt else { break };
+                let Some((n, src)) = received(net_pkt)? else { continue };
                 let raw = &net_buf[..n];
                 let now_s = started_at.elapsed().as_secs_f64();
                 if raw.starts_with(b"QDR1") || RelayDatagram::is_short(raw) {
@@ -3029,7 +3083,7 @@ async fn run_host_udp_lease(
                 }
             }
             local_pkt = local_udp.recv(&mut local_buf) => {
-                let Ok(n) = local_pkt else { break };
+                let Some(n) = received(local_pkt)? else { continue };
                 let inner = &local_buf[..n];
                 if inner.is_empty() || inner.len() > MAX_DATAGRAM_PAYLOAD {
                     continue;
@@ -3071,7 +3125,7 @@ async fn run_host_udp_lease(
                 }
             }
             net_pkt = net_udp.recv_from(&mut net_buf) => {
-                let Ok((n, src)) = net_pkt else { break };
+                let Some((n, src)) = received(net_pkt)? else { continue };
                 let raw = &net_buf[..n];
                 let now_s = started_at.elapsed().as_secs_f64();
                 if raw.starts_with(b"QDR1") || RelayDatagram::is_short(raw) {
